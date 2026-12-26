@@ -6,7 +6,7 @@ import { defineCheckbox } from '@imp/components/checkbox';
 import { type ImpConfirmGate, defineConfirmGate } from '@imp/components/confirm_gate';
 import type { ImpDialog } from '@imp/components/dialog';
 import '@imp/components/dialog';
-import type { SelectOption } from '@imp/components/select';
+import type { ImpSelect, SelectOption } from '@imp/components/select';
 import { defineTextarea } from '@imp/components/textarea';
 import { createWorkingToasts, toast } from '@imp/components/toast';
 import { mintClientOpId } from '@imp/core/dispatch';
@@ -137,9 +137,10 @@ function mountModal(
     if (closed) return;
     closed = true;
     ac.abort();
+    for (const s of dlg.querySelectorAll?.<ImpSelect>('imp-select[open]') ?? []) s.open = false;
     if (dlg.open) dlg.open = false;
     dlg.remove();
-    const rf = opts.returnFocus;
+    const rf = dlg.dataset['replacing'] ? null : opts.returnFocus;
     if (!parentSignal.aborted && rf?.isConnected && !rf.hidden && !rf.hasAttribute('disabled') && !rf.closest?.('[hidden], [inert]') && !hasOpenOverlay(doc)) {
       const ae = doc.activeElement;
       if (ae !== rf && !rf.contains(ae)) rf.focus({ preventScroll: true });
@@ -747,13 +748,29 @@ export function openDeleteClassDialog(opts: {
   readonly hub: ViewsHub;
   readonly signal: AbortSignal;
   readonly target: ViewClassRecord;
+  readonly returnFocus?: HTMLElement | null;
   readonly onDeleted?: (classId: string) => void;
 }): void {
   const { doc, hub, target } = opts;
   const cls = target.class;
+  for (const cur of Array.from(doc.querySelectorAll?.<ImpDialog>('[data-part="views-delete-dialog"]') ?? [])) {
+    if (cur.open && cur.dataset['classId'] === cls.id) {
+      (cur.querySelector?.<HTMLElement>('[data-part="delete-instance-policy"] [data-part="trigger"], button') ?? cur).focus({ preventScroll: true });
+      return;
+    }
+    cur.dataset['replacing'] = '1';
+    cur.close?.('programmatic', { restoreFocus: false });
+    if (cur.open) cur.open = false;
+    cur.remove();
+  }
   const modal = mountModal(doc, opts.signal, {
-    title: `Delete view · ${cls.title}`, description: 'Select policies and confirm. Shared Store data is never deleted.', part: 'views-delete-dialog', size: 'lg',
+    title: `Delete view · ${cls.title}`,
+    description: 'Select policies and confirm. Shared Store data is never deleted.',
+    part: 'views-delete-dialog',
+    size: 'md',
+    ...(opts.returnFocus && { returnFocus: opts.returnFocus }),
   });
+  modal.dlg.dataset['classId'] = cls.id;
 
   let instancePolicy: InstanceDeletionPolicy = 'block_if_active';
   let dataPolicy: DataDeletionPolicy = 'retain';

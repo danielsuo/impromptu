@@ -71,7 +71,7 @@
     }
 
     .swarm-rx-chip[data-pending] {
-      border-color: var(--imp-border-subtle);
+      border: var(--imp-border-width) dashed var(--imp-border-subtle);
       opacity: .82;
     }
 

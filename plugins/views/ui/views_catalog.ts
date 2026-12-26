@@ -887,7 +887,7 @@ export function mountViewsCatalog(root: HTMLElement, ctx: WidgetContext, host?: 
     const delBtn = mkButton(doc, '', {
       variant: 'ghost', icon: 'trash', action: 'delete-class', ariaLabel: `Delete ${rec.class.title}`,
       onAction: () => withDialogs((m) => m.openDeleteClassDialog({
-        doc, hub, signal: ctx.signal, target: entry.rec,
+        doc, hub, signal: ctx.signal, target: entry.rec, returnFocus: delBtn,
         onDeleted: (cid) => {
           void host?.refreshPages?.().catch(() => {});
           if (selectedId === cid || selectedId === entry.rec.class.slug) navigate({ view: 'views', view_id: null, section: null });

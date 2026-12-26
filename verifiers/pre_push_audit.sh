@@ -8,6 +8,9 @@ export PYTHONDONTWRITEBYTECODE=1
 
 ROOT=""
 FAST_MODE=0
+CHANGED_ONLY=0
+EXPLICIT_FILES_SET=0
+EXPLICIT_FILES=()
 SKIP_TESTS=0
 SKIP_CLIPPY=0
 CHECK_ONLY=0
@@ -29,6 +32,12 @@ Options:
   --fast                    Fast inner-loop audit: run all OSS leak/denylist/secret/invariant
                             checks while skipping oss_export_check.sh, downstream adapter doctor,
                             frontend tsc rebuild check, and cargo tests (implies --skip-tests)
+  --changed-only, --diff    Diff-scoped inner-loop leak/denylist/secret audit on modified files
+                            only (implies --fast; keeps UI invariant write-protection, skips nested
+                            UI invariants/doctor; falls back to full --fast scan on missing/errored
+                            VCS or edits to verifiers/, denylists, or root Cargo.toml/Cargo.lock/BUILD)
+  --files <LIST>            Explicit comma/semicolon/newline-separated paths to audit (repeatable;
+                            implies --changed-only)
   --skip-tests              Skip workspace cargo check/clippy/test step
   --skip-clippy             Skip `cargo clippy --workspace --all-targets -- -D warnings`
   --check-only              Run `cargo check --workspace` instead of `cargo clippy` + `cargo test`
@@ -60,6 +69,24 @@ while [[ $# -gt 0 ]]; do
       FAST_MODE=1
       SKIP_TESTS=1
       shift
+      ;;
+    --changed-only|--diff)
+      CHANGED_ONLY=1
+      FAST_MODE=1
+      SKIP_TESTS=1
+      shift
+      ;;
+    --files)
+      if [[ $# -lt 2 ]]; then
+        echo "  ✗ --files requires a path or comma-separated list" >&2
+        exit 2
+      fi
+      EXPLICIT_FILES_SET=1
+      EXPLICIT_FILES+=("$2")
+      CHANGED_ONLY=1
+      FAST_MODE=1
+      SKIP_TESTS=1
+      shift 2
       ;;
     --skip-tests)
       SKIP_TESTS=1
@@ -173,7 +200,182 @@ if [[ "${DENYLIST_COUNT}" -gt 0 ]]; then
   fi
 fi
 
-if [[ "${IS_GIT_REPO}" == "1" ]]; then
+find_ancestor_marker() {
+  local dir="$1"
+  local marker="$2"
+  while true; do
+    if [[ -e "${dir}/${marker}" ]]; then
+      printf '%s\n' "${dir}"
+      return 0
+    fi
+    [[ "${dir}" == "/" ]] && return 1
+    dir="$(dirname "${dir}")"
+  done
+}
+
+has_ancestor_marker() {
+  find_ancestor_marker "$1" "$2" >/dev/null
+}
+
+normalize_changed_paths() {
+  local raw=""
+  while IFS= read -r raw || [[ -n "${raw}" ]]; do
+    raw="${raw%$'\r'}"
+    raw="${raw#"${raw%%[![:space:]]*}"}"
+    raw="${raw%"${raw##*[![:space:]]}"}"
+    [[ -z "${raw}" ]] && continue
+    if [[ "${raw}" == "${ROOT}/"* ]]; then
+      raw="${raw#"${ROOT}/"}"
+    fi
+    while [[ "${raw}" == ./* ]]; do
+      raw="${raw#./}"
+    done
+    [[ -z "${raw}" ]] && continue
+    printf '%s\n' "${raw}"
+  done | LC_ALL=C sort -u
+}
+
+detect_scoped_changed_files() {
+  if [[ "${EXPLICIT_FILES_SET}" == "1" ]]; then
+    local joined=""
+    local item=""
+    for item in "${EXPLICIT_FILES[@]+"${EXPLICIT_FILES[@]}"}"; do
+      joined+="${item}"$'\n'
+    done
+    local out=""
+    out="$(printf '%s' "${joined}" | tr ',;' '\n\n' | normalize_changed_paths)"
+    [[ -n "${out}" ]] || return 1
+    printf '%s\n' "${out}"
+    return 0
+  fi
+  if [[ -n "${IMP_CHANGED_FILES:-}" ]]; then
+    local out=""
+    out="$(printf '%s\n' "${IMP_CHANGED_FILES}" | tr ',;' '\n\n' | normalize_changed_paths)"
+    [[ -n "${out}" ]] || return 1
+    printf '%s\n' "${out}"
+    return 0
+  fi
+  if [[ "${IS_GIT_REPO}" == "1" ]]; then
+    local diff_out=""
+    local untracked_out=""
+    if git -C "${ROOT}" rev-parse --verify HEAD >/dev/null 2>&1; then
+      diff_out="$(git -C "${ROOT}" diff --no-renames --name-only HEAD 2>/dev/null)" || return 1
+    else
+      diff_out="$(git -C "${ROOT}" diff --no-renames --cached --name-only 2>/dev/null)" || return 1
+    fi
+    untracked_out="$(git -C "${ROOT}" ls-files --others --exclude-standard 2>/dev/null)" || return 1
+    printf '%s\n%s\n' "${diff_out}" "${untracked_out}" | normalize_changed_paths
+    return 0
+  fi
+  local vcs_root=""
+  if vcs_root="$(find_ancestor_marker "${ROOT}" ".jj")"; then
+    command -v jj >/dev/null 2>&1 || return 1
+    local jj_out=""
+    if ! jj_out="$(cd "${ROOT}" && jj --no-pager --color=never diff --summary --from 'heads(::@ & immutable()) ~ root()' --to @ -- . 2>/dev/null)"; then
+      jj_out="$(cd "${ROOT}" && jj --no-pager --color=never diff --summary -- . 2>/dev/null)" || return 1
+    fi
+    local rel_prefix=""
+    if [[ "${ROOT}" != "${vcs_root}" && "${ROOT}" == "${vcs_root}/"* ]]; then
+      rel_prefix="${ROOT#"${vcs_root}/"}/"
+    fi
+    printf '%s\n' "${jj_out}" \
+      | sed -nE 's/^[RCDMA] (.*)\{([^{}]*) => ([^{}]*)\}(.*)$/\1\2\4\n\1\3\4/p; s/^[RCDMA] ([^{}]+)$/\1/p' \
+      | sed -e 's|//|/|g' \
+      | while IFS= read -r p; do
+          if [[ -n "${rel_prefix}" && "${p}" == "${rel_prefix}"* ]]; then
+            p="${p#"${rel_prefix}"}"
+          fi
+          printf '%s\n' "${p}"
+        done \
+      | normalize_changed_paths
+    return 0
+  fi
+  if vcs_root="$(find_ancestor_marker "${ROOT}" "${INTERNAL_VCS_DIR}")"; then
+    local manifest="${vcs_root}/${INTERNAL_VCS_DIR}/manifest"
+    [[ -f "${manifest}" && -r "${manifest}" ]] || return 1
+    local rel_root=""
+    if [[ "${ROOT}" != "${vcs_root}" && "${ROOT}" == "${vcs_root}/"* ]]; then
+      rel_root="${ROOT#"${vcs_root}/"}/"
+    fi
+    local depot_prefix="//de""pot/${rel_root}"
+    local kind="" res_id="" rel_p=""
+    while IFS=$'\t' read -r kind res_id _rest || [[ -n "${kind}" ]]; do
+      [[ -z "${kind}" || "${kind}" == "ANNOTATION" || "${kind}" == "DIRECTORY" ]] && continue
+      [[ "${res_id}" == "${depot_prefix}"* ]] || continue
+      rel_p="${res_id#"${depot_prefix}"}"
+      case "${rel_p}" in
+        ""|__pycache__/*.pyc|*/__pycache__/*.pyc|target/*|*/target/*) continue ;;
+      esac
+      printf '%s\n' "${rel_p}"
+    done < "${manifest}" | normalize_changed_paths
+    return 0
+  fi
+  return 1
+}
+
+SCOPED_SCAN=0
+SCOPED_CHANGED_FILES=""
+SCOPED_HAS_DELETED=0
+SCOPED_TOUCHED_RELEASE_YML=0
+SCOPED_TOUCHED_IMP_SRC=0
+SCOPED_TOUCHED_CORE_SRC=0
+SCOPED_TOUCHED_SPECS=()
+
+if [[ "${CHANGED_ONLY}" == "1" ]]; then
+  if SCOPED_CHANGED_FILES="$(detect_scoped_changed_files)"; then
+    SCOPED_SCAN=1
+    scoped_fallback_reason=""
+    while IFS= read -r cf; do
+      [[ -z "${cf}" ]] && continue
+      case "${cf}" in
+        /*|..|../*|*/../*|*/..)
+          scoped_fallback_reason="path outside root (${cf})"
+          break
+          ;;
+        verifiers/*|Cargo.toml|Cargo.lock|BUILD|BUILD.bazel|oss_denylist.txt|*/oss_denylist.txt)
+          scoped_fallback_reason="touched ${cf}"
+          break
+          ;;
+      esac
+      for df in "${DENYLIST_FILES[@]+"${DENYLIST_FILES[@]}"}"; do
+        if [[ "${df}" == "${ROOT}/${cf}" || "${df}" == "${cf}" ]]; then
+          scoped_fallback_reason="touched denylist ${cf}"
+          break 2
+        fi
+      done
+      if [[ ! -e "${ROOT}/${cf}" && ! -L "${ROOT}/${cf}" ]]; then
+        SCOPED_HAS_DELETED=1
+      fi
+      [[ "${cf}" == ".github/workflows/release.yml" ]] && SCOPED_TOUCHED_RELEASE_YML=1
+      [[ "${cf}" == imp/src/* ]] && SCOPED_TOUCHED_IMP_SRC=1
+      [[ "${cf}" == core/src/* ]] && SCOPED_TOUCHED_CORE_SRC=1
+      if [[ "${cf}" == specs/*.md && -f "${ROOT}/${cf}" && ! -L "${ROOT}/${cf}" ]]; then
+        SCOPED_TOUCHED_SPECS+=("${ROOT}/${cf}")
+      fi
+    done <<< "${SCOPED_CHANGED_FILES}"
+    if [[ -n "${scoped_fallback_reason}" ]]; then
+      SCOPED_SCAN=0
+      echo "  [audit] --changed-only: ${scoped_fallback_reason}; falling back to full --fast scan"
+    fi
+  else
+    echo "  [audit] --changed-only: no changed-file metadata available; falling back to full --fast scan"
+  fi
+fi
+
+if [[ "${SCOPED_SCAN}" == "1" ]]; then
+  while IFS= read -r cf; do
+    [[ -z "${cf}" ]] && continue
+    case "${cf}" in
+      .git/*|*/.git/*|target/*|*/target/*) continue ;;
+    esac
+    if [[ "${MONOREPO_MODE}" == "1" ]]; then
+      case "${cf}" in
+        "${INTERNAL_DIR}"/*|*/"${INTERNAL_DIR}"/*|"${INTERNAL_VCS_DIR}"/*|*/"${INTERNAL_VCS_DIR}"/*) continue ;;
+      esac
+    fi
+    printf '%s\0' "${cf}"
+  done <<< "${SCOPED_CHANGED_FILES}" | LC_ALL=C sort -zu > "${TMP_LIST}"
+elif [[ "${IS_GIT_REPO}" == "1" ]]; then
   git -C "${ROOT}" ls-files -z -co --exclude-standard | LC_ALL=C sort -z > "${TMP_LIST}"
 elif [[ "${MONOREPO_MODE}" == "1" ]]; then
   (
@@ -217,7 +419,7 @@ while IFS= read -r -d '' rel; do
   [[ -z "${rel}" ]] && continue
   # Skip broken symlinks or deleted-but-cached paths in git mode; non-git `find -type f` already
   # yields only regular non-symlink files.
-  if [[ "${IS_GIT_REPO}" == "1" ]]; then
+  if [[ "${IS_GIT_REPO}" == "1" || "${SCOPED_SCAN}" == "1" ]]; then
     full="${ROOT}/${rel}"
     [[ -f "${full}" && ! -L "${full}" ]] || continue
   fi
@@ -251,10 +453,13 @@ while IFS= read -r -d '' rel; do
   fi
 done < "${TMP_LIST}"
 
-echo "  [audit] Scanned ${SCANNED_COUNT} file(s)"
-
-if [[ "${SCANNED_COUNT}" -eq 0 ]]; then
-  report_fail "Zero files discovered under ${ROOT}"
+if [[ "${SCOPED_SCAN}" == "1" ]]; then
+  echo "  [audit] Scanned ${SCANNED_COUNT} changed file(s) (--changed-only)"
+else
+  echo "  [audit] Scanned ${SCANNED_COUNT} file(s)"
+  if [[ "${SCANNED_COUNT}" -eq 0 ]]; then
+    report_fail "Zero files discovered under ${ROOT}"
+  fi
 fi
 
 # Content regex constructed with character-class brackets so this script never
@@ -378,7 +583,15 @@ if [[ -d "${ROOT}/specs" ]]; then
       FAILURES=$((FAILURES + 1))
       G1_FAIL=1
     fi
-  done < <(find "${ROOT}/specs" -type f -name '*.md' -print0 | LC_ALL=C sort -z)
+  done < <(
+    if [[ "${SCOPED_SCAN}" == "1" ]]; then
+      if [[ "${#SCOPED_TOUCHED_SPECS[@]}" -gt 0 ]]; then
+        printf '%s\0' "${SCOPED_TOUCHED_SPECS[@]}"
+      fi
+    else
+      find "${ROOT}/specs" -type f -name '*.md' -print0 | LC_ALL=C sort -z
+    fi
+  )
 fi
 
 # Ratcheted legacy OSS test files that pre-date the cl/<digits> gate (0 new allowed).
@@ -426,7 +639,7 @@ fi
 
 # Verify local repo paths and globs referenced in .github/workflows/release.yml exist on disk.
 RELEASE_YML="${ROOT}/.github/workflows/release.yml"
-if [[ -f "${RELEASE_YML}" ]]; then
+if [[ -f "${RELEASE_YML}" && ( "${SCOPED_SCAN}" == "0" || "${SCOPED_TOUCHED_RELEASE_YML}" == "1" || "${SCOPED_HAS_DELETED}" == "1" ) ]]; then
   _rel_is_repo_path() {
     local tok="$1"
     [[ -n "${tok}" ]] || return 1
@@ -702,7 +915,7 @@ if [[ -d "${ROOT}/imp/src" || -d "${ROOT}/core/src" ]]; then
   ARCH_FAIL=0
   ARCH_AGENT_RE='(^|[^A-Za-z0-9_])impl[^;]*[^A-Za-z0-9_](Model|NativePlugin|Plugin|Func|Source)[[:space:]]+for([^A-Za-z0-9_]|$)|\.(on|observe|source|tool)\('
   ARCH_CORE_RE='NoopModel|has_model|RecordPolicy|#\[serde\(alias|set_tap|clear_tap|as_observer|drain_observers'
-  if [[ -d "${ROOT}/imp/src" ]]; then
+  if [[ -d "${ROOT}/imp/src" && ( "${SCOPED_SCAN}" == "0" || "${SCOPED_TOUCHED_IMP_SRC}" == "1" ) ]]; then
     imp_scan_files=(imp/src/lib.rs imp/src/wiring.rs)
     if [[ -d "${ROOT}/imp/src/wiring" ]]; then
       while IFS= read -r -d '' wfile; do
@@ -728,7 +941,7 @@ if [[ -d "${ROOT}/imp/src" || -d "${ROOT}/core/src" ]]; then
       fi
     done
   fi
-  if [[ -f "${ROOT}/imp/src/bin/imp.rs" ]]; then
+  if [[ -f "${ROOT}/imp/src/bin/imp.rs" && ( "${SCOPED_SCAN}" == "0" || "${SCOPED_TOUCHED_IMP_SRC}" == "1" ) ]]; then
     for rs_file in "${ROOT}/imp/src/bin/imp.rs"; do
       rel_rs="${rs_file#${ROOT}/}"
       if [[ "${rel_rs}" == "imp/src/bin/imp.rs" ]]; then
@@ -748,6 +961,7 @@ if [[ -d "${ROOT}/imp/src" || -d "${ROOT}/core/src" ]]; then
   fi
   for trim_root in core/src; do
     [[ -d "${ROOT}/${trim_root}" ]] || continue
+    [[ "${SCOPED_SCAN}" == "0" || "${SCOPED_TOUCHED_CORE_SRC}" == "1" ]] || continue
     if [[ -f "${ROOT}/${trim_root}/lib.rs" ]]; then
       core_loc="$(wc -l < "${ROOT}/${trim_root}/lib.rs" | tr -d ' ')"
       if [[ "${core_loc}" -gt 650 ]]; then
@@ -837,16 +1051,6 @@ fi
 
 # Write-protection guard for ui/tests/invariants*.test.ts and unbypassable UI invariant gate
 # for any pending diff touching ui/** or plugins/*/ui/** (including plugin-only and mixed diffs).
-has_ancestor_marker() {
-  local dir="$1"
-  local marker="$2"
-  while true; do
-    [[ -e "${dir}/${marker}" ]] && return 0
-    [[ "${dir}" == "/" ]] && return 1
-    dir="$(dirname "${dir}")"
-  done
-}
-
 collect_audit_changed_files() {
   {
     if [[ -n "${IMP_CHANGED_FILES:-}" ]]; then
@@ -968,7 +1172,21 @@ select_ui_cdp_invariant_pattern() {
   fi
 }
 
-AUDIT_CHANGED_FILES="$(collect_audit_changed_files)"
+if [[ "${SCOPED_SCAN}" == "1" ]]; then
+  AUDIT_CHANGED_FILES="${SCOPED_CHANGED_FILES}"
+  if [[ "${EXPLICIT_FILES_SET}" == "1" || -n "${IMP_CHANGED_FILES:-}" ]]; then
+    # Never let --files or IMP_CHANGED_FILES mask a real VCS edit to ui/tests/invariants*.test.ts.
+    _vcs_inv_files="$(
+      EXPLICIT_FILES_SET=0 IMP_CHANGED_FILES="" detect_scoped_changed_files 2>/dev/null \
+        | grep -E '^ui/tests/invariants[^/]*\.test\.ts$' || true
+    )"
+    if [[ -n "${_vcs_inv_files}" ]]; then
+      AUDIT_CHANGED_FILES="$(printf '%s\n%s\n' "${AUDIT_CHANGED_FILES}" "${_vcs_inv_files}" | LC_ALL=C sort -u)"
+    fi
+  fi
+else
+  AUDIT_CHANGED_FILES="$(collect_audit_changed_files)"
+fi
 if [[ -n "${AUDIT_CHANGED_FILES}" ]]; then
   TOUCHED_UI_INVARIANTS=()
   HAS_UI_DIFF=0
@@ -995,7 +1213,9 @@ if [[ -n "${AUDIT_CHANGED_FILES}" ]]; then
     fi
   fi
 
-  if [[ "${HAS_UI_DIFF}" == "1" ]]; then
+  if [[ "${HAS_UI_DIFF}" == "1" && "${SCOPED_SCAN}" == "1" ]]; then
+    echo "  [audit] Skipping nested UI invariants/doctor (--changed-only; run doctor.sh --changed-only and ui/tests/invariants.test.ts)"
+  elif [[ "${HAS_UI_DIFF}" == "1" ]]; then
     UI_INV_STATIC="${ROOT}/ui/tests/invariants.test.ts"
     UI_INV_CDP="${ROOT}/ui/tests/invariants_cdp.test.ts"
     UI_DOCTOR_SH="${ROOT}/verifiers/doctor.sh"
@@ -1072,17 +1292,11 @@ elif [[ "${MONOREPO_MODE}" == "1" && -n "${HOME:-}" && -x "${OSS_CHECK}" ]]; the
     if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
       OSS_CARGO_TARGET_DIR="${CARGO_TARGET_DIR}-oss"
     else
-      WS_HASH=""
-      if command -v sha256sum >/dev/null 2>&1; then
-        WS_HASH="$(printf '%s' "${ROOT}" | sha256sum | awk '{print substr($1, 1, 12)}')"
-      elif command -v shasum >/dev/null 2>&1; then
-        WS_HASH="$(printf '%s' "${ROOT}" | shasum -a 256 | awk '{print substr($1, 1, 12)}')"
-      elif command -v python3 >/dev/null 2>&1; then
-        WS_HASH="$(python3 -c 'import hashlib,sys; print(hashlib.sha256(sys.argv[1].encode()).hexdigest()[:12])' "${ROOT}")"
+      OSS_POOL_NAME="pool-default-0"
+      if declare -F cargo_pool_dir_name >/dev/null 2>&1; then
+        OSS_POOL_NAME="$(cargo_pool_dir_name "${ROOT}")"
       fi
-      if [[ -n "${WS_HASH}" ]]; then
-        OSS_CARGO_TARGET_DIR="${XDG_CACHE_HOME:-${HOME}/.cache}/impromptu_oss_cargo_target/ws-${WS_HASH}"
-      fi
+      OSS_CARGO_TARGET_DIR="${XDG_CACHE_HOME:-${HOME}/.cache}/impromptu_oss_cargo_target/${OSS_POOL_NAME}"
     fi
     OSS_ENV=(env "CARGO_INCREMENTAL=${CARGO_INCREMENTAL:-0}")
     if [[ -n "${OSS_CARGO_TARGET_DIR}" ]]; then

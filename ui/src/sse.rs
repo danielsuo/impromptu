@@ -875,17 +875,13 @@ async fn flush_chrome_summary(
         cur.last_chrome_raw = Some(raw);
     }
     if cur.chrome_extras.dirty.any() {
-        let mut extras = cur.chrome_extras.clone();
-        let cfg = c.cfg.clone();
-        let st = cur.store.clone();
-        let sp = cur.store_path.clone();
-        let viewer_c = c.chrome_viewer.clone();
-        if let Ok(updated) = blocking(move || {
-            extras.refresh_dirty_sync_for_viewer(&cfg, &st, &sp, Some(&viewer_c), now_ms);
-            Ok(extras)
-        })
-        .await
-        {
+        let req = crate::chrome_summary::ChromeExtrasReq {
+            cfg: &c.cfg, store: &cur.store, store_path: &cur.store_path,
+            store_id: &cur.store_id, viewer: &c.chrome_viewer, now_ms,
+        };
+        let initial = cur.last_chrome_dedup.is_none();
+        let fut = c.read_cache.chrome_extras.refresh_for_sse(req, &c.rev_hub, &cur.chrome_extras, initial);
+        if let Ok(updated) = fut.await {
             cur.chrome_extras = updated;
         }
     }

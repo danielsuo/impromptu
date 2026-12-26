@@ -1270,7 +1270,7 @@ export function preserveFeedBottom(
     wasAtBot = !blocked && prevCh > 0 && sc!.scrollHeight - prevCh - sc!.scrollTop <= bp;
   }
   const changed = mutate();
-  if (!changed || !canAct) return changed;
+  if (!changed || !canAct || (!wasAtBot && !rebase)) return changed;
   const nextCh = sc!.clientHeight;
   if (nextCh <= 0) return changed;
   if (wasAtBot) feed.jumpToLatest();

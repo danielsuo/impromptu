@@ -1349,7 +1349,7 @@ export function isRetryableUploadError(err: unknown): boolean {
 
 /** Outbox executor for content-addressed `blob.upload` actions (verifies `res.id === sha256`). */
 export function createBlobUploadExecutor(opts: {
-  readonly uploadBlob: (file: File) => Promise<OmniboxAttachment>;
+  readonly uploadBlob: (file: File, signal?: AbortSignal) => Promise<OmniboxAttachment>;
   readonly getLastSeq: () => number;
 }): OutboxActionExecutor {
   return async (entry, ctx): Promise<TransportCommitResult> => {
@@ -1366,7 +1366,7 @@ export function createBlobUploadExecutor(opts: {
     const mime = typeof p?.['mime'] === 'string' && p['mime'] ? p['mime'] : (rec.mime || 'application/octet-stream');
     const file = new File([rec.data], filename, { type: mime });
     try {
-      const uploaded = await opts.uploadBlob(file);
+      const uploaded = await opts.uploadBlob(file, ctx.signal);
       if (uploaded.blobId !== blobId) {
         return { ok: false, kind: 'validation', message: `Uploaded blob digest mismatch (expected ${blobId}).` };
       }
@@ -1463,17 +1463,17 @@ export async function enqueueReplySend(
 
 /** Outbox executor for fallback `reply.send` actions (`POST /api/reply`). */
 export function createReplySendExecutor(opts: {
-  readonly commit: (record: OutboxRecord) => Promise<CommitReplyOutcome>;
+  readonly commit: (record: OutboxRecord, signal?: AbortSignal) => Promise<CommitReplyOutcome>;
   readonly getLastSeq: () => number;
   readonly onCommitted?: (record: OutboxRecord, messageId: string) => void;
   readonly onFailed?: (record: OutboxRecord) => void;
 }): OutboxActionExecutor {
-  return async (entry): Promise<TransportCommitResult> => {
+  return async (entry, ctx): Promise<TransportCommitResult> => {
     const rec = normalizeReplyPayload(entry.clientOpId, entry.action?.payload, entry.createdAt, 'sending');
     if (!rec) return { ok: false, kind: 'validation', message: 'Invalid reply.send payload.' };
     let res: CommitReplyOutcome;
     try {
-      res = await opts.commit(rec);
+      res = await opts.commit(rec, ctx.signal);
     } catch (err) {
       return {
         ok: false,
@@ -1481,6 +1481,9 @@ export function createReplySendExecutor(opts: {
         message: err instanceof Error ? err.message : 'Network error',
         sent: true,
       };
+    }
+    if (ctx.signal.aborted) {
+      return { ok: false, kind: 'network', message: !res.ok ? res.message : 'Request timed out', sent: true };
     }
     if (res.ok) {
       opts.onCommitted?.(rec, res.messageId);

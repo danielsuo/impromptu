@@ -2906,8 +2906,14 @@ def _collect_rust_registered_typed_edge_kinds(root: pathlib.Path) -> set[str]:
   plugins_dir = root / "plugins"
   if not plugins_dir.is_dir():
     return set()
-  consts: dict[str, str] = {}
-  rs_texts: list[str] = []
+  raw_entries: list[tuple[str, str | None]] = []
+  impl_re = re.compile(
+      r"\bimpl\s+(?:[\w:]+::)?TypedEdge\s+for\s+[A-Za-z_][A-Za-z0-9_]*\s*\{([^}]*)\}",
+      re.S,
+  )
+  kind_re = re.compile(r"\bconst\s+KIND\s*:\s*&\s*'static\s+str\s*=\s*([^;]+);")
+  kinds: set[str] = set()
+  needed_tails: list[str] = []
   for dirpath, dirnames, filenames in os.walk(plugins_dir):
     dirnames[:] = sorted(d for d in dirnames if d not in _EDGE_SKIP_DIRS)
     dp = pathlib.Path(dirpath)
@@ -2919,32 +2925,46 @@ def _collect_rust_registered_typed_edge_kinds(root: pathlib.Path) -> set[str]:
       fpath = dp / fn
       if "src" not in fpath.relative_to(plugins_dir).parts:
         continue
-      _, prod_str = mask_rust_prod_pair(
-          fpath.read_text(encoding="utf-8", errors="ignore")
-      )
-      rs_texts.append(prod_str)
-      for cm in _RS_CONST_STR_RE.finditer(prod_str):
-        val = cm.group(3) if cm.group(3) is not None else (cm.group(4) or "")
-        consts[cm.group(1)] = val
-  kinds: set[str] = set()
-  impl_re = re.compile(
-      r"\bimpl\s+(?:[\w:]+::)?TypedEdge\s+for\s+[A-Za-z_][A-Za-z0-9_]*\s*\{([^}]*)\}",
-      re.S,
-  )
-  kind_re = re.compile(r"\bconst\s+KIND\s*:\s*&\s*'static\s+str\s*=\s*([^;]+);")
-  for prod_str in rs_texts:
-    for im in impl_re.finditer(prod_str):
-      km = kind_re.search(im.group(1))
-      if not km:
+      raw = fpath.read_text(encoding="utf-8", errors="ignore")
+      prod_str: str | None = None
+      if "TypedEdge" in raw:
+        _, prod_str = mask_rust_prod_pair(raw)
+        for im in impl_re.finditer(prod_str):
+          km = kind_re.search(im.group(1))
+          if not km:
+            continue
+          rhs = km.group(1).strip()
+          lit = _decode_rust_str_literal(rhs)
+          if lit is not None:
+            kinds.add(lit)
+          else:
+            needed_tails.append(rhs.split("::")[-1].strip())
+      raw_entries.append((raw, prod_str))
+  if needed_tails:
+    tail_set = set(needed_tails)
+    tail_decl_re = re.compile(
+        r"\b(?:"
+        + "|".join(re.escape(t) for t in sorted(tail_set))
+        + r")\s*(?::|/)"
+    )
+    consts: dict[str, str] = {}
+    for raw, prod_str in raw_entries:
+      if ("const" not in raw and "static" not in raw) or not any(
+          t in raw for t in tail_set
+      ):
         continue
-      rhs = km.group(1).strip()
-      lit = _decode_rust_str_literal(rhs)
-      if lit is not None:
-        kinds.add(lit)
-      else:
-        tail = rhs.split("::")[-1].strip()
-        if tail in consts:
-          kinds.add(consts[tail])
+      if not tail_decl_re.search(raw):
+        continue
+      if prod_str is None:
+        _, prod_str = mask_rust_prod_pair(raw)
+      for cm in _RS_CONST_STR_RE.finditer(prod_str):
+        name = cm.group(1)
+        if name in tail_set:
+          val = cm.group(3) if cm.group(3) is not None else (cm.group(4) or "")
+          consts[name] = val
+    for tail in needed_tails:
+      if tail in consts:
+        kinds.add(consts[tail])
   return kinds
 
 

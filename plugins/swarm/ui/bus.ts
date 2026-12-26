@@ -104,6 +104,7 @@ const EMPTY_SWARM_CHANNEL_OVERLAY: SwarmChannelOverlay = Object.freeze({
 export interface SwarmNodeQueryOptions {
   readonly limit?: number;
   readonly orderBy?: { readonly field: 'updated_at' | 'id'; readonly dir: 'asc' | 'desc' };
+  readonly omitBody?: readonly string[];
 }
 
 export interface SwarmSharedBus {
@@ -394,7 +395,7 @@ const stateOwnerKey = (state: AnyUiState): object =>
 
 const srtTags = (xs?: readonly string[]): string => (xs?.length ? [...new Set(xs)].sort().join('\x1f') : '');
 const nodeQKey = (t?: readonly string[], a?: readonly string[], o?: SwarmNodeQueryOptions): string =>
-  `n:${srtTags(t)}\0${srtTags(a)}\0${o?.limit && o.limit > 0 ? o.limit : ''}\0${o?.orderBy ? `${o.orderBy.field}_${o.orderBy.dir}` : ''}`;
+  `n:${srtTags(t)}\0${srtTags(a)}\0${o?.limit && o.limit > 0 ? o.limit : ''}\0${o?.orderBy ? `${o.orderBy.field}_${o.orderBy.dir}` : ''}\0${srtTags(o?.omitBody)}`;
 
 function acquireSharedQuery<T>(
   state: AnyUiState,
@@ -452,12 +453,26 @@ export function queryNodes(
     ...(anyTags?.length ? { anyTags } : {}),
     ...(opts?.limit && opts.limit > 0 ? { limit: opts.limit } : {}),
     ...(opts?.orderBy ? { orderBy: opts.orderBy } : {}),
+    ...(opts?.omitBody?.length ? { omitBody: opts.omitBody } : {}),
   };
   const open = (s: AbortSignal): ReadonlySignal<QueryResult<NodeRecord>> =>
     state.query!(spec, { signal: s }) as unknown as ReadonlySignal<QueryResult<NodeRecord>>;
   return acquireSharedQuery(state, nodeQKey(tags, anyTags, opts), sig, open, () => {
     const probe = new AbortController(); probe.abort(); state.query!(spec, { signal: probe.signal });
   });
+}
+
+/** Heavy `body.spec` payload paths omitted from shared actor/agent list reads (full spec loads via `GET /api/agents/{id}`). */
+export const ACTOR_OMIT_BODY: readonly string[] = Object.freeze([
+  'spec.allowed_peers', 'spec.description', 'spec.env', 'spec.meta',
+  'spec.prompt', 'spec.skills', 'spec.system_prompt', 'spec.tools',
+]);
+/** Shared row cap for the deduplicated `actor`/`agent` node query. */
+export const ACTOR_QUERY_LIMIT = 200;
+
+/** Subscribes to the single shared, bounded, spec-projected `actor`/`agent` node query. */
+export function queryActors(state: AnyUiState, sig: AbortSignal): ReadonlySignal<QueryResult<NodeRecord>> {
+  return queryNodes(state, undefined, sig, ['actor', 'agent'], { limit: ACTOR_QUERY_LIMIT, omitBody: ACTOR_OMIT_BODY });
 }
 
 /** Subscribes to a Store table query (capability-safe, refreshable with `refreshSwarmQueries`). */
@@ -846,12 +861,22 @@ export function createLocalSendTracker(bus: SwarmSharedBus): (rows: readonly Str
   };
 }
 
+/** Optional atomic unread-divider and entry-anchor hints for `applyFeedItemsPreservingFocus`. */
+export interface FeedApplyOptions {
+  readonly unreadAfterKey?: string | null;
+  readonly anchorKey?: string | null;
+}
+
 /** Assigns `<imp-feed>.items` while restoring focus inside a re-rendered message row (never stealing external focus). */
 export function applyFeedItemsPreservingFocus(
   doc: Document,
-  feed: HTMLElement & { items: readonly StreamRow[] },
+  feed: HTMLElement & {
+    items: readonly StreamRow[];
+    replaceItems?: (next: readonly StreamRow[], opts?: FeedApplyOptions) => boolean;
+  },
   rows: readonly StreamRow[],
-): void {
+  opts?: FeedApplyOptions,
+): boolean {
   const ae = doc.activeElement as HTMLElement | null;
   let msgId: string | undefined;
   let subSel = '';
@@ -865,13 +890,49 @@ export function applyFeedItemsPreservingFocus(
       else if (ae.closest('.swarm-reply-action, .swarm-reply-bar')) subSel = ':is(.swarm-reply-action, .swarm-reply-bar)';
     }
   }
-  feed.items = rows;
+  const anchored = opts && typeof feed.replaceItems === 'function'
+    ? feed.replaceItems(rows, opts)
+    : ((feed.items = rows), false);
   if (msgId && !ae?.isConnected) {
     const base = `article.swarm-entry[data-message-id="${CSS.escape(msgId)}"]`;
     const target = (subSel ? feed.querySelector<HTMLElement>(`${base} ${subSel}`) : null)
       ?? feed.querySelector<HTMLElement>(base);
     target?.focus({ preventScroll: true });
   }
+  return anchored;
+}
+
+/** Tracks `data-ios-flush` on iOS hosts without a CSS `:has()` subtree-invalidation rule. */
+export function bindIosFeedFlush(
+  doc: Document,
+  wrap: HTMLElement,
+  feed: HTMLElement,
+  sig: AbortSignal,
+): () => void {
+  const sync = (): void => {
+    if (doc.documentElement?.dataset?.['impHost'] !== 'ios') return;
+    let ok = !feed.hidden;
+    for (let c = feed.previousElementSibling; ok && c; c = c.previousElementSibling) {
+      if (!(c as HTMLElement).hidden && !c.matches('imp-tooltip, imp-dialog, [popover]')) ok = false;
+    }
+    wrap.toggleAttribute('data-ios-flush', ok);
+  };
+  if (doc.documentElement?.dataset?.['impHost'] === 'ios') {
+    sync();
+    if (typeof MutationObserver === 'function') {
+      const mo = new MutationObserver(() => { rebind(); sync(); });
+      const rebind = (): void => {
+        mo.disconnect();
+        mo.observe(wrap, { childList: true });
+        for (let c: Element | null = feed; c; c = c.previousElementSibling) {
+          mo.observe(c, { attributes: true, attributeFilter: ['hidden'] });
+        }
+      };
+      rebind();
+      sig.addEventListener('abort', () => mo.disconnect(), { once: true });
+    }
+  }
+  return sync;
 }
 
 function sameStringList(a: readonly string[], b: readonly string[]): boolean {
@@ -1141,6 +1202,7 @@ export async function enqueueSwarmMessage(
     readonly about?: readonly string[];
     readonly tags?: readonly string[];
     readonly knownRoles?: ReadonlySet<string>;
+    readonly onSettled?: (entry: OutboxEntry, removed?: boolean) => void;
   },
 ): Promise<OutboxEntry> {
   const createdAt = raw.createdAt ?? Date.now();
@@ -1219,6 +1281,7 @@ export async function enqueueSwarmMessage(
       bus.pendingSends.value = entry.status === 'acked' || removed
         ? bus.pendingSends.peek().filter((p) => p.entry.clientOpId !== clientOpId)
         : bus.pendingSends.peek().map((p) => (p.entry.clientOpId === clientOpId ? { ...p, input, entry } : p));
+      raw.onSettled?.(entry, removed);
     },
     onRollback: () => {
       bus.sendCache.delete(clientOpId);

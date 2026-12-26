@@ -85,14 +85,10 @@ pub fn with_swarm_watch_defaults(mut filter: StoreWatchFilter) -> StoreWatchFilt
                 .collect(),
         );
     }
-    if !filter
-        .exclude_target_prefixes
-        .iter()
-        .any(|p| p == "supervisor:")
-    {
-        filter
-            .exclude_target_prefixes
-            .push("supervisor:".to_string());
+    for pfx in ["supervisor:", crate::actor_bridge::PRE_PROMOTE_TARGET_PREFIX] {
+        if !filter.exclude_target_prefixes.iter().any(|p| p == pfx) {
+            filter.exclude_target_prefixes.push(pfx.to_string());
+        }
     }
     filter
 }

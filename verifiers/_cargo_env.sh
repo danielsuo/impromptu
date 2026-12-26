@@ -1,6 +1,71 @@
-# Shared Cargo target-dir isolation helper for Impromptu verifiers.
-# Prevents cross-workspace fingerprint collisions when a global Cargo
-# build.target-dir (outside the workspace root) is shared across checkouts.
+# Shared Cargo target-dir pooling helper for Impromptu verifiers.
+# Maps a shared global Cargo build.target-dir (outside the workspace root) to a
+# bounded per-toolchain pool (`pool-<major.minor>-<slot>`, or
+# `pool-<major.minor>` when IMP_CARGO_POOL_SLOTS=1) with CARGO_INCREMENTAL=0.
+# Separating toolchains avoids layout/artifact churn (e.g. 1.93 vs 1.101), while
+# a small slot pool (default 4) reuses warm third-party dependency builds across
+# checkouts and relies on Cargo's built-in file lock within each slot.
+
+_cargo_pool_toolchain_tag() {
+  local raw_tc="${RUSTUP_TOOLCHAIN:-}"
+  if [[ "${raw_tc}" =~ ^([0-9]+\.[0-9]+)(\.[0-9]+)?-(nightly|beta) ]]; then
+    printf '%s-%s\n' "${BASH_REMATCH[1]}" "${BASH_REMATCH[3]}"
+    return 0
+  elif [[ "${raw_tc}" =~ ^([0-9]+\.[0-9]+)(\.|-|$) ]]; then
+    printf '%s\n' "${BASH_REMATCH[1]}"
+    return 0
+  fi
+  # Probe rustc (never cargo, so callers/tests wrapping cargo are not triggered).
+  if command -v rustc >/dev/null 2>&1; then
+    local ver=""
+    ver="$(RUSTUP_AUTO_INSTALL=0 rustc --version 2>/dev/null || true)"
+    if [[ "${ver}" =~ ^rustc[[:space:]]+([0-9]+\.[0-9]+)\.[0-9]+-(nightly|beta) ]]; then
+      printf '%s-%s\n' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}"
+      return 0
+    elif [[ "${ver}" =~ ^rustc[[:space:]]+([0-9]+\.[0-9]+)\. ]]; then
+      printf '%s\n' "${BASH_REMATCH[1]}"
+      return 0
+    fi
+  fi
+  if [[ -n "${raw_tc}" ]]; then
+    local safe="${raw_tc//[^A-Za-z0-9._-]/-}"
+    printf '%s\n' "${safe:0:32}"
+    return 0
+  fi
+  printf 'default\n'
+}
+
+cargo_pool_dir_name() {
+  local root="$1"
+  local tc_tag
+  tc_tag="$(_cargo_pool_toolchain_tag)"
+  local pool_slots="${IMP_CARGO_POOL_SLOTS:-4}"
+  if [[ ! "${pool_slots}" =~ ^[1-9][0-9]*$ ]]; then
+    pool_slots=4
+  fi
+  if (( 10#${pool_slots} == 1 )); then
+    printf 'pool-%s\n' "${tc_tag}"
+    return 0
+  fi
+  local slot=0
+  if [[ -n "${IMP_CARGO_POOL_SLOT:-}" && "${IMP_CARGO_POOL_SLOT}" =~ ^[0-9]+$ ]]; then
+    slot=$(( 10#${IMP_CARGO_POOL_SLOT} % 10#${pool_slots} ))
+  else
+    local ws_hash=""
+    if command -v sha256sum >/dev/null 2>&1; then
+      ws_hash="$(printf '%s' "${root}" | sha256sum | awk '{print substr($1, 1, 8)}')"
+    elif command -v shasum >/dev/null 2>&1; then
+      ws_hash="$(printf '%s' "${root}" | shasum -a 256 | awk '{print substr($1, 1, 8)}')"
+    elif command -v python3 >/dev/null 2>&1; then
+      ws_hash="$(python3 -c 'import hashlib,sys; print(hashlib.sha256(sys.argv[1].encode()).hexdigest()[:8])' "${root}")"
+    fi
+    if [[ "${ws_hash}" =~ ^[0-9a-fA-F]{8}$ ]]; then
+      slot=$(( 16#${ws_hash} % 10#${pool_slots} ))
+    fi
+  fi
+  printf 'pool-%s-%d\n' "${tc_tag}" "${slot}"
+}
+
 scope_cargo_target_dir() {
   local root="$1"
   [[ -z "${CARGO_TARGET_DIR:-}" ]] || return 0
@@ -158,15 +223,10 @@ PY
 
   [[ -n "${shared_target}" ]] || return 0
 
-  local ws_hash=""
-  if command -v sha256sum >/dev/null 2>&1; then
-    ws_hash="$(printf '%s' "${root}" | sha256sum | awk '{print substr($1, 1, 12)}')"
-  elif command -v shasum >/dev/null 2>&1; then
-    ws_hash="$(printf '%s' "${root}" | shasum -a 256 | awk '{print substr($1, 1, 12)}')"
-  elif command -v python3 >/dev/null 2>&1; then
-    ws_hash="$(python3 -c 'import hashlib,sys; print(hashlib.sha256(sys.argv[1].encode()).hexdigest()[:12])' "${root}")"
-  fi
-  if [[ -n "${ws_hash}" ]]; then
-    export CARGO_TARGET_DIR="${shared_target}/ws-${ws_hash}"
+  local pool_name
+  pool_name="$(cargo_pool_dir_name "${root}")"
+  if [[ -n "${pool_name}" ]]; then
+    export CARGO_TARGET_DIR="${shared_target}/${pool_name}"
+    export CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-0}"
   fi
 }

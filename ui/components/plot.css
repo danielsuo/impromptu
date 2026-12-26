@@ -8,8 +8,14 @@
     }
     :scope:is([disabled], [aria-disabled='true']) { opacity: 0.46; pointer-events: none; }
     :scope[aria-invalid='true'] { border-color: var(--imp-danger); }
-    header, nav, .lg { display: flex; flex-wrap: wrap; align-items: center; gap: var(--imp-space-1); }
-    nav { margin-inline-start: auto; }
+    header, nav, .lg { display: flex; align-items: center; gap: var(--imp-space-1); min-inline-size: 0; }
+    header { flex-wrap: nowrap; }
+    header > strong { flex: 0 1 auto; min-inline-size: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    nav { flex: 1 1 0; flex-wrap: nowrap; justify-content: flex-end; }
+    .lg { flex: 1 1 0; flex-wrap: nowrap; overflow-x: auto; overflow-y: hidden; overscroll-behavior-x: contain; -webkit-overflow-scrolling: touch; touch-action: pan-x pan-y; scrollbar-width: none; }
+    .lg::-webkit-scrollbar { display: none; }
+    nav button { flex: 0 0 auto; white-space: nowrap; }
+    .lg button:focus-visible { outline-offset: -2px; }
     header strong { font-size: var(--imp-fs-sm); font-weight: var(--imp-fw-semibold); }
     .bg { padding-inline: var(--imp-space-1); border-radius: var(--imp-radius-xs); background: var(--imp-warn-soft); color: var(--imp-on-warn-soft); font-size: var(--imp-fs-2xs); }
     button {
@@ -46,9 +52,9 @@
     :scope[data-embedded] { position: relative; gap: var(--imp-space-1); padding: 0; border: 0; border-radius: 0; background: transparent; min-inline-size: 0; }
     :scope[data-embedded] > .st { order: -1; flex: 0 0 auto; }
     :scope[data-embedded] > .tw { order: 1; min-inline-size: 0; overscroll-behavior-x: contain; overscroll-behavior-y: auto; -webkit-overflow-scrolling: touch; }
-    :scope[data-embedded] > header { min-inline-size: 0; }
+    :scope[data-embedded] > header { min-inline-size: 0; flex-wrap: wrap; }
     :scope[data-embedded] > header > strong { position: absolute; inline-size: 1px; block-size: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
-    :scope[data-embedded] > header nav { flex: 1 1 auto; min-inline-size: 0; margin-inline-start: 0; gap: var(--imp-space-0h); }
+    :scope[data-embedded] > header nav { flex: 1 1 auto; flex-wrap: wrap; justify-content: flex-start; min-inline-size: 0; margin-inline-start: 0; gap: var(--imp-space-0h); }
     :scope[data-embedded] > header .lg:not([hidden]) { display: contents; }
     :where(:scope[data-embedded] > header) button {
       flex: 0 0 auto; white-space: nowrap; padding-inline: var(--imp-space-1);

@@ -504,7 +504,7 @@ target-dir = "${TMP_ROOT}/shared_cargo_target"
 EOF
   cat > "${TMP_ROOT}/stub_bin/cargo" <<'EOF'
 #!/usr/bin/env bash
-printf '%s\n' "${CARGO_TARGET_DIR:-UNSET}" >> "${STUB_CARGO_LOG:?}"
+printf '%s|%s\n' "${CARGO_TARGET_DIR:-UNSET}" "${CARGO_INCREMENTAL:-UNSET}" >> "${STUB_CARGO_LOG:?}"
 exit 0
 EOF
   chmod +x "${TMP_ROOT}/stub_bin/cargo"
@@ -540,31 +540,74 @@ EOF
   rm -f "${STUB_LOG}" "${OSS_LOG}"
 
   assert_pass \
-    "pre_push_audit.sh isolates CARGO_TARGET_DIR for workspace A" \
-    env -u CARGO_TARGET_DIR HOME="${SHARED_HOME}" CARGO_HOME="${SHARED_HOME}/.cargo" \
+    "pre_push_audit.sh pools CARGO_TARGET_DIR for workspace A (1.93.0 slot 0)" \
+    env -u CARGO_TARGET_DIR -u CARGO_INCREMENTAL HOME="${SHARED_HOME}" CARGO_HOME="${SHARED_HOME}/.cargo" \
+      RUSTUP_TOOLCHAIN="1.93.0" IMP_CARGO_POOL_SLOTS="4" IMP_CARGO_POOL_SLOT="0" \
       STUB_CARGO_LOG="${STUB_LOG}" STUB_OSS_LOG="${OSS_LOG}" \
       PATH="${TMP_ROOT}/stub_bin:${PATH}" \
       "${REPO_CARGO_A}/verifiers/pre_push_audit.sh" --root "${REPO_CARGO_A}" --skip-clippy
   assert_pass \
-    "pre_push_audit.sh isolates CARGO_TARGET_DIR for workspace B" \
-    env -u CARGO_TARGET_DIR HOME="${SHARED_HOME}" CARGO_HOME="${SHARED_HOME}/.cargo" \
+    "pre_push_audit.sh pools CARGO_TARGET_DIR for workspace B (1.101.0 slot 1)" \
+    env -u CARGO_TARGET_DIR -u CARGO_INCREMENTAL HOME="${SHARED_HOME}" CARGO_HOME="${SHARED_HOME}/.cargo" \
+      RUSTUP_TOOLCHAIN="1.101.0" IMP_CARGO_POOL_SLOTS="4" IMP_CARGO_POOL_SLOT="1" \
       STUB_CARGO_LOG="${STUB_LOG}" STUB_OSS_LOG="${OSS_LOG}" \
       PATH="${TMP_ROOT}/stub_bin:${PATH}" \
       "${REPO_CARGO_B}/verifiers/pre_push_audit.sh" --root "${REPO_CARGO_B}" --skip-clippy
 
-  TD_A="$(sed -n '1p' "${STUB_LOG}")"
-  TD_B="$(sed -n '2p' "${STUB_LOG}")"
+  LINE_A="$(sed -n '1p' "${STUB_LOG}")"
+  LINE_B="$(sed -n '2p' "${STUB_LOG}")"
+  TD_A="${LINE_A%%|*}"
+  INC_A="${LINE_A#*|}"
+  TD_B="${LINE_B%%|*}"
+  INC_B="${LINE_B#*|}"
   OSS_A="$(sed -n '1p' "${OSS_LOG}")"
   OSS_B="$(sed -n '2p' "${OSS_LOG}")"
-  if [[ "${TD_A}" != "${TMP_ROOT}/shared_cargo_target/ws-"* || "${TD_B}" != "${TMP_ROOT}/shared_cargo_target/ws-"* || "${TD_A}" == "${TD_B}" ]]; then
-    echo "  ✗ FAIL: expected distinct ws-* CARGO_TARGET_DIR values, got A='${TD_A}' B='${TD_B}'" >&2
+  if [[ "${TD_A}" != "${TMP_ROOT}/shared_cargo_target/pool-1.93-0" || "${TD_B}" != "${TMP_ROOT}/shared_cargo_target/pool-1.101-1" ]]; then
+    echo "  ✗ FAIL: expected pooled CARGO_TARGET_DIR values, got A='${TD_A}' B='${TD_B}'" >&2
+    exit 1
+  fi
+  if [[ "${INC_A}" != "0" || "${INC_B}" != "0" ]]; then
+    echo "  ✗ FAIL: expected CARGO_INCREMENTAL=0, got A='${INC_A}' B='${INC_B}'" >&2
     exit 1
   fi
   if [[ "${OSS_A}" != "${TD_A}-oss" || "${OSS_B}" != "${TD_B}-oss" || "${OSS_A}" == "${OSS_B}" ]]; then
     echo "  ✗ FAIL: expected isolated *-oss CARGO_TARGET_DIR for oss_export_check.sh, got A='${OSS_A}' B='${OSS_B}'" >&2
     exit 1
   fi
-  echo "  ✓ PASS: pre_push_audit.sh isolates CARGO_TARGET_DIR per workspace (A=${TD_A##*/}, B=${TD_B##*/}) and for oss_export_check.sh"
+  # Verify 12 distinct workspaces stay bounded within <= 4 pool-1.101-* slots (never ws-*),
+  # IMP_CARGO_POOL_SLOTS=1 yields pool-1.101, and explicit CARGO_TARGET_DIR is preserved.
+  POOL_SAMPLE="$(
+    for i in $(seq 1 12); do
+      env -u CARGO_TARGET_DIR -u CARGO_INCREMENTAL -u IMP_CARGO_POOL_SLOT \
+        HOME="${SHARED_HOME}" CARGO_HOME="${SHARED_HOME}/.cargo" \
+        RUSTUP_TOOLCHAIN="1.101.0" IMP_CARGO_POOL_SLOTS="4" \
+        bash -c 'source "$1"; scope_cargo_target_dir "$2"; printf "%s\n" "${CARGO_TARGET_DIR}"' \
+        _ "${CARGO_ENV_SRC}" "${TMP_ROOT}/ws_sample_${i}"
+    done | LC_ALL=C sort -u
+  )"
+  POOL_UNIQ="$(printf '%s\n' "${POOL_SAMPLE}" | wc -l | tr -d ' ')"
+  if [[ "${POOL_UNIQ}" -lt 2 || "${POOL_UNIQ}" -gt 4 ]] || printf '%s\n' "${POOL_SAMPLE}" | grep -qvE "/pool-1\.101-[0-3]$"; then
+    echo "  ✗ FAIL: expected 2..4 bounded pool-1.101-[0-3] dirs, got (${POOL_UNIQ}): ${POOL_SAMPLE}" >&2
+    exit 1
+  fi
+  POOL_SINGLE="$(
+    env -u CARGO_TARGET_DIR -u IMP_CARGO_POOL_SLOT \
+      HOME="${SHARED_HOME}" CARGO_HOME="${SHARED_HOME}/.cargo" \
+      RUSTUP_TOOLCHAIN="1.93.0" IMP_CARGO_POOL_SLOTS="1" \
+      bash -c 'source "$1"; scope_cargo_target_dir "$2"; printf "%s\n" "${CARGO_TARGET_DIR}"' \
+      _ "${CARGO_ENV_SRC}" "${REPO_CARGO_A}"
+  )"
+  POOL_EXPLICIT="$(
+    env CARGO_TARGET_DIR="${TMP_ROOT}/custom_td" \
+      HOME="${SHARED_HOME}" CARGO_HOME="${SHARED_HOME}/.cargo" \
+      bash -c 'source "$1"; scope_cargo_target_dir "$2"; printf "%s\n" "${CARGO_TARGET_DIR}"' \
+      _ "${CARGO_ENV_SRC}" "${REPO_CARGO_A}"
+  )"
+  if [[ "${POOL_SINGLE}" != "${TMP_ROOT}/shared_cargo_target/pool-1.93" || "${POOL_EXPLICIT}" != "${TMP_ROOT}/custom_td" ]]; then
+    echo "  ✗ FAIL: unexpected single/explicit pool dirs: single='${POOL_SINGLE}' explicit='${POOL_EXPLICIT}'" >&2
+    exit 1
+  fi
+  echo "  ✓ PASS: _cargo_env.sh pools CARGO_TARGET_DIR per toolchain (A=${TD_A##*/}, B=${TD_B##*/}, bounded=${POOL_UNIQ}/4, inc=0) and isolates *-oss"
   PASS_COUNT=$((PASS_COUNT + 1))
 fi
 
@@ -812,5 +855,151 @@ assert_fail_contains \
   "unapproved invariant rename fails closed" \
   "ui/tests/invariants_cdp.test.ts" \
   run_inv_audit
+
+# 15. Diff-scoped --changed-only / --diff / --files mode and fail-closed fallbacks.
+DIFF_REPO="${TMP_ROOT}/diff_audit_repo"
+init_clean_git_repo "${DIFF_REPO}"
+mkdir -p "${DIFF_REPO}/plugins/alpha/src" "${DIFF_REPO}/plugins/beta/src" "${DIFF_REPO}/specs" "${DIFF_REPO}/verifiers" "${DIFF_REPO}/ui/dist" "${DIFF_REPO}/ui/tests"
+printf 'pub fn clean() {}\n' > "${DIFF_REPO}/plugins/alpha/src/lib.rs"
+printf '// legacy leak: %s%s/secret\n' "goo" "gle3" > "${DIFF_REPO}/plugins/beta/src/leak.rs"
+printf '# Untouched\n- See %s/999999999\n' "cl" > "${DIFF_REPO}/specs/old.md"
+printf '# Clean spec\n' > "${DIFF_REPO}/specs/new.md"
+printf '[workspace]\n' > "${DIFF_REPO}/Cargo.toml"
+printf '# verifier\n' > "${DIFF_REPO}/verifiers/README.md"
+printf '// Code generated by tsc from ui/app.ts. DO NOT EDIT.\n' > "${DIFF_REPO}/ui/dist/app.js"
+printf '// inv\n' > "${DIFF_REPO}/ui/tests/invariants.test.ts"
+DIFF_DOC_LOG="${TMP_ROOT}/diff_doctor.log"
+cat > "${DIFF_REPO}/verifiers/doctor.sh" <<'EOF'
+#!/usr/bin/env bash
+echo "doctor-ran $*" >> "${DIFF_DOC_LOG:?}"
+exit 0
+EOF
+chmod +x "${DIFF_REPO}/verifiers/doctor.sh"
+DIFF_DENY="${TMP_ROOT}/diff_denylist.txt"
+printf 'zxq-forbidden-token\n' > "${DIFF_DENY}"
+git -C "${DIFF_REPO}" add -A
+git -C "${DIFF_REPO}" commit -q -m "seed"
+
+# Clean checkout -> 0 changed files passes; full --fast still catches committed leak.
+assert_pass \
+  "pre_push_audit.sh --changed-only passes on clean git repo (0 changed files)" \
+  env -u IMP_CHANGED_FILES HOME="${TMP_ROOT}/empty_home" \
+    "${AUDIT_SH}" --root "${DIFF_REPO}" --denylist "${DIFF_DENY}" --changed-only
+assert_fail_contains \
+  "pre_push_audit.sh --fast still catches untouched committed leak" \
+  "plugins/beta/src/leak.rs:1" \
+  env -u IMP_CHANGED_FILES HOME="${TMP_ROOT}/empty_home" \
+    "${AUDIT_SH}" --root "${DIFF_REPO}" --denylist "${DIFF_DENY}" --fast
+
+# Touch clean file -> --changed-only, --diff, and --files skip untouched beta/leak.rs & specs/old.md.
+printf 'pub fn clean2() {}\n' >> "${DIFF_REPO}/plugins/alpha/src/lib.rs"
+assert_pass \
+  "pre_push_audit.sh --changed-only skips untouched leaks via git auto-detect" \
+  env -u IMP_CHANGED_FILES HOME="${TMP_ROOT}/empty_home" \
+    "${AUDIT_SH}" --root "${DIFF_REPO}" --denylist "${DIFF_DENY}" --changed-only
+assert_pass \
+  "pre_push_audit.sh --diff alias skips untouched leaks" \
+  env -u IMP_CHANGED_FILES HOME="${TMP_ROOT}/empty_home" \
+    "${AUDIT_SH}" --root "${DIFF_REPO}" --denylist "${DIFF_DENY}" --diff
+assert_pass \
+  "pre_push_audit.sh --files audits only specified clean file" \
+  env -u IMP_CHANGED_FILES HOME="${TMP_ROOT}/empty_home" \
+    "${AUDIT_SH}" --root "${DIFF_REPO}" --denylist "${DIFF_DENY}" --files "plugins/alpha/src/lib.rs"
+
+# Touched denylist, spec CL leak, and missing dist/ header are all caught.
+printf '// hit zxq-forbidden-token\n' >> "${DIFF_REPO}/plugins/alpha/src/lib.rs"
+assert_fail_contains \
+  "pre_push_audit.sh --changed-only catches denylist leak on touched file" \
+  "plugins/alpha/src/lib.rs" \
+  env -u IMP_CHANGED_FILES HOME="${TMP_ROOT}/empty_home" \
+    "${AUDIT_SH}" --root "${DIFF_REPO}" --denylist "${DIFF_DENY}" --changed-only
+git -C "${DIFF_REPO}" checkout -- plugins/alpha/src/lib.rs
+
+printf -- '- See %s/888888888\n' "cl" >> "${DIFF_REPO}/specs/new.md"
+assert_fail_contains \
+  "pre_push_audit.sh --changed-only catches CL leak in touched spec" \
+  "specs/new.md:2" \
+  env -u IMP_CHANGED_FILES HOME="${TMP_ROOT}/empty_home" \
+    "${AUDIT_SH}" --root "${DIFF_REPO}" --changed-only
+git -C "${DIFF_REPO}" checkout -- specs/new.md
+
+printf 'console.log(1);\n' > "${DIFF_REPO}/ui/dist/app.js"
+assert_fail_contains \
+  "pre_push_audit.sh --changed-only catches missing tsc header on touched dist JS" \
+  "lacks tsc generated header" \
+  env -u IMP_CHANGED_FILES HOME="${TMP_ROOT}/empty_home" \
+    "${AUDIT_SH}" --root "${DIFF_REPO}" --changed-only
+git -C "${DIFF_REPO}" checkout -- ui/dist/app.js
+
+# UI diff skips nested doctor.sh in --changed-only, but invariant write-protection stays fail-closed.
+: > "${DIFF_DOC_LOG}"
+printf '// ok\n' >> "${DIFF_REPO}/ui/dist/app.js"
+assert_pass \
+  "pre_push_audit.sh --changed-only skips nested UI doctor on clean UI diff" \
+  env -u IMP_CHANGED_FILES HOME="${TMP_ROOT}/empty_home" DIFF_DOC_LOG="${DIFF_DOC_LOG}" \
+    "${AUDIT_SH}" --root "${DIFF_REPO}" --changed-only
+if [[ -s "${DIFF_DOC_LOG}" ]]; then
+  echo "  ✗ FAIL: expected nested doctor.sh skipped in --changed-only, got: $(cat "${DIFF_DOC_LOG}")" >&2
+  exit 1
+fi
+git -C "${DIFF_REPO}" checkout -- ui/dist/app.js
+
+printf '// edit\n' >> "${DIFF_REPO}/ui/tests/invariants.test.ts"
+assert_fail_contains \
+  "pre_push_audit.sh --changed-only keeps UI invariant write-protection fail-closed" \
+  "IMPROMPTU_UI_INVARIANT_CHANGE=1" \
+  env -u IMP_CHANGED_FILES -u IMPROMPTU_UI_INVARIANT_CHANGE -u IMPROMPTU_UI_INVARIANT_REASON \
+    HOME="${TMP_ROOT}/empty_home" \
+    "${AUDIT_SH}" --root "${DIFF_REPO}" --changed-only
+assert_fail_contains \
+  "pre_push_audit.sh --files cannot mask unapproved UI invariant VCS edit" \
+  "IMPROMPTU_UI_INVARIANT_CHANGE=1" \
+  env -u IMP_CHANGED_FILES -u IMPROMPTU_UI_INVARIANT_CHANGE -u IMPROMPTU_UI_INVARIANT_REASON \
+    HOME="${TMP_ROOT}/empty_home" \
+    "${AUDIT_SH}" --root "${DIFF_REPO}" --files "plugins/alpha/src/lib.rs"
+git -C "${DIFF_REPO}" checkout -- ui/tests/invariants.test.ts
+
+# Fail-closed fallback to full --fast scan on verifiers/, Cargo.toml, BUILD, denylist, empty --files, and no-VCS.
+for fb_path in "verifiers/README.md" "Cargo.toml" "BUILD" "sub/oss_denylist.txt" ""; do
+  assert_fail_contains \
+    "pre_push_audit.sh --changed-only falls back to full scan on '${fb_path}'" \
+    "plugins/beta/src/leak.rs:1" \
+    env -u IMP_CHANGED_FILES HOME="${TMP_ROOT}/empty_home" \
+      "${AUDIT_SH}" --root "${DIFF_REPO}" --files "${fb_path}"
+done
+
+NOVCS_REPO="${TMP_ROOT}/diff_novcs_repo"
+mkdir -p "${NOVCS_REPO}"
+printf '// leak %s%s/x\n' "goo" "gle3" > "${NOVCS_REPO}/leak.rs"
+assert_fail_contains \
+  "pre_push_audit.sh --changed-only falls back to full scan without VCS" \
+  "leak.rs:1" \
+  env -u IMP_CHANGED_FILES HOME="${TMP_ROOT}/empty_home" \
+    "${AUDIT_SH}" --root "${NOVCS_REPO}" --changed-only
+
+# Monorepo workspace manifest auto-detection (ignores ANNOTATION/DIRECTORY/__pycache__/*.pyc).
+MONO_WS="${TMP_ROOT}/diff_mono_ws"
+MONO_VCS=".c""itc"
+MONO_INT="goo""gle"
+MONO_DEPOT="//de""pot"
+MONO_REPO="${MONO_WS}/tree/repo"
+mkdir -p "${MONO_WS}/${MONO_VCS}" "${MONO_REPO}/${MONO_INT}/verifiers"
+printf '# build\n' > "${MONO_REPO}/BUILD"
+printf '# build\n' > "${MONO_REPO}/${MONO_INT}/BUILD"
+printf 'zxq-mono-secret\n' > "${MONO_REPO}/${MONO_INT}/verifiers/oss_denylist.txt"
+printf 'pub fn ok() {}\n' > "${MONO_REPO}/clean.rs"
+printf '// zxq-mono-secret\n' > "${MONO_REPO}/untouched_leak.rs"
+printf 'ANNOTATION\tfoo\nDIRECTORY\t%s/tree/repo/verifiers/__pycache__\nFILE\t%s/tree/repo/verifiers/__pycache__/x.pyc\nFILE\t%s/tree/repo/clean.rs\n' \
+  "${MONO_DEPOT}" "${MONO_DEPOT}" "${MONO_DEPOT}" > "${MONO_WS}/${MONO_VCS}/manifest"
+assert_pass \
+  "pre_push_audit.sh --changed-only reads monorepo manifest and ignores pyc/annotations" \
+  env -u IMP_CHANGED_FILES HOME="${TMP_ROOT}/empty_home" \
+    "${AUDIT_SH}" --root "${MONO_REPO}" --changed-only
+printf 'FILE\t%s/tree/repo/untouched_leak.rs\n' "${MONO_DEPOT}" >> "${MONO_WS}/${MONO_VCS}/manifest"
+assert_fail_contains \
+  "pre_push_audit.sh --changed-only catches leak listed in monorepo manifest" \
+  "untouched_leak.rs:1" \
+  env -u IMP_CHANGED_FILES HOME="${TMP_ROOT}/empty_home" \
+    "${AUDIT_SH}" --root "${MONO_REPO}" --changed-only
 
 echo "=== [test_pre_push_audit] ALL ${PASS_COUNT} ASSERTIONS PASSED ==="

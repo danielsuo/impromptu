@@ -1457,6 +1457,7 @@ impl DomainRevTable {
             }
         }
         self.sync_fast_mirrors(&st);
+        *rw_write(&self.fast_blobs_stamp) = self.capture_blobs_stamp();
     }
 
     fn sync_fast_mirrors(&self, st: &ClassifierState) {
@@ -1470,7 +1471,6 @@ impl DomainRevTable {
         }
         *rw_write(&self.fast_db_stamp) = st.last_db_stamp;
         *rw_write(&self.fast_tel_stamp) = st.last_telemetry_stamp;
-        *rw_write(&self.fast_blobs_stamp) = self.capture_blobs_stamp();
         let mut union = st.registered_plugin_channels.clone();
         union.extend(st.registered_user_channels.iter().cloned());
         *rw_write(&self.fast_channels) = union;
@@ -1531,7 +1531,7 @@ impl DomainRevTable {
         }
         if check_cfg {
             let cfg_ok = {
-                let fm = rw_read(&self.fast_cfg_meta);
+                let fm = rw_read(&self.fast_cfg_meta).clone();
                 fm.as_ref().is_some_and(|prev| {
                     let st = lock_or_recover(&self.state);
                     st.cfg_initialized && ConfigMetaStamp::capture(&st.last_cfg_content) == *prev
@@ -1667,6 +1667,7 @@ impl DomainRevTable {
             self.stalled_actor_rev.fetch_add(1, Ordering::AcqRel);
             crate::flywheel_index::invalidate_flywheel_health(&self.store_path);
             self.sync_fast_mirrors(&st);
+            *rw_write(&self.fast_blobs_stamp) = self.capture_blobs_stamp();
             DomainRevDelta {
                 store_id: self.store_id.clone(),
                 store_uid: st.store_uid.clone(),
@@ -1868,6 +1869,14 @@ impl DomainRevTable {
         // Serialize slow-path reconciles so concurrent HTTP + SSE callers single-flight external
         // WAL deltas and never double-apply `force_bump_all` on the same schema/compaction step.
         let _gate = lock_or_recover(&self.reconcile_gate);
+        // Re-check freshness under the gate so concurrent HTTP/SSE callers waiting behind an
+        // in-flight reconcile do not repeat the full event + silent-table scan.
+        if self.is_file_backed
+            && (self.is_in_memory_fresh(true, cfg.is_some())
+                || self.try_reconcile_telemetry_only(cfg.is_some()))
+        {
+            return;
+        }
         self.reconcile_runs.fetch_add(1, Ordering::Relaxed);
         // Drain unwrapped push notifications into `unwrapped_max_seq` so we keep the high-water
         // mark latched until `head_seq` advances past it (and never drop notifications landing mid-run).
@@ -1935,6 +1944,25 @@ impl DomainRevTable {
         // Capture `pre_db` strictly before reading `Store` so any concurrent external write landing
         // mid-reconcile leaves `cur_db != pre_db` and triggers reconciliation on the next check.
         let pre_db = self.capture_db_stamp();
+        if self.is_file_backed && pre_db.is_some() && pre_db == *rw_read(&self.fast_db_stamp) {
+            // Only `config.toml` and/or sibling `telemetry.db` moved; skip SQLite/silent-table scans.
+            let deltas = {
+                let mut st = lock_or_recover(&self.state);
+                st.last_telemetry_stamp = cur_tel;
+                let (uid, seq) = (st.store_uid.clone(), st.applied_seq);
+                let deltas = self.commit_bumps(extra_bumps, &uid, seq);
+                if let Some((cm, cs, _)) = next_cfg {
+                    st.last_cfg_meta = cm.clone();
+                    st.last_cfg_content = cs;
+                    st.cfg_initialized = true;
+                    *rw_write(&self.fast_cfg_meta) = Some(cm);
+                }
+                self.sync_fast_mirrors(&st);
+                deltas
+            };
+            self.publish_deltas(deltas);
+            return;
+        }
         let mut cursor = start_seq;
         let mut pages = 0usize;
         let mut collected: Vec<StoreEvent> = Vec::new();

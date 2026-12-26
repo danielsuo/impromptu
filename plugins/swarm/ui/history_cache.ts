@@ -7,24 +7,28 @@ import { type ImpClient, createImpClient, getDefaultImpClient } from '@imp/core/
 import { parseDomainRevEtag } from '@imp/core/idb.js';
 import type { JsonObject } from '@imp/core/mount.js';
 import { type ReadonlySignal, type Signal, batch, effect, signal, untrack } from '@imp/core/reactive.js';
-import type {
-  CancelQueuedOptions,
-  CancelQueuedResult,
-  CommitOp,
-  ConflictChoice,
-  EdgeRecord,
-  EditQueuedPatch,
-  EditQueuedResult,
-  Handle,
-  InboundSyncEvent,
-  JsonValue,
-  MutateInput,
-  NodeRecord,
-  OutboxEntry,
-  PendingStatus,
-  QueryResult as StateQueryResult,
-  TableRowRecord,
-  UiState as FullUiState,
+import {
+  type CancelQueuedOptions,
+  type CancelQueuedResult,
+  type CommitBadge,
+  type CommitBadgeContext,
+  type CommitOp,
+  type ConflictChoice,
+  type EdgeRecord,
+  type EditQueuedPatch,
+  type EditQueuedResult,
+  type Handle,
+  type InboundSyncEvent,
+  type JsonValue,
+  type MutateInput,
+  type NodeRecord,
+  type OutboxEntry,
+  type PendingStatus,
+  type QueryResult as StateQueryResult,
+  type TableRowRecord,
+  type UiState as FullUiState,
+  collectParkedOpIds,
+  resolveCommitBadge,
 } from '@imp/core/state.js';
 import {
   type SwarmCachePartition,
@@ -850,12 +854,27 @@ function parseFeedPagePayload(scope: HistoryScope, data: Record<string, unknown>
     ...(headTs !== undefined ? { headTs } : {}),
   };
   if (hasRawProv && !prov) pendingProvPages.add(page);
+  const dg = scope.kind === 'channel' ? data['derived_goals'] : null;
+  if (prov) pendingMetaReserve.clear();
+  else if (isRec(dg)) {
+    for (const [k, v] of Object.entries(dg)) {
+      if (Array.isArray(v) && v.length && pendingMetaReserve.size < 256) {
+        pendingMetaReserve.set(k, v.some((g) => isRec(g) && Array.isArray(g['waiting_on']) && g['waiting_on'].length) ? 2 : 1);
+      }
+    }
+  }
   return page;
 }
 
 const EMPTY_ORIGINS: readonly OriginMessageRef[] = Object.freeze([]);
 const pendingProvPages = new WeakSet<object>();
+const pendingMetaReserve = new Map<string, 1 | 2>();
 let provLoadP: Promise<SwarmProvenanceParsers> | null = null;
+
+/** Returns reserved footer row count (0..2) while lazy provenance parsers hydrate a cached feed page. */
+export function readPendingMetaReserve(id: string): 0 | 1 | 2 {
+  return pendingMetaReserve.get(id) ?? 0;
+}
 
 function hasRawProvenance(scope: HistoryScope, data: Record<string, unknown>): boolean {
   const dg = data['derived_goals'];
@@ -939,6 +958,11 @@ export function createHttpHistoryApi(opts: {
     const urlScope = !scope.storeId?.trim() && sid !== 'default' ? { ...scope, storeId: sid } : scope;
     return buildFeedPageUrl(urlScope, cursor, limit);
   };
+  const isUrlFresh = (cache: SwarmOfflineCacheLike | null, scope: HistoryScope, cursor: FeedCursor | null, limit: number, sid: string): boolean => {
+    const fn = (cache as (SwarmOfflineCacheLike & { readonly isUrlFresh?: (u: string) => boolean }) | null)?.isUrlFresh;
+    if (typeof fn !== 'function') return false;
+    try { return fn(scopedUrl(scope, cursor, limit, sid)); } catch { return false; }
+  };
   const resolveClient = (): ImpClient | null =>
     client ?? (typeof globalThis.fetch === 'function' ? getDefaultImpClient() : null);
   const api: SwarmHistoryApiClient = {
@@ -968,8 +992,9 @@ export function createHttpHistoryApi(opts: {
       if (raw) {
         const page = parseFeedPagePayload(req.scope, raw.payload, true);
         if (isMismatchedChannelPage(req.scope, page)) return null;
+        const fresh = !raw.stale && isUrlFresh(sc.cache, req.scope, req.cursor, req.limit, sc.part.storeId);
         return {
-          page, stale: raw.stale, cacheKey: raw.cacheKey, payloadRef: raw.payload,
+          page, stale: raw.stale, ...(fresh ? { fresh: true } : {}), cacheKey: raw.cacheKey, payloadRef: raw.payload,
           ...(raw.fetchedAt !== undefined ? { fetchedAt: raw.fetchedAt } : {}),
         };
       }
@@ -1125,10 +1150,11 @@ export function createHttpHistoryApi(opts: {
         }
         if (payload) {
           const parsed = await parseFeedPageAsync(req.scope, payload, true);
-          if (!req.cacheOnly && isOnline() && (req.cursor === null || stale)) {
-            const reval = fetchNetwork(req.signal, payload, hitKey).then((fresh) => {
-              if (!fresh.notModified) req.onRevalidated?.(fresh.page);
-              return fresh.notModified ? parsed : fresh.page;
+          const fresh = !stale && isUrlFresh(cache, req.scope, req.cursor, req.limit, sid);
+          if (!req.cacheOnly && !fresh && isOnline() && (req.cursor === null || stale)) {
+            const reval = fetchNetwork(req.signal, payload, hitKey).then((freshRes) => {
+              if (!freshRes.notModified) req.onRevalidated?.(freshRes.page);
+              return freshRes.notModified ? parsed : freshRes.page;
             });
             if (req.priority === 'low') return reval;
             void reval.catch(() => undefined);
@@ -1177,12 +1203,9 @@ export function isSwarmSyncOffline(sync: unknown): boolean {
   return p === 'offline' || p === 'reconnecting' || sync['authRequired'] === true;
 }
 
-/** Maps an outbox `PendingStatus` to its inline badge label and tone (specs/offline.md §5.4). */
-export function formatPendingBadge(status?: PendingStatus): { label: string; tone: 'neutral' | 'accent' | 'warn' | 'danger' } {
-  if (status === 'inflight') return { label: 'Sending\u2026', tone: 'accent' };
-  if (status === 'conflict' || status === 'unknown') return { label: 'Needs review', tone: 'warn' };
-  if (status === 'failed') return { label: 'Failed', tone: 'danger' };
-  return { label: 'Queued', tone: 'neutral' };
+/** Maps an outbox `PendingStatus` to its immediate (0 ms) inline badge (specs/offline.md §5.4). */
+export function formatPendingBadge(status?: PendingStatus, ctx?: CommitBadgeContext): CommitBadge {
+  return resolveCommitBadge(status ?? 'queued', ctx) ?? { state: 'pending', label: 'Pending', tone: 'neutral' };
 }
 
 export function collectSwarmDependents(outbox: readonly OutboxEntry[], rootId: string): string[] {
@@ -1259,58 +1282,82 @@ export function syncInlineOutboxBar(doc: Document, article: HTMLElement, msg: Gr
     if (inlineOutboxWatches.get(article) === w) inlineOutboxWatches.delete(article);
     w.stop();
   };
+  const rerender = (): void => untrack(() => {
+    const feed = article.isConnected
+      ? article.closest?.('imp-feed') as (HTMLElement & Partial<FeedBottomHost>) | null
+      : null;
+    if (feed?.pinned && feed.jumpToLatest && feed.scrollerElement !== undefined) {
+      preserveFeedBottom(feed as FeedBottomHost, () => {
+        const prev = article.querySelector(OB_BAR_SEL);
+        renderInlineOutboxBar(doc, article, w.msg, w.hooks);
+        return article.querySelector(OB_BAR_SEL) !== prev;
+      });
+    } else {
+      renderInlineOutboxBar(doc, article, w.msg, w.hooks);
+    }
+  });
   queueMicrotask(() => {
     armed = true;
     if (article.isConnected === false) dispose();
+    else if (!w.hooks.signal.aborted) rerender();
   });
   w.stop = effect(() => {
     try { void ob.outbox.value; } catch { /* capability-guarded state */ }
     try { void ob.sync.value; } catch { /* ignore */ }
     if (first) { first = false; return; }
     if (w.hooks.signal.aborted || (armed && article.isConnected === false)) { dispose(); return; }
-    untrack(() => {
-      const sel = ':scope > [data-part="outbox-bar"], :scope > [data-part="fail-bar"]';
-      const feed = article.isConnected
-        ? article.closest?.('imp-feed') as (HTMLElement & Partial<FeedBottomHost>) | null
-        : null;
-      if (feed?.pinned && feed.jumpToLatest && feed.scrollerElement !== undefined) {
-        preserveFeedBottom(feed as FeedBottomHost, () => {
-          const prev = article.querySelector(sel);
-          renderInlineOutboxBar(doc, article, w.msg, w.hooks);
-          return article.querySelector(sel) !== prev;
-        });
-      } else {
-        renderInlineOutboxBar(doc, article, w.msg, w.hooks);
-      }
-    });
+    rerender();
   }, { signal: hooks.signal });
 }
 
+const OB_BAR_SEL = ':scope > [data-part="outbox-bar"], :scope > [data-part="fail-bar"]';
+const PB_SEL = '[data-part="pending-badge"]';
+
 function renderInlineOutboxBar(doc: Document, article: HTMLElement, msg: GraphMessage, hooks: InlineOutboxHooks): void {
-  const prev = article.querySelector<HTMLElement>(':scope > [data-part="outbox-bar"], :scope > [data-part="fail-bar"]');
-  if (!msg.pending && msg.status !== 'failed') { prev?.remove(); return; }
+  const prev = article.querySelector<HTMLElement>(OB_BAR_SEL);
+  const isFail = msg.status === 'failed';
+  if (!msg.pending && !isFail) {
+    delete article.dataset['commitState'];
+    prev?.remove();
+    return;
+  }
   const ob = hooks.outboxState ?? null;
   const list = ob ? peekInlineOutbox(ob) : [];
   const entry = msg.clientOpId ? list.find((e) => e.clientOpId === msg.clientOpId) : undefined;
-  const st: PendingStatus = entry?.status ?? msg.pendingStatus ?? (msg.status === 'failed' ? 'failed' : 'queued');
-  if (st === 'acked' && msg.status !== 'failed') { prev?.remove(); return; }
-  const isFail = msg.status === 'failed';
+  const st: PendingStatus = entry?.status ?? msg.pendingStatus ?? (isFail ? 'failed' : 'queued');
+  if (st === 'acked' && !isFail) {
+    delete article.dataset['commitState'];
+    const oldPb = article.querySelector<HTMLElement>(PB_SEL);
+    if (oldPb) oldPb.hidden = true;
+    prev?.remove();
+    return;
+  }
   const off = ob ? isSwarmSyncOffline(ob.sync.peek()) : false;
+  const parked = st === 'queued' && Boolean(entry && collectParkedOpIds(list).has(entry.clientOpId));
+  const info = formatPendingBadge(st, { offline: off, attempts: parked ? 1 : entry?.attempts, needsProbe: entry?.needsProbe });
   const unsent = Boolean(entry && entry.status === 'queued' && entry.attempts === 0 && !entry.needsProbe);
-  const sigKey = `${st}|${msg.clientOpId ?? ''}|${unsent ? 1 : 0}|${off ? 1 : 0}|${msg.errorMessage ?? ''}|${entry?.conflict?.serverVersion ?? ''}`;
+  const compact = article.dataset['compact'] === 'true';
+  const im = compact ? null : article.querySelector<HTMLElement>(':scope > imp-message');
+  article.dataset['commitState'] = info.state;
+  const pb = (compact ? article : im)?.querySelector<ImpBadge>(PB_SEL);
+  if (pb) {
+    pb.tone = info.tone;
+    pb.dataset['commitState'] = info.state;
+    if (compact) pb.textContent = info.label;
+    else if (pb.lastChild && pb.lastChild.textContent !== info.label) pb.lastChild.textContent = info.label;
+  }
+  const sigKey = `${st}|${info.state}|${msg.clientOpId ?? ''}|${unsent ? 1 : 0}|${off ? 1 : 0}|${msg.errorMessage ?? ''}|${entry?.conflict?.serverVersion ?? ''}`;
   if (prev && (prev.dataset['obSig'] === sigKey || (prev.dataset['obMode'] === 'edit' && st === prev.dataset['outboxStatus']))) return;
   prev?.remove();
 
-  if (article.dataset['compact'] === 'true') {
-    const cpb = article.querySelector<ImpBadge>('[data-part="pending-badge"]');
-    if (cpb) { const b = formatPendingBadge(st); cpb.tone = b.tone; cpb.textContent = b.label; }
-  }
-  if (!isFail && !ob) return;
+  // Live Pending uses the existing inline header/compact [data-part="pending-badge"] (0 extra row / 0 CLS on ack).
+  if (!isFail && (!ob || (info.state === 'pending' && (compact || Boolean(im))))) return;
 
   const bar = doc.createElement('div');
   bar.className = isFail ? 'swarm-fail-bar' : 'swarm-outbox-bar';
   bar.dataset['part'] = isFail ? 'fail-bar' : 'outbox-bar';
   bar.dataset['outboxStatus'] = st;
+  bar.dataset['commitState'] = info.state;
   bar.dataset['obSig'] = sigKey;
   const sig = hooks.signal;
   const notify = (m: string, t: 'neutral' | 'warn' | 'danger' = 'warn'): void => { hooks.onNotify?.(m, t); };
@@ -1323,9 +1370,9 @@ function renderInlineOutboxBar(doc: Document, article: HTMLElement, msg: GraphMe
     return b;
   };
   const mkBadge = (): ImpBadge => {
-    const info = formatPendingBadge(st);
     const b = doc.createElement('imp-badge') as ImpBadge;
-    b.variant = 'soft'; b.size = 'sm'; b.tone = info.tone; b.dataset['part'] = 'outbox-badge'; b.textContent = info.label;
+    b.variant = 'soft'; b.size = 'sm'; b.tone = info.tone; b.dataset['part'] = 'outbox-badge';
+    b.dataset['commitState'] = info.state; b.textContent = info.label;
     return b;
   };
 

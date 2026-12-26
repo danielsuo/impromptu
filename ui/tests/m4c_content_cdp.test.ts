@@ -1304,6 +1304,35 @@ describe('M4-C live headless Chrome CDP verification', { skip: !CHROME && !REQUI
       gate.open = false;
       gate.remove();
 
+      // task-506: variant="inline" mounts zero <imp-dialog>/<dialog> across open toggles and modal <-> inline switches.
+      const inlineGate = Object.assign(document.createElement('imp-confirm-gate'), {
+        variant: 'inline', open: true, tone: 'danger', title: 'Inline check', description: 'Single surface',
+      });
+      stage.appendChild(inlineGate);
+      const inlineInitial = {
+        nested: inlineGate.querySelectorAll('imp-dialog, dialog').length,
+        openDialogs: document.querySelectorAll('dialog[open]').length,
+        bodyVisible: !inlineGate.querySelector('.imp-cg-body')?.hidden,
+      };
+      inlineGate.open = false;
+      inlineGate.open = true;
+      const inlineReopen = {
+        nested: inlineGate.querySelectorAll('imp-dialog, dialog').length,
+        openDialogs: document.querySelectorAll('dialog[open]').length,
+      };
+      inlineGate.variant = 'modal';
+      const switchedToModal = {
+        nestedDlgOpen: Boolean(inlineGate.querySelector('imp-dialog')?.open),
+        openDialogs: document.querySelectorAll('dialog[open]').length,
+      };
+      inlineGate.variant = 'inline';
+      const switchedBackInline = {
+        nested: inlineGate.querySelectorAll('imp-dialog, dialog').length,
+        openDialogs: document.querySelectorAll('dialog[open]').length,
+        bodyVisible: !inlineGate.querySelector('.imp-cg-body')?.hidden,
+      };
+      inlineGate.remove();
+
       // P3.4 + P3.5: avatar referrerPolicy + icon no unused --_icon-px.
       const av = Object.assign(document.createElement('imp-avatar'), { name: 'Grace Hopper', src: '/x.png' });
       const ic = Object.assign(document.createElement('imp-icon'), { name: 'cat', size: 'lg' });
@@ -1319,6 +1348,7 @@ describe('M4-C live headless Chrome CDP verification', { skip: !CHROME && !REQUI
         calloutOrder, calloutDynOrder, calloutUnhidden,
         confirmCeiling, singleCloseEvents,
         midFlightClose: { lateConfirms, pendingOnReopen, priorWaitResolved },
+        inlineGateCheck: { inlineInitial, inlineReopen, switchedToModal, switchedBackInline },
         intentRearmsGuard, avatarReferrer, iconInlineProp,
       };
     })()`);
@@ -1347,6 +1377,12 @@ describe('M4-C live headless Chrome CDP verification', { skip: !CHROME && !REQUI
     assert.deepEqual(r2.confirmCeiling, { topLayer: 'confirm', activeIsConfirm: true, lowerInert: true, lowerDrivableLive: false });
     assert.deepEqual(r2.singleCloseEvents, { closes: 1, opens: 1, confirmed: false });
     assert.deepEqual(r2.midFlightClose, { lateConfirms: 0, pendingOnReopen: false, priorWaitResolved: true });
+    assert.deepEqual(r2.inlineGateCheck, {
+      inlineInitial: { nested: 0, openDialogs: 0, bodyVisible: true },
+      inlineReopen: { nested: 0, openDialogs: 0 },
+      switchedToModal: { nestedDlgOpen: true, openDialogs: 1 },
+      switchedBackInline: { nested: 0, openDialogs: 0, bodyVisible: true },
+    });
     assert.equal(r2.intentRearmsGuard, true);
     assert.equal(r2.avatarReferrer, 'no-referrer');
     assert.equal(r2.iconInlineProp, '');

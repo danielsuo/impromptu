@@ -550,6 +550,35 @@ describe('Edge Case #1: webmcp/registry.ts <= 32-tool cap, priority/modal gating
     if (!midRes.ok) assert.equal(midRes.code, 'E_TAINT_BLOCKED');
     assert.equal(sideEffects, 0);
 
+    // Pillar 3 (QW-7): verify createWebMcpRegistry avoids sync drv.enumerate() and layout reads
+    // when checking taint on clean surfaces (and defers build until read/subscribed).
+    {
+      const cDoc = new FakeDocument();
+      const cPane = makePane(cDoc, 'p1');
+      let styleCalls = 0, stateCalls = 0, isT = false;
+      (cDoc as unknown as { defaultView: Record<string, unknown> }).defaultView = {
+        getComputedStyle: () => { styleCalls++; return { display: 'block', visibility: 'visible' }; },
+      };
+      const cAc = new AbortController();
+      const cReg = createWebMcpRegistry({ dispatcher: createDispatcher(), getActivePaneId: () => 'p1', document: asDoc(cDoc) });
+      const cEl = cDoc.createElement('div');
+      cPane.appendChild(cEl);
+      cReg.attachDrivable(asEl(cEl), {
+        kind: 'clean', key: 'clean', label: 'Clean',
+        state: () => { stateCalls++; return { ok: true }; },
+        tainted: () => isT,
+        commands: [{ id: 'clean.write', title: 'W', description: 'W', door: 'two-way', capabilities: ['ui.select'], run: () => 'ok' }],
+      }, { signal: cAc.signal });
+      assert.equal(styleCalls, 0, 'attachDrivable with 0 subscribers must not force getComputedStyle');
+      assert.equal(stateCalls, 0, 'attachDrivable must not call drv.enumerate()/state()');
+      assert.ok(cReg.tools.value.some((t) => t.name === 'clean__write'));
+      assert.equal(stateCalls, 0, 'tools projection taint check must not call drv.enumerate()/state()');
+      isT = true;
+      assert.equal(cReg.tools.value.some((t) => t.name === 'clean__write'), false, 'tainted surface still clamps write tools');
+      assert.equal(stateCalls, 0, 'tainted check still avoids drv.enumerate()/state()');
+      cAc.abort();
+    }
+
     // Direct two-way & one-way execution blocked while read succeeds.
     const twoWay = await reg.act({ ref: handle.ref, command: 'feed.edit', expectEpoch: 1 }, { source: 'webmcp', manifest: FIRST_PARTY_MANIFEST });
     assert.equal(twoWay.ok, false);

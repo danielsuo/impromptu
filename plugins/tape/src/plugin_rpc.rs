@@ -20,9 +20,10 @@ use crate::stdio_plugin::{
 use crate::trace_db::{
     traces_db_path_for_store, SkillUsageRecord, SkillUsageSummary, TraceDb, TraceEntry,
 };
+use crate::branch_ops::summarize_abandoned_branch_compact;
 use crate::{
     non_empty, read_compact_tape_log, read_tape_log, resolve_tape_target, rewind_tape_turns,
-    split_tape_ref, summarize_abandoned_branch, TapeBranchSummary, TapeRewindResult,
+    split_tape_ref, TapeBranchSummary, TapeRewindResult,
 };
 use serde_json::Value;
 use impromptu_core::plugin::{ConfigReloadParams, ConfigReloadResult, EventParams};
@@ -220,9 +221,10 @@ async fn handle_skill_telemetry_rpc(
     } else {
         resolve_readonly_db(rt, cfg, explicit_store).await?
     };
-    let active_tape = {
-        let g = rt.lock().await;
-        g.as_ref().and_then(|r| r.tape_path.clone())
+    let active_tape = if !has_explicit_tapes && db.is_none() {
+        resolve_active_tape_path(rt).await?
+    } else {
+        None
     };
     tokio::task::spawn_blocking(move || {
         let mut tapes = load_input_tapes(&p)?;
@@ -294,9 +296,10 @@ async fn handle_diagnose_friction_rpc(
     } else {
         resolve_readonly_db(rt, cfg, explicit_store).await?
     };
-    let active_tape = {
-        let g = rt.lock().await;
-        g.as_ref().and_then(|r| r.tape_path.clone())
+    let active_tape = if explicit_tape.is_none() && db.is_none() {
+        resolve_active_tape_path(rt).await?
+    } else {
+        None
     };
     tokio::task::spawn_blocking(move || {
         let tape_log = if let Some(tp) = explicit_tape {
@@ -325,9 +328,10 @@ async fn handle_distill_dream_rpc(
     } else {
         resolve_readonly_db(rt, cfg, explicit_store).await?
     };
-    let active_tape = {
-        let g = rt.lock().await;
-        g.as_ref().and_then(|r| r.tape_path.clone())
+    let active_tape = if explicit_tape.is_none() && db.is_none() {
+        resolve_active_tape_path(rt).await?
+    } else {
+        None
     };
     tokio::task::spawn_blocking(move || {
         let tape_log = if let Some(tp) = explicit_tape {
@@ -349,14 +353,23 @@ async fn handle_rewind_rpc(
     p: TapeRewindParams,
 ) -> Result<TapeRewindResult, RpcError> {
     let mut g = rt.lock().await;
+    if let Some(r) = g.as_mut() {
+        let _ = r.ensure_target_init().await;
+    }
     let explicit = p.tape_path.as_deref().and_then(non_empty).map(PathBuf::from);
     let active_path = g.as_ref().and_then(|r| r.tape_path.clone());
-    let target_path = explicit.or_else(|| active_path.clone()).ok_or_else(|| {
-        RpcError::new(
-            RpcErrorCode::InvalidParams,
-            "no tape_path specified and no active session tape open",
-        )
-    })?;
+    let target_path = match explicit.or_else(|| active_path.clone()) {
+        Some(path) => path,
+        None => {
+            if let Some(err) = g.as_ref().and_then(|r| r.init_error.clone()) {
+                return Err(RpcError::new(RpcErrorCode::InternalError, err));
+            }
+            return Err(RpcError::new(
+                RpcErrorCode::InvalidParams,
+                "no tape_path specified and no active session tape open",
+            ));
+        }
+    };
     if p.steps == Some(0) {
         return Err(RpcError::new(RpcErrorCode::InvalidParams, "undo steps must be >= 1"));
     }
@@ -398,9 +411,10 @@ async fn handle_branch_summary_rpc(
     p: TapeBranchSummaryParams,
 ) -> Result<TapeBranchSummaryResult, RpcError> {
     let explicit = p.tape_path.as_deref().and_then(non_empty);
-    let active_path = {
-        let g = rt.lock().await;
-        g.as_ref().and_then(|r| r.tape_path.clone())
+    let active_path = if explicit.is_none() {
+        resolve_active_tape_path(rt).await?
+    } else {
+        None
     };
     let (path, fork_id) = match (explicit, active_path, cfg.state_dir.as_deref()) {
         (Some(spec), _, Some(dir)) if !std::path::Path::new(split_tape_ref(spec).0).is_file() => {
@@ -422,7 +436,7 @@ async fn handle_branch_summary_rpc(
     let fork_node_id = p.fork_node_id.or(fork_id);
     let summary = tokio::task::spawn_blocking(move || {
         let compact = read_compact_tape_log(&path)?;
-        summarize_abandoned_branch(&compact.log, fork_node_id.as_deref())
+        summarize_abandoned_branch_compact(&path, &compact, fork_node_id.as_deref())
     })
     .await
     .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e.to_string()))?
@@ -602,6 +616,22 @@ where
 pub async fn run_stdio_plugin() -> Result<(), String> {
     let cfg = TapeEnvConfig::from_env();
     run_plugin_io(tokio::io::stdin(), tokio::io::stdout(), cfg).await
+}
+
+async fn resolve_active_tape_path(
+    runtime: &Arc<AsyncMutex<Option<TapePluginRuntime>>>,
+) -> Result<Option<PathBuf>, RpcError> {
+    let mut g = runtime.lock().await;
+    let Some(r) = g.as_mut() else {
+        return Ok(None);
+    };
+    let _ = r.ensure_target_init().await;
+    if r.tape_path.is_none() {
+        if let Some(err) = r.init_error.clone() {
+            return Err(RpcError::new(RpcErrorCode::InternalError, err));
+        }
+    }
+    Ok(r.tape_path.clone())
 }
 
 async fn active_trajectory_db(

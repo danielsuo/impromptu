@@ -946,6 +946,14 @@ describe('W4 plugins/swarm/ui live headless Chrome CDP suite', { skip: SKIP_CDP 
           return;
         }
         const agentMatch = /^\/api\/agents\/([^/]+)$/.exec(path);
+        if (agentMatch && req.method === 'GET') {
+          const id = decodeURIComponent(agentMatch[1]!);
+          const cur = mockAgents.get(id.toLowerCase());
+          if (!cur) { res.writeHead(404, { 'content-type': 'application/json' }); res.end(JSON.stringify({ error: 'not found' })); return; }
+          res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+          res.end(JSON.stringify({ store_id: 'default', principal: id, agent: cur, roles: [], agent_types: [] }));
+          return;
+        }
         if (agentMatch && (req.method === 'PATCH' || req.method === 'DELETE')) {
           const id = decodeURIComponent(agentMatch[1]!);
           const cur = mockAgents.get(id.toLowerCase());
@@ -2362,6 +2370,8 @@ describe('W4 plugins/swarm/ui live headless Chrome CDP suite', { skip: SKIP_CDP 
       offlineOutcome: string;
       offlineElapsedMs: number;
       failedSendOk: boolean;
+      failedSendOutcome: string;
+      failedSendSettled: string;
       m2DeliveredWhileM1Failed: boolean;
       m1RetryDelivered: boolean;
       unhandledRestoreKeptFailed: boolean;
@@ -2448,12 +2458,20 @@ describe('W4 plugins/swarm/ui live headless Chrome CDP suite', { skip: SKIP_CDP 
       const mAgents = await registry.mount({ kind: 'swarm.agents', paneId: 'real-agents', root: agentsHost, signal: ac.signal, params: {} });
       await wait(50);
 
-      // 1. Live permanent failure MUST return ok: false (never fake 'applied')
+      // 1. Outbox-first (SP-1): live send resolves at 0 ms with outcome 'pending' (never fake 'applied'),
+      //    then settles to 'failed' in the outbox on permanent server rejection.
       const liveFail = await dispatcher.dispatch('swarm.message.send', { text: 'Will fail', clientOpId: 'live-fail' }, { target: feedHost });
       const failedSendOk = liveFail.ok;
+      const failedSendOutcome = liveFail.ok ? liveFail.outcome : 'error';
+      for (let i = 0; i < 60; i++) {
+        const st = state.outbox.peek().find((e) => e.clientOpId === 'live-fail')?.status;
+        if (st && st !== 'queued' && st !== 'inflight') break;
+        await wait(5);
+      }
+      const failedSendSettled = state.outbox.peek().find((e) => e.clientOpId === 'live-fail')?.status ?? 'missing';
       // Clear live-fail via Retry before offline queue test
       await dispatcher.dispatch('swarm.message.retry', { clientOpId: 'live-fail' }, { target: feedHost });
-      await wait(30);
+      await wait(40);
 
       // 2. Offline swarm.message.send resolves immediately with outcome 'pending'; M1 fail never deadlocks M2 or Retry(M1)
       base.setFaults({ offline: true });
@@ -2545,6 +2563,8 @@ describe('W4 plugins/swarm/ui live headless Chrome CDP suite', { skip: SKIP_CDP 
         offlineOutcome,
         offlineElapsedMs,
         failedSendOk,
+        failedSendOutcome,
+        failedSendSettled,
         m2DeliveredWhileM1Failed,
         m1RetryDelivered,
         unhandledRestoreKeptFailed,
@@ -2556,7 +2576,9 @@ describe('W4 plugins/swarm/ui live headless Chrome CDP suite', { skip: SKIP_CDP 
       };
     })()`);
 
-    assert.equal(res.failedSendOk, false, 'permanently failed swarm.message.send must return ok:false, never applied');
+    assert.equal(res.failedSendOk, true, 'outbox-first live swarm.message.send returns durable enqueue');
+    assert.equal(res.failedSendOutcome, 'pending', 'outbox-first live swarm.message.send must return outcome:pending, never applied');
+    assert.equal(res.failedSendSettled, 'failed', 'permanently rejected live send must settle to failed in outbox');
     assert.equal(res.offlineOutcome, 'pending', 'offline swarm.message.send must resolve immediately with outcome:pending');
     assert.ok(res.offlineElapsedMs < 500, `offline send must not hang (took ${res.offlineElapsedMs}ms)`);
     assert.equal(res.m2DeliveredWhileM1Failed, true, 'M2 must drain on reconnect even when M1 fails permanently');
@@ -5967,9 +5989,11 @@ describe('W4 plugins/swarm/ui live headless Chrome CDP suite', { skip: SKIP_CDP 
         errors: string[];
       }>(`(async () => {
         const wait = (ms) => new Promise((r) => setTimeout(r, ms));
-        const { h, host } = window.__t6338;
-        // Real ctx.state models table update (no synthetic DOM event).
-        h.state.setTableRows('models', [{ table: 'models', pk: 'm-shared', version: 2, fields: { status: 'excluded' } }]);
+        const { host } = window.__t6338;
+        // SSE domain_rev invalidation for models (replaces full TableQuery('models') dump).
+        document.dispatchEvent(new CustomEvent('imp-domain-rev', {
+          detail: { storeId: 'default', storeUid: 'u1', asOfSeq: 2, domains: ['models'], viewerDomains: [], resync: false },
+        }));
         await wait(120);
         const w1Sel = host.querySelector('imp-select[data-agent-id="worker1"]');
         const selDisabled = w1Sel.disabled;

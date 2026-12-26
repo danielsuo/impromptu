@@ -1586,3 +1586,853 @@ async fn oop_tape_fork_resolves_at_sign_node_ids_and_both_layouts_while_rejectin
         );
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] // allow_core_test
+async fn oop_tape_large_16mb_resume_hello_is_fast_and_preserves_continuity() {
+    use impromptu_core::plugin::{
+        EventParams, HelloParams, HelloReply, HostContext, ShutdownParams, CORE_PLUGIN_RPC_VERSION,
+        METHOD_EVENT_HANDLE, METHOD_PLUGIN_HELLO, METHOD_PLUGIN_SHUTDOWN,
+    };
+    use impromptu_core::rpc::{RpcPeer, RpcRegistry};
+    use impromptu_tape::stdio_plugin::{run_plugin_io, TapeEnvConfig};
+    use impromptu_tape::TAPE_STATE_KEY;
+    use impromptu_turn::plugin::EventHandleResult;
+    use serde_json::{json, Map, Value};
+    use std::io::Write as _;
+    use std::time::{Duration, Instant};
+    use tokio::io::BufReader;
+
+    let tmp = td();
+    let traj_dir = tmp.path().join("trajectories/2026-12-26");
+    let blobs_dir = tmp.path().join("blobs");
+    std::fs::create_dir_all(&traj_dir).unwrap();
+    std::fs::create_dir_all(&blobs_dir).unwrap();
+
+    // Heavy ~500 KB spilled callback output blob mirroring real `skills` plugin_state patches that
+    // are overwritten by the terminal `plugin_state`, while preserving `model_hint` and messages.
+    let mut heavy_ps = Map::new();
+    for i in 0..1_000 {
+        heavy_ps.insert(
+            format!("entry_{i:04}"),
+            json!({"roles": ["worker"], "desc": "p".repeat(180)}),
+        );
+    }
+    let heavy_val = Value::Object(heavy_ps);
+    let cb_heavy_hint_sha = "cb_heavy_hint";
+    std::fs::write(
+        blobs_dir.join(format!("{cb_heavy_hint_sha}.json")),
+        serde_json::to_vec(&json!({
+            "Ok": {
+                "patch": {
+                    "append_system": "extra-sys",
+                    "append_messages": [{"role": "user", "content": "injected-note"}],
+                    "plugin_state_patch": {
+                        "skills.role_bindings": heavy_val,
+                        "model_hint": {"model": "hinted-model-v1"}
+                    }
+                },
+                "state_patch": {
+                    "skills.role_bindings": heavy_val,
+                    "model_hint": {"model": "hinted-model-v1"}
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let cb_heavy_noop_sha = "cb_heavy_noop";
+    std::fs::write(
+        blobs_dir.join(format!("{cb_heavy_noop_sha}.json")),
+        serde_json::to_vec(&json!({
+            "Ok": {
+                "patch": {"plugin_state_patch": {"skills.role_bindings": heavy_val}},
+                "state_patch": {"skills.role_bindings": heavy_val}
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let cb_clear_hint_sha = "cb_clear_hint";
+    std::fs::write(
+        blobs_dir.join(format!("{cb_clear_hint_sha}.json")),
+        serde_json::to_vec(&json!({
+            "Ok": {"state_patch": {"model_hint": null, "skills.role_bindings": {"stale": true}}}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let cb_model_done_in_sha = "cb_model_done_in";
+    std::fs::write(
+        blobs_dir.join(format!("{cb_model_done_in_sha}.json")),
+        serde_json::to_vec(&json!({
+            "name": "observer",
+            "kind": "model.done",
+            "payload": {"model": "stamped-from-blob", "padding": "z".repeat(4096)}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let tool_out_text = format!("spilled-tool-result:{}", "t".repeat(3_000));
+    let tool_out_sha = "tool_out_v1";
+    std::fs::write(
+        blobs_dir.join(format!("{tool_out_sha}.json")),
+        serde_json::to_vec(&json!({
+            "id": "call-1",
+            "name": "read_file",
+            "output": {"Ok": tool_out_text},
+            "parts": []
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let final_ps_sha = "final_ps_blob";
+    std::fs::write(
+        blobs_dir.join(format!("{final_ps_sha}.json")),
+        serde_json::to_vec(&json!({"winner": "terminal"})).unwrap(),
+    )
+    .unwrap();
+
+    let tape_path = traj_dir.join("large-resume.jsonl");
+    let mut f = std::io::BufWriter::with_capacity(
+        256 * 1024,
+        std::fs::File::create(&tape_path).unwrap(),
+    );
+    writeln!(f, "{}", json!({"header": {"session_id": "large-resume", "branch_id": "main"}}))
+        .unwrap();
+
+    let mut seq = 0u64;
+    let mut prev: Option<String> = None;
+    let mut push = |kind: &str, input: Value, output: Value, ps_key: &str, ps_val: Value| {
+        seq += 1;
+        let id = format!("large-resume:r{seq}");
+        let mut obj = json!({
+            "id": id,
+            "seq": seq,
+            "ts_ms": seq,
+            "kind": kind,
+            "input": input,
+            "output": output,
+            "duration_ms": 0,
+        });
+        if let Some(ref p) = prev {
+            obj["parent_id"] = json!(p);
+        }
+        obj[ps_key] = ps_val;
+        writeln!(f, "{obj}").unwrap();
+        prev = Some(id.clone());
+        id
+    };
+
+    // Turn 1: event, config, heavy callback setting model_hint + append_system + append_messages,
+    // model call, spilled tool output (with missing unused tool input blob), second model, done.
+    push(
+        "event",
+        json!({"mid_turn": false}),
+        json!({"kind": "external", "payload": {"source": "cli", "text": "turn 1 prompt"}}),
+        "plugin_state",
+        json!({"tape": {"branch_id": "main"}, "skills.role_bindings": {"$blob": "superseded_missing"}}),
+    );
+    push("config", Value::Null, json!({"prompt": "base-sys"}), "plugin_state_delta", json!({}));
+    push(
+        "callback",
+        json!({"kind": "turn.start", "name": "skills"}),
+        json!({"$blob": cb_heavy_hint_sha}),
+        "plugin_state_delta",
+        json!({}),
+    );
+    // Multi-key object containing `$blob` must NOT be treated as a blob reference.
+    push(
+        "callback",
+        json!({"$blob": "not_a_blob", "kind": "step.start"}),
+        json!({"Ok": {}}),
+        "plugin_state_delta",
+        json!({}),
+    );
+    push(
+        "model",
+        json!({"messages": [{"role": "user", "content": "turn 1 prompt"}], "tools": []}),
+        json!({"Ok": {"text": "calling tool", "calls": [{"id": "call-1", "name": "read_file", "args": {}}]}}),
+        "plugin_state_delta",
+        json!({}),
+    );
+    push(
+        "tool",
+        json!({"$blob": "unused_tool_input_missing"}),
+        json!({"$blob": tool_out_sha}),
+        "plugin_state_delta",
+        json!({}),
+    );
+    push(
+        "model",
+        json!({"messages": []}),
+        json!({"Ok": {"text": "turn 1 reply"}}),
+        "plugin_state_delta",
+        json!({}),
+    );
+    let t1_id = push(
+        "turn.done",
+        json!({"turn": 1, "steps": 2, "status": "completed"}),
+        json!({"reply": "turn 1 reply"}),
+        "plugin_state_delta",
+        json!({}),
+    );
+
+    // Off-branch sibling node with a missing output blob must never be read when resuming at tip.
+    seq += 1;
+    writeln!(
+        f,
+        "{}",
+        json!({
+            "id": format!("large-resume:r{seq}"),
+            "parent_id": t1_id,
+            "seq": seq,
+            "ts_ms": seq,
+            "kind": "tool",
+            "input": null,
+            "output": {"$blob": "off_branch_missing_blob"},
+            "duration_ms": 0,
+            "plugin_state_delta": {}
+        })
+    )
+    .unwrap();
+
+    // Pad past 16 MiB with ~16 KiB unused callback input payloads (plus 20 repeated heavy callback
+    // output blobs and 20 noop callbacks referencing missing input blobs).
+    let pad = "a".repeat(16 * 1024);
+    for i in 0..1_050 {
+        seq += 1;
+        let id = format!("large-resume:r{seq}");
+        let parent = prev.as_deref().unwrap();
+        if i % 50 == 0 {
+            writeln!(
+                f,
+                "{{\"id\":\"{id}\",\"parent_id\":\"{parent}\",\"seq\":{seq},\"ts_ms\":{seq},\"kind\":\"callback\",\"input\":{{\"$blob\":\"unused_noop_cb_input_missing\"}},\"output\":{{\"$blob\":\"{cb_heavy_noop_sha}\"}},\"duration_ms\":0,\"plugin_state_delta\":{{}}}}"
+            )
+            .unwrap();
+        } else {
+            writeln!(
+                f,
+                "{{\"id\":\"{id}\",\"parent_id\":\"{parent}\",\"seq\":{seq},\"ts_ms\":{seq},\"kind\":\"callback\",\"input\":{{\"kind\":\"tool.done\",\"name\":\"noop\",\"payload\":{{\"result\":\"{pad}\"}}}},\"output\":{{\"Ok\":{{}}}},\"duration_ms\":0,\"plugin_state_delta\":{{}}}}"
+            )
+            .unwrap();
+        }
+        prev = Some(id);
+    }
+
+    // Turn 2: clears `model_hint`, emits unstamped model reply, then stamps it via a spilled
+    // `model.done` callback input blob with noop `{"Ok": {}}` output.
+    let mut push2 = |kind: &str, input: Value, output: Value, delta: Value| {
+        seq += 1;
+        let id = format!("large-resume:r{seq}");
+        writeln!(
+            f,
+            "{}",
+            json!({
+                "id": id,
+                "parent_id": prev,
+                "seq": seq,
+                "ts_ms": seq,
+                "kind": kind,
+                "input": input,
+                "output": output,
+                "duration_ms": 0,
+                "plugin_state_delta": delta,
+            })
+        )
+        .unwrap();
+        prev = Some(id.clone());
+        id
+    };
+    push2(
+        "event",
+        json!({"mid_turn": false}),
+        json!({"kind": "external", "payload": {"source": "cli", "text": "turn 2 prompt"}}),
+        json!({}),
+    );
+    push2("config", Value::Null, json!({"prompt": "base-sys"}), json!({}));
+    push2(
+        "callback",
+        json!({"kind": "turn.start", "name": "skills"}),
+        json!({"$blob": cb_clear_hint_sha}),
+        json!({}),
+    );
+    push2(
+        "model",
+        json!({"messages": []}),
+        json!({"Ok": {"text": "turn 2 reply"}}),
+        json!({}),
+    );
+    push2(
+        "callback",
+        json!({"$blob": cb_model_done_in_sha}),
+        json!({"Ok": {}}),
+        json!({}),
+    );
+    let tip_id = push2(
+        "turn.done",
+        json!({"turn": 2, "steps": 1, "status": "completed"}),
+        json!({"reply": "turn 2 reply"}),
+        json!({"set": {"skills.role_bindings": {"$blob": final_ps_sha}}}),
+    );
+    let max_seq = seq;
+    f.flush().unwrap();
+    drop(f);
+
+    let file_len = std::fs::metadata(&tape_path).unwrap().len();
+    assert!(file_len >= 16 * 1024 * 1024, "expected >= 16 MiB tape, got {file_len} bytes");
+
+    let cfg = TapeEnvConfig {
+        state_dir: Some(tmp.path().to_path_buf()),
+        ..Default::default()
+    };
+    let (host_io, plugin_io) =
+        tokio::io::duplex(impromptu_core::plugin::INPROC_DUPLEX_BUFFER_BYTES);
+    let (hr, hw) = tokio::io::split(host_io);
+    let (pr, pw) = tokio::io::split(plugin_io);
+    let task = tokio::spawn(run_plugin_io(pr, pw, cfg));
+    let peer = RpcPeer::spawn(BufReader::new(hr), hw, RpcRegistry::new());
+    let rpc_timeout = Some(Duration::from_millis(5_000));
+
+    let t_hello = Instant::now();
+    let _: HelloReply = peer
+        .call_typed(
+            METHOD_PLUGIN_HELLO,
+            &HelloParams {
+                rpc_version: CORE_PLUGIN_RPC_VERSION,
+                agent_id: "worker-resume".into(),
+                runtime_id: 1,
+                host: HostContext {
+                    state_dir: Some(tmp.path().to_path_buf()),
+                    ..Default::default()
+                },
+                config: json!({
+                    "resume": tape_path.display().to_string(),
+                    "session": "worker-resume",
+                    "prune": false,
+                }),
+                ..Default::default()
+            },
+            rpc_timeout,
+            None,
+        )
+        .await
+        .expect("plugin/hello must succeed without -32003 timeout");
+    let hello_elapsed = t_hello.elapsed();
+
+    let t_start = Instant::now();
+    let start_res: EventHandleResult = peer
+        .call_typed(
+            METHOD_EVENT_HANDLE,
+            &EventParams {
+                kind: "app.start".into(),
+                turn: 0,
+                payload: json!({"runtime_id": 1}),
+                ..Default::default()
+            },
+            rpc_timeout,
+            None,
+        )
+        .await
+        .expect("app.start must succeed without -32003 timeout");
+    let start_elapsed = t_start.elapsed();
+
+    let t_turn = Instant::now();
+    let turn_res: EventHandleResult = peer
+        .call_typed(
+            METHOD_EVENT_HANDLE,
+            &EventParams {
+                kind: "turn.start".into(),
+                turn: 3,
+                payload: json!({}),
+                ..Default::default()
+            },
+            rpc_timeout,
+            None,
+        )
+        .await
+        .expect("turn.start must succeed without -32003 timeout");
+    let turn_elapsed = t_turn.elapsed();
+
+    eprintln!(
+        "[large-resume] bytes={file_len} hello={hello_elapsed:?} app.start={start_elapsed:?} turn.start={turn_elapsed:?}"
+    );
+    assert!(
+        hello_elapsed < Duration::from_millis(100),
+        "plugin/hello must stay O(1) (<100ms) on {file_len}-byte tape, took {hello_elapsed:?}"
+    );
+
+    let meta = &start_res.patch.unwrap().plugin_state_patch[TAPE_STATE_KEY];
+    assert_eq!(meta["path"], tape_path.display().to_string());
+    assert_eq!(meta["session_id"], "large-resume");
+    assert_eq!(meta["branch_id"], "main");
+    assert_eq!(meta["parent_node_id"], tip_id);
+
+    let restored = turn_res.patch.and_then(|p| p.replace_messages).expect("restored messages");
+    assert!(restored.iter().any(|m| m.content == "injected-note"));
+    assert!(restored.iter().any(|m| m.content == "turn 1 prompt"));
+    assert!(restored.iter().any(|m| m.content == "turn 2 prompt"));
+    assert!(restored.iter().any(|m| {
+        m.results
+            .iter()
+            .any(|r| r.id == "call-1" && r.output.as_deref() == Ok(tool_out_text.as_str()))
+    }));
+    let t1_model = restored.iter().find(|m| m.content == "turn 1 reply").unwrap();
+    assert_eq!(t1_model.model.as_deref(), Some("hinted-model-v1"));
+    let t2_model = restored.iter().find(|m| m.content == "turn 2 reply").unwrap();
+    assert_eq!(t2_model.model.as_deref(), Some("stamped-from-blob"));
+
+    // Append a new event (large enough to spill to a blob) and turn.done; verify seq & lineage.
+    let big_prompt = format!("turn 3 prompt:{}", "q".repeat(3_000));
+    let _: EventHandleResult = peer
+        .call_typed(
+            METHOD_EVENT_HANDLE,
+            &EventParams {
+                kind: "trace.event".into(),
+                turn: 3,
+                payload: json!({
+                    "input": {"mid_turn": false},
+                    "output": {"kind": "external", "payload": {"text": big_prompt}},
+                }),
+                ..Default::default()
+            },
+            rpc_timeout,
+            None,
+        )
+        .await
+        .unwrap();
+    let _: EventHandleResult = peer
+        .call_typed(
+            METHOD_EVENT_HANDLE,
+            &EventParams {
+                kind: "turn.done".into(),
+                turn: 3,
+                payload: json!({"turn": 3, "steps": 1, "status": "completed", "reply": "done 3"}),
+                ..Default::default()
+            },
+            rpc_timeout,
+            None,
+        )
+        .await
+        .unwrap();
+
+    peer.notify(
+        METHOD_PLUGIN_SHUTDOWN,
+        serde_json::to_value(ShutdownParams { reason: "done".into() }).unwrap(),
+    )
+    .await
+    .unwrap();
+    drop(peer);
+    task.await.unwrap().unwrap();
+
+    // Read only the newly appended bytes past `file_len` to verify exact seq/parent_id/blob spill.
+    let raw = std::fs::read(&tape_path).unwrap();
+    let tail = std::str::from_utf8(&raw[file_len as usize..]).unwrap();
+    let appended: Vec<Value> =
+        tail.lines().filter(|l| !l.trim().is_empty()).map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!(appended.len(), 2);
+    assert_eq!(appended[0]["seq"], 1);
+    assert_eq!(appended[0]["id"], format!("large-resume:r{}", max_seq + 1));
+    assert_eq!(appended[0]["parent_id"], tip_id);
+    let spilled_sha = appended[0]["output"]["$blob"].as_str().expect("event output should spill");
+    assert!(blobs_dir.join(format!("{spilled_sha}.json")).is_file());
+    let ev_id = appended[0]["id"].as_str().unwrap();
+    assert_eq!(appended[1]["seq"], 2);
+    assert_eq!(appended[1]["id"], "large-resume:turn-3");
+    assert_eq!(appended[1]["parent_id"], ev_id);
+
+    let resumed = reconstruct_branch_from_path(&tape_path, None).unwrap();
+    assert_eq!(resumed.node_id.as_deref(), appended[1]["id"].as_str());
+    assert_eq!(resumed.state.turns, 3);
+    assert_eq!(resumed.state.plugin_state["skills.role_bindings"], json!({"winner": "terminal"}));
+}
+
+#[tokio::test] // allow_core_test
+async fn oop_tape_deferred_resume_corrupt_and_missing_fail_closed_without_mutation() {
+    use impromptu_core::plugin::{
+        EventParams, HelloParams, HelloReply, ShutdownParams, CORE_PLUGIN_RPC_VERSION,
+        METHOD_EVENT_HANDLE, METHOD_PLUGIN_HELLO, METHOD_PLUGIN_SHUTDOWN,
+    };
+    use impromptu_core::rpc::{RpcErrorCode, RpcPeer, RpcRegistry};
+    use impromptu_tape::stdio_plugin::{
+        run_plugin_io, TapeBranchSummaryParams, TapeBranchSummaryResult, TapeEnvConfig,
+        TapeRewindParams, METHOD_TAPE_BRANCH_SUMMARY, METHOD_TAPE_REWIND,
+    };
+    use impromptu_tape::{TapeRewindResult, TAPE_STATE_KEY};
+    use impromptu_turn::plugin::EventHandleResult;
+    use tokio::io::BufReader;
+
+    let spawn_resume = |state_dir: std::path::PathBuf, resume: String| async move {
+        let cfg = TapeEnvConfig {
+            state_dir: Some(state_dir),
+            resume: Some(resume),
+            session: Some("res".into()),
+            ..Default::default()
+        };
+        let (ci, pi) = tokio::io::duplex(64 * 1024);
+        let (po, co) = tokio::io::duplex(64 * 1024);
+        let task = tokio::spawn(run_plugin_io(pi, po, cfg));
+        let peer = RpcPeer::spawn(BufReader::new(co), ci, RpcRegistry::new());
+        let _: HelloReply = peer
+            .call_typed(
+                METHOD_PLUGIN_HELLO,
+                &HelloParams {
+                    rpc_version: CORE_PLUGIN_RPC_VERSION,
+                    agent_id: "res".into(),
+                    runtime_id: 1,
+                    ..Default::default()
+                },
+                None,
+                None,
+            )
+            .await
+            .expect("plugin/hello must stay non-blocking and succeed on valid config");
+        (peer, task)
+    };
+    let close = |peer: RpcPeer, task: tokio::task::JoinHandle<Result<(), String>>| async move {
+        let _ = peer
+            .notify(
+                METHOD_PLUGIN_SHUTDOWN,
+                serde_json::to_value(ShutdownParams { reason: "done".into() }).unwrap(),
+            )
+            .await;
+        drop(peer);
+        task.await.unwrap().unwrap();
+    };
+
+    let tmp = td();
+    let traj_dir = tmp.path().join("trajectories/2026-12-26");
+    std::fs::create_dir_all(&traj_dir).unwrap();
+
+    // 1. Torn trailing JSONL line: fails closed on app.start, turn.start, branch_summary, rewind
+    //    without truncating or overwriting a single byte; recovers once repaired on disk.
+    let valid_prefix = format!(
+        "{}\n{}\n{}\n{}\n",
+        json!({"header": {"session_id": "torn", "branch_id": "main"}}),
+        json!({"id": "torn:r1", "seq": 1, "ts_ms": 1, "kind": "event", "input": {"mid_turn": false}, "output": {"kind": "external", "payload": {"text": "kept"}}, "duration_ms": 0}),
+        json!({"id": "torn:r2", "parent_id": "torn:r1", "seq": 2, "ts_ms": 2, "kind": "config", "input": null, "output": {"prompt": "sys"}, "duration_ms": 0}),
+        json!({"id": "torn:r3", "parent_id": "torn:r2", "seq": 3, "ts_ms": 3, "kind": "turn.done", "input": {"turn": 1, "steps": 1, "status": "completed"}, "output": {"reply": "ok"}, "duration_ms": 0}),
+    );
+    let corrupt_bytes = format!("{valid_prefix}{{\"id\":\"torn:r4\",\"seq\":4,\"kind\":").into_bytes();
+    let torn_path = traj_dir.join("torn.jsonl");
+    std::fs::write(&torn_path, &corrupt_bytes).unwrap();
+
+    let (peer, task) =
+        spawn_resume(tmp.path().to_path_buf(), torn_path.display().to_string()).await;
+    let sum_err = peer
+        .call_typed::<_, TapeBranchSummaryResult>(
+            METHOD_TAPE_BRANCH_SUMMARY,
+            &TapeBranchSummaryParams::default(),
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(sum_err.code, RpcErrorCode::InternalError.code());
+    let rew_err = peer
+        .call_typed::<_, TapeRewindResult>(
+            METHOD_TAPE_REWIND,
+            &TapeRewindParams::default(),
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(rew_err.code, RpcErrorCode::InternalError.code());
+    let start_err = peer
+        .call_typed::<_, EventHandleResult>(
+            METHOD_EVENT_HANDLE,
+            &EventParams {
+                kind: "app.start".into(),
+                turn: 0,
+                payload: json!({"runtime_id": 5}),
+                ..Default::default()
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(start_err.code, RpcErrorCode::InternalError.code());
+    let turn_err = peer
+        .call_typed::<_, EventHandleResult>(
+            METHOD_EVENT_HANDLE,
+            &EventParams {
+                kind: "turn.start".into(),
+                turn: 1,
+                payload: json!({}),
+                ..Default::default()
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(turn_err.code, RpcErrorCode::InternalError.code());
+    assert_eq!(std::fs::read(&torn_path).unwrap(), corrupt_bytes);
+
+    // Repair the tape; next `turn.start` retries init, replays saved `app.start`, and restores.
+    std::fs::write(&torn_path, valid_prefix.as_bytes()).unwrap();
+    let recovered: EventHandleResult = peer
+        .call_typed(
+            METHOD_EVENT_HANDLE,
+            &EventParams {
+                kind: "turn.start".into(),
+                turn: 2,
+                payload: json!({}),
+                ..Default::default()
+            },
+            None,
+            None,
+        )
+        .await
+        .expect("turn.start must recover after corrupt tape is repaired");
+    let patch = recovered.patch.expect("recovery patch");
+    assert!(patch.plugin_state_patch.contains_key(TAPE_STATE_KEY));
+    assert!(patch.replace_messages.unwrap().iter().any(|m| m.content == "kept"));
+    let _: EventHandleResult = peer
+        .call_typed(
+            METHOD_EVENT_HANDLE,
+            &EventParams {
+                kind: "trace.event".into(),
+                turn: 2,
+                payload: json!({"output": {"ok": true}}),
+                ..Default::default()
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    close(peer, task).await;
+    let log = read_tape_log(&torn_path).unwrap();
+    assert_eq!(log.nodes.last().unwrap().record.seq, 1);
+    assert_eq!(log.nodes.last().unwrap().id.as_deref(), Some("torn:r4"));
+    assert_eq!(log.nodes.last().unwrap().parent_id.as_deref(), Some("torn:r3"));
+
+    // 2. Corrupt `{"header": null}` and missing required active-branch tool output blob.
+    for (name, body) in [
+        ("null-hdr.jsonl", "{\"header\": null}\n".to_string()),
+        (
+            "missing-blob.jsonl",
+            format!(
+                "{}\n{}\n",
+                json!({"header": {"session_id": "mb"}}),
+                json!({"id": "mb:r1", "seq": 1, "ts_ms": 1, "kind": "tool", "input": null, "output": {"$blob": "does_not_exist"}, "duration_ms": 0}),
+            ),
+        ),
+    ] {
+        let p = traj_dir.join(name);
+        std::fs::write(&p, body.as_bytes()).unwrap();
+        let (peer, task) = spawn_resume(tmp.path().to_path_buf(), p.display().to_string()).await;
+        let err = peer
+            .call_typed::<_, EventHandleResult>(
+                METHOD_EVENT_HANDLE,
+                &EventParams {
+                    kind: "app.start".into(),
+                    turn: 0,
+                    payload: json!({"runtime_id": 1}),
+                    ..Default::default()
+                },
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, RpcErrorCode::InternalError.code(), "{name}: {err}");
+        close(peer, task).await;
+        assert_eq!(std::fs::read(&p).unwrap(), body.as_bytes(), "{name} must not be mutated");
+    }
+
+    // 3. Missing tape path fails closed and is never created.
+    let missing = traj_dir.join("no-such-tape.jsonl");
+    let (peer, task) =
+        spawn_resume(tmp.path().to_path_buf(), missing.display().to_string()).await;
+    let err = peer
+        .call_typed::<_, EventHandleResult>(
+            METHOD_EVENT_HANDLE,
+            &EventParams {
+                kind: "app.start".into(),
+                turn: 0,
+                payload: json!({"runtime_id": 1}),
+                ..Default::default()
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, RpcErrorCode::InternalError.code());
+    assert!(err.message.contains("not found"), "{}", err.message);
+    close(peer, task).await;
+    assert!(!missing.exists());
+}
+
+#[tokio::test] // allow_core_test
+async fn oop_tape_compact_blob_edge_cases_and_pre_app_start_rewind() {
+    use impromptu_core::plugin::{
+        EventParams, HelloParams, HelloReply, ShutdownParams, CORE_PLUGIN_RPC_VERSION,
+        METHOD_EVENT_HANDLE, METHOD_PLUGIN_HELLO, METHOD_PLUGIN_SHUTDOWN,
+    };
+    use impromptu_core::rpc::{RpcPeer, RpcRegistry};
+    use impromptu_tape::stdio_plugin::{
+        run_plugin_io, TapeBranchSummaryParams, TapeBranchSummaryResult, TapeEnvConfig,
+        TapeRewindParams, METHOD_TAPE_BRANCH_SUMMARY, METHOD_TAPE_REWIND,
+    };
+    use impromptu_tape::{TapeRewindResult, TAPE_STATE_KEY};
+    use impromptu_turn::plugin::EventHandleResult;
+    use tokio::io::BufReader;
+
+    let tmp = td();
+    let traj_dir = tmp.path().join("trajectories/2026-12-26");
+    let blobs_dir = tmp.path().join("blobs");
+    std::fs::create_dir_all(&traj_dir).unwrap();
+    std::fs::create_dir_all(&blobs_dir).unwrap();
+
+    // 1. When no node records `plugin_state` (`last_ps` empty), spilled callback plugin_state
+    //    patches are kept in full.
+    std::fs::write(
+        blobs_dir.join("cb_full_ps.json"),
+        serde_json::to_vec(&json!({
+            "Ok": {
+                "patch": {"plugin_state_patch": {"custom_a": 42}},
+                "state_patch": {"custom_b": "kept"}
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let no_ps_tape = traj_dir.join("no-ps.jsonl");
+    std::fs::write(
+        &no_ps_tape,
+        format!(
+            "{}\n{}\n",
+            json!({"header": {"session_id": "no-ps"}}),
+            json!({"id": "no-ps:r1", "seq": 1, "ts_ms": 1, "kind": "callback", "input": {"kind": "step.start"}, "output": {"$blob": "cb_full_ps"}, "duration_ms": 0}),
+        ),
+    )
+    .unwrap();
+    let br = reconstruct_branch_from_path(&no_ps_tape, None).unwrap();
+    assert_eq!(br.state.plugin_state.get("custom_a"), Some(&json!(42)));
+    assert_eq!(br.state.plugin_state.get("custom_b"), Some(&json!("kept")));
+
+    // 2. Trailing garbage in a slim-decoded callback output blob fails closed.
+    std::fs::write(blobs_dir.join("cb_trailing.json"), b"{\"Ok\":{}} trailing").unwrap();
+    let bad_blob_tape = traj_dir.join("bad-blob.jsonl");
+    std::fs::write(
+        &bad_blob_tape,
+        format!(
+            "{}\n{}\n",
+            json!({"header": {"session_id": "bad-blob"}}),
+            json!({"id": "bb:r1", "seq": 1, "ts_ms": 1, "kind": "callback", "input": {"kind": "step.start"}, "output": {"$blob": "cb_trailing"}, "duration_ms": 0, "plugin_state": {"k": 1}}),
+        ),
+    )
+    .unwrap();
+    assert!(reconstruct_branch_from_path(&bad_blob_tape, None).is_err());
+
+    // 3. `tape/branch_summary` (with spilled callback tool.call input + Err output blobs) and
+    //    `tape/rewind` invoked immediately after `plugin/hello` (before `app.start`) join deferred
+    //    init and invalidate preloaded branch metadata for `app.start`.
+    std::fs::write(
+        blobs_dir.join("blocked_in.json"),
+        serde_json::to_vec(&json!({"kind": "tool.call", "payload": {"id": "c1", "name": "rm_rf"}}))
+            .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        blobs_dir.join("blocked_err.json"),
+        serde_json::to_vec(&json!({"Err": "policy denied"})).unwrap(),
+    )
+    .unwrap();
+    let two_turn = traj_dir.join("two-turn.jsonl");
+    let lines = [
+        json!({"header": {"session_id": "two-turn", "branch_id": "main"}}),
+        json!({"id": "tt:t1", "seq": 1, "ts_ms": 1, "kind": "turn.done", "input": {"turn": 1, "steps": 1, "status": "completed"}, "output": {"reply": "r1"}, "duration_ms": 0, "plugin_state": {"tape": {"branch_id": "main"}}}),
+        json!({"id": "tt:cb", "parent_id": "tt:t1", "seq": 2, "ts_ms": 2, "kind": "callback", "input": {"$blob": "blocked_in"}, "output": {"$blob": "blocked_err"}, "duration_ms": 0, "plugin_state_delta": {}}),
+        json!({"id": "tt:t2", "parent_id": "tt:cb", "seq": 3, "ts_ms": 3, "kind": "turn.done", "input": {"turn": 2, "steps": 1, "status": "error"}, "output": {"reply": "boom"}, "duration_ms": 0, "plugin_state_delta": {}}),
+    ];
+    std::fs::write(
+        &two_turn,
+        lines.iter().map(Value::to_string).collect::<Vec<_>>().join("\n") + "\n",
+    )
+    .unwrap();
+
+    let cfg = TapeEnvConfig {
+        state_dir: Some(tmp.path().to_path_buf()),
+        resume: Some(two_turn.display().to_string()),
+        session: Some("two-turn".into()),
+        ..Default::default()
+    };
+    let (ci, pi) = tokio::io::duplex(64 * 1024);
+    let (po, co) = tokio::io::duplex(64 * 1024);
+    let task = tokio::spawn(run_plugin_io(pi, po, cfg));
+    let peer = RpcPeer::spawn(BufReader::new(co), ci, RpcRegistry::new());
+    let _: HelloReply = peer
+        .call_typed(
+            METHOD_PLUGIN_HELLO,
+            &HelloParams {
+                rpc_version: CORE_PLUGIN_RPC_VERSION,
+                agent_id: "two-turn".into(),
+                runtime_id: 1,
+                ..Default::default()
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+    let summary: TapeBranchSummaryResult = peer
+        .call_typed(
+            METHOD_TAPE_BRANCH_SUMMARY,
+            &TapeBranchSummaryParams { tape_path: None, fork_node_id: Some("tt:t1".into()) },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(summary.has_abandoned_branch);
+    assert_eq!(summary.branch_summary.outcome, "failed");
+    assert!(summary
+        .branch_summary
+        .failed_tools
+        .iter()
+        .any(|t| t.contains("rm_rf") && t.contains("policy denied")));
+
+    let rew: TapeRewindResult = peer
+        .call_typed(
+            METHOD_TAPE_REWIND,
+            &TapeRewindParams { tape_path: None, steps: Some(1), node_id: None },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(rew.target_node_id.as_deref(), Some("tt:t1"));
+
+    let start: EventHandleResult = peer
+        .call_typed(
+            METHOD_EVENT_HANDLE,
+            &EventParams {
+                kind: "app.start".into(),
+                turn: 0,
+                payload: json!({"runtime_id": 1}),
+                ..Default::default()
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let meta = &start.patch.unwrap().plugin_state_patch[TAPE_STATE_KEY];
+    assert_eq!(meta["parent_node_id"], "tt:t1");
+    assert_eq!(meta["branch_id"], "branch@tt:t1");
+
+    let _ = peer
+        .notify(
+            METHOD_PLUGIN_SHUTDOWN,
+            serde_json::to_value(ShutdownParams { reason: "done".into() }).unwrap(),
+        )
+        .await;
+    drop(peer);
+    task.await.unwrap().unwrap();
+}

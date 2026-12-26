@@ -94,7 +94,7 @@ impl StructuredModelError {
                 _ => {}
             }
         }
-        let inferred = matches!(out.status, Some(429 | 500 | 502 | 503 | 504))
+        let inferred = matches!(out.status, Some(408 | 429 | 500 | 502 | 503 | 504))
             || matches!(
                 out.error_kind.as_deref(),
                 Some("rate_limit" | "server_error" | "network" | "timeout" | "transient")

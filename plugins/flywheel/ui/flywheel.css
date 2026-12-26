@@ -797,7 +797,8 @@
     display: inline-flex;
     align-items: center;
     gap: var(--imp-space-1);
-    padding: var(--imp-space-1) var(--imp-space-2);
+    padding-block: 0;
+    padding-inline: var(--imp-space-2) var(--imp-space-1);
     border-radius: var(--imp-radius-full);
     border: var(--imp-border-width) solid var(--imp-border);
     background: var(--imp-warn-soft);
@@ -807,10 +808,33 @@
     min-inline-size: 0;
   }
 
+  .fw-queued-chip[data-commit-state='pending'],
+  .fw-queued-chip[data-commit-state='queued'] {
+    border-style: dashed;
+    color: var(--imp-fg-muted);
+  }
+
+  .fw-queued-chip[data-commit-state='pending'] {
+    background: transparent;
+    border-color: var(--imp-border-subtle);
+  }
+
+  .fw-queued-chip[data-commit-state='queued'] {
+    background: var(--imp-surface-3);
+    border-color: var(--imp-border-strong);
+  }
+
   .fw-queued-chip-label {
     display: inline-grid;
     grid-template-rows: auto 0;
     white-space: nowrap;
+  }
+
+  .fw-queued-chip > .fw-queued-undo {
+    margin-block: calc(0px - var(--imp-border-width));
+    border-color: transparent;
+    border-radius: var(--imp-radius-full);
+    background-color: transparent;
   }
 
   .fw-queued-chip[data-status='inflight'] > .fw-queued-undo {

@@ -31,8 +31,8 @@ const TAG_AGENT: &str = "agent";
 const TAG_EPHEMERAL: &str = "ephemeral";
 const TAG_STANDING: &str = "standing";
 const TAG_USER_CREATED: &str = "user_created";
-const TAG_OFFLINE: &str = "offline";
-const TAG_RETIRED: &str = "retired";
+pub(crate) const TAG_OFFLINE: &str = "offline";
+pub(crate) const TAG_RETIRED: &str = "retired";
 const TAG_PAGED_OUT: &str = "paged_out";
 const TAG_PREFIX_EPHEMERAL_FOR: &str = "ephemeral_for:";
 // Mirrors `impromptu_swarm::PoolBinding::GoalShepherd` without adding a `swarm` crate dep.
@@ -468,13 +468,35 @@ fn is_protected_standing_actor(node: &Node) -> bool {
     !explicit_ephemeral
 }
 
-fn actor_pid_alive(node: &Node) -> bool {
+fn actor_meta_pid(node: &Node) -> Option<u32> {
     node.body
         .get("meta")
         .and_then(|m| m.get("pid"))
         .and_then(Value::as_u64)
         .and_then(|p| u32::try_from(p).ok())
-        .is_some_and(|pid| pid > 0 && is_pid_alive(pid))
+        .filter(|&pid| pid > 0)
+}
+
+fn actor_pid_alive(node: &Node) -> bool {
+    actor_meta_pid(node).is_some_and(is_pid_alive)
+}
+
+pub(crate) fn actor_has_active_turn(node: &Node) -> bool {
+    !node.deleted
+        && !has_tag(&node.tags, TAG_OFFLINE)
+        && node
+            .body
+            .get("meta")
+            .and_then(|m| m.get("active_turn"))
+            .is_some_and(|v| !v.is_null() && v != &json!(false))
+}
+
+/// Returns `true` when `node` reports an active turn, is not retired, and is not owned by a
+/// known-dead local PID.
+pub(crate) fn actor_has_live_active_turn(node: &Node) -> bool {
+    !has_tag(&node.tags, TAG_RETIRED)
+        && actor_has_active_turn(node)
+        && actor_meta_pid(node).is_none_or(crate::stage::is_pid_alive)
 }
 
 fn task_has_hold_pending(task: &Node) -> bool {
@@ -635,13 +657,7 @@ fn reap_workers(
             });
             continue;
         }
-        if !has_tag(&actor.tags, TAG_OFFLINE)
-            && actor
-                .body
-                .get("meta")
-                .and_then(|m| m.get("active_turn"))
-                .is_some_and(|v| !v.is_null() && v != &json!(false))
-        {
+        if actor_has_active_turn(actor) {
             report.preserved_workers.push(PreservedEntry {
                 target: actor.id.clone(),
                 reason: "active_turn".to_string(),

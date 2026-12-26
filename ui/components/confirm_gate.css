@@ -11,8 +11,13 @@
       --_cta-fg: var(--imp-danger-fg);
     }
 
+    :scope[variant='inline'],
     :scope[data-variant='inline'] {
       display: block;
+    }
+
+    :scope[data-variant='inline'] > imp-dialog {
+      display: none;
     }
 
     :scope[hidden],

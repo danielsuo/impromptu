@@ -3937,7 +3937,9 @@ describe('plugins/flywheel/ui — M2.2–M2.3 4-band Desktop Control Plane & Doc
     await waitFor(cdp!, `!document.querySelector('[data-outbox-conflict], button[data-conflict-action="apply-latest"], button[data-attention-action="confirm-conflict"]') && window.__fwOff.state.outbox.peek().every((e) => e.status === 'acked') && window.__fwOff.state.sync.peek().conflictCount === 0`);
     assert.equal(sim.bindings.find((b) => b.binding_id === 'bind-g10')!.status, 'deferred');
 
-    // 8. > 5m stale snapshot banner when live.
+    // 8. > 5m stale snapshot banner when live (wait for post-commit invalidation reload to settle first).
+    await evalJs(cdp!, `await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));`);
+    await waitFor(cdp!, `!document.querySelector('imp-flywheel-view button[data-action="refresh"]')?.disabled`);
     await evalJs(cdp!, `document.querySelector('imp-flywheel-view').setState({ fetchedAtMs: Date.now() - 360_000, revalidating: false });`);
     await waitFor(cdp!, `Boolean(document.querySelector('.fw-status-strip[data-state="stale"][data-tone="warn"]:not([hidden])'))`);
 

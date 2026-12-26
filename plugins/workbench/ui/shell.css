@@ -35,6 +35,7 @@
   .imp-wb-views > [data-wb-view][hidden] {
     display: none;
     content-visibility: hidden;
+    contain: strict;
   }
 
   .imp-wb-views [data-pane-inactive='true'] {

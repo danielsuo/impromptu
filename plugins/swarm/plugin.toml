@@ -31,6 +31,7 @@ lifecycle_emits = [
     "wait.opened",
     "wait.resolved",
     "task_dispatch.dag_reconcile",
+    "flywheel.pre_promote.ack",
 ]
 requires = ["store"]
 owns_tags = ["waiting:", "attention:"]
@@ -283,6 +284,7 @@ emit_allow = [
     "trace.quota_scale_changed",
     "trace.spare_quota_dream",
     "task_dispatch.dag_reconcile",
+    "flywheel.pre_promote.ack",
     "store.commit.apply",
 ]
 
@@ -533,6 +535,7 @@ description = "Store <-> Spawn adapter synchronizing Actor nodes, waking actors,
 requires = ["spawn", "store://"]
 emit_schemes = ["human"]
 on = ["spawn.before", "spawn.started", "spawn.exited", "spawn.reloaded", "store.event"]
+lifecycle_emits = ["flywheel.pre_promote.ack"]
 state_reads = ["node:agent:*", "node:human:*"]
 tools = [
     "node_readiness",

@@ -340,7 +340,6 @@ pub(super) fn diff_silent_digests(
     }
     if next.models != prev.models {
         bumps.add_core(CoreDomain::Models);
-        bumps.add_core(CoreDomain::Settings);
     }
     if next.quota != prev.quota {
         bumps.add_core(CoreDomain::Quota);
@@ -1516,7 +1515,10 @@ pub(super) fn classify_non_viewer_table_op(
             bumps.add_core(CoreDomain::Channels);
             bumps.add_core(CoreDomain::Inbox);
         }
-        "models" | "catalog" | "model_providers" => {
+        "models" | "catalog" => {
+            bumps.add_core(CoreDomain::Models);
+        }
+        "model_providers" => {
             bumps.add_core(CoreDomain::Models);
             bumps.add_core(CoreDomain::Settings);
         }

@@ -1078,6 +1078,7 @@ async fn promote_train_rollbacks_emit_trace_events_consumed_by_shift_left() {
     cfg.promotion.stage_dev_cmd = Some(vec!["mock-stage-dev".into()]);
     cfg.promotion.promote_main_cmd = Some(vec!["mock-promote-main".into()]);
     cfg.promotion.auto_bisect = true;
+    cfg.promotion.binary_promote_cooldown_secs = 0;
     cfg.promotion.max_canary_failures = 1;
 
     let store = hooked_store(cfg.clone());
@@ -1266,6 +1267,7 @@ async fn promote_train_distinct_binary_test_failures_do_not_collide_until_same_t
     cfg.promotion.stage_dev_cmd = Some(vec!["mock-stage-dev".into()]);
     cfg.promotion.promote_main_cmd = Some(vec!["mock-promote-main".into()]);
     cfg.promotion.auto_bisect = true;
+    cfg.promotion.binary_promote_cooldown_secs = 0;
     cfg.promotion.max_canary_failures = 1;
 
     let swarm_err = concat!(
@@ -2894,6 +2896,7 @@ async fn promote_train_deferred_culprit_tail_probes_dedup_until_new_culprit() {
     cfg.promotion.stage_dev_cmd = Some(vec!["mock-stage-dev".into()]);
     cfg.promotion.promote_main_cmd = Some(vec!["mock-promote-main".into()]);
     cfg.promotion.auto_bisect = true;
+    cfg.promotion.binary_promote_cooldown_secs = 0;
     cfg.promotion.max_canary_failures = 1;
 
     let store = hooked_store(cfg.clone());

@@ -137,7 +137,7 @@ export const isOfflineNow = (state: UiState, doc?: Document): boolean =>
   state.sync?.peek().phase === 'offline' || (doc?.defaultView?.navigator ?? globalThis.navigator)?.onLine === false;
 
 export interface ViewsApi {
-  listClasses(opts: { readonly includeTrashed?: boolean; readonly limit?: number }, sig: AbortSignal): Promise<ViewClassListResp>;
+  listClasses(opts: { readonly includeTrashed?: boolean; readonly limit?: number; readonly force?: boolean }, sig: AbortSignal): Promise<ViewClassListResp>;
   getClass(classId: string, opts: { readonly version?: number; readonly includeRevisions?: boolean }, sig: AbortSignal): Promise<ViewClassGetResp>;
   saveClass(req: ViewClassSaveReq, sig: AbortSignal, opId?: string): Promise<ViewClassSaveResp>;
   requestClass(req: ViewClassRequestReq, sig: AbortSignal, opId?: string): Promise<ViewClassRequestResp>;
@@ -147,7 +147,7 @@ export interface ViewsApi {
   deletePlan(req: ViewClassDeletePlanReq, sig: AbortSignal): Promise<ClassDeletionPlan>;
   deleteClass(req: ViewClassDeleteReq, sig: AbortSignal, opId?: string): Promise<ViewClassDeleteResp>;
   restoreClass(classId: string, expectedVersion: number | undefined, sig: AbortSignal, opId?: string): Promise<ViewClassRestoreResp>;
-  listInstances(opts: { readonly includeClosed?: boolean; readonly limit?: number }, sig: AbortSignal): Promise<ViewInstanceListResp>;
+  listInstances(opts: { readonly includeClosed?: boolean; readonly limit?: number; readonly force?: boolean }, sig: AbortSignal): Promise<ViewInstanceListResp>;
   createInstance(req: ViewInstanceCreateReq, sig: AbortSignal, opId?: string): Promise<ViewInstanceRecord>;
   updateInstance(req: ViewInstanceUpdateReq, sig: AbortSignal, opId?: string): Promise<ViewInstanceRecord>;
   selectInstance(req: ViewInstanceSelectReq, sig: AbortSignal, opId?: string): Promise<ViewInstanceSelectResp>;
@@ -191,8 +191,8 @@ export function createViewsApi(
     const s = qs.toString();
     return s ? `${path}?${s}` : path;
   };
-  const get = <T>(path: string, sig: AbortSignal, params?: Record<string, string | number | boolean | undefined>): Promise<T> =>
-    client.json<T>(url(path, params), { signal: sig });
+  const get = <T>(path: string, sig: AbortSignal, params?: Record<string, string | number | boolean | undefined>, force?: boolean): Promise<T> =>
+    client.json<T>(url(path, params), { signal: sig, ...(force && { headers: { 'x-imp-force-revalidate': '1' } }) });
   const post = <T>(path: string, body: unknown, sig: AbortSignal, opId = mintClientOpId()): Promise<T> =>
     client.json<T>(url(path), {
       method: 'POST', headers: { 'content-type': 'application/json', 'Idempotency-Key': opId }, body: JSON.stringify(body), signal: sig,
@@ -202,7 +202,7 @@ export function createViewsApi(
   const enc = encodeURIComponent;
 
   return {
-    listClasses: (o, sig) => get('/api/views/classes', sig, { ...(o.includeTrashed && { include_trashed: true }), limit: o.limit ?? 200 }),
+    listClasses: (o, sig) => get('/api/views/classes', sig, { ...(o.includeTrashed && { include_trashed: true }), limit: o.limit ?? 200 }, o.force),
     getClass: (id, o, sig) => get(`/api/views/classes/${enc(id)}`, sig, { version: o.version, ...(o.includeRevisions && { include_revisions: true }) }),
     saveClass: (r, sig, op) => guardOneWay('view_class_save', Boolean(r.approve_widening) && isOffline(), () => post('/api/views/classes', r, sig, op)),
     async requestClass(r, sig, op = mintClientOpId()) {
@@ -220,7 +220,7 @@ export function createViewsApi(
     deletePlan: (r, sig) => get(`/api/views/classes/${enc(r.class_id)}/delete-plan`, sig, { instance_policy: r.instance_policy, data_policy: r.data_policy, trash_ttl_ms: r.trash_ttl_ms }),
     deleteClass: (r, sig, op) => guardOneWay('view_class_delete', isOffline() || r.offline === true, () => post(`/api/views/classes/${enc(r.class_id)}/delete`, r, sig, op)),
     restoreClass: (id, v, sig, op) => post(`/api/views/classes/${enc(id)}/restore`, { class_id: id, ...(v !== undefined && { expected_version: v }) }, sig, op),
-    listInstances: (o, sig) => get('/api/views/instances', sig, { ...(o.includeClosed && { include_closed: true }), limit: o.limit ?? 200 }),
+    listInstances: (o, sig) => get('/api/views/instances', sig, { ...(o.includeClosed && { include_closed: true }), limit: o.limit ?? 200 }, o.force),
     createInstance: (r, sig, op) => post('/api/views/instances', r, sig, op),
     updateInstance: (r, sig, op) => post(`/api/views/instances/${enc(r.instance_id)}`, r, sig, op),
     selectInstance: (r, sig, op) => post(`/api/views/instances/${enc(r.instance_id)}/select`, r, sig, op),
@@ -426,7 +426,8 @@ function joinFlight<T>(map: Map<string, SharedFlight<T>>, key: string, sig: Abor
 
 const fetchPair = (d: Document, sc: ViewsScope, api: ViewsApi, sig: AbortSignal, force: boolean): Promise<CatalogPair> =>
   joinFlight(docMap(flightsByDoc, d), sc.key, sig, force, (s) => Promise.all([
-    api.listClasses({ includeTrashed: true, limit: 200 }, s), api.listInstances({ includeClosed: false, limit: 200 }, s),
+    api.listClasses({ includeTrashed: true, limit: 200, ...(force && { force: true }) }, s),
+    api.listInstances({ includeClosed: false, limit: 200, ...(force && { force: true }) }, s),
   ]), sc);
 
 const catalogSig = (cls: readonly ViewClassRecord[], insts: readonly ViewInstanceRecord[]): string =>
@@ -578,6 +579,17 @@ function createHubEntry(doc: Document, state: UiState, host: ViewsWidgetHost | u
       applyCache(hit.payload, Boolean(hit.stale));
     }
   };
+  const clsPath = '/api/views/classes';
+  const catalogUrls = (sid: string): readonly [string, string] => {
+    const q = sid && sid !== 'default' ? `store_id=${encodeURIComponent(sid)}&` : '';
+    return [`${clsPath}?${q}include_trashed=true&limit=200`, `/api/views/instances?${q}limit=200`];
+  };
+  const isCatalogFresh = (cache: ViewsOfflineCacheLike | null, sid: string): boolean => {
+    const fn = (cache as (ViewsOfflineCacheLike & { readonly isUrlFresh?: (u: string) => boolean }) | null)?.isUrlFresh;
+    if (typeof fn !== 'function') return false;
+    const [cu, iu] = catalogUrls(sid);
+    try { return fn(cu) && fn(iu); } catch { return false; }
+  };
   const refresh = async (opts?: { readonly force?: boolean }): Promise<void> => {
     if (ac.signal.aborted || isSyncAuth(state)) return;
     if (inflight) { if (opts?.force) queuedForce = true; return inflight; }
@@ -590,6 +602,10 @@ function createHubEntry(doc: Document, state: UiState, host: ViewsWidgetHost | u
         return;
       }
       const c0 = snap.peek();
+      if (!force && c0.hydrated && !c0.stale && committedInst.size === 0 && isCatalogFresh(getCache(), sc.storeId)) {
+        if (c0.loading || c0.fromCache || c0.error !== null) patch({ loading: false, fromCache: false, stale: false, offline: false, error: null });
+        return;
+      }
       if (!c0.hydrated && (!c0.loading || c0.error !== null)) patch({ loading: true, error: null });
       loadAc?.abort();
       const lac = loadAc = new AbortController(), onAb = (): void => lac.abort(), g0 = instMutGen;
@@ -812,6 +828,11 @@ function createHubEntry(doc: Document, state: UiState, host: ViewsWidgetHost | u
     const reconn = ph === 'live' && (prevAuth || prevPh === 'reconnecting' || prevPh === 'offline' || prevPh === 'error' || prevPh === 'paused_auth');
     if (epChanged || reconn || (vis && dirty)) kick(vis);
   });
+  doc.addEventListener('imp-domain-rev', (ev) => {
+    const d = (ev as CustomEvent<{ readonly storeId?: string; readonly domains?: readonly string[]; readonly resync?: boolean }>).detail;
+    if (!d || ac.signal.aborted || (d.storeId && d.storeId !== getStoreId())) return;
+    if (d.resync || d.domains?.some((x) => x === 'views' || x === 'shell' || x === 'plugins' || x === 'settings')) kick();
+  }, { signal: ac.signal });
   doc.addEventListener('visibilitychange', () => { if (dirty && isVis()) kick(true); }, { signal: ac.signal });
   doc.defaultView?.addEventListener('online', syncOff, { signal: ac.signal });
   doc.defaultView?.addEventListener('offline', syncOff, { signal: ac.signal });

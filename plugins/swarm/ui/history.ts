@@ -186,7 +186,7 @@ export interface HistoryPager {
   /** Seeds a prefetched head page into this pager's bounded L1 LRU without disturbing the active scope. */
   seedPage(scope: HistoryScope, page: HistoryPageResult): void;
   loadMore(opts?: { readonly cacheOnly?: boolean }): Promise<boolean>;
-  revalidate(opts?: { readonly force?: boolean }): Promise<boolean>;
+  revalidate(opts?: { readonly force?: boolean; readonly fromDomainRev?: boolean }): Promise<boolean>;
   wipe(reseed?: boolean): void;
   reset(): void;
 }
@@ -576,14 +576,11 @@ export function createHistoryPager(opts: HistoryPagerOptions): HistoryPager {
     const seeded = scope && scopeKey ? seedWarm(scope, scopeKey) : null;
     state.value = seeded?.snap ?? emptySnapshot(scopeKey);
     if (seeded && scope) {
-      let skip = false;
-      if (scope.kind === 'thread') {
-        const hit = seeded.hit;
-        if (opts.warmBus) {
-          const { c, part, v } = partOf(scope);
-          skip = consumeFreshWarmThread(opts.warmBus, scopeKey, part, v, c, opts.getSeq?.(), hit);
-        }
-        if (!skip && hit?.fresh === true) skip = true;
+      const hit = seeded.hit;
+      let skip = hit?.fresh === true;
+      if (!skip && scope.kind === 'thread' && opts.warmBus) {
+        const { c, part, v } = partOf(scope);
+        skip = consumeFreshWarmThread(opts.warmBus, scopeKey, part, v, c, opts.getSeq?.(), hit);
       }
       if (!skip) queueReval(gen);
     }
@@ -657,16 +654,23 @@ export function createHistoryPager(opts: HistoryPagerOptions): HistoryPager {
     return true;
   };
 
-  const revalidate = (rOpts?: { readonly force?: boolean }): Promise<boolean> => {
+  const revalidate = (rOpts?: { readonly force?: boolean; readonly fromDomainRev?: boolean }): Promise<boolean> => {
     const force = rOpts?.force === true;
+    const fromDomainRev = rOpts?.fromDomainRev === true;
     if (opts.signal.aborted || !scope || !isOnline() || isBlocked()) return Promise.resolve(false);
     const cur = state.peek();
     if (!cur.fetched && cur.error && !cur.loading) return loadMore().catch(() => false);
-    if (!needsReval && !force) return Promise.resolve(false);
-    if (revalInflight && !force) return revalInflight;
+    if (!needsReval && !force && !fromDomainRev) return Promise.resolve(false);
+    if (revalInflight && !force && !fromDomainRev) return revalInflight;
     needsReval = false;
     const myGen = gen, myScope = scope, myKey = scopeKey, ac = scopeAc, reqSeq = opts.getStartSeq?.() ?? 0;
-    const joined = !force && myScope.kind === 'thread' && opts.warmBus
+    let applied = false;
+    const apply = (p: HistoryPageResult): boolean => {
+      const changed = applyRevalidated(myGen, myScope, myKey, p, reqSeq);
+      if (changed) applied = true;
+      return changed;
+    };
+    const joined = !force && !fromDomainRev && myScope.kind === 'thread' && opts.warmBus
       ? (() => { const { part, v } = partOf(myScope); return joinInflightWarmThread(opts.warmBus, myKey, part, v); })()
       : null;
     const run = (joined ?? Promise.resolve().then(() => api.fetchPage({
@@ -674,10 +678,10 @@ export function createHistoryPager(opts: HistoryPagerOptions): HistoryPager {
       cursor: null,
       limit: pageSize,
       signal: ac.signal,
-      ...(force ? { bypassCache: true } : {}),
-      onRevalidated: (fresh) => { applyRevalidated(myGen, myScope, myKey, fresh, reqSeq); },
+      ...(force ? { bypassCache: true } : { priority: 'low' as const }),
+      onRevalidated: (fresh) => { apply(fresh); },
     }))).then(
-      (page) => applyRevalidated(myGen, myScope, myKey, page, reqSeq),
+      (page) => apply(page) || applied,
       () => false,
     ).finally(() => { if (revalInflight === run) revalInflight = null; });
     revalInflight = run;
@@ -706,7 +710,7 @@ export function createHistoryPager(opts: HistoryPagerOptions): HistoryPager {
       snap = r.snap;
       added += r.added;
       hop += 1;
-      if (!cacheOnly && isOnline() && (warmCur === null || warm.stale) && !(myScope.kind === 'thread' && warm.fresh === true)) {
+      if (!cacheOnly && !warm.fresh && isOnline() && (warmCur === null || warm.stale)) {
         if (warmCur === null) needsReval = false;
         void Promise.resolve().then(() => api.fetchPage({
           scope: myScope, cursor: warmCur, limit: pageSize, signal: ac.signal, onRevalidated,

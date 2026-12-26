@@ -7,15 +7,24 @@ VERBOSE=0
 STRICT_ARCH="${STRICT_ARCH:-1}"
 UI_ONLY=0
 SKIP_BUILD_FE=0
+CHANGED_ONLY=0
+EXPLICIT_FILES_SET=0
+EXPLICIT_FILES=()
 ROOT=""
 
 usage() {
   cat <<'EOF'
-Usage: verifiers/doctor.sh [--root <DIR>] [--verbose|-v] [--strict] [--ui-only] [--skip-build-fe] [-h|--help]
+Usage: verifiers/doctor.sh [--root <DIR>] [--verbose|-v] [--strict] [--ui-only] [--skip-build-fe] [--changed-only|--diff] [--files <LIST>] [-h|--help]
 
 Stage 0 portable health, boundary, frontend, and structural hygiene checks.
-  --ui-only        Run only frontend/UI hygiene, bundle, token, DAG, CEM, and UI skill checks (<3s).
-  --skip-build-fe  Skip nested ui/scripts/build_frontend.sh --check (when caller just ran build_frontend.sh).
+  --ui-only              Run only frontend/UI hygiene, bundle, token, DAG, CEM, and UI skill checks (<3s).
+  --skip-build-fe        Skip nested ui/scripts/build_frontend.sh --check (when caller just ran build_frontend.sh).
+  --changed-only, --diff Fast inner-loop mode: run only gates relevant to modified files (via --files,
+                         IMP_CHANGED_FILES, git, jj, or monorepo workspace manifest). Automatically falls
+                         back to full --strict when VCS metadata is unavailable or when verifiers/, core/,
+                         imp/, .github/, or root Cargo.toml/Cargo.lock/BUILD are touched.
+  --files <LIST>         Explicit comma/semicolon/newline-separated changed paths (repeatable; implies
+                         --changed-only).
 EOF
 }
 
@@ -44,6 +53,20 @@ while [[ $# -gt 0 ]]; do
     --skip-build-fe)
       SKIP_BUILD_FE=1
       shift
+      ;;
+    --changed-only|--diff)
+      CHANGED_ONLY=1
+      shift
+      ;;
+    --files)
+      if [[ $# -lt 2 ]]; then
+        echo "  ✗ --files requires a path or comma-separated list" >&2
+        exit 2
+      fi
+      EXPLICIT_FILES_SET=1
+      EXPLICIT_FILES+=("$2")
+      CHANGED_ONLY=1
+      shift 2
       ;;
     -h|--help)
       usage
@@ -75,14 +98,271 @@ if [[ -z "${PYTHON3_BIN:-}" && -x /usr/bin/python3 ]] \
   PYTHON_BIN="/usr/bin/python3"
 fi
 
+DOCTOR_DIFF_SCOPED=0
+DOCTOR_RUN_UI=1
+DOCTOR_RUN_RUST=1
+DOCTOR_RUN_DOCS=1
+DOCTOR_RUN_ARCH=1
+DOCTOR_RUN_PERF=1
+DOCTOR_RUN_MOBILE=1
+DOCTOR_HAS_DELETED=0
+DOCTOR_TOUCHED_ARCH_SRC=0
+DOCTOR_CHANGED_FILES=""
+DOCTOR_DIFF_FILE=""
+DOCTOR_SCOPE_NOTE=""
+
+_doctor_find_ancestor() {
+  local dir="$1"
+  local marker="$2"
+  while true; do
+    if [[ -e "${dir}/${marker}" ]]; then
+      printf '%s\n' "${dir}"
+      return 0
+    fi
+    [[ "${dir}" == "/" ]] && return 1
+    dir="$(dirname "${dir}")"
+  done
+}
+
+_doctor_norm_paths() {
+  local raw=""
+  while IFS= read -r raw || [[ -n "${raw}" ]]; do
+    raw="${raw%$'\r'}"
+    raw="${raw#"${raw%%[![:space:]]*}"}"
+    raw="${raw%"${raw##*[![:space:]]}"}"
+    [[ -z "${raw}" ]] && continue
+    if [[ "${raw}" == "${ROOT}/"* ]]; then
+      raw="${raw#"${ROOT}/"}"
+    fi
+    while [[ "${raw}" == ./* ]]; do
+      raw="${raw#./}"
+    done
+    [[ -z "${raw}" ]] && continue
+    printf '%s\n' "${raw}"
+  done | LC_ALL=C sort -u
+}
+
+_doctor_detect_changed_files() {
+  if [[ "${EXPLICIT_FILES_SET}" == "1" ]]; then
+    local joined="" item="" out=""
+    for item in "${EXPLICIT_FILES[@]+"${EXPLICIT_FILES[@]}"}"; do
+      joined+="${item}"$'\n'
+    done
+    out="$(printf '%s' "${joined}" | tr ',;' '\n\n' | _doctor_norm_paths)"
+    [[ -n "${out}" ]] || return 1
+    printf '%s\n' "${out}"
+    return 0
+  fi
+  if [[ -n "${IMP_CHANGED_FILES:-}" ]]; then
+    local out=""
+    out="$(printf '%s\n' "${IMP_CHANGED_FILES}" | tr ',;' '\n\n' | _doctor_norm_paths)"
+    [[ -n "${out}" ]] || return 1
+    printf '%s\n' "${out}"
+    return 0
+  fi
+  local vcs_root=""
+  if [[ -e "${ROOT}/.git" ]]; then
+    command -v git >/dev/null 2>&1 || return 1
+    local diff_out="" untracked_out=""
+    if git -C "${ROOT}" rev-parse --verify HEAD >/dev/null 2>&1; then
+      diff_out="$(git -C "${ROOT}" diff --no-renames --name-only HEAD 2>/dev/null)" || return 1
+    else
+      diff_out="$(git -C "${ROOT}" diff --no-renames --cached --name-only 2>/dev/null)" || return 1
+    fi
+    untracked_out="$(git -C "${ROOT}" ls-files --others --exclude-standard 2>/dev/null)" || return 1
+    printf '%s\n%s\n' "${diff_out}" "${untracked_out}" | _doctor_norm_paths
+    return 0
+  fi
+  if vcs_root="$(_doctor_find_ancestor "${ROOT}" ".jj")"; then
+    command -v jj >/dev/null 2>&1 || return 1
+    local jj_out=""
+    if ! jj_out="$(cd "${ROOT}" && jj --no-pager --color=never diff --summary --from 'heads(::@ & immutable()) ~ root()' --to @ -- . 2>/dev/null)"; then
+      jj_out="$(cd "${ROOT}" && jj --no-pager --color=never diff --summary -- . 2>/dev/null)" || return 1
+    fi
+    local rel_prefix=""
+    if [[ "${ROOT}" != "${vcs_root}" && "${ROOT}" == "${vcs_root}/"* ]]; then
+      rel_prefix="${ROOT#"${vcs_root}/"}/"
+    fi
+    printf '%s\n' "${jj_out}" \
+      | sed -nE 's/^[RCDMA] (.*)\{([^{}]*) => ([^{}]*)\}(.*)$/\1\2\4\n\1\3\4/p; s/^[RCDMA] ([^{}]+)$/\1/p' \
+      | sed -e 's|//|/|g' \
+      | while IFS= read -r p; do
+          if [[ -n "${rel_prefix}" && "${p}" == "${rel_prefix}"* ]]; then
+            p="${p#"${rel_prefix}"}"
+          fi
+          printf '%s\n' "${p}"
+        done \
+      | _doctor_norm_paths
+    return 0
+  fi
+  local int_vcs=".c""itc"
+  if vcs_root="$(_doctor_find_ancestor "${ROOT}" "${int_vcs}")"; then
+    local manifest="${vcs_root}/${int_vcs}/manifest"
+    [[ -f "${manifest}" && -r "${manifest}" ]] || return 1
+    local rel_root=""
+    if [[ "${ROOT}" != "${vcs_root}" && "${ROOT}" == "${vcs_root}/"* ]]; then
+      rel_root="${ROOT#"${vcs_root}/"}/"
+    fi
+    local depot_prefix="//de""pot/${rel_root}"
+    local kind="" res_id="" rel_p=""
+    while IFS=$'\t' read -r kind res_id _rest || [[ -n "${kind}" ]]; do
+      [[ -z "${kind}" || "${kind}" == "ANNOTATION" || "${kind}" == "DIRECTORY" ]] && continue
+      [[ "${res_id}" == "${depot_prefix}"* ]] || continue
+      rel_p="${res_id#"${depot_prefix}"}"
+      case "${rel_p}" in
+        ""|__pycache__/*.pyc|*/__pycache__/*.pyc|target/*|*/target/*) continue ;;
+      esac
+      printf '%s\n' "${rel_p}"
+    done < "${manifest}" | _doctor_norm_paths
+    return 0
+  fi
+  return 1
+}
+
+if [[ "${CHANGED_ONLY}" == "1" && "${UI_ONLY}" == "0" ]]; then
+  _doc_int_dir="goo""gle"
+  if DOCTOR_CHANGED_FILES="$(_doctor_detect_changed_files)"; then
+    if [[ -z "${DOCTOR_CHANGED_FILES}" ]]; then
+      echo "=== [doctor] Checking Impromptu OSS environment & boundaries (--changed-only) ==="
+      if [[ ! -f "${ROOT}/Cargo.toml" ]]; then
+        echo "  ✗ Workspace Cargo.toml not found at ${ROOT}" >&2
+        exit 1
+      fi
+      echo "  ✓ [doctor] --changed-only: 0 changed files detected; skipping subsystem gates"
+      exit 0
+    fi
+    _doc_fallback=""
+    _need_ui=0
+    _need_rust=0
+    _need_docs=0
+    _need_arch=0
+    _need_mobile=0
+    _doc_count=0
+    while IFS= read -r _cf; do
+      [[ -z "${_cf}" ]] && continue
+      _doc_count=$((_doc_count + 1))
+      case "${_cf}" in
+        plugins/services/src/contracts/arch*.rs|plugins/services/src/shortcuts.rs|plugins/services/src/shortcuts/*.rs|plugins/services/Cargo.toml|imp/src/cli/inspect.rs)
+          DOCTOR_TOUCHED_ARCH_SRC=1
+          ;;
+      esac
+      [[ -n "${_doc_fallback}" ]] && continue
+      case "${_cf}" in
+        /*|..|../*|*/../*|*/..)
+          _doc_fallback="path outside root (${_cf})"
+          continue
+          ;;
+        verifiers|verifiers/*|Cargo.toml|Cargo.lock|BUILD|BUILD.bazel|core|core/*|imp|imp/*|.github|.github/*|plugins/swarm/src/review_gate.rs|eval/src/skill_suite.rs)
+          _doc_fallback="touched ${_cf}"
+          continue
+          ;;
+      esac
+      if [[ "${_cf}" != */* ]]; then
+        case "${_cf}" in
+          AGENTS.md|ARCHITECTURE.md|README.md|LICENSE|CONTRIBUTING.md|CHANGELOG.md|SECURITY.md|install.sh|tsconfig*.json|package.json|package-lock.json|npm-shrinkwrap.json|pnpm-lock.yaml|pnpm-workspace.yaml|yarn.lock|bun.lock|bun.lockb|*.md|*.orig|*.rej) ;;
+          *)
+            _doc_fallback="touched root file ${_cf}"
+            continue
+            ;;
+        esac
+      fi
+      _matched=0
+      if [[ ! -e "${ROOT}/${_cf}" && ! -L "${ROOT}/${_cf}" ]]; then
+        DOCTOR_HAS_DELETED=1
+        _need_docs=1
+      fi
+      case "${_cf}" in
+        ui/*|plugins/*/ui/*|*/plugins/*/ui/*|mobile/*|tsconfig*.json|*/plugin.toml|plugins/workbench/*|plugins/flywheel/skills/flywheel/references/ui*|skills/README.md|package.json|*/package.json|package-lock.json|*/package-lock.json|npm-shrinkwrap.json|*/npm-shrinkwrap.json|pnpm-lock.yaml|*/pnpm-lock.yaml|pnpm-workspace.yaml|*/pnpm-workspace.yaml|yarn.lock|*/yarn.lock|bun.lock|*/bun.lock|bun.lockb|*/bun.lockb|node_modules|node_modules/*|*/node_modules/*|*.ts|*.tsx|*.mts|*.cts|*.js|*.mjs|*.cjs|*.jsx|*.css|*.html|*.svg)
+          _need_ui=1
+          _matched=1
+          ;;
+      esac
+      case "${_cf}" in
+        mobile/*|ui/theme/*|ui/static/*|ui/src/logo.rs)
+          _need_mobile=1
+          _matched=1
+          ;;
+      esac
+      case "${_cf}" in
+        *.rs|*/Cargo.toml|*/BUILD|*/BUILD.bazel|*/plugin.toml|plugins/*/src/*|plugins/*/tests/*|plugins/*/verifiers/*|eval/*|push-relay/*|ui/src/*|ui/Cargo.toml|ui/BUILD|ui/embedded_assets/*|ui/skills/views/*|mobile/rust/*|*/plugins/*/src/*|*/plugins/*/tests/*)
+          _need_rust=1
+          _need_arch=1
+          _matched=1
+          ;;
+      esac
+      case "${_cf}" in
+        ARCHITECTURE.md|plugins/README.md)
+          _need_arch=1
+          ;;
+      esac
+      case "${_cf}" in
+        *.md|*.markdown|*.rst|*.txt|specs/*|skills/*|agents/*|scripts/*|*/skills/*|*.sh|*.py|*.bzl|*.orig|*.rej|LICENSE)
+          _need_docs=1
+          _matched=1
+          ;;
+      esac
+      if [[ "${_matched}" == "0" ]]; then
+        if [[ "${_cf}" == "${_doc_int_dir}/"* ]]; then
+          _need_docs=1
+        else
+          _doc_fallback="unclassified path ${_cf}"
+          continue
+        fi
+      fi
+    done <<< "${DOCTOR_CHANGED_FILES}"
+    if [[ -n "${_doc_fallback}" ]]; then
+      STRICT_ARCH=1
+      DOCTOR_DIFF_SCOPED=0
+      DOCTOR_SCOPE_NOTE="  [doctor] --changed-only: ${_doc_fallback}; falling back to full --strict"
+    else
+      DOCTOR_DIFF_SCOPED=1
+      DOCTOR_RUN_UI="${_need_ui}"
+      DOCTOR_RUN_RUST="${_need_rust}"
+      DOCTOR_RUN_DOCS="${_need_docs}"
+      DOCTOR_RUN_ARCH="${_need_arch}"
+      DOCTOR_RUN_PERF="${_need_ui}"
+      DOCTOR_RUN_MOBILE="${_need_mobile}"
+      if [[ "${_need_ui}" == "1" && "${_need_rust}" == "0" && "${_need_docs}" == "0" && "${_need_arch}" == "0" && "${_need_mobile}" == "0" ]]; then
+        UI_ONLY=1
+      fi
+      _doc_tmp_base="${SWARM_TMP_ROOT:-${TEST_TMPDIR:-${TMPDIR:-/tmp}}}"
+      mkdir -p "${_doc_tmp_base}"
+      DOCTOR_DIFF_FILE="$(mktemp "${_doc_tmp_base}/imp_doctor_diff.XXXXXX")"
+      trap 'rm -f "${DOCTOR_DIFF_FILE}"' EXIT
+      printf '%s\n' "${DOCTOR_CHANGED_FILES}" > "${DOCTOR_DIFF_FILE}"
+      DOCTOR_SCOPE_NOTE="  [doctor] --changed-only: ${_doc_count} file(s) (ui=${DOCTOR_RUN_UI} rust=${DOCTOR_RUN_RUST} docs=${DOCTOR_RUN_DOCS} arch=${DOCTOR_RUN_ARCH} perf=${DOCTOR_RUN_PERF} mobile=${DOCTOR_RUN_MOBILE})"
+    fi
+  else
+    STRICT_ARCH=1
+    DOCTOR_DIFF_SCOPED=0
+    DOCTOR_SCOPE_NOTE="  [doctor] --changed-only: no changed-file metadata available; falling back to full --strict"
+  fi
+fi
+
+_run_doctor_python() {
+  if [[ "${DOCTOR_RUN_UI}" == "1" ]]; then
+    "${PYTHON_BIN}" - "$@"
+  else
+    awk '
+      /^# @doctor-section:ui-begin$/ { if (skip) { exit 2 } skip = 1; print ""; next }
+      /^# @doctor-section:ui-end$/   { if (!skip) { exit 2 } skip = 0; print ""; next }
+      skip { print ""; next }
+      { print }
+      END { if (skip) exit 2 }
+    ' | "${PYTHON_BIN}" - "$@"
+  fi
+}
+
 if [[ "${UI_ONLY}" == "1" ]]; then
   echo "=== [doctor] Checking Impromptu UI frontend & hygiene (--ui-only) ==="
+  [[ -n "${DOCTOR_SCOPE_NOTE}" ]] && echo "${DOCTOR_SCOPE_NOTE}"
   if ! command -v "${PYTHON_BIN}" >/dev/null 2>&1; then
     echo "  ✗ Missing required binary in PATH: ${PYTHON_BIN}" >&2
     exit 1
   fi
 else
   echo "=== [doctor] Checking Impromptu OSS environment & boundaries ==="
+  [[ -n "${DOCTOR_SCOPE_NOTE}" ]] && echo "${DOCTOR_SCOPE_NOTE}"
 
   for bin in cargo "${PYTHON_BIN}"; do
     if ! command -v "${bin}" >/dev/null 2>&1; then
@@ -108,12 +388,23 @@ else
 
   # Scan production src/ directories for forbidden test doubles (Mock* / MOCK_).
   SRC_DIRS=()
-  for d in "${ROOT}/core/src" "${ROOT}/imp/src" "${ROOT}/eval/src" "${ROOT}/ui/src" "${ROOT}/mobile/src" "${ROOT}/push-relay/src"; do
-    [[ -d "${d}" ]] && SRC_DIRS+=("${d}")
-  done
-  for d in "${ROOT}"/plugins/*/src; do
-    [[ -d "${d}" ]] && SRC_DIRS+=("${d}")
-  done
+  if [[ "${DOCTOR_DIFF_SCOPED}" == "1" ]]; then
+    while IFS= read -r _cf; do
+      [[ -z "${_cf}" ]] && continue
+      case "${_cf}" in
+        core/src/*|imp/src/*|eval/src/*|ui/src/*|mobile/src/*|push-relay/src/*|plugins/*/src/*)
+          [[ -f "${ROOT}/${_cf}" ]] && SRC_DIRS+=("${ROOT}/${_cf}")
+          ;;
+      esac
+    done <<< "${DOCTOR_CHANGED_FILES}"
+  else
+    for d in "${ROOT}/core/src" "${ROOT}/imp/src" "${ROOT}/eval/src" "${ROOT}/ui/src" "${ROOT}/mobile/src" "${ROOT}/push-relay/src"; do
+      [[ -d "${d}" ]] && SRC_DIRS+=("${d}")
+    done
+    for d in "${ROOT}"/plugins/*/src; do
+      [[ -d "${d}" ]] && SRC_DIRS+=("${d}")
+    done
+  fi
   if [[ ${#SRC_DIRS[@]} -gt 0 ]] && grep -rnE "Mock[A-Za-z0-9_]*|MOCK_" "${SRC_DIRS[@]}" >/dev/null 2>&1; then
     echo "  ✗ Forbidden Mock*/MOCK_ test doubles found in production src/:" >&2
     grep -rnE "Mock[A-Za-z0-9_]*|MOCK_" "${SRC_DIRS[@]}" >&2
@@ -122,7 +413,8 @@ else
   echo "  ✓ Zero Mock*/MOCK_ test doubles in production {core,imp,plugins/*,eval,ui,mobile,push-relay}/src"
 fi
 
-"${PYTHON_BIN}" - "${ROOT}" "${VERBOSE}" "${STRICT_ARCH}" "${SCRIPT_DIR}" "${UI_ONLY}" "${SKIP_BUILD_FE}" <<'PY'
+_run_doctor_python "${ROOT}" "${VERBOSE}" "${STRICT_ARCH}" "${SCRIPT_DIR}" "${UI_ONLY}" "${SKIP_BUILD_FE}" \
+  "${DOCTOR_DIFF_SCOPED}" "${DOCTOR_DIFF_FILE}" "${DOCTOR_RUN_UI}" "${DOCTOR_RUN_RUST}" "${DOCTOR_RUN_DOCS}" "${DOCTOR_RUN_MOBILE}" "${DOCTOR_HAS_DELETED}" <<'PY'
 import os
 import sys
 
@@ -210,6 +502,40 @@ verbose = sys.argv[2] == "1"
 strict_arch = sys.argv[3] == "1"
 ui_only = len(sys.argv) > 5 and sys.argv[5] == "1"
 skip_build_fe = len(sys.argv) > 6 and sys.argv[6] == "1"
+diff_scoped = len(sys.argv) > 7 and sys.argv[7] == "1"
+_diff_file_arg = sys.argv[8] if len(sys.argv) > 8 else ""
+run_ui = True if len(sys.argv) <= 9 else sys.argv[9] == "1"
+run_rust = (not ui_only) and (True if len(sys.argv) <= 10 else sys.argv[10] == "1")
+run_docs = (not ui_only) and (True if len(sys.argv) <= 11 else sys.argv[11] == "1")
+run_mobile = (not ui_only) and (True if len(sys.argv) <= 12 else sys.argv[12] == "1")
+diff_has_deleted = len(sys.argv) > 13 and sys.argv[13] == "1"
+_diff_files: frozenset[str] = frozenset()
+if diff_scoped and _diff_file_arg:
+    with open(_diff_file_arg, "r", encoding="utf-8", errors="ignore") as _dfh:
+        _diff_files = frozenset(ln.strip() for ln in _dfh if ln.strip())
+
+
+def _diff_touches_prefix(*prefixes: str) -> bool:
+    if not diff_scoped:
+        return True
+    return any(f.startswith(prefixes) for f in _diff_files)
+
+
+def _diff_any_touched_contains(needle: str, *, casefold: bool = False) -> bool:
+    if not diff_scoped:
+        return True
+    want = needle.lower() if casefold else needle
+    for rel in _diff_files:
+        fp = root / rel
+        if not fp.is_file() or fp.is_symlink():
+            continue
+        try:
+            txt = fp.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        if want in (txt.lower() if casefold else txt):
+            return True
+    return False
 
 # Also memoize Path stat/type/read calls in-process so repeated gate passes
 # avoid redundant filesystem opens and lstat calls.
@@ -641,6 +967,58 @@ def walk_files(tops: tuple[Path, ...], exts: tuple[str, ...]):
 
 oss_tops = (core_dir, imp_dir, plugins_dir, eval_dir, ui_dir, mobile_dir, push_relay_dir)
 
+
+def _compute_scoped_crate_tops() -> tuple[Path, ...]:
+    if not diff_scoped:
+        return oss_tops
+    if not run_rust:
+        return ()
+    chosen: set[Path] = set()
+    for rel in _diff_files:
+        parts = rel.split("/")
+        if parts[0] == "plugins" and len(parts) >= 2:
+            chosen.add(plugins_dir / parts[1])
+        elif parts[0] in ("core", "imp", "eval", "ui", "mobile", "push-relay"):
+            chosen.add(root / parts[0])
+    # Keep #15b view-safety-parity paired across plugins/views and ui/src/surface_verify.rs.
+    if _diff_touches_prefix("plugins/views/", "ui/src/", "ui/skills/views/"):
+        chosen.add(plugins_dir / "views")
+        chosen.add(ui_dir)
+    return tuple(sorted((p for p in chosen if p.is_dir()), key=lambda p: p.as_posix()))
+
+
+_scoped_rust_tops = _compute_scoped_crate_tops()
+
+
+def _scoped_tops(tops: tuple[Path, ...]) -> tuple[Path, ...]:
+    if not diff_scoped:
+        return tops
+    out: list[Path] = []
+    for top in tops:
+        if top == plugins_dir:
+            for st in _scoped_rust_tops:
+                if st.parent == plugins_dir:
+                    out.append(st)
+        elif top in _scoped_rust_tops:
+            out.append(top)
+    return tuple(out)
+
+
+def _scoped_walk_files(tops: tuple[Path, ...], exts: tuple[str, ...]):
+    if not diff_scoped:
+        yield from walk_files(tops, exts)
+        return
+    skip = {"target", ".git", "__pycache__", "node_modules"}
+    prefixes = tuple(f"{t.relative_to(root).as_posix()}/" for t in tops)
+    for rel in sorted(_diff_files):
+        if not rel.startswith(prefixes) or not rel.endswith(exts):
+            continue
+        if any(seg in skip for seg in rel.split("/")[:-1]):
+            continue
+        p = root / rel
+        if p.is_file() and p.suffix in exts:
+            yield p, rel
+
 # Write-protection gate for deterministic UI invariant suites (runs in both full and --ui-only modes).
 UI_INVARIANT_FILE_RE = re.compile(r"^ui/tests/invariants[^/]*\.test\.ts$")
 UI_INVARIANT_CHANGE_ENV = "IMPROMPTU_UI_INVARIANT_CHANGE"
@@ -938,6 +1316,8 @@ def _collect_pending_ui_invariant_changes() -> tuple[list[str], str | None]:
             rel = raw.strip().removeprefix("./")
             if rel:
                 candidates.add(rel)
+    if diff_scoped:
+        candidates.update(_diff_files)
     candidates.update(_pending_vcs_changed)
     return sorted(rel for rel in candidates if UI_INVARIANT_FILE_RE.match(rel)), _pending_vcs_err
 
@@ -996,25 +1376,27 @@ if not ui_only:
     ):
         if (root / retired).exists():
             errors.append(f"Retired legacy path still exists: {retired}")
-    for legacy_compat in sorted(ui_dir.rglob("compat.css")) if ui_dir.is_dir() else ():
+    for legacy_compat in sorted(ui_dir.rglob("compat.css")) if (run_ui and ui_dir.is_dir()) else ():
         errors.append(f"Retired legacy compat.css still exists: {legacy_compat.relative_to(root).as_posix()}")
-    for legacy_plug_assets in sorted(plugins_dir.glob("*/assets")) if plugins_dir.is_dir() else ():
+    for legacy_plug_assets in sorted(plugins_dir.glob("*/assets")) if (run_ui and plugins_dir.is_dir()) else ():
         errors.append(f"Retired legacy plugin assets dir still exists: {legacy_plug_assets.relative_to(root).as_posix()}")
-    for legacy_comp in sorted((ui_dir / "components").glob("legacy_*.ts")) if (ui_dir / "components").is_dir() else ():
+    for legacy_comp in sorted((ui_dir / "components").glob("legacy_*.ts")) if (run_ui and (ui_dir / "components").is_dir()) else ():
         errors.append(f"Retired legacy component shim still exists: {legacy_comp.relative_to(root).as_posix()}")
 
     banned_plugin_suffix = re.compile(
         r"\b(?:ProvidersPlugin|StorePlugin|ConfigPlugin|TurnPlugin|FsTools|ShellTools)\b"
     )
     pub_struct_plugin_re = re.compile(r"\bpub\s+struct\s+[A-Za-z0-9_]*Plugin\b")
-    for p, rel in walk_files(oss_tops, (".rs", ".md", ".toml")):
+    for p, rel in _scoped_walk_files(oss_tops, (".rs", ".md", ".toml")):
         raw_txt = p.read_text(encoding="utf-8", errors="ignore")
-        for lineno, line in enumerate(raw_txt.splitlines(), 1):
-            if banned_plugin_suffix.search(line):
-                errors.append(f"{rel}:{lineno}: banned legacy plugin/tools name: {line.strip()}")
-        if rel.endswith(".rs"):
+        has_plugin = "Plugin" in raw_txt
+        if has_plugin or "Tools" in raw_txt:
+            for lineno, line in enumerate(raw_txt.splitlines(), 1):
+                if ("Plugin" in line or "Tools" in line) and banned_plugin_suffix.search(line):
+                    errors.append(f"{rel}:{lineno}: banned legacy plugin/tools name: {line.strip()}")
+        if has_plugin and rel.endswith(".rs") and "struct" in raw_txt:
             for lineno, line in enumerate(strip_rust_literals_and_comments(raw_txt).splitlines(), 1):
-                if pub_struct_plugin_re.search(line):
+                if "Plugin" in line and pub_struct_plugin_re.search(line):
                     errors.append(f"{rel}:{lineno}: banned `pub struct *Plugin` suffix: {line.strip()}")
 
     # 2. LLM-free core/ substrate & host/ boundaries, LOC budget, & Cargo.toml dependency allowlists
@@ -1025,7 +1407,7 @@ if not ui_only:
     forbidden_core_syms = re.compile(
         r"\b(?:Skills|Cron|NetEvents|ModelRouter|Providers|CompactingModel|LoopBreaker|Console|Telemetry|Tape|Model|Message|Part|ToolCall|ToolResult|ModelReply|StreamChunk|DoorClass|DoorVerdict|Llm|Token|Prompt|Completion|StatePatch|TurnDriver|ToolAuthorizer|StoreBackend)\b"
     )
-    if (core_dir / "src").is_dir():
+    if (core_dir / "src").is_dir() and not diff_scoped:
         core_rs = sorted((core_dir / "src").rglob("*.rs"))
         if len(core_rs) > 32:
             errors.append(f"core/src/ has {len(core_rs)} .rs files (max 32)")
@@ -1049,7 +1431,7 @@ if not ui_only:
         # [setup] parse-boundary schema/validator, scoped child-env injection & literal redaction).
         if core_loc > 16850:
             errors.append(f"core/src/ has {core_loc} LOC (substrate budget <= 16850)")
-    else:
+    elif not (core_dir / "src").is_dir():
         errors.append("Missing core/src/")
 
     ALLOWED_CORE_DEPS = frozenset({
@@ -1063,11 +1445,11 @@ if not ui_only:
 
     # 2b. Permanent ban on `host/` and any `impromptu_host` / `impromptu/host` reference in OSS code, Cargo.toml, or BUILD
     banned_host_ref_re = re.compile(r"\bimpromptu_host\b|impromptu/host[:/]|path\s*=\s*\"(?:\.\./)*host\"")
-    for p, rel in walk_files(oss_tops, (".rs", ".toml")):
+    for p, rel in _scoped_walk_files(oss_tops, (".rs", ".toml")):
         if rel == "imp/tests/architecture_test.rs":
             continue
         raw_txt = p.read_text(encoding="utf-8", errors="ignore")
-        if banned_host_ref_re.search(raw_txt):
+        if "host" in raw_txt and banned_host_ref_re.search(raw_txt):
             errors.append(f"{rel}: forbidden reference to deleted `impromptu_host` / `host/` crate")
     for root_manifest in ("Cargo.toml", "BUILD"):
         rm = root / root_manifest
@@ -1075,7 +1457,7 @@ if not ui_only:
             rtxt = rm.read_text(encoding="utf-8", errors="ignore")
             if banned_host_ref_re.search(rtxt) or re.search(r'(?m)^\s*"host",?\s*$', rtxt):
                 errors.append(f"{root_manifest}: forbidden reference to deleted `host/` crate")
-    for top_b in oss_tops:
+    for top_b in _scoped_tops(oss_tops):
         if not top_b.is_dir():
             continue
         for bf in sorted(top_b.rglob("BUILD")):
@@ -1116,12 +1498,19 @@ if not ui_only:
             errors.append(f"plugins/{pdir.name}/BUILD must not reference impromptu_host or //.../host:")
 
     # 3b. Single canonical ToolDecl & EmitMsg structs across OSS
+    _canon_rs_files = list(_scoped_walk_files(oss_tops, (".rs",)))
+    if diff_scoped:
+        _proto_rel = "core/src/plugin/protocol.rs"
+        _proto_p = root / _proto_rel
+        if _proto_p.is_file() and all(r != _proto_rel for _, r in _canon_rs_files):
+            _canon_rs_files.insert(0, (_proto_p, _proto_rel))
     for canon_struct in ("ToolDecl", "EmitMsg"):
         pat_cs = re.compile(rf"\bpub\s+struct\s+{canon_struct}\b")
-        hits = [
-            rel for p, rel in walk_files(oss_tops, (".rs",))
-            if pat_cs.search(strip_rust_literals_and_comments(p.read_text(encoding="utf-8", errors="ignore")))
-        ]
+        hits = []
+        for p, rel in _canon_rs_files:
+            _cs_raw = p.read_text(encoding="utf-8", errors="ignore")
+            if canon_struct in _cs_raw and pat_cs.search(strip_rust_literals_and_comments(_cs_raw)):
+                hits.append(rel)
         if hits != ["core/src/plugin/protocol.rs"]:
             errors.append(f"Expected single `pub struct {canon_struct}` in core/src/plugin/protocol.rs, got {hits}")
 
@@ -1213,7 +1602,17 @@ if not ui_only:
     hygiene_errors: list[str] = []
     placeholder_re = re.compile(r"\b(?:unimplemented|todo)!\s*\(|TODO\(placeholder\)|FIXME\(stub\)")
 
-    for p, rel in walk_files(oss_tops, (".rs",)):
+    _test_attr_re = re.compile(r"#\[\s*(?:tokio::)?test(?:\([^)]*\))?\s*\]")
+    _test_fn_re = re.compile(r"\b(?:async\s+)?fn\s+([a-zA-Z0-9_]+)\s*\(")
+    _arg_call_re = re.compile(r"\.args?\(")
+    _arg_secret_re = re.compile(r'"[^"]*(?:Authorization:|Bearer\s)')
+    _allow_dead_re = re.compile(r"#!?\[\s*allow\(\s*dead_code\s*\)\s*\]")
+    _allow_clippy_re = re.compile(r"#\[\s*allow\(\s*clippy::([a-zA-Z0-9_]+)\s*\)\s*\]")
+    _touched_test_names: set[str] = set()
+    _cached_rs_rels: set[str] = set()
+
+    for p, rel in walk_files(_scoped_rust_tops, (".rs",)):
+        _cached_rs_rels.add(rel)
         raw_text = p.read_text(encoding="utf-8")
         raw_lines = raw_text.splitlines()
         clean_lines = strip_rust_literals_and_comments(raw_text).splitlines()
@@ -1221,35 +1620,100 @@ if not ui_only:
         is_test = is_test_rs_file(rel)
         rust_cache.append((rel, raw_lines, clean_lines, tmask, is_test))
 
-        for idx, line in enumerate(clean_lines):
-            if re.search(r"#\[\s*(?:tokio::)?test(?:\([^)]*\))?\s*\]", line):
-                for j in range(idx + 1, min(len(clean_lines), idx + 6)):
-                    m_fn = re.search(r"\b(?:async\s+)?fn\s+([a-zA-Z0-9_]+)\s*\(", clean_lines[j])
-                    if m_fn:
-                        test_fn_locs.setdefault(m_fn.group(1), []).append((rel, j + 1))
-                        break
+        if "test" in raw_text and "#[" in raw_text:
+            _is_touched_rs = diff_scoped and rel in _diff_files
+            for idx, line in enumerate(clean_lines):
+                if "test" in line and "#[" in line and _test_attr_re.search(line):
+                    for j in range(idx + 1, min(len(clean_lines), idx + 6)):
+                        m_fn = _test_fn_re.search(clean_lines[j])
+                        if m_fn:
+                            _tn = m_fn.group(1)
+                            test_fn_locs.setdefault(_tn, []).append((rel, j + 1))
+                            if _is_touched_rs:
+                                _touched_test_names.add(_tn)
+                            break
 
         if not is_test:
-            for idx, raw_line in enumerate(raw_lines):
-                if tmask[idx]:
-                    continue
-                no_comment = strip_line_comment(raw_line)
-                if re.search(r"\.args?\(", no_comment):
-                    win = " ".join(strip_line_comment(l) for l in raw_lines[idx : min(len(raw_lines), idx + 4)])
-                    tail = win.split(".arg", 1)[1].split(";", 1)[0]
-                    if re.search(r'"[^"]*(?:Authorization:|Bearer\s)', tail):
-                        hygiene_errors.append(f"{rel}:{idx + 1}: secret/Authorization passed in subprocess argv")
-                if placeholder_re.search(raw_line):
-                    hygiene_errors.append(f"{rel}:{idx + 1}: banned placeholder (`unimplemented!`/`todo!`/stub) in production src/")
+            _has_arg = ".arg" in raw_text
+            _has_ph = any(k in raw_text for k in ("unimplemented!", "todo!", "TODO(placeholder)", "FIXME(stub)"))
+            if _has_arg or _has_ph:
+                for idx, raw_line in enumerate(raw_lines):
+                    if tmask[idx]:
+                        continue
+                    if _has_arg and ".arg" in raw_line:
+                        no_comment = strip_line_comment(raw_line)
+                        if _arg_call_re.search(no_comment):
+                            win = " ".join(strip_line_comment(l) for l in raw_lines[idx : min(len(raw_lines), idx + 4)])
+                            tail = win.split(".arg", 1)[1].split(";", 1)[0]
+                            if _arg_secret_re.search(tail):
+                                hygiene_errors.append(f"{rel}:{idx + 1}: secret/Authorization passed in subprocess argv")
+                    if _has_ph and placeholder_re.search(raw_line):
+                        hygiene_errors.append(f"{rel}:{idx + 1}: banned placeholder (`unimplemented!`/`todo!`/stub) in production src/")
 
-            for idx, line in enumerate(clean_lines):
-                if tmask[idx]:
-                    continue
-                if re.search(r"#!?\[\s*allow\(\s*dead_code\s*\)\s*\]", line):
-                    hygiene_errors.append(f"{rel}:{idx + 1}: allow(dead_code) in production src/")
-                m_clippy = re.search(r"#\[\s*allow\(\s*clippy::([a-zA-Z0-9_]+)\s*\)\s*\]", line)
-                if m_clippy:
-                    add_finding("hygiene-clippy-allow", f"{rel}:{idx + 1}", f"forbidden `#[allow(clippy::{m_clippy.group(1)})]` in src/")
+            if "allow(" in raw_text:
+                for idx, line in enumerate(clean_lines):
+                    if tmask[idx] or "allow(" not in line:
+                        continue
+                    if _allow_dead_re.search(line):
+                        hygiene_errors.append(f"{rel}:{idx + 1}: allow(dead_code) in production src/")
+                    m_clippy = _allow_clippy_re.search(line)
+                    if m_clippy:
+                        add_finding("hygiene-clippy-allow", f"{rel}:{idx + 1}", f"forbidden `#[allow(clippy::{m_clippy.group(1)})]` in src/")
+
+    if diff_scoped and _touched_test_names:
+        # Still catch cross-crate duplicate #[test] names introduced by touched files.
+        _dup_cand_paths: list[tuple[Path, str]] = []
+        _rg_bin = shutil.which("rg")
+        _grep_bin = shutil.which("grep")
+        _dup_dirs = [str(t) for t in oss_tops if t.is_dir()]
+        _dup_cmd = None
+        if _rg_bin and _dup_dirs:
+            _dup_cmd = [
+                _rg_bin, "-lF", "--no-ignore", "-g", "*.rs",
+                "-g", "!**/target/**", "-g", "!**/.git/**",
+                "-g", "!**/__pycache__/**", "-g", "!**/node_modules/**",
+                "-f", "-", *_dup_dirs,
+            ]
+        elif _grep_bin and _dup_dirs:
+            _dup_cmd = [
+                _grep_bin, "-rlF", "--include=*.rs",
+                "--exclude-dir=target", "--exclude-dir=.git",
+                "--exclude-dir=__pycache__", "--exclude-dir=node_modules",
+                "-f", "-", *_dup_dirs,
+            ]
+        if _dup_cmd is not None:
+            _gr = subprocess.run(
+                _dup_cmd,
+                input="\n".join(sorted(_touched_test_names)) + "\n",
+                capture_output=True,
+                text=True,
+            )
+            if _gr.returncode in (0, 1):
+                for _gline in sorted(_gr.stdout.splitlines()):
+                    if not _gline:
+                        continue
+                    _gp = Path(_gline)
+                    _grel = _gp.relative_to(root).as_posix()
+                    if _grel not in _cached_rs_rels:
+                        _dup_cand_paths.append((_gp, _grel))
+            else:
+                _dup_cand_paths = [(p, r) for p, r in walk_files(oss_tops, (".rs",)) if r not in _cached_rs_rels]
+        else:
+            _dup_cand_paths = [(p, r) for p, r in walk_files(oss_tops, (".rs",)) if r not in _cached_rs_rels]
+        for _dp_rs, _drel in _dup_cand_paths:
+            _draw = _dp_rs.read_text(encoding="utf-8", errors="ignore")
+            if "#[" not in _draw or "test" not in _draw or not any(n in _draw for n in _touched_test_names):
+                continue
+            _dcl = strip_rust_literals_and_comments(_draw).splitlines()
+            for idx, line in enumerate(_dcl):
+                if "test" in line and "#[" in line and _test_attr_re.search(line):
+                    for j in range(idx + 1, min(len(_dcl), idx + 6)):
+                        m_fn = _test_fn_re.search(_dcl[j])
+                        if m_fn:
+                            _tn = m_fn.group(1)
+                            if _tn in _touched_test_names:
+                                test_fn_locs.setdefault(_tn, []).append((_drel, j + 1))
+                            break
 
     for tname, locs in sorted(test_fn_locs.items()):
         distinct = sorted({f for f, _ in locs})
@@ -1258,19 +1722,36 @@ if not ui_only:
 
     # 5b (G2-OSS): 0-byte doc files, stray *.orig/*.rej artifacts, & bare mkdtemp()/hardcoded /tmp in OSS tests.
     oss_hygiene_skip = {"goo" + "gle", ".git", ".jj", ".ci" + "tc", "target", "node_modules", "__pycache__"}
-    for dp, dns, fns in os.walk(root):
-        dns[:] = sorted(d for d in dns if d not in oss_hygiene_skip)
-        for fn in sorted(fns):
-            p = Path(dp) / fn
+    if diff_scoped:
+        for rel in sorted(_diff_files):
+            if any(seg in oss_hygiene_skip for seg in rel.split("/")[:-1]):
+                continue
+            p = root / rel
             if not p.is_file() or p.is_symlink():
                 continue
-            rel = p.relative_to(root).as_posix()
+            fn = p.name
             low = fn.lower()
             if low.endswith((".orig", ".rej")):
                 hygiene_errors.append(f"{rel}: stray merge/patch artifact (`{p.suffix}`)")
                 continue
-            if p.stat().st_size == 0 and fn not in (".gitkeep", "__init__.py"):
-                if p.suffix.lower() in (".md", ".markdown", ".rst", ".txt"):
+            if p.suffix.lower() in (".md", ".markdown", ".rst", ".txt") and fn not in (".gitkeep", "__init__.py") and p.stat().st_size == 0:
+                hygiene_errors.append(f"{rel}: 0-byte doc file (truncated or empty)")
+    else:
+        for dp, dns, fns in os.walk(root):
+            dns[:] = sorted(d for d in dns if d not in oss_hygiene_skip)
+            for fn in sorted(fns):
+                low = fn.lower()
+                is_stray = low.endswith((".orig", ".rej"))
+                is_doc = low.endswith((".md", ".markdown", ".rst", ".txt")) and fn not in (".gitkeep", "__init__.py")
+                if not is_stray and not is_doc:
+                    continue
+                p = Path(dp) / fn
+                if not p.is_file() or p.is_symlink():
+                    continue
+                rel = p.relative_to(root).as_posix()
+                if is_stray:
+                    hygiene_errors.append(f"{rel}: stray merge/patch artifact (`{p.suffix}`)")
+                elif p.stat().st_size == 0:
                     hygiene_errors.append(f"{rel}: 0-byte doc file (truncated or empty)")
 
     py_mkdtemp_re = re.compile(r"\btempfile\.mkdtemp\s*\(([^)]*)\)")
@@ -1304,11 +1785,15 @@ if not ui_only:
 
 
     for rel, raw_lines, clean_lines, tmask, is_test in rust_cache:
+        if not any("mkdtemp" in l or "/tmp" in l for l in raw_lines):
+            continue
         bare_mkdtemp_lines: list[int] = []
         file_sets_py_tempdir = any("tempfile.tempdir" in l and any(t in l for t in tmp_env_tokens) for l in raw_lines)
         has_ignore = any("ignore" in l for l in clean_lines)
         imask = ignore_fn_line_mask(clean_lines) if has_ignore else None
         for idx, raw_line in enumerate(raw_lines):
+            if "mkdtemp" not in raw_line and "/tmp" not in raw_line:
+                continue
             in_test_ctx = is_test or tmask[idx]
             if not in_test_ctx or (imask is not None and imask[idx]):
                 continue
@@ -1456,7 +1941,7 @@ if not ui_only:
         "open_sqlite_in_memory", "compact_sqlite_store", "temp_sqlite",
         "impromptu_tape", "impromptu_telemetry", "impromptu_workbench", "impromptu_workspace",
     )
-    if (imp_dir / "src").is_dir():
+    if (imp_dir / "src").is_dir() and not diff_scoped:
         for rs in sorted((imp_dir / "src").rglob("*.rs")):
             rel = rs.relative_to(root).as_posix()
             if rel == "imp/src/builtins.rs":
@@ -1472,7 +1957,7 @@ if not ui_only:
         if (root / retired_imp).exists():
             add_finding("boundary-imp-swarm", retired_imp, f"{retired_imp} belongs in plugins/swarm/ and must not exist in imp/")
     imp_src_dir = root / "imp/src"
-    if imp_src_dir.is_dir():
+    if imp_src_dir.is_dir() and not diff_scoped:
         for rs in sorted(imp_src_dir.rglob("*.rs")):
             rel_imp = rs.relative_to(root).as_posix()
             txt_imp = strip_rust_literals_and_comments(rs.read_text(encoding="utf-8"))
@@ -1488,7 +1973,7 @@ if not ui_only:
         if re.search(r"\brusqlite\b", sctxt):
             add_finding("boundary-swarm-store-free", "plugins/swarm/Cargo.toml", "plugins/swarm must not depend on `rusqlite`")
     ssdir = root / "plugins/swarm/src"
-    if ssdir.is_dir():
+    if ssdir.is_dir() and _diff_touches_prefix("plugins/swarm/src/"):
         for rs in sorted(ssdir.rglob("*.rs")):
             clean = strip_rust_literals_and_comments(rs.read_text(encoding="utf-8"))
             if (m := re.search(r"\bpub\s+(?:struct|enum|trait|type)\s+([A-Za-z0-9_]*(?:Plugin|Guard|Trigger|Rule|RulePack))\b", clean)):
@@ -1567,8 +2052,13 @@ if not ui_only:
     for pdir in plugins_dir.iterdir() if plugins_dir.is_dir() else ():
         if not pdir.is_dir() or pdir.name == "models" or not (pdir / "src").is_dir():
             continue
+        if diff_scoped and not _diff_touches_prefix(f"plugins/{pdir.name}/src/"):
+            continue
         for rs in sorted((pdir / "src").rglob("*.rs")):
-            clean_rs = strip_rust_literals_and_comments(rs.read_text(encoding="utf-8", errors="ignore"))
+            raw_rs = rs.read_text(encoding="utf-8", errors="ignore")
+            if "impromptu_models" not in raw_rs:
+                continue
+            clean_rs = strip_rust_literals_and_comments(raw_rs)
             if "impromptu_models" in clean_rs and (mb := models_internal_re.search(clean_rs)):
                 add_finding(
                     "boundary-models-wire-only",
@@ -1696,7 +2186,7 @@ if not ui_only:
                 add_finding("boundary-oss-downstream", _orel, f"OSS crate must not depend on downstream stack crate(s) {_bad_sdeps}")
             if _stack_path_re.search(_otxt):
                 add_finding("boundary-oss-downstream", _orel, "OSS Cargo.toml must not reference a downstream stack path")
-        for _otop in (core_dir, imp_dir, plugins_dir, ui_dir, eval_dir, mobile_dir, push_relay_dir):
+        for _otop in _scoped_tops((core_dir, imp_dir, plugins_dir, ui_dir, eval_dir, mobile_dir, push_relay_dir)):
             if not _otop.is_dir():
                 continue
             for _obf in sorted(_otop.rglob("BUILD")):
@@ -1705,7 +2195,7 @@ if not ui_only:
                 _obtxt = _obf.read_text(encoding="utf-8", errors="ignore")
                 if any(sn in _obtxt for sn in _stack_names) and _stack_build_re.search(_obtxt):
                     add_finding("boundary-oss-downstream", _obf.relative_to(root).as_posix(), "OSS BUILD must not depend on a downstream stack target")
-        for _orp, _orrel in walk_files((core_dir, imp_dir, plugins_dir, ui_dir, eval_dir, push_relay_dir), (".rs",)):
+        for _orp, _orrel in walk_files(_scoped_tops((core_dir, imp_dir, plugins_dir, ui_dir, eval_dir, push_relay_dir)), (".rs",)):
             _ortxt = _orp.read_text(encoding="utf-8", errors="ignore")
             if not any(sn in _ortxt or sn.replace("-", "_") in _ortxt for sn in _stack_names):
                 continue
@@ -1768,6 +2258,31 @@ if not ui_only:
             if rel_rs == "imp/src/lib.rs" and (m := agent_hook_re.search(line)):
                 add_finding("agent-composition", f"{rel_rs}:{lineno}", f"inline Context hook `.{m.group(1)}(` in {rel_rs}")
 
+# Shared constants/lists referenced by both #10 (UI) and #11-#14 (kept outside
+# `@doctor-section:ui-*` markers so DOCTOR_RUN_UI=0 skips UI checks cleanly).
+plugin_ui_dirs = sorted(p for p in plugins_dir.glob("*/ui") if p.is_dir()) if (run_ui and plugins_dir.is_dir()) else []
+_mobile_guard_tops = (core_dir, imp_dir, plugins_dir, ui_dir)
+_mobile_guard_fe_files: list[tuple[Path, str]] = []
+FORBIDDEN_NPM_FILES = frozenset({
+    "package.json",
+    "package-lock.json",
+    "npm-shrinkwrap.json",
+    "pnpm-lock.yaml",
+    "pnpm-workspace.yaml",
+    "yarn.lock",
+    "bun.lock",
+    "bun.lockb",
+})
+_npm_reported: set[str] = set()
+CORE_MODULE_BUDGET_GZ = 12 * 1024
+CORE_MAIN_THREAD_BUDGET_GZ = 114 * 1024
+CORE_TOTAL_BUDGET_GZ = 118 * 1024
+_scoped_stack_dirs = [
+    _sd for _sd in _discover_stack_dirs(root)
+    if _diff_touches_prefix(f"{_sd.name}/")
+]
+
+# @doctor-section:ui-begin
 # 10. Frontend TypeScript-only, @imp/* SDK DAG, supply-chain & feature-map sync (#10a-#10g)
 # Start read-only gen_cem.ts --check and scroll_contract.test.ts early so Node
 # overlaps #10-#14 Python scans; #10h still owns invalid-NODE_BIN findings,
@@ -1832,7 +2347,6 @@ for fe_root in fe_roots:
         if rel == "ui/tools/build_ui.mjs":
             continue
         _fe_js_entries.append((js_file, rel))
-_mobile_guard_tops = (core_dir, imp_dir, plugins_dir, ui_dir)
 _mobile_guard_fe_files = [
     (_mp, _mrel)
     for _mp, _mrel in walk_files(_mobile_guard_tops, (".ts", ".tsx", ".js", ".mjs", ".cjs", ".css"))
@@ -1871,7 +2385,6 @@ if build_fe.is_file() and (root / "tsconfig.json").is_file() and not skip_build_
             add_finding("frontend-esm", "tsconfig.json", lines[-1] if lines else "build_frontend.sh --check failed")
 
 # 10a: zero `: any`, zero `window.__IMP_` or `window.IMP_*`/`window.TMUX_*` in pure core/components/theme and plugins/*/ui
-plugin_ui_dirs = sorted(p for p in plugins_dir.glob("*/ui") if p.is_dir()) if plugins_dir.is_dir() else []
 _fe_ts_by_rel: dict[str, list[Path]] = {
     sub: sorted((root / sub).rglob("*.ts"))
     for sub in ("ui/core", "ui/components", "ui/theme", "mobile/src")
@@ -1986,6 +2499,8 @@ for ts_file, rel in _plugin_ui_ts_prod:
             if "plugins/" in spec or (spec.startswith("..") and "/ui/" in spec):
                 add_finding("frontend-dag", f"{rel}:{lineno}", f"plugin UI must not cross-import another plugin (`{spec}`)")
 
+# @doctor-section:ui-end
+
 # 10b-mobile: mobile/ sits outside the Cargo workspace; core/, imp/, plugins/, and ui/ must never import from it.
 _MOBILE_JS_IMPORT_RE = re.compile(
     r"""(?:from\s+|import\s+|import\s*\(\s*|require\s*\(\s*|@import\s+(?:url\(\s*)?)['"]([^'"]+)['"]"""
@@ -2013,7 +2528,7 @@ for _mp, _mrel in _mobile_guard_fe_files:
             if _MOBILE_SPEC_RE.search(_mspec):
                 add_finding("mobile-boundary", f"{_mrel}:{_mln}", f"core/imp/plugins/ui must not import from mobile/ (`{_mspec}`)")
 if not ui_only:
-    for _mp, _mrel in walk_files(_mobile_guard_tops, (".rs", ".toml")):
+    for _mp, _mrel in walk_files(_scoped_tops(_mobile_guard_tops), (".rs", ".toml")):
         _mtxt = _mp.read_text(encoding="utf-8", errors="ignore")
         if "mobile" not in _mtxt:
             continue
@@ -2022,7 +2537,7 @@ if not ui_only:
             _mcode = strip_line_comment(_mline) if _mrel.endswith(".rs") else _mline.split("#", 1)[0]
             if _mrx.search(_mcode):
                 add_finding("mobile-boundary", f"{_mrel}:{_mln}", "core/imp/plugins/ui must not import or depend on mobile/")
-    for _mtop in _mobile_guard_tops:
+    for _mtop in _scoped_tops(_mobile_guard_tops):
         if not _mtop.is_dir():
             continue
         for _mbf in sorted(_mtop.rglob("BUILD")):
@@ -2074,7 +2589,7 @@ for _mp, _mrel in _mobile_guard_fe_files:
             if _PUSH_RELAY_SPEC_RE.search(_mspec):
                 add_finding("push-relay-boundary", f"{_mrel}:{_mln}", f"core/imp/plugins/ui must not import from push-relay/ (`{_mspec}`)")
 if not ui_only:
-    for _mp, _mrel in walk_files(_mobile_guard_tops, (".rs", ".toml")):
+    for _mp, _mrel in walk_files(_scoped_tops(_mobile_guard_tops), (".rs", ".toml")):
         _mtxt = _mp.read_text(encoding="utf-8", errors="ignore")
         if "push-relay" not in _mtxt and "push_relay" not in _mtxt:
             continue
@@ -2083,7 +2598,7 @@ if not ui_only:
             _mcode = strip_line_comment(_mline) if _mrel.endswith(".rs") else _mline.split("#", 1)[0]
             if _mrx.search(_mcode):
                 add_finding("push-relay-boundary", f"{_mrel}:{_mln}", "core/imp/plugins/ui must not import or depend on push-relay/")
-    for _mtop in _mobile_guard_tops:
+    for _mtop in _scoped_tops(_mobile_guard_tops):
         if not _mtop.is_dir():
             continue
         for _mbf in sorted(_mtop.rglob("BUILD")):
@@ -2175,6 +2690,7 @@ if not ui_only:
                 if _PUSH_RELAY_REV_RS_RE.search(strip_line_comment(_pline)):
                     add_finding("push-relay-boundary", f"{_pr_rel}:{_pln}", "push-relay/ must not include files from core/imp/plugins/ui/eval/mobile")
 
+# @doctor-section:ui-begin
 # 10d: token-and-primitive-purity (zero rogue tablists, zero !important, zero raw #hex in ESM slices + plugins/*/ui + mobile/src)
 TABLIST_ALLOW_FILES = frozenset({"ui/components/tabs.ts"})
 # Also forbid raw native <select>/<option>/<optgroup> outside ui/components/select.ts.
@@ -3890,17 +4406,6 @@ else:
             add_finding("feature-map-sync", "plugins/flywheel/skills/flywheel/references/ui-feature-map.md", f"stale cited path `{cited}` does not exist on disk")
 
 # 10g: bundle-and-supply-chain (zero external CDN script/style imports; sealed <imp-frame> CSP; retired /widget_frame guard; bundle size budget; zero npm deps)
-FORBIDDEN_NPM_FILES = frozenset({
-    "package.json",
-    "package-lock.json",
-    "npm-shrinkwrap.json",
-    "pnpm-lock.yaml",
-    "pnpm-workspace.yaml",
-    "yarn.lock",
-    "bun.lock",
-    "bun.lockb",
-})
-_npm_reported: set[str] = set()
 for _npm_root_name in sorted(FORBIDDEN_NPM_FILES):
     if (root / _npm_root_name).exists():
         _npm_reported.add(_npm_root_name)
@@ -3980,9 +4485,6 @@ if core_src_dir.is_dir():
 #   - per-module ui/core/dist/**/*.js      <= 12 KiB (12 * 1024 B) stripped-gz (incl. state.js)
 #   - main-thread 27-module @imp/core      <= 114 KiB (114 * 1024 B) joint stripped-gz (excl. off-main-thread host/sse_worker.js)
 #   - cumulative 28-module @imp/core       <= 118 KiB (118 * 1024 B) joint stripped-gz (incl. lazy & host/sse_worker.js)
-CORE_MODULE_BUDGET_GZ = 12 * 1024
-CORE_MAIN_THREAD_BUDGET_GZ = 114 * 1024
-CORE_TOTAL_BUDGET_GZ = 118 * 1024
 OFF_MAIN_THREAD_CORE_REL = frozenset({"host/sse_worker.js"})
 v2_core_stripped: list[bytes] = []
 v2_core_main_stripped: list[bytes] = []
@@ -4146,6 +4648,8 @@ if packed_manifest.is_file():
 elif has_v2_theme:
     add_finding("bundle-and-supply-chain", "ui/dist/asset_manifest.json", "missing ui/dist/asset_manifest.json (run ui/scripts/build_frontend.sh)")
 
+# @doctor-section:ui-end
+
 # Shift-left plugin EMBEDDED_UI_ASSETS completeness: every plugin declaring
 # `EMBEDDED_UI_ASSETS` in `plugins/<p>/src/lib.rs` (e.g. models, speech2text, swarm,
 # workbench) must embed every `plugins/<p>/ui/dist/*.{js,css}` file AND every relative
@@ -4225,6 +4729,8 @@ if plugins_dir.is_dir():
     for plib in sorted(plugins_dir.glob("*/src/lib.rs")):
         pdir = plib.parent.parent
         rel_lib = plib.relative_to(root).as_posix()
+        if diff_scoped and not run_ui and rel_lib not in _diff_files:
+            continue
         lib_txt = plib.read_text(encoding="utf-8", errors="ignore")
         if "EMBEDDED_UI_ASSETS" not in lib_txt:
             continue
@@ -4295,6 +4801,7 @@ if plugins_dir.is_dir():
                         f"embedded JS `{key}` imports `{spec}` (`{resolved}`), which is missing from EMBEDDED_UI_ASSETS",
                     )
 
+# @doctor-section:ui-begin
 frame_rs = ui_dir / "src" / "frame.rs"
 if frame_rs.is_file():
     ftxt = frame_rs.read_text(encoding="utf-8", errors="ignore")
@@ -4317,6 +4824,7 @@ if frame_rs.is_file():
         )
 
 # Retired `/widget_frame` route & legacy `window.IMP_WIDGET` guard (specs/blocks.md §9.1(2)-(3)).
+# @doctor-section:ui-end
 # Scans `ui/src/` and `plugins/` only: fail-closed deny-lists in `ui/core/sw.ts` and `mobile/`
 # stay intact for older servers, and protected `imp/` awaits its separate owner-approved §9.1(5) change.
 _RETIRED_WIDGET_FRAME_RE = re.compile(
@@ -4335,22 +4843,34 @@ _RETIRED_WIDGET_FRAME_ALLOW: dict[str, frozenset[str]] = {
     "ui/src/surface_verify_test.rs": frozenset({"window.IMP_WIDGET"}),
 }
 _wf_candidates: list[tuple[str, str]] = []
-for _wf_root, _wf_prefix in ((ui_dir / "src", "ui/src"), (plugins_dir, "plugins")):
-    if not _wf_root.is_dir():
-        continue
-    _wf_stack = [(str(_wf_root), _wf_prefix)]
-    while _wf_stack:
-        _wf_dp, _wf_drel = _wf_stack.pop()
-        with os.scandir(_wf_dp) as _wf_it:
-            for _wf_ent in _wf_it:
-                _wf_nm = _wf_ent.name
-                if _wf_ent.is_dir(follow_symlinks=False):
-                    if _wf_nm not in _RETIRED_WIDGET_FRAME_SKIP_DIRS:
-                        _wf_stack.append((_wf_ent.path, f"{_wf_drel}/{_wf_nm}"))
-                elif _wf_ent.is_file(follow_symlinks=False):
-                    _wf_ext = os.path.splitext(_wf_nm)[1]
-                    if _wf_ext in _RETIRED_WIDGET_FRAME_EXTS:
-                        _wf_candidates.append((f"{_wf_drel}/{_wf_nm}", _wf_ent.path))
+if diff_scoped:
+    for _wf_rel in sorted(_diff_files):
+        if not _wf_rel.startswith(("ui/src/", "plugins/")):
+            continue
+        if any(seg in _RETIRED_WIDGET_FRAME_SKIP_DIRS for seg in _wf_rel.split("/")[:-1]):
+            continue
+        if os.path.splitext(_wf_rel)[1] not in _RETIRED_WIDGET_FRAME_EXTS:
+            continue
+        _wf_p = root / _wf_rel
+        if _wf_p.is_file() and not _wf_p.is_symlink():
+            _wf_candidates.append((_wf_rel, str(_wf_p)))
+else:
+    for _wf_root, _wf_prefix in ((ui_dir / "src", "ui/src"), (plugins_dir, "plugins")):
+        if not _wf_root.is_dir():
+            continue
+        _wf_stack = [(str(_wf_root), _wf_prefix)]
+        while _wf_stack:
+            _wf_dp, _wf_drel = _wf_stack.pop()
+            with os.scandir(_wf_dp) as _wf_it:
+                for _wf_ent in _wf_it:
+                    _wf_nm = _wf_ent.name
+                    if _wf_ent.is_dir(follow_symlinks=False):
+                        if _wf_nm not in _RETIRED_WIDGET_FRAME_SKIP_DIRS:
+                            _wf_stack.append((_wf_ent.path, f"{_wf_drel}/{_wf_nm}"))
+                    elif _wf_ent.is_file(follow_symlinks=False):
+                        _wf_ext = os.path.splitext(_wf_nm)[1]
+                        if _wf_ext in _RETIRED_WIDGET_FRAME_EXTS:
+                            _wf_candidates.append((f"{_wf_drel}/{_wf_nm}", _wf_ent.path))
 _wf_candidates.sort()
 def _scan_retired_widget_frame(item: tuple[str, str]) -> list[tuple[str, str]]:
     _rel, _path = item
@@ -4390,6 +4910,7 @@ for _wf_file_hits in _wf_results:
             f"retired `{_wf_tok}` is forbidden; use `<imp-frame>` (`POST /api/frame` -> `/api/frame/{{cap}}`) and `window.impFrame` (specs/blocks.md §9.1)",
         )
 
+# @doctor-section:ui-begin
 # 10g-bis: workbench-page-isolation (plugin-owned [[ui.pages]] manifests & zero sibling coupling in plugins/workbench).
 _WB_PAGE_ID_RE = re.compile(r"[a-z][a-z0-9_-]{0,31}")
 _WB_ICON_RE = re.compile(r"[a-z][a-z0-9-]{0,31}")
@@ -6874,6 +7395,8 @@ if ui_dir.is_dir():
                             f"status dot `.imp-dot.{st}` has no CSS rule in ui/**/*.css or inline widget styles",
                         )
 
+# @doctor-section:ui-end
+
 if not ui_only:
     # 11. Harness structural invariants (#11a-#11k)
     # 11a: boundary-imp-no-ui (core/, plugins/*, and the `impromptu` lib must not depend on impromptu_ui;
@@ -6902,6 +7425,8 @@ if not ui_only:
     vendor_url_re = re.compile(r'https://(?:generativelanguage\.googleapis\.com|api\.openai\.com|api\.anthropic\.com)')
     VENDOR_URL_ALLOWLIST = frozenset({"plugins/models/src/gemini/contract.rs"})
     for src_top_rel in ("core/src", "imp/src", "plugins/models/src", "plugins/store/src", "plugins/swarm/src", "ui/src"):
+        if diff_scoped and not _diff_touches_prefix(f"{src_top_rel}/"):
+            continue
         sdir = root / src_top_rel
         if not sdir.is_dir():
             continue
@@ -6910,6 +7435,8 @@ if not ui_only:
             if rel in VENDOR_URL_ALLOWLIST:
                 continue
             clean_raw = rs.read_text(encoding="utf-8", errors="ignore")
+            if "https://" not in clean_raw:
+                continue
             lines = clean_raw.splitlines()
             tmask = cfg_test_line_mask(strip_rust_literals_and_comments(clean_raw).splitlines())
             for idx, raw_line in enumerate(lines):
@@ -6919,7 +7446,7 @@ if not ui_only:
                 m_url = vendor_url_re.search(code_part)
                 if m_url:
                     add_finding("boundary-provider-neutral", f"{rel}:{idx + 1}", f"hardcoded model-vendor URL `{m_url.group(0)}` forbidden in OSS core/host/models/store/ui")
-    for ui_sub in ("widgets", "core", "components", "sdk", "features"):
+    for ui_sub in (("widgets", "core", "components", "sdk", "features") if run_ui else ()):
         ui_sub_dir = ui_dir / ui_sub
         if not ui_sub_dir.is_dir():
             continue
@@ -6948,12 +7475,30 @@ if not ui_only:
     ] + [
         (f"plugins/{p.name}", p / "src") for p in self_plugins if (p / "src").is_dir()
     ]
-    for cname, cdir in crate_scan_dirs:
-        if not cdir.is_dir():
-            continue
-        for rs in cdir.rglob("*.rs"):
+    _imp_env_re = re.compile(r'"(IMP_[A-Z0-9_]+)"')
+    _need_full_env_scan = not diff_scoped
+    if diff_scoped and run_rust:
+        for _ep, _erel in _scoped_walk_files((core_dir, imp_dir, ui_dir, plugins_dir), (".rs",)):
+            if "/src/" not in _erel:
+                continue
+            _etxt = _ep.read_text(encoding="utf-8", errors="ignore")
+            if "IMP_" in _etxt and any(ev not in BASELINE_CROSS_CRATE_IMP_ENV for ev in _imp_env_re.findall(_etxt)):
+                _need_full_env_scan = True
+                break
+    if _need_full_env_scan:
+        _env_rs_entries = [
+            (cname, rs)
+            for cname, cdir in crate_scan_dirs
+            if cdir.is_dir()
+            for rs in cdir.rglob("*.rs")
+        ]
+        if diff_scoped:
+            _prefetch_bytes([rs for _, rs in _env_rs_entries])
+        for cname, rs in _env_rs_entries:
             txt = rs.read_text(encoding="utf-8", errors="ignore")
-            for ev in re.findall(r'"(IMP_[A-Z0-9_]+)"', txt):
+            if "IMP_" not in txt:
+                continue
+            for ev in _imp_env_re.findall(txt):
                 env_var_crates.setdefault(ev, set()).add(cname)
     for ev, cset in sorted(env_var_crates.items()):
         if len(cset) >= 2 and ev not in BASELINE_CROSS_CRATE_IMP_ENV:
@@ -7124,7 +7669,12 @@ if not ui_only:
                 if isinstance(body, str) and len(body.strip()) >= 40:
                     _ob_copy_snippets.append((rel_pt, body.strip()))
     if _ob_copy_snippets or _ob_console_urls:
-        for p, rel in walk_files(oss_tops, (".rs", ".ts", ".tsx", ".js", ".mjs", ".html")):
+        _ob_walk = (
+            walk_files
+            if (not diff_scoped or any(f.endswith("/plugin.toml") for f in _diff_files))
+            else _scoped_walk_files
+        )
+        for p, rel in _ob_walk(oss_tops, (".rs", ".ts", ".tsx", ".js", ".mjs", ".html")):
             parts = rel.split("/")
             if any(seg in ("tests", "test", "dist", "node_modules", "target") for seg in parts):
                 continue
@@ -7352,7 +7902,12 @@ if not ui_only:
         store_dir / "src" / "conformance.rs",
         store_dir / "verifiers" / "contract_matrix.toml",
     )
-    if any(p.is_file() for p in _sc_triggers):
+    _run_store_parity = (
+        not diff_scoped
+        or _diff_touches_prefix("plugins/store/", "plugins/postgres_store/")
+        or any(f.endswith(("/plugin.toml", "/contract_matrix.toml")) for f in _diff_files)
+    )
+    if _run_store_parity and any(p.is_file() for p in _sc_triggers):
         _SC_CAT = "store-contract-parity"
         _SC_MATRIX_REL = "plugins/store/verifiers/contract_matrix.toml"
         _SC_REQUIRED_BACKENDS = frozenset({
@@ -7986,6 +8541,7 @@ if not ui_only:
                     if not cand.exists():
                         add_finding("docs-skill-paths", f"{rel_md}:{lineno}", f"cited path `{tok}` does not exist on disk")
 
+# @doctor-section:ui-begin
 # 11i: ui-skills-inventory-sync (shipped ui/skills/ + ui-feature-map.md stay in lockstep with components & api_skills.rs)
 feature_map_md = root / "plugins" / "flywheel" / "skills" / "flywheel" / "references" / "ui-feature-map.md"
 create_layout_md = root / "ui" / "skills" / "create-layout" / "SKILL.md"
@@ -8105,6 +8661,8 @@ if _skills_readme.is_file():
             if f"`{_sk}`" not in _sk_rm_txt:
                 add_finding("ui-skills-inventory-sync", "skills/README.md", f"missing bundled UI skill `{_sk}`")
 
+# @doctor-section:ui-end
+
 if not ui_only:
     # 11j: agents-md-sync (concise OSS-pure AGENTS.md synced with unified flywheel skill primitives & protected roots)
     agents_md = root / "AGENTS.md"
@@ -8171,7 +8729,7 @@ if not ui_only:
     # 11j-2 (R7): skill-agent-budgets (deterministic SKILL.md / AGENT.md frontmatter & line/byte caps,
     # single source of truth parsed from eval/src/skill_suite.rs; matches `eval check-skill-budgets`).
     skill_suite_rs = root / "eval" / "src" / "skill_suite.rs"
-    if skill_suite_rs.is_file():
+    if run_docs and skill_suite_rs.is_file():
         ss_txt = skill_suite_rs.read_text(encoding="utf-8", errors="ignore")
         budget_consts: dict[str, int] = {}
         for cname in (
@@ -8360,6 +8918,8 @@ if not ui_only:
     if spec_targets:
         for spec_md in spec_targets:
             rel_spec = spec_md.relative_to(root).as_posix()
+            if diff_scoped and rel_spec not in _diff_files:
+                continue
             for lineno, line in enumerate(spec_md.read_text(encoding="utf-8", errors="ignore").splitlines(), 1):
                 m_sl = spec_leak_re.search(line)
                 if m_sl:
@@ -8766,6 +9326,8 @@ if not ui_only:
         )
 
     for _p, _rel in _oss_scan_files:
+        if diff_scoped and not diff_has_deleted and _rel not in _diff_files:
+            continue
         if _rel in _VERIFIER_SELF_SKIP or _rel.startswith(("eval/tasks/", "eval/suites/")):
             continue
         _is_test = _is_oss_test_path(_rel)
@@ -9494,7 +10056,7 @@ if not ui_only:
     # Zone A token hygiene, native LaunchBackground wiring, or shared UI release triggers drift
     # from canonical ui/theme/{theme.ts,tokens.css,themes/*.css} and ui/src/logo.rs.
     _sync_theme_py = root / "mobile" / "scripts" / "sync_theme.py"
-    if _sync_theme_py.is_file():
+    if run_mobile and _sync_theme_py.is_file():
         import importlib.util as _ilu
         _st_spec = _ilu.spec_from_file_location("_imp_sync_theme", _sync_theme_py)
         if _st_spec is not None and _st_spec.loader is not None:
@@ -9510,7 +10072,7 @@ if not ui_only:
     # non-tier, non-null `culprit_class` and `failed_targets` so unrelated failures never
     # collapse onto a bare BatchTier fingerprint (e.g. `binary`).
     _fw_src_dir = root / "plugins" / "flywheel" / "src"
-    if _fw_src_dir.is_dir():
+    if _fw_src_dir.is_dir() and _diff_touches_prefix("plugins/flywheel/src/"):
         _fw_trace_re = re.compile(
             r"\bEVENT_TRACE_(?:FLYWHEEL_)?PROMOTE_TRAIN\b|trace\.flywheel_promote_train"
         )
@@ -9675,7 +10237,9 @@ def _skip_angles(text: str, start: int, end: int) -> int:
     return -1
 
 
-if _has_ui_router and _probe_vcs_specs:
+if _has_ui_router and _probe_vcs_specs and (
+    not diff_scoped or _diff_touches_prefix("ui/src/", *(f"{_ps}/" for _ps in _probe_vcs_specs))
+):
     _PROBE_PATH_RE = re.compile(
         r"^/(?:healthz|readyz|api/[A-Za-z0-9_./{}-]+|\.well-known/[A-Za-z0-9_./{}-]+)$"
     )
@@ -10213,7 +10777,7 @@ if _has_ui_router and _probe_vcs_specs:
 #       downgrading to `required_approvals: 0` as a non-human caller after an earlier put with
 #       omitted or positive quorum.
 _rg_src_path = root / "plugins" / "swarm" / "src" / "review_gate.rs"
-if not ui_only and _rg_src_path.is_file():
+if not ui_only and run_rust and _rg_src_path.is_file():
     _RG_CAT = "review-gate-quorum-compat"
     _RG_CONST_RE = re.compile(
         r"\bpub\s+const\s+DEFAULT_REQUIRED_APPROVALS\s*:\s*(?:u\d+|usize)\s*=\s*([0-9][0-9_]*)\s*;"
@@ -11636,7 +12200,7 @@ if not ui_only and _rg_src_path.is_file():
             ):
                 add_finding(_RG_CAT, _rg_loc, _rg_msg)
 
-        for _rg_sdir in _discover_stack_dirs(root):
+        for _rg_sdir in _scoped_stack_dirs:
             _rg_eval_tasks = f"{_rg_sdir.name}/eval/tasks"
             for _rg_dp, _rg_dns, _rg_fns in os.walk(_rg_sdir, followlinks=False):
                 _rg_dpath = Path(_rg_dp)
@@ -12729,7 +13293,7 @@ else:
             _ph_raw_join, is_test=_ph_is_test, tmask=_ph_tmask
         ):
             add_finding(_PH_CAT, f"{_ph_rel}:{_ph_ln}", _ph_msg)
-    for _ph_sdir in _discover_stack_dirs(root):
+    for _ph_sdir in _scoped_stack_dirs:
         _ph_extra.extend(
             _ph_collect_rs(_ph_sdir, skip_rel=f"{_ph_sdir.name}/eval/tasks", tests_only=True)
         )
@@ -12777,37 +13341,39 @@ else:
         scan_typed_edge_writes,
     )
 
-    _pg_tops = (
-        [ui_dir, mobile_dir] + plugin_ui_dirs
-        if ui_only
-        else [root / "core", root / "imp", root / "plugins", ui_dir, mobile_dir, push_relay_dir, root / "eval"]
-    )
+    if ui_only:
+        _pg_tops = [ui_dir, mobile_dir] + plugin_ui_dirs
+    elif diff_scoped:
+        _pg_tops = list(_scoped_rust_tops) + ([ui_dir, mobile_dir] + plugin_ui_dirs if run_ui else [])
+    else:
+        _pg_tops = [root / "core", root / "imp", root / "plugins", ui_dir, mobile_dir, push_relay_dir, root / "eval"]
     for _pg_cat, _pg_loc, _pg_msg in scan_path_encoded_files(
         root,
         _pg_tops,
-        include_rust=not ui_only,
-        include_ts=True,
+        include_rust=run_rust,
+        include_ts=run_ui,
     ):
         add_finding(_pg_cat, _pg_loc, _pg_msg)
 
     # 12b (R4): Path-encoded execution-zone & import-boundary guards across
     # ui/{theme,core,components,shell,gallery}/, plugins/*/ui/, and mobile/.
-    _zone_tops = [
-        ui_dir / "theme",
-        ui_dir / "core",
-        ui_dir / "components",
-        ui_dir / "shell",
-        ui_dir / "gallery",
-        mobile_dir / "src",
-        mobile_dir / "zone-a",
-    ] + plugin_ui_dirs
-    _zone_findings, _zone_count = scan_execution_zone_boundaries(root, _zone_tops)
-    if (root / "tsconfig.json").is_file() and (ui_dir / "core").is_dir() and _zone_count == 0:
-        add_finding("execution-zone", "ui/core", "execution-zone scanner discovered 0 TypeScript files (fail-closed)")
-    for _z_cat, _z_loc, _z_msg in _zone_findings:
-        add_finding(_z_cat, _z_loc, _z_msg)
-    for _z_cat, _z_loc, _z_msg in scan_core_zone_contracts(root):
-        add_finding(_z_cat, _z_loc, _z_msg)
+    if run_ui:
+        _zone_tops = [
+            ui_dir / "theme",
+            ui_dir / "core",
+            ui_dir / "components",
+            ui_dir / "shell",
+            ui_dir / "gallery",
+            mobile_dir / "src",
+            mobile_dir / "zone-a",
+        ] + plugin_ui_dirs
+        _zone_findings, _zone_count = scan_execution_zone_boundaries(root, _zone_tops)
+        if (root / "tsconfig.json").is_file() and (ui_dir / "core").is_dir() and _zone_count == 0:
+            add_finding("execution-zone", "ui/core", "execution-zone scanner discovered 0 TypeScript files (fail-closed)")
+        for _z_cat, _z_loc, _z_msg in _zone_findings:
+            add_finding(_z_cat, _z_loc, _z_msg)
+        for _z_cat, _z_loc, _z_msg in scan_core_zone_contracts(root):
+            add_finding(_z_cat, _z_loc, _z_msg)
 
     # 13: Coordination axiom regression gates (Axioms 1, 2 & 5):
     #   - 13a `[commit-before-ratchet]`: subtraction-only `<=` cap + frozen
@@ -12820,41 +13386,81 @@ else:
     #     versioned `agents/*/AGENT.md` role prompts (`cos` persona overlay
     #     capped separately).
     if not ui_only:
-        for _ax_cat, _ax_loc, _ax_msg in scan_commit_before_hooks(
+        _need_cb_scan = run_rust and (
+            not diff_scoped
+            or any(f.endswith("/plugin.toml") for f in _diff_files)
+            or _diff_any_touched_contains("Func")
+            or _diff_any_touched_contains("CallbackSpec")
+        )
+        if _need_cb_scan:
+            _cb_tops = (
+                list(_scoped_tops((root / "core", root / "imp", root / "plugins", ui_dir, root / "eval")))
+                if diff_scoped
+                else [root / "core", root / "imp", root / "plugins", ui_dir, root / "eval"]
+            )
+            for _ax_cat, _ax_loc, _ax_msg in scan_commit_before_hooks(root, _cb_tops):
+                add_finding(_ax_cat, _ax_loc, _ax_msg)
+        if _diff_touches_prefix("agents/"):
+            _rp_findings, _, _ = scan_role_prompt_budgets(root)
+            for _ax_cat, _ax_loc, _ax_msg in _rp_findings:
+                add_finding(_ax_cat, _ax_loc, _ax_msg)
+    _touched_reply_to = diff_scoped and _diff_any_touched_contains("reply_to", casefold=True)
+    _need_edge_rust = run_rust and (
+        not diff_scoped
+        or _touched_reply_to
+        or _diff_any_touched_contains("PutEdge")
+        or _diff_any_touched_contains("edge_put")
+    )
+    if ui_only:
+        _edge_tops = [ui_dir, root / "mobile"] + plugin_ui_dirs
+    elif diff_scoped and not _touched_reply_to:
+        _edge_tops = list(_scoped_tops((root / "plugins", ui_dir, root / "mobile"))) if _need_edge_rust else []
+        if run_ui:
+            _edge_tops.extend([ui_dir, root / "mobile"] + plugin_ui_dirs)
+    else:
+        _edge_tops = [root / "plugins", ui_dir, root / "mobile"]
+    if _edge_tops and (_need_edge_rust or run_ui):
+        for _ax_cat, _ax_loc, _ax_msg in scan_typed_edge_writes(
             root,
-            [root / "core", root / "imp", root / "plugins", ui_dir, root / "eval"],
+            _edge_tops,
+            include_rust=_need_edge_rust,
+            include_ts=run_ui,
         ):
             add_finding(_ax_cat, _ax_loc, _ax_msg)
-        _rp_findings, _, _ = scan_role_prompt_budgets(root)
-        for _ax_cat, _ax_loc, _ax_msg in _rp_findings:
+    if (
+        not diff_scoped
+        or diff_has_deleted
+        or "ui/core/idb.ts" in _diff_files
+        or _diff_any_touched_contains("TypedEdge")
+    ):
+        for _ax_cat, _ax_loc, _ax_msg in scan_ts_canonical_edge_kind_parity(
+            root,
+            check_rust_parity=not ui_only,
+        ):
             add_finding(_ax_cat, _ax_loc, _ax_msg)
-    _edge_tops = (
-        [ui_dir, root / "mobile"] + plugin_ui_dirs
-        if ui_only
-        else [root / "plugins", ui_dir, root / "mobile"]
-    )
-    for _ax_cat, _ax_loc, _ax_msg in scan_typed_edge_writes(
-        root,
-        _edge_tops,
-        include_rust=not ui_only,
-        include_ts=True,
-    ):
-        add_finding(_ax_cat, _ax_loc, _ax_msg)
-    for _ax_cat, _ax_loc, _ax_msg in scan_ts_canonical_edge_kind_parity(
-        root,
-        check_rust_parity=not ui_only,
-    ):
-        add_finding(_ax_cat, _ax_loc, _ax_msg)
 
     # 13d (R8-3): deterministic non-doc `//` comment hygiene across OSS trees.
     # Rejects bare TODO/FIXME/HACK/XXX without tracked refs, dead
     # todo//docs//host/src/ paths, and volatile `§X.Y` spec-section citations
     # while preserving `///`, `//!`, JSDoc `/** */`, string/regex literals,
     # URLs, and `// SAFETY:` comments.
-    _comment_hyg_tops = (
-        [ui_dir, mobile_dir] + plugin_ui_dirs
-        if ui_only
-        else [
+    if ui_only:
+        _comment_hyg_tops = [ui_dir, mobile_dir] + plugin_ui_dirs
+    elif diff_scoped:
+        _comment_hyg_tops = list(_scoped_rust_tops)
+        if run_ui:
+            _comment_hyg_tops.extend([ui_dir, mobile_dir] + plugin_ui_dirs)
+        for _ch_extra in ("scripts", "skills"):
+            if _diff_touches_prefix(f"{_ch_extra}/"):
+                _comment_hyg_tops.append(root / _ch_extra)
+        for _ch_rel in sorted(_diff_files):
+            _ch_parts = _ch_rel.split("/")
+            if _ch_parts[0] == "plugins" and len(_ch_parts) >= 2:
+                _ch_pdir = plugins_dir / _ch_parts[1]
+                if _ch_pdir not in _comment_hyg_tops and _ch_pdir.is_dir():
+                    _comment_hyg_tops.append(_ch_pdir)
+    else:
+        _comment_hyg_tops = [
             core_dir,
             imp_dir,
             plugins_dir,
@@ -12866,7 +13472,6 @@ else:
             root / "skills",
             root / "verifiers",
         ]
-    )
     # Frozen 1-entry protected-root cap for preexisting `imp/src/cli/setup_tailscale.rs`
     # `§3.2.3` pending owner-approved `imp/` cleanup; any new violation in `core/`
     # or `imp/` (including a 2nd hit in `setup_tailscale.rs`) fails closed.
@@ -12876,8 +13481,8 @@ else:
     for _ch_cat, _ch_loc, _ch_msg in scan_comment_hygiene_trees(
         root,
         _comment_hyg_tops,
-        include_rust=not ui_only,
-        include_ts=True,
+        include_rust=run_rust,
+        include_ts=run_ui,
         include_other_comments=not ui_only,
         skip_prefixes=("eval/tasks/", "eval/suites/"),
         protected_legacy_caps=_PROTECTED_LEGACY_COMMENT_HYGIENE,
@@ -13651,8 +14256,8 @@ else:
             if fn is not None:
                 scan_fn(m.group(1), fn[0], fn[1], fn[2], set(), set())
 
-    _ts_pred_roots: list[Path] = [ui_dir, mobile_dir / "src"] + list(plugin_ui_dirs)
-    for _sd in _discover_stack_dirs(root):
+    _ts_pred_roots: list[Path] = ([ui_dir, mobile_dir / "src"] + list(plugin_ui_dirs)) if run_ui else []
+    for _sd in (_scoped_stack_dirs if run_ui else ()):
         _sp = _sd / "plugins"
         if _sp.is_dir() and not _sp.is_symlink():
             for _pdir in sorted(_sp.iterdir(), key=lambda p: p.name):
@@ -13872,7 +14477,7 @@ if not ui_only:
         _scan_rs_cursor_parse(_rrel, _nt)
 
     _stack_rs_files: list[tuple[str, str]] = []
-    for _sd in _discover_stack_dirs(root):
+    for _sd in _scoped_stack_dirs:
         _sp = _sd / "plugins"
         if not _sp.is_dir() or _sp.is_symlink():
             continue
@@ -15665,6 +16270,8 @@ if not ui_only:
     for _wdir in _wt_dirs:
         if not _wdir.is_dir():
             continue
+        if diff_scoped and not _diff_touches_prefix(f"{_wdir.relative_to(root).as_posix()}/"):
+            continue
         for _wp in sorted(_wdir.rglob("*.rs")):
             if not _wp.is_file():
                 continue
@@ -15825,6 +16432,8 @@ if not ui_only:
     for _tdir in _ce_test_dirs:
         if not _tdir.is_dir():
             continue
+        if diff_scoped and not _diff_touches_prefix(f"{_tdir.relative_to(root).as_posix()}/"):
+            continue
         for _tp in sorted(_tdir.rglob("*.rs")):
             if not _tp.is_file():
                 continue
@@ -15952,7 +16561,7 @@ else:
         sys.exit(1)
 PY
 
-if [[ "${UI_ONLY}" == "0" && -f "${ROOT}/verifiers/arch_ratchet.toml" && -f "${ROOT}/imp/Cargo.toml" ]]; then
+if [[ "${UI_ONLY}" == "0" && "${DOCTOR_RUN_ARCH}" == "1" && -f "${ROOT}/verifiers/arch_ratchet.toml" && -f "${ROOT}/imp/Cargo.toml" ]]; then
   echo "=== [arch-ratchet] Checking architecture health gates (G1-G11) ==="
   _arch_script_root="$(cd "${SCRIPT_DIR}/.." && pwd -P)"
   _arch_target_root="$(cd "${ROOT}" && pwd -P)"
@@ -15982,14 +16591,28 @@ if [[ "${UI_ONLY}" == "0" && -f "${ROOT}/verifiers/arch_ratchet.toml" && -f "${R
   ARCH_IMP_BIN=""
   if [[ -n "${IMP_BIN:-}" && -x "${IMP_BIN}" ]] && "${IMP_BIN}" inspect arch --help >/dev/null 2>&1; then
     ARCH_IMP_BIN="${IMP_BIN}"
-  else
-    _repo_target="${CARGO_TARGET_DIR:-${ROOT}/target}"
-    for _cand in "${_repo_target}/release/imp" "${_repo_target}/debug/imp" "${ROOT}/target/release/imp" "${ROOT}/target/debug/imp"; do
+  elif [[ "${DOCTOR_TOUCHED_ARCH_SRC}" == "0" ]]; then
+    # Never trust an auto-scoped shared pool-*/{release,debug}/imp by mtime
+    # alone (another workspace sharing the slot may have built it more
+    # recently, bypassing IMP_ARCH_SKIP_PATH=1 or shadowing IMP_ARCH_BIN).
+    # Only reuse an explicit caller-owned CARGO_TARGET_DIR for this repo's own
+    # root, plus ${ROOT}/target.
+    _arch_cands=()
+    if [[ -n "${_arch_caller_target_dir}" && "${_arch_target_root}" == "${_arch_script_root}" ]]; then
+      _arch_cands+=("${_arch_caller_target_dir}/release/imp" "${_arch_caller_target_dir}/debug/imp")
+    fi
+    _arch_cands+=("${ROOT}/target/release/imp" "${ROOT}/target/debug/imp")
+    for _cand in "${_arch_cands[@]}"; do
       if _arch_is_fresh "${_cand}"; then
         ARCH_IMP_BIN="${_cand}"
         break
       fi
     done
+    if [[ -z "${ARCH_IMP_BIN}" && "${IMP_ARCH_SKIP_PATH:-0}" != "1" && -n "${IMP_ARCH_BIN:-}" ]]; then
+      if _arch_is_fresh "${IMP_ARCH_BIN}"; then
+        ARCH_IMP_BIN="${IMP_ARCH_BIN}"
+      fi
+    fi
     if [[ -z "${ARCH_IMP_BIN}" && "${IMP_ARCH_SKIP_PATH:-0}" != "1" ]] && command -v imp >/dev/null 2>&1; then
       _path_imp="$(command -v imp)"
       if _arch_is_fresh "${_path_imp}"; then
@@ -16003,7 +16626,7 @@ if [[ "${UI_ONLY}" == "0" && -f "${ROOT}/verifiers/arch_ratchet.toml" && -f "${R
     else
       if [[ -f "${SCRIPT_DIR}/_cargo_env.sh" ]]; then
         # Preserve an explicit caller CARGO_TARGET_DIR when building this repo's
-        # own root (avoiding a duplicate ws-<hash> rebuild); re-scope only when
+        # own root (avoiding a duplicate pooled rebuild); re-scope only when
         # --root points at a different checkout or CARGO_TARGET_DIR was unset.
         if [[ -z "${_arch_caller_target_dir}" || "${_arch_target_root}" != "${_arch_script_root}" ]]; then
           unset CARGO_TARGET_DIR || true
@@ -16028,4 +16651,14 @@ if [[ "${UI_ONLY}" == "0" && -f "${ROOT}/verifiers/arch_ratchet.toml" && -f "${R
   fi
 fi
 
-if [[ -f "${SCRIPT_DIR}/perf_ratchet.sh" || -f "${ROOT}/verifiers/perf_ratchet.toml" || ( -f "${ROOT}/verifiers/arch_ratchet.toml" && -f "${ROOT}/ui/Cargo.toml" ) ]]; then PYTHON3_BIN="${PYTHON_BIN}" PERF_RATCHET_VERBOSE="${VERBOSE}" bash "${SCRIPT_DIR}/perf_ratchet.sh" --root "${ROOT}" --from-doctor; fi
+if [[ "${UI_ONLY}" == "0" && "${DOCTOR_RUN_ARCH}" == "0" && -f "${ROOT}/verifiers/arch_ratchet.toml" ]]; then
+  echo "  [doctor] Skipping arch-ratchet (--changed-only: no Rust/manifest/arch files touched)"
+fi
+
+if [[ -f "${SCRIPT_DIR}/perf_ratchet.sh" || -f "${ROOT}/verifiers/perf_ratchet.toml" || ( -f "${ROOT}/verifiers/arch_ratchet.toml" && -f "${ROOT}/ui/Cargo.toml" ) ]]; then
+  if [[ "${DOCTOR_RUN_PERF}" == "1" ]]; then
+    PYTHON3_BIN="${PYTHON_BIN}" PERF_RATCHET_VERBOSE="${VERBOSE}" bash "${SCRIPT_DIR}/perf_ratchet.sh" --root "${ROOT}" --from-doctor
+  else
+    echo "  [doctor] Skipping perf-ratchet (--changed-only: no UI/manifest files touched)"
+  fi
+fi

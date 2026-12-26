@@ -886,4 +886,98 @@ describe('task-6964: frame-0 feed-root thread seeding & 0-reply fast path', () =
 
     ac.abort();
   });
+
+  it('renders 25-post has_more /api/boot feed seed on frame 0 and paginates older posts with zero gaps or duplicates', async () => {
+    const ac = new AbortController();
+    const uid = 'uid_bootpage_full_store_01';
+    const shortUid = 'uid_bootpage';
+    const all = Array.from({ length: 120 }, (_, i) => {
+      const n = i + 1;
+      const id = `msg-${String(n).padStart(3, '0')}`;
+      return mkRawPost(id, { created_at: n * 1000, updated_at: n * 1000, body: { author: 'alice', text: `post ${n}` } });
+    });
+    const calls: string[] = [];
+    const jRes = (body: unknown, headers: Record<string, string> = {}) =>
+      new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json', ...headers } });
+    const rc = createReadCache({
+      baseOrigin: 'http://localhost',
+      defaultStoreId: 'default',
+      signal: ac.signal,
+      transport: async (url) => {
+        calls.push(url);
+        const u = new URL(url, 'http://localhost');
+        if (u.pathname === '/api/boot') {
+          const seed = all.slice(95); // newest 25: msg-096..msg-120
+          return jRes({
+            as_of_seq: 120,
+            store_uid: uid,
+            schema_version: 1,
+            domain_revs: { channels: 1, plugins: 0, 'feed:main': 1 },
+            viewer_revs: {},
+            chrome_summary: {},
+            active_seed: {
+              view: 'chat',
+              channel: 'main',
+              channels: [{ id: 'main' }],
+              feed: {
+                ok: true, channel: 'main', posts: seed, edges: [], reply_summaries: {},
+                has_more: true, next_cursor: { before_ts: 96_000, before_id: 'msg-096' },
+              },
+            },
+          });
+        }
+        if (u.pathname === '/api/feed') {
+          const bts = Number(u.searchParams.get('before_ts') ?? Infinity);
+          const bid = u.searchParams.get('before_id') ?? '';
+          const lim = Number(u.searchParams.get('limit') ?? 75);
+          const older = all.filter((p) => (p.created_at as number) < bts || (p.created_at === bts && (p.id as string) < bid));
+          const slice = older.slice(Math.max(0, older.length - lim));
+          const hasMore = older.length > slice.length;
+          return jRes(
+            {
+              ok: true, channel: 'main', posts: slice, edges: [], reply_summaries: {},
+              has_more: hasMore,
+              next_cursor: hasMore && slice[0] ? { before_ts: slice[0].created_at, before_id: slice[0].id } : null,
+            },
+            { etag: `W/"feed:main:${shortUid}:0123456789abcdef:1:0:aaaaaaaaaaaaaaaa"` },
+          );
+        }
+        return new Response('not found', { status: 404 });
+      },
+    });
+    rc.noteSseConnected();
+    await rc.fetchBoot({ view: 'chat', channel: 'main' });
+    calls.length = 0;
+
+    const api = createHttpHistoryApi({
+      cache: null,
+      getReadCache: () => rc,
+      fetchFn: (input, init) => rc.request(String(input), init),
+    });
+    const pager = createHistoryPager({ api, signal: ac.signal });
+    pager.setScope({ kind: 'channel', channel: 'main' });
+    // Frame 0: 25-post boot seed is synchronously visible with exact hasMore + cursor and 0 /api/feed RTTs.
+    assert.equal(pager.state.peek().nodes.length, 25);
+    assert.equal(pager.state.peek().hasMore, true);
+    assert.deepEqual(pager.state.peek().cursor, { beforeTs: 96_000, beforeId: 'msg-096' });
+    await flushTicks();
+    assert.deepEqual(calls, [], 'frame-0 25-post boot seed must not trigger a serial /api/feed?limit=75 RTT');
+
+    // Scroll up twice (75 + 20) -> all 120 posts with 0 duplicates and 0 missing gap.
+    assert.equal(await pager.loadMore(), true);
+    assert.equal(pager.state.peek().nodes.length, 100);
+    assert.equal(pager.state.peek().hasMore, true);
+    assert.deepEqual(pager.state.peek().cursor, { beforeTs: 21_000, beforeId: 'msg-021' });
+    assert.equal(await pager.loadMore(), true);
+    assert.equal(pager.state.peek().hasMore, false);
+    const ids = pager.state.peek().nodes.map((n) => n.id).sort();
+    assert.equal(ids.length, 120);
+    assert.equal(new Set(ids).size, 120);
+    assert.deepEqual(ids, all.map((p) => p.id));
+    assert.deepEqual(calls, [
+      '/api/feed?before_id=msg-096&before_ts=96000&channel=main&limit=75',
+      '/api/feed?before_id=msg-021&before_ts=21000&channel=main&limit=75',
+    ]);
+    ac.abort();
+  });
 });

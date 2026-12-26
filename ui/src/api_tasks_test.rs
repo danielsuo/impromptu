@@ -518,8 +518,13 @@ async fn tasks_cache_handles_heartbeats_after_cursor_mutations_and_prune() {
     cfg.config_path = Some(cfg_path);
     let srv = crate::start_server(cfg).await.unwrap();
     let addr = srv.addr();
-    // Let background startup prewarm (which creates `plugins`/`models`/`skill_paths` and bumps
-    // `schema_version`) finish before asserting exact build counts and fast hits.
+    // Let background startup prewarm (which creates `plugins`/`models`/`skill_paths`, bumps
+    // `schema_version`, and warms `ChromeSummary`) finish before asserting exact build counts.
+    for _ in 0..20 {
+        if raw_http(addr, "GET", "/readyz", &[], None).await.status == 200 {
+            break;
+        }
+    }
     assert_eq!(raw_http(addr, "GET", "/api/plugins", &[], None).await.status, 200);
     let mut prev_stamp = crate::services::db_file_stamp(&db_path);
     for _ in 0..40 {
@@ -532,6 +537,7 @@ async fn tasks_cache_handles_heartbeats_after_cursor_mutations_and_prune() {
     }
     let list_url = "/api/tasks?view=all&include_archived=false&include_proposals=true&limit=500";
     let sum_url = "/api/tasks/summary";
+    let base_builds = stats_for_store(&db_path).builds;
 
     // Cold builds set ETag and `Cache-Control: private, no-cache`.
     let r_list = raw_http(addr, "GET", list_url, &[], None).await;
@@ -553,13 +559,13 @@ async fn tasks_cache_handles_heartbeats_after_cursor_mutations_and_prune() {
 
     // Unchanged db_file_stamp -> fast hit (0 rebuilds) and 304 on If-None-Match.
     let s0 = stats_for_store(&db_path);
-    assert_eq!(s0.builds, 2);
+    assert_eq!(s0.builds, base_builds + 2);
     let r_304 = raw_http(addr, "GET", list_url, &[("If-None-Match", &list_etag)], None).await;
     assert_eq!(r_304.status, 304);
     assert_eq!(header_val(&r_304.headers, "cache-control"), Some("private, no-cache"));
     assert!(r_304.body().is_empty());
     let s1 = stats_for_store(&db_path);
-    assert_eq!(s1.builds, 2, "unchanged store must hit cache: s0={s0:?} s1={s1:?}");
+    assert_eq!(s1.builds, base_builds + 2, "unchanged store must hit cache: s0={s0:?} s1={s1:?}");
     assert!(s1.fast_hits > s0.fast_hits);
 
     // Ignorable events: non-stalled agent heartbeat, wake cursor, blob, lock, non-plugins table,
@@ -645,7 +651,7 @@ async fn tasks_cache_handles_heartbeats_after_cursor_mutations_and_prune() {
     assert_eq!(r_list_hb.status, 304);
     assert_eq!(r_sum_hb.status, 304);
     let s2 = stats_for_store(&db_path);
-    assert_eq!(s2.builds, 2, "ignorable events must not rebuild: {s2:?}");
+    assert_eq!(s2.builds, base_builds + 2, "ignorable events must not rebuild: {s2:?}");
     assert!(s2.fast_hits + s2.event_hits >= s1.fast_hits + s1.event_hits + 2, "s1={s1:?} s2={s2:?}");
 
     // Silent out-of-band SQLite write (same `db_file_stamp` bump with unchanged `head_seq` as a
@@ -670,7 +676,7 @@ async fn tasks_cache_handles_heartbeats_after_cursor_mutations_and_prune() {
     let r_after = raw_http(addr, "GET", list_url, &[("If-None-Match", &list_etag)], None).await;
     assert_eq!(r_after.status, 304);
     let s3 = stats_for_store(&db_path);
-    assert_eq!(s3.builds, 2, "silent same-head_seq write must not rebuild: {s3:?}");
+    assert_eq!(s3.builds, base_builds + 2, "silent same-head_seq write must not rebuild: {s3:?}");
     assert!(s3.fast_hits + s3.event_hits > s2.fast_hits + s2.event_hits, "s2={s2:?} s3={s3:?}");
 
     // Watched stall-candidate actor status/tool change invalidates both `/api/tasks/summary` and
@@ -688,18 +694,18 @@ async fn tasks_cache_handles_heartbeats_after_cursor_mutations_and_prune() {
     assert_eq!(r_sum_st.status, 200);
     let sum_st_etag = header_val(&r_sum_st.headers, "etag").unwrap().to_string();
     assert_ne!(sum_st_etag, sum_etag);
-    assert_eq!(stats_for_store(&db_path).builds, 3);
+    assert_eq!(stats_for_store(&db_path).builds, base_builds + 3);
     assert_eq!(
         raw_http(addr, "GET", sum_url, &[("If-None-Match", &sum_st_etag)], None).await.status,
         304
     );
-    assert_eq!(stats_for_store(&db_path).builds, 3);
+    assert_eq!(stats_for_store(&db_path).builds, base_builds + 3);
     let r_list_st = raw_http(addr, "GET", list_url, &[("If-None-Match", &list_etag)], None).await;
     assert_eq!(r_list_st.status, 200);
     let st_json: Value = serde_json::from_str(r_list_st.body()).unwrap();
     assert_eq!(st_json["tasks"][0]["auto_handling"]["stall"]["actor_tool"], "edit_file");
     let mut builds = stats_for_store(&db_path).builds;
-    assert_eq!(builds, 4);
+    assert_eq!(builds, base_builds + 4);
 
     // Every task-relevant mutation class immediately invalidates `/api/tasks`.
     type MutationCase<'a> = (&'a str, Box<dyn FnOnce() + 'a>);

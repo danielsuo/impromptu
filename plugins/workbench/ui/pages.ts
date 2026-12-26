@@ -1366,8 +1366,20 @@ export function isInNavOsEdge(clientX: number, viewportWidth: number): boolean {
 // 3-state view lifecycle (`active` -> `warm-frozen` -> `hibernated`, M1.4)
 // ---------------------------------------------------------------------------
 
-/** Maximum number of inactive pages kept mounted in `warm-frozen` LRU state. */
-export const MAX_WARM_FROZEN_VIEWS = 2;
+/** Maximum number of inactive pages kept mounted in `warm-frozen` LRU state on desktop. */
+export const MAX_WARM_FROZEN_VIEWS = 6;
+/** Maximum number of inactive pages kept mounted in `warm-frozen` LRU state on mobile. */
+export const MAX_WARM_FROZEN_VIEWS_MOBILE = 4;
+/** JS heap ceiling (bytes) triggering warm-frozen LRU eviction on desktop (60 MiB, below 65 MB). */
+export const WARM_FROZEN_HEAP_LIMIT_BYTES = 60 * 1024 * 1024;
+/** JS heap ceiling (bytes) triggering warm-frozen LRU eviction on mobile (32 MiB, below 35 MB). */
+export const WARM_FROZEN_HEAP_LIMIT_MOBILE_BYTES = 32 * 1024 * 1024;
+/** Total DOM element ceiling across warm-frozen views before LRU eviction (desktop). */
+export const WARM_FROZEN_NODE_LIMIT = 12_000;
+/** Total DOM element ceiling across warm-frozen views before LRU eviction (mobile). */
+export const WARM_FROZEN_NODE_LIMIT_MOBILE = 6_000;
+/** Extended idle age (ms) after which unpinned warm-frozen views are eligible for eviction. */
+export const WARM_FROZEN_IDLE_TTL_MS = 10 * 60 * 1000;
 /** Strict exclusive upper bound (`< 64 KiB`) on serialized UTF-8 bytes per hibernated L1 snapshot. */
 export const MAX_HIBERNATED_SNAPSHOT_BYTES = 64 * 1024;
 /** Maximum number of hibernated L1 snapshots retained simultaneously (LRU-evicted). */
@@ -1466,6 +1478,17 @@ export interface WorkbenchViewLifecycleSnapshot {
   readonly totalSnapshotBytes: number;
 }
 
+/** Pressure/idle eviction thresholds passed to `WorkbenchViewLifecycle.evictWarm`. */
+export interface WorkbenchWarmEvictOptions {
+  readonly maxWarm?: number;
+  readonly maxIdleMs?: number;
+  readonly maxNodes?: number;
+  readonly countNodes?: (pageId: string) => number;
+  readonly heapBytes?: number | null;
+  readonly maxHeapBytes?: number;
+  readonly includePinned?: boolean;
+}
+
 /** Pure 3-state LRU lifecycle controller for Workbench views and L1 snapshots. */
 export interface WorkbenchViewLifecycle {
   activate(
@@ -1473,6 +1496,10 @@ export interface WorkbenchViewLifecycle {
     viewport: WorkbenchViewportStamp,
     opts?: { readonly prevCanWarm?: boolean },
   ): WorkbenchViewTransition;
+  evictWarm(opts?: WorkbenchWarmEvictOptions): {
+    readonly evict: readonly string[];
+    readonly evictedDirty: ReadonlySet<string>;
+  };
   markDirty(pageId: string): boolean;
   markHibernatedDirty(): void;
   isWarmFrozen(pageId: string): boolean;
@@ -1617,16 +1644,31 @@ export function createWorkbenchViewLifecycle(opts?: {
   readonly maxWarm?: number;
   readonly maxSnapshotBytes?: number;
   readonly maxHibernated?: number;
+  readonly pinned?: readonly string[];
+  readonly now?: () => number;
 }): WorkbenchViewLifecycle {
   const maxW = Math.max(0, Math.trunc(opts?.maxWarm ?? MAX_WARM_FROZEN_VIEWS));
   const maxB = Math.max(257, Math.trunc(opts?.maxSnapshotBytes ?? MAX_HIBERNATED_SNAPSHOT_BYTES));
   const maxH = Math.max(1, Math.trunc(opts?.maxHibernated ?? MAX_HIBERNATED_VIEWS));
+  const pinned = new Set(opts?.pinned ?? []);
+  const now = opts?.now ?? (() => Date.now());
   const empty: ReadonlySet<string> = new Set();
   let active: string | null = null;
-  const warm: Array<{ id: string; vp: WorkbenchViewportStamp; dirty: boolean }> = [];
+  const warm: Array<{ id: string; vp: WorkbenchViewportStamp; dirty: boolean; frozenAt: number }> = [];
   const hib = new Map<string, { snap: WorkbenchViewSnapshot | null; dirty: boolean }>();
   const findW = (id: string): number => warm.findIndex((w) => w.id === id);
   const takeW = (id: string) => { const i = findW(id); return i < 0 ? undefined : warm.splice(i, 1)[0]; };
+  const dropAt = (i: number, evict: string[], ed: Set<string>): string => {
+    const v = warm.splice(i, 1)[0]!;
+    hib.set(v.id, { snap: hib.get(v.id)?.snap ?? null, dirty: v.dirty });
+    if (v.dirty) ed.add(v.id);
+    evict.push(v.id);
+    return v.id;
+  };
+  const popVictim = (allowPinned: boolean, evict: string[], ed: Set<string>): string | null => {
+    for (let i = warm.length - 1; i >= 0; i--) if (!pinned.has(warm[i]!.id)) return dropAt(i, evict, ed);
+    return allowPinned && warm.length > 0 ? dropAt(warm.length - 1, evict, ed) : null;
+  };
   const markH = (h: { snap: WorkbenchViewSnapshot | null; dirty: boolean }): void => {
     h.dirty = true;
     const s = h.snap;
@@ -1673,13 +1715,8 @@ export function createWorkbenchViewLifecycle(opts?: {
         if (o?.prevCanWarm !== false && maxW > 0) {
           freeze = previous;
           takeW(previous);
-          warm.unshift({ id: previous, vp, dirty: false });
-          while (warm.length > maxW) {
-            const v = warm.pop()!;
-            hib.set(v.id, { snap: hib.get(v.id)?.snap ?? null, dirty: v.dirty });
-            if (v.dirty) ed.add(v.id);
-            evict.push(v.id);
-          }
+          warm.unshift({ id: previous, vp, dirty: false, frozenAt: now() });
+          while (warm.length > maxW && popVictim(true, evict, ed) !== null) { /* drain */ }
         } else {
           hib.set(previous, { snap: hib.get(previous)?.snap ?? null, dirty: false });
           evict.push(previous);
@@ -1690,6 +1727,34 @@ export function createWorkbenchViewLifecycle(opts?: {
         active: pageId, previous, fromState, freeze, evict: fz(evict),
         evictedDirty: ed.size ? ed : empty, wasDirty, viewportChanged, themeChanged, needsLayoutSync, snapshot,
       });
+    },
+    evictWarm(o = {}) {
+      const evict: string[] = [], ed = new Set<string>(), allowPin = o.includePinned === true;
+      if (o.maxIdleMs !== undefined && o.maxIdleMs >= 0) {
+        const t = now();
+        for (let i = warm.length - 1; i >= 0; i--) {
+          const w = warm[i]!;
+          if ((allowPin || !pinned.has(w.id)) && t - w.frozenAt >= o.maxIdleMs) dropAt(i, evict, ed);
+        }
+      }
+      const cap = Math.max(0, Math.trunc(o.maxWarm ?? maxW));
+      while (warm.length > cap && popVictim(allowPin, evict, ed) !== null) { /* drain */ }
+      // Shed one oldest unpinned view per pass on pre-GC heap pressure so transient spikes
+      // do not wipe the entire warm LRU (explicit memory warnings pass `maxWarm: 0`).
+      if (typeof o.heapBytes === 'number' && typeof o.maxHeapBytes === 'number' && o.heapBytes > o.maxHeapBytes && warm.length > 0) {
+        popVictim(allowPin, evict, ed);
+      }
+      if (o.maxNodes !== undefined && o.countNodes && warm.length > 0) {
+        const counts = new Map<string, number>();
+        let total = 0;
+        for (const w of warm) { const n = Math.max(0, o.countNodes(w.id) || 0); counts.set(w.id, n); total += n; }
+        while (total > o.maxNodes) {
+          const id = popVictim(allowPin, evict, ed);
+          if (id === null) break;
+          total -= counts.get(id) ?? 0;
+        }
+      }
+      return fz({ evict: fz(evict), evictedDirty: ed.size ? ed : empty });
     },
     markDirty(id) {
       const i = findW(id);

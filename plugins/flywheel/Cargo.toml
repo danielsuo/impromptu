@@ -32,6 +32,10 @@ name = "health_test"
 path = "tests/health_test.rs"
 
 [[test]]
+name = "perf_health_test"
+path = "tests/perf_health_test.rs"
+
+[[test]]
 name = "efficiency_test"
 path = "tests/efficiency_test.rs"
 
@@ -44,6 +48,10 @@ name = "proof_receipt_test"
 path = "tests/proof_receipt_test.rs"
 
 [[test]]
+name = "pre_promote_test"
+path = "tests/pre_promote_test.rs"
+
+[[test]]
 name = "flywheel_property_test"
 path = "tests/flywheel_property_test.rs"
 
@@ -52,18 +60,21 @@ async-trait.workspace = true
 chrono.workspace = true
 clap.workspace = true
 flate2.workspace = true
+futures-util.workspace = true
 globset.workspace = true
 impromptu_core.workspace = true
 impromptu_store.workspace = true
 impromptu_turn.workspace = true
 nix.workspace = true
 reqwest.workspace = true
+rusqlite.workspace = true
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
+tokio-tungstenite.workspace = true
 tokio-util.workspace = true
 
 [dev-dependencies]

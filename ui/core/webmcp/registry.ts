@@ -71,7 +71,7 @@ export function createWebMcpRegistry(o: WebMcpRegistryOptions = {}): WebMcpRegis
     } : d),
   };
   const drv = o.drivables ?? createDrivableRegistry(gDisp);
-  let [cur, sig0, inT] = [[] as readonly ProjectedTool[], '', false];
+  let [cur, sig0, inT, dirty] = [[] as readonly ProjectedTool[], '', false, true];
   const ariaHid = (e: Element): boolean => { for (let c: Element | null = e; c; c = c.parentElement) if (c.getAttribute?.('aria-hidden') === 'true') return true; return false; };
   const live = (e: Element): boolean => !isElementInert(e) && !ariaHid(e) && isElementVisible(e);
   const pane = (): string | null => o.getActivePaneId?.() ?? resolvePaneId((o.document ?? globalThis.document)?.activeElement ?? null);
@@ -83,7 +83,7 @@ export function createWebMcpRegistry(o: WebMcpRegistryOptions = {}): WebMcpRegis
     if (o.isTainted?.() || o.getManifest?.()?.tainted) return true;
     if (inT) return false;
     inT = true;
-    try { return Boolean((t && drv.isSurfaceTainted(t)) || anyTaint(drv.enumerate()) || list.some((e) => e.scope && live(e.scope) && drv.isSurfaceTainted(e.scope))); }
+    try { return Boolean((t && drv.isSurfaceTainted(t)) || drv.hasTaintedSurface() || list.some((e) => e.scope && drv.isSurfaceTainted(e.scope) && live(e.scope))); }
     finally { inT = false; }
   };
   const wrap = (c?: AgentCaller, t?: Element | null): AgentCaller => {
@@ -193,13 +193,14 @@ export function createWebMcpRegistry(o: WebMcpRegistryOptions = {}): WebMcpRegis
       const d = e.spec.door;
       out.push({ name: e.name, description: sanitizeToolDescription(e.spec.description, d), inputSchema: e.spec.argsSchema ?? EMPTY, annotations: { readOnlyHint: d === 'read', destructiveHint: d === 'one-way', idempotentHint: e.idem, door: d, capabilities: [...e.spec.capabilities], paneId: e.scope ? resolvePaneId(e.scope) : null, source: e.source }, execute: (r, c) => exec(e.id, e.spec, e.scope, r, c) });
     }
-    cur = Object.freeze(out);
-    if (emit) {
+    cur = Object.freeze(out); dirty = false;
+    if (emit && subs.size) {
       const sg = sigOf(cur);
       if (sg !== sig0) { sig0 = sg; for (const f of [...subs]) f(cur); }
     }
     return cur;
   };
+  const mark = (): void => { if (subs.size) build(true); else dirty = true; };
 
   const add = (spec: CommandSpec, scope: Element | null, source: ToolSource, prio: number, idem: boolean, signal: AbortSignal, bind: boolean, frame?: string, customName?: string): string => {
     if (typeof spec.id !== 'string' || isProtoKey(spec.id)) throw new WebMcpError('E_INVALID_TOOL_NAME', typeof spec.id === 'string' ? spec.id : '');
@@ -211,14 +212,13 @@ export function createWebMcpRegistry(o: WebMcpRegistryOptions = {}): WebMcpRegis
     if (bind) disp.registerCommand(scope, spec, signal);
     const e: Entry = { id: spec.id, name, spec, scope, source, prio, idem, ...(frame ? { frame } : {}) };
     list.push(e);
-    signal.addEventListener('abort', () => { const i = list.indexOf(e); if (i >= 0) { list.splice(i, 1); build(true); } }, { once: true });
+    signal.addEventListener('abort', () => { const i = list.indexOf(e); if (i >= 0) { list.splice(i, 1); mark(); } }, { once: true });
     return name;
   };
 
-  sig0 = sigOf(build(false));
   return {
-    tools: { get value() { return build(false); }, peek: () => cur, subscribe: (f) => (subs.add(f), () => { subs.delete(f); }) },
-    registerCommand(sp, ro2) { add(sp as CommandSpec, ro2.scope ?? null, ro2.source ?? 'widget', ro2.priority ?? 0, ro2.idempotent ?? sp.door === 'read', ro2.signal, true); build(true); },
+    tools: { get value() { return build(false); }, peek: () => (dirty ? build(false) : cur), subscribe: (f) => { if (!subs.size) sig0 = sigOf(dirty ? build(false) : cur); subs.add(f); return () => { subs.delete(f); }; } },
+    registerCommand(sp, ro2) { add(sp as CommandSpec, ro2.scope ?? null, ro2.source ?? 'widget', ro2.priority ?? 0, ro2.idempotent ?? sp.door === 'read', ro2.signal, true); mark(); },
     registerFrameTools(scope, fid, specs, signal) {
       if (signal.aborted) return [];
       if (typeof fid !== 'string' || isProtoKey(fid) || !SEG_RE.test(fid)) throw new WebMcpError('E_INVALID_TOOL_NAME', typeof fid === 'string' ? fid : '');
@@ -233,18 +233,18 @@ export function createWebMcpRegistry(o: WebMcpRegistryOptions = {}): WebMcpRegis
           const [door, title, desc]: [DoorClass, string, string] = [maxDoor(s.door, fl), (s.title ?? s.name).slice(0, 80), stripDesc(s.description).slice(0, 180) || s.name];
           ns.push(add({ id: `pane.f_${fid}.t_${s.name}`, title, description: desc, door, capabilities: s.capabilities, ...(s.argsSchema ? { argsSchema: s.argsSchema } : {}), ...(door === 'one-way' ? { confirm: () => ({ title, summary: desc, target: `Sandbox ${fid}`, tone: 'warn' }) } : {}), run: (a, cx) => s.run(a, cx.signal) }, scope, 'frame', 0, s.idempotent ?? door === 'read', ac.signal, true, fid, `pane_${fid}_${s.name}`));
         }
-        build(true); return ns;
+        mark(); return ns;
       } catch (e) { ac.abort(); signal.removeEventListener('abort', ab); throw e; }
     },
     attachDrivable(el, sp, ao) {
       const [ac, tf] = [new AbortController(), sp.tainted];
       if (ao.signal.aborted) ac.abort();
       const h = drv.attachDrivable(el, { ...(sp as unknown as DrivableSpec), tainted: () => Boolean(tf?.() || (o.drivables ? tainted() : (o.isTainted?.() || o.getManifest?.()?.tainted))) }, { signal: ac.signal });
-      const drop = (): void => { ac.abort(); build(true); };
+      const drop = (): void => { ac.abort(); mark(); };
       if (!ao.signal.aborted) ao.signal.addEventListener('abort', drop, { once: true });
       try {
         if (!ac.signal.aborted && sp.expose !== 'inspect') for (const c of sp.commands ?? []) if (c.expose?.webmcp !== 'never' && c.expose?.webmcp !== 'inspect') add(c, el, ao.source ?? 'component', 0, c.door === 'read', ac.signal, false);
-        build(true); return h;
+        mark(); return h;
       } catch (e) { ao.signal.removeEventListener('abort', drop); drop(); throw e; }
     },
     inspect, act,

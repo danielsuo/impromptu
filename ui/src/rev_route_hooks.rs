@@ -782,7 +782,7 @@ pub(crate) fn is_pinned_diff_hash(raw: &str) -> bool {
     hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn has_wildcard_if_none_match(headers: &HeaderMap) -> bool {
+pub(crate) fn has_wildcard_if_none_match(headers: &HeaderMap) -> bool {
     headers
         .get_all(header::IF_NONE_MATCH)
         .iter()

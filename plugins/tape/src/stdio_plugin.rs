@@ -20,12 +20,13 @@ pub use crate::plugin_rpc::{
     TapeSinceSeqParams, TapeSinceSeqResult, TapeSkillUsageParams, TapeSkillUsageResult,
     METHOD_TAPE_LATEST_SEQ, METHOD_TAPE_SINCE_SEQ, METHOD_TAPE_SKILL_USAGE,
 };
-use crate::replay::{inject_branch_summary_message, reconstruct_branch_from_path};
+mod target_init;
+
 use crate::trace_db::{traces_db_path_for_store, TraceDb, TrajectoryRecorder};
 use crate::{
-    non_empty, read_compact_tape_log, summarize_abandoned_branch, BranchResume, RecordOutcome,
-    Subscription, TapeBranchSummary, TapeRecorder, TapeRewindResult, TapeTargetSpec,
+    non_empty, RecordOutcome, Subscription, TapeBranchSummary, TapeRecorder, TapeRewindResult,
 };
+use target_init::{init_target, spawn_target_init, InitializedTarget, PendingInit, TargetInit};
 use impromptu_core::config::state_dir;
 use impromptu_core::plugin::{
     CallbackDecl,
@@ -401,66 +402,6 @@ impl TapeEnvConfig {
         }
         Ok(())
     }
-
-    fn resolve_target(&self, agent_id: &str) -> Result<ResolvedTarget, String> {
-        if self.disabled {
-            return Ok(ResolvedTarget::default());
-        }
-        if let Some(p) = &self.tape_path {
-            let branch_summary = match (self.branch_summary, &self.parent_tape) {
-                (true, Some(pt)) => {
-                    let compact = read_compact_tape_log(pt)?;
-                    let s = summarize_abandoned_branch(
-                        &compact.log,
-                        self.parent_node_id.as_deref(),
-                    )?;
-                    s.has_content().then_some(s)
-                }
-                _ => None,
-            };
-            return Ok(ResolvedTarget {
-                target: Some(TapeTargetSpec {
-                    path: p.clone(),
-                    is_append: self.append,
-                    parent_tape: self.parent_tape.clone(),
-                    parent_node_id: self.parent_node_id.clone(),
-                    restore_on_turn_start: self.restore_on_turn_start,
-                    branch_summary,
-                }),
-                branch: None,
-                pending_prune: None,
-            });
-        }
-        let Some(dir) = &self.state_dir else {
-            return Ok(ResolvedTarget::default());
-        };
-        let bm = crate::BranchMode::resolve_with_summary(
-            dir,
-            self.resume.as_deref(),
-            self.fork.as_deref(),
-            self.branch_summary,
-        )?;
-        let session = self.session.as_deref().or_else(|| non_empty(agent_id)).unwrap_or("agent");
-        let target = bm.prepare_tape_target(dir, session)?;
-        let (branch, pending_prune) = match bm {
-            crate::BranchMode::Fresh => {
-                // Defer retention pruning until `app.start` finishes preparing its reply so
-                // scanning a large `blobs/` directory never contends with `plugin/hello` or the
-                // blocking `app.start` RPC.
-                let prune = self.prune.then(|| (dir.clone(), self.cfg_path.clone()));
-                (None, prune)
-            }
-            crate::BranchMode::Resume(br) | crate::BranchMode::Fork(br) => (Some(br), None),
-        };
-        Ok(ResolvedTarget { target: Some(target), branch, pending_prune })
-    }
-}
-
-#[derive(Default)]
-struct ResolvedTarget {
-    target: Option<TapeTargetSpec>,
-    branch: Option<BranchResume>,
-    pending_prune: Option<(PathBuf, Option<PathBuf>)>,
 }
 
 #[derive(Clone)]
@@ -553,72 +494,10 @@ where
     }
 }
 
-struct PendingAppStart {
-    rid: u64,
-    state: State,
-    base_tools: Vec<Value>,
-}
-
-struct PendingInit {
-    cfg: TapeEnvConfig,
-    hello_agent_id: String,
-    app_start: Option<PendingAppStart>,
-}
-
-#[derive(Default)]
-struct InitializedTarget {
-    recorder: Option<TapeRecorder>,
-    tape_path: Option<PathBuf>,
-    branch_summary: Option<TapeBranchSummary>,
-    pending_restore_messages: Option<Vec<Message>>,
-    pending_startup_prune: Option<(PathBuf, Option<PathBuf>)>,
-}
-
 #[derive(Default)]
 struct TapeEventStatus {
     attempted_io: bool,
     newly_activated: bool,
-}
-
-fn init_target(cfg: &TapeEnvConfig, hello_agent_id: &str) -> Result<InitializedTarget, String> {
-    let ResolvedTarget { target, branch: resolved_branch, pending_prune: pending_startup_prune } =
-        cfg.resolve_target(hello_agent_id)?;
-    let tape_path = target.as_ref().map(|t| t.path.clone());
-    let mut branch_summary = target.as_ref().and_then(|t| t.branch_summary.clone());
-    let mut pending_restore_messages = None;
-    if let Some(tgt) = target.as_ref().filter(|t| t.restore_on_turn_start) {
-        // Reuse the `BranchResume` already reconstructed by `BranchMode::resolve_with_summary`
-        // instead of re-reading and re-decoding the parent tape a second time in `plugin/hello`.
-        let restored = match resolved_branch {
-            Some(br) => Some(Ok(br)),
-            None => tgt
-                .parent_tape
-                .as_deref()
-                .or(Some(tgt.path.as_path()))
-                .map(|rp| reconstruct_branch_from_path(rp, tgt.parent_node_id.as_deref())),
-        };
-        if let Some(res) = restored {
-            let br = res?;
-            let mut msgs = (*br.state.messages).clone();
-            if branch_summary.is_none() {
-                branch_summary = br.branch_summary;
-            }
-            if let Some(summary) = &branch_summary {
-                inject_branch_summary_message(&mut msgs, summary);
-            }
-            pending_restore_messages = Some(msgs);
-        }
-    }
-    let recorder = target.map(|spec| {
-        TapeRecorder::new(spec, cfg.subscriptions.clone(), cfg.trace_id.clone(), cfg.model.clone())
-    });
-    Ok(InitializedTarget {
-        recorder,
-        tape_path,
-        branch_summary,
-        pending_restore_messages,
-        pending_startup_prune,
-    })
 }
 
 pub struct TapePluginRuntime {
@@ -632,6 +511,7 @@ pub struct TapePluginRuntime {
     pub(crate) branch_summary: Option<TapeBranchSummary>,
     pub(crate) init_error: Option<String>,
     pending_init: Option<PendingInit>,
+    target_init: Option<TargetInit>,
     pub(crate) stop: CancellationToken,
     pub(crate) state_cache: Arc<State>,
     pub(crate) tape_enabled: bool,
@@ -651,6 +531,9 @@ pub struct TapePluginRuntime {
 impl Drop for TapePluginRuntime {
     fn drop(&mut self) {
         self.stop.cancel();
+        if let Some(init) = self.target_init.take() {
+            init.handle.abort();
+        }
         if let Some(init) = self.trajectory_init.take() {
             init.handle.abort();
         }
@@ -673,17 +556,42 @@ impl TapePluginRuntime {
             cfg.disabled = true;
         }
         let stop = CancellationToken::new();
-        let (init, init_error, pending_init) = match init_target(&cfg, hello_agent_id) {
-            Ok(init) => (init, None, None),
-            Err(e) => (
-                InitializedTarget::default(),
-                Some(e),
-                Some(PendingInit {
-                    cfg: cfg.clone(),
-                    hello_agent_id: hello_agent_id.to_owned(),
-                    app_start: None,
-                }),
-            ),
+        // Defer resume/fork/restore tape decoding off the synchronous `plugin/hello` handshake so
+        // large tapes cannot block the runtime thread or exceed `handshake_timeout_ms`. The first
+        // state-requiring RPC joins `target_init` via `ensure_target_init`.
+        let (init, init_error, pending_init, target_init) = if cfg.needs_tape_load() {
+            match tokio::runtime::Handle::try_current() {
+                Ok(rt) => (
+                    InitializedTarget::default(),
+                    None,
+                    None,
+                    Some(spawn_target_init(&rt, cfg.clone(), hello_agent_id.to_owned(), &stop)),
+                ),
+                Err(_) => (
+                    InitializedTarget::default(),
+                    None,
+                    Some(PendingInit {
+                        cfg: cfg.clone(),
+                        hello_agent_id: hello_agent_id.to_owned(),
+                        app_start: None,
+                    }),
+                    None,
+                ),
+            }
+        } else {
+            match init_target(&cfg, hello_agent_id, None) {
+                Ok(init) => (init, None, None, None),
+                Err(e) => (
+                    InitializedTarget::default(),
+                    Some(e),
+                    Some(PendingInit {
+                        cfg: cfg.clone(),
+                        hello_agent_id: hello_agent_id.to_owned(),
+                        app_start: None,
+                    }),
+                    None,
+                ),
+            }
         };
         let InitializedTarget {
             recorder,
@@ -736,6 +644,7 @@ impl TapePluginRuntime {
             branch_summary,
             init_error,
             pending_init,
+            target_init,
             stop,
             state_cache: Arc::new(State::default()),
             tape_enabled,
@@ -1027,60 +936,6 @@ impl TapePluginRuntime {
         (lb_state_patch, lb_emit)
     }
 
-    /// Retries a previously failed `init_target` on non-shutdown events and replays a saved
-    /// `app.start` if one arrived while initialization was failing. Returns `true` when a saved
-    /// `app.start` was replayed against the newly created recorder.
-    fn retry_pending_init(&mut self, kind: &str, payload: &Value, state: &State) -> bool {
-        if kind == EVENT_APP_SHUTDOWN {
-            if let Some(pending) = self.pending_init.as_mut() {
-                let rid = payload["runtime_id"].as_u64().unwrap_or(0);
-                if pending.app_start.as_ref().is_some_and(|s| s.rid == rid) {
-                    pending.app_start = None;
-                }
-            }
-            return false;
-        }
-        let Some(mut pending) = self.pending_init.take() else {
-            return false;
-        };
-        match init_target(&pending.cfg, &pending.hello_agent_id) {
-            Ok(init) => {
-                self.recorder = init.recorder;
-                self.tape_path = init.tape_path;
-                self.branch_summary = init.branch_summary;
-                self.pending_restore_messages = init.pending_restore_messages;
-                self.pending_startup_prune = init.pending_startup_prune;
-                self.init_error = None;
-                if kind != EVENT_APP_START {
-                    if let (Some(start), Some(rec)) = (pending.app_start, self.recorder.as_mut()) {
-                        rec.on_app_start(
-                            start.rid,
-                            &start.state,
-                            start.base_tools,
-                            Vec::new(),
-                            None,
-                            None,
-                        );
-                        return true;
-                    }
-                }
-                false
-            }
-            Err(e) => {
-                if kind == EVENT_APP_START {
-                    let rid = payload["runtime_id"].as_u64().unwrap_or(0);
-                    let base_tools =
-                        Vec::<Value>::deserialize(&payload["base_tools"]).unwrap_or_default();
-                    pending.app_start =
-                        Some(PendingAppStart { rid, state: state.clone(), base_tools });
-                }
-                self.init_error = Some(e);
-                self.pending_init = Some(pending);
-                false
-            }
-        }
-    }
-
     fn queue_recovered_branch_meta(&mut self, had_meta: bool, kind: &str) {
         if kind == EVENT_APP_START || had_meta || self.pending_branch_meta.is_some() {
             return;
@@ -1105,7 +960,7 @@ impl TapePluginRuntime {
         }
         let had_meta = self.recorder.as_ref().and_then(TapeRecorder::branch_meta).is_some();
         let was_active = self.recorder.as_ref().is_some_and(TapeRecorder::is_active);
-        let replayed_start = self.retry_pending_init(kind, &payload, state);
+        let replayed_start = self.retry_pending_init(kind, &payload, state).await;
         let mut attempted_io = replayed_start;
         let replay_failed =
             replayed_start && self.recorder.as_ref().is_some_and(|r| r.error().is_some());
@@ -1409,6 +1264,9 @@ impl TapePluginRuntime {
 
     pub(crate) async fn shutdown(&mut self) {
         self.stop.cancel();
+        if let Some(init) = self.target_init.take() {
+            init.handle.abort();
+        }
         if let Some(init) = self.trajectory_init.take() {
             if init.handle.is_finished() {
                 if let TrajectoryInitState::Ready(Some(traj)) = init.rx.borrow().clone() {

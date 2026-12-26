@@ -5255,14 +5255,14 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
     syncSig.value = mkSync({ conflictCount: 2, failedCount: 4, pendingCount: 3, visiblePendingCount: 0 });
     assert.equal(findChip(), null, 'quiet-only pendingCount stays hidden when hideReview=true');
 
-    // Review + visiblePendingCount > 0 falls through to Syncing N…; offline & reconnecting remain visible.
+    // Review + visiblePendingCount > 0 falls through to N pending; offline & reconnecting remain visible.
     syncSig.value = mkSync({ conflictCount: 2, failedCount: 4, pendingCount: 5, visiblePendingCount: 2 });
     const syncingChip = findChip()!;
     assert.equal(syncingChip, chip0, 'reuses same sync button instance');
     assert.equal(syncingChip.dataset['kind'], 'syncing');
     assert.equal(syncingChip.dataset['compactIcon'], undefined);
     assert.equal(sBar.dataset['syncCompactIcon'], undefined);
-    assert.equal(syncingChip.children[1]!.textContent, 'Syncing 2\u2026');
+    assert.equal(syncingChip.children[1]!.textContent, '2 pending');
     assert.equal(syncingChip.children[3]!.hidden, true);
 
     syncSig.value = mkSync({ phase: 'offline', conflictCount: 2, visiblePendingCount: 1 });
@@ -9153,7 +9153,8 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
           : {}),
       } as never),
     });
-    const execOk = await exec(svEntry as never, new AbortController().signal);
+    const execCtx = { storeId: 'default', signal: new AbortController().signal, getBlob: async () => null, resolveId: (id: string) => id };
+    const execOk = await exec(svEntry as never, execCtx as never);
     assert.equal(execOk.ok, true);
     assert.equal(postedBody?.['source_view'], 'v_ops-1');
 
@@ -9166,7 +9167,7 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
         action: { kind: 'reply.send', payload: { target: { kind: 'omni' }, body: 'bad', mentions: [], attachments: [], sourceView: bad } },
       };
       assert.equal(wb.outboxEntryToReplyRecord(badEntry as never), null);
-      const badExec = await exec(badEntry as never, new AbortController().signal);
+      const badExec = await exec(badEntry as never, execCtx as never);
       assert.equal(badExec.ok, false);
       assert.equal((badExec as { kind?: string }).kind, 'validation');
       const badCommit = await backend.commitReply({
@@ -9952,5 +9953,14 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
     assert.equal(omniMod.matchSlashCommand('/\nbtw', lookup), null);
     assert.equal(omniMod.matchSlashCommand('/find a\nb', lookup), null);
     assert.equal(omniMod.matchSlashCommand('//comment\nline 2', lookup), null);
+  });
+
+  it('[task-505] surfaces actionable retryable error card instead of false unregistered empty state when a plugin module fails to load', () => {
+    const src = readFileSync(new URL('../shell.ts', import.meta.url), 'utf8');
+    assert.match(src, /const mountPageSlotFallback =/, 'shared slot fallback helper must exist');
+    assert.match(src, /const retryPluginByName = async/, 'in-place plugin retry path must exist');
+    assert.match(src, /data-action|dataset\['action'\] = 'retry-plugin'/, 'retry button must carry retry-plugin action');
+    assert.match(src, /withQueryParam\(rawUrl, origin, '_imp_r'/, 'retry must cache-bust failed ESM import URL');
+    assert.match(src, /if \(activePluginDisposers\.get\(entry\.name\) === pac\) activePluginDisposers\.delete\(entry\.name\);\s*pac\.abort\(\);/, 'registration errors must fail closed and abort partial disposers');
   });
 });

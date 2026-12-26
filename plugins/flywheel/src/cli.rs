@@ -77,6 +77,33 @@ pub enum FlywheelSubcommand {
     Proof(FlywheelProofArgs),
     /// Portable verified `.lkg` binary/asset promote, rollback, and status.
     Lkg(FlywheelLkgArgs),
+    /// Run the read-only rolling Task Cycle-Time health check against a local SQLite `store.db`.
+    CycleTimeHealth(FlywheelCycleTimeHealthArgs),
+    /// Run the read-only HTTP + headless CDP UI First-Element & View-Transition Latency probe.
+    UiLatencyHealth(FlywheelUiLatencyHealthArgs),
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct FlywheelCycleTimeHealthArgs {
+    /// Path to the local SQLite `store.db` (opened strictly read-only).
+    #[arg(long)]
+    pub store: PathBuf,
+    /// Emit canonical `HealthReport` JSON output.
+    #[arg(long)]
+    pub json: bool,
+    /// Extra `builtin:cycle_time_health` flags (e.g. `--window-hours 24 --verifier-pattern ...`).
+    #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+    pub extra: Vec<String>,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct FlywheelUiLatencyHealthArgs {
+    /// Emit canonical `HealthReport` JSON output.
+    #[arg(long)]
+    pub json: bool,
+    /// `builtin:ui_latency_health` flags (e.g. `--url http://127.0.0.1:8080 --warm-samples 2`).
+    #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+    pub extra: Vec<String>,
 }
 
 #[derive(Debug, Clone, Args)]
@@ -974,6 +1001,41 @@ pub async fn run_cli_from_args(args: &[String], json_default: bool) -> Result<()
                 println!("{}", serde_json::to_string(&payload).map_err(|e| e.to_string())?);
             } else {
                 println!("{}", serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?);
+            }
+            Ok(())
+        }
+        FlywheelSubcommand::CycleTimeHealth(a) => {
+            let json = a.json || json_default;
+            let opts = crate::cycle_time_health::CycleTimeAuditOptions::parse_builtin_args(
+                crate::cycle_time_health::CYCLE_TIME_HEALTH_SUITE_ID,
+                &a.extra,
+            )?;
+            let store_path = a.store;
+            let report = tokio::task::spawn_blocking(move || {
+                crate::cycle_time_health::evaluate_cycle_time_sqlite_path(&store_path, &opts)
+            })
+            .await
+            .map_err(|e| format!("cycle-time-health task panicked: {e}"))??;
+            if json {
+                println!("{}", serde_json::to_string(&report).map_err(|e| e.to_string())?);
+            } else {
+                print!("{}", crate::health::budgets::format_health_report_text(&report));
+            }
+            Ok(())
+        }
+        FlywheelSubcommand::UiLatencyHealth(a) => {
+            let json = a.json || json_default;
+            let opts = crate::ui_latency_health::UiLatencyAuditOptions::parse_builtin_args(
+                crate::ui_latency_health::UI_LATENCY_HEALTH_SUITE_ID,
+                &a.extra,
+            )?;
+            let report =
+                crate::ui_latency_health::evaluate_ui_latency_health(None, None, &opts, None)
+                    .await?;
+            if json {
+                println!("{}", serde_json::to_string(&report).map_err(|e| e.to_string())?);
+            } else {
+                print!("{}", crate::health::budgets::format_health_report_text(&report));
             }
             Ok(())
         }

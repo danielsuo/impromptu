@@ -11,7 +11,7 @@ export interface SharedWorkerLike { onerror?: ((ev: Event) => void) | null; read
 export interface StoreTransportOptions {
   readonly client?: ImpClient; readonly baseUrl?: string; readonly instanceId?: string; readonly workerUrl?: string | null; readonly useSharedWorker?: boolean; readonly tabId?: string; readonly fetch?: typeof fetch;
   readonly createSharedWorker?: (url: string, opts?: { readonly name: string }) => SharedWorkerLike; readonly createEventSource?: (url: string, opts?: { readonly lastEventId?: string }) => EventSourceLike; readonly probeAuth?: (url: string) => Promise<boolean>;
-  readonly silentWindowMs?: number; readonly baseDelayMs?: number; readonly maxDelayMs?: number; readonly random?: () => number; readonly signal?: AbortSignal;
+  readonly silentWindowMs?: number; readonly baseDelayMs?: number; readonly maxDelayMs?: number; readonly attemptTimeoutMs?: number; readonly random?: () => number; readonly signal?: AbortSignal;
   readonly onAuthRequired?: () => void; readonly onUiVersion?: (uiVersion: string) => void; readonly onDriveRequest?: (payload: JsonObject) => void;
   readonly onTrace?: (payload: JsonObject | null) => void; readonly onChromeSummary?: (summary: WireChromeSummary) => void;
   readonly onDomainRev?: (delta: WireDomainRevDelta) => void; readonly onConnectionState?: (state: ConnectionState) => void;
@@ -47,7 +47,7 @@ const G = globalThis, O = Object, mx = Math.max, isA = Array.isArray, isI = Numb
     if (k === 'edges') { let r = /^(human|agent|role|node):/, t = e.nodeId.trim(), n = e.dir === 'out'; if (!t.replace(r, '').trim()) throw mE('nodeId', { status: 400 }); return { Edges: { src: n ? t : N, dst: n ? N : r.test(t) ? t : 'node:' + t, kind: e.edgeKind || U } }; }
     if (k === 'tag_counts') return { TagCounts: { prefix: e.prefix || U } };
     if (k === 'sync_meta') return 'SyncMeta'; if (k === 'snapshot') return { Snapshot: { reads: e.reads.map(eR) } };
-    if (k === 'nodes') { let t = (r?: readonly string[]) => r?.length ? [...new Set(r)].sort() : U, n = e.orderBy, s = n?.field[0] !== 'b'; return { Nodes: { owner: e.owner || U, tags: t(e.tags), any_tags: t(e.anyTags), exclude_tags: t(e.excludeTags), ...L(s), order_by: s && n ? `${n.field}_${n.dir}` : U } }; }
+    if (k === 'nodes') { let t = (r?: readonly string[]) => r?.length ? [...new Set(r)].sort() : U, n = e.orderBy, s = n?.field[0] !== 'b'; return { Nodes: { owner: e.owner || U, tags: t(e.tags), any_tags: t(e.anyTags), exclude_tags: t(e.excludeTags), omit_body: t(e.omitBody), ...L(s), order_by: s && n ? `${n.field}_${n.dir}` : U } }; }
     let r: unknown[] = [], n = !1;
     for (let t of e.filters ?? []) { let u = t.op.replace(/(^|_)(.)/g, (_, __, c) => c.toUpperCase()); t.op === 'like' ? n = !0 : r.push({ column: t.col, op: t.op === 'in' ? { In: t.vals.map(tS) } : 'val' in t ? { [u]: tS(t.val) } : u }); }
     return { TableQuery: { table: e.table, query: { filters: r, order_by: (e.orderBy ?? []).map((e) => ({ column: e.col, desc: e.dir[0] === 'd' })), ...L(!n) } } };
@@ -90,6 +90,15 @@ export function createStoreTransport(o: StoreTransportOptions = {}): StoreTransp
     X = /^\w+:/.test(B) && new URL(B).origin !== G.location?.origin, ec = encodeURIComponent, hd = (r: Response, k: string) => r.headers.get(k)?.trim(),
     T = o.tabId ?? G.crypto?.randomUUID?.() ?? '' + Math.random(), fx = o.fetch ?? G.fetch?.bind(G)!,
     V = () => G.document?.visibilityState !== 'hidden', nw = Date.now,
+    rt = <T>(g: AbortSignal, fn: (s: AbortSignal) => Promise<T>, ms = o.attemptTimeoutMs ?? 1e4): Promise<T> =>
+      !(ms > 0 && Number.isFinite(ms)) ? fn(g) : new Promise((ok, no) => {
+        let a = new AbortController(), end = () => (clearTimeout(tm), offAb(g, ab)),
+          ab = () => { let e = g.reason ?? aE(); clearTimeout(tm); a.abort(e); no(e); },
+          tm = setTimeout(() => { let e = mE('Request timed out', { name: 'TimeoutError' }); end(); a.abort(e); no(e); }, ms);
+        if (g.aborted) return ab();
+        onAb(g, ab);
+        try { Promise.resolve(fn(a.signal)).then((v) => (end(), ok(v)), (e) => (end(), no(e))); } catch (e) { end(); no(e); }
+      }),
     ca = (p: string, s: string, g: AbortSignal, b?: string) => {
       let u = s && s !== 'default' ? p + '?store_id=' + ec(s) : p,
         i: RequestInit = { cache: 'no-store', signal: g, ...(b != N && { method: 'POST', headers: { 'content-type': 'application/json' }, body: b }) };
@@ -262,9 +271,10 @@ export function createStoreTransport(o: StoreTransportOptions = {}): StoreTransp
       let f = (k: CommitErrorKind | 'network' | 'auth_required' | 'unknown', m: string = k, x?: object): TransportCommitResult => ({ ok: !1, kind: k, message: m, sent: !0, ...x }), i = q.storeId, r: Response, o = { sent: !1 };
       if (!isValidClientOpId(q.clientOpId)) return f('validation', U, o);
       if (Z || g.aborted || F()) return f('network', U, o);
-      try { bp(i); r = await ca('/api/commit', i, g, J({ client_op_id: q.clientOpId, preconditions: q.preconditions.map(eO), ops: q.ops.map(eO) })); }
+      let t: unknown;
+      try { bp(i); [r, t] = await rt(g, async (s) => { let x = await ca('/api/commit', i, s, J({ client_op_id: q.clientOpId, preconditions: q.preconditions.map(eO), ops: q.ops.map(eO) })); return [x, await rJ(x)] as const; }); }
       catch (e) { return f('network', '' + ((e as Error)?.message || e)); } finally { bp(i); }
-      let t = await rJ(r), d = isO(t) ? t : {}, s = r.status, m = st(d.error) || '' + s, c = isS(d.code) ? { code: d.code } : U;
+      let d = isO(t) ? t : {}, s = r.status, m = st(d.error) || '' + s, c = isS(d.code) ? { code: d.code } : U;
       if (s === 202) return f('unknown', U, { pending: !0 });
       if (r.ok && isQ(d.head_seq)) {
         let a: string[] = [], v: Record<EntityKey, number> = {}, p: Record<string, (string | number)[]> = O.create(N);
@@ -286,12 +296,14 @@ export function createStoreTransport(o: StoreTransportOptions = {}): StoreTransp
     },
     async probeOp(s, k, g) {
       if (!isValidClientOpId(k)) throw mE();
-      let r = await ca('/api/ops/' + ec(k), s, g), n = r.status;
-      if (n === 401 || n === 403) throw oA();
-      if (n === 404) return { status: 'not_found', committed: !1, notFound: !0 };
-      let d = await rJ(r); if (!r.ok || !isO(d)) throw mE(isO(d) && st(d.error) || '' + n);
-      let t = st(d.status); t = /^(pending|committed|rejected)$/.test(t) ? t : 'unknown';
-      return { status: t as OpProbeStatus, committed: t[0] === 'c', ...(isQ(d.seq) && { headSeq: d.seq }), ...(isS(d.boot_id) && { bootId: d.boot_id }), ...(isS(d.code) && { code: d.code }), ...(isS(d.error) && { error: d.error }), ...(d.outcome !== U && { outcome: d.outcome as JsonObject }) };
+      return rt(g, async (q) => {
+        let r = await ca('/api/ops/' + ec(k), s, q), n = r.status;
+        if (n === 401 || n === 403) throw oA();
+        if (n === 404) return { status: 'not_found', committed: !1, notFound: !0 };
+        let d = await rJ(r); if (!r.ok || !isO(d)) throw mE(isO(d) && st(d.error) || '' + n);
+        let t = st(d.status); t = /^(pending|committed|rejected)$/.test(t) ? t : 'unknown';
+        return { status: t as OpProbeStatus, committed: t[0] === 'c', ...(isQ(d.seq) && { headSeq: d.seq }), ...(isS(d.boot_id) && { bootId: d.boot_id }), ...(isS(d.code) && { code: d.code }), ...(isS(d.error) && { error: d.error }), ...(d.outcome !== U && { outcome: d.outcome as JsonObject }) };
+      });
     },
   };
 }

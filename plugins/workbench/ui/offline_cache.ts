@@ -170,35 +170,37 @@ const MOBILE_UA_RE = /Android|iPhone|iPad|iPod|Mobile|\bwv\b|Capacitor/i;
 
 /** Returns `true` for native mobile `PlatformAdapter` shells and mobile/tablet browser environments. */
 export function isMobileBlobEnvironment(env: MobileBlobBudgetEnv = {}): boolean {
-  const hasWin = 'window' in env;
-  const w = hasWin
-    ? (env.window ?? null)
-    : ((globalThis as { readonly window?: MobileBlobBudgetWindowLike }).window ?? null);
-  const platform = createPlatformAdapter(
-    'host' in env
-      ? { host: env.host, window: null, document: null, navigator: null }
-      : { window: isObj(w) ? (w as unknown as Window) : null, document: null, navigator: null },
-  );
-  if (platform.kind !== 'web') return true;
-  const nav = 'navigator' in env
-    ? (env.navigator ?? null)
-    : (w?.navigator ?? (hasWin ? null : ((globalThis as { readonly navigator?: MobileBlobBudgetNavigatorLike }).navigator ?? null)));
-  if (nav?.userAgentData?.mobile === true) return true;
-  const ua = isStr(nav?.userAgent) ? nav.userAgent : '';
-  if (MOBILE_UA_RE.test(ua)) return true;
-  const touchPoints = typeof nav?.maxTouchPoints === 'number' ? nav.maxTouchPoints : 0;
-  if (touchPoints > 1 && /Macintosh/i.test(ua)) return true;
-  try {
-    if (w?.matchMedia?.('(pointer: coarse)').matches === true) return true;
-  } catch {
-    /* ignore restricted matchMedia */
-  }
-  return false;
+  const hasWin = 'window' in env, w = hasWin ? (env.window ?? null) : ((globalThis as { readonly window?: MobileBlobBudgetWindowLike }).window ?? null);
+  if (createPlatformAdapter('host' in env ? { host: env.host, window: null, document: null, navigator: null } : { window: isObj(w) ? (w as unknown as Window) : null, document: null, navigator: null }).kind !== 'web') return true;
+  const nav = 'navigator' in env ? (env.navigator ?? null) : (w?.navigator ?? (hasWin ? null : ((globalThis as { readonly navigator?: MobileBlobBudgetNavigatorLike }).navigator ?? null))),
+    ua = isStr(nav?.userAgent) ? nav.userAgent : '';
+  if (nav?.userAgentData?.mobile === true || MOBILE_UA_RE.test(ua) || (typeof nav?.maxTouchPoints === 'number' && nav.maxTouchPoints > 1 && /Macintosh/i.test(ua))) return true;
+  try { return w?.matchMedia?.('(pointer: coarse)').matches === true; } catch { return false; }
 }
 
 /** Returns the default remote-blob LRU byte cap (`32 MiB` mobile, `64 MiB` desktop). */
 export function resolveDefaultMaxBlobsBytes(env?: MobileBlobBudgetEnv): number {
   return isMobileBlobEnvironment(env) ? MAX_MOBILE_CACHED_BLOBS_BYTES : MAX_CACHED_BLOBS_BYTES;
+}
+
+const clampBlobCap = (raw: number | undefined, cap: number): number =>
+  typeof raw === 'number' && Number.isFinite(raw) ? Math.min(cap, Math.max(0, Math.trunc(raw))) : cap;
+
+/**
+ * Clamps `OfflineCacheOptions` to the mobile / `WKWebView` `<= 32 MiB` thumbnail-only blob ceiling
+ * while preserving `maxBlobEntryBytes` so user-initiated `stageBlob` uploads stay unaffected.
+ */
+export function resolveMobileOfflineCacheOptions<T extends OfflineCacheOptions>(
+  opts: T,
+): T & {
+  readonly isMobile: true;
+  readonly thumbOnlyBlobs: true;
+  readonly maxBlobsBytes: number;
+  readonly maxThumbBlobsBytes: number;
+} {
+  const maxBlobsBytes = clampBlobCap(opts.maxBlobsBytes, MAX_MOBILE_CACHED_BLOBS_BYTES);
+  const maxThumbBlobsBytes = clampBlobCap(opts.maxThumbBlobsBytes, maxBlobsBytes);
+  return { ...opts, isMobile: true, thumbOnlyBlobs: true, maxBlobsBytes, maxThumbBlobsBytes };
 }
 
 interface MemoryWarningTarget {
@@ -596,6 +598,9 @@ export interface OfflineCache {
     key: string,
     opts?: PeekPageOptions,
   ): (CachedPageRecord & { readonly payload: T }) | null;
+  prewarmL1?(opts?: { readonly maxEntries?: number; readonly maxBytes?: number; readonly signal?: AbortSignal }): Promise<number>;
+  peekReadCache?<T = JsonValue>(url: string): ReadCachePeekResult<T> | null;
+  isUrlFresh?(url: string): boolean;
   getPage<T = JsonValue>(key: string): Promise<(CachedPageRecord & { readonly payload: T }) | null>;
   putPage(input: PutPageInput): Promise<boolean>;
   deletePage(key: string): Promise<void>;
@@ -730,6 +735,12 @@ function reinsertTail<K, V>(map: Map<K, V>, key: K, value: V): void {
  * partition. Maintains exact entry/byte totals and per-scope / snap / manifest LRU queues using
  * insertion-ordered `Map`s so `putPage`, `peekPage`, `getPage`, and eviction never scan `pages`.
  */
+interface RcL2Bridge {
+  peek<T = JsonValue>(url: string): ReadCachePeekResult<T> | null;
+  hydrateRecord(storeId: string, rec: CachedPageRecord): void;
+}
+const rcBridgeByL2 = new WeakMap<OfflineCache, RcL2Bridge>();
+
 const createPageLru = () => {
   const entries = new Map<string, PageIndexEntry>(), scopes = new Map<string, Map<string, PageIndexEntry>>(),
     nonSnaps = new Map<string, PageIndexEntry>(), snaps = new Map<string, PageIndexEntry>(), manifests = new Map<string, PageIndexEntry>(),
@@ -859,51 +870,21 @@ function resolveBlobViewport(
   return { width, height };
 }
 
-function isBlobElementVisible(
-  rawEl: BlobUrlElementLike,
-  viewport: { readonly width: number; readonly height: number },
-): boolean {
+function isBlobElementVisible(rawEl: BlobUrlElementLike, vp: { readonly width: number; readonly height: number }): boolean {
   if (rawEl.isConnected === false) return false;
-  const tag = rawEl.tagName?.toUpperCase() ?? '';
-  const el = tag === 'SOURCE' && rawEl.parentElement ? rawEl.parentElement : rawEl;
+  const el = rawEl.tagName?.toUpperCase() === 'SOURCE' && rawEl.parentElement ? rawEl.parentElement : rawEl, tag = el.tagName?.toUpperCase() ?? '';
   if (el.isConnected === false || el.hidden === true) return false;
-  const hostTag = el.tagName?.toUpperCase() ?? '';
-  if ((hostTag === 'AUDIO' || hostTag === 'VIDEO') && el.paused === false && el.ended !== true) {
-    return true;
-  }
-  if (typeof el.checkVisibility === 'function') {
-    try {
-      if (!el.checkVisibility()) return false;
-    } catch {
-      /* ignore unsupported checkVisibility options */
-    }
-  }
-  if (viewport.width <= 0 || viewport.height <= 0 || typeof el.getBoundingClientRect !== 'function') {
-    return false;
-  }
-  try {
-    const r = el.getBoundingClientRect();
-    return r.width > 0 && r.height > 0 && r.bottom > 0 && r.right > 0 && r.top < viewport.height && r.left < viewport.width;
-  } catch {
-    return false;
-  }
+  if ((tag === 'AUDIO' || tag === 'VIDEO') && el.paused === false && el.ended !== true) return true;
+  try { if (el.checkVisibility && !el.checkVisibility()) return false; } catch {}
+  if (vp.width <= 0 || vp.height <= 0 || !el.getBoundingClientRect) return false;
+  try { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0 && r.bottom > 0 && r.right > 0 && r.top < vp.height && r.left < vp.width; } catch { return false; }
 }
-
-function readElementSrc(el: BlobUrlElementLike): string {
-  if (typeof el.getAttribute === 'function') return el.getAttribute('src') ?? '';
-  return isStr(el.src) ? el.src : '';
-}
-
+const readElementSrc = (el: BlobUrlElementLike): string => el.getAttribute ? (el.getAttribute('src') ?? '') : (isStr(el.src) ? el.src : '');
 function collectElementBlobUrls(el: BlobUrlElementLike): string[] {
   const out: string[] = [];
-  const push = (v: unknown): void => {
+  for (const v of [el.getAttribute?.('src'), el.src, el.currentSrc, el.getAttribute?.('poster'), el.getAttribute?.('href')]) {
     if (isStr(v) && v.startsWith('blob:') && !out.includes(v)) out.push(v);
-  };
-  push(el.getAttribute?.('src'));
-  push(el.src);
-  push(el.currentSrc);
-  push(el.getAttribute?.('poster'));
-  push(el.getAttribute?.('href'));
+  }
   return out;
 }
 
@@ -1934,7 +1915,42 @@ export function createOfflineCache(opts: OfflineCacheOptions): OfflineCache {
     unsubPurge = onCrossTabPurge((t) => { if (matchesPurgeTarget(t, partition)) { clearRemoteMemorySync(true, true); resetIdxPtrs(); inflightBlobs.clear(); revokeAllBlobUrls(); } }),
     unsubCache = subscribeCachePurge((m) => { if (m.dbName === partition.dbName) clearRemoteMemorySync(true, true); });
 
-  let warnRef: WeakRef<MemoryWarningTarget> | null = null;
+  let warnRef: WeakRef<MemoryWarningTarget> | null = null, prewarmP: Promise<number> | null = null, prewarmedEp = -1;
+  const prewarmL1: NonNullable<OfflineCache['prewarmL1']> = async (po) => {
+    if (disposed || po?.signal?.aborted || prewarmedEp === epoch) return 0;
+    if (prewarmP) return prewarmP;
+    const ep = epoch, g0 = new Map(pageKeyGen);
+    const run = (async (): Promise<number> => {
+      const d = await openPartitionDb(ep);
+      if (!live(ep) || po?.signal?.aborted || !hasStore(d, 'pages')) return 0;
+      const rows = await roScan(d, 'pages', 't').catch(() => null);
+      if (!rows || !live(ep) || po?.signal?.aborted) return 0;
+      const capN = Math.min(maxL1Pages, nn(po?.maxEntries ?? 64)), capB = Math.min(maxL1PagesBytes, nn(po?.maxBytes ?? Math.floor(maxL1PagesBytes * 0.75)));
+      if (!capN || !capB) return 0;
+      const pOf = (r: CachedPageRecord) => r.kind === 'snap' && !isVersionedManifestKey(r.key) ? 0 : r.kind === 'read_cache' ? 1 : r.key.endsWith(':chead') ? 2 : 3;
+      const list = rows.filter((x): x is CachedPageRecord => isValidPageRecord(x) && x.kind !== 'boot_snapshot' && recordMatchesFence(x) && (pageKeyGen.get(x.key) ?? 0) === (g0.get(x.key) ?? 0))
+        .sort((a, b) => pOf(a) - pOf(b) || b.touchedAt - a.touchedAt || b.fetchedAt - a.fetchedAt);
+      const br = rcBridgeByL2.get(cache);
+      let n = 0, rn = 0, hasRc = false, t0 = now();
+      for (const r of list) {
+        if (!live(ep) || po?.signal?.aborted) break;
+        if ((n + rn) > 0 && now() - t0 >= MAX_P2_CHECKPOINT_SLICE_MS) {
+          await new Promise<void>((res) => setTimeout(res, 0));
+          if (!live(ep) || po?.signal?.aborted) break;
+          t0 = now();
+        }
+        if ((pageKeyGen.get(r.key) ?? 0) !== (g0.get(r.key) ?? 0) || !recordMatchesFence(r)) continue;
+        if (r.kind === 'read_cache') { hasRc = true; if (br && rn < capN) { br.hydrateRecord(partition.storeId, r); rn++; } continue; }
+        if (n >= capN || l1Pages.has(r.key) || (r.pinned !== 1 && (l1Bytes + r.bytes > capB || l1Pages.size >= maxL1Pages))) continue;
+        setL1Page(r);
+        if (pageIndexDb === d) pageIndex.has(r.key) ? pageIndex.touch(r.key, r.touchedAt) : pageIndex.upsert(r);
+        n++;
+      }
+      if (live(ep) && !po?.signal?.aborted && po?.maxEntries === undefined && po?.maxBytes === undefined && (br || !hasRc)) prewarmedEp = ep;
+      return n + rn;
+    })().finally(() => { if (prewarmP === run) prewarmP = null; });
+    return prewarmP = run;
+  };
   const dispose = (): void => {
     if (disposed) return;
     disposed = true; if (warnRef) { memoryWarningTargets.delete(warnRef); warnRef = null; }
@@ -1944,7 +1960,10 @@ export function createOfflineCache(opts: OfflineCacheOptions): OfflineCache {
   const cache: OfflineCache = {
     partition, get l1Bytes() { return l1Bytes; }, maxL1PagesBytes, maxPagesBytes, maxBlobsBytes, maxThumbBlobsBytes,
     get storageDegraded() { return localDegraded || idb.degraded; },
-    peekPage, getPage, putPage, deletePage, prunePluginManifests, markPagesStale, stripDeletedNode,
+    peekPage, prewarmL1,
+    peekReadCache: <T = JsonValue>(u: string) => disposed ? null : (rcBridgeByL2.get(cache)?.peek<T>(u) ?? null),
+    isUrlFresh: (u) => !disposed && !!rcBridgeByL2.get(cache)?.peek(u)?.fresh,
+    getPage, putPage, deletePage, prunePluginManifests, markPagesStale, stripDeletedNode,
     peekBlobMeta, hasBlob, getBlobMeta,
     getBlob: async (id) => BLOB_ID_RE.test(id) ? getBlobInternal(id) : null,
     putBlob: async (id, data, m) => BLOB_ID_RE.test(id) ? putBlobInternal(id, data, m) : false,
@@ -2416,7 +2435,7 @@ interface RcEntry {
   k: string; u: string; sk: string; p2: boolean; d: string;
   x: readonly string[]; vd: readonly string[]; uid: string; sv: number; vs: string; et: string;
   dr: number; vr: number; drs: Record<string, number>; vrs: Record<string, number>;
-  vb: boolean; sq: number; rs: number; bid: string; rg: number; cg: number; bt: boolean; t: string; j?: JsonValue; n: number;
+  vb: boolean; sq: number; rs: number; bid: string; rg: number; cg: number; bt: boolean; f2?: boolean; t: string; j?: JsonValue; n: number;
 }
 interface RcSnap {
   readonly drs: Record<string, number>; readonly vrs: Record<string, number>; readonly dc: Record<string, number>;
@@ -2665,14 +2684,16 @@ export function createReadCache(o: ReadCacheOptions = {}): ReadCache {
     saveB = (b: RcBucket, bk: string, et: string, vs: string, p: BootResponsePayload) => {
       if (byteLen([et, vs, p, b.bid] as unknown as JsonValue) <= MAX_BOOT_SNAPSHOT_BYTES) putP2(b, `${b.id}\0bt:${bk}`, RC_BOOT_PFX + bk, 'rc:boot', 'boot_snapshot', p.store_uid, p.schema_version, () => b.be.get(bk) === et ? [et, vs, p, b.bid] as unknown as JsonValue : undefined);
     },
+    parseL2 = (d: RouteRevDescriptor, b: RcBucket, rec: CachedPageRecord | null): RcEntry | null => {
+      const a = rec?.payload, drs = Array.isArray(a) ? rRev(a[4]) : null, dom = Array.isArray(a) && isStr(a[0]) ? a[0] : '';
+      if (!rec || !Array.isArray(a) || !dom || !isStr(a[1]) || !isStr(a[2]) || !rU(a[3]) || !drs || !rU(drs[dom])) return null;
+      const j = (a[8] ?? null) as JsonValue, e = Object.assign(mkE(d, b, dom, rec.storeUid || parseDomainRevEtag(a[2])?.storeUid || '', rec.schemaVersion, a[1], a[2], drs[dom]!, a[3], JSON.stringify(j), j, false), { drs, vrs: rRev(a[5]), vb: a[6] === true, sq: rec.asOfSeq, rs: rU(a[7]) ? a[7] : 0, bid: isStr(a[9]) ? a[9] : '', rg: b.rg, cg: 0 });
+      return okF(b, e) ? e : null;
+    },
     loadL2 = async (d: RouteRevDescriptor, b: RcBucket): Promise<RcEntry | null> => {
       if (!d.persistL2 || !l2Of(d.storeId)) return null;
-      try {
-        const rec = await l2Of(d.storeId)!.getPage<unknown>(RC_PFX + d.canonicalUrl), a = rec?.payload, drs = Array.isArray(a) ? rRev(a[4]) : null, dom = Array.isArray(a) && isStr(a[0]) ? a[0] : '';
-        if (!rec || !Array.isArray(a) || !dom || !isStr(a[1]) || !isStr(a[2]) || !rU(a[3]) || !drs || !rU(drs[dom])) return null;
-        const j = (a[8] ?? null) as JsonValue, e = Object.assign(mkE(d, b, dom, rec.storeUid || parseDomainRevEtag(a[2])?.storeUid || '', rec.schemaVersion, a[1], a[2], drs[dom]!, a[3], JSON.stringify(j), j, false), { drs, vrs: rRev(a[5]), vb: a[6] === true, sq: rec.asOfSeq, rs: rU(a[7]) ? a[7] : 0, bid: isStr(a[9]) ? a[9] : '', rg: b.rg, cg: 0 });
-        return okF(b, e) ? e : null;
-      } catch { return mDeg('l2'), null; }
+      try { return parseL2(d, b, await l2Of(d.storeId)!.getPage<unknown>(RC_PFX + d.canonicalUrl)); }
+      catch { return mDeg('l2'), null; }
     },
     commitBoot = (sid: string, p: BootResponsePayload, et: string, vs0: string, bk: string, is304: boolean, lbid = '') => {
       const b = bkt(sid), vs = vs0 || parseDomainRevEtag(et)?.viewerScope || b.vs || '', ent = Object.entries(p.domain_revs);
@@ -2701,8 +2722,10 @@ export function createReadCache(o: ReadCacheOptions = {}): ReadCache {
         const ch = rId(isStr(sd.channel) ? sd.channel : '', 'main'), chs = Array.isArray(sd.channels) ? sd.channels as JsonValue[] : null;
         if (chs) putS('channels', { channels: chs });
         if (isObj(sd.feed) && sd.feed.truncated !== true) {
-          const fd: Record<string, JsonValue> = { ...(sd.feed as Record<string, JsonValue>), ...(chs && sd.feed.channels === undefined ? { channels: chs } : {}) }, m = fd.has_more === true;
-          for (const s of [...(m && (Array.isArray(fd.posts) ? fd.posts.length : 0) < 25 ? [] : ['&limit=25']), ...(!m ? ['', '&limit=50', '&limit=75'] : [])]) putS(`feed?channel=${encodeURIComponent(ch)}${s}`, fd);
+          const fd: Record<string, JsonValue> = { ...(sd.feed as Record<string, JsonValue>), ...(chs && sd.feed.channels === undefined ? { channels: chs } : {}) };
+          const m = fd.has_more === true;
+          const nc = fd.next_cursor;
+          if (!m || (Array.isArray(fd.posts) && fd.posts.length >= 25)) for (const s of !m || (isObj(nc) && Number.isFinite(nc.before_ts) && isStr(nc.before_id) && nc.before_id.trim()) ? ['&limit=25', '', '&limit=50', '&limit=75'] : ['&limit=25']) putS(`feed?channel=${encodeURIComponent(ch)}${s}`, fd);
         }
       } else if (sd && (vw === 'tasks' || vw === 'inbox') && isObj(sd[vw])) {
         const sub = sd[vw] as Record<string, JsonValue>, rows = sub[vw === 'tasks' ? 'tasks' : 'items'];
@@ -2755,18 +2778,23 @@ export function createReadCache(o: ReadCacheOptions = {}): ReadCache {
       if (fc) hdrs.delete(FORCE_REVALIDATE_HEADER);
       if (!d) return send(passU(input), fc ? { ...init, headers: hdrs } : init);
       const b = bkt(d.storeId), k = `${d.storeId}\0${d.canonicalUrl}`, rel = d.canonicalUrl.slice(5), bf = b.bf,
-        cRes = (e: RcEntry, src: 'l1' | 'l2') => {
+        cRes = (e: RcEntry, src: 'l1' | 'l2' | 'offline') => {
           const hit = etagHit(inm, e.et);
-          src === 'l1' ? (reinsertTail(l1, e.k, e), hit ? c1++ : h1++) : (put(e), h2++);
+          src === 'l1' ? (reinsertTail(l1, e.k, e), hit ? c1++ : h1++) : src === 'l2' && (put(e), h2++);
           return new Response(hit ? null : e.t, { status: hit ? 304 : 200, headers: rHdr(src, e.et) });
         };
-      let h = l1.get(k) ?? null, hf2 = false; if (h && !okF(b, h)) { del(k); h = null; }
-      if (h && !fc && ok(b, h, false)) return cRes(h, 'l1');
+      let h = l1.get(k) ?? null, hf2 = !!h?.f2; if (h && !okF(b, h)) { del(k); h = null; hf2 = false; }
+      if (h && !fc && ok(b, h, hf2)) { if (hf2) h.f2 = false; return cRes(h, hf2 ? 'l2' : 'l1'); }
+      if (h && hf2 && !fc && bf && !onl()) return cRes(h, 'offline');
+      if (!h) {
+        const e2 = await loadL2(d, b); if (sig?.aborted) throw rAb();
+        const s = l1.get(k), sf2 = !!s?.f2; if (s && !fc && ok(b, s, sf2)) { if (sf2) s.f2 = false; return cRes(s, sf2 ? 'l2' : 'l1'); }
+        if (e2) { h = e2; hf2 = true; if (!fc && ok(b, e2, true)) return cRes(e2, 'l2'); if (!fc && bf && !onl()) return cRes(e2, 'offline'); }
+      }
       if (!h && !fc && bf && ((bf.v === rCV && (rel === 'channels' || d.feedChannel === bf.ch)) || ((bf.v === 'tasks' || bf.v === 'inbox') && (rel === bf.v || rel === `${bf.v}?limit=40`)) || rel === rDR[bf.v])) {
         await bf.p.catch(() => null); if (sig?.aborted) throw rAb();
         const s = l1.get(k); if (s && ok(b, s, false)) return cRes(s, 'l1');
       }
-      if (!h) { const e2 = await loadL2(d, b); if (sig?.aborted) throw rAb(); if (e2 && (h = e2, hf2 = true, !fc && ok(b, e2, true))) return cRes(e2, 'l2'); }
       const fk = `${gep}\0${b.ep}\0${b.rg}\0${b.mg}\0${b.vs ?? ''}\0${k}`; let sl = fly.get(fk);
       if (sl) { jn++; sl.w++; } else {
         const ac = new AbortController(), [gp, bep, mg] = [gep, b.ep, b.mg], rstH = !!h && preRst(b, h, hf2),
@@ -2810,18 +2838,32 @@ export function createReadCache(o: ReadCacheOptions = {}): ReadCache {
     fbP = <T>(data: T, r: Response, domain = '', bytes = 0): ReadCachePeekResult<T> => ({ data, etag: r.headers.get('etag')?.trim() ?? '', fresh: true, storeUid: '', schemaVersion: 0, viewerScope: '', domain, domainRev: 0, viewerRev: 0, bytes }),
     peek: ReadCache['peek'] = <T = JsonValue>(u: string): ReadCachePeekResult<T> | null => {
       const d = dead ? null : cls(u), b = d && bkt(d.storeId), e = d && l1.get(`${d.storeId}\0${d.canonicalUrl}`);
-      return !e || !b ? null : !okF(b, e) ? (del(e.k), null) : (reinsertTail(l1, e.k, e), toP<T>(e, ok(b, e, false)));
+      return !e || !b ? null : !okF(b, e) ? (del(e.k), null) : (reinsertTail(l1, e.k, e), toP<T>(e, ok(b, e, !!e.f2)));
+    },
+    hydrateRecord = (sid: string, rec: CachedPageRecord): void => {
+      if (dead || !rec.key.startsWith(RC_PFX)) return;
+      const d = classifyReadRoute(rec.key.slice(RC_PFX.length), { baseOrigin: org, basePath: bp, defaultStoreId: sid });
+      if (!d || d.storeId !== sid || l1.has(`${sid}\0${d.canonicalUrl}`)) return;
+      const b = bkt(sid), e = parseL2(d, b, rec);
+      if (e) { e.f2 = true; if (preRst(b, e, true)) { e.rg = -1; e.et = ''; } put(e); }
+    },
+    rcBridge: RcL2Bridge = { peek, hydrateRecord },
+    bindL2 = (c: OfflineCache | null, s?: string) => {
+      const id = rId(s ?? c?.partition.storeId, def), prev = l2s.get(id);
+      if (prev && prev !== c) rcBridgeByL2.delete(prev);
+      if (c) { l2s.set(id, c); rcBridgeByL2.set(c, rcBridge); } else l2s.delete(id);
     },
     disc = (s?: string, drop = true) => { if (!dead) { const b = bkt(s); if (drop) { b.sse = false; b.drp = true; } b.ok = false; b.gr = -1; b.unc.add('*'); } },
     wipe = () => { gep++; cP2?.(); cP2 = null; pq.forEach((i) => { i.x = 1; }); pq.length = l1B = 0; pk.clear(); fly.forEach((s) => rTry(() => s.ac.abort())); fly.clear(); l1.clear(); bks.clear(); },
     purgeAuth = async () => { ap++; wipe(); const w = [...new Set(l2s.values())].map((c) => c.handleAuthRequired().catch(() => {})); wake(); rTry(() => o.onAuthPurged?.()); await Promise.all(w); },
-    dispose = () => { if (!dead) { dead = true; wipe(); l2s.clear(); wake(); } },
+    dispose = () => { if (!dead) { dead = true; wipe(); l2s.forEach((c) => rcBridgeByL2.delete(c)); l2s.clear(); wake(); } },
     isDeg = () => deg || [...l2s.values()].some((c) => c.storageDegraded);
 
+  if (o.l2) rcBridgeByL2.set(o.l2, rcBridge);
   o.signal?.aborted ? dispose() : o.signal?.addEventListener('abort', dispose, { once: true });
   return Object.freeze<ReadCache>({
     maxL1Bytes, get l1Bytes() { return l1B; }, get degraded() { return isDeg(); },
-    attachL2(c, s) { if (!dead) { const id = rId(s ?? c?.partition.storeId, def); c ? l2s.set(id, c) : l2s.delete(id); } },
+    attachL2(c, s) { if (!dead) bindL2(c, s); },
     setDefaultStoreId(s) { def = rId(s); }, setViewerScope(v, s) { if (!dead) bindV(bkt(s), v.trim()); },
     request, fetchBoot, applyBootPayload: (p, bo) => { if (!dead) commitBoot(rId(bo?.storeId, def), p, bo?.etag ?? '', bo?.viewerScope?.trim() ?? '', bo?.bootKey ?? 'default', false); },
     applyDomainRevEvent(raw) {
@@ -2875,11 +2917,11 @@ export function createReadCache(o: ReadCacheOptions = {}): ReadCache {
       const sig = ro?.signal; if (sig?.aborted) throw rAb();
       const fc = !!ro?.forceRevalidate, d = dead ? null : cls(u), b = d && bkt(d.storeId),
         mh = (et?: string) => ({ headers: { accept: 'application/json', ...(fc && { [FORCE_REVALIDATE_HEADER]: '1' }), ...(et && { 'if-none-match': et }) }, ...(sig && { signal: sig }) });
-      let e = d && b ? l1.get(`${d.storeId}\0${d.canonicalUrl}`) ?? null : null, src: 'l1' | 'l2' = 'l1';
+      let e = d && b ? l1.get(`${d.storeId}\0${d.canonicalUrl}`) ?? null : null, src: 'l1' | 'l2' = e?.f2 ? 'l2' : 'l1';
       if (e && !okF(b!, e)) e = null;
       if (!e && d && b) { e = await loadL2(d, b); if (sig?.aborted) throw rAb(); if (e) { if (preRst(b, e, true)) { e.rg = -1; e.et = ''; } put(e); src = 'l2'; } } else if (e) reinsertTail(l1, e.k, e);
       if (e && b) {
-        if (!fc && ok(b, e, src === 'l2')) return src === 'l1' ? h1++ : h2++, { ...toP<T>(e, true), source: src, revalidating: null };
+        if (!fc && ok(b, e, src === 'l2')) { if (e.f2) e.f2 = false; return src === 'l1' ? h1++ : h2++, { ...toP<T>(e, true), source: src, revalidating: null }; }
         const { t: pt, et: pe } = e, useEt = pe && !preRst(b, e, src === 'l2') ? pe : undefined;
         return { ...toP<T>(e, false), source: src, revalidating: request(u, mh(useEt)).then(async (r) => {
           const t = !sig?.aborted && !dead && r.status !== 304 && r.ok ? await r.text() : pt;

@@ -17,15 +17,15 @@ import type {
 } from '@imp/core/prefetch';
 import { type ReadonlySignal, signal } from '@imp/core/reactive';
 import {
-  BLOB_ID_RE,
-  type BlobThumbWidth,
   MAX_MOBILE_CACHED_BLOBS_BYTES,
   OFFLINE_CACHE_SYMBOL,
   type OfflineCache,
-  type OfflineCacheOptions,
   SAFE_INLINE_IMAGE_MIMES,
   notifyOfflineCacheMemoryWarning,
+  resolveMobileOfflineCacheOptions,
 } from './offline_cache';
+
+export { resolveMobileOfflineCacheOptions };
 
 export const SHELL_WARM_CAPABILITY = 'offline.shell_warm_v1';
 export const AUTH_SESSION_CAPABILITY = 'auth.session_v1';
@@ -47,7 +47,6 @@ export const MAX_MOBILE_JS_HEAP_BYTES = 35 * 1024 * 1024;
 export const MAX_MOBILE_THUMB_BLOB_CACHE_BYTES = MAX_MOBILE_CACHED_BLOBS_BYTES;
 /** Per-entry ceiling for cached mobile thumbnail blobs (1 MiB; rejects multi-MB payloads). */
 export const MAX_MOBILE_THUMB_BLOB_ENTRY_BYTES = 1 * 1024 * 1024;
-const MAX_MOBILE_THUMB_BLOB_ENTRIES = 1_024;
 
 const MAX_WARM_ASSETS = 512;
 export const MAX_WARM_ASSET_BYTES = 2 * 1024 * 1024;
@@ -1514,7 +1513,7 @@ export interface TouchEventTargetLike {
   removeEventListener(
     type: TouchEventName,
     listener: (event: TouchEventLike) => void,
-    options?: { readonly passive?: boolean },
+    options?: { readonly capture?: boolean },
   ): void;
 }
 
@@ -1765,10 +1764,10 @@ export function attachTouchPrefetchIntent(opts: TouchPrefetchIntentOptions): Tou
     if (disposed) return;
     disposed = true;
     cancelActive('dispose', 0);
-    opts.target.removeEventListener('touchstart', onTouchStart, listenerOpts);
-    opts.target.removeEventListener('touchmove', onTouchMove, listenerOpts);
-    opts.target.removeEventListener('touchcancel', onTouchCancel, listenerOpts);
-    opts.target.removeEventListener('touchend', onTouchEnd, listenerOpts);
+    opts.target.removeEventListener('touchstart', onTouchStart);
+    opts.target.removeEventListener('touchmove', onTouchMove);
+    opts.target.removeEventListener('touchcancel', onTouchCancel);
+    opts.target.removeEventListener('touchend', onTouchEnd);
     opts.signal?.removeEventListener('abort', dispose);
   };
 
@@ -1795,288 +1794,6 @@ export function readJsHeapUsedBytes(
 /** Returns `true` iff `id` is a canonical `thumb:320:<sha256>` or `thumb:640:<sha256>` storage key. */
 export function isMobileThumbBlobKey(id: string): boolean {
   return typeof id === 'string' && MOBILE_THUMB_KEY_RE.test(id);
-}
-
-/** Classification of a candidate blob URL as thumbnail, original, or non-blob. */
-export type MobileBlobUrlClassification =
-  | { readonly kind: 'thumbnail'; readonly blobId: string; readonly width: BlobThumbWidth; readonly key: string }
-  | { readonly kind: 'original'; readonly blobId: string }
-  | { readonly kind: 'other' };
-
-/** Classifies a blob URL so passive mobile browsing caches only `w=320|640` thumbnails, never originals. */
-export function classifyMobileBlobUrl(
-  rawUrl: string,
-  origin = 'http://localhost',
-  basePath = '',
-): MobileBlobUrlClassification {
-  if (typeof rawUrl !== 'string' || !rawUrl || ENCODED_TRAVERSAL_RE.test(rawUrl)) return { kind: 'other' };
-  let u: URL;
-  try {
-    u = new URL(rawUrl, origin);
-  } catch {
-    return { kind: 'other' };
-  }
-  if (u.origin !== origin) return { kind: 'other' };
-  const rel = stripBase(u.pathname, normBase(basePath));
-  if (!rel || !rel.startsWith('/api/blobs/')) return { kind: 'other' };
-  const blobId = rel.slice('/api/blobs/'.length);
-  if (!BLOB_ID_RE.test(blobId)) return { kind: 'other' };
-  const w = u.searchParams.get('w');
-  if (w === '320' || w === '640') {
-    const width: BlobThumbWidth = w === '320' ? 320 : 640;
-    return { kind: 'thumbnail', blobId, width, key: `thumb:${width}:${blobId}` };
-  }
-  return { kind: 'original', blobId };
-}
-
-/**
- * Clamps `OfflineCacheOptions` to the mobile / `WKWebView` `<= 32 MiB` thumbnail-only blob ceiling
- * while preserving `maxBlobEntryBytes` so user-initiated `stageBlob` uploads stay unaffected.
- */
-export function resolveMobileOfflineCacheOptions<T extends OfflineCacheOptions>(
-  opts: T,
-): T & {
-  readonly isMobile: true;
-  readonly thumbOnlyBlobs: true;
-  readonly maxBlobsBytes: number;
-  readonly maxThumbBlobsBytes: number;
-} {
-  const maxBlobsBytes = clampBudget(opts.maxBlobsBytes, MAX_MOBILE_THUMB_BLOB_CACHE_BYTES);
-  const maxThumbBlobsBytes = clampBudget(opts.maxThumbBlobsBytes, maxBlobsBytes);
-  return {
-    ...opts,
-    isMobile: true,
-    thumbOnlyBlobs: true,
-    maxBlobsBytes,
-    maxThumbBlobsBytes,
-  };
-}
-
-/** Metadata and payload stored for a cached mobile thumbnail blob. */
-export interface MobileThumbBlobEntry {
-  readonly key: string;
-  readonly mime: string;
-  readonly size: number;
-  readonly data: Blob | Uint8Array | ArrayBuffer | null;
-  readonly objectUrl: string | null;
-  readonly touchedAt: number;
-}
-
-/** Outcome of attempting to insert a blob into `MobileThumbBlobCache`. */
-export type MobileThumbBlobPutResult =
-  | { readonly ok: true; readonly evicted: number }
-  | { readonly ok: false; readonly reason: 'not_thumbnail' | 'unsafe_mime' | 'oversize' | 'heap_pressure' };
-
-/** Byte, entry, eviction, and rejection counters for `MobileThumbBlobCache`. */
-export interface MobileThumbBlobCacheStats {
-  readonly entries: number;
-  readonly bytes: number;
-  readonly maxBytes: number;
-  readonly maxEntryBytes: number;
-  readonly maxHeapBytes: number;
-  readonly evicted: number;
-  readonly evictedBytes: number;
-  readonly rejectedOriginals: number;
-  readonly rejectedOversize: number;
-  readonly rejectedMime: number;
-  readonly rejectedHeap: number;
-}
-
-/** Bounded LRU cache storing only safe-raster mobile thumbnail blobs (`<= 32 MiB`). */
-export interface MobileThumbBlobCache {
-  put(input: {
-    readonly key: string;
-    readonly mime: string;
-    readonly size?: number;
-    readonly data?: Blob | Uint8Array | ArrayBuffer | null;
-    readonly objectUrl?: string | null;
-  }): MobileThumbBlobPutResult;
-  get(key: string): MobileThumbBlobEntry | null;
-  has(key: string): boolean;
-  delete(key: string): boolean;
-  trimToBytes(targetBytes: number): number;
-  clear(): number;
-  stats(): MobileThumbBlobCacheStats;
-}
-
-/**
- * Strict byte-accounted LRU thumbnail-only warm cache for mobile / `WKWebView`
- * (`<= 32 MiB` total, `<= 1 MiB` per entry, safe inline raster MIMEs only, `<= 35 MiB` JS heap gate).
- */
-export function createMobileThumbBlobCache(opts: {
-  readonly maxBytes?: number;
-  readonly maxEntryBytes?: number;
-  readonly maxEntries?: number;
-  readonly maxHeapBytes?: number;
-  readonly getHeapUsedBytes?: () => number | null;
-  readonly revokeObjectUrl?: (url: string) => void;
-  readonly onEvict?: (entry: MobileThumbBlobEntry) => void;
-  readonly now?: () => number;
-} = {}): MobileThumbBlobCache {
-  const maxBytes = clampBudget(opts.maxBytes, MAX_MOBILE_THUMB_BLOB_CACHE_BYTES);
-  const maxEntryBytes = clampBudget(opts.maxEntryBytes, MAX_MOBILE_THUMB_BLOB_ENTRY_BYTES);
-  const maxEntries = clampBudget(opts.maxEntries, MAX_MOBILE_THUMB_BLOB_ENTRIES);
-  const maxHeapBytes = clampBudget(opts.maxHeapBytes, MAX_MOBILE_JS_HEAP_BYTES);
-  const getHeap = opts.getHeapUsedBytes ?? readJsHeapUsedBytes;
-  const revoke = opts.revokeObjectUrl ?? ((u: string) => {
-    if (typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') URL.revokeObjectURL(u);
-  });
-  const now = opts.now ?? Date.now;
-
-  const map = new Map<string, MobileThumbBlobEntry>();
-  let bytes = 0;
-  let evicted = 0;
-  let evictedBytes = 0;
-  let rejectedOriginals = 0;
-  let rejectedOversize = 0;
-  let rejectedMime = 0;
-  let rejectedHeap = 0;
-
-  const dropEntry = (entry: MobileThumbBlobEntry, countEvict: boolean, keepUrl?: string | null): void => {
-    if (!map.delete(entry.key)) return;
-    bytes = Math.max(0, bytes - entry.size);
-    if (entry.objectUrl && entry.objectUrl !== keepUrl) {
-      try { revoke(entry.objectUrl); } catch { /* ignore */ }
-    }
-    if (countEvict) {
-      evicted += 1;
-      evictedBytes += entry.size;
-      try { opts.onEvict?.(entry); } catch { /* ignore */ }
-    }
-  };
-
-  const evictOldest = (): boolean => {
-    const first = map.values().next();
-    if (first.done) return false;
-    dropEntry(first.value, true);
-    return true;
-  };
-
-  const trimToBytes = (targetBytes: number): number => {
-    const target = Number.isFinite(targetBytes) ? Math.max(0, Math.trunc(targetBytes)) : 0;
-    let count = 0;
-    while (bytes > target && evictOldest()) count += 1;
-    return count;
-  };
-
-  const put: MobileThumbBlobCache['put'] = (input) => {
-    if (!isMobileThumbBlobKey(input.key)) {
-      rejectedOriginals += 1;
-      return { ok: false, reason: 'not_thumbnail' };
-    }
-    const mime = normalizeMimeType(input.mime);
-    if (!SAFE_INLINE_IMAGE_MIMES.has(mime)) {
-      rejectedMime += 1;
-      return { ok: false, reason: 'unsafe_mime' };
-    }
-    const data = input.data ?? null;
-    const actualSize = data === null
-      ? null
-      : (typeof Blob !== 'undefined' && data instanceof Blob ? data.size : (data as Uint8Array | ArrayBuffer).byteLength);
-    const declaredSize = input.size;
-    if (declaredSize !== undefined && (typeof declaredSize !== 'number' || !Number.isFinite(declaredSize) || declaredSize < 0)) {
-      rejectedOversize += 1;
-      return { ok: false, reason: 'oversize' };
-    }
-    const rawSize = actualSize !== null && declaredSize !== undefined
-      ? Math.max(actualSize, declaredSize)
-      : (actualSize ?? declaredSize);
-    if (rawSize === undefined || !Number.isFinite(rawSize) || rawSize < 0) {
-      rejectedOversize += 1;
-      return { ok: false, reason: 'oversize' };
-    }
-    const size = Math.trunc(rawSize);
-    if (maxEntries === 0 || size > maxEntryBytes || size > maxBytes) {
-      rejectedOversize += 1;
-      return { ok: false, reason: 'oversize' };
-    }
-
-    let evictedNow = 0;
-    const prev = map.get(input.key);
-    const heapDelta = Math.max(0, size - (prev?.size ?? 0));
-    let heap = getHeap();
-    if (heap !== null && (heap > maxHeapBytes || heap + heapDelta > maxHeapBytes)) {
-      // GC is asynchronous, so bound synchronous eviction to the current byte deficit.
-      const deficit = Math.max(0, heap + heapDelta - maxHeapBytes);
-      let evictedBytes = 0;
-      while (
-        map.size > 0
-        && evictedBytes < deficit
-        && heap !== null
-        && (heap > maxHeapBytes || heap + heapDelta > maxHeapBytes)
-      ) {
-        const beforeBytes = bytes;
-        if (!evictOldest()) break;
-        evictedBytes += Math.max(0, beforeBytes - bytes);
-        evictedNow += 1;
-        heap = getHeap();
-      }
-      const afterDelta = map.has(input.key) ? heapDelta : size;
-      if (heap !== null && (heap > maxHeapBytes || heap + afterDelta > maxHeapBytes)) {
-        rejectedHeap += 1;
-        return { ok: false, reason: 'heap_pressure' };
-      }
-    }
-
-    const stillPrev = map.get(input.key);
-    const objectUrl = input.objectUrl ?? null;
-    if (stillPrev) dropEntry(stillPrev, false, objectUrl);
-    while (map.size > 0 && (bytes + size > maxBytes || map.size >= maxEntries)) {
-      if (!evictOldest()) break;
-      evictedNow += 1;
-    }
-    const entry: MobileThumbBlobEntry = Object.freeze({
-      key: input.key,
-      mime,
-      size,
-      data,
-      objectUrl,
-      touchedAt: now(),
-    });
-    map.set(input.key, entry);
-    bytes += size;
-    return { ok: true, evicted: evictedNow };
-  };
-
-  const get = (key: string): MobileThumbBlobEntry | null => {
-    const cur = map.get(key);
-    if (!cur) return null;
-    map.delete(key);
-    const touched: MobileThumbBlobEntry = Object.freeze({ ...cur, touchedAt: now() });
-    map.set(key, touched);
-    return touched;
-  };
-
-  return Object.freeze<MobileThumbBlobCache>({
-    put,
-    get,
-    has: (key: string) => map.has(key),
-    delete: (key: string) => {
-      const cur = map.get(key);
-      if (!cur) return false;
-      dropEntry(cur, false);
-      return true;
-    },
-    trimToBytes,
-    clear: () => {
-      let count = 0;
-      while (evictOldest()) count += 1;
-      return count;
-    },
-    stats: () => Object.freeze({
-      entries: map.size,
-      bytes,
-      maxBytes,
-      maxEntryBytes,
-      maxHeapBytes,
-      evicted,
-      evictedBytes,
-      rejectedOriginals,
-      rejectedOversize,
-      rejectedMime,
-      rejectedHeap,
-    }),
-  });
 }
 
 /** Handle returned by `enforceMobileOfflineCacheBlobPolicy` to inspect or restore `putBlob`. */
@@ -2135,12 +1852,11 @@ export interface MobileHeapBudgetResult {
   readonly overBudget: boolean;
   readonly usedBytes: number | null;
   readonly maxBytes: number;
-  readonly trimmedBlobs: number;
 }
 
 /**
  * Checks the `<= 35 MiB` mobile JS heap ceiling on demand (no polling timer); when exceeded,
- * cancels active shell warming & speculative prefetch, trims the thumbnail cache, and revokes
+ * cancels active shell warming & speculative prefetch, and revokes
  * off-screen `blob:` URLs via `onMemoryWarning` / `notifyOfflineCacheMemoryWarning`.
  */
 export function enforceMobileHeapBudget(opts: {
@@ -2148,22 +1864,18 @@ export function enforceMobileHeapBudget(opts: {
   readonly maxHeapBytes?: number;
   readonly warmer?: Pick<IosShellWarmer, 'cancel'> | null;
   readonly prefetch?: Partial<Pick<PrefetchScheduler, 'cancel'>> | null;
-  readonly thumbCache?: Pick<MobileThumbBlobCache, 'stats' | 'trimToBytes'> | null;
   readonly onMemoryWarning?: () => void;
 } = {}): MobileHeapBudgetResult {
   const maxBytes = clampBudget(opts.maxHeapBytes, MAX_MOBILE_JS_HEAP_BYTES);
   const usedBytes = (opts.getHeapUsedBytes ?? readJsHeapUsedBytes)();
   if (usedBytes === null || usedBytes <= maxBytes) {
-    return Object.freeze({ overBudget: false, usedBytes, maxBytes, trimmedBlobs: 0 });
+    return Object.freeze({ overBudget: false, usedBytes, maxBytes });
   }
   opts.warmer?.cancel();
   try { opts.prefetch?.cancel?.(); } catch { /* ignore */ }
-  const trimmedBlobs = opts.thumbCache
-    ? opts.thumbCache.trimToBytes(Math.max(0, opts.thumbCache.stats().bytes - (usedBytes - maxBytes)))
-    : 0;
   if (opts.onMemoryWarning) opts.onMemoryWarning();
   else notifyOfflineCacheMemoryWarning();
-  return Object.freeze({ overBudget: true, usedBytes, maxBytes, trimmedBlobs });
+  return Object.freeze({ overBudget: true, usedBytes, maxBytes });
 }
 
 export interface NativePlatformBridgeOptions {
@@ -2196,7 +1908,6 @@ export interface NativePlatformBridgeOptions {
   readonly resolveTouchIntent?: (event: TouchEventLike) => TouchPrefetchCandidate | null | undefined;
   readonly cancelPrefetchOnScrollSlop?: boolean;
   readonly offlineCache?: Pick<OfflineCache, 'putBlob'> | null;
-  readonly thumbCache?: MobileThumbBlobCache | null;
   readonly getHeapUsedBytes?: () => number | null;
   readonly maxHeapBytes?: number;
   readonly now?: () => number;
@@ -2218,7 +1929,7 @@ export function attachNativePlatformBridge(opts: NativePlatformBridgeOptions): N
   const { platform, warmer } = opts;
   const maxHeapBytes = clampBudget(opts.maxHeapBytes, MAX_MOBILE_JS_HEAP_BYTES);
   if (platform.kind === 'web' || opts.signal?.aborted) {
-    const noopHeap = Object.freeze({ overBudget: false, usedBytes: null, maxBytes: maxHeapBytes, trimmedBlobs: 0 });
+    const noopHeap = Object.freeze({ overBudget: false, usedBytes: null, maxBytes: maxHeapBytes });
     return Object.freeze({
       markReady: () => {},
       getHostConstraints: () => NO_HOST_CONSTRAINTS,
@@ -2301,18 +2012,18 @@ export function attachNativePlatformBridge(opts: NativePlatformBridgeOptions): N
 
   if (rootElement) {
     if (typeof opts.softwareCompositor === 'boolean') {
-      applyAdaptiveBlurAttrs(rootElement, { softwareCompositor: opts.softwareCompositor });
+      applyAdaptiveBlurAttrs(rootElement, { softwareCompositor: detectSoftwareCompositor({ softwareCompositor: opts.softwareCompositor }) });
     } else {
       const mm = opts.matchMedia === undefined
         ? (typeof globalThis.matchMedia === 'function' ? globalThis.matchMedia.bind(globalThis) : null)
         : opts.matchMedia;
+      const syncSlow = (): void => {
+        if (!disposed) applyAdaptiveBlurAttrs(rootElement, { softwareCompositor: detectSoftwareCompositor({ matchMedia: mm }) });
+      };
+      if (detectSoftwareCompositor({ matchMedia: mm })) syncSlow();
       if (mm) {
         try {
           const slowMq = mm('(update: slow)');
-          const syncSlow = (): void => {
-            if (!disposed) applyAdaptiveBlurAttrs(rootElement, { softwareCompositor: slowMq.matches === true });
-          };
-          if (slowMq.matches === true) syncSlow();
           if (typeof slowMq.addEventListener === 'function' && typeof slowMq.removeEventListener === 'function') {
             slowMq.addEventListener('change', syncSlow);
             unsubs.push(() => slowMq.removeEventListener?.('change', syncSlow));
@@ -2357,14 +2068,13 @@ export function attachNativePlatformBridge(opts: NativePlatformBridgeOptions): N
 
   const checkHeapBudget = (): MobileHeapBudgetResult => {
     if (disposed) {
-      return Object.freeze({ overBudget: false, usedBytes: null, maxBytes: maxHeapBytes, trimmedBlobs: 0 });
+      return Object.freeze({ overBudget: false, usedBytes: null, maxBytes: maxHeapBytes });
     }
     const res = enforceMobileHeapBudget({
       ...(opts.getHeapUsedBytes !== undefined ? { getHeapUsedBytes: opts.getHeapUsedBytes } : {}),
       maxHeapBytes,
       warmer,
       prefetch: { cancel: () => { cancelAllPrefetch(); return true; } },
-      thumbCache: opts.thumbCache ?? null,
       ...(opts.onMemoryWarning !== undefined ? { onMemoryWarning: opts.onMemoryWarning } : {}),
     });
     return res;
@@ -2457,7 +2167,6 @@ export function attachNativePlatformBridge(opts: NativePlatformBridgeOptions): N
     if (disposed) return;
     warmer.cancel();
     cancelAllPrefetch();
-    opts.thumbCache?.clear();
     if (opts.onMemoryWarning) {
       opts.onMemoryWarning();
     } else {

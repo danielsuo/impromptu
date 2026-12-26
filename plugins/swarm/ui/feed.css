@@ -1,5 +1,5 @@
 @layer widgets {
-  html[data-imp-host='ios'] [data-slot='main'] .swarm-feed:has(> imp-feed:not([hidden])):not(:has(> :not([hidden], imp-tooltip, imp-dialog, [popover]) ~ imp-feed)) {
+  html[data-imp-host='ios'] [data-slot='main'] .swarm-feed[data-ios-flush] {
     padding-block-start: 0;
     > imp-feed .imp-feed-scroll { scroll-padding-block-start: var(--imp-reserve-top, 0px); }
     > imp-feed .imp-feed-log { padding-block-start: calc(var(--imp-space-1) + var(--imp-reserve-top, 0px)); }
@@ -158,6 +158,15 @@
       padding-block: calc(var(--imp-space-1) + var(--imp-space-0h));
       border-radius: var(--imp-radius-md);
       contain: layout style;
+    }
+
+    :scope[data-meta-reserve='1']:not([data-has-provenance], [data-has-waiting]),
+    :scope[data-meta-reserve='2']:is([data-has-provenance]:not([data-has-waiting]), [data-has-waiting]:not([data-has-provenance])) {
+      padding-block-end: calc(var(--imp-space-1) + var(--imp-space-0h) + 1.5rem + var(--imp-space-1));
+    }
+
+    :scope[data-meta-reserve='2']:not([data-has-provenance], [data-has-waiting]) {
+      padding-block-end: calc(var(--imp-space-1) + var(--imp-space-0h) + 2 * (1.5rem + var(--imp-space-1)));
     }
 
     :scope:hover {
@@ -346,6 +355,10 @@
     @media (max-width: 47.99rem) {
       .swarm-entry-actions {
         grid-row: 1;
+      }
+
+      .swarm-feed :scope[data-pending] .imp-message-header {
+        min-block-size: calc(1.5rem + 2 * var(--imp-border-width));
       }
 
       imp-message > :is(.imp-message-body, .swarm-msg-body),

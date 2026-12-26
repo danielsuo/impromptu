@@ -884,6 +884,7 @@ async fn invoke_model_attempt(
     msgs: &[Message],
     specs: &[Value],
     effort: Option<crate::ReasoningEffort>,
+    deadline: crate::StreamDeadline,
 ) -> Result<ModelAttempt, Preempted> {
     let Some(model) = ctx.model() else {
         return Ok(ModelAttempt {
@@ -902,16 +903,30 @@ async fn invoke_model_attempt(
     let (state, snap, (tx, rx)) =
         (ctx.state_fn(), ctx.snap_with_stop(&t.stop), tokio::sync::mpsc::unbounded_channel());
     let run = async {
+        let activity = crate::StreamActivity::default();
+        let call_cancel = t.stop.child_token();
         let mut on_c = |c: StreamChunk| {
-            if matches!(&c, StreamChunk::Thought(s) | StreamChunk::Text(s) if !s.is_empty()) {
+            if !c.is_empty() {
                 ttft.get_or_insert_with(|| t0.elapsed().as_millis() as u64);
+                activity.touch();
             }
             if !cbs.is_empty() {
                 let _ = tx.send(c);
             }
         };
-        let res =
-            model.complete_with_effort(msgs, specs, effort, t.stop.child_token(), &mut on_c).await;
+        let res = match crate::run_with_stream_deadline(
+            deadline,
+            &activity,
+            model.complete_with_effort(msgs, specs, effort, call_cancel.clone(), &mut on_c),
+        )
+        .await
+        {
+            Ok(reply) => reply,
+            Err(timeout_err) => {
+                call_cancel.cancel();
+                Err(timeout_err.format_structured())
+            }
+        };
         drop(tx);
         res
     };
@@ -1500,7 +1515,16 @@ pub(crate) async fn step_model(
         }) {
             append_wire_user_notice(&mut wire_msgs, &notice);
         }
-        let att = invoke_model_attempt(ctx, t, num, &wire_msgs, &specs, eff_effort).await?;
+        let att = invoke_model_attempt(
+            ctx,
+            t,
+            num,
+            &wire_msgs,
+            &specs,
+            eff_effort,
+            eff_cfg.stream_deadline(),
+        )
+        .await?;
         let names: Vec<_> = specs.iter().filter_map(|s| s["name"].as_str()).collect();
         let m_in = json!({"turn": num, "step": t.step, "messages": *msgs, "tools": names});
         match att.reply {

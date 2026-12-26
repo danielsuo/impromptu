@@ -78,6 +78,16 @@ pub const PROMOTER_STAGE_DIR_NAME: &str = "promoter";
 pub const PROMOTER_BIN_DIR_NAME: &str = "bin";
 pub const PROMOTER_UI_ASSETS_DIR_NAME: &str = "ui-assets";
 pub const PROMOTER_VERIFIED_STAMP_FILENAME: &str = "dev_verified.json";
+const LEAD_ACTOR_NODE_ID: &str = "agent:lead";
+const LEAD_FORK_ACTOR_PREFIX: &str = "agent:lead-f-";
+const LEAD_FORK_OF_TAG: &str = "fork_of:lead";
+const LEAD_TURN_DRAIN_POLL_INTERVAL: Duration = Duration::from_millis(500);
+const ACTION_BINARY_COOLDOWN_DEFERRED: &str = "binary_cooldown_deferred";
+const ACTION_LEAD_TURN_DRAIN_STARTED: &str = "lead_turn_drain_started";
+const ACTION_LEAD_TURN_DRAINED: &str = "lead_turn_drained";
+const ACTION_LEAD_TURN_DRAIN_EXPIRED: &str = "lead_turn_drain_expired";
+
+type DeferredBinaryKey = (u64, u64, Option<(u64, BatchTier)>);
 pub const PROMOTER_DEPLOY_LOCK_FILENAME: &str = ".promoter_deploy.lock";
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -328,6 +338,10 @@ pub struct PromoteTrainState {
     pub last_promoted_rev: u64,
     #[serde(default)]
     pub last_promoted_binary_rev: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_binary_promoted_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub next_batch_seq: u64,
     #[serde(default)]
     pub consecutive_canary_failures: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -558,6 +572,7 @@ pub struct SubmitRunReport {
 }
 
 struct BatchPromoteTarget<'a> {
+    batch_id: u64,
     from_rev: u64,
     to_rev: u64,
     tier: BatchTier,
@@ -679,8 +694,46 @@ struct BisectCursor<'a> {
 }
 
 enum BatchPromoteErr {
+    Paused,
     TempFail(String),
     Fatal { error: String, rolled_back: bool },
+}
+
+fn binary_cooldown_until_ms(
+    state: &PromoteTrainState,
+    cfg: &FlywheelConfig,
+    now_ms: i64,
+) -> Option<i64> {
+    let cooldown_secs = cfg.promotion.binary_promote_cooldown_secs;
+    if cooldown_secs == 0 {
+        return None;
+    }
+    let last_ms = state.last_binary_promoted_at_ms?;
+    if state
+        .kick_requested_at_ms
+        .is_some_and(|kick_ms| kick_ms > last_ms)
+    {
+        return None;
+    }
+    let cooldown_ms = i64::try_from(cooldown_secs.saturating_mul(1_000)).unwrap_or(i64::MAX);
+    let until_ms = last_ms.saturating_add(cooldown_ms);
+    (now_ms < until_ms).then_some(until_ms)
+}
+
+fn deferred_cooldown_outcome(
+    already_closed: Vec<String>,
+    target_rev: u64,
+    cooldown_until_ms: i64,
+) -> PromoteStepOutcome {
+    if !already_closed.is_empty() {
+        return PromoteStepOutcome::AlreadyPromotedClosed {
+            closed_tasks: already_closed,
+        };
+    }
+    PromoteStepOutcome::DeferredForCooldown {
+        target_rev,
+        cooldown_until_ms,
+    }
 }
 
 fn is_task_fast_tracked(task: &Node) -> bool {
@@ -729,6 +782,10 @@ pub enum PromoteStepOutcome {
     DeferredBehindCulprit {
         culprit_cl: u64,
         blocked_batch_tip: u64,
+    },
+    DeferredForCooldown {
+        target_rev: u64,
+        cooldown_until_ms: i64,
     },
     Failed {
         error: String,
@@ -1599,6 +1656,8 @@ pub struct PromoteTrain {
     batch_seq: Arc<AtomicU64>,
     candidate_cooldowns: Arc<std::sync::Mutex<BTreeMap<String, i64>>>,
     tempfail_streaks: Arc<std::sync::Mutex<BTreeMap<String, u32>>>,
+    deferred_binary_cooldown: Arc<std::sync::Mutex<Option<DeferredBinaryKey>>>,
+    stop_token: CancellationToken,
     health_recheck: crate::health::PostFixRecheckScheduler,
 }
 
@@ -1645,6 +1704,8 @@ impl PromoteTrain {
             batch_seq: Arc::new(AtomicU64::new(0)),
             candidate_cooldowns: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
             tempfail_streaks: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
+            deferred_binary_cooldown: Arc::new(std::sync::Mutex::new(None)),
+            stop_token: CancellationToken::new(),
             health_recheck,
         }
     }
@@ -1705,7 +1766,34 @@ impl PromoteTrain {
         let _ = self.batch_seq.fetch_max(persisted_seq, Ordering::AcqRel);
     }
 
-    pub(crate) fn next_batch_seq(&self) -> u64 {
+    /// Raises the shared in-memory `batch_seq` floor to the highest batch ID persisted across both
+    /// `PromoteTrainState` and `MergeTrainState` (including any `human:owner` mirror) so neither
+    /// lane resets to `1` or duplicates a prior batch ID after a restart.
+    pub(crate) fn sync_batch_seq_from_store(&self) {
+        let mut floor = 0u64;
+        if let Ok((st, _)) = self.load_state() {
+            floor = floor.max(st.next_batch_seq);
+        }
+        if let Ok(Some(st)) = self.load_owner_promote_train_state() {
+            floor = floor.max(st.next_batch_seq);
+        }
+        if let Ok((st, _)) = self.load_merge_train_state() {
+            floor = floor
+                .max(st.next_batch_seq)
+                .max(st.active_prep.as_ref().map_or(0, |p| p.batch_id));
+        }
+        if let Ok(Some(st)) = self.load_owner_merge_train_state() {
+            floor = floor
+                .max(st.next_batch_seq)
+                .max(st.active_prep.as_ref().map_or(0, |p| p.batch_id));
+        }
+        if floor > 0 {
+            self.sync_batch_seq_floor(floor);
+        }
+    }
+
+    pub(crate) fn alloc_next_batch_seq(&self) -> u64 {
+        self.sync_batch_seq_from_store();
         self.batch_seq.fetch_add(1, Ordering::AcqRel) + 1
     }
 
@@ -1742,8 +1830,10 @@ impl PromoteTrain {
     ) -> Result<u64, String> {
         let id = self.merge_train_state_node_id();
         let mut merged = state.clone();
+        merged.next_batch_seq = merged.next_batch_seq.max(self.current_batch_seq());
         if let Some(owner_st) = self.load_owner_merge_train_state()? {
             merged.merge_control_from(&owner_st);
+            merged.next_batch_seq = merged.next_batch_seq.max(owner_st.next_batch_seq);
         }
         let mut expected = expected_version;
         for attempt in 0..4 {
@@ -1772,9 +1862,14 @@ impl PromoteTrain {
                 Err(CommitError::PreconditionFailed(_)) if attempt < 3 => {
                     if let Some(owner_st) = self.load_owner_merge_train_state()? {
                         merged.merge_control_from(&owner_st);
+                        merged.next_batch_seq = merged.next_batch_seq.max(owner_st.next_batch_seq);
                     }
                     let (latest, v) = self.load_merge_train_state()?;
                     merged.merge_control_from(&latest);
+                    merged.next_batch_seq = merged
+                        .next_batch_seq
+                        .max(latest.next_batch_seq)
+                        .max(self.current_batch_seq());
                     expected = v;
                 }
                 Err(e) => return Err(e.to_string()),
@@ -2001,8 +2096,10 @@ impl PromoteTrain {
     ) -> Result<u64, String> {
         let id = self.state_node_id();
         let mut merged = state.clone();
+        merged.next_batch_seq = merged.next_batch_seq.max(self.current_batch_seq());
         if let Some(owner_st) = self.load_owner_promote_train_state()? {
             merged.merge_control_from(&owner_st);
+            merged.next_batch_seq = merged.next_batch_seq.max(owner_st.next_batch_seq);
         }
         let mut expected = expected_version;
         for attempt in 0..4 {
@@ -2031,9 +2128,17 @@ impl PromoteTrain {
                 Err(CommitError::PreconditionFailed(_)) if attempt < 3 => {
                     if let Some(owner_st) = self.load_owner_promote_train_state()? {
                         merged.merge_control_from(&owner_st);
+                        merged.next_batch_seq = merged.next_batch_seq.max(owner_st.next_batch_seq);
                     }
                     let (latest, v) = self.load_state()?;
                     merged.merge_control_from(&latest);
+                    merged.next_batch_seq = merged
+                        .next_batch_seq
+                        .max(latest.next_batch_seq)
+                        .max(self.current_batch_seq());
+                    merged.last_binary_promoted_at_ms = merged
+                        .last_binary_promoted_at_ms
+                        .max(latest.last_binary_promoted_at_ms);
                     expected = v;
                 }
                 Err(e) => return Err(e.to_string()),
@@ -2612,8 +2717,22 @@ impl PromoteTrain {
         let mut target_rev = *batch_cls.last().expect("batch_cls non-empty");
         let mut tip_task = batch_tasks.last().expect("batch_tasks non-empty").1.clone();
 
-        let (mut tier, mut max_binary_cl) = self
-            .classify_batch_with_floor(
+        let cooldown_until_ms = binary_cooldown_until_ms(&state, &cfg, self.store.now_ms());
+        let defer_key: DeferredBinaryKey = (state.last_promoted_rev, target_rev, culprit_floor);
+        if let Some(until_ms) = cooldown_until_ms {
+            if self.is_deferred_binary_cached(defer_key) {
+                return Ok(deferred_cooldown_outcome(
+                    already_closed,
+                    target_rev,
+                    until_ms,
+                ));
+            }
+        } else {
+            self.set_deferred_binary_cache(None);
+        }
+
+        let (mut tier, mut max_binary_cl, diff_ok) = self
+            .classify_batch_with_floor_status(
                 state.last_promoted_rev,
                 target_rev,
                 state.last_promoted_binary_rev,
@@ -2622,6 +2741,35 @@ impl PromoteTrain {
                 &cfg,
             )
             .await?;
+
+        if tier == BatchTier::Binary {
+            if let Some(until_ms) = binary_cooldown_until_ms(&state, &cfg, self.store.now_ms()) {
+                // Only cache when `diff_range` succeeded so a transient error cannot pin a
+                // `UiOnly`/`DocsOnly` batch behind the binary cooldown.
+                if diff_ok {
+                    self.set_deferred_binary_cache(Some(defer_key));
+                }
+                let _ = self.emit_flywheel_event_pub(
+                    EVENT_TRACE_PROMOTE_TRAIN,
+                    &format!("rev:{target_rev}"),
+                    json!({
+                        "action": ACTION_BINARY_COOLDOWN_DEFERRED,
+                        "from_rev": state.last_promoted_rev,
+                        "target_rev": target_rev,
+                        "last_binary_promoted_at_ms": state.last_binary_promoted_at_ms,
+                        "cooldown_until_ms": until_ms,
+                        "cooldown_secs": cfg.promotion.binary_promote_cooldown_secs,
+                        "batch_cls": batch_cls,
+                    }),
+                );
+                return Ok(deferred_cooldown_outcome(
+                    already_closed,
+                    target_rev,
+                    until_ms,
+                ));
+            }
+        }
+        self.set_deferred_binary_cache(None);
 
         // Even on a clean window, check upstream `HEAD` before starting a full binary build so an
         // already-landed upstream forward-fix skips building superseded intermediate revisions.
@@ -2647,7 +2795,7 @@ impl PromoteTrain {
             }
         }
 
-        let promote_batch_id = self.next_batch_seq();
+        let promote_batch_id = self.alloc_next_batch_seq();
         let promote_started_ms = self.store.now_ms();
         let _active_guard = ActivePromoteGuard::set(
             &self.active_promote,
@@ -2668,6 +2816,7 @@ impl PromoteTrain {
             match self
                 .execute_batch_promotion(
                     BatchPromoteTarget {
+                        batch_id: promote_batch_id,
                         from_rev: state.last_promoted_rev,
                         to_rev: target_rev,
                         tier,
@@ -2698,6 +2847,14 @@ impl PromoteTrain {
                         },
                         &cfg,
                     );
+                }
+                Err(BatchPromoteErr::Paused) => {
+                    if !already_closed.is_empty() {
+                        return Ok(PromoteStepOutcome::AlreadyPromotedClosed {
+                            closed_tasks: already_closed,
+                        });
+                    }
+                    return Ok(PromoteStepOutcome::Idle);
                 }
                 Err(BatchPromoteErr::TempFail(error)) => {
                     self.record_tempfail_diagnostic(&mut state, state_ver, &error);
@@ -2985,9 +3142,14 @@ impl PromoteTrain {
             || prior_blocked.is_some()
             || !skipped_failed_revs.is_empty();
 
-        let promote_ms = (self.store.now_ms() - started_ms).max(0) as u64;
+        let now_ms = self.store.now_ms();
+        let promote_ms = (now_ms - started_ms).max(0) as u64;
         state.last_promoted_rev = target_rev;
         state.last_promoted_binary_rev = state.last_promoted_binary_rev.max(max_binary_cl);
+        if tier == BatchTier::Binary {
+            state.last_binary_promoted_at_ms = Some(now_ms);
+        }
+        state.next_batch_seq = state.next_batch_seq.max(batch_id);
         state.consecutive_canary_failures = 0;
         if state.blocked_culprit_cl.is_some_and(|c| target_rev >= c) {
             state.blocked_culprit_cl = None;
@@ -3114,11 +3276,36 @@ impl PromoteTrain {
         culprit_floor: Option<(u64, BatchTier)>,
         cfg: &FlywheelConfig,
     ) -> Result<(BatchTier, u64), String> {
-        let diff = self
+        let (tier, max_binary_cl, _) = self
+            .classify_batch_with_floor_status(
+                from_rev,
+                to_rev,
+                fallback_binary_rev,
+                batch_cls,
+                culprit_floor,
+                cfg,
+            )
+            .await?;
+        Ok((tier, max_binary_cl))
+    }
+
+    async fn classify_batch_with_floor_status(
+        &self,
+        from_rev: u64,
+        to_rev: u64,
+        fallback_binary_rev: u64,
+        batch_cls: &[u64],
+        culprit_floor: Option<(u64, BatchTier)>,
+        cfg: &FlywheelConfig,
+    ) -> Result<(BatchTier, u64, bool), String> {
+        let (diff, diff_ok) = match self
             .promote_runner
             .diff_range(from_rev, to_rev, batch_cls, cfg)
             .await
-            .unwrap_or_default();
+        {
+            Ok(diff) => (diff, true),
+            Err(_) => (DiffRangeResult::default(), false),
+        };
         let plugin_roots: Vec<&str> =
             cfg.promotion.plugin_roots.iter().map(String::as_str).collect();
         // `workspace_root` is still at `from_rev` prior to promotion commands syncing it to
@@ -3177,7 +3364,7 @@ impl PromoteTrain {
         } else {
             computed_binary_cl
         };
-        Ok((tier, max_binary_cl))
+        Ok((tier, max_binary_cl, diff_ok))
     }
 
     fn record_tempfail_diagnostic(
@@ -3194,12 +3381,138 @@ impl PromoteTrain {
         let _ = self.save_state(state, state_ver);
     }
 
+    fn is_deferred_binary_cached(&self, key: DeferredBinaryKey) -> bool {
+        self.deferred_binary_cooldown
+            .lock()
+            .ok()
+            .is_some_and(|g| *g == Some(key))
+    }
+
+    fn set_deferred_binary_cache(&self, key: Option<DeferredBinaryKey>) {
+        if let Ok(mut g) = self.deferred_binary_cooldown.lock() {
+            *g = key;
+        }
+    }
+
+    fn active_lead_turn_actors(&self) -> Option<Vec<String>> {
+        let mut actors = BTreeMap::new();
+        if let Err(err) = collect_nodes_by_tag_with_exclusion(
+            &self.store,
+            "actor",
+            impromptu_store::backend::TagExclusion {
+                exclude_tags: vec![
+                    crate::cleanup::TAG_RETIRED.to_string(),
+                    crate::cleanup::TAG_OFFLINE.to_string(),
+                ],
+                ..Default::default()
+            },
+            &mut actors,
+        ) {
+            eprintln!(
+                "[flywheel.promote_lane] failed querying active actors for lead drain check: {err}"
+            );
+            return None;
+        }
+        Some(
+            actors
+                .into_values()
+                .filter(|node| {
+                    (node.id == LEAD_ACTOR_NODE_ID
+                        || node.id.starts_with(LEAD_FORK_ACTOR_PREFIX)
+                        || has_tag(&node.tags, LEAD_FORK_OF_TAG))
+                        && crate::cleanup::actor_has_live_active_turn(node)
+                })
+                .map(|node| node.id)
+                .collect(),
+        )
+    }
+
+    /// Waits right before binary cutover for any active live `agent:lead` or `agent:lead-f-*`
+    /// reply-fork turn to complete, bounded by `lead_turn_drain_grace_secs` so a stuck turn can
+    /// never deadlock promotion.
+    async fn drain_active_lead_turn(
+        &self,
+        target_rev: u64,
+        cfg: &FlywheelConfig,
+    ) -> Result<(), BatchPromoteErr> {
+        let grace_secs = cfg.promotion.lead_turn_drain_grace_secs;
+        if grace_secs == 0 {
+            return Ok(());
+        }
+        let Some(mut active) = self.active_lead_turn_actors() else {
+            return Ok(());
+        };
+        if active.is_empty() {
+            return Ok(());
+        }
+        let started = tokio::time::Instant::now();
+        let deadline = started + Duration::from_secs(grace_secs);
+        let _ = self.emit_flywheel_event_pub(
+            EVENT_TRACE_PROMOTE_TRAIN,
+            &format!("rev:{target_rev}"),
+            json!({
+                "action": ACTION_LEAD_TURN_DRAIN_STARTED,
+                "actor": active[0],
+                "actors": active,
+                "target_rev": target_rev,
+                "grace_secs": grace_secs,
+            }),
+        );
+        loop {
+            if self.stop_token.is_cancelled() || self.is_promote_paused().unwrap_or(false) {
+                return Err(BatchPromoteErr::Paused);
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                let waited_ms = now.saturating_duration_since(started).as_millis() as u64;
+                let _ = self.emit_flywheel_event_pub(
+                    EVENT_TRACE_PROMOTE_TRAIN,
+                    &format!("rev:{target_rev}"),
+                    json!({
+                        "action": ACTION_LEAD_TURN_DRAIN_EXPIRED,
+                        "actor": active[0],
+                        "actors": active,
+                        "target_rev": target_rev,
+                        "grace_secs": grace_secs,
+                        "waited_ms": waited_ms,
+                    }),
+                );
+                return Ok(());
+            }
+            let step = (deadline - now).min(LEAD_TURN_DRAIN_POLL_INTERVAL);
+            tokio::select! {
+                () = self.stop_token.cancelled() => return Err(BatchPromoteErr::Paused),
+                () = tokio::time::sleep(step) => {}
+            }
+            if self.is_promote_paused().unwrap_or(false) {
+                return Err(BatchPromoteErr::Paused);
+            }
+            if let Some(next) = self.active_lead_turn_actors() {
+                active = next;
+            }
+            if active.is_empty() {
+                let waited_ms = started.elapsed().as_millis() as u64;
+                let _ = self.emit_flywheel_event_pub(
+                    EVENT_TRACE_PROMOTE_TRAIN,
+                    &format!("rev:{target_rev}"),
+                    json!({
+                        "action": ACTION_LEAD_TURN_DRAINED,
+                        "target_rev": target_rev,
+                        "waited_ms": waited_ms,
+                    }),
+                );
+                return Ok(());
+            }
+        }
+    }
+
     async fn execute_batch_promotion(
         &self,
         target: BatchPromoteTarget<'_>,
         cfg: &FlywheelConfig,
     ) -> Result<Value, BatchPromoteErr> {
         let BatchPromoteTarget {
+            batch_id,
             from_rev,
             to_rev,
             tier,
@@ -3231,6 +3544,46 @@ impl PromoteTrain {
                     .verify_canary_rev(to_rev, tier, min_binary_cl, tip_task, batch_cls, cfg)
                     .await
                     .map_err(map_cmd_err)?;
+                self.drain_active_lead_turn(to_rev, cfg).await?;
+                if cfg.promotion.promote_main_cmd.is_some() {
+                    // Persist batch_id before emitting flywheel.pre_promote when live active
+                    // agents are present (avoiding promote_train.state version churn on idle-swarm
+                    // repeated TempFails), so a restart after pause, repeated-error TempFail, or
+                    // crash mid-cutover allocates a fresh batch_id instead of colliding with
+                    // surviving agents' recent_acked history.
+                    if !self.stop_token.is_cancelled()
+                        && crate::pre_promote::collect_live_active_agents(&self.store)
+                            .is_ok_and(|a| !a.is_empty())
+                    {
+                        if let Ok((mut st, ver)) = self.load_state() {
+                            if st.next_batch_seq < batch_id {
+                                st.next_batch_seq = batch_id;
+                                if let Err(err) = self.save_state(&st, ver) {
+                                    eprintln!(
+                                        "[flywheel.pre_promote] failed persisting next_batch_seq={batch_id}: {err}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    let drain_report = crate::pre_promote::drain_pre_promote(
+                        crate::pre_promote::PrePromoteDrainRequest {
+                            store: &self.store,
+                            caller: &self.caller,
+                            batch_id,
+                            target_rev: to_rev,
+                            grace: Duration::from_secs(cfg.promotion.pre_promote_drain_grace_secs),
+                            poll_interval: crate::pre_promote::DEFAULT_PRE_PROMOTE_POLL_INTERVAL,
+                            stop: Some(&self.stop_token),
+                        },
+                        || self.is_promote_paused().unwrap_or(false),
+                    )
+                    .await;
+                    if drain_report.outcome == crate::pre_promote::PrePromoteDrainOutcome::Cancelled
+                    {
+                        return Err(BatchPromoteErr::Paused);
+                    }
+                }
                 match self
                     .promote_runner
                     .promote_main_rev(to_rev, tier, min_binary_cl, tip_task, batch_cls, cfg)
@@ -3464,6 +3817,7 @@ impl PromoteTrain {
             match self
                 .execute_batch_promotion(
                     BatchPromoteTarget {
+                        batch_id,
                         from_rev: state.last_promoted_rev,
                         to_rev: good_rev,
                         tier,
@@ -3488,6 +3842,10 @@ impl PromoteTrain {
                     state.last_promoted_rev = good_rev;
                     state.last_promoted_binary_rev =
                         state.last_promoted_binary_rev.max(min_bin);
+                    if tier == BatchTier::Binary {
+                        state.last_binary_promoted_at_ms = Some(self.store.now_ms());
+                    }
+                    state.next_batch_seq = state.next_batch_seq.max(batch_id);
                     state.last_batch_tier = Some(tier);
                     if state.blocked_culprit_cl.is_some_and(|c| good_rev >= c) {
                         state.blocked_culprit_cl = None;
@@ -3498,6 +3856,9 @@ impl PromoteTrain {
                     let prefix_closed = self.close_tasks_up_to(good_rev, tier, &receipt, cfg)?;
                     closed_tasks.extend(prefix_closed);
                     promoted_rev = Some(good_rev);
+                }
+                Err(BatchPromoteErr::Paused) => {
+                    return Ok(PromoteStepOutcome::Idle);
                 }
                 Err(BatchPromoteErr::TempFail(e)) => {
                     state.last_error = Some(e.clone());
@@ -3654,6 +4015,7 @@ impl PromoteTrain {
             match self
                 .execute_batch_promotion(
                     BatchPromoteTarget {
+                        batch_id: cursor.batch_id,
                         from_rev: state.last_promoted_rev,
                         to_rev: new_head,
                         tier: new_tier,
@@ -3685,6 +4047,9 @@ impl PromoteTrain {
                             cfg,
                         )
                         .map(Some);
+                }
+                Err(BatchPromoteErr::Paused) => {
+                    return Ok(Some(PromoteStepOutcome::Idle));
                 }
                 Err(BatchPromoteErr::TempFail(e)) => {
                     state.last_error = Some(e.clone());
@@ -4249,7 +4614,8 @@ impl PromoteTrain {
     /// UI fast-deploy loop on dedicated Tokio runtime threads so synchronous `Store` RPCs never
     /// block the host Store daemon's Tokio workers (or trap `RpcPeer` tasks in a worker's
     /// non-stealable `lifo_slot`), while draining remaining batches without poll lag.
-    pub fn spawn_loop(self, stop: CancellationToken) -> tokio::task::JoinHandle<()> {
+    pub fn spawn_loop(mut self, stop: CancellationToken) -> tokio::task::JoinHandle<()> {
+        self.stop_token = stop.clone();
         let submit_train = self.clone();
         let promote_train = self.clone();
         let ui_train = self.clone();

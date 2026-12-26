@@ -1,9 +1,14 @@
 //! Tree branch extraction, O(N) `State` reconstruction, rewind, abandoned-branch summaries,
 //! and script-replay JSON export for `impromptu_tape`.
 
+use crate::compact::{
+    is_noop_callback_output, read_callback_err_blob, resolve_blob_ref, resolve_callback_output,
+    resolve_compact_input, CompactInput, MODEL_HINT_KEY,
+};
 use crate::{
-    non_empty, read_compact_tape_log, read_tape_log, resolve_tape_target, truncate_utf8_bytes,
-    CompactTapeLog, TapeBranchSummary, TapeLog, TapeNode, TapeRecord, FORK_SUMMARY_PREFIX,
+    blob_ref, non_empty, read_compact_tape_log, read_tape_log, resolve_tape_target,
+    truncate_utf8_bytes, CompactTapeLog, TapeBranchSummary, TapeLog, TapeNode, TapeRecord,
+    FORK_SUMMARY_PREFIX,
 };
 use impromptu_core::{Context, Event};
 use impromptu_core::config::{trace_id, TRUSTED_TRACE_ID};
@@ -129,12 +134,11 @@ pub fn extract_branch(log: &TapeLog, tid: Option<&str>) -> Result<Vec<TapeNode>,
     Ok(extract_branch_indices(log, tid)?.into_iter().map(|i| log.nodes[i].clone()).collect())
 }
 
-fn parse_tape_event(val: Value) -> Result<Event, serde_json::Error> {
-    let legacy_parts = val.get("parts").cloned();
-    let mut ev: Event = serde_json::from_value(val)?;
+fn parse_tape_event(val: &Value) -> Result<Event, serde_json::Error> {
+    let mut ev = Event::deserialize(val)?;
     if !ev.has_parts() {
-        if let Some(pv) = legacy_parts {
-            if let Ok(parts) = serde_json::from_value::<Vec<impromptu_turn::Part>>(pv) {
+        if let Some(pv) = val.get("parts") {
+            if let Ok(parts) = Vec::<impromptu_turn::Part>::deserialize(pv) {
                 ev.set_parts(parts);
             }
         }
@@ -182,7 +186,7 @@ fn apply_branch_model_record(
     output: &Value,
     pending_calls: &mut Vec<ToolCall>,
 ) {
-    if let Ok(reply) = serde_json::from_value::<ModelReply>(output["Ok"].clone()) {
+    if let Ok(reply) = ModelReply::deserialize(&output["Ok"]) {
         *pending_calls = reply.calls.clone();
         let stamped_model = reply
             .meta
@@ -191,7 +195,7 @@ fn apply_branch_model_record(
             .or_else(|| {
                 state
                     .plugin_state
-                    .get("model_hint")
+                    .get(MODEL_HINT_KEY)
                     .and_then(|v| v.get("model"))
                     .and_then(Value::as_str)
             })
@@ -206,19 +210,9 @@ fn apply_branch_model_record(
     }
 }
 
-fn apply_branch_callback_record(
-    state: &mut State,
-    r: &TapeRecord,
-    pending_calls: &mut Vec<ToolCall>,
-    pending_tools: &mut Vec<ToolResult>,
-) {
-    let kind = r.input["kind"].as_str();
-    if kind == Some("model.done") {
-        if let Some(mid) = r.input["payload"]["model"]
-            .as_str()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
+fn stamp_model_done(state: &mut State, input: &CompactInput) {
+    if input.kind.as_deref() == Some("model.done") {
+        if let Some(mid) = input.payload_model().map(str::trim).filter(|s| !s.is_empty()) {
             if state
                 .messages
                 .last()
@@ -230,10 +224,21 @@ fn apply_branch_callback_record(
             }
         }
     }
-    match turn_output_result_from_json(&r.output) {
+}
+
+fn apply_branch_callback_record(
+    state: &mut State,
+    input: &CompactInput,
+    output: &Value,
+    pending_calls: &mut Vec<ToolCall>,
+    pending_tools: &mut Vec<ToolResult>,
+) {
+    let kind = input.kind.as_deref();
+    stamp_model_done(state, input);
+    match turn_output_result_from_json(output) {
         Ok(Ok(out)) => {
             if kind == Some("tool.done") {
-                let cid = r.input["payload"]["call"]["id"].as_str();
+                let cid = input.payload_call_id();
                 let idx = cid
                     .and_then(|id| pending_tools.iter().position(|t| t.id == id))
                     .or_else(|| pending_tools.len().checked_sub(1));
@@ -255,7 +260,7 @@ fn apply_branch_callback_record(
             }
         }
         Ok(Err(reason)) if kind == Some("tool.call") => {
-            if let Some(cid) = r.input["payload"]["id"].as_str() {
+            if let Some(cid) = input.payload_id() {
                 if let Some(pos) = pending_calls.iter().position(|c| c.id == cid) {
                     let call = pending_calls.remove(pos);
                     pending_tools.push(ToolResult {
@@ -271,77 +276,133 @@ fn apply_branch_callback_record(
     }
 }
 
-fn fold_branch_records(state: &mut State, recs: Vec<TapeRecord>) {
+fn fold_branch_records(
+    tape: &Path,
+    state: &mut State,
+    nodes: &mut [TapeNode],
+    inputs: &[CompactInput],
+    branch_idx: &[usize],
+    keep_full_plugin_state: bool,
+) -> Result<(), String> {
     let mut pending_calls: Vec<ToolCall> = Vec::new();
     let mut pending_tools: Vec<ToolResult> = Vec::new();
     let mut pending_turn_msg: Option<Message> = None;
     let mut seen_turn_config = false;
-    for r in recs {
+    let mut input_cache: HashMap<String, CompactInput> = HashMap::new();
+    let mut blob_cache: HashMap<String, Value> = HashMap::new();
+    let mut cb_out_cache: HashMap<String, Value> = HashMap::new();
+    for &i in branch_idx {
+        let r = &mut nodes[i].record;
+        let raw_in = &inputs[i];
         match r.kind.as_str() {
-            "event" if r.input["mid_turn"] == true => {
-                if let Ok(ev) = parse_tape_event(r.output) {
-                    if ev.kind == "steer" && !event_non_turn(&ev) {
-                        let txt = ev.payload["text"].as_str().unwrap_or("").trim();
-                        if !txt.is_empty() {
-                            flush_turn_msg(state, &mut pending_turn_msg, seen_turn_config);
-                            flush_tools(state, &mut pending_tools);
-                            Arc::make_mut(&mut state.messages)
-                                .push(Message { parts: ev.parts(), ..Message::user(txt) });
+            "event" => {
+                let inp = resolve_compact_input(tape, raw_in, &mut input_cache)?;
+                let out = resolve_blob_ref(tape, &r.output, &mut blob_cache)?;
+                if inp.mid_turn {
+                    if let Ok(ev) = parse_tape_event(out) {
+                        if ev.kind == "steer" && !event_non_turn(&ev) {
+                            let txt = ev.payload["text"].as_str().unwrap_or("").trim();
+                            if !txt.is_empty() {
+                                flush_turn_msg(state, &mut pending_turn_msg, seen_turn_config);
+                                flush_tools(state, &mut pending_tools);
+                                Arc::make_mut(&mut state.messages)
+                                    .push(Message { parts: ev.parts(), ..Message::user(txt) });
+                            }
                         }
                     }
-                }
-            }
-            "event" => {
-                if let Ok(ev) = parse_tape_event(r.output) {
-                    let txt = ev.payload["text"].as_str().unwrap_or("").trim().to_string();
-                    if event_triggers_turn(&ev) && !txt.is_empty() {
-                        if seen_turn_config || !pending_tools.is_empty() || !pending_calls.is_empty()
-                        {
-                            flush_turn_msg(state, &mut pending_turn_msg, seen_turn_config);
-                            flush_tools(state, &mut pending_tools);
-                            if !pending_calls.is_empty() {
-                                let _ = impromptu_turn::repair_unmatched_tool_calls(
-                                    Arc::make_mut(&mut state.messages),
-                                    "interrupted",
-                                );
-                                pending_calls.clear();
+                } else {
+                    if out["kind"] == "shutdown" {
+                        continue;
+                    }
+                    if let Ok(ev) = parse_tape_event(out) {
+                        let txt = ev.payload["text"].as_str().unwrap_or("").trim().to_string();
+                        if event_triggers_turn(&ev) && !txt.is_empty() {
+                            if seen_turn_config
+                                || !pending_tools.is_empty()
+                                || !pending_calls.is_empty()
+                            {
+                                flush_turn_msg(state, &mut pending_turn_msg, seen_turn_config);
+                                flush_tools(state, &mut pending_tools);
+                                if !pending_calls.is_empty() {
+                                    let _ = impromptu_turn::repair_unmatched_tool_calls(
+                                        Arc::make_mut(&mut state.messages),
+                                        "interrupted",
+                                    );
+                                    pending_calls.clear();
+                                }
+                                seen_turn_config = false;
                             }
-                            seen_turn_config = false;
+                            pending_turn_msg =
+                                Some(Message { parts: ev.parts(), ..Message::user(txt) });
                         }
-                        pending_turn_msg =
-                            Some(Message { parts: ev.parts(), ..Message::user(txt) });
                     }
                 }
             }
             "config" => {
-                if let Some(p) = r.output["prompt"].as_str() {
+                let out = resolve_blob_ref(tape, &r.output, &mut blob_cache)?;
+                if let Some(p) = out["prompt"].as_str() {
                     state.system_prompt = p.to_string();
                 }
                 seen_turn_config = true;
             }
             "model" => {
+                let out = resolve_blob_ref(tape, &r.output, &mut blob_cache)?;
                 flush_turn_msg(state, &mut pending_turn_msg, seen_turn_config);
                 flush_tools(state, &mut pending_tools);
                 pending_calls.clear();
-                apply_branch_model_record(state, &r.output, &mut pending_calls);
+                apply_branch_model_record(state, out, &mut pending_calls);
             }
             "tool" => {
+                let out = resolve_blob_ref(tape, &r.output, &mut blob_cache)?;
                 flush_turn_msg(state, &mut pending_turn_msg, seen_turn_config);
-                if let Ok(tr) = serde_json::from_value::<ToolResult>(r.output) {
+                if let Ok(tr) = ToolResult::deserialize(out) {
                     pending_calls.retain(|c| c.id != tr.id);
                     pending_tools.push(tr);
                 }
             }
             "callback" => {
-                if r.input["kind"].as_str() != Some("turn.start") {
+                if raw_in.blob.is_none() && raw_in.kind.as_deref() == Some("app.start") {
+                    continue;
+                }
+                let out = resolve_callback_output(
+                    tape,
+                    &mut r.output,
+                    keep_full_plugin_state,
+                    &mut cb_out_cache,
+                )?;
+                let out_noop = is_noop_callback_output(out);
+                let needs_flush_check = seen_turn_config && pending_turn_msg.is_some();
+                let needs_model_stamp = state
+                    .messages
+                    .last()
+                    .is_some_and(|m| m.role == "model" && m.model.is_none());
+                if out_noop && !needs_flush_check && !needs_model_stamp {
+                    continue;
+                }
+                let inp = resolve_compact_input(tape, raw_in, &mut input_cache)?;
+                if inp.kind.as_deref() == Some("app.start") {
+                    continue;
+                }
+                if inp.kind.as_deref() != Some("turn.start") {
                     flush_turn_msg(state, &mut pending_turn_msg, seen_turn_config);
                 }
-                apply_branch_callback_record(state, &r, &mut pending_calls, &mut pending_tools);
+                if out_noop {
+                    stamp_model_done(state, inp);
+                } else {
+                    apply_branch_callback_record(
+                        state,
+                        inp,
+                        out,
+                        &mut pending_calls,
+                        &mut pending_tools,
+                    );
+                }
             }
             "turn.done" => {
+                let inp = resolve_compact_input(tape, raw_in, &mut input_cache)?;
                 flush_turn_msg(state, &mut pending_turn_msg, seen_turn_config);
                 flush_tools(state, &mut pending_tools);
-                let st = r.input["status"].as_str();
+                let st = inp.status.as_deref();
                 if !pending_calls.is_empty() {
                     let _ = impromptu_turn::repair_unmatched_tool_calls(
                         Arc::make_mut(&mut state.messages),
@@ -355,7 +416,8 @@ fn fold_branch_records(state: &mut State, recs: Vec<TapeRecord>) {
                 if matches!(st, Some("error" | "denied" | "preempted"))
                     && (st != Some("denied") || seen_turn_config)
                 {
-                    if let Some(reply) = r.output["reply"].as_str().filter(|s| !s.is_empty()) {
+                    let out = resolve_blob_ref(tape, &r.output, &mut blob_cache)?;
+                    if let Some(reply) = out["reply"].as_str().filter(|s| !s.is_empty()) {
                         let mut m = Message::user(reply);
                         m.role = "model".into();
                         Arc::make_mut(&mut state.messages).push(m);
@@ -375,6 +437,7 @@ fn fold_branch_records(state: &mut State, recs: Vec<TapeRecord>) {
         Arc::make_mut(&mut state.messages),
         "interrupted",
     );
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, impromptu_turn::JsonSchema)]
@@ -517,17 +580,14 @@ pub(crate) fn reconstruct_branch_from_compact(
             }
         }
     }
-    let is_top = |r: &TapeRecord| r.kind == "event" && r.input["mid_turn"] != true;
-    let recs: Vec<_> = branch_idx
-        .into_iter()
-        .filter_map(|i| {
-            let rec = std::mem::take(&mut compact.log.nodes[i].record);
-            let skip = (is_top(&rec) && rec.output["kind"] == "shutdown")
-                || (rec.kind == "callback" && rec.input["kind"] == "app.start");
-            (!skip).then_some(rec)
-        })
-        .collect();
-    fold_branch_records(&mut state, recs);
+    fold_branch_records(
+        pt,
+        &mut state,
+        &mut compact.log.nodes,
+        &compact.inputs,
+        &branch_idx,
+        last_ps.is_empty(),
+    )?;
     state.shutting_down = false;
     if !last_ps.is_empty() {
         state.plugin_state = last_ps;
@@ -608,10 +668,21 @@ struct AbandonedSummaryAcc {
 }
 
 impl AbandonedSummaryAcc {
-    fn fold_node(&mut self, r: &TapeRecord) {
-        match r.kind.as_str() {
+    fn fold_blocked_tool(&mut self, name: &str, reason: &str) {
+        self.saw_error = true;
+        let entry = format!("{name}: {}", sanitize_summary_str(reason, 120));
+        push_unique_capped(&mut self.failed_tools, sanitize_summary_str(&entry, 160), 8);
+        push_unique_capped(
+            &mut self.lessons,
+            sanitize_summary_str(&format!("Blocked tool '{name}' failed: {reason}"), 200),
+            8,
+        );
+    }
+
+    fn fold_parts(&mut self, kind: &str, status: Option<&str>, output: &Value) {
+        match kind {
             "event" => {
-                if let Ok(ev) = parse_tape_event(r.output.clone()) {
+                if let Ok(ev) = parse_tape_event(output) {
                     if event_triggers_turn(&ev) {
                         if let Some(t) = ev.payload["text"].as_str().and_then(non_empty) {
                             push_unique_capped(&mut self.prompts, sanitize_summary_str(t, 120), 3);
@@ -620,7 +691,7 @@ impl AbandonedSummaryAcc {
                 }
             }
             "tool" => {
-                if let Ok(tr) = serde_json::from_value::<ToolResult>(r.output.clone()) {
+                if let Ok(tr) = ToolResult::deserialize(output) {
                     if let Err(err) = tr.output {
                         self.saw_error = true;
                         let entry = format!("{}: {}", tr.name, sanitize_summary_str(&err, 120));
@@ -640,38 +711,22 @@ impl AbandonedSummaryAcc {
                     }
                 }
             }
-            "callback" if r.input["kind"] == "tool.call" => {
-                if let Some(reason) = r.output["Err"].as_str().and_then(non_empty) {
-                    self.saw_error = true;
-                    let name = r.input["payload"]["name"].as_str().unwrap_or("tool");
-                    let entry = format!("{name}: {}", sanitize_summary_str(reason, 120));
-                    push_unique_capped(&mut self.failed_tools, sanitize_summary_str(&entry, 160), 8);
-                    push_unique_capped(
-                        &mut self.lessons,
-                        sanitize_summary_str(
-                            &format!("Blocked tool '{name}' failed: {reason}"),
-                            200,
-                        ),
-                        8,
-                    );
-                }
-            }
             "model" => {
-                if let Some(err) = r.output["Err"].as_str().and_then(non_empty) {
+                if let Some(err) = output["Err"].as_str().and_then(non_empty) {
                     self.saw_error = true;
                     push_unique_capped(
                         &mut self.lessons,
                         sanitize_summary_str(&format!("Model error on abandoned branch: {err}"), 200),
                         8,
                     );
-                } else if let Some(txt) = r.output["Ok"]["text"].as_str().and_then(non_empty) {
+                } else if let Some(txt) = output["Ok"]["text"].as_str().and_then(non_empty) {
                     self.last_reply = sanitize_summary_str(txt, 140);
                 }
             }
             "turn.done" => {
                 self.abandoned_turns += 1;
-                let st = r.input["status"].as_str().unwrap_or("completed");
-                let reply = r.output["reply"].as_str().and_then(non_empty).unwrap_or("");
+                let st = status.unwrap_or("completed");
+                let reply = output["reply"].as_str().and_then(non_empty).unwrap_or("");
                 if !reply.is_empty() {
                     self.last_reply = sanitize_summary_str(reply, 140);
                 }
@@ -700,20 +755,88 @@ impl AbandonedSummaryAcc {
             _ => {}
         }
     }
+
+    fn fold_node(&mut self, r: &TapeRecord) {
+        if r.kind == "callback" {
+            if r.input["kind"] == "tool.call" {
+                if let Some(reason) = r.output["Err"].as_str().and_then(non_empty) {
+                    let name = r.input["payload"]["name"].as_str().unwrap_or("tool");
+                    self.fold_blocked_tool(name, reason);
+                }
+            }
+            return;
+        }
+        self.fold_parts(&r.kind, r.input["status"].as_str(), &r.output);
+    }
+
+    fn fold_compact_node(
+        &mut self,
+        tape: &Path,
+        r: &TapeRecord,
+        raw_in: &CompactInput,
+        input_cache: &mut HashMap<String, CompactInput>,
+        blob_cache: &mut HashMap<String, Value>,
+        cb_err_cache: &mut HashMap<String, Option<String>>,
+    ) -> Result<(), String> {
+        match r.kind.as_str() {
+            "callback" => {
+                if raw_in.blob.is_none() && raw_in.kind.as_deref() != Some("tool.call") {
+                    return Ok(());
+                }
+                let reason = if let Some(sha) = blob_ref(&r.output) {
+                    if !cb_err_cache.contains_key(sha) {
+                        cb_err_cache.insert(sha.to_owned(), read_callback_err_blob(tape, sha)?);
+                    }
+                    cb_err_cache[sha].as_deref().and_then(non_empty)
+                } else {
+                    r.output["Err"].as_str().and_then(non_empty)
+                };
+                let Some(reason) = reason else {
+                    return Ok(());
+                };
+                let inp = resolve_compact_input(tape, raw_in, input_cache)?;
+                if inp.kind.as_deref() == Some("tool.call") {
+                    self.fold_blocked_tool(inp.payload_name().unwrap_or("tool"), reason);
+                }
+            }
+            "turn.done" => {
+                let inp = resolve_compact_input(tape, raw_in, input_cache)?;
+                let out = resolve_blob_ref(tape, &r.output, blob_cache)?;
+                self.fold_parts("turn.done", inp.status.as_deref(), out);
+            }
+            kind @ ("event" | "tool" | "model") => {
+                let out = resolve_blob_ref(tape, &r.output, blob_cache)?;
+                self.fold_parts(kind, None, out);
+            }
+            _ => {}
+        }
+        Ok(())
+    }
 }
 
-pub fn summarize_abandoned_branch(
+fn summarize_abandoned_branch_inner(
     log: &TapeLog,
+    compact_src: Option<(&Path, &[CompactInput])>,
     fork_node_id: Option<&str>,
 ) -> Result<TapeBranchSummary, String> {
     let kept_idx = extract_branch_indices(log, fork_node_id)?;
-    let turns_before_fork = kept_idx
-        .iter()
-        .filter(|&&i| {
-            let r = &log.nodes[i].record;
-            r.kind == "turn.done" && r.input["status"] != "denied"
-        })
-        .count() as u64;
+    let mut input_cache: HashMap<String, CompactInput> = HashMap::new();
+    let mut turns_before_fork = 0u64;
+    for &i in &kept_idx {
+        let r = &log.nodes[i].record;
+        if r.kind != "turn.done" {
+            continue;
+        }
+        let status = match compact_src {
+            Some((tape, inputs)) => {
+                resolve_compact_input(tape, &inputs[i], &mut input_cache)?.status.as_deref()
+            }
+            None => r.input["status"].as_str(),
+        };
+        if status != Some("denied") {
+            turns_before_fork += 1;
+        }
+    }
     let Some(fid) = fork_node_id.and_then(non_empty) else {
         return Ok(TapeBranchSummary {
             outcome: "clean_fork".into(),
@@ -768,8 +891,26 @@ pub fn summarize_abandoned_branch(
     let abandoned_branch_id =
         tail_tip.or_else(|| abandoned_idx.iter().rev().find_map(|&i| log.nodes[i].id.clone()));
     let mut acc = AbandonedSummaryAcc::default();
-    for i in abandoned_idx {
-        acc.fold_node(&log.nodes[i].record);
+    match compact_src {
+        Some((tape, inputs)) => {
+            let mut blob_cache = HashMap::new();
+            let mut cb_err_cache = HashMap::new();
+            for i in abandoned_idx {
+                acc.fold_compact_node(
+                    tape,
+                    &log.nodes[i].record,
+                    &inputs[i],
+                    &mut input_cache,
+                    &mut blob_cache,
+                    &mut cb_err_cache,
+                )?;
+            }
+        }
+        None => {
+            for i in abandoned_idx {
+                acc.fold_node(&log.nodes[i].record);
+            }
+        }
     }
 
     let outcome = if (acc.saw_error && !acc.last_completed) || !acc.failed_tools.is_empty() {
@@ -809,6 +950,21 @@ pub fn summarize_abandoned_branch(
     }))
 }
 
+pub fn summarize_abandoned_branch(
+    log: &TapeLog,
+    fork_node_id: Option<&str>,
+) -> Result<TapeBranchSummary, String> {
+    summarize_abandoned_branch_inner(log, None, fork_node_id)
+}
+
+pub(crate) fn summarize_abandoned_branch_compact(
+    path: &Path,
+    compact: &CompactTapeLog,
+    fork_node_id: Option<&str>,
+) -> Result<TapeBranchSummary, String> {
+    summarize_abandoned_branch_inner(&compact.log, Some((path, &compact.inputs)), fork_node_id)
+}
+
 pub fn resume_branch(root: &Path, spec: &str) -> Result<BranchResume, String> {
     resume_branch_with_summary(root, spec, false)
 }
@@ -821,7 +977,7 @@ pub fn resume_branch_with_summary(
     let (path, node_id) = resolve_tape_target(root, spec)?;
     let compact = read_compact_tape_log(&path)?;
     let summary = if include_summary {
-        Some(summarize_abandoned_branch(&compact.log, node_id.as_deref())?)
+        Some(summarize_abandoned_branch_compact(&path, &compact, node_id.as_deref())?)
             .filter(TapeBranchSummary::has_content)
     } else {
         None

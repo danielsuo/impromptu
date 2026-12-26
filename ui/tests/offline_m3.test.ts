@@ -338,7 +338,7 @@ describe('Offline M3.1–M3.3 unit tests', () => {
     assert.equal(off12.needsTick, true);
     assert.ok(off12.ariaLabel.includes(off12.fullLabel));
 
-    // Reconnecting, authRequired, Syncing N…, and N need review (persists when live).
+    // Reconnecting, authRequired, N pending, and N need review (persists when live).
     const rec = wb.formatSyncChipState(baseSync({ phase: 'reconnecting', visiblePendingCount: 1 }), now)!;
     assert.equal(rec.fullLabel, 'Reconnecting…');
     assert.equal(rec.spinning, true);
@@ -352,7 +352,7 @@ describe('Offline M3.1–M3.3 unit tests', () => {
     assert.match(offAuth.tooltip, /Session expired/);
 
     const syncing = wb.formatSyncChipState(baseSync({ phase: 'live', visiblePendingCount: 4 }), now)!;
-    assert.equal(syncing.fullLabel, 'Syncing 4…');
+    assert.equal(syncing.fullLabel, '4 pending');
     assert.equal(syncing.tone, 'accent');
 
     const review = wb.formatSyncChipState(
@@ -364,8 +364,8 @@ describe('Offline M3.1–M3.3 unit tests', () => {
     assert.equal(review.badgeCount, 3);
     assert.equal(review.icon, 'alert-triangle');
     assert.equal(review.tone, 'warn');
-    assert.equal(review.ariaLabel, '3 need review · Syncing 2…. Open Sync & Queue');
-    assert.match(review.tooltip, /Syncing 2…/);
+    assert.equal(review.ariaLabel, '3 need review · 2 pending. Open Sync & Queue');
+    assert.match(review.tooltip, /2 pending/);
 
     // Transitive dependents ignore acked items.
     const dag = [
@@ -409,12 +409,14 @@ describe('Offline M3.1–M3.3 unit tests', () => {
     assert.deepEqual(wb.buildConflictDiffRows(delConf), [{ field: 'status', local: 'Modified', server: 'Deleted on server' }]);
     assert.equal(wb.buildKeepMineChoice(delConf), 'keep-mine');
 
-    // Swarm inline badge & channel/reaction helpers.
-    assert.deepEqual(swarmOutbox.formatPendingBadge('queued'), { label: 'Queued', tone: 'neutral' });
-    assert.deepEqual(swarmOutbox.formatPendingBadge('inflight'), { label: 'Sending…', tone: 'accent' });
-    assert.deepEqual(swarmOutbox.formatPendingBadge('conflict'), { label: 'Needs review', tone: 'warn' });
-    assert.deepEqual(swarmOutbox.formatPendingBadge('unknown'), { label: 'Needs review', tone: 'warn' });
-    assert.deepEqual(swarmOutbox.formatPendingBadge('failed'), { label: 'Failed', tone: 'danger' });
+    // Swarm inline badge & channel/reaction helpers (SP-1: Pending live, Queued offline/parked, Needs review).
+    assert.deepEqual(swarmOutbox.formatPendingBadge('queued'), { state: 'pending', label: 'Pending', tone: 'neutral' });
+    assert.deepEqual(swarmOutbox.formatPendingBadge('queued', { offline: true }), { state: 'queued', label: 'Queued', tone: 'neutral' });
+    assert.deepEqual(swarmOutbox.formatPendingBadge('queued', { attempts: 1 }), { state: 'queued', label: 'Queued', tone: 'neutral' });
+    assert.deepEqual(swarmOutbox.formatPendingBadge('inflight'), { state: 'pending', label: 'Pending', tone: 'neutral' });
+    assert.deepEqual(swarmOutbox.formatPendingBadge('conflict'), { state: 'review', label: 'Needs review', tone: 'warn' });
+    assert.deepEqual(swarmOutbox.formatPendingBadge('unknown'), { state: 'review', label: 'Needs review', tone: 'warn' });
+    assert.deepEqual(swarmOutbox.formatPendingBadge('failed'), { state: 'review', label: 'Needs review', tone: 'danger' });
 
     // iOS warm status & SW status formatting.
     assert.match(

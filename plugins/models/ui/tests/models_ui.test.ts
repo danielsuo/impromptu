@@ -7230,4 +7230,36 @@ describe('Shared-slot-only Quota & historical line plots (task-fw-15c64f614c0608
     assert.equal(blockedSnap.pill.gaugeFraction, 1);
     assert.equal(blockedSnap.pill.tone, 'danger');
   });
+
+  it('registers models.quota, models.quota_detail & models.quota_pill via dist/index.js registerWidgets and tolerates standalone quota_model hooks', async () => {
+    const idxMod = await import('../dist/index.js');
+    const qmMod = await import('../dist/quota_model.js');
+    assert.equal(typeof idxMod.registerWidgets, 'function');
+    assert.equal(typeof idxMod.registerModelsWidgets, 'function');
+    assert.equal(typeof idxMod.registerWorkbenchPlugin, 'function');
+    assert.equal(typeof qmMod._bindModelsDomHooks, 'function');
+
+    // Verify registerWidgets registers all three canonical kinds without throwing.
+    const ac = new AbortController();
+    const dummyState = {
+      mutate: async () => ({}),
+      local: (_s: string, _k: string, fb: unknown) => signal(fb),
+    };
+    const dummyTheme = signal({
+      id: 'default',
+      scheme: 'light' as const,
+      contrast: 'normal' as const,
+      density: 1,
+      textScale: 1,
+      motionScale: 1,
+      reducedMotion: false,
+      forcedColors: false,
+    });
+    const reg = createWidgetRegistry({ state: dummyState, theme: dummyTheme, allowFirstParty: true });
+    idxMod.registerWidgets(reg, { signal: ac.signal });
+    assert.equal(reg.has('models.quota'), true);
+    assert.equal(reg.has('models.quota_detail'), true);
+    assert.equal(reg.has('models.quota_pill'), true);
+    ac.abort();
+  });
 });

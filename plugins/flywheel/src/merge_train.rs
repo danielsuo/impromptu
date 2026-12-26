@@ -721,7 +721,7 @@ impl<'a> MergeTrainCoordinator<'a> {
         };
 
         let prep_start_ms = self.store().now_ms();
-        let batch_id = self.train.next_batch_seq();
+        let batch_id = self.train.alloc_next_batch_seq();
         let candidate_task_ids: Vec<String> =
             initial_candidates.iter().map(|t| t.id.clone()).collect();
         let mut bctx = BatchRunCtx::new(
@@ -820,9 +820,18 @@ impl<'a> MergeTrainCoordinator<'a> {
         let boot_recovered = self.train.is_boot_recovered();
         let (mut state, ver) = self.train.load_merge_train_state()?;
         if !boot_recovered {
+            // Seed the shared batch counter before awaiting workspace reset so a concurrent
+            // Lane 2 promotion never allocates `batch_id = 1` or reuses a prior batch ID.
+            self.train.sync_batch_seq_from_store();
+            let boot_floor = state
+                .next_batch_seq
+                .max(state.active_prep.as_ref().map_or(0, |p| p.batch_id))
+                .max(self.train.current_batch_seq());
+            self.train.sync_batch_seq_floor(boot_floor);
             if let Some(stale) = state.active_prep.take() {
                 let budget = Duration::from_secs(cfg.landing.submit_timeout_secs.max(1));
                 let _ = self.call_reset_and_prepare(None, cfg, budget).await;
+                state.next_batch_seq = boot_floor.max(self.train.current_batch_seq());
                 state.updated_at_ms = self.store().now_ms();
                 let _ = self.train.save_merge_train_state(&state, ver);
                 let _ = self.train.emit_flywheel_event_pub(
@@ -836,7 +845,7 @@ impl<'a> MergeTrainCoordinator<'a> {
                     }),
                 );
             }
-            self.train.mark_boot_recovered(state.next_batch_seq);
+            self.train.mark_boot_recovered(boot_floor);
             return Ok(PrepLeaseStatus::Ready);
         }
 

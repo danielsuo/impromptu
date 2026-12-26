@@ -5379,6 +5379,247 @@ class DoctorGatesTest(unittest.TestCase):
     )
     self._assert_fail(audit_res, "[ui-shortcut-ownership] 1 finding(s):")
 
+  def test_changed_only_scoping_and_fail_closed_fallbacks(self) -> None:
+    # Balanced UI section markers in doctor.sh.
+    doc_lines = (
+        (self.vdir / "doctor.sh").read_text(encoding="utf-8").splitlines()
+    )
+    depth = 0
+    pairs = 0
+    for line in doc_lines:
+      stripped = line.strip()
+      if stripped == "# @doctor-section:ui-begin":
+        self.assertEqual(depth, 0, "nested @doctor-section:ui-begin")
+        depth = 1
+      elif stripped == "# @doctor-section:ui-end":
+        self.assertEqual(depth, 1, "unmatched @doctor-section:ui-end")
+        depth = 0
+        pairs += 1
+    self.assertEqual(depth, 0, "unclosed @doctor-section:ui-begin")
+    self.assertGreaterEqual(pairs, 2)
+
+    # Stub perf_ratchet.sh and arch-ratchet binary to observe gating directly.
+    perf_log = self.tmp / "perf_ratchet.log"
+    perf_stub = self.vdir / "perf_ratchet.sh"
+    prev_perf = (
+        perf_stub.read_text(encoding="utf-8") if perf_stub.exists() else None
+    )
+    def _restore_perf() -> None:
+      if prev_perf is None:
+        perf_stub.unlink(missing_ok=True)
+      else:
+        _write_exec(perf_stub, prev_perf)
+    self.addCleanup(_restore_perf)
+    _write_exec(
+        perf_stub,
+        f'#!/usr/bin/env bash\necho "perf" >> "{perf_log}"\nexit 0\n',
+    )
+    arch_log = self.tmp / "arch_ratchet.log"
+    arch_bin = self.tmp / "fake_arch_imp"
+    _write_exec(
+        arch_bin,
+        f'#!/usr/bin/env bash\necho "$*" >> "{arch_log}"\nexit 0\n',
+    )
+    _write(self.ws / "verifiers/arch_ratchet.toml", "[ratchet]\n")
+    for pname in ("alpha", "beta", "services"):
+      _write(
+          self.ws / f"plugins/{pname}/Cargo.toml",
+          f'[package]\nname = "impromptu_{pname}"\nversion = "0.1.0"\nedition ='
+          ' "2021"\n\n[dependencies]\nserde = { workspace = true }\n',
+      )
+      _write(self.ws / f"plugins/{pname}/README.md", f"# {pname}\n")
+      _write(self.ws / f"plugins/{pname}/tests/smoke.rs", "// smoke\n")
+    _write(self.ws / "plugins/services/src/lib.rs", "pub fn svc_ok() {}\n")
+    _write(self.ws / "plugins/services/src/contracts/arch_gates.rs", "// ok\n")
+    _write(self.ws / "plugins/alpha/src/lib.rs", "pub fn alpha_ok() {}\n")
+    _write(
+        self.ws / "plugins/beta/src/lib.rs",
+        "pub fn beta_ok() {}\n#[cfg(test)]\nmod tests {\n  #[test]\n"
+        "  fn shared_dup_probe_test() {}\n}\n",
+    )
+    plugins_readme = self.ws / "plugins/README.md"
+    _write(
+        plugins_readme,
+        plugins_readme.read_text(encoding="utf-8")
+        + "".join(
+            f"-   **`{p}`** (`plugins/{p}/`): Fixture {p} plugin.\n"
+            for p in ("alpha", "beta", "services")
+        ),
+    )
+    arch_md = self.ws / "ARCHITECTURE.md"
+    _write(
+        arch_md,
+        arch_md.read_text(encoding="utf-8")
+        + "".join(
+            f"-   `plugins/{p}/` (`impromptu_{p}`): Fixture {p}.\n"
+            for p in ("alpha", "beta", "services")
+        ),
+    )
+    # Touch arch_bin after fixture files so it is strictly newer.
+    future = arch_bin.stat().st_mtime + 10
+    os.utime(arch_bin, (future, future))
+    base_env = {"IMP_ARCH_BIN": str(arch_bin)}
+
+    # Plant an untouched UI violation (hand-authored JS under ui/core/).
+    _write(self.ws / "ui/core/bad.js", "export const x = 1;\n")
+
+    # 1. Single-plugin Rust diff skips UI + perf_ratchet, runs arch-ratchet.
+    res = self._run_doctor(
+        extra_args=("--changed-only", "--files", "plugins/alpha/src/lib.rs"),
+        extra_env=base_env,
+    )
+    self._assert_pass(res)
+    self.assertIn("ui=0 rust=1", res.stdout)
+    self.assertIn("Skipping perf-ratchet", res.stdout)
+    self.assertFalse(
+        perf_log.exists(), "perf_ratchet must be skipped on Rust-only diff"
+    )
+    self.assertTrue(arch_log.exists(), "arch-ratchet must run on Rust diff")
+
+    # 2. Docs-only diff skips UI, arch-ratchet, and perf-ratchet.
+    arch_log.unlink()
+    res = self._run_doctor(
+        extra_args=("--diff", "--files", "AGENTS.md"),
+        extra_env=base_env,
+    )
+    self._assert_pass(res)
+    self.assertIn("Skipping arch-ratchet", res.stdout)
+    self.assertIn("Skipping perf-ratchet", res.stdout)
+    self.assertFalse(arch_log.exists())
+    self.assertFalse(perf_log.exists())
+
+    # 3. UI diff catches ui/core/bad.js; clean UI diff invokes perf_ratchet and
+    #    skips an untouched Rust violation in plugins/alpha.
+    res = self._run_doctor(
+        extra_args=("--changed-only", "--files", "ui/core/bad.js"),
+        extra_env=base_env,
+    )
+    self._assert_fail(res, "ui/core/bad.js")
+    (self.ws / "ui/core/bad.js").unlink()
+    _write(self.ws / "ui/core/ok.css", ".imp-ok { color: inherit; }\n")
+    _write(
+        self.ws / "plugins/alpha/src/lib.rs",
+        "#[allow(dead_code)]\npub struct MockAlpha;\n",
+    )
+    res = self._run_doctor(
+        extra_args=("--changed-only", "--files", "ui/core/ok.css"),
+        extra_env=base_env,
+    )
+    self._assert_pass(res)
+    self.assertTrue(perf_log.exists(), "perf_ratchet must run on UI diff")
+
+    # 4. Touched Rust diff catches Mock*, allow(dead_code), cross-crate
+    #    duplicate #[test], and L2 sibling edge.
+    res = self._run_doctor(
+        extra_args=("--changed-only", "--files", "plugins/alpha/src/lib.rs"),
+        extra_env=base_env,
+    )
+    self._assert_fail(res, "MockAlpha")
+    _write(
+        self.ws / "plugins/alpha/src/lib.rs",
+        "#[allow(dead_code)]\nfn unused() {}\n",
+    )
+    res = self._run_doctor(
+        extra_args=("--changed-only", "--files", "plugins/alpha/src/lib.rs"),
+        extra_env=base_env,
+    )
+    self._assert_fail(res, "allow(dead_code)")
+    _write(
+        self.ws / "plugins/alpha/src/lib.rs",
+        "pub fn alpha_ok() {}\n#[cfg(test)]\nmod tests {\n  #[test]\n"
+        "  fn shared_dup_probe_test() {}\n}\n",
+    )
+    res = self._run_doctor(
+        extra_args=("--changed-only", "--files", "plugins/alpha/src/lib.rs"),
+        extra_env=base_env,
+    )
+    self._assert_fail(res, "shared_dup_probe_test")
+    _write(self.ws / "plugins/alpha/src/lib.rs", "pub fn alpha_ok() {}\n")
+    _write(
+        self.ws / "plugins/alpha/Cargo.toml",
+        '[package]\nname = "impromptu_alpha"\nversion = "0.1.0"\nedition ='
+        ' "2021"\n\n[dependencies]\nimpromptu_beta = { path = "../beta" }\n',
+    )
+    res = self._run_doctor(
+        extra_args=("--changed-only", "--files", "plugins/alpha/Cargo.toml"),
+        extra_env=base_env,
+    )
+    self._assert_fail(res, "boundary-l2-sibling-edge")
+    _write(
+        self.ws / "plugins/alpha/Cargo.toml",
+        '[package]\nname = "impromptu_alpha"\nversion = "0.1.0"\nedition ='
+        ' "2021"\n\n[dependencies]\nserde = { workspace = true }\n',
+    )
+
+    # 5. Fail-closed fallback to full --strict on verifiers/, Cargo.toml, BUILD,
+    #    core/, imp/, empty --files, and non-VCS (even with STRICT_ARCH=0).
+    _write(self.ws / "ui/core/bad.js", "export const x = 1;\n")
+    for fb_path in (
+        "verifiers/README.md",
+        "Cargo.toml",
+        "BUILD",
+        "core/src/lib.rs",
+        "imp/src/lib.rs",
+        "",
+    ):
+      res = self._run_doctor(
+          extra_args=("--changed-only", "--files", fb_path),
+          extra_env={**base_env, "STRICT_ARCH": "0"},
+      )
+      self._assert_fail(res, "ui/core/bad.js")
+      self.assertIn("falling back to full --strict", res.stdout)
+    res = self._run_doctor(
+        extra_args=("--changed-only",),
+        extra_env={**base_env, "STRICT_ARCH": "0"},
+    )
+    self._assert_fail(res, "ui/core/bad.js")
+    self.assertIn("falling back to full --strict", res.stdout)
+
+    # 6. Monorepo workspace manifest auto-detection (ignores pyc/annotations).
+    vcs_dir = self.tmp / (".c" + "itc")
+    depot_prefix = "//de" + "pot/" + self.ws.relative_to(self.tmp).as_posix()
+    _write(
+        vcs_dir / "manifest",
+        (
+            "ANNOTATION\tnote\n"
+            f"FILE\t{depot_prefix}/verifiers/__pycache__/x.pyc\n"
+            f"FILE\t{depot_prefix}/plugins/alpha/src/lib.rs\n"
+        ),
+    )
+    res = self._run_doctor(extra_args=("--changed-only",), extra_env=base_env)
+    self._assert_pass(res)
+    self.assertIn("--changed-only: 1 file(s)", res.stdout)
+    _write(vcs_dir / "manifest", "ANNOTATION\tnote\n")
+    res = self._run_doctor(extra_args=("--changed-only",), extra_env=base_env)
+    self._assert_pass(res)
+    self.assertIn("0 changed files detected", res.stdout)
+    # Full --strict still catches untouched ui/core/bad.js.
+    res = self._run_doctor(extra_env=base_env)
+    self._assert_fail(res, "ui/core/bad.js")
+
+  def test_collect_rust_typed_edge_kinds_resolves_cross_file_const(
+      self,
+  ) -> None:
+    pg = _load_path_guards_module(self.vdir / "_path_guards.py")
+    _write(
+        self.ws / "plugins/store/src/consts.rs",
+        'pub const EDGE_CUSTOM /* note */ : &str = "custom_link";\n',
+    )
+    _write(
+        self.ws / "plugins/store/src/edge.rs",
+        (
+            "impl TypedEdge for CustomEdge {\n"
+            "  const KIND: &'static str = EDGE_CUSTOM;\n"
+            "}\n"
+            "impl TypedEdge for LitEdge {\n"
+            '  const KIND: &\'static str = "lit_link";\n'
+            "}\n"
+        ),
+    )
+    kinds = pg._collect_rust_registered_typed_edge_kinds(self.ws)
+    self.assertIn("custom_link", kinds)
+    self.assertIn("lit_link", kinds)
+
 
 def _parse_shard_env(
     env: Mapping[str, str],

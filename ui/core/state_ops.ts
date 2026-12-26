@@ -15,10 +15,53 @@ export type OpBag = {
 type QFilter = { readonly op: string; readonly col: string; readonly val?: SqlScalar; readonly vals?: readonly SqlScalar[] };
 type QSpec = {
   readonly kind: 'nodes' | 'table'; readonly owner?: string; readonly tags?: readonly string[];
-  readonly anyTags?: readonly string[]; readonly excludeTags?: readonly string[];
+  readonly anyTags?: readonly string[]; readonly excludeTags?: readonly string[]; readonly omitBody?: readonly string[];
   readonly table?: string; readonly filters?: readonly QFilter[]; readonly orderBy?: unknown; readonly limit?: number;
 };
 export const MAX_L1_CACHE_BYTES = 16777216;
+export const DEFAULT_ATTEMPT_TIMEOUT_MS = 10000;
+export type CommitBadgeState = 'pending' | 'queued' | 'review';
+export type CommitBadgeTone = 'neutral' | 'warn' | 'danger';
+export interface CommitBadgeContext {
+  readonly offline?: boolean | undefined; readonly attempts?: number | undefined; readonly needsProbe?: boolean | undefined;
+}
+export interface CommitBadge {
+  readonly state: CommitBadgeState;
+  readonly label: 'Pending' | 'Queued' | 'Needs review';
+  readonly tone: CommitBadgeTone;
+}
+/** Maps an outbox status + live/retry context to its immediate (0 ms) Pending / Queued / Needs review badge. */
+export const resolveCommitBadge = (s: PendingStatus | null | undefined, c?: CommitBadgeContext): CommitBadge | null =>
+  !s || s === 'acked' ? null
+    : s === 'failed' ? { state: 'review', label: 'Needs review', tone: 'danger' }
+    : s === 'conflict' || s === 'unknown' ? { state: 'review', label: 'Needs review', tone: 'warn' }
+    : s === 'queued' && (c?.offline || (c?.attempts ?? 0) > 0 || c?.needsProbe) ? { state: 'queued', label: 'Queued', tone: 'neutral' }
+    : { state: 'pending', label: 'Pending', tone: 'neutral' };
+/** Collects attention or retry-parked outbox op IDs and their transitive `queued` dependents. */
+export const collectParkedOpIds = (l: readonly OutboxEntry[]): ReadonlySet<string> => {
+  let p = new Set<string>();
+  for (let t of l) {
+    let k = RK[t.status];
+    if (k > 2 || (k === 1 && (t.attempts || t.needsProbe))) p.add(t.clientOpId);
+  }
+  if (p.size) for (let g = 1; g;) {
+    g = 0;
+    for (let t of l) if (RK[t.status] === 1 && !p.has(t.clientOpId) && t.dependsOn?.some((d) => p.has(d))) p.add(t.clientOpId), g = 1;
+  }
+  return p;
+};
+/** Runs `fn` synchronously with a bounded per-attempt `AbortSignal` and `setTimeout` race (sim-clock safe). */
+export const runTimed = <T>(g: AbortSignal, ms: number, fn: (s: AbortSignal) => Promise<T>): Promise<T> =>
+  !(ms > 0 && Number.isFinite(ms)) ? fn(g) : new Promise<T>((ok, no) => {
+    let a = new AbortController(),
+      end = () => { clearTimeout(tm); g.removeEventListener?.('abort', ab); },
+      ab = () => { let e = g.reason ?? Object.assign(new Error('Aborted'), { name: 'AbortError' }); clearTimeout(tm); a.abort(e); no(e); },
+      tm = setTimeout(() => { let e = Object.assign(new Error('Request timed out'), { name: 'TimeoutError' }); end(); a.abort(e); no(e); }, ms);
+    if (g.aborted) return ab();
+    g.addEventListener?.('abort', ab, { once: !0 });
+    try { Promise.resolve(fn(a.signal)).then((v) => (end(), ok(v)), (e) => (end(), no(e))); }
+    catch (e) { end(); no(e); }
+  });
 export interface StateIndex {
   readonly map: Map<EntityKey, Entity>;
   readonly byTag: Map<string, Set<NodeRecord>>;
@@ -131,6 +174,20 @@ const U = undefined, N = null, K = Object.keys, H = Object.hasOwn, A = Array.isA
 export const stateOps = {
   RK, isO, isS, eq, ek, rmE, fOf, kOf, sOf, oOf, mkPut, vPre, mp, step, stepAt, tOk, mintUuidV7, normalizeTags, sqlLike,
   clE: (e: Entity): Entity => 'body' in e ? { ...e, tags: normalizeTags(e.tags), body: clO(e.body) } : { ...e, fields: { ...e.fields } },
+  keepOmit(p: Entity | undefined, n: Entity, ps: readonly string[]): Entity {
+    if (!p || !('body' in p) || !('body' in n) || p.version !== n.version) return n;
+    let b: Record<string, JsonValue> | undefined;
+    for (let x of ps) {
+      let ks = x.split('.'), l = ks.length - 1, s: unknown = p.body, d: unknown = b ?? n.body, i = 0;
+      if (ks.some((k) => !k || k === '__proto__')) continue;
+      for (; i < l && isO(s) && H(s, ks[i]!) && isO(d) && H(d, ks[i]!); i++) { s = s[ks[i]!]; d = d[ks[i]!]; }
+      let k = ks[l]!;
+      if (i < l || !isO(s) || !H(s, k) || !isO(d) || H(d, k)) continue;
+      if (!b) { b = clO(n.body) as Record<string, JsonValue>; d = b; for (i = 0; i < l; i++) d = (d as Record<string, JsonValue>)[ks[i]!]; }
+      (d as Record<string, JsonValue>)[k] = clV(s[k]!);
+    }
+    return b ? { ...n, body: b } : n;
+  },
   mkIdx(): StateIndex {
     let e = new Map<EntityKey, Entity>(), t = new Map<string, Set<NodeRecord>>(), n = new Map<string, Set<TableRowRecord>>(),
       o = new Map<EntityKey, number>(), l = 0,
@@ -167,13 +224,18 @@ export const stateOps = {
     read: (e: string) => new URL(location.href).searchParams.get(e),
     write(t: string, n: string | null) { let e = new URL(location.href); n == N ? e.searchParams.delete(t) : e.searchParams.set(t, n); history.replaceState(history.state, '', e); },
   } : N,
-  counts(e: readonly { e: OutboxEntry }[]) {
-    let n = 0, r = 0, s = 0, a = 0, o = 0;
-    for (let { e: t } of e) {
-      let e = RK[t.status];
-      e > 4 ? a++ : e > 3 ? o++ : e > 2 ? s++ : e && (n++, t.quiet || r++);
+  counts(l: readonly { e: OutboxEntry }[]) {
+    let n = 0, r = 0, q = 0, s = 0, a = 0, o = 0, h = 0;
+    for (let { e: t } of l) {
+      let k = RK[t.status];
+      if (k > 2 || (k === 1 && (t.attempts || t.needsProbe))) h = 1;
+      k > 4 ? a++ : k > 3 ? o++ : k > 2 ? s++ : k && (n++, t.quiet || r++);
     }
-    return { pendingCount: n, visiblePendingCount: r, failedCount: s, conflictCount: a, unknownCount: o };
+    if (h && r) {
+      let p = collectParkedOpIds(l.map((x) => x.e));
+      for (let { e: t } of l) if (RK[t.status] === 1 && !t.quiet && p.has(t.clientOpId)) q++;
+    }
+    return { pendingCount: n, visiblePendingCount: r, ...(q && { visibleQueuedCount: q }), failedCount: s, conflictCount: a, unknownCount: o };
   },
   evict(
     n: number, i: readonly { e: OutboxEntry }[], a: StateIndex,
@@ -223,8 +285,8 @@ export const stateOps = {
       a = t && e.tags?.length ? e.tags : U, r = t && e.anyTags?.length ? e.anyTags : U, i = t && e.excludeTags?.length ? e.excludeTags : U,
       c = (t && s?.field) || 'updated_at', l = ((t && s?.dir) || (c === 'id' && 'asc')) === 'asc' ? 1 : -1,
       n = t ? [] : e.filters ?? [], d = t ? [] : (e.orderBy as readonly { col: string; dir: string }[] | undefined) ?? [],
-      u = t ? '*' : e.table!,
-      p = (e.limit != N || (t ? e.owner != N || a || r || i : n.length)) && (t ? [e.owner, a, r, i, e.limit] : [n, e.limit]),
+      u = t ? '*' : e.table!, om = t && e.omitBody?.length ? [...new Set(e.omitBody)].sort() : U,
+      p = (e.limit != N || (t ? e.owner != N || a || r || i || om : n.length)) && (t ? [e.owner, a, r, i, e.limit, ...(om ? [om] : [])] : [n, e.limit]),
       b: Array<[string, number]> = t ? [[c, l], ['id', l]] : [...d.map((e): [string, number] => [e.col, e.dir === 'asc' ? 1 : -1]), ['', 1]],
       m = (n: Entity, e: string): SqlScalar => {
         let r = !e ? (n as TableRowRecord).pk : t && !e.startsWith('body.') ? (n as OpBag)[e as 'id'] : fOf(n)![t ? e.slice(5) : e];

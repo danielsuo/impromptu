@@ -2507,13 +2507,18 @@ fn readyz_and_models_swr_stay_fast_on_current_thread_runtime() {
         assert_eq!(ready["ok"], true);
         assert!(t_ready.elapsed() < std::time::Duration::from_millis(1500));
 
-        // Warm /api/usage/series populates cached JSON bytes and preserves Cache-Control: no-store.
+        // Warm /api/usage/series populates cached JSON bytes and emits private, no-cache + weak ETag.
         let r_models = raw_http(u.addr, "GET", "/api/usage/series?window=24h", &[], None).await;
         assert_eq!(r_models.status, 200);
         let headers_low = r_models.headers.to_ascii_lowercase();
         assert!(
-            headers_low.contains("cache-control: no-store"),
-            "missing Cache-Control: no-store in headers:\n{}",
+            headers_low.contains("cache-control: private, no-cache"),
+            "missing Cache-Control: private, no-cache in headers:\n{}",
+            r_models.headers
+        );
+        assert!(
+            headers_low.contains("etag: w/\"quota:"),
+            "missing canonical quota ETag in headers:\n{}",
             r_models.headers
         );
         assert!(
@@ -2751,6 +2756,14 @@ fn usage_series_slots_only_returns_only_slot_history_and_skips_usage_scan() {
                             "endpoint_uncached_input_tps": 20_000.0,
                             "mine_output_tps": 50.0,
                             "endpoint_output_tps": 5_000.0,
+                            "qps_share": 0.02,
+                            "input_tps_share": 0.01,
+                            "uncached_input_tps_share": 0.01,
+                            "output_tps_share": 0.01,
+                            "endpoint_overloaded": i == 1,
+                            "volume_floor_met": false,
+                            "would_trigger": false,
+                            "overload_error_rate": null,
                         })
                     })
                     .collect();
@@ -2760,6 +2773,15 @@ fn usage_series_slots_only_returns_only_slot_history_and_skips_usage_scan() {
                             "ts_ms": now_ms - (23 - i) * 3_600_000,
                             "user_requests": 10 + i,
                             "pool_requests": 1_000 + i,
+                            "user_tokens_cached": 300,
+                            "user_tokens_uncached_in": if i == 1 { Value::Null } else { json!(100) },
+                            "user_total_tokens": 500,
+                            "pool_total_tokens": 50_000,
+                            "pool_smeared_compute_units": 12.5,
+                            "pool_admitted_compute_units": 10.0,
+                            "pool_backend_generated_tokens": 900,
+                            "pool_ttft_p50_ms": 120.0,
+                            "pool_ttft_mean_ms": 150.0,
                         })
                     })
                     .collect();
@@ -2912,10 +2934,25 @@ fn usage_series_slots_only_returns_only_slot_history_and_skips_usage_scan() {
         )
         .await;
 
+        let extract_etag = |headers: &str| -> String {
+            headers
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.trim().eq_ignore_ascii_case("etag").then(|| v.trim().to_string())
+                })
+                .unwrap_or_else(|| panic!("missing ETag header in:\n{headers}"))
+        };
         let raw =
             raw_http(u.addr, "GET", "/api/usage/series?window=24h&slots_only=1", &[], None).await;
         assert_eq!(raw.status, 200);
-        assert!(raw.headers.to_ascii_lowercase().contains("cache-control: no-store"));
+        assert!(
+            raw.headers.to_ascii_lowercase().contains("cache-control: private, no-cache"),
+            "expected private, no-cache, got:\n{}",
+            raw.headers
+        );
+        let etag1 = extract_etag(&raw.headers);
+        assert!(etag1.starts_with("W/\"quota:"), "unexpected ETag: {etag1}");
         let slim: Value = serde_json::from_slice(&raw.bytes).unwrap();
         assert_eq!(slim["ok"], true);
         assert_eq!(slim["slots_only"], true);
@@ -2946,20 +2983,180 @@ fn usage_series_slots_only_returns_only_slot_history_and_skips_usage_scan() {
             .iter()
             .find(|s| s["slot_id"] == "slot-1")
             .expect("slot-1 rollup");
-        assert_eq!(sr["guardrail_bounds"]["series_24h"].as_array().map(Vec::len), Some(12));
-        assert_eq!(sr["slot_telemetry"]["series_7d"].as_array().map(Vec::len), Some(24));
+        for k in sr.as_object().unwrap().keys() {
+            assert!(
+                matches!(k.as_str(), "slot_id" | "guardrail_bounds" | "slot_telemetry" | "source_links"),
+                "unexpected redundant slots_only slot_rollup key: {k}"
+            );
+        }
+        let s24 = sr["guardrail_bounds"]["series_24h"].as_array().unwrap();
+        assert_eq!(s24.len(), 12);
+        for dropped in [
+            "qps_share", "input_tps_share", "uncached_input_tps_share", "output_tps_share",
+            "endpoint_overloaded", "volume_floor_met", "would_trigger", "overload_error_rate",
+        ] {
+            assert!(s24[0].get(dropped).is_none(), "series_24h[0] must omit {dropped}");
+        }
+        assert_eq!(s24[0]["mine_qps"], 0.2);
+        assert_eq!(s24[1]["endpoint_overloaded"], true, "true boolean flags must be preserved");
+        let s7 = sr["slot_telemetry"]["series_7d"].as_array().unwrap();
+        assert_eq!(s7.len(), 24);
+        for dropped in [
+            "user_total_tokens", "pool_total_tokens", "pool_smeared_compute_units",
+            "pool_admitted_compute_units", "pool_backend_generated_tokens", "pool_ttft_mean_ms",
+            "user_tokens_cached",
+        ] {
+            assert!(s7[0].get(dropped).is_none(), "series_7d[0] must omit {dropped}");
+        }
+        assert_eq!(s7[0]["user_tokens_uncached_in"], 100);
+        assert_eq!(s7[0]["pool_ttft_p50_ms"], 120.0);
+        assert!(s7[1].get("user_tokens_uncached_in").is_none());
+        assert_eq!(s7[1]["user_tokens_cached"], 300, "keep cached tokens when uncached is absent");
+
+        // Unchanged If-None-Match returns 304 with 0 body bytes; bucket query gets a distinct ETag.
+        let t_304 = std::time::Instant::now();
+        let r_304 = raw_http(
+            u.addr,
+            "GET",
+            "/api/usage/series?window=24h&slots_only=1",
+            &[("If-None-Match", &etag1)],
+            None,
+        )
+        .await;
+        let dt_304 = t_304.elapsed();
+        assert_eq!(r_304.status, 304);
+        assert!(r_304.bytes.is_empty(), "304 must return 0 body bytes");
+        assert_eq!(extract_etag(&r_304.headers), etag1);
+        let ceiling_ms = if cfg!(debug_assertions) { 50.0 } else { 5.0 };
+        assert!(
+            dt_304.as_secs_f64() * 1000.0 < ceiling_ms,
+            "/api/usage/series 304 took {:.2}ms (ceiling {ceiling_ms}ms)",
+            dt_304.as_secs_f64() * 1000.0
+        );
+        let r_bucket = raw_http(
+            u.addr,
+            "GET",
+            "/api/usage/series?window=24h&slots_only=1&bucket=slot:slot-1",
+            &[("If-None-Match", &etag1)],
+            None,
+        )
+        .await;
+        assert_eq!(r_bucket.status, 200);
+        assert_ne!(extract_etag(&r_bucket.headers), etag1, "bucket param must scope ETag");
 
         // Full /api/usage/series uses a distinct SWR cache key and retains usage + all profiles.
-        let full = u.req("GET", "/api/usage/series?window=24h", None, 200).await;
+        let full_raw = raw_http(u.addr, "GET", "/api/usage/series?window=24h", &[], None).await;
+        assert_eq!(full_raw.status, 200);
+        let full_etag1 = extract_etag(&full_raw.headers);
+        let full: Value = serde_json::from_slice(&full_raw.bytes).unwrap();
         assert!(full.get("slots_only").is_none());
         assert_eq!(full["quota_profiles"].as_array().map(Vec::len), Some(3));
         assert_eq!(full["quota_snapshots"].as_array().map(Vec::len), Some(2));
         assert!(full["usage_summary"]["requests"].as_u64().unwrap_or(0) >= 5);
+        let full_sr = full["slot_rollups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["slot_id"] == "slot-1")
+            .expect("slot-1 in full /api/usage/series");
+        assert!(full_sr.get("mine_24h").is_some(), "full route must keep mine_24h");
+        assert!(
+            full_sr.get("guardrail").and_then(|g| g.get("series24h")).is_none(),
+            "full route must drop duplicate guardrail.series24h when guardrail_bounds.series_24h exists"
+        );
 
         // Re-requesting slots_only=1 stays isolated from the warmed full entry.
         let slim2 = u.req("GET", "/api/usage/series?window=24h&slots_only=1", None, 200).await;
         assert_eq!(slim2["slots_only"], true);
         assert_eq!(slim2["quota_profiles"].as_array().map(Vec::len), Some(1));
+
+        // New quota snapshot rotates ETag -> 200, then subsequent INM -> 304 (0 bytes).
+        let caller = Caller::new("slots-only-check");
+        put_snapshot(&u.store, &caller, "slot:slot-1", now_ms - 10_000, Some(0.55), 0);
+        let r_after_snap = raw_http(
+            u.addr,
+            "GET",
+            "/api/usage/series?window=24h&slots_only=1",
+            &[("If-None-Match", &etag1)],
+            None,
+        )
+        .await;
+        assert_eq!(r_after_snap.status, 200, "new quota snapshot must bust /api/usage/series 304");
+        let etag2 = extract_etag(&r_after_snap.headers);
+        assert_ne!(etag2, etag1);
+        let r_snap_304 = raw_http(
+            u.addr,
+            "GET",
+            "/api/usage/series?window=24h&slots_only=1",
+            &[("If-None-Match", &etag2)],
+            None,
+        )
+        .await;
+        assert_eq!(r_snap_304.status, 304);
+        assert!(r_snap_304.bytes.is_empty());
+
+        // New usage event/rollup rotates ETag on full /api/usage/series -> 200 with updated count.
+        ingest_usage(
+            &u.store,
+            &caller,
+            &[UsageEvent {
+                event_id: format!("slots-only-u2:{now_ms}"),
+                ts_ms: now_ms - 5_000,
+                provenance: ObservationProvenance {
+                    source_kind: SourceKind::LiveTurn,
+                    source_id: "impromptu".into(),
+                    precedence: SourceKind::LiveTurn.default_precedence(),
+                    agent_id: "a1".into(),
+                    ..Default::default()
+                },
+                target: ModelTargetRef {
+                    provider: "primary".into(),
+                    endpoint: "primary:prod".into(),
+                    model: "slot-1-high".into(),
+                    ..Default::default()
+                },
+                tokens: Some(TokenUsage {
+                    input_uncached: Some(100),
+                    output_visible: Some(10),
+                    ..Default::default()
+                }),
+                outcome: CallOutcome {
+                    http_attempts: 3,
+                    completed_turns: 3,
+                    requests_429_tracked: 3,
+                    ..Default::default()
+                },
+                ..Default::default()
+            }],
+        )
+        .unwrap();
+        let r_after_usage = raw_http(
+            u.addr,
+            "GET",
+            "/api/usage/series?window=24h",
+            &[("If-None-Match", &full_etag1)],
+            None,
+        )
+        .await;
+        assert_eq!(r_after_usage.status, 200, "new usage rollup must bust /api/usage/series 304");
+        let full_etag2 = extract_etag(&r_after_usage.headers);
+        assert_ne!(full_etag2, full_etag1);
+        let full2: Value = serde_json::from_slice(&r_after_usage.bytes).unwrap();
+        assert!(
+            full2["usage_summary"]["requests"].as_u64().unwrap_or(0) >= 8,
+            "expected >= 8 requests after ingest_usage, got {:?}",
+            full2["usage_summary"]
+        );
+        let r_after_usage_slim = raw_http(
+            u.addr,
+            "GET",
+            "/api/usage/series?window=24h&slots_only=1",
+            &[("If-None-Match", &etag2)],
+            None,
+        )
+        .await;
+        assert_eq!(r_after_usage_slim.status, 200);
+        assert_ne!(extract_etag(&r_after_usage_slim.headers), etag2);
 
         u.end().await;
     });

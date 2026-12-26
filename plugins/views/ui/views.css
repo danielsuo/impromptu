@@ -125,4 +125,5 @@
   .vw-dialog .vw-details>summary{color:var(--imp-fg-muted);align-content:center}
   .vw-dialog .vw-details>.vw-stack{margin-block-start:var(--imp-space-2)}
   .vw-dialog .imp-dialog-chrome{align-items:center}
+  .vw-dialog[data-part='views-delete-dialog'] imp-confirm-gate[data-variant='inline']>.imp-cg-body{padding:var(--imp-space-2) 0 0;border:0;border-block-start:var(--imp-border-width) solid var(--imp-border);border-radius:0;background:transparent;box-shadow:none}
 }

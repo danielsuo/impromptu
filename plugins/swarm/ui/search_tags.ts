@@ -34,7 +34,7 @@ import {
   putEdge,
 } from '@imp/core/state.js';
 import type { WidgetContext } from '@imp/core/widgets.js';
-import { type AnyUiState, type SwarmSharedBus, acquireSwarmBus, branchReturns, lazyQueryNodes, queryNodes } from './bus.js';
+import { type AnyUiState, type SwarmSharedBus, acquireSwarmBus, branchReturns, lazyQueryNodes, queryActors, queryNodes } from './bus.js';
 import { syncClearFilterAction } from './channel_mute.js';
 import {
   CHANNEL_QUERY_TAGS,
@@ -731,7 +731,7 @@ export function createSwarmGoProvider(
   }
   const bus = opts.document ? acquireSwarmBus(opts.document, opts.signal) : null;
   const chSig = queryNodes(state, undefined, opts.signal, CHANNEL_QUERY_TAGS);
-  const actorSig = queryNodes(state, undefined, opts.signal, ['actor', 'agent']);
+  const actorSig = queryActors(state, opts.signal);
   return {
     id: 'swarm.omnibox.go',
     triggers: ['>'],

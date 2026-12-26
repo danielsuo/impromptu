@@ -524,35 +524,49 @@ export function createKeyEngine(opts: KeyEngineOptions): KeyEngine {
   };
 
   const curEl = (): Element | null => (typeof document !== 'undefined' ? asEl(document.activeElement) : null);
-  const snap = (raw: Element | null): Map<ContextKey, ContextValue> => {
-    const t = asEl(raw);
-    const doc = t?.ownerDocument ?? (typeof document !== 'undefined' ? document : null);
-    const [chain, tag, edit] = [getResponderChain(t), t?.tagName.toLowerCase() ?? '', isEditableElement(t)];
-    const sel = doc?.defaultView?.getSelection?.();
-    const ae = asEl(doc?.activeElement) as HTMLInputElement | null;
+  const lazyCtx = (raw: Element | null, hint: boolean): ((k: ContextKey) => ContextValue | undefined) => {
+    const t = asEl(raw), doc = t?.ownerDocument ?? (typeof document !== 'undefined' ? document : null);
+    const chain = getResponderChain(t), tag = t?.tagName.toLowerCase() ?? '';
     const m = new Map<ContextKey, ContextValue>([
-      ['focus.editable', edit],
-      ['focus.capture', isRovingTypeaheadActive(t) || chain.some((e) => (e.hasAttribute('data-focus-capture') && e.getAttribute('data-focus-capture') !== 'false') || e.getAttribute('role') === 'application')],
-      ['focus.activatable', Boolean(t && !edit && (tag === 'button' || tag === 'summary' || (tag === 'a' && t.hasAttribute('href')) || tag === 'input' || ACT_R.has(t.getAttribute('role') ?? '')))],
-      ['focus.composite', chain.some((e) => CMP_R.has(e.getAttribute('role') ?? '') || e.hasAttribute('aria-activedescendant'))],
-      ['focus.layer', getTopFocusLayer(doc ?? undefined)],
-      ['text.selected', Boolean((sel && !sel.isCollapsed && sel.toString()) || (ae && /^(INPUT|TEXTAREA)$/.test(ae.tagName) && (ae.selectionEnd ?? 0) > (ae.selectionStart ?? 0)))],
-      ['pane.kind', ''], ['pane.count', doc ? doc.querySelectorAll('[data-pane-id]').length : 0],
-      ['pane.zoomed', false], ['view.id', ''], ['layout.tier', 'wide'],
-      ['overlay.open', hasOpenOverlay(doc ?? undefined)],
-      ['sync.offline', typeof navigator !== 'undefined' && navigator.onLine === false],
+      ['pane.kind', ''], ['pane.zoomed', false], ['view.id', ''], ['layout.tier', 'wide'],
       ['agent.driving', false], ['platform.mac', plat === 'mac'],
     ]);
     for (const [k, v] of gctx) m.set(k, v);
     for (const el of [...chain].reverse()) for (const p of dctx.get(el) ?? []) for (const [k, v] of p) m.set(k, v);
+    const get = (k: ContextKey): ContextValue | undefined => {
+      if (m.has(k)) return m.get(k);
+      let v: ContextValue | undefined;
+      if (k === 'focus.editable') v = isEditableElement(t);
+      else if (k === 'focus.capture') v = isRovingTypeaheadActive(t) || chain.some((e) => (e.hasAttribute('data-focus-capture') && e.getAttribute('data-focus-capture') !== 'false') || e.getAttribute('role') === 'application');
+      else if (k === 'focus.activatable') v = Boolean(t && !isEditableElement(t) && (tag === 'button' || tag === 'summary' || (tag === 'a' && t.hasAttribute('href')) || tag === 'input' || ACT_R.has(t.getAttribute('role') ?? '')));
+      else if (k === 'focus.composite') v = chain.some((e) => CMP_R.has(e.getAttribute('role') ?? '') || e.hasAttribute('aria-activedescendant'));
+      else if (k === 'focus.layer') v = getTopFocusLayer(doc ?? undefined);
+      else if (k === 'text.selected') {
+        const sel = doc?.defaultView?.getSelection?.(), ae = asEl(doc?.activeElement) as HTMLInputElement | null;
+        const hasSel = Boolean(sel && !sel.isCollapsed && (hint ? (sel.rangeCount ?? 1) > 0 : sel.toString()));
+        v = hasSel || Boolean(ae && /^(INPUT|TEXTAREA)$/.test(ae.tagName) && (ae.selectionEnd ?? 0) > (ae.selectionStart ?? 0));
+      } else if (k === 'pane.count') v = doc ? doc.querySelectorAll('[data-pane-id]').length : 0;
+      else if (k === 'overlay.open') v = hasOpenOverlay(doc ?? undefined);
+      else if (k === 'sync.offline') v = typeof navigator !== 'undefined' && navigator.onLine === false;
+      if (v !== undefined) m.set(k, v);
+      return v;
+    };
+    return get;
+  };
+  const DYN_CTX: readonly ContextKey[] = ['focus.editable', 'focus.capture', 'focus.activatable', 'focus.composite', 'focus.layer', 'text.selected', 'pane.kind', 'pane.count', 'pane.zoomed', 'view.id', 'layout.tier', 'overlay.open', 'sync.offline', 'agent.driving', 'platform.mac'];
+  const snap = (raw: Element | null): Map<ContextKey, ContextValue> => {
+    const get = lazyCtx(raw, false), m = new Map<ContextKey, ContextValue>();
+    for (const k of DYN_CTX) { const v = get(k); if (v !== undefined) m.set(k, v); }
+    for (const [k, v] of gctx) m.set(k, v);
+    for (const el of getResponderChain(asEl(raw)).reverse()) for (const p of dctx.get(el) ?? []) for (const [k, v] of p) m.set(k, v);
     return m;
   };
 
   const on = (e: Row, s: Map<ContextKey, ContextValue>): boolean => (!e.single || singleOn.s.value) && e.w.eval((k) => s.get(k));
   const muted = (e: Row, s: Map<ContextKey, ContextValue>): boolean =>
     table.some((u) => u.b.command === null && u.rank > e.rank && u.seq.join(' ') === e.seq.join(' ') && u.w.eval((k) => s.get(k)));
-  const covers = (hi: Row, lo: Row, s: Map<ContextKey, ContextValue>): boolean =>
-    hi.w.eval((k) => s.get(k)) || !sat([[lo.w.a, true], [hi.w.a, false]]);
+  const covers = (hi: Row, lo: Row, get: (k: ContextKey) => ContextValue | undefined): boolean =>
+    !sat([[lo.w.a, true], [hi.w.a, false]]) || hi.w.eval(get);
   const showH = (sp: HydraSpec): void => {
     active.set({ prefix: [sp.title], mode: 'hydra', options: sp.heads.map((h) => ({ key: formatChord(h.key, plat), label: h.label, command: h.command, isGroup: false })) });
     arm(hydraMs(sp));
@@ -666,12 +680,14 @@ export function createKeyEngine(opts: KeyEngineOptions): KeyEngine {
       });
     },
     chordsFor(id) {
-      const [s, out]: [Map<ContextKey, ContextValue>, string[]] = [snap(curEl()), []];
+      const out: string[] = [];
+      let get: ((k: ContextKey) => ContextValue | undefined) | null = null;
+      const ctx = (k: ContextKey): ContextValue | undefined => (get ??= lazyCtx(curEl(), true))(k);
       for (const e of [...table].reverse()) {
         if (e.b.command !== id || (e.single && !singleOn.s.value) || out.includes(e.canon)) continue;
         const key = e.seq.join(' ');
         const shadowed = table.some((h) => h.rank > e.rank && h.seq.join(' ') === key &&
-          (h.b.command === null || !h.single || singleOn.s.value) && covers(h, e, s));
+          (h.b.command === null || !h.single || singleOn.s.value) && covers(h, e, ctx));
         if (!shadowed) out.push(e.canon);
       }
       return out;

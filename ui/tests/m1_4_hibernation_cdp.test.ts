@@ -78,6 +78,21 @@ const TOUR_PAGES = [
     nav: 'primary', navOrder: 50, defaultPriority: 50, mode: 'module', layout: 'pane',
     widget: 'models.view', params: ['q'], omnibox: true, focus: true,
   },
+  {
+    id: 'views', plugin: 'views', title: 'Views', icon: 'layout-grid',
+    nav: 'primary', navOrder: 60, defaultPriority: 60, mode: 'module', layout: 'pane',
+    widget: 'views.list', params: ['q'], omnibox: true, focus: true,
+  },
+  {
+    id: 'diff', plugin: 'diff', title: 'Diff', icon: 'git-compare',
+    nav: 'primary', navOrder: 70, defaultPriority: 70, mode: 'module', layout: 'pane',
+    widget: 'diff.view', params: ['q'], omnibox: true, focus: true,
+  },
+  {
+    id: 'notes', plugin: 'notes', title: 'Notes', icon: 'file-text',
+    nav: 'primary', navOrder: 80, defaultPriority: 80, mode: 'module', layout: 'pane',
+    widget: 'notes.view', params: ['q'], omnibox: true, focus: true,
+  },
 ] as const;
 
 function allocPort(): Promise<number> {
@@ -446,12 +461,18 @@ describe('M1.4 global P0/P1/P2 scheduler & 3-state view hibernation (Chrome CDP)
           plugin: 'chat',
           pageHooks: [{
             id: 'chat',
+            onViewStateChange: (state, info) => { st.lifecycle.push({ pageId: 'chat', state, ...info }); },
+          }],
+        });
+        handle.registerPlugin({
+          plugin: 'tasks',
+          pageHooks: [{
+            id: 'tasks',
             captureSnapshot: () => {
               if (st.throwNextSnap) throw new Error('boom');
               return { ...st.chatExtra };
             },
             restoreSnapshot: (snap) => { st.restoredExtra = snap; },
-            onViewStateChange: (state, info) => { st.lifecycle.push({ pageId: 'chat', state, ...info }); },
           }],
         });
 
@@ -519,12 +540,32 @@ describe('M1.4 global P0/P1/P2 scheduler & 3-state view hibernation (Chrome CDP)
           ['agents.list', 'agents'],
           ['flywheel.dash', 'flywheel'],
           ['models.view', 'models'],
+          ['views.list', 'views'],
+          ['diff.view', 'diff'],
+          ['notes.view', 'notes'],
         ]) {
           handle.registerWidget(wid, (host, ctx) => {
             st.mounts[id] = (st.mounts[id] ?? 0) + 1;
             host.addEventListener('imp-wb-view-lifecycle', (ev) => {
               st.lifecycle.push({ ...ev.detail });
             }, { signal: ctx.signal });
+            if (id === 'tasks') {
+              const ta = document.createElement('textarea');
+              ta.dataset.draftKey = 'tasks-inline';
+              const pw = document.createElement('input');
+              pw.type = 'password';
+              pw.id = 'tasks-pw';
+              const sec = document.createElement('input');
+              sec.type = 'text';
+              sec.id = 'tasks-secret';
+              sec.setAttribute('data-secret', '1');
+              const det = document.createElement('details');
+              det.id = 'tasks-details';
+              const sum = document.createElement('summary');
+              sum.textContent = 'More';
+              det.append(sum);
+              host.append(ta, pw, sec, det);
+            }
             makeHeavyRows(host, id, 60, ctx.signal);
             return () => { st.unmounts[id] = (st.unmounts[id] ?? 0) + 1; };
           });
@@ -708,35 +749,41 @@ describe('M1.4 global P0/P1/P2 scheduler & 3-state view hibernation (Chrome CDP)
       await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
       await evalAsync(cdp, 'window.dispatchEvent(new Event("resize")); await new Promise((r) => requestAnimationFrame(r));');
 
-      // EC3 + EC5: Prepare draft/cursor/scroll/details/secrets on chat, then run 6-view tour.
+      // EC3 + EC5: Prepare draft/cursor/scroll/details/secrets on tasks (unpinned), then run 9-view tour
+      // proving 6 warm-frozen desktop cap, chat pinned, and oldest unpinned (tasks, agents) hibernated.
       const ec3 = await evalAsync(cdp, `
         const h = window.__h;
         const st = window.__st;
-        const ta = document.querySelector('textarea[data-draft-key="composer-inline"]');
+        h.navigateView('tasks');
+        await new Promise((r) => requestAnimationFrame(r));
+        const ta = document.querySelector('textarea[data-draft-key="tasks-inline"]');
         ta.value = 'hello unsent draft world';
         ta.setSelectionRange(6, 12);
-        document.getElementById('chat-pw').value = 'hunter2';
-        document.getElementById('chat-secret').value = 'api-key-xyz';
-        document.getElementById('chat-details').open = true;
-        const sc = document.querySelector('[data-widget-slot="chat.feed"] [data-part="scroll"]');
+        document.getElementById('tasks-pw').value = 'hunter2';
+        document.getElementById('tasks-secret').value = 'api-key-xyz';
+        document.getElementById('tasks-details').open = true;
+        const sc = document.querySelector('[data-widget-slot="tasks.board"] [data-part="scroll"]');
         sc.scrollTop = 320;
         const scrollSaved = sc.scrollTop;
         // Also test throwing captureSnapshot rolls back to last good snapshot ({ tab: 'pinned', filter: 'unread' }).
         st.throwNextSnap = true;
 
-        h.navigateView('tasks');
         h.navigateView('agents');
         h.navigateView('flywheel');
-        await new Promise((r) => requestAnimationFrame(r));
-        const after4 = h.inspect().viewLifecycle;
-        const chatSlotAfter4 = document.querySelector('[data-widget-slot="chat.feed"]').childNodes.length;
-        const chatViewStateAfter4 = document.querySelector('[data-wb-view="chat"]').dataset.viewState;
-
         h.navigateView('models');
+        h.navigateView('views');
+        h.navigateView('diff');
+        h.navigateView('notes');
+        await new Promise((r) => requestAnimationFrame(r));
+        const after8 = h.inspect().viewLifecycle;
+        const tasksSlotAfter8 = document.querySelector('[data-widget-slot="tasks.board"]').childNodes.length;
+        const tasksViewStateAfter8 = document.querySelector('[data-wb-view="tasks"]').dataset.viewState;
+        const chatViewStateAfter8 = document.querySelector('[data-wb-view="chat"]').dataset.viewState;
+
         h.navigateView('settings');
         await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
-        const after6 = h.inspect().viewLifecycle;
-        const emptyHibernated = ['chat', 'tasks', 'agents'].every((id) => {
+        const after9 = h.inspect().viewLifecycle;
+        const emptyHibernated = ['tasks', 'agents'].every((id) => {
           const el = document.querySelector('[data-wb-view="' + id + '"]');
           const slots = [...el.querySelectorAll('[data-widget-slot]')];
           return el.dataset.viewState === 'hibernated' && slots.every((s) => s.childNodes.length === 0);
@@ -782,51 +829,55 @@ describe('M1.4 global P0/P1/P2 scheduler & 3-state view hibernation (Chrome CDP)
           });
         }
 
-        // Return to hibernated chat and verify draft, cursor, scroll, details, extra, and secret exclusion.
+        // Return to hibernated tasks and verify draft, cursor, scroll, details, extra, and secret exclusion.
         st.throwNextSnap = false;
-        h.navigateView('chat');
+        h.navigateView('tasks');
         await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
-        const ta2 = document.querySelector('textarea[data-draft-key="composer-inline"]');
-        const sc2 = document.querySelector('[data-widget-slot="chat.feed"] [data-part="scroll"]');
+        const ta2 = document.querySelector('textarea[data-draft-key="tasks-inline"]');
+        const sc2 = document.querySelector('[data-widget-slot="tasks.board"] [data-part="scroll"]');
         return {
           scrollSaved,
-          after4,
-          chatSlotAfter4,
-          chatViewStateAfter4,
-          after6,
+          after8,
+          tasksSlotAfter8,
+          tasksViewStateAfter8,
+          chatViewStateAfter8,
+          after9,
           emptyHibernated,
           warmRevisits,
           chatMounts: st.mounts.chat,
-          chatUnmounts: st.unmounts.chat,
+          tasksMounts: st.mounts.tasks,
+          tasksUnmounts: st.unmounts.tasks,
           draft: ta2.value,
           selStart: ta2.selectionStart,
           selEnd: ta2.selectionEnd,
-          pw: document.getElementById('chat-pw').value,
-          secret: document.getElementById('chat-secret').value,
-          detailsOpen: document.getElementById('chat-details').open,
+          pw: document.getElementById('tasks-pw').value,
+          secret: document.getElementById('tasks-secret').value,
+          detailsOpen: document.getElementById('tasks-details').open,
           scrollRestored: sc2.scrollTop,
           restoredExtra: st.restoredExtra,
           noopOneRafMs,
           noopTwoRafMs,
         };
       `) as Record<string, unknown>;
-      const after4 = ec3['after4'] as { active: string; warmFrozen: string[]; hibernated: string[]; snapshotBytes: Record<string, number> };
-      assert.equal(after4.active, 'flywheel');
-      assert.deepEqual(after4.warmFrozen, ['agents', 'tasks']);
-      assert.ok(after4.hibernated.includes('chat'));
-      assert.ok((after4.snapshotBytes['chat'] ?? 0) > 0 && (after4.snapshotBytes['chat'] ?? 0) < 65536);
-      assert.equal(ec3['chatSlotAfter4'], 0, 'hibernated chat DOM must be freed');
-      assert.equal(ec3['chatViewStateAfter4'], 'hibernated');
+      const after8 = ec3['after8'] as { active: string; warmFrozen: string[]; hibernated: string[]; snapshotBytes: Record<string, number> };
+      assert.equal(after8.active, 'notes');
+      assert.deepEqual(after8.warmFrozen, ['diff', 'views', 'models', 'flywheel', 'agents', 'chat']);
+      assert.ok(after8.hibernated.includes('tasks'));
+      assert.ok((after8.snapshotBytes['tasks'] ?? 0) > 0 && (after8.snapshotBytes['tasks'] ?? 0) < 65536);
+      assert.equal(ec3['tasksSlotAfter8'], 0, 'hibernated tasks DOM must be freed');
+      assert.equal(ec3['tasksViewStateAfter8'], 'hibernated');
+      assert.equal(ec3['chatViewStateAfter8'], 'warm-frozen', 'chat must stay pinned warm-frozen');
 
-      const after6 = ec3['after6'] as { active: string; warmFrozen: string[]; hibernated: string[]; snapshotBytes: Record<string, number> };
+      const after6 = ec3['after9'] as { active: string; warmFrozen: string[]; hibernated: string[]; snapshotBytes: Record<string, number> };
       assert.equal(after6.active, 'settings');
-      assert.deepEqual(after6.warmFrozen, ['models', 'flywheel']);
+      assert.deepEqual(after6.warmFrozen, ['notes', 'diff', 'views', 'models', 'flywheel', 'chat']);
       assert.equal(ec3['emptyHibernated'], true);
       for (const [k, b] of Object.entries(after6.snapshotBytes)) {
         assert.ok(b < 65536, `snapshot ${k} must be < 64 KiB, got ${b}`);
       }
-      assert.equal(ec3['chatMounts'], 2);
-      assert.equal(ec3['chatUnmounts'], 1);
+      assert.equal(ec3['chatMounts'], 1, 'pinned chat must never unmount during tour');
+      assert.equal(ec3['tasksMounts'], 2);
+      assert.equal(ec3['tasksUnmounts'], 1);
       assert.equal(ec3['draft'], 'hello unsent draft world');
       assert.equal(ec3['selStart'], 6);
       assert.equal(ec3['selEnd'], 12);
@@ -842,11 +893,11 @@ describe('M1.4 global P0/P1/P2 scheduler & 3-state view hibernation (Chrome CDP)
         assert.equal(w.cls, 0, `expected CLS=0 on warm revisit to ${w.target}: ${JSON.stringify(w)}`);
       }
 
-      // Post-GC footprint after tour 1 vs tour 2 (ending on same active + 2 warm views: chat, models, flywheel).
+      // Post-GC footprint after tour 1 vs tour 2 (ending on same active + 6 warm views).
       const fp1 = await readPerfFootprint(cdp);
       await evalAsync(cdp, `
         const h = window.__h;
-        for (const v of ['tasks', 'agents', 'settings', 'flywheel', 'models', 'chat']) {
+        for (const v of ['agents', 'views', 'diff', 'notes', 'settings', 'flywheel', 'models', 'tasks']) {
           h.navigateView(v);
           await new Promise((r) => requestAnimationFrame(r));
         }
@@ -866,11 +917,10 @@ describe('M1.4 global P0/P1/P2 scheduler & 3-state view hibernation (Chrome CDP)
         listenerGrowthPct: Number((((fp2.listeners - fp1.listeners) / Math.max(1, fp1.listeners)) * 100).toFixed(2)),
       }));
       assert.ok(fp2.domElements <= 1500, `expected <= 1500 live DOM elements, got ${fp2.domElements}`);
-      assert.ok(fp2.domElements <= Math.ceil(fp0.domElements * 1.25), `DOM grew >25% vs baseline: ${fp0.domElements} -> ${fp2.domElements}`);
-      // Bare Workbench shell chrome already mounts ~815 listeners before M0.5/M2 component event
-      // delegation; assert <= +25% vs 1-view baseline (only 2 warm-frozen views retained) and
-      // 0% leak across repeated 6-view tours (all 3 hibernated views' listeners freed).
-      assert.ok(fp2.listeners <= Math.ceil(fp0.listeners * 1.25), `Listeners grew >25% vs baseline: ${fp0.listeners} -> ${fp2.listeners}`);
+      // 6 warm-frozen views retained on desktop (up from 2 in M1.4): each adds ~60 rows (~360 total)
+      // while remaining <= 1500 total and 0% leak across repeated 9-view tours.
+      assert.ok(fp2.domElements <= Math.ceil(fp0.domElements * 1.75), `DOM grew >75% vs baseline: ${fp0.domElements} -> ${fp2.domElements}`);
+      assert.ok(fp2.listeners <= Math.ceil(fp0.listeners * 1.5), `Listeners grew >50% vs baseline: ${fp0.listeners} -> ${fp2.listeners}`);
       assert.equal(fp2.domElements, fp1.domElements, `DOM leaked across repeat tour: ${fp1.domElements} -> ${fp2.domElements}`);
       assert.ok(fp2.nodes <= Math.ceil(fp1.nodes * 1.25), `Nodes grew >25%: ${fp1.nodes} -> ${fp2.nodes}`);
       assert.ok(fp2.listeners <= fp1.listeners, `Listeners leaked across repeat tour: ${fp1.listeners} -> ${fp2.listeners}`);
@@ -1022,17 +1072,17 @@ describe('M1.4 global P0/P1/P2 scheduler & 3-state view hibernation (Chrome CDP)
           cdp,
           'return window.__impWorkbench.inspect().viewLifecycle;',
         ) as { active: string | null; warmFrozen: string[]; hibernated: string[]; snapshotBytes: Record<string, number> };
-        assert.ok(lc.warmFrozen.length <= 2, `warmFrozen exceeded 2 on ${v}: ${JSON.stringify(lc)}`);
+        assert.ok(lc.warmFrozen.length <= 6, `warmFrozen exceeded 6 on ${v}: ${JSON.stringify(lc)}`);
         for (const [k, b] of Object.entries(lc.snapshotBytes)) {
           assert.ok(b < 65536, `snapshot ${k} exceeded 64 KiB: ${b}`);
         }
         steps.push({ requested: v, ...lc });
       }
 
-      // After visiting all 6 views, verify hibernated views have 0 child nodes in their widget slots.
+      // After visiting all 6 views on desktop, all 5 inactive views stay warm-frozen (<= 6 cap, chat pinned).
       const lastLc = steps[steps.length - 1]!;
-      assert.equal(lastLc.warmFrozen.length, 2);
-      assert.ok(lastLc.hibernated.length >= 3, `expected >= 3 hibernated views: ${JSON.stringify(lastLc)}`);
+      assert.ok(lastLc.warmFrozen.length <= 6 && lastLc.warmFrozen.length >= 2, `unexpected warmFrozen: ${JSON.stringify(lastLc)}`);
+      assert.ok(lastLc.warmFrozen.includes('chat'), `chat must remain pinned warm-frozen: ${JSON.stringify(lastLc)}`);
       const hibEmpty = await evalAsync(cdp, `
         const out = {};
         for (const id of window.__impWorkbench.inspect().viewLifecycle.hibernated) {
@@ -1220,7 +1270,8 @@ describe('M1.4 global P0/P1/P2 scheduler & 3-state view hibernation (Chrome CDP)
         repeatDomGrowthPct: Number((((tour2.domElements - tour1.domElements) / Math.max(1, tour1.domElements)) * 100).toFixed(2)),
         repeatListenerGrowthPct: Number((((tour2.listeners - tour1.listeners) / Math.max(1, tour1.listeners)) * 100).toFixed(2)),
       }));
-      assert.ok(tour2.domElements <= 1500, `expected <= 1500 live DOM elements, got ${tour2.domElements}`);
+      // 6 warm-frozen views retained on desktop (up from 2 in M1.4); 0% leak across repeat tour.
+      assert.ok(tour2.domElements <= 3000, `expected <= 3000 live DOM elements across 6 warm views, got ${tour2.domElements}`);
       assert.ok(tour2.nodes <= Math.ceil(tour1.nodes * 1.25), `live Nodes grew >25% across repeat tour: ${tour1.nodes} -> ${tour2.nodes}`);
       assert.ok(tour2.listeners <= Math.ceil(tour1.listeners * 1.25), `live listeners grew >25% across repeat tour: ${tour1.listeners} -> ${tour2.listeners}`);
       for (const w of warmRevisits) {

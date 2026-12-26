@@ -64,6 +64,12 @@ const {
   MAX_HIBERNATED_SNAPSHOT_BYTES,
   MAX_HIBERNATED_VIEWS,
   MAX_WARM_FROZEN_VIEWS,
+  MAX_WARM_FROZEN_VIEWS_MOBILE,
+  WARM_FROZEN_HEAP_LIMIT_BYTES,
+  WARM_FROZEN_HEAP_LIMIT_MOBILE_BYTES,
+  WARM_FROZEN_IDLE_TTL_MS,
+  WARM_FROZEN_NODE_LIMIT,
+  WARM_FROZEN_NODE_LIMIT_MOBILE,
   WORKBENCH_VIEW_LIFECYCLE_EVENT,
   clampWorkbenchViewSnapshot,
   createWorkbenchViewLifecycle,
@@ -396,13 +402,14 @@ describe('M1.4 P0/P1/P2 frame scheduler (ui/core/{queue,reactive,widgets}.ts)', 
 });
 
 describe('M1.4 3-state view lifecycle & < 64 KiB snapshot clamping (plugins/workbench/ui/pages.ts)', () => {
-  it('enforces A -> B -> C -> D LRU (1 active, max 2 warm-frozen, A hibernated), frame immediate eviction, and dirty carry-over', () => {
-    assert.equal(MAX_WARM_FROZEN_VIEWS, 2);
+  it('enforces A -> B -> C -> D LRU (1 active, bounded warm-frozen, A hibernated), frame immediate eviction, and dirty carry-over', () => {
+    assert.equal(MAX_WARM_FROZEN_VIEWS, 6);
+    assert.equal(MAX_WARM_FROZEN_VIEWS_MOBILE, 4);
     assert.equal(MAX_HIBERNATED_SNAPSHOT_BYTES, 64 * 1024);
     assert.equal(MAX_HIBERNATED_VIEWS, 32);
     assert.equal(WORKBENCH_VIEW_LIFECYCLE_EVENT, 'imp-wb-view-lifecycle');
 
-    const lc = createWorkbenchViewLifecycle();
+    const lc = createWorkbenchViewLifecycle({ maxWarm: 2 });
     const tA = lc.activate('a', VP_1440);
     assert.equal(tA.fromState, 'cold');
     assert.equal(tA.freeze, null);
@@ -460,6 +467,54 @@ describe('M1.4 3-state view lifecycle & < 64 KiB snapshot clamping (plugins/work
     assert.equal(tBackA.snapshot?.fields?.[0]?.selectionStart, 3);
     assert.equal(tBackA.snapshot?.fields?.[0]?.selectionEnd, 6);
     assert.equal(lc.getSnapshot('a'), null, 'snapshot consumed on reactivation');
+  });
+
+  it('defaults to 6 warm-frozen desktop / 4 mobile, keeps chat pinned, and evicts on node/heap/idle pressure', () => {
+    let clock = 1_000;
+    const lc = createWorkbenchViewLifecycle({ pinned: ['chat'], now: () => clock });
+    for (const v of ['chat', 'tasks', 'agents', 'flywheel', 'models', 'views', 'settings']) {
+      const tr = lc.activate(v, VP_1440);
+      assert.deepEqual(tr.evict, [], `7-view tour stays warm on desktop (${v})`);
+      clock += 1_000;
+    }
+    assert.deepEqual(lc.inspect().warmFrozen, ['views', 'models', 'flywheel', 'agents', 'tasks', 'chat']);
+    // 8th view evicts oldest unpinned ('tasks'), keeping 'chat' pinned.
+    lc.markDirty('tasks');
+    const t8 = lc.activate('diff', VP_1440);
+    assert.deepEqual(t8.evict, ['tasks']);
+    assert.equal(t8.evictedDirty.has('tasks'), true);
+    assert.deepEqual(lc.inspect().warmFrozen, ['settings', 'views', 'models', 'flywheel', 'agents', 'chat']);
+
+    // Node-pressure eviction sheds oldest unpinned until total <= ceiling, preserving 'chat'.
+    const nodes: Record<string, number> = { chat: 2_000, agents: 4_000, flywheel: 4_000, models: 2_000, views: 1_000, settings: 1_000 };
+    const byNodes = lc.evictWarm({ maxNodes: WARM_FROZEN_NODE_LIMIT, countNodes: (id) => nodes[id] ?? 0 });
+    assert.deepEqual(byNodes.evict, ['agents']);
+    assert.ok(lc.isWarmFrozen('chat'));
+
+    // Extended idle TTL evicts only stale unpinned views (flywheel froze at 5_000, chat at 2_000).
+    clock = 5_000 + WARM_FROZEN_IDLE_TTL_MS;
+    const byIdle = lc.evictWarm({ maxIdleMs: WARM_FROZEN_IDLE_TTL_MS });
+    assert.deepEqual(byIdle.evict, ['flywheel']);
+    assert.ok(lc.isWarmFrozen('chat'));
+
+    // Heap-pressure eviction sheds one oldest unpinned view per pass; explicit maxWarm: 0
+    // (OS memory warning) clears all remaining unpinned warm views while keeping 'chat' pinned.
+    lc.markDirty('models');
+    const byHeap = lc.evictWarm({ heapBytes: WARM_FROZEN_HEAP_LIMIT_BYTES + 1, maxHeapBytes: WARM_FROZEN_HEAP_LIMIT_BYTES });
+    assert.deepEqual(byHeap.evict, ['models']);
+    assert.equal(byHeap.evictedDirty.has('models'), true);
+    assert.deepEqual(lc.inspect().warmFrozen, ['settings', 'views', 'chat']);
+    const byWarn = lc.evictWarm({ maxWarm: 0 });
+    assert.deepEqual(byWarn.evict, ['views', 'settings']);
+    assert.deepEqual(lc.inspect().warmFrozen, ['chat']);
+
+    // Mobile cap (4) + mobile ceilings.
+    const mob = createWorkbenchViewLifecycle({ maxWarm: MAX_WARM_FROZEN_VIEWS_MOBILE, pinned: ['chat'] });
+    for (const v of ['chat', 'tasks', 'agents', 'flywheel', 'models', 'settings']) mob.activate(v, VP_1440);
+    assert.deepEqual(mob.inspect().warmFrozen, ['models', 'flywheel', 'agents', 'chat']);
+    assert.deepEqual(mob.inspect().hibernated, ['tasks']);
+    assert.ok(WARM_FROZEN_HEAP_LIMIT_MOBILE_BYTES < 35 * 1024 * 1024);
+    assert.ok(WARM_FROZEN_NODE_LIMIT_MOBILE < WARM_FROZEN_NODE_LIMIT);
   });
 
   it('tracks viewport resize & theme toggle while warm-frozen (zero-relayout when unchanged, 1 sync when changed)', () => {

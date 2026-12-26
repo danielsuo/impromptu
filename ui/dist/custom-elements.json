@@ -4271,6 +4271,31 @@
             },
             {
               "kind": "method",
+              "name": "replaceItems",
+              "privacy": "public",
+              "parameters": [
+                {
+                  "name": "next",
+                  "type": {
+                    "text": "readonly T[]"
+                  }
+                },
+                {
+                  "name": "opts",
+                  "type": {
+                    "text": "FeedReplaceOptions"
+                  },
+                  "optional": true
+                }
+              ],
+              "return": {
+                "type": {
+                  "text": "boolean"
+                }
+              }
+            },
+            {
+              "kind": "method",
               "name": "restoreScroll",
               "privacy": "public",
               "parameters": [
@@ -12371,6 +12396,16 @@
               "return": {
                 "type": {
                   "text": "DOMRectReadOnly"
+                }
+              }
+            },
+            {
+              "kind": "method",
+              "name": "scheduleMeasure",
+              "privacy": "public",
+              "return": {
+                "type": {
+                  "text": "void"
                 }
               }
             }

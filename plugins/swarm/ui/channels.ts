@@ -950,10 +950,11 @@ export function createChannelListController(
         const pf = getSharedPrefetch();
         if (pf) void pf.consume(channelHeadPrefetchUrl(next, pf.scope.storeId));
       }
+      if (next !== lastActive) {
+        lastActive = next;
+        opts.onSelect(next);
+      }
       closeDrawer();
-      if (next === lastActive) return;
-      lastActive = next;
-      opts.onSelect(next);
     }, { signal: opts.signal });
 
     const container = doc.createElement('imp-stack') as ImpStack;
@@ -1970,7 +1971,7 @@ export function bindFeedChannels(opts: BindFeedChannelsOpts): FeedChannelsBindin
 
       effect(() => {
         const vis = visible.value;
-        void obState?.outbox.value;
+        if (obState && obState.outbox.value.length > 0) void isSwarmSyncOffline(obState.sync.value);
         const reg = registered.value;
         const users = userChannels.value;
         const req = requested.value;

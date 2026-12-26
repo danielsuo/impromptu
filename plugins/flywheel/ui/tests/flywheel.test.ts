@@ -2225,8 +2225,9 @@ describe('plugins/flywheel/ui — M2.2 4-band control plane, M2.1 inline actions
     await waitUntil(() => serverStatus.get('bind-drop') === 'deferred');
 
     // Reopen bind-cycle (revision_fingerprint remains 'r1'), then dispose and remount fresh session.
-    await s1.ctrl.triage({ bindingId: 'bind-cycle', action: 'reopen', expectedRevision: 'r1' });
-    assert.equal(serverStatus.get('bind-cycle'), 'pending');
+    const reop = await s1.ctrl.triage({ bindingId: 'bind-cycle', action: 'reopen', expectedRevision: 'r1' });
+    assert.equal(reop.queued, true);
+    await waitUntil(() => serverStatus.get('bind-cycle') === 'pending');
 
     // P1-4: same-viewer auth_required & HTTP 401 wipe snapshots while preserving queued outbox ops.
     s1.emitSync({ kind: 'status', state: 'offline' });

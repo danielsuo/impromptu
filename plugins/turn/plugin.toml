@@ -84,6 +84,8 @@ max_model_retries = { type = "integer", minimum = 0, default = 2, description = 
 max_steps_per_turn = { type = "integer", minimum = 0, default = 200, description = "Maximum model steps per turn (0 disables)." }
 max_compactions_per_turn = { type = "integer", minimum = 0, default = 3, description = "Maximum compaction rewrites per turn (0 disables)." }
 max_identical_tool_steps = { type = "integer", minimum = 0, default = 4, description = "Maximum consecutive identical tool-call batches per turn (0 disables)." }
+model_timeout_secs = { type = "integer", minimum = 0, default = 300, description = "Maximum total wall-clock seconds for a single model response attempt (0 disables)." }
+model_stream_idle_timeout_secs = { type = "integer", minimum = 0, default = 120, description = "Maximum idle seconds with no non-empty streamed chunks before aborting a model response attempt (0 disables)." }
 timezone = { type = "string", default = "UTC", description = "IANA timezone name (e.g. UTC, America/Los_Angeles) for the now: envelope stamp." }
 effort = { type = ["string", "null"], enum = ["low", "medium", "high"], title = "Default reasoning effort", description = "Optional default reasoning effort tier for model completions (low, medium, high)." }
 token_job = { type = ["string", "null"], enum = ["scouting", "coding", "review", "verify", "triage", "memory", "interactive", "other"], title = "Default token job", description = "Optional default token job classification for telemetry attribution." }

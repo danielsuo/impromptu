@@ -235,7 +235,7 @@ async fn healthz_readyz_probes_and_sw_versioning() {
         html2
             .body()
             .contains(&format!("<meta name=\"imp-asset-manifest\" content=\"{mhash}\">"))
-            && html2.body().contains(r#"<div id="imp-root" data-imp-shell="mvp"></div>"#),
+            && html2.body().contains(r#"<div id="imp-root" data-imp-shell="mvp">"#),
         "GET / must serve canonical Workbench shell stamped with current imp-asset-manifest"
     );
     srv2.shutdown().await;

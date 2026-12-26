@@ -101,9 +101,11 @@ import {
 import {
   acquireSwarmBus,
   collectGraphEdges,
+  lazyQueryNodes,
   makeIconEl,
   navigateSwarm,
   observeParams,
+  queryActors,
   queryNodes,
   readRouteParam,
 } from './message_body.js';
@@ -636,10 +638,38 @@ export function createSwarmAgentsFactory(mountOpts: SwarmAgentsMountOptions = {}
       if (d.key) openAgentDetail(d.key);
     }, { signal: sig });
 
-    const actorsQuery = queryNodes(ctx.state, undefined, sig, ['actor', 'agent']);
-    const msgQuery = queryNodes(ctx.state, ['message'], sig);
-    const taskQuery = queryNodes(ctx.state, undefined, sig, ['task', 'review']);
-    const goalQuery = queryNodes(ctx.state, undefined, sig, ['goal']);
+    const actorsQuery = queryActors(ctx.state, sig);
+    const recentOrder = { field: 'updated_at' as const, dir: 'desc' as const };
+    const live = Boolean(mountOpts.client && bus.liveStreamActive.peek());
+    const msgLazy = live
+      ? lazyQueryNodes(ctx.state, ['message'], sig, undefined, { limit: 25, orderBy: recentOrder, fallback: bus.liveMessages })
+      : null;
+    const msgQuery = msgLazy ? msgLazy.query : queryNodes(ctx.state, ['message'], sig, undefined, { limit: 25, orderBy: recentOrder });
+    const taskQuery = queryNodes(ctx.state, undefined, sig, ['task', 'review'], {
+      limit: 50,
+      orderBy: recentOrder,
+      omitBody: ['acceptance', 'description', 'file_scopes'],
+    });
+    const goalLazy = lazyQueryNodes(ctx.state, undefined, sig, ['goal'], {
+      limit: 25,
+      orderBy: recentOrder,
+      fallback: bus.liveGoals,
+    });
+    const goalQuery = goalLazy.query;
+    effect(() => {
+      const p = paramsSig.value;
+      const r = bus.route.value;
+      const av = readRouteParam(p, r, 'view', 'agents');
+      const hasDetail = Boolean(
+        readRouteParam(p, r, 'human', '').trim()
+        || readRouteParam(p, r, 'agent', '').trim()
+        || (av === 'agents' && readRouteParam(p, r, 'focus', '').trim()),
+      );
+      if (hasDetail) {
+        msgLazy?.ensure();
+        goalLazy.ensure();
+      }
+    }, { signal: sig, owner: ctx.owner });
     syncCtrl.bind({
       actorsQuery,
       paramsSig,
@@ -657,7 +687,7 @@ export function createSwarmAgentsFactory(mountOpts: SwarmAgentsMountOptions = {}
         detailCache.resolveActors(aq.items, aq.completeness),
         aq.completeness === 'complete',
       );
-      const rawEdges = collectGraphEdges(ctx.state, mq.items, actorNodes, undefined, mountOpts.getEdges);
+      const rawEdges = collectGraphEdges(ctx.state, mq.items, actorNodes, undefined, mountOpts.getEdges, live ? bus.liveEdges.value : undefined);
       const edges = syncCtrl.filterEdges(rawEdges, deletes);
       const graph = projectStoreGraph(mq.items, edges, { selfId });
       latestProfileCtx = collectProfileContext(actorNodes, graph.messagesById.values(), selfId);

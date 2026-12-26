@@ -89,7 +89,13 @@ const ALLOWED_AMBIENT_ENV_EXACT: &[&str] = &[
     "RUST_LOG",
     "CARGO_HOME",
     "RUSTUP_HOME",
+    "RUSTUP_TOOLCHAIN",
     "CARGO_TARGET_DIR",
+    "CARGO_BUILD_TARGET_DIR",
+    "CARGO_INCREMENTAL",
+    "SCCACHE_DIR",
+    "SCCACHE_CACHE_SIZE",
+    "SCCACHE_BASEDIRS",
 ];
 
 /// Returns `true` when an ambient parent environment variable is permitted to pass through into a
@@ -490,6 +496,14 @@ mod tests {
             "LC_ALL",
             "IMP_STORE_PATH",
             "IMP_REPO_ROOT",
+            "IMP_CARGO_POOL_SLOTS",
+            "IMP_ARCH_BIN",
+            "CARGO_INCREMENTAL",
+            "CARGO_BUILD_TARGET_DIR",
+            "RUSTUP_TOOLCHAIN",
+            "SCCACHE_DIR",
+            "SCCACHE_CACHE_SIZE",
+            "SCCACHE_BASEDIRS",
         ] {
             assert!(is_allowed_ambient_env_var(allowed), "expected allowlist to keep {allowed}");
         }

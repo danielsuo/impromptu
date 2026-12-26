@@ -47,7 +47,7 @@ use impromptu_core::config::opt_trimmed;
 use impromptu_core::lock_or_recover;
 use impromptu_core::plugin::exec::apply_host_config_and_groups_with_overlay;
 use impromptu_core::plugin::{
-    load_spec_from_path_with_overlay, lookup_builtin_plugin, HostContext, PluginSpec,
+    load_spec_from_path_with_overlay, HostContext,
     METHOD_TOOLS_CALL,
 };
 use impromptu_services::plugin_bridge::PluginRecord;
@@ -73,7 +73,6 @@ mod overlays;
 mod render;
 
 const VIEWS_PLUGIN: &str = "views";
-const VIEWS_DEFAULT_BIN: &str = "impromptu-views";
 const VIEWS_RPC_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_VIEWS_BODY_BYTES: usize = 512 * 1024;
 const MAX_VIEW_ASSET_BYTES: u64 = 64 * 1024;
@@ -280,41 +279,6 @@ pub(crate) struct ViewsRelayConfig {
     pub(crate) ui_dir: Option<PathBuf>,
     #[serde(skip)]
     store_backed: bool,
-}
-
-/// Only the un-overridden first-party `impromptu-views` runtime is guaranteed to project lists
-/// strictly from Store `view_*` nodes; custom/overridden OOP plugins may hold external state and
-/// must bypass the Store-validated list cache (still returning a viewer-scoped weak `ETag`/`304`).
-fn is_store_backed_views_spec(spec: &PluginSpec) -> bool {
-    match lookup_builtin_plugin(VIEWS_PLUGIN) {
-        Some(entry) => entry.matches_spec(spec),
-        None => {
-            !spec.cmd_overridden
-                && spec.name == VIEWS_PLUGIN
-                && spec.cmd.first().is_some_and(|p| p.trim() == VIEWS_DEFAULT_BIN)
-        }
-    }
-}
-
-fn parse_views_relay_config(spec: &PluginSpec) -> Result<ViewsRelayConfig, ApiErr> {
-    let raw = spec
-        .group_configs
-        .get(VIEWS_PLUGIN)
-        .map(|g| &g.config)
-        .filter(|v| !v.is_null() && !v.as_object().is_some_and(Map::is_empty))
-        .unwrap_or(&spec.config);
-    let mut cfg: ViewsRelayConfig = if raw.is_null() {
-        ViewsRelayConfig::default()
-    } else {
-        serde_json::from_value(raw.clone())
-            .map_err(|e| internal_err(format!("invalid [plugins.views] config: {e}")))?
-    };
-    cfg.store_id = cfg.store_id.as_deref().and_then(|s| opt_trimmed(Some(s)));
-    if cfg.ui_dir.as_ref().is_some_and(|p| p.as_os_str().is_empty()) {
-        return Err(internal_err("invalid [plugins.views].ui_dir: must not be empty"));
-    }
-    cfg.store_backed = is_store_backed_views_spec(spec);
-    Ok(cfg)
 }
 
 type ViewsDbStamp = Option<(DbFileStamp, PathMetaStamp)>;
@@ -1229,54 +1193,17 @@ async fn call_views_rpc(
     }
 }
 
-fn is_multi_user_config(cfg_path: Option<&Path>) -> bool {
-    check_multi_user_config(cfg_path).unwrap_or(true)
-}
-
-/// Reads a persisted `view_instance` node's `placement.workbench_scope`, falling back to legacy
-/// `workspace_scope` only when the canonical key is absent (fail-closed) before `view_recover` runs.
-fn stored_instance_workbench_scope(body: &Value) -> Option<&str> {
-    let pl = body.get("placement")?.as_object()?;
-    match pl.get("workbench_scope") {
-        Some(v) => v.as_str(),
-        None => pl.get("workspace_scope").and_then(Value::as_str),
-    }
-}
-
-fn is_instance_visible_to_principal(
-    owner: &str,
-    workbench_scope: Option<&str>,
-    viewer_principal: &str,
-    multi_user: bool,
-) -> bool {
-    if workbench_scope == Some("shared") || owner == viewer_principal {
-        return true;
-    }
-    if impromptu_store::is_human_principal(owner) {
-        return false;
-    }
-    !multi_user && impromptu_store::is_human_principal(viewer_principal)
-}
-
-/// Resolves the authenticated viewer principal for scoping personal promoted `v_<slug>` pages,
-/// using the exact same caller identity contract as `/api/views/*` and `/api/ui/construct`.
-pub(crate) fn resolve_views_viewer_principal(
-    cfg: &crate::ServerConfig,
-    headers: &HeaderMap,
-    auth: Option<&AuthContext>,
-) -> String {
-    resolve_views_caller_with_cfg(cfg.config_path.as_deref(), headers, auth, false)
-        .map(|vc| vc.caller.principal)
-        .unwrap_or_default()
-}
-
 #[path = "views_graduate.rs"]
 mod graduate;
 #[path = "views_pages.rs"]
 mod pages;
 pub(crate) use graduate::{
-    collect_promoted_view_pages, maybe_graduate_http_ui_construct,
-    maybe_graduate_tool_ui_construct, read_mvp_plugins_stamp,
+    collect_promoted_view_pages, collect_promoted_view_pages_cached,
+    maybe_graduate_http_ui_construct, maybe_graduate_tool_ui_construct, read_mvp_plugins_stamp,
+    resolve_views_viewer_principal, PromotedViewsCacheScope,
+};
+use graduate::{
+    is_instance_visible_to_principal, parse_views_relay_config, stored_instance_workbench_scope,
 };
 pub(crate) use pages::clamp_raw_view_spec_for_taint;
 pub(crate) use render::clamp_doc_read_only;
@@ -1697,11 +1624,6 @@ async fn handle_list_common(
     let proj_cache = s.read_cache.clone();
     let proj_cfg = s.cfg.clone();
     let proj_ov = s.cfg.ui_asset_overlay();
-    let _ = crate::rev_table::ensure_rev_table_fresh(s, &target, false, true).await?;
-    let Some(pre_resolved) = load_resolved_views_config(s, &target).await? else {
-        return Ok(disabled_resp());
-    };
-    let use_domain_rev = pre_resolved.cfg.store_backed;
     let query_params = params.clone();
     let query_canon = canonical_params_key(&params);
     let kind_s = match kind { ViewsListKind::Classes => "classes", ViewsListKind::Instances => "instances" };
@@ -1711,17 +1633,38 @@ async fn handle_list_common(
         domain: "views", extra_domains: &["shell"], params: &qparams,
         check_cfg: true, fence_plugins: true, ..crate::rev_table::DomainRevQuery::simple("views")
     };
-    let stamp = if use_domain_rev && fast_ok {
-        match crate::rev_table::precheck_domain_rev(s, &target, method, headers, auth, &rev_spec).await? {
-            crate::rev_table::DomainRevCheck::NotModified(resp) => return Ok(resp),
-            crate::rev_table::DomainRevCheck::Proceed { stamp, .. } => Some(stamp),
+    let tbl = crate::rev_table::ensure_rev_table_fresh(s, &target, false, true).await?;
+    let pre_stamp = crate::rev_table::snapshot_domain_rev_stamp(&tbl, &s.cfg, headers, auth, &rev_spec);
+    let inm_hit = fast_ok && (*method == Method::GET || *method == Method::HEAD)
+        && headers.contains_key(axum::http::header::IF_NONE_MATCH)
+        && crate::server::if_none_match_weak(headers, &pre_stamp.etag);
+    if inm_hit && !crate::rev_table::has_wildcard_if_none_match(headers) {
+        let ck = ViewsCfgKey {
+            boot_id: s.boot_id.clone(), active_path: s.active.borrow().store_path.clone(),
+            target_path: target.store_path.clone(), config_path: s.cfg.config_path.clone(),
+        };
+        let cfg_ok = ck.active_path == ck.target_path
+            && {
+                let entry = lock_or_recover(views_cfg_cache()).get(&ck).cloned();
+                entry.is_some_and(|e| {
+                    e.cfg.as_ref().is_some_and(|c| c.store_backed)
+                        && e.cfg_stamp == TasksConfigStamp::capture(&s.cfg)
+                        && manifests_match(&e.manifests)
+                })
+            };
+        if cfg_ok {
+            tbl.record_prequery_304_hit();
+            return Ok(crate::rev_table::build_domain_not_modified(&pre_stamp.etag, false));
         }
-    } else if use_domain_rev {
-        let tbl = crate::rev_table::ensure_rev_table_fresh(s, &target, false, true).await?;
-        Some(crate::rev_table::snapshot_domain_rev_stamp(&tbl, &s.cfg, headers, auth, &rev_spec))
-    } else {
-        None
+    }
+    let Some(pre_resolved) = load_resolved_views_config(s, &target).await? else {
+        return Ok(disabled_resp());
     };
+    if inm_hit && pre_resolved.cfg.store_backed {
+        tbl.record_prequery_304_hit();
+        return Ok(crate::rev_table::build_domain_not_modified(&pre_stamp.etag, false));
+    }
+    let stamp = pre_resolved.cfg.store_backed.then_some(pre_stamp);
     let proj_ui_dir = pre_resolved
         .cfg
         .ui_dir

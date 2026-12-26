@@ -97,12 +97,21 @@ Primitive (`core/`)       | Contract                                            
 ## 4. Verification Ladder, `dev -> main` Runbook & Semantic Audit
 
 -   **Ladder** (risk-scaled; stop on `exit != 0`): Stage 0
-    `./verifiers/doctor.sh --strict`; Stage 1 `./verifiers/compile.sh`
-    (`cargo clippy --workspace --all-targets -- -D warnings` +
-    `./ui/scripts/build_frontend.sh --check`); Stage 2
+    `./verifiers/doctor.sh --changed-only` (worker inner loop; full
+    `./verifiers/doctor.sh --strict` for merge-train/OSS-push/CI); Stage 1
+    single primary-toolchain `cargo clippy` on touched crates (or
+    `./verifiers/compile.sh`:
+    `cargo clippy --workspace --all-targets -- -D warnings`
+    + `./ui/scripts/build_frontend.sh --check`; for direct `cargo` calls, set
+    `RUSTUP_TOOLCHAIN=<tc>` before
+    `source verifiers/_cargo_env.sh && scope_cargo_target_dir "$PWD"` for pooled
+    `CARGO_TARGET_DIR` with `CARGO_INCREMENTAL=0`, rather than `cargo +<tc>`
+    after scoping or fresh `/tmp` dirs; secondary-toolchain `+1.93.0` /
+    `+1.101.0` clippy runs once in the OSS gate); Stage 2
     `./verifiers/test.sh [--fast] [TARGET|--ui|--full-ui]` (`IMP_REQUIRE_CDP=1`
-    on UI) + `./verifiers/pre_push_audit.sh` (`--fast` inner loop;
-    `--skip-tests` pre-push); Stage 3 `./verifiers/mutants.sh`.
+    on UI) + `./verifiers/pre_push_audit.sh` (`--changed-only` worker inner
+    loop; `--fast` full-tree fast audit; `--skip-tests` pre-push/OSS gate);
+    Stage 3 `./verifiers/mutants.sh`.
 -   **§5a Pre-Submit Clean-Up & Modularity**: Before review and after rebase,
     audit against `skills/references/principles/`,
     [`../../../../../specs/code-style.md`](../../../../../specs/code-style.md),
@@ -135,7 +144,8 @@ Primitive (`core/`)       | Contract                                            
         on fail; ephemeral `--bind 127.0.0.1 --port 0` on exit `75`; abandoned
         stages reset via `stage_cleanup_cmd`).
     2.  *Parallel draft + tests + capture*: Upload draft while running
-        `pre_push_audit.sh --fast`, diff-matched tests (all `ui/**` /
+        `pre_push_audit.sh --changed-only` (full `--fast` in stage check /
+        `--skip-tests` in OSS gate), diff-matched tests (all `ui/**` /
         `plugins/*/ui/**` diffs run `ui/tests/invariants.test.ts`,
         `verifiers/doctor.sh --ui-only --skip-build-fe --strict`, and triggered
         `ui/tests/invariants_cdp.test.ts`), and prebuilt `dev` screenshot

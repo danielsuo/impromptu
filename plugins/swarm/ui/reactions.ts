@@ -5,7 +5,7 @@ import type { ImpClient } from '@imp/core/host/client.js';
 import { formatDate } from '@imp/core/format.js';
 import { isReducedMotion } from '@imp/core/motion.js';
 import { type ReadonlySignal, computed, effect, reconcileKeyed, signal } from '@imp/core/reactive.js';
-import type { CommitOp, QueryResult, QueryResult as StateQueryResult, TableRowRecord } from '@imp/core/state.js';
+import type { CommitBadge, CommitOp, QueryResult, QueryResult as StateQueryResult, TableRowRecord } from '@imp/core/state.js';
 import { type SurfaceLongPressHandle, attachSurfaceLongPress, isUnoccupiedSurface } from '@imp/components/message_helpers.js';
 import '@imp/components/popover.js';
 import type { ImpPopover } from '@imp/components/popover.js';
@@ -18,7 +18,7 @@ import { queryTableSafe } from './bus.js';
 import { EMPTY_RX_QR, applyEmbeddedReactionPage, bindEmbeddedReactionDelta, getEmbeddedReactionHub } from './history_cache.js';
 import { ensureReactionTrigger } from './mention_mask.js';
 import { bindClientImage } from './history.js';
-import { collectPendingReactionKeys, reactionCoalesceKey, submitReactionTx } from './outbox.js';
+import { collectPendingReactionStates, reactionCoalesceKey, submitReactionTx } from './outbox.js';
 import {
   MAX_RECENT_REACTIONS,
   type MergedReactionCatalog,
@@ -311,10 +311,10 @@ export function createSwarmReactionsController(opts: CreateReactionsOptions): Sw
 
     opt.set(slotKey, { messageId: msgId, key, kind, actor, desired, label, imageUrl, createdAt });
 
-    const prev = opt.queues.get(slotKey) ?? Promise.resolve();
+    const prev = opt.queues.get(slotKey);
     let markEnqueued: () => void = () => {};
     const enqueued = new Promise<void>((r) => { markEnqueued = r; });
-    const run = prev.then(async (): Promise<boolean> => {
+    const exec = async (): Promise<boolean> => {
       const pk = reactionRowPk(msgId, actor, key);
       const ops: CommitOp[] = [];
       if (desired) {
@@ -345,6 +345,7 @@ export function createSwarmReactionsController(opts: CreateReactionsOptions): Sw
       }
       const ok = await submitReactionTx({
         state,
+        ...(opts.hubKey ? { bus: opts.hubKey } : {}),
         msgId,
         reactionKey: key,
         ops,
@@ -362,7 +363,8 @@ export function createSwarmReactionsController(opts: CreateReactionsOptions): Sw
         },
       });
       return ok ? desired : !desired;
-    });
+    };
+    const run = prev ? prev.then(exec) : exec();
 
     opt.queues.set(slotKey, enqueued);
     void run.finally(() => {
@@ -375,8 +377,8 @@ export function createSwarmReactionsController(opts: CreateReactionsOptions): Sw
     return run;
   };
 
-  const renderSlot = (slot: MountedRowSlot, list: readonly ReactionSummary[] | undefined, selfId: string, msgId = '', pend?: ReadonlySet<string>): void => {
-    const pSig = list && pend?.size ? list.map((r) => (pend.has(reactionCoalesceKey(msgId, r.key)) ? '1' : '0')).join('') : '';
+  const renderSlot = (slot: MountedRowSlot, list: readonly ReactionSummary[] | undefined, selfId: string, msgId = '', pend?: ReadonlyMap<string, CommitBadge>): void => {
+    const pSig = list && pend?.size ? list.map((r) => pend.get(reactionCoalesceKey(msgId, r.key))?.state[0] ?? '0').join('') : '';
     const nextSig = `${stripSignature(list, selfId)}|${pSig}`;
     if (nextSig === slot.lastSig) return;
     slot.lastSig = nextSig;
@@ -395,9 +397,13 @@ export function createSwarmReactionsController(opts: CreateReactionsOptions): Sw
     }
     const syncChip = (btn: HTMLButtonElement, r: ReactionSummary): void => {
       const cntStr = String(r.count);
-      const lbl = formatReactorLabel(r, selfId);
+      const bi = pend?.get(reactionCoalesceKey(msgId, r.key));
+      const baseLbl = formatReactorLabel(r, selfId);
+      const lbl = bi ? `${baseLbl} (${bi.label})` : baseLbl;
       btn.dataset['count'] = cntStr;
-      btn.toggleAttribute('data-pending', Boolean(pend?.has(reactionCoalesceKey(msgId, r.key))));
+      btn.toggleAttribute('data-pending', Boolean(bi));
+      if (bi) btn.dataset['commitState'] = bi.state;
+      else delete btn.dataset['commitState'];
       btn.setAttribute('aria-pressed', r.viewerReacted ? 'true' : 'false');
       btn.setAttribute('aria-label', lbl);
       btn.title = lbl;
@@ -430,8 +436,8 @@ export function createSwarmReactionsController(opts: CreateReactionsOptions): Sw
     const qr = shared.rxQuery.value;
     const map = summariesSig.value;
     const selfId = opts.selfIdSignal ? opts.selfIdSignal.value : opts.getSelfId();
-    const pend = collectPendingReactionKeys(state, true);
-    const pendSig = pend.size ? [...pend].join('\0') : '';
+    const pend = collectPendingReactionStates(state, true, opts.hubKey);
+    const pendSig = pend.size ? [...pend].map(([k, v]) => `${k}=${v.state}`).join('\0') : '';
     reconcileOptimistic(qr, selfId);
     if (map === lastMap && selfId === lastSelf && pendSig === lastPendSig) return;
     lastMap = map;
@@ -1033,6 +1039,15 @@ export function createSwarmReactionsController(opts: CreateReactionsOptions): Sw
   let pendingSlots: Array<{ readonly slot: MountedRowSlot; readonly im: HTMLElement | null; tries: number }> = [];
   let pendingMicro = false;
   let pendingRaf = 0;
+  const pruneMounted = (keep?: MountedRowSlot): void => {
+    attachSincePrune = 0;
+    for (const [mid, ss] of mounted) {
+      for (const s of ss) {
+        if (s !== keep && !s.article.isConnected && s.everConnected) ss.delete(s);
+      }
+      if (ss.size === 0) mounted.delete(mid);
+    }
+  };
   const flushPending = (): void => {
     pendingMicro = false;
     pendingRaf = 0;
@@ -1048,6 +1063,7 @@ export function createSwarmReactionsController(opts: CreateReactionsOptions): Sw
         }
       }
     }
+    pruneMounted();
     if (pendingSlots.length > 0 && win && typeof win.requestAnimationFrame === 'function') {
       pendingRaf = win.requestAnimationFrame(flushPending);
     }
@@ -1115,17 +1131,9 @@ export function createSwarmReactionsController(opts: CreateReactionsOptions): Sw
     if (!set) { set = new Set(); mounted.set(info.id, set); }
     set.add(slot);
     if (deferIm || !slot.everConnected) schedulePending(slot, deferIm);
-    if (++attachSincePrune >= 64 && mounted.size > 128) {
-      attachSincePrune = 0;
-      for (const [mid, ss] of mounted) {
-        for (const s of ss) {
-          if (s !== slot && !s.article.isConnected && s.everConnected) ss.delete(s);
-        }
-        if (ss.size === 0) mounted.delete(mid);
-      }
-    }
+    if (++attachSincePrune >= 16) pruneMounted(slot);
     const initial = summariesSig.peek().get(info.id);
-    if (initial && initial.length > 0) renderSlot(slot, initial, opts.getSelfId(), info.id, collectPendingReactionKeys(state, false));
+    if (initial && initial.length > 0) renderSlot(slot, initial, opts.getSelfId(), info.id, collectPendingReactionStates(state, false, opts.hubKey));
   };
 
   return {

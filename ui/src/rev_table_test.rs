@@ -1172,3 +1172,99 @@ fn brief_state_and_brief_note_rev_classification() {
         assert_eq!(tbl.domain_rev(dom), prev, "unexpected bump on {dom}");
     }
 }
+
+#[test]
+fn models_churn_isolated_from_settings_while_provider_and_config_edits_bump() {
+    use impromptu_models::Model;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("models_settings_iso.db");
+    let cfg_path = dir.path().join("config.toml");
+    std::fs::write(&cfg_path, "[ui]\ncolor_scheme = \"dark\"\n").unwrap();
+    let cfg = ServerConfig::new(&db).with_config_path(&cfg_path);
+
+    let raw = open_store_path(&db).unwrap();
+    raw.ensure_table(&Model::SCHEMA).unwrap();
+    let provider_spec = TableSpec {
+        name: "model_providers".into(),
+        primary_key: "id".into(),
+        columns: vec![
+            ColSpec::new("id", ColType::Text),
+            ColSpec::new("enabled", ColType::Bool),
+        ],
+        indexes: Vec::new(),
+        versioned: true,
+    };
+    raw.ensure_table_spec(&provider_spec).unwrap();
+    let tbl = DomainRevTable::standalone("default", db.clone());
+    let store = wrap_store_with_rev_table(&raw, Arc::clone(&tbl));
+    tbl.seed_from_store_sync(&store, Some(&cfg));
+    let owner = human_caller();
+
+    let make_model = |id: &str, prov: &str| -> Model {
+        serde_json::from_value(json!({ "id": id, "provider": prov, "available": true })).unwrap()
+    };
+
+    // 1. In-process silent AND non-silent `models` writes bump `models` only, never `settings`.
+    let (m0, s0) = (tbl.core_rev(CoreDomain::Models), tbl.core_rev(CoreDomain::Settings));
+    store.table_put(&owner, &make_model("m-1", "openai"), None, true).unwrap();
+    assert_eq!(tbl.core_rev(CoreDomain::Models), m0 + 1);
+    assert_eq!(tbl.core_rev(CoreDomain::Settings), s0, "silent models write must not bump settings");
+
+    store.table_put(&owner, &make_model("m-2", "openai"), None, false).unwrap();
+    assert_eq!(tbl.core_rev(CoreDomain::Models), m0 + 2);
+    assert_eq!(tbl.core_rev(CoreDomain::Settings), s0, "non-silent models write must not bump settings");
+
+    // 2. Redundant `reconcile_store_sync` when already fresh skips scanning under `reconcile_gate`.
+    let runs_before = tbl.reconcile_runs.load(Ordering::Relaxed);
+    tbl.reconcile_store_sync(&store, Some(&cfg));
+    assert_eq!(tbl.reconcile_runs.load(Ordering::Relaxed), runs_before);
+
+    // 3. Out-of-process silent `models` write bumps `models` only, never `settings`.
+    let ext = open_store_path(&db).unwrap();
+    ext.ensure_table(&Model::SCHEMA).unwrap();
+    ext.table_put(&owner, &make_model("m-ext", "anthropic"), None, true).unwrap();
+    assert!(!tbl.is_in_memory_fresh(false, false));
+    tbl.reconcile_store_sync(&store, Some(&cfg));
+    assert_eq!(tbl.core_rev(CoreDomain::Models), m0 + 3);
+    assert_eq!(tbl.core_rev(CoreDomain::Settings), s0, "external silent models write must not bump settings");
+    let runs_after_ext = tbl.reconcile_runs.load(Ordering::Relaxed);
+    assert_eq!(runs_after_ext, runs_before + 1);
+    tbl.reconcile_store_sync(&store, Some(&cfg));
+    assert_eq!(tbl.reconcile_runs.load(Ordering::Relaxed), runs_after_ext);
+
+    // 4. `catalog` table op stays isolated from `settings`; `model_providers` bumps both.
+    let mut bumps = PendingBumps::default();
+    {
+        let st = lock_or_recover(&tbl.state);
+        classify_non_viewer_table_op(&st, "catalog", "c-1", &mut bumps);
+    }
+    assert!(bumps.core.contains(&CoreDomain::Models));
+    assert!(!bumps.core.contains(&CoreDomain::Settings));
+
+    store
+        .commit_as(
+            &owner,
+            &[],
+            &[CommitOp::TablePut {
+                table: "model_providers".into(),
+                pk: SqlVal::Text("openai".into()),
+                values: BTreeMap::from([
+                    ("id".into(), SqlVal::Text("openai".into())),
+                    ("enabled".into(), SqlVal::Bool(false)),
+                ]),
+                actor: owner.principal.clone(),
+                silent: false,
+            }],
+        )
+        .unwrap();
+    assert_eq!(tbl.core_rev(CoreDomain::Models), m0 + 4);
+    assert_eq!(tbl.core_rev(CoreDomain::Settings), s0 + 1, "model_providers edit must bump settings");
+
+    // 5. On-disk config-only edit bumps `settings` and restores `is_in_memory_fresh` without DB change.
+    std::fs::write(&cfg_path, "[ui]\ncolor_scheme = \"light\"\n").unwrap();
+    assert!(!tbl.is_in_memory_fresh(false, true));
+    tbl.reconcile_store_sync(&store, Some(&cfg));
+    assert_eq!(tbl.core_rev(CoreDomain::Settings), s0 + 2, "config.toml edit must bump settings");
+    assert!(tbl.is_in_memory_fresh(false, true), "cfg-only reconcile must refresh fast_cfg_meta");
+}

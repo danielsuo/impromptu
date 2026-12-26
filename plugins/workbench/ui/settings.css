@@ -73,6 +73,7 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
+    min-block-size: 1lh;
     flex-wrap: nowrap;
     gap: var(--imp-space-2);
     font-size: var(--imp-fs-xs);

@@ -38,8 +38,8 @@
 - `ui/core/press.js`: attachPress
 - `ui/core/queue.js`: createIngestor, createQueue
 - `ui/core/reactive.js`: ReactiveCycleError, batch (+9)
-- `ui/core/state.js`: StateError, applyMergePatch (+9)
-- `ui/core/state_ops.js`: stateOps, MAX_L1_CACHE_BYTES
+- `ui/core/state.js`: StateError, applyMergePatch (+12)
+- `ui/core/state_ops.js`: collectParkedOpIds, resolveCommitBadge (+4)
 - `ui/core/sw.js`: createSwController, instanceCachePrefix (+3)
 - `ui/core/transports/frame.js`: bindFramePort, createFrameChannel (+4)
 - `ui/core/transports/memory.js`: createMemoryTransport

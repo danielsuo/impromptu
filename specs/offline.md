@@ -488,7 +488,9 @@ Icons (bare / stale `?v=`)     | `no-cache`                             | No
     responses), stored strictly inside `imp-sw-v2:<instanceId>:ver:<uiVersion>`.
     Drop the separate unbounded `imm` bucket; every cached asset belongs to a
     version bucket (or is pruned with it on `sweep()`).
--   **Atomic `PRECACHE_VERSION`:** Fetch with bounded concurrency (6 in flight).
+-   **Atomic `PRECACHE_VERSION`:** Fetch with bounded concurrency (1 in flight,
+    after a brief settle delay and paused during active navigations and API
+    bursts).
     For content-hashed `/assets/<sha16>/*` and
     `/plugin-assets/<plugin>/<sha16>/*`, copy an existing matching `Response`
     from the currently active `ver:*` bucket instead of re-downloading unchanged
@@ -866,7 +868,9 @@ Canonical keys inside `pages` (where `<cur>` is `head` or
 
 **Synchronous L1 mirror & O(1) LRU index (`plugins/workbench/ui/offline_cache.ts`):**
 Each `createOfflineCache` handle maintains a synchronous in-memory L1 page
-mirror (`peekPage`) and O(1) insertion-ordered page/blob LRU metadata indexes
+mirror (`peekPage`), bounded post-first-paint L2->L1 pre-warm (`prewarmL1`,
+sliced to `<= 8 ms`, cancelable on abort/epoch/purge/sign-out, `0` network
+requests), and O(1) insertion-ordered page/blob LRU metadata indexes
 strictly scoped to its validated `(instanceId, principalHash, storeId)`
 partition (zero shared cross-partition maps and zero full-store `st.getAll()`
 scans on page/blob writes, eviction, stale-marking, or deleted-node stripping).
@@ -885,13 +889,16 @@ browser-evicted (e.g., Safari ITP) partitions readable and re-hydratable.
 one large channel cannot evict all other channels and threads. On read: emit the
 cached page immediately (updating `touchedAt`), and when `phase === 'live'`
 revalidate `head` pages, `snap:*`, and any `stale: true` page in the background
-(older cursor pages are immutable-window snapshots and only revalidate when
-`stale: true` or explicitly refreshed). Always merge cached feed pages through
-`mergeHistoryNodes` / `mergeHistoryEdges` with `remote` (higher `version` or
-`deleted` wins) and the `pending` stratum. On SSE `delete_node`, strip the
-deleted ID from cached `pages` on `P2` idle so deleted messages never resurrect
-after an offline reload. Never cache `404` or `5xx` responses as offline hits
-(except recording `notFound` in memory for the current online session).
+unless the active SSE `domain_rev` already confirms the cached ETag is fresh
+(`isUrlFresh` skips redundant GETs until a `domain_rev` bump, reconnect, or
+explicit refresh; older cursor pages are immutable-window snapshots and only
+revalidate when `stale: true` or explicitly refreshed). Always merge cached feed
+pages through `mergeHistoryNodes` / `mergeHistoryEdges` with `remote` (higher
+`version` or `deleted` wins) and the `pending` stratum. On SSE `delete_node`,
+strip the deleted ID from cached `pages` on `P2` idle so deleted messages never
+resurrect after an offline reload. Never cache `404` or `5xx` responses as
+offline hits (except recording `notFound` in memory for the current online
+session).
 
 #### Content-Addressed Blob Cache (`/api/blobs/{id}`)
 
@@ -970,14 +977,21 @@ suppressed during the `2_000 ms` `reconnectMaskMs` window:
     text in `aria-label` and tooltip so `#pane-topbar` never overflows).
 -   Offline with queued writes: appends `· N queued` (excluding `quiet` read
     markers) on wide viewports, or badge count `N` on mobile.
--   Reconnecting / draining: `Reconnecting…` or `Syncing N…`.
+-   Reconnecting / pending / parked: `Reconnecting…` while reconnecting; when
+    `live` with `visiblePendingCount > 0`, shows `N pending` immediately at
+    frame `0` (`0 ms`, zero grace delay, `accent` tone, spinning) while any
+    visible op is unsent/in-flight, switching to `N queued` (`neutral` tone,
+    non-spinning) when all visible ops are parked for retry/backoff or blocked
+    on a parked/review dependency (`visibleQueuedCount >= visiblePendingCount`).
 -   Attention needed (persists when `live`): `N need review` (`warn` tone) when
-    `conflictCount + unknownCount + failedCount > 0`. Below `768 px`, renders as
-    a compact `44×44` `alert-triangle` icon button with a `99+`-capped corner
-    count badge (full text in `aria-label` and tooltip), and hides in mobile
-    full-screen thread view when `review`-only (falling through to `Syncing N…`
-    when `visiblePendingCount > 0`, keeping `offline`/`reconnecting` visible,
-    and staying anchored while the Sync & Queue popover is open).
+    `conflictCount + unknownCount + failedCount > 0` (appending
+    `· N pending` or `· N queued` in `aria-label` and tooltip when
+    `visiblePendingCount > 0`). Below `768 px`, renders as a compact `44×44`
+    `alert-triangle` icon button with a `99+`-capped corner count badge (full
+    text in `aria-label` and tooltip), and hides in mobile full-screen thread
+    view when `review`-only (falling through to `N pending` / `N queued` when
+    `visiblePendingCount > 0`, keeping `offline`/`reconnecting` visible, and
+    staying anchored while the Sync & Queue popover is open).
 -   Activating the chip opens the **Sync & Queue** popover/sheet (§5.4).
 
 **Per-view offline contract:**
@@ -1073,8 +1087,10 @@ export interface OutboxEntryExt extends OutboxEntry {
     §4.2 eviction cascade, `enqueue()` rejects and rolls back the optimistic
     slot so the UI never lies about durability.
 -   **`SyncStatus` additions:** add `lastSyncedAt: number | null`,
-    `failedCount: number`, `visiblePendingCount: number` (excludes `quiet`), and
-    `storageDegraded: boolean`.
+    `failedCount: number`, `visiblePendingCount: number` (excludes `quiet`),
+    optional `visibleQueuedCount?: number` (omitted when `0`; counts visible
+    `queued` ops with `attempts > 0`, `needsProbe`, or a transitive parked/
+    attention dependency), and `storageDegraded: boolean`.
 
 ### 5.2 Covered Mutation Families & Server Idempotency
 
@@ -1202,6 +1218,24 @@ so `GET /api/ops/{client_op_id}` resolves **all** of them.
     independent `blob.upload`s ahead of their dependent op). Persist
     `status: 'inflight'`, `attempts + 1`, and `lastAttemptAt` to IndexedDB
     *before* calling the network.
+-   **Outbox-first reversible writes & stall timeout (SP-1):** Reversible
+    `two-way` writes in Chat/Threads/Reactions/Channels (create and
+    description-only CAS update), Tasks (create, update, title, link, decide,
+    defer, and proposal accept/dismiss/defer), Feedback (text-only on frame `0`;
+    media-backed with an immediate preparing count while encoding/staging), and
+    local Flywheel triage (`defer`, `reject`, `reopen`) commit through
+    `state.enqueue()` at `0 ms` even when `sync.phase === 'live'`, never
+    blocking UI actions on a slow or black-holed socket. `one-way`, auth/key,
+    admin, host-approval, channel rename/delete, and external Flywheel `reject`
+    remain online-only. Every `/api/commit`, `/api/ops/{client_op_id}`
+    `probeOp` (including response-body reads), registered action executor, and
+    CAS fallback read is bounded by `attemptTimeoutMs` (default
+    `DEFAULT_ATTEMPT_TIMEOUT_MS = 10_000` ms, configurable on `StateOptions`,
+    `StoreTransportOptions`, and `MountWorkbenchOptions`). On timeout, the
+    per-attempt `AbortSignal` aborts and a `TimeoutError` race rejects even if
+    an executor ignores `ctx.signal`, marking in-flight attempts `sent: true`
+    -> `queued` (`needsProbe: true`) with backoff so single-leader drain never
+    wedges and dropped acks probe before retry.
 -   **Backoff & triggers:** Honor `Retry-After` (clamped to
     `[250 ms, 300_000 ms]`); otherwise use full-jitter exponential backoff
     `floor(random() * min(30_000, 250 * 2 ** min(10, attempts)))`. Reset backoff
@@ -1251,13 +1285,28 @@ so `GET /api/ops/{client_op_id}` resolves **all** of them.
         possibly-sent `two-way` ops (`unknown` for `one-way`); pause draining
         until `resumeAuth()`.
 
-### 5.4 Inline `Queued` Affordance, Edit/Cancel & Conflict Controls
+### 5.4 Immediate `Pending` / `Queued` Affordance, Edit/Cancel & Conflicts
 
--   **Inline `Queued` badge:** Messages, replies, channels, and tasks in
-    the `pending` stratum render inline immediately with a subtle `Queued` badge
-    (switching to `Sending…` when `inflight`, `Needs review` on
-    `conflict`/`unknown`, `Failed` on `failed`). Reactions show a subtle muted
-    pending ring; `quiet` read markers show no badge.
+-   **Shared `0 ms` commit badge (`resolveCommitBadge`):** Exported from
+    `@imp/core/state` and styled via `<imp-badge data-commit-state>`
+    (`pending | queued | review`) in `ui/components/badge.css` with zero grace
+    delay and stable width/line-height (`0` layout shift, preserving
+    `<= 40 px` desktop / `<= 56 px` mobile row density). Non-quiet uncommitted
+    messages, replies, channels, task rows/details/proposals, Flywheel triage
+    rows, and Sync & Queue items map `queued` (live, unsent, unblocked) and
+    `inflight` to **`Pending`** (`neutral`, subtle dashed outline), `queued`
+    (offline/reconnecting/auth-paused, `attempts > 0`, `needsProbe`, or
+    waiting on a parked/review dependency) to **`Queued`** (`neutral`, dashed
+    surface pill; `Queued offline` on offline Flywheel chips), and
+    `conflict`/`unknown`/`failed` to **`Needs review`** (`warn` for
+    `conflict`/`unknown`, `danger` for `failed`), clearing seamlessly in place
+    on `acked`/SSE retirement. Live `Pending` chat messages reuse the inline
+    `<imp-message>` header (or compact) `[data-part="pending-badge"]` so no
+    extra control strip shifts rows on fast ack. Reactions show a muted dashed
+    ring with `data-pending`, `data-commit-state`, and `(<label>)` in
+    `aria-label`/`title`; `quiet` read markers show no badge. Task overlays
+    keep `conflict`/`unknown`/`failed` ops (and their dependents) from
+    clobbering newer server rows while retaining the `Needs review` badge.
 -   **Edit & cancel before flush:** Add `editQueued(clientOpId, patch)` and
     `cancelQueued(clientOpId, { cascade? })` to `StateController`. Both are
     allowed strictly when `status === 'queued' && attempts === 0` (when
@@ -1635,7 +1684,8 @@ green, with zero edits to `core/`, `imp/`, or `ui/tests/invariants*.test.ts`.
 -   **M3.1 — Sync pill, queue sheet & `Needs review` UI:** Touch
     `plugins/workbench/ui/{topbar,shell}.ts` and
     `plugins/swarm/ui/{feed,thread,message_body}.ts`. Add the quiet
-    `Offline · updated <ago>` / `Syncing N…` / `N need review` chip, Sync &
+    `Offline · updated <ago>` / `N pending` (`N queued` when parked) /
+    `N need review` chip, Sync &
     Queue popover/sheet, inline `Queued` edit/cancel (with restore-to-draft and
     cascade confirm), and `Needs review` resolution UI (`Keep mine`,
     `Take server`, `Edit & retry`, `Check status`, `Discard`). *Verify:* unit +

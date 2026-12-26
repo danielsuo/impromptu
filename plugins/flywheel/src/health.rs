@@ -22,6 +22,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
+pub(crate) mod budgets;
 mod policy;
 mod recheck;
 mod report;
@@ -255,12 +256,11 @@ pub async fn execute_health_suite(
             duration_ms: duration_ms(),
         };
     }
-    if crate::coordination_health::is_builtin_coordination_axioms_cmd(&suite.check_cmd) {
+    if let Some(builtin_cmd) = builtin_health_cmd_name(&suite.check_cmd) {
         return SuiteExecOutcome::Err {
             error: format!(
-                "health suite '{}' uses in-process {} (run via run_health_suites with a Store)",
+                "health suite '{}' uses in-process {builtin_cmd} (run via run_health_suites with a Store)",
                 suite.id,
-                crate::coordination_health::BUILTIN_COORDINATION_AXIOMS_CMD
             ),
             duration_ms: duration_ms(),
         };
@@ -493,6 +493,135 @@ async fn execute_builtin_coordination_axioms_suite(
         },
         Err(join_err) => SuiteExecOutcome::Err {
             error: format!("health suite '{}' worker failed: {join_err}", suite.id),
+            duration_ms: duration_ms(),
+        },
+    }
+}
+
+fn builtin_health_cmd_name(check_cmd: &[String]) -> Option<&'static str> {
+    if crate::coordination_health::is_builtin_coordination_axioms_cmd(check_cmd) {
+        Some(crate::coordination_health::BUILTIN_COORDINATION_AXIOMS_CMD)
+    } else if crate::cycle_time_health::is_builtin_cycle_time_health_cmd(check_cmd) {
+        Some(crate::cycle_time_health::BUILTIN_CYCLE_TIME_HEALTH_CMD)
+    } else if crate::ui_latency_health::is_builtin_ui_latency_health_cmd(check_cmd) {
+        Some(crate::ui_latency_health::BUILTIN_UI_LATENCY_HEALTH_CMD)
+    } else {
+        None
+    }
+}
+
+/// Executes an in-process `builtin:cycle_time_health` or `builtin:ui_latency_health` suite and
+/// applies the same monotonic ratchet evaluation as subprocess health suites.
+async fn execute_builtin_perf_suite(
+    suite: &HealthSuiteConfig,
+    store: &Store,
+    prev_snap: Option<&FlywheelHealthSnapshot>,
+    default_cwd: Option<&Path>,
+    fallback_url: Option<&str>,
+    now_ms: i64,
+) -> SuiteExecOutcome {
+    let started = std::time::Instant::now();
+    let duration_ms = || started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+    let ratchet_path = resolve_ratchet_path(suite, default_cwd);
+    let suite_timeout = Duration::from_secs(
+        suite
+            .timeout_secs
+            .unwrap_or(DEFAULT_HEALTH_CHECK_TIMEOUT_SECS)
+            .max(1),
+    );
+
+    let report_res: Result<HealthReport, String> =
+        if crate::cycle_time_health::is_builtin_cycle_time_health_cmd(&suite.check_cmd) {
+            match crate::cycle_time_health::CycleTimeAuditOptions::parse_builtin_args(
+                &suite.id,
+                &suite.check_cmd[1..],
+            ) {
+                Ok(mut opts) => {
+                    opts.now_ms = Some(now_ms);
+                    let store_owned = store.clone();
+                    let prev_owned = prev_snap.cloned();
+                    match tokio::time::timeout(
+                        suite_timeout,
+                        tokio::task::spawn_blocking(move || {
+                            crate::cycle_time_health::evaluate_cycle_time_health(
+                                &store_owned,
+                                prev_owned.as_ref(),
+                                &opts,
+                            )
+                        }),
+                    )
+                    .await
+                    {
+                        Ok(Ok(r)) => r,
+                        Ok(Err(e)) => Err(format!("health suite '{}' worker failed: {e}", suite.id)),
+                        Err(_) => Err(format!(
+                            "health suite '{}' timed out after {}s",
+                            suite.id,
+                            suite_timeout.as_secs()
+                        )),
+                    }
+                }
+                Err(e) => Err(e),
+            }
+        } else {
+            match crate::ui_latency_health::UiLatencyAuditOptions::parse_builtin_args(
+                &suite.id,
+                &suite.check_cmd[1..],
+            ) {
+                Ok(mut opts) => {
+                    if let Some(cap) = suite.timeout_secs {
+                        opts.timeout_secs = opts.timeout_secs.min(cap.max(1));
+                    }
+                    match tokio::time::timeout(
+                        suite_timeout,
+                        Box::pin(crate::ui_latency_health::evaluate_ui_latency_health(
+                            Some(store),
+                            prev_snap,
+                            &opts,
+                            fallback_url,
+                        )),
+                    )
+                    .await
+                    {
+                        Ok(Ok(report)) => {
+                            // Map transient probe failures (unreachable UI, Chromium launch
+                            // failure, or inner/partial CDP timeout) to `SuiteExecOutcome::Err`
+                            // so `run_health_suites` preserves open violations, bindings, and
+                            // breach streaks instead of treating an unmeasured run as clean.
+                            if let Some(unavail) = report.violations.iter().find(|v| {
+                                v.gate_id == crate::ui_latency_health::RULE_UI_PROBE_UNAVAILABLE
+                            }) {
+                                Err(unavail.summary.clone())
+                            } else {
+                                Ok(report)
+                            }
+                        }
+                        Ok(Err(e)) => Err(e),
+                        Err(_) => Err(format!(
+                            "health suite '{}' timed out after {}s",
+                            suite.id,
+                            suite_timeout.as_secs()
+                        )),
+                    }
+                }
+                Err(e) => Err(e),
+            }
+        };
+
+    match report_res.and_then(|mut report| {
+        let (failures, metric_failures) =
+            evaluate_ratchet_detailed(&mut report, ratchet_path.as_deref())?;
+        Ok((report, failures, metric_failures))
+    }) {
+        Ok((report, ratchet_failures, metric_ratchet_failures)) => SuiteExecOutcome::Ok {
+            report,
+            ratchet_failures,
+            metric_ratchet_failures,
+            explicit_baseline_capped: BTreeSet::new(),
+            duration_ms: duration_ms(),
+        },
+        Err(error) => SuiteExecOutcome::Err {
+            error,
             duration_ms: duration_ms(),
         },
     }
@@ -1730,6 +1859,18 @@ pub(super) async fn run_health_suites_with_trigger(
                     default_cwd.as_deref(),
                     config.health.ratchet_warn_pct,
                 )
+                .await
+            } else if crate::cycle_time_health::is_builtin_cycle_time_health_cmd(&suite.check_cmd)
+                || crate::ui_latency_health::is_builtin_ui_latency_health_cmd(&suite.check_cmd)
+            {
+                Box::pin(execute_builtin_perf_suite(
+                    suite,
+                    store,
+                    prev_snap.as_ref(),
+                    default_cwd.as_deref(),
+                    config.promotion.main_url.as_deref(),
+                    now_ms,
+                ))
                 .await
             } else {
                 match resolve_suite_store_placeholders(suite, store, req) {

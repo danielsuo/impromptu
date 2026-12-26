@@ -241,10 +241,44 @@ fn promoted_pages_isolation_stamp_and_graduation_clamping() {
     assert_eq!(ids(Some(&mu_cfg), "human:bob"), vec!["v_bob", "v_shared", "v_leg_shared", "v_leg_priv", "v_leg_bad"]);
     assert!(ids(Some(&mu_cfg), "").is_empty());
 
+    // Cached projection is fenced by domain_revs.views, VIEWS_WRITE_EPOCH, and mvp_epoch while
+    // filtering per viewer with zero cross-principal leakage.
+    let cache_db = tmp.path().join("promoted_cache.db");
+    let rev_hub = crate::rev_table::DomainRevHub::new();
+    let rev_tbl = rev_hub.get_or_register("default", &cache_db);
+    let scope0 = PromotedViewsCacheScope {
+        store_path: &cache_db,
+        store_uid: "uid-promoted-1",
+        rev_table: &rev_tbl,
+        mvp_epoch: 1,
+    };
+    let (a0, a0_sig, a0_hit) = collect_promoted_view_pages_cached(&store, &scope0, Some(&mu_cfg), "human:alice");
+    assert!(!a0_hit && a0_sig != 0);
+    assert_eq!(a0.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), vec!["v_alice", "v_shared", "v_leg_shared"]);
+    let (a1, a1_sig, a1_hit) = collect_promoted_view_pages_cached(&store, &scope0, Some(&mu_cfg), "human:alice");
+    assert!(a1_hit && a1_sig == a0_sig && a1.len() == a0.len());
+    let (b0, b0_sig, b0_hit) = collect_promoted_view_pages_cached(&store, &scope0, Some(&mu_cfg), "human:bob");
+    assert!(b0_hit && b0_sig != a0_sig, "shared candidate snapshot must still isolate viewer sigs");
+    assert_eq!(b0.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), vec!["v_bob", "v_shared", "v_leg_shared", "v_leg_priv", "v_leg_bad"]);
+    assert_eq!(collect_promoted_view_pages_cached(&store, &scope0, Some(&mu_cfg), "").1, 0);
+
     // Trashing backing class flips stamp and immediately drops all its promoted pages.
     put("human:alice", "vc_ops", &["view_class"], json!({ "title": "Ops", "lifecycle": "trashed" }));
     assert_ne!(s1, read_promoted_view_pages_stamp(&store));
     assert!(ids(None, "human:alice").is_empty());
+    // Unwrapped store mutation proves cached lookup skips Store until views_rev advances.
+    let (a_stale, _, stale_hit) = collect_promoted_view_pages_cached(&store, &scope0, Some(&mu_cfg), "human:alice");
+    assert!(stale_hit && a_stale.len() == 3);
+    rev_tbl.bump_core_domains(&[crate::rev_table::CoreDomain::Views]);
+    let (a_fresh, a_fresh_sig, fresh_hit) = collect_promoted_view_pages_cached(&store, &scope0, Some(&mu_cfg), "human:alice");
+    assert!(!fresh_hit && a_fresh.is_empty() && a_fresh_sig == 0);
+    let (a_empty_hit, empty_sig, empty_hit) = collect_promoted_view_pages_cached(&store, &scope0, Some(&mu_cfg), "human:alice");
+    assert!(empty_hit && a_empty_hit.is_empty() && empty_sig == 0);
+    // Both invalidate_views_list_cache (VIEWS_WRITE_EPOCH) and mvp_epoch also bust the cache.
+    invalidate_views_list_cache(&cache_db);
+    assert!(!collect_promoted_view_pages_cached(&store, &scope0, Some(&mu_cfg), "human:alice").2);
+    let scope1 = PromotedViewsCacheScope { mvp_epoch: 2, ..scope0 };
+    assert!(!collect_promoted_view_pages_cached(&store, &scope1, Some(&mu_cfg), "human:alice").2);
 
     // Tainted/read-only clamping strips wildcards, write caps, and mutating actions, keeping >= 1 atom.
     let raw = json!({

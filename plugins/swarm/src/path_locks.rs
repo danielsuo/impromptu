@@ -606,7 +606,7 @@ fn parse_lock_spec(
 /// Canonicalizes a lock path/glob: converts `\` to `/`, collapses repeated `/` and `.` segments,
 /// collapses consecutive `**` globstars, strips leading/trailing `/`, and rejects `..` traversal
 /// and NUL/control bytes.
-fn normalize_lock_path(raw: &str) -> Result<String, String> {
+pub(crate) fn normalize_lock_path(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Ok(String::new());

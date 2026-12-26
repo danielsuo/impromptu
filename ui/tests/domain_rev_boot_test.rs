@@ -585,6 +585,7 @@ async fn prequery_304_zero_sqlite_hits_p99_and_surgical_domain_bumps() {
         ("/api/settings?view=schema", "settings:schema"),
         ("/api/models/catalog", "models"),
         ("/api/quota/summary", "quota"),
+        ("/api/usage/series?window=24h&slots_only=1", "quota"),
         ("/api/flywheel/health", "flywheel"),
         ("/api/attachments/recent", "attachments"),
         ("/api/tags", "tags"),
@@ -1828,6 +1829,11 @@ async fn silent_table_writes_and_mixed_batch_sse_visibility_http() {
     assert_eq!(
         get_cond(&client, addr, "/api/models/catalog", &et_mod2, &alice_h).await.0,
         StatusCode::NOT_MODIFIED
+    );
+    assert_eq!(
+        get_cond(&client, addr, "/api/settings", &et_set1, &alice_h).await.0,
+        StatusCode::NOT_MODIFIED,
+        "in-process silent models write must not bust /api/settings 304"
     );
 
     // 5b. In-process silent `quota_profiles` + `quota_snapshots` write invalidates `/api/quota/summary` + `/api/boot`.

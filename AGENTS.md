@@ -81,12 +81,17 @@ Impromptu is a minimal, composable Rust agent harness: `imp = core + plugins`.
 -   Full architecture, coordination axioms, UI, and flywheel operational
     contract lives in `plugins/flywheel/skills/flywheel/SKILL.md` (with
     `plugins/flywheel/skills/flywheel/references/`).
--   Risk-tiered verification gates (never advance on `exit != 0`):
-    -   *Fast inner loop & isolated UI/doc/skill slices*:
-        `./verifiers/pre_push_audit.sh --fast` plus diff-scoped compile/tests
-        (and live dev-stage check on UI diffs; `./verifiers/test.sh --fast` for
-        docs/skills-only changes).
-    -   *Rust, build/config, cross-crate, contract & pre-push/merge-train gate*:
-        `./verifiers/doctor.sh --strict`, `./verifiers/compile.sh`, affected
-        package (or full workspace) `./verifiers/test.sh`, and
+-   Risk-tiered verification gates (never advance on `exit != 0`; reuse pooled
+    per-toolchain `CARGO_TARGET_DIR` via `verifiers/_cargo_env.sh` with
+    `CARGO_INCREMENTAL=0`, never fresh `/tmp` target dirs):
+    -   *Worker inner loop (scoped Rust/UI/doc/skill slices)*:
+        `./verifiers/doctor.sh --changed-only`,
+        `./verifiers/pre_push_audit.sh --changed-only`, single
+        primary-toolchain `cargo clippy` on touched crates, and diff-scoped
+        tests (plus `ui/tests/invariants.test.ts` + live dev-stage check on UI
+        diffs; `./verifiers/test.sh --fast` for docs/skills-only changes).
+    -   *Merge-train, OSS-push, CI & full pre-push gate*:
+        `./verifiers/doctor.sh --strict`, `./verifiers/compile.sh` (plus
+        secondary-toolchain clippy, e.g. `+1.93.0`, once in the OSS gate),
+        affected/full `./verifiers/test.sh`, and
         `./verifiers/pre_push_audit.sh --skip-tests`.

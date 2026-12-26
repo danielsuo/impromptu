@@ -620,16 +620,23 @@ export function positionThreadOnOpen(
   bottomPx: number,
   peekPx = THREAD_DIVIDER_PEEK_PX,
   doc?: Document,
+  preAnchored = false,
 ): boolean {
   const sc = feed.scrollerElement;
   if (!sc || sc.clientHeight <= 0 || sc.clientWidth <= 0) return false;
-  feed.jumpToLatest();
-  if (!firstUnreadKey || sc.scrollTop <= 0) return true;
+  if (!preAnchored) {
+    feed.jumpToLatest();
+    if (!firstUnreadKey || sc.scrollTop <= 0) return true;
+  } else if (!firstUnreadKey) {
+    return true;
+  }
   const sr = sc.getBoundingClientRect();
   const topEdge = sr.top + readReserveTop(sc, doc);
-  const divAtBot = feed.querySelector?.<HTMLElement>('.imp-feed-unread');
-  if (divAtBot && sr.height > 0 && divAtBot.getBoundingClientRect().top >= topEdge + DIVIDER_TOP_PAD_PX) return true;
-  if (!feed.scrollToItem(firstUnreadKey, { align: 'start' })) { feed.jumpToLatest(); return true; }
+  if (!preAnchored) {
+    const divAtBot = feed.querySelector?.<HTMLElement>('.imp-feed-unread');
+    if (divAtBot && sr.height > 0 && divAtBot.getBoundingClientRect().top >= topEdge + DIVIDER_TOP_PAD_PX) return true;
+    if (!feed.scrollToItem(firstUnreadKey, { align: 'start' })) { feed.jumpToLatest(); return true; }
+  }
   const div = feed.querySelector?.<HTMLElement>('.imp-feed-unread');
   const dist = distBottom(sc);
   const delta = div && sr.height > 0 ? (div.getBoundingClientRect().top - topEdge) - DIVIDER_TOP_PAD_PX : (dist > bottomPx ? -peekPx : 0);
@@ -743,7 +750,9 @@ export interface FeedReadRenderInput {
   readonly followSend: boolean;
   readonly focusKey: string | null;
   readonly usedDivider: ThreadReadCursor | null;
-  readonly applyItems: () => void;
+  readonly applyItems: (
+    opts?: { readonly unreadAfterKey: string | null; readonly anchorKey: string | null },
+  ) => { readonly appliedDivider: boolean; readonly anchored: boolean } | void;
   readonly restoreScroll?: () => boolean;
 }
 
@@ -951,7 +960,7 @@ export function attachFeedChannelRead(opts: {
     return b;
   };
 
-  const positionOnEntry = (firstKey: string | null): void => {
+  const positionOnEntry = (firstKey: string | null, preAnchored = false): void => {
     const sc = feed.scrollerElement;
     if (!feedVis() || !sc) { pendingPos = true; pendingKey = firstKey; return; }
     pendingPos = false;
@@ -959,7 +968,7 @@ export function attachFeedChannelRead(opts: {
     wasVis = true;
     runProg(() => {
       // Stay pinned at bottom when the `New` bar and unread tail fit; unreads remain scroll-gated.
-      positionThreadOnOpen(feed, firstKey, READ_BOTTOM_PX, DIVIDER_PEEK_PX, doc);
+      positionThreadOnOpen(feed, firstKey, READ_BOTTOM_PX, DIVIDER_PEEK_PX, doc, preAnchored);
     });
   };
 
@@ -1330,10 +1339,20 @@ export function attachFeedChannelRead(opts: {
         if (!feedVis() && feed.pinned.peek()) justUnread = true;
       }
       opts.onUnreadUi(liveCount); // Settle feedBar height before measuring scroller.clientHeight.
-      const b = applyDiv(divCur, rows);
+      const atomic = inp.applyItems.length > 0;
+      const b = atomic ? (hasFilter ? null : boundaryOf(divCur, rows)) : applyDiv(divCur, rows);
+      const nextDivKey = b?.unreadAfterKey ?? null;
+      const wantEntry = !inp.focusKey && !inp.followSend && (chChanged || justUnread || filterCleared);
+      const entryKey = wantEntry && pendingUnread && !hasFilter ? (boundaryOf(liveCur, rows)?.firstUnreadKey ?? null) : null;
       if (!sameReadCur(divCur, inp.usedDivider)) bumpGrouping(b, divCur, rows);
       runProg(() => {
-        inp.applyItems();
+        const res = atomic
+          ? inp.applyItems({ unreadAfterKey: nextDivKey, anchorKey: filterCleared ? null : entryKey })
+          : inp.applyItems();
+        if (atomic) {
+          if (res?.appliedDivider) lastKey = nextDivKey;
+          else setDivKey(nextDivKey);
+        }
         syncMentionRows();
         if (inp.focusKey) {
           pendingPos = false;
@@ -1347,8 +1366,10 @@ export function attachFeedChannelRead(opts: {
         } else if (filterCleared && inp.restoreScroll?.()) {
           pendingPos = false;
           pendingKey = null;
-        } else if (chChanged || justUnread || filterCleared) {
-          positionOnEntry((pendingUnread && !hasFilter ? boundaryOf(liveCur, rows) : null)?.firstUnreadKey ?? null);
+        } else if (wantEntry) {
+          const sc = feed.scrollerElement;
+          const alreadyAtBot = Boolean(!entryKey && res?.appliedDivider && feed.pinned.peek() && sc && sc.clientHeight > 0 && distBottom(sc) <= 1);
+          positionOnEntry(entryKey, Boolean(res?.anchored) || alreadyAtBot);
         } else if (inp.streamChanged) {
           feed.jumpToLatest();
         } else if (pendingPos && pendingUnread && !hasFilter && !pendingKey && b) {

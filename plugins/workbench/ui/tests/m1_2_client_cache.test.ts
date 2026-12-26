@@ -1226,6 +1226,8 @@ describe('M1.2 unified 3-tier client cache (L1/L2/L3), /api/boot hydration & SSE
     const events: unknown[] = [];
     let netHits: string[] = [];
     let authFail = false;
+    let shellVer = H1;
+    let shellBody = '<!doctype html><title>shell-v1</title>';
 
     // (a) Production mode: caches hashed assets + auth-fenced shell HTML, purges on 401 preload, authScope rotation & /api/auth/logout.
     const cs1 = createMemCacheStorage();
@@ -1242,7 +1244,7 @@ describe('M1.2 unified 3-tier client cache (L1/L2/L3), /api/boot hydration & SSE
         if (u.pathname.startsWith('/api/')) return new Response('{"live":true}', { status: 200 });
         if (authFail) return new Response('unauthorized', { status: 401, headers: { 'x-imp-auth-required': '1' } });
         if (u.pathname === '/shell.html' || u.pathname === '/') {
-          return new Response('<!doctype html><title>shell-v1</title>', { status: 200, headers: { 'content-type': 'text/html' } });
+          return new Response(shellBody, { status: 200, headers: { 'content-type': 'text/html', 'x-imp-ui-build-id': shellVer } });
         }
         return new Response(`/* ${u.pathname} */`, {
           status: 200,
@@ -1286,15 +1288,41 @@ describe('M1.2 unified 3-tier client cache (L1/L2/L3), /api/boot hydration & SSE
     await sw1.setMode({ authScope: 'bob-hash' });
     assert.equal((await cs1.caches.keys()).length, 0, 'authScope rotation must wipe prior viewer cache');
 
-    // Re-precache -> enabling hot_reload_watching strips cached shell and never serves stale HTML/unhashed JS.
+    // Re-precache -> enabling hot_reload_watching keeps cached shell (SWR), revalidates in background,
+    // still bypasses unhashed assets, and evicts the stale shell before UPDATE_READY when ui_version advances.
     await sw1.precache(H1, [`/assets/${H1}/boot.js`, '/theme.css'], '/shell.html');
     assert.equal(await hasCachedShell(cs1.caches, H1, 'local'), true);
     await sw1.setMode({ hotReload: true });
-    assert.equal(await hasCachedShell(cs1.caches, H1, 'local'), false, 'hot_reload_watching must strip cached shell HTML');
+    assert.equal(await hasCachedShell(cs1.caches, H1, 'local'), true, 'hot_reload_watching retains cached shell for SWR');
     netHits = [];
-    await sw1.handleFetch(Object.defineProperty(new Request(`${origin}/`), 'mode', { value: 'navigate' }))!;
+    const hrNav1 = await sw1.handleFetch(Object.defineProperty(new Request(`${origin}/`), 'mode', { value: 'navigate' }))!;
+    assert.equal(await hrNav1.text(), '<!doctype html><title>shell-v1</title>', 'SWR serves cached shell immediately');
     await sw1.handleFetch(new Request(`${origin}/theme.css`))!;
-    assert.deepEqual(netHits, ['/', '/theme.css'], 'hot_reload_watching must never serve cached HTML or unhashed assets');
+    await sleep(25);
+    assert.deepEqual(netHits, ['/shell.html', '/theme.css'], 'hot_reload_watching revalidates shell in background and bypasses unhashed assets');
+    assert.equal(await hasCachedShell(cs1.caches, H1, 'local'), true, 'same ui_version keeps cached shell');
+
+    // Promote H1 -> H2: SWR returns cached H1 once, background reval sees x-imp-ui-build-id=H2,
+    // evicts stale H1 shell (preserving H1 immutable asset), emits UPDATE_READY, and next refresh gets H2.
+    shellVer = H2;
+    shellBody = '<!doctype html><title>shell-v2</title>';
+    events.length = 0;
+    netHits = [];
+    const hrNavStale = await sw1.handleFetch(Object.defineProperty(new Request(`${origin}/`), 'mode', { value: 'navigate' }))!;
+    assert.equal(await hrNavStale.text(), '<!doctype html><title>shell-v1</title>');
+    await sleep(30);
+    assert.equal(await hasCachedShell(cs1.caches, H1, 'local'), false, 'ui_version advance must evict stale cached shell');
+    assert.ok(events.some((e) => (e as { type?: string; uiVersion?: string }).type === 'UPDATE_READY' && (e as { uiVersion?: string }).uiVersion === H2));
+    const pinnedJs = await (await cs1.caches.open(swMod.versionCacheName(H1, 'local'))).match(`${origin}/assets/${H1}/boot.js`);
+    assert.ok(pinnedJs, 'evicting stale shell must keep H1 immutable assets for the active tab');
+    const hrNavFresh = await sw1.handleFetch(Object.defineProperty(new Request(`${origin}/`), 'mode', { value: 'navigate' }))!;
+    assert.equal(await hrNavFresh.text(), '<!doctype html><title>shell-v2</title>', 'refresh after promote must serve new H2 shell');
+
+    // Explicit immutableOnly: true still strips cached shell immediately.
+    await sw1.precache(H2, [`/assets/${H2}/boot.js`], '/shell.html');
+    assert.equal(await hasCachedShell(cs1.caches, H2, 'local'), true);
+    await sw1.setMode({ immutableOnly: true });
+    assert.equal(await hasCachedShell(cs1.caches, H2, 'local'), false, 'explicit immutableOnly must strip cached shell HTML');
     assert.equal(authFail, false);
 
     // (b) Dev-safe immutableOnly path (hot_reload_watching off): caches hashed immutable JS/CSS/fonts/icons only, never HTML.
@@ -1548,12 +1576,14 @@ window.__ready = true;
         const inm = typeof req.headers['if-none-match'] === 'string' ? ':inm' : '';
         apiHits.push(`GET /api/boot${inm}`);
         const view = u.searchParams.get('view') ?? 'chat';
-        const et = makeWeakEtag('boot', uid, vs, 20, vrevs['channels']!, view, JSON.stringify(revs), JSON.stringify(vrevs), bootEtagSalt);
+        const ch = u.searchParams.get('channel') ?? 'main';
+        const pagedPosts = Array.from({ length: 60 }, (_, i) => ({ id: `p-${String(i + 1).padStart(2, '0')}`, created_at: (i + 1) * 1000, body: { text: `post ${i + 1}` } }));
+        const et = makeWeakEtag('boot', uid, vs, 20, vrevs['channels']!, view, ch, JSON.stringify(revs), JSON.stringify(vrevs), bootEtagSalt);
         sendEtagJson(req, res, et, {
           as_of_seq: bootSeq,
           store_uid: uid,
           schema_version: 9,
-          domain_revs: { ...revs },
+          domain_revs: { ...revs, 'feed:paged': 1 },
           viewer_revs: { ...vrevs },
           chrome_summary: bootChromeOverride ?? {
             seq: 20,
@@ -1574,11 +1604,31 @@ window.__ready = true;
           active_seed: view === 'chat'
             ? {
                 view: 'chat',
-                channel: 'main',
+                channel: ch,
                 channels: [{ id: 'main', unread: channelUnread }],
-                feed: { channel: 'main', limit: 50, has_more: false, messages: [{ id: 'm-1', body: 'instant' }] },
+                feed: ch === 'paged'
+                  ? { ok: true, channel: 'paged', has_more: true, next_cursor: { before_ts: 36000, before_id: 'p-36' }, posts: pagedPosts.slice(35) }
+                  : { channel: 'main', limit: 50, has_more: false, messages: [{ id: 'm-1', body: 'instant' }] },
               }
             : null,
+        });
+        return;
+      }
+      if (p === '/api/feed' && u.searchParams.get('channel') === 'paged') {
+        apiHits.push(`GET /api/feed${u.search}`);
+        const bts = Number(u.searchParams.get('before_ts') ?? Infinity);
+        const bid = u.searchParams.get('before_id') ?? '';
+        const lim = Number(u.searchParams.get('limit') ?? 75);
+        const all = Array.from({ length: 60 }, (_, i) => ({ id: `p-${String(i + 1).padStart(2, '0')}`, created_at: (i + 1) * 1000, body: { text: `post ${i + 1}` } }));
+        const older = all.filter((x) => x.created_at < bts || (x.created_at === bts && x.id < bid));
+        const slice = older.slice(Math.max(0, older.length - lim));
+        const hasMore = older.length > slice.length;
+        sendEtagJson(req, res, makeWeakEtag('feed:paged', uid, vs, 1, 0, u.search), {
+          ok: true,
+          channel: 'paged',
+          posts: slice,
+          has_more: hasMore,
+          next_cursor: hasMore && slice[0] ? { before_ts: slice[0].created_at, before_id: slice[0].id } : null,
         });
         return;
       }
@@ -1691,6 +1741,34 @@ window.__ready = true;
       assert.equal(seeded.t2, 'initial-task');
       assert.ok(seeded.dbs.length >= 1, 'scoped imp-ui-v2 IndexedDB created');
       assert.deepEqual(apiHits.slice(beforeSeed), ['GET /api/tasks'], '0 HTTP for seeded routes + 0 HTTP for 2nd /api/tasks');
+
+      // 1b. CDP 25-post has_more:true /api/boot seed serves limit=75 with 0 serial /api/feed RTT and paginates seamlessly.
+      apiHits.length = 0;
+      const paged = await evalAsync<{ p1Len: number; p1Src: string | null; p1More: boolean; p2More: boolean; ids: string[] }>(`
+        await window.__h.readCache.fetchBoot({ view: 'chat', channel: 'paged' });
+        const r1 = await window.__h.client.fetch('/api/feed?channel=paged&limit=75');
+        const p1 = await r1.json();
+        const cur = p1.next_cursor;
+        const r2 = await window.__h.client.fetch('/api/feed?channel=paged&limit=75&before_ts=' + cur.before_ts + '&before_id=' + encodeURIComponent(cur.before_id));
+        const p2 = await r2.json();
+        return {
+          p1Len: p1.posts.length,
+          p1Src: r1.headers.get('x-imp-read-cache'),
+          p1More: p1.has_more,
+          p2More: p2.has_more,
+          ids: [...p2.posts, ...p1.posts].map((x) => x.id),
+        };
+      `);
+      assert.equal(paged.p1Len, 25);
+      assert.equal(paged.p1Src, 'l1');
+      assert.equal(paged.p1More, true);
+      assert.equal(paged.p2More, false);
+      assert.deepEqual(paged.ids, Array.from({ length: 60 }, (_, i) => `p-${String(i + 1).padStart(2, '0')}`));
+      assert.deepEqual(
+        apiHits,
+        ['GET /api/boot', 'GET /api/feed?before_id=p-36&before_ts=36000&channel=paged&limit=75'],
+        'CDP 25-post boot seed must skip head /api/feed?limit=75 and fetch only the older cursor page',
+      );
 
       // 2. Real SharedWorker relays SSE domain_rev (tasks=2) + viewer_revs (channels=2) -> single If-None-Match GET each.
       revs['tasks'] = 2;
@@ -1943,16 +2021,27 @@ window.__ready = true;
 
       // 5. Real L3 Service Worker: immutableOnly dev caching (0-net hashed asset, 0 cached shell) + prod shell logout purge.
       assetHits.length = 0;
-      const swRes = await evalAsync<{ ackOk: boolean; devHasShell: boolean; prodHadShell: boolean; keysAfterLogout: number }>(`
+      const ackOk = await evalAsync<boolean>(`
         const h = await window.__sw.registerServiceWorker({
           scriptUrl: '/core/host/sw.js', scope: '/', immutableOnly: true, uiVersion: '${H1}',
         });
+        window.__swDevH = h;
         await navigator.serviceWorker.ready;
-        const ackOk = await h.precache('${H1}', ['/assets/${H1}/probe.js'], '/shell.html');
+        return await h.precache('${H1}', ['/assets/${H1}/probe.js'], '/shell.html');
+      `);
+      assert.equal(ackOk, true);
+      const hitsBeforePageFetch = assetHits.length;
+      assert.equal(hitsBeforePageFetch, 1, `expected 1 origin hit from initial precache, got ${hitsBeforePageFetch}`);
+      const devHasShell = await evalAsync<boolean>(`
         await fetch('/assets/${H1}/probe.js');
         const c1 = await caches.open(window.__sw.versionCacheName('${H1}'));
-        const devHasShell = Boolean(await c1.match(location.origin + '/shell.html'));
-        h.dispose();
+        const has = Boolean(await c1.match(location.origin + '/shell.html'));
+        window.__swDevH.dispose();
+        delete window.__swDevH;
+        return has;
+      `);
+      assert.equal(assetHits.length, hitsBeforePageFetch, 'page fetch of precached immutable asset must produce 0 origin hits');
+      const swRes = await evalAsync<{ prodHadShell: boolean; keysAfterLogout: number }>(`
         const h2 = await window.__sw.registerServiceWorker({
           scriptUrl: '/core/host/sw.js', scope: '/', immutableOnly: false, authScope: 'alice', uiVersion: '${H1}',
         });
@@ -1962,13 +2051,12 @@ window.__ready = true;
         await fetch('/api/auth/logout', { method: 'POST' });
         const keysAfterLogout = (await caches.keys()).length;
         await h2.purgeAuth(true);
-        return { ackOk, devHasShell, prodHadShell, keysAfterLogout };
+        return { prodHadShell, keysAfterLogout };
       `);
-      assert.equal(swRes.ackOk, true);
-      assert.equal(swRes.devHasShell, false, 'immutableOnly SW must not cache shell.html');
+      assert.equal(devHasShell, false, 'immutableOnly SW must not cache shell.html');
       assert.equal(swRes.prodHadShell, true, 'prod SW caches auth-fenced shell.html');
       assert.equal(swRes.keysAfterLogout, 0, 'real SW must wipe all caches on /api/auth/logout');
-      assert.equal(assetHits.length, 2, 'only the 2 precaches hit origin; page fetch served from L3 SW with 0 origin hits');
+      assert.ok(assetHits.length >= 1 && assetHits.length <= 2, `expected 1-2 total precache origin hits (immutable HTTP cache reuse allowed), got ${assetHits.length}`);
       assert.deepEqual(await evalAsync<string[]>(`return window.__errs;`), [], 'zero runtime exceptions in Chromium');
       assert.deepEqual(pageErrors, []);
     } finally {
@@ -2235,19 +2323,22 @@ window.__ready = true;
         const hasRcSettings = Boolean(await oc.getPage('rc:v1:/api/settings?view=values'));
         const hasRcTasks = Boolean(await oc.getPage('rc:v1:/api/tasks?include_archived=false&include_proposals=true&limit=500&view=all'));
         let swCaches = [];
-        for (let i = 0; i < 60; i++) {
-          swCaches = (await caches.keys()).filter((k) => k.startsWith('imp-sw-v2:'));
-          if (swCaches.length > 0) break;
-          await new Promise((r) => setTimeout(r, 50));
-        }
         let swHasRootHtml = false;
         let swHasShellHtml = false;
         let swAssetCount = 0;
-        for (const k of swCaches) {
-          const c = await caches.open(k);
-          if (await c.match(location.origin + '/')) swHasRootHtml = true;
-          if (await c.match(location.origin + '/shell.html')) swHasShellHtml = true;
-          swAssetCount += (await c.keys()).filter((q) => q.url.includes('/assets/') || q.url.includes('/plugin-assets/')).length;
+        for (let i = 0; i < 120; i++) {
+          swCaches = (await caches.keys()).filter((k) => k.startsWith('imp-sw-v2:'));
+          swHasRootHtml = false;
+          swHasShellHtml = false;
+          swAssetCount = 0;
+          for (const k of swCaches) {
+            const c = await caches.open(k);
+            if (await c.match(location.origin + '/')) swHasRootHtml = true;
+            if (await c.match(location.origin + '/shell.html')) swHasShellHtml = true;
+            swAssetCount += (await c.keys()).filter((q) => q.url.includes('/assets/') || q.url.includes('/plugin-assets/')).length;
+          }
+          if (swCaches.length > 0 && swHasShellHtml && swAssetCount >= 4) break;
+          await new Promise((r) => setTimeout(r, 50));
         }
         return { idbName, hasRcSettings, hasRcTasks, swCaches, swHasRootHtml, swHasShellHtml, swAssetCount };
       `);
@@ -2821,6 +2912,508 @@ window.__ready = true;
       assert.equal(calls, c0, 'new principal regains 0-HTTP coherence after handleSseReconnect');
       rc.dispose();
       l2.dispose();
+    }
+  });
+
+  it('11. Pillar 2 regressions: zero-drop 25-post has_more boot seed aliasing + cursor guard, and loadL2 before await bf.p (warm/slow/offline)', async () => {
+    const uid = '01950000-0000-7000-8000-00000000b202';
+    const vs = 'u_2233445566778899';
+    const mkL2 = (instanceId: string, factory = createMemIdb().factory) =>
+      oc.createOfflineCache({ idb: idbMod.createIdbStorage({ instanceId, principalHash: 'ph-p2', storeId: 'default', indexedDB: factory }) });
+    const mkPosts = (n: number, start = 1) =>
+      Array.from({ length: n }, (_, i) => ({ id: `m-${start + i}`, created_at: (start + i) * 1000, body: { text: `msg ${start + i}` } }));
+
+    // (a) Cold boot with 25-post has_more:true + valid next_cursor aliases limit=25/default/50/75 with 0 serial /api/feed RTT.
+    {
+      const calls: string[] = [];
+      let releaseBoot!: () => void;
+      const bootGate = new Promise<void>((r) => { releaseBoot = r; });
+      const l2 = mkL2('p2-seed');
+      const rc = oc.createReadCache({
+        l2,
+        scheduleIdle: (cb) => { const id = setTimeout(cb, 0); return () => clearTimeout(id); },
+        transport: async (url) => {
+          calls.push(url);
+          if (url.startsWith('/api/boot')) {
+            await bootGate;
+            return jsonRes({
+              store_id: 'default', store_uid: uid, schema_version: 5, as_of_seq: 100,
+              domain_revs: { channels: 1, 'feed:main': 2, plugins: 0, settings: 0 },
+              viewer_revs: {},
+              active_seed: {
+                view: 'chat', channel: 'main', channels: [{ id: 'main' }],
+                feed: { ok: true, channel: 'main', posts: mkPosts(25, 76), has_more: true, next_cursor: { before_ts: 76000, before_id: 'm-76' } },
+              },
+            }, makeWeakEtag('boot', uid, vs, 100, 0, 'chat'));
+          }
+          throw new Error(`unexpected serial fetch: ${url}`);
+        },
+      });
+      rc.noteSseConnected('default', { bootId: 'b1' });
+      const bp = rc.fetchBoot({ view: 'chat', channel: 'main' });
+      const fp = rc.request('/api/feed?channel=main&limit=75');
+      releaseBoot();
+      const [, fr] = await Promise.all([bp, fp]);
+      assert.equal(fr.headers.get('x-imp-read-cache'), 'l1');
+      const body = await fr.json() as { posts: Array<{ id: string }>; has_more: boolean; next_cursor: { before_ts: number; before_id: string } };
+      assert.equal(body.posts.length, 25);
+      assert.equal(body.has_more, true);
+      assert.deepEqual(body.next_cursor, { before_ts: 76000, before_id: 'm-76' });
+      for (const q of ['', '&limit=25', '&limit=50', '&limit=75']) {
+        const r = await rc.request(`/api/feed?channel=main${q}`);
+        assert.equal(r.headers.get('x-imp-read-cache'), 'l1');
+      }
+      assert.deepEqual(calls, ['/api/boot?view=chat&channel=main']);
+      rc.dispose();
+      l2.dispose();
+    }
+
+    // (b) has_more:true with missing/invalid next_cursor or <25 posts never aliases limit=75.
+    {
+      const rc = oc.createReadCache({ transport: async () => jsonRes({ posts: [] }) });
+      rc.noteSseConnected();
+      rc.applyBootPayload({
+        store_uid: uid, schema_version: 5, as_of_seq: 10,
+        domain_revs: { channels: 1, 'feed:nocursor': 1, 'feed:short': 1, plugins: 0 },
+        viewer_revs: {},
+        active_seed: { view: 'chat', channel: 'nocursor', feed: { posts: mkPosts(25), has_more: true, next_cursor: { before_ts: 1000, before_id: '  ' } } },
+      });
+      assert.ok(rc.peek('/api/feed?channel=nocursor&limit=25'));
+      assert.equal(rc.peek('/api/feed?channel=nocursor&limit=75'), null);
+      rc.applyBootPayload({
+        store_uid: uid, schema_version: 5, as_of_seq: 10,
+        domain_revs: { channels: 1, 'feed:nocursor': 1, 'feed:short': 1, plugins: 0 },
+        viewer_revs: {},
+        active_seed: { view: 'chat', channel: 'short', feed: { posts: mkPosts(10), has_more: true, next_cursor: { before_ts: 1000, before_id: 'm-1' } } },
+      });
+      assert.equal(rc.peek('/api/feed?channel=short&limit=25'), null);
+      assert.equal(rc.peek('/api/feed?channel=short&limit=75'), null);
+      rc.dispose();
+    }
+
+    // (c) Warm L2 is checked BEFORE await bf.p: fresh L2, offline L2, and unconfirmed warm L2 never stall on slow /api/boot.
+    {
+      const l2 = mkL2('p2-l2-first');
+      const chEtag = makeWeakEtag('channels', uid, vs, 3, 0, 'ch');
+      const seedRc = oc.createReadCache({
+        l2,
+        scheduleIdle: (cb) => { const id = setTimeout(cb, 0); return () => clearTimeout(id); },
+        transport: async (url) => url.startsWith('/api/boot')
+          ? jsonRes({ store_uid: uid, schema_version: 5, as_of_seq: 20, domain_revs: { channels: 3, 'feed:main': 1, plugins: 0 }, viewer_revs: {} }, makeWeakEtag('boot', uid, vs, 20, 0, 'none'))
+          : jsonRes({ channels: [{ id: 'main', label: 'cached-main' }] }, chEtag),
+      });
+      seedRc.noteSseConnected('default', { bootId: 'b-warm', headSeq: 20 });
+      await seedRc.fetchBoot({ view: 'none' });
+      await seedRc.request('/api/channels');
+      await seedRc.flushIdle();
+      seedRc.dispose();
+
+      // (c1) Rev-confirmed warm L2 returns immediately (0 route HTTP) while a chat fetchBoot hangs.
+      let releaseSlow1!: () => void;
+      const calls1: string[] = [];
+      const rc1 = oc.createReadCache({
+        l2,
+        transport: async (url) => {
+          calls1.push(url);
+          if (url.startsWith('/api/boot')) {
+            await new Promise<void>((r) => { releaseSlow1 = r; });
+            return jsonRes({ store_uid: uid, schema_version: 5, as_of_seq: 20, domain_revs: { channels: 3, 'feed:main': 1, plugins: 0 }, viewer_revs: {} }, makeWeakEtag('boot', uid, vs, 20, 0, 'chat'));
+          }
+          throw new Error(`unexpected route fetch: ${url}`);
+        },
+      });
+      rc1.noteSseConnected('default', { bootId: 'b-warm', headSeq: 20 });
+      rc1.applyBootPayload({ store_uid: uid, schema_version: 5, as_of_seq: 20, domain_revs: { channels: 3, 'feed:main': 1, plugins: 0 }, viewer_revs: {} }, { viewerScope: vs });
+      const slowBoot1 = rc1.fetchBoot({ view: 'chat', channel: 'main' });
+      const r1 = await rc1.request('/api/channels');
+      assert.equal(r1.headers.get('x-imp-read-cache'), 'l2');
+      assert.equal(((await r1.json()) as { channels: Array<{ label: string }> }).channels[0]?.label, 'cached-main');
+      assert.equal(calls1.some((c) => c.startsWith('/api/channels')), false);
+      releaseSlow1();
+      await slowBoot1;
+      rc1.dispose();
+
+      // (c2) Offline warm L2 (unconfirmed b.ok=false) returns cached 'offline' immediately while /api/boot hangs.
+      let releaseSlow2!: () => void;
+      const rc2 = oc.createReadCache({
+        l2,
+        isOnline: () => false,
+        transport: async (url) => {
+          if (url.startsWith('/api/boot')) {
+            await new Promise<void>((r) => { releaseSlow2 = r; });
+            throw new TypeError('offline');
+          }
+          throw new Error(`offline L2 should not await route fetch during boot: ${url}`);
+        },
+      });
+      const slowBoot2 = rc2.fetchBoot({ view: 'chat', channel: 'main' }).catch(() => null);
+      const r2 = await rc2.request('/api/channels');
+      assert.equal(r2.headers.get('x-imp-read-cache'), 'offline');
+      assert.equal(((await r2.json()) as { channels: Array<{ label: string }> }).channels[0]?.label, 'cached-main');
+      assert.equal(rc2.peek('/api/channels'), null, 'unverified offline L2 must not be promoted into L1');
+      releaseSlow2();
+      await slowBoot2;
+      rc2.dispose();
+
+      // (c3) Online unconfirmed warm L2: rc.read() paints L2 immediately and rc.request() sends conditional INM without awaiting bf.p.
+      let releaseSlow3!: () => void;
+      const seenInm: Array<string | null> = [];
+      const rc3 = oc.createReadCache({
+        l2,
+        transport: async (url, init) => {
+          if (url.startsWith('/api/boot')) {
+            await new Promise<void>((r) => { releaseSlow3 = r; });
+            return jsonRes({ store_uid: uid, schema_version: 5, as_of_seq: 20, domain_revs: { channels: 3, 'feed:main': 1, plugins: 0 }, viewer_revs: {} }, makeWeakEtag('boot', uid, vs, 20, 0, 'chat'));
+          }
+          seenInm.push(new Headers(init?.headers).get('if-none-match'));
+          return notModifiedRes(chEtag);
+        },
+      });
+      const slowBoot3 = rc3.fetchBoot({ view: 'chat', channel: 'main' });
+      const swr = await rc3.read<{ channels: Array<{ label: string }> }>('/api/channels');
+      assert.equal(swr.source, 'l2');
+      assert.equal(swr.data.channels[0]?.label, 'cached-main');
+      await swr.revalidating;
+      assert.deepEqual(seenInm, [chEtag]);
+      releaseSlow3();
+      await slowBoot3;
+      rc3.dispose();
+      l2.dispose();
+    }
+  });
+
+  it('12. Pillar 1 SW: throttles PRECACHE_VERSION to 1 concurrent fetch after settle, pauses on nav/API burst, wakes on purgeAuth, and revalidates preload ui_version', async () => {
+    const origin = 'https://imp.example';
+    const H1 = '1111111111111111';
+    const H2 = '2222222222222222';
+    const cs = createMemCacheStorage();
+    let inFlight = 0;
+    let peakInFlight = 0;
+    const fetched: string[] = [];
+    let releaseNav: (() => void) | null = null;
+    let releaseFirst: (() => void) | null = null;
+    const events: Array<{ type?: string; uiVersion?: string }> = [];
+    const sw = swMod.createSwController({
+      origin,
+      instanceId: 'p1-throttle',
+      caches: cs.caches,
+      hotReload: true,
+      precacheSettleMs: 60,
+      precachePauseMs: 80,
+      broadcast: (m) => events.push(m as { type?: string; uiVersion?: string }),
+      fetch: async (input) => {
+        const u = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url, origin);
+        if (u.pathname === '/slow-nav') {
+          await new Promise<void>((r) => { releaseNav = r; });
+          return new Response('<html>nav</html>', { status: 200, headers: { 'content-type': 'text/html' } });
+        }
+        inFlight++;
+        peakInFlight = Math.max(peakInFlight, inFlight);
+        fetched.push(u.pathname);
+        try {
+          if (u.pathname === '/shell.html' && releaseFirst === null) {
+            await new Promise<void>((r) => { releaseFirst = r; });
+          } else {
+            await sleep(5);
+          }
+          if (u.pathname === '/shell.html') {
+            return new Response('<html>shell-h1</html>', { status: 200, headers: { 'content-type': 'text/html', 'x-imp-ui-build-id': H1 } });
+          }
+          return new Response(`/* ${u.pathname} */`, {
+            status: 200,
+            headers: { 'content-type': 'text/javascript', 'cache-control': 'public, max-age=31536000, immutable' },
+          });
+        } finally {
+          inFlight--;
+        }
+      },
+    });
+
+    const assets = Array.from({ length: 8 }, (_, i) => `/assets/${H1}/c${i}.js`);
+    const t0 = performance.now();
+    const p = sw.precache(H1, assets, '/shell.html');
+    await sleep(25);
+    assert.equal(fetched.length, 0, 'precache must wait for settle window before first network fetch');
+    while (!releaseFirst && performance.now() - t0 < 2_000) await sleep(10);
+    assert.ok(releaseFirst, 'first precache fetch started after settle');
+    assert.equal(fetched.length, 1, 'only 1 precache fetch in flight');
+
+    // Start an active navigation while the first fetch finishes: next precache item must stay paused.
+    const navP = sw.handleFetch(Object.defineProperty(new Request(`${origin}/slow-nav`), 'mode', { value: 'navigate' }))!;
+    (releaseFirst as () => void)();
+    await sleep(120);
+    assert.equal(fetched.length, 1, 'precache must pause while navigation is in flight');
+    assert.ok(releaseNav);
+    (releaseNav as () => void)();
+    await navP;
+
+    // An /api/* burst extends the pause while still bypassing SW (returns null).
+    await sleep(40);
+    assert.equal(sw.handleFetch(new Request(`${origin}/api/feed?channel=main`)), null);
+    await sleep(40);
+    assert.equal(fetched.length, 1, 'precache must stay paused during active /api/* burst');
+
+    const ack = await p;
+    assert.equal(ack.ok, true);
+    assert.equal(peakInFlight, 1, 'PRECACHE_VERSION must never exceed 1 concurrent background fetch');
+    assert.equal(fetched.length, 9);
+
+    // navigationPreload reporting a newer x-imp-ui-build-id evicts stale H1 shell and broadcasts UPDATE_READY.
+    let shellEvictedOnBroadcast: boolean | null = null;
+    const origPush = events.push.bind(events);
+    events.push = (...items) => {
+      if (items.some((x) => x.type === 'UPDATE_READY' && x.uiVersion === H2)) {
+        void cs.caches.open(swMod.versionCacheName(H1, 'p1-throttle')).then((c) => c.match(`${origin}/shell.html`)).then((m) => {
+          shellEvictedOnBroadcast = !m;
+        });
+      }
+      return origPush(...items);
+    };
+    const preloadH2 = Promise.resolve(new Response('<html>shell-h2</html>', {
+      status: 200,
+      headers: { 'content-type': 'text/html', 'x-imp-ui-build-id': H2 },
+    }));
+    const swrRes = await sw.handleFetch(Object.defineProperty(new Request(`${origin}/`), 'mode', { value: 'navigate' }), '', 't1', preloadH2)!;
+    assert.equal(await swrRes.text(), '<html>shell-h1</html>');
+    await sleep(30);
+    assert.equal(shellEvictedOnBroadcast, true, 'stale shell must be evicted before UPDATE_READY');
+
+    // purgeAuth wakes a paused precache immediately (well under 100 ms).
+    const cs2 = createMemCacheStorage();
+    const sw2 = swMod.createSwController({
+      origin,
+      instanceId: 'p1-purge',
+      caches: cs2.caches,
+      precacheSettleMs: 4_000,
+      fetch: async () => new Response('ok', { status: 200 }),
+    });
+    const pausedP = sw2.precache(H1, [`/assets/${H1}/a.js`], '/shell.html');
+    await sleep(10);
+    const tp = performance.now();
+    await sw2.purgeAuth();
+    const pausedAck = await pausedP;
+    assert.equal(pausedAck.ok, false);
+    assert.ok(performance.now() - tp < 250, 'purgeAuth must immediately wake paused precache');
+
+    // P1-2: after reval strips H1's shell on H1 -> H2 promote, a stale precache(H1) seeing
+    // x-imp-ui-build-id: H2 on /shell.html must abort (ok: false) without poisoning ver:H1.
+    const cs3 = createMemCacheStorage();
+    let liveBuild = H1;
+    const seen3: string[] = [];
+    const ev3: Array<{ type?: string; uiVersion?: string }> = [];
+    const sw3 = swMod.createSwController({
+      origin,
+      instanceId: 'p1-mismatch',
+      caches: cs3.caches,
+      hotReload: true,
+      precachePauseMs: 0,
+      broadcast: (m) => ev3.push(m as { type?: string; uiVersion?: string }),
+      fetch: async (input) => {
+        const u = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url, origin);
+        seen3.push(u.pathname);
+        if (u.pathname === '/shell.html') {
+          return new Response(`<html>${liveBuild}</html>`, {
+            status: 200,
+            headers: { 'content-type': 'text/html', 'x-imp-ui-build-id': liveBuild },
+          });
+        }
+        return new Response(`js:${u.pathname}`, { status: 200, headers: { 'cache-control': 'public, max-age=31536000, immutable' } });
+      },
+    });
+    assert.equal((await sw3.precache(H1, [`/assets/${H1}/a.js`], '/shell.html', 'c1')).ok, true);
+    liveBuild = H2;
+    const warmHit = await sw3.handleFetch(
+      { url: `${origin}/`, method: 'GET', mode: 'navigate', headers: new Headers() } as unknown as Request,
+      '',
+      'c2',
+    );
+    assert.equal(await warmHit?.text(), `<html>${H1}</html>`);
+    for (let i = 0; i < 40 && !ev3.some((e) => e.type === 'UPDATE_READY' && e.uiVersion === H2); i++) await sleep(5);
+    assert.ok(ev3.some((e) => e.type === 'UPDATE_READY' && e.uiVersion === H2), 'background SWR must announce H2');
+    seen3.length = 0;
+    const staleAck = await sw3.precache(H1, [`/assets/${H1}/a.js`], '/shell.html', 'c2');
+    assert.equal(staleAck.ok, false, 'precache(H1) must reject /shell.html carrying x-imp-ui-build-id: H2');
+    assert.deepEqual(seen3, ['/shell.html'], 'precache(H1) must abort on mismatched /shell.html before fetching assets');
+    const c3 = await cs3.caches.open(swMod.versionCacheName(H1, 'p1-mismatch'));
+    assert.equal(await c3.match(`${origin}/shell.html`), undefined, 'ver:H1 must stay shell-less');
+    assert.equal(await (await c3.match(`${origin}/assets/${H1}/a.js`))?.text(), `js:/assets/${H1}/a.js`, 'ver:H1 assets must stay intact');
+  });
+
+  it('13. Pillar 1 Chromium CDP: static #imp-root skeleton paints at FP/FCP before boot.js, matches light/dark tokens & geometry, 0 CSP violations, CLS == 0', { skip: !CHROME_BIN }, async () => {
+    const assetPackRs = readFileSync(resolve(REPO_ROOT, 'ui/src/asset_pack.rs'), 'utf8');
+    const extractRustConst = (name: string): string => {
+      const m = new RegExp(`const ${name}: &str = "([\\s\\S]*?)";`).exec(assetPackRs);
+      assert.ok(m, `missing ${name} in ui/src/asset_pack.rs`);
+      return m[1]!.replace(/\\\n[ \t]*/g, '').replace(/\\"/g, '"');
+    };
+    const skelCss = extractRustConst('SHELL_SKELETON_CSS');
+    const skelHtml = extractRustConst('SHELL_SKELETON_HTML');
+    const themeCss = readFileSync(resolve(REPO_ROOT, 'ui/dist/theme.css'), 'utf8');
+    const oneDarkCss = readFileSync(resolve(REPO_ROOT, 'ui/theme/themes/terminal-one-dark.css'), 'utf8');
+    const shellCss = readFileSync(resolve(REPO_ROOT, 'ui/components/shell.css'), 'utf8');
+    const wbShellCss = readFileSync(resolve(REPO_ROOT, 'plugins/workbench/ui/shell.css'), 'utf8');
+    const wbTopCss = readFileSync(resolve(REPO_ROOT, 'plugins/workbench/ui/topbar.css'), 'utf8');
+    const wbBotCss = readFileSync(resolve(REPO_ROOT, 'plugins/workbench/ui/bottombar.css'), 'utf8');
+    const nonce = 'p1SkelNonce0123456789A==';
+    const skelHash = `'sha256-${createHash('sha256').update(skelCss).digest('base64')}'`;
+    const probeJs = `
+      window.__cls = 0;
+      window.__csp = [];
+      document.addEventListener('securitypolicyviolation', (e) => window.__csp.push(e.violatedDirective));
+      new PerformanceObserver((list) => {
+        for (const e of list.getEntries()) if (!e.hadRecentInput) window.__cls += e.value;
+      }).observe({ type: 'layout-shift', buffered: true });
+    `;
+    const probeHash = `'sha256-${createHash('sha256').update(probeJs).digest('base64')}'`;
+    const server = createServer((req, res) => {
+      const u = new URL(req.url ?? '/', 'http://127.0.0.1');
+      if (u.pathname === '/bundle.css') {
+        res.writeHead(200, { 'content-type': 'text/css; charset=utf-8' });
+        res.end([themeCss, oneDarkCss, shellCss, wbShellCss, wbTopCss, wbBotCss].join('\n'));
+        return;
+      }
+      if (u.pathname === '/boot-delayed.js') {
+        setTimeout(() => {
+          res.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8' });
+          res.end(`
+            window.__preBootPaints = performance.getEntriesByType('paint').map((e) => ({ name: e.name, t: e.startTime }));
+            const sk = document.querySelector('[data-imp-boot-skeleton="1"]');
+            const rail = sk?.querySelector('[data-part="rail"]');
+            const top = sk?.querySelector('[data-part="topbar"]');
+            const main = sk?.querySelector('[data-part="main"]');
+            const bot = sk?.querySelector('[data-part="bottombar"]');
+            window.__pre = {
+              hasSkel: Boolean(sk),
+              railW: rail ? rail.getBoundingClientRect().width : -1,
+              topH: top ? top.getBoundingClientRect().height : -1,
+              botH: bot ? bot.getBoundingClientRect().height : -1,
+              railBg: rail ? getComputedStyle(rail).backgroundColor : '',
+              mainBg: main ? getComputedStyle(main).backgroundColor : '',
+            };
+            const root = document.getElementById('imp-root');
+            const sh = document.createElement('imp-shell');
+            sh.id = 'shell';
+            sh.dataset.widget = 'workbench.shell';
+            const isMobile = window.innerWidth <= 768;
+            if (!isMobile) {
+              sh.dataset.hasRailStart = '';
+              const r = document.createElement('div');
+              r.id = 'pane-rail';
+              r.dataset.slot = 'rail';
+              if (window.innerWidth >= 1024) r.dataset.expanded = 'true';
+              const rh = document.createElement('div');
+              rh.className = 'imp-wb-rail-header';
+              r.appendChild(rh);
+              sh.appendChild(r);
+            }
+            const tb = document.createElement('div');
+            tb.id = 'pane-topbar';
+            tb.dataset.slot = 'topbar';
+            const mn = document.createElement('div');
+            mn.className = 'imp-wb-page-pane';
+            mn.dataset.slot = 'main';
+            const bb = document.createElement('div');
+            bb.id = 'pane-bottombar';
+            bb.dataset.slot = 'bottombar';
+            sh.append(tb, mn, bb);
+            root.replaceChildren(sh);
+            window.__hydrated = true;
+          `);
+        }, 120);
+        return;
+      }
+      const scheme = u.searchParams.get('scheme') === 'light' ? 'light' : 'dark';
+      const hashed = u.pathname === '/shell.html';
+      const csp = hashed
+        ? `default-src 'self'; script-src 'self' ${probeHash}; style-src 'self' ${skelHash}; object-src 'none'`
+        : `default-src 'self'; script-src 'self' 'nonce-${nonce}'; style-src 'self' 'nonce-${nonce}'; object-src 'none'`;
+      const sAttr = hashed ? '' : ` nonce="${nonce}"`;
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'content-security-policy': csp });
+      res.end(`<!doctype html><html lang="en" data-theme="terminal-one-dark" data-scheme="${scheme}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover"><meta name="color-scheme" content="${scheme}"><script${sAttr}>${probeJs}</script><style${sAttr}>${skelCss}</style><link rel="stylesheet" href="/bundle.css"></head><body><div id="imp-root" data-imp-shell="mvp">${skelHtml}</div><script type="module" src="/boot-delayed.js"></script></body></html>`);
+    });
+    const srvPort = await allocPort();
+    await new Promise<void>((r) => server.listen(srvPort, '127.0.0.1', r));
+    const baseUrl = `http://127.0.0.1:${srvPort}`;
+    const cdpPort = await allocPort();
+    const profileDir = mkdtempSync(resolve(resolveTmpParent(), 'imp-p1-skel-'));
+    const chrome: ChildProcess = spawn(CHROME_BIN!, [
+      '--headless=new', '--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage', '--no-first-run',
+      `--remote-debugging-port=${cdpPort}`, `--user-data-dir=${profileDir}`, 'about:blank',
+    ], { stdio: 'ignore' });
+    let cdp: CdpClient | null = null;
+    try {
+      let wsUrl = '';
+      for (let i = 0; i < 80 && !wsUrl; i++) {
+        try {
+          const list = await (await fetch(`http://127.0.0.1:${cdpPort}/json/list`)).json() as Array<{ type?: string; webSocketDebuggerUrl?: string }>;
+          wsUrl = list.find((x) => x.type === 'page')?.webSocketDebuggerUrl ?? '';
+        } catch { /* wait */ }
+        if (!wsUrl) await sleep(50);
+      }
+      assert.ok(wsUrl, 'Chrome CDP endpoint ready');
+      cdp = await connectCdp(wsUrl);
+      await cdp.send('Page.enable');
+      await cdp.send('Runtime.enable');
+      const cases = [
+        { path: '/?scheme=dark', width: 1440, height: 900 },
+        { path: '/?scheme=light', width: 1440, height: 900 },
+        { path: '/shell.html?scheme=dark', width: 900, height: 700 },
+        { path: '/?scheme=light', width: 375, height: 812 },
+      ];
+      const bgs: Record<string, string> = {};
+      for (const tc of cases) {
+        await cdp.send('Emulation.setDeviceMetricsOverride', { width: tc.width, height: tc.height, deviceScaleFactor: 1, mobile: tc.width <= 768 });
+        await cdp.send('Page.navigate', { url: `${baseUrl}${tc.path}` });
+        const r = await cdp.send('Runtime.evaluate', {
+          expression: `(async () => {
+            const t0 = performance.now();
+            while (!window.__hydrated && performance.now() - t0 < 5000) await new Promise((r) => setTimeout(r, 15));
+            await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+            const rail = document.getElementById('pane-rail');
+            const top = document.getElementById('pane-topbar');
+            const main = document.querySelector('.imp-wb-page-pane');
+            const bot = document.getElementById('pane-bottombar');
+            return {
+              hydrated: Boolean(window.__hydrated),
+              skelLeft: Boolean(document.querySelector('[data-imp-boot-skeleton="1"]')),
+              paints: window.__preBootPaints ?? [],
+              pre: window.__pre,
+              post: {
+                railW: rail ? rail.getBoundingClientRect().width : 0,
+                topH: top ? top.getBoundingClientRect().height : -1,
+                botH: bot ? bot.getBoundingClientRect().height : -1,
+                railBg: top ? getComputedStyle(top).backgroundColor : '',
+                mainBg: main ? getComputedStyle(main).backgroundColor : '',
+              },
+              cls: window.__cls,
+              csp: window.__csp,
+            };
+          })()`,
+          awaitPromise: true,
+          returnByValue: true,
+        }) as { result: { value: { hydrated: boolean; skelLeft: boolean; paints: Array<{ name: string; t: number }>; pre: { hasSkel: boolean; railW: number; topH: number; botH: number; railBg: string; mainBg: string }; post: { railW: number; topH: number; botH: number; railBg: string; mainBg: string }; cls: number; csp: string[] } } };
+        const v = r.result.value;
+        assert.equal(v.hydrated, true, tc.path);
+        assert.equal(v.pre.hasSkel, true, `${tc.path}: skeleton present before boot.js`);
+        assert.equal(v.skelLeft, false, `${tc.path}: skeleton replaced on hydration`);
+        assert.deepEqual(v.csp, [], `${tc.path}: zero CSP violations`);
+        assert.equal(v.cls, 0, `${tc.path} (${tc.width}x${tc.height}): CLS must be 0, got ${v.cls}`);
+        assert.ok(v.paints.some((p) => p.name === 'first-paint'), `${tc.path}: FP before boot.js (${JSON.stringify(v.paints)})`);
+        assert.ok(v.paints.some((p) => p.name === 'first-contentful-paint'), `${tc.path}: FCP before boot.js (${JSON.stringify(v.paints)})`);
+        assert.equal(v.pre.railW, v.post.railW, `${tc.path} (${tc.width}): rail width mismatch`);
+        assert.equal(v.pre.topH, v.post.topH, `${tc.path} (${tc.width}): topbar height mismatch`);
+        if (tc.width <= 768) assert.equal(v.pre.botH, v.post.botH, `${tc.path}: mobile bottombar height mismatch`);
+        assert.equal(v.pre.railBg, v.post.railBg, `${tc.path}: surface-1 token mismatch`);
+        assert.equal(v.pre.mainBg, v.post.mainBg, `${tc.path}: surface-2 token mismatch`);
+        bgs[`${tc.path}@${tc.width}`] = v.pre.railBg;
+      }
+      assert.notEqual(bgs['/?scheme=dark@1440'], bgs['/?scheme=light@1440'], 'light and dark skeletons must resolve distinct surface-1 colors');
+    } finally {
+      try { cdp?.close(); } catch { /* ignore */ }
+      chrome.kill('SIGKILL');
+      await new Promise<void>((r) => { chrome.once('exit', () => r()); setTimeout(r, 2_000); });
+      await new Promise<void>((r) => server.close(() => r()));
+      try { rmSync(profileDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); } catch { /* ignore */ }
     }
   });
 });

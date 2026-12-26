@@ -24,7 +24,14 @@ subdirectory via `bash verifiers/<stage>.sh`.
 
 ## Verification Stages
 
-1. **Stage 0 — `verifiers/doctor.sh` (`--strict`, `--ui-only`, `--skip-build-fe`, `--verbose|-v`, `--root <DIR>`)**:
+1. **Stage 0 — `verifiers/doctor.sh` (`--strict`, `--changed-only|--diff`, `--files <LIST>`, `--ui-only`, `--skip-build-fe`, `--verbose|-v`, `--root <DIR>`)**:
+    -   Pass `--changed-only` (alias `--diff`, optional repeatable `--files
+        <LIST>`) for fast worker inner-loop checks scoped to modified files
+        (auto-detected via `--files`, `IMP_CHANGED_FILES`, `git`, `jj`, or
+        monorepo workspace manifest; automatically falls back to full `--strict`
+        when VCS metadata is missing/errored or when `verifiers/`, `core/`,
+        `imp/`, `.github/`, or root `Cargo.toml`/`Cargo.lock`/`BUILD` are
+        touched). Keep full `--strict` for merge-train, OSS-push, and CI.
     -   Pass `--ui-only --skip-build-fe` for fast frontend-only hygiene checks;
         use `verifiers/verify_ui_fast.sh`
         (`[--cdp] [--cdp-test <FILE>] [--test <FILE>]`) for a single-command
@@ -144,12 +151,26 @@ subdirectory via `bash verifiers/<stage>.sh`.
 
 ## Environment Overrides
 
-- `CARGO_TARGET_DIR`: Override Cargo build output directory. When unset and
-  Cargo's `build.target-dir` points outside the workspace root (e.g. a shared
-  global cache in `~/.cargo/config.toml`), `verifiers/{compile,test,mutants}.sh`
-  (via `_cargo_env.sh`) automatically scope `CARGO_TARGET_DIR` to
-  `<target-dir>/ws-<sha256_12(ROOT)>` to prevent cross-checkout fingerprint
-  collisions.
+- `CARGO_TARGET_DIR` / `IMP_CARGO_POOL_SLOTS` / `IMP_CARGO_POOL_SLOT`: Override
+  Cargo build output directory. When `CARGO_TARGET_DIR` is unset and Cargo's
+  `build.target-dir` points outside the workspace root (e.g. a shared global
+  cache in `~/.cargo/config.toml`),
+  `verifiers/{compile,test,mutants,doctor,pre_push_audit}.sh`
+  (via `_cargo_env.sh`) automatically scope `CARGO_TARGET_DIR` to a bounded
+  per-toolchain pool `<target-dir>/pool-<major.minor>-<slot>` (default
+  `IMP_CARGO_POOL_SLOTS=4`, hashed by workspace root or pinned via
+  `IMP_CARGO_POOL_SLOT`; `<target-dir>/pool-<major.minor>` when
+  `IMP_CARGO_POOL_SLOTS=1`) and export `CARGO_INCREMENTAL=0` (when unset) so
+  third-party dependency builds stay warm across checkouts while separating
+  toolchain layouts (e.g. `1.93` vs `1.101`) and serializing per-slot access via
+  Cargo's built-in file lock. Avoid fresh `/tmp` `CARGO_TARGET_DIR` dirs. For
+  direct `cargo` calls, set `RUSTUP_TOOLCHAIN=<tc>` before running
+  `source verifiers/_cargo_env.sh && scope_cargo_target_dir "$PWD"` (do not
+  pass `cargo +<tc>` after scoping, or toolchains will mix in one pool slot).
+- `IMP_ARCH_BIN`: Optional prebuilt `imp`-compatible binary used by `doctor.sh`
+  `[arch-ratchet]` when fresh against `inspect arch` sources (ignored when
+  `IMP_ARCH_SKIP_PATH=1` or when `inspect arch` sources are touched in
+  `--changed-only` mode).
 - `CARGO_OFFLINE=1`: Pass `--offline` to all `cargo` invocations.
 - `TSC_BIN` / `NODE_BIN`: Override the TypeScript compiler used by
   `ui/scripts/build_frontend.sh --check`.

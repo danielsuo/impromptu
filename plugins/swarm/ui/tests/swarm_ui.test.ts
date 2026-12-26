@@ -1206,8 +1206,20 @@ describe('W4 R1 runtime-seam regressions (real createState + createMemoryTranspo
         clientOpId: 'omnibox-send-2026-0002',
         createdAt: 11_000,
       });
-      assert.equal(eA.status, 'acked');
-      assert.equal(eB.status, 'acked');
+      const waitUntil = async (pred: () => boolean, label: string, ms = 1_500) => {
+        const dl = Date.now() + ms;
+        while (!pred()) {
+          if (Date.now() >= dl) assert.fail(`timed out waiting for ${label}`);
+          await new Promise((r) => setTimeout(r, 5));
+        }
+      };
+      const waitAcked = (opId: string) => waitUntil(() => {
+        const hit = state.outbox.peek().find((e) => e.clientOpId === opId);
+        return (!hit || hit.status === 'acked') && !bus.pendingSends.peek().some((p) => p.entry.clientOpId === opId);
+      }, `ack ${opId}`);
+      assert.equal(eA.status, 'queued');
+      assert.equal(eB.status, 'queued');
+      await Promise.all([waitAcked(eA.clientOpId), waitAcked(eB.clientOpId)]);
 
       const qSig = state.query({ kind: 'nodes', tags: ['message'] }, { signal: ac.signal });
       await new Promise((r) => setTimeout(r, 10));
@@ -1269,9 +1281,10 @@ describe('W4 R1 runtime-seam regressions (real createState + createMemoryTranspo
       );
       assert.ok(qSig.peek().items.some((n) => n.id === 'msg-offline-m2'), 'M2 must drain despite M1 failing');
 
-      // Retry M1 under capability-guarded state (no state.dismissOp) -> commits immediately, 0 deadlock, old failed slot suppressed!
+      // Retry M1 under capability-guarded state (no state.dismissOp) -> enqueues at 0 ms, commits cleanly, 0 deadlock, old failed slot suppressed!
       const retried = await msgBody.retrySwarmSend(guarded, bus, 'offline-m1');
-      assert.equal(retried?.status, 'acked');
+      assert.equal(retried?.status, 'queued');
+      await waitAcked(retried!.clientOpId);
       assert.ok(qSig.peek().items.some((n) => n.id === 'msg-offline-m1'), 'retried M1 must commit cleanly');
       assert.equal(
         msgBody.collectOutboxEntries(state, bus).some((e) => e.clientOpId === 'offline-m1'),
@@ -1287,7 +1300,8 @@ describe('W4 R1 runtime-seam regressions (real createState + createMemoryTranspo
         clientOpId: 'unknown-op-1',
         createdAt: 30_000,
       });
-      assert.equal(dropped.status, 'acked');
+      assert.equal(dropped.status, 'queued');
+      await waitAcked(dropped.clientOpId);
       assert.equal(
         qSig.peek().items.filter((n) => n.id === 'msg-unknown-op-1').length,
         1,
@@ -1412,7 +1426,13 @@ describe('W4 R1 runtime-seam regressions (real createState + createMemoryTranspo
 
       // Untainted retry canonicalizes PutEdge.kind -> replies_to, keeps body.reply_to/tags/role, and clears legacy slot.
       const retried = await msgBody.retrySwarmSend(guarded, bus, 'legacy-reply-op-1', failedMsg);
-      assert.equal(retried?.status, 'acked');
+      assert.equal(retried?.status, 'queued');
+      for (let i = 0; i < 100; i++) {
+        const hit = state.outbox.peek().find((e) => e.clientOpId === retried!.clientOpId);
+        if (!hit || hit.status === 'acked') break;
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      assert.ok(!state.outbox.peek().some((e) => e.clientOpId === retried!.clientOpId && e.status !== 'acked'));
       assert.ok(seenEdgeKinds.includes('replies_to'));
       assert.ok(!seenEdgeKinds.includes('reply_to'));
       assert.ok(retried?.ops.some((o) => 'PutEdge' in o && o.PutEdge.kind === 'replies_to' && o.PutEdge.dst === 'node:msg-root-1'));
@@ -1475,8 +1495,9 @@ describe('W4 R1 runtime-seam regressions (real createState + createMemoryTranspo
       assert.equal(tableQueries, 0);
 
       // [P1.6] Under capability-guarded state with no host draft handler, restoreFailedDraft keeps failed row & writes 0 prefixed keys
+      const { enqueue: _omitEnq, ...guardedNoEnq } = guarded;
       const failingGuarded: typeof guarded = {
-        ...guarded,
+        ...guardedNoEnq,
         async mutate() { throw new Error('boom'); },
       };
       const failedEntry = await msgBody.enqueueSwarmMessage(failingGuarded, bus, {
@@ -2655,14 +2676,24 @@ describe('Viewer username / LDAP principal rendering, initials & commits (task-6
         'reaction_catalog must not fire eagerly before picker open or unresolved custom reaction',
       );
 
+      const waitRx = async (pred: () => boolean, label: string) => {
+        const dl = Date.now() + 1_500;
+        while (!pred()) {
+          if (Date.now() >= dl) assert.fail(`timed out waiting for ${label}`);
+          await new Promise((r) => setTimeout(r, 5));
+        }
+      };
+
       // P1.1a: rapid add -> remove BEFORE SSE delta echo arrives (0 CAS conflicts, empty outbox).
       tabA.setHold(true);
       const added = await rxA.toggle('m1', '👍');
       assert.equal(added, true);
+      await waitRx(() => stateA.outbox.peek().every((e) => e.status === 'acked') && seenCommits.length >= 1, 'add ack');
       assert.equal(base.inspect().rowCount, 1);
       assert.deepEqual(seenCommits.at(-1)?.preconditions, []);
       const removed = await rxA.toggle('m1', '👍');
       assert.equal(removed, false);
+      await waitRx(() => stateA.outbox.peek().every((e) => e.status === 'acked') && seenCommits.length >= 2, 'remove ack');
       assert.deepEqual(seenCommits.at(-1)?.preconditions, []);
       assert.equal(base.inspect().rowCount, 0);
       assert.equal(stateA.sync.peek().conflictCount, 0);
@@ -2678,7 +2709,9 @@ describe('Viewer username / LDAP principal rendering, initials & commits (task-6
       // P1.1b: cross-tab duplicate add (tabB stale at version 0 while server is at version 1).
       tabB.setHold(true);
       assert.equal(await rxA.toggle('m1', '🚀'), true);
+      await waitRx(() => stateA.outbox.peek().every((e) => e.status === 'acked'), 'tabA rocket add');
       assert.equal(await rxB.toggle('m1', '🚀'), true);
+      await waitRx(() => stateB.outbox.peek().every((e) => e.status === 'acked'), 'tabB rocket add');
       assert.equal(base.inspect().rowCount, 1);
       assert.equal(stateB.sync.peek().conflictCount, 0);
       assert.ok(stateB.outbox.peek().every((e) => e.status === 'acked'));
@@ -2690,8 +2723,10 @@ describe('Viewer username / LDAP principal rendering, initials & commits (task-6
       // P1.1c: cross-tab duplicate remove (tabB still sees row while server already deleted it).
       tabB.setHold(true);
       assert.equal(await rxA.toggle('m1', '🚀'), false);
+      await waitRx(() => stateA.outbox.peek().every((e) => e.status === 'acked'), 'tabA rocket remove');
       assert.equal(base.inspect().rowCount, 0);
       assert.equal(await rxB.toggle('m1', '🚀'), false);
+      await waitRx(() => stateB.outbox.peek().every((e) => e.status === 'acked'), 'tabB rocket remove');
       assert.equal(base.inspect().rowCount, 0);
       assert.equal(stateB.sync.peek().conflictCount, 0);
       assert.ok(stateB.outbox.peek().every((e) => e.status === 'acked'));
@@ -2700,22 +2735,25 @@ describe('Viewer username / LDAP principal rendering, initials & commits (task-6
       await new Promise((r) => setTimeout(r, 15));
       assert.equal(stateB.outbox.peek().length, 0);
 
-      // P1.1d: permanent `failed` rolls back optimistic state, skips recents, and dismisses outbox slot.
+      // P1.1d: permanent `failed` returns optimistically at 0 ms, then rolls back, skips recents, and dismisses outbox slot.
       failNext = 'validation';
-      assert.equal(await rxA.toggle('m1', '🎉'), false);
-      await new Promise((r) => setTimeout(r, 10));
-      assert.equal(stateA.outbox.peek().length, 0);
+      const beforeFail = seenCommits.length;
+      assert.equal(await rxA.toggle('m1', '🎉'), true);
+      await waitRx(() => seenCommits.length > beforeFail && stateA.outbox.peek().length === 0, 'failed rx dismissed');
       assert.equal(guardA.local<string[]>('persisted', 'swarm.reactions.recents', []).peek().includes('🎉'), false);
       // Retrying sends TablePut (returns true), proving optimistic `true` was rolled back to `false`.
+      const beforeRetry = seenCommits.length;
       assert.equal(await rxA.toggle('m1', '🎉'), true);
+      await waitRx(() => seenCommits.length > beforeRetry && stateA.outbox.peek().every((e) => e.status === 'acked'), 'retry rx ack');
       assert.ok('TablePut' in (seenCommits.at(-1)!.ops[0] as Record<string, unknown>));
 
       // P1.1e: `unknown` status is treated as failure (rollback, no recent, dismissOp called).
       const dismissed: string[] = [];
       const unknownOps: unknown[] = [];
       const acU = new AbortController();
+      const { enqueue: _omitRxEnq, ...guardANoEnq } = guardA;
       const unknownState = {
-        ...guardA,
+        ...guardANoEnq,
         mutate: async (tx: { clientOpId?: string; ops: readonly unknown[] }) => {
           unknownOps.push(tx.ops[0]);
           return { status: 'unknown', clientOpId: tx.clientOpId };
@@ -2735,11 +2773,14 @@ describe('Viewer username / LDAP principal rendering, initials & commits (task-6
       const acC = new AbortController();
       const rxC = createSwarmReactionsController({ host: makeHostStub(), state: stateA, getSelfId: () => 'alice', signal: acC.signal });
       failNext = 'precondition';
-      assert.equal(await rxC.toggle('m1', '👀'), false);
-      await new Promise((r) => setTimeout(r, 10));
-      assert.equal(stateA.outbox.peek().length, 0);
-      assert.equal(stateA.sync.peek().conflictCount, 0);
+      const beforeCf = seenCommits.length;
       assert.equal(await rxC.toggle('m1', '👀'), true);
+      await waitRx(() => seenCommits.length > beforeCf && stateA.outbox.peek().length === 0, 'conflict rx cleared');
+      await new Promise((r) => setTimeout(r, 10));
+      assert.equal(stateA.sync.peek().conflictCount, 0);
+      const beforeCfRetry = seenCommits.length;
+      assert.equal(await rxC.toggle('m1', '👀'), true);
+      await waitRx(() => seenCommits.length > beforeCfRetry && stateA.outbox.peek().every((e) => e.status === 'acked'), 'conflict retry ack');
       assert.ok('TablePut' in (seenCommits.at(-1)!.ops[0] as Record<string, unknown>));
       acC.abort();
     } finally {
@@ -4581,14 +4622,20 @@ describe('message_status live pre-LLM thread activity (task-6344)', () => {
       const res = await sendP;
       assert.equal(res.ok, true);
 
-      // Failed commit clears its optimistic wake immediately.
+      // Failed commit returns queued at 0 ms (outbox-first) and clears its optimistic wake on settlement.
       const failRes = await dispatcher.dispatch(
         'swarm.message.send',
         { id: 'omni-r-fail', clientOpId: 'omni-op-fail', body: 'will fail', replyTo: 'omni-root' },
         { source: 'omnibox' },
       );
       assert.equal(failRes.ok, true);
-      assert.equal((failRes.value as { status?: string })?.status, 'failed');
+      assert.equal((failRes.value as { status?: string })?.status, 'queued');
+      for (let i = 0; i < 100; i++) {
+        if (state.outbox.peek().find((e) => e.clientOpId === 'omni-op-fail')?.status === 'failed') break;
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      assert.equal(state.outbox.peek().find((e) => e.clientOpId === 'omni-op-fail')?.status, 'failed');
+      await Promise.resolve();
       assert.equal(preview.optimisticWakes.peek().some((w) => w.messageId === 'omni-r-fail'), false);
 
       // Offline send does not record an optimistic wake.
@@ -10965,7 +11012,7 @@ describe('Smooth loading & zero-CLS hydration (task-146)', () => {
     const feedTs = readFileSync(join(SWARM_UI_ROOT, 'feed.ts'), 'utf8');
     assert.match(feedTs, /let lastRenderedChannel = '';/);
     assert.ok(
-      feedTs.indexOf('loader.sync(showLoader, feed);') < feedTs.indexOf('applyFeedItemsPreservingFocus(doc, feed, vm.built.rows);'),
+      feedTs.indexOf('loader.sync(showLoader, feed);') < feedTs.indexOf('applyFeedItemsPreservingFocus(doc, feed, vm.built.rows'),
       'loader must hide before feed populates and measures viewport height',
     );
     const feedCss = readFileSync(join(SWARM_UI_ROOT, 'feed.css'), 'utf8');

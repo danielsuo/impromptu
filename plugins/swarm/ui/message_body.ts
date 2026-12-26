@@ -34,6 +34,7 @@ import {
   formatPendingBadge,
   getSwarmOutboxState,
   isSwarmOutboxState,
+  isSwarmSyncOffline,
   syncInlineOutboxBar,
 } from './outbox.js';
 import {
@@ -892,7 +893,10 @@ function tryPatchMessageRow(
   if (bodyTextSame) {
     if (statusChanged) {
       prev.dataset['status'] = b.status;
-      if (im) im.status = b.status;
+      if (im) {
+        im.status = b.status;
+        if (b.pending) syncInlineOutboxBar(ownerDoc, prev, b, hooks);
+      }
       if ((nextMeta.compact || nextMeta.hasSpecial) && (a.status === 'streaming' || b.status === 'streaming') && typeof prev.querySelectorAll === 'function') {
         const nextStreaming = b.status === 'streaming';
         for (const el of prev.querySelectorAll('.swarm-msg-md')) {
@@ -910,6 +914,7 @@ function tryPatchMessageRow(
   if (im) im.status = b.status;
   if (!nextMeta.compact && !nextMeta.hasSpecial) {
     if (im!.body !== b.body) im!.body = b.body;
+    if (b.pending) syncInlineOutboxBar(ownerDoc, prev, b, hooks);
     mountedMessageMeta.set(prev, nextMeta);
     return true;
   }
@@ -1090,9 +1095,10 @@ export function renderStreamRow(
     body.dataset['impSelectScope'] = '';
     attachMessageSelectScope(doc, hooks.signal);
     if (msg.pending) {
-      const bi = formatPendingBadge(msg.pendingStatus);
+      const bi = formatPendingBadge(msg.pendingStatus, { offline: isSwarmSyncOffline(hooks.outboxState?.sync.peek()) });
       const pb = doc.createElement('imp-badge') as ImpBadge;
       pb.variant = 'soft'; pb.size = 'sm'; pb.tone = bi.tone; pb.dataset['part'] = 'pending-badge'; pb.dataset['impChrome'] = '';
+      pb.dataset['commitState'] = bi.state;
       pb.textContent = bi.label;
       body.appendChild(pb);
     }

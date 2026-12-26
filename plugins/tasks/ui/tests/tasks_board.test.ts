@@ -5978,22 +5978,53 @@ describe('plugins/tasks/ui M2.2 board & detail', () => {
     const outboxSig = reactive.signal<readonly import('@imp/core/state').OutboxEntry[]>([]);
     const { ctx, ac, syncSig } = makeCtx({ view: 'tasks', tab: 'global' });
     syncSig.value = { ...syncSig.peek(), phase: 'live' } as typeof syncSig.value;
+    const obExecutors = new Map<string, import('@imp/core/state').OutboxActionExecutor>();
+    const obDrain = (entry: import('@imp/core/state').OutboxEntry): void => {
+      const fn = entry.action ? obExecutors.get(entry.action.kind) : undefined;
+      if (!fn || syncSig.peek().phase !== 'live') return;
+      const inflight = { ...entry, status: 'inflight' as const, attempts: entry.attempts + 1 };
+      outboxSig.value = outboxSig.peek().map((e) => (e.clientOpId === entry.clientOpId ? inflight : e));
+      void fn(inflight, {
+        storeId: syncSig.peek().storeId,
+        signal: ac.signal,
+        getBlob: async () => null,
+        resolveId: (id: string) => id,
+      }).then((res) => {
+        if (ac.signal.aborted) return;
+        if (res.ok) {
+          outboxSig.value = outboxSig.peek().filter((e) => e.clientOpId !== entry.clientOpId);
+        } else if (res.kind === 'backend' || res.kind === 'network') {
+          outboxSig.value = outboxSig.peek().map((e) => e.clientOpId === entry.clientOpId
+            ? { ...inflight, status: 'queued' as const, needsProbe: true, error: { kind: 'backend' as const, message: res.message } }
+            : e);
+        } else {
+          outboxSig.value = outboxSig.peek().map((e) => e.clientOpId === entry.clientOpId
+            ? { ...inflight, status: res.kind === 'precondition' ? 'conflict' as const : 'failed' as const, error: { kind: res.kind === 'precondition' ? 'precondition' as const : 'validation' as const, message: res.message } }
+            : e);
+        }
+      });
+    };
     const stateWithOutbox = {
       ...ctx.state,
       outbox: outboxSig,
-      enqueue: async (tx: { clientOpId?: string; action?: { kind: string; payload: Record<string, unknown> }; ops?: readonly unknown[] }) => {
+      enqueue: async (tx: { clientOpId?: string; action?: { kind: string; payload: Record<string, unknown> }; ops?: readonly unknown[]; dependsOn?: readonly string[] }) => {
         const entry = {
           clientOpId: tx.clientOpId ?? 'ob-prop-1',
           createdAt: Date.now(),
           status: 'queued',
           attempts: 0,
+          dependsOn: tx.dependsOn ?? [],
           ops: tx.ops ?? [],
           ...(tx.action ? { action: tx.action } : {}),
         } as unknown as import('@imp/core/state').OutboxEntry;
         outboxSig.value = [...outboxSig.peek(), entry];
+        queueMicrotask(() => obDrain(entry));
         return entry;
       },
-      registerActionExecutor: () => () => {},
+      registerActionExecutor: (kind: string, fn: import('@imp/core/state').OutboxActionExecutor) => {
+        obExecutors.set(kind, fn);
+        return () => { if (obExecutors.get(kind) === fn) obExecutors.delete(kind); };
+      },
     };
     const client = {
       fetch(url: string, init?: RequestInit) {
@@ -6011,6 +6042,11 @@ describe('plugins/tasks/ui M2.2 board & detail', () => {
 
     const hostEl = currentFakeDoc.createElement('div');
     currentFakeDoc.body.appendChild(hostEl);
+    tasksMod.registerTaskOutboxExecutors({
+      state: stateWithOutbox as unknown as import('../tasks_offline.ts').TasksOutboxState,
+      client,
+      signal: ac.signal,
+    });
     const board = tasksMod.mountTasksBoard(hostEl as unknown as HTMLElement, ctx, {
       client,
       state: stateWithOutbox as unknown as import('../tasks_offline.ts').TasksOutboxState,
@@ -6152,27 +6188,53 @@ describe('plugins/tasks/ui M2.2 board & detail', () => {
     await new Promise((r) => setTimeout(r, 15));
     assert.equal(Boolean(nyTaskCard('t-tri-1')), false, 'triage task stays gone after 200');
 
-    // 5. Task Defer dismisses at 0ms and restores on 500; proposal Accept restores on 403 and proposal Defer restores on 500.
+    // 5. Outbox-first (SP-1): task Defer dismisses at 0ms and parks Queued on retryable 500 (restoring on non-retryable 400);
+    //    proposal Accept restores on 403 with Needs review; proposal Defer parks Queued on 500 and restores on 400.
     nyTaskCard('t-tri-2')!.querySelector('[data-action="defer"]')!.click();
     assert.equal(Boolean(nyTaskCard('t-tri-2')), false, 'deferred task leaves Needs You at 0ms');
-    pendingWrites.at(-1)!.resolve(jsonRes({ ok: false, error: 'defer failed' }, 500));
+    const deferToast = activeToasts().at(-1)!;
+    assert.equal(deferToast.tone, 'info');
+    await Promise.resolve();
+    pendingWrites.find((w) => w.url.endsWith('/api/tasks/t-tri-2'))!.resolve(jsonRes({ ok: false, error: 'defer failed' }, 500));
     await new Promise((r) => setTimeout(r, 15));
-    assert.ok(nyTaskCard('t-tri-2'));
+    assert.equal(Boolean(nyTaskCard('t-tri-2')), false, 'retryable 500 keeps deferred task queued in outbox');
+    assert.match(deferToast.message, /\(queued\)$/);
+    const deferOp = outboxSig.peek().find((e) => e.action?.payload['id'] === 't-tri-2')!;
+    assert.equal(deferOp.status, 'queued');
+    assert.equal(deferOp.needsProbe, true);
+    obDrain(deferOp);
+    pendingWrites.at(-1)!.resolve(jsonRes({ ok: false, error: 'bad defer' }, 400));
+    await new Promise((r) => setTimeout(r, 15));
+    assert.ok(nyTaskCard('t-tri-2'), 'non-retryable 400 restores deferred task');
+    assert.equal(nyTaskCard('t-tri-2')!.querySelector('[data-part="outbox-badge"]')?.textContent, 'Needs review');
+    outboxSig.value = outboxSig.peek().filter((e) => e.clientOpId !== deferOp.clientOpId);
 
     propCard('prop-opt-1')!.querySelector('[data-action="accept"]')!.click();
     assert.equal(Boolean(propCard('prop-opt-1')), false, 'proposal leaves Needs You at 0ms');
     const propToast = activeToasts().at(-1)!;
     assert.equal(propToast.tone, 'info');
+    await Promise.resolve();
     pendingWrites.at(-1)!.resolve(jsonRes({ ok: false, error: 'forbidden' }, 403));
     await new Promise((r) => setTimeout(r, 15));
     assert.ok(propCard('prop-opt-1'), '403 restores proposal');
+    assert.equal(propCard('prop-opt-1')!.querySelector('[data-part="outbox-badge"]')?.textContent, 'Needs review');
     assert.equal(propToast.tone, 'danger');
+    outboxSig.value = outboxSig.peek().filter((e) => e.action?.payload['id'] !== 'prop-opt-1');
 
     propCard('prop-opt-1')!.querySelector('[data-action="defer"]')!.click();
     assert.equal(Boolean(propCard('prop-opt-1')), false, 'deferred proposal leaves Needs You at 0ms');
+    const propDeferToast = activeToasts().at(-1)!;
+    await Promise.resolve();
     pendingWrites.at(-1)!.resolve(jsonRes({ ok: false, error: 'boom' }, 500));
     await new Promise((r) => setTimeout(r, 15));
-    assert.ok(propCard('prop-opt-1'), '500 restores deferred proposal');
+    assert.equal(Boolean(propCard('prop-opt-1')), false, 'retryable 500 keeps deferred proposal queued');
+    assert.equal(propDeferToast.message, 'Proposal deferred (queued)');
+    const propDeferOp = outboxSig.peek().find((e) => e.action?.payload['id'] === 'prop-opt-1')!;
+    obDrain(propDeferOp);
+    pendingWrites.at(-1)!.resolve(jsonRes({ ok: false, error: 'bad defer' }, 400));
+    await new Promise((r) => setTimeout(r, 15));
+    assert.ok(propCard('prop-opt-1'), 'non-retryable 400 restores deferred proposal');
+    outboxSig.value = outboxSig.peek().filter((e) => e.clientOpId !== propDeferOp.clientOpId);
 
     // 6. Offline: triage item stays put with warn toast (0 POSTs); proposal Accept queues via outbox with "(queued)" toast.
     syncSig.value = { ...syncSig.peek(), phase: 'offline' };

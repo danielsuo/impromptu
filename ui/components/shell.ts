@@ -58,6 +58,9 @@ export class ImpShell extends HTMLElement {
     return null;
   }
 
+  scheduleMeasure(): void {
+    if (this._raf === null) { if (typeof requestAnimationFrame === 'function') this._raf = requestAnimationFrame(() => { this._raf = null; this.measure(); }); else this.measure(); }
+  }
   measure(): DOMRectReadOnly {
     if (this._raf !== null && typeof cancelAnimationFrame === 'function') { cancelAnimationFrame(this._raf); this._raf = null; }
     const doc = this.ownerDocument, win = this.isConnected ? doc.defaultView : null;
@@ -75,21 +78,18 @@ export class ImpShell extends HTMLElement {
     const [vvTop, vvKb] = vvUse ? [rawT, rawB] : [0, 0]; this._vvOn = vvTop + vvKb > 0;
     if (Math.abs(vw - this._baseW) > 2 || vh > this._baseH || (!ed && !this._layKb)) { this._baseW = vw; this._baseH = vh; this._layKb = false; }
     this._layKb = Boolean(atBot && mob && this._baseH - vh >= 120 && (ed || this._layKb));
-    const setV = (k: string, v: string): void => { if (this.style.getPropertyValue(k) !== v) this.style.setProperty(k, v); };
+    const st = this.style, setV = (k: string, v: string): void => { if (st.getPropertyValue(k) !== v) st.setProperty(k, v); };
     const rawKb = Math.max(extKb, vvKb), keyboardPx = sr.height > 0 ? Math.min(Math.max(0, Math.round(sr.height) - vvTop), rawKb) : rawKb, kbOn = keyboardPx + vvTop >= thr || this._layKb;
     const safeArea: ReservedInsets = { top: saT + vvTop, bottom: kbOn ? 0 : Math.max(0, saB - keyboardPx), start: rtl ? saR : saL, end: rtl ? saL : saR };
-    setV('--_shell-vv-top', `${vvTop}px`); setV('--imp-inset-kb', `${keyboardPx}px`); this.toggleAttribute('data-kb-open', kbOn); this._kbOpen.value = kbOn;
-
+    const writeKb = (): void => { setV('--_shell-vv-top', `${vvTop}px`); setV('--imp-inset-kb', `${keyboardPx}px`); this.toggleAttribute('data-kb-open', kbOn); };
+    const kbDirty = vvTop !== px(st.getPropertyValue('--_shell-vv-top')) || keyboardPx !== px(st.getPropertyValue('--imp-inset-kb')) || kbOn !== this.hasAttribute('data-kb-open');
+    if (kbDirty) writeKb(); // Flush keyboard padding before chrome reads only when effective values change.
     let [bT, bB, bS, bE] = [safeArea.top, safeArea.bottom + keyboardPx, safeArea.start, safeArea.end];
     const chrome: ChromeRect[] = [], floats: { el: HTMLElement; anchor: FloatAnchor }[] = [];
-    const toLocal = (r: DOMRect): SafeRect => {
-      const left = r.left - sr.left, top = r.top - sr.top;
-      return { x: left, y: top, left, top, width: r.width, height: r.height, right: left + r.width, bottom: top + r.height };
-    };
+    const toLocal = (r: DOMRect): SafeRect => { const left = r.left - sr.left, top = r.top - sr.top; return { x: left, y: top, left, top, width: r.width, height: r.height, right: left + r.width, bottom: top + r.height }; };
     for (const ch of Array.from(this.children)) {
-      if (!(ch instanceof HTMLElement) || ch.dataset['part']) continue;
+      if (!(ch instanceof HTMLElement) || ch.dataset['part'] || ch.hidden || isElementInert(ch, true)) continue; // Ignore modal-trap inert so drawers keep insets.
       if (!ch.dataset['slot']) { const s = ch.getAttribute('slot'); if (s && (SHELL_SLOTS as readonly string[]).includes(s)) ch.dataset['slot'] = s; }
-      if (ch.hidden || isElementInert(ch)) continue;
       const slot = ch.dataset['slot'];
       if (slot === 'float') {
         const a = (ch.getAttribute('anchor') ?? ch.dataset['anchor'] ?? '').trim(), p = ch.getAttribute('pin');
@@ -103,20 +103,19 @@ export class ImpShell extends HTMLElement {
         else bE = Math.max(bE, Math.ceil(rtl ? loc.right : sr.width - loc.left));
       }
     }
-    setV('--_shell-top', `${bT}px`); setV('--_shell-bottom', `${bB}px`); setV('--_shell-start', `${bS}px`); setV('--_shell-end', `${bE}px`);
-    for (const { el, anchor } of floats) {
-      if (!isElementVisible(el)) continue; const cr = el.getBoundingClientRect();
-      if (cr.width > 0 && cr.height > 0) chrome.push({ slot: 'float', anchor, rect: toLocal(cr) });
+    const hasBot = chrome.some((c) => c.slot === 'bottombar'), me = hasBot ? this._mainEl() : null, mainOver = Boolean(hasBot && me && isElementVisible(me) && me.getBoundingClientRect().bottom > sr.bottom - bB + 1);
+    const writeBounds = (): void => { setV('--_shell-top', `${bT}px`); setV('--_shell-bottom', `${bB}px`); setV('--_shell-start', `${bS}px`); setV('--_shell-end', `${bE}px`); };
+    if (floats.length) {
+      if (px(st.getPropertyValue('--_shell-top')) !== bT || px(st.getPropertyValue('--_shell-bottom')) !== bB || px(st.getPropertyValue('--_shell-start')) !== bS || px(st.getPropertyValue('--_shell-end')) !== bE) writeBounds();
+      for (const { el, anchor } of floats) { if (!isElementVisible(el)) continue; const cr = el.getBoundingClientRect(); if (cr.width > 0 && cr.height > 0) chrome.push({ slot: 'float', anchor, rect: toLocal(cr) }); }
     }
     const { insets: raw } = computeSafeWorkRect({ width: sr.width, height: sr.height }, { chrome, safeArea, keyboardPx, rtl });
     const insets: ReservedInsets = { top: Math.ceil(raw.top), bottom: Math.ceil(raw.bottom), start: Math.ceil(raw.start), end: Math.ceil(raw.end) };
     const next = mkRect(sr.left + (rtl ? insets.end : insets.start), sr.top + insets.top, sr.width - insets.start - insets.end, sr.height - insets.top - insets.bottom);
-    for (const k of ['top', 'bottom', 'start', 'end'] as const) setV(`--imp-reserve-${k}`, `${insets[k]}px`);
-    const hasBot = chrome.some((c) => c.slot === 'bottombar'), me = hasBot ? this._mainEl() : null, drwB = Math.max(0, insets.bottom - (hasBot ? bB : keyboardPx)), mainB = `${hasBot && me && isElementVisible(me) && me.getBoundingClientRect().bottom > sr.bottom - bB + 1 ? Math.max(0, insets.bottom - keyboardPx) : drwB}px`, prevMainB = this.style.getPropertyValue('--_shell-main-reserve-bottom');
-    setV('--_shell-drawer-reserve-bottom', `${drwB}px`); setV('--_shell-main-reserve-bottom', mainB);
-    if (!this.hasAttribute('data-safe-work-rect')) this.setAttribute('data-safe-work-rect', '');
-    const tier = resolveViewportTier(sr.width || win.innerWidth);
-    if (this.dataset['tier'] !== tier) this.dataset['tier'] = tier; this._tier.value = tier;
+    const drwB = Math.max(0, insets.bottom - (hasBot ? bB : keyboardPx)), mainB = `${mainOver ? Math.max(0, insets.bottom - keyboardPx) : drwB}px`, prevMainB = st.getPropertyValue('--_shell-main-reserve-bottom');
+    if (!kbDirty) writeKb(); writeBounds(); for (const k of ['top', 'bottom', 'start', 'end'] as const) setV(`--imp-reserve-${k}`, `${insets[k]}px`);
+    setV('--_shell-drawer-reserve-bottom', `${drwB}px`); setV('--_shell-main-reserve-bottom', mainB); if (!this.hasAttribute('data-safe-work-rect')) this.setAttribute('data-safe-work-rect', '');
+    const tier = resolveViewportTier(sr.width || win.innerWidth); if (this.dataset['tier'] !== tier) this.dataset['tier'] = tier; this._kbOpen.value = kbOn; this._tier.value = tier;
     const prev = this._safeRect.peek(); this._insets.value = insets; this._safeRect.value = next;
     if (!sameRect(prev, next) || (prevMainB !== '' && mainB !== prevMainB)) { this._drivable?.bumpEpoch(); this.dispatchEvent(new CustomEvent('imp-safe-rect-change', { bubbles: true, composed: true, detail: { rect: next, insets, keyboardOpen: kbOn } })); }
     return next;
@@ -139,9 +138,7 @@ export class ImpShell extends HTMLElement {
       if (ae?.closest?.('[aria-modal="true"], dialog:modal') || (ae?.closest?.('imp-shell') && ae.closest('imp-shell') !== this)) return;
       if (this.cycleRegion(ev.shiftKey ? -1 : 1)) ev.preventDefault();
     }, { signal: ac.signal });
-    const sched = (): void => {
-      if (this._raf === null && typeof requestAnimationFrame === 'function') this._raf = requestAnimationFrame(() => { this._raf = null; this.measure(); });
-    };
+    const sched = (): void => { if (typeof requestAnimationFrame === 'function') this.scheduleMeasure(); };
     win?.addEventListener('resize', () => this.measure(), { passive: true, signal: ac.signal });
     win?.addEventListener('orientationchange', () => this.measure(), { passive: true, signal: ac.signal });
     if (win) this._bindVv(win);
@@ -163,7 +160,7 @@ export class ImpShell extends HTMLElement {
           run: (a) => Boolean(this.cycleRegion(a['reverse'] ? -1 : 1)) },
       ],
     }, { signal: ac.signal });
-    this.measure();
+    this._syncRails(); if (win && win.innerWidth > 0) { const t = resolveViewportTier(win.innerWidth); if (this.dataset['tier'] !== t) this.dataset['tier'] = t; this._tier.value = t; } this.scheduleMeasure();
   }
 
   disconnectedCallback(): void {
@@ -193,7 +190,10 @@ export class ImpShell extends HTMLElement {
   }
   private _syncRails(): void {
     let s = false, e = false;
-    for (const c of Array.from(this.children)) if (c instanceof HTMLElement && !c.dataset['part'] && !c.hidden && (c.dataset['slot'] || c.getAttribute('slot')) === 'rail') { if (c.dataset['side'] === 'end') e = true; else s = true; }
+    for (const c of Array.from(this.children)) if (c instanceof HTMLElement && !c.dataset['part']) {
+      if (!c.dataset['slot']) { const sl = c.getAttribute('slot'); if (sl && (SHELL_SLOTS as readonly string[]).includes(sl)) c.dataset['slot'] = sl; }
+      if (!c.hidden && c.dataset['slot'] === 'rail') { if (c.dataset['side'] === 'end') e = true; else s = true; }
+    }
     this.toggleAttribute('data-has-rail-start', s); this.toggleAttribute('data-has-rail-end', e);
   }
   private _syncRo(): void {

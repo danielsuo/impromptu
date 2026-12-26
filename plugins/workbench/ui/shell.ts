@@ -115,7 +115,7 @@ import {
   setUserPrefs,
 } from '@imp/theme';
 import { defineBadge } from '@imp/components/badge';
-import { defineButton } from '@imp/components/button';
+import { type ImpButton, defineButton } from '@imp/components/button';
 import { type ImpConfirmGate, defineConfirmGate } from '@imp/components/confirm_gate';
 import type { FeedScrollState } from '@imp/components/feed';
 import { type FrameChordEventDetail, type FrameHostBridge, type ImpFrame } from '@imp/components/frame';
@@ -335,6 +335,7 @@ import {
   UNAVAILABLE_OFFLINE,
   type CachedBlobMeta,
   type OfflineCache,
+  type OfflineCacheOptions,
   computePrincipalHash,
   createOfflineCache,
   createWorkbenchIdbStateStorage,
@@ -342,6 +343,7 @@ import {
   feedChannelPageKey,
   feedThreadPageKey,
   isFirstInstanceDb,
+  isMobileBlobEnvironment,
   makeOfflineOneWayError,
   normalizeInstanceId,
   parseRetryAfterMs,
@@ -350,6 +352,7 @@ import {
   SAFE_INLINE_IMAGE_MIMES,
   redactSettingsForCache,
   registerInstanceDb,
+  resolveMobileOfflineCacheOptions,
   snapPageKey,
   wbStorageKey,
   writeBootSession,
@@ -376,6 +379,13 @@ import {
   type WorkbenchViewSnapshotInput,
   type WorkbenchViewTransition,
   type WorkbenchViewportStamp,
+  MAX_WARM_FROZEN_VIEWS,
+  MAX_WARM_FROZEN_VIEWS_MOBILE,
+  WARM_FROZEN_HEAP_LIMIT_BYTES,
+  WARM_FROZEN_HEAP_LIMIT_MOBILE_BYTES,
+  WARM_FROZEN_IDLE_TTL_MS,
+  WARM_FROZEN_NODE_LIMIT,
+  WARM_FROZEN_NODE_LIMIT_MOBILE,
   buildWorkbenchPageRegistry,
   compactWorkbenchNavLayout,
   createWorkbenchViewLifecycle,
@@ -1365,7 +1375,7 @@ export interface WorkbenchBackend {
     readonly attachments: readonly OmniboxAttachment[];
     readonly channel?: string;
     readonly sourceView?: string;
-  }): Promise<CommitReplyOutcome>;
+  }, signal?: AbortSignal): Promise<CommitReplyOutcome>;
   uploadBlob(file: File, signal?: AbortSignal): Promise<OmniboxAttachment>;
   fetchRecentAttachments?(opts?: {
     readonly limit?: number;
@@ -1389,7 +1399,7 @@ export interface WorkbenchBackend {
     file: File,
     signal?: AbortSignal,
   ): Promise<OmniboxAttachment>;
-  submitFeedback(req: FeedbackSubmitRequest): Promise<FeedbackSubmitOutcome>;
+  submitFeedback(req: FeedbackSubmitRequest, signal?: AbortSignal): Promise<FeedbackSubmitOutcome>;
   fetchBootstrap(opts?: { readonly includeMessages?: boolean; readonly viewerUserName?: string }): Promise<{
     readonly uiVersion?: string;
     readonly lastSeq?: number;
@@ -1457,6 +1467,7 @@ export interface MountWorkbenchOptions {
   readonly initialPages?: readonly WorkbenchPageInput[];
   readonly initialPlugins?: readonly WorkbenchPluginContribution[];
   readonly initialMentions?: readonly MentionCandidate[];
+  readonly attemptTimeoutMs?: number;
 }
 
 export interface WorkbenchInspectSnapshot {
@@ -6910,6 +6921,7 @@ export function createHttpWorkbenchBackend(
     pending: string,
     fail: (s: number) => string,
     onOk: (obj: Record<string, unknown>, meta: { seq?: number; deduped?: boolean }) => T,
+    sig?: AbortSignal,
     seqOf: (obj: Record<string, unknown>) => unknown = (o) => o['seq'],
   ) => {
     try {
@@ -6917,6 +6929,7 @@ export function createHttpWorkbenchBackend(
         method: 'POST',
         headers: { 'content-type': JSON_CT, 'idempotency-key': opId },
         body: JSON.stringify(body),
+        ...(sig ? { signal: sig } : {}),
       });
       const obj = await readObj(res);
       const retryAfterMs = parseRetryAfterMs(res.headers.get('retry-after'));
@@ -7016,7 +7029,7 @@ export function createHttpWorkbenchBackend(
 
   return {
     settings,
-    async commitReply(input): Promise<CommitReplyOutcome> {
+    async commitReply(input, sig): Promise<CommitReplyOutcome> {
       let sourceView: string | undefined;
       try {
         sourceView = parseOptionalSourceView(input.sourceView);
@@ -7062,6 +7075,7 @@ export function createHttpWorkbenchBackend(
           const msgObj = isRecord(obj['message']) ? obj['message'] : {};
           return { ok: true as const, messageId: typeof msgObj['id'] === 'string' ? msgObj['id'] : input.clientOpId, ...meta };
         },
+        sig,
         (obj) => (typeof obj['seq'] === 'number' ? obj['seq'] : (isRecord(obj['event']) ? obj['event']['seq'] : undefined)),
       );
     },
@@ -7087,7 +7101,7 @@ export function createHttpWorkbenchBackend(
     listAttachmentSourceItems: async (s, q) => (await loadOmniboxModule()).listAttachmentSourceItemsHttp(fetchImpl, s, q),
     attachSourceItem: async (s, id, sig) => (await loadOmniboxModule()).attachSourceItemHttp(fetchImpl, s, id, sig),
     uploadSourceAttachment: async (s, f, sig) => (await loadOmniboxModule()).uploadSourceAttachmentHttp(fetchImpl, s, f, sig),
-    submitFeedback: (req: FeedbackSubmitRequest): Promise<FeedbackSubmitOutcome> =>
+    submitFeedback: (req: FeedbackSubmitRequest, sig?: AbortSignal): Promise<FeedbackSubmitOutcome> =>
       postIdem(
         '/api/feedback',
         req.clientOpId,
@@ -7104,6 +7118,7 @@ export function createHttpWorkbenchBackend(
           const taskId = typeof obj['task_id'] === 'string' ? obj['task_id'] : undefined;
           return { ok: true as const, id: typeof obj['id'] === 'string' ? obj['id'] : 'saved', ...(taskId ? { taskId } : {}), ...meta };
         },
+        sig,
       ),
     async fetchBootstrap(bootOpts) {
       const includeMessages = bootOpts?.includeMessages !== false;
@@ -7292,9 +7307,12 @@ function readInsetKbPx(doc: Document, win: Window | null, el: HTMLElement): numb
   const inlineMax = Math.max(Number.isFinite(elInline) ? elInline : 0, Number.isFinite(rootInline) ? rootInline : 0);
   if (inlineMax > 0) return inlineMax;
   if (win) {
-    const computedVal = win.getComputedStyle(el).getPropertyValue('--imp-inset-kb').trim();
-    const parsed = Number.parseFloat(computedVal);
-    if (Number.isFinite(parsed) && parsed > 0) return parsed;
+    // `--imp-inset-kb` defaults to `0px` in tokens.css and is written inline by `<imp-shell>` /
+    // host adapters; only fall back to getComputedStyle when `data-kb-open` is set without inline px.
+    if (el.hasAttribute('data-kb-open') && !Number.isFinite(elInline)) {
+      const parsed = Number.parseFloat(win.getComputedStyle(el).getPropertyValue('--imp-inset-kb').trim());
+      if (Number.isFinite(parsed) && parsed > 0) return parsed;
+    }
     const vv = win.visualViewport;
     if (vv && win.innerWidth < MOBILE_BREAKPOINT_PX && Math.abs((vv.scale || 1) - 1) < 0.05) {
       const delta = Math.round(win.innerHeight - vv.height);
@@ -7469,6 +7487,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       ? createPlatformAdapter({ window: win, document: doc })
       : getPlatformAdapter());
   const isNativeHost = platformAdapter.kind !== 'web';
+  const isMobileEnv = isNativeHost || isMobileBlobEnvironment({ window: win });
   const hasNativeAuth = isNativeHost && platformAdapter.capabilities.has(AUTH_SESSION_CAPABILITY);
   const hasShellWarm = platformAdapter.capabilities.has(SHELL_WARM_CAPABILITY);
   const hasSwitcher = platformAdapter.capabilities.has(SWITCHER_CAPABILITY);
@@ -8337,6 +8356,11 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
   );
   let promotePluginForView: ((viewId: string) => void) | null = null;
   let ensurePluginLoadedRef: ((pluginName: string) => Promise<boolean>) | null = null;
+  let retryPluginByNameRef: ((pluginName: string) => Promise<boolean>) | null = null;
+  const retryActiveFailedPlugin = (): void => {
+    const pg = pageRegistry.peek().byId.get(params.peek().view);
+    if (pg && pg.plugin !== 'workbench' && failedPluginNames.peek().includes(pg.plugin)) void retryPluginByNameRef?.(pg.plugin);
+  };
   let ensureComposerRef: (() => Promise<boolean>) | null = null;
   let ensureOmniboxPluginsRef: (() => Promise<boolean>) | null = null;
   let lazyComposerPromoted = false;
@@ -8503,7 +8527,13 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     if (ac.signal.aborted || signedOut) return;
     try { doc.dispatchEvent(new CustomEvent('imp-domain-rev', { detail: ev })); } catch { /* ignore */ }
   };
-  const viewLifecycle = createWorkbenchViewLifecycle();
+  const viewLifecycle = createWorkbenchViewLifecycle({
+    maxWarm: isMobileEnv || Boolean(win && win.innerWidth > 0 && win.innerWidth < MOBILE_BREAKPOINT_PX)
+      ? MAX_WARM_FROZEN_VIEWS_MOBILE
+      : MAX_WARM_FROZEN_VIEWS,
+    pinned: ['chat'],
+  });
+  let trimWarmViewsRef: ((force?: boolean) => void) | null = null;
   const paneToPage = new Map<string, string>();
   const pageToPanes = new Map<string, Set<string>>();
   const pausedFx = new Map<string, Map<string | RunnableEffect, RunnableEffect>>();
@@ -9647,6 +9677,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       client: transportClient,
       instanceId,
       signal: ac.signal,
+      ...(options.attemptTimeoutMs !== undefined ? { attemptTimeoutMs: options.attemptTimeoutMs } : {}),
       ...(workerUrl && !isMobileWebView ? { workerUrl } : { useSharedWorker: false }),
       onAuthRequired,
       onUiVersion: (ver) => {
@@ -10579,8 +10610,11 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     },
     onMemoryWarning: (): void => {
       releaseWarmAttachmentPreviewsRef?.();
+      trimWarmViewsRef?.(true);
     },
   };
+  const mkOfflineCache = (opts: OfflineCacheOptions): OfflineCache =>
+    createOfflineCache(isMobileEnv ? resolveMobileOfflineCacheOptions(opts) : opts);
   const stateStorage: StateStorage | null = (() => {
     if (!liveSync || !win) {
       idbStorage = createIdbStorage({
@@ -10590,7 +10624,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
         indexedDB: null,
         signal: ac.signal,
       });
-      offlineCache = createOfflineCache({
+      offlineCache = mkOfflineCache({
         idb: idbStorage,
         client,
         isOnline: () => !isClientOffline(),
@@ -10622,7 +10656,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       });
       const firstDb = isFirstInstanceDb(safeLocalStorage, instanceId, idbStorage.dbName);
       registerInstanceDb(safeLocalStorage, instanceId, idbStorage.dbName);
-      offlineCache = createOfflineCache({
+      offlineCache = mkOfflineCache({
         idb: idbStorage,
         client,
         isOnline: () => !isClientOffline(),
@@ -10703,7 +10737,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     } catch {
       const memIdb = createIdbStorage({ instanceId, principalHash, storeId, indexedDB: null, signal: ac.signal });
       idbStorage = memIdb;
-      offlineCache = createOfflineCache({
+      offlineCache = mkOfflineCache({
         idb: memIdb,
         client,
         isOnline: () => !isClientOffline(),
@@ -10818,6 +10852,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     transport: syncTransport,
     queue: frameQueue,
     ...(stateStorage ? { storage: stateStorage, checkpointDebounceMs: 1_500 } : {}),
+    ...(options.attemptTimeoutMs !== undefined ? { attemptTimeoutMs: options.attemptTimeoutMs } : {}),
     locks: leaderLock,
     channelFactory: liveSync
       ? (name) => {
@@ -12589,7 +12624,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
   state.registerActionExecutor(
     ACTION_BLOB_UPLOAD,
     async (entry, ctx) => (await loadOmniboxModule()).createBlobUploadExecutor({
-      uploadBlob: (file) => backend.uploadBlob(file),
+      uploadBlob: (file, sig) => backend.uploadBlob(file, sig),
       getLastSeq: () => state.sync.peek().lastSeq,
     })(entry, ctx),
     ac.signal,
@@ -12598,7 +12633,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     ACTION_REPLY_SEND,
     async (entry, ctx) => (await loadOmniboxModule()).createReplySendExecutor({
       getLastSeq: () => state.sync.peek().lastSeq,
-      commit: async (rec) =>
+      commit: async (rec, sig) =>
         backend.commitReply({
           clientOpId: rec.clientOpId,
           target: rec.target,
@@ -12607,7 +12642,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
           attachments: rec.attachments,
           ...(rec.channel !== undefined ? { channel: rec.channel } : {}),
           ...(rec.sourceView !== undefined ? { sourceView: rec.sourceView } : {}),
-        }),
+        }, sig),
       onFailed: (rec) => {
         if (ac.signal.aborted) return;
         const restoreAndDismiss = (): void => {
@@ -12668,7 +12703,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       if (shell.dataset['stylesPending']) {
         delete shell.dataset['stylesPending'];
         shell.style.removeProperty('visibility');
-        shell.measure();
+        shell.scheduleMeasure();
       }
     };
     cssBootHoldTimer = setTimeout(releaseCssBootHold, STYLESHEET_BOOT_HOLD_MS);
@@ -13235,7 +13270,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
         };
       },
       getRecentErrors: () => recentErrors,
-      submit: (req) => backend.submitFeedback(req),
+      submit: (req, sig) => backend.submitFeedback(req, sig),
       state,
       offlineCache: activeOfflineCache,
       openSettings: () => navigateView(SETTINGS_PAGE_ID, { q: 'feedback' }),
@@ -13276,7 +13311,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
   state.registerActionExecutor(ACTION_FEEDBACK_SUBMIT, async (entry, ctx) => {
     const mod = await loadFeedbackModule();
     lazyFeedbackExec ??= mod.createFeedbackSubmitExecutor({
-      submit: (payload) => backend.submitFeedback(payload),
+      submit: (payload, sig) => backend.submitFeedback(payload, sig),
       getLastSeq: () => state.sync.peek().lastSeq,
       onCommitted: (_clientOpId, outcome) => {
         if (ac.signal.aborted) return;
@@ -14067,7 +14102,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
   const makeNavController = (
     owner: string | null,
     defaultSig?: AbortSignal,
-    trackCleanup?: (off: () => void) => void,
+    trackCleanup?: (off: () => void, sig?: AbortSignal) => () => void,
   ): WorkbenchNavController => Object.freeze<WorkbenchNavController>({
     layout: navLayouts.layout,
     pinned: navPinnedIds,
@@ -14091,8 +14126,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     },
     onPin: (fn, sig) => {
       const off = registerNavPinHandler(owner, fn, sig ?? defaultSig);
-      trackCleanup?.(off);
-      return off;
+      return trackCleanup ? trackCleanup(off, sig) : off;
     },
   });
   const navController = makeNavController(null);
@@ -14298,6 +14332,9 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     return null;
   };
   const scheduleNavIntentDwell = (target: string, source: PrefetchIntentSource = 'hover'): void => {
+    if (target && liveSync && !signedOut && !ac.signal.aborted && !authRequiredSig.peek()) {
+      void offlineCache?.prewarmL1?.({ signal: ac.signal }).catch(() => 0);
+    }
     const sp = buildNavIntent(target);
     if (!sp) { clearNavDwell(); return; }
     if (source !== 'pointerdown' && navDwellKey === sp[0]) return;
@@ -14488,10 +14525,10 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     signal: ac.signal,
     railRoot: railPane,
     onModeChange: () => {
-      shell.measure();
+      shell.scheduleMeasure();
     },
     onExpandedChange: () => {
-      shell.measure();
+      shell.scheduleMeasure();
     },
     ...(liveSync && safeLocalStorage && !badgeCacheDisabled
       ? {
@@ -14960,7 +14997,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     wrapSettingsAwareProvider(pageSearch.tagProvider),
     ...extraProviders.peek(),
   ]);
-  shell.measure();
+  shell.scheduleMeasure();
 
   registerPageSearchHost(shell, (req) => {
     const pg = pageRegistry.peek().byId.get(view.peek());
@@ -16091,6 +16128,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       state.retryNow();
       triggerStylesheetRecovery(true);
       if (bootstrapFailed) void hydrateBootstrap();
+      retryActiveFailedPlugin();
     }, { signal: ac.signal });
     // `<link>` resource load errors do not bubble; capture them so failed stylesheets are recorded
     // and recovered (and native iOS shell warming is notified when active).
@@ -16158,6 +16196,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     kind: 'empty' | 'offline' | 'error',
     title: string,
     description: string,
+    action?: { readonly label: string; readonly ariaLabel?: string; readonly onActivate: () => void | Promise<unknown> },
   ): void => {
     const wrap = doc.createElement('div');
     wrap.className = 'imp-wb-placeholder';
@@ -16165,8 +16204,49 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     sc.kind = kind;
     sc.title = title;
     sc.description = description;
+    if (action) {
+      const btn = doc.createElement('imp-button') as ImpButton;
+      btn.variant = 'primary';
+      btn.size = 'sm';
+      btn.dataset['slot'] = 'actions';
+      btn.dataset['action'] = 'retry-plugin';
+      btn.setAttribute('aria-label', action.ariaLabel ?? action.label);
+      btn.textContent = action.label;
+      btn.addEventListener('imp-action', () => {
+        if (btn.loading) return;
+        btn.loading = true;
+        void Promise.resolve(action.onActivate()).finally(() => {
+          if (btn.isConnected) btn.loading = false;
+        });
+      });
+      sc.append(btn);
+    }
     wrap.append(sc);
     host.replaceChildren(wrap);
+  };
+
+  const mountPageSlotFallback = (
+    pg: WorkbenchPageDescriptor,
+    title: string,
+    host: HTMLElement,
+    pluginFailed: boolean,
+    offline: boolean,
+  ): void => {
+    if (pluginFailed && pg.plugin !== 'workbench') {
+      mountPageStateCard(
+        host,
+        offline ? 'offline' : 'error',
+        offline ? `${title} unavailable offline` : `Unable to load ${title}`,
+        offline ? 'Reconnect and retry.' : 'Plugin module failed to load. Retry to load in place.',
+        {
+          label: 'Retry',
+          ariaLabel: `Retry loading ${title}`,
+          onActivate: () => retryPluginByNameRef?.(pg.plugin),
+        },
+      );
+      return;
+    }
+    mountPageStateCard(host, 'empty', title, `No ${title} widget registered yet.`);
   };
 
   interface SlotMountState {
@@ -17459,10 +17539,21 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       platform: platformAdapter,
       warmer: iosWarmer,
       rootStyle: doc.documentElement?.style ?? null,
+      rootElement: doc.documentElement ?? null,
       onInsetsApplied: () => {
-        shell.measure();
+        shell.scheduleMeasure();
         refreshViewport();
       },
+      prefetch,
+      touchTarget: doc,
+      resolveTouchIntent: (ev) => {
+        const tgt = ev.target ?? null, b = findNavBtn(tgt);
+        const t = b ? navBtnTarget(b) : resolveOmniboxGoOptionTarget(omniOpt(tgt));
+        const sp = t && isNavPrefetchAllowed() ? buildNavIntent(t) : null;
+        return sp ? { key: sp[0], loader: sp[1], ...(sp[2] ? { opts: { domain: sp[2] } } : {}) } : null;
+      },
+      ...(win?.matchMedia ? { matchMedia: win.matchMedia.bind(win) } : {}),
+      ...(offlineCache ? { offlineCache } : {}),
       getQueuedCount: () => readQueuedCount(false),
       isOnline: () => (win?.navigator ? win.navigator.onLine !== false : true),
       ...(nativeRefreshSession ? { refreshSession: nativeRefreshSession } : {}),
@@ -17610,6 +17701,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       if (online) {
         state.retryNow();
         if (bootstrapFailed) void hydrateBootstrap();
+        retryActiveFailedPlugin();
       }
     }),
     persistSetting: (path, value, pOpts) => persistSettingIfAvailable(path, value, pOpts?.reset === true),
@@ -18240,6 +18332,24 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     }
     emitLc(id, 'hibernated', dirty);
   };
+  const trimWarmViews = (force = false): void => {
+    if (ac.signal.aborted) return;
+    const mob = isMobileEnv || viewportWidth.peek() < MOBILE_BREAKPOINT_PX;
+    const perf = win?.performance as { memory?: { usedJSHeapSize?: number } } | undefined;
+    const heap = typeof perf?.memory?.usedJSHeapSize === 'number' ? perf.memory.usedJSHeapSize : null;
+    const r = viewLifecycle.evictWarm(force ? { maxWarm: 0 } : {
+      maxWarm: mob ? MAX_WARM_FROZEN_VIEWS_MOBILE : MAX_WARM_FROZEN_VIEWS,
+      maxIdleMs: WARM_FROZEN_IDLE_TTL_MS,
+      maxNodes: mob ? WARM_FROZEN_NODE_LIMIT_MOBILE : WARM_FROZEN_NODE_LIMIT,
+      countNodes: (id) => viewTargets(id)?.c.getElementsByTagName('*').length ?? 0,
+      heapBytes: heap,
+      maxHeapBytes: mob ? WARM_FROZEN_HEAP_LIMIT_MOBILE_BYTES : WARM_FROZEN_HEAP_LIMIT_BYTES,
+    });
+    if (!r.evict.length) return;
+    const vp = readViewportStamp(viewportWidth.peek());
+    for (const id of r.evict) hibernateView(id, r.evictedDirty.has(id), vp);
+  };
+  trimWarmViewsRef = trimWarmViews;
   const resumeWarmView = (id: string, tr: WorkbenchViewTransition): void => {
     frozenSnapshots.delete(id);
     const as = pausedAnims.get(id);
@@ -18326,6 +18436,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     const pluginsDone = pluginsSettled.value;
     const activeBootDone = activePluginsSettled.value;
     const settledPlugins = settledPluginNames.value;
+    const failedPlugins = failedPluginNames.value;
     const offline = settingsOffline.value;
     const hs = headlessStage.value;
     const hsBootDone = headlessBootSettled.value;
@@ -18455,10 +18566,12 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       for (const entry of pageDom.values()) {
         const pg = entry.page;
         const isActive = !hsActive && p.view === pg.id;
+        const pluginFailed = pg.plugin !== 'workbench' && failedPlugins.includes(pg.plugin);
         const pluginDone =
           (options.loadPlugins === false && pluginsDone)
           || pg.plugin === 'workbench'
           || settledPlugins.has(pg.plugin);
+        const slotFallbackKey = pluginFailed ? (offline ? 'plugin-offline' : 'plugin-error') : 'default';
         if (isActive && pg.mode === 'module' && pg.plugin !== 'workbench' && !pluginDone) {
           promotePluginForView?.(pg.id);
         }
@@ -18705,8 +18818,8 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
               if (primWid) {
                 if (reg[primWid] !== undefined || pluginDone) {
                   ensureSlotMounted(primWid, entry.primarySlot, (h) => {
-                    mountPageStateCard(h, 'empty', pg.title, `No ${pg.title} widget registered yet.`);
-                  }, 'default', pg.id);
+                    mountPageSlotFallback(pg, pg.title, h, pluginFailed, offline);
+                  }, slotFallbackKey, pg.id);
                 } else if (mountedSlots.has(primWid)) {
                   unmountSlot(primWid);
                   entry.primarySlot.replaceChildren();
@@ -18719,8 +18832,8 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
                   if (reg[detWid] !== undefined || pluginDone) {
                     const detTitle = pg.detailTitle || pg.title;
                     ensureSlotMounted(detWid, detailSlot, (h) => {
-                      mountPageStateCard(h, 'empty', detTitle, `No ${detTitle} widget registered yet.`);
-                    }, 'default', pg.id);
+                      mountPageSlotFallback(pg, detTitle, h, pluginFailed, offline);
+                    }, slotFallbackKey, pg.id);
                   } else if (mountedDet) {
                     unmountSlot(detWid);
                     detailSlot.replaceChildren();
@@ -18766,8 +18879,8 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
             } else if (pg.widget) {
               if (reg[pg.widget] !== undefined || pluginDone) {
                 ensureSlotMounted(pg.widget, entry.primarySlot, (h) => {
-                  mountPageStateCard(h, 'empty', pg.title, `No ${pg.title} widget registered yet.`);
-                }, 'default', pg.id);
+                  mountPageSlotFallback(pg, pg.title, h, pluginFailed, offline);
+                }, slotFallbackKey, pg.id);
               } else if (mountedSlots.has(pg.widget)) {
                 unmountSlot(pg.widget);
                 entry.primarySlot.replaceChildren();
@@ -19065,6 +19178,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       if (lcTransition) {
         if (lcTransition.freeze) emitLc(lcTransition.freeze, 'warm-frozen', viewLifecycle.isDirty(lcTransition.freeze));
         for (const evId of lcTransition.evict) hibernateView(evId, lcTransition.evictedDirty.has(evId), curVp);
+        if (lcTransition.freeze) frameQueue.schedule('P2', () => trimWarmViews(false), { key: 'wb:warm-trim', signal: ac.signal });
         if (lcTransition.fromState === 'warm-frozen') resumeWarmView(lcTransition.active, lcTransition);
         else if (lcTransition.fromState === 'hibernated') {
           if (lcTransition.snapshot) restoreViewSnapshot(lcTransition.active, lcTransition.snapshot);
@@ -19141,6 +19255,42 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
   // Defer compact `/api/settings?view=values` to post-paint P2 idle on non-settings routes;
   // booting/opening/searching `settings` promotes `ensureSettingsHydrated()` (fetching `?view=schema`
   // on demand) immediately via single-flight `settingsInflight`.
+  if (liveSync && offlineCache) {
+    let l1Prewarmed = false;
+    let cancelL1Prewarm: (() => void) | null = null;
+    const queueL1Prewarm = (): void => {
+      if (l1Prewarmed || signedOut || ac.signal.aborted) return;
+      l1Prewarmed = true;
+      cancelL1Prewarm = scheduleP2Idle(() => {
+        cancelL1Prewarm = null;
+        if (!signedOut && !ac.signal.aborted && !authRequiredSig.peek()) {
+          void offlineCache?.prewarmL1?.({ signal: ac.signal }).catch(() => 0);
+        }
+      }, 48, 800);
+    };
+    if (activePluginsSettled.peek()) {
+      queueL1Prewarm();
+    } else {
+      let stopPrewarm: (() => void) | null = null;
+      const cancelWait = (): void => {
+        const fn = stopPrewarm;
+        stopPrewarm = null;
+        fn?.();
+        cancelL1Prewarm?.();
+        cancelL1Prewarm = null;
+      };
+      ac.signal.addEventListener('abort', cancelWait, { once: true });
+      stopPrewarm = effect(() => {
+        if (!activePluginsSettled.value) return;
+        untrack(() => {
+          const fn = stopPrewarm;
+          stopPrewarm = null;
+          if (fn) queueMicrotask(fn);
+          queueL1Prewarm();
+        });
+      });
+    }
+  }
   if (!settingsHydrateRequested && !settingsValuesRequested) {
     const bootOnSettings = params.peek().view === SETTINGS_PAGE_ID
       && (headlessBootSettled.peek() || !headlessStageEligible())
@@ -19186,7 +19336,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
   if (options.loadPlugins !== false && !explicitSettingsBoot) {
     let settingsIdleWarmed = false;
     effect(() => {
-      const settled = activePluginsSettled.value;
+      const settled = activePluginsSettled.value && bootFetchDone.value;
       const off = settingsOffline.value;
       untrack(() => {
         if (!settled || off || signedOut || ac.signal.aborted || settingsIdleWarmed) {
@@ -19206,7 +19356,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
             settingsIdleWarmed = true;
             void warmSettingsChunkOnce().catch(() => undefined);
           }, 120, 2_000);
-        }, 200);
+        }, 5_000);
         cancelSettingsIdleWarm = () => {
           if (delayTimer !== null) { clearTimeout(delayTimer); delayTimer = null; }
           stopIdle?.();
@@ -19301,7 +19451,17 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
   const bootQ = (tags: string[], limit?: number) =>
     state.query({ kind: 'nodes', tags, ...(limit ? { limit } : {}) }, { signal: ac.signal });
   if (liveSync) {
-    const mQ = bootQ(['actor', 'agent']);
+    // Shares the exact query key & projection with swarm actor queries so boot issues one read;
+    // keeps scalar spec fields (role/model/keep_alive/target/host/cwd) and omits bulky payloads.
+    const mQ = state.query({
+      kind: 'nodes',
+      anyTags: ['actor', 'agent'],
+      limit: 200,
+      omitBody: [
+        'spec.allowed_peers', 'spec.description', 'spec.env', 'spec.meta',
+        'spec.prompt', 'spec.skills', 'spec.system_prompt', 'spec.tools',
+      ],
+    }, { signal: ac.signal });
     ac.signal.addEventListener('abort', effect(() => {
       const q = mQ.value;
       if (ac.signal.aborted) return;
@@ -19310,7 +19470,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       agentMentionNodeIds.clear();
       const raw: MentionCandidate[] = [];
       for (const n of q.items) {
-        const p = n.deleted ? null : parseAgentMention(n);
+        const p = n.deleted || !n.tags.includes('actor') || !n.tags.includes('agent') ? null : parseAgentMention(n);
         if (p) { agentMentionNodeIds.set(n.id, p.id); raw.push(p); }
       }
       const next = withRoleMentions(raw);
@@ -19385,7 +19545,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       lastHost = slotHost;
       let mounted: MountedWidget | null = null;
       const paneId = `slot:${kind}`;
-      void v2Widgets.mount({
+      const startMount = (): Promise<void> => v2Widgets.mount({
         kind,
         paneId,
         root: slotHost,
@@ -19406,7 +19566,22 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
         }
       }).catch((err: unknown) => {
         pushError(`widget ${kind}: ${errStr(err)}`);
+        if (ctx.signal.aborted || !slotHost.isConnected) return;
+        const ownerPg = pageRegistry.peek().byWidgetKind.get(kind);
+        const label = ownerPg ? (ownerPg.detailWidget === kind ? (ownerPg.detailTitle || ownerPg.title) : ownerPg.title) : kind;
+        mountPageStateCard(
+          slotHost,
+          'error',
+          `Unable to render ${label}`,
+          'This view failed to render. Retry to remount in place.',
+          {
+            label: 'Retry',
+            ariaLabel: `Retry rendering ${label}`,
+            onActivate: () => startMount(),
+          },
+        );
       });
+      void startMount();
       return () => {
         if (lastHost === slotHost) lastHost = null;
         activeWidgetHandles.delete(paneId);
@@ -19796,6 +19971,8 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     const loadedPluginUrls = new Map<string, string>();
     const pluginInflight = new Map<string, Promise<boolean>>();
     const activePluginDisposers = new Map<string, AbortController>();
+    const pluginRefreshedOnFail = new Set<string>();
+    let pluginRetrySeq = 0;
     let cancelDeferredSiblings: (() => void) | null = null;
     let deferredBatchSeq = 0;
     let latestManifestOk = true;
@@ -19829,6 +20006,12 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       const o = t && t.plugin !== 'workbench' && t.mode === 'module' ? entries.find((e) => e.name === t.plugin) : undefined;
       return o && isEligibleFirstPartyModule(o, new Set(dis)) ? o.name : null;
     };
+    const setPluginFailed = (name: string, failed: boolean): void => {
+      const fp = failedPluginNames.peek();
+      const has = fp.includes(name);
+      if (failed === has) return;
+      failedPluginNames.value = failed ? [...fp, name] : fp.filter((x) => x !== name);
+    };
     const unloadDisabledPlugins = (names: Iterable<string>): void => {
       for (const n of names) {
         const pac = activePluginDisposers.get(n);
@@ -19836,6 +20019,8 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
         loadedPlugins.delete(n);
         loadedPluginUrls.delete(n);
         pluginInflight.delete(n);
+        pluginRefreshedOnFail.delete(n);
+        setPluginFailed(n, false);
         setSettled(n, false);
       }
     };
@@ -19864,6 +20049,8 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
         for (const name of settledPluginNames.peek()) {
           if (!loadedPlugins.has(name) && enabledByName.get(name)?.entryUrl !== prevByName.get(name)?.entryUrl) {
             setSettled(name, false);
+            pluginRefreshedOnFail.delete(name);
+            setPluginFailed(name, false);
           }
         }
         manifestEntries.value = Object.freeze([...manifest.enabled]);
@@ -19891,23 +20078,33 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       return rotatedLoaded;
     };
 
-    const registerLoadedPluginModule = (entry: EligibleFirstPartyEntry, mod: Record<string, unknown>): void => {
+    const registerLoadedPluginModule = (entry: EligibleFirstPartyEntry, mod: Record<string, unknown>): boolean => {
       const pac = new AbortController();
       const onRootAbort = (): void => pac.abort();
       ac.signal.addEventListener('abort', onRootAbort, { once: true });
       pac.signal.addEventListener('abort', () => ac.signal.removeEventListener('abort', onRootAbort), { once: true });
       activePluginDisposers.set(entry.name, pac);
-      const pluginCleanups: (() => void)[] = [];
+      const pluginCleanups = new Set<() => void>();
       pac.signal.addEventListener('abort', () => {
-        for (const fn of pluginCleanups.splice(0)) {
+        const fns = [...pluginCleanups];
+        pluginCleanups.clear();
+        for (const fn of fns) {
           try { fn(); } catch { /* ignore */ }
         }
       }, { once: true });
-      const track = (off: () => void): (() => void) => (pluginCleanups.push(off), off);
+      const track = (off: () => void, sig?: AbortSignal): (() => void) => {
+        let fn: (() => void) | null = off;
+        const drop = (): void => { pluginCleanups.delete(run); fn = null; };
+        const run = (): void => { const f = fn; if (!f) return; drop(); f(); };
+        if (sig?.aborted || pac.signal.aborted) { run(); return run; }
+        pluginCleanups.add(run);
+        if (sig && sig !== pac.signal) sig.addEventListener('abort', drop, { once: true, signal: pac.signal });
+        return run;
+      };
       const muteCmd = (c: CommandSpec): CommandSpec => ({ ...c, expose: { ...c.expose, omnibox: false } });
       try {
         const optedIn = entry.omnibox?.enabled === true;
-        const scopedNav = makeNavController(entry.name, pac.signal, (off) => pluginCleanups.push(off));
+        const scopedNav = makeNavController(entry.name, pac.signal, track);
         if (typeof mod['registerWidgets'] === 'function') {
           const before = new Set(v2Widgets.list().map((r) => r.manifest.kind));
           const scopedHost = Object.freeze({
@@ -19916,18 +20113,18 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
             nav: scopedNav,
             omniboxConfig: entry.omnibox ?? { enabled: false },
             registerCommand: (spec: CommandSpec, sig?: AbortSignal) =>
-              track(pluginHost.registerCommand(optedIn ? spec : muteCmd(spec), sig ?? pac.signal)),
+              track(pluginHost.registerCommand(optedIn ? spec : muteCmd(spec), sig ?? pac.signal), sig),
             registerOmniboxProvider: optedIn
               ? (prov: OmniboxProvider, sig?: AbortSignal) =>
                   track(registerPluginOmniboxProvider(
                     { ...prov, query: (ctx) => (disabledPlugins.peek().includes(entry.name) ? [] : prov.query(ctx)) },
                     sig ?? pac.signal,
-                  ))
+                  ), sig)
               : () => () => {},
             registerChromeWidget: (desc: Parameters<typeof pluginHost.registerChromeWidget>[0], sig?: AbortSignal) =>
-              track(pluginHost.registerChromeWidget(desc, sig ?? pac.signal)),
+              track(pluginHost.registerChromeWidget(desc, sig ?? pac.signal), sig),
             registerActionExecutor: (kind: string, fn: OutboxActionExecutor, sig?: AbortSignal) =>
-              track(pluginHost.registerActionExecutor(kind, fn, sig ?? pac.signal)),
+              track(pluginHost.registerActionExecutor(kind, fn, sig ?? pac.signal), sig),
           });
           (mod['registerWidgets'] as (reg: typeof v2Widgets, host: typeof scopedHost) => void)(v2Widgets, scopedHost);
           track(bridgeRegisteredWidgets(before, pac.signal, entry.name));
@@ -19959,8 +20156,12 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
         } else if (isRecord(mod['workbenchPlugin'])) {
           wrapRegisterPlugin(mod['workbenchPlugin'] as unknown as WorkbenchPluginContribution);
         }
+        return true;
       } catch (regErr: unknown) {
+        if (activePluginDisposers.get(entry.name) === pac) activePluginDisposers.delete(entry.name);
+        pac.abort();
         pushError(`plugin ${entry.name}: ${errStr(regErr)}`);
+        return false;
       }
     };
 
@@ -19983,9 +20184,26 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       }
     };
 
+    const refreshRotatedEntry = async (name: string, prevUrl: string | undefined): Promise<EligibleFirstPartyEntry | null> => {
+      if (isClientOffline() || ac.signal.aborted) return null;
+      const mf = await backend.fetchPluginManifest().catch(() => null);
+      if (!mf || mf.ok === false || ac.signal.aborted) return null;
+      const fresh = mf.enabled.find((e) => e.name === name);
+      if (!fresh || !isEligibleFirstPartyModule(fresh, new Set(mf.disabled)) || fresh.entryUrl === prevUrl) return null;
+      const rotated = applyLoadedManifest(mf, false);
+      syncCssRecoveryManifest(mf, new Set([name, ...rotated]));
+      latestRefreshedManifest = mf;
+      void persistPluginManifest(mf, true);
+      return fresh;
+    };
+
     // Single-flight 1P plugin loader: concurrent active boot, lazy sibling navigation/command
     // promotion, P2 idle ambient warmup, and manifest refreshes share one `import()` with zero races.
-    const ensurePluginEntryLoaded = (entry: EligibleFirstPartyEntry): Promise<boolean> => {
+    const ensurePluginEntryLoaded = (
+      initialEntry: EligibleFirstPartyEntry,
+      forceBust = false,
+    ): Promise<boolean> => {
+      let entry = initialEntry;
       if (ac.signal.aborted || disabledPlugins.peek().includes(entry.name)) return Promise.resolve(true);
       if (loadedPlugins.has(entry.name)) return Promise.resolve(true);
       if (!isFirstPartyPluginEntry(entry) || !client.isPluginAssetUrl(entry.entryUrl)) {
@@ -19995,36 +20213,57 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       const existing = pluginInflight.get(entry.name);
       if (existing) return existing;
       syncCssRecoveryManifest(latestCssManifest, [entry.name]);
+      const loadMod = async (e: EligibleFirstPartyEntry, bust: boolean): Promise<{ mod: unknown; err: unknown }> => {
+        const css = ensurePluginStylesLoaded(e);
+        const rawUrl = e.entryUrl;
+        const origin = win?.location?.origin && win.location.origin !== 'null' ? win.location.origin : 'http://localhost';
+        const url = bust ? (withQueryParam(rawUrl, origin, '_imp_r', String(++pluginRetrySeq)) ?? rawUrl) : rawUrl;
+        try {
+          const [mod] = await Promise.all([import(url) as Promise<unknown>, css]);
+          return { mod, err: null };
+        } catch (err: unknown) {
+          await css;
+          return { mod: null, err };
+        }
+      };
       let tracked: Promise<boolean> | null = null;
       const run = (async (): Promise<boolean> => {
-        const cssReady = ensurePluginStylesLoaded(entry);
-        let mod: unknown = null;
-        let err: unknown = null;
-        try { [mod] = await Promise.all([import(entry.entryUrl) as Promise<unknown>, cssReady]); }
-        catch (e: unknown) { err = e; await cssReady; }
+        let { mod, err } = await loadMod(entry, forceBust);
+        if (err !== null && !forceBust && !pluginRefreshedOnFail.has(entry.name)) {
+          pluginRefreshedOnFail.add(entry.name);
+          const fresh = await refreshRotatedEntry(entry.name, entry.entryUrl);
+          if (fresh) {
+            entry = fresh;
+            ({ mod, err } = await loadMod(entry, false));
+          }
+        }
         if (err === null && bootPageWarm && !activePluginsSettled.peek() && !ac.signal.aborted) await boundedWait(bootPageWarm, 200, undefined);
         const cur = tracked !== null && pluginInflight.get(entry.name) === tracked;
         if (cur) pluginInflight.delete(entry.name);
         if (ac.signal.aborted) return true;
         if (!cur || disabledPlugins.peek().includes(entry.name)) { maybeFinalizeAllPluginsSettled(); return true; }
         if (loadedPlugins.has(entry.name)) return true;
+        let ok = err === null;
         batch(() => {
-          const fp = failedPluginNames.peek(), hasFp = fp.includes(entry.name);
           if (err !== null) {
             anyPluginFailed = true;
-            if (!hasFp) failedPluginNames.value = [...fp, entry.name];
+            setPluginFailed(entry.name, true);
             pushError(`plugin ${entry.name}: ${errStr(err)}`);
             void iosWarmer?.reportNeedsRewarm('missing_asset');
-          } else {
-            if (hasFp) failedPluginNames.value = fp.filter((n) => n !== entry.name);
+          } else if (!isRecord(mod) || registerLoadedPluginModule(entry, mod)) {
+            setPluginFailed(entry.name, false);
+            pluginRefreshedOnFail.delete(entry.name);
             loadedPlugins.add(entry.name);
             loadedPluginUrls.set(entry.name, entry.entryUrl);
-            if (isRecord(mod)) registerLoadedPluginModule(entry, mod);
+          } else {
+            ok = false;
+            anyPluginFailed = true;
+            setPluginFailed(entry.name, true);
           }
           markPluginSettled(entry.name);
         });
         maybeFinalizeAllPluginsSettled();
-        return err === null;
+        return ok;
       })();
       tracked = run;
       pluginInflight.set(entry.name, run);
@@ -20044,6 +20283,17 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       const entry = !ds.has(name) ? manifestEntries.peek().find((e) => e.name === name) : undefined;
       return entry && isEligibleFirstPartyModule(entry, ds) ? ensurePluginEntryLoaded(entry) : Promise.resolve(true);
     };
+    const retryPluginByName = async (name: string): Promise<boolean> => {
+      if (!name || name === 'workbench' || ac.signal.aborted || loadedPlugins.has(name)) return true;
+      pluginRefreshedOnFail.delete(name);
+      const prevUrl = manifestEntries.peek().find((e) => e.name === name)?.entryUrl;
+      const rotated = await refreshRotatedEntry(name, prevUrl);
+      if (ac.signal.aborted || loadedPlugins.has(name)) return true;
+      const ds = new Set(disabledPlugins.peek());
+      const entry = rotated ?? (!ds.has(name) ? manifestEntries.peek().find((e) => e.name === name) : undefined);
+      return entry && isEligibleFirstPartyModule(entry, ds) ? ensurePluginEntryLoaded(entry, !rotated) : false;
+    };
+    retryPluginByNameRef = retryPluginByName;
     let resolveManifestReady: () => void = () => {};
     const manifestReady = new Promise<void>((res) => { resolveManifestReady = res; });
     const promoteDeferred = (names: readonly string[]): Promise<boolean> =>
@@ -20107,7 +20357,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
         cancelDeferredSiblings = null;
         if (ac.signal.aborted || seq !== deferredBatchSeq) return;
         const ambient = listPending(manifestEntries.peek(), disabledPlugins.peek(), true);
-        void Promise.all(ambient.map(ensurePluginEntryLoaded)).then((res) => {
+        void Promise.all(ambient.map((e) => ensurePluginEntryLoaded(e))).then((res) => {
           if (ac.signal.aborted || seq !== deferredBatchSeq) return;
           if (res.includes(false)) anyPluginFailed = true;
           markAllSettled();
@@ -20136,7 +20386,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       const [, , res] = await Promise.all([
         wbCssReady,
         blocksReady,
-        Promise.all(eager.map(ensurePluginEntryLoaded)),
+        Promise.all(eager.map((e) => ensurePluginEntryLoaded(e))),
       ]);
       if (ac.signal.aborted) return { failedPrimary: false, failedSecondary: false, deferredCount: 0 };
       let failedPrimary = eager.some((e, i) => !res[i] && e.name === activeName);
@@ -20236,7 +20486,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
         if (hit && !ac.signal.aborted) swShellState.value = { phase: 'ready', uiVersion: hit.slice(verPfx.length) };
         return Boolean(hit);
       };
-      const swImmutableOnly = isHotReload || doc.querySelector('meta[name="imp-sw-immutable-only"]')?.getAttribute('content')?.trim() === '1';
+      const swImmutableOnly = doc.querySelector('meta[name="imp-sw-immutable-only"]')?.getAttribute('content')?.trim() === '1';
       if (!swHandle) {
         try {
           swHandle = await registerServiceWorker({

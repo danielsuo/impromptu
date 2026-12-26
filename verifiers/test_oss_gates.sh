@@ -591,7 +591,7 @@ assert_pass \
 
 # ---------------------------------------------------------------------------
 # doctor.sh [arch-ratchet] preserves explicit caller CARGO_TARGET_DIR for its
-# own repo root, and re-scopes to ws-<hash> for foreign --root or unset env.
+# own repo root, and re-scopes to pool-<tc>-<slot> for foreign --root or unset env.
 # ---------------------------------------------------------------------------
 ARCH_FIX="${TMP_ROOT}/arch_fix"
 ARCH_OTHER="${TMP_ROOT}/arch_other"
@@ -649,7 +649,7 @@ check_arch_target_dir() {
   if [[ "${mode}" == "preserve" ]]; then
     [[ "${got}" == "${ARCH_EXPLICIT}" ]] || { echo "expected ${ARCH_EXPLICIT}, got ${got}" >&2; return 1; }
   else
-    [[ "${got}" == "${ARCH_SHARED}/ws-"* ]] || { echo "expected ${ARCH_SHARED}/ws-*, got ${got}" >&2; return 1; }
+    [[ "${got}" == "${ARCH_SHARED}/pool-"* ]] || { echo "expected ${ARCH_SHARED}/pool-*, got ${got}" >&2; return 1; }
   fi
 }
 
@@ -659,6 +659,110 @@ assert_pass "doctor.sh arch-ratchet re-scopes CARGO_TARGET_DIR for foreign --roo
   check_arch_target_dir rescope "${ARCH_OTHER}"
 assert_pass "doctor.sh arch-ratchet scopes CARGO_TARGET_DIR when unset" \
   check_arch_target_dir unset "${ARCH_FIX}"
+
+ARCH_PREBUILT="${TMP_ROOT}/arch_prebuilt_imp"
+ARCH_PREBUILT_LOG="${TMP_ROOT}/arch_prebuilt.log"
+cat > "${ARCH_PREBUILT}" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "${ARCH_PREBUILT_LOG:?}"
+exit 0
+EOF
+chmod +x "${ARCH_PREBUILT}"
+check_arch_prebuilt_bin() {
+  local skip_path="$1"
+  local extra_file="${2:-}"
+  rm -rf "${ARCH_SHARED}" "${ARCH_LOG}" "${ARCH_PREBUILT_LOG}"
+  local -a args=(--root "${ARCH_FIX}" --strict)
+  if [[ -n "${extra_file}" ]]; then
+    args+=(--changed-only --files "${extra_file}")
+  fi
+  env -u IMP_BIN -u CARGO_TARGET_DIR -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE \
+    "PATH=${ARCH_BIN}:${PATH}" \
+    "IMP_ARCH_SKIP_PATH=${skip_path}" \
+    "IMP_ARCH_BIN=${ARCH_PREBUILT}" \
+    "ARCH_PREBUILT_LOG=${ARCH_PREBUILT_LOG}" \
+    "CARGO_BUILD_TARGET_DIR=${ARCH_SHARED}" \
+    "ARCH_CARGO_LOG=${ARCH_LOG}" \
+    "${ARCH_FIX}/verifiers/doctor.sh" "${args[@]}" || return 1
+  if [[ "${skip_path}" == "0" && -z "${extra_file}" ]]; then
+    [[ ! -s "${ARCH_LOG}" ]] || { echo "expected no cargo build when IMP_ARCH_BIN is fresh" >&2; return 1; }
+    grep -q -- '--check' "${ARCH_PREBUILT_LOG}" || { echo "expected IMP_ARCH_BIN --check call" >&2; return 1; }
+  else
+    [[ -s "${ARCH_LOG}" ]] || { echo "expected cargo rebuild when IMP_ARCH_BIN is bypassed" >&2; return 1; }
+    [[ ! -s "${ARCH_PREBUILT_LOG}" ]] || { echo "expected IMP_ARCH_BIN not to run" >&2; return 1; }
+  fi
+}
+assert_pass "doctor.sh arch-ratchet reuses fresh IMP_ARCH_BIN without cargo build" \
+  check_arch_prebuilt_bin 0
+assert_pass "doctor.sh arch-ratchet ignores IMP_ARCH_BIN when IMP_ARCH_SKIP_PATH=1" \
+  check_arch_prebuilt_bin 1
+assert_pass "doctor.sh arch-ratchet bypasses IMP_ARCH_BIN when arch source is touched" \
+  check_arch_prebuilt_bin 0 "plugins/services/src/contracts/arch_gates.rs"
+assert_pass "doctor.sh arch-ratchet bypasses IMP_ARCH_BIN when fallback precedes arch source" \
+  check_arch_prebuilt_bin 0 "Cargo.toml,plugins/services/src/contracts/arch_gates.rs"
+
+ARCH_FOREIGN_LOG="${TMP_ROOT}/arch_foreign.log"
+check_arch_foreign_pool_imp() {
+  local mode="$1"
+  rm -rf "${ARCH_SHARED}" "${ARCH_EXPLICIT}" "${ARCH_LOG}" "${ARCH_PREBUILT_LOG}" "${ARCH_FOREIGN_LOG}"
+  local pool_td
+  pool_td="$(
+    env -u CARGO_TARGET_DIR "CARGO_BUILD_TARGET_DIR=${ARCH_SHARED}" \
+      bash -c 'source "$1"; scope_cargo_target_dir "$2"; printf "%s\n" "${CARGO_TARGET_DIR}"' \
+      _ "${ARCH_FIX}/verifiers/_cargo_env.sh" "${ARCH_FIX}"
+  )"
+  mkdir -p "${pool_td}/debug"
+  cat > "${pool_td}/debug/imp" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "${ARCH_FOREIGN_LOG:?}"
+exit 0
+EOF
+  chmod +x "${pool_td}/debug/imp"
+  local -a env_args=(
+    -u IMP_BIN -u IMP_ARCH_BIN -u CARGO_TARGET_DIR
+    -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE
+    "PATH=${ARCH_BIN}:${PATH}"
+    "CARGO_BUILD_TARGET_DIR=${ARCH_SHARED}"
+    "ARCH_CARGO_LOG=${ARCH_LOG}"
+    "ARCH_PREBUILT_LOG=${ARCH_PREBUILT_LOG}"
+    "ARCH_FOREIGN_LOG=${ARCH_FOREIGN_LOG}"
+  )
+  case "${mode}" in
+    skip_path)
+      env_args+=("IMP_ARCH_SKIP_PATH=1")
+      ;;
+    no_shadow)
+      env_args+=("IMP_ARCH_SKIP_PATH=0" "IMP_ARCH_BIN=${ARCH_PREBUILT}")
+      ;;
+    explicit_own)
+      mkdir -p "${ARCH_EXPLICIT}/debug"
+      cp "${pool_td}/debug/imp" "${ARCH_EXPLICIT}/debug/imp"
+      env_args+=("CARGO_TARGET_DIR=${ARCH_EXPLICIT}" "IMP_ARCH_SKIP_PATH=1")
+      ;;
+  esac
+  env "${env_args[@]}" "${ARCH_FIX}/verifiers/doctor.sh" --root "${ARCH_FIX}" --strict || return 1
+  case "${mode}" in
+    skip_path)
+      [[ ! -s "${ARCH_FOREIGN_LOG}" ]] || { echo "foreign pooled imp must not run under IMP_ARCH_SKIP_PATH=1" >&2; return 1; }
+      [[ -s "${ARCH_LOG}" ]] || { echo "expected cargo rebuild instead of foreign pooled imp" >&2; return 1; }
+      ;;
+    no_shadow)
+      [[ ! -s "${ARCH_FOREIGN_LOG}" ]] || { echo "foreign pooled imp must not shadow IMP_ARCH_BIN" >&2; return 1; }
+      [[ ! -s "${ARCH_LOG}" ]] || { echo "expected no cargo build when IMP_ARCH_BIN is fresh" >&2; return 1; }
+      grep -q -- '--check' "${ARCH_PREBUILT_LOG}" || { echo "expected IMP_ARCH_BIN --check call" >&2; return 1; }
+      ;;
+    explicit_own)
+      [[ ! -s "${ARCH_LOG}" ]] || { echo "expected explicit own-root CARGO_TARGET_DIR/debug/imp reuse" >&2; return 1; }
+      grep -q -- '--check' "${ARCH_FOREIGN_LOG}" || { echo "expected explicit own-root imp --check call" >&2; return 1; }
+      ;;
+  esac
+}
+assert_pass "doctor.sh arch-ratchet skips foreign pooled imp under IMP_ARCH_SKIP_PATH=1" \
+  check_arch_foreign_pool_imp skip_path
+assert_pass "doctor.sh arch-ratchet does not let foreign pooled imp shadow IMP_ARCH_BIN" \
+  check_arch_foreign_pool_imp no_shadow
+assert_pass "doctor.sh arch-ratchet still reuses explicit own-root CARGO_TARGET_DIR/debug/imp" \
+  check_arch_foreign_pool_imp explicit_own
 
 # ── ui-connection-hygiene (raw sync.lastSeq, /api/events EventSource, setInterval poll) ──
 CONN_FIX="${TMP_ROOT}/conn_hygiene"

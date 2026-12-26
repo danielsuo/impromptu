@@ -53,7 +53,12 @@ const MAX_UI_ESM_PACK_CACHE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_MANIFEST_DISK_CACHE_ENTRIES: usize = 16;
 const MAX_SHELL_FP_CACHE_ENTRIES: usize = 16;
 const MAX_SHELL_STORE_CACHE_ENTRIES: usize = 32;
+const MAX_SHELL_ETAG_CACHE_ENTRIES: usize = 64;
+const MAX_STATIC_SHELL_CACHE_ENTRIES: usize = 8;
+const MAX_IMMUTABLE_PLUGIN_TREE_ENTRIES: usize = 128;
 const SHELL_PRIVATE_REVALIDATE_CC: &str = "private, max-age=0, must-revalidate";
+const SERVER_TIMING_HEADER: HeaderName = HeaderName::from_static("server-timing");
+const UI_BUILD_ID_HEADER: HeaderName = HeaderName::from_static("x-imp-ui-build-id");
 const GZIP_MIN_BYTES: usize = 512;
 const GZIP_MAX_BYTES: usize = 32 * 1024 * 1024;
 /// Concatenated, minified domain-free shell UI stylesheet (`ui/theme.css` + `ui/boot.css` + shell
@@ -143,6 +148,7 @@ const PERMISSIONS_POLICY_MIC_SELF: &str =
     "camera=(), microphone=(self), geolocation=(), payment=(), usb=()";
 pub(crate) const SANDBOX_ASSET_CSP: &str = "default-src 'none'; sandbox";
 const SW_MANIFEST_PLACEHOLDER: &str = "__IMP_ASSET_MANIFEST_HASH__";
+const SW_HOT_RELOAD_PLACEHOLDER: &str = "__IMP_HOT_RELOAD__";
 
 /// A single `(relative_path, bytes)` entry in an [`EmbeddedUiAssetBundle`].
 pub type EmbeddedUiAssetEntry = (&'static str, &'static [u8]);
@@ -259,11 +265,14 @@ pub(crate) fn read_theme_css(overlay: &UiAssetOverlay) -> std::borrow::Cow<'stat
 pub(crate) type FileMetaStamp = (u64, u128, u64);
 
 pub(crate) fn file_meta_stamp(meta: &std::fs::Metadata) -> FileMetaStamp {
-    let mtime_ns = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
-        .map_or(0, |d| d.as_nanos());
+    // Distinguish a real UNIX_EPOCH mtime (`0`, common on read-only/virtual/FUSE filesystems)
+    // from an unavailable timestamp (`u128::MAX`, which `is_racy_mtime` always treats as racy).
+    let mtime_ns = match meta.modified() {
+        Ok(t) => t
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos()),
+        Err(_) => u128::MAX,
+    };
     #[cfg(unix)]
     let ino = {
         use std::os::unix::fs::MetadataExt as _;
@@ -274,14 +283,21 @@ pub(crate) fn file_meta_stamp(meta: &std::fs::Metadata) -> FileMetaStamp {
     (meta.len(), mtime_ns, ino)
 }
 
-/// Returns true when `stamp`'s mtime is within the last 50ms (or missing/future), guarding against
-/// coarse kernel filesystem timestamps keeping `(len, mtime_ns, ino)` identical across rapid
-/// same-length in-place overwrites (classic racy-mtime guard).
+/// Returns true when `stamp`'s mtime is unavailable, in the future, or within the last 50ms,
+/// guarding against coarse kernel filesystem timestamps keeping `(len, mtime_ns, ino)` identical
+/// across rapid same-length in-place overwrites (classic racy-mtime guard).
+///
+/// An explicit `UNIX_EPOCH` timestamp (`mtime_ns == 0`) is treated as non-racy because virtual and
+/// synthetic filesystems report epoch `0` permanently for unmodified entries; edits still change
+/// `mtime_ns`, `len`, or `ino` (and `file_meta_stamp` encodes missing `modified()` as `u128::MAX`).
 pub(crate) fn is_racy_mtime(stamp: FileMetaStamp) -> bool {
+    if stamp.1 == 0 {
+        return false;
+    }
     let now_ns = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
-    stamp.1 == 0 || now_ns.saturating_sub(stamp.1) < 50_000_000
+    now_ns.saturating_sub(stamp.1) < 50_000_000
 }
 
 /// Outcome of resolving a confined directory beneath a canonicalized `IMP_UI_ASSETS_ROOT`.
@@ -739,15 +755,39 @@ fn csp_sha256_source(inline_script: &str) -> String {
 
 /// Builds the nonce-free hash-pinned `Content-Security-Policy` for cacheable `GET /shell.html`
 /// (`specs/offline.md` §4.1, `specs/mobile-native.md` §3.3).
-pub(crate) fn build_v2_static_shell_csp(script_hashes: &[String]) -> String {
+pub(crate) fn build_v2_static_shell_csp(
+    script_hashes: &[String],
+    style_hashes: &[String],
+) -> String {
     let hashes = script_hashes.join(" ");
     let sep = if hashes.is_empty() { "" } else { " " };
+    let st_hashes = style_hashes.join(" ");
+    let st_sep = if st_hashes.is_empty() { "" } else { " " };
     format!(
-        "default-src 'self'; script-src 'self'{sep}{hashes}; style-src 'self'; \
+        "default-src 'self'; script-src 'self'{sep}{hashes}; style-src 'self'{st_sep}{st_hashes}; \
 img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self'; connect-src 'self'; worker-src 'self'; \
 frame-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
     )
 }
+
+/// Domain-free, theme-token-matched inline CSS for the pre-JS chrome skeleton inside `#imp-root`.
+/// Scoped exclusively to `.imp-boot-skel` (no `@layer` declaration and no rules on `html`, `body`,
+/// or `#imp-root`) so cascade layer order and post-hydration computed styles stay untouched.
+const SHELL_SKELETON_CSS: &str = "\
+.imp-boot-skel{--_is:var(--imp-inset-left,0px);--_s1:var(--imp-surface-1,light-dark(#f4f5f7,#282c34));--_s2:var(--imp-surface-2,light-dark(#fefefe,#2c313c));--_bd:var(--imp-border-subtle,transparent);--_bw:var(--imp-border-width,1px);position:relative;display:grid;grid-template-rows:auto minmax(0,1fr) auto;grid-template-columns:auto minmax(0,1fr);inline-size:100%;block-size:100vh;block-size:100dvh;box-sizing:border-box;overflow:clip;contain:strict;background:var(--_s1)}\
+.imp-boot-skel:dir(rtl){--_is:var(--imp-inset-right,0px)}\
+.imp-boot-skel>[data-part=\"rail\"]{grid-row:1/4;grid-column:1;box-sizing:border-box;inline-size:calc(12rem + var(--_is));background:var(--_s1);border-inline-end:var(--_bw) solid var(--_bd);padding-block:var(--imp-inset-top,0px) var(--imp-inset-bottom,0px)}\
+.imp-boot-skel>[data-part=\"topbar\"]{grid-row:1;grid-column:2;display:flex;align-items:center;box-sizing:border-box;min-inline-size:0;min-block-size:calc(var(--imp-control-md,2rem) + var(--imp-space-2,0.5rem) + var(--_bw) + var(--imp-inset-top,0px));padding-block-start:var(--imp-inset-top,0px);padding-inline:var(--imp-space-4,1rem);background:var(--_s1);border-block-end:var(--_bw) solid var(--_bd)}\
+.imp-boot-skel>[data-part=\"main\"]{grid-row:2;grid-column:2;min-inline-size:0;min-block-size:0;background:var(--_s2)}\
+.imp-boot-skel>[data-part=\"bottombar\"]{display:none}\
+.imp-boot-skel svg{display:block;fill:var(--_bd);opacity:.55}\
+@media (width < 1024px){.imp-boot-skel>[data-part=\"rail\"]{inline-size:calc(var(--imp-touch-min,2.75rem) + 2 * var(--imp-space-1,0.25rem) + var(--_bw) + var(--_is))}}\
+@media (width <= 768px){.imp-boot-skel>[data-part=\"rail\"]{display:none}.imp-boot-skel>[data-part=\"topbar\"],.imp-boot-skel>[data-part=\"main\"]{grid-column:1/-1}.imp-boot-skel>[data-part=\"bottombar\"]{display:block;grid-row:3;grid-column:1/-1;box-sizing:border-box;min-block-size:calc(var(--imp-control-md,2rem) + var(--imp-space-2,0.5rem) + var(--imp-inset-bottom,0px));background:var(--_s1);border-block-start:var(--_bw) solid var(--_bd)}}";
+
+/// Zero-CLS static chrome skeleton rendered inside `#imp-root` and replaced atomically via
+/// `root.replaceChildren(...)` on shell hydration. Includes a single sized placeholder `<svg>` so
+/// the first visible UI element registers at FP/FCP before `boot.js` runs without adding text.
+const SHELL_SKELETON_HTML: &str = "<div class=\"imp-boot-skel\" data-imp-boot-skeleton=\"1\" aria-hidden=\"true\"><div data-part=\"rail\"></div><div data-part=\"topbar\"><svg width=\"96\" height=\"12\" viewBox=\"0 0 96 12\" aria-hidden=\"true\"><rect width=\"96\" height=\"12\" rx=\"4\"/></svg></div><div data-part=\"main\"></div><div data-part=\"bottombar\"></div></div>";
 
 fn escape_html_attr(raw: &str) -> String {
     raw.replace('&', "&amp;")
@@ -773,9 +813,54 @@ fn escape_js_single_quoted(raw: &str) -> String {
     out
 }
 
+fn dur_ms(d: std::time::Duration) -> f64 {
+    d.as_secs_f64() * 1000.0
+}
+
+fn server_timing_route_kind(rel_path: &str) -> Option<&'static str> {
+    match rel_path {
+        "" | "/" | "/index.html" | "/shell.html" => Some("shell"),
+        p if p.starts_with("/plugin-assets/") => Some("asset"),
+        p if p == "/api" || p.starts_with("/api/") => Some("api"),
+        _ => None,
+    }
+}
+
+fn set_header_if_valid(headers: &mut HeaderMap, name: HeaderName, val: &str) {
+    if let Ok(hv) = HeaderValue::from_str(val) {
+        headers.insert(name, hv);
+    }
+}
+
+fn stamp_server_timing(
+    headers: &mut HeaderMap,
+    kind: &'static str,
+    status: StatusCode,
+    elapsed: std::time::Duration,
+) {
+    let ms = dur_ms(elapsed);
+    let value = match headers
+        .get(&SERVER_TIMING_HEADER)
+        .and_then(|v| v.to_str().ok())
+    {
+        Some(existing) if !existing.is_empty() => format!("{existing}, total;dur={ms:.2}"),
+        _ if status == StatusCode::NOT_MODIFIED => format!("{kind};dur={ms:.2}, cache;desc=hit"),
+        _ => format!("{kind};dur={ms:.2}"),
+    };
+    set_header_if_valid(headers, SERVER_TIMING_HEADER, &value);
+}
+
 /// Top-level response hardening middleware (`X-Content-Type-Options: nosniff`,
-/// `Referrer-Policy: same-origin`), preserving any explicit stricter route header.
-pub(crate) async fn security_headers_middleware(req: Request, next: Next) -> Response {
+/// `Referrer-Policy: same-origin`), preserving any explicit stricter route header, and emitting
+/// compact `Server-Timing` headers on `/`, `/shell.html`, `/plugin-assets/*`, and `/api/*`.
+pub(crate) async fn security_headers_middleware(
+    State(s): State<AppState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let timing_kind = crate::settings::strip_base_path(req.uri().path(), &s.cfg.base_path)
+        .and_then(server_timing_route_kind);
+    let started = timing_kind.map(|_| std::time::Instant::now());
     let mut resp = next.run(req).await;
     let status = resp.status();
     let headers = resp.headers_mut();
@@ -784,6 +869,9 @@ pub(crate) async fn security_headers_middleware(req: Request, next: Next) -> Res
         && !headers.contains_key(header::CACHE_CONTROL)
     {
         headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
+    if let (Some(kind), Some(t0)) = (timing_kind, started) {
+        stamp_server_timing(headers, kind, status, t0.elapsed());
     }
     resp
 }
@@ -1157,6 +1245,7 @@ pub(crate) fn read_service_worker(
     ui_version: &str,
     instance_id: &str,
     base_path: &str,
+    hot_reload: bool,
 ) -> Result<ResolvedServiceWorker, String> {
     let manifest = load_asset_manifest_for_overlay(overlay)?;
     let bytes = overlay
@@ -1178,7 +1267,8 @@ pub(crate) fn read_service_worker(
             if txt.contains(SW_MANIFEST_PLACEHOLDER)
                 || txt.contains(SW_VERSION_PLACEHOLDER)
                 || txt.contains(SW_INSTANCE_ID_PLACEHOLDER)
-                || txt.contains(SW_BASE_PATH_PLACEHOLDER) =>
+                || txt.contains(SW_BASE_PATH_PLACEHOLDER)
+                || txt.contains(SW_HOT_RELOAD_PLACEHOLDER) =>
         {
             txt.replace(SW_MANIFEST_PLACEHOLDER, &escape_js_single_quoted(&hash))
                 .replace(SW_VERSION_PLACEHOLDER, &escape_js_single_quoted(ver))
@@ -1189,6 +1279,10 @@ pub(crate) fn read_service_worker(
                 .replace(
                     SW_BASE_PATH_PLACEHOLDER,
                     &escape_js_single_quoted(base_path),
+                )
+                .replace(
+                    SW_HOT_RELOAD_PLACEHOLDER,
+                    if hot_reload { "1" } else { "" },
                 )
                 .into_bytes()
         }
@@ -1272,12 +1366,11 @@ pub(crate) struct ShellRenderArgs<'a> {
     pub(crate) instance_id: &'a str,
     pub(crate) schema_version: u64,
     pub(crate) hot_reload: bool,
-    pub(crate) auth_required: bool,
     pub(crate) nonce: &'a CspNonce,
     pub(crate) shell_plugin: Option<&'a MvpPluginBundle>,
     pub(crate) enabled_plugins: &'a [MvpPluginBundle],
     pub(crate) disabled_plugins: &'a [String],
-    pub(crate) attachment_sources: &'a [crate::api_attachments::AttachmentSourceDescriptor],
+    pub(crate) plugins_payload: &'a str,
     pub(crate) modulepreloads: &'a [String],
     pub(crate) ui_css_bundled: bool,
     pub(crate) ui_esm: Option<&'a CachedUiEsmPack>,
@@ -1287,7 +1380,6 @@ pub(crate) struct ShellRenderArgs<'a> {
     pub(crate) base_path: &'a str,
     pub(crate) requested_view: Option<&'a str>,
     pub(crate) configured_default_view: Option<&'a str>,
-    pub(crate) feedback_destination: bool,
 }
 
 pub(crate) struct StaticShellRenderArgs<'a> {
@@ -1297,6 +1389,7 @@ pub(crate) struct StaticShellRenderArgs<'a> {
     pub(crate) ui_css_bundled: bool,
     pub(crate) ui_esm: Option<&'a CachedUiEsmPack>,
     pub(crate) base_path: &'a str,
+    pub(crate) hot_reload: bool,
     pub(crate) logo_v: &'a str,
     pub(crate) favicon_v: &'a str,
     pub(crate) logo_override_attrs: &'a str,
@@ -1422,6 +1515,7 @@ pub(crate) fn render_static_shell_html(
         ui_css_bundled,
         ui_esm,
         base_path,
+        hot_reload,
         logo_v,
         favicon_v,
         logo_override_attrs,
@@ -1443,10 +1537,13 @@ pub(crate) fn render_static_shell_html(
     }
     let hash = &manifest.asset_manifest_hash;
     let importmap_json = build_importmap_json(base_path, hash, ui_esm)?;
-    let csp = build_v2_static_shell_csp(&[
-        csp_sha256_source(bootstrap),
-        csp_sha256_source(&importmap_json),
-    ]);
+    let csp = build_v2_static_shell_csp(
+        &[
+            csp_sha256_source(bootstrap),
+            csp_sha256_source(&importmap_json),
+        ],
+        &[csp_sha256_source(SHELL_SKELETON_CSS)],
+    );
     let mut head_links = String::new();
     if ui_css_bundled {
         head_links.push_str(&format!(
@@ -1464,6 +1561,11 @@ pub(crate) fn render_static_shell_html(
     let esc_ver = escape_html_attr(ui_build_id);
     let loader_src = crate::settings::prefix_base_path(base_path, &loader_url);
     let manifest_href = crate::settings::prefix_base_path(base_path, "/manifest.webmanifest");
+    let hot_reload_meta = if hot_reload {
+        "  <meta name=\"imp-hot-reload\" content=\"1\">\n"
+    } else {
+        ""
+    };
     let html = format!(
         "<!doctype html>\n\
 <html lang=\"en\" data-theme=\"terminal-one-dark\" data-scheme=\"dark\"{logo_override_attrs}>\n\
@@ -1477,9 +1579,11 @@ pub(crate) fn render_static_shell_html(
   <meta name=\"imp-instance-id\" content=\"{esc_inst}\">\n\
   <meta name=\"imp-base-path\" content=\"{esc_base}\">\n\
   <meta name=\"imp-static-shell\" content=\"1\">\n\
+{hot_reload_meta}\
   <title>Impromptu</title>\n\
   <script>{bootstrap}</script>\n\
   <script type=\"importmap\">{importmap_json}</script>\n\
+  <style>{SHELL_SKELETON_CSS}</style>\n\
 {head_links}\
   <link rel=\"manifest\" href=\"{manifest_href}\" crossorigin=\"use-credentials\">\n\
   <link rel=\"icon\" href=\"{base_path}/icon-192.png?v={logo_v}\" type=\"image/png\" sizes=\"192x192\">\n\
@@ -1492,7 +1596,7 @@ pub(crate) fn render_static_shell_html(
   <meta name=\"apple-mobile-web-app-title\" content=\"Impromptu\">\n\
 </head>\n\
 <body>\n\
-  <div id=\"imp-root\" data-imp-shell=\"mvp\"></div>\n\
+  <div id=\"imp-root\" data-imp-shell=\"mvp\">{SHELL_SKELETON_HTML}</div>\n\
   <script type=\"module\" src=\"{loader_src}\"></script>\n\
 </body>\n\
 </html>\n"
@@ -1511,12 +1615,11 @@ pub(crate) fn render_shell_html(args: ShellRenderArgs<'_>) -> Result<String, Str
         instance_id,
         schema_version,
         hot_reload,
-        auth_required,
         nonce,
         shell_plugin,
         enabled_plugins,
         disabled_plugins,
-        attachment_sources,
+        plugins_payload,
         modulepreloads,
         ui_css_bundled,
         ui_esm,
@@ -1526,7 +1629,6 @@ pub(crate) fn render_shell_html(args: ShellRenderArgs<'_>) -> Result<String, Str
         base_path,
         requested_view,
         configured_default_view,
-        feedback_destination,
     } = args;
     if manifest.asset_url("ui/theme.css").is_none() {
         return Err("manifest missing ui/theme.css".into());
@@ -1621,28 +1723,9 @@ pub(crate) fn render_shell_html(args: ShellRenderArgs<'_>) -> Result<String, Str
         head_links.push_str(&format!("  <link rel=\"modulepreload\" href=\"{prefixed}\">\n"));
     }
 
-    let precache = MvpPluginsPrecache {
-        ui_version: ui_build_id,
-        asset_manifest_hash: hash,
-        shell_url: pfx("/shell.html"),
-        // Keep `GET /` compact and free of lazy `canvas_annotator` references; the full
-        // `ui_assets` precache inventory is served on `GET /api/mvp/plugins` (`specs/offline.md`).
-        ui_assets: None,
-        auth_required,
-        feedback_destination,
-    };
-    let plugins_payload = serialize_mvp_plugins_json(
-        enabled_plugins,
-        disabled_plugins,
-        attachment_sources,
-        viewer_user,
-        base_path,
-        &precache,
-    )
-    .map_err(|e| format!("serialize mvp plugins: {e}"))?;
     let plugins_script = format!(
         "  <script type=\"application/json\" id=\"imp-mvp-plugins\" nonce=\"{nonce}\">{}</script>\n",
-        escape_json_for_html_script(&plugins_payload),
+        escape_json_for_html_script(plugins_payload),
     );
     let entry_tag = match shell_plugin
         .filter(|b| b.is_first_party())
@@ -1708,6 +1791,7 @@ pub(crate) fn render_shell_html(args: ShellRenderArgs<'_>) -> Result<String, Str
   <title>Impromptu</title>\n\
   <script nonce=\"{nonce}\">{bootstrap}</script>\n\
   <script type=\"importmap\" nonce=\"{nonce}\">{importmap_json}</script>\n\
+  <style nonce=\"{nonce}\">{SHELL_SKELETON_CSS}</style>\n\
 {head_links}\
   <link rel=\"manifest\" href=\"{manifest_href}\" crossorigin=\"use-credentials\">\n\
   <link rel=\"icon\" href=\"{base_path}/icon-192.png?v={logo_v}\" type=\"image/png\" sizes=\"192x192\">\n\
@@ -1720,7 +1804,7 @@ pub(crate) fn render_shell_html(args: ShellRenderArgs<'_>) -> Result<String, Str
   <meta name=\"apple-mobile-web-app-title\" content=\"Impromptu\">\n\
 </head>\n\
 <body>\n\
-  <div id=\"imp-root\" data-imp-shell=\"mvp\"></div>\n\
+  <div id=\"imp-root\" data-imp-shell=\"mvp\">{SHELL_SKELETON_HTML}</div>\n\
 {plugins_script}\
 {entry_tag}\
 </body>\n\
@@ -1942,11 +2026,27 @@ fn escape_json_for_html_script(json: &str) -> String {
         .replace('\u{2029}', "\\u2029")
 }
 
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct StaticShellCacheKey {
+    instance_id: String,
+    base_path: String,
+    hot_reload: bool,
+    logo_v: String,
+    favicon_v: String,
+    logo_override_attrs: String,
+}
+
+struct CachedStaticShell {
+    html: Bytes,
+    csp: HeaderValue,
+    etag: String,
+}
+
 /// Stamp-gated cache entry for shell manifest, UI build fingerprint, CSS bundle availability,
 /// and configured `plugins.workbench.default_view`.
-#[derive(Clone)]
 struct CachedShellAssets {
     manifest: Arc<AssetManifest>,
+    manifest_renderable: bool,
     fp: crate::hot_reload::UiBuildFingerprint,
     ui_bundled: bool,
     ui_esm: Arc<CachedUiEsmPack>,
@@ -1955,6 +2055,7 @@ struct CachedShellAssets {
     feedback_destination: bool,
     dir_stamps: Vec<(PathBuf, Option<FileMetaStamp>)>,
     file_stamps: Vec<(PathBuf, Option<FileMetaStamp>)>,
+    static_shell_cache: Mutex<HashMap<StaticShellCacheKey, Arc<CachedStaticShell>>>,
 }
 
 struct ShellAssetStamps {
@@ -2099,33 +2200,68 @@ fn add_ui_dir_stamps(ui_dir: &Path, out: &mut ShellAssetStamps) {
     }
 }
 
-fn add_plugin_dir_stamps(pdir: &Path, out: &mut ShellAssetStamps) {
+fn add_plugin_dir_stamps(pdir: &Path, skip_ui_assets: bool, out: &mut ShellAssetStamps) {
     let manifest_p = pdir.join("plugin.toml");
     let (pst, pr) = non_symlink_stamp(&manifest_p);
     out.any_racy |= pr;
     out.files.push((manifest_p, pst));
-    record_asset_tree(&pdir.join("ui"), out);
-    record_asset_tree(&pdir.join("assets"), out);
+    if !skip_ui_assets {
+        record_asset_tree(&pdir.join("ui"), out);
+        record_asset_tree(&pdir.join("assets"), out);
+    }
 }
 
-fn add_plugin_root_stamps(proot: &Path, out: &mut ShellAssetStamps) {
+fn is_shadowed_plugin_dir(pdir: &Path, shadowed: &BTreeSet<String>) -> bool {
+    !shadowed.is_empty()
+        && pdir
+            .file_name()
+            .and_then(std::ffi::OsStr::to_str)
+            .is_some_and(|n| shadowed.contains(n))
+}
+
+fn add_plugin_root_stamps(
+    proot: &Path,
+    shadowed: &BTreeSet<String>,
+    out: &mut ShellAssetStamps,
+) {
     let (rst, rr) = non_symlink_stamp(proot);
     out.any_racy |= rr;
     out.dirs.push((proot.to_path_buf(), rst));
     if rst.is_none() {
         return;
     }
-    if proot.join("plugin.toml").exists() {
-        add_plugin_dir_stamps(proot, out);
+    let is_plugin_dir = proot.join("plugin.toml").exists();
+    if is_plugin_dir {
+        add_plugin_dir_stamps(proot, is_shadowed_plugin_dir(proot, shadowed), out);
     }
     if let Ok(rd) = std::fs::read_dir(proot) {
         let mut subs: Vec<PathBuf> = rd.filter_map(Result::ok).map(|e| e.path()).collect();
         subs.sort();
         for sub in subs {
+            if is_plugin_dir
+                && sub
+                    .file_name()
+                    .and_then(std::ffi::OsStr::to_str)
+                    .is_some_and(|n| {
+                        matches!(
+                            n,
+                            "src"
+                                | "ui"
+                                | "assets"
+                                | "tests"
+                                | "node_modules"
+                                | "target"
+                                | "skills"
+                                | "verifiers"
+                        ) || n.starts_with('.')
+                    })
+            {
+                continue;
+            }
             if std::fs::symlink_metadata(&sub)
                 .is_ok_and(|m| m.is_dir() || m.file_type().is_symlink())
             {
-                add_plugin_dir_stamps(&sub, out);
+                add_plugin_dir_stamps(&sub, is_shadowed_plugin_dir(&sub, shadowed), out);
             }
         }
     }
@@ -2134,16 +2270,32 @@ fn add_plugin_root_stamps(proot: &Path, out: &mut ShellAssetStamps) {
 fn capture_shell_asset_stamps(
     overlay: &UiAssetOverlay,
     overlay_canon_root: Option<&Path>,
-    cfg_path: Option<&Path>,
+    fp_scope: &crate::hot_reload::UiWatchScope,
     stack_env: Option<&str>,
-    plugin_roots: &[PathBuf],
-    builtin_roots: &[PathBuf],
 ) -> ShellAssetStamps {
+    let cfg_path = fp_scope.config_path.as_deref();
+    let plugin_roots = &fp_scope.plugin_roots;
+    let builtin_roots = &fp_scope.builtin_plugin_roots;
     let mut out = ShellAssetStamps {
         dirs: Vec::new(),
         files: Vec::new(),
         any_racy: false,
     };
+    let no_shadow = BTreeSet::new();
+    // Mirror `hot_reload::compute_ui_build_fingerprint_with_overlay`: when `IMP_UI_ASSETS_ROOT` is
+    // configured, overlay and embedded plugins do not serve un-staged on-disk `ui/`/`assets/`.
+    // `load_shell_store_state_cached` still stamps `ui/`/`assets/` for any non-isolated disk copy.
+    let mut shadowed_names = BTreeSet::new();
+    if overlay.root.is_some() {
+        for d in overlay.overlay_plugin_dirs() {
+            if let Some(n) = d.file_name().and_then(std::ffi::OsStr::to_str) {
+                shadowed_names.insert(n.to_string());
+            }
+        }
+        for pack in &fp_scope.embedded_plugin_assets {
+            shadowed_names.insert(pack.plugin.to_string());
+        }
+    }
 
     if let Some(ref root) = overlay.root {
         if let Some(canon) = overlay_canon_root {
@@ -2158,7 +2310,7 @@ fn capture_shell_asset_stamps(
                 &overlay.plugin_subdirs
             };
             for sub in subdirs {
-                add_plugin_root_stamps(&canon.join(sub), &mut out);
+                add_plugin_root_stamps(&canon.join(sub), &no_shadow, &mut out);
             }
         } else {
             let (rst, rr) = non_symlink_stamp(root);
@@ -2168,15 +2320,15 @@ fn capture_shell_asset_stamps(
     } else if let Some(ref fe) = overlay.frontend_dir {
         add_ui_dir_stamps(fe, &mut out);
         if let Some(sib) = fe.parent().map(|p| p.join("plugins")) {
-            add_plugin_root_stamps(&sib, &mut out);
+            add_plugin_root_stamps(&sib, &no_shadow, &mut out);
         }
     }
     for r in plugin_roots.iter().chain(builtin_roots.iter()) {
-        add_plugin_root_stamps(r, &mut out);
+        add_plugin_root_stamps(r, &shadowed_names, &mut out);
     }
     if let Ok(extra) = crate::load_plugin_roots(cfg_path) {
         for r in &extra {
-            add_plugin_root_stamps(r, &mut out);
+            add_plugin_root_stamps(r, &shadowed_names, &mut out);
         }
     }
     if let Some(cp) = cfg_path.filter(|p| p.is_file()) {
@@ -2198,7 +2350,11 @@ fn capture_shell_asset_stamps(
                             if let Some(pdir) =
                                 unit.manifest_path.as_deref().and_then(Path::parent)
                             {
-                                add_plugin_dir_stamps(pdir, &mut out);
+                                add_plugin_dir_stamps(
+                                    pdir,
+                                    is_shadowed_plugin_dir(pdir, &shadowed_names),
+                                    &mut out,
+                                );
                             }
                         }
                     }
@@ -2213,11 +2369,20 @@ fn capture_shell_asset_stamps(
     out
 }
 
+#[cfg(test)]
 fn load_shell_assets_cached(
     overlay: &UiAssetOverlay,
     fp_scope: &crate::hot_reload::UiWatchScope,
     cfg_stamp: &crate::services::ConfigFileStamp,
 ) -> Result<Arc<CachedShellAssets>, String> {
+    load_shell_assets_cached_with_hit(overlay, fp_scope, cfg_stamp).map(|(a, _)| a)
+}
+
+fn load_shell_assets_cached_with_hit(
+    overlay: &UiAssetOverlay,
+    fp_scope: &crate::hot_reload::UiWatchScope,
+    cfg_stamp: &crate::services::ConfigFileStamp,
+) -> Result<(Arc<CachedShellAssets>, bool), String> {
     static SHELL_FP_CACHE: OnceLock<Mutex<HashMap<ShellAssetsScopeKey, Arc<CachedShellAssets>>>> =
         OnceLock::new();
     let overlay_canon_root = overlay.canonical_root();
@@ -2244,18 +2409,19 @@ fn load_shell_assets_cached(
     let candidate = lock.lock().ok().and_then(|g| g.get(&key).cloned());
     if let Some(hit) = candidate {
         if stamps_still_fresh(&hit.dir_stamps) && stamps_still_fresh(&hit.file_stamps) {
-            return Ok(hit);
+            return Ok((hit, true));
         }
     }
     let stamps = capture_shell_asset_stamps(
         overlay,
         overlay_canon_root.as_deref(),
-        fp_scope.config_path.as_deref(),
+        fp_scope,
         stack_env.as_deref(),
-        &fp_scope.plugin_roots,
-        &fp_scope.builtin_plugin_roots,
     );
     let manifest = load_asset_manifest_for_overlay(overlay)?;
+    let manifest_renderable = manifest.asset_url("ui/theme.css").is_some()
+        && manifest.asset_url("ui/boot.js").is_some()
+        && !manifest.theme_bootstrap.to_ascii_lowercase().contains("</script");
     let fp = crate::hot_reload::compute_ui_build_fingerprint_scope(fp_scope);
     let ui_bundled = resolve_ui_asset_for_overlay(
         overlay,
@@ -2280,6 +2446,7 @@ fn load_shell_assets_cached(
         && stamps_still_fresh(&stamps.files);
     let entry = Arc::new(CachedShellAssets {
         manifest,
+        manifest_renderable,
         fp,
         ui_bundled,
         ui_esm,
@@ -2288,6 +2455,7 @@ fn load_shell_assets_cached(
         feedback_destination,
         dir_stamps: stamps.dirs,
         file_stamps: stamps.files,
+        static_shell_cache: Mutex::new(HashMap::new()),
     });
     if cacheable {
         if let Ok(mut guard) = lock.lock() {
@@ -2297,7 +2465,7 @@ fn load_shell_assets_cached(
             guard.insert(key, Arc::clone(&entry));
         }
     }
-    Ok(entry)
+    Ok((entry, false))
 }
 
 /// Bounded out-of-process SQLite probe cadence (`M0.3` / `P2-1`): when the backing SQLite/WAL
@@ -2370,6 +2538,53 @@ fn probe_shell_registry_rev(store: &impromptu_store::Store) -> Result<ShellRegis
     })
 }
 
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct ShellEtagCacheKey {
+    viewer_scope: String,
+    auth_required: bool,
+    instance_id: String,
+    base_path: String,
+    hot_reload: bool,
+    rel_path: String,
+    raw_query: String,
+    theme_req_key: String,
+    viewer_user: String,
+    viewer_from_header: bool,
+    promoted_sig: u64,
+    settings_epoch: u64,
+    logo_cfg_stamp: u64,
+}
+
+#[derive(Clone)]
+struct CachedShellEtag {
+    etag: String,
+    permissions_policy: &'static str,
+}
+
+fn compute_logo_cfg_stamp(cfg: &crate::ServerConfig, cfg_path: Option<&Path>) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let paths = crate::api_settings::resolve_settings_paths(cfg);
+    for p in [paths.bundle_path.as_deref(), paths.user_path.as_deref()] {
+        match p {
+            Some(path) if Some(path) != cfg_path => {
+                1u8.hash(&mut h);
+                path.hash(&mut h);
+                crate::services::config_content_stamp(Some(path)).hash(&mut h);
+            }
+            Some(_) => 2u8.hash(&mut h),
+            None => 0u8.hash(&mut h),
+        }
+    }
+    for ov in cfg.env_overrides.iter().chain(cfg.cli_overrides.iter()) {
+        if matches!(ov.path.as_str(), "ui.logo_fg" | "ui.logo_bg" | "ui.logo_accent") {
+            ov.path.hash(&mut h);
+            ov.value.as_str().hash(&mut h);
+        }
+    }
+    h.finish()
+}
+
 /// Viewer-independent snapshot of a store's discovered plugin bundles, `(store_uid, schema_version)`,
 /// and per-route `modulepreload` closures, invalidated strictly on `(mvp_epoch, frontend_gen,
 /// cfg_stamp_hash)` + asset file stamps plus a bounded `2 s` `shell_registry_rev` probe when
@@ -2389,6 +2604,7 @@ struct CachedShellStoreState {
     disabled: Vec<String>,
     attachment_sources: Vec<crate::api_attachments::AttachmentSourceDescriptor>,
     route_preloads: Mutex<HashMap<Option<String>, Arc<Vec<String>>>>,
+    etag_cache: Mutex<HashMap<ShellEtagCacheKey, CachedShellEtag>>,
 }
 
 impl CachedShellStoreState {
@@ -2435,12 +2651,22 @@ fn db_stamp_with_ino(store_path: &Path) -> Option<(crate::services::SqliteFileSt
     Some((stamp, file_meta_stamp(&meta).2))
 }
 
+#[cfg(test)]
 fn load_shell_store_state_cached(
     lookup: &PluginAssetLookup<'_>,
     store_id: &str,
     shell_assets: &Arc<CachedShellAssets>,
     cfg_stamp_hash: u64,
 ) -> Arc<CachedShellStoreState> {
+    load_shell_store_state_cached_with_hit(lookup, store_id, shell_assets, cfg_stamp_hash).0
+}
+
+fn load_shell_store_state_cached_with_hit(
+    lookup: &PluginAssetLookup<'_>,
+    store_id: &str,
+    shell_assets: &Arc<CachedShellAssets>,
+    cfg_stamp_hash: u64,
+) -> (Arc<CachedShellStoreState>, bool) {
     static SHELL_STORE_CACHE: OnceLock<
         Mutex<HashMap<ShellStoreCacheKey, Arc<CachedShellStoreState>>>,
     > = OnceLock::new();
@@ -2474,7 +2700,7 @@ fn load_shell_store_state_cached(
                     if !db_changed
                         || (!ino_changed && ps.last_probed_at.elapsed() < SHELL_REGISTRY_PROBE_INTERVAL)
                     {
-                        return hit;
+                        return (hit, true);
                     }
                     match probe_shell_registry_rev(lookup.store) {
                         Ok(ref cur_rev) if cur_rev == &hit.shell_registry_rev => {
@@ -2486,7 +2712,7 @@ fn load_shell_store_state_cached(
                             if lookup.read_cache.mvp_plugins_epoch() == mvp_epoch
                                 && lookup.read_cache.current_frontend_gen() == frontend_gen
                             {
-                                return hit;
+                                return (hit, true);
                             }
                         }
                         Ok(ref cur_rev) => {
@@ -2544,18 +2770,47 @@ fn load_shell_store_state_cached(
     if disc_ok && meta_ok && pre_db.is_some() {
         if let Ok(reg) = lookup.registry() {
             reg_ok = true;
+            let cfg_snap = lookup
+                .overlay
+                .root
+                .is_some()
+                .then(|| mvp_blocks::ConfigPolicySnapshot::load(lookup.cfg_path).ok())
+                .flatten();
             for rec in &reg.records {
                 if rec.record.path.is_empty() {
                     continue;
                 }
                 let pdir = Path::new(&rec.record.path);
+                let has_emb = lookup
+                    .embedded_packs
+                    .iter()
+                    .any(|p| p.plugin == rec.record.name);
+                let skip_ui = cfg_snap.as_ref().is_some_and(|snap| {
+                    mvp_blocks::should_isolate_embedded_from_disk(
+                        true,
+                        has_emb,
+                        &rec.record.name,
+                        Some(pdir),
+                        lookup.cfg_path,
+                        lookup.store_path,
+                        snap,
+                    )
+                });
                 let mp = pdir.join("plugin.toml");
-                if shell_assets
+                let has_mp = shell_assets
                     .file_stamps
                     .binary_search_by(|(p, _)| p.cmp(&mp))
-                    .is_err()
-                {
-                    add_plugin_dir_stamps(pdir, &mut extra);
+                    .is_ok();
+                let needs_ui = !skip_ui
+                    && shell_assets
+                        .dir_stamps
+                        .binary_search_by(|(p, _)| p.cmp(&pdir.join("ui")))
+                        .is_err();
+                if !has_mp {
+                    add_plugin_dir_stamps(pdir, skip_ui, &mut extra);
+                } else if needs_ui {
+                    record_asset_tree(&pdir.join("ui"), &mut extra);
+                    record_asset_tree(&pdir.join("assets"), &mut extra);
                 }
             }
         }
@@ -2618,6 +2873,7 @@ fn load_shell_store_state_cached(
         disabled,
         attachment_sources,
         route_preloads: Mutex::new(HashMap::new()),
+        etag_cache: Mutex::new(HashMap::new()),
     });
     if can_cache {
         if let Ok(mut guard) = lock.lock() {
@@ -2627,7 +2883,7 @@ fn load_shell_store_state_cached(
             guard.insert(key, Arc::clone(&entry));
         }
     }
-    entry
+    (entry, false)
 }
 
 fn decode_query_component(raw: &str) -> String {
@@ -2740,7 +2996,7 @@ struct ShellEtagInputs<'a> {
 
 fn compute_shell_weak_etag(inp: &ShellEtagInputs<'_>) -> String {
     let mut h = Sha256::new();
-    h.update(b"imp-shell-etag-v1\0");
+    h.update(b"imp-shell-etag-v2\0");
     let put = |h: &mut Sha256, val: &[u8]| {
         h.update((val.len() as u64).to_le_bytes());
         h.update(val);
@@ -2812,6 +3068,77 @@ fn compute_shell_weak_etag(inp: &ShellEtagInputs<'_>) -> String {
     )
 }
 
+struct ShellTiming {
+    assets_dur: std::time::Duration,
+    store_dur: std::time::Duration,
+    cache_hit: bool,
+}
+
+impl ShellTiming {
+    fn header_value(&self, shell_dur: std::time::Duration) -> String {
+        let desc = if self.cache_hit { "hit" } else { "miss" };
+        format!(
+            "assets;dur={:.2}, store;dur={:.2}, shell;dur={:.2}, cache;desc={desc}",
+            dur_ms(self.assets_dur),
+            dur_ms(self.store_dur),
+            dur_ms(shell_dur),
+        )
+    }
+}
+
+struct ShellPreparedFull {
+    shell_assets: Arc<CachedShellAssets>,
+    cfg_stamp_hash: u64,
+    store_state: Arc<CachedShellStoreState>,
+    promoted_bundles: Option<Vec<MvpPluginBundle>>,
+    preloads: Arc<Vec<String>>,
+    ssr_theme: ResolvedServerUiTheme,
+    etag_key: ShellEtagCacheKey,
+    etag_cacheable: bool,
+    timing: ShellTiming,
+}
+
+enum ShellPrepared {
+    NotModified {
+        etag: String,
+        permissions_policy: &'static str,
+        ui_build_id: String,
+        timing: ShellTiming,
+    },
+    Full(Box<ShellPreparedFull>),
+}
+
+fn build_shell_not_modified(
+    etag_hdr: HeaderValue,
+    pp: &'static str,
+    ui_build_id: &str,
+    server_timing: &str,
+) -> Response {
+    let mut resp = Response::new(Body::empty());
+    *resp.status_mut() = StatusCode::NOT_MODIFIED;
+    let h = resp.headers_mut();
+    h.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static(SHELL_PRIVATE_REVALIDATE_CC),
+    );
+    h.insert(
+        header::VARY,
+        HeaderValue::from_static(crate::server::PRIVATE_API_VARY),
+    );
+    h.insert(
+        HeaderName::from_static("accept-ch"),
+        HeaderValue::from_static("Sec-CH-Prefers-Color-Scheme"),
+    );
+    h.insert(header::ETAG, etag_hdr);
+    h.insert(
+        HeaderName::from_static("permissions-policy"),
+        HeaderValue::from_static(pp),
+    );
+    set_header_if_valid(h, UI_BUILD_ID_HEADER, ui_build_id);
+    set_header_if_valid(h, SERVER_TIMING_HEADER, server_timing);
+    resp
+}
+
 /// `GET | HEAD /` (and `/index.html`) — auth-fenced `bfcache`-eligible canonical Workbench shell
 /// with viewer/store/route/theme/config/manifest-scoped weak `ETag` (`304 Not Modified` on
 /// matching `If-None-Match`), fresh per-`200` 128-bit CSP nonce, and active-route `modulepreload`.
@@ -2865,23 +3192,43 @@ pub(crate) async fn handle_shell(
     let plugin_roots = s.cfg.plugin_roots.clone();
     let builtin_roots = s.cfg.builtin_plugin_roots.clone();
     let embedded_packs = s.cfg.embedded_plugin_assets.clone();
+    let t_shell = std::time::Instant::now();
     let read_cache = Arc::clone(&s.read_cache);
+    let rev_table = s.rev_hub.get_or_register(&store_id, &store_path);
     let fp_scope = crate::hot_reload::UiWatchScope::from_server_config(&s.cfg);
     let req_view_for_preloads = requested_view.clone();
     let store_id_for_cache = store_id.clone();
     let cfg_for_theme = s.cfg.clone();
     let headers_for_theme = headers.clone();
-    let (shell_assets, cfg_stamp_hash, store_state, effective_bundles, preloads, ssr_theme) =
-        blocking(move || {
+    let has_inm = headers.contains_key(header::IF_NONE_MATCH);
+    let mut etag_key = ShellEtagCacheKey {
+        viewer_scope: viewer_scope.clone(),
+        auth_required,
+        instance_id: s.instance_id.clone(),
+        base_path: s.cfg.base_path.clone(),
+        hot_reload: s.cfg.hot_reload,
+        rel_path: rel_path.clone(),
+        raw_query: raw_query.clone(),
+        theme_req_key: theme_req_key.clone(),
+        viewer_user: viewer_user.clone(),
+        viewer_from_header,
+        promoted_sig: 0,
+        settings_epoch: 0,
+        logo_cfg_stamp: 0,
+    };
+    let prepared = blocking(move || {
         use std::hash::{Hash, Hasher};
+        let t_assets = std::time::Instant::now();
         let cfg_stamp = crate::services::config_content_stamp(cfg_path.as_deref());
         let mut cfg_hasher = std::collections::hash_map::DefaultHasher::new();
         cfg_stamp.hash(&mut cfg_hasher);
         let cfg_stamp_hash = cfg_hasher.finish();
-        let shell_assets = load_shell_assets_cached(&overlay, &fp_scope, &cfg_stamp)
-            .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))?;
-        let effective_ui = overlay.effective_ui_dir();
-        let store_state = load_shell_store_state_cached(
+        let (shell_assets, assets_hit) =
+            load_shell_assets_cached_with_hit(&overlay, &fp_scope, &cfg_stamp)
+                .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        let assets_dur = t_assets.elapsed();
+        let t_store = std::time::Instant::now();
+        let (store_state, store_hit) = load_shell_store_state_cached_with_hit(
             &PluginAssetLookup {
                 store: &store_handle,
                 store_path: &store_path,
@@ -2896,58 +3243,166 @@ pub(crate) async fn handle_shell(
             &shell_assets,
             cfg_stamp_hash,
         );
-        let mut effective_bundles = store_state.bundles.clone();
-        let mut has_promoted = false;
-        if !store_state.disabled.iter().any(|d| d == "views")
-            && effective_bundles.iter().any(|b| b.name == "views" && b.is_first_party())
-        {
-            let promoted = crate::views_rpc::collect_promoted_view_pages(
-                &store_handle,
-                cfg_path.as_deref(),
-                &viewer_principal,
-            );
-            has_promoted = !promoted.is_empty();
-            crate::mvp_pages::append_promoted_view_pages(&mut effective_bundles, promoted);
-        }
-        // Strictly restrict main-frame shell `boot.js` execution to `first-party` Ring 1 plugins (`G1`).
-        let preloads = if has_promoted
-            && req_view_for_preloads.as_deref().is_some_and(|v| v.starts_with("v_"))
-        {
-            let shell_idx = effective_bundles
+        let mut promoted = Vec::new();
+        let mut promoted_sig = 0u64;
+        let mut etag_cacheable = true;
+        let mut views_hit = true;
+        if !viewer_principal.is_empty()
+            && !store_state.disabled.iter().any(|d| d == "views")
+            && store_state
+                .bundles
                 .iter()
-                .position(|b| b.is_first_party() && b.boot_url.is_some());
-            Arc::new(collect_mvp_modulepreloads_for_route(
-                effective_ui.as_deref(),
-                &shell_assets.manifest,
-                Some(&shell_assets.ui_esm),
-                shell_idx.and_then(|i| effective_bundles.get(i)),
-                &effective_bundles,
-                req_view_for_preloads.as_deref(),
-                shell_assets.default_view.as_deref(),
-            ))
+                .any(|b| b.name == "views" && b.is_first_party())
+        {
+            if rev_table.is_in_memory_fresh(false, false) {
+                let scope = crate::views_rpc::PromotedViewsCacheScope {
+                    store_path: &store_path,
+                    store_uid: &store_state.store_uid,
+                    rev_table: &rev_table,
+                    mvp_epoch: read_cache.mvp_plugins_epoch(),
+                };
+                let (pages, sig, hit) = crate::views_rpc::collect_promoted_view_pages_cached(
+                    &store_handle,
+                    &scope,
+                    cfg_path.as_deref(),
+                    &viewer_principal,
+                );
+                promoted = pages;
+                promoted_sig = sig;
+                views_hit = hit;
+            } else {
+                // Pending external WAL commit: run the single indexed promoted-page query directly
+                // instead of blocking `GET /` on `reconcile_store_sync` (which acquires
+                // `reconcile_gate` and scans silent tables), and never cache under a stale
+                // `views_rev`. Empty results keep `promoted_sig = 0` so `etag_cache` still hits;
+                // non-empty results bypass `etag_cache` to avoid colliding with `0`.
+                promoted = crate::views_rpc::collect_promoted_view_pages(
+                    &store_handle,
+                    cfg_path.as_deref(),
+                    &viewer_principal,
+                );
+                etag_cacheable = promoted.is_empty();
+                views_hit = false;
+            }
+        }
+        let store_dur = t_store.elapsed();
+        let timing = ShellTiming {
+            assets_dur,
+            store_dur,
+            cache_hit: assets_hit && store_hit && views_hit,
+        };
+        etag_key.promoted_sig = promoted_sig;
+        etag_key.settings_epoch = read_cache.settings_epoch();
+        etag_key.logo_cfg_stamp = compute_logo_cfg_stamp(&cfg_for_theme, cfg_path.as_deref());
+        // Short-circuit matching conditional GET/HEAD before cloning bundles, parsing theme
+        // config, serializing `#imp-mvp-plugins` JSON, or rendering HTML.
+        if has_inm && etag_cacheable && shell_assets.manifest_renderable {
+            if let Some(cached) = store_state
+                .etag_cache
+                .lock()
+                .ok()
+                .and_then(|g| g.get(&etag_key).cloned())
+            {
+                if crate::server::if_none_match_weak(&headers_for_theme, &cached.etag) {
+                    return Ok::<_, ApiErr>(ShellPrepared::NotModified {
+                        etag: cached.etag,
+                        permissions_policy: cached.permissions_policy,
+                        ui_build_id: shell_assets.fp.ui_build_id.clone(),
+                        timing,
+                    });
+                }
+            }
+        }
+        let promoted_bundles = if promoted.is_empty() {
+            None
         } else {
-            store_state
-                .modulepreloads_for_route(effective_ui.as_deref(), req_view_for_preloads.as_deref())
+            let mut cloned = store_state.bundles.clone();
+            crate::mvp_pages::append_promoted_view_pages(&mut cloned, promoted);
+            Some(cloned)
+        };
+        let effective_ui = overlay.effective_ui_dir();
+        // Strictly restrict main-frame shell `boot.js` execution to `first-party` Ring 1 plugins (`G1`).
+        let preloads = match promoted_bundles.as_deref() {
+            Some(eff)
+                if req_view_for_preloads
+                    .as_deref()
+                    .is_some_and(|v| v.starts_with("v_")) =>
+            {
+                let shell_idx = eff
+                    .iter()
+                    .position(|b| b.is_first_party() && b.boot_url.is_some());
+                Arc::new(collect_mvp_modulepreloads_for_route(
+                    effective_ui.as_deref(),
+                    &shell_assets.manifest,
+                    Some(&shell_assets.ui_esm),
+                    shell_idx.and_then(|i| eff.get(i)),
+                    eff,
+                    req_view_for_preloads.as_deref(),
+                    shell_assets.default_view.as_deref(),
+                ))
+            }
+            _ => store_state.modulepreloads_for_route(
+                effective_ui.as_deref(),
+                req_view_for_preloads.as_deref(),
+            ),
         };
         let mut ssr_theme =
             resolve_server_ui_theme(cfg_path.as_deref(), Some(&headers_for_theme), None);
         ssr_theme.apply_server_logo_config(&cfg_for_theme);
-        Ok::<_, ApiErr>((
+        Ok::<_, ApiErr>(ShellPrepared::Full(Box::new(ShellPreparedFull {
             shell_assets,
             cfg_stamp_hash,
             store_state,
-            effective_bundles,
+            promoted_bundles,
             preloads,
             ssr_theme,
-        ))
+            etag_key,
+            etag_cacheable,
+            timing,
+        })))
     })
     .await?;
+    let full = match prepared {
+        ShellPrepared::NotModified {
+            etag,
+            permissions_policy,
+            ui_build_id,
+            timing,
+        } => {
+            let etag_hdr = HeaderValue::from_str(&etag).map_err(|_| {
+                ApiErr(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "invalid shell ETag".into(),
+                )
+            })?;
+            return Ok(build_shell_not_modified(
+                etag_hdr,
+                permissions_policy,
+                &ui_build_id,
+                &timing.header_value(t_shell.elapsed()),
+            ));
+        }
+        ShellPrepared::Full(full) => *full,
+    };
+    let ShellPreparedFull {
+        shell_assets,
+        cfg_stamp_hash,
+        store_state,
+        promoted_bundles,
+        preloads,
+        ssr_theme,
+        etag_key,
+        etag_cacheable,
+        timing,
+    } = full;
     let manifest = &shell_assets.manifest;
     let fp = &shell_assets.fp;
     let ui_bundled = shell_assets.ui_bundled;
     let store_uid = store_state.store_uid.as_str();
     let schema_version = store_state.schema_version;
-    let bundles = effective_bundles.as_slice();
+    let bundles = promoted_bundles
+        .as_deref()
+        .unwrap_or(store_state.bundles.as_slice());
     let disabled = store_state.disabled.as_slice();
     let attachment_sources = store_state.attachment_sources.as_slice();
     let shell_plugin = bundles
@@ -2966,6 +3421,8 @@ pub(crate) async fn handle_shell(
         ui_version: &fp.ui_build_id,
         asset_manifest_hash: &manifest.asset_manifest_hash,
         shell_url: crate::settings::prefix_base_path(&s.cfg.base_path, "/shell.html"),
+        // Keep `GET /` compact and free of lazy `canvas_annotator` references; the full
+        // `ui_assets` precache inventory is served on `GET /api/mvp/plugins` (`specs/offline.md`).
         ui_assets: None,
         auth_required,
         feedback_destination: shell_assets.feedback_destination,
@@ -3013,31 +3470,27 @@ pub(crate) async fn handle_shell(
             "invalid shell ETag".into(),
         )
     })?;
-    let manifest_renderable = manifest.asset_url("ui/theme.css").is_some()
-        && manifest.asset_url("ui/boot.js").is_some()
-        && !manifest.theme_bootstrap.to_ascii_lowercase().contains("</script");
-    if manifest_renderable && crate::server::if_none_match_weak(&headers, &etag) {
-        let mut resp = Response::new(Body::empty());
-        *resp.status_mut() = StatusCode::NOT_MODIFIED;
-        let h = resp.headers_mut();
-        h.insert(
-            header::CACHE_CONTROL,
-            HeaderValue::from_static(SHELL_PRIVATE_REVALIDATE_CC),
-        );
-        h.insert(
-            header::VARY,
-            HeaderValue::from_static(crate::server::PRIVATE_API_VARY),
-        );
-        h.insert(
-            HeaderName::from_static("accept-ch"),
-            HeaderValue::from_static("Sec-CH-Prefers-Color-Scheme"),
-        );
-        h.insert(header::ETAG, etag_hdr);
-        h.insert(
-            HeaderName::from_static("permissions-policy"),
-            HeaderValue::from_static(pp),
-        );
-        return Ok(resp);
+    if etag_cacheable && shell_assets.manifest_renderable {
+        if let Ok(mut guard) = store_state.etag_cache.lock() {
+            if guard.len() >= MAX_SHELL_ETAG_CACHE_ENTRIES && !guard.contains_key(&etag_key) {
+                guard.clear();
+            }
+            guard.insert(
+                etag_key,
+                CachedShellEtag {
+                    etag: etag.clone(),
+                    permissions_policy: pp,
+                },
+            );
+        }
+        if crate::server::if_none_match_weak(&headers, &etag) {
+            return Ok(build_shell_not_modified(
+                etag_hdr,
+                pp,
+                &fp.ui_build_id,
+                &timing.header_value(t_shell.elapsed()),
+            ));
+        }
     }
     let nonce = CspNonce::generate().map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))?;
     let csp = build_v2_shell_csp(&nonce);
@@ -3047,12 +3500,11 @@ pub(crate) async fn handle_shell(
         instance_id: &s.instance_id,
         schema_version,
         hot_reload: s.cfg.hot_reload,
-        auth_required,
         nonce: &nonce,
         shell_plugin,
         enabled_plugins: bundles,
         disabled_plugins: disabled,
-        attachment_sources,
+        plugins_payload: &plugins_payload,
         modulepreloads: &preloads,
         ui_css_bundled: ui_bundled,
         ui_esm: Some(&shell_assets.ui_esm),
@@ -3062,7 +3514,6 @@ pub(crate) async fn handle_shell(
         base_path: &s.cfg.base_path,
         requested_view: requested_view.as_deref(),
         configured_default_view: shell_assets.default_view.as_deref(),
-        feedback_destination: shell_assets.feedback_destination,
     })
     .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))?;
     let csp_hdr = HeaderValue::from_str(&csp).map_err(|_| {
@@ -3103,6 +3554,12 @@ pub(crate) async fn handle_shell(
         HeaderName::from_static("permissions-policy"),
         HeaderValue::from_static(pp),
     );
+    set_header_if_valid(h, UI_BUILD_ID_HEADER, &fp.ui_build_id);
+    set_header_if_valid(
+        h,
+        SERVER_TIMING_HEADER,
+        &timing.header_value(t_shell.elapsed()),
+    );
     Ok(resp)
 }
 
@@ -3120,65 +3577,98 @@ pub(crate) async fn handle_static_shell(
             "method not allowed".into(),
         ));
     }
+    let t_shell = std::time::Instant::now();
     let overlay = s.cfg.ui_asset_overlay();
     let fp_scope = crate::hot_reload::UiWatchScope::from_server_config(&s.cfg);
-    let shell_assets = blocking(move || {
+    let cfg_for_logo = s.cfg.clone();
+    let (shell_assets, assets_hit, logo_overrides) = blocking(move || {
         let cfg_stamp = crate::services::config_content_stamp(fp_scope.config_path.as_deref());
-        load_shell_assets_cached(&overlay, &fp_scope, &cfg_stamp)
-            .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))
+        let (assets, hit) = load_shell_assets_cached_with_hit(&overlay, &fp_scope, &cfg_stamp)
+            .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        let logo = crate::logo::resolve_server_logo_overrides(&cfg_for_logo);
+        Ok::<_, ApiErr>((assets, hit, logo))
     })
     .await?;
-    let manifest = &shell_assets.manifest;
     let fp = &shell_assets.fp;
-    let ui_bundled = shell_assets.ui_bundled;
-    let logo_overrides = crate::logo::resolve_server_logo_overrides(&s.cfg);
-    let logo_v = logo_overrides.resolve().cache_key();
-    let favicon_v = logo_overrides
-        .resolve_for_theme("terminal-one-dark", "dark", "normal")
-        .cache_key();
-    let logo_override_attrs = logo_overrides.html_data_attrs();
-    let (html, csp) = render_static_shell_html(StaticShellRenderArgs {
-        manifest,
-        ui_build_id: &fp.ui_build_id,
-        instance_id: &s.instance_id,
-        ui_css_bundled: ui_bundled,
-        ui_esm: Some(&shell_assets.ui_esm),
-        base_path: &s.cfg.base_path,
-        logo_v: &logo_v,
-        favicon_v: &favicon_v,
-        logo_override_attrs: &logo_override_attrs,
-    })
-    .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    let csp_hdr = HeaderValue::from_str(&csp).map_err(|_| {
-        ApiErr(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "invalid CSP header".into(),
-        )
-    })?;
-    let digest = Sha256::digest(html.as_bytes());
-    let etag = format!(
-        "\"{}\"",
-        digest[..8]
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<String>()
+    let key = StaticShellCacheKey {
+        instance_id: s.instance_id.clone(),
+        base_path: s.cfg.base_path.clone(),
+        hot_reload: s.cfg.hot_reload,
+        logo_v: logo_overrides.resolve().cache_key(),
+        favicon_v: logo_overrides
+            .resolve_for_theme("terminal-one-dark", "dark", "normal")
+            .cache_key(),
+        logo_override_attrs: logo_overrides.html_data_attrs(),
+    };
+    let cached = shell_assets
+        .static_shell_cache
+        .lock()
+        .ok()
+        .and_then(|g| g.get(&key).cloned());
+    let (rendered, html_hit) = if let Some(hit) = cached {
+        (hit, true)
+    } else {
+        let (html, csp) = render_static_shell_html(StaticShellRenderArgs {
+            manifest: &shell_assets.manifest,
+            ui_build_id: &fp.ui_build_id,
+            instance_id: &key.instance_id,
+            ui_css_bundled: shell_assets.ui_bundled,
+            ui_esm: Some(&shell_assets.ui_esm),
+            base_path: &key.base_path,
+            hot_reload: key.hot_reload,
+            logo_v: &key.logo_v,
+            favicon_v: &key.favicon_v,
+            logo_override_attrs: &key.logo_override_attrs,
+        })
+        .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        let csp_hdr = HeaderValue::from_str(&csp).map_err(|_| {
+            ApiErr(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "invalid CSP header".into(),
+            )
+        })?;
+        let digest = Sha256::digest(html.as_bytes());
+        let etag = format!(
+            "\"{}\"",
+            digest[..8]
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        );
+        let entry = Arc::new(CachedStaticShell {
+            html: Bytes::from(html),
+            csp: csp_hdr,
+            etag,
+        });
+        if let Ok(mut guard) = shell_assets.static_shell_cache.lock() {
+            if guard.len() >= MAX_STATIC_SHELL_CACHE_ENTRIES && !guard.contains_key(&key) {
+                guard.clear();
+            }
+            guard.insert(key, Arc::clone(&entry));
+        }
+        (entry, false)
+    };
+    let timing_hdr = format!(
+        "shell;dur={:.2}, cache;desc={}",
+        dur_ms(t_shell.elapsed()),
+        if assets_hit && html_hit { "hit" } else { "miss" },
     );
     const STATIC_SHELL_CC: &str = "public, max-age=0, must-revalidate";
-    if if_none_match_hit(&headers, &etag) {
+    if if_none_match_hit(&headers, &rendered.etag) {
         let mut resp = Response::new(Body::empty());
         *resp.status_mut() = StatusCode::NOT_MODIFIED;
         let h = resp.headers_mut();
         h.insert(header::CACHE_CONTROL, HeaderValue::from_static(STATIC_SHELL_CC));
-        if let Ok(v) = HeaderValue::from_str(&etag) {
-            h.insert(header::ETAG, v);
-        }
+        set_header_if_valid(h, header::ETAG, &rendered.etag);
+        set_header_if_valid(h, UI_BUILD_ID_HEADER, &fp.ui_build_id);
+        set_header_if_valid(h, SERVER_TIMING_HEADER, &timing_hdr);
         return Ok(resp);
     }
-    let html_len = html.len();
+    let html_len = rendered.html.len();
     let body = if method == Method::HEAD {
         Body::empty()
     } else {
-        Body::from(html)
+        Body::from(rendered.html.clone())
     };
     let mut resp = Response::new(body);
     *resp.status_mut() = StatusCode::OK;
@@ -3189,14 +3679,14 @@ pub(crate) async fn handle_static_shell(
     );
     h.insert(header::CONTENT_LENGTH, HeaderValue::from(html_len));
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static(STATIC_SHELL_CC));
-    if let Ok(v) = HeaderValue::from_str(&etag) {
-        h.insert(header::ETAG, v);
-    }
-    h.insert(header::CONTENT_SECURITY_POLICY, csp_hdr);
+    set_header_if_valid(h, header::ETAG, &rendered.etag);
+    h.insert(header::CONTENT_SECURITY_POLICY, rendered.csp.clone());
     h.insert(
         HeaderName::from_static("permissions-policy"),
         HeaderValue::from_static(PERMISSIONS_POLICY),
     );
+    set_header_if_valid(h, UI_BUILD_ID_HEADER, &fp.ui_build_id);
+    set_header_if_valid(h, SERVER_TIMING_HEADER, &timing_hdr);
     Ok(resp)
 }
 
@@ -3960,12 +4450,27 @@ pub(crate) async fn handle_immutable_plugin_asset(
         return asset_not_found();
     };
 
-    let Some(asset) = lookup_plugin_asset(&s, plugin, sha16, rel_segs).await else {
+    let t_asset = std::time::Instant::now();
+    let Ok(resolved) = lookup_plugin_asset_checked(&s, plugin, sha16, rel_segs, false).await else {
         return asset_not_found();
     };
+    let timing_hdr = if resolved.cache_hit {
+        format!("asset;dur={:.2}, cache;desc=hit", dur_ms(t_asset.elapsed()))
+    } else {
+        format!(
+            "store;dur={:.2}, asset;dur={:.2}, cache;desc=miss",
+            dur_ms(resolved.store_dur),
+            dur_ms(t_asset.elapsed()),
+        )
+    };
 
-    let mut resp =
-        build_cached_asset_response(&method, &headers, mime, IMMUTABLE_PRIVATE_CC, asset);
+    let mut resp = build_cached_asset_response(
+        &method,
+        &headers,
+        mime,
+        IMMUTABLE_PRIVATE_CC,
+        resolved.asset,
+    );
     let h = resp.headers_mut();
     h.insert(
         HeaderName::from_static("cross-origin-resource-policy"),
@@ -3979,6 +4484,7 @@ pub(crate) async fn handle_immutable_plugin_asset(
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_static(SANDBOX_ASSET_CSP),
     );
+    set_header_if_valid(h, SERVER_TIMING_HEADER, &timing_hdr);
     resp
 }
 
@@ -3988,17 +4494,10 @@ pub(crate) enum PluginAssetLookupError {
     Forbidden(&'static str),
 }
 
-/// Resolves a verified, enabled, symlink-free immutable plugin asset matching `sha16`,
-/// enforcing server-derived trust ring and `Capability::Widgets` gates (`specs/blocks.md` `G1`).
-pub(crate) async fn lookup_plugin_asset(
-    s: &AppState,
-    plugin: String,
-    sha16: String,
-    rel_segs: Vec<String>,
-) -> Option<CachedAsset> {
-    lookup_plugin_asset_checked(s, plugin, sha16, rel_segs, false)
-        .await
-        .ok()
+struct PluginAssetResolution {
+    asset: CachedAsset,
+    cache_hit: bool,
+    store_dur: std::time::Duration,
 }
 
 /// Resolves a verified plugin asset for `<imp-frame>` minting/serving (`for_frame = true`),
@@ -4009,7 +4508,9 @@ pub(crate) async fn lookup_plugin_asset_for_frame(
     sha16: String,
     rel_segs: Vec<String>,
 ) -> Result<CachedAsset, PluginAssetLookupError> {
-    lookup_plugin_asset_checked(s, plugin, sha16, rel_segs, true).await
+    lookup_plugin_asset_checked(s, plugin, sha16, rel_segs, true)
+        .await
+        .map(|r| r.asset)
 }
 
 async fn lookup_plugin_asset_checked(
@@ -4018,8 +4519,9 @@ async fn lookup_plugin_asset_checked(
     sha16: String,
     rel_segs: Vec<String>,
     for_frame: bool,
-) -> Result<CachedAsset, PluginAssetLookupError> {
+) -> Result<PluginAssetResolution, PluginAssetLookupError> {
     let active = s.active.borrow().clone();
+    let rev_table = s.rev_hub.get(&active.store_id);
     let cfg_path = s.cfg.config_path.clone();
     let plugin_roots = s.cfg.plugin_roots.clone();
     let builtin_roots = s.cfg.builtin_plugin_roots.clone();
@@ -4038,6 +4540,7 @@ async fn lookup_plugin_asset_checked(
                 embedded_packs: &embedded_packs,
                 overlay: &overlay,
             },
+            rev_table.as_deref(),
             &plugin,
             &sha16,
             &rel_segs,
@@ -6755,14 +7258,15 @@ fn collect_mvp_modulepreloads_for_route(
         q.push_back(node);
     };
 
+    let mut seeds: Vec<ModNode> = Vec::with_capacity(2);
     if let Some(sh) = shell_plugin.filter(|b| b.is_first_party()) {
         if let Some(&idx) = plugin_index.get(sh.name.as_str()) {
             if sh.boot_url.is_some() {
-                enqueue(&mut queue, ModNode::Plugin(idx, "ui/dist/boot.js".into()));
+                seeds.push(ModNode::Plugin(idx, "ui/dist/boot.js".into()));
             }
         }
     } else {
-        enqueue(&mut queue, ModNode::Ui("ui/boot.js".into()));
+        seeds.push(ModNode::Ui("ui/boot.js".into()));
     }
     let shell_name = shell_plugin
         .filter(|b| b.is_first_party())
@@ -6774,7 +7278,7 @@ fn collect_mvp_modulepreloads_for_route(
     ) {
         let b = &enabled_plugins[active_idx];
         if b.is_first_party() && Some(b.name.as_str()) != shell_name && b.entry_url.is_some() {
-            enqueue(&mut queue, ModNode::Plugin(active_idx, "ui/dist/index.js".into()));
+            seeds.push(ModNode::Plugin(active_idx, "ui/dist/index.js".into()));
         }
     }
 
@@ -6799,43 +7303,49 @@ fn collect_mvp_modulepreloads_for_route(
         None
     };
 
-    while let Some(node) = queue.pop_front() {
-        match node {
-            ModNode::Ui(lp) => {
-                let ui_specs = ui_esm
-                    .and_then(|p| p.chunk_imports.get(&lp).cloned())
-                    .unwrap_or_else(|| collect_ui_module_imports(frontend_dir, manifest, &lp));
-                for spec in ui_specs {
-                    if let Some(target_lp) = resolve_bare(&spec) {
-                        enqueue(&mut queue, ModNode::Ui(target_lp));
-                    } else if spec.starts_with("./") || spec.starts_with("../") {
-                        if let Some(mut resolved) = resolve_relative_posix(&lp, &spec) {
-                            if !resolved.ends_with(".js") && !resolved.ends_with(".mjs") {
-                                resolved.push_str(".js");
+    // Drain the shell entry's full static import closure (core, components-shell, theme chunks)
+    // before enqueuing the active-route plugin entry so the active plugin cannot head-of-line
+    // block shell-critical chunks on early connection slots.
+    for seed in seeds {
+        enqueue(&mut queue, seed);
+        while let Some(node) = queue.pop_front() {
+            match node {
+                ModNode::Ui(lp) => {
+                    let ui_specs = ui_esm
+                        .and_then(|p| p.chunk_imports.get(&lp).cloned())
+                        .unwrap_or_else(|| collect_ui_module_imports(frontend_dir, manifest, &lp));
+                    for spec in ui_specs {
+                        if let Some(target_lp) = resolve_bare(&spec) {
+                            enqueue(&mut queue, ModNode::Ui(target_lp));
+                        } else if spec.starts_with("./") || spec.starts_with("../") {
+                            if let Some(mut resolved) = resolve_relative_posix(&lp, &spec) {
+                                if !resolved.ends_with(".js") && !resolved.ends_with(".mjs") {
+                                    resolved.push_str(".js");
+                                }
+                                enqueue(&mut queue, ModNode::Ui(resolved));
                             }
-                            enqueue(&mut queue, ModNode::Ui(resolved));
                         }
                     }
                 }
-            }
-            ModNode::Plugin(idx, rel) => {
-                let bundle = &enabled_plugins[idx];
-                let specs = bundle
-                    .esm_pack
-                    .as_deref()
-                    .and_then(|p| p.chunk_imports.get(&rel))
-                    .or_else(|| bundle.tree.as_ref().and_then(|t| t.module_imports.get(&rel)))
-                    .cloned()
-                    .unwrap_or_default();
-                for spec in specs {
-                    if let Some(target_lp) = resolve_bare(&spec) {
-                        enqueue(&mut queue, ModNode::Ui(target_lp));
-                    } else if spec.starts_with("./") || spec.starts_with("../") {
-                        if let Some(mut resolved) = resolve_relative_posix(&rel, &spec) {
-                            if !resolved.ends_with(".js") && !resolved.ends_with(".mjs") {
-                                resolved.push_str(".js");
+                ModNode::Plugin(idx, rel) => {
+                    let bundle = &enabled_plugins[idx];
+                    let specs = bundle
+                        .esm_pack
+                        .as_deref()
+                        .and_then(|p| p.chunk_imports.get(&rel))
+                        .or_else(|| bundle.tree.as_ref().and_then(|t| t.module_imports.get(&rel)))
+                        .cloned()
+                        .unwrap_or_default();
+                    for spec in specs {
+                        if let Some(target_lp) = resolve_bare(&spec) {
+                            enqueue(&mut queue, ModNode::Ui(target_lp));
+                        } else if spec.starts_with("./") || spec.starts_with("../") {
+                            if let Some(mut resolved) = resolve_relative_posix(&rel, &spec) {
+                                if !resolved.ends_with(".js") && !resolved.ends_with(".mjs") {
+                                    resolved.push_str(".js");
+                                }
+                                enqueue(&mut queue, ModNode::Plugin(idx, resolved));
                             }
-                            enqueue(&mut queue, ModNode::Plugin(idx, resolved));
                         }
                     }
                 }
@@ -7652,24 +8162,150 @@ fn discover_mvp_plugin_bundles(
     ))
 }
 
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct ImmutablePluginTreeKey {
+    read_cache_id: usize,
+    store_path: PathBuf,
+    plugin: String,
+    sha16: String,
+}
+
+struct ImmutablePluginTreeEntry {
+    tree: Arc<CachedPluginTree>,
+    provenance: mvp_blocks::PluginProvenance,
+    mvp_epoch: u64,
+    frontend_gen: u64,
+    plugins_rev: u64,
+    cfg_stamp: crate::services::ConfigFileStamp,
+    overlay_root: Option<PathBuf>,
+    overlay_canon_root: Option<PathBuf>,
+    overlay_plugin_dir: OverlayDir,
+    source_disk: Option<(PathBuf, String)>,
+    manifest_stamps: Vec<(PathBuf, Option<FileMetaStamp>)>,
+    embedded_sig: Option<(usize, usize)>,
+}
+
+fn immutable_plugin_tree_cache(
+) -> &'static Mutex<HashMap<ImmutablePluginTreeKey, Arc<ImmutablePluginTreeEntry>>> {
+    static CACHE: OnceLock<
+        Mutex<HashMap<ImmutablePluginTreeKey, Arc<ImmutablePluginTreeEntry>>>,
+    > = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn read_plugins_rev(rev_table: Option<&crate::rev_table::DomainRevTable>) -> u64 {
+    rev_table.map_or(0, |t| t.core_rev(crate::rev_table::CoreDomain::Plugins))
+}
+
+fn collect_manifest_stamps(dirs: &[PathBuf]) -> Option<Vec<(PathBuf, Option<FileMetaStamp>)>> {
+    let mut out = Vec::with_capacity(dirs.len());
+    for dir in dirs {
+        let mp = dir.join("plugin.toml");
+        let (st, racy) = non_symlink_stamp(&mp);
+        if racy {
+            return None;
+        }
+        out.push((mp, st));
+    }
+    Some(out)
+}
+
 fn resolve_plugin_asset_cached(
     lookup: &PluginAssetLookup<'_>,
+    rev_table: Option<&crate::rev_table::DomainRevTable>,
     plugin: &str,
     requested_sha16: &str,
     rel_segs: &[String],
     for_frame: bool,
-) -> Result<CachedAsset, PluginAssetLookupError> {
+) -> Result<PluginAssetResolution, PluginAssetLookupError> {
     let PluginAssetLookup {
         store_path,
+        read_cache,
         cfg_path,
         builtin_roots,
         embedded_packs,
         overlay,
         ..
     } = *lookup;
+    let target_rel = rel_segs.join("/");
+    let emb_pack = embedded_packs.iter().find(|pack| pack.plugin == plugin);
+    let embedded_sig = emb_pack.map(|p| (p.assets.as_ptr() as usize, p.assets.len()));
+    let pre_mvp_epoch = read_cache.mvp_plugins_epoch();
+    let pre_frontend_gen = read_cache.current_frontend_gen();
+    let pre_plugins_rev = read_plugins_rev(rev_table);
+    let cfg_stamp = crate::services::config_content_stamp(cfg_path);
+    let overlay_canon_root = overlay.canonical_root();
+    let overlay_plugin_dir = if overlay_canon_root.is_some() {
+        overlay.overlay_plugin_dir_checked(plugin)
+    } else {
+        OverlayDir::Absent
+    };
+    let cache_key = ImmutablePluginTreeKey {
+        read_cache_id: std::ptr::from_ref(read_cache) as usize,
+        store_path: store_path.to_path_buf(),
+        plugin: plugin.to_string(),
+        sha16: requested_sha16.to_string(),
+    };
+    let cache_lock = immutable_plugin_tree_cache();
+    if let Some(entry) = cache_lock
+        .lock()
+        .ok()
+        .and_then(|g| g.get(&cache_key).cloned())
+    {
+        let meta_fresh = entry.mvp_epoch == pre_mvp_epoch
+            && entry.frontend_gen == pre_frontend_gen
+            && entry.plugins_rev == pre_plugins_rev
+            && entry.embedded_sig == embedded_sig
+            && entry.overlay_root == overlay.root
+            && entry.overlay_canon_root == overlay_canon_root
+            && entry.overlay_plugin_dir == overlay_plugin_dir
+            && entry.cfg_stamp == cfg_stamp
+            && stamps_still_fresh(&entry.manifest_stamps);
+        let disk_fresh = meta_fresh
+            && match entry.source_disk.as_ref() {
+                None => true,
+                Some((pdir, expected_fp)) => {
+                    stat_asset_tree_fingerprint(pdir, PLUGIN_TREE_SUBDIRS)
+                        .is_some_and(|(fp, racy)| !racy && &fp == expected_fp)
+                }
+            };
+        if disk_fresh
+            && read_cache.mvp_plugins_epoch() == pre_mvp_epoch
+            && read_plugins_rev(rev_table) == pre_plugins_rev
+        {
+            if entry
+                .provenance
+                .check_asset_access(rel_segs, for_frame)
+                .is_ok()
+            {
+                if let Some(asset) = entry.tree.get_asset_for_sha(
+                    requested_sha16,
+                    &target_rel,
+                    entry.provenance.is_first_party(),
+                    for_frame,
+                ) {
+                    return Ok(PluginAssetResolution {
+                        asset,
+                        cache_hit: true,
+                        store_dur: std::time::Duration::ZERO,
+                    });
+                }
+            }
+        } else if let Ok(mut guard) = cache_lock.lock() {
+            if guard
+                .get(&cache_key)
+                .is_some_and(|cur| Arc::ptr_eq(cur, &entry))
+            {
+                guard.remove(&cache_key);
+            }
+        }
+    }
+
+    let t_store = std::time::Instant::now();
     let reg = lookup
         .registry()
         .map_err(|_| PluginAssetLookupError::NotFound)?;
+    let store_dur = t_store.elapsed();
     let cfg_snap = mvp_blocks::ConfigPolicySnapshot::load(cfg_path)
         .map_err(|_| PluginAssetLookupError::NotFound)?;
     let records = &reg.records;
@@ -7688,15 +8324,83 @@ fn resolve_plugin_asset_cached(
         disabled,
         cfg_snap: &cfg_snap,
     };
-    let target_rel = rel_segs.join("/");
-    let emb_pack = embedded_packs.iter().find(|pack| pack.plugin == plugin);
+    // Capture manifest stamps *before* verifying disk manifests or deriving embedded fallback
+    // provenance so an atomic rename of an already-settled `plugin.toml` mid-lookup cannot pair
+    // old provenance with the new stamp (and isolated embedded fallback manifests stay covered).
+    let mut pre_manifest_dirs: Vec<PathBuf> = Vec::new();
+    if let OverlayDir::Present(ref pdir) = overlay_plugin_dir {
+        pre_manifest_dirs.push(pdir.clone());
+    }
+    for rec in records {
+        if rec.record.name == plugin && rec.record.enabled && !rec.record.removed {
+            if let Some(d) = record_plugin_dir(&rec.record.path) {
+                if !pre_manifest_dirs.contains(&d) {
+                    pre_manifest_dirs.push(d);
+                }
+            }
+        }
+    }
+    let pre_manifest_stamps = collect_manifest_stamps(&pre_manifest_dirs);
+    let remember = |tree: Arc<CachedPluginTree>,
+                    provenance: mvp_blocks::PluginProvenance,
+                    source_dir: Option<(&Path, Option<String>)>| {
+        if read_cache.mvp_plugins_epoch() != pre_mvp_epoch
+            || read_cache.current_frontend_gen() != pre_frontend_gen
+            || read_plugins_rev(rev_table) != pre_plugins_rev
+        {
+            return;
+        }
+        let Some(ref manifest_stamps) = pre_manifest_stamps else {
+            return;
+        };
+        if !stamps_still_fresh(manifest_stamps) {
+            return;
+        }
+        let manifest_stamps = manifest_stamps.clone();
+        let source_disk = match source_dir {
+            None => None,
+            Some((pdir, pre_fp)) => {
+                let Some(pre_fp) = pre_fp else {
+                    return;
+                };
+                let Some((fp, racy)) = stat_asset_tree_fingerprint(pdir, PLUGIN_TREE_SUBDIRS)
+                else {
+                    return;
+                };
+                if racy || fp != pre_fp {
+                    return;
+                }
+                Some((pdir.to_path_buf(), fp))
+            }
+        };
+        let entry = Arc::new(ImmutablePluginTreeEntry {
+            tree,
+            provenance,
+            mvp_epoch: pre_mvp_epoch,
+            frontend_gen: pre_frontend_gen,
+            plugins_rev: pre_plugins_rev,
+            cfg_stamp: cfg_stamp.clone(),
+            overlay_root: overlay.root.clone(),
+            overlay_canon_root: overlay_canon_root.clone(),
+            overlay_plugin_dir: overlay_plugin_dir.clone(),
+            source_disk,
+            manifest_stamps,
+            embedded_sig,
+        });
+        if let Ok(mut guard) = cache_lock.lock() {
+            if guard.len() >= MAX_IMMUTABLE_PLUGIN_TREE_ENTRIES && !guard.contains_key(&cache_key) {
+                guard.clear();
+            }
+            guard.insert(cache_key.clone(), entry);
+        }
+    };
     let has_embedded_pack = emb_pack.is_some();
     let is_known_enabled = has_embedded_pack
         || records
             .iter()
             .any(|r| r.record.name == plugin && r.record.enabled && !r.record.removed);
     if overlay.root.is_some() && is_known_enabled {
-        match overlay.overlay_plugin_dir_checked(plugin) {
+        match &overlay_plugin_dir {
             OverlayDir::Absent => {}
             OverlayDir::Rejected => return Err(PluginAssetLookupError::NotFound),
             OverlayDir::Present(pdir) => {
@@ -7724,7 +8428,7 @@ fn resolve_plugin_asset_cached(
                     (None, None) => return Err(PluginAssetLookupError::NotFound),
                 };
                 if mvp_blocks::resolve_overlay_manifest_meta(
-                    &pdir,
+                    pdir,
                     plugin,
                     provenance,
                     disabled,
@@ -7737,12 +8441,20 @@ fn resolve_plugin_asset_cached(
                 provenance
                     .check_asset_access(rel_segs, for_frame)
                     .map_err(PluginAssetLookupError::Forbidden)?;
-                let tree = load_cached_plugin_tree_disk(&pdir)
+                let pre_fp = stat_asset_tree_fingerprint(pdir, PLUGIN_TREE_SUBDIRS)
+                    .and_then(|(fp, racy)| (!racy).then_some(fp));
+                let tree = load_cached_plugin_tree_disk(pdir)
                     .ok_or(PluginAssetLookupError::NotFound)?;
                 let is_1p = provenance.is_first_party();
-                return tree
+                let asset = tree
                     .get_asset_for_sha(requested_sha16, &target_rel, is_1p, for_frame)
-                    .ok_or(PluginAssetLookupError::NotFound);
+                    .ok_or(PluginAssetLookupError::NotFound)?;
+                remember(tree, provenance, Some((pdir, pre_fp)));
+                return Ok(PluginAssetResolution {
+                    asset,
+                    cache_hit: false,
+                    store_dur,
+                });
             }
         }
     }
@@ -7792,6 +8504,8 @@ fn resolve_plugin_asset_cached(
         if !verified.provenance.is_first_party() {
             non_1p_disk_shadow = true;
         }
+        let pre_fp = stat_asset_tree_fingerprint(&plugin_dir, PLUGIN_TREE_SUBDIRS)
+            .and_then(|(fp, racy)| (!racy).then_some(fp));
         if let Some(tree) = load_cached_plugin_tree_disk(&plugin_dir) {
             let is_1p = verified.provenance.is_first_party();
             if tree.matches_sha16(requested_sha16, is_1p) {
@@ -7802,7 +8516,12 @@ fn resolve_plugin_asset_cached(
                 if let Some(asset) =
                     tree.get_asset_for_sha(requested_sha16, &target_rel, is_1p, for_frame)
                 {
-                    return Ok(asset);
+                    remember(tree, verified.provenance, Some((&plugin_dir, pre_fp)));
+                    return Ok(PluginAssetResolution {
+                        asset,
+                        cache_hit: false,
+                        store_dur,
+                    });
                 }
             }
         }
@@ -7824,7 +8543,12 @@ fn resolve_plugin_asset_cached(
                     if let Some(asset) =
                         tree.get_asset_for_sha(requested_sha16, &target_rel, is_1p, for_frame)
                     {
-                        return Ok(asset);
+                        remember(tree, provenance, None);
+                        return Ok(PluginAssetResolution {
+                            asset,
+                            cache_hit: false,
+                            store_dur,
+                        });
                     }
                 }
             }
@@ -10216,6 +10940,7 @@ door = "two_way"
             ui_css_bundled: true,
             ui_esm: Some(&pack),
             base_path: "/imp",
+            hot_reload: false,
             logo_v: "1",
             favicon_v: "1",
             logo_override_attrs: "",
@@ -10531,5 +11256,205 @@ door = "two_way"
 
         let eager_alias = [("ui/dist/index.js", "import '@imp/components-extra';\n")];
         assert!(plugin_uses_extra_ui(&mk(&eager_alias, true, false)));
+    }
+
+    #[test]
+    fn epoch_mtime_is_not_racy_while_recent_and_missing_stay_racy() {
+        use std::fs;
+        let now_ns = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        // Explicit UNIX_EPOCH (virtual/synthetic filesystems) must cache cleanly.
+        assert!(!is_racy_mtime((0, 0, 42)));
+        assert!(!is_racy_mtime((128, 0, 0)));
+        // Missing modified() sentinel, future mtime, and < 50 ms non-zero mtimes stay racy.
+        assert!(is_racy_mtime((10, u128::MAX, 42)));
+        assert!(is_racy_mtime((10, now_ns, 42)));
+        assert!(is_racy_mtime((10, now_ns.saturating_sub(10_000_000), 42)));
+        assert!(is_racy_mtime((10, now_ns.saturating_add(1_000_000_000), 42)));
+        // Settled non-zero mtime is not racy.
+        assert!(!is_racy_mtime((10, now_ns.saturating_sub(200_000_000), 42)));
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("store.db");
+        let cfg_path = dir.path().join("config.toml");
+        fs::write(&cfg_path, "").unwrap();
+        let plugin_dir = dir.path().join("epoch_plugin");
+        let ui_dist = plugin_dir.join("ui/dist");
+        fs::create_dir_all(&ui_dist).unwrap();
+        let manifest_p = plugin_dir.join("plugin.toml");
+        let js_p = ui_dist.join("index.js");
+        fs::write(&manifest_p, "name = \"epoch_plugin\"\nversion = \"0.1.0\"\n").unwrap();
+        fs::write(&js_p, "export const v = 1;\n").unwrap();
+        for p in [&js_p, &manifest_p, &ui_dist, &plugin_dir.join("ui"), &plugin_dir] {
+            fs::File::open(p)
+                .unwrap()
+                .set_modified(SystemTime::UNIX_EPOCH)
+                .unwrap();
+        }
+        assert_eq!(file_meta_stamp(&fs::symlink_metadata(&plugin_dir).unwrap()).1, 0);
+
+        let mut scfg = crate::ServerConfig::new(&db_path).with_ui_assets_root(None);
+        scfg.config_path = Some(cfg_path.clone());
+        scfg.plugin_roots = vec![plugin_dir];
+        let overlay = scfg.ui_asset_overlay();
+        let fp_scope = crate::hot_reload::UiWatchScope::from_server_config(&scfg);
+        let cfg_stamp = crate::services::config_content_stamp(Some(&cfg_path));
+        let (a0, hit0) = load_shell_assets_cached_with_hit(&overlay, &fp_scope, &cfg_stamp).unwrap();
+        assert!(!hit0);
+        assert!(a0.cacheable, "epoch-mtime plugin dir must remain cacheable");
+        let (a1, hit1) = load_shell_assets_cached_with_hit(&overlay, &fp_scope, &cfg_stamp).unwrap();
+        assert!(hit1 && Arc::ptr_eq(&a0, &a1), "second load must hit SHELL_FP_CACHE");
+
+        // Local edit immediately invalidates and rotates ui_build_id.
+        fs::write(&js_p, "export const v = 22;\n").unwrap();
+        let (a2, hit2) = load_shell_assets_cached_with_hit(&overlay, &fp_scope, &cfg_stamp).unwrap();
+        assert!(!hit2);
+        assert_ne!(a0.fp.ui_build_id, a2.fp.ui_build_id);
+    }
+
+    #[test]
+    fn static_shell_skeleton_csp_pins_exact_style_sha256() {
+        let manifest = embedded_asset_manifest();
+        let (html, csp) = render_static_shell_html(StaticShellRenderArgs {
+            manifest,
+            ui_build_id: "0123456789abcdef",
+            instance_id: "inst-1",
+            ui_css_bundled: true,
+            ui_esm: None,
+            base_path: "",
+            hot_reload: false,
+            logo_v: "v1",
+            favicon_v: "f1",
+            logo_override_attrs: "",
+        })
+        .unwrap();
+        assert!(html.contains(&format!("<style>{SHELL_SKELETON_CSS}</style>")));
+        assert!(html.contains(&format!(
+            "<div id=\"imp-root\" data-imp-shell=\"mvp\">{SHELL_SKELETON_HTML}</div>"
+        )));
+        assert!(!SHELL_SKELETON_HTML.contains("style="));
+        assert!(!SHELL_SKELETON_CSS.contains("@layer"));
+        let expected_hash = csp_sha256_source(SHELL_SKELETON_CSS);
+        assert!(
+            csp.contains(&format!("style-src 'self' {expected_hash};")),
+            "unexpected static shell CSP: {csp}"
+        );
+    }
+
+    #[test]
+    fn immutable_plugin_asset_fast_path_skips_store_and_invalidates_on_hash_overlay_and_rev() {
+        use std::fs;
+        static EMB_ASSETS: &[(&str, &[u8])] = &[
+            ("ui/dist/index.js", b"export const src = 'embedded-v1';\n"),
+            ("ui/panel.css", b".demo { color: inherit; }\n"),
+        ];
+        let packs = [EmbeddedPluginAssetPack {
+            plugin: "demo_emb",
+            assets: EMB_ASSETS,
+        }];
+        let emb_tree = load_cached_plugin_tree_embedded(&packs[0]).unwrap();
+        let emb_sha = emb_tree.tree_sha16.clone();
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("store.db");
+        let cfg_path = dir.path().join("config.toml");
+        fs::write(&cfg_path, "").unwrap();
+        let overlay_link = dir.path().join("ui-assets");
+        let store = impromptu_store::open_store_path(&db_path).unwrap();
+        let rev_hub = crate::rev_table::DomainRevHub::new();
+        let rev_tbl = rev_hub.get_or_register("default", &db_path);
+        let read_cache = crate::services::UiReadCache::new();
+        let overlay = UiAssetOverlay {
+            root: Some(overlay_link.clone()),
+            plugin_subdirs: vec![PathBuf::from("plugins")],
+            frontend_dir: None,
+        };
+        let lookup = PluginAssetLookup {
+            store: &store,
+            store_path: &db_path,
+            read_cache: &read_cache,
+            cfg_path: Some(&cfg_path),
+            plugin_roots: &[],
+            builtin_roots: &[],
+            embedded_packs: &packs,
+            overlay: &overlay,
+        };
+        let js_segs = vec!["ui".into(), "dist".into(), "index.js".into()];
+        let css_segs = vec!["ui".into(), "panel.css".into()];
+
+        // First lookup populates the in-memory tree cache.
+        let r0 = resolve_plugin_asset_cached(&lookup, Some(&rev_tbl), "demo_emb", &emb_sha, &js_segs, false).unwrap();
+        assert!(!r0.cache_hit);
+        assert_eq!(r0.asset.raw.as_ref(), b"export const src = 'embedded-v1';\n");
+
+        // Unrelated out-of-process WAL churn must NOT bust the fast path or call Store.
+        let ext = impromptu_store::open_store_path(&db_path).unwrap();
+        let caller = impromptu_store::Caller::new("agent:worker");
+        for i in 0..5 {
+            ext.node_put(
+                &caller,
+                impromptu_store::NodePutReq {
+                    id: Some(format!("hb_{i}")),
+                    tags: vec!["heartbeat".into()],
+                    body: serde_json::json!({ "i": i }),
+                    expected_version: None,
+                },
+            )
+            .unwrap();
+        }
+        let r1 = resolve_plugin_asset_cached(&lookup, Some(&rev_tbl), "demo_emb", &emb_sha, &js_segs, false).unwrap();
+        assert!(r1.cache_hit && r1.store_dur.is_zero());
+        let r_css = resolve_plugin_asset_cached(&lookup, Some(&rev_tbl), "demo_emb", &emb_sha, &css_segs, false).unwrap();
+        assert!(r_css.cache_hit && r_css.store_dur.is_zero());
+        assert_eq!(r_css.asset.raw.as_ref(), b".demo { color: inherit; }\n");
+
+        // Different content hash never returns stale bytes.
+        assert!(matches!(
+            resolve_plugin_asset_cached(&lookup, Some(&rev_tbl), "demo_emb", "0000000000000000", &js_segs, false),
+            Err(PluginAssetLookupError::NotFound)
+        ));
+
+        // Bumping CoreDomain::Plugins forces a fresh Store re-check.
+        rev_tbl.bump_core_domains(&[crate::rev_table::CoreDomain::Plugins]);
+        let r_rev = resolve_plugin_asset_cached(&lookup, Some(&rev_tbl), "demo_emb", &emb_sha, &js_segs, false).unwrap();
+        assert!(!r_rev.cache_hit);
+
+        // Promoting a ui-assets overlay (rel_a -> rel_b) invalidates prior hashes immediately.
+        #[cfg(unix)]
+        {
+            let mk_rel = |name: &str, body: &[u8]| -> (PathBuf, String) {
+                let rel = dir.path().join(name);
+                let pdir = rel.join("plugins/demo_emb");
+                fs::create_dir_all(pdir.join("ui/dist")).unwrap();
+                fs::write(pdir.join("ui/dist/index.js"), body).unwrap();
+                let sha = compute_plugin_assets_hash(&pdir).unwrap();
+                (rel, sha)
+            };
+            let (rel_a, sha_a) = mk_rel("rel_a", b"export const src = 'overlay-a';\n");
+            let (rel_b, sha_b) = mk_rel("rel_b", b"export const src = 'overlay-b';\n");
+            std::thread::sleep(std::time::Duration::from_millis(65));
+            std::os::unix::fs::symlink(&rel_a, &overlay_link).unwrap();
+            assert!(resolve_plugin_asset_cached(&lookup, Some(&rev_tbl), "demo_emb", &emb_sha, &js_segs, false).is_err());
+            let ra0 = resolve_plugin_asset_cached(&lookup, Some(&rev_tbl), "demo_emb", &sha_a, &js_segs, false).unwrap();
+            assert!(!ra0.cache_hit && ra0.asset.raw.as_ref() == b"export const src = 'overlay-a';\n");
+            let ra1 = resolve_plugin_asset_cached(&lookup, Some(&rev_tbl), "demo_emb", &sha_a, &js_segs, false).unwrap();
+            assert!(ra1.cache_hit && ra1.store_dur.is_zero());
+
+            let next_link = dir.path().join("ui-assets.next");
+            std::os::unix::fs::symlink(&rel_b, &next_link).unwrap();
+            fs::rename(&next_link, &overlay_link).unwrap();
+            assert!(resolve_plugin_asset_cached(&lookup, Some(&rev_tbl), "demo_emb", &sha_a, &js_segs, false).is_err());
+            let rb0 = resolve_plugin_asset_cached(&lookup, Some(&rev_tbl), "demo_emb", &sha_b, &js_segs, false).unwrap();
+            assert!(!rb0.cache_hit && rb0.asset.raw.as_ref() == b"export const src = 'overlay-b';\n");
+
+            // Disabling via config.toml invalidates the cached overlay entry immediately.
+            fs::write(&cfg_path, "[plugins.demo_emb]\nenabled = false\n").unwrap();
+            assert!(matches!(
+                resolve_plugin_asset_cached(&lookup, Some(&rev_tbl), "demo_emb", &sha_b, &js_segs, false),
+                Err(PluginAssetLookupError::NotFound)
+            ));
+        }
     }
 }

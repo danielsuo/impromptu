@@ -2,7 +2,10 @@
 
 import { type ReadonlySignal, type Signal, batch, isTracking, signal, untrack } from './reactive.js';
 import { type Queue, createQueue } from './queue.js';
-import { MAX_L1_CACHE_BYTES, type OpBag, stateOps as SO } from './state_ops.js';
+import {
+  type CommitBadge, type CommitBadgeContext, type CommitBadgeState, type CommitBadgeTone,
+  DEFAULT_ATTEMPT_TIMEOUT_MS, MAX_L1_CACHE_BYTES, type OpBag, collectParkedOpIds, resolveCommitBadge, runTimed, stateOps as SO,
+} from './state_ops.js';
 import {
   CANONICAL_WRITE_EDGE_KINDS, type CachedBlobRecord, type CanonicalWriteEdgeKind,
   type CommitErrorKind, type CommitOp, type EdgeRecord, type EntityKey, type Handle,
@@ -12,15 +15,16 @@ import {
   isCanonicalWriteEdgeKind, putEdge, putRepliesToEdge,
 } from './idb.js';
 
-export { CANONICAL_WRITE_EDGE_KINDS, MAX_L1_CACHE_BYTES, isCanonicalWriteEdgeKind, putEdge, putRepliesToEdge };
+export { CANONICAL_WRITE_EDGE_KINDS, DEFAULT_ATTEMPT_TIMEOUT_MS, MAX_L1_CACHE_BYTES, collectParkedOpIds, isCanonicalWriteEdgeKind, putEdge, putRepliesToEdge, resolveCommitBadge };
 export type {
-  CachedBlobRecord, CanonicalWriteEdgeKind, CommitErrorKind, CommitOp, EdgeRecord, EntityKey,
+  CachedBlobRecord, CanonicalWriteEdgeKind, CommitBadge, CommitBadgeContext, CommitBadgeState, CommitBadgeTone,
+  CommitErrorKind, CommitOp, EdgeRecord, EntityKey,
   Handle, JsonObject, JsonValue, MergePolicy, NodeRecord, OutboxAction, OutboxEntry, OutboxEntryExt,
   PendingStatus, Precondition, PutEdgeOp, SaveOutboxOptions, SqlScalar, TableRowRecord,
 };
 export interface NodeQuerySpec {
   readonly kind: 'nodes'; readonly owner?: string; readonly tags?: readonly string[];
-  readonly anyTags?: readonly string[]; readonly excludeTags?: readonly string[];
+  readonly anyTags?: readonly string[]; readonly excludeTags?: readonly string[]; readonly omitBody?: readonly string[];
   readonly orderBy?: { readonly field: 'updated_at' | 'id' | `body.${string}`; readonly dir: 'asc' | 'desc' };
   readonly limit?: number; readonly cursor?: string;
 }
@@ -47,7 +51,7 @@ export interface SyncStatus {
   readonly storeId: string; readonly phase: SyncPhase; readonly lastSeq: number;
   readonly pendingCount: number; readonly conflictCount: number; readonly unknownCount: number;
   readonly uiUpdateAvailable: string | null; readonly authRequired?: boolean; readonly lastSyncedAt?: number | null;
-  readonly failedCount?: number; readonly visiblePendingCount?: number; readonly storageDegraded?: boolean;
+  readonly failedCount?: number; readonly visiblePendingCount?: number; readonly visibleQueuedCount?: number; readonly storageDegraded?: boolean;
   readonly storeEpoch?: number;
 }
 export interface PluginSyncStatus extends Omit<SyncStatus, 'lastSeq'> {
@@ -181,7 +185,7 @@ export interface StateOptions {
   readonly schemaVersion?: number; readonly currentUiVersion?: string; readonly queue?: Queue; readonly storage?: StateStorage | null;
   readonly locks?: LockProvider; readonly channelFactory?: ((name: string) => TabChannel | null) | null;
   readonly url?: UrlAdapter | null; readonly maxRecords?: number; readonly maxBytes?: number; readonly retryBaseMs?: number;
-  readonly reconnectMaskMs?: number; readonly gapHoldMs?: number; readonly checkpointDebounceMs?: number;
+  readonly reconnectMaskMs?: number; readonly gapHoldMs?: number; readonly checkpointDebounceMs?: number; readonly attemptTimeoutMs?: number;
   readonly actionExecutors?: Readonly<Record<string, OutboxActionExecutor>>; readonly actionsSettled?: boolean;
   readonly onPurge?: () => void | Promise<void>; readonly now?: () => number; readonly random?: () => number;
   readonly viewId?: string;
@@ -376,7 +380,8 @@ export function createState(cfg: StateOptions): StateController {
     aRd = (e: TransportReadResult, t?: LiveQuery, n?: boolean) => {
       ea = d(); armCp();
       if ('items' in e) {
-        for (let t of e.items) pEnt(t, !1, e.asOfSeq);
+        let om = t?.sp.kind === 'nodes' ? t.sp.omitBody : U;
+        for (let r of e.items) pEnt(om?.length ? SO.keepOmit(u.get(kOf(r as OpBag)!), r, om) : r, !1, e.asOfSeq);
         if (t) { t.ld = !0; t.hm = e.hasMore; t.cur = e.nextCursor; if (!n || e.totalExact != N) t.tot = e.totalExact; if (!n && !t.sp.cursor) l[e.hasMore ? 'delete' : 'add'](t.qk); }
       } else if ('node' in e) e.node && pEnt(e.node, !1, e.asOfSeq);
       else if ('edges' in e) for (let t of e.edges) pE(t);
@@ -409,10 +414,11 @@ export function createState(cfg: StateOptions): StateController {
         en.bytes > mb ? evict() : ep.schedule('P2', evict, { key: 'ev:' + s }); armCp();
       }, !0),
     }),
+    rt = <T>(e: (g: AbortSignal) => Promise<T>) => runTimed(c, cfg.attemptTimeoutMs ?? DEFAULT_ATTEMPT_TIMEOUT_MS, e),
     apP = (n: Slot, e: OpProbeResult) => { if (e.committed || e.status === 'committed') return aSl(n, e.seq ?? e.headSeq); if (e.status !== 'rejected') return; let [r, t] = SO.rej(e); return xSl(n, t ? 'precondition' : 'backend', r, t); },
     probe = async (e?: Slot, a = n) => {
       if (!e) return;
-      let t = e.e.clientOpId, n = atSl(a, e, t, 4) && await safe(f.probeOp?.(s, t, c));
+      let t = e.e.clientOpId, n = atSl(a, e, t, 4) && f.probeOp && await safe(rt((g) => f.probeOp!(s, t, g)));
       if (!n || !atSl(a, e, t, 4)) return;
       let r = apP(e, n);
       if (r) await r;
@@ -523,7 +529,7 @@ export function createState(cfg: StateOptions): StateController {
         if (a && w > 9e5) { await xSl(e, 'validation', 'stale'); continue; }
         if (!a && (t.needsProbe || t.status === 'inflight') && p !== 'blob.upload') {
           if (f.probeOp) {
-            let a = RK[t.status], n = await safe(f.probeOp(s, l, c));
+            let a = RK[t.status], n = await safe(rt((g) => f.probeOp!(s, l, g)));
             if (!atSl(i, e, l, a)) continue;
             if (!n || n.status === 'pending') { e.na = bk(t.attempts + e.pa++); await uSl(e, { status: 'queued', needsProbe: !0 }); continue; }
             let r = apP(e, n); if (r) { await r; continue; }
@@ -538,13 +544,13 @@ export function createState(cfg: StateOptions): StateController {
         await uSl(e, { preconditions: g, status: 'inflight', attempts: t.attempts + 1, lastAttemptAt: d(), ...(t.needsProbe && { needsProbe: !1 }) });
         let n: TransportCommitResult | false = !1;
         if (atSl(i, e, l)) try {
-          n = await (v ? v(e.e, { storeId: s, signal: c, getBlob: (e) => safe(o?.getBlob?.(e)).then((e) => e ?? N), resolveId: can }) : f.commit({ storeId: s, clientOpId: l, preconditions: g, ops: t.ops }, c));
+          n = await rt((q) => v ? v(e.e, { storeId: s, signal: q, getBlob: (e) => safe(o?.getBlob?.(e)).then((e) => e ?? N), resolveId: can }) : f.commit({ storeId: s, clientOpId: l, preconditions: g, ops: t.ops }, q));
         } catch (e) { n = { ok: !1, kind: 'network', message: '' + e, sent: !0 }; }
         ee = U;
         if (!n || !atSl(i, e, l)) continue;
         if (n.ok) { await aSl(e, n.headSeq); continue; }
         if (n.kind === 'precondition') {
-          let r = await SO.cas(t, g, e.rb, n, u, (e) => wD(() => pEnt(e)), (e) => wD(() => dE(e)), (e) => safe(f.read(s, { kind: 'node', id: e }, c)).then((e) => e && 'node' in e ? e : U), () => atSl(i, e, l));
+          let r = await SO.cas(t, g, e.rb, n, u, (e) => wD(() => pEnt(e)), (e) => wD(() => dE(e)), (e) => safe(rt((q) => f.read(s, { kind: 'node', id: e }, q))).then((e) => e && 'node' in e ? e : U), () => atSl(i, e, l));
           if (!r) return m;
           await (r.ack ? aSl(e) : r.pre ? (e.rb++, qSl(e, { preconditions: r.pre })) : xSl(e, 'precondition', r.cf!.reason, r.cf)); continue;
         }

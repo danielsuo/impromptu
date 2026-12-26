@@ -112,6 +112,7 @@ import {
   makeIconEl,
   navigateSwarm,
   observeParams,
+  queryActors,
   queryNodes,
   readRouteParam,
   createMessageOutboxHooks,
@@ -140,6 +141,7 @@ import {
   SWARM_SEND_CMD_META,
   type SwarmSharedBus,
   bindBusLocalReady,
+  bindIosFeedFlush,
   openSurfaceQueries,
   parseSwarmSendArgs,
 } from './bus.js';
@@ -148,6 +150,7 @@ import {
   bindLiveHistory,
   ensureProvenanceParsers,
   getEmbeddedReactionHub,
+  readPendingMetaReserve,
 } from './history_cache.js';
 import type { SwarmReactionsController } from './reactions.js';
 import type { WaitingFilterChipHandle } from './search_tags.js';
@@ -241,12 +244,21 @@ export async function submitSwarmSend(
       ...(attachments.length ? { attachments } : {}),
       ...(about ? { about } : {}),
       ...(tags ? { tags } : {}),
+      ...(previewStore ? {
+        onSettled: (s, removed) => {
+          if ((s.status !== 'acked' && s.status !== 'queued' && s.status !== 'inflight') || (removed && s.status !== 'acked')) {
+            previewStore.clearOptimisticSend(msgId);
+          }
+        },
+      } : {}),
     });
   } catch (err) {
     previewStore?.clearOptimisticSend(msgId);
     throw err;
   }
-  if (entry.status !== 'acked') previewStore?.clearOptimisticSend(msgId);
+  const livePending = (state.sync?.peek().phase ?? 'live') === 'live'
+    && (entry.status === 'inflight' || (entry.status === 'queued' && entry.attempts === 0 && !entry.needsProbe));
+  if (entry.status !== 'acked' && !livePending) previewStore?.clearOptimisticSend(msgId);
   return entry;
 }
 
@@ -305,7 +317,7 @@ export function renderMentionCandidate(doc: Document, candidate: MentionCandidat
 
 /** Creates the `swarm.omnibox.mentions` `@` completion provider (online agents -> offline agents -> `@role:<role>`). */
 export function createSwarmMentionsProvider(state: AnyUiState, opts: SwarmMentionsProviderOptions): SwarmMentionsProvider {
-  const actorsQ = queryNodes(state, undefined, opts.signal, ['actor', 'agent']);
+  const actorsQ = queryActors(state, opts.signal);
   const now = opts.now ?? Date.now;
   const listCandidates = (query: string): readonly MentionCandidate[] => {
     const nodes = actorsQ.peek().items;
@@ -430,6 +442,7 @@ export function createSwarmFeedFactory(mountOpts: SwarmFeedMountOptions = {}): W
     const offlineOlderEl = createOfflineOlderNote(doc);
     const loader = createDelayedLoader(doc, 4, true, sig, wrap);
     wrap.append(feedBar, offlineOlderEl, loader.el, stateCard, feed);
+    const syncIosFlush = bindIosFeedFlush(doc, wrap, feed, sig);
     root.replaceChildren(wrap);
     if (wantWaitingChip) {
       void import('./search_tags.js').then((m) => {
@@ -447,7 +460,7 @@ export function createSwarmFeedFactory(mountOpts: SwarmFeedMountOptions = {}): W
     sig.addEventListener('abort', () => setBusReadSeedGate(bus, gateOwner, null), { once: true });
     const live = Boolean((mountOpts.client || mountOpts.historyApi) && bus.liveStreamActive.peek());
     const { msgQuery, wakesQuery, taskQuery, taskLazy, resolveKn } = openSurfaceQueries(ctx.state, bus, sig, live, KNOWLEDGE_ANY_TAGS, TAG_SWARM_WAKE, true);
-    const actorsQuery = queryNodes(ctx.state, undefined, sig, ['actor', 'agent']);
+    const actorsQuery = queryActors(ctx.state, sig);
     const pendingRxSeeds: Array<readonly [Readonly<Record<string, unknown>> | undefined, readonly string[], number | undefined]> = [];
     let kickRx = (): void => {};
     const liveHist = bindLiveHistory(ctx.state, bus, live, sig, ctx.owner, (rx, ids, startSeq) => {
@@ -542,9 +555,32 @@ export function createSwarmFeedFactory(mountOpts: SwarmFeedMountOptions = {}): W
       provReq = true;
       void ensureProvenanceParsers().then(attachProv, () => { provReq = false; });
     };
+    const clearSettledMetaReserve = (): boolean => {
+      let ch = false;
+      for (const el of feed.querySelectorAll<HTMLElement>('[data-meta-reserve]')) {
+        const id = el.dataset['messageId'] ?? '';
+        if (!id || !readPendingMetaReserve(id)) { delete el.dataset['metaReserve']; ch = true; }
+      }
+      return ch;
+    };
     const prov = {
-      applyRow: (a: HTMLElement, id: string) => provSig.peek()?.applyRow(a, id) ?? false,
-      resync: () => provSig.peek()?.resync() ?? false,
+      applyRow: (a: HTMLElement, id: string) => {
+        const p = provSig.peek();
+        if (p) {
+          const ch = p.applyRow(a, id);
+          if (a.dataset['metaReserve'] && !readPendingMetaReserve(id)) delete a.dataset['metaReserve'];
+          return ch;
+        }
+        const r = readPendingMetaReserve(id);
+        if (r) a.dataset['metaReserve'] = String(r);
+        return false;
+      },
+      resync: () => {
+        const p = provSig.peek();
+        if (!p) return false;
+        const ch = p.resync();
+        return clearSettledMetaReserve() || ch;
+      },
       close: () => provSig.peek()?.close() ?? false,
       byThread: () => provSig.value?.byThread() ?? EMPTY_DERIVED_MAP,
       waitingByThread: () => provSig.value?.waitingByThread() ?? EMPTY_WAIT_MAP,
@@ -720,9 +756,9 @@ export function createSwarmFeedFactory(mountOpts: SwarmFeedMountOptions = {}): W
     let rxCtrl: SwarmReactionsController | null = cachedRxMod ? cachedRxMod.createSwarmReactionsController(rxOpts) : null;
     let rxCtrlP: Promise<SwarmReactionsController | null> | null = null;
     let rxTpl: HTMLButtonElement | null = null;
-    const pendingRxRows = new Map<HTMLElement, RxRowInfo>();
+    let pendingRxRows = new WeakMap<HTMLElement, RxRowInfo>();
     const rxWakeAc = new AbortController();
-    sig.addEventListener('abort', () => { rxWakeAc.abort(); pendingRxRows.clear(); pendingRxSeeds.length = 0; }, { once: true });
+    sig.addEventListener('abort', () => { rxWakeAc.abort(); pendingRxRows = new WeakMap(); pendingRxSeeds.length = 0; }, { once: true });
     const ensureRx = (): Promise<SwarmReactionsController | null> => {
       if (rxCtrl) return Promise.resolve(rxCtrl);
       if (sig.aborted) return Promise.resolve(null);
@@ -732,8 +768,12 @@ export function createSwarmFeedFactory(mountOpts: SwarmFeedMountOptions = {}): W
           for (const [rx, ids, sq] of pendingRxSeeds.splice(0)) m.seedEmbeddedReactions(bus, rx, ids, sq);
           rxCtrl = m.createSwarmReactionsController(rxOpts);
           rxWakeAc.abort();
-          for (const [el, info] of pendingRxRows) if (el.isConnected) rxCtrl.attachRow(el, info);
-          pendingRxRows.clear();
+          for (const el of feed.querySelectorAll<HTMLElement>('[data-rx-pending]')) {
+            delete el.dataset['rxPending'];
+            const info = pendingRxRows.get(el);
+            if (info) rxCtrl.attachRow(el, info);
+          }
+          pendingRxRows = new WeakMap();
           return rxCtrl;
         });
       }, (e) => { rxCtrlP = null; throw e; }));
@@ -765,8 +805,8 @@ export function createSwarmFeedFactory(mountOpts: SwarmFeedMountOptions = {}): W
         if (rxCtrl) { rxCtrl.attachRow(el, info); return; }
         if (!info.canReact || !info.id || sig.aborted) return;
         ensureReactionTrigger(doc, el, info.compact, () => rxTpl, (b) => { rxTpl = b; });
+        el.dataset['rxPending'] = '';
         pendingRxRows.set(el, info);
-        if (pendingRxRows.size > 128) for (const k of pendingRxRows.keys()) if (k !== el && !k.isConnected) pendingRxRows.delete(k);
         if (!live) kickRx();
       },
     };
@@ -1015,22 +1055,39 @@ export function createSwarmFeedFactory(mountOpts: SwarmFeedMountOptions = {}): W
       pfIdle = 0;
     };
     sig.addEventListener('abort', () => { cancelPfIdle(); pfWakeAc.abort(); }, { once: true });
-    const startPf = (): void => {
+    let pendingPfTarget: EventTarget | null = null;
+    const startPf = (ev?: Event): void => {
+      const btn = (ev as Partial<PointerEvent> | undefined)?.button;
+      if (ev?.type === 'pointerdown' && (btn === undefined || btn === 0)) pendingPfTarget = ev.target;
       if (pfStarted || sig.aborted || !inChatSig.peek() || wrap.hidden || wrap.closest?.(INACTIVE_PANE_SEL)) return;
       pfStarted = true;
       cancelPfIdle();
       void import('./embed_pool.js').then((m) => {
         pfWakeAc.abort();
         if (sig.aborted) return;
+        const initTarget = pendingPfTarget;
+        pendingPfTarget = null;
         paneScope.run(() => m.attachFeedThreadPrefetch({
           doc, wrap, feed, ctx, bus, history, inChatSig, activeThreadSig,
           activeChannelSig: ch.active,
           getStoreId: () => resolveHistoryStoreId(mountOpts.getStoreId, paramsSig.value),
           getViewer: () => selfIdSig.value,
           getSnapshot: () => rowsModel.value,
+          ...(initTarget ? { initialPointerDownTarget: initTarget } : {}),
         }));
       }, () => { pfStarted = false; });
     };
+    doc.addEventListener?.('imp-domain-rev', (ev) => {
+      const d = (ev as CustomEvent<{ readonly storeId?: string; readonly domains?: readonly string[]; readonly viewerDomains?: readonly string[]; readonly resync?: boolean }>).detail;
+      const s = history.state.peek();
+      if (!d || sig.aborted || !(s.fetched || s.error)) return;
+      const curSid = resolveHistoryStoreId(mountOpts.getStoreId, paramsSig.peek()) || ctx.state.sync?.peek().storeId || 'default';
+      if (d.storeId && d.storeId !== curSid) return;
+      const want = `feed:${ch.active.peek()}`;
+      if (d.resync || d.domains?.includes(want) || d.domains?.includes('channels') || d.viewerDomains?.includes(want) || d.viewerDomains?.includes('channels')) {
+        void history.revalidate({ fromDomainRev: true });
+      }
+    }, { signal: sig });
     for (const ev of ['pointerover', 'pointerdown', 'focusin', 'imp-select'] as const) {
       feed.addEventListener(ev, startPf, { passive: true, signal: pfWakeAc.signal });
     }
@@ -1046,7 +1103,7 @@ export function createSwarmFeedFactory(mountOpts: SwarmFeedMountOptions = {}): W
       if (latestGraph) syncUnreadPill();
     }, { signal: sig, owner: ctx.owner });
 
-    prov.start(taskQuery, msgQuery, projection, historyDataSig, () => drv.bumpEpoch(), (fn) => preserveFeedBottom(feed, fn));
+    prov.start(taskQuery, msgQuery, projection, historyDataSig, () => drv.bumpEpoch(), (fn) => preserveFeedBottom(feed, () => { const c = fn(); return clearSettledMetaReserve() || c; }));
     ch.start((track) => (track ? projection.value.graph.messagesById : latestMessagesById));
     fc.start((needUnread) => {
       const vm = rowsModel.value;
@@ -1173,15 +1230,17 @@ export function createSwarmFeedFactory(mountOpts: SwarmFeedMountOptions = {}): W
         followSend,
         focusKey,
         usedDivider: vm.divCur,
-        applyItems: () => {
+        applyItems: (ro) => {
+          syncIosFlush();
           if (lastRowsRef === vm.built.rows) return;
           lastRowsRef = vm.built.rows;
-          applyFeedItemsPreservingFocus(doc, feed, vm.built.rows);
+          const anchored = applyFeedItemsPreservingFocus(doc, feed, vm.built.rows, ro);
           preserveFeedBottom(feed, () => {
             const a = latestActivityByThread.size > 0
               && syncMountedFeedActivity(feed, latestActivityByThread, latestActivityByThread, agentLinks);
             return prov.resync() || a;
           });
+          return { appliedDivider: Boolean(ro && typeof feed.replaceItems === 'function'), anchored };
         },
         restoreScroll: () => {
           const saved = preFilterScroll;

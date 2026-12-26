@@ -137,6 +137,29 @@
       border-color: var(--_dot);
     }
 
+    :scope[data-commit-state] {
+      flex: 0 0 auto;
+      padding-block: 0;
+      line-height: 1.2;
+    }
+
+    :scope:is([data-commit-state='pending'], [data-commit-state='queued']) {
+      justify-content: center;
+      min-inline-size: 8.5ch;
+      color: var(--imp-fg-muted);
+      border-style: dashed;
+    }
+
+    :scope[data-commit-state='pending'] {
+      background-color: transparent;
+      border-color: var(--imp-border-subtle);
+    }
+
+    :scope[data-commit-state='queued'] {
+      background-color: var(--imp-surface-3);
+      border-color: var(--imp-border-strong);
+    }
+
     :scope[data-corner='bottom-end'],
     :scope[data-corner='top-end'] {
       position: absolute;

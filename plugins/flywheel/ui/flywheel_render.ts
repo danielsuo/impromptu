@@ -5,6 +5,7 @@ import { formatDuration, formatNumber, isSafeUrl } from '@imp/core/format';
 import { attachDrag, rubberBand } from '@imp/core/gesture';
 import { getMotionScale, hapticTick, withHydrating } from '@imp/core/motion';
 import { signal } from '@imp/core/reactive';
+import { resolveCommitBadge } from '@imp/core/state';
 import { defineBadge } from '@imp/components/badge';
 import type { ImpBadge } from '@imp/components/badge';
 import type { ImpDrawer } from '@imp/components/drawer';
@@ -30,6 +31,8 @@ export interface FlywheelQueuedTriageEntry {
   readonly action: FlywheelQueueableTriageAction;
   readonly expectedRevision: string;
   readonly status: PendingStatus;
+  readonly attempts?: number;
+  readonly needsProbe?: boolean;
   readonly reason?: string;
   readonly untilMs?: number;
   readonly createdAt: number;
@@ -6261,7 +6264,15 @@ export class ImpFlywheelView extends HTMLElement {
       setData(ref.row, 'fwNav', attKey || null);
       setData(ref.row, 'fwPipeline', attPipe);
       setData(ref.row, 'swipeSnooze', swipeBindingId);
+      const rowBadge = queuedForRow
+        ? resolveCommitBadge(queuedForRow.status, {
+            offline: this._b,
+            attempts: queuedForRow.attempts,
+            needsProbe: queuedForRow.needsProbe,
+          })
+        : null;
       setData(ref.row, 'queuedOffline', rowPending ? 'true' : null);
+      setData(ref.row, 'commitState', rowBadge?.state ?? null);
       setData(
         ref.row,
         'drawerOpen',
@@ -6361,7 +6372,7 @@ export class ImpFlywheelView extends HTMLElement {
     const queued = it.binding_id ? this._bs(it.binding_id) : null;
     const queuedSig =
       queued && (queued.status === 'queued' || queued.status === 'inflight')
-        ? `${queued.clientOpId}:${queued.action}:${queued.status}`
+        ? `${queued.clientOpId}:${queued.action}:${queued.status}:${queued.attempts ?? 0}:${queued.needsProbe ? 1 : 0}`
         : '';
     const isExternalBinding =
       isFlywheelExternalExecutorInData(it.executor_id, d) ||
@@ -6614,10 +6625,17 @@ export class ImpFlywheelView extends HTMLElement {
     chip.dataset['bindingId'] = entry.bindingId;
     chip.dataset['clientOpId'] = entry.clientOpId;
     chip.dataset['status'] = entry.status;
+    const bi = resolveCommitBadge(entry.status, {
+      offline: this._b,
+      attempts: entry.attempts,
+      needsProbe: entry.needsProbe,
+    }) ?? { state: 'pending' as const, label: 'Pending' as const, tone: 'neutral' as const };
+    chip.dataset['commitState'] = bi.state;
     const prefix = includeBinding ? `${queuedActionLabel(entry.action)} ${entry.bindingId} · ` : '';
     const queuedText = `${prefix}Queued offline ·`;
+    const stateText = bi.state === 'queued' && this._b ? 'Queued offline' : bi.label;
     const inflight = entry.status === 'inflight';
-    const label = el(doc, 'span', 'fw-queued-chip-label', inflight ? `${prefix}Syncing…` : queuedText);
+    const label = el(doc, 'span', 'fw-queued-chip-label', inflight ? `${prefix}${stateText}` : `${prefix}${stateText} ·`);
     label.dataset['sizer'] = queuedText;
     chip.append(label);
     if ((entry.status === 'queued' || inflight) && this._a.onUndoQueuedTriage) {
@@ -6664,7 +6682,7 @@ export class ImpFlywheelView extends HTMLElement {
       ...unresolved.map(
         (e) => `u:${e.clientOpId}:${e.bindingId}:${e.action}:${e.status}:${e.errorMessage ?? ''}`,
       ),
-      ...detachedQueued.map((e) => `q:${e.clientOpId}:${e.bindingId}:${e.action}:${e.status}`),
+      ...detachedQueued.map((e) => `q:${e.clientOpId}:${e.bindingId}:${e.action}:${e.status}:${e.attempts ?? 0}:${e.needsProbe ? 1 : 0}`),
     ].join('|');
     if (conflicts.length === 0 && unresolved.length === 0 && detachedQueued.length === 0) {
       host.hidden = true;
@@ -6714,8 +6732,8 @@ export class ImpFlywheelView extends HTMLElement {
       const acts = mkCard(
         'outboxStatus', u.status, u.clientOpId,
         u.status === 'unknown'
-          ? `Outcome unknown · ${queuedActionLabel(u.action)} ${u.bindingId} may have applied — inspect state before retrying.`
-          : `Failed · ${queuedActionLabel(u.action)} ${u.bindingId}${u.errorMessage ? `: ${u.errorMessage}` : ''}.`,
+          ? `Needs review · ${queuedActionLabel(u.action)} ${u.bindingId} outcome unknown — inspect state before retrying.`
+          : `Needs review · ${queuedActionLabel(u.action)} ${u.bindingId} failed${u.errorMessage ? `: ${u.errorMessage}` : ''}.`,
       );
       if (this._a.onDismissQueuedTriage) {
         acts.append(mkAct('fw-btn', 'Dismiss', 'outboxAction', 'dismiss', u.clientOpId, () => this._a.onDismissQueuedTriage?.(u.clientOpId)));
@@ -8236,7 +8254,7 @@ export class ImpFlywheelView extends HTMLElement {
       rev ?? '',
       td?.executorName ?? '',
       td?.externalExecutor ? 1 : 0,
-      queuedEntry?.clientOpId ?? '',
+      queuedEntry ? `${queuedEntry.clientOpId}:${queuedEntry.status}:${queuedEntry.attempts ?? 0}:${queuedEntry.needsProbe ? 1 : 0}` : '',
       outboxConflict?.clientOpId ?? '',
       outboxConflict?.currentRevision ?? '',
       conflict

@@ -2,9 +2,9 @@
 //! decoupled live `ui_construct` auto-graduation via OOP `PluginHost` RPC (`0` `impromptu_views` dep).
 
 use super::{
-    call_views_rpc, canonical_or_clean, internal_err, invalidate_views_list_cache,
-    is_instance_visible_to_principal, is_multi_user_config, parse_views_relay_config,
-    stored_instance_workbench_scope, ViewsRelayConfig, VIEWS_PLUGIN,
+    call_views_rpc, canonical_or_clean, check_multi_user_config, internal_err,
+    invalidate_views_list_cache, resolve_views_caller_with_cfg, AuthContext, ViewsRelayConfig,
+    VIEWS_PLUGIN,
 };
 use crate::attachments::is_builtin_plugin_launchable;
 use crate::multistore::MountedStore;
@@ -17,15 +17,95 @@ use crate::ui_construct::{
     UiConstructTarget,
 };
 use crate::view_compiler::{compile_view_spec_with_options, MountMode, ViewCompileOptions};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
+use impromptu_core::config::opt_trimmed;
 use impromptu_core::plugin::exec::apply_host_config_and_groups_with_overlay;
-use impromptu_core::plugin::{HostContext, PluginSpec};
+use impromptu_core::plugin::{lookup_builtin_plugin, HostContext, PluginSpec};
 use impromptu_services::plugin_bridge::list_plugins;
 use impromptu_store::{Caller, Store};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+
+const VIEWS_DEFAULT_BIN: &str = "impromptu-views";
+
+/// Only the un-overridden first-party `impromptu-views` runtime is guaranteed to project lists
+/// strictly from Store `view_*` nodes; custom/overridden OOP plugins may hold external state and
+/// must bypass the Store-validated list cache (still returning a viewer-scoped weak `ETag`/`304`).
+fn is_store_backed_views_spec(spec: &PluginSpec) -> bool {
+    match lookup_builtin_plugin(VIEWS_PLUGIN) {
+        Some(entry) => entry.matches_spec(spec),
+        None => {
+            !spec.cmd_overridden
+                && spec.name == VIEWS_PLUGIN
+                && spec.cmd.first().is_some_and(|p| p.trim() == VIEWS_DEFAULT_BIN)
+        }
+    }
+}
+
+pub(super) fn parse_views_relay_config(spec: &PluginSpec) -> Result<ViewsRelayConfig, ApiErr> {
+    let raw = spec
+        .group_configs
+        .get(VIEWS_PLUGIN)
+        .map(|g| &g.config)
+        .filter(|v| !v.is_null() && !v.as_object().is_some_and(Map::is_empty))
+        .unwrap_or(&spec.config);
+    let mut cfg: ViewsRelayConfig = if raw.is_null() {
+        ViewsRelayConfig::default()
+    } else {
+        serde_json::from_value(raw.clone())
+            .map_err(|e| internal_err(format!("invalid [plugins.views] config: {e}")))?
+    };
+    cfg.store_id = cfg.store_id.as_deref().and_then(|s| opt_trimmed(Some(s)));
+    if cfg.ui_dir.as_ref().is_some_and(|p| p.as_os_str().is_empty()) {
+        return Err(internal_err("invalid [plugins.views].ui_dir: must not be empty"));
+    }
+    cfg.store_backed = is_store_backed_views_spec(spec);
+    Ok(cfg)
+}
+
+fn is_multi_user_config(cfg_path: Option<&Path>) -> bool {
+    check_multi_user_config(cfg_path).unwrap_or(true)
+}
+
+/// Reads a persisted `view_instance` node's `placement.workbench_scope`, falling back to legacy
+/// `workspace_scope` only when the canonical key is absent (fail-closed) before `view_recover` runs.
+pub(super) fn stored_instance_workbench_scope(body: &Value) -> Option<&str> {
+    let pl = body.get("placement")?.as_object()?;
+    match pl.get("workbench_scope") {
+        Some(v) => v.as_str(),
+        None => pl.get("workspace_scope").and_then(Value::as_str),
+    }
+}
+
+pub(super) fn is_instance_visible_to_principal(
+    owner: &str,
+    workbench_scope: Option<&str>,
+    viewer_principal: &str,
+    multi_user: bool,
+) -> bool {
+    if workbench_scope == Some("shared") || owner == viewer_principal {
+        return true;
+    }
+    if impromptu_store::is_human_principal(owner) {
+        return false;
+    }
+    !multi_user && impromptu_store::is_human_principal(viewer_principal)
+}
+
+/// Resolves the authenticated viewer principal for scoping personal promoted `v_<slug>` pages,
+/// using the exact same caller identity contract as `/api/views/*` and `/api/ui/construct`.
+pub(crate) fn resolve_views_viewer_principal(
+    cfg: &crate::ServerConfig,
+    headers: &HeaderMap,
+    auth: Option<&AuthContext>,
+) -> String {
+    resolve_views_caller_with_cfg(cfg.config_path.as_deref(), headers, auth, false)
+        .map(|vc| vc.caller.principal)
+        .unwrap_or_default()
+}
 
 /// Combined `/api/mvp/plugins` cache stamp covering `plugins` rows and live promoted view pages.
 pub(crate) fn read_mvp_plugins_stamp(store: &Store) -> Option<(bool, u64)> {
@@ -73,33 +153,55 @@ pub(crate) fn read_promoted_view_pages_stamp(store: &Store) -> u64 {
     h.finish()
 }
 
-/// Projects live, viewer-authorized `surface = "page"` `ViewInstance`s into `[[ui.pages]]`
-/// descriptors for the `views` plugin (`/?view=v_<slug>`, `page_nav = "primary" | "none"`).
-pub(crate) fn collect_promoted_view_pages(
-    store: &Store,
-    cfg_path: Option<&Path>,
-    viewer_principal: &str,
-) -> Vec<crate::mvp_pages::MvpPluginPageDecl> {
-    if viewer_principal.is_empty() {
-        return Vec::new();
-    }
-    let Ok(nodes) = store.node_query(impromptu_store::NodeQuery {
-        tags: vec![
-            "view_instance".into(),
-            "view:surface:page".into(),
-            "status:active".into(),
-        ],
-        limit: Some(500),
-        ..Default::default()
-    }) else {
-        return Vec::new();
-    };
+const MAX_PROMOTED_VIEW_CACHE_ENTRIES: usize = 32;
+static PROMOTED_VIEW_SNAPSHOT_GEN: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct PromotedViewCacheKey {
+    rev_table_id: usize,
+    store_path: PathBuf,
+    store_uid: String,
+    views_rev: u64,
+    views_write_epoch: u64,
+    mvp_epoch: u64,
+}
+
+struct PromotedViewCandidate {
+    owner: String,
+    scope: Option<String>,
+    decl: crate::mvp_pages::MvpPluginPageDecl,
+}
+
+struct PromotedViewSnapshot {
+    gen: u64,
+    candidates: Vec<PromotedViewCandidate>,
+}
+
+/// Cache fencing inputs for [`collect_promoted_view_pages_cached`].
+pub(crate) struct PromotedViewsCacheScope<'a> {
+    pub(crate) store_path: &'a Path,
+    pub(crate) store_uid: &'a str,
+    pub(crate) rev_table: &'a crate::rev_table::DomainRevTable,
+    pub(crate) mvp_epoch: u64,
+}
+
+fn load_promoted_view_candidates(store: &Store) -> Result<Vec<PromotedViewCandidate>, ()> {
+    let nodes = store
+        .node_query(impromptu_store::NodeQuery {
+            tags: vec![
+                "view_instance".into(),
+                "view:surface:page".into(),
+                "status:active".into(),
+            ],
+            limit: Some(500),
+            ..Default::default()
+        })
+        .map_err(|_| ())?;
     if nodes.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    let multi_user = is_multi_user_config(cfg_path);
     let mut class_cache: HashMap<String, Option<impromptu_store::Node>> = HashMap::new();
-    let mut staged: Vec<(u32, String, String, crate::mvp_pages::MvpPluginPageDecl)> = Vec::new();
+    let mut staged: Vec<(u32, String, String, PromotedViewCandidate)> = Vec::new();
     for node in nodes {
         if node.deleted
             || node.body.get("lifecycle").and_then(Value::as_str) != Some("active")
@@ -111,10 +213,7 @@ pub(crate) fn collect_promoted_view_pages(
         let Some(placement) = node.body.get("placement").and_then(Value::as_object) else {
             continue;
         };
-        let scope = stored_instance_workbench_scope(&node.body);
-        if !is_instance_visible_to_principal(&node.owner, scope, viewer_principal, multi_user) {
-            continue;
-        }
+        let scope = stored_instance_workbench_scope(&node.body).map(str::to_string);
         let Some(page_slug) = placement.get("page_slug").and_then(Value::as_str) else {
             continue;
         };
@@ -124,15 +223,16 @@ pub(crate) fn collect_promoted_view_pages(
         let Some(class_id) = node.body.get("class_id").and_then(Value::as_str) else {
             continue;
         };
-        let cls_node = class_cache
-            .entry(class_id.to_string())
-            .or_insert_with(|| {
-                store
+        let cls_node = match class_cache.entry(class_id.to_string()) {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                let loaded = store
                     .node_get(class_id)
-                    .ok()
-                    .flatten()
-                    .filter(|c| !c.deleted && c.has_tag("view_class"))
-            });
+                    .map_err(|_| ())?
+                    .filter(|c| !c.deleted && c.has_tag("view_class"));
+                e.insert(loaded)
+            }
+        };
         let Some(cn) = cls_node.as_ref() else {
             continue;
         };
@@ -180,11 +280,124 @@ pub(crate) fn collect_promoted_view_pages(
                 order,
             })
         {
-            staged.push((order, page_slug.to_string(), node.id, decl));
+            staged.push((
+                order,
+                page_slug.to_string(),
+                node.id,
+                PromotedViewCandidate {
+                    owner: node.owner,
+                    scope,
+                    decl,
+                },
+            ));
         }
     }
     staged.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
-    staged.into_iter().map(|(_, _, _, d)| d).collect()
+    Ok(staged.into_iter().map(|(_, _, _, c)| c).collect())
+}
+
+fn filter_promoted_view_candidates(
+    candidates: &[PromotedViewCandidate],
+    snapshot_gen: u64,
+    cfg_path: Option<&Path>,
+    viewer_principal: &str,
+) -> (Vec<crate::mvp_pages::MvpPluginPageDecl>, u64) {
+    if candidates.is_empty() || viewer_principal.is_empty() {
+        return (Vec::new(), 0);
+    }
+    use std::hash::{Hash, Hasher};
+    let multi_user = is_multi_user_config(cfg_path);
+    let mut out = Vec::new();
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    snapshot_gen.hash(&mut h);
+    for (idx, c) in candidates.iter().enumerate() {
+        if is_instance_visible_to_principal(&c.owner, c.scope.as_deref(), viewer_principal, multi_user)
+        {
+            idx.hash(&mut h);
+            out.push(c.decl.clone());
+        }
+    }
+    if out.is_empty() {
+        return (out, 0);
+    }
+    let sig = h.finish().max(1);
+    (out, sig)
+}
+
+/// Projects live, viewer-authorized `surface = "page"` `ViewInstance`s into `[[ui.pages]]`
+/// descriptors for the `views` plugin (`/?view=v_<slug>`, `page_nav = "primary" | "none"`).
+pub(crate) fn collect_promoted_view_pages(
+    store: &Store,
+    cfg_path: Option<&Path>,
+    viewer_principal: &str,
+) -> Vec<crate::mvp_pages::MvpPluginPageDecl> {
+    if viewer_principal.is_empty() {
+        return Vec::new();
+    }
+    let Ok(candidates) = load_promoted_view_candidates(store) else {
+        return Vec::new();
+    };
+    filter_promoted_view_candidates(&candidates, 0, cfg_path, viewer_principal).0
+}
+
+/// Cached variant of [`collect_promoted_view_pages`] fenced by `domain_revs.views`,
+/// `VIEWS_WRITE_EPOCH`, and `mvp_epoch`. Stores viewer-independent candidates and filters per
+/// viewer on every call so personal pages never leak across principals.
+///
+/// Returns `(pages, filtered_sig, cache_hit)` where `filtered_sig` is `0` when `pages` is empty
+/// and otherwise uniquely identifies the filtered snapshot for `GET /` ETag memoization.
+pub(crate) fn collect_promoted_view_pages_cached(
+    store: &Store,
+    scope: &PromotedViewsCacheScope<'_>,
+    cfg_path: Option<&Path>,
+    viewer_principal: &str,
+) -> (Vec<crate::mvp_pages::MvpPluginPageDecl>, u64, bool) {
+    static CACHE: OnceLock<Mutex<HashMap<PromotedViewCacheKey, Arc<PromotedViewSnapshot>>>> =
+        OnceLock::new();
+    if viewer_principal.is_empty() {
+        return (Vec::new(), 0, true);
+    }
+    let pre_rev = scope.rev_table.core_rev(crate::rev_table::CoreDomain::Views);
+    let pre_epoch = super::VIEWS_WRITE_EPOCH.load(Ordering::Acquire);
+    let key = PromotedViewCacheKey {
+        rev_table_id: std::ptr::from_ref(scope.rev_table) as usize,
+        store_path: scope.store_path.to_path_buf(),
+        store_uid: scope.store_uid.to_string(),
+        views_rev: pre_rev,
+        views_write_epoch: pre_epoch,
+        mvp_epoch: scope.mvp_epoch,
+    };
+    let lock = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(hit) = lock.lock().ok().and_then(|g| g.get(&key).cloned()) {
+        let (pages, sig) =
+            filter_promoted_view_candidates(&hit.candidates, hit.gen, cfg_path, viewer_principal);
+        return (pages, sig, true);
+    }
+    let Ok(candidates) = load_promoted_view_candidates(store) else {
+        return (Vec::new(), 0, false);
+    };
+    let snap = Arc::new(PromotedViewSnapshot {
+        gen: PROMOTED_VIEW_SNAPSHOT_GEN.fetch_add(1, Ordering::Relaxed),
+        candidates,
+    });
+    if scope.rev_table.core_rev(crate::rev_table::CoreDomain::Views) == pre_rev
+        && super::VIEWS_WRITE_EPOCH.load(Ordering::Acquire) == pre_epoch
+    {
+        if let Ok(mut guard) = lock.lock() {
+            guard.retain(|k, _| {
+                k.rev_table_id != key.rev_table_id
+                    || k.store_path != key.store_path
+                    || k.store_uid != key.store_uid
+            });
+            if guard.len() >= MAX_PROMOTED_VIEW_CACHE_ENTRIES {
+                guard.clear();
+            }
+            guard.insert(key, Arc::clone(&snap));
+        }
+    }
+    let (pages, sig) =
+        filter_promoted_view_candidates(&snap.candidates, snap.gen, cfg_path, viewer_principal);
+    (pages, sig, false)
 }
 
 pub(super) fn infer_graduation_metadata(spec: &Value, tainted: bool) -> (Value, Value, Value) {

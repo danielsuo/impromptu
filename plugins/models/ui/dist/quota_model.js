@@ -316,7 +316,7 @@ function Go(h){return{kind:'quota-pill',label:()=>h.snap().pill.ariaLabel,state:
 let n=null;
 function Yo(h){n=h}
 const x=e=>n?.toast(e);
-const Rr=(e,t)=>n.createWorkingToasts(e,t);
+const Rr=(e,t)=>n?.createWorkingToasts(e,t)??null;
 const Gs=()=>n?.definePill();
 const Ys=()=>n?.defineView();
 const Bs='imp-models-quota-view';

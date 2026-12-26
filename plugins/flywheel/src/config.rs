@@ -29,6 +29,12 @@ pub const DEFAULT_MAX_CONSECUTIVE_FAILURES: u32 = 3;
 pub const DEFAULT_CANARY_TIMEOUT_SECS: u64 = 1_200;
 pub const DEFAULT_PROMOTE_POLL_INTERVAL_MS: u64 = 2_000;
 pub const DEFAULT_MAX_CANARY_FAILURES: u32 = 3;
+pub const DEFAULT_BINARY_PROMOTE_COOLDOWN_SECS: u64 = 1_800;
+pub const MAX_BINARY_PROMOTE_COOLDOWN_SECS: u64 = 86_400;
+pub const DEFAULT_LEAD_TURN_DRAIN_GRACE_SECS: u64 = 300;
+pub const MAX_LEAD_TURN_DRAIN_GRACE_SECS: u64 = 3_600;
+pub const DEFAULT_PRE_PROMOTE_DRAIN_GRACE_SECS: u64 = 15;
+pub const MAX_PRE_PROMOTE_DRAIN_GRACE_SECS: u64 = 600;
 pub const DEFAULT_SOURCE_POLL_INTERVAL_SECS: u64 = 60;
 pub const DEFAULT_EXECUTOR_TIMEOUT_SECS: u64 = 60;
 pub const DEFAULT_HEALTH_RATCHET_WARN_PCT: u8 = 80;
@@ -86,6 +92,18 @@ fn default_poll_interval_ms() -> u64 {
 
 fn default_max_canary_failures() -> u32 {
     DEFAULT_MAX_CANARY_FAILURES
+}
+
+fn default_binary_promote_cooldown_secs() -> u64 {
+    DEFAULT_BINARY_PROMOTE_COOLDOWN_SECS
+}
+
+fn default_lead_turn_drain_grace_secs() -> u64 {
+    DEFAULT_LEAD_TURN_DRAIN_GRACE_SECS
+}
+
+fn default_pre_promote_drain_grace_secs() -> u64 {
+    DEFAULT_PRE_PROMOTE_DRAIN_GRACE_SECS
 }
 
 /// Isolated per-task workspace mode.
@@ -319,8 +337,14 @@ pub struct PromotionConfig {
     pub poll_interval_ms: u64,
     #[serde(default = "default_max_canary_failures")]
     pub max_canary_failures: u32,
+    #[serde(default = "default_binary_promote_cooldown_secs")]
+    pub binary_promote_cooldown_secs: u64,
+    #[serde(default = "default_lead_turn_drain_grace_secs")]
+    pub lead_turn_drain_grace_secs: u64,
     #[serde(default = "default_true")]
     pub auto_bisect: bool,
+    #[serde(default = "default_pre_promote_drain_grace_secs")]
+    pub pre_promote_drain_grace_secs: u64,
 }
 
 impl Default for PromotionConfig {
@@ -345,7 +369,10 @@ impl Default for PromotionConfig {
             canary_timeout_secs: DEFAULT_CANARY_TIMEOUT_SECS,
             poll_interval_ms: DEFAULT_PROMOTE_POLL_INTERVAL_MS,
             max_canary_failures: DEFAULT_MAX_CANARY_FAILURES,
+            binary_promote_cooldown_secs: DEFAULT_BINARY_PROMOTE_COOLDOWN_SECS,
+            lead_turn_drain_grace_secs: DEFAULT_LEAD_TURN_DRAIN_GRACE_SECS,
             auto_bisect: true,
+            pre_promote_drain_grace_secs: DEFAULT_PRE_PROMOTE_DRAIN_GRACE_SECS,
         }
     }
 }
@@ -986,6 +1013,30 @@ impl HealthSuiteConfig {
                 ));
             }
             crate::coordination_health::CoordinationAuditOptions::parse_builtin_args(
+                id,
+                &self.check_cmd[1..],
+            )
+            .map_err(|e| format!("invalid flywheel.health.suites['{id}'].check_cmd: {e}"))?;
+        } else if crate::cycle_time_health::is_builtin_cycle_time_health_cmd(&self.check_cmd) {
+            if self.gate == HealthGateMode::Blocking {
+                return Err(format!(
+                    "invalid flywheel.health.suites['{id}'].gate: {} is a background-only suite and cannot use gate = 'blocking' (use 'triage' or 'advisory')",
+                    crate::cycle_time_health::BUILTIN_CYCLE_TIME_HEALTH_CMD
+                ));
+            }
+            crate::cycle_time_health::CycleTimeAuditOptions::parse_builtin_args(
+                id,
+                &self.check_cmd[1..],
+            )
+            .map_err(|e| format!("invalid flywheel.health.suites['{id}'].check_cmd: {e}"))?;
+        } else if crate::ui_latency_health::is_builtin_ui_latency_health_cmd(&self.check_cmd) {
+            if self.gate == HealthGateMode::Blocking {
+                return Err(format!(
+                    "invalid flywheel.health.suites['{id}'].gate: {} is a background-only suite and cannot use gate = 'blocking' (use 'triage' or 'advisory')",
+                    crate::ui_latency_health::BUILTIN_UI_LATENCY_HEALTH_CMD
+                ));
+            }
+            crate::ui_latency_health::UiLatencyAuditOptions::parse_builtin_args(
                 id,
                 &self.check_cmd[1..],
             )
@@ -2139,6 +2190,21 @@ impl FlywheelConfig {
         }
         if self.promotion.max_canary_failures == 0 {
             return Err("invalid flywheel.promotion.max_canary_failures: must be >= 1".to_string());
+        }
+        if self.promotion.binary_promote_cooldown_secs > MAX_BINARY_PROMOTE_COOLDOWN_SECS {
+            return Err(format!(
+                "invalid flywheel.promotion.binary_promote_cooldown_secs: must be in 0..={MAX_BINARY_PROMOTE_COOLDOWN_SECS}"
+            ));
+        }
+        if self.promotion.lead_turn_drain_grace_secs > MAX_LEAD_TURN_DRAIN_GRACE_SECS {
+            return Err(format!(
+                "invalid flywheel.promotion.lead_turn_drain_grace_secs: must be in 0..={MAX_LEAD_TURN_DRAIN_GRACE_SECS}"
+            ));
+        }
+        if self.promotion.pre_promote_drain_grace_secs > MAX_PRE_PROMOTE_DRAIN_GRACE_SECS {
+            return Err(format!(
+                "invalid flywheel.promotion.pre_promote_drain_grace_secs: must be in 0..={MAX_PRE_PROMOTE_DRAIN_GRACE_SECS}"
+            ));
         }
         if let Some(ref root) = self.cleanup.agent_state_root {
             validate_safe_root_path("flywheel.cleanup.agent_state_root", root)?;

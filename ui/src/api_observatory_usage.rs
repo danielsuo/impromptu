@@ -360,6 +360,9 @@ pub(crate) fn collect_usage_series_json(
             }
         }
     }
+    for sr in &mut rollups.slot_rollups {
+        compact_slot_rollup_for_series(sr, trace_report.is_none());
+    }
     let Some(trace_report) = trace_report else {
         return Ok(json!({
             "ok": true, "slots_only": true, "store_id": m.store_id, "window": p.win.as_str(),
@@ -390,6 +393,45 @@ pub(crate) fn collect_usage_series_json(
         obj.insert("grouped_series".into(), Value::Array(gs));
     }
     Ok(out)
+}
+
+/// Strips redundant `slot_rollups` fields unread by `plugins/models/ui/quota_model.ts`
+/// (`slotRollupHistoryRow`, `parsePoint5m`, `parseSeries1h`) while preserving full-route
+/// reconciliation summaries (`mine_*`, `by_endpoint`, `variant_breakdown`) when `!slots_only`.
+fn compact_slot_rollup_for_series(sr: &mut Value, slots_only: bool) {
+    let Some(obj) = sr.as_object_mut() else { return; };
+    if slots_only {
+        obj.retain(|k, _| matches!(k.as_str(), "slot_id" | "guardrail_bounds" | "slot_telemetry" | "source_links"));
+    } else if obj.get("guardrail_bounds").and_then(|g| g.get("series_24h")).and_then(Value::as_array).is_some_and(|a| !a.is_empty()) {
+        if let Some(gr) = obj.get_mut("guardrail").and_then(Value::as_object_mut) {
+            gr.remove("series24h");
+        }
+    }
+    if let Some(pts) = obj.get_mut("guardrail_bounds").and_then(|g| g.get_mut("series_24h")).and_then(Value::as_array_mut) {
+        for pt in pts.iter_mut().filter_map(Value::as_object_mut) {
+            pt.retain(|k, v| {
+                !(v.is_null()
+                    || matches!(k.as_str(), "qps_share" | "input_tps_share" | "uncached_input_tps_share" | "output_tps_share")
+                    || (v.as_bool() == Some(false) && matches!(k.as_str(), "endpoint_overloaded" | "volume_floor_met" | "would_trigger")))
+            });
+        }
+    }
+    if let Some(pts) = obj.get_mut("slot_telemetry").and_then(|s| s.get_mut("series_7d")).and_then(Value::as_array_mut) {
+        for pt in pts.iter_mut().filter_map(Value::as_object_mut) {
+            let has_unc = ["user_tokens_uncached_in", "mineUncachedIn", "user_uncached_in"]
+                .iter()
+                .any(|k| pt.get(*k).is_some_and(|v| !v.is_null()));
+            pt.retain(|k, v| {
+                !(v.is_null()
+                    || matches!(
+                        k.as_str(),
+                        "user_total_tokens" | "pool_total_tokens" | "pool_smeared_compute_units"
+                            | "pool_admitted_compute_units" | "pool_backend_generated_tokens" | "pool_ttft_mean_ms"
+                    )
+                    || (has_unc && matches!(k.as_str(), "user_tokens_cached" | "mineTokensCached")))
+            });
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -479,6 +521,9 @@ fn build_and_cache_usage_query_bytes(
     let head_seq = m.store.head_seq().unwrap_or(0);
     let db_stamp = crate::services::db_file_stamp(&m.store_path);
     let silent_marker = crate::services::query_silent_usage_marker(&m.store);
+    // Capture after `query_silent_usage_marker` (which opens sibling `telemetry.db`) and strictly
+    // before reading so a concurrent `ingest_usage` cannot tag a stale body with the new stamp.
+    let tel_stamp = crate::services::telemetry_db_stamp(&m.store_path);
     let val = if params.include_series {
         collect_usage_series_json(cfg, m, &params.as_borrowed(), now_ms)?
     } else {
@@ -501,7 +546,7 @@ fn build_and_cache_usage_query_bytes(
         cache.0.put_usage_query(
             params.cache_key(m),
             head_seq,
-            db_stamp,
+            (db_stamp, tel_stamp),
             silent_marker,
             bytes.clone(),
             has_usage,

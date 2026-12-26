@@ -1,7 +1,7 @@
 import type { CommandContext, CommandSpec } from '@imp/core/dispatch';
 import type { Capability, DoorClass } from '@imp/core/doors';
 import { MISSING_VALUE } from '@imp/core/format';
-import { signal, computed, effect } from '@imp/core/reactive';
+import { signal, computed, effect, untrack } from '@imp/core/reactive';
 import type { ReadonlySignal } from '@imp/core/reactive';
 import { requestPageSearch } from '@imp/components/omnibox_search';
 import type { ImpClient } from '@imp/core/host/client';
@@ -551,6 +551,7 @@ export async function enqueueFlywheelTriage(opts: {
   };
   readonly external?: boolean;
   readonly clientOpId?: string;
+  readonly dependsOn?: readonly string[];
   readonly label?: string;
 }): Promise<OutboxEntry> {
   const { req } = opts;
@@ -579,25 +580,55 @@ export async function enqueueFlywheelTriage(opts: {
     ...(untilMs !== undefined ? { until_ms: untilMs } : {}),
   };
   const verb = req.action === 'defer' ? 'Snooze' : req.action === 'reject' ? 'Dismiss' : 'Reopen';
+  const coalesceKey = flywheelTriageCoalesceKey(bindingId);
+  const deps = new Set<string>(opts.dependsOn ?? []);
+  for (const e of opts.state.outbox.peek()) {
+    if (e.status === 'acked' || e.clientOpId === opts.clientOpId || e.coalesceKey !== coalesceKey) continue;
+    if (!(e.status === 'queued' && e.attempts === 0 && !e.needsProbe)) deps.add(e.clientOpId);
+  }
   return opts.state.enqueue({
     ...(opts.clientOpId !== undefined ? { clientOpId: opts.clientOpId } : {}),
     door: 'two-way',
+    ...(deps.size > 0 ? { dependsOn: [...deps] } : {}),
     ops: [],
     action: { kind: FLYWHEEL_TRIAGE_OUTBOX_KIND, payload },
     mergePolicy: 'cas',
-    coalesceKey: flywheelTriageCoalesceKey(bindingId),
+    coalesceKey,
     label: opts.label ?? `${verb} ${bindingId}`,
   });
 }
 
-/** Cancels a still-queued offline `flywheel.triage` outbox entry (`Undo`). */
-async function undoQueuedFlywheelTriage(
+export interface UndoFlywheelTriageOptions {
+  readonly inverse?: FlywheelTriageMutation & {
+    readonly action: FlywheelQueueableTriageAction;
+    readonly expectedRevision: string;
+  };
+  readonly external?: boolean;
+}
+
+/** Cancels a still-queued `flywheel.triage` entry (`Undo`), or enqueues `opts.inverse` if already sent. */
+export async function undoQueuedFlywheelTriage(
   state: FlywheelOutboxState | null | undefined,
   clientOpId: string,
+  opts?: UndoFlywheelTriageOptions,
 ): Promise<boolean> {
-  if (!state || typeof state.cancelQueued !== 'function' || !clientOpId) return false;
-  const res = await state.cancelQueued(clientOpId);
-  return res.ok;
+  if (!state || !clientOpId) return false;
+  if (typeof state.cancelQueued === 'function') {
+    const res = await state.cancelQueued(clientOpId);
+    if (res.ok) return true;
+    if (res.reason === 'has_dependents') return false;
+  }
+  const inverse = opts?.inverse;
+  if (!inverse) return false;
+  const cur = state.outbox.peek().find((e) => e.clientOpId === clientOpId);
+  if (cur && (cur.status === 'conflict' || cur.status === 'failed')) return false;
+  await enqueueFlywheelTriage({
+    state,
+    req: inverse,
+    ...(opts.external !== undefined ? { external: opts.external } : {}),
+    ...(cur && cur.status !== 'acked' ? { dependsOn: [clientOpId] } : {}),
+  });
+  return true;
 }
 
 function encodeConflictReason(message: string, currentRevision: string | null): string {
@@ -669,6 +700,8 @@ export function projectFlywheelQueuedTriage(
       action: parsed.action,
       expectedRevision: parsed.expectedRevision,
       status: entry.status,
+      ...(entry.attempts ? { attempts: entry.attempts } : {}),
+      ...(entry.needsProbe ? { needsProbe: true } : {}),
       ...(parsed.reason !== undefined ? { reason: parsed.reason } : {}),
       ...(parsed.untilMs !== undefined ? { untilMs: parsed.untilMs } : {}),
       createdAt: entry.createdAt,
@@ -755,6 +788,9 @@ export function registerFlywheelOutboxExecutor(opts: {
     }
 
     const body = await readResponseJson(resp);
+    if (ctx.signal.aborted) {
+      return { ok: false, kind: 'network', message: 'Request timed out', sent: true };
+    }
     if (resp.status === 202) {
       return {
         ok: false,
@@ -2426,7 +2462,7 @@ const FLYWHEEL_RESUME_DEBOUNCE_MS = 25;
 const FLYWHEEL_RESUME_MIN_INTERVAL_MS = 250;
 
 interface OutboxListener {
-  onCommitted(entry: OutboxEntry): void;
+  onCommitted(entry: OutboxEntry, body: Record<string, unknown>): void;
   onConflict(entry: OutboxEntry, info: FlywheelOutboxConflictInfo): void;
 }
 
@@ -2488,9 +2524,9 @@ export function registerWidgets(registry: WidgetRegistry, host?: FlywheelWidgetH
   const canRegisterAtHost = Boolean(
     host?.client && (host.registerActionExecutor || hostOutboxState?.registerActionExecutor),
   );
-  const dispatchCommitted = (entry: OutboxEntry): void => {
+  const dispatchCommitted = (entry: OutboxEntry, body: Record<string, unknown>): void => {
     sharedConflictRevisions.delete(entry.clientOpId);
-    for (const l of [...outboxListeners]) l.onCommitted(entry);
+    for (const l of [...outboxListeners]) l.onCommitted(entry, body);
   };
   const dispatchConflict = (entry: OutboxEntry, info: FlywheelOutboxConflictInfo): void => {
     if (info.currentRevision) {
@@ -3629,9 +3665,12 @@ export function registerWidgets(registry: WidgetRegistry, host?: FlywheelWidgetH
         });
       };
 
-      const undoQueued = async (clientOpId: string): Promise<boolean> => {
+      const undoQueued = async (
+        clientOpId: string,
+        opts?: UndoFlywheelTriageOptions,
+      ): Promise<boolean> => {
         if (ctx.signal.aborted || !clientOpId) return false;
-        const ok = await undoQueuedFlywheelTriage(outboxState, clientOpId);
+        const ok = await undoQueuedFlywheelTriage(outboxState, clientOpId, opts);
         if (ok) {
           sharedConflictRevisions.delete(clientOpId);
           conflictRevisionTick.value = conflictRevisionTick.peek() + 1;
@@ -3646,16 +3685,53 @@ export function registerWidgets(registry: WidgetRegistry, host?: FlywheelWidgetH
         dismiss: dismissWorkingToast,
       } = fwToasts;
 
-      const showQueuedUndoToast = (entry: OutboxEntry, label: string): void => {
-        if (ctx.signal.aborted || !win || !doc.body) return;
-        emitToast({
-          message: `${label} · Queued offline`,
-          tone: 'warn',
+      const triageUndoOpts = new Map<string, UndoFlywheelTriageOptions>();
+      const pendingTriageToasts = new Map<string, {
+        toast: ImpToast | null;
+        readonly label: string;
+        readonly epoch: number;
+        readonly undoOpts?: UndoFlywheelTriageOptions;
+        parked?: boolean;
+        sent?: boolean;
+      }>();
+      const dropTriageToast = (opId: string): ImpToast | null => {
+        const cur = pendingTriageToasts.get(opId);
+        if (!cur) return null;
+        pendingTriageToasts.delete(opId);
+        return cur.toast;
+      };
+      ctx.signal.addEventListener('abort', () => {
+        for (const cur of pendingTriageToasts.values()) dismissWorkingToast(cur.toast);
+        pendingTriageToasts.clear();
+        triageUndoOpts.clear();
+      }, { once: true });
+
+      const showQueuedUndoToast = (
+        entry: OutboxEntry,
+        label: string,
+        opts?: { readonly live?: boolean; readonly undoOpts?: UndoFlywheelTriageOptions; readonly existing?: ImpToast | null },
+      ): ImpToast | null => {
+        if (ctx.signal.aborted || !win || !doc.body) {
+          dismissWorkingToast(opts?.existing ?? null);
+          return null;
+        }
+        const live = opts?.live === true;
+        const off = isMutationsOffline();
+        const suffix = live ? 'Pending' : off ? 'Queued offline' : 'Queued';
+        const cfg = {
+          message: `${label} · ${suffix}`,
+          tone: live ? ('info' as const) : ('warn' as const),
+          ...(live ? { durationMs: 0 } : {}),
           undoLabel: 'Undo',
           undo: async () => {
-            await undoQueued(entry.clientOpId);
+            await undoQueued(entry.clientOpId, opts?.undoOpts);
           },
-        });
+        };
+        if (opts?.existing) {
+          settleToast(opts.existing, cfg);
+          return opts.existing;
+        }
+        return emitToast(cfg);
       };
 
       const showReceiptToast = (
@@ -3879,7 +3955,7 @@ export function registerWidgets(registry: WidgetRegistry, host?: FlywheelWidgetH
         swallowUiRejection(dispatchControl(req));
       };
 
-      const resolveCachedBindingRevision = async (bindingId: string): Promise<string | null> => {
+      const resolveCachedBindingRevisionSync = (bindingId: string): string | null => {
         if (
           activeTriageDetail?.bindingId === bindingId &&
           typeof activeTriageDetail.revisionFingerprint === 'string' &&
@@ -3896,6 +3972,24 @@ export function registerWidgets(registry: WidgetRegistry, host?: FlywheelWidgetH
             return item.expected_revision.trim();
           }
         }
+        for (const r of readCachedTriageList()?.data ?? []) {
+          if (r['binding_id'] !== bindingId) continue;
+          const rev =
+            typeof r['revision_fingerprint'] === 'string' ? r['revision_fingerprint'].trim() : '';
+          if (rev) return rev;
+        }
+        for (const r of readCachedResolved(source)?.data ?? []) {
+          if (r.binding_id !== bindingId) continue;
+          const rev =
+            typeof r.revision_fingerprint === 'string' ? r.revision_fingerprint.trim() : '';
+          if (rev) return rev;
+        }
+        return null;
+      };
+
+      const resolveCachedBindingRevision = async (bindingId: string): Promise<string | null> => {
+        const syncRev = resolveCachedBindingRevisionSync(bindingId);
+        if (syncRev) return syncRev;
         const cachedItems = await loadCachedTriageList();
         for (const r of cachedItems ?? []) {
           if (r['binding_id'] !== bindingId) continue;
@@ -4005,9 +4099,12 @@ export function registerWidgets(registry: WidgetRegistry, host?: FlywheelWidgetH
         return false;
       };
 
+      const hasOutboxExecutor = canRegisterAtHost || Boolean(client && outboxState?.registerActionExecutor);
+
       const enqueueOfflineTriage = async (
         req: FlywheelTriageMutation,
         knownExternal = false,
+        live = false,
       ): Promise<FlywheelTriageDispatchResult> => {
         const failOfflineOneWay = (): never => {
           scheduleState({
@@ -4020,14 +4117,18 @@ export function registerWidgets(registry: WidgetRegistry, host?: FlywheelWidgetH
         if (!isFlywheelOfflineQueueableTriage(req.action) || !outboxState) {
           return failOfflineOneWay();
         }
-        const external =
-          req.action === 'reject' ? knownExternal || (await isExternalTriageAsync(req)) : false;
+        const needsAsyncExt = req.action === 'reject' && !knownExternal && !readCachedTriageList() && Boolean(getOc());
+        const external = req.action === 'reject'
+          ? knownExternal || isExternalTriageSync(req) || (needsAsyncExt && (await isExternalTriageAsync(req)))
+          : false;
         if (ctx.signal.aborted) return { queued: false };
         if (req.action === 'reject' && external) {
           return failOfflineOneWay();
         }
         let expectedRev =
-          typeof req.expectedRevision === 'string' ? req.expectedRevision.trim() : '';
+          (typeof req.expectedRevision === 'string' ? req.expectedRevision.trim() : '')
+          || resolveCachedBindingRevisionSync(req.bindingId)
+          || '';
         if (!expectedRev) {
           expectedRev = (await resolveCachedBindingRevision(req.bindingId)) ?? '';
         }
@@ -4040,17 +4141,48 @@ export function registerWidgets(registry: WidgetRegistry, host?: FlywheelWidgetH
           flushState();
           throw new StateError('E_INVALID_OP');
         }
-        const entry = await enqueueFlywheelTriage({
+        const myEpoch = scopeEpoch;
+        const enqP = enqueueFlywheelTriage({
           state: outboxState,
           req: { ...req, action: req.action, expectedRevision: expectedRev },
           external,
         });
+        // Flush synchronously so the optimistic Pending/Queued chip appears on frame 0 (0 ms).
+        if (!lastAuthRequired) {
+          scheduleState({
+            queuedTriage: projectFlywheelQueuedTriage(outboxState.outbox.peek(), sharedConflictRevisions),
+            actionError: null,
+            actionErrorCode: null,
+            triageConflict: null,
+          });
+          flushState();
+        }
+        const entry = await enqP;
         if (ctx.signal.aborted) return { queued: true, clientOpId: entry.clientOpId };
-        scheduleState({ actionError: null, actionErrorCode: null, triageConflict: null });
-        showQueuedUndoToast(
-          entry,
-          describeTriageSuccess(req.action, req.untilMs, lastDashboardData?.now_ms),
-        );
+        const undoOpts: UndoFlywheelTriageOptions | undefined =
+          req.action === 'defer' || req.action === 'reject'
+            ? { inverse: { bindingId: req.bindingId.trim(), action: 'reopen', expectedRevision: expectedRev } }
+            : undefined;
+        if (undoOpts) triageUndoOpts.set(entry.clientOpId, undoOpts);
+        else triageUndoOpts.delete(entry.clientOpId);
+        const label = describeTriageSuccess(req.action, req.untilMs, lastDashboardData?.now_ms);
+        const stillLive = live && !isMutationsOffline() && entry.status !== 'acked';
+        const prevWt = dropTriageToast(entry.clientOpId);
+        const cur = outboxState.outbox.peek().find((e) => e.clientOpId === entry.clientOpId);
+        if (!cur || cur.status === 'acked') {
+          dismissWorkingToast(prevWt);
+        } else {
+          const wt = showQueuedUndoToast(entry, label, {
+            live: stillLive,
+            ...(undoOpts ? { undoOpts } : {}),
+            existing: prevWt,
+          });
+          if (stillLive) {
+            pendingTriageToasts.set(entry.clientOpId, {
+              toast: wt, label, epoch: myEpoch, ...(undoOpts ? { undoOpts } : {}),
+            });
+          }
+        }
         return { queued: true, clientOpId: entry.clientOpId };
       };
 
@@ -4072,6 +4204,23 @@ export function registerWidgets(registry: WidgetRegistry, host?: FlywheelWidgetH
           const extNow = external || isExternalTriageSync(req);
           enforceOnlineGate({ kind: 'triage', action: req.action, external: extNow }, req.action);
           if (isMutationsOffline()) return enqueueOfflineTriage(req, extNow);
+          if (outboxState && hasOutboxExecutor && isFlywheelOfflineQueueableTriage(req.action) && !(req.action === 'reject' && extNow)) {
+            const syncRev = (typeof req.expectedRevision === 'string' ? req.expectedRevision.trim() : '')
+              || resolveCachedBindingRevisionSync(req.bindingId)
+              || '';
+            const needsAsyncExt = req.action === 'reject' && !readCachedTriageList() && Boolean(getOc());
+            const extChecked = needsAsyncExt ? await isExternalTriageAsync(req) : false;
+            if (ctx.signal.aborted) return { queued: false };
+            if (!extChecked) {
+              let rev = syncRev || (await resolveCachedBindingRevision(req.bindingId)) || '';
+              if (!rev && !ctx.signal.aborted) {
+                const lookup = await resolveBindingRevision(req.bindingId, req.action);
+                if (lookup.ok) rev = lookup.revision;
+              }
+              if (ctx.signal.aborted) return { queued: false };
+              if (rev) return enqueueOfflineTriage({ ...req, expectedRevision: rev }, false, true);
+            }
+          }
           let sentOpId: string | undefined;
           await runMutation(key, async (token, myEpoch) => {
             const isOwn = (): boolean => liveEpoch(myEpoch);
@@ -4640,7 +4789,7 @@ export function registerWidgets(registry: WidgetRegistry, host?: FlywheelWidgetH
         onTriage: executeTriage,
         onTriageFinding: executeFindingAction,
         onUndoQueuedTriage(clientOpId) {
-          swallowUiRejection(undoQueued(clientOpId));
+          swallowUiRejection(undoQueued(clientOpId, triageUndoOpts.get(clientOpId)));
         },
         onDismissQueuedTriage(clientOpId) {
           if (ctx.signal.aborted || !outboxState) return;
@@ -5093,7 +5242,44 @@ export function registerWidgets(registry: WidgetRegistry, host?: FlywheelWidgetH
         conflictRevisionTick.value = conflictRevisionTick.peek() + 1;
         if (!isOfflineNow()) void invalidateAndReload();
       };
-      const outboxListener: OutboxListener = { onCommitted: onOutboxEvent, onConflict: onOutboxEvent };
+      const outboxListener: OutboxListener = {
+        onCommitted(entry, body) {
+          if (ctx.signal.aborted) return;
+          const pt = pendingTriageToasts.get(entry.clientOpId);
+          if (pt) {
+            pendingTriageToasts.delete(entry.clientOpId);
+            if (liveEpoch(pt.epoch)) {
+              showReceiptToast(pt.label, (body['receipt'] as FlywheelProofReceipt | undefined) ?? null, pt.toast);
+            } else {
+              dismissWorkingToast(pt.toast);
+            }
+          }
+          const bid = typeof entry.action?.payload['binding_id'] === 'string' ? entry.action.payload['binding_id'] : '';
+          const act = entry.action?.payload['action'];
+          if (bid && (act === 'defer' || act === 'reject')) {
+            setBoundedTriageHide(hiddenTriage, bid, { action: act, pending: false, gen: ++triageMutationGen, token: ++mutationTokenSeq });
+            reprojectDashboard();
+          } else if (bid && act === 'reopen') {
+            hiddenTriage.delete(bid);
+          }
+          triageUndoOpts.delete(entry.clientOpId);
+          onOutboxEvent();
+        },
+        onConflict(entry) {
+          if (ctx.signal.aborted) return;
+          const pt = pendingTriageToasts.get(entry.clientOpId);
+          if (pt) {
+            pendingTriageToasts.delete(entry.clientOpId);
+            if (liveEpoch(pt.epoch)) {
+              settleToast(pt.toast, { message: 'Finding changed \u2014 review update', tone: 'warn', durationMs: 5000 });
+            } else {
+              dismissWorkingToast(pt.toast);
+            }
+          }
+          triageUndoOpts.delete(entry.clientOpId);
+          onOutboxEvent();
+        },
+      };
       outboxListeners.add(outboxListener);
       offlineProbes.add(isOfflineNow);
       const stopLocalExecutor =
@@ -5112,6 +5298,44 @@ export function registerWidgets(registry: WidgetRegistry, host?: FlywheelWidgetH
         ? effect(() => {
             void conflictRevisionTick.value;
             const entries = outboxState.outbox.value;
+            const off = entries.length > 0 ? connSig.value !== 'live' : false;
+            if (pendingTriageToasts.size > 0) {
+              for (const [opId, pt] of [...pendingTriageToasts]) {
+                if (!liveEpoch(pt.epoch)) {
+                  pendingTriageToasts.delete(opId);
+                  dismissWorkingToast(pt.toast);
+                  continue;
+                }
+                const hit = entries.find((e) => e.clientOpId === opId);
+                if (hit && (hit.status === 'inflight' || hit.attempts > 0 || hit.needsProbe)) pt.sent = true;
+                if (!hit || hit.status === 'acked') {
+                  pendingTriageToasts.delete(opId);
+                  if (hit?.status === 'acked' || (pt.sent && !isOfflineNow())) {
+                    untrack(() => {
+                      settleToast(pt.toast, { message: pt.label, tone: 'ok', durationMs: 3000 });
+                      if (!isOfflineNow()) void invalidateAndReload();
+                    });
+                  } else dismissWorkingToast(pt.toast);
+                  triageUndoOpts.delete(opId);
+                } else if (hit.status === 'failed' || hit.status === 'unknown') {
+                  pendingTriageToasts.delete(opId);
+                  settleToast(pt.toast, {
+                    message: hit.status === 'unknown' ? 'Needs review' : 'Triage action failed',
+                    ...(hit.error?.message ? { description: hit.error.message } : {}),
+                    tone: hit.status === 'unknown' ? 'warn' : 'danger',
+                    durationMs: 5000,
+                  });
+                  triageUndoOpts.delete(opId);
+                } else if (!pt.parked && hit.status === 'queued' && (off || hit.attempts > 0 || hit.needsProbe)) {
+                  pt.parked = true;
+                  pt.toast = showQueuedUndoToast(hit, pt.label, {
+                    live: false,
+                    ...(pt.undoOpts ? { undoOpts: pt.undoOpts } : {}),
+                    existing: pt.toast,
+                  });
+                }
+              }
+            }
             if (lastAuthRequired) return;
             const projected = projectFlywheelQueuedTriage(entries, sharedConflictRevisions);
             scheduleState({ queuedTriage: projected });

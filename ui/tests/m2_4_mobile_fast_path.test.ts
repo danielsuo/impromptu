@@ -879,11 +879,6 @@ describe('M2.4 mobile / WKWebView & remote-tailnet fast path', () => {
 
     const events: string[] = [];
     const seenHints: Array<{lowData: boolean; lowPower: boolean}> = [];
-    const thumbCache = warmMod.createMobileThumbBlobCache({getHeapUsedBytes: () => null});
-    assert.equal(
-      thumbCache.put({key: `thumb:320:${shaId(1)}`, mime: 'image/webp', size: 1024}).ok,
-      true,
-    );
     const bridge = warmMod.attachNativePlatformBridge({
       platform,
       warmer: makeNoopWarmer(events),
@@ -893,7 +888,6 @@ describe('M2.4 mobile / WKWebView & remote-tailnet fast path', () => {
       globalScope: vm1.win,
       touchTarget: null,
       matchMedia: null,
-      thumbCache,
       getHeapUsedBytes: () => null,
       getQueuedCount: () => 0,
       isOnline: () => true,
@@ -984,7 +978,7 @@ describe('M2.4 mobile / WKWebView & remote-tailnet fast path', () => {
       false,
     );
 
-    // Restore normal -> prefetch resumes; memoryWarning cancels warmer + prefetch + clears thumbCache.
+    // Restore normal -> prefetch resumes; memoryWarning cancels warmer + prefetch.
     vm1.emitNative('constraints', {lowData: false, lowPower: false});
     assert.equal(
       pf3.intent('/api/inbox', makePendingLoader(started), {source: 'pointerdown'}),
@@ -992,7 +986,6 @@ describe('M2.4 mobile / WKWebView & remote-tailnet fast path', () => {
     );
     vm1.emitNative('memoryWarning');
     assert.equal(started[1]!.signal.aborted, true);
-    assert.equal(thumbCache.stats().entries, 0);
     assert.deepEqual(events, ['cancel', 'memwarn']);
 
     // Offline network event cancels warmer + prefetch.
@@ -1268,152 +1261,12 @@ describe('M2.4 mobile / WKWebView & remote-tailnet fast path', () => {
   });
 
   it('6. enforces <= 32 MiB thumbnail-only blob LRU ceiling and <= 35 MiB JS heap budget', async () => {
-    const id1 = shaId(1);
-    assert.deepEqual(
-      warmMod.classifyMobileBlobUrl(`/imp/api/blobs/${id1}?w=320`, 'https://lab.example.com', '/imp'),
-      {kind: 'thumbnail', blobId: id1, width: 320, key: `thumb:320:${id1}`},
-    );
-    assert.deepEqual(
-      warmMod.classifyMobileBlobUrl(`/api/blobs/${id1}?w=640&store_id=s1`),
-      {kind: 'thumbnail', blobId: id1, width: 640, key: `thumb:640:${id1}`},
-    );
-    assert.deepEqual(warmMod.classifyMobileBlobUrl(`/api/blobs/${id1}`), {
-      kind: 'original',
-      blobId: id1,
-    });
-    assert.deepEqual(warmMod.classifyMobileBlobUrl(`/api/blobs/${id1}?w=4096`), {
-      kind: 'original',
-      blobId: id1,
-    });
-    assert.deepEqual(
-      warmMod.classifyMobileBlobUrl(`https://evil.example/api/blobs/${id1}?w=320`, 'https://lab.example.com'),
-      {kind: 'other'},
-    );
-    assert.deepEqual(
-      warmMod.classifyMobileBlobUrl(`/api/blobs/..%2f${id1}?w=320`),
-      {kind: 'other'},
-    );
-
-    // Clamps above-ceiling requests and rejects originals, unsafe MIMEs, and oversize/under-reported blobs.
-    const revoked: string[] = [];
-    const cache = warmMod.createMobileThumbBlobCache({
-      maxBytes: 128 * MIB,
-      maxEntryBytes: 16 * MIB,
-      maxHeapBytes: 128 * MIB,
-      getHeapUsedBytes: () => null,
-      revokeObjectUrl: (u) => revoked.push(u),
-    });
-    assert.equal(cache.stats().maxBytes, 32 * MIB);
-    assert.equal(cache.stats().maxEntryBytes, 1 * MIB);
-    assert.equal(cache.stats().maxHeapBytes, 35 * MIB);
-    assert.deepEqual(cache.put({key: id1, mime: 'image/png', size: 1024}), {
-      ok: false,
-      reason: 'not_thumbnail',
-    });
-    assert.deepEqual(
-      cache.put({key: `thumb:1280:${id1}`, mime: 'image/png', size: 1024}),
-      {ok: false, reason: 'not_thumbnail'},
-    );
-    for (const mime of ['image/svg+xml', 'video/mp4', 'application/octet-stream']) {
-      assert.deepEqual(
-        cache.put({key: `thumb:320:${id1}`, mime, size: 1024}),
-        {ok: false, reason: 'unsafe_mime'},
-      );
-    }
-    assert.deepEqual(
-      cache.put({key: `thumb:320:${id1}`, mime: 'image/webp', size: 5 * MIB}),
-      {ok: false, reason: 'oversize'},
-    );
-    assert.deepEqual(
-      cache.put({
-        key: `thumb:320:${id1}`,
-        mime: 'image/webp',
-        size: 100,
-        data: new Uint8Array(MIB + 1),
-      }),
-      {ok: false, reason: 'oversize'},
-    );
-    assert.deepEqual(
-      cache.put({key: `thumb:320:${id1}`, mime: 'image/webp', size: Number.NaN}),
-      {ok: false, reason: 'oversize'},
-    );
-
-    // Fill 32 x 1 MiB = 32 MiB, touch #0, insert #32 -> strictly evicts #1 (not #0).
-    for (let i = 0; i < 32; i += 1) {
-      const r = cache.put({
-        key: `thumb:640:${shaId(i)}`,
-        mime: 'image/webp; charset=binary',
-        size: MIB,
-        objectUrl: `blob:https://lab.example.com/${i}`,
-      });
-      assert.deepEqual(r, {ok: true, evicted: 0});
-    }
-    assert.equal(cache.stats().bytes, 32 * MIB);
-    assert.ok(cache.get(`thumb:640:${shaId(0)}`));
-    assert.deepEqual(
-      cache.put({
-        key: `thumb:640:${shaId(32)}`,
-        mime: 'image/jpeg',
-        size: MIB,
-        objectUrl: 'blob:https://lab.example.com/32',
-      }),
-      {ok: true, evicted: 1},
-    );
-    assert.equal(cache.stats().bytes, 32 * MIB);
-    assert.equal(cache.has(`thumb:640:${shaId(0)}`), true);
-    assert.equal(cache.has(`thumb:640:${shaId(1)}`), false);
-    assert.deepEqual(revoked, ['blob:https://lab.example.com/1']);
-    // Replacing #0 with same objectUrl preserves it and updates bytes.
-    assert.deepEqual(
-      cache.put({
-        key: `thumb:640:${shaId(0)}`,
-        mime: 'image/webp',
-        size: 512 * 1024,
-        objectUrl: 'blob:https://lab.example.com/0',
-      }),
-      {ok: true, evicted: 0},
-    );
-    assert.equal(cache.stats().bytes, 31 * MIB + 512 * 1024);
-    assert.deepEqual(revoked, ['blob:https://lab.example.com/1']);
-
-    // Heap-gated eviction & rejection at <= 35 MiB.
-    let baseHeap = 34 * MIB;
-    let heapCache!: ReturnType<typeof warmMod.createMobileThumbBlobCache>;
-    heapCache = warmMod.createMobileThumbBlobCache({
-      getHeapUsedBytes: () => baseHeap + (heapCache ? heapCache.stats().bytes : 0),
-    });
-    assert.deepEqual(
-      heapCache.put({key: `thumb:320:${shaId(1)}`, mime: 'image/png', size: 700 * 1024}),
-      {ok: true, evicted: 0},
-    );
-    assert.deepEqual(
-      heapCache.put({key: `thumb:320:${shaId(2)}`, mime: 'image/png', size: 700 * 1024}),
-      {ok: true, evicted: 1},
-    );
-    baseHeap = 36 * MIB;
-    assert.deepEqual(
-      heapCache.put({key: `thumb:320:${shaId(3)}`, mime: 'image/png', size: 100}),
-      {ok: false, reason: 'heap_pressure'},
-    );
-    assert.equal(heapCache.stats().entries, 0);
-
-    // Async-GC guard: when usedJSHeapSize does not drop synchronously, evict only up to deficit.
-    let flatHeap = 10 * MIB;
-    const flatCache = warmMod.createMobileThumbBlobCache({
-      getHeapUsedBytes: () => flatHeap,
-    });
-    for (const n of [10, 11, 12]) {
-      assert.equal(
-        flatCache.put({key: `thumb:320:${shaId(n)}`, mime: 'image/png', size: 512 * 1024}).ok,
-        true,
-      );
-    }
-    flatHeap = 35 * MIB + 100 * 1024;
-    assert.deepEqual(
-      flatCache.put({key: `thumb:320:${shaId(13)}`, mime: 'image/png', size: 100}),
-      {ok: false, reason: 'heap_pressure'},
-    );
-    assert.equal(flatCache.stats().entries, 2);
+    // Dead standalone helpers removed in favor of OfflineCache thumbOnlyBlobs (M2.4 / Pillar 3).
+    assert.equal('classifyMobileBlobUrl' in warmMod, false);
+    assert.equal('createMobileThumbBlobCache' in warmMod, false);
+    assert.equal(warmMod.isMobileThumbBlobKey(`thumb:320:${shaId(1)}`), true);
+    assert.equal(warmMod.isMobileThumbBlobKey(`thumb:640:${shaId(1)}`), true);
+    assert.equal(warmMod.isMobileThumbBlobKey(shaId(1)), false);
 
     // resolveMobileOfflineCacheOptions + real createOfflineCache:
     // - never caches 5 MiB original via putBlob or acquireBlobUrl
@@ -1529,11 +1382,9 @@ describe('M2.4 mobile / WKWebView & remote-tailnet fast path', () => {
       getHeapUsedBytes: () => 37 * MIB,
       warmer: {cancel: () => heapEvents.push('cancel')},
       prefetch: {cancel: () => { heapEvents.push('pf-cancel'); return true; }},
-      thumbCache: cache,
       onMemoryWarning: () => heapEvents.push('warn'),
     });
     assert.equal(over.overBudget, true);
-    assert.equal(over.trimmedBlobs, 2);
     assert.deepEqual(heapEvents, ['cancel', 'pf-cancel', 'warn']);
 
     const vmEnv = runBootstrapInVm();

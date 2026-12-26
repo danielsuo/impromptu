@@ -1104,6 +1104,7 @@ fn promote_cfg() -> FlywheelConfig {
     cfg.promotion.promote_main_cmd = Some(vec!["promote".into()]);
     cfg.promotion.rollback_cmd = Some(vec!["rollback".into()]);
     cfg.promotion.auto_bisect = true;
+    cfg.promotion.binary_promote_cooldown_secs = 0;
     cfg.promotion.max_canary_failures = 3;
     cfg
 }

@@ -3,6 +3,7 @@
 
 mod branch_ops;
 pub mod branch_state;
+mod compact;
 pub mod friction;
 pub mod lightbulb;
 mod plugin_rpc;
@@ -134,6 +135,9 @@ use impromptu_turn::{
     TurnState as State,
 };
 use branch_ops::extract_branch;
+pub(crate) use compact::{
+    read_compact_tape_log, read_tape_meta_log, CompactTapeLog, FileStamp, TAPE_READ_BUF_BYTES,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -339,8 +343,30 @@ struct PendingOpen {
     started: Instant,
 }
 
+/// File-stamped branch metadata (and optional append index) computed during `init_target` so
+/// `TapeRecorder::on_app_start` does not re-read an unchanged resumed or forked tape.
+pub(crate) struct PreloadedOpen {
+    pub(crate) source_path: PathBuf,
+    pub(crate) stamp: FileStamp,
+    pub(crate) meta: TapeBranchMeta,
+    pub(crate) index: Option<TapeIndex>,
+}
+
+impl PreloadedOpen {
+    fn matches_spec(&self, spec: &TapeTargetSpec) -> bool {
+        let expected = if spec.is_append {
+            Some(spec.path.as_path())
+        } else {
+            spec.parent_tape.as_deref()
+        };
+        expected == Some(self.source_path.as_path())
+            && FileStamp::of_path(&self.source_path) == Some(self.stamp)
+    }
+}
+
 pub struct TapeRecorder {
     target: Option<TapeTargetSpec>,
+    preloaded: Option<PreloadedOpen>,
     pending_open: Option<PendingOpen>,
     active: Option<(u64, TapeWriter, Instant, u64)>,
     branch_meta: Option<TapeBranchMeta>,
@@ -359,6 +385,7 @@ impl TapeRecorder {
     ) -> Self {
         Self {
             target: Some(target),
+            preloaded: None,
             pending_open: None,
             active: None,
             branch_meta: None,
@@ -367,6 +394,11 @@ impl TapeRecorder {
             model_override,
             open_error: None,
         }
+    }
+
+    pub(crate) fn with_preloaded_open(mut self, preloaded: Option<PreloadedOpen>) -> Self {
+        self.preloaded = preloaded;
+        self
     }
 
     pub fn error(&self) -> Option<&str> {
@@ -391,7 +423,13 @@ impl TapeRecorder {
                 .as_ref()
                 .map(|p| &p.spec)
                 .or(self.target.as_ref())
-                .map(|spec| resolve_tape_branch_meta(spec, None))
+                .map(|spec| {
+                    self.preloaded
+                        .as_ref()
+                        .filter(|p| p.matches_spec(spec))
+                        .map(|p| p.meta.clone())
+                        .unwrap_or_else(|| resolve_tape_branch_meta(spec, None))
+                })
         })
     }
 
@@ -399,9 +437,18 @@ impl TapeRecorder {
         let Some(pending) = self.pending_open.take() else {
             return Ok(None);
         };
-        let meta = resolve_tape_branch_meta(&pending.spec, None);
+        let preloaded = self.preloaded.take().filter(|p| p.matches_spec(&pending.spec));
+        let (meta, preloaded_index) = match preloaded {
+            Some(p) => (p.meta, p.index.map(|idx| (p.stamp, idx))),
+            None => (resolve_tape_branch_meta(&pending.spec, None), None),
+        };
         let wr = if pending.spec.is_append {
-            TapeWriter::open(&pending.spec.path, None, pending.spec.parent_node_id.clone())
+            TapeWriter::open_with_index(
+                &pending.spec.path,
+                None,
+                pending.spec.parent_node_id.clone(),
+                preloaded_index,
+            )
         } else {
             let mut hdr = pending.header.clone();
             hdr.session_id = Some(meta.session_id.clone());
@@ -566,8 +613,10 @@ impl TapeRecorder {
         } else if let Some(pending) = self.pending_open.as_mut() {
             pending.spec.parent_node_id = head_id.clone();
             pending.header.parent_node_id = head_id;
+            self.preloaded = None;
         } else if let Some(spec) = self.target.as_mut() {
             spec.parent_node_id = head_id;
+            self.preloaded = None;
         }
         Ok(())
     }
@@ -985,17 +1034,17 @@ pub(crate) fn sess_id(explicit: Option<&str>, path: &Path) -> String {
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
-struct PluginStateDelta {
+pub(crate) struct PluginStateDelta {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    set: BTreeMap<String, Value>,
+    pub(crate) set: BTreeMap<String, Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    removed: Vec<String>,
+    pub(crate) removed: Vec<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-struct MessagesPrefix {
-    base: String,
-    len: usize,
+pub(crate) struct MessagesPrefix {
+    pub(crate) base: String,
+    pub(crate) len: usize,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1028,17 +1077,18 @@ struct TapeIndexLine {
     seq: u64,
 }
 
-struct TapeIndex {
-    session_id: Option<String>,
-    known_ids: HashSet<String>,
-    tail_id: Option<String>,
-    max_seq: u64,
+pub(crate) struct TapeIndex {
+    pub(crate) session_id: Option<String>,
+    pub(crate) known_ids: HashSet<String>,
+    pub(crate) tail_id: Option<String>,
+    pub(crate) max_seq: u64,
 }
 
 fn read_tape_index(path: &Path) -> Result<TapeIndex, String> {
     let mut idx =
         TapeIndex { session_id: None, known_ids: HashSet::new(), tail_id: None, max_seq: 0 };
-    let mut reader = BufReader::new(File::open(path).map_err(io_err(path))?);
+    let mut reader =
+        BufReader::with_capacity(TAPE_READ_BUF_BYTES, File::open(path).map_err(io_err(path))?);
     let mut line = String::new();
     loop {
         line.clear();
@@ -1187,6 +1237,15 @@ struct TapeWriter {
 
 impl TapeWriter {
     fn open(p: &Path, header: Option<TapeHeader>, pid: Option<String>) -> Result<Self, String> {
+        Self::open_with_index(p, header, pid, None)
+    }
+
+    fn open_with_index(
+        p: &Path,
+        header: Option<TapeHeader>,
+        pid: Option<String>,
+        preloaded_index: Option<(FileStamp, TapeIndex)>,
+    ) -> Result<Self, String> {
         let blobs_dir = blobs_dir(p);
         fs::create_dir_all(&blobs_dir).map_err(io_err(&blobs_dir))?;
         let (file, session_id, last_id, known_ids, next_seq, dirty) = if let Some(mut hdr) = header {
@@ -1203,7 +1262,18 @@ impl TapeWriter {
                 .map_err(|e| format!("{}: {}", p.display(), e.format()))?;
             (file, sid, hdr.parent_node_id, HashSet::new(), 0, true)
         } else {
-            let idx = read_tape_index(p)?;
+            let (idx, opened_file) = match preloaded_index {
+                Some((stamp, idx)) => {
+                    let file = File::options().append(true).open(p).map_err(io_err(p))?;
+                    let cur = file.metadata().ok().and_then(|m| FileStamp::from_metadata(&m));
+                    if cur == Some(stamp) {
+                        (idx, Some(file))
+                    } else {
+                        (read_tape_index(p)?, None)
+                    }
+                }
+                None => (read_tape_index(p)?, None),
+            };
             let last_id = match pid.as_deref().map(str::trim) {
                 Some("") => return Err("parent_id must not be empty".into()),
                 Some(t) if !idx.known_ids.contains(t) => {
@@ -1212,7 +1282,10 @@ impl TapeWriter {
                 Some(t) => Some(t.into()),
                 None => idx.tail_id,
             };
-            let file = File::options().append(true).open(p).map_err(io_err(p))?;
+            let file = match opened_file {
+                Some(file) => file,
+                None => File::options().append(true).open(p).map_err(io_err(p))?,
+            };
             (file, sess_id(idx.session_id.as_deref(), p), last_id, idx.known_ids, idx.max_seq, false)
         };
         Ok(Self {
@@ -1497,15 +1570,28 @@ impl TapeWriter {
     }
 }
 
-fn read_blob(tape: &Path, sha: &str) -> Result<Value, String> {
+pub(crate) fn read_blob_bytes(tape: &Path, sha: &str) -> Result<Vec<u8>, String> {
     let sha = non_empty(sha)
         .filter(|s| !s.contains(['/', '\\', '\0']) && !s.contains(".."))
         .ok_or_else(|| format!("invalid tape blob id '{}'", sha.trim()))?;
     let fname = format!("{sha}.json");
-    let bp = Some(blobs_dir(tape).join(&fname))
-        .filter(|p| p.is_file())
-        .unwrap_or_else(|| tape.parent().unwrap_or(Path::new(".")).join("blobs").join(fname));
-    serde_json::from_slice(&fs::read(&bp).map_err(io_err(&bp))?).map_err(str_err)
+    let primary = blobs_dir(tape).join(&fname);
+    match fs::read(&primary) {
+        Ok(bytes) => Ok(bytes),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound || !primary.is_file() => {
+            let fallback = tape.parent().unwrap_or(Path::new(".")).join("blobs").join(fname);
+            if fallback == primary {
+                Err(io_err(&primary)(err))
+            } else {
+                fs::read(&fallback).map_err(io_err(&fallback))
+            }
+        }
+        Err(err) => Err(io_err(&primary)(err)),
+    }
+}
+
+fn read_blob(tape: &Path, sha: &str) -> Result<Value, String> {
+    serde_json::from_slice(&read_blob_bytes(tape, sha)?).map_err(str_err)
 }
 
 fn resolve_blob_slot(
@@ -1615,180 +1701,6 @@ fn decode_wire_node(
         }
     }
     Ok(node)
-}
-
-pub(crate) type SharedPluginState = Arc<BTreeMap<String, Arc<Value>>>;
-
-/// Memory-compact decoded tape log used by branch reconstruction, fork/resume, rewind, and
-/// abandoned-branch summaries.
-///
-/// Unlike [`read_tape_log`], each node's `record.plugin_state` is kept empty while
-/// `plugin_states[i]` shares unchanged entries structurally via `Arc` (O(1) on empty deltas) and
-/// leaves `$blob` values unresolved until a caller materializes the winning node. Unused `model`
-/// `record.input` payloads (`messages` / `tools` blobs and `input_messages_prefix` copies) are
-/// likewise skipped because branch folding only inspects `model` `record.output`.
-#[derive(Default)]
-pub(crate) struct CompactTapeLog {
-    pub(crate) log: TapeLog,
-    pub(crate) plugin_states: Vec<SharedPluginState>,
-}
-
-impl CompactTapeLog {
-    pub(crate) fn materialize_plugin_state(
-        &self,
-        path: &Path,
-        idx: usize,
-    ) -> Result<BTreeMap<String, Value>, String> {
-        let mut blob_cache = HashMap::new();
-        let mut out = BTreeMap::new();
-        for (k, v) in self.plugin_states[idx].iter() {
-            let mut val = (**v).clone();
-            resolve_blob_slot(path, &mut val, &mut blob_cache)?;
-            out.insert(k.clone(), val);
-        }
-        Ok(out)
-    }
-
-    pub(crate) fn last_non_empty_plugin_state(
-        &self,
-        path: &Path,
-        branch: &[usize],
-    ) -> Result<BTreeMap<String, Value>, String> {
-        match branch.iter().rev().find(|&&i| !self.plugin_states[i].is_empty()) {
-            Some(&idx) => self.materialize_plugin_state(path, idx),
-            None => Ok(BTreeMap::new()),
-        }
-    }
-
-    pub(crate) fn branch_id_at(
-        &self,
-        path: &Path,
-        idx: usize,
-        blob_cache: &mut HashMap<String, Value>,
-    ) -> Option<String> {
-        let raw = self.plugin_states[idx].get(TAPE_STATE_KEY)?;
-        if blob_ref(raw).is_some() {
-            let mut resolved = (**raw).clone();
-            resolve_blob_slot(path, &mut resolved, blob_cache).ok()?;
-            return resolved
-                .get("branch_id")
-                .and_then(Value::as_str)
-                .and_then(non_empty)
-                .map(String::from);
-        }
-        raw.get("branch_id").and_then(Value::as_str).and_then(non_empty).map(String::from)
-    }
-}
-
-pub(crate) fn read_compact_tape_log(path: &Path) -> Result<CompactTapeLog, String> {
-    let mut out = CompactTapeLog::default();
-    let mut id_to_idx: HashMap<String, usize> = HashMap::new();
-    let mut model_msg_lens: Vec<Option<usize>> = Vec::new();
-    let mut blob_cache: HashMap<String, Value> = HashMap::new();
-    let empty_ps: SharedPluginState = Arc::new(BTreeMap::new());
-    let mut reader = BufReader::new(File::open(path).map_err(io_err(path))?);
-    let mut line = String::new();
-    loop {
-        line.clear();
-        if reader.read_line(&mut line).map_err(io_err(path))? == 0 {
-            break;
-        }
-        if line.trim().is_empty() {
-            continue;
-        }
-        let val: Value = serde_json::from_str(&line).map_err(str_err)?;
-        if let Some(hdr) = val.get("header") {
-            out.log.header = serde_json::from_value(hdr.clone()).map_err(str_err)?;
-            continue;
-        }
-        let wire: WireTapeNode = serde_json::from_value(val).map_err(str_err)?;
-        let mut node = TapeNode { id: wire.id, parent_id: wire.parent_id, record: wire.record };
-        let label = node.id.as_deref().unwrap_or("<unnamed>");
-
-        if node.record.kind == "model" {
-            let input_is_blob = blob_ref(&node.record.input).is_some();
-            let suffix_len =
-                node.record.input.get("messages").and_then(Value::as_array).map(Vec::len);
-            let full_len = if let Some(prefix) = wire.input_messages_prefix {
-                let base_idx = *id_to_idx.get(&prefix.base).ok_or_else(|| {
-                    format!(
-                        "tape node '{label}' references missing messages base '{}'",
-                        prefix.base
-                    )
-                })?;
-                if let Some(base_len) = model_msg_lens[base_idx] {
-                    if prefix.len > base_len {
-                        return Err(format!(
-                            "tape node '{label}' messages prefix len {} exceeds base '{}' len {base_len}",
-                            prefix.len, prefix.base
-                        ));
-                    }
-                }
-                match suffix_len {
-                    Some(sl) => Some(prefix.len + sl),
-                    None if input_is_blob => None,
-                    None => {
-                        return Err(format!(
-                            "tape node '{label}' has input_messages_prefix without messages array"
-                        ));
-                    }
-                }
-            } else {
-                suffix_len
-            };
-            model_msg_lens.push(full_len);
-            node.record.input = Value::Null;
-        } else {
-            model_msg_lens.push(None);
-            resolve_blob_slot(path, &mut node.record.input, &mut blob_cache)?;
-        }
-
-        resolve_blob_slot(path, &mut node.record.output, &mut blob_cache)?;
-
-        let ps = if let Some(delta) = wire.plugin_state_delta {
-            if !node.record.plugin_state.is_empty() {
-                return Err(format!(
-                    "tape node '{label}' specifies both plugin_state and plugin_state_delta"
-                ));
-            }
-            let pid = node.parent_id.as_deref().and_then(non_empty).ok_or_else(|| {
-                format!("tape node '{label}' has plugin_state_delta without parent_id")
-            })?;
-            let parent_idx = *id_to_idx.get(pid).ok_or_else(|| {
-                format!(
-                    "tape node '{label}' plugin_state_delta references missing parent '{pid}'"
-                )
-            })?;
-            if delta.removed.is_empty() && delta.set.is_empty() {
-                Arc::clone(&out.plugin_states[parent_idx])
-            } else {
-                let mut next = (*out.plugin_states[parent_idx]).clone();
-                for k in delta.removed {
-                    next.remove(&k);
-                }
-                for (k, v) in delta.set {
-                    next.insert(k, Arc::new(v));
-                }
-                Arc::new(next)
-            }
-        } else if node.record.plugin_state.is_empty() {
-            Arc::clone(&empty_ps)
-        } else {
-            Arc::new(
-                std::mem::take(&mut node.record.plugin_state)
-                    .into_iter()
-                    .map(|(k, v)| (k, Arc::new(v)))
-                    .collect(),
-            )
-        };
-
-        if let Some(id) = node.id.as_deref().and_then(non_empty) {
-            id_to_idx.insert(id.to_string(), out.log.nodes.len());
-        }
-        out.log.nodes.push(node);
-        out.plugin_states.push(ps);
-    }
-    Ok(out)
 }
 
 pub fn read_tape_log(path: &Path) -> Result<TapeLog, String> {

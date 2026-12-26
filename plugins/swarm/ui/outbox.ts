@@ -11,6 +11,7 @@ import { type ReadonlySignal, batch, effect, untrack } from '@imp/core/reactive.
 import {
   type CancelQueuedOptions,
   type CancelQueuedResult,
+  type CommitBadge,
   type CommitOp,
   type ConflictChoice,
   type EditQueuedPatch,
@@ -23,6 +24,7 @@ import {
   type OutboxEntry,
   type TransportCommitResult,
   type UiState as FullUiState,
+  collectParkedOpIds,
   putEdge,
 } from '@imp/core/state.js';
 import type {
@@ -110,7 +112,7 @@ const isObj = (v: unknown): v is Record<string, unknown> =>
   typeof v === 'object' && v !== null && !Array.isArray(v);
 const asStr = (v: unknown): string => (typeof v === 'string' ? v : '');
 const isPending = (status: string): boolean => status === 'queued' || status === 'inflight';
-const isUnsent = (e: OutboxEntry): boolean => e.status === 'queued' && e.attempts === 0;
+const isUnsent = (e: OutboxEntry): boolean => e.status === 'queued' && e.attempts === 0 && !e.needsProbe;
 
 export function isSwarmOutboxState(state: unknown): state is SwarmOutboxState {
   if (!isObj(state)) return false;
@@ -391,7 +393,7 @@ export function filterLiveOptimisticWakes<T extends { readonly messageId: string
   return wakes.filter((w) => !outbox.some(
     (e) => entryCreatesNode(e, w.messageId)
       && (e.status === 'failed' || e.status === 'conflict' || e.status === 'unknown'
-        || (e.status === 'queued' && (e.attempts > 0 || e.dependsOn.length > 0))),
+        || (e.status === 'queued' && (e.attempts > 0 || e.needsProbe || e.dependsOn.length > 0))),
   ));
 }
 
@@ -427,8 +429,9 @@ function attachSettlement(
 }
 
 /**
- * Submits a message `MutateInput`: when offline, persists via same-frame `state.enqueue()` (rolling back
- * on IDB/policy failure) and observes settlement asynchronously; when live, awaits `state.mutate()`.
+ * Submits a message `MutateInput` outbox-first: persists via same-frame `state.enqueue()` (online or
+ * offline, rolling back on IDB/policy failure) and observes settlement asynchronously; falls back to
+ * `state.mutate()` only when `enqueue` is unavailable or the op is `one-way`.
  */
 export async function submitSwarmMessageTx(opts: {
   readonly state: AnyState;
@@ -459,7 +462,7 @@ export async function submitSwarmMessageTx(opts: {
     return failed;
   };
 
-  if (isOffline && typeof full.enqueue === 'function') {
+  if (tx.door !== 'one-way' && typeof full.enqueue === 'function') {
     let queued: OutboxEntry;
     try {
       queued = asEntry(await full.enqueue(tx), placeholder);
@@ -471,13 +474,16 @@ export async function submitSwarmMessageTx(opts: {
     if (isPending(queued.status)) {
       const snap = peekOutboxOrNull(state, bus);
       const still = snap?.find((e) => e.clientOpId === queued.clientOpId);
-      if (snap === null ? state.sync?.peek().phase !== 'live' : Boolean(still && isPending(still.status))) {
+      if (snap === null || Boolean(still && isPending(still.status))) {
         void attachSettlement(full, { ...tx, clientOpId: queued.clientOpId }, queued, onSettled, onReject, bus)
           .catch(() => undefined);
       } else if (still) {
         onSettled(still);
-      } else if (snap !== null) {
-        onSettled({ ...queued, status: 'acked' }, true);
+        return still;
+      } else {
+        const acked: OutboxEntry = { ...queued, status: 'acked' };
+        onSettled(acked, true);
+        return acked;
       }
     }
     return queued;
@@ -507,11 +513,12 @@ function buildReactionTx(
   reactionKey: string,
   ops: readonly CommitOp[],
   createdAt = Date.now(),
+  bus?: object,
 ): MutateInput {
   const clientOpId = mintClientOpId(createdAt);
   const coalesceKey = reactionCoalesceKey(msgId, reactionKey);
   const deps = new Set<string>();
-  for (const e of peekOutboxSafe(state)) {
+  for (const e of peekOutboxSafe(state, bus)) {
     if (e.status === 'acked' || e.clientOpId === clientOpId) continue;
     if (entryCreatesNode(e, msgId)) deps.add(e.clientOpId);
     else if (e.coalesceKey === coalesceKey && !isUnsent(e)) deps.add(e.clientOpId);
@@ -531,6 +538,7 @@ function buildReactionTx(
 /** Submits a reaction toggle without blocking offline toggles on server settlement (enabling coalesceKey collapse). */
 export async function submitReactionTx(opts: {
   readonly state: AnyState;
+  readonly bus?: object;
   readonly msgId: string;
   readonly reactionKey: string;
   readonly ops: readonly CommitOp[];
@@ -540,9 +548,8 @@ export async function submitReactionTx(opts: {
   readonly onEnqueued?: () => void;
 }): Promise<boolean> {
   const full = opts.state as FullUiState;
-  const tx = buildReactionTx(opts.state, opts.msgId, opts.reactionKey, opts.ops, opts.createdAt);
+  const tx = buildReactionTx(opts.state, opts.msgId, opts.reactionKey, opts.ops, opts.createdAt, opts.bus);
   const clientOpId = tx.clientOpId!;
-  const isOffline = opts.state.sync !== undefined && opts.state.sync.peek().phase !== 'live';
   const handleTerminal = async (res: unknown): Promise<boolean> => {
     const status = isObj(res) && 'status' in res ? String(res['status']) : 'acked';
     if (status === 'acked') {
@@ -563,10 +570,11 @@ export async function submitReactionTx(opts: {
     return false;
   };
 
-  if (isOffline && typeof full.enqueue === 'function') {
+  if (typeof full.enqueue === 'function') {
     try {
-      const queued = await full.enqueue(tx);
+      const pending = full.enqueue(tx);
       opts.onEnqueued?.();
+      const queued = await pending;
       const status = isObj(queued) && 'status' in queued ? String(queued['status']) : 'queued';
       if (status === 'acked') {
         opts.onAcked(queued);
@@ -574,15 +582,17 @@ export async function submitReactionTx(opts: {
       }
       if (isPending(status)) {
         const qid = queued.clientOpId || clientOpId;
-        const snap = peekOutboxOrNull(opts.state);
+        const snap = peekOutboxOrNull(opts.state, opts.bus);
         const still = snap?.find((e) => e.clientOpId === qid);
-        if (snap === null ? opts.state.sync?.peek().phase !== 'live' : Boolean(still && isPending(still.status))) {
+        if (snap === null || Boolean(still && isPending(still.status))) {
           void callMutateSync(full, { ...tx, clientOpId: qid })
             .then(handleTerminal, (err: unknown) => {
               if (!(isObj(err) && err['code'] === 'E_DISPOSED')) opts.onFailed();
             });
         } else if (still) {
           return await handleTerminal(still);
+        } else {
+          opts.onAcked({ ...queued, status: 'acked' });
         }
         return true;
       }
@@ -748,7 +758,6 @@ async function enqueueChannelCreate(
   state: SwarmOutboxState,
   input: ChannelCreateInput,
   toNode: (rec: ChannelApiRecord) => NodeRecord | null,
-  opts?: { readonly attemptedLive?: boolean },
 ): Promise<{ readonly entry: OutboxEntry; readonly record: ChannelApiRecord }> {
   const name = normalizeChannelParam(input.name);
   const description = input.description ?? '';
@@ -760,10 +769,7 @@ async function enqueueChannelCreate(
     door: 'two-way',
     ops: node ? [{ PutNode: { id: node.id, tags: node.tags, body: node.body } }] : [],
     mergePolicy: 'additive',
-    action: {
-      kind: ACTION_CHANNEL_CREATE,
-      payload: { name, description, ...(opts?.attemptedLive ? { attempted: true } : {}) },
-    },
+    action: { kind: ACTION_CHANNEL_CREATE, payload: { name, description } },
     label: `Create > ${name}`.slice(0, 60),
   });
   return { entry, record };
@@ -892,26 +898,21 @@ export function wrapChannelsApiWithOutbox(
       ? base.deleteChannel(id, sig)
       : Promise.resolve({ ok: false, status: 0, error: UNAVAILABLE_OFFLINE, code: 'E_OFFLINE_ONE_WAY' }),
     async createChannel(input, sig) {
-      const client_op_id = input.client_op_id || mintClientOpId();
+      if (sig?.aborted) return { ok: false, status: 0, error: 'Aborted', aborted: true };
       const withId: ChannelCreateInput = {
         name: normalizeChannelParam(input.name) || input.name,
         description: input.description ?? '',
-        client_op_id,
+        client_op_id: input.client_op_id || mintClientOpId(),
       };
-      let attemptedLive = false;
-      if (isLive()) {
-        attemptedLive = true;
-        const res = await base.createChannel(withId, sig);
-        if (res.ok || res.aborted || sig?.aborted || !isRetryableHttpStatus(res.status)) return res;
-      }
       try {
-        const { record } = await enqueueChannelCreate(state, withId, toNode, { attemptedLive });
+        const { record } = await enqueueChannelCreate(state, withId, toNode);
         return { ok: true, status: 202, data: record };
       } catch (err) {
         return { ok: false, status: 0, error: err instanceof Error ? err.message : String(err) };
       }
     },
     async updateChannel(id, patch, sig) {
+      if (sig?.aborted) return { ok: false, status: 0, error: 'Aborted', aborted: true };
       const oldId = normalizeChannelParam(id);
       const nextName = patch.name !== undefined ? normalizeChannelParam(patch.name) : oldId;
       const isRename = nextName !== oldId;
@@ -928,29 +929,11 @@ export function wrapChannelsApiWithOutbox(
         if (!isLive()) return { ok: false, status: 0, error: 'Renaming a channel is unavailable offline.', code: 'E_OFFLINE_ONE_WAY' };
         return base.updateChannel(id, { ...patch, client_op_id }, sig);
       }
-      const description = patch.description ?? '';
-      const hasPending = peekOutboxSafe(state).some(
-        (e) => e.status !== 'acked' && (
-          entryCreatesChannel(e, oldId)
-          || (e.action?.kind === ACTION_CHANNEL_UPDATE && normalizeChannelParam(asStr(e.action.payload['id'])) === oldId)
-        ),
-      );
-      let attemptedLive = false;
-      if (isLive() && !hasPending) {
-        attemptedLive = true;
-        const res = await base.updateChannel(id, {
-          description,
-          ...(patch.expected_version !== undefined ? { expected_version: patch.expected_version } : {}),
-          client_op_id,
-        }, sig);
-        if (res.ok || res.aborted || sig?.aborted || !isRetryableHttpStatus(res.status)) return res;
-      }
       try {
         const { record } = await enqueueChannelUpdate(state, oldId, {
-          description,
+          description: patch.description ?? '',
           ...(patch.expected_version !== undefined ? { expected_version: patch.expected_version } : {}),
           client_op_id,
-          allowCoalesce: !attemptedLive,
         });
         return mkUpd(record, oldId, false);
       } catch (err) {
@@ -1004,6 +987,7 @@ export function registerChannelOutboxExecutors(opts: {
     if (!name) return { ok: false, kind: 'validation', message: 'Invalid channel.create payload.' };
     const description = asStr(p?.['description']);
     const res = await opts.api.createChannel({ name, description, client_op_id: entry.clientOpId }, ctx.signal);
+    if (ctx.signal.aborted) return { ok: false, kind: 'network', message: 'Request timed out', sent: true };
     if (!res.ok) return mapChannelFailure(res);
     opts.onCommitted?.(res.data);
     return {
@@ -1024,6 +1008,7 @@ export function registerChannelOutboxExecutors(opts: {
       ...(expected_version !== undefined ? { expected_version } : {}),
       client_op_id: entry.clientOpId,
     }, ctx.signal);
+    if (ctx.signal.aborted) return { ok: false, kind: 'network', message: 'Request timed out', sent: true };
     if (!res.ok) {
       const mapped = mapChannelFailure(res);
       if (!mapped.ok && mapped.kind === 'precondition') {
@@ -1462,29 +1447,65 @@ export function isUnsentQueuedChannel(state: SwarmOutboxState | null, channelId:
 export function getChannelPendingLabel(state: SwarmOutboxState | null, channelId: string): string {
   if (!state) return '';
   const id = normalizeChannelParam(channelId);
+  const list = peekOutboxSafe(state);
   let hit: OutboxEntry | null = null;
-  for (const e of peekOutboxSafe(state)) {
+  let parked = false;
+  let parkedIds: ReadonlySet<string> | null = null;
+  for (const e of list) {
     if (e.status === 'acked') continue;
     if (entryCreatesChannel(e, id) || (e.action?.kind === ACTION_CHANNEL_UPDATE && normalizeChannelParam(asStr(e.action.payload['id'])) === id)) {
+      if (e.status === 'queued' && (parkedIds ??= collectParkedOpIds(list)).has(e.clientOpId)) parked = true;
       hit = e;
       if (e.status === 'conflict' || e.status === 'unknown' || e.status === 'failed') break;
     }
   }
-  return hit ? formatPendingBadge(hit.status).label : '';
+  return hit
+    ? formatPendingBadge(hit.status, {
+        offline: isSwarmSyncOffline(state.sync.peek()),
+        attempts: parked ? 1 : hit.attempts,
+        needsProbe: hit.needsProbe,
+      }).label
+    : '';
+}
+
+export function collectPendingReactionStates(state: AnyState, track: boolean, bus?: object): ReadonlyMap<string, CommitBadge> {
+  const out = new Map<string, CommitBadge>();
+  let list: readonly OutboxEntry[] | null = null;
+  let syncSrc: AnyState | SwarmOutboxState = state;
+  try {
+    const sig = (state as Partial<FullUiState>).outbox;
+    const raw = sig ? (track ? sig.value : sig.peek()) : null;
+    if (Array.isArray(raw)) list = raw;
+  } catch { /* guarded state */ }
+  if (!list && bus) {
+    const bound = busOutboxStates.get(bus);
+    if (bound && bound !== state) {
+      try {
+        const raw = track ? bound.outbox.value : bound.outbox.peek();
+        if (Array.isArray(raw)) { list = raw; syncSrc = bound; }
+      } catch { /* ignore */ }
+    }
+  }
+  if (list && list.length > 0) {
+    const offline = isSwarmSyncOffline(track ? syncSrc.sync?.value : syncSrc.sync?.peek());
+    let parkedIds: ReadonlySet<string> | null = null;
+    for (const e of list) {
+      if (e.status === 'acked' || !e.coalesceKey?.startsWith('rx:')) continue;
+      const prev = out.get(e.coalesceKey);
+      if (prev?.state === 'review') continue;
+      const next = formatPendingBadge(e.status, {
+        offline,
+        attempts: prev?.state === 'queued' || (e.status === 'queued' && (parkedIds ??= collectParkedOpIds(list)).has(e.clientOpId)) ? 1 : e.attempts,
+        needsProbe: e.needsProbe,
+      });
+      out.set(e.coalesceKey, next);
+    }
+  }
+  return out;
 }
 
 export function collectPendingReactionKeys(state: AnyState, track: boolean): ReadonlySet<string> {
-  const out = new Set<string>();
-  try {
-    const sig = (state as Partial<FullUiState>).outbox;
-    const list = sig ? (track ? sig.value : sig.peek()) : null;
-    if (Array.isArray(list)) {
-      for (const e of list) {
-        if (e.status !== 'acked' && e.coalesceKey?.startsWith('rx:')) out.add(e.coalesceKey);
-      }
-    }
-  } catch { /* guarded state */ }
-  return out;
+  return new Set(collectPendingReactionStates(state, track).keys());
 }
 
 function chIsObj(v: unknown): v is Record<string, unknown> {

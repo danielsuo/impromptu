@@ -5,18 +5,20 @@ import { getResponderChain, isElementInert, isElementVisible } from '@imp/core/f
 import { MISSING_VALUE, formatRelativeTime } from '@imp/core/format';
 import { attachLongPress } from '@imp/core/gesture';
 import { type ReadonlySignal, effect, signal, untrack } from '@imp/core/reactive';
-import type {
-  CancelQueuedOptions,
-  CancelQueuedResult,
-  CommitOp,
-  ConflictChoice,
-  EditQueuedPatch,
-  EditQueuedResult,
-  JsonObject,
-  JsonValue,
-  MutateInput,
-  OutboxEntry,
-  SyncStatus,
+import {
+  type CancelQueuedOptions,
+  type CancelQueuedResult,
+  type CommitOp,
+  type ConflictChoice,
+  type EditQueuedPatch,
+  type EditQueuedResult,
+  type JsonObject,
+  type JsonValue,
+  type MutateInput,
+  type OutboxEntry,
+  type SyncStatus,
+  collectParkedOpIds,
+  resolveCommitBadge,
 } from '@imp/core/state';
 import type { ImpMenu, MenuItem } from '@imp/components/menu';
 import { type ImpBadge, defineBadge } from '@imp/components/badge';
@@ -1110,9 +1112,13 @@ export function formatSyncChipState(sync: SyncStatus, nowMs = Date.now()): SyncC
     };
   }
 
+  const queuedCount = Math.min(pendingCount, Math.max(0, sync.visibleQueuedCount ?? 0));
+  const allQueued = pendingCount > 0 && queuedCount >= pendingCount;
+  const pendLabel = `${pendingCount} ${allQueued ? 'queued' : 'pending'}`;
+
   if (reviewCount > 0) {
     const fullLabel = `${reviewCount} need review`;
-    const detail = pendingCount > 0 ? `${fullLabel} \u00b7 Syncing ${pendingCount}\u2026` : fullLabel;
+    const detail = pendingCount > 0 ? `${fullLabel} \u00b7 ${pendLabel}` : fullLabel;
     return {
       kind: 'review',
       tone: 'warn',
@@ -1128,17 +1134,16 @@ export function formatSyncChipState(sync: SyncStatus, nowMs = Date.now()): SyncC
   }
 
   if (pendingCount > 0) {
-    const fullLabel = `Syncing ${pendingCount}\u2026`;
     return {
       kind: 'syncing',
-      tone: 'accent',
+      tone: allQueued ? 'neutral' : 'accent',
       icon: 'refresh-cw',
-      fullLabel,
-      compactLabel: fullLabel,
+      fullLabel: pendLabel,
+      compactLabel: pendLabel,
       badgeCount: 0,
-      ariaLabel: `${fullLabel}. Open Sync & Queue`,
-      tooltip: fullLabel,
-      spinning: phase === 'live',
+      ariaLabel: `${pendLabel}. Open Sync & Queue`,
+      tooltip: pendLabel,
+      spinning: phase === 'live' && !allQueued,
       needsTick: false,
     };
   }
@@ -1730,6 +1735,8 @@ export function renderSyncQueuePanel(
       ? Array.from(listEl.children).find((el): el is HTMLElement =>
           el instanceof HTMLElement && el.dataset['opId'] === editingId && el.dataset['editKey'] !== undefined)
       : undefined;
+    const parkedIds = collectParkedOpIds(active);
+    const syncOff = sync.phase === 'offline' || sync.phase === 'reconnecting' || sync.authRequired === true;
     const items: HTMLElement[] = [];
     for (const entry of visible) {
       const id = entry.clientOpId;
@@ -1750,19 +1757,14 @@ export function renderSyncQueuePanel(
       badge.size = 'sm';
       badge.variant = 'soft';
       badge.dataset['part'] = 'sync-item-badge';
-      if (entry.status === 'queued') {
-        badge.tone = 'neutral';
-        badge.textContent = 'Queued';
-      } else if (entry.status === 'inflight') {
-        badge.tone = 'accent';
-        badge.textContent = 'Sending\u2026';
-      } else if (entry.status === 'conflict' || entry.status === 'unknown') {
-        badge.tone = 'warn';
-        badge.textContent = 'Needs review';
-      } else {
-        badge.tone = 'danger';
-        badge.textContent = 'Failed';
-      }
+      const bi = resolveCommitBadge(entry.status, {
+        offline: syncOff,
+        attempts: parkedIds.has(id) ? 1 : entry.attempts,
+        needsProbe: entry.needsProbe,
+      })!;
+      badge.tone = bi.tone;
+      badge.dataset['commitState'] = bi.state;
+      badge.textContent = bi.label;
       const title = doc.createElement('span');
       title.className = 'imp-wb-sync-item-title';
       title.textContent = describeOutboxEntry(entry);
@@ -2021,7 +2023,7 @@ export function renderSyncQueuePanel(
   const stop = effect(() => {
     const s = st.sync.value;
     const ob = st.outbox.value;
-    const sk = `${s.phase}|${s.authRequired ? 1 : 0}|${s.lastSyncedAt ?? ''}|${s.storageDegraded ? 1 : 0}|${s.visiblePendingCount ?? s.pendingCount}|${s.conflictCount}|${s.unknownCount}|${s.failedCount ?? 0}`;
+    const sk = `${s.phase}|${s.authRequired ? 1 : 0}|${s.lastSyncedAt ?? ''}|${s.storageDegraded ? 1 : 0}|${s.visiblePendingCount ?? s.pendingCount}|${s.visibleQueuedCount ?? 0}|${s.conflictCount}|${s.unknownCount}|${s.failedCount ?? 0}`;
     if (ob === lastOutbox && sk === lastSyncKey) return;
     lastOutbox = ob;
     lastSyncKey = sk;

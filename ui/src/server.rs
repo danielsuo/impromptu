@@ -53,6 +53,7 @@ pub(crate) struct AppState {
     pub(crate) listen_port: u16,
     pub(crate) frontend_gen: watch::Sender<u64>,
     pub(crate) boot_id: String,
+    pub(crate) boot_warm: watch::Sender<bool>,
     pub(crate) instance_id: String,
     pub(crate) auth_dir: Option<PathBuf>,
     pub(crate) device_auth: Option<Arc<crate::device_auth::DeviceAuthStore>>,
@@ -926,6 +927,7 @@ pub async fn start_server_with(
     let setup_auth = Arc::new(impromptu_services::plugin_setup::SetupAuthManager::new(
         stop.clone(),
     ));
+    let (boot_warm, _) = watch::channel(false);
     let state = AppState {
         active,
         mounted,
@@ -934,6 +936,7 @@ pub async fn start_server_with(
         listen_port: addr.port(),
         frontend_gen,
         boot_id,
+        boot_warm,
         instance_id,
         auth_dir,
         device_auth,
@@ -1042,6 +1045,7 @@ pub async fn start_server_with(
     });
     let base_path = state.cfg.base_path.clone();
     let inner = api::routes(&state)
+        .layer(middleware::from_fn(project_read_body_mw))
         .route("/healthz", get(handle_healthz))
         .route("/readyz", get(handle_readyz))
         .route("/.well-known/impromptu", get(handle_hello))
@@ -1167,7 +1171,8 @@ pub async fn start_server_with(
             state.clone(),
             cors_middleware,
         ))
-        .layer(middleware::from_fn(
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
             crate::asset_pack::security_headers_middleware,
         ))
         .layer(middleware::from_fn_with_state(
@@ -1371,11 +1376,97 @@ pub async fn serve_with_hot_reload(
     Ok(())
 }
 
+/// Runs `phase1` while holding `boot_warm` false until either `phase1` finishes or `gate_timeout`
+/// elapses; if the gate expires first, opens `boot_warm` and still awaits `phase1` to completion
+/// so Phase 2 background scans do not contend with an in-flight `/api/boot` prewarm.
+async fn run_boot_warm_gate<F: std::future::Future<Output = ()>>(
+    phase1: F,
+    boot_warm: &watch::Sender<bool>,
+    gate_timeout: Duration,
+) -> bool {
+    struct OpenOnDrop<'a>(&'a watch::Sender<bool>);
+    impl Drop for OpenOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.send_replace(true);
+        }
+    }
+    let _open_guard = OpenOnDrop(boot_warm);
+    tokio::pin!(phase1);
+    let gate = tokio::time::sleep(gate_timeout);
+    tokio::pin!(gate);
+    let finished_in_time = tokio::select! {
+        () = &mut phase1 => true,
+        () = &mut gate => false,
+    };
+    boot_warm.send_replace(true);
+    if !finished_in_time {
+        eprintln!(
+            "[ui] /readyz boot prewarm gate reached {}s; continuing prewarm in background",
+            gate_timeout.as_secs()
+        );
+        phase1.await;
+    }
+    finished_in_time
+}
+
+async fn warm_boot_phase(state: &AppState, act: &ActiveStore) {
+    let cfg = state.cfg.clone();
+    let cache = Arc::clone(&state.read_cache);
+
+    let cfg_reg = cfg.clone();
+    let act_reg = act.clone();
+    let cache_reg = Arc::clone(&cache);
+    let reg_fut = blocking(move || {
+        let _ = cache_reg.get_or_seed_plugin_registry(
+            &act_reg.store,
+            &act_reg.store_path,
+            cfg_reg.config_path.as_deref(),
+            &cfg_reg.plugin_roots,
+            &cfg_reg.builtin_plugin_roots,
+            &cfg_reg.embedded_plugin_assets,
+        );
+        Ok(())
+    });
+
+    let act_fw = act.clone();
+    let fw_fut = blocking(move || {
+        let bg_store = cache.background_store(&cfg, &act_fw.store, &act_fw.store_path);
+        let _ = crate::flywheel_index::seed_dashboard_snapshot_bounded(
+            cfg.config_path.as_deref(),
+            &bg_store,
+            &act_fw.store_path,
+            now_epoch_ms(),
+        );
+        Ok(())
+    });
+
+    let target = crate::multistore::MountedStore {
+        store_id: act.store_id.clone(),
+        store: act.store.clone(),
+        store_path: act.store_path.clone(),
+        is_primary: true,
+    };
+    let boot_fut = async {
+        let _ = reg_fut.await;
+        crate::boot_seed::warm_boot_caches(state, &target).await;
+    };
+    let _ = tokio::join!(boot_fut, fw_fut);
+}
+
 async fn warm_read_caches(state: &AppState) {
     let cfg = state.cfg.clone();
     let act = state.active.borrow().clone();
     let cache = Arc::clone(&state.read_cache);
 
+    // Phase 1: critical `/api/boot` indices and caches ahead of heavy background scans.
+    run_boot_warm_gate(
+        warm_boot_phase(state, &act),
+        &state.boot_warm,
+        READYZ_BOOT_WARM_GATE_TIMEOUT,
+    )
+    .await;
+
+    // Phase 2: heavier observatory, 24h usage, and catalog scans after `/readyz` opens.
     let cfg_obs = cfg.clone();
     let act_obs = act.clone();
     let cache_obs = Arc::clone(&cache);
@@ -1415,18 +1506,9 @@ async fn warm_read_caches(state: &AppState) {
 
     let cfg_cat = cfg;
     let act_cat = act.clone();
-    let cache_cat = Arc::clone(&cache);
     let cat_fut = blocking(move || {
         let _ =
             crate::services::get_or_refresh_catalog(&cfg_cat, &act_cat.store, &act_cat.store_path);
-        let _ = cache_cat.get_or_seed_plugin_registry(
-            &act_cat.store,
-            &act_cat.store_path,
-            cfg_cat.config_path.as_deref(),
-            &cfg_cat.plugin_roots,
-            &cfg_cat.builtin_plugin_roots,
-            &cfg_cat.embedded_plugin_assets,
-        );
         Ok(())
     });
 
@@ -2729,6 +2811,11 @@ pub(crate) const SW_VERSION_PLACEHOLDER: &str = "__IMP_UI_VERSION__";
 pub(crate) const SW_INSTANCE_ID_PLACEHOLDER: &str = "__IMP_INSTANCE_ID__";
 pub(crate) const SW_BASE_PATH_PLACEHOLDER: &str = "__IMP_BASE_PATH__";
 const READYZ_PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
+/// Maximum time `/readyz` stays gated on Phase 1 `/api/boot` prewarm before opening anyway.
+const READYZ_BOOT_WARM_GATE_TIMEOUT: Duration = Duration::from_secs(15);
+/// Per-probe wait inside `/readyz` while Phase 1 prewarm is running; combined with
+/// `READYZ_PROBE_TIMEOUT` (1.5s) this stays comfortably below `wait-ready`'s 3s request timeout.
+const READYZ_BOOT_WARM_PROBE_WAIT: Duration = Duration::from_secs(1);
 
 /// Returns the current `ui_version`. When `IMP_UI_ASSETS_ROOT` is configured, recomputes the
 /// stat-cached fingerprint on demand and bumps `frontend_gen` immediately if it changed so
@@ -2820,21 +2907,55 @@ async fn probe_store_ready(store: Store) -> bool {
     .unwrap_or(false)
 }
 
-/// Unauthenticated O(1) readiness probe (`GET /readyz`) checking Store `head_seq()`.
-async fn handle_readyz(State(s): State<AppState>) -> Response {
-    let alive = !s.stop.is_cancelled();
-    let store = s.active.borrow().store.clone();
+async fn wait_for_boot_warm(
+    boot_warm: &watch::Sender<bool>,
+    stop: &CancellationToken,
+    max_wait: Duration,
+) -> bool {
+    if *boot_warm.borrow() {
+        return true;
+    }
+    let mut rx = boot_warm.subscribe();
+    tokio::select! {
+        () = stop.cancelled() => false,
+        res = tokio::time::timeout(max_wait, rx.wait_for(|&warm| warm)) => {
+            res.is_ok_and(|r| r.is_ok())
+        }
+    }
+}
+
+async fn evaluate_readyz(
+    store: Store,
+    boot_warm: &watch::Sender<bool>,
+    stop: &CancellationToken,
+    warm_wait: Duration,
+) -> (StatusCode, bool, bool) {
+    let alive = !stop.is_cancelled();
     let store_ok = if alive {
         probe_store_ready(store).await
     } else {
         false
     };
-    let ok = alive && store_ok;
+    let warm = if alive && store_ok {
+        wait_for_boot_warm(boot_warm, stop, warm_wait).await
+    } else {
+        false
+    };
+    let ok = alive && !stop.is_cancelled() && store_ok && warm;
     let status = if ok {
         StatusCode::OK
     } else {
         StatusCode::SERVICE_UNAVAILABLE
     };
+    (status, ok, store_ok)
+}
+
+/// Unauthenticated readiness probe (`GET /readyz`) checking Store `head_seq()` and Phase 1
+/// `/api/boot` prewarm (O(1) once warm; returns `503` with `store_ok: true` while warming).
+async fn handle_readyz(State(s): State<AppState>) -> Response {
+    let store = s.active.borrow().store.clone();
+    let (status, ok, store_ok) =
+        evaluate_readyz(store, &s.boot_warm, &s.stop, READYZ_BOOT_WARM_PROBE_WAIT).await;
     let ui_version = refresh_ui_version(&s).await;
     probe_json_response(status, ok, store_ok, &s.boot_id, &ui_version)
 }
@@ -3324,6 +3445,235 @@ fn render_themed_manifest(
     raw.to_vec()
 }
 
+const READ_PROJECT_MAX_REQ_BYTES: usize = 1024 * 1024;
+const READ_PROJECT_MAX_RESP_BYTES: usize = 64 * 1024 * 1024;
+const READ_PROJECT_BLOCKING_THRESHOLD: usize = 64 * 1024;
+const READ_PROJECT_MAX_PATHS: usize = 32;
+const READ_PROJECT_MAX_PATH_LEN: usize = 128;
+const READ_PROJECT_MAX_SEGMENTS: usize = 4;
+
+enum ReadBodyProjection {
+    Single(Vec<Vec<String>>),
+    Snapshot(Vec<Vec<Vec<String>>>),
+}
+
+impl ReadBodyProjection {
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Single(paths) => paths.is_empty(),
+            Self::Snapshot(slots) => slots.iter().all(Vec::is_empty),
+        }
+    }
+}
+
+fn take_nodes_omit_body(
+    read: &mut serde_json::Value,
+    stripped: &mut bool,
+) -> Result<Vec<Vec<String>>, String> {
+    let Some(nodes) = read.get_mut("Nodes").and_then(serde_json::Value::as_object_mut) else {
+        return Ok(Vec::new());
+    };
+    let Some(raw) = nodes.remove("omit_body") else {
+        return Ok(Vec::new());
+    };
+    *stripped = true;
+    let Some(items) = raw.as_array() else {
+        return Err("invalid read JSON: Nodes.omit_body must be an array of strings".to_string());
+    };
+    if items.len() > READ_PROJECT_MAX_PATHS {
+        return Err(format!(
+            "invalid read JSON: Nodes.omit_body exceeds {READ_PROJECT_MAX_PATHS} paths"
+        ));
+    }
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(path) = item.as_str() else {
+            return Err(
+                "invalid read JSON: Nodes.omit_body entries must be non-empty strings".to_string(),
+            );
+        };
+        if path.is_empty() || path.len() > READ_PROJECT_MAX_PATH_LEN {
+            return Err(format!(
+                "invalid read JSON: Nodes.omit_body path length must be 1..={READ_PROJECT_MAX_PATH_LEN}"
+            ));
+        }
+        let segs: Vec<String> = path.split('.').map(str::to_owned).collect();
+        if segs.len() > READ_PROJECT_MAX_SEGMENTS || segs.iter().any(String::is_empty) {
+            return Err(format!(
+                "invalid read JSON: Nodes.omit_body path '{path}' must have 1..={READ_PROJECT_MAX_SEGMENTS} non-empty segments"
+            ));
+        }
+        out.push(segs);
+    }
+    Ok(out)
+}
+
+fn extract_read_projection(
+    req: &mut serde_json::Value,
+) -> Result<(Option<ReadBodyProjection>, bool), String> {
+    let mut stripped = false;
+    if let Some(reads) = req
+        .get_mut("Snapshot")
+        .and_then(|s| s.get_mut("reads"))
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        let mut slots = Vec::with_capacity(reads.len());
+        for read in reads {
+            slots.push(take_nodes_omit_body(read, &mut stripped)?);
+        }
+        let proj = ReadBodyProjection::Snapshot(slots);
+        return Ok(((!proj.is_empty()).then_some(proj), stripped));
+    }
+    let paths = take_nodes_omit_body(req, &mut stripped)?;
+    let proj = ReadBodyProjection::Single(paths);
+    Ok(((!proj.is_empty()).then_some(proj), stripped))
+}
+
+fn remove_body_path(body: &mut serde_json::Value, path: &[String]) -> bool {
+    let Some((last, parents)) = path.split_last() else {
+        return false;
+    };
+    let mut cur = body;
+    for seg in parents {
+        let Some(next) = cur.as_object_mut().and_then(|m| m.get_mut(seg)) else {
+            return false;
+        };
+        cur = next;
+    }
+    cur.as_object_mut().is_some_and(|m| m.remove(last).is_some())
+}
+
+fn strip_nodes_body(result: &mut serde_json::Value, paths: &[Vec<String>]) -> bool {
+    if paths.is_empty() {
+        return false;
+    }
+    let Some(nodes) = result.get_mut("Nodes").and_then(serde_json::Value::as_array_mut) else {
+        return false;
+    };
+    let mut changed = false;
+    for node in nodes {
+        let Some(body) = node.get_mut("body") else {
+            continue;
+        };
+        for path in paths {
+            changed |= remove_body_path(body, path);
+        }
+    }
+    changed
+}
+
+fn apply_read_projection(
+    bytes: axum::body::Bytes,
+    proj: &ReadBodyProjection,
+) -> Result<(axum::body::Bytes, bool), serde_json::Error> {
+    let mut val: serde_json::Value = serde_json::from_slice(&bytes)?;
+    let mut changed = false;
+    match proj {
+        ReadBodyProjection::Single(paths) => {
+            changed = strip_nodes_body(&mut val, paths);
+        }
+        ReadBodyProjection::Snapshot(slots) => {
+            if let Some(results) = val
+                .get_mut("Snapshot")
+                .and_then(|s| s.get_mut("results"))
+                .and_then(serde_json::Value::as_array_mut)
+                .filter(|r| r.len() == slots.len())
+            {
+                for (res, paths) in results.iter_mut().zip(slots) {
+                    changed |= strip_nodes_body(res, paths);
+                }
+            }
+        }
+    }
+    if !changed {
+        return Ok((bytes, false));
+    }
+    Ok((axum::body::Bytes::from(serde_json::to_vec(&val)?), true))
+}
+
+/// Applies opt-in, domain-free per-`Nodes` `omit_body` dotted-path projections on `POST /api/read`
+/// inside `auth`/`csrf` middleware and ahead of gzip compression, leaving `store_id`, sync-meta
+/// headers, and unprojected reads untouched.
+async fn project_read_body_mw(
+    req: axum::extract::Request,
+    next: middleware::Next,
+) -> Response {
+    if req.method() != Method::POST || req.uri().path() != "/api/read" {
+        return next.run(req).await;
+    }
+    let (mut req_parts, req_body) = req.into_parts();
+    let Ok(req_bytes) = axum::body::to_bytes(req_body, READ_PROJECT_MAX_REQ_BYTES).await else {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(json!({ "error": "read request body exceeds 1 MiB limit" })),
+        )
+            .into_response();
+    };
+    if !req_bytes.windows(9).any(|w| w == b"omit_body") {
+        return next
+            .run(axum::extract::Request::from_parts(req_parts, Body::from(req_bytes)))
+            .await;
+    }
+    let Ok(mut req_val) = serde_json::from_slice::<serde_json::Value>(&req_bytes) else {
+        return next
+            .run(axum::extract::Request::from_parts(req_parts, Body::from(req_bytes)))
+            .await;
+    };
+    let (proj, stripped) = match extract_read_projection(&mut req_val) {
+        Ok(parsed) => parsed,
+        Err(msg) => return ApiErr::bad(msg).into_response(),
+    };
+    let fwd_bytes = if stripped {
+        req_parts.headers.remove(header::CONTENT_LENGTH);
+        match serde_json::to_vec(&req_val) {
+            Ok(buf) => axum::body::Bytes::from(buf),
+            Err(e) => return ApiErr::bad(format!("invalid read JSON: {e}")).into_response(),
+        }
+    } else {
+        req_bytes
+    };
+    let resp = next
+        .run(axum::extract::Request::from_parts(req_parts, Body::from(fwd_bytes)))
+        .await;
+    let Some(proj) = proj else {
+        return resp;
+    };
+    let is_json = resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.starts_with("application/json"));
+    if resp.status() != StatusCode::OK
+        || resp.headers().contains_key(header::CONTENT_ENCODING)
+        || !is_json
+    {
+        return resp;
+    }
+    let (mut parts, body) = resp.into_parts();
+    let Ok(bytes) = axum::body::to_bytes(body, READ_PROJECT_MAX_RESP_BYTES).await else {
+        parts.status = StatusCode::INTERNAL_SERVER_ERROR;
+        parts.headers.remove(header::CONTENT_LENGTH);
+        return Response::from_parts(parts, Body::empty());
+    };
+    let projected = if bytes.len() > READ_PROJECT_BLOCKING_THRESHOLD {
+        tokio::task::spawn_blocking(move || apply_read_projection(bytes, &proj))
+            .await
+            .ok()
+            .and_then(Result::ok)
+    } else {
+        apply_read_projection(bytes, &proj).ok()
+    };
+    let Some((out, changed)) = projected else {
+        parts.status = StatusCode::INTERNAL_SERVER_ERROR;
+        parts.headers.remove(header::CONTENT_LENGTH);
+        return Response::from_parts(parts, Body::empty());
+    };
+    if changed {
+        parts.headers.remove(header::CONTENT_LENGTH);
+    }
+    Response::from_parts(parts, Body::from(out))
+}
+
 /// Populates `Host` from the HTTP/2 `:authority` pseudo-header when a client omits an explicit
 /// `host` header field, keeping downstream CSRF, origin, and cookie-security checks identical
 /// across HTTP/1.1 and HTTP/2 (`h2c` and ALPN `h2`).
@@ -3400,6 +3750,7 @@ async fn handle_static_asset(
             &ui_version,
             &s.instance_id,
             &s.cfg.base_path,
+            s.cfg.hot_reload,
         )
         .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))?;
         (
@@ -3564,6 +3915,79 @@ mod probe_tests {
 
         fail.store(false, Ordering::SeqCst);
         assert!(probe_store_ready(store).await);
+    }
+
+    #[tokio::test]
+    async fn readyz_boot_warm_gate_holds_then_opens_and_bounds_slow_prewarm() {
+        let store = Store::from_backend(Arc::new(MemoryBackend::new()));
+        let (boot_warm, _) = watch::channel(false);
+        let stop = CancellationToken::new();
+
+        // While Phase 1 is still warming, /readyz returns 503 with store_ok=true and 4 keys.
+        let (status, ok, store_ok) =
+            evaluate_readyz(store.clone(), &boot_warm, &stop, Duration::from_millis(20)).await;
+        assert_eq!((status, ok, store_ok), (StatusCode::SERVICE_UNAVAILABLE, false, true));
+        let resp = probe_json_response(status, ok, store_ok, "boot-w", "0123456789abcdef");
+        let bytes = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(v.as_object().unwrap().len(), 4);
+        assert_eq!(v["ok"], false);
+        assert_eq!(v["store_ok"], true);
+
+        // Fast Phase 1 flips boot_warm immediately and reports finished_in_time = true.
+        assert!(run_boot_warm_gate(async {}, &boot_warm, Duration::from_secs(5)).await);
+        assert!(*boot_warm.borrow());
+        let (status, ok, store_ok) =
+            evaluate_readyz(store.clone(), &boot_warm, &stop, Duration::from_millis(20)).await;
+        assert_eq!((status, ok, store_ok), (StatusCode::OK, true, true));
+
+        // Slow Phase 1 opens the gate at gate_timeout without cancelling Phase 1 completion.
+        let (slow_warm, mut slow_rx) = watch::channel(false);
+        let release = Arc::new(Notify::new());
+        let release_bg = Arc::clone(&release);
+        let phase1_done = Arc::new(AtomicBool::new(false));
+        let phase1_done_bg = Arc::clone(&phase1_done);
+        let slow_warm_bg = slow_warm.clone();
+        let task = tokio::spawn(async move {
+            run_boot_warm_gate(
+                async move {
+                    release_bg.notified().await;
+                    phase1_done_bg.store(true, Ordering::SeqCst);
+                },
+                &slow_warm_bg,
+                Duration::from_millis(30),
+            )
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(2), slow_rx.wait_for(|&w| w))
+            .await
+            .expect("gate timeout should open boot_warm")
+            .unwrap();
+        assert!(!phase1_done.load(Ordering::SeqCst));
+        let (status, ok, store_ok) =
+            evaluate_readyz(store.clone(), &slow_warm, &stop, Duration::from_millis(10)).await;
+        assert_eq!((status, ok, store_ok), (StatusCode::OK, true, true));
+        release.notify_one();
+        assert!(!task.await.unwrap());
+        assert!(phase1_done.load(Ordering::SeqCst));
+
+        // Cancellation while waiting immediately reports not-ready.
+        let (cancel_warm, _) = watch::channel(false);
+        stop.cancel();
+        assert!(!wait_for_boot_warm(&cancel_warm, &stop, Duration::from_secs(5)).await);
+
+        // Dropping an in-flight gate (e.g. unwind) opens boot_warm instead of latching 503.
+        let (drop_warm, _) = watch::channel(false);
+        {
+            let mut fut = std::pin::pin!(run_boot_warm_gate(
+                std::future::pending::<()>(),
+                &drop_warm,
+                Duration::from_secs(5),
+            ));
+            assert!(tokio::time::timeout(Duration::from_millis(10), &mut fut).await.is_err());
+            assert!(!*drop_warm.borrow());
+        }
+        assert!(*drop_warm.borrow());
     }
 
     #[tokio::test]

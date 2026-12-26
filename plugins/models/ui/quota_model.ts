@@ -10761,8 +10761,8 @@ export interface ModelsDomHooks {
 let _domHooks: ModelsDomHooks | null = null;
 export function _bindModelsDomHooks(h: ModelsDomHooks): void { _domHooks = h; }
 const toast = (opts: ToastOptions): unknown => _domHooks?.toast(opts);
-const createWorkingToasts = (doc: Document, sig: AbortSignal): WorkingToastScope =>
-  _domHooks!.createWorkingToasts(doc, sig);
+const createWorkingToasts = (doc: Document, sig: AbortSignal): WorkingToastScope | null =>
+  _domHooks?.createWorkingToasts(doc, sig) ?? null;
 const defineModelsQuotaPill = (): unknown => _domHooks?.definePill();
 const defineModelsQuotaView = (): unknown => _domHooks?.defineView();
 export const IMP_MODELS_QUOTA_VIEW_TAG = 'imp-models-quota-view' as const;

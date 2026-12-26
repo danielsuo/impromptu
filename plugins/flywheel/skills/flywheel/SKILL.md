@@ -89,13 +89,14 @@ change when contracts shift.
         `ui/tests/invariants.test.ts` +
         `verifiers/doctor.sh --ui-only --skip-build-fe --strict` +
         path-triggered `ui/tests/invariants_cdp.test.ts` +
-        `./verifiers/pre_push_audit.sh --fast`.
-    -   *Shared UI, Rust, build/config, or cross-crate*: Compile, stage `dev` on
-        `/readyz` when runtime/UI changed (docs/tests/offline-CLI skip `dev`),
-        upload early draft, and run touched-package (or cross-crate) tests plus
-        `./verifiers/doctor.sh --strict` and
-        `./verifiers/pre_push_audit.sh --fast` (`--skip-tests` for full pre-push
-        export checks).
+        `./verifiers/pre_push_audit.sh --changed-only`.
+    -   *Shared UI, Rust, build/config, or cross-crate*: Use pooled
+        `CARGO_TARGET_DIR` (`verifiers/_cargo_env.sh`, `CARGO_INCREMENTAL=0`;
+        never `/tmp`), stage `dev` on `/readyz` when runtime/UI changed
+        (docs/tests/CLI skip `dev`), upload early draft, and run touched-package
+        tests, single primary-toolchain `cargo clippy`,
+        `./verifiers/doctor.sh --changed-only`, and
+        `./verifiers/pre_push_audit.sh --changed-only` (full + 2nd tc in CI).
     -   *30s Self-Diff Audit*: Check every hunk against acceptance criteria,
         edge cases, §§2–3 boundaries, and enabled + disabled plugin paths; post
         verbatim commands and exit codes before `status:in_review`.

@@ -2997,9 +2997,10 @@ async fn isolated_dev_workspace_dispatches_overlapping_scopes_in_parallel_disjoi
     let store = open_memory_store_with_path_locks();
     let (spawn, _bridge, remote, _ctx) = build_supervisor(store.clone(), &root, true);
 
-    // An in_review viewport card must NOT wedge overlapping viewport todo tasks when each worker
-    // receives an isolated dev_workspace; disjoint t-ui-1 still dispatches ahead of overlapping
-    // higher-priority viewport cards, and remaining WIP slots fill with overlapping tasks.
+    // With explicit `ScopeHoldPolicy::Soft`, an in_review viewport card does NOT hard-block
+    // overlapping viewport todo tasks when each worker receives an isolated dev_workspace;
+    // disjoint t-ui-1 still dispatches ahead of overlapping higher-priority viewport cards, and
+    // remaining WIP slots fill with overlapping tasks.
     put_task(&store, "t-rev", "in_review", 0, &["scope:viewport"], json!({}));
     put_task(&store, "t-vp-1", "todo", 0, &["scope:viewport"], json!({}));
     put_task(&store, "t-vp-2", "todo", 1, &["scope:viewport"], json!({}));
@@ -3011,6 +3012,7 @@ async fn isolated_dev_workspace_dispatches_overlapping_scopes_in_parallel_disjoi
         enabled: true,
         max_concurrent_tasks: 4,
         worker_target_scheme: "mock".into(),
+        scope_hold_policy: impromptu_swarm::ScopeHoldPolicy::Soft,
         dev_workspace: Some(SpawnWorkspace {
             backend: Some("tempdir".into()),
             source_cwd: Some(root.path().to_path_buf()),
@@ -3311,6 +3313,7 @@ async fn proc_scheme_spawns_parallel_overlapping_workers_with_isolated_cwd_and_w
         enabled: true,
         max_concurrent_tasks: 4,
         worker_target_scheme: "proc".into(),
+        scope_hold_policy: impromptu_swarm::ScopeHoldPolicy::Soft,
         dev_workspace: Some(SpawnWorkspace {
             backend: Some("tempdir".into()),
             source_cwd: Some(root.path().to_path_buf()),
@@ -10669,4 +10672,243 @@ enabled = false
     assert_eq!(r_off.dispatched.len(), 1);
     assert_eq!(r_off.dispatched[0].task_id, "t-free");
     spawn.handle().shutdown_all().await;
+}
+
+#[tokio::test]
+async fn isolated_default_serializes_overlapping_file_scopes_and_unlocks_on_release() {
+    use impromptu_swarm::{ScopeHoldPolicy, EVENT_DISPATCH_DEFERRED_SCOPE_CONFLICT};
+
+    // Rollback safety: default `scope_hold_policy` is omitted from serialized config.
+    let def_json = serde_json::to_value(TaskDispatchConfig::default()).unwrap();
+    assert!(def_json.get("scope_hold_policy").is_none(), "{def_json}");
+    let soft_json = serde_json::to_value(TaskDispatchConfig {
+        scope_hold_policy: ScopeHoldPolicy::Soft,
+        ..TaskDispatchConfig::default()
+    })
+    .unwrap();
+    assert_eq!(soft_json["scope_hold_policy"], json!("soft"));
+
+    let root = TempDir::new().unwrap();
+    let store = open_memory_store_with_path_locks();
+    let (spawn, _bridge, _remote, _ctx) = build_supervisor(store.clone(), &root, true);
+
+    put_task(
+        &store,
+        "t-a",
+        "todo",
+        0,
+        &[],
+        json!({ "file_scopes": ["plugins/workbench/ui/shell.ts"] }),
+    );
+    put_task(
+        &store,
+        "t-b",
+        "todo",
+        0,
+        &[],
+        json!({ "file_scopes": ["./plugins/workbench/ui/shell.ts"] }),
+    );
+    put_task(
+        &store,
+        "t-b-dir",
+        "todo",
+        1,
+        &[],
+        json!({ "file_scopes": ["plugins/workbench/ui/"] }),
+    );
+    put_task(&store, "t-c", "todo", 2, &[], json!({ "file_scopes": ["plugins/tasks/"] }));
+    put_task(
+        &store,
+        "t-d",
+        "todo",
+        2,
+        &[],
+        json!({ "file_scopes": ["plugins/workbench/ui/shell_test.ts"] }),
+    );
+    put_task(
+        &store,
+        "t-e",
+        "todo",
+        2,
+        &[],
+        json!({ "file_scopes": ["plugins/workbench/ui_extra/"] }),
+    );
+    put_task(&store, "t-unscoped", "todo", 3, &[], json!({ "file_scopes": [] }));
+
+    let cfg = TaskDispatchConfig {
+        enabled: true,
+        max_concurrent_tasks: 10,
+        worker_target_scheme: "mock".into(),
+        auto_promote_approved: false,
+        dev_workspace: Some(SpawnWorkspace {
+            backend: Some("tempdir".into()),
+            source_cwd: Some(root.path().to_path_buf()),
+            fork: false,
+            ..SpawnWorkspace::default()
+        }),
+        ..TaskDispatchConfig::default()
+    };
+    assert_eq!(cfg.scope_hold_policy, ScopeHoldPolicy::InReview);
+    let dispatcher = TaskDispatcher::new(store.clone(), spawn.handle(), cfg).unwrap();
+
+    // Sweep 1: t-a holds shell.ts; disjoint t-c/t-d/t-e and unscoped t-unscoped bypass the hold;
+    // overlapping t-b and t-b-dir are deferred despite 5 spare WIP slots.
+    let r1 = dispatcher.run_once().await.unwrap();
+    assert!(r1.failed.is_empty(), "{r1:?}");
+    let d1: Vec<&str> = r1.dispatched.iter().map(|d| d.task_id.as_str()).collect();
+    assert_eq!(d1, vec!["t-a", "t-c", "t-d", "t-e", "t-unscoped"]);
+    assert_eq!(r1.deferred_lock_conflicts, vec!["t-b", "t-b-dir"]);
+    assert_eq!(r1.deferred_scope_conflicts.len(), 2);
+    assert_eq!(r1.deferred_scope_conflicts[0].holder_task_id, "t-a");
+    assert_eq!(r1.deferred_scope_conflicts[0].holder_status, "in_progress");
+    assert_eq!(r1.deferred_scope_conflicts[1].holder_task_id, "t-a");
+
+    let tb_reason = store.node_get("t-b").unwrap().unwrap().body["last_dispatch_deferred"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        tb_reason.starts_with(&format!("{EVENT_DISPATCH_DEFERRED_SCOPE_CONFLICT}:")),
+        "{tb_reason}"
+    );
+    assert!(tb_reason.contains("t-a (in_progress)"), "{tb_reason}");
+    let count_conflict_events = || {
+        store
+            .events_since(0, Some(1000))
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.kind == EVENT_DISPATCH_DEFERRED_SCOPE_CONFLICT)
+            .count()
+    };
+    assert_eq!(count_conflict_events(), 2);
+
+    // Sweep 2 (unchanged): still deferred, and zero duplicate events emitted.
+    let r2 = dispatcher.run_once().await.unwrap();
+    assert!(r2.dispatched.is_empty(), "{r2:?}");
+    assert_eq!(r2.deferred_lock_conflicts, vec!["t-b", "t-b-dir"]);
+    assert_eq!(count_conflict_events(), 2);
+
+    // Transition t-a -> in_review: default InReview policy keeps holding and updates the reason.
+    let set_status = |id: &str, status: &str, extra_tags: &[&str]| {
+        let cur = store.node_get(id).unwrap().unwrap();
+        let mut tags: Vec<String> =
+            cur.tags.into_iter().filter(|t| !t.starts_with("status:")).collect();
+        tags.push(format!("status:{status}"));
+        for t in extra_tags {
+            tags.push((*t).to_string());
+        }
+        let mut body = cur.body;
+        body["status"] = json!(status);
+        body["required_approvals"] = json!(0);
+        store
+            .commit_as(
+                &Caller::new("human:owner"),
+                &[],
+                &[CommitOp::PutNode { id: Some(id.into()), tags, owner: cur.owner, body }],
+            )
+            .unwrap();
+    };
+    set_status("t-a", "in_review", &[]);
+    let r3 = dispatcher.run_once().await.unwrap();
+    assert!(r3.dispatched.is_empty(), "{r3:?}");
+    assert_eq!(r3.deferred_lock_conflicts, vec!["t-b", "t-b-dir"]);
+    assert!(store.node_get("t-b").unwrap().unwrap().body["last_dispatch_deferred"]
+        .as_str()
+        .unwrap()
+        .contains("t-a (in_review)"));
+    assert_eq!(count_conflict_events(), 4);
+
+    // Finish t-d (which also sits under plugins/workbench/ui/) and transition t-a -> approved:
+    // releases hold on the very next tick! Both t-b and t-b-dir now softly overlap approved t-a,
+    // so t-b dispatches (clearing last_dispatch_deferred) while t-b-dir stays serialized behind
+    // t-b inside the soft-overlap pass.
+    set_status("t-d", "done", &[]);
+    set_status("t-a", "approved", &[]);
+    let r4 = dispatcher.run_once().await.unwrap();
+    let d4: Vec<&str> = r4.dispatched.iter().map(|d| d.task_id.as_str()).collect();
+    assert_eq!(d4, vec!["t-b"], "{r4:?}");
+    assert!(store.node_get("t-b").unwrap().unwrap().body.get("last_dispatch_deferred").is_none());
+    assert_eq!(r4.deferred_lock_conflicts, vec!["t-b-dir"]);
+    assert_eq!(r4.deferred_scope_conflicts[0].holder_task_id, "t-b");
+    assert_eq!(r4.deferred_scope_conflicts[0].holder_status, "in_progress");
+
+    // Parking t-b releases its hold immediately so t-b-dir dispatches on the very next tick.
+    set_status("t-b", "in_progress", &["parked"]);
+    let r5 = dispatcher.run_once().await.unwrap();
+    let d5: Vec<&str> = r5.dispatched.iter().map(|d| d.task_id.as_str()).collect();
+    assert_eq!(d5, vec!["t-b-dir"], "{r5:?}");
+    assert!(store
+        .node_get("t-b-dir")
+        .unwrap()
+        .unwrap()
+        .body
+        .get("last_dispatch_deferred")
+        .is_none());
+
+    // Pure planner checks for remaining release transitions and ScopeHoldPolicy variants.
+    let plan_with = |policy: ScopeHoldPolicy, status: &str, tags: &[&str], extra: Value| {
+        let s = in_memory_store();
+        let mut body = json!({ "file_scopes": ["plugins/workbench/ui/shell.ts"] });
+        if let (Some(dst), Some(src)) = (body.as_object_mut(), extra.as_object()) {
+            for (k, v) in src {
+                dst.insert(k.clone(), v.clone());
+            }
+        }
+        put_task(&s, "holder", status, 0, tags, body);
+        put_task(
+            &s,
+            "waiter",
+            "todo",
+            1,
+            &[],
+            json!({ "file_scopes": ["plugins/workbench/ui/shell.ts"] }),
+        );
+        let nodes = s.node_query(Default::default()).unwrap();
+        let edges = s.edge_list(None, None).unwrap();
+        let pcfg = TaskDispatchConfig {
+            enabled: true,
+            max_concurrent_tasks: 4,
+            scope_hold_policy: policy,
+            ..TaskDispatchConfig::default()
+        };
+        plan_dispatch_cycle(
+            1_000,
+            &pcfg,
+            &nodes,
+            &LockIndex::default(),
+            &edges,
+            &HashSet::new(),
+            &DispatchLedger::default(),
+        )
+    };
+    for (status, tags) in [
+        ("done", &[][..]),
+        ("cancelled", &[][..]),
+        ("failed", &[][..]),
+        ("blocked", &[][..]),
+        ("approved", &[][..]),
+        ("in_progress", &["parked"][..]),
+        ("in_review", &["parked"][..]),
+        ("in_review", &["superseded"][..]),
+    ] {
+        let p = plan_with(ScopeHoldPolicy::InReview, status, tags, json!({}));
+        assert_eq!(
+            p.dispatches.iter().map(|d| d.task_id.as_str()).collect::<Vec<_>>(),
+            vec!["waiter"],
+            "expected unlock for status={status} tags={tags:?}"
+        );
+        assert!(p.deferred_scope_conflicts.is_empty());
+    }
+    let p_in_prog_policy = plan_with(ScopeHoldPolicy::InProgress, "in_review", &[], json!({}));
+    assert_eq!(p_in_prog_policy.dispatches.len(), 1);
+    let p_until_sub_held = plan_with(ScopeHoldPolicy::UntilSubmitted, "approved", &[], json!({}));
+    assert!(p_until_sub_held.dispatches.is_empty());
+    assert_eq!(p_until_sub_held.deferred_scope_conflicts.len(), 1);
+    let p_until_sub_free = plan_with(
+        ScopeHoldPolicy::UntilSubmitted,
+        "approved",
+        &[],
+        json!({ "submitted_change": "abc123" }),
+    );
+    assert_eq!(p_until_sub_free.dispatches.len(), 1);
 }

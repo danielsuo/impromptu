@@ -150,6 +150,12 @@ export interface AgentMutationPayload {
   readonly warning?: string;
 }
 
+/** Response payload returned by `GET /api/agents/{id}` (full `spec` + optional `agent_types`). */
+export interface AgentDetailPayload {
+  readonly agent: AgentApiRecord;
+  readonly agentTypes?: readonly RegisteredAgentType[];
+}
+
 /** Response payload returned by `DELETE /api/agents/{id}` or `DELETE /api/roles/pools/{role}`. */
 export interface AgentDeletePayload {
   readonly deleted: boolean;
@@ -172,6 +178,7 @@ export interface AgentsApiClient {
     fetch?: (path: string, init?: RequestInit) => Promise<Response>,
     onPromote?: () => void,
   ): Promise<AgentsApiResult<ModelCatalogSnapshot>>;
+  getAgent?(id: string, signal?: AbortSignal): Promise<AgentsApiResult<AgentDetailPayload>>;
   getAgentTypes?(signal?: AbortSignal): Promise<AgentsApiResult<readonly RegisteredAgentType[]>>;
   createAgent(input: AgentCreateInput, signal?: AbortSignal): Promise<AgentsApiResult<AgentMutationPayload>>;
   updateAgent(id: string, patch: AgentUpdateInput, signal?: AbortSignal): Promise<AgentsApiResult<AgentMutationPayload>>;
@@ -631,7 +638,10 @@ export function agentRecordToNode(rec: AgentApiRecord): NodeRecord | null {
 }
 
 /** Extracts editable agent fields preferring `spec` over runtime `meta`. */
-export function readAgentEditableFields(agent: ClassifiedAgent, rawNode: NodeRecord | null): AgentEditableFields {
+export function readAgentEditableFields(
+  agent: Pick<ClassifiedAgent, 'id' | 'role' | 'model' | 'host' | 'tags'>,
+  rawNode: NodeRecord | null,
+): AgentEditableFields {
   const spec = rawNode && isObj(rawNode.body['spec']) ? rawNode.body['spec'] : null;
   const meta = rawNode && isObj(rawNode.body['meta']) ? rawNode.body['meta'] : null;
   const role: AgentTypeId = [asStr(spec?.['role']), agent.role.trim()].find(isAgentTypeId) ?? 'worker';
@@ -771,6 +781,10 @@ export function createHttpAgentsApi(opts: {
   return {
     peekModelCatalog: () => peekSwarmSnap(cacheOf(), 'models_catalog', getSid(), parseCatalogResponse),
     getModelCatalog: (signal, fetch, onPromote) => callSnap('models_catalog', '/api/models/catalog', signal, parseCatalogResponse, fetch, onPromote),
+    getAgent: (id, signal) => call('GET', withStore(`/api/agents/${encodeURIComponent(id)}`), undefined, signal, (v) => ({
+      agent: mapMutation(v).agent,
+      ...(isObj(v) && Array.isArray(v['agent_types']) ? { agentTypes: parseAgentTypesResponse(v) } : {}),
+    })),
     getAgentTypes: (signal) => call('GET', withStore('/api/agents'), undefined, signal, parseAgentTypesResponse),
     createAgent: (input, signal) => call('POST', withStore('/api/agents'), input, signal, mapMutation),
     updateAgent: (id, patch, signal) => call('PATCH', withStore(`/api/agents/${encodeURIComponent(id)}`), patch, signal, mapMutation),
@@ -980,6 +994,11 @@ export function createAgentCrudController(
   let agentTypes: readonly RegisteredAgentType[] = [];
   let agentTypesStore = '';
   let roleFetchSeq = 0;
+  let specFetchSeq = 0;
+  let specHydrated = true;
+  let specPending: Promise<void> | null = null;
+  let editSeed: AgentEditableFields | null = null;
+  let editSeedModelSel = '';
   let roleOptions: readonly SelectOption[] = [];
   let roleOptionsKey = '';
   const readStoreKey = (): string => deps.getStoreId?.().trim() || 'default';
@@ -1101,20 +1120,72 @@ export function createAgentCrudController(
     if (!isModelOnly) applyRoleOptions(isCreate ? 'worker' : (initial?.role ?? 'worker'));
     const cat = deps.getCatalog();
     applyModelOptions(cat, initial?.model ?? '');
+    const mySpecSeq = ++specFetchSeq;
+    specPending = null;
+    specHydrated = true;
+    editSeed = initial;
+    editSeedModelSel = modelSelect.value.trim();
     formDlg.open = true;
-    if (!isModelOnly && deps.api.getAgentTypes) {
+    const stillOpen = (): boolean =>
+      !sig.aborted && mySpecSeq === specFetchSeq && readStoreKey() === storeKey
+      && formDlg.open && mode === nextMode && editing?.id === initial?.id;
+    const loadAgentTypes = (): void => {
+      if (!deps.api.getAgentTypes) return;
       const seq = ++roleFetchSeq;
       void deps.api.getAgentTypes(sig).then((res) => {
         if (sig.aborted || seq !== roleFetchSeq || readStoreKey() !== storeKey || !res.ok) return;
         agentTypes = res.data;
-        if (formDlg.open && mode === nextMode && editing?.id === initial?.id) {
-          applyRoleOptions(roleSelect.value || initial?.role || 'worker');
-        }
+        if (stillOpen()) applyRoleOptions(roleSelect.value || editing?.role || 'worker');
       });
+    };
+    if (nextMode === 'edit' && initial && deps.api.getAgent) {
+      // List reads omit heavy `body.spec` fields; lazily load full `spec` before overwriting.
+      specHydrated = false;
+      const seed = initial;
+      const seedTags = seed.tags.join(', ');
+      const p = deps.api.getAgent(seed.id, sig).then((res) => {
+        if (!stillOpen()) return;
+        if (!res.ok) { loadAgentTypes(); return; }
+        const fullNode = agentRecordToNode(res.data.agent);
+        if (!fullNode) { loadAgentTypes(); return; }
+        const fullSpec = isObj(fullNode.body['spec']) ? fullNode.body['spec'] : null;
+        const fullMeta = isObj(fullNode.body['meta']) ? fullNode.body['meta'] : null;
+        const fullModel = asStr(fullSpec?.['model'] ?? fullMeta?.['model']) || seed.model;
+        const full = readAgentEditableFields({ id: seed.id, role: seed.role, model: fullModel, host: seed.host, tags: fullNode.tags }, fullNode);
+        const roleUntouched = roleSelect.value.trim() === seed.role;
+        const curModel = modelSelect.value.trim();
+        const modelUntouched = curModel === seed.model || curModel === editSeedModelSel;
+        if (nameInput.value === seed.displayName) nameInput.value = full.displayName;
+        if (descInput.value === seed.description) descInput.value = full.description;
+        if (cwdInput.value === seed.cwd) cwdInput.value = full.cwd;
+        if (hostInput.value === seed.host) hostInput.value = full.host;
+        if (tagsInput.value === seedTags) tagsInput.value = full.tags.join(', ');
+        if (keepAliveChk.checked === seed.keepAlive) keepAliveChk.checked = full.keepAlive;
+        editing = full;
+        specHydrated = true;
+        if (res.data.agentTypes) {
+          roleFetchSeq++;
+          agentTypes = res.data.agentTypes;
+        } else {
+          loadAgentTypes();
+        }
+        applyRoleOptions(roleUntouched ? full.role : (roleSelect.value || full.role));
+        applyModelOptions(deps.getCatalog(), modelUntouched ? full.model : (modelSelect.value || full.model));
+        editSeedModelSel = modelSelect.value.trim();
+      }).catch(() => {
+        if (stillOpen()) loadAgentTypes();
+      }).finally(() => {
+        if (specPending === p) specPending = null;
+      });
+      specPending = p;
+    } else if (!isModelOnly) {
+      loadAgentTypes();
     }
     void deps.refreshCatalog().then((fresh) => {
-      if (!sig.aborted && formDlg.open && mode === nextMode && editing?.id === initial?.id) {
-        applyModelOptions(fresh, modelSelect.value || initial?.model || '');
+      if (!sig.aborted && mySpecSeq === specFetchSeq && formDlg.open && mode === nextMode && editing?.id === initial?.id) {
+        const wasSeedModel = !specHydrated && modelSelect.value.trim() === editSeedModelSel;
+        applyModelOptions(fresh, modelSelect.value || editing?.model || '');
+        if (wasSeedModel) editSeedModelSel = modelSelect.value.trim();
       }
     });
   };
@@ -1138,6 +1209,16 @@ export function createAgentCrudController(
     tagsField.error = '';
 
     const submit = async (): Promise<void> => {
+      if (mode === 'edit' && specPending) {
+        const pending = specPending;
+        const curSeq = specFetchSeq;
+        setBusy(true);
+        await pending;
+        if (sig.aborted || curSeq !== specFetchSeq) return;
+        setBusy(false);
+        modelSelect.disabled = modelSelect.dataset['emptyCatalog'] === 'true';
+        if (!formDlg.open || mode !== 'edit') return;
+      }
       const emptyCat = modelSelect.dataset['emptyCatalog'] === 'true';
       const chosenModel = modelSelect.value.trim();
 
@@ -1221,15 +1302,22 @@ export function createAgentCrudController(
       }
 
       if (!editing) return;
+      const seed = editSeed ?? editing;
+      const keep = (changed: boolean): boolean => specHydrated || changed;
+      const nextName = nameInput.value.trim();
+      const nextDesc = descInput.value.trim();
+      const nextCwd = cwdInput.value.trim();
+      const nextHost = hostInput.value.trim();
+      const nextKa = keepAliveChk.checked;
       const patch: AgentUpdateInput = {
-        role: roleRaw,
-        ...(!emptyCat && chosenModel && chosenModel !== editing.model ? { model: chosenModel } : {}),
-        display_name: nameInput.value.trim(),
-        description: descInput.value.trim(),
-        cwd: cwdInput.value.trim(),
-        host: hostInput.value.trim(),
+        ...(keep(roleRaw !== seed.role) ? { role: roleRaw } : {}),
+        ...(!emptyCat && chosenModel && chosenModel !== editing.model && keep(chosenModel !== editSeedModelSel) ? { model: chosenModel } : {}),
+        ...(keep(nextName !== seed.displayName) ? { display_name: nextName } : {}),
+        ...(keep(nextDesc !== seed.description) ? { description: nextDesc } : {}),
+        ...(keep(nextCwd !== seed.cwd) ? { cwd: nextCwd } : {}),
+        ...(keep(nextHost !== seed.host) ? { host: nextHost } : {}),
         tags: parsedTags.tags,
-        keep_alive: keepAliveChk.checked,
+        ...(keep(nextKa !== seed.keepAlive) ? { keep_alive: nextKa } : {}),
       };
       setBusy(true);
       const res = await deps.api.updateAgent(editing.id, patch, sig);

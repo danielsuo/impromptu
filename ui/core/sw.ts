@@ -5,7 +5,7 @@ export type SwClientMsg = { readonly type: 'PRECACHE_VERSION'; readonly uiVersio
 export interface SwVersionMiss { readonly uiVersion: string; readonly url: string; readonly activeVersion: string | null; readonly stagedVersion: string | null; }
 export type SwAckMsg = { readonly type: 'PRECACHE_ACK'; readonly ok: boolean; readonly uiVersion: string; readonly active: boolean; readonly error?: string } | { readonly type: 'SET_MODE_ACK'; readonly ok: boolean; readonly evictedShells: number } | { readonly type: 'ACTIVATE_ACK'; readonly ok: boolean; readonly activeVersion: string | null } | { readonly type: 'AUTH_EXPIRED_ACK'; readonly ok: boolean; readonly deleted: number } | { readonly type: 'PURGE_AUTH_ACK'; readonly ok: boolean; readonly deleted: number } | { readonly type: 'CLEAR_CACHES_ACK'; readonly ok: boolean; readonly deleted: number } | { readonly type: 'UPDATE_READY'; readonly uiVersion: string } | ({ readonly type: 'VERSION_MISS' } & SwVersionMiss) | { readonly type: 'AUTH_PURGED' };
 export type SwPreloadResponse = Promise<Response | undefined>;
-export interface SwControllerOptions { readonly origin: string; readonly caches: CacheStorage; readonly instanceId?: string; readonly basePath?: string; readonly maxCacheBytes?: number; readonly immutableOnly?: boolean; readonly hotReload?: boolean; readonly authScope?: string; readonly fetch?: typeof fetch; readonly listClientIds?: () => Promise<readonly string[]>; readonly broadcast?: (msg: SwAckMsg) => void; readonly notifyClient?: (clientId: string, msg: SwAckMsg) => void; }
+export interface SwControllerOptions { readonly origin: string; readonly caches: CacheStorage; readonly instanceId?: string; readonly basePath?: string; readonly maxCacheBytes?: number; readonly immutableOnly?: boolean; readonly hotReload?: boolean; readonly authScope?: string; readonly precachePauseMs?: number; readonly precacheSettleMs?: number; readonly fetch?: typeof fetch; readonly listClientIds?: () => Promise<readonly string[]>; readonly broadcast?: (msg: SwAckMsg) => void; readonly notifyClient?: (clientId: string, msg: SwAckMsg) => void; }
 export interface SwController { readonly activeVersion: string | null; readonly stagedVersion: string | null; readonly instanceId: string; readonly cachedBytes: number; readonly maxCacheBytes: number; readonly immutableOnly: boolean; readonly hotReload: boolean; precache(uiVersion: string, assets: readonly string[], shellUrl?: string | null, pinClientId?: string, mode?: SwModeInput): Promise<SwAckMsg>; setMode(mode: SwModeInput): Promise<{ readonly ok: true; readonly evictedShells: number }>; activate(uiVersion?: string): Promise<SwAckMsg>; pinClient(clientId: string, uiVersion: string): void; releaseClient(clientId: string): void; handleFetch(req: Request, clientId?: string, resultingClientId?: string, preloadResponse?: SwPreloadResponse | null): Promise<Response> | null; authExpired(): Promise<{ readonly ok: true; readonly deleted: number }>; purgeAuth(): Promise<{ readonly ok: true; readonly deleted: number }>; clearCaches(): Promise<{ readonly ok: true; readonly deleted: number }>; sweep(): Promise<number>; }
 export interface RegisterSwOptions { readonly scriptUrl?: string; readonly scope?: string; readonly instanceId?: string; readonly origin?: string; readonly hotReload?: boolean; readonly allowHotReload?: boolean; readonly immutableOnly?: boolean; readonly authScope?: string; readonly uiVersion?: string; readonly assets?: readonly string[]; readonly shellUrl?: string | null; readonly serviceWorker?: ServiceWorkerContainer | null; readonly caches?: CacheStorage | null; readonly signal?: AbortSignal; readonly onUpdateReady?: (uiVersion: string) => void; readonly onVersionMiss?: (miss: SwVersionMiss) => void; readonly onAuthPurged?: () => void; }
 export interface PurgeSwOptions { readonly instanceId?: string; readonly scope?: string; readonly unregister?: boolean; readonly serviceWorker?: ServiceWorkerContainer | null; readonly caches?: CacheStorage | null; }
@@ -34,8 +34,13 @@ export function createSwController(o: SwControllerOptions): SwController {
   const { origin, caches: cs, broadcast: bcast, notifyClient: tell, listClientIds: listC } = o, pfx = instanceCachePrefix(o.instanceId), iid = pfx.slice(10, -1), vp = pfx + 'ver:';
   const maxB = Math.max(1, Math.min(SW_MAX_CACHE_BYTES, Math.floor(o.maxCacheBytes ?? SW_MAX_CACHE_BYTES)));
   const rb = (o.basePath ?? '').trim().replace(/\/+$/, ''), base = !rb || rb[0] === '/' ? rb : '/' + rb, fx = o.fetch ?? g.fetch.bind(g), M = '/__imp_sw_meta__', MF = '/manifest.webmanifest', meta = origin + M;
-  const pins = new Map<string, string>(), miss = new Map<string, string>(), shs = new Map<string, string>(), rdy = new Map<string, number>(), rd = new Map<string, number>(), vts = new Map<string, number>(), szs = new Map<string, Map<string, number>>(), vbs = new Map<string, number>(), ops = new Set<Promise<unknown>>();
-  let act: string | null = null, stg: string | null = null, boot: Promise<void> | null = null, q: Promise<void> = Promise.resolve(), ep = 0, mt = 0, ps = 0, ls = 0, g0 = 0, exp = false, imm = !!o.immutableOnly, hr = !!o.hotReload, asc = (o.authScope ?? '').trim(), rtv = false;
+  const pins = new Map<string, string>(), miss = new Map<string, string>(), shs = new Map<string, string>(), rdy = new Map<string, number>(), rd = new Map<string, number>(), vts = new Map<string, number>(), szs = new Map<string, Map<string, number>>(), vbs = new Map<string, number>(), ops = new Set<Promise<unknown>>(), wk = new Set<() => void>();
+  let act: string | null = null, stg: string | null = null, boot: Promise<void> | null = null, q: Promise<void> = Promise.resolve(), ep = 0, mt = 0, ps = 0, ls = 0, g0 = 0, exp = false, imm = !!o.immutableOnly, hr = !!o.hotReload, asc = (o.authScope ?? '').trim(), rtv = false, navN = 0, busy = 0;
+  const pauseMs = Math.max(0, o.precachePauseMs ?? 300), settleMs = Math.max(0, o.precacheSettleMs ?? 0), wake = (): void => { wk.forEach((f) => f()); wk.clear(); }, bump = (): void => { pauseMs && (busy = Math.max(busy, Date.now() + pauseMs)); };
+  const waitIdle = async (my: number, ex = 0): Promise<void> => { for (const cap = Date.now() + 5_000, u = ex ? Date.now() + ex : 0; my === ep;) {
+    const now = Date.now(), rem = Math.max(u - now, now < cap ? busy - now : 0); if (!navN && rem <= 0) return;
+    await new Promise<void>((r) => { const f = (): void => { t !== undefined && clearTimeout(t); wk.delete(f); r(); }, t = !navN && rem > 0 ? setTimeout(f, rem) : undefined; wk.add(f); });
+  } };
   const totB = (): number => { let n = 0; vbs.forEach((b) => n += b); return n; };
   const setSz = (v: string, m: Map<string, number>): void => { let n = 0; m.forEach((b) => n += b); szs.set(v, m); vbs.set(v, n); };
   const ser = <T>(fn: () => Promise<T>): Promise<T> => { const r = q.then(fn, fn); q = r.then(noop, noop); return r; };
@@ -51,12 +56,12 @@ export function createSwController(o: SwControllerOptions): SwController {
   const parse = (raw: string): readonly [string, string, URL] | 0 => { const x = relOf(raw); return x && x[1] !== M && !DENY_RE.test(x[1]) ? x : 0; };
   const putM = (c: Cache, v: string, shell: string | null, state: string, t = mt = Math.max(Date.now(), mt + 1)): Promise<void> => { vts.set(v, t); const m = szs.get(v); return c.put(meta, new Response(JSON.stringify({ v, shell, state, t, b: vbs.get(v) ?? 0, ...(m ? { z: [...m] } : {}), ...(asc ? { a: asc } : {}), ...(rtv && v === act ? { rt: 1 } : {}) }))); };
   const putV = (v: string, my: number, t?: number): Promise<void> => cs.open(vp + v).then((c) => my === ep ? putM(c, v, shs.get(v) ?? null, 'active', t) : undefined).catch(noop);
-  const clr = async (e: boolean): Promise<{ readonly ok: true; readonly deleted: number }> => (ep++, ls = 0, exp = e, rtv = false, act = stg = null, [pins, miss, shs, rdy, rd, vts, szs, vbs].forEach((m) => m.clear()), boot = Promise.resolve(), { ok: true, deleted: await ser(async () => { while (ops.size) await Promise.all([...ops]); return wipe(cs, iid); }) });
+  const clr = async (e: boolean): Promise<{ readonly ok: true; readonly deleted: number }> => (ep++, ls = 0, exp = e, rtv = false, act = stg = null, [pins, miss, shs, rdy, rd, vts, szs, vbs].forEach((m) => m.clear()), wake(), boot = Promise.resolve(), { ok: true, deleted: await ser(async () => { while (ops.size) await Promise.all([...ops]); return wipe(cs, iid); }) });
   const ack = (uiVersion: string, error?: string): SwAckMsg => ({ type: 'PRECACHE_ACK', ok: !error, uiVersion, active: !error && act === uiVersion, ...(error ? { error } : {}) });
   const putSt = (c: Cache, v: string, sh: string | null = shs.get(v) ?? null): Promise<void> => putM(c, v, sh, v === stg ? 'staged' : 'active', vts.get(v) ?? 0).catch(noop);
-  const stripShells = async (my: number): Promise<number> => {
+  const stripShells = async (my: number, only?: string): Promise<number> => {
     let n = 0;
-    for (const [v, sh] of [...shs]) if (my === ep) {
+    for (const [v, sh] of [...shs]) if (my === ep && (!only || v === only)) {
       shs.delete(v); const c = await cs.open(vp + v).catch(() => null);
       if (c && my === ep && await c.delete(sh).catch(noop)) { n++; const m = szs.get(v); m?.delete(sh) && setSz(v, m); await putSt(c, v, null); }
     }
@@ -89,7 +94,7 @@ export function createSwController(o: SwControllerOptions): SwController {
       } else await cs.delete(k).catch(noop);
     }
     stg === act && (stg = null);
-    my === ep && (imm || hr) && shs.size && await stripShells(my);
+    my === ep && imm && shs.size && await stripShells(my);
     my === ep && await fit(my);
   }))();
   const prune = (my: number): unknown => listC && pins.size && ((s) => listC().then((a) => my === ep && s.forEach((id) => a.includes(id) || unpin(id)), noop))([...pins.keys()]);
@@ -119,7 +124,18 @@ export function createSwController(o: SwControllerOptions): SwController {
     if (m.hotReload !== undefined) hr = !!m.hotReload;
     if (m.authScope !== undefined && asc && ns !== asc) { const r = await clr(false); asc = ns; return { ok: true, evictedShells: r.deleted }; }
     asc ||= ns; const my = ep;
-    return { ok: true, evictedShells: (imm || hr) && shs.size ? await ser(async () => my === ep ? stripShells(my) : 0) : 0 };
+    return { ok: true, evictedShells: imm && shs.size ? await ser(() => my === ep ? stripShells(my) : Promise.resolve(0)) : 0 };
+  };
+  const reval = (v: string, sh: string | null, r: Response | void, my: number, isSh: boolean): void => {
+    if (!r || exp || my !== ep) return r ? drop(r) : undefined;
+    if (badAuth(r)) return drop(r), void clr(false).then(() => bcast?.({ type: 'AUTH_PURGED' }), noop);
+    const nv = (r.headers.get('x-imp-ui-build-id') ?? '').trim();
+    if (r.status === 200 && !r.redirected && nv && VER_RE.test(nv) && nv !== v) return drop(r), void ser(() => my === ep ? stripShells(my, v) : Promise.resolve(0)).then(() => { my === ep && !exp && bcast?.({ type: 'UPDATE_READY', uiVersion: nv }); }, noop);
+    if (!isSh || !sh || !okRes(r)) return drop(r);
+    const cl = r.clone(); eat(r.arrayBuffer().then(({ byteLength: b }): unknown => b > 0 && b <= maxB && my === ep && !exp ? ser(async () => {
+      const c = my === ep && !exp && !imm && shs.get(v) === sh ? await cs.open(vp + v).catch(() => null) : null;
+      if (c && my === ep) { await c.put(sh, cl); const m = szs.get(v) ?? new Map(); m.set(sh, b); setSz(v, m); await putSt(c, v, sh); await fit(my, v); } else drop(cl);
+    }) : drop(cl), () => drop(cl)));
   };
   return {
     get activeVersion() { return act; }, get stagedVersion() { return stg; }, instanceId: iid,
@@ -131,7 +147,7 @@ export function createSwController(o: SwControllerOptions): SwController {
       await init();
       if (my0 !== ep) return ack(v, 'Fail');
       if (mode) await setMode(mode);
-      const my = ep, seq = ++ps, noSh = imm || hr || shellUrl === null || shellUrl === '';
+      const my = ep, seq = ++ps, noSh = imm || shellUrl === null || shellUrl === '';
       const sp = noSh ? 0 : parse(shellUrl ?? base + '/'), sh = sp ? sp[0] : null, map = new Map<string, string>(sp ? [[sp[0], sp[1]]] : []);
       for (const a of assets) {
         const p = parse(a); if (!p) return ack(v, 'Bad');
@@ -146,18 +162,14 @@ export function createSwController(o: SwControllerOptions): SwController {
       let authBad = 0;
       rvs.forEach((x) => hold(x, 1, my));
       try {
-        const rc = await Promise.all(rvs.map((x) => openR(x, my)));
-        let i = 0, bad = 0;
-        await Promise.all(list.slice(0, 6).map(async () => {
-          while (!bad && my === ep && i < list.length) try {
-            const [u, rel] = list[i++]!, im = u !== sh && IMM_RE.exec(rel);
-            let h: Response | undefined; if (im) for (const c of rc) if (c && (h = await c.match(u))) break;
-            const r = h ?? await fx(new Request(u, { credentials: 'same-origin', cache: 'reload' }));
-            if (!h && u === sh && badAuth(r)) { authBad = bad = 1; break; }
-            if (h || okRes(r, !!(im && im[1]))) { const cl = r.clone(); fetched.set(u, [cl, await resB(cl)]); }
-            else if (rel !== MF || r.status !== 200) bad = 1;
-          } catch { bad = 1; }
-        }));
+        const rc = await Promise.all(rvs.map((x) => openR(x, my))); let bad = 0, first = 1;
+        for (const [u, rel] of list) { if (bad || my !== ep) break; try {
+          const im = u !== sh && IMM_RE.exec(rel); let h: Response | undefined; if (im) for (const c of rc) if (c && (h = await c.match(u))) break;
+          if (!h) { await waitIdle(my, first ? settleMs : 0); first = 0; if (my !== ep) break; }
+          const r = h ?? await fx(new Request(u, { credentials: 'same-origin', cache: im ? 'default' : 'reload' }));
+          if (!h && u === sh) { if (badAuth(r)) { drop(r); authBad = bad = 1; break; } const sv = (r.headers.get('x-imp-ui-build-id') ?? '').trim(); if (sv && VER_RE.test(sv) && sv !== v) { drop(r); bad = 1; break; } }
+          if (h || okRes(r, !!(im && im[1]))) { const cl = r.clone(); fetched.set(u, [cl, (await r.arrayBuffer()).byteLength]); } else if (rel !== MF || r.status !== 200) bad = 1;
+        } catch { bad = 1; } }
         if (authBad) { await clr(true); bcast?.({ type: 'AUTH_PURGED' }); return ack(v, 'Auth'); }
         if (bad) return ack(v, 'Fail');
       } finally { rvs.forEach((x) => hold(x, -1, my)); }
@@ -180,22 +192,25 @@ export function createSwController(o: SwControllerOptions): SwController {
     },
     async activate(v) { const my = ep; await init(); const ok = my === ep && await ser(async () => !!(v ??= stg ?? undefined) && my === ep && rdy.has(v) && prom(v, my)); ok && await sweep(my); return { type: 'ACTIVATE_ACK', ok: ok && my === ep, activeVersion: act }; },
     handleFetch(req, cid = '', rcid = '', pre) {
-      const rp = relOf(req.url), np = isPre(pre);
+      const rp = relOf(req.url), np = isPre(pre), nav = req.mode === 'navigate'; if (rp && (nav || rp[1].startsWith('/api/'))) bump();
       if (rp && LOGOUT_RE.test(rp[1])) return eat(np && pre), clr(true).then(() => (bcast?.({ type: 'AUTH_PURGED' }), fx(req)));
       const p = !exp && req.method === 'GET' && rp && rp[1] !== M && !DENY_RE.test(rp[1]) ? rp : 0;
       if (!p || p[2].searchParams.has('token') || req.headers.has('authorization') || req.headers.has('range')) return np && pre.then(noop, noop), null;
-      const [href, rel] = p, nav = req.mode === 'navigate';
+      const [href, rel] = p;
       let preAuth = false;
-      const pr = nav ? np && pre.then((r) => r instanceof Response ? (badAuth(r) && (preAuth = true), r) : undefined, noop) : (eat(np && pre), null);
-      return (async () => {
+      const pr = nav ? np && pre.then((r) => r instanceof Response ? (badAuth(r) && (preAuth = true), r) : undefined, noop) : (eat(np && pre), null); if (pr !== null) navN++;
+      const run = async (): Promise<Response> => {
         const my = ep, ok = () => !exp && my === ep, fence = () => clr(false).then(() => bcast?.({ type: 'AUTH_PURGED' }), noop);
         await init(); if (!ok()) return eat(pr), fx(req);
         if (pr !== null) {
-          let v: string | null = null, swp = false; const noSh = imm || hr;
+          let v: string | null = null, swp = false; const noSh = imm;
           stg && rdy.has(stg) ? await ser(async () => { ok() && (stg && rdy.has(stg) && (swp = await prom(stg, my)), !noSh && ok() && act && rdy.has(act) && hold(v = act, 1)); }) : !noSh && act && rdy.has(act) && hold(v = act, 1);
           try {
             const c = !noSh && !preAuth && v && await openR(v, my), sh = v && shs.get(v), h = c && !preAuth && ((await c.match(href)) ?? (sh && await c.match(sh)));
-            if (h && ok() && !preAuth) return pr && pr.then((r) => { r && (badAuth(r) && ok() && void fence(), drop(r)); }, noop), rcid && pin(rcid, v!), h.clone();
+            if (h && ok() && !preAuth) {
+              const sv = v!, ss = sh || null, bg = (): void => { hr && ss && ok() && fx(new Request(ss, { credentials: 'same-origin', cache: 'no-cache' })).then((r) => reval(sv, ss, r, my, true), noop); };
+              pr ? pr.then((r) => r ? reval(sv, ss, r, my, false) : bg(), bg) : bg(); return rcid && pin(rcid, sv), h.clone();
+            }
           } finally { v && hold(v, -1, my); swp && my === ep && sweep(my).catch(noop); }
           const r = pr && ok() && await pr;
           if (r && ok() && !r.bodyUsed) return badAuth(r) && await fence(), r;
@@ -217,7 +232,8 @@ export function createSwController(o: SwControllerOptions): SwController {
           }
         }
         return r;
-      })();
+      };
+      return pr !== null ? run().finally(() => { navN--; bump(); wake(); }) : run();
     },
     authExpired: () => clr(true), clearCaches: () => clr(false),
     purgeAuth: () => clr(false).then((r) => (bcast?.({ type: 'AUTH_PURGED' }), r)),
@@ -273,7 +289,7 @@ export async function registerServiceWorker(o: RegisterSwOptions = {}): Promise<
     precache: async (uiVersion, assets, shellUrl, pin) => {
       const old = pv, s = !!pin && !dead && VER_RE.test(uiVersion), noSh = !!io || shellUrl === null || shellUrl === '';
       s && (pv = uiVersion);
-      const ok = await send('PRECACHE', { type: 'PRECACHE_VERSION', uiVersion, assets, ...(noSh ? { shellUrl: null } : shellUrl ? { shellUrl } : {}), ...(io !== undefined ? { immutableOnly: !!io } : {}), ...(as0 ? { authScope: as0 } : {}), ...(pin ? { pin: true } : {}) }, 30_000);
+      const ok = await send('PRECACHE', { type: 'PRECACHE_VERSION', uiVersion, assets, ...(noSh ? { shellUrl: null } : shellUrl ? { shellUrl } : {}), ...(io !== undefined ? { immutableOnly: !!io } : {}), ...(as0 ? { authScope: as0 } : {}), ...(pin ? { pin: true } : {}) }, 60_000);
       s && !ok && pv === uiVersion && (pv = old); return ok;
     },
     activate: (uiVersion) => (pv = null, send('ACTIVATE', { type: 'ACTIVATE_VERSION', ...(uiVersion ? { uiVersion } : {}) })),
@@ -289,7 +305,7 @@ interface SwSelf { readonly location: { readonly origin: string }; readonly cach
 const s = g as unknown as SwSelf & { window?: unknown; document?: unknown };
 if (!s.window && !s.document && typeof s.skipWaiting === 'function' && s.clients && s.caches && s.location) {
   const all = () => s.clients.matchAll({ type: 'window', includeUncontrolled: true }), wait = (e: Record<string, unknown>, p: unknown): void => { p && (e['waitUntil'] as ((x: unknown) => void) | undefined)?.(p); };
-  const ctrl = createSwController({ origin: s.location.origin, caches: s.caches, instanceId: uninj('__IMP_INSTANCE_ID__'), basePath: uninj('__IMP_BASE_PATH__'), listClientIds: async () => (await all()).map((c) => c.id), broadcast: (m) => all().then((a) => a.forEach((c) => post(c, m)), noop), notifyClient: (id, m) => (s.clients.get?.(id) ?? all().then((a) => a.find((c) => c.id === id))).then((c) => post(c, m), noop) });
+  const ctrl = createSwController({ origin: s.location.origin, caches: s.caches, instanceId: uninj('__IMP_INSTANCE_ID__'), basePath: uninj('__IMP_BASE_PATH__'), hotReload: uninj('__IMP_HOT_RELOAD__') === '1', precacheSettleMs: 400, listClientIds: async () => (await all()).map((c) => c.id), broadcast: (m) => all().then((a) => a.forEach((c) => post(c, m)), noop), notifyClient: (id, m) => (s.clients.get?.(id) ?? all().then((a) => a.find((c) => c.id === id))).then((c) => post(c, m), noop) });
   s.addEventListener('install', (e) => wait(e, s.skipWaiting()));
   s.addEventListener('activate', (e) => wait(e, Promise.all([s.registration?.navigationPreload?.enable?.().catch(noop), s.clients.claim().then(() => ctrl.sweep())])));
   s.addEventListener('fetch', (e) => { const rq = e['request'] as Request, r = ctrl.handleFetch(rq, isS(e['clientId']) ? e['clientId'] : '', isS(e['resultingClientId']) ? e['resultingClientId'] : '', rq.mode === 'navigate' && isPre(e['preloadResponse']) ? e['preloadResponse'] : null); r && (e['respondWith'] as (x: unknown) => void)(r); });

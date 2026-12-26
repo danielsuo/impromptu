@@ -34,9 +34,7 @@ export class ImpConfirmGate extends HTMLElement {
   private _intent: ConfirmIntent | null = null; private _title = '';
   private _pending = false; private _guarded = false; private _syncing = false; private _lastTrusted = false; private _runId = 0;
   private _resolver: ((ok: boolean) => void) | null = null;
-  requireTrusted = true;
-  onConfirm: (() => void | boolean | Promise<void | boolean>) | null = null;
-  onCancel: (() => void) | null = null;
+  requireTrusted = true; onConfirm: (() => void | boolean | Promise<void | boolean>) | null = null; onCancel: (() => void) | null = null;
 
   get open(): boolean { return this.hasAttribute('open'); }
   set open(v: boolean) { this._setOpen(Boolean(v), 'programmatic'); }
@@ -52,25 +50,14 @@ export class ImpConfirmGate extends HTMLElement {
   set tone(v: ConfirmGateTone) { this.setAttribute('tone', v === 'danger' ? 'danger' : 'warn'); }
   get requireMatch(): string { return this.getAttribute('require-match') ?? ''; }
   set requireMatch(v: string) { if (v) this.setAttribute('require-match', v); else this.removeAttribute('require-match'); }
-  get reversibility(): DoorClass {
-    if (this._intent) return 'one-way';
-    const r = this.getAttribute('reversibility'); return r === 'two-way' || r === 'read' ? r : 'one-way';
-  }
+  get reversibility(): DoorClass { const r = this.getAttribute('reversibility'); return this._intent ? 'one-way' : (r === 'two-way' || r === 'read' ? r : 'one-way'); }
   set reversibility(v: DoorClass) { this.setAttribute('reversibility', v); }
   get variant(): ConfirmGateVariant { return this.getAttribute('variant') === 'inline' ? 'inline' : 'modal'; }
   set variant(v: ConfirmGateVariant) { this.setAttribute('variant', v === 'inline' ? 'inline' : 'modal'); }
-  get guardMs(): number {
-    const raw = Number(this.getAttribute('guard-ms')), base = Number.isFinite(raw) && raw >= 0 ? raw : 0;
-    return this._intent ? Math.max(CONFIRM_GUARD_MS, base) : base;
-  }
+  get guardMs(): number { const raw = Number(this.getAttribute('guard-ms')), base = Number.isFinite(raw) && raw >= 0 ? raw : 0; return this._intent ? Math.max(CONFIRM_GUARD_MS, base) : base; }
   set guardMs(v: number) { if (Number.isFinite(v) && v >= 0) this.setAttribute('guard-ms', String(Math.round(v))); else this.removeAttribute('guard-ms'); }
   get intent(): ConfirmIntent | null { return this._intent; }
-  set intent(v: ConfirmIntent | null) {
-    this._intent = v;
-    if (this._errEl) { this._errEl.textContent = ''; this._errEl.hidden = true; }
-    if (this.open && this._ac) this._armGuard();
-    this._sync(); this._drv?.bumpEpoch();
-  }
+  set intent(v: ConfirmIntent | null) { this._intent = v; if (this._errEl) { this._errEl.textContent = ''; this._errEl.hidden = true; } if (this.open && this._ac) this._armGuard(); this._sync(); this._drv?.bumpEpoch(); }
   get pending(): boolean { return this._pending; }
   get guarded(): boolean { return this._guarded; }
   get matchValue(): string { return this._input?.value ?? ''; }
@@ -91,7 +78,7 @@ export class ImpConfirmGate extends HTMLElement {
       commands: [{ id: 'confirm_gate.cancel', title: 'Cancel confirmation', description: 'Cancels the open confirmation gate', door: 'two-way', capabilities: ['ui.navigate'],
         run: () => { if (!this.open || this._pending) return false; this.cancel(); return true; } }],
     }, { signal: ac.signal });
-    this._sync(); if (this.open) this._onOpened();
+    if (this.open) this._onOpened(); else this._sync();
   }
   connectedMoveCallback(): void { /* moveBefore() safe */ }
   disconnectedCallback(): void {
@@ -110,10 +97,23 @@ export class ImpConfirmGate extends HTMLElement {
   cancel(): void { if (!this._pending) this._setOpen(false, 'cancel'); }
   waitForDecision(): Promise<boolean> { const p = this._resolver; this._resolver = null; p?.(false); return new Promise<boolean>((r) => { this._resolver = r; }); }
 
+  private _bindDlg(d: ImpDialog, s: AbortSignal): void {
+    d.addEventListener('imp-open-change', (e) => e.stopPropagation(), { signal: s });
+    d.addEventListener('imp-close', (e) => { e.stopPropagation(); if (this.open && !this._pending) this._setOpen(false, 'cancel'); }, { signal: s });
+  }
+  private _ensureDlg(): ImpDialog {
+    if (!this._dlg) { this._dlg = Object.assign(this.ownerDocument.createElement('imp-dialog') as ImpDialog, { size: 'sm' as const }); if (this._ac) this._bindDlg(this._dlg, this._ac.signal); }
+    return this._dlg;
+  }
+  private _openModalDlg(d: ImpDialog): void {
+    d.open = true; this._scopeAc?.abort();
+    const s = d.dialogElement, init = (): HTMLElement | null => (this.requireMatch && this._input ? this._input : this._cancelBtn);
+    if (s) pushFocusScope(s, { layer: 'confirm', trap: true, modal: true, initialFocus: init, restoreFocus: false, signal: (this._scopeAc = new AbortController()).signal }); else init()?.focus({ preventScroll: true });
+  }
+
   private _buildDom(sig: AbortSignal): void {
     const doc = this.ownerDocument;
-    if (!this._dlg) {
-      const dlg = (this._dlg = doc.createElement('imp-dialog') as ImpDialog); dlg.size = 'sm';
+    if (!this._panel) {
       const panel = (this._panel = Object.assign(doc.createElement('div'), { className: 'imp-cg-body' })); panel.dataset['part'] = 'body';
       const head = Object.assign(doc.createElement('div'), { className: 'imp-cg-inline-head' });
       const ic = Object.assign(doc.createElement('imp-icon') as ImpIcon, { name: 'shield-alert', className: 'imp-cg-icon' });
@@ -132,22 +132,17 @@ export class ImpConfirmGate extends HTMLElement {
       const acts = Object.assign(doc.createElement('div'), { className: 'imp-cg-actions' }); acts.dataset['slot'] = 'actions';
       this._cancelBtn = Object.assign(doc.createElement('button'), { type: 'button' as const, className: 'imp-cg-cancel' }); this._cancelBtn.dataset['part'] = 'cancel';
       this._confirmBtn = Object.assign(doc.createElement('button'), { type: 'button' as const, className: 'imp-cg-confirm' }); this._confirmBtn.dataset['part'] = 'confirm';
-      acts.append(this._cancelBtn, this._confirmBtn);
-      panel.append(head, this._inlineDesc, meta, this._dl, mw, this._errEl, acts);
-      dlg.appendChild(panel); this.replaceChildren(dlg);
+      acts.append(this._cancelBtn, this._confirmBtn); panel.append(head, this._inlineDesc, meta, this._dl, mw, this._errEl, acts);
     }
-    const [ok, cancel, inp, dlg] = [this._confirmBtn!, this._cancelBtn!, this._input!, this._dlg];
+    const [ok, cancel, inp] = [this._confirmBtn!, this._cancelBtn!, this._input!];
     const markTrust = (e: Event): void => { this._lastTrusted = e.isTrusted; };
     for (const ev of ['pointerup', 'click', 'keydown'] as const) ok.addEventListener(ev, markTrust, { capture: true, signal: sig });
     attachPress(cancel, { signal: sig, disabled: () => this._pending, onPress: () => this.cancel() });
     attachPress(ok, { signal: sig, disabled: () => this._pending || this._guarded || !this.matchSatisfied,
       onPress: () => { const tr = this._lastTrusted; this._lastTrusted = false; void this._tryConfirm(tr); } });
     inp.addEventListener('input', () => { this._syncControls(); this._drv?.bumpEpoch(); }, { signal: sig });
-    inp.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter' && !e.repeat && !e.isComposing && e.keyCode !== 229) { e.preventDefault(); e.stopPropagation(); void this._tryConfirm(e.isTrusted); }
-    }, { signal: sig });
-    dlg.addEventListener('imp-open-change', (e) => e.stopPropagation(), { signal: sig });
-    dlg.addEventListener('imp-close', (e) => { e.stopPropagation(); if (this.open && !this._pending) this._setOpen(false, 'cancel'); }, { signal: sig });
+    inp.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.repeat && !e.isComposing && e.keyCode !== 229) { e.preventDefault(); e.stopPropagation(); void this._tryConfirm(e.isTrusted); } }, { signal: sig });
+    if (this._dlg) this._bindDlg(this._dlg, sig);
   }
 
   private _clearGuard(): void { if (this._guardTimer !== null) { clearTimeout(this._guardTimer); this._guardTimer = null; } this._guarded = false; }
@@ -159,16 +154,10 @@ export class ImpConfirmGate extends HTMLElement {
 
   private _onOpened(): void {
     const doc = this.ownerDocument;
-    if (doc.activeElement instanceof HTMLElement && !this.contains(doc.activeElement)) this._opener = doc.activeElement;
+    if (this.variant === 'modal' && doc.activeElement instanceof HTMLElement && !this.contains(doc.activeElement)) this._opener = doc.activeElement;
     if (this._input) this._input.value = '';
     if (this._errEl) { this._errEl.textContent = ''; this._errEl.hidden = true; }
     this._armGuard(); this._sync();
-    if (this.variant === 'modal' && this._dlg) {
-      this._dlg.open = true; this._scopeAc?.abort();
-      const surface = this._dlg.dialogElement, init = (): HTMLElement | null => (this.requireMatch && this._input ? this._input : this._cancelBtn);
-      if (surface) { const sc = (this._scopeAc = new AbortController()); pushFocusScope(surface, { layer: 'confirm', trap: true, modal: true, initialFocus: init, restoreFocus: false, signal: sc.signal }); }
-      else init()?.focus({ preventScroll: true });
-    }
   }
   private _onClosed(reason: 'confirm' | 'cancel' | 'programmatic'): void {
     this._runId++; this._pending = false; this._clearGuard(); this._scopeAc?.abort(); this._scopeAc = null;
@@ -212,13 +201,20 @@ export class ImpConfirmGate extends HTMLElement {
   }
 
   private _sync(): void {
-    if (!this._dlg || !this._panel || !this._doorBadge || !this._provBadge || !this._dl || !this._matchWrap || !this._matchLbl) return;
+    if (!this._panel || !this._doorBadge || !this._provBadge || !this._dl || !this._matchWrap || !this._matchLbl) return;
     const [inline, tone, intent, req, doc] = [this.variant === 'inline', this.tone, this._intent, this.requireMatch, this.ownerDocument];
     this.dataset['tone'] = tone; this.dataset['variant'] = this.variant;
-    if (inline && this._panel.parentNode !== this) { this._scopeAc?.abort(); this._scopeAc = null; this._dlg.open = false; this._dlg.hidden = true; this.appendChild(this._panel); }
-    else if (!inline && !this._dlg.contains(this._panel)) { this._dlg.hidden = false; this._dlg.appendChild(this._panel); }
+    if (inline) {
+      if (this._dlg) { this._scopeAc?.abort(); this._scopeAc = null; this._opener = null; this._dlg.open = false; this._dlg.hidden = true; this._dlg.remove(); }
+      if (this._panel.parentNode !== this) this.appendChild(this._panel);
+    } else {
+      const dlg = this._ensureDlg(); dlg.hidden = false;
+      if (!dlg.contains(this._panel)) dlg.appendChild(this._panel);
+      if (dlg.parentNode !== this) this.appendChild(dlg);
+      dlg.title = this.title; dlg.description = this.description;
+      if (this.open && !dlg.open && this._ac) this._openModalDlg(dlg);
+    }
     this._panel.hidden = inline && !this.open;
-    this._dlg.title = this.title; this._dlg.description = this.description;
     this._inlineTitle!.textContent = this.title; this._inlineDesc!.textContent = this.description;
     this._inlineDesc!.hidden = !inline || !this.description;
     this._doorBadge.tone = tone; this._doorBadge.textContent = this.reversibility === 'one-way' ? 'One-way · cannot undo' : this.reversibility;
@@ -235,9 +231,9 @@ export class ImpConfirmGate extends HTMLElement {
     this._syncControls();
   }
   private _syncControls(): void {
-    if (!this._confirmBtn || !this._cancelBtn || !this._input || !this._dlg) return;
+    if (!this._confirmBtn || !this._cancelBtn || !this._input) return;
     this.toggleAttribute('data-pending', this._pending); this.toggleAttribute('data-guarded', this._guarded);
-    this._dlg.loading = this._pending; this._dlg.dismissible = !this._pending;
+    if (this._dlg) { this._dlg.loading = this._pending; this._dlg.dismissible = !this._pending; }
     this._cancelBtn.textContent = this.cancelLabel; this._cancelBtn.disabled = this._pending;
     this._confirmBtn.textContent = this.confirmLabel;
     this._confirmBtn.disabled = this._pending || this._guarded || !this.matchSatisfied;

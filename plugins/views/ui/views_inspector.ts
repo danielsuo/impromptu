@@ -327,14 +327,15 @@ export function renderInspectPane(opts: {
       }));
     }
     if (deletable) {
-      actRow.appendChild(mkButton(doc, 'Delete\u2026', {
+      const delBtn = mkButton(doc, 'Delete\u2026', {
         variant: 'danger', ariaLabel: 'Delete view', action: 'delete-class', disabled: offline,
         ...(offline && { title: `${ERR_OFFLINE_ONE_WAY}: offline` }),
         onAction: () => openDeleteClassDialog({
-          doc, hub, signal, target: cls,
+          doc, hub, signal, target: cls, returnFocus: delBtn,
           onDeleted: () => { void opts.refreshPages(); if (!inst || opts.pageSlug) opts.closeDetail(); },
         }),
-      }));
+      });
+      actRow.appendChild(delBtn);
     }
   }
   if (actRow.childElementCount) wrap.appendChild(actRow);

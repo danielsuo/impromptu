@@ -33,7 +33,7 @@ import {
   makeIconEl,
   navigateSwarm,
   observeParams,
-  queryNodes,
+  queryActors,
 } from './message_body.js';
 
 export { SWARM_AGENTS_PET_KIND, SWARM_AGENTS_PET_MANIFEST, SWARM_AGENTS_PET_PARAMS_SCHEMA };
@@ -511,7 +511,7 @@ export function createSwarmAgentsPetFactory(mountOpts: SwarmAgentsPetMountOption
       ...(mountOpts.workingHoldMs !== undefined ? { workingHoldMs: mountOpts.workingHoldMs } : {}),
     });
 
-    const actorsQuery = queryNodes(ctx.state, undefined, sig, ['actor', 'agent']);
+    const actorsQuery = queryActors(ctx.state, sig);
     // Derive pet mood directly from `actorsQuery` + live stream deltas (zero boot message/edge dump);
     // lazily fetch a bounded recent-message slice only when the summary popover is opened.
     const msgLazy = lazyQueryNodes(ctx.state, undefined, sig, ['message', 'post'], {

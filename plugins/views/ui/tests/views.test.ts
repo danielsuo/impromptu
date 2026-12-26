@@ -1007,14 +1007,49 @@ describe('plugins/views/ui — manifest, budgets, purity, domain model, and offl
     assert.equal(forkDlg.description, 'Create a v1 view from task-pulse.');
     assert.equal(allText(findOne(forkDlg, (n) => n.dataset['action'] === 'confirm-fork')!), 'Fork view');
 
-    // Delete dialog title, offline note, and fallback confirmLabel.
-    dialogs.openDeleteClassDialog({ doc: fakeDoc, hub: fakeHub, signal: ac.signal, target: rec });
+    // Delete dialog title, compact size, dedup, offline note, and fallback confirmLabel.
+    const delTrigger = fakeDoc.createElement('imp-button') as unknown as FakeNode;
+    (delTrigger as unknown as { isConnected: boolean; focus: () => void }).isConnected = true;
+    let triggerFocused = 0;
+    (delTrigger as unknown as { focus: () => void }).focus = () => { triggerFocused++; };
+    (fakeDoc as unknown as { querySelectorAll: (sel: string) => FakeNode[] }).querySelectorAll = (sel: string) => {
+      if (sel === '[data-part="views-delete-dialog"]') {
+        return body.childNodes.filter((n) => n.dataset['part'] === 'views-delete-dialog');
+      }
+      return [];
+    };
+    dialogs.openDeleteClassDialog({
+      doc: fakeDoc, hub: fakeHub, signal: ac.signal, target: rec,
+      returnFocus: delTrigger as unknown as HTMLElement,
+    });
     const delDlg = body.childNodes.at(-1)!;
     await Promise.resolve();
     await Promise.resolve();
     assert.equal(delDlg.title, 'Delete view · Task Pulse');
+    assert.equal(delDlg.size, 'md', 'delete dialog should use compact md sizing');
+    assert.equal(delDlg.dataset['classId'], rec.class.id, 'delete dialog tracks target classId for dedup');
     assert.equal(findOne(delDlg, (n) => n.dataset['part'] === 'delete-offline-note')!.textContent, 'View deletion is blocked while offline.');
     assert.equal(findOne(delDlg, (n) => n.dataset['part'] === 'delete-confirm-gate')!.confirmLabel, 'Delete view');
+
+    // Re-invoking openDeleteClassDialog for the same class must not mount a second modal.
+    dialogs.openDeleteClassDialog({
+      doc: fakeDoc, hub: fakeHub, signal: ac.signal, target: rec,
+      returnFocus: delTrigger as unknown as HTMLElement,
+    });
+    assert.equal(
+      body.childNodes.filter((n) => n.dataset['part'] === 'views-delete-dialog').length,
+      1,
+      'duplicate openDeleteClassDialog for same view must keep strictly 1 modal',
+    );
+
+    // Invoking openDeleteClassDialog for a different class must replace the prior delete modal.
+    const rec2 = mkClass({ id: 'vc_other', slug: 'other', title: 'Other View' });
+    dialogs.openDeleteClassDialog({ doc: fakeDoc, hub: fakeHub, signal: ac.signal, target: rec2 });
+    const delDialogs = body.childNodes.filter((n) => n.dataset['part'] === 'views-delete-dialog');
+    assert.equal(delDialogs.length, 1, 'switching delete target must keep strictly 1 modal');
+    assert.equal(delDialogs[0]!.dataset['classId'], 'vc_other');
+    delDialogs[0]!.remove();
+    assert.equal(triggerFocused, 0, 'replacing modal must not spuriously refocus prior trigger');
 
     // Empty dashboard select label and empty-state card.
     const panel = dash.createDashboardPanel({

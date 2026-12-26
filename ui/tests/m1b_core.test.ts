@@ -1199,6 +1199,60 @@ describe('ui/core/dispatch.ts & ui/core/drivable.ts — 5-trigger dispatch, E_HU
     assert.deepEqual(macEng.chordsFor('layout.close_pane'), []);
     assert.deepEqual(macEng.chordsFor('custom.close'), ['Mod+k x']);
 
+    // Pillar 3 (QW-7): chordsFor skips layout-forcing getSelection()/sel.toString() for static hints
+    // while dynamic text.selected predicates still inspect sel.toString() on keypress dispatch.
+    {
+      let selCalls = 0, toStrCalls = 0, selText = '';
+      const selDoc: Record<string, unknown> = {
+        activeElement: null,
+        querySelectorAll: () => [],
+        getElementById: () => null,
+        defaultView: {
+          getSelection: () => {
+            selCalls++;
+            return { isCollapsed: false, rangeCount: 1, toString: () => { toStrCalls++; return selText; } };
+          },
+        },
+      };
+      const selEl = {
+        nodeType: 1, tagName: 'DIV', isConnected: true, parentElement: null, ownerDocument: selDoc,
+        getAttribute: () => null, hasAttribute: () => false, closest: () => null,
+      };
+      selDoc['activeElement'] = selEl;
+      const prevDoc = (globalThis as Record<string, unknown>)['document'];
+      (globalThis as Record<string, unknown>)['document'] = selDoc;
+      const sAc = new AbortController();
+      const fired: string[] = [];
+      try {
+        const sEng = createKeyEngine({
+          platform: 'mac', preset: 'minimal', target: null, signal: sAc.signal,
+          getDoor: () => 'read',
+          onDispatch: (req) => fired.push(req.command),
+        });
+        assert.deepEqual(sEng.register([
+          { chord: 'Mod+Shift+s', command: 'hint.static', layer: 'plugin' },
+          { chord: 'Mod+Shift+y', command: 'sel.base', layer: 'plugin' },
+          { chord: 'Mod+Shift+y', command: 'sel.copy', when: 'text.selected', layer: 'user' },
+        ], { signal: sAc.signal }), []);
+        assert.deepEqual(sEng.chordsFor('hint.static'), ['Mod+Shift+s']);
+        assert.equal(selCalls, 0, 'static chordsFor must not call getSelection()');
+        assert.equal(toStrCalls, 0, 'static chordsFor must not call sel.toString()');
+        // Shadowed by text.selected: still avoids layout-forcing sel.toString() during hint lookup.
+        assert.deepEqual(sEng.chordsFor('sel.base'), []);
+        assert.equal(toStrCalls, 0, 'selection-shadowed chordsFor hint must not call sel.toString()');
+        // Keypress dispatch checks real sel.toString(): empty string -> base, non-empty -> sel.copy.
+        sEng.handleKeyDown(fakeKeyEvent({ key: 'y', code: 'KeyY', metaKey: true, shiftKey: true, target: selEl }));
+        selText = 'hello';
+        sEng.handleKeyDown(fakeKeyEvent({ key: 'y', code: 'KeyY', metaKey: true, shiftKey: true, target: selEl }));
+        assert.deepEqual(fired, ['sel.base', 'sel.copy']);
+        assert.ok(toStrCalls >= 2, 'keypress dispatch must evaluate sel.toString()');
+      } finally {
+        sAc.abort();
+        if (prevDoc === undefined) delete (globalThis as Record<string, unknown>)['document'];
+        else (globalThis as Record<string, unknown>)['document'] = prevDoc;
+      }
+    }
+
     // RESIZE_HYDRA respects setChordTimeout('none') and non-Element targets never throw.
     assert.equal(RESIZE_HYDRA.timeoutMs, undefined);
     macEng.setChordTimeout('none');

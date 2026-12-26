@@ -2450,8 +2450,11 @@ async fn m0_3_models_catalog_cache_prechecks_if_none_match_and_invalidates() {
     let srv = start_server(cfg).await.unwrap();
     let addr = srv.addr();
     wait_for_stable_schema_version(addr, &[]).await;
+    // Settle the background observatory prewarm (which also invokes `load_ui_models` under
+    // `observatory_flight_lock`) before measuring `/api/models/catalog`'s own cold hook call.
+    assert_eq!(raw_http(addr, "GET", "/api/state", &[], None).await.status, 200);
 
-    // 1. Cold GET computes once and populates cache (wait_for_stable_schema_version hit /api/config).
+    // 1. Cold GET computes once and populates cache.
     let calls_before_cold = hook_calls.load(Ordering::SeqCst);
     let r0 = raw_http(addr, "GET", "/api/models/catalog", &[], None).await;
     assert_eq!(r0.status, 200, "cold catalog: {}", r0.body());
@@ -2928,4 +2931,177 @@ async fn m0_3_models_catalog_cache_prechecks_if_none_match_and_invalidates() {
     );
 
     srv.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pillar1_shell_skeleton_preload_order_server_timing_and_epoch_mtime_304() {
+    init_assets();
+    let tmp = tempfile::tempdir().unwrap();
+    let db = tmp.path().join("p1.db");
+    let _s = impromptu_store::open_store_path(&db).unwrap();
+    let cfg_path = tmp.path().join("config.toml");
+    std::fs::write(&cfg_path, "").unwrap();
+
+    let builtin_root = tmp.path().join("builtin_plugins");
+    let wb_dir = write_plugin(
+        &builtin_root,
+        "workbench",
+        "[[ui.pages]]\nid = \"settings\"\ntitle = \"Settings\"\ndescription = \"Settings\"\nicon = \"settings\"\naria_label = \"Settings\"\nnav = \"actions\"\ndefault_priority = 1000\nwidget = \"workbench.settings\"",
+        true,
+        "import '@imp/core/reactive.js';\nimport '@imp/components/shell.js';\nimport '@imp/theme';\n",
+    );
+    let swarm_dir = write_plugin(
+        &builtin_root,
+        "swarm",
+        "[[ui.pages]]\nid = \"chat\"\ntitle = \"Chat\"\ndescription = \"Chat\"\nicon = \"message-circle\"\naria_label = \"Chat\"\ndefault_priority = 10\nwidget = \"swarm.feed\"",
+        false,
+        "",
+    );
+    // Simulate a virtual filesystem reporting UNIX_EPOCH mtime on plugin directories.
+    tokio::time::sleep(Duration::from_millis(65)).await;
+    for d in [
+        &builtin_root,
+        &wb_dir,
+        &wb_dir.join("ui"),
+        &wb_dir.join("ui/dist"),
+        &swarm_dir,
+        &swarm_dir.join("ui"),
+        &swarm_dir.join("ui/dist"),
+    ] {
+        std::fs::File::open(d)
+            .unwrap()
+            .set_modified(std::time::SystemTime::UNIX_EPOCH)
+            .unwrap();
+    }
+
+    let mut cfg = ServerConfig::new(&db).with_ui_assets_root(None);
+    cfg.port = 0;
+    cfg.allow_unauthenticated = true;
+    cfg.config_path = Some(cfg_path);
+    cfg.builtin_plugin_roots = vec![builtin_root];
+    cfg.plugin_roots = vec![wb_dir, swarm_dir];
+    cfg.hot_reload = false;
+    let mut hr_cfg = cfg.clone();
+    hr_cfg.hot_reload = true;
+    let srv = start_server(cfg).await.unwrap();
+    let addr = srv.addr();
+
+    wait_for_stable_schema_version(addr, &[]).await;
+
+    // 1. GET / serves inline nonced chrome skeleton, x-imp-ui-build-id, Server-Timing,
+    //    and shell-critical chunks strictly ahead of the active-route plugin entry.
+    let r0 = raw_http(addr, "GET", "/", &[], None).await;
+    assert_eq!(r0.status, 200);
+    let nonce = extract_csp_nonce(&r0.headers).expect("CSP nonce");
+    let html = r0.body();
+    assert!(html.contains(&format!("<style nonce=\"{nonce}\">.imp-boot-skel{{")));
+    assert!(html.contains("<div id=\"imp-root\" data-imp-shell=\"mvp\"><div class=\"imp-boot-skel\" data-imp-boot-skeleton=\"1\""));
+    let build_id = find_header(&r0.headers, "x-imp-ui-build-id")
+        .expect("x-imp-ui-build-id on GET /")
+        .to_string();
+    assert!(html.contains(&format!("<meta name=\"imp-ui-build-id\" content=\"{build_id}\">")));
+    let st0 = find_header(&r0.headers, "server-timing").expect("Server-Timing on GET /");
+    assert!(
+        st0.contains("shell;dur=") && st0.contains("store;dur=") && st0.contains("cache;desc=") && st0.contains("total;dur="),
+        "unexpected GET / Server-Timing: {st0}"
+    );
+
+    let preloads = extract_modulepreloads(html);
+    let pos_of = |needle: &str| {
+        preloads
+            .iter()
+            .position(|u| u.contains(needle))
+            .unwrap_or_else(|| panic!("missing preload `{needle}` in {preloads:?}"))
+    };
+    let swarm_pos = pos_of("/plugin-assets/swarm/");
+    assert!(pos_of("chunk-core-") < swarm_pos, "preloads={preloads:?}");
+    assert!(pos_of("chunk-components-shell-") < swarm_pos, "preloads={preloads:?}");
+    assert!(pos_of("chunk-theme-") < swarm_pos, "preloads={preloads:?}");
+
+    // 2. Warm GET / 304 hits SHELL_FP_CACHE + SHELL_STORE_CACHE + ETag cache even with mtime == 0.
+    let etag = find_header(&r0.headers, "etag").expect("GET / ETag").to_string();
+    let t0 = Instant::now();
+    let r304 = raw_http(addr, "GET", "/", &[("If-None-Match", &etag)], None).await;
+    let elapsed_304 = t0.elapsed();
+    assert_eq!(r304.status, 304);
+    assert!(r304.bytes.is_empty());
+    assert_eq!(find_header(&r304.headers, "x-imp-ui-build-id"), Some(build_id.as_str()));
+    let st304 = find_header(&r304.headers, "server-timing").expect("Server-Timing on GET / 304");
+    assert!(st304.contains("cache;desc=hit"), "expected cached 304 hit with epoch mtime, got {st304} ({elapsed_304:?})");
+
+    // 3. GET /shell.html serves SHA-256-hashed skeleton style, x-imp-ui-build-id, and cached 304.
+    let sh0 = raw_http(addr, "GET", "/shell.html", &[], None).await;
+    assert_eq!(sh0.status, 200);
+    assert!(sh0.body().contains("data-imp-boot-skeleton=\"1\""));
+    let sh_csp = find_header(&sh0.headers, "content-security-policy").expect("/shell.html CSP");
+    assert!(sh_csp.contains("style-src 'self' 'sha256-"), "unexpected /shell.html CSP: {sh_csp}");
+    assert_eq!(find_header(&sh0.headers, "x-imp-ui-build-id"), Some(build_id.as_str()));
+    let sh_etag = find_header(&sh0.headers, "etag").expect("/shell.html ETag").to_string();
+    let sh304 = raw_http(addr, "GET", "/shell.html", &[("If-None-Match", &sh_etag)], None).await;
+    assert_eq!(sh304.status, 304);
+    let sh_st = find_header(&sh304.headers, "server-timing").expect("/shell.html 304 Server-Timing");
+    assert!(sh_st.contains("cache;desc=hit"), "unexpected /shell.html 304 Server-Timing: {sh_st}");
+
+    // 4. /plugin-assets/* serves 2nd request from zero-Store fast path across WAL churn.
+    let swarm_url = preloads[swarm_pos].clone();
+    let pa0 = raw_http(addr, "GET", &swarm_url, &[], None).await;
+    assert_eq!(pa0.status, 200);
+    let pa0_st = find_header(&pa0.headers, "server-timing").expect("plugin-asset Server-Timing");
+    assert!(pa0_st.contains("cache;desc=miss") && pa0_st.contains("store;dur="), "{pa0_st}");
+    let ext = impromptu_store::open_store_path(&db).unwrap();
+    ext.node_put(
+        &impromptu_store::Caller::new("agent:noise"),
+        impromptu_store::NodePutReq {
+            id: Some("wal_noise_1".into()),
+            tags: vec!["heartbeat".into()],
+            body: serde_json::json!({ "ok": true }),
+            expected_version: None,
+        },
+    )
+    .unwrap();
+    let pa1 = raw_http(addr, "GET", &swarm_url, &[], None).await;
+    assert_eq!(pa1.status, 200);
+    assert_eq!(pa1.bytes, pa0.bytes);
+    let pa1_st = find_header(&pa1.headers, "server-timing").expect("plugin-asset hit Server-Timing");
+    assert!(
+        pa1_st.contains("cache;desc=hit") && !pa1_st.contains("store;dur="),
+        "expected zero-Store /plugin-assets hit, got {pa1_st}"
+    );
+
+    // 5. /api/* responses carry Server-Timing, and GET / still 304s after unrelated WAL churn.
+    let r0_etag = find_header(&r0.headers, "etag").expect("GET / ETag").to_string();
+    let r_after_wal = raw_http(addr, "GET", "/", &[("If-None-Match", &r0_etag)], None).await;
+    assert_eq!(r_after_wal.status, 304);
+    let ver = raw_http(addr, "GET", "/api/version", &[], None).await;
+    assert_eq!(ver.status, 200);
+    let ver_st = find_header(&ver.headers, "server-timing").expect("/api/version Server-Timing");
+    assert!(ver_st.contains("api;dur="), "unexpected /api/version Server-Timing: {ver_st}");
+
+    // 6. /shell.html and /sw.js preserve hot_reload = false vs true (no leftover placeholder).
+    let sh_off = raw_http(addr, "GET", "/shell.html", &[], None).await;
+    assert_eq!(sh_off.status, 200);
+    assert!(!sh_off.body().contains("imp-hot-reload"), "prod /shell.html must omit imp-hot-reload");
+    let sh_off_etag = find_header(&sh_off.headers, "etag").expect("sh_off ETag").to_string();
+    let sw_off = raw_http(addr, "GET", "/sw.js", &[], None).await;
+    assert_eq!(sw_off.status, 200);
+    assert!(!sw_off.body().contains("__IMP_HOT_RELOAD__"), "leftover placeholder in prod /sw.js");
+    assert!(sw_off.body().contains("('')==='1'"), "expected empty hotReload injection in prod /sw.js");
+    srv.shutdown().await;
+
+    let hr_srv = start_server(hr_cfg).await.unwrap();
+    let hr_addr = hr_srv.addr();
+    let sh_on = raw_http(hr_addr, "GET", "/shell.html", &[], None).await;
+    assert_eq!(sh_on.status, 200);
+    assert!(
+        sh_on.body().contains(r#"<meta name="imp-hot-reload" content="1">"#),
+        "hot-reload /shell.html must emit imp-hot-reload meta"
+    );
+    let sh_on_etag = find_header(&sh_on.headers, "etag").expect("sh_on ETag").to_string();
+    assert_ne!(sh_off_etag, sh_on_etag, "StaticShellCacheKey must partition by hot_reload");
+    let sw_on = raw_http(hr_addr, "GET", "/sw.js", &[], None).await;
+    assert_eq!(sw_on.status, 200);
+    assert!(!sw_on.body().contains("__IMP_HOT_RELOAD__"), "leftover placeholder in hr /sw.js");
+    assert!(sw_on.body().contains("('1')==='1'"), "expected '1' hotReload injection in hr /sw.js");
+    assert_ne!(sw_off.body(), sw_on.body());
+    hr_srv.shutdown().await;
 }

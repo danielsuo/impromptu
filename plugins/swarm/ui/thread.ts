@@ -82,6 +82,7 @@ import {
   SWARM_THREAD_MANIFEST,
   acquireSwarmBus,
   applyFeedItemsPreservingFocus,
+  bindIosFeedFlush,
   attachControlTooltip,
   bindSwarmResumeSync,
   collectGraphEdges,
@@ -94,6 +95,7 @@ import {
   makeIconEl,
   navigateSwarm,
   observeParams,
+  queryActors,
   queryNodes,
   readRouteParam,
   refreshSwarmState,
@@ -359,8 +361,18 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
       },
     });
     const offlineOlderEl = createOfflineOlderNote(doc);
+    const repliesTailEl = doc.createElement('div');
+    repliesTailEl.className = 'swarm-history-offline';
+    repliesTailEl.dataset['part'] = 'thread-loading-replies';
+    repliesTailEl.setAttribute('aria-live', 'polite');
+    repliesTailEl.style.fontSize = 'var(--imp-fs-xs)';
+    repliesTailEl.style.color = 'var(--imp-fg-muted)';
+    repliesTailEl.style.padding = 'var(--imp-space-1) var(--imp-space-3)';
+    repliesTailEl.textContent = 'Loading replies…';
+    repliesTailEl.hidden = true;
     const loader = createDelayedLoader(doc, 3, true, sig, wrap);
-    wrap.append(header, prov.bar, offlineOlderEl, loader.el, stateCard, feed, activityBar.el);
+    wrap.append(header, prov.bar, offlineOlderEl, loader.el, stateCard, feed, repliesTailEl, activityBar.el);
+    bindIosFeedFlush(doc, wrap, feed, sig);
     const updateLayoutAttr = (): void => {
       const layout = resolveThreadLayout(win?.innerWidth ?? 1280);
       const inShell = Boolean(root.closest('[data-widget="workbench.shell"]'));
@@ -384,7 +396,7 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
     const live = Boolean((mountOpts.client || mountOpts.historyApi) && bus.liveStreamActive.peek());
     const { msgQuery, taskQuery, wakesQuery, resolveKn } = openSurfaceQueries(ctx.state, bus, sig, live, KNOWLEDGE_ANY_TAGS, TAG_SWARM_WAKE, false);
     const chQuery = queryNodes(ctx.state, undefined, sig, CHANNEL_QUERY_TAGS);
-    const actorsQuery = queryNodes(ctx.state, undefined, sig, ['actor', 'agent']);
+    const actorsQuery = queryActors(ctx.state, sig);
     const liveHist = bindLiveHistory(ctx.state, bus, live, sig, ctx.owner, (rx, ids, startSeq) => seedEmbeddedReactions(bus, rx, ids, startSeq));
     const reviewQuerySig = signal<ReturnType<typeof queryNodes> | null>(null);
     const activityTick = signal(0);
@@ -420,6 +432,18 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
       signal: sig,
     });
     liveHist.watchResync(() => { const s = history.state.peek(); if (s.fetched || s.error) void history.revalidate({ force: true }); });
+    doc.addEventListener?.('imp-domain-rev', (ev) => {
+      const d = (ev as CustomEvent<{ readonly storeId?: string; readonly domains?: readonly string[]; readonly viewerDomains?: readonly string[]; readonly resync?: boolean }>).detail;
+      const rid = currentRootId || threadIdSig.peek();
+      const s = history.state.peek();
+      if (!d || !rid || sig.aborted || !(s.fetched || s.error)) return;
+      const curSid = getStoreId() || ctx.state.sync?.peek().storeId || 'default';
+      if (d.storeId && d.storeId !== curSid) return;
+      const want = `thread:${rid}`;
+      if (d.resync || d.domains?.includes(want) || d.viewerDomains?.includes(want)) {
+        void history.revalidate({ fromDomainRev: true });
+      }
+    }, { signal: sig });
     feed.onLoadOlder = () => loadOlderHistory(msgQuery.peek(), history, ctx.state.sync?.peek().phase);
     feed.onRefresh = async () => {
       bumpActivity();
@@ -1171,6 +1195,7 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
         clearWaitHl();
         prov.clear();
         ts.hideEmpty();
+        repliesTailEl.hidden = true;
         loader.sync(false, feed);
         if (wrap.dataset['loadState'] !== undefined) delete wrap.dataset['loadState'];
         rowStabilizer.reset();
@@ -1206,6 +1231,7 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
       if (vm.missing) setThreadMissingCard(stateCard, vm.offlineMissing);
       stateCard.hidden = !vm.missing;
       feed.hidden = vm.missing || showLoader;
+      repliesTailEl.hidden = feed.hidden || !vm.repliesHydrating || vm.displayReplyCount <= vm.replyCount;
       loader.sync(showLoader, feed);
       if (vm.missing || showLoader) ts.hideEmpty();
 

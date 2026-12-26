@@ -5489,4 +5489,141 @@ describe('Views M2a real-server CDP suite (plugins/views/ui)', { skip: SKIP }, (
     assert.deepEqual(consoleErrors.slice(cBefore), [], 'zero task-415 console errors');
     assert.deepEqual(httpErrors.slice(hBefore), [], 'zero task-415 HTTP >= 400 errors');
   });
+
+  it('21. task-506: View deletion opens strictly 1 modal across Catalog/Inspector, policy dropdowns, LTR/RTL & 1440/443/375 viewports with clean dismissal', async () => {
+    const pBefore = pageErrors.length;
+    const cBefore = consoleErrors.length;
+    const hBefore = httpErrors.length;
+    const setViewport = async (width: number, height: number, mobile: boolean): Promise<void> => {
+      await cdp.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: mobile ? 2 : 1, mobile });
+      await cdp.send('Emulation.setTouchEmulationEnabled', mobile ? { enabled: true, maxTouchPoints: 5 } : { enabled: false });
+    };
+    const pressEscape = async (): Promise<void> => {
+      await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+      await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+    };
+    const assertSingleModal = async (label: string, coarse: boolean): Promise<void> => {
+      const st = await ev<{
+        openNative: number;
+        openImp: number;
+        nestedInGate: number;
+        deleteCount: number;
+        overflow: number;
+        smallTargets: string[];
+      }>(`
+        const d = document.querySelector('[data-part="views-delete-dialog"]');
+        const g = d?.querySelector('[data-part="delete-confirm-gate"]');
+        const smallTargets = [];
+        if (${coarse ? 'true' : 'false'} && d) {
+          for (const el of d.querySelectorAll('imp-button, .imp-dialog-close, imp-select [data-part="trigger"], [data-part="delete-confirm-gate"] button, [data-part="delete-confirm-gate"] input')) {
+            if (el.hidden || el.closest('[hidden]') || getComputedStyle(el).display === 'none') continue;
+            const r = el.getBoundingClientRect();
+            const w = Math.max(r.width, el.offsetWidth || 0), h = Math.max(r.height, el.offsetHeight || 0);
+            if (w < 43.9 || h < 43.9) smallTargets.push((el.dataset.part || el.dataset.action || el.className) + ':' + Math.round(w) + 'x' + Math.round(h));
+          }
+        }
+        return {
+          openNative: document.querySelectorAll('dialog[open]').length,
+          openImp: document.querySelectorAll('imp-dialog[open]').length,
+          nestedInGate: g ? g.querySelectorAll('imp-dialog, dialog').length : -1,
+          deleteCount: document.querySelectorAll('[data-part="views-delete-dialog"]').length,
+          overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+          smallTargets,
+        };
+      `);
+      assert.deepEqual(
+        st,
+        { openNative: 1, openImp: 1, nestedInGate: 0, deleteCount: 1, overflow: 0, smallTargets: [] },
+        `${label}: expected strictly 1 open modal, 0 nested dialogs, 0px overflow, >=44px coarse targets`,
+      );
+    };
+
+    const spec = { schemaVersion: 1, id: 'single-modal', title: 'Single Modal', root: { id: 'r', tag: 'imp-stack', children: [{ id: 'c', tag: 'imp-callout', props: { title: 'Hi' } }] } };
+    const mkCls = async (slug: string, title: string, withInst: boolean): Promise<void> => {
+      const r = await apiRaw(srv.baseUrl, 'POST', '/api/views/classes', { slug, title, paradigm: 'imp.doc@1', spec: { ...spec, id: slug }, default_size_slot: 'md' });
+      assert.equal(r.status, 200, r.text);
+      if (withInst) {
+        const ir = await apiRaw(srv.baseUrl, 'POST', '/api/views/instances', { class_id: `vc_${slug}`, workbench_id: 'default', surface: 'grid' });
+        assert.equal(ir.status, 200, ir.text);
+      }
+    };
+    await mkCls('del-single-a', 'Delete Single A', true);
+    await mkCls('del-single-b', 'Delete Single B', true);
+
+    try {
+      for (const [w, h, mob, rtl, dismiss] of [
+        [1440, 900, false, false, 'escape'],
+        [443, 862, true, false, 'close-x'],
+        [375, 812, true, true, 'cancel-btn'],
+      ] as const) {
+        await setViewport(w, h, mob);
+        await cdp.send('Page.navigate', { url: `${srv.baseUrl}/?view=views&tab=catalog` });
+        await waitFor(`Boolean(document.querySelector('[data-class-id="vc_del-single-a"] [data-action="delete-class"]'))`, `catalog ready ${w}`);
+        await ev(`document.documentElement.dir = ${JSON.stringify(rtl ? 'rtl' : 'ltr')};`);
+        await ev(`document.querySelector('[data-class-id="vc_del-single-a"] [data-action="delete-class"]').scrollIntoView({ block: 'center' });`);
+        await trustedClick('[data-class-id="vc_del-single-a"] [data-action="delete-class"]');
+        await waitFor(`Boolean(document.querySelector('[data-part="views-delete-dialog"][open]')) && (document.querySelector('[data-part="delete-blocked-note"]')?.textContent || '').includes('E_VIEW_CLASS_IN_USE')`, `blocked ${w}`);
+        await assertSingleModal(`catalog blocked ${w} ${rtl ? 'rtl' : 'ltr'}`, mob);
+
+        // Rapid duplicate dispatch must not spawn a second delete modal.
+        await ev(`document.querySelector('[data-class-id="vc_del-single-a"] [data-action="delete-class"]').dispatchEvent(new CustomEvent('imp-action', { bubbles: true }));`);
+        await assertSingleModal(`catalog dedup ${w}`, mob);
+
+        // Open policy select popup inside modal: still strictly 1 dialog.
+        await trustedClick('[data-part="delete-instance-policy"] [data-part="trigger"]');
+        await waitFor(`Boolean(document.querySelector('[data-part="delete-instance-policy"] .imp-select-popup:popover-open'))`, `select popup open ${w}`);
+        await assertSingleModal(`select open ${w}`, mob);
+        await trustedClick('[data-part="delete-instance-policy"] [data-value="detach_snapshot"]');
+        await waitFor(`(() => { const g = document.querySelector('[data-part="delete-confirm-gate"]'); return Boolean(g && !g.hidden && g.open && !g.guarded); })()`, `armed ${w}`);
+        await assertSingleModal(`armed ${w}`, mob);
+
+        // Dismiss via Escape, ×, or Close and verify 0 open dialogs, 0 open popovers, clean focus restore.
+        if (dismiss === 'escape') await pressEscape();
+        else if (dismiss === 'close-x') await trustedClick('[data-part="views-delete-dialog"] .imp-dialog-close');
+        else {
+          await ev(`document.querySelector('[data-action="cancel-delete"]').scrollIntoView({ block: 'center' });`);
+          await trustedClick('[data-action="cancel-delete"]');
+        }
+        await waitFor(`!document.querySelector('[data-part="views-delete-dialog"]')`, `closed ${dismiss} ${w}`);
+        const clean = await ev<{ dlgs: number; pops: number; focusedDel: boolean; activeInert: boolean }>(`
+          const ae = document.activeElement;
+          const activeView = document.querySelector('[data-widget="views.catalog"]');
+          return {
+            dlgs: document.querySelectorAll('dialog[open], imp-dialog[open]').length,
+            pops: document.querySelectorAll('.imp-select-popup:popover-open').length,
+            focusedDel: ae?.dataset?.action === 'delete-class' && ae?.closest('[data-class-id]')?.dataset?.classId === 'vc_del-single-a',
+            activeInert: Boolean(activeView?.closest('[inert]')),
+          };
+        `);
+        assert.deepEqual(clean, { dlgs: 0, pops: 0, focusedDel: true, activeInert: false }, `clean dismiss (${dismiss} ${w})`);
+      }
+
+      // Inspector Delete trigger: cascade_remove + purge_now -> synthetic click blocked -> trusted confirm deletes cleanly.
+      await setViewport(1440, 900, false);
+      await cdp.send('Page.navigate', { url: `${srv.baseUrl}/?view=views&view_id=vc_del-single-b&section=inspect` });
+      await waitFor(`Boolean(document.querySelector('.vw-host [data-action="delete-class"]'))`, 'inspector delete ready');
+      await trustedClick('.vw-host [data-action="delete-class"]');
+      await waitFor(`Boolean(document.querySelector('[data-part="views-delete-dialog"][open]')) && (document.querySelector('[data-part="delete-blocked-note"]')?.textContent || '').includes('E_VIEW_CLASS_IN_USE')`, 'inspector blocked');
+      await assertSingleModal('inspector blocked', false);
+      await pickSelect('[data-part="delete-instance-policy"]', 'cascade_remove');
+      await waitFor(`(() => { const g = document.querySelector('[data-part="delete-confirm-gate"]'); return Boolean(g && !g.hidden && g.open) && !document.querySelector('[data-action="refresh-delete-plan"]')?.hasAttribute('disabled'); })()`, 'inspector cascade');
+      await pickSelect('[data-part="delete-data-policy"]', 'purge_now');
+      await waitFor(`(() => { const g = document.querySelector('[data-part="delete-confirm-gate"]'); return Boolean(g && !g.hidden && g.open && !g.guarded && g.requireMatch === 'del-single-b'); })()`, 'inspector purge_now armed');
+      await assertSingleModal('inspector purge_now armed', false);
+      await setInputValue('[data-part="delete-confirm-gate"] [data-part="match-input"]', 'del-single-b');
+      await ev(`document.querySelector('[data-part="delete-confirm-gate"] [data-part="confirm"]')?.click();`);
+      await new Promise((r) => setTimeout(r, 150));
+      assert.equal(await ev<number>(`return document.querySelectorAll('dialog[open]').length;`), 1, 'synthetic click rejected');
+      await trustedClick('[data-part="delete-confirm-gate"] [data-part="confirm"]');
+      await waitFor(`!document.querySelector('[data-part="views-delete-dialog"]')`, 'inspector delete completed');
+      assert.equal(await ev<number>(`return document.querySelectorAll('dialog[open], imp-dialog[open]').length;`), 0, '0 dialogs after delete');
+    } finally {
+      await ev(`document.documentElement.dir = 'ltr';`).catch(() => {});
+      await setViewport(1440, 900, false).catch(() => {});
+    }
+
+    assert.deepEqual(pageErrors.slice(pBefore), [], 'zero task-506 page errors');
+    assert.deepEqual(consoleErrors.slice(cBefore), [], 'zero task-506 console errors');
+    assert.deepEqual(httpErrors.slice(hBefore), [], 'zero task-506 HTTP >= 400 errors');
+  });
 });

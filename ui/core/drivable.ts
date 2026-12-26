@@ -62,6 +62,7 @@ export interface DrivableRegistry {
   enumerate(opts?: EnumerateDrivablesOptions): readonly DrivableNodeSnapshot[];
   inspectRef(ref: string): DrivableNodeSnapshot | null;
   isSurfaceTainted(el: Element | null): boolean;
+  hasTaintedSurface(): boolean;
   act<T = unknown>(req: UiActArgs, caller: AgentCaller): Promise<DispatchResult<T>>;
 }
 
@@ -72,10 +73,11 @@ const val = (v?: string | (() => string)): string | undefined => (typeof v === '
 interface Node { ref: string; el: HTMLElement; spec: DrivableSpec; epoch: number; }
 
 const isLive = (n: Node): boolean => {
-  if (!isElementVisible(n.el) || isElementInert(n.el) || isInConfirmScope(n.el)) return false;
+  if (!n.el.isConnected || isElementInert(n.el) || isInConfirmScope(n.el)) return false;
   for (let e: Element | null = n.el; e; e = e.parentElement) if (e.getAttribute('aria-hidden') === 'true') return false;
   const m = getActiveModalRoot(n.el.ownerDocument);
-  return !m || m.contains(n.el) || getResponderChain(n.el).includes(m);
+  if (m && !m.contains(n.el) && !getResponderChain(n.el).includes(m)) return false;
+  return isElementVisible(n.el);
 };
 
 const safeJson = (v: unknown): string | undefined => { try { return JSON.stringify(v); } catch { return undefined; } };
@@ -162,6 +164,10 @@ export function createDrivableRegistry(disp: Dispatcher | undefined = undefined)
     },
     inspectRef(ref) { const n = byRef.get(ref); return n && isLive(n) ? snap(n, new Map(), 0) : null; },
     isSurfaceTainted,
+    hasTaintedSurface() {
+      for (const n of byRef.values()) if (n.el.isConnected && isSurfaceTainted(n.el) && isLive(n)) return true;
+      return false;
+    },
     async act<T = unknown>(req: UiActArgs, caller: AgentCaller): Promise<DispatchResult<T>> {
       const rt = (getDefaultCommandRuntime() as ActRuntime | null) ?? await loadActRuntime();
       const d = disp ?? rt.defaultDispatcher;

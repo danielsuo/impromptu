@@ -496,7 +496,13 @@ export function syncChannelRowBadges(
       placeElementBefore(tr, pBadge, entry.muteIcon);
     }
     if (pBadge) {
-      pBadge.tone = pendingLabel === 'Needs review' ? 'warn' : pendingLabel === 'Failed' ? 'danger' : 'neutral';
+      const isRev = pendingLabel === 'Needs review' || pendingLabel === 'Failed';
+      pBadge.tone = pendingLabel === 'Failed' ? 'danger' : isRev ? 'warn' : 'neutral';
+      if (pendingLabel) {
+        pBadge.dataset['commitState'] = isRev ? 'review' : pendingLabel === 'Queued' ? 'queued' : 'pending';
+      } else {
+        delete pBadge.dataset['commitState'];
+      }
       syncAttentionBadge(pBadge, pendingLabel);
     }
   }

@@ -1162,21 +1162,29 @@ max_consecutive_failures = 2
     let evs = store.events_since(0, Some(500)).unwrap();
     assert!(evs.iter().any(|e| e.kind == EVENT_ROLE_ESCALATED && e.target == "role:lead"));
 
-    // 2. Worker crashes mid-`in_progress` -> fresh `worker-wk-a2` (NO `--resume` despite R1 tape!).
+    // 2. Worker exits non-zero mid-`in_progress` with an intact readable R1 tape -> resume-first
+    //    re-dispatches `worker-wk` with `--resume <tape>` while still charging a failure strike.
     fs::write(log_dir.join("rc-worker-wk"), "1").unwrap();
     put_task(&store, "wk", "todo", 1, &["scope:core"], json!({}));
     let w1 = dispatcher.run_once().await.unwrap();
     assert_eq!(w1.dispatched.len(), 1, "report={w1:?}");
     assert_eq!(w1.dispatched[0].worker_id, "worker-wk");
     wait_until_stopped(&spawn, "worker-wk").await;
+    let wk_tape = wait_for_tape(root.path(), "worker-wk").await;
 
     let w2 = dispatcher.run_once().await.unwrap();
+    assert_eq!(w2.failed, vec!["wk"]);
     assert_eq!(w2.dispatched.len(), 1);
-    assert_eq!(w2.dispatched[0].worker_id, "worker-wk-a2");
-    wait_until_stopped(&spawn, "worker-wk-a2").await;
-    let wk_a2_logs = read_invocation_logs(&log_dir, "worker-wk-a2-");
-    assert_eq!(wk_a2_logs.len(), 1);
-    assert_eq!(log_field(&wk_a2_logs[0], "RESUME").as_deref(), Some(""));
+    assert_eq!(w2.dispatched[0].worker_id, "worker-wk");
+    assert!(w2.dispatched[0].resumed, "expected resume-first retry: {w2:?}");
+    assert_eq!(dispatcher.load_ledger().unwrap().tasks["wk"].consecutive_failures, 1);
+    wait_until_stopped(&spawn, "worker-wk").await;
+    let wk_r2_logs = read_invocation_logs(&log_dir, "worker-wk-r2-");
+    assert_eq!(wk_r2_logs.len(), 1);
+    assert_eq!(
+        log_field(&wk_r2_logs[0], "RESUME").as_deref(),
+        Some(wk_tape.to_string_lossy().as_ref())
+    );
 
     // 3. Cancelling `wk` retires its slot cleanly.
     set_task_status(&store, "lead", "wk", "cancelled");
@@ -4438,4 +4446,541 @@ fn fake_imp_stages_log_in_same_dir_tmp_and_reader_ignores_tmp() {
     assert!(log_field(&logs[0], "CWD").is_some());
     assert_eq!(log_field(&logs[0], "RESUME").as_deref(), Some(tape.to_string_lossy().as_ref()));
     assert_eq!(list_tmps(), tmps_before);
+}
+
+#[test]
+fn model_by_tag_priority_tiers_beat_alphabetical_order() {
+    use impromptu_swarm::{ModelTagTier, TAG_MODEL_ROUTE_REWORK};
+
+    assert!(ModelTagTier::Rework < ModelTagTier::Critical);
+    assert!(ModelTagTier::Critical < ModelTagTier::Large);
+    assert!(ModelTagTier::Large < ModelTagTier::Custom);
+    assert!(ModelTagTier::Custom < ModelTagTier::Medium);
+    assert!(ModelTagTier::Medium < ModelTagTier::Small);
+    assert!(ModelTagTier::Small < ModelTagTier::ExtraSmall);
+    assert!(ModelTagTier::ExtraSmall < ModelTagTier::Routine);
+
+    let store = open_store_with_swarm(None);
+    let tiered: BTreeMap<String, String> = [
+        (TAG_MODEL_ROUTE_REWORK, "model-rework"),
+        ("abi", "model-flagship"),
+        ("core", "model-flagship"),
+        ("security", "model-flagship"),
+        ("spec", "model-flagship"),
+        ("size:l", "model-large"),
+        ("cuda", "model-gpu"),
+        ("alpha", "model-alpha"),
+        ("rust", "model-rust"),
+        ("size:m", "model-med"),
+        ("size:s", "model-fast"),
+        ("size:xs", "model-xs"),
+        ("ui", "model-routine"),
+        ("docs", "model-routine"),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v.to_string()))
+    .collect();
+
+    let mut cfg = TaskDispatchConfig {
+        enabled: true,
+        default_worker_model: Some("model-default".into()),
+        model_by_tag: tiered.clone(),
+        ..Default::default()
+    };
+    cfg.pools.insert(
+        "reviewer".into(),
+        RolePoolConfig {
+            lifecycle: RoleLifecycle::Scoped,
+            scope: PoolScope::Task,
+            binding: PoolBinding::TaskReview,
+            model: Some("model-rev-default".into()),
+            model_by_tag: tiered.clone(),
+            ..Default::default()
+        },
+    );
+    let pools = resolve_role_pools(&cfg);
+    let worker = &pools["worker"];
+    let reviewer = &pools["reviewer"];
+
+    let cases: &[(&str, &[&str], &str)] = &[
+        ("t-docs-l-core", &["docs", "size:l", "core"], "model-flagship"),
+        ("t-docs-l", &["docs", "size:l"], "model-large"),
+        ("t-docs-sec-l-spec", &["docs", "security", "size:l", "spec"], "model-flagship"),
+        ("t-s-spec", &["size:s", "spec"], "model-flagship"),
+        ("t-sec-s-ui", &["security", "size:s", "ui"], "model-flagship"),
+        ("t-abi-docs", &["abi", "docs"], "model-flagship"),
+        ("t-m-docs", &["docs", "size:m"], "model-med"),
+        ("t-s-xs", &["size:xs", "size:s"], "model-fast"),
+        ("t-xs-ui", &["ui", "size:xs"], "model-xs"),
+        ("t-cuda-s", &["cuda", "size:s"], "model-gpu"),
+        ("t-custom-tie", &["RUST", "alpha"], "model-alpha"),
+        ("t-ui", &["ui"], "model-routine"),
+        ("t-docs", &["docs"], "model-routine"),
+        ("t-untagged", &["misc"], "model-default"),
+        ("t-rework-tag", &["rework", "size:s", "core"], "model-rework"),
+    ];
+    for (id, tags, expected) in cases {
+        put_task(&store, id, "todo", 1, tags, json!({}));
+        let node = store.node_get(id).unwrap().unwrap();
+        assert_eq!(
+            worker.resolve_model_for_node(&node, &cfg).as_deref(),
+            Some(*expected),
+            "case {id} tags={tags:?}"
+        );
+    }
+
+    // Rework escalation on `TaskClaim` vs `TaskReview` (which does not escalate on `is_rework`).
+    put_task(&store, "t-small", "in_progress", 1, &["size:s", "docs"], json!({}));
+    let small = store.node_get("t-small").unwrap().unwrap();
+    assert_eq!(worker.resolve_model_for_node_with_rework(&small, &cfg, false).as_deref(), Some("model-fast"));
+    assert_eq!(worker.resolve_model_for_node_with_rework(&small, &cfg, true).as_deref(), Some("model-rework"));
+    assert_eq!(reviewer.resolve_model_for_node_with_rework(&small, &cfg, true).as_deref(), Some("model-fast"));
+
+    // Explicit per-task pins stay above rework escalation.
+    put_task(&store, "t-pin-wl", "in_progress", 1, &["size:s", "wl:model:model-pin"], json!({}));
+    put_task(&store, "t-pin-body", "in_progress", 1, &["size:s"], json!({"model": "model-body"}));
+    put_task(
+        &store,
+        "t-pin-role",
+        "in_progress",
+        1,
+        &["size:s", "wl:model:model-pin"],
+        json!({"role_models": {"worker": "model-rm"}}),
+    );
+    assert_eq!(
+        worker.resolve_model_for_node_with_rework(&store.node_get("t-pin-wl").unwrap().unwrap(), &cfg, true).as_deref(),
+        Some("model-pin")
+    );
+    assert_eq!(
+        worker.resolve_model_for_node_with_rework(&store.node_get("t-pin-body").unwrap().unwrap(), &cfg, true).as_deref(),
+        Some("model-body")
+    );
+    assert_eq!(
+        worker.resolve_model_for_node_with_rework(&store.node_get("t-pin-role").unwrap().unwrap(), &cfg, true).as_deref(),
+        Some("model-rm")
+    );
+
+    // When `rework` is omitted, rework falls back to `size:l` without downgrading `Critical` tags.
+    let mut no_rework_map = tiered;
+    no_rework_map.remove(TAG_MODEL_ROUTE_REWORK);
+    let no_rework_cfg = TaskDispatchConfig {
+        enabled: true,
+        default_worker_model: Some("model-default".into()),
+        model_by_tag: no_rework_map,
+        ..Default::default()
+    };
+    let no_rework_worker = &resolve_role_pools(&no_rework_cfg)["worker"];
+    assert_eq!(
+        no_rework_worker.resolve_model_for_node_with_rework(&small, &no_rework_cfg, true).as_deref(),
+        Some("model-large")
+    );
+    let spec_node = store.node_get("t-s-spec").unwrap().unwrap();
+    assert_eq!(
+        no_rework_worker.resolve_model_for_node_with_rework(&spec_node, &no_rework_cfg, true).as_deref(),
+        Some("model-flagship")
+    );
+}
+
+#[tokio::test]
+async fn task_claim_rework_after_changes_verdict_escalates_model_end_to_end() {
+    use impromptu_swarm::task_dispatch::plan_dispatch_cycle;
+    use impromptu_swarm::{LockIndex, RoleRunReceipt, TAG_MODEL_ROUTE_REWORK};
+    use std::collections::HashSet;
+
+    let root = TempDir::new().unwrap();
+    let store = open_store_with_swarm(None);
+    let (spawn, _bridge, remote, _ctx) = build_mock_supervisor(store.clone(), &root, None);
+
+    let model_by_tag: BTreeMap<String, String> = [
+        (TAG_MODEL_ROUTE_REWORK, "model-flagship"),
+        ("size:l", "model-flagship"),
+        ("size:s", "model-fast"),
+        ("docs", "model-fast"),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v.to_string()))
+    .collect();
+
+    let mut cfg = TaskDispatchConfig {
+        enabled: true,
+        max_concurrent_tasks: 4,
+        worker_target_scheme: "mock".into(),
+        default_worker_model: Some("model-default".into()),
+        dev_workspace: None,
+        ..Default::default()
+    };
+    cfg.pools.insert(
+        "worker".into(),
+        RolePoolConfig {
+            lifecycle: RoleLifecycle::Scoped,
+            scope: PoolScope::Task,
+            binding: PoolBinding::TaskClaim,
+            target_scheme: Some("mock".into()),
+            model: Some("model-default".into()),
+            model_by_tag,
+            ..Default::default()
+        },
+    );
+
+    put_task(&store, "t-r2", "todo", 1, &["size:s", "docs"], json!({"file_scopes": ["a.rs"]}));
+    let dispatcher = TaskDispatcher::new(store.clone(), spawn.handle(), cfg.clone()).unwrap();
+
+    // R1 dispatches the routine `size:s` task on `model-fast`.
+    let r1 = dispatcher.run_once().await.unwrap();
+    assert_eq!(r1.dispatched.len(), 1, "{r1:?}");
+    let r1_spawned = remote.take();
+    assert_eq!(r1_spawned.len(), 1);
+    assert_eq!(r1_spawned[0].model.as_deref(), Some("model-fast"));
+    let w_id = r1.dispatched[0].worker_id.clone();
+
+    // Worker hands off to `in_review` and exits cleanly.
+    set_task_status(&store, &w_id, "t-r2", "in_review");
+    stop_mock(&spawn, &w_id).await;
+    let mid = dispatcher.run_once().await.unwrap();
+    assert!(mid.dispatched.is_empty(), "{mid:?}");
+
+    // Standing/human reviewer records `verdict=changes` (adds `requests_changes` edge and flips
+    // back to `in_progress`, with no ephemeral reviewer slot in the ledger).
+    task_review(
+        &store,
+        &Caller::new("agent:reviewer-1"),
+        TaskReviewReq {
+            task_id: "t-r2".into(),
+            verdict: ReviewVerdict::Changes,
+            comment: Some("Handle boundary case".into()),
+            store: None,
+            defect_class: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(task_status(&store, "t-r2"), "in_progress");
+
+    // R2 rework dispatch automatically escalates to `model-flagship`.
+    let r2 = dispatcher.run_once().await.unwrap();
+    assert_eq!(r2.dispatched.len(), 1, "{r2:?}");
+    let r2_spawned = remote.take();
+    assert_eq!(r2_spawned.len(), 1);
+    assert_eq!(r2_spawned[0].model.as_deref(), Some("model-flagship"));
+
+    // Ledger-only `RunOutcome::ChangesRequested` (even without a live edge) also escalates,
+    // while a fresh `size:s` task remains on `model-fast`.
+    put_task(&store, "t-ledger", "todo", 1, &["size:s"], json!({"file_scopes": ["b.rs"]}));
+    put_task(&store, "t-fresh", "todo", 1, &["size:s"], json!({"file_scopes": ["c.rs"]}));
+    let nodes = vec![
+        store.node_get("t-ledger").unwrap().unwrap(),
+        store.node_get("t-fresh").unwrap().unwrap(),
+    ];
+    let mut ledger = DispatchLedger::default();
+    let mut rec = TaskDispatchRecord::default();
+    rec.runs.push(RoleRunReceipt {
+        role: "reviewer".into(),
+        scope_kind: PoolScope::Task,
+        scope_id: "t-ledger".into(),
+        scope_title: None,
+        thread_id: None,
+        seat: 1,
+        principal: "reviewer-t-ledger".into(),
+        round: 1,
+        attempt: 1,
+        resumed: false,
+        resumed_from: None,
+        session_id: None,
+        tape_path: None,
+        trace_id: "tr-1".into(),
+        model: None,
+        started_at_ms: 100,
+        finished_at_ms: Some(200),
+        outcome: RunOutcome::ChangesRequested,
+        summary: None,
+    });
+    ledger.tasks.insert("t-ledger".into(), rec);
+    let plan = plan_dispatch_cycle(
+        1_000,
+        &cfg,
+        &nodes,
+        &LockIndex::default(),
+        &[],
+        &HashSet::new(),
+        &ledger,
+    );
+    let by_id: BTreeMap<_, _> =
+        plan.dispatches.into_iter().map(|d| (d.task_id, d.model)).collect();
+    assert_eq!(by_id.get("t-ledger").and_then(Option::as_deref), Some("model-flagship"));
+    assert_eq!(by_id.get("t-fresh").and_then(Option::as_deref), Some("model-fast"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn scoped_worker_resume_first_and_corrupt_or_missing_workspace_fallback() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = TempDir::new().unwrap();
+    let src_dir = root.path().join("src_repo");
+    fs::create_dir_all(&src_dir).unwrap();
+    let (fake_imp, log_dir) = write_fake_imp(root.path());
+    let cfg_path = root.path().join("swarm.toml");
+    fs::write(
+        &cfg_path,
+        format!(
+            r#"
+[swarm.task_dispatch]
+enabled = true
+worker_target_scheme = "proc"
+max_consecutive_failures = 3
+auto_promote_approved = false
+escalation_target = "role:lead"
+
+[swarm.pools.worker]
+lifecycle = "scoped"
+binding = "task_claim"
+max_concurrent = 4
+max_consecutive_failures = 3
+workspace_mode = "isolated"
+
+[swarm.pools.worker.workspace]
+backend = "tempdir"
+source_cwd = "{src}"
+fork = false
+"#,
+            src = src_dir.display(),
+        ),
+    )
+    .unwrap();
+
+    let store = open_store_with_swarm(Some(&cfg_path));
+    let (spawn, _bridge, _ctx) =
+        build_proc_supervisor(store.clone(), &root, fake_imp, Some(cfg_path.clone()), true);
+    let cfg = TaskDispatchConfig::from_config_path(Some(&cfg_path)).unwrap();
+    let dispatcher = TaskDispatcher::new(store.clone(), spawn.handle(), cfg).unwrap();
+
+    let set_turn_err = |principal: &str, msg: &str| {
+        let aid = format!("agent:{principal}");
+        let cur = store.node_get(&aid).unwrap().expect("actor exists");
+        let mut body = cur.body;
+        if !body.get("meta").is_some_and(serde_json::Value::is_object) {
+            body["meta"] = json!({});
+        }
+        body["meta"]["last_turn_error"] = json!({ "error": msg, "status": "error" });
+        store
+            .node_put(
+                &Caller::new(principal),
+                NodePutReq {
+                    id: Some(aid),
+                    tags: cur.tags,
+                    body,
+                    expected_version: Some(cur.version),
+                },
+            )
+            .unwrap();
+    };
+    let patch_task = |id: &str, status: &str, extra: serde_json::Value| {
+        let cur = store.node_get(id).unwrap().expect("task exists");
+        let mut tags: Vec<String> =
+            cur.tags.into_iter().filter(|t| !t.starts_with("status:")).collect();
+        tags.push(format!("status:{status}"));
+        let mut body = cur.body;
+        body["status"] = json!(status);
+        body["required_approvals"] = json!(0);
+        if let (Some(dst), Some(src)) = (body.as_object_mut(), extra.as_object()) {
+            for (k, v) in src {
+                dst.insert(k.clone(), v.clone());
+            }
+        }
+        store
+            .node_put(
+                &Caller::new("human:owner"),
+                NodePutReq {
+                    id: Some(id.into()),
+                    tags,
+                    body,
+                    expected_version: Some(cur.version),
+                },
+            )
+            .unwrap();
+    };
+
+    // (a) Step-cap exit resumes same principal + tape + workspace (clearing stale last_turn_error);
+    // (b) a subsequent bare unclean crash (rc=1, no turn error) on the resumed run falls back to
+    //     fresh `-a3` without looping.
+    put_task(&store, "step1", "todo", 1, &[], json!({ "file_scopes": ["src/step1.rs"] }));
+    let s1 = dispatcher.run_once().await.unwrap();
+    assert_eq!(s1.dispatched[0].worker_id, "worker-step1");
+    assert!(!s1.dispatched[0].resumed);
+    wait_until_stopped(&spawn, "worker-step1").await;
+    let step1_tape = wait_for_tape(root.path(), "worker-step1").await;
+    let step1_ws = dispatcher.load_ledger().unwrap().tasks["step1"]
+        .last_workspace_path
+        .clone()
+        .expect("isolated ws");
+    set_turn_err(
+        "worker-step1",
+        "[turn step cap reached: step 101 exceeds max_steps_per_turn 100]",
+    );
+    fs::write(log_dir.join("rc-worker-step1"), "1").unwrap();
+
+    let s2 = dispatcher.run_once().await.unwrap();
+    assert_eq!(s2.failed, vec!["step1"]);
+    assert_eq!(s2.dispatched[0].worker_id, "worker-step1");
+    assert!(s2.dispatched[0].resumed, "step-cap retry must resume: {s2:?}");
+    wait_until_stopped(&spawn, "worker-step1").await;
+    let r2_logs = read_invocation_logs(&log_dir, "worker-step1-r2-");
+    assert_eq!(r2_logs.len(), 1);
+    assert_eq!(
+        log_field(&r2_logs[0], "RESUME").as_deref(),
+        Some(step1_tape.to_string_lossy().as_ref())
+    );
+    assert!(r2_logs[0].contains("exited before review handoff"), "{}", r2_logs[0]);
+    assert_eq!(
+        dispatcher.load_ledger().unwrap().tasks["step1"].last_workspace_path.as_deref(),
+        Some(step1_ws.as_str())
+    );
+
+    // Round 2 was resumed and crashed with rc=1 (stale step-cap error was cleared pre-spawn) ->
+    // round 3 must fall back to fresh `worker-step1-a3` with NO `--resume`.
+    let s3 = dispatcher.run_once().await.unwrap();
+    assert_eq!(s3.failed, vec!["step1"]);
+    assert_eq!(s3.dispatched[0].worker_id, "worker-step1-a3");
+    assert!(!s3.dispatched[0].resumed, "resumed-run crash must fall back fresh: {s3:?}");
+    wait_until_stopped(&spawn, "worker-step1-a3").await;
+    let r3_logs = read_invocation_logs(&log_dir, "worker-step1-a3-");
+    assert_eq!(log_field(&r3_logs[0], "RESUME").as_deref(), Some(""));
+    set_task_status(&store, "lead", "step1", "cancelled");
+
+    // (c) HandedOff with trailing step-cap -> approved (retired while approved) -> peeled back to
+    //     in_progress with needs_redispatch=true re-arms and resumes same principal + tape.
+    put_task(&store, "peel1", "todo", 1, &[], json!({ "file_scopes": ["src/peel1.rs"] }));
+    let p1 = dispatcher.run_once().await.unwrap();
+    assert_eq!(p1.dispatched[0].worker_id, "worker-peel1");
+    wait_until_stopped(&spawn, "worker-peel1").await;
+    let peel1_tape = wait_for_tape(root.path(), "worker-peel1").await;
+    set_turn_err(
+        "worker-peel1",
+        "[turn step cap reached: step 101 exceeds max_steps_per_turn 100]",
+    );
+    patch_task("peel1", "in_review", json!({}));
+    let _ = dispatcher.run_once().await.unwrap();
+    assert!(dispatcher.load_ledger().unwrap().tasks["peel1"].role_slots["worker#1"].resumable);
+    patch_task("peel1", "approved", json!({}));
+    let _ = dispatcher.run_once().await.unwrap();
+    let app_slot = dispatcher.load_ledger().unwrap().tasks["peel1"].role_slots["worker#1"].clone();
+    assert!(app_slot.retired && !app_slot.resumable);
+    patch_task(
+        "peel1",
+        "in_progress",
+        json!({ "needs_redispatch": true, "last_submit_error": "merge conflict" }),
+    );
+    let p2 = dispatcher.run_once().await.unwrap();
+    assert_eq!(p2.dispatched.len(), 1, "{p2:?}");
+    assert_eq!(p2.dispatched[0].worker_id, "worker-peel1");
+    assert!(p2.dispatched[0].resumed, "approved peel must resume: {p2:?}");
+    wait_until_stopped(&spawn, "worker-peel1").await;
+    let p2_logs = read_invocation_logs(&log_dir, "worker-peel1-r2-");
+    assert_eq!(
+        log_field(&p2_logs[0], "RESUME").as_deref(),
+        Some(peel1_tape.to_string_lossy().as_ref())
+    );
+    set_task_status(&store, "lead", "peel1", "cancelled");
+
+    // (d) blocked -> unblocked to todo re-arms and resumes same principal + tape.
+    put_task(&store, "blk1", "todo", 1, &[], json!({ "file_scopes": ["src/blk1.rs"] }));
+    let b1 = dispatcher.run_once().await.unwrap();
+    assert_eq!(b1.dispatched[0].worker_id, "worker-blk1");
+    wait_until_stopped(&spawn, "worker-blk1").await;
+    let blk1_tape = wait_for_tape(root.path(), "worker-blk1").await;
+    patch_task("blk1", "blocked", json!({}));
+    let _ = dispatcher.run_once().await.unwrap();
+    assert!(dispatcher.load_ledger().unwrap().tasks["blk1"].role_slots["worker#1"].retired);
+    patch_task("blk1", "todo", json!({}));
+    let b2 = dispatcher.run_once().await.unwrap();
+    assert_eq!(b2.dispatched[0].worker_id, "worker-blk1");
+    assert!(b2.dispatched[0].resumed, "unblocked task must resume: {b2:?}");
+    wait_until_stopped(&spawn, "worker-blk1").await;
+    let b2_logs = read_invocation_logs(&log_dir, "worker-blk1-r2-");
+    assert_eq!(
+        log_field(&b2_logs[0], "RESUME").as_deref(),
+        Some(blk1_tape.to_string_lossy().as_ref())
+    );
+    set_task_status(&store, "lead", "blk1", "cancelled");
+
+    // (e) Corrupt tape and unreadable tape fall back cleanly to fresh `-a2` without looping.
+    put_task(&store, "bad1", "todo", 1, &[], json!({ "file_scopes": ["src/bad1.rs"] }));
+    let _ = dispatcher.run_once().await.unwrap();
+    wait_until_stopped(&spawn, "worker-bad1").await;
+    let bad1_tape = wait_for_tape(root.path(), "worker-bad1").await;
+    fs::write(&bad1_tape, "{corrupt jsonl\n").unwrap();
+    let bad2 = dispatcher.run_once().await.unwrap();
+    assert_eq!(bad2.dispatched[0].worker_id, "worker-bad1-a2");
+    assert!(!bad2.dispatched[0].resumed, "corrupt tape must fall back fresh: {bad2:?}");
+    wait_until_stopped(&spawn, "worker-bad1-a2").await;
+    assert_eq!(
+        log_field(&read_invocation_logs(&log_dir, "worker-bad1-a2-")[0], "RESUME").as_deref(),
+        Some("")
+    );
+    set_task_status(&store, "lead", "bad1", "cancelled");
+
+    put_task(&store, "unr1", "todo", 1, &[], json!({ "file_scopes": ["src/unr1.rs"] }));
+    let _ = dispatcher.run_once().await.unwrap();
+    wait_until_stopped(&spawn, "worker-unr1").await;
+    let unr1_tape = wait_for_tape(root.path(), "worker-unr1").await;
+    fs::set_permissions(&unr1_tape, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::File::open(&unr1_tape).is_err() {
+        let unr2 = dispatcher.run_once().await.unwrap();
+        assert_eq!(unr2.dispatched[0].worker_id, "worker-unr1-a2");
+        assert!(!unr2.dispatched[0].resumed, "unreadable tape must fall back fresh: {unr2:?}");
+        wait_until_stopped(&spawn, "worker-unr1-a2").await;
+    }
+    fs::set_permissions(&unr1_tape, fs::Permissions::from_mode(0o600)).unwrap();
+    set_task_status(&store, "lead", "unr1", "cancelled");
+
+    // (f) Fatal context overflow falls back cleanly to fresh `-a2`.
+    put_task(&store, "ovf1", "todo", 1, &[], json!({ "file_scopes": ["src/ovf1.rs"] }));
+    let _ = dispatcher.run_once().await.unwrap();
+    wait_until_stopped(&spawn, "worker-ovf1").await;
+    let _ = wait_for_tape(root.path(), "worker-ovf1").await;
+    set_turn_err("worker-ovf1", "context_length_exceeded: prompt is too long");
+    let ovf2 = dispatcher.run_once().await.unwrap();
+    assert_eq!(ovf2.dispatched[0].worker_id, "worker-ovf1-a2");
+    assert!(!ovf2.dispatched[0].resumed, "context overflow must fall back fresh: {ovf2:?}");
+    wait_until_stopped(&spawn, "worker-ovf1-a2").await;
+    set_task_status(&store, "lead", "ovf1", "cancelled");
+
+    // (g) Deleted isolated workspace falls back cleanly to fresh `-a2` with a new workspace.
+    put_task(&store, "delws1", "todo", 1, &[], json!({ "file_scopes": ["src/delws1.rs"] }));
+    let _ = dispatcher.run_once().await.unwrap();
+    wait_until_stopped(&spawn, "worker-delws1").await;
+    let _ = wait_for_tape(root.path(), "worker-delws1").await;
+    let old_ws = PathBuf::from(
+        dispatcher.load_ledger().unwrap().tasks["delws1"]
+            .last_workspace_path
+            .clone()
+            .expect("old ws"),
+    );
+    fs::remove_dir_all(&old_ws).unwrap();
+    let d2 = dispatcher.run_once().await.unwrap();
+    assert_eq!(d2.dispatched[0].worker_id, "worker-delws1-a2");
+    assert!(!d2.dispatched[0].resumed, "deleted workspace must fall back fresh: {d2:?}");
+    wait_until_stopped(&spawn, "worker-delws1-a2").await;
+    let new_ws = PathBuf::from(
+        dispatcher.load_ledger().unwrap().tasks["delws1"]
+            .last_workspace_path
+            .clone()
+            .expect("new ws"),
+    );
+    assert_ne!(new_ws, old_ws);
+    assert!(new_ws.is_dir());
+    assert_eq!(
+        log_field(&read_invocation_logs(&log_dir, "worker-delws1-a2-")[0], "RESUME").as_deref(),
+        Some("")
+    );
+
+    // (h) Spawn rejected during supervisor shutdown rolls back without wiping resumable state or
+    //     charging an extra consecutive failure.
+    spawn.handle().config().shutdown.cancel();
+    spawn.handle().shutdown_all().await;
+    let sd = dispatcher.run_once().await.unwrap();
+    assert!(sd.dispatched.is_empty(), "{sd:?}");
+    assert_eq!(sd.deferred_pool_cap, vec!["delws1"], "{sd:?}");
+    let sd_rec = dispatcher.load_ledger().unwrap().tasks["delws1"].clone();
+    assert_eq!(sd_rec.consecutive_failures, 2, "only stale exit counts, not shutdown spawn");
+    assert!(sd_rec.role_slots["worker#1"].resumable, "shutdown must keep slot resumable");
 }

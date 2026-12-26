@@ -385,6 +385,7 @@ pub(crate) fn classify_transient_veto(err: &str) -> Option<DispatchDeferral> {
         || low.contains("model_pool_caps global limit exceeded")
         || (low.contains(HOST_PLACEMENT_NAME) && low.contains("at capacity"))
         || (low.contains("max child agents (") && low.contains(") reached"))
+        || low.contains("supervisor is shutting down")
     {
         return Some(DispatchDeferral::PoolCap);
     }

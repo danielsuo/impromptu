@@ -26,8 +26,9 @@ async fn boot_shell_html_contract_and_cached_version() {
     assert_eq!(idx2.status, 200);
     assert_ne!(html, idx2.body(), "GET / and GET /index.html must mint distinct per-request CSP nonces");
     assert!(
-        idx2.body().contains(r#"<div id="imp-root" data-imp-shell="mvp"></div>"#),
-        "GET /index.html must serve canonical Workbench shell"
+        idx2.body().contains(r#"<div id="imp-root" data-imp-shell="mvp">"#)
+            && idx2.body().contains(r#"data-imp-boot-skeleton="1""#),
+        "GET /index.html must serve canonical Workbench shell with static boot skeleton"
     );
 
     let expected_meta = format!("<meta name=\"imp-asset-manifest\" content=\"{mhash}\">");
@@ -40,7 +41,8 @@ async fn boot_shell_html_contract_and_cached_version() {
         .find(&format!("<link rel=\"stylesheet\" href=\"/assets/{mhash}/ui/bundle.css\" data-imp-ui-bundle=\"1\">"))
         .expect("missing bundled ui/bundle.css link");
     let preload_pos = html.find("<link rel=\"modulepreload\" href=\"").expect("missing modulepreload");
-    let root_pos = html.find("<div id=\"imp-root\" data-imp-shell=\"mvp\"></div>").expect("missing #imp-root");
+    let root_pos = html.find("<div id=\"imp-root\" data-imp-shell=\"mvp\">").expect("missing #imp-root");
+    assert!(html.contains("data-imp-boot-skeleton=\"1\""), "missing inline #imp-root boot skeleton");
     let plugins_pos = html
         .find("<script type=\"application/json\" id=\"imp-mvp-plugins\" nonce=\"")
         .expect("missing inline #imp-mvp-plugins");

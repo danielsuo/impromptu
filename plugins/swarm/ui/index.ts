@@ -18,7 +18,7 @@ import type { SwarmAgentsMountOptions } from './agents.js';
 import type { SwarmAgentsPetMountOptions } from './agents_pet.js';
 import type { SwarmAuxRenderContext, SwarmChatAuxSource } from './swarm_aux.js';
 import { acquireActivityPreviewStore } from './activity_preview.js';
-import { type AnyUiState, acquireSwarmBus, collectGraphEdges, queryNodes } from './bus.js';
+import { type AnyUiState, acquireSwarmBus, collectGraphEdges, queryActors, queryNodes } from './bus.js';
 import { SWARM_SEND_CMD_META, attachSwarmLiveStream, bindBusLocalReady, parseSwarmSendArgs, resolveBranchReturn } from './bus.js';
 import { bindEmbeddedReactionDelta } from './history_cache.js';
 import type { ChannelsApiClient } from './channel_crud.js';
@@ -668,7 +668,7 @@ export function registerWidgets(registry: WidgetRegistry, host?: SwarmPluginWidg
         srcSig.value = entry;
         signal.addEventListener('abort', () => { if (srcSig.peek() === entry) srcSig.value = null; }, { once: true });
       }
-      const sendActorsQuery = queryNodes(state, undefined, signal, ['actor', 'agent']);
+      const sendActorsQuery = queryActors(state, signal);
       const sendSpec: CommandSpec = {
         ...SWARM_SEND_CMD_META,
         run: async (args, cmdCtx) => {

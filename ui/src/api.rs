@@ -892,7 +892,7 @@ fn commit_ops_shell_registry_touch(ops: &[CommitOp]) -> ShellRegistryTouch {
             CommitOp::TablePut { table, .. }
             | CommitOp::TablePatch { table, .. }
             | CommitOp::TableDelete { table, .. } => {
-                if matches!(table.as_str(), "plugins" | "config" | "models") {
+                if matches!(table.as_str(), "plugins" | "config" | "model_providers") {
                     return ShellRegistryTouch::Catalog;
                 }
             }
@@ -2152,6 +2152,7 @@ fn parse_usage_query_params(
 
 async fn run_usage_query_route(
     state: AppState,
+    req: (&Method, &HeaderMap, Option<&crate::auth::AuthContext>),
     q: HashMap<String, String>,
     include_series: bool,
 ) -> Result<Response, ApiErr> {
@@ -2161,6 +2162,33 @@ async fn run_usage_query_route(
         .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
     let sid = extract_store_id_param(&q, None)?;
     let target = resolve_target_store(&state, sid.as_deref())?;
+    let stamp = if include_series {
+        let win_s = params.win.as_str();
+        let since_s = params.since_override.map(|v| v.to_string()).unwrap_or_default();
+        let until_s = params.until_override.map(|v| v.to_string()).unwrap_or_default();
+        let qparams = [
+            ("ep", "usage_series"),
+            ("slots_only", if params.slots_only { "1" } else { "0" }),
+            ("win", win_s),
+            ("endpoint", params.endpoint.as_deref().unwrap_or("")),
+            ("bucket", params.bucket.as_deref().unwrap_or("")),
+            ("agent", params.agent.as_deref().unwrap_or("")),
+            ("model", params.model.as_deref().unwrap_or("")),
+            ("slot", params.slot.as_deref().unwrap_or("")),
+            ("q", params.query.as_deref().unwrap_or("")),
+            ("group_by", params.group_by.map(|g| g.as_str()).unwrap_or("")),
+            ("focus", params.focus.as_deref().unwrap_or("")),
+            ("rank_by", params.rank_by.as_deref().unwrap_or("")),
+            ("since", since_s.as_str()),
+            ("until", until_s.as_str()),
+        ];
+        match crate::rev_table::precheck_quota_summary(&state, &target, req, &qparams, force).await? {
+            Ok(s) => Some(s),
+            Err(not_mod) => return Ok(not_mod),
+        }
+    } else {
+        None
+    };
     let cfg = state.cfg.clone();
     let bytes = blocking(move || -> Result<Bytes, ApiErr> {
         if force {
@@ -2171,6 +2199,11 @@ async fn run_usage_query_route(
         Ok(collect_usage_query_bytes_swr(&cfg, &target, &params, now_epoch_ms())?)
     })
     .await?;
+    if let Some(stamp) = stamp {
+        return Ok(crate::server::build_private_weak_etag_response(
+            req.0, req.1, stamp.etag, bytes, None,
+        ));
+    }
     Ok(axum::response::IntoResponse::into_response((
         StatusCode::OK,
         [
@@ -2183,16 +2216,22 @@ async fn run_usage_query_route(
 
 async fn handle_get_usage_summary(
     State(state): State<AppState>,
+    method: Method,
+    headers: HeaderMap,
+    auth: Option<axum::extract::Extension<crate::auth::AuthContext>>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Result<Response, ApiErr> {
-    run_usage_query_route(state, q, false).await
+    run_usage_query_route(state, (&method, &headers, auth.as_ref().map(|e| &e.0)), q, false).await
 }
 
 async fn handle_get_usage_series(
     State(state): State<AppState>,
+    method: Method,
+    headers: HeaderMap,
+    auth: Option<axum::extract::Extension<crate::auth::AuthContext>>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Result<Response, ApiErr> {
-    run_usage_query_route(state, q, true).await
+    run_usage_query_route(state, (&method, &headers, auth.as_ref().map(|e| &e.0)), q, true).await
 }
 
 async fn handle_get_usage_events(

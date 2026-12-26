@@ -1046,6 +1046,7 @@ export function attachFeedThreadPrefetch(opts: {
   readonly pageSize?: number;
   readonly prefetch?: PrefetchScheduler;
   readonly now?: () => number;
+  readonly initialPointerDownTarget?: EventTarget | null;
 }): SwarmPrefetchBinding {
   const { doc, wrap, feed, ctx, bus, history, inChatSig, activeThreadSig, activeChannelSig } = opts;
   const sig = ctx.signal;
@@ -1107,6 +1108,11 @@ export function attachFeedThreadPrefetch(opts: {
     makeTask,
     signal: sig,
   });
+  if (opts.initialPointerDownTarget) {
+    const k = resolveThreadPrefetchTarget(opts.initialPointerDownTarget, 'pointer', untrack(opts.getSnapshot).graph.messagesById);
+    const t = k ? makeTask(k) : null;
+    if (t) pf.intent(t, 'pointerdown');
+  }
   feed.addEventListener('imp-select', (ev) => {
     const raw = (ev as CustomEvent<{ readonly keys?: readonly string[] }>).detail?.keys?.[0]?.trim() ?? '';
     const msgs = untrack(opts.getSnapshot).graph.messagesById;

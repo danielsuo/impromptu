@@ -1568,16 +1568,19 @@ fn load_effective_merge_state(
             .filter(|n| !n.deleted)
         {
             if let Ok(mut alt_st) = serde_json::from_value::<MergeTrainState>(alt.body) {
+                let max_seq = alt_st.next_batch_seq.max(st.next_batch_seq);
                 if ver == 0
                     || alt.updated_at >= primary_updated_at
                     || alt_st.next_batch_seq > st.next_batch_seq
                 {
                     alt_st.merge_control_from(&st);
                     alt_st.control_seq = alt_st.control_seq.max(st.control_seq);
+                    alt_st.next_batch_seq = max_seq;
                     st = alt_st;
                 } else {
                     st.merge_control_from(&alt_st);
                     st.control_seq = st.control_seq.max(alt_st.control_seq);
+                    st.next_batch_seq = max_seq;
                 }
             }
         }
@@ -1612,16 +1615,25 @@ fn load_effective_promote_state(
             .filter(|n| !n.deleted)
         {
             if let Ok(mut alt_st) = serde_json::from_value::<PromoteTrainState>(alt.body) {
+                let max_seq = alt_st.next_batch_seq.max(st.next_batch_seq);
+                let max_bin_at = alt_st
+                    .last_binary_promoted_at_ms
+                    .max(st.last_binary_promoted_at_ms);
                 if ver == 0
                     || alt.updated_at >= primary_updated_at
                     || alt_st.last_promoted_rev > st.last_promoted_rev
+                    || alt_st.next_batch_seq > st.next_batch_seq
                 {
                     alt_st.merge_control_from(&st);
                     alt_st.control_seq = alt_st.control_seq.max(st.control_seq);
+                    alt_st.next_batch_seq = max_seq;
+                    alt_st.last_binary_promoted_at_ms = max_bin_at;
                     st = alt_st;
                 } else {
                     st.merge_control_from(&alt_st);
                     st.control_seq = st.control_seq.max(alt_st.control_seq);
+                    st.next_batch_seq = max_seq;
+                    st.last_binary_promoted_at_ms = max_bin_at;
                 }
             }
         }

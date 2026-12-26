@@ -2,7 +2,10 @@ use async_trait::async_trait;
 pub use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use std::fmt;
+use std::future::Future;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -89,7 +92,164 @@ pub enum StreamChunk {
     Text(String),
 }
 
+impl StreamChunk {
+    /// Returns `true` when the chunk carries zero bytes of thought or text.
+    pub fn is_empty(&self) -> bool {
+        match self {
+            Self::Thought(s) | Self::Text(s) => s.is_empty(),
+        }
+    }
+}
+
 pub type ChunkSink<'a> = &'a mut (dyn FnMut(StreamChunk) + Send);
+
+/// Bounded total and idle-chunk response deadlines for a single streaming model call.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StreamDeadline {
+    /// Total wall-clock ceiling for the response (`None` disables).
+    pub total: Option<Duration>,
+    /// Maximum silence between non-empty streamed chunks (`None` disables).
+    pub idle: Option<Duration>,
+}
+
+impl StreamDeadline {
+    /// Builds a [`StreamDeadline`] from second-granularity settings (`0` disables each bound).
+    pub const fn from_secs(total_secs: u64, idle_secs: u64) -> Self {
+        Self {
+            total: if total_secs == 0 { None } else { Some(Duration::from_secs(total_secs)) },
+            idle: if idle_secs == 0 { None } else { Some(Duration::from_secs(idle_secs)) },
+        }
+    }
+}
+
+/// Shared progress signal bumped whenever a non-empty [`StreamChunk`] arrives.
+#[derive(Debug, Default)]
+pub struct StreamActivity {
+    notify: tokio::sync::Notify,
+}
+
+impl StreamActivity {
+    /// Records forward progress on the active stream, resetting the idle-chunk deadline.
+    pub fn touch(&self) {
+        self.notify.notify_one();
+    }
+}
+
+const STREAM_TOTAL_TIMEOUT_PREFIX: &str = "model response deadline exceeded after ";
+const STREAM_IDLE_TIMEOUT_PREFIX: &str = "model stream idle timeout after ";
+
+/// Timeout reason returned by [`run_with_stream_deadline`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamDeadlineError {
+    Total(Duration),
+    Idle(Duration),
+}
+
+impl StreamDeadlineError {
+    /// Returns `true` when `msg` contains a formatted [`StreamDeadlineError`] reason.
+    pub fn is_timeout_message(msg: &str) -> bool {
+        msg.contains(STREAM_TOTAL_TIMEOUT_PREFIX) || msg.contains(STREAM_IDLE_TIMEOUT_PREFIX)
+    }
+
+    /// Formats a retryable `[model_error status=408 error_kind=timeout retryable=true]` message.
+    pub fn format_structured(self) -> String {
+        format!("{} {self}", Self::structured_prefix())
+    }
+
+    /// Returns the `[model_error ...]` prefix recognized as retryable by `StructuredModelError`.
+    pub fn structured_prefix() -> String {
+        crate::policy::StructuredModelError {
+            status: Some(408),
+            retry_after_ms: None,
+            error_kind: Some("timeout".into()),
+            retryable: true,
+        }
+        .format_prefix()
+    }
+}
+
+fn format_deadline_duration(d: Duration) -> String {
+    if d.subsec_millis() == 0 && d.as_secs() > 0 {
+        format!("{}s", d.as_secs())
+    } else {
+        format!("{}ms", d.as_millis())
+    }
+}
+
+impl fmt::Display for StreamDeadlineError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::Total(d) => {
+                write!(f, "{STREAM_TOTAL_TIMEOUT_PREFIX}{}", format_deadline_duration(d))
+            }
+            Self::Idle(d) => write!(
+                f,
+                "{STREAM_IDLE_TIMEOUT_PREFIX}{} with no non-empty chunks",
+                format_deadline_duration(d)
+            ),
+        }
+    }
+}
+
+impl std::error::Error for StreamDeadlineError {}
+
+async fn wait_stream_idle(idle: Duration, activity: &StreamActivity) {
+    let Some(first_deadline) = tokio::time::Instant::now().checked_add(idle) else {
+        return std::future::pending().await;
+    };
+    let sleep = tokio::time::sleep_until(first_deadline);
+    tokio::pin!(sleep);
+    loop {
+        tokio::select! {
+            biased;
+            () = activity.notify.notified() => {
+                let Some(next) = tokio::time::Instant::now().checked_add(idle) else {
+                    return std::future::pending().await;
+                };
+                sleep.as_mut().reset(next);
+            }
+            () = &mut sleep => return,
+        }
+    }
+}
+
+/// Runs `fut` under `deadline`, resetting the idle timer whenever `activity.touch()` is called.
+///
+/// On expiry, `fut` is dropped immediately (triggering RPC drop-cancellation guards) and the
+/// corresponding [`StreamDeadlineError`] is returned.
+pub async fn run_with_stream_deadline<T, F>(
+    deadline: StreamDeadline,
+    activity: &StreamActivity,
+    fut: F,
+) -> Result<T, StreamDeadlineError>
+where
+    F: Future<Output = T>,
+{
+    let total_fut = async {
+        match deadline.total {
+            Some(d) => {
+                tokio::time::sleep(d).await;
+                d
+            }
+            None => std::future::pending().await,
+        }
+    };
+    let idle_fut = async {
+        match deadline.idle {
+            Some(d) => {
+                wait_stream_idle(d, activity).await;
+                d
+            }
+            None => std::future::pending().await,
+        }
+    };
+    tokio::select! {
+        biased;
+        out = fut => Ok(out),
+        d = total_fut => Err(StreamDeadlineError::Total(d)),
+        d = idle_fut => Err(StreamDeadlineError::Idle(d)),
+    }
+}
 
 /// Provider-neutral reasoning/thinking effort level ordered monotonically (`Low < Medium < High`)
 /// so child spawns can only narrow (`min(requested, parent_ceiling)`).

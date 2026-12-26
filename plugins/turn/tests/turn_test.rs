@@ -2486,3 +2486,187 @@ async fn turn_compaction_thrash_guard_trips_immediately_after_model_call_compact
         "2nd in-step model.call compaction must abort before invoking model a 2nd time"
     );
 }
+
+#[test]
+fn stream_deadline_defaults_and_config_overlays() {
+    use impromptu_turn::{
+        StreamChunk, StreamDeadline, StreamDeadlineError, StructuredModelError,
+        DEFAULT_MODEL_STREAM_IDLE_TIMEOUT_SECS, DEFAULT_MODEL_TIMEOUT_SECS,
+    };
+
+    assert_eq!(DEFAULT_MODEL_TIMEOUT_SECS, 300);
+    assert_eq!(DEFAULT_MODEL_STREAM_IDLE_TIMEOUT_SECS, 120);
+    let def = TurnConfig::default();
+    assert_eq!(def.model_timeout_secs, 300);
+    assert_eq!(def.model_stream_idle_timeout_secs, 120);
+    assert_eq!(
+        def.stream_deadline(),
+        StreamDeadline {
+            total: Some(Duration::from_secs(300)),
+            idle: Some(Duration::from_secs(120)),
+        }
+    );
+
+    let parsed = TurnConfig::from_plugin_value(&json!({
+        "model_timeout_secs": 180,
+        "model_stream_idle_timeout_secs": 60,
+    }))
+    .unwrap();
+    assert_eq!(parsed.stream_deadline(), StreamDeadline::from_secs(180, 60));
+
+    let disabled = parsed
+        .effective_for_config_val(Some(&json!({
+            "model_timeout_secs": 0,
+            "model_stream_idle_timeout_secs": 0,
+        })))
+        .unwrap();
+    assert_eq!(disabled.stream_deadline(), StreamDeadline { total: None, idle: None });
+
+    for err in [
+        StreamDeadlineError::Total(Duration::from_secs(300)),
+        StreamDeadlineError::Idle(Duration::from_secs(120)),
+    ] {
+        let msg = err.format_structured();
+        assert!(StreamDeadlineError::is_timeout_message(&msg), "{msg}");
+        let se = StructuredModelError::parse_from_error(&msg);
+        assert_eq!(se.status, Some(408));
+        assert_eq!(se.error_kind.as_deref(), Some("timeout"));
+        assert!(se.retryable);
+    }
+    assert!(StructuredModelError::parse_from_error("[model_error status=408] slow").retryable);
+    assert!(StreamChunk::Thought(String::new()).is_empty());
+    assert!(StreamChunk::Text(String::new()).is_empty());
+    assert!(!StreamChunk::Thought("x".into()).is_empty());
+    assert!(!StreamChunk::Text("x".into()).is_empty());
+}
+
+#[tokio::test]
+async fn run_with_stream_deadline_allows_active_progress_and_aborts_idle_or_total() {
+    use impromptu_turn::{
+        run_with_stream_deadline, StreamActivity, StreamDeadline, StreamDeadlineError,
+    };
+
+    // Active progress spanning ~150ms exceeds idle=120ms in aggregate yet stays alive under total.
+    let active = StreamActivity::default();
+    let ok = run_with_stream_deadline(
+        StreamDeadline {
+            total: Some(Duration::from_secs(2)),
+            idle: Some(Duration::from_millis(120)),
+        },
+        &active,
+        async {
+            for _ in 0..6 {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                active.touch();
+            }
+            "done"
+        },
+    )
+    .await;
+    assert_eq!(ok, Ok("done"));
+
+    // Stalled stream with zero progress aborts on idle deadline.
+    let stalled = StreamActivity::default();
+    let idle_err = run_with_stream_deadline(
+        StreamDeadline {
+            total: Some(Duration::from_secs(2)),
+            idle: Some(Duration::from_millis(40)),
+        },
+        &stalled,
+        std::future::pending::<()>(),
+    )
+    .await;
+    assert_eq!(idle_err, Err(StreamDeadlineError::Idle(Duration::from_millis(40))));
+
+    // Trickling stream that stays busy still aborts on the total deadline.
+    let trickle = StreamActivity::default();
+    let total_err = run_with_stream_deadline(
+        StreamDeadline {
+            total: Some(Duration::from_millis(80)),
+            idle: Some(Duration::from_millis(500)),
+        },
+        &trickle,
+        async {
+            loop {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+                trickle.touch();
+            }
+        },
+    )
+    .await;
+    assert_eq!(total_err, Err(StreamDeadlineError::Total(Duration::from_millis(80))));
+}
+
+#[tokio::test]
+async fn turn_loop_aborts_hung_model_with_retryable_timeout_and_retries() {
+    use impromptu_turn::TurnRetry;
+
+    struct DropFlag(Arc<AtomicBool>);
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let first_dropped = Arc::new(AtomicBool::new(false));
+    let calls_c = Arc::clone(&calls);
+    let dropped_c = Arc::clone(&first_dropped);
+    let model = Arc::new(AsyncModel(move |_msgs| {
+        let n = calls_c.fetch_add(1, Ordering::SeqCst);
+        let flag = Arc::clone(&dropped_c);
+        async move {
+            if n == 0 {
+                let _guard = DropFlag(flag);
+                std::future::pending::<Result<ModelReply, String>>().await
+            } else {
+                reply_text("recovered")
+            }
+        }
+    }));
+
+    let cfg = TurnConfig {
+        max_model_retries: 1,
+        model_timeout_secs: 1,
+        model_stream_idle_timeout_secs: 0,
+        ..Default::default()
+    };
+    let mut ctx = Context::with_model(model);
+    Turn::new(cfg.clone()).register(&mut ctx);
+    TurnRetry {
+        max_model_retries: 1,
+        retry_base_delay_ms: 0,
+        retry_max_delay_ms: 0,
+        ..Default::default()
+    }
+    .register(&mut ctx);
+
+    let seen_errors = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let seen_c = Arc::clone(&seen_errors);
+    ctx.funcs.push(Func::on("observe_err", ["model.error"], move |inp, _| {
+        let seen = Arc::clone(&seen_c);
+        async move {
+            seen.lock().unwrap().push(inp.payload().clone());
+            Ok(Output::default())
+        }
+    }));
+
+    let q = EventQueue::default();
+    q.push(ext("hello"));
+    q.push(Event::new("shutdown", json!(null)));
+    ctx.event_queue = Some(q);
+
+    let out = tokio::time::timeout(Duration::from_secs(5), run_turn_loop_with(&mut ctx, cfg))
+        .await
+        .expect("turn must not hang")
+        .expect("turn must recover on retry");
+    assert_eq!(out.as_text(), Some("recovered"));
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert!(first_dropped.load(Ordering::SeqCst), "hung attempt future must be dropped");
+
+    let errs = seen_errors.lock().unwrap();
+    assert_eq!(errs.len(), 1, "{errs:?}");
+    assert_eq!(errs[0]["status"], json!(408));
+    assert_eq!(errs[0]["error_kind"], json!("timeout"));
+    assert_eq!(errs[0]["retryable"], json!(true));
+}

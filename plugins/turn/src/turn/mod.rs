@@ -13,8 +13,9 @@ pub use context::{
     SystemPrompt, ToolParts, TrustedConfig, TurnForkHook,
 };
 pub use model::{
-    schema_for, ChunkSink, DoorClass, JsonSchema, Message, Model, ModelReply, Part,
-    ReasoningEffort, StreamChunk, TokenJob, ToolCall, ToolResult,
+    run_with_stream_deadline, schema_for, ChunkSink, DoorClass, JsonSchema, Message, Model,
+    ModelReply, Part, ReasoningEffort, StreamActivity, StreamChunk, StreamDeadline,
+    StreamDeadlineError, TokenJob, ToolCall, ToolResult,
 };
 pub use state::{StatePatch, StepDecision, TurnDirective, TurnMutation, TurnPark, TurnState};
 pub use wire::{

@@ -597,11 +597,15 @@ window.__silFlushIdle = () => {
         await sleep(500);
         assert.equal(assetHits.some((u) => u.endsWith('/settings.js') || u.endsWith('/provider_onboarding.js')), false, '0 eager settings/provider chunks before idle');
 
-        // Flush P2 idle -> co-warms settings.js + provider_onboarding.js once (and never feedback.js).
+        // Flush P2 idle -> still deferred before the >=5s post-first-content gate, then co-warms
+        // settings.js + provider_onboarding.js once (and never feedback.js).
         await evalJs(cdp, `window.__silFlushIdle()`);
+        await sleep(600);
+        assert.equal(assetHits.some((u) => u.endsWith('/settings.js') || u.endsWith('/provider_onboarding.js')), false, 'settings chunk stays deferred past +1s before >=5s idle gate');
         await waitUntil(
           async () => assetHits.some((u) => u.endsWith('/settings.js')) && assetHits.some((u) => u.endsWith('/provider_onboarding.js')),
           'idle co-warmed settings.js + provider_onboarding.js',
+          12_000,
         );
         assert.equal(assetHits.some((u) => u.endsWith('/feedback.js')), false, 'idle must not warm feedback.js');
 
@@ -751,6 +755,16 @@ window.__silFlushIdle = () => {
           () => evalJs<boolean>(cdp!, `Boolean(window.__impWorkbench?.offlineCache?.peekPage('snap:settings_aux') && window.__impWorkbench?.settingsSnapshot?.peek())`),
           'idle warmed L1 settings + aux',
         );
+        // Trigger hover/focus intent on Settings (or wait for >=5s post-boot idle warm) so chunks load.
+        await evalJs(cdp, `(() => {
+          const b = document.querySelector('#imp-wb-btn-settings, button[data-slot-id="view:settings"]');
+          if (b) b.dispatchEvent(new PointerEvent('pointerover', { bubbles: true }));
+        })()`);
+        await waitUntil(
+          () => evalJs<boolean>(cdp!, `performance.getEntriesByType('resource').some((e) => e.name.endsWith('/settings.js')) && performance.getEntriesByType('resource').some((e) => e.name.endsWith('/provider_onboarding.js'))`),
+          'settings + provider chunks warmed before switch',
+          10_000,
+        );
         await sleep(600);
         setupStarts = 0;
         const syncSwitch = await evalJs<Record<string, unknown>>(cdp, `(() => {
@@ -804,7 +818,11 @@ window.__silFlushIdle = () => {
         );
         await waitUntil(async () => apiLog.some((e) => e.url === '/api/plugins/setup' && e.status === 200), 'post-toggle setup returned 200');
 
-        // Explicit Refresh hits ?refresh=1.
+        // Explicit Refresh hits ?refresh=1 (wait for post-toggle response to clear button loading state).
+        await waitUntil(
+          () => evalJs<boolean>(cdp!, `(() => { const b = document.querySelector('[data-action="refresh-providers"]'); return Boolean(b && !b.disabled); })()`),
+          'refresh-providers enabled after post-toggle setup',
+        );
         apiLog.length = 0;
         await evalJs(cdp, `document.querySelector('[data-action="refresh-providers"]').click()`);
         await waitUntil(async () => apiLog.some((e) => e.url === '/api/plugins/setup?refresh=1' && e.status === 200), 'explicit refresh=1');

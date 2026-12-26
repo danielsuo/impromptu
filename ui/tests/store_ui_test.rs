@@ -2790,3 +2790,301 @@ async fn post_api_read_rejects_unbounded_edges_and_allows_scoped_edges_with_orde
 
     u.end().await;
 }
+
+#[tokio::test]
+async fn post_api_read_omit_body_projects_nodes_and_preserves_store_and_auth_scoping() {
+    let dir = tempfile::tempdir().unwrap();
+    let db1 = dir.path().join("primary.db");
+    let db2 = dir.path().join("secondary.db");
+    let s1 = impromptu_store::open_store_path(&db1).unwrap();
+    let s2 = impromptu_store::open_store_path(&db2).unwrap();
+
+    // Deterministic >64 KiB low-compressibility prompt to exercise the spawn_blocking path.
+    let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut big_prompt = String::with_capacity(80 * 1024);
+    while big_prompt.len() < 80 * 1024 {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        big_prompt.push_str(&format!("{state:016x}"));
+    }
+
+    let owner = impromptu_store::human_caller();
+    s1.commit_as(
+        &owner,
+        &[],
+        &[
+            impromptu_store::CommitOp::PutNode {
+                id: Some("agent:lead".into()),
+                tags: vec!["actor".into(), "agent".into(), "role:lead".into(), "standing".into()],
+                owner: "human:owner".into(),
+                body: json!({
+                    "spec": {
+                        "role": "lead",
+                        "model": "model-alpha",
+                        "keep_alive": true,
+                        "cwd": "/work/repo",
+                        "target": "local://lead",
+                        "display_name": "Lead",
+                        "description": "Primary coordinator",
+                        "prompt": big_prompt,
+                        "system_prompt": "sys-instructions",
+                        "skills": ["skill-a"],
+                        "tools": ["tool-a"],
+                        "env": { "MODE": "test" },
+                        "allowed_peers": ["worker1"],
+                        "meta": { "extra": "blob" }
+                    },
+                    "meta": { "status": "idle", "model": "model-alpha" }
+                }),
+            },
+            impromptu_store::CommitOp::PutNode {
+                id: Some("task-1".into()),
+                tags: vec!["task".into(), "omit_body".into()],
+                owner: "human:owner".into(),
+                body: json!({
+                    "title": "Trim wire",
+                    "status": "in_progress",
+                    "description": "Long task description",
+                    "acceptance": ["AC1"],
+                    "file_scopes": ["ui/src/server.rs"]
+                }),
+            },
+        ],
+    )
+    .unwrap();
+    s2.commit_as(
+        &owner,
+        &[],
+        &[impromptu_store::CommitOp::PutNode {
+            id: Some("agent:sec".into()),
+            tags: vec!["actor".into(), "agent".into(), "role:worker".into()],
+            owner: "human:owner".into(),
+            body: json!({
+                "spec": {
+                    "role": "worker",
+                    "model": "model-beta",
+                    "prompt": "secondary-secret-prompt",
+                    "description": "Secondary worker"
+                },
+                "meta": { "status": "working" }
+            }),
+        }],
+    )
+    .unwrap();
+
+    let uid1 = s1.sync_meta().unwrap().store_uid;
+    let uid2 = s2.sync_meta().unwrap().store_uid;
+    assert_ne!(uid1, uid2);
+
+    let mut cfg = ServerConfig::new(&db1)
+        .with_store("secondary", &db2)
+        .with_auth_token("tok-wire-diet-test");
+    cfg.port = 0;
+    cfg.poll_ms = 15;
+    let srv = start_server(cfg).await.unwrap();
+    let u = Ui::from_parts(dir, db1, s1, srv);
+    let auth = ("Authorization", "Bearer tok-wire-diet-test");
+
+    let proj_req = json!({
+        "Nodes": {
+            "any_tags": ["actor", "agent"],
+            "limit": 201,
+            "omit_body": [
+                "spec.allowed_peers", "spec.description", "spec.env", "spec.meta",
+                "spec.prompt", "spec.skills", "spec.system_prompt", "spec.tools"
+            ]
+        }
+    })
+    .to_string();
+    let full_req = json!({
+        "Nodes": { "any_tags": ["actor", "agent"], "limit": 201 }
+    })
+    .to_string();
+
+    // Unauthenticated calls (even with malformed omit_body) fail closed at auth_middleware (401).
+    let unauth = raw_http(u.addr, "POST", "/api/read", &[], Some(&proj_req)).await;
+    assert_eq!(unauth.status, 401);
+    let unauth_bad = raw_http(
+        u.addr,
+        "POST",
+        "/api/read",
+        &[],
+        Some(r#"{"Nodes":{"omit_body":"bad"}}"#),
+    )
+    .await;
+    assert_eq!(unauth_bad.status, 401);
+
+    // Single projected Nodes read strips heavy spec fields, keeps scalars & sync-meta headers.
+    let res = raw_http(u.addr, "POST", "/api/read", &[auth], Some(&proj_req)).await;
+    assert_eq!(res.status, 200, "body: {}", res.body());
+    let hdrs = res.headers.to_ascii_lowercase();
+    assert!(hdrs.contains(&format!("x-imp-store-uid: {}", uid1.to_ascii_lowercase())), "{hdrs}");
+    assert!(hdrs.contains("x-imp-store-seq:"), "{hdrs}");
+    let body: Value = serde_json::from_str(res.body()).unwrap();
+    let spec = body["Nodes"][0]["body"]["spec"].as_object().expect("spec object");
+    for omitted in [
+        "allowed_peers",
+        "description",
+        "env",
+        "meta",
+        "prompt",
+        "skills",
+        "system_prompt",
+        "tools",
+    ] {
+        assert!(!spec.contains_key(omitted), "expected spec.{omitted} omitted");
+    }
+    assert_eq!(spec["role"], "lead");
+    assert_eq!(spec["model"], "model-alpha");
+    assert_eq!(spec["keep_alive"], true);
+    assert_eq!(spec["cwd"], "/work/repo");
+    assert_eq!(spec["target"], "local://lead");
+    assert_eq!(spec["display_name"], "Lead");
+    assert_eq!(body["Nodes"][0]["body"]["meta"]["status"], "idle");
+
+    // Gzip wire shrinks dramatically because projection runs before gzip compression.
+    let full_gz = raw_http(
+        u.addr,
+        "POST",
+        "/api/read",
+        &[auth, ("Accept-Encoding", "gzip")],
+        Some(&full_req),
+    )
+    .await;
+    let proj_gz = raw_http(
+        u.addr,
+        "POST",
+        "/api/read",
+        &[auth, ("Accept-Encoding", "gzip")],
+        Some(&proj_req),
+    )
+    .await;
+    assert_eq!(full_gz.status, 200);
+    assert_eq!(proj_gz.status, 200);
+    assert!(full_gz.bytes.len() > 30_000, "expected large full gz, got {}", full_gz.bytes.len());
+    assert!(proj_gz.bytes.len() < 2_000, "expected small projected wire, got {}", proj_gz.bytes.len());
+
+    // Mixed Snapshot projects strictly per slot and leaves unprojected Nodes / Node untouched.
+    let snap_req = json!({
+        "Snapshot": {
+            "reads": [
+                { "Nodes": { "tags": ["task"], "omit_body": ["acceptance", "description", "file_scopes"] } },
+                { "Nodes": { "tags": ["task"] } },
+                { "Node": { "id": "agent:lead" } },
+                { "Nodes": { "any_tags": ["actor", "agent"], "omit_body": ["spec"] } }
+            ]
+        }
+    })
+    .to_string();
+    let snap_res = raw_http(u.addr, "POST", "/api/read", &[auth], Some(&snap_req)).await;
+    assert_eq!(snap_res.status, 200, "body: {}", snap_res.body());
+    let snap: Value = serde_json::from_str(snap_res.body()).unwrap();
+    let results = snap["Snapshot"]["results"].as_array().unwrap();
+    let t_slim = results[0]["Nodes"][0]["body"].as_object().unwrap();
+    assert_eq!(t_slim["title"], "Trim wire");
+    assert!(!t_slim.contains_key("description"));
+    assert!(!t_slim.contains_key("acceptance"));
+    assert!(!t_slim.contains_key("file_scopes"));
+    assert_eq!(results[1]["Nodes"][0]["body"]["description"], "Long task description");
+    assert_eq!(results[2]["Node"]["body"]["spec"]["prompt"].as_str().map(str::len), Some(big_prompt.len()));
+    assert!(!results[3]["Nodes"][0]["body"].as_object().unwrap().contains_key("spec"));
+
+    // GET /api/agents/{id} still returns the full spec for lazy edit hydration.
+    let ag_res = raw_http(u.addr, "GET", "/api/agents/lead", &[auth], None).await;
+    assert_eq!(ag_res.status, 200, "body: {}", ag_res.body());
+    let ag: Value = serde_json::from_str(ag_res.body()).unwrap();
+    assert_eq!(ag["agent"]["spec"]["description"], "Primary coordinator");
+    assert_eq!(ag["agent"]["spec"]["prompt"].as_str().map(str::len), Some(big_prompt.len()));
+
+    // Multi-store scoping preserved via both query param and request-body store_id.
+    let sec_q = raw_http(
+        u.addr,
+        "POST",
+        "/api/read?store_id=secondary",
+        &[auth],
+        Some(&proj_req),
+    )
+    .await;
+    assert_eq!(sec_q.status, 200, "body: {}", sec_q.body());
+    assert!(sec_q.headers.to_ascii_lowercase().contains(&format!("x-imp-store-uid: {}", uid2.to_ascii_lowercase())));
+    let sec_qv: Value = serde_json::from_str(sec_q.body()).unwrap();
+    assert_eq!(sec_qv["Nodes"].as_array().map(Vec::len), Some(1));
+    assert_eq!(sec_qv["Nodes"][0]["id"], "agent:sec");
+    assert!(sec_qv["Nodes"][0]["body"]["spec"].get("prompt").is_none());
+    assert_eq!(sec_qv["Nodes"][0]["body"]["spec"]["model"], "model-beta");
+
+    let sec_body_req = json!({
+        "store_id": "secondary",
+        "Nodes": { "any_tags": ["actor", "agent"], "omit_body": ["spec.prompt"] }
+    })
+    .to_string();
+    let sec_b = raw_http(u.addr, "POST", "/api/read", &[auth], Some(&sec_body_req)).await;
+    assert_eq!(sec_b.status, 200, "body: {}", sec_b.body());
+    let sec_bv: Value = serde_json::from_str(sec_b.body()).unwrap();
+    assert_eq!(sec_bv["Nodes"][0]["id"], "agent:sec");
+    assert!(sec_bv["Nodes"][0]["body"]["spec"].get("prompt").is_none());
+    assert_eq!(sec_bv["Nodes"][0]["body"]["spec"]["description"], "Secondary worker");
+
+    let missing_store = raw_http(
+        u.addr,
+        "POST",
+        "/api/read?store_id=no_such_store",
+        &[auth],
+        Some(&proj_req),
+    )
+    .await;
+    assert!(matches!(missing_store.status, 400 | 404), "status={}", missing_store.status);
+
+    // Empty omit_body and literal "omit_body" tag value pass through untouched.
+    let empty_res = raw_http(
+        u.addr,
+        "POST",
+        "/api/read",
+        &[auth],
+        Some(r#"{"Nodes":{"tags":["omit_body"],"omit_body":[]}}"#),
+    )
+    .await;
+    assert_eq!(empty_res.status, 200);
+    let empty_v: Value = serde_json::from_str(empty_res.body()).unwrap();
+    assert_eq!(empty_v["Nodes"][0]["body"]["description"], "Long task description");
+    let tag_res = raw_http(
+        u.addr,
+        "POST",
+        "/api/read",
+        &[auth],
+        Some(r#"{"Nodes":{"tags":["omit_body"]}}"#),
+    )
+    .await;
+    assert_eq!(tag_res.status, 200);
+    let tag_v: Value = serde_json::from_str(tag_res.body()).unwrap();
+    assert_eq!(tag_v["Nodes"][0]["body"]["description"], "Long task description");
+
+    // Invalid omit_body payloads are rejected with 400.
+    let too_many = json!({
+        "Nodes": { "omit_body": (0..33).map(|i| format!("k{i}")).collect::<Vec<_>>() }
+    })
+    .to_string();
+    let too_long = json!({
+        "Nodes": { "omit_body": ["a".repeat(129)] }
+    })
+    .to_string();
+    for bad in [
+        r#"{"Nodes":{"omit_body":null}}"#,
+        r#"{"Nodes":{"omit_body":"spec"}}"#,
+        r#"{"Nodes":{"omit_body":[123]}}"#,
+        r#"{"Nodes":{"omit_body":[""]}}"#,
+        r#"{"Nodes":{"omit_body":["spec..prompt"]}}"#,
+        r#"{"Nodes":{"omit_body":[".spec"]}}"#,
+        r#"{"Nodes":{"omit_body":["spec."]}}"#,
+        r#"{"Nodes":{"omit_body":["a.b.c.d.e"]}}"#,
+        r#"{"Snapshot":{"reads":[{"Nodes":{"omit_body":["a..b"]}}]}}"#,
+        too_many.as_str(),
+        too_long.as_str(),
+    ] {
+        let r = raw_http(u.addr, "POST", "/api/read", &[auth], Some(bad)).await;
+        assert_eq!(r.status, 400, "expected 400 for {bad}, got {} ({})", r.status, r.body());
+    }
+
+    u.end().await;
+}

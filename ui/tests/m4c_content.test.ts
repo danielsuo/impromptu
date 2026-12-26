@@ -460,4 +460,15 @@ describe('M4-C pure behavioral contracts (markdown, code-block, icon, avatar, kb
     assert.equal(formatBoundaryError(null).message, 'Unexpected error');
     assert.equal(formatBoundaryError('boom').message, 'boom');
   });
+
+  it('ImpConfirmGate variant="inline" never mounts or opens an inner <imp-dialog> across pre-upgrade and variant transitions', () => {
+    const cgSrc = readFileSync(resolve(UI_DIR, 'components/confirm_gate.ts'), 'utf8');
+    // Structural guard: inline mode must not eagerly construct <imp-dialog> inside _buildDom.
+    const buildDomBody = cgSrc.slice(cgSrc.indexOf('private _buildDom('), cgSrc.indexOf('private _clearGuard('));
+    assert.equal(
+      /createElement\(\s*['"]imp-dialog['"]\s*\)/.test(buildDomBody),
+      false,
+      'confirm_gate._buildDom must lazily create <imp-dialog> for modal variant only',
+    );
+  });
 });

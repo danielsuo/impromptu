@@ -3180,6 +3180,7 @@ struct MockTrainHarness {
     submit_overlaps_observed: Mutex<Vec<(String, String)>>,
     submit_barrier: Option<(String, Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
     diff_result: Mutex<BTreeMap<(u64, u64), DiffRangeResult>>,
+    diff_calls: Mutex<Vec<(u64, u64)>>,
     failing_cls: Mutex<BTreeSet<u64>>,
     canary_entered: Option<(u64, Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
     docs_calls: Mutex<Vec<(u64, u64)>>,
@@ -3245,6 +3246,7 @@ impl PromoteRunner for MockTrainHarness {
         _cfg: &'a FlywheelConfig,
     ) -> impromptu_flywheel::promote_train::BoxFuture<'a, Result<DiffRangeResult, String>> {
         Box::pin(async move {
+            self.diff_calls.lock().unwrap().push((from_rev, to_rev));
             Ok(self
                 .diff_result
                 .lock()
@@ -3347,6 +3349,8 @@ fn train_test_cfg() -> FlywheelConfig {
     cfg.promotion.ui_promote_cmd = Some(vec!["mock-ui-promote".into()]);
     cfg.promotion.docs_verify_cmd = Some(vec!["mock-docs-verify".into()]);
     cfg.promotion.auto_bisect = true;
+    cfg.promotion.binary_promote_cooldown_secs = 0;
+    cfg.promotion.pre_promote_drain_grace_secs = 0;
     cfg
 }
 
@@ -15924,5 +15928,548 @@ async fn m0_2_multi_user_flywheel_trusted_authors_and_dispatch_pause_policy_tran
         su_store.node_get(&legacy_id).unwrap().is_none_or(|n| n.deleted),
         "legacy state:human:owner:swarm.task_dispatch.pause must be cleaned up on transition"
     );
+}
+
+#[tokio::test]
+async fn promote_train_binary_cooldown_coalesces_batches_and_skips_ui_and_docs() {
+    let def = FlywheelConfig::default();
+    assert_eq!(def.promotion.binary_promote_cooldown_secs, 1_800);
+    assert_eq!(def.promotion.lead_turn_drain_grace_secs, 300);
+
+    let mut bad = FlywheelConfig::default();
+    bad.promotion.binary_promote_cooldown_secs = 86_401;
+    assert!(bad.validate().is_err());
+    let mut bad_grace = FlywheelConfig::default();
+    bad_grace.promotion.lead_turn_drain_grace_secs = 3_601;
+    assert!(bad_grace.validate().is_err());
+
+    let mut cfg = train_test_cfg();
+    cfg.promotion.binary_promote_cooldown_secs = 1_800;
+    let store = store_with_flywheel(cfg.clone());
+    let harness = MockTrainHarness::new();
+    let train = PromoteTrain::with_runners(
+        store.clone(),
+        Caller::new("human:owner"),
+        Arc::new(std::sync::RwLock::new(cfg.clone())),
+        harness.clone(),
+        harness.clone(),
+    );
+
+    // 1. First binary batch (100) promotes immediately and persists last_binary_promoted_at_ms.
+    put_flywheel_task(
+        &store,
+        "t-100",
+        "imp::flywheel",
+        "approved",
+        &[],
+        json!({ "submitted_cl": 100, "file_scopes": ["plugins/a/**"] }),
+    );
+    assert!(matches!(
+        train.run_promote_once().await.unwrap(),
+        PromoteStepOutcome::Promoted { target_rev: 100, tier: BatchTier::Binary, .. }
+    ));
+    let (st_after_100, _) = train.load_state().unwrap();
+    let first_bin_ms = st_after_100.last_binary_promoted_at_ms.expect("binary timestamp persisted");
+
+    // 2. Docs-only (101) and UI-only (102) fast paths are NOT delayed by the binary cooldown.
+    put_flywheel_task(
+        &store,
+        "t-101",
+        "imp::flywheel",
+        "approved",
+        &[],
+        json!({ "submitted_cl": 101, "file_scopes": ["README.md"] }),
+    );
+    harness.diff_result.lock().unwrap().insert(
+        (100, 101),
+        DiffRangeResult {
+            files: vec![RepoChangedFile::new("README.md", false)],
+            per_rev: BTreeMap::from([(101, vec![RepoChangedFile::new("README.md", false)])]),
+        },
+    );
+    assert!(matches!(
+        train.run_promote_once().await.unwrap(),
+        PromoteStepOutcome::Promoted { target_rev: 101, tier: BatchTier::DocsOnly, .. }
+    ));
+
+    put_flywheel_task(
+        &store,
+        "t-102",
+        "imp::flywheel",
+        "approved",
+        &[],
+        json!({ "submitted_cl": 102, "file_scopes": ["ui/**"] }),
+    );
+    harness.diff_result.lock().unwrap().insert(
+        (101, 102),
+        DiffRangeResult {
+            files: vec![
+                RepoChangedFile::new("ui/core/app.ts", false),
+                RepoChangedFile::new("ui/core/dist/app.js", false),
+            ],
+            per_rev: BTreeMap::from([(
+                102,
+                vec![
+                    RepoChangedFile::new("ui/core/app.ts", false),
+                    RepoChangedFile::new("ui/core/dist/app.js", false),
+                ],
+            )]),
+        },
+    );
+    assert!(matches!(
+        train.run_promote_once().await.unwrap(),
+        PromoteStepOutcome::Promoted { target_rev: 102, tier: BatchTier::UiOnly, .. }
+    ));
+    assert_eq!(harness.ui_calls.lock().unwrap().as_slice(), &[(101, 102, 100)]);
+    assert_eq!(
+        train.load_state().unwrap().0.last_binary_promoted_at_ms,
+        Some(first_bin_ms),
+        "UI/docs promotions must not reset the binary cooldown clock"
+    );
+
+    // 3. Binary batch 103 inside cooldown defers and caches classification (no diff_range churn).
+    put_flywheel_task(
+        &store,
+        "t-103",
+        "imp::flywheel",
+        "approved",
+        &[],
+        json!({ "submitted_cl": 103, "file_scopes": ["plugins/b/**"] }),
+    );
+    let d1 = train.run_promote_once().await.unwrap();
+    assert_eq!(
+        d1,
+        PromoteStepOutcome::DeferredForCooldown {
+            target_rev: 103,
+            cooldown_until_ms: first_bin_ms + 1_800_000,
+        }
+    );
+    let diffs_after_d1 = harness.diff_calls.lock().unwrap().len();
+    assert_eq!(train.run_promote_once().await.unwrap(), d1);
+    assert_eq!(
+        harness.diff_calls.lock().unwrap().len(),
+        diffs_after_d1,
+        "repeated polls of the same deferred binary batch must not re-run diff_range"
+    );
+    let defer_103_events = store
+        .events_since(0, None)
+        .unwrap()
+        .into_iter()
+        .filter(|e| {
+            e.kind == impromptu_flywheel::EVENT_TRACE_PROMOTE_TRAIN
+                && e.payload["action"] == "binary_cooldown_deferred"
+                && e.payload["target_rev"] == 103
+        })
+        .count();
+    assert_eq!(defer_103_events, 1);
+
+    // 4. Second binary batch 104 also defers; cooldown survives a fresh PromoteTrain restart.
+    put_flywheel_task(
+        &store,
+        "t-104",
+        "imp::flywheel",
+        "approved",
+        &[],
+        json!({ "submitted_cl": 104, "file_scopes": ["plugins/c/**"] }),
+    );
+    assert!(matches!(
+        train.run_promote_once().await.unwrap(),
+        PromoteStepOutcome::DeferredForCooldown { target_rev: 104, .. }
+    ));
+    let restarted = PromoteTrain::with_runners(
+        store.clone(),
+        Caller::new("human:owner"),
+        Arc::new(std::sync::RwLock::new(cfg)),
+        harness.clone(),
+        harness.clone(),
+    );
+    assert!(matches!(
+        restarted.run_promote_once().await.unwrap(),
+        PromoteStepOutcome::DeferredForCooldown { target_rev: 104, .. }
+    ));
+    assert_eq!(harness.promote_calls.lock().unwrap().as_slice(), &[(100, BatchTier::Binary, 100)]);
+
+    // 5. Once cooldown elapses, 103 and 104 coalesce into ONE binary promotion at 104.
+    let (mut st, ver) = restarted.load_state().unwrap();
+    st.last_binary_promoted_at_ms = Some(store.now_ms() - 1_801_000);
+    restarted.save_state(&st, ver).unwrap();
+    assert_eq!(
+        restarted.run_promote_once().await.unwrap(),
+        PromoteStepOutcome::Promoted {
+            target_rev: 104,
+            max_binary_cl: 104,
+            tier: BatchTier::Binary,
+            closed_tasks: vec!["t-103".into(), "t-104".into()],
+        }
+    );
+    assert_eq!(
+        harness.promote_calls.lock().unwrap().as_slice(),
+        &[(100, BatchTier::Binary, 100), (104, BatchTier::Binary, 104)]
+    );
+
+    // 6. A newer operator kick_requested_at_ms bypasses the active cooldown.
+    put_flywheel_task(
+        &store,
+        "t-105",
+        "imp::flywheel",
+        "approved",
+        &[],
+        json!({ "submitted_cl": 105, "file_scopes": ["plugins/d/**"] }),
+    );
+    assert!(matches!(
+        restarted.run_promote_once().await.unwrap(),
+        PromoteStepOutcome::DeferredForCooldown { target_rev: 105, .. }
+    ));
+    let (mut st, ver) = restarted.load_state().unwrap();
+    st.kick_requested_at_ms = Some(st.last_binary_promoted_at_ms.unwrap() + 1);
+    st.control_seq += 1;
+    restarted.save_state(&st, ver).unwrap();
+    assert!(matches!(
+        restarted.run_promote_once().await.unwrap(),
+        PromoteStepOutcome::Promoted { target_rev: 105, tier: BatchTier::Binary, .. }
+    ));
+}
+
+#[tokio::test]
+async fn promote_train_drains_active_lead_turn_and_bounds_hung_turn() {
+    let mut cfg = train_test_cfg();
+    cfg.promotion.lead_turn_drain_grace_secs = 10;
+    let store = store_with_flywheel(cfg.clone());
+    let cfg_arc = Arc::new(std::sync::RwLock::new(cfg));
+    let harness = MockTrainHarness::new();
+    let train = PromoteTrain::with_runners(
+        store.clone(),
+        Caller::new("human:owner"),
+        Arc::clone(&cfg_arc),
+        harness.clone(),
+        harness.clone(),
+    );
+    let put_lead = |tags: Vec<&str>, meta: Value| {
+        store
+            .node_put(
+                &Caller::new("human:owner"),
+                NodePutReq {
+                    id: Some("agent:lead".into()),
+                    tags: tags.into_iter().map(str::to_string).collect(),
+                    body: json!({ "meta": meta }),
+                    expected_version: None,
+                },
+            )
+            .unwrap();
+    };
+    let has_trace = |action: &str, rev: u64| {
+        store.events_since(0, None).unwrap().into_iter().any(|e| {
+            e.kind == impromptu_flywheel::EVENT_TRACE_PROMOTE_TRAIN
+                && e.payload["action"] == action
+                && e.payload["target_rev"] == rev
+        })
+    };
+
+    // Case A: Active live agent:lead turn finishes -> waits before cutover, then promotes promptly.
+    put_lead(vec!["actor", "role:lead"], json!({ "active_turn": true, "pid": std::process::id() }));
+    put_flywheel_task(
+        &store,
+        "t-200",
+        "imp::flywheel",
+        "approved",
+        &[],
+        json!({ "submitted_cl": 200, "file_scopes": ["plugins/a/**"] }),
+    );
+    let t_a = train.clone();
+    let fut_a = tokio::spawn(async move { t_a.run_promote_once().await });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !has_trace("lead_turn_drain_started", 200) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("drain started event emitted");
+    assert_eq!(harness.canary_calls.lock().unwrap().len(), 1);
+    assert!(harness.promote_calls.lock().unwrap().is_empty(), "must not cut over mid-turn");
+    put_lead(
+        vec!["actor", "role:lead"],
+        json!({ "active_turn": false, "pid": std::process::id() }),
+    );
+    let out_a = tokio::time::timeout(Duration::from_secs(3), fut_a).await.unwrap().unwrap().unwrap();
+    assert!(matches!(out_a, PromoteStepOutcome::Promoted { target_rev: 200, .. }));
+    assert!(has_trace("lead_turn_drained", 200));
+
+    // Case B: Hung agent:lead turn force-promotes once the bounded grace window expires.
+    cfg_arc.write().unwrap().promotion.lead_turn_drain_grace_secs = 1;
+    put_lead(vec!["actor", "role:lead"], json!({ "active_turn": true, "pid": std::process::id() }));
+    put_flywheel_task(
+        &store,
+        "t-201",
+        "imp::flywheel",
+        "approved",
+        &[],
+        json!({ "submitted_cl": 201, "file_scopes": ["plugins/a/**"] }),
+    );
+    let started = std::time::Instant::now();
+    let out_b = tokio::time::timeout(Duration::from_secs(4), train.run_promote_once())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(started.elapsed() >= Duration::from_millis(900));
+    assert!(matches!(out_b, PromoteStepOutcome::Promoted { target_rev: 201, .. }));
+    assert!(has_trace("lead_turn_drain_expired", 201));
+
+    // Case C: Stale active_turn with a dead PID or offline tag does not delay cutover.
+    cfg_arc.write().unwrap().promotion.lead_turn_drain_grace_secs = 10;
+    let mut dead_child = std::process::Command::new("true").spawn().unwrap();
+    let dead_pid = dead_child.id();
+    let _ = dead_child.wait().unwrap();
+    put_lead(vec!["actor", "role:lead"], json!({ "active_turn": true, "pid": dead_pid }));
+    put_flywheel_task(
+        &store,
+        "t-202",
+        "imp::flywheel",
+        "approved",
+        &[],
+        json!({ "submitted_cl": 202, "file_scopes": ["plugins/a/**"] }),
+    );
+    let out_c = tokio::time::timeout(Duration::from_secs(2), train.run_promote_once())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(out_c, PromoteStepOutcome::Promoted { target_rev: 202, .. }));
+    assert!(!has_trace("lead_turn_drain_started", 202));
+
+    put_lead(
+        vec!["actor", "role:lead", "offline"],
+        json!({ "active_turn": true, "pid": std::process::id() }),
+    );
+    put_flywheel_task(
+        &store,
+        "t-203",
+        "imp::flywheel",
+        "approved",
+        &[],
+        json!({ "submitted_cl": 203, "file_scopes": ["plugins/a/**"] }),
+    );
+    let out_c2 = tokio::time::timeout(Duration::from_secs(2), train.run_promote_once())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(out_c2, PromoteStepOutcome::Promoted { target_rev: 203, .. }));
+    assert!(!has_trace("lead_turn_drain_started", 203));
+
+    // Case D: Pausing promotion while draining aborts before promote_main_rev runs.
+    put_lead(vec!["actor", "role:lead"], json!({ "active_turn": true, "pid": std::process::id() }));
+    put_flywheel_task(
+        &store,
+        "t-204",
+        "imp::flywheel",
+        "approved",
+        &[],
+        json!({ "submitted_cl": 204, "file_scopes": ["plugins/a/**"] }),
+    );
+    let t_d = train.clone();
+    let fut_d = tokio::spawn(async move { t_d.run_promote_once().await });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !has_trace("lead_turn_drain_started", 204) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("drain started for 204");
+    let (mut st, ver) = train.load_state().unwrap();
+    st.paused = true;
+    st.control_seq += 1;
+    train.save_state(&st, ver).unwrap();
+    let out_d = tokio::time::timeout(Duration::from_secs(3), fut_d).await.unwrap().unwrap().unwrap();
+    assert_eq!(out_d, PromoteStepOutcome::Idle);
+    assert!(harness.promote_calls.lock().unwrap().iter().all(|(rev, _, _)| *rev != 204));
+
+    // Case E: Active agent:lead-f-* reply fork drains even when agent:lead is idle; retiring it
+    // unblocks cutover promptly, while an unrelated active worker does not trigger lead drain.
+    let (mut st, ver) = train.load_state().unwrap();
+    st.paused = false;
+    st.control_seq += 1;
+    train.save_state(&st, ver).unwrap();
+    put_lead(
+        vec!["actor", "role:lead"],
+        json!({ "active_turn": false, "pid": std::process::id() }),
+    );
+    let put_actor = |id: &str, tags: Vec<&str>, meta: Value| {
+        store
+            .node_put(
+                &Caller::new("human:owner"),
+                NodePutReq {
+                    id: Some(id.into()),
+                    tags: tags.into_iter().map(str::to_string).collect(),
+                    body: json!({ "meta": meta }),
+                    expected_version: None,
+                },
+            )
+            .unwrap();
+    };
+    put_actor(
+        "agent:lead-f-7a",
+        vec!["actor", "fork_of:lead"],
+        json!({ "active_turn": true, "pid": std::process::id() }),
+    );
+    put_actor(
+        "agent:worker-9",
+        vec!["actor", "role:worker"],
+        json!({ "active_turn": true, "pid": std::process::id() }),
+    );
+    put_flywheel_task(
+        &store,
+        "t-205",
+        "imp::flywheel",
+        "approved",
+        &[],
+        json!({ "submitted_cl": 205, "file_scopes": ["plugins/a/**"] }),
+    );
+    let t_e = train.clone();
+    let fut_e = tokio::spawn(async move { t_e.run_promote_once().await });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !has_trace("lead_turn_drain_started", 205) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("drain started for active lead-f-* fork");
+    assert!(harness.promote_calls.lock().unwrap().iter().all(|(rev, _, _)| *rev != 205));
+    let fork_ev = store
+        .events_since(0, None)
+        .unwrap()
+        .into_iter()
+        .find(|e| {
+            e.kind == impromptu_flywheel::EVENT_TRACE_PROMOTE_TRAIN
+                && e.payload["action"] == "lead_turn_drain_started"
+                && e.payload["target_rev"] == 205
+        })
+        .unwrap();
+    assert_eq!(fork_ev.payload["actors"], json!(["agent:lead-f-7a"]));
+    put_actor(
+        "agent:lead-f-7a",
+        vec!["actor", "fork_of:lead", "retired"],
+        json!({ "active_turn": true, "pid": std::process::id() }),
+    );
+    let out_e = tokio::time::timeout(Duration::from_secs(3), fut_e).await.unwrap().unwrap().unwrap();
+    assert!(matches!(out_e, PromoteStepOutcome::Promoted { target_rev: 205, .. }));
+    assert!(has_trace("lead_turn_drained", 205));
+}
+
+#[tokio::test]
+async fn promote_train_batch_id_stays_monotonic_across_restarts_and_lanes() {
+    let cfg = train_test_cfg();
+    let store = store_with_flywheel(cfg.clone());
+    let harness = MockTrainHarness::new();
+    let mk_train = || {
+        PromoteTrain::with_runners(
+            store.clone(),
+            Caller::new("human:owner"),
+            Arc::new(std::sync::RwLock::new(cfg.clone())),
+            harness.clone(),
+            harness.clone(),
+        )
+    };
+
+    // Seed MergeTrainState at 2057 with empty PromoteTrainState (simulates Lane 2 running after
+    // restart before Lane 1 finishes boot recovery).
+    let seeder = mk_train();
+    seeder
+        .save_merge_train_state(
+            &MergeTrainState { next_batch_seq: 2057, ..Default::default() },
+            0,
+        )
+        .unwrap();
+
+    put_flywheel_task(
+        &store,
+        "t-300",
+        "imp::flywheel",
+        "approved",
+        &[],
+        json!({ "submitted_cl": 300, "file_scopes": ["plugins/a/**"] }),
+    );
+    let train1 = mk_train();
+    assert!(matches!(
+        train1.run_promote_once().await.unwrap(),
+        PromoteStepOutcome::Promoted { target_rev: 300, .. }
+    ));
+    assert_eq!(train1.load_state().unwrap().0.next_batch_seq, 2058);
+
+    // Restart while MergeTrainState is still 2057: must advance to 2059 (no duplicate 2058 or 1).
+    put_flywheel_task(
+        &store,
+        "t-301",
+        "imp::flywheel",
+        "approved",
+        &[],
+        json!({ "submitted_cl": 301, "file_scopes": ["plugins/a/**"] }),
+    );
+    let train2 = mk_train();
+    assert!(matches!(
+        train2.run_promote_once().await.unwrap(),
+        PromoteStepOutcome::Promoted { target_rev: 301, .. }
+    ));
+    assert_eq!(train2.load_state().unwrap().0.next_batch_seq, 2059);
+
+    // Restart with a higher active_prep.batch_id (2065) than next_batch_seq (2060): advances to 2066.
+    let (_, mt_ver) = train2.load_merge_train_state().unwrap();
+    train2
+        .save_merge_train_state(
+            &MergeTrainState {
+                next_batch_seq: 2060,
+                active_prep: Some(ActivePrepState {
+                    batch_id: 2065,
+                    base_rev: Some(301),
+                    phase: "verifying".into(),
+                    candidate_task_ids: vec!["t-prep".into()],
+                    pid: 1,
+                    started_at_ms: store.now_ms(),
+                }),
+                ..Default::default()
+            },
+            mt_ver,
+        )
+        .unwrap();
+    put_flywheel_task(
+        &store,
+        "t-302",
+        "imp::flywheel",
+        "approved",
+        &[],
+        json!({ "submitted_cl": 302, "file_scopes": ["plugins/a/**"] }),
+    );
+    let train3 = mk_train();
+    assert!(matches!(
+        train3.run_promote_once().await.unwrap(),
+        PromoteStepOutcome::Promoted { target_rev: 302, .. }
+    ));
+
+    // A failed promotion (2067) still persists next_batch_seq so the next restart emits 2068.
+    harness.failing_cls.lock().unwrap().insert(303);
+    put_flywheel_task(
+        &store,
+        "t-303",
+        "imp::flywheel",
+        "approved",
+        &[],
+        json!({ "submitted_cl": 303, "file_scopes": ["plugins/a/**"] }),
+    );
+    let train4 = mk_train();
+    assert!(matches!(train4.run_promote_once().await.unwrap(), PromoteStepOutcome::Failed { .. }));
+    assert_eq!(train4.load_state().unwrap().0.next_batch_seq, 2067);
+
+    harness.failing_cls.lock().unwrap().remove(&303);
+    let train5 = mk_train();
+    assert!(matches!(
+        train5.run_promote_once().await.unwrap(),
+        PromoteStepOutcome::Promoted { target_rev: 303, .. }
+    ));
+
+    let promoted_ids: Vec<(u64, u64)> = store
+        .events_since(0, None)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == EVENT_BATCH_PROMOTED)
+        .map(|e| (e.payload["rev"].as_u64().unwrap(), e.payload["batch_id"].as_u64().unwrap()))
+        .collect();
+    assert_eq!(promoted_ids, vec![(300, 2058), (301, 2059), (302, 2066), (303, 2068)]);
 }
 

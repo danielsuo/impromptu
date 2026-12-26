@@ -92,12 +92,12 @@ async fn pwa_shell_security_and_cli() {
     );
     check_html(
         &html,
-        r#"<!doctype html> ;; <meta name="imp-asset-manifest" ;; <title>Impromptu</title> ;; <script type="importmap" nonce=" ;; data-imp-ui-bundle="1" ;; rel="manifest" href="/manifest.webmanifest" ;; <div id="imp-root" data-imp-shell="mvp"></div> ;; id="imp-mvp-plugins" ;; <script type="module" src=""#,
+        r#"<!doctype html> ;; <meta name="imp-asset-manifest" ;; <title>Impromptu</title> ;; <script type="importmap" nonce=" ;; data-imp-ui-bundle="1" ;; rel="manifest" href="/manifest.webmanifest" ;; <div id="imp-root" data-imp-shell="mvp"> ;; id="imp-mvp-plugins" ;; <script type="module" src=""#,
         r#"window.TMUX_WIDGETS ;; id="hardRefreshBtn" ;; id="storeTabFeed" ;; id="settingsSheet" ;; <span>Impromptu Store</span>"#,
     );
     assert_in_order(
         &html,
-        r#"<meta name="imp-asset-manifest" ;; <title>Impromptu</title> ;; <script type="importmap" nonce=" ;; data-imp-ui-bundle="1" ;; rel="manifest" href="/manifest.webmanifest" ;; </head> ;; <div id="imp-root" data-imp-shell="mvp"></div> ;; id="imp-mvp-plugins" ;; <script type="module" src=""#,
+        r#"<meta name="imp-asset-manifest" ;; <title>Impromptu</title> ;; <script type="importmap" nonce=" ;; data-imp-ui-bundle="1" ;; rel="manifest" href="/manifest.webmanifest" ;; </head> ;; <div id="imp-root" data-imp-shell="mvp"> ;; id="imp-mvp-plugins" ;; <script type="module" src=""#,
     );
     // Single canonical shell: no ?layout=legacy dual-UI fallback; stale ?layout=mvp serves same shell.
     for q in [
@@ -111,7 +111,7 @@ async fn pwa_shell_security_and_cli() {
         assert_eq!(qr.status, 200, "{q}");
         assert!(
             qr.body()
-                .contains(r#"<div id="imp-root" data-imp-shell="mvp"></div>"#)
+                .contains(r#"<div id="imp-root" data-imp-shell="mvp">"#)
                 && !qr.body().contains("window.TMUX_WIDGETS"),
             "{q} must serve canonical Workbench shell without legacy fallback"
         );
@@ -2600,7 +2600,7 @@ async fn sse_reconnect_and_401_auth_recovery() {
     assert_eq!(html_resp.status, 200);
     check_html(
         html_resp.body(),
-        r#"<meta name="imp-asset-manifest" ;; <script type="importmap" nonce=" ;; <div id="imp-root" data-imp-shell="mvp"></div> ;; id="imp-mvp-plugins""#,
+        r#"<meta name="imp-asset-manifest" ;; <script type="importmap" nonce=" ;; <div id="imp-root" data-imp-shell="mvp"> ;; id="imp-mvp-plugins""#,
         "",
     );
     let mhash = &impromptu_ui::asset_pack::embedded_asset_manifest().asset_manifest_hash;
@@ -4773,7 +4773,7 @@ async fn m0b_v2_shell_nonced_csp_version_and_sw_headers() {
         .contains("'nonce-"));
     assert!(root
         .body()
-        .contains(r#"<div id="imp-root" data-imp-shell="mvp"></div>"#));
+        .contains(r#"<div id="imp-root" data-imp-shell="mvp">"#));
 
     // 2. `GET /api/version` returns build_id, 16-hex asset_manifest_hash, live schema_version, min_client_schema.
     let expected_meta = u.store.sync_meta().expect("sync_meta");

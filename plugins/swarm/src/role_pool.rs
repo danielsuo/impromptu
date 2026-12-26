@@ -357,6 +357,48 @@ impl RolePoolConfig {
     }
 }
 
+/// Canonical `model_by_tag` key used to escalate `TaskClaim` tasks retrying after a
+/// `verdict=changes` review (reuses `model_by_tag` so older `deny_unknown_fields` rollback
+/// binaries continue to parse persisted configs cleanly).
+pub const TAG_MODEL_ROUTE_REWORK: &str = "rework";
+
+/// Fallback high-tier `model_by_tag` key consulted on `TaskClaim` rework when no explicit
+/// [`TAG_MODEL_ROUTE_REWORK`] route is configured.
+const TAG_MODEL_ROUTE_LARGE: &str = "size:l";
+
+/// Deterministic precedence tier for `model_by_tag` routing (lower variant wins; ties break
+/// lexicographically by normalized lowercase tag).
+///
+/// Prevents routine tags such as `docs` or `size:s` from shadowing high-tier tags such as
+/// `size:l`, `core`, `abi`, `security`, or `spec` purely by alphabetical order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ModelTagTier {
+    Rework,
+    Critical,
+    Large,
+    Custom,
+    Medium,
+    Small,
+    ExtraSmall,
+    Routine,
+}
+
+impl ModelTagTier {
+    /// Classifies a trimmed, ASCII-lowercased routing tag into its precedence tier.
+    pub fn classify(norm_tag: &str) -> Self {
+        match norm_tag {
+            TAG_MODEL_ROUTE_REWORK => Self::Rework,
+            "abi" | "core" | "security" | "spec" => Self::Critical,
+            TAG_MODEL_ROUTE_LARGE | "size:xl" => Self::Large,
+            "size:m" => Self::Medium,
+            "size:s" => Self::Small,
+            "size:xs" => Self::ExtraSmall,
+            "docs" | "ui" => Self::Routine,
+            _ => Self::Custom,
+        }
+    }
+}
+
 /// Fully resolved pool entry with defaults and `[roles.<role>]` / `[swarm.task_dispatch]`
 /// inheritance applied.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -422,9 +464,23 @@ impl ResolvedRolePool {
 
     /// Resolves the model for a specific scope node:
     /// `body.role_models[<role>]` > (for `TaskClaim`: `wl:model:<id>` > `body.model`) >
-    /// `pool.model_by_tag` > `[roles.<role>].model` > `[swarm.pools.<role>].model` >
+    /// `pool.model_by_tag` (ranked by [`ModelTagTier`], then lexicographically) >
+    /// `[roles.<role>].model` > `[swarm.pools.<role>].model` >
     /// `[swarm].model` > `[models].default`.
     pub fn resolve_model_for_node(&self, node: &Node, cfg: &TaskDispatchConfig) -> Option<String> {
+        self.resolve_model_for_node_with_rework(node, cfg, false)
+    }
+
+    /// Like [`Self::resolve_model_for_node`], and when `is_rework` is `true` on a `TaskClaim`
+    /// pool (e.g. retrying after a `verdict=changes` review), escalates via
+    /// `model_by_tag["rework"]` (or `model_by_tag["size:l"]` when `rework` is unconfigured)
+    /// while preserving explicit per-task model pins above it.
+    pub fn resolve_model_for_node_with_rework(
+        &self,
+        node: &Node,
+        cfg: &TaskDispatchConfig,
+        is_rework: bool,
+    ) -> Option<String> {
         if let Some(rm) = node.body.get("role_models").and_then(Value::as_object) {
             if let Some(v) = match_role_iter(rm.iter(), Some(&self.role))
                 .and_then(Value::as_str)
@@ -458,22 +514,35 @@ impl ResolvedRolePool {
             }
         }
         if !self.model_by_tag.is_empty() {
-            let node_tags: HashSet<String> = node
+            let mut node_tags: HashSet<String> = node
                 .tags
                 .iter()
                 .map(|t| t.trim().to_ascii_lowercase())
                 .filter(|t| !t.is_empty())
                 .collect();
+            if is_rework && self.binding == PoolBinding::TaskClaim {
+                let has_rework_route = self.model_by_tag.iter().any(|(k, v)| {
+                    k.trim().eq_ignore_ascii_case(TAG_MODEL_ROUTE_REWORK)
+                        && opt_trimmed_str(Some(v)).is_some()
+                });
+                if has_rework_route {
+                    node_tags.insert(TAG_MODEL_ROUTE_REWORK.to_string());
+                } else {
+                    node_tags.insert(TAG_MODEL_ROUTE_LARGE.to_string());
+                }
+            }
             let matched = self
                 .model_by_tag
                 .iter()
                 .filter_map(|(k, v)| {
                     let norm_k = k.trim().to_ascii_lowercase();
                     let norm_v = opt_trimmed_str(Some(v))?;
-                    node_tags.contains(&norm_k).then(|| (norm_k, norm_v.to_string()))
+                    node_tags.contains(&norm_k).then(|| {
+                        (ModelTagTier::classify(&norm_k), norm_k, norm_v.to_string())
+                    })
                 })
-                .min_by(|a, b| a.0.cmp(&b.0))
-                .map(|(_, model)| model);
+                .min_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)))
+                .map(|(_, _, model)| model);
             if matched.is_some() {
                 return matched;
             }

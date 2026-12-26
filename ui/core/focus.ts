@@ -93,18 +93,21 @@ export const resolvePaneId = (el: Element | null): string | null => {
   return null;
 };
 
-export const isElementInert = (el: Element): boolean => {
+export const isElementInert = (el: Element, ignoreModal = false): boolean => {
   if (!isEl(el)) return false;
-  for (let n: Element | null = el; n; n = n.parentElement) if ((n as HTMLElement).inert || n.hasAttribute('inert')) return true;
+  for (let n: Element | null = el; n; n = n.parentElement) {
+    if (((n as HTMLElement).inert || n.hasAttribute('inert')) && !(ignoreModal && inerted.has(n as HTMLElement))) return true;
+  }
   return false;
 };
 
 export function isElementVisible(el: Element): boolean {
   if (!isEl(el) || !el.isConnected) return false;
+  for (let n: Element | null = el; n; n = n.parentElement) if ((n as HTMLElement).hidden || n.hasAttribute('hidden')) return false;
   const v = el.ownerDocument?.defaultView;
+  if (!v?.getComputedStyle) return true;
   for (let n: Element | null = el; n; n = n.parentElement) {
-    if ((n as HTMLElement).hidden || n.hasAttribute('hidden')) return false;
-    const s = v?.getComputedStyle?.(n);
+    const s = v.getComputedStyle(n);
     if (s && (s.display === 'none' || s.visibility === 'hidden' || s.visibility === 'collapse')) return false;
   }
   return true;
@@ -238,7 +241,8 @@ export function pushFocusScope(root: HTMLElement, opts: FocusScopeOptions): void
   };
   entry.cw = arm();
   scopes.push(entry);
-  syncInert(doc);
+  const deferInert = opts.modal && inerted.size === 0;
+  if (!deferInert) syncInert(doc);
 
   const topTrap = (): Scope | null => topOf((s) => s.doc === doc && s.trap && !isElementInert(s.root), true);
   const onTab = (e: KeyboardEvent): void => {
@@ -261,24 +265,36 @@ export function pushFocusScope(root: HTMLElement, opts: FocusScopeOptions): void
   doc.addEventListener('focusin', onIn, { capture: true, signal: opts.signal });
 
   const init = typeof opts.initialFocus === 'function' ? opts.initialFocus() : opts.initialFocus ?? null;
+  const syncAfter = deferInert && (!init || inside(init, root));
+  if (deferInert && !syncAfter) syncInert(doc);
   if (isOk(init)) go(entry.last = init);
   else if (opts.trap || opts.modal || opts.initialFocus !== undefined) { goIn(root); entry.last = doc.activeElement as HTMLElement | null; }
+  if (syncAfter && !opts.signal.aborted) syncInert(doc);
 
   opts.signal.addEventListener('abort', () => {
     try { w?.destroy(); } catch { /* noop */ }
     const i = scopes.indexOf(entry);
     if (i >= 0) scopes.splice(i, 1);
     if (!scopes.some((s) => s.doc === doc)) { const h = escMap.get(doc); if (h) { doc.removeEventListener('keydown', h, true); escMap.delete(doc); } }
+    const restore = opts.restoreFocus !== false;
+    // Probe opener visibility before syncInert toggles inherited `inert` across siblings.
+    const openerVis = restore && opener && !isDis(opener) && !isElementInert(opener, true) && isElementVisible(opener);
     syncInert(doc);
-    if (opts.restoreFocus === false) return;
+    if (!restore) return;
     const up = topTrap();
     const ae = isEl(doc.activeElement) ? (doc.activeElement as HTMLElement) : null;
     if (up && ae && inside(ae, up.root) && !inside(ae, root) && isOk(ae)) return;
     if (!up && opener && skipRestore?.(opener)) { if (opts.modal && ae === opener) opener.blur(); return; }
     const allow = (el: HTMLElement | null): el is HTMLElement => Boolean(el && (!up || inside(el, up.root)));
+    if (openerVis && allow(opener) && !isElementInert(opener) && !skipRestore?.(opener) && opener.matches(TAB)) { go(opener); return; }
     const ok = (el: HTMLElement | null): el is HTMLElement => allow(el) && isOk(el) && !skipRestore?.(el);
-    const keyed = fkey ? [...doc.querySelectorAll<HTMLElement>('[data-focus-key]')].find((e) => e.getAttribute('data-focus-key') === fkey && ok(e)) ?? null : null;
-    for (const c of [opener, keyed, ...sibs]) if (ok(c) && c.matches(TAB)) { go(c); return; }
+    if (fkey) {
+      const esc = typeof CSS !== 'undefined' && CSS.escape ? CSS.escape(fkey) : fkey.replace(/["\\]/g, '\\$&');
+      const scope: ParentNode = up?.root ?? doc;
+      const keyed = [...scope.querySelectorAll<HTMLElement>(`[data-focus-key="${esc}"]`)].find((e) => e.matches(TAB) && ok(e));
+      if (keyed) { go(keyed); return; }
+    }
+    for (const c of sibs) if (c.matches(TAB) && ok(c)) { go(c); return; }
     for (const r of [pane, doc.querySelector<HTMLElement>('main,[role="main"]'), up?.root ?? null]) if (allow(r) && goIn(r, skipRestore)) return;
   }, { once: true });
 }

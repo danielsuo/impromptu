@@ -22,6 +22,7 @@ emits = [
     "flywheel.batch.verified",
     "flywheel.batch.submitted",
     "flywheel.batch.promoted",
+    "flywheel.pre_promote",
     "trace.flywheel_triage",
     "trace.flywheel_health",
     "trace.flywheel_shift_left_proposed",
@@ -49,6 +50,7 @@ emit_allow = [
     "flywheel.batch.verified",
     "flywheel.batch.submitted",
     "flywheel.batch.promoted",
+    "flywheel.pre_promote",
     "trace.flywheel_triage",
     "trace.flywheel_health",
     "trace.flywheel_shift_left_proposed",
@@ -184,7 +186,10 @@ plugin_roots = { type = "array", items = { type = "string", minLength = 1 }, def
 canary_timeout_secs = { type = "integer", minimum = 1, default = 1200, title = "Canary timeout (seconds)", description = "Hard wall-clock timeout for stage_dev_cmd / promote_main_cmd / ui_promote_cmd.", "x-reload" = "hot" }
 poll_interval_ms = { type = "integer", minimum = 50, default = 2000, title = "Train poll interval (ms)", description = "Fallback sweep interval (ms) for PromoteTrain between instant commit wakeups.", "x-reload" = "hot" }
 max_canary_failures = { type = "integer", minimum = 1, default = 3, title = "Max canary failures", description = "Maximum consecutive non-tempfail canary failures before halting promotion of a broken batch.", "x-reload" = "hot" }
+binary_promote_cooldown_secs = { type = "integer", minimum = 0, maximum = 86400, default = 1800, title = "Binary promote cooldown (seconds)", description = "Minimum seconds between consecutive binary promotions so back-to-back verified batches coalesce into one restart (0 disables; UI-only and docs-only fast paths are unaffected).", "x-reload" = "hot" }
+lead_turn_drain_grace_secs = { type = "integer", minimum = 0, maximum = 3600, default = 300, title = "Lead turn drain grace (seconds)", description = "Maximum seconds a binary promotion waits right before cutover for an active agent:lead or agent:lead-f-* reply-fork turn to finish before proceeding (0 disables).", "x-reload" = "hot" }
 auto_bisect = { type = "boolean", default = true, title = "Auto-bisect failed batches", description = "Binary-search multi-CL batches on canary failure to promote the clean prefix and isolate the culprit CL.", "x-reload" = "hot" }
+pre_promote_drain_grace_secs = { type = "integer", minimum = 0, maximum = 600, default = 15, title = "Pre-promote drain grace (seconds)", description = "Bounded grace window (0 = emit without waiting) before a binary restart cutover to wait for active agents to save a checkpoint and ack flywheel.pre_promote.", "x-reload" = "hot" }
 
 [[config_schema."x-sections"]]
 type = "object"

@@ -1520,6 +1520,20 @@ pub fn wire_store_agent_lifecycle(
                 let _ = crate::checkpoint::install_pause_checkpoint(ctx, ckpt_cfg);
             }
         }
+        if let Some(primary) = pri {
+            if !ephemeral
+                && !ctx.trusted().contains_key("spawn_id")
+                && !crate::role_fork::is_fork_process_env()
+                && ctx.extensions.get::<super::pre_promote::PrePromoteHandle>().is_none()
+            {
+                let pp_cfg = super::pre_promote::PrePromoteConfig::from_env(
+                    primary.store.clone(),
+                    p,
+                    primary_role.as_deref(),
+                );
+                let _ = super::pre_promote::install_pre_promote_handler(ctx, pp_cfg);
+            }
+        }
     }
 
     Ok(StoreWireResult {

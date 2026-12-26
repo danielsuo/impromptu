@@ -13,8 +13,8 @@ import { createPrefetchScheduler } from '@imp/core/prefetch';
 import type { PrefetchClient, PrefetchContext, PrefetchIntentSource, PrefetchScheduler } from '@imp/core/prefetch';
 import { effect, untrack, signal, batch, computed, reconcileKeyed } from '@imp/core/reactive';
 import type { ReadonlySignal } from '@imp/core/reactive';
-import { mintUuidV7, putEdge } from '@imp/core/state';
-import type { CommitOp, JsonObject, JsonValue, MutateInput, NodeRecord, OutboxActionExecutor, OutboxEntry, PendingStatus, SyncStatus, TransportCommitResult, EdgeRecord, InboundSyncEvent, NodeQuerySpec, QueryResult } from '@imp/core/state';
+import { collectParkedOpIds, mintUuidV7, putEdge, resolveCommitBadge } from '@imp/core/state';
+import type { CommitBadge, CommitBadgeContext, CommitOp, JsonObject, JsonValue, MutateInput, NodeRecord, OutboxActionExecutor, OutboxEntry, PendingStatus, SyncStatus, TransportCommitResult, EdgeRecord, InboundSyncEvent, NodeQuerySpec, QueryResult } from '@imp/core/state';
 import type { PluginSyncStatus, Signal, ChromeSummarySnapshot } from '@imp/core/mount';
 import { hasOpenOverlay, isEditableElement, isRovingTypeaheadActive } from '@imp/core/focus';
 import { formatDuration, isSafeUrl, MISSING_VALUE } from '@imp/core/format';
@@ -7282,6 +7282,7 @@ export interface TaskUpdateInput {
   readonly status?: TaskStatus;
   readonly priority?: number;
   readonly parked_reason?: string;
+  readonly deferred_until_ms?: number;
   readonly add_tags?: readonly string[];
   readonly remove_tags?: readonly string[];
   readonly comment?: string;
@@ -7326,9 +7327,10 @@ export interface TaskDecideInput {
 }
 
 export interface TaskProposalResolveInput {
-  readonly action: 'accept' | 'dismiss';
+  readonly action: 'accept' | 'dismiss' | 'defer';
   readonly title?: string;
   readonly expected_version?: number;
+  readonly deferred_until_ms?: number;
   readonly member_ids?: readonly string[];
   readonly client_op_id?: string;
 }
@@ -7376,7 +7378,7 @@ const isObj = (v: unknown): v is Record<string, unknown> =>
 const asStr = (v: unknown): string => (typeof v === 'string' ? v : '');
 const asStrList = (v: unknown): string[] =>
   Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string' && x.trim().length > 0).map((x) => x.trim()) : [];
-const isUnsent = (e: OutboxEntry): boolean => e.status === 'queued' && e.attempts === 0;
+const isUnsent = (e: OutboxEntry): boolean => e.status === 'queued' && e.attempts === 0 && !e.needsProbe;
 const normStore = (storeId?: string): string => {
   const s = (storeId ?? '').trim();
   return s && s !== 'default' ? s : '';
@@ -7906,6 +7908,9 @@ export const resolveTasksLoadState = (x: TasksLoadStateInput): TasksLoadState =>
 
 export const isTasksSyncAuthRequired = (s?: Pick<TasksSyncSnapshot, 'phase' | 'authRequired'> | null): boolean =>
   !!s && (s.authRequired === true || s.phase === 'paused_auth');
+
+export const isTasksSyncOffline = (s?: Pick<TasksSyncSnapshot, 'phase' | 'authRequired'> | null): boolean =>
+  !!s && (s.phase === 'offline' || s.phase === 'reconnecting' || isTasksSyncAuthRequired(s));
 
 const sp = (s: string): string[] => s.split(' '),
   TP = sp('task: task- proposal: goal: goal- triage: inbox: approval: approve: decision: flywheel: friction:'),
@@ -9337,6 +9342,9 @@ function buildUpdateBody(input: TaskUpdateInput, link: boolean): JsonObject {
   for (const k of ['title', 'summary', 'description', 'status', 'priority', 'parked_reason', 'comment', 'reply'] as const) {
     if (input[k] !== undefined) body[k] = input[k];
   }
+  if (typeof input.deferred_until_ms === 'number' && Number.isFinite(input.deferred_until_ms)) {
+    body['deferred_until_ms'] = Math.trunc(input.deferred_until_ms);
+  }
   if (sourceView !== undefined) body['source_view'] = sourceView;
   const addT = input.add_tags ? safeTags(input.add_tags) : [];
   const remT = input.remove_tags ? safeTags(input.remove_tags) : [];
@@ -9373,6 +9381,9 @@ function buildUpdateOps(taskId: string, body: JsonObject, link: boolean, now: nu
   const patch: Record<string, JsonValue> = { updated_at_ms: now };
   for (const k of ['title', 'summary', 'description', 'status', 'priority'] as const) {
     if (body[k] !== undefined) patch[k] = body[k]!;
+  }
+  if (typeof body['deferred_until_ms'] === 'number') {
+    patch['deferred_until_ms'] = body['deferred_until_ms'] > 0 ? body['deferred_until_ms'] : null;
   }
   const parkedReason = typeof body['parked_reason'] === 'string' ? body['parked_reason'].trim() : undefined;
   const add = new Set(safeTags(asStrList(body['add_tags'])));
@@ -9509,6 +9520,9 @@ export async function enqueueTaskProposalResolve(
   const body: Record<string, JsonValue> = { action: input.action };
   if (input.title && input.title.trim()) body['title'] = input.title.trim();
   if (input.expected_version !== undefined) body['expected_version'] = input.expected_version;
+  if (typeof input.deferred_until_ms === 'number' && Number.isFinite(input.deferred_until_ms)) {
+    body['deferred_until_ms'] = Math.trunc(input.deferred_until_ms);
+  }
   const coalesceKey = opts?.allowCoalesce === false ? undefined : `task:prop:${proposalId}`;
   const dependsOn = resolveTaskOutboxDeps(peekTasksOutbox(state), {
     clientOpId,
@@ -9516,6 +9530,7 @@ export async function enqueueTaskProposalResolve(
     refIds: input.member_ids ?? [],
     ...(coalesceKey ? { skipUnsentCoalesceKey: coalesceKey } : {}),
   });
+  const verb = input.action === 'accept' ? 'Accept' : input.action === 'defer' ? 'Defer' : 'Dismiss';
   return state.enqueue({
     clientOpId,
     door: 'two-way',
@@ -9523,41 +9538,20 @@ export async function enqueueTaskProposalResolve(
     ops: [{
       PatchNode: {
         id: proposalId,
-        patch: { status: input.action === 'accept' ? 'accepted' : 'dismissed', updated_at_ms: now },
+        patch: input.action === 'defer'
+          ? { deferred_until_ms: body['deferred_until_ms'] ?? now, updated_at_ms: now }
+          : { status: input.action === 'accept' ? 'accepted' : 'dismissed', updated_at_ms: now },
       },
     }],
     mergePolicy: 'cas',
     ...(coalesceKey ? { coalesceKey } : {}),
     action: { kind: ACTION_TASK_PROPOSAL_RESOLVE, payload: { id: proposalId, body } },
-    label: `${input.action === 'accept' ? 'Accept' : 'Dismiss'} ${proposalId}`.slice(0, 60),
+    label: `${verb} ${proposalId}`.slice(0, 60),
   });
 }
 
-function shouldQueueAfterError(err: unknown, signal?: AbortSignal): boolean {
-  if (signal?.aborted) return false;
-  const apiErr = toTaskApiError(err);
-  return !apiErr.aborted && isRetryableTaskStatus(apiErr.status);
-}
-
-async function tryLive(
-  client: TasksFetchClient,
-  outbox: TasksOutboxState | null | undefined,
-  depOpts: Parameters<typeof resolveTaskOutboxDeps>[1],
-  method: 'POST' | 'PATCH',
-  path: string,
-  body: Record<string, unknown>,
-  storeId?: string,
-  signal?: AbortSignal,
-): Promise<{ data?: Record<string, unknown>; tried: boolean }> {
-  if (outbox && (outbox.sync.peek().phase !== 'live' || resolveTaskOutboxDeps(peekTasksOutbox(outbox), depOpts).length > 0)) {
-    return { tried: false };
-  }
-  try {
-    return { data: await requestTaskJson(client, method, path, body, storeId, signal), tried: true };
-  } catch (err) {
-    if (!outbox || !shouldQueueAfterError(err, signal)) throw err;
-    return { tried: true };
-  }
+function assertNotAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) throw new TaskApiError('Request aborted', { status: 0, aborted: true });
 }
 
 export async function submitTaskCreate(opts: {
@@ -9568,16 +9562,16 @@ export async function submitTaskCreate(opts: {
   readonly signal?: AbortSignal;
 }): Promise<TaskMutationResult> {
   const { client, outbox, input, storeId, signal } = opts, now = Date.now();
+  assertNotAborted(signal);
   const taskId = input.id?.trim() || mintTaskId(now), clientOpId = input.client_op_id?.trim() || mintClientOpId(now);
-  const body = buildCreateBody(input, taskId);
-  const refIds = [asStr(body['parent_id']), ...asStrList(body['depends_on']), asStr(body['origin_message_id']), ...asStrList(body['origins'])];
-  const live = await tryLive(client, outbox, { clientOpId, refIds }, 'POST', TASKS_LIST_PATH, { ...body, client_op_id: clientOpId }, storeId, signal);
-  if (live.data) {
-    const created = isObj(live.data['task']) ? asStr(live.data['task']['id']) : '';
-    return { queued: false, clientOpId, taskId: created || taskId, data: live.data };
+  if (outbox) {
+    const queued = await enqueueTaskCreate(outbox, { ...input, id: taskId, client_op_id: clientOpId });
+    return { queued: true, clientOpId: queued.entry.clientOpId, taskId: queued.taskId, entry: queued.entry };
   }
-  const queued = await enqueueTaskCreate(outbox!, { ...input, id: taskId, client_op_id: clientOpId });
-  return { queued: true, clientOpId: queued.entry.clientOpId, taskId: queued.taskId, entry: queued.entry };
+  const body = buildCreateBody(input, taskId);
+  const data = await requestTaskJson(client, 'POST', TASKS_LIST_PATH, { ...body, client_op_id: clientOpId }, storeId, signal);
+  const created = isObj(data['task']) ? asStr(data['task']['id']) : '';
+  return { queued: false, clientOpId, taskId: created || taskId, data };
 }
 
 export async function submitTaskUpdate(opts: {
@@ -9588,13 +9582,16 @@ export async function submitTaskUpdate(opts: {
   readonly storeId?: string;
   readonly signal?: AbortSignal;
 }): Promise<TaskMutationResult> {
-  const { client, outbox, taskId, input, storeId, signal } = opts, link = isLinkUpdate(input);
-  const clientOpId = input.client_op_id?.trim() || mintClientOpId(), body = buildUpdateBody(input, link);
-  const refIds = link ? [asStr(body['parent_id']), ...asStrList(body['add_depends_on'])] : [];
-  const live = await tryLive(client, outbox, { clientOpId, targetTaskId: taskId, refIds }, link ? 'POST' : 'PATCH', taskPath(taskId, link ? '/link' : ''), { ...body, client_op_id: clientOpId }, storeId, signal);
-  if (live.data) return { queued: false, clientOpId, taskId, data: live.data };
-  const entry = await enqueueTaskUpdate(outbox!, taskId, { ...input, client_op_id: clientOpId }, { allowCoalesce: !live.tried });
-  return { queued: true, clientOpId: entry.clientOpId, taskId, entry };
+  const { client, outbox, taskId, input, storeId, signal } = opts;
+  assertNotAborted(signal);
+  const clientOpId = input.client_op_id?.trim() || mintClientOpId();
+  if (outbox) {
+    const entry = await enqueueTaskUpdate(outbox, taskId, { ...input, client_op_id: clientOpId });
+    return { queued: true, clientOpId: entry.clientOpId, taskId, entry };
+  }
+  const link = isLinkUpdate(input), body = buildUpdateBody(input, link);
+  const data = await requestTaskJson(client, link ? 'POST' : 'PATCH', taskPath(taskId, link ? '/link' : ''), { ...body, client_op_id: clientOpId }, storeId, signal);
+  return { queued: false, clientOpId, taskId, data };
 }
 
 export async function submitTaskDecide(opts: {
@@ -9606,15 +9603,18 @@ export async function submitTaskDecide(opts: {
   readonly signal?: AbortSignal;
 }): Promise<TaskMutationResult> {
   const { client, outbox, taskId, input, storeId, signal } = opts;
+  assertNotAborted(signal);
   const clientOpId = input.client_op_id?.trim() || mintClientOpId();
+  if (outbox) {
+    const entry = await enqueueTaskDecide(outbox, taskId, { ...input, client_op_id: clientOpId });
+    return { queued: true, clientOpId: entry.clientOpId, taskId, entry };
+  }
   const body: Record<string, unknown> = { action: input.action, client_op_id: clientOpId };
   if (input.decision_id) body['decision_id'] = input.decision_id;
   if (input.answer !== undefined) body['answer'] = input.answer;
   if (input.expected_version !== undefined) body['expected_version'] = input.expected_version;
-  const live = await tryLive(client, outbox, { clientOpId, targetTaskId: taskId }, 'POST', taskPath(taskId, '/decide'), body, storeId, signal);
-  if (live.data) return { queued: false, clientOpId, taskId, data: live.data };
-  const entry = await enqueueTaskDecide(outbox!, taskId, { ...input, client_op_id: clientOpId });
-  return { queued: true, clientOpId: entry.clientOpId, taskId, entry };
+  const data = await requestTaskJson(client, 'POST', taskPath(taskId, '/decide'), body, storeId, signal);
+  return { queued: false, clientOpId, taskId, data };
 }
 
 export async function submitTaskProposalResolve(opts: {
@@ -9626,14 +9626,20 @@ export async function submitTaskProposalResolve(opts: {
   readonly signal?: AbortSignal;
 }): Promise<TaskMutationResult> {
   const { client, outbox, proposalId, input, storeId, signal } = opts;
+  assertNotAborted(signal);
   const clientOpId = input.client_op_id?.trim() || mintClientOpId();
+  if (outbox) {
+    const entry = await enqueueTaskProposalResolve(outbox, proposalId, { ...input, client_op_id: clientOpId });
+    return { queued: true, clientOpId: entry.clientOpId, entry };
+  }
   const body: Record<string, unknown> = { action: input.action, client_op_id: clientOpId };
   if (input.title && input.title.trim()) body['title'] = input.title.trim();
   if (input.expected_version !== undefined) body['expected_version'] = input.expected_version;
-  const live = await tryLive(client, outbox, { clientOpId, targetProposalId: proposalId, refIds: input.member_ids ?? [] }, 'POST', propPath(proposalId), body, storeId, signal);
-  if (live.data) return { queued: false, clientOpId, data: live.data };
-  const entry = await enqueueTaskProposalResolve(outbox!, proposalId, { ...input, client_op_id: clientOpId }, { allowCoalesce: !live.tried });
-  return { queued: true, clientOpId: entry.clientOpId, entry };
+  if (typeof input.deferred_until_ms === 'number' && Number.isFinite(input.deferred_until_ms)) {
+    body['deferred_until_ms'] = Math.trunc(input.deferred_until_ms);
+  }
+  const data = await requestTaskJson(client, 'POST', propPath(proposalId), body, storeId, signal);
+  return { queued: false, clientOpId, data };
 }
 
 async function mapTaskFailure(
@@ -9711,6 +9717,9 @@ export function registerTaskOutboxExecutors(opts: {
         ctx.storeId,
         ctx.signal,
       );
+      if (ctx.signal.aborted) {
+        return { ok: false, kind: 'network', message: 'Request timed out', sent: true };
+      }
       opts.onCommitted?.(entry.action?.kind ?? '', entry, data);
       const seq = typeof data['seq'] === 'number' && Number.isSafeInteger(data['seq'])
         ? data['seq']
@@ -9871,13 +9880,17 @@ function patchTaskRow(cur: TaskRow, entry: OutboxEntry, index: ReadonlyMap<strin
     ? (rawParked.length > 0 ? rawParked : null)
     : (clearsPark ? null : cur.parked_reason);
   const clearBlocker = (clearsPark || clearsCircuit) && status !== 'blocked';
-  const clearAuto = clearBlocker || explicitPark || status === 'blocked' || isTerminalStatus(status);
+  const hasDefer = typeof body['deferred_until_ms'] === 'number';
+  const nextDefer = hasDefer ? (body['deferred_until_ms'] as number > 0 ? body['deferred_until_ms'] as number : null) : undefined;
+  const clearAuto = clearBlocker || explicitPark || status === 'blocked' || isTerminalStatus(status) || (nextDefer != null);
   return {
     ...base,
     ...(!clearsCircuit && prevCircuitOpen === true ? { circuit_open: true } : {}),
     ...(!clearsPark && prevParkedStage !== undefined ? { parked_stage: prevParkedStage } : {}),
     ...(nextParkedReason !== undefined ? { parked_reason: nextParkedReason } : {}),
     ...(clearBlocker ? { blocker: null, attention: null } : {}),
+    ...(nextDefer !== undefined ? { deferred_until_ms: nextDefer } : {}),
+    ...(nextDefer != null ? { attention: null, attention_reason: null } : {}),
     ...(clearAuto ? { auto_handling: null } : {}),
     ...(typeof body['title'] === 'string' ? { title: body['title'] } : {}),
     ...(typeof body['summary'] === 'string' ? { summary: body['summary'] } : {}),
@@ -9898,24 +9911,49 @@ export function applyTasksOutboxOverlay(
   readonly tasks: readonly TaskRow[];
   readonly proposals: readonly TaskProposal[];
   readonly pendingById: ReadonlyMap<string, PendingStatus>;
+  readonly parkedIds: ReadonlySet<string>;
 } {
   const relevant = outbox.filter((e) => {
     const k = e.action?.kind;
     return k === ACTION_TASK_CREATE || k === ACTION_TASK_UPDATE || k === ACTION_TASK_DECIDE || k === ACTION_TASK_PROPOSAL_RESOLVE;
   });
   if (relevant.length === 0) {
-    return { tasks: baseTasks, proposals: baseProposals, pendingById: new Map() };
+    return { tasks: baseTasks, proposals: baseProposals, pendingById: new Map(), parkedIds: new Set() };
+  }
+  const parkedOps = collectParkedOpIds(outbox);
+  const blockedOps = new Set<string>();
+  for (const e of outbox) if (STATUS_RANK[e.status] >= 3) blockedOps.add(e.clientOpId);
+  if (blockedOps.size > 0) {
+    for (let grew = true; grew;) {
+      grew = false;
+      for (const e of outbox) {
+        if (e.status !== 'acked' && !blockedOps.has(e.clientOpId) && e.dependsOn?.some((d) => blockedOps.has(d))) {
+          blockedOps.add(e.clientOpId); grew = true;
+        }
+      }
+    }
   }
   const byId = new Map<string, TaskRow>(baseTasks.map((t) => [t.id, t]));
   const pendingById = new Map<string, PendingStatus>();
+  const parkedIds = new Set<string>();
   const hiddenProposals = new Set<string>();
+  const propById = baseProposals.length > 0 ? new Map(baseProposals.map((p) => [p.id, p])) : null;
   for (const e of relevant) {
     const k = e.action!.kind;
     const id = asStr(e.action!.payload['id']).trim();
     if (!id) continue;
     recordPending(pendingById, id, e.status);
+    const blocked = blockedOps.has(e.clientOpId);
+    if (e.status === 'queued' && (blocked || parkedOps.has(e.clientOpId))) parkedIds.add(id);
     if (k === ACTION_TASK_PROPOSAL_RESOLVE) {
-      if (e.status === 'queued' || e.status === 'inflight') hiddenProposals.add(id);
+      if (!blocked && (e.status === 'queued' || e.status === 'inflight')) {
+        hiddenProposals.add(id);
+      } else if (e.status === 'acked' && propById) {
+        const b = isObj(e.action!.payload['body']) ? e.action!.payload['body'] : null;
+        const exp = typeof b?.['expected_version'] === 'number' ? b['expected_version'] : undefined;
+        const curP = propById.get(id);
+        if (curP && exp !== undefined && curP.node_version <= exp) hiddenProposals.add(id);
+      }
       continue;
     }
     if (k === ACTION_TASK_CREATE) {
@@ -9932,13 +9970,14 @@ export function applyTasksOutboxOverlay(
       }
       continue;
     }
+    if (blocked) continue;
     const cur = byId.get(id);
     if (cur) byId.set(id, patchTaskRow(cur, e, byId));
   }
   const proposals = hiddenProposals.size > 0
     ? baseProposals.filter((p) => !hiddenProposals.has(p.id))
     : baseProposals;
-  return { tasks: [...byId.values()], proposals, pendingById };
+  return { tasks: [...byId.values()], proposals, pendingById, parkedIds };
 }
 
 /** Projects pending `task.*` outbox entries onto a single task detail (synthesizing queued `task.create` rows). */
@@ -9947,15 +9986,16 @@ export function applyTaskDetailOutboxOverlay(
   base: TaskDetailPayload | null,
   outbox: readonly OutboxEntry[],
   storeId = 'default',
-): { readonly detail: TaskDetailPayload | null; readonly pendingStatus: PendingStatus | null } {
-  if (!taskId) return { detail: null, pendingStatus: null };
+): { readonly detail: TaskDetailPayload | null; readonly pendingStatus: PendingStatus | null; readonly pendingParked: boolean } {
+  if (!taskId) return { detail: null, pendingStatus: null, pendingParked: false };
   const seed = base ? [base.task, ...base.ancestors, ...base.children] : [];
-  const { tasks, pendingById } = applyTasksOutboxOverlay(seed, [], outbox);
+  const { tasks, pendingById, parkedIds } = applyTasksOutboxOverlay(seed, [], outbox);
   const pendingStatus = pendingById.get(taskId) ?? null;
-  if (tasks === seed) return { detail: base, pendingStatus };
+  const pendingParked = parkedIds.has(taskId);
+  if (tasks === seed) return { detail: base, pendingStatus, pendingParked };
   const byId = new Map(tasks.map((t) => [t.id, t]));
   const task = byId.get(taskId);
-  if (!task) return { detail: base, pendingStatus };
+  if (!task) return { detail: base, pendingStatus, pendingParked };
   const childIds = new Set([...(base?.children.map((c) => c.id) ?? []), ...task.children_ids]);
   const children = [...childIds].map((id) => byId.get(id)).filter((c): c is TaskRow => Boolean(c));
   const ancestors = base
@@ -9974,23 +10014,12 @@ export function applyTaskDetailOutboxOverlay(
       timeline: base?.timeline ?? [],
     },
     pendingStatus,
+    pendingParked,
   };
 }
 
-export function outboxStatusBadge(status: PendingStatus | null | undefined): { readonly label: string; readonly tone: BadgeTone } | null {
-  switch (status) {
-    case 'queued':
-      return { label: 'Queued', tone: 'neutral' };
-    case 'inflight':
-      return { label: 'Sending…', tone: 'info' };
-    case 'conflict':
-    case 'unknown':
-      return { label: 'Needs review', tone: 'warn' };
-    case 'failed':
-      return { label: 'Failed', tone: 'danger' };
-    default:
-      return null;
-  }
+export function outboxStatusBadge(status: PendingStatus | null | undefined, ctx?: CommitBadgeContext): CommitBadge | null {
+  return resolveCommitBadge(status, ctx);
 }
 
 export function createOfflineStateCard(doc: Document, title: string, description: string): HTMLElement {
@@ -10349,7 +10378,71 @@ export function createTasksWidgetEnv(ctx: WidgetContext, host: TasksUiHost | und
   const settleMutErr = (wt: ImpToast | null, status: number, description: string, title?: string, conflictTitle = 'Task changed \u2014 refreshing'): void => {
     toasts.settle(wt, { title: status === 409 ? conflictTitle : (title ?? 'Action failed'), description, tone: status === 409 ? 'warn' : 'danger', durationMs: 5000 });
   };
-  return { client, outboxState, hasOb, hasDeltaFilter, minIntervalMs, syncSig, getCache, getStoreId, getSourceView, isOffline, getViewer, getScope, updateTask, patchTaskApi, toasts, warnOffline, readMutErr, settleMutErr, mkEl, act };
+  const watchQueuedOp = (
+    res: unknown,
+    wt: ImpToast | null,
+    o: {
+      readonly done?: string | undefined;
+      readonly desc?: string | undefined;
+      readonly tone?: ToastTone | undefined;
+      readonly errorTitle?: string | undefined;
+      readonly isLive: () => boolean;
+      readonly onAcked?: () => void;
+      readonly onConflict?: () => void;
+    },
+  ): void => {
+    const opId = res && typeof res === 'object' && typeof (res as Record<string, unknown>)['clientOpId'] === 'string'
+      ? (res as Record<string, string>)['clientOpId']!
+      : '';
+    const desc = o.desc ? { description: o.desc } : {};
+    const settleQueued = (cur: ImpToast | null): void => {
+      if (o.done) toasts.settle(cur, { title: `${o.done} (queued)`, ...desc, tone: o.tone ?? 'ok', durationMs: 3000 });
+      else toasts.dismiss(cur);
+    };
+    if (!outboxState || !opId) { settleQueued(wt); return; }
+    let activeWt: ImpToast | null = wt;
+    let sawSent = false;
+    let parkedNotified = false;
+    let finished = false;
+    let stop: (() => void) | null = null;
+    const end = (): void => { finished = true; stop?.(); };
+    const take = (): ImpToast | null => { const c = activeWt; activeWt = null; return c; };
+    stop = effect(() => {
+      const ob = outboxState.outbox.value;
+      const off = isTasksSyncOffline(syncSig?.value ?? outboxState.sync.value);
+      if (finished) return;
+      if (!o.isLive()) { toasts.dismiss(take()); end(); return; }
+      const hit = ob.find((e) => e.clientOpId === opId);
+      if (hit && (hit.status === 'inflight' || hit.attempts > 0 || hit.needsProbe)) sawSent = true;
+      if (hit && (hit.status === 'queued' || hit.status === 'inflight')) {
+        const parked = hit.status === 'queued' && (off || collectParkedOpIds(ob).has(opId));
+        if (parked && !parkedNotified) {
+          parkedNotified = true;
+          untrack(() => settleQueued(take()));
+        }
+        return;
+      }
+      end();
+      untrack(() => {
+        if (hit?.status === 'conflict') {
+          settleMutErr(take(), 409, escapeTaskApprovalText(hit.conflict?.reason || hit.error?.message || 'Needs review'), o.errorTitle);
+          if (!off) o.onConflict?.();
+        } else if (hit?.status === 'failed' || hit?.status === 'unknown') {
+          const msg = escapeTaskApprovalText(hit.error?.message || 'Needs review');
+          settleMutErr(take(), hit.status === 'unknown' ? 409 : 0, msg, o.errorTitle, 'Needs review');
+        } else if (hit?.status === 'acked' || (sawSent && !off)) {
+          const c = take();
+          if (c && o.done) toasts.settle(c, { title: o.done, ...desc, tone: o.tone ?? 'ok', durationMs: 3000 });
+          else toasts.dismiss(c);
+          o.onAcked?.();
+        } else {
+          toasts.dismiss(take());
+        }
+      });
+    }, { signal: sig });
+    if (finished) stop();
+  };
+  return { client, outboxState, hasOb, hasDeltaFilter, minIntervalMs, syncSig, getCache, getStoreId, getSourceView, isOffline, getViewer, getScope, updateTask, patchTaskApi, toasts, warnOffline, readMutErr, settleMutErr, watchQueuedOp, mkEl, act };
 }
 
 export function deferOnOpenSelect(
@@ -11599,6 +11692,13 @@ export function createBadgeEl(
   return b;
 }
 
+export function createCommitBadgeEl(doc: Document, badge: CommitBadge): ImpBadge {
+  const b = createBadgeEl(doc, badge.label, badge.tone, 'outline');
+  b.dataset['part'] = 'outbox-badge';
+  b.dataset['commitState'] = badge.state;
+  return b;
+}
+
 export function createAutoHandlingBadge(doc: Document, label: string): ImpBadge {
   const b = createBadgeEl(doc, label, 'info', 'soft');
   b.dataset['part'] = 'auto-handling-badge';
@@ -11900,16 +12000,17 @@ export async function deferTask(
   deferMs: number,
   storeId?: string,
   signal?: AbortSignal,
-): Promise<void> {
+  outbox?: TasksOutboxState | null,
+): Promise<TaskMutationResult> {
   const windowMs = Number.isFinite(deferMs) && deferMs >= 60_000 ? Math.floor(deferMs) : DEFAULT_TASK_DEFER_MS;
-  await postTaskJson(
+  return submitTaskUpdate({
     client,
-    'PATCH',
-    `${TASKS_LIST_PATH}/${encodeURIComponent(task.id)}`,
-    { expected_version: task.version, deferred_until_ms: Date.now() + windowMs },
-    storeId,
-    signal,
-  );
+    ...(outbox !== undefined ? { outbox } : {}),
+    taskId: task.id,
+    input: { expected_version: task.version, deferred_until_ms: Date.now() + windowMs },
+    ...(storeId !== undefined ? { storeId } : {}),
+    ...(signal ? { signal } : {}),
+  });
 }
 
 export async function resolveTaskProposal(
@@ -11925,22 +12026,7 @@ export async function resolveTaskProposal(
     readonly outbox?: TasksOutboxState | null;
     readonly deferredUntilMs?: number;
   },
-): Promise<TaskMutationResult | undefined> {
-  if (action === 'defer') {
-    await postTaskJson(
-      client,
-      'POST',
-      `${TASKS_PROPOSAL_RESOLVE_PREFIX}/${encodeURIComponent(proposalId)}/resolve`,
-      {
-        action,
-        ...(opts?.expectedVersion !== undefined ? { expected_version: opts.expectedVersion } : {}),
-        ...(typeof opts?.deferredUntilMs === 'number' ? { deferred_until_ms: opts.deferredUntilMs } : {}),
-      },
-      storeId,
-      signal,
-    );
-    return undefined;
-  }
+): Promise<TaskMutationResult> {
   return submitTaskProposalResolve({
     client,
     ...(opts?.outbox !== undefined ? { outbox: opts.outbox } : {}),
@@ -11949,6 +12035,7 @@ export async function resolveTaskProposal(
       action,
       ...(title && title.trim() ? { title: title.trim() } : {}),
       ...(opts?.expectedVersion !== undefined ? { expected_version: opts.expectedVersion } : {}),
+      ...(typeof opts?.deferredUntilMs === 'number' ? { deferred_until_ms: opts.deferredUntilMs } : {}),
       ...(opts?.memberIds ? { member_ids: opts.memberIds } : {}),
     },
     ...(storeId !== undefined ? { storeId } : {}),
@@ -11967,7 +12054,7 @@ export interface TaskMutMeta {
 }
 const NO_ATT = { attention: null, attention_reason: null, auto_handling: null } as const;
 const TASK_ACT = {
-  defer: ['Deferring', 'Deferred', 'defer', 1, 1],
+  defer: ['Deferring', 'Deferred', 'defer', 1, 0],
   retry: ['Retrying', 'Retry requested for', 'retry', 0, 0],
   unblock: ['Resuming', 'Resumed', 'resume', 0, 0],
   nudge: ['Nudging lead for', 'Nudged lead to unblock', 'nudge lead for', 0, 1],
@@ -11983,7 +12070,7 @@ const TASK_ACT = {
   unparent: ['Unparenting', 'Unparented', 'unparent', 1, 0],
   reopen: ['Reopening', 'Reopened', 'reopen', 0, 0],
   archive: ['Archiving', 'Archived', 'archive', 1, 0],
-  title: ['Saving title for', 'Saved title for', 'save title for', 0, 1],
+  title: ['Saving title for', 'Saved title for', 'save title for', 0, 0],
   addDep: ['Adding prerequisite', 'Added prerequisite', 'add prerequisite', 0, 0],
   unlink: ['Unlinking', 'Unlinked', 'unlink', 1, 0],
 } as const;
@@ -12056,7 +12143,7 @@ export function mountTasksDetail(
   const doc = root.ownerDocument;
   const ac = new AbortController();
   const sig = AbortSignal.any([ctx.signal, ac.signal]);
-  const { client, outboxState, hasOb, hasDeltaFilter, minIntervalMs: detailMinIntervalMs, syncSig, getCache, getStoreId, getSourceView, isOffline, getViewer, getScope, updateTask, patchTaskApi, toasts: detailToasts, warnOffline, readMutErr, settleMutErr, mkEl, act } = createTasksWidgetEnv(ctx, host, sig, doc);
+  const { client, outboxState, hasOb, hasDeltaFilter, minIntervalMs: detailMinIntervalMs, syncSig, getCache, getStoreId, getSourceView, isOffline, getViewer, getScope, updateTask, patchTaskApi, toasts: detailToasts, warnOffline, readMutErr, settleMutErr, watchQueuedOp, mkEl, act } = createTasksWidgetEnv(ctx, host, sig, doc);
   const getDeferMs = (): number => {
     const raw = host?.getSetting?.('plugins.tasks.sla.default_defer_ms');
     return typeof raw === 'number' && Number.isFinite(raw) && raw >= 60_000 ? raw : DEFAULT_TASK_DEFER_MS;
@@ -12120,6 +12207,8 @@ export function mountTasksDetail(
   let basePatchedAtGen = 0;
   let detail: TaskDetailPayload | null = null;
   let pendingStatus: PendingStatus | null = null;
+  let pendingParked = false;
+  let sentCreateId = '';
   let offlineUncached = false;
   let notFound = false;
   let loading = false;
@@ -12139,9 +12228,16 @@ export function mountTasksDetail(
   const recomputeDetail = (): void => {
     const pp = currentTaskId && baseDetail ? pendingDetailPatches.get(currentTaskId) : undefined;
     const patched = pp && baseDetail ? pp.patch(baseDetail) : baseDetail;
-    const projected = applyTaskDetailOutboxOverlay(currentTaskId, patched, peekTasksOutbox(outboxState), getStoreId());
+    const ob = peekTasksOutbox(outboxState);
+    if (currentTaskId && ob.some((e) => e.action?.kind === ACTION_TASK_CREATE
+      && e.action.payload['id'] === currentTaskId
+      && (e.status === 'inflight' || (e.status === 'queued' && (e.attempts > 0 || e.needsProbe))))) {
+      sentCreateId = currentTaskId;
+    }
+    const projected = applyTaskDetailOutboxOverlay(currentTaskId, patched, ob, getStoreId());
     detail = projected.detail;
     pendingStatus = projected.pendingStatus;
+    pendingParked = projected.pendingParked;
   };
   let mutating = false;
   const syncMutating = (): void => { mutating = currentTaskId.length > 0 && inFlightDetailTasks.has(currentTaskId); };
@@ -12304,7 +12400,7 @@ export function mountTasksDetail(
           const cur = detail?.task;
           if (!cur) return;
           const ms = getDeferMs();
-          void runMutation(() => deferTask(client, cur, ms, getStoreId(), sig), act('defer', cur.id, { ms }));
+          void runMutation(() => deferTask(client, cur, ms, getStoreId(), sig, outboxState), act('defer', cur.id, { ms }));
         },
       });
     }
@@ -12717,12 +12813,14 @@ export function mountTasksDetail(
     if (detailNudgeUntil !== null) {
       nudgeTimer = setTimeout(() => { nudgeTimer = null; if (!sig.aborted) render(); }, Math.max(50, detailNudgeUntil - Date.now() + 25));
     }
+    const obBadge = outboxStatusBadge(pendingStatus, { offline: isTasksSyncOffline(syncSig?.peek()), attempts: pendingParked ? 1 : 0 });
     const shellKey = JSON.stringify([
       currentTaskId,
       waitingCold,
       seedPending,
       offlineUncached && !detail,
       pendingStatus,
+      obBadge?.state ?? '',
       errorMsg,
       mutating,
       editingTitle,
@@ -12902,9 +13000,8 @@ export function mountTasksDetail(
     if (isContainerTask(t)) {
       badgeNodes.push(createBadgeEl(doc, 'Container', 'info', 'outline'));
     }
-    const obBadge = outboxStatusBadge(pendingStatus);
     if (obBadge) {
-      badgeNodes.push(createBadgeEl(doc, obBadge.label, obBadge.tone, 'outline'));
+      badgeNodes.push(createCommitBadgeEl(doc, obBadge));
     }
     badgesEl.replaceChildren(...badgeNodes);
 
@@ -12935,7 +13032,7 @@ export function mountTasksDetail(
         editingTitle = false;
         if (!nextTitle || nextTitle === t.title) { render(); return; }
         const at = Date.now();
-        void runMutation(() => patchTask({ title: nextTitle }), act('title', t.id, { patch: (r) => ({ ...r, title: nextTitle, updated_at: at }) }));
+        void runMutation(() => updateTask(t.id, { expected_version: t.version, title: nextTitle }), act('title', t.id, { patch: (r) => ({ ...r, title: nextTitle, updated_at: at }) }));
       });
       tf.append(
         ti,
@@ -13092,7 +13189,7 @@ export function mountTasksDetail(
           onUnblock: () => void runMutation(() => updateTask(t.id, buildTaskUnblockUpdate(t.version)), act('unblock', t.id, { clear })),
           onNudge: canNudge ? runNudge : undefined,
           onPark: () => void runMutation(() => patchTask({ status: 'blocked', blocked_kind: 'parked', add_tags: ['parked'] }), act('park', t.id)),
-          onDefer: () => void runMutation(() => deferTask(client, t, deferMs, getStoreId(), sig), act('defer', t.id, { ms: deferMs })),
+          onDefer: () => void runMutation(() => deferTask(client, t, deferMs, getStoreId(), sig, outboxState), act('defer', t.id, { ms: deferMs })),
         });
         decCard.append(
           renderTaskStallBox(doc, bannerStall, mdOpts, {
@@ -13642,7 +13739,7 @@ export function mountTasksDetail(
 
   const clearDetailState = (opts: { readonly clearDrafts?: boolean; readonly restoreTaskId?: string } = {}): void => {
     baseDetail = null; baseRaw = undefined; baseEtag = null; baseIsSeed = false; basePatchedAtGen = 0;
-    detail = null; pendingStatus = null; offlineUncached = false; notFound = false; loading = false; errorMsg = null;
+    detail = null; pendingStatus = null; pendingParked = false; sentCreateId = ''; offlineUncached = false; notFound = false; loading = false; errorMsg = null;
     skel.clear();
     if (nudgeTimer) { clearTimeout(nudgeTimer); nudgeTimer = null; }
     if (opts.clearDrafts) {
@@ -14088,9 +14185,26 @@ export function mountTasksDetail(
         else { invalidateTasksClientEtags(client); pendingDetailPatches.set(id, { token, gen: ++detailMutGen, pending: false, patch: pf }); }
         if (isCur()) recomputeDetail();
       }
+      if (queued) {
+        if (isCur()) render();
+        watchQueuedOp(res, wt, {
+          done: o.done, tone: o.tone, errorTitle: o.errorTitle,
+          isLive: () => !sig.aborted && detailScopeGen === sc,
+          onAcked: () => {
+            invalidateTasksClientEtags(client);
+            if (pf && !pendingDetailPatches.has(id)) {
+              pendingDetailPatches.set(id, { token, gen: ++detailMutGen, pending: false, patch: pf });
+              if (isCur()) { recomputeDetail(); render(); }
+            }
+            if (isCur()) void load({ trailing: true, bypassEtag: true });
+          },
+          onConflict: () => { if (isCur()) void load({ trailing: true, bypassEtag: true }); },
+        });
+        return;
+      }
       if (o.done) {
         const cd = readNudgeRes(res).cooldown;
-        detailToasts.settle(wt, { title: cd ? `Lead already nudged for ${id}` : (queued ? `${o.done} (queued)` : o.done), tone: cd ? 'neutral' : (o.tone ?? 'ok'), durationMs: 3000 });
+        detailToasts.settle(wt, { title: cd ? `Lead already nudged for ${id}` : o.done, tone: cd ? 'neutral' : (o.tone ?? 'ok'), durationMs: 3000 });
       } else detailToasts.dismiss(wt);
       if (isCur()) render();
       lastEpoch = tasksMutationEpoch.peek() + 1;
@@ -14235,11 +14349,21 @@ export function mountTasksDetail(
   let firstOutbox = true;
   const stopOutbox = outboxState
     ? effect(() => {
-        void outboxState.outbox.value;
+        const ob = outboxState.outbox.value;
+        if (ob.length > 0) void isTasksSyncOffline(syncSig?.value ?? outboxState.sync.value);
         if (firstOutbox) { firstOutbox = false; return; }
         if (!currentTaskId || sig.aborted) return;
+        const wasActive = pendingStatus === 'queued' || pendingStatus === 'inflight';
+        const createDone = sentCreateId === currentTaskId && !hasUnackedTaskCreate(ob, currentTaskId);
+        const createAcked = createDone && wasActive && !isTasksSyncOffline(syncSig?.peek() ?? outboxState.sync.peek());
+        if (createDone) sentCreateId = '';
+        if (createAcked && !baseDetail && detail?.task.id === currentTaskId) {
+          baseDetail = detail;
+          baseIsSeed = true;
+        }
         recomputeDetail();
         render();
+        if (createAcked) untrack(() => { void load({ trailing: true, bypassEtag: true }); });
       })
     : null;
 
@@ -14641,7 +14765,7 @@ export function mountTasksBoard(
   const doc = root.ownerDocument;
   const ac = new AbortController();
   const sig = AbortSignal.any([ctx.signal, ac.signal]);
-  const { client, outboxState, hasOb, hasDeltaFilter, minIntervalMs: boardMinIntervalMs, syncSig, getCache, getStoreId, getSourceView, isOffline, getViewer, getScope, updateTask, patchTaskApi: patchTask, toasts: boardToasts, warnOffline, readMutErr, settleMutErr, mkEl, act } = createTasksWidgetEnv(ctx, host, sig, doc);
+  const { client, outboxState, hasOb, hasDeltaFilter, minIntervalMs: boardMinIntervalMs, syncSig, getCache, getStoreId, getSourceView, isOffline, getViewer, getScope, updateTask, patchTaskApi: patchTask, toasts: boardToasts, warnOffline, readMutErr, settleMutErr, watchQueuedOp, mkEl, act } = createTasksWidgetEnv(ctx, host, sig, doc);
 
   // Per-tab filter persistence backed strictly by `ctx.state.local('persisted', ...)` (zero raw Web Storage).
   const persistedFilters: Signal<JsonValue> = typeof ctx.state.local === 'function'
@@ -14747,6 +14871,15 @@ export function mountTasksBoard(
   let tasks: readonly TaskRow[] = [];
   let proposals: readonly TaskProposal[] = [];
   let pendingById: ReadonlyMap<string, PendingStatus> = new Map();
+  let parkedIds: ReadonlySet<string> = new Set();
+  const badgeFor = (id: string) => {
+    const st = pendingById.get(id);
+    return st ? outboxStatusBadge(st, { offline: isTasksSyncOffline(syncSig?.peek()), attempts: parkedIds.has(id) ? 1 : 0 }) : null;
+  };
+  const badgeKey = (id: string): string => {
+    const st = pendingById.get(id);
+    return st ? `${st}:${badgeFor(id)?.state ?? ''}` : '';
+  };
   let triageItems: readonly TaskTriageItem[] = [];
   let inboxItems: readonly TaskInboxItem[] = [];
   let pendingApprovals: readonly TaskPendingApproval[] = [];
@@ -15380,6 +15513,8 @@ export function mountTasksBoard(
     setCreateBusy(true);
     void (async () => {
       let createdId = '';
+      let createdRes: Awaited<ReturnType<typeof submitTaskCreate>> | null = null;
+      const g = storeGen;
       try {
         const summaryVal = summaryInput.value.replace(/\r\n?/g, '\n').trim();
         const areaVal = areaInput.value.trim().replace(/^area:/i, '').trim();
@@ -15405,6 +15540,7 @@ export function mountTasksBoard(
         });
         if (sig.aborted) return;
         createdId = res.taskId ?? '';
+        createdRes = res;
         createDlg.close('programmatic');
       } catch (err: unknown) {
         if (err instanceof TaskApiError && err.status === 401) {
@@ -15414,6 +15550,25 @@ export function mountTasksBoard(
         return;
       } finally {
         setCreateBusy(false);
+      }
+      if (createdRes?.queued) {
+        reproject();
+        const createdSnap = createdId ? tasks.find((r) => r.id === createdId) : undefined;
+        watchQueuedOp(createdRes, null, {
+          errorTitle: 'Could not create task',
+          isLive: () => isLiveGen(g),
+          onAcked: () => {
+            invalidateTasksClientEtags(client);
+            if (createdSnap && !baseTasks.some((r) => r.id === createdSnap.id)) {
+              baseTasks = [createdSnap, ...baseTasks];
+              reproject();
+            }
+            void reloadFresh();
+          },
+          onConflict: () => { void reloadFresh(); },
+        });
+        if (!sig.aborted && createdId) openTaskDrawer(createdId, `task:${createdId}`);
+        return;
       }
       notifyOwnMutation();
       await load(false, { trailing: true, bypassEtag: true });
@@ -15681,6 +15836,7 @@ export function mountTasksBoard(
   interface BoardOptimisticHandle {
     readonly commit: (res: unknown, queued: boolean) => void;
     readonly rollback: () => void;
+    readonly settle?: () => void;
   }
 
   interface BoardMutationOpts extends Partial<TaskMutMeta> {
@@ -15860,7 +16016,9 @@ export function mountTasksBoard(
   function beginOptimisticTaskPatch(
     itemKey: string, taskId: string, token: number, patch: (cur: TaskRow, nextVersion: number) => TaskRow,
   ): BoardOptimisticHandle | null {
-    if (!baseTasks.some((r) => r.id === taskId)) return null;
+    const baseRow = baseTasks.find((r) => r.id === taskId);
+    if (!baseRow) return null;
+    const baseVer = baseRow.version;
     const fb = captureRemovalFocus(itemKey);
     taskMutationGen += 1;
     // Keep baseTasks and L1 detail cache at the server version until the write commits.
@@ -15876,6 +16034,11 @@ export function mountTasksBoard(
         else applyLocalTaskPatch(taskId, (cur) => patch(cur, extractMutationVersion(res, cur.version + 1)));
       },
       rollback: () => { if (drop()) reproject(); },
+      settle: () => {
+        if (pendingTaskPatches.has(taskId)) return;
+        const cur = baseTasks.find((r) => r.id === taskId);
+        if (cur && cur.version === baseVer) applyLocalTaskPatch(taskId, (r) => patch(r, r.version + 1));
+      },
     };
   }
 
@@ -15893,6 +16056,11 @@ export function mountTasksBoard(
         setBoundedHide(map, id, { pending: false, gen: ++taskMutationGen, token });
       },
       rollback: () => { if (drop()) reproject(); },
+      settle: () => {
+        if (map.has(id)) return;
+        setBoundedHide(map, id, { pending: false, gen: ++taskMutationGen, token });
+        reproject();
+      },
     };
   }
 
@@ -15919,10 +16087,19 @@ export function mountTasksBoard(
       syncCardBusyByKey(itemKey);
       const queued = isQueuedTaskRes(res);
       opt?.commit(res, queued);
-      if (!queued) opts.onSuccessLocal?.(res);
+      if (queued) {
+        watchQueuedOp(res, wt, {
+          done: opts.done, desc: opts.desc, tone: opts.tone, errorTitle: opts.errorTitle,
+          isLive: () => isLiveGen(g),
+          onAcked: () => { invalidateTasksClientEtags(client); opt?.settle?.(); void reloadFresh(); },
+          onConflict: () => { void reloadFresh(); },
+        });
+        return;
+      }
+      opts.onSuccessLocal?.(res);
       if (opts.done) {
         const cd = actionId === NUDGE_ACTION && readNudgeRes(res).cooldown;
-        boardToasts.settle(wt, { title: cd ? 'Lead already nudged recently' : (queued ? `${opts.done} (queued)` : opts.done), ...(opts.desc ? { description: opts.desc } : {}), tone: cd ? 'neutral' : (opts.tone ?? 'ok'), durationMs: 3000 });
+        boardToasts.settle(wt, { title: cd ? 'Lead already nudged recently' : opts.done, ...(opts.desc ? { description: opts.desc } : {}), tone: cd ? 'neutral' : (opts.tone ?? 'ok'), durationMs: 3000 });
       } else boardToasts.dismiss(wt);
       await finishMut();
     } catch (err: unknown) {
@@ -16243,7 +16420,7 @@ export function mountTasksBoard(
       t.review, t.change, entry.unresolvedPrereqs, askIsBlock, stallKind ?? '',
       blocker?.category ?? '', blocker?.label ?? '', useBlockerPrompt, showBlockerLine,
       stallDiag, deferLabel, listNudgeEnabled,
-      viewer ?? '', currentProfileSig, pendingById.get(t.id) ?? '',
+      viewer ?? '', currentProfileSig, badgeKey(t.id),
     ];
     const cached = cardCache.get(cacheId);
     if (cached && sameTaskValue(cached.key, cardKey)) {
@@ -16299,8 +16476,8 @@ export function mountTasksBoard(
       createBadgeEl(doc, statusLabel(t.status), statusTone(t.status)),
       createBadgeEl(doc, `P${t.priority}`, priorityTone(t.priority), 'outline'),
     );
-    const attOb = outboxStatusBadge(pendingById.get(t.id));
-    if (attOb) meta.append(createBadgeEl(doc, attOb.label, attOb.tone, 'outline'));
+    const attOb = badgeFor(t.id);
+    if (attOb) meta.append(createCommitBadgeEl(doc, attOb));
     if (ah || stallDiag) {
       meta.append(ah
         ? createAutoHandlingBadge(doc, stallDiag?.badgeLabel ?? ah.label)
@@ -16401,7 +16578,7 @@ export function mountTasksBoard(
           ...extra,
         });
       };
-      const runDefer = (): void => runAct('defer', () => deferTask(client, t, deferMs, getStoreId(), sig), act('defer', t.id, { ms: deferMs }), { closeDecide: !ah });
+      const runDefer = (): void => runAct('defer', () => deferTask(client, t, deferMs, getStoreId(), sig, outboxState), act('defer', t.id, { ms: deferMs }), { closeDecide: !ah });
 
       if (stallDiag) {
         appendTaskStallActions(doc, row, stallDiag, {
@@ -16489,7 +16666,7 @@ export function mountTasksBoard(
   function renderProposalCard(p: TaskProposal): HTMLElement {
     const propKey = `proposal:${p.id}`;
     const cacheId = `pr:${p.id}`;
-    const cardKey: readonly unknown[] = [p, pendingById.get(p.id) ?? '', currentProfileSig];
+    const cardKey: readonly unknown[] = [p, badgeKey(p.id), currentProfileSig];
     const cached = cardCache.get(cacheId);
     if (cached && sameTaskValue(cached.key, cardKey)) {
       syncAge(cached.ageEl, p.updated_at);
@@ -16510,8 +16687,8 @@ export function mountTasksBoard(
     meta.append(createBadgeEl(doc, 'proposal', 'info'));
     if (p.area) meta.append(createBadgeEl(doc, p.area, 'neutral', 'outline'));
     if (p.rule) meta.append(createBadgeEl(doc, p.rule, 'neutral', 'outline'));
-    const propOb = outboxStatusBadge(pendingById.get(p.id));
-    if (propOb) meta.append(createBadgeEl(doc, propOb.label, propOb.tone, 'outline'));
+    const propOb = badgeFor(p.id);
+    if (propOb) meta.append(createCommitBadgeEl(doc, propOb));
     const ageEl = mkAge(meta, p.updated_at);
     top.append(title, meta);
     card.append(top);
@@ -16549,7 +16726,7 @@ export function mountTasksBoard(
             ...(a === 'defer' ? { deferredUntilMs: Date.now() + getDeferMs() } : {}),
           }),
           {
-            requireOnline: a === 'defer' || !hasOb,
+            requireOnline: !hasOb,
             pending: `${ing} proposal\u2026`, done: `Proposal ${ed}`, errorTitle: `Could not ${a} proposal`,
             tone: a === 'accept' ? 'ok' : 'neutral', ...(propDesc ? { desc: propDesc } : {}),
             onOptimistic: (tk) => beginOptimisticHide(hiddenProposals, propKey, p.id, tk),
@@ -17339,7 +17516,7 @@ export function mountTasksBoard(
       waits, item.attention?.reason ?? null, item.autoHandling?.kind ?? null, item.autoHandling?.label ?? '',
       stage === 'blocked' ? formatBlockedReasonChip(item) : '', Boolean(subText),
       blocker?.category ?? '', blocker?.label ?? '',
-      Boolean(ageTs > 0), showNudge, currentProfileSig, pendingById.get(t.id) ?? '',
+      Boolean(ageTs > 0), showNudge, currentProfileSig, badgeKey(t.id),
     ];
     const cached = cardCache.get(cacheId);
     if (cached && sameTaskValue(cached.key, cardKey)) {
@@ -17378,8 +17555,8 @@ export function mountTasksBoard(
 
     const badges = mkEl('div', 'imp-tasks-badges');
     badges.append(createBadgeEl(doc, `P${t.priority}`, priorityTone(t.priority), 'outline'));
-    const stOb = outboxStatusBadge(pendingById.get(t.id));
-    if (stOb) badges.append(createBadgeEl(doc, stOb.label, stOb.tone, 'outline'));
+    const stOb = badgeFor(t.id);
+    if (stOb) badges.append(createCommitBadgeEl(doc, stOb));
 
     if (stage === 'blocked') {
       const chip = formatBlockedReasonChip(item);
@@ -18601,6 +18778,7 @@ export function mountTasksBoard(
       doneLoaded ? '1' : '0',
       doneNextCursorTs == null ? '' : String(doneNextCursorTs),
       doneNextCursorId ?? '',
+      pendingById.size > 0 ? `${isTasksSyncOffline(syncSig?.peek()) ? '1' : '0'}:${sortedSetKey(parkedIds)}` : '',
     ].join('\x02');
     const focusWait = latchedTab === 'explore' && Boolean(route.focus) && waitingMode ? 1 : 0;
     // `route.task`, `openDecideKeys`, and `inFlightBoardActions` are excluded so drawer, Decide, and busy updates stay in place.
@@ -18883,6 +19061,7 @@ export function mountTasksBoard(
       ? basePendingApprovals.filter((ap) => !inFlightApprovalIds.has(ap.id))
       : basePendingApprovals;
     pendingById = projected.pendingById;
+    parkedIds = projected.parkedIds;
     nudgeAtById.clear();
     for (const r of tasks) {
       if (typeof r.last_nudged_at_ms === 'number' && r.last_nudged_at_ms > 0) nudgeAtById.set(r.id, r.last_nudged_at_ms);
@@ -20040,7 +20219,8 @@ export function mountTasksBoard(
   let firstOutbox = true;
   const stopOutbox = outboxState
     ? effect(() => {
-        void outboxState.outbox.value;
+        const ob = outboxState.outbox.value;
+        if (ob.length > 0) void isTasksSyncOffline(syncSig?.value ?? outboxState.sync.value);
         if (firstOutbox) { firstOutbox = false; return; }
         if (sig.aborted) return;
         reproject();

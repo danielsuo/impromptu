@@ -10,6 +10,7 @@ pub mod cli;
 pub mod config;
 pub mod control;
 pub mod coordination_health;
+pub mod cycle_time_health;
 pub mod diff_stat;
 pub mod efficiency;
 pub mod executor;
@@ -21,6 +22,7 @@ pub mod lkg;
 pub mod media;
 pub mod merge_train;
 pub mod pipeline;
+pub mod pre_promote;
 pub mod prewarm;
 pub mod promote_train;
 pub mod proof_receipt;
@@ -34,6 +36,7 @@ pub mod triage_hot;
 pub mod ui_assets;
 pub mod ui_fast;
 pub mod ui_lane;
+pub mod ui_latency_health;
 pub mod ui_overlay;
 
 /// Compile-time embedded `/plugin-assets/flywheel/<sha16>/*` bundle for standalone `imp` binaries.
@@ -98,6 +101,18 @@ pub use coordination_health::{
     RULE_DAG_PROSE_ONLY_BLOCKER, RULE_DUPLICATE_TOML_NAMESPACE, RULE_GRAPH_LEGACY_EDGE,
     RULE_GRAPH_UNTYPED_EDGE, RULE_ROLE_PROMPT_BUDGET, RULE_SKILL_LINE_BUDGET,
     RULE_SKILL_STALE_RULE,
+};
+pub use cycle_time_health::{
+    cycle_time_health_suite_config, evaluate_cycle_time_health, evaluate_cycle_time_sample,
+    evaluate_cycle_time_sqlite_path, is_builtin_cycle_time_health_cmd, CycleTimeAuditOptions,
+    CycleTimeSample, HungTurnRecord, BUILTIN_CYCLE_TIME_HEALTH_CMD, CYCLE_TIME_HEALTH_KIND,
+    CYCLE_TIME_HEALTH_SUITE_ID,
+};
+pub use ui_latency_health::{
+    evaluate_ui_latency_health, evaluate_ui_latency_probe, is_builtin_ui_latency_health_cmd,
+    is_readonly_api_request, run_ui_latency_probe, ui_latency_health_suite_config,
+    UiLatencyAuditOptions, UiLatencyProbeResult, UiLoadSample, UiViewTransitionSample,
+    BUILTIN_UI_LATENCY_HEALTH_CMD, UI_LATENCY_HEALTH_KIND, UI_LATENCY_HEALTH_SUITE_ID,
 };
 
 /// Idempotently registers all `plugins/flywheel` node and edge schemas (`flywheel_binding`,
@@ -199,6 +214,13 @@ pub use merge_train::{
 pub use pipeline::{
     build_configured_executors, FlywheelPipeline, FlywheelSyncReport, SyncSourcesReq,
     METHOD_FLYWHEEL_SYNC_SOURCES,
+};
+pub use pre_promote::{
+    collect_live_active_agents, drain_pre_promote, is_live_active_agent, PrePromoteAckEvent,
+    PrePromoteAckStatus, PrePromoteDrainOutcome, PrePromoteDrainReport, PrePromoteDrainRequest,
+    PrePromoteEvent, ACTION_PRE_PROMOTE_DRAIN_COMPLETE, DEFAULT_PRE_PROMOTE_POLL_INTERVAL,
+    EVENT_PRE_PROMOTE, EVENT_PRE_PROMOTE_ACK, PRE_PROMOTE_ACK_NODE, PRE_PROMOTE_DRAIN_NODE,
+    PRE_PROMOTE_SCHEMA_VERSION, TARGET_PRE_PROMOTE_ACK, TARGET_PRE_PROMOTE_DRAIN,
 };
 pub use promote_train::{
     check_touched_doc_hygiene, classify_batch_tier, classify_presubmit_scope,

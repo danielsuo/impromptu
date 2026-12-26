@@ -5,6 +5,7 @@
 
 pub(crate) mod escalation;
 mod liveness;
+mod pre_promote;
 mod relay;
 mod review_reconcile;
 mod spawn_ext;
@@ -17,6 +18,15 @@ pub(crate) use watchdog::{
 
 pub use escalation::{attach_error_escalation, ErrorRelay};
 pub use liveness::ActorLiveness;
+pub use pre_promote::{
+    format_pre_promote_resume_brief, install_pre_promote_handler, load_pre_promote_checkpoint,
+    load_unconsumed_pre_promote_checkpoint, mark_pre_promote_checkpoint_consumed,
+    pre_promote_checkpoint_node_id, PrePromoteAckEvent, PrePromoteAckStatus, PrePromoteCheckpoint,
+    PrePromoteConfig, PrePromoteEvent, PrePromoteHandle, PrePromoteHandleOutcome, PrePromoteKey,
+    EVENT_PRE_PROMOTE, EVENT_PRE_PROMOTE_ACK, PRE_PROMOTE_ACK_NODE, PRE_PROMOTE_DRAIN_NODE,
+    PRE_PROMOTE_RESUME_PREFIX, PRE_PROMOTE_SCHEMA_VERSION, PRE_PROMOTE_TARGET_PREFIX,
+    STATE_PRE_PROMOTE_CHECKPOINT, TARGET_PRE_PROMOTE_ACK, TARGET_PRE_PROMOTE_DRAIN,
+};
 pub use review_reconcile::{
     load_pending_in_review_cards, InReviewReconcileConfig, InReviewReconciler, PendingReviewCard,
     DEFAULT_IN_REVIEW_COOLDOWN_MS, DEFAULT_IN_REVIEW_POLL_INTERVAL_MS,

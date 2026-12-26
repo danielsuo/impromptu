@@ -43,6 +43,7 @@ import {
   queryTableSafe,
 } from './bus.js';
 import type { AgentActiveThread, AgentStatusFilter, ClassifiedAgent, RolePoolsSnapshot } from './graph.js';
+import { getBusReadCache } from './mentions.js';
 import { TAG_SWARM_WAKE } from './message_status.js';
 import { filterAgents } from './mood.js';
 import {
@@ -222,10 +223,12 @@ export function createCatalogRefresher(opts: {
   readonly fetchCatalog: (signal: AbortSignal) => Promise<AgentsApiResult<ModelCatalogSnapshot>>;
   readonly getCurrent: () => ModelCatalogSnapshot;
   readonly onUpdate: (next: ModelCatalogSnapshot) => void;
+  readonly getEpoch?: () => number;
 }): (force?: boolean) => Promise<ModelCatalogSnapshot> {
   return createCoalescedRefresher({
     signal: opts.signal,
     getCurrent: opts.getCurrent,
+    ...(opts.getEpoch ? { getEpoch: opts.getEpoch } : {}),
     onUpdate: opts.onUpdate,
     load: async (s) => {
       const res = await opts.fetchCatalog(s);
@@ -300,10 +303,12 @@ export function createAgentsSyncController(opts: {
   const pendingDeleteInStore = new Set<string>();
   let wasPaneVisible: boolean | null = null;
 
+  let catEpoch = 0;
   const refreshCatalog = createCatalogRefresher({
     signal: sig,
     fetchCatalog: (s) => api.getModelCatalog(s),
     getCurrent: () => catalog.peek(),
+    getEpoch: () => catEpoch,
     onUpdate: (next) => {
       catalog.value = next;
       opts.onCatalog(next);
@@ -334,6 +339,7 @@ export function createAgentsSyncController(opts: {
     poolEpoch++;
     const ok = reseed && autoLoadCatalog && !authBlocked();
     if (resetCat) {
+      catEpoch++;
       const nextCat = ok ? (api.peekModelCatalog?.() ?? EMPTY_MODEL_CATALOG) : EMPTY_MODEL_CATALOG;
       if (catalog.peek() !== nextCat) catalog.value = nextCat;
     }
@@ -345,12 +351,13 @@ export function createAgentsSyncController(opts: {
   let curPart = resolveSwarmPartition(getSharedOfflineCache(), opts.getStoreId?.() || ctx.state.sync?.peek().storeId);
   registerSwarmWipeHook(() => clearOverlay(false, true), () => curPart, sig);
 
-  // Watch live `plugins` and `models` tables plus per-row signals for in-place field updates,
+  // Watch the bounded `plugins` table plus per-row signals for in-place field updates,
   // since `queryTable` only marks a query dirty on insert/delete or filtered/ordered columns.
+  // Never query `models` here (its `meta` column is multi-MB); watch SSE `domain_rev` instead.
   const watchTableDigest = (tableName: string): (() => string | null) => {
     if (!autoLoadCatalog || typeof ctx.state.queryTable !== 'function') return () => '';
     try {
-      const qSig = queryTableSafe(ctx.state, { kind: 'table', table: tableName }, sig);
+      const qSig = queryTableSafe(ctx.state, { kind: 'table', table: tableName, limit: 200 }, sig);
       return () => {
         try {
           const q = qSig.value;
@@ -474,7 +481,40 @@ export function createAgentsSyncController(opts: {
         }, readActiveView);
       }
       const readPluginsDigest = watchTableDigest('plugins');
-      const readModelsDigest = watchTableDigest('models');
+      const modelsRev = signal(0);
+      const readEffSid = (): string => {
+        const p = paramsSig.peek()['store_id'];
+        return (typeof p === 'string' && p.trim())
+          || opts.getStoreId?.().trim()
+          || ctx.state.sync?.peek().storeId?.trim()
+          || 'default';
+      };
+      if (autoLoadCatalog) {
+        const bumpModelsRev = (): void => { modelsRev.value = modelsRev.peek() + 1; };
+        doc.addEventListener?.('imp-domain-rev', (ev: Event) => {
+          if (sig.aborted) return;
+          const d = (ev as CustomEvent<{
+            readonly storeId?: string;
+            readonly domains?: readonly string[];
+            readonly resync?: boolean;
+          } | null>).detail;
+          if (!d || typeof d !== 'object') return;
+          const evSid = typeof d.storeId === 'string' ? d.storeId.trim() : '';
+          if (evSid && evSid !== readEffSid()) return;
+          if (d.resync === true || (Array.isArray(d.domains) && (d.domains.includes('models') || d.domains.includes('plugins')))) {
+            bumpModelsRev();
+          }
+        }, { signal: sig });
+        const unsubModels = ctx.subscribeScopedDelta?.({ tables: ['models'] }, (ev) => {
+          if (sig.aborted) return;
+          const sid = readEffSid();
+          const evSid = typeof ev.storeId === 'string' ? ev.storeId.trim() : '';
+          if (evSid && evSid !== sid) return;
+          if (bus && getBusReadCache(bus)?.stats?.(sid)?.revConfirmed) return;
+          bumpModelsRev();
+        }, sig);
+        if (unsubModels) sig.addEventListener('abort', unsubModels, { once: true });
+      }
       const poolStopNode = ctx.state.node?.('state:human:owner:swarm.pool.stopped');
       let prevPd: string | null = null;
       let prevMd: string | null = null;
@@ -533,12 +573,13 @@ export function createAgentsSyncController(opts: {
         }
 
         const pd = readPluginsDigest();
-        const md = readModelsDigest();
+        const rcModelsRev = autoLoadCatalog && bus ? getBusReadCache(bus)?.domainRev?.('models', effSid || 'default') : undefined;
+        const md = `${modelsRev.value}:${rcModelsRev ?? ''}`;
         if (storeSwitched) { prevPd = null; prevMd = null; }
         const digestChanged = (pd !== null && prevPd !== null && pd !== prevPd)
-          || (md !== null && prevMd !== null && md !== prevMd);
+          || (prevMd !== null && md !== prevMd);
         if (pd !== null) prevPd = pd;
-        if (md !== null) prevMd = md;
+        prevMd = md;
         const actorIdsDigest = aq.items
           .map((n) => `${n.id}:${n.deleted ? 1 : 0}:${n.tags.includes('offline') ? 1 : 0}:${n.tags.includes('retired') ? 1 : 0}`)
           .sort()

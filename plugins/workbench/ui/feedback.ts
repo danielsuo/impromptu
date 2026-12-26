@@ -2,7 +2,7 @@
 import { mintClientOpId } from '@imp/core/dispatch';
 import { getActiveModalRoot, getResponderChain, getTopFocusLayer, hasOpenOverlay, isElementInert, pushFocusScope } from '@imp/core/focus';
 import { type KeyPlatform, detectPlatform } from '@imp/core/key';
-import { type ReadonlySignal, type Signal, computed, signal } from '@imp/core/reactive';
+import { type ReadonlySignal, type Signal, computed, effect, signal } from '@imp/core/reactive';
 import type {
   JsonObject,
   JsonValue,
@@ -2542,7 +2542,7 @@ export interface WorkbenchFeedbackOptions {
     readonly pendingCount: number;
   };
   readonly getRecentErrors: () => readonly string[];
-  readonly submit: (req: FeedbackSubmitRequest) => Promise<FeedbackSubmitOutcome>;
+  readonly submit: (req: FeedbackSubmitRequest, signal?: AbortSignal) => Promise<FeedbackSubmitOutcome>;
   readonly state: Pick<
     StateController,
     'sync' | 'outbox' | 'enqueue' | 'cancelQueued' | 'dismissOp' | 'registerActionExecutor' | 'retryNow'
@@ -2693,7 +2693,7 @@ export async function enqueueFeedbackSubmit(opts: {
 
 /** Outbox executor for `feedback.submit`, re-encoding pinned screenshot blobs to `images[].data_url`. */
 export function createFeedbackSubmitExecutor(opts: {
-  readonly submit: (req: FeedbackSubmitRequest) => Promise<FeedbackSubmitOutcome>;
+  readonly submit: (req: FeedbackSubmitRequest, signal?: AbortSignal) => Promise<FeedbackSubmitOutcome>;
   readonly getLastSeq: () => number;
   readonly onCommitted?: (clientOpId: string, outcome: Extract<FeedbackSubmitOutcome, { ok: true }>) => void;
   readonly onRetryable?: (clientOpId: string, req: FeedbackSubmitRequest) => void;
@@ -2734,9 +2734,20 @@ export function createFeedbackSubmitExecutor(opts: {
       ? (rawCtx as unknown as FeedbackContextPayload)
       : null;
     const req: FeedbackSubmitRequest = { clientOpId: entry.clientOpId, title, body, images, context };
+    let aborted = false;
+    const onAbort = (): void => {
+      if (aborted) return;
+      aborted = true;
+      opts.onRetryable?.(entry.clientOpId, req);
+    };
+    if (ctx.signal.aborted) {
+      onAbort();
+      return { ok: false, kind: 'network', message: 'Request aborted.', sent: false };
+    }
+    ctx.signal.addEventListener('abort', onAbort, { once: true });
     let res: FeedbackSubmitOutcome;
     try {
-      res = await opts.submit(req);
+      res = await opts.submit(req, ctx.signal);
     } catch (err) {
       res = {
         ok: false,
@@ -2744,6 +2755,11 @@ export function createFeedbackSubmitExecutor(opts: {
         status: 0,
         message: err instanceof Error && err.message ? err.message : 'Network error while sending feedback.',
       };
+    } finally {
+      ctx.signal.removeEventListener('abort', onAbort);
+    }
+    if (aborted) {
+      return { ok: false, kind: 'network', message: !res.ok ? res.message : 'Request timed out', sent: true };
     }
     if (res.ok) {
       opts.onCommitted?.(entry.clientOpId, res);
@@ -2944,11 +2960,28 @@ export function createWorkbenchFeedback(opts: WorkbenchFeedbackOptions): Workben
     ...(opts.resolveAssetManifestHash ? { resolveLatestHash: opts.resolveAssetManifestHash } : {}),
   };
   const isOpen: Signal<boolean> = signal(false);
-  const queuedCount: ReadonlySignal<number> = computed(() =>
-    opts.state.outbox.value.filter(
-      (e) => e.action?.kind === ACTION_FEEDBACK_SUBMIT && (e.status === 'queued' || e.status === 'inflight'),
-    ).length,
-  );
+  const preparingIds: Signal<ReadonlySet<string>> = signal(new Set());
+  const setPreparing = (id: string, on: boolean): void => {
+    const cur = preparingIds.peek();
+    if (cur.has(id) === on) return;
+    const next = new Set(cur);
+    if (on) next.add(id); else next.delete(id);
+    preparingIds.value = next;
+  };
+  const queuedCount: ReadonlySignal<number> = computed(() => {
+    const ob = opts.state.outbox.value;
+    const prep = preparingIds.value;
+    let n = 0;
+    for (const e of ob) {
+      if (e.action?.kind === ACTION_FEEDBACK_SUBMIT && (e.status === 'queued' || e.status === 'inflight')) n++;
+    }
+    for (const id of prep) {
+      if (!ob.some((e) => e.clientOpId === id)) n++;
+    }
+    return n;
+  });
+  const enqueuedOpIds = new Set<string>();
+  const sentOpIds = new Set<string>();
   const recoveryDrafts = new Map<string, FeedbackTransientDraft>();
   const exitPromises = new Map<string, Promise<void>>();
   const notifiedQueued = new Set<string>();
@@ -3135,7 +3168,7 @@ export function createWorkbenchFeedback(opts: WorkbenchFeedbackOptions): Workben
     notifiedQueued.delete(opId);
     const entry = opts.state.outbox.peek().find((e) => e.clientOpId === opId);
     if (!entry) return;
-    if (entry.status === 'queued' && entry.attempts === 0) {
+    if (entry.status === 'queued' && entry.attempts === 0 && !entry.needsProbe) {
       void opts.state.cancelQueued(opId).catch(() => undefined);
     } else if (entry.status === 'failed' || entry.status === 'unknown') {
       opts.state.dismissOp(opId);
@@ -3194,9 +3227,10 @@ export function createWorkbenchFeedback(opts: WorkbenchFeedbackOptions): Workben
       workingToasts.dismiss(wt);
       return;
     }
+    const live = opts.state.sync.peek().phase === 'live';
     workingToasts.settle(wt, {
-      title: 'Feedback queued offline',
-      description: 'Will submit automatically on reconnect.',
+      title: live ? 'Feedback queued' : 'Feedback queued offline',
+      description: live ? 'Will retry automatically.' : 'Will submit automatically on reconnect.',
       tone: 'warn',
       durationMs: 5000,
       action: {
@@ -3233,6 +3267,10 @@ export function createWorkbenchFeedback(opts: WorkbenchFeedbackOptions): Workben
         });
       },
       onRetryable: (opId, req) => {
+        if (opts.signal.aborted) {
+          workingToasts.dismiss(takeSendToast(opId));
+          return;
+        }
         const rec = recoveryDrafts.get(opId) ?? draftFromRequest(req);
         recoveryDrafts.set(opId, rec);
         afterExit(opId, () => reportQueuedOffline(opId, rec));
@@ -3258,86 +3296,124 @@ export function createWorkbenchFeedback(opts: WorkbenchFeedbackOptions): Workben
     opts.signal,
   );
 
+  effect(() => {
+    const ob = opts.state.outbox.value;
+    if (enqueuedOpIds.size === 0 || opts.signal.aborted) return;
+    for (const opId of [...enqueuedOpIds]) {
+      const hit = ob.find((e) => e.clientOpId === opId);
+      if (hit && (hit.status === 'inflight' || hit.attempts > 0 || hit.needsProbe)) sentOpIds.add(opId);
+      if (hit && (hit.status === 'queued' || hit.status === 'inflight')) continue;
+      enqueuedOpIds.delete(opId);
+      const wasSent = sentOpIds.delete(opId);
+      if (hit?.status === 'unknown') {
+        const wt = takeSendToast(opId);
+        if (wt) workingToasts.settle(wt, { title: 'Feedback needs review', description: 'Check Sync & Queue before retrying.', tone: 'warn', durationMs: 6000 });
+        continue;
+      }
+      if ((!hit || hit.status === 'acked') && !committedOpIds.has(opId)) {
+        const acked = hit?.status === 'acked' || (wasSent && opts.state.sync.peek().phase === 'live');
+        recoveryDrafts.delete(opId);
+        notifiedQueued.delete(opId);
+        if (acked && failedDraftOpId === opId) persistActiveDraft(null, null);
+        const wt = takeSendToast(opId);
+        if (wt) {
+          if (acked) workingToasts.settle(wt, { title: 'Feedback submitted', tone: 'ok', durationMs: 4000 });
+          else workingToasts.dismiss(wt);
+        }
+      }
+    }
+  }, { signal: opts.signal });
+
   const submitInBackground = async (job: PendingFeedbackSend): Promise<void> => {
     workingToasts.dismiss(takeSendToast(job.clientOpId));
     const shortTitle = job.title.length > 64 ? `${job.title.slice(0, 61)}\u2026` : job.title;
     pendingSendToasts.set(job.clientOpId, workingToasts.open('Sending feedback\u2026', shortTitle || undefined));
+    const hasMedia = Boolean(job.capture || job.capturePromise || job.extraImages.length > 0);
+    if (hasMedia) setPreparing(job.clientOpId, true);
     const images: FeedbackImagePayload[] = [];
     let recoveryDraft = job.recoveryDraft;
-    if (job.capture) {
-      if (job.shapes.length > 0) {
-        // Keep 100% of DPR-2 canvas flatten/PNG encode work off the exit transition frames.
-        await job.exitPromise;
-        let flattened:
-          | { readonly ok: true; readonly dataUrl: string }
-          | { readonly ok: false; readonly message: string };
-        try {
-          flattened = await flattenAnnotatedCapture(
-            doc,
-            opts.annotatorCssUrl,
-            job.capture,
-            job.shapes,
-            job.liveAnnotator,
-            annotatorLoadOpts,
-          );
-        } finally {
-          job.releaseDialog();
+    try {
+      if (job.capture) {
+        if (job.shapes.length > 0) {
+          // Keep 100% of DPR-2 canvas flatten/PNG encode work off the exit transition frames.
+          await job.exitPromise;
+          let flattened:
+            | { readonly ok: true; readonly dataUrl: string }
+            | { readonly ok: false; readonly message: string };
+          try {
+            flattened = await flattenAnnotatedCapture(
+              doc,
+              opts.annotatorCssUrl,
+              job.capture,
+              job.shapes,
+              job.liveAnnotator,
+              annotatorLoadOpts,
+            );
+          } finally {
+            job.releaseDialog();
+          }
+          if (opts.signal.aborted) return;
+          if (!flattened.ok) {
+            // Fail closed whenever the user drew annotations (especially `redact`): never upload the
+            // un-annotated capture; preserve the exact draft + shapes and offer one-tap Reopen.
+            reportSendFailure(flattened.message, job.clientOpId, recoveryDraft);
+            return;
+          }
+          images.push({ name: 'viewport.png', data_url: flattened.dataUrl });
+        } else {
+          // Yield one paint frame so the compositor exit commits immediately without contention.
+          await nextPaintFrame(doc);
+          if (opts.signal.aborted) return;
+          images.push({ name: 'viewport.png', data_url: job.capture.dataUrl });
         }
+      } else if (job.capturePromise) {
+        await nextPaintFrame(doc);
+        const resolved = await job.capturePromise;
         if (opts.signal.aborted) return;
-        if (!flattened.ok) {
-          // Fail closed whenever the user drew annotations (especially `redact`): never upload the
-          // un-annotated capture; preserve the exact draft + shapes and offer one-tap Reopen.
-          reportSendFailure(flattened.message, job.clientOpId, recoveryDraft);
-          return;
+        if (resolved) {
+          images.push({ name: 'viewport.png', data_url: resolved.dataUrl });
+          recoveryDraft = Object.freeze({ ...recoveryDraft, includeCapture: true, capture: resolved });
         }
-        images.push({ name: 'viewport.png', data_url: flattened.dataUrl });
-      } else {
-        // Yield one paint frame so the compositor exit commits immediately without contention.
+      } else if (job.extraImages.length > 0) {
         await nextPaintFrame(doc);
         if (opts.signal.aborted) return;
-        images.push({ name: 'viewport.png', data_url: job.capture.dataUrl });
       }
-    } else if (job.capturePromise) {
-      await nextPaintFrame(doc);
-      const resolved = await job.capturePromise;
-      if (opts.signal.aborted) return;
-      if (resolved) {
-        images.push({ name: 'viewport.png', data_url: resolved.dataUrl });
-        recoveryDraft = Object.freeze({ ...recoveryDraft, includeCapture: true, capture: resolved });
+
+      for (const extra of job.extraImages) {
+        if (images.length >= MAX_FEEDBACK_IMAGES) break;
+        images.push(extra);
       }
-    } else {
-      await nextPaintFrame(doc);
-      if (opts.signal.aborted) return;
-    }
 
-    for (const extra of job.extraImages) {
-      if (images.length >= MAX_FEEDBACK_IMAGES) break;
-      images.push(extra);
-    }
+      const req: FeedbackSubmitRequest = {
+        clientOpId: job.clientOpId,
+        title: job.title,
+        body: job.body,
+        images,
+        context: job.context,
+      };
 
-    const req: FeedbackSubmitRequest = {
-      clientOpId: job.clientOpId,
-      title: job.title,
-      body: job.body,
-      images,
-      context: job.context,
-    };
-
-    recoveryDrafts.set(job.clientOpId, recoveryDraft);
-    exitPromises.set(job.clientOpId, job.exitPromise);
-    try {
-      await enqueueFeedbackSubmit({ state: opts.state, cache: opts.offlineCache, req });
-    } catch (err) {
-      recoveryDrafts.delete(job.clientOpId);
-      exitPromises.delete(job.clientOpId);
-      await job.exitPromise;
-      if (opts.signal.aborted) return;
-      reportSendFailure(
-        err instanceof Error && err.message ? err.message : 'Could not save feedback.',
-        job.clientOpId,
-        recoveryDraft,
-      );
-      return;
+      recoveryDrafts.set(job.clientOpId, recoveryDraft);
+      exitPromises.set(job.clientOpId, job.exitPromise);
+      try {
+        await enqueueFeedbackSubmit({ state: opts.state, cache: opts.offlineCache, req });
+        if (opts.state.outbox.peek().some((e) => e.clientOpId === job.clientOpId && (e.status === 'queued' || e.status === 'inflight'))) {
+          enqueuedOpIds.add(job.clientOpId);
+        }
+      } catch (err) {
+        recoveryDrafts.delete(job.clientOpId);
+        exitPromises.delete(job.clientOpId);
+        setPreparing(job.clientOpId, false);
+        await job.exitPromise;
+        if (opts.signal.aborted) return;
+        reportSendFailure(
+          err instanceof Error && err.message ? err.message : 'Could not save feedback.',
+          job.clientOpId,
+          recoveryDraft,
+        );
+        return;
+      }
+    } finally {
+      if (hasMedia) setPreparing(job.clientOpId, false);
     }
     await job.exitPromise;
     if (opts.signal.aborted) return;

@@ -8,9 +8,13 @@
 use crate::api_flywheel_hot::{project_dashboard_json_with_tz, FlywheelWindow};
 use crate::api_observatory::list_quota_profiles_readonly;
 use crate::api_settings::resolve_settings_paths;
-use crate::flywheel_index::refresh_flywheel_snapshot_sync;
+use crate::api_tasks_view::ViewerIdentity;
+use crate::flywheel_index::{
+    refresh_flywheel_snapshot_sync, seed_dashboard_snapshot_bounded, spawn_flywheel_bg_refresh,
+};
 use crate::plugins::disabled_plugin_names_or_warn_with_stamp;
-use crate::server::ApiErr;
+use crate::rev_table::{CoreDomain, DomainRevHub, DomainRevTable};
+use crate::server::{blocking, ApiErr};
 use crate::services::{telemetry_db_stamp, DbFileStamp};
 use crate::trace_rpc::TraceEntry;
 use crate::ServerConfig;
@@ -28,7 +32,9 @@ use impromptu_telemetry::{QuotaDialSignal, QUOTA_DIAL_DEFAULT_MODE};
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Instant;
 
 const QUOTA_WARN_PCT: u8 = 75;
 const QUOTA_DANGER_PCT: u8 = 90;
@@ -146,23 +152,8 @@ impl ChromeExtrasState {
         }
     }
 
-    /// Refreshes only the slices marked in `self.dirty` inside one blocking call (failing closed
-    /// to an empty strict viewer on `TenancyMode::MultiUser` so callers without a request viewer
-    /// never leak another user's attention counts).
-    pub(crate) fn refresh_dirty_sync(
-        &mut self,
-        cfg: &ServerConfig,
-        store: &Store,
-        store_path: &Path,
-        now_ms: i64,
-    ) {
-        let fallback = self.dirty.diff.then(|| {
-            crate::api_tasks_view::ViewerIdentity::from_request(cfg, &axum::http::HeaderMap::new())
-        });
-        self.refresh_dirty_sync_for_viewer(cfg, store, store_path, fallback.as_ref(), now_ms);
-    }
-
-    /// Viewer-aware variant of [`Self::refresh_dirty_sync`] isolating multi-user attention counts.
+    /// Refreshes only the slices marked in `self.dirty` inside one blocking call, isolating
+    /// multi-user `diff_attention` counts by `viewer`.
     pub(crate) fn refresh_dirty_sync_for_viewer(
         &mut self,
         cfg: &ServerConfig,
@@ -203,6 +194,254 @@ impl ChromeExtrasState {
             self.value.diff_attention = count;
             self.watch.diff_review_ids = ids;
         }
+    }
+}
+
+const MAX_CHROME_EXTRAS_CACHE: usize = 64;
+const FLYWHEEL_WARMING_RECHECK_MS: i64 = 2_000;
+
+/// Per-store, viewer-isolated key matching `compute_chrome_summary_cached` so multi-user
+/// `diff_attention` counts never leak across viewers.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct ChromeExtrasKey {
+    store_path: PathBuf,
+    store_id: String,
+    viewer: (Vec<String>, Option<String>),
+}
+
+impl ChromeExtrasKey {
+    pub(crate) fn new(store_path: &Path, store_id: &str, viewer: &ViewerIdentity) -> Self {
+        Self {
+            store_path: store_path.to_path_buf(),
+            store_id: store_id.to_string(),
+            viewer: viewer.cache_key(),
+        }
+    }
+}
+
+/// Lock-free [`DomainRevTable`] revision snapshot fencing each [`ChromeRailExtras`] slice
+/// independently so `/api/boot` and SSE reuse unchanged slices without recomputing them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ChromeExtrasRevs {
+    table_id: usize,
+    ddl_gen: u64,
+    plugins_gate: u64,
+    settings: u64,
+    flywheel: u64,
+    tasks: u64,
+    quota: u64,
+    agents: u64,
+    diff: u64,
+}
+
+impl ChromeExtrasRevs {
+    pub(crate) fn capture(table: &DomainRevTable) -> Self {
+        Self {
+            table_id: std::ptr::from_ref(table) as usize,
+            ddl_gen: table.ddl_reset_gen(),
+            plugins_gate: table.plugins_gate_rev(),
+            settings: table.core_rev(CoreDomain::Settings),
+            flywheel: table.core_rev(CoreDomain::Flywheel),
+            tasks: table.core_rev(CoreDomain::Tasks),
+            quota: table.core_rev(CoreDomain::Quota),
+            agents: table.core_rev(CoreDomain::Agents),
+            diff: table.core_rev(CoreDomain::Diff),
+        }
+    }
+
+    fn dirty_since(&self, prev: &Self) -> ChromeExtrasDirty {
+        if self.table_id != prev.table_id
+            || self.ddl_gen != prev.ddl_gen
+            || self.plugins_gate > prev.plugins_gate
+        {
+            return ChromeExtrasDirty::ALL;
+        }
+        let cfg_changed = self.settings > prev.settings;
+        ChromeExtrasDirty {
+            flywheel: cfg_changed || self.flywheel > prev.flywheel || self.tasks > prev.tasks,
+            quota: cfg_changed || self.quota > prev.quota,
+            agents: cfg_changed || self.agents > prev.agents,
+            diff: self.diff > prev.diff,
+        }
+    }
+
+    fn at_least(&self, prev: &Self) -> bool {
+        self.table_id != prev.table_id
+            || self.ddl_gen > prev.ddl_gen
+            || (self.ddl_gen == prev.ddl_gen
+                && self.plugins_gate >= prev.plugins_gate
+                && self.settings >= prev.settings
+                && self.flywheel >= prev.flywheel
+                && self.tasks >= prev.tasks
+                && self.quota >= prev.quota
+                && self.agents >= prev.agents
+                && self.diff >= prev.diff)
+    }
+}
+
+#[derive(Clone)]
+struct ChromeExtrasEntry {
+    state: ChromeExtrasState,
+    revs: ChromeExtrasRevs,
+    updated_at: Instant,
+}
+
+/// Borrowed inputs for a shared [`ChromeExtrasCache`] lookup or incremental refresh.
+pub(crate) struct ChromeExtrasReq<'a> {
+    pub(crate) cfg: &'a ServerConfig,
+    pub(crate) store: &'a Store,
+    pub(crate) store_path: &'a Path,
+    pub(crate) store_id: &'a str,
+    pub(crate) viewer: &'a ViewerIdentity,
+    pub(crate) now_ms: i64,
+}
+
+/// Shared, bounded, single-flight [`ChromeExtrasState`] cache maintained by SSE
+/// `event: chrome_summary` and reused by `GET /api/boot` (with lazy per-slice fallback).
+#[derive(Default)]
+pub(crate) struct ChromeExtrasCache {
+    entries: RwLock<HashMap<ChromeExtrasKey, ChromeExtrasEntry>>,
+    flights: Mutex<HashMap<ChromeExtrasKey, Arc<Mutex<()>>>>,
+    #[cfg(test)]
+    pub(crate) hits: std::sync::atomic::AtomicU64,
+    #[cfg(test)]
+    pub(crate) refreshes: std::sync::atomic::AtomicU64,
+    #[cfg(test)]
+    pub(crate) flywheel_refreshes: std::sync::atomic::AtomicU64,
+}
+
+impl ChromeExtrasCache {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    fn prepare_candidate(
+        &self,
+        key: &ChromeExtrasKey,
+        revs: ChromeExtrasRevs,
+        store_path: &Path,
+        now_ms: i64,
+        force_dirty: ChromeExtrasDirty,
+    ) -> ChromeExtrasState {
+        let entry = self
+            .entries
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key)
+            .cloned();
+        let Some(entry) = entry else {
+            return ChromeExtrasState::new(true);
+        };
+        let mut state = entry.state;
+        state.dirty = revs.dirty_since(&entry.revs);
+        state.dirty.merge(force_dirty);
+        state.poll_expiries(store_path, now_ms);
+        state
+    }
+
+    fn flight_lock(&self, key: &ChromeExtrasKey) -> Arc<Mutex<()>> {
+        let mut g = self.flights.lock().unwrap_or_else(|e| e.into_inner());
+        if g.len() >= MAX_CHROME_EXTRAS_CACHE && !g.contains_key(key) {
+            g.retain(|_, lk| Arc::strong_count(lk) > 1);
+        }
+        Arc::clone(g.entry(key.clone()).or_insert_with(|| Arc::new(Mutex::new(()))))
+    }
+
+    fn store_entry(&self, key: ChromeExtrasKey, state: ChromeExtrasState, revs: ChromeExtrasRevs) {
+        let mut g = self.entries.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(prev) = g.get(&key) {
+            if !revs.at_least(&prev.revs) {
+                return;
+            }
+        } else {
+            while g.len() >= MAX_CHROME_EXTRAS_CACHE {
+                let Some(oldest) = g
+                    .iter()
+                    .min_by_key(|(_, v)| v.updated_at)
+                    .map(|(k, _)| k.clone())
+                else {
+                    break;
+                };
+                g.remove(&oldest);
+            }
+        }
+        g.insert(key, ChromeExtrasEntry { state, revs, updated_at: Instant::now() });
+    }
+
+    /// Returns a fresh [`ChromeExtrasState`] for `revs`, short-circuiting in `O(1)` when all four
+    /// slices are clean and otherwise refreshing only dirty/expired slices under a per-key lock.
+    pub(crate) async fn get_or_refresh(
+        self: &Arc<Self>,
+        req: ChromeExtrasReq<'_>,
+        revs: ChromeExtrasRevs,
+        force_dirty: ChromeExtrasDirty,
+    ) -> Result<ChromeExtrasState, ApiErr> {
+        let key = ChromeExtrasKey::new(req.store_path, req.store_id, req.viewer);
+        let cand = self.prepare_candidate(&key, revs, req.store_path, req.now_ms, force_dirty);
+        if !cand.dirty.any() {
+            #[cfg(test)]
+            self.hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Ok(cand);
+        }
+        let cache = Arc::clone(self);
+        let (cfg, st, sp, viewer, now_ms) = (
+            req.cfg.clone(),
+            req.store.clone(),
+            req.store_path.to_path_buf(),
+            req.viewer.clone(),
+            req.now_ms,
+        );
+        blocking(move || {
+            let lock = cache.flight_lock(&key);
+            let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = cache.prepare_candidate(&key, revs, &sp, now_ms, force_dirty);
+            if !state.dirty.any() {
+                #[cfg(test)]
+                cache.hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return Ok(state);
+            }
+            #[cfg(test)]
+            {
+                cache.refreshes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if state.dirty.flywheel {
+                    cache.flywheel_refreshes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            state.refresh_dirty_sync_for_viewer(&cfg, &st, &sp, Some(&viewer), now_ms);
+            cache.store_entry(key, state.clone(), revs);
+            Ok(state)
+        })
+        .await
+    }
+
+    /// Refreshes an SSE cursor's [`ChromeExtrasState`], reusing and publishing into the shared
+    /// cache whenever `rev_hub`'s table is in-memory fresh so `/api/boot` hits the warm snapshot.
+    pub(crate) async fn refresh_for_sse(
+        self: &Arc<Self>,
+        req: ChromeExtrasReq<'_>,
+        rev_hub: &DomainRevHub,
+        current: &ChromeExtrasState,
+        initial: bool,
+    ) -> Result<ChromeExtrasState, ApiErr> {
+        let tbl = rev_hub.get_or_register(req.store_id, req.store_path);
+        if tbl.is_in_memory_fresh(true, true) || tbl.try_reconcile_telemetry_only(true) {
+            let revs = ChromeExtrasRevs::capture(&tbl);
+            let force = if initial { ChromeExtrasDirty::default() } else { current.dirty };
+            return self.get_or_refresh(req, revs, force).await;
+        }
+        let mut extras = current.clone();
+        let (cfg, st, sp, viewer, now_ms) = (
+            req.cfg.clone(),
+            req.store.clone(),
+            req.store_path.to_path_buf(),
+            req.viewer.clone(),
+            req.now_ms,
+        );
+        blocking(move || {
+            extras.refresh_dirty_sync_for_viewer(&cfg, &st, &sp, Some(&viewer), now_ms);
+            Ok(extras)
+        })
+        .await
     }
 }
 
@@ -400,12 +639,27 @@ fn compute_flywheel_needs_you(
     if disabled.contains("flywheel") {
         return (0, None);
     }
-    let Ok(snap) =
-        refresh_flywheel_snapshot_sync(cfg.config_path.as_deref(), store, store_path, now_ms)
+    // Use the bounded seed first so a cold store (head_seq > 256) never blocks `/api/boot` or SSE
+    // on a synchronous 250k-event backfill; once backfilled, refresh incrementally as before.
+    let Ok(seeded) =
+        seed_dashboard_snapshot_bounded(cfg.config_path.as_deref(), store, store_path, now_ms)
     else {
         return (0, None);
     };
-    let next_exp = snap.next_defer_expiry_ms.filter(|&ts| ts > now_ms);
+    let snap = if seeded.warming {
+        spawn_flywheel_bg_refresh(cfg, store, store_path);
+        seeded
+    } else {
+        match refresh_flywheel_snapshot_sync(cfg.config_path.as_deref(), store, store_path, now_ms)
+        {
+            Ok(fresh) => fresh,
+            Err(_) => return (0, None),
+        }
+    };
+    let mut next_exp = snap.next_defer_expiry_ms.filter(|&ts| ts > now_ms);
+    if snap.warming {
+        fold_future_min(&mut next_exp, Some(now_ms.saturating_add(FLYWHEEL_WARMING_RECHECK_MS)), now_ms);
+    }
     let dash = project_dashboard_json_with_tz(&snap, FlywheelWindow::H24, None, None, 0, now_ms);
     let count = dash
         .pointer("/verdict/needs_you_count")
@@ -1238,5 +1492,145 @@ mod tests {
             json!({ "source": "slot-max", "window": "5m", "tsMs": NOW }),
         );
         assert_eq!(select_quota_top(&[&p_empty], &cfg_src, NOW).0, None);
+    }
+
+    #[tokio::test]
+    async fn shared_chrome_extras_cache_reuses_sse_snapshot_and_isolates_slices_and_viewers() {
+        use axum::http::{HeaderMap, HeaderValue};
+        use std::sync::atomic::Ordering;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("chrome_extras_cache.db");
+        let cfg_path = dir.path().join("config.toml");
+        std::fs::write(
+            &cfg_path,
+            "[plugins.rbac]\nenabled = true\n[plugins.rbac.tenancy]\nmode = \"multi_user\"\nowners = [\"human:owner\"]\n[plugins.rbac.tenancy.members]\n\"human:alice\" = \"member\"\n\"human:bob\" = \"member\"\n",
+        )
+        .unwrap();
+        let raw_store = impromptu_store::open_store_path(&db).unwrap();
+        // Pre-open the sibling telemetry.db so its one-time creation doesn't change the
+        // pre-read `last_telemetry_stamp` captured during the initial quota refresh.
+        let _ = list_quota_profiles_readonly(&raw_store);
+        let hub = DomainRevHub::new();
+        let tbl = hub.get_or_register("default", &db);
+        let store = crate::rev_table::wrap_store_with_rev_table(&raw_store, Arc::clone(&tbl));
+        let cfg = ServerConfig::new(&db).with_config_path(&cfg_path);
+        tbl.seed_from_store_sync(&store, Some(&cfg));
+        assert!(tbl.is_in_memory_fresh(true, true));
+
+        let mut alice_h = HeaderMap::new();
+        alice_h.insert("x-impromptu-principal", HeaderValue::from_static("human:alice"));
+        let mut bob_h = HeaderMap::new();
+        bob_h.insert("x-impromptu-principal", HeaderValue::from_static("human:bob"));
+        let alice = ViewerIdentity::from_request(&cfg, &alice_h);
+        let bob = ViewerIdentity::from_request(&cfg, &bob_h);
+        assert_ne!(alice.cache_key(), bob.cache_key());
+
+        let cache = Arc::new(ChromeExtrasCache::new());
+        let mk_req = |viewer, now_ms| ChromeExtrasReq {
+            cfg: &cfg,
+            store: &store,
+            store_path: &db,
+            store_id: "default",
+            viewer,
+            now_ms,
+        };
+
+        // 1. SSE warms the shared cache once.
+        let cursor = ChromeExtrasState::new(true);
+        let sse_state = cache
+            .refresh_for_sse(mk_req(&alice, NOW), &hub, &cursor, true)
+            .await
+            .ok()
+            .expect("initial SSE warm");
+        assert_eq!(cache.refreshes.load(Ordering::Relaxed), 1);
+        assert_eq!(cache.flywheel_refreshes.load(Ordering::Relaxed), 1);
+        assert_eq!(cache.hits.load(Ordering::Relaxed), 0);
+
+        // 2. `/api/boot` (and a second initial SSE cursor) reuse the snapshot with 0 recomputes.
+        let revs0 = ChromeExtrasRevs::capture(&tbl);
+        let boot_state = cache
+            .get_or_refresh(mk_req(&alice, NOW + 100), revs0, ChromeExtrasDirty::default())
+            .await
+            .ok()
+            .expect("boot reuse");
+        assert_eq!(boot_state.value, sse_state.value);
+        assert_eq!(cache.hits.load(Ordering::Relaxed), 1);
+        assert_eq!(cache.refreshes.load(Ordering::Relaxed), 1);
+        assert_eq!(cache.flywheel_refreshes.load(Ordering::Relaxed), 1);
+
+        let _ = cache
+            .refresh_for_sse(mk_req(&alice, NOW + 200), &hub, &cursor, true)
+            .await
+            .ok()
+            .expect("second SSE cursor reuse");
+        assert_eq!(cache.hits.load(Ordering::Relaxed), 2);
+        assert_eq!(cache.flywheel_refreshes.load(Ordering::Relaxed), 1);
+
+        // 3. Unrelated `models` / `channels` bumps stay a 0-recompute hit.
+        tbl.bump_core_domains(&[CoreDomain::Models, CoreDomain::Channels]);
+        let revs_unrel = ChromeExtrasRevs::capture(&tbl);
+        let _ = cache
+            .get_or_refresh(mk_req(&alice, NOW + 300), revs_unrel, ChromeExtrasDirty::default())
+            .await
+            .ok()
+            .expect("unrelated bump hit");
+        assert_eq!(cache.hits.load(Ordering::Relaxed), 3);
+        assert_eq!(cache.refreshes.load(Ordering::Relaxed), 1);
+
+        // 4. `quota` bump refreshes ONLY `quota` — never recomputes `flywheel_needs_you`.
+        tbl.bump_core_domains(&[CoreDomain::Quota]);
+        let revs_quota = ChromeExtrasRevs::capture(&tbl);
+        let _ = cache
+            .get_or_refresh(mk_req(&alice, NOW + 400), revs_quota, ChromeExtrasDirty::default())
+            .await
+            .ok()
+            .expect("quota-only refresh");
+        assert_eq!(cache.refreshes.load(Ordering::Relaxed), 2);
+        assert_eq!(cache.flywheel_refreshes.load(Ordering::Relaxed), 1);
+
+        // 5. `flywheel` bump refreshes `flywheel_needs_you`, and stale older `revs0` stays a hit.
+        tbl.bump_core_domains(&[CoreDomain::Flywheel]);
+        let revs_fly = ChromeExtrasRevs::capture(&tbl);
+        let _ = cache
+            .get_or_refresh(mk_req(&alice, NOW + 500), revs_fly, ChromeExtrasDirty::default())
+            .await
+            .ok()
+            .expect("flywheel refresh");
+        assert_eq!(cache.refreshes.load(Ordering::Relaxed), 3);
+        assert_eq!(cache.flywheel_refreshes.load(Ordering::Relaxed), 2);
+        let _ = cache
+            .get_or_refresh(mk_req(&alice, NOW + 550), revs0, ChromeExtrasDirty::default())
+            .await
+            .ok()
+            .expect("older revs hit");
+        assert_eq!(cache.hits.load(Ordering::Relaxed), 4);
+        assert_eq!(cache.refreshes.load(Ordering::Relaxed), 3);
+
+        // 6. Expiry crossing triggers a targeted flywheel refresh at unchanged revs.
+        let alice_key = ChromeExtrasKey::new(&db, "default", &alice);
+        cache
+            .entries
+            .write()
+            .unwrap()
+            .get_mut(&alice_key)
+            .unwrap()
+            .state
+            .next_flywheel_expiry_ms = Some(NOW + 1_000);
+        let _ = cache
+            .get_or_refresh(mk_req(&alice, NOW + 1_000), revs_fly, ChromeExtrasDirty::default())
+            .await
+            .ok()
+            .expect("expiry refresh");
+        assert_eq!(cache.flywheel_refreshes.load(Ordering::Relaxed), 3);
+
+        // 7. Distinct multi-user viewer lazily initializes its own isolated entry.
+        let _ = cache
+            .get_or_refresh(mk_req(&bob, NOW + 1_000), revs_fly, ChromeExtrasDirty::default())
+            .await
+            .ok()
+            .expect("bob isolated entry");
+        assert_eq!(cache.flywheel_refreshes.load(Ordering::Relaxed), 4);
+        assert_eq!(cache.entries.read().unwrap().len(), 2);
     }
 }

@@ -44,7 +44,7 @@ use crate::fast_track::{
     ReviewFastTrackConfig, BODY_FAST_TRACK_APPROVAL, BODY_FAST_TRACK_INVALIDATED,
     EVENT_REVIEW_FAST_TRACK_APPROVED, EVENT_REVIEW_FAST_TRACK_INVALIDATED,
 };
-use crate::path_locks::{patterns_overlap, LockIndex, LockMode, STATE_LOCKS_INDEX};
+use crate::path_locks::{LockIndex, LockMode, STATE_LOCKS_INDEX};
 use crate::process::now_epoch_ms;
 use crate::review_gate::{
     EDGE_APPROVES, EDGE_ASSIGNED_TO, EDGE_REQUESTS_CHANGES, EDGE_REVIEW_BY, EDGE_WORKING_ON,
@@ -122,6 +122,21 @@ const DISPATCH_LEDGER_FORMAT_V2: u32 = 2;
 const DISPATCH_TABLE_PAGE_LIMIT: usize = 5_000;
 const MAX_HEADER_CIRCUIT_REASON_BYTES: usize = 512;
 const MAX_HEADER_CONSUMED_RESETS: usize = 8;
+
+mod resume_policy;
+mod scope_lock;
+
+use resume_policy::{
+    can_rearm_retired_claim_slot, is_readable_tape_file, is_unrecoverable_resume_error,
+    last_slot_run_was_resumed, slot_has_readable_session,
+};
+use scope_lock::{
+    is_scope_conflict_reason, normalize_scope_token, push_scope, scopes_overlap, ScopeHoldTable,
+};
+pub use scope_lock::{
+    extract_task_file_scopes, extract_task_file_scopes_in_repo, DeferredScopeConflict,
+    ScopeHoldPolicy, EVENT_DISPATCH_DEFERRED_SCOPE_CONFLICT,
+};
 
 pub const EVENT_TASK_DISPATCHED: &str = "task.dispatched";
 pub const EVENT_TASK_PROMOTED: &str = "task.promoted";
@@ -342,6 +357,12 @@ pub struct TaskDispatchConfig {
     /// and completion of `approved` tasks.
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub auto_promote_approved: bool,
+    /// Controls how long unparked tasks hold explicit `file_scopes` against concurrent dispatch in
+    /// isolated-workspace mode (default: `in_review`, releasing on `approved`, terminal, or
+    /// `parked`). Omitted when equal to default so older `deny_unknown_fields` rollback binaries
+    /// keep parsing persisted configs cleanly.
+    #[serde(default, skip_serializing_if = "ScopeHoldPolicy::is_default")]
+    pub scope_hold_policy: ScopeHoldPolicy,
     /// When `true`, automatically resets a non-external-pause `circuit_open` breaker and unparks
     /// canary-blocked tasks whenever the supervisor binary or `promotion_rev` upgrades.
     #[serde(default)]
@@ -592,6 +613,7 @@ impl Default for TaskDispatchConfig {
             stage_cleanup_cmd: Vec::new(),
             require_review_approval: true,
             auto_promote_approved: true,
+            scope_hold_policy: ScopeHoldPolicy::default(),
             auto_clear_circuit_on_upgrade: false,
             promotion_rev: None,
             dag_reconcile: DagReconcileConfig::default(),
@@ -2245,6 +2267,7 @@ pub struct DispatchPlan {
     pub promotions: Vec<Node>,
     pub dispatches: Vec<PlannedDispatch>,
     pub deferred_lock_conflicts: Vec<String>,
+    pub deferred_scope_conflicts: Vec<DeferredScopeConflict>,
     pub deferred_wip_cap: Vec<String>,
     pub deferred_blocked: Vec<String>,
     pub deferred_cooldown: Vec<String>,
@@ -2261,6 +2284,8 @@ pub struct DispatchSweepReport {
     pub failed: Vec<String>,
     pub circuit_opened: Vec<String>,
     pub deferred_lock_conflicts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deferred_scope_conflicts: Vec<DeferredScopeConflict>,
     pub deferred_wip_cap: Vec<String>,
     pub deferred_blocked: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -2309,97 +2334,6 @@ pub struct DispatchSweepReport {
     pub global_circuit_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dag_reconcile: Option<DagReconcileSummary>,
-}
-
-fn is_safe_scope_segment(seg: &str) -> bool {
-    !seg.is_empty()
-        && !seg.starts_with('-')
-        && seg
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
-}
-
-/// Canonicalizes a component/path token into a file-scope glob suitable for `PathLocks`.
-fn normalize_scope_token(raw: &str) -> Option<String> {
-    let trimmed = raw.trim().trim_start_matches("./").trim_end_matches('/');
-    if trimmed.is_empty() || trimmed.contains("..") || trimmed.bytes().any(|b| b == 0) {
-        return None;
-    }
-    let slash_norm = trimmed.replace('\\', "/");
-    let lower = slash_norm.to_ascii_lowercase();
-    let normalized = match lower.as_str() {
-        "ui" => "ui/**".to_string(),
-        "impromptu_demo_tools" | "demo_tools" | "demo-tools" => {
-            "impromptu_demo_tools/**".to_string()
-        }
-        "host" => "host/**".to_string(),
-        "core" => "core/**".to_string(),
-        "imp" => "imp/**".to_string(),
-        "verifiers" | "verifier" => "verifiers/**".to_string(),
-        "docs" => "docs/**".to_string(),
-        "eval" => "eval/**".to_string(),
-        "skills" => "skills/**".to_string(),
-        other => match other.strip_prefix("plugins/") {
-            Some(seg) if is_safe_scope_segment(seg) => format!("plugins/{seg}/**"),
-            _ => slash_norm,
-        },
-    };
-    Some(normalized)
-}
-
-fn push_scope(out: &mut Vec<String>, raw: &str) {
-    if let Some(norm) = normalize_scope_token(raw) {
-        if !out.contains(&norm) {
-            out.push(norm);
-        }
-    }
-}
-
-/// Extracts disjoint file-scope patterns for a `task` node strictly from explicit
-/// `body.{file_scopes,paths,scopes,component}` fields and typed `scope:<pattern>` tags,
-/// defaulting conservatively to `["**"]` when unscoped. Bare freeform tags are ignored.
-pub fn extract_task_file_scopes(node: &Node) -> Vec<String> {
-    let mut scopes = Vec::new();
-    for key in ["file_scopes", "paths", "scopes"] {
-        match node.body.get(key) {
-            Some(Value::Array(arr)) => {
-                for v in arr {
-                    if let Some(s) = v.as_str() {
-                        push_scope(&mut scopes, s);
-                    }
-                }
-            }
-            Some(Value::String(s)) => {
-                for part in s.split(',') {
-                    push_scope(&mut scopes, part);
-                }
-            }
-            _ => {}
-        }
-    }
-    if let Some(comp) = node.body.get("component").and_then(Value::as_str) {
-        push_scope(&mut scopes, comp);
-    }
-    for tag in &node.tags {
-        let lower = tag.trim().to_ascii_lowercase();
-        if let Some(rest) = lower.strip_prefix("scope:") {
-            push_scope(&mut scopes, rest);
-        }
-    }
-    if scopes.is_empty() {
-        scopes.push("**".into());
-    }
-    scopes
-}
-
-/// Delegates to [`extract_task_file_scopes`]; bare freeform tags never trigger directory
-/// discovery under `_repo_root`.
-pub fn extract_task_file_scopes_in_repo(node: &Node, _repo_root: Option<&Path>) -> Vec<String> {
-    extract_task_file_scopes(node)
-}
-
-fn scopes_overlap(a: &[String], b: &[String]) -> bool {
-    a.iter().any(|pa| b.iter().any(|pb| patterns_overlap(pa, pb)))
 }
 
 fn task_priority(body: &Value) -> i64 {
@@ -2768,6 +2702,19 @@ fn is_awaiting_tool_access_claim(task_id: &str, worker_id: &str, ledger: &Dispat
     })
 }
 
+fn compute_fresh_claim_identity(
+    pool: &ResolvedRolePool,
+    task_id: &str,
+    rec: Option<&TaskDispatchRecord>,
+) -> (String, u32, u32) {
+    let slot = rec.and_then(|r| r.role_slots.get(&role_slot_key(&pool.role, 1)));
+    let prior_attempts = rec.map_or(0, |r| r.dispatch_attempts).max(slot.map_or(0, |s| s.attempt));
+    let attempt = prior_attempts.saturating_add(1);
+    let round = slot.map_or(1, |s| s.round.saturating_add(1));
+    let principal = pool_principal_for_scope(pool, task_id, 1, 1, round, attempt);
+    (principal, round, attempt)
+}
+
 fn compute_claim_identity(
     pool: &ResolvedRolePool,
     task_id: &str,
@@ -2779,16 +2726,27 @@ fn compute_claim_identity(
             if s.resumable
                 && !s.retired
                 && !s.active
-                && (s.pending_resume || s.last_outcome == Some(RunOutcome::HandedOff))
+                && (s.pending_resume
+                    || matches!(
+                        s.last_outcome,
+                        Some(
+                            RunOutcome::HandedOff
+                                | RunOutcome::Interrupted
+                                | RunOutcome::Failed
+                                | RunOutcome::Retired
+                        )
+                    ))
             {
-                return (s.principal.clone(), s.round.saturating_add(1).max(2), s.attempt.max(1), true);
+                let attempt = if s.last_outcome == Some(RunOutcome::Failed) {
+                    rec.map_or(0, |r| r.dispatch_attempts).max(s.attempt).saturating_add(1)
+                } else {
+                    s.attempt.max(1)
+                };
+                return (s.principal.clone(), s.round.saturating_add(1).max(2), attempt, true);
             }
         }
     }
-    let prior_attempts = rec.map_or(0, |r| r.dispatch_attempts).max(slot.map_or(0, |s| s.attempt));
-    let attempt = prior_attempts.saturating_add(1);
-    let round = slot.map_or(1, |s| s.round.saturating_add(1));
-    let principal = pool_principal_for_scope(pool, task_id, 1, 1, round, attempt);
+    let (principal, round, attempt) = compute_fresh_claim_identity(pool, task_id, rec);
     (principal, round, attempt, false)
 }
 
@@ -2862,14 +2820,32 @@ fn last_claim_budget_exhaustion<'a>(
     is_turn_budget_exhaustion_error(err).then_some((None, err))
 }
 
+fn task_has_review_changes(
+    task_id: &str,
+    rec: Option<&TaskDispatchRecord>,
+    edges: &[Edge],
+) -> bool {
+    if let Some(r) = rec {
+        if r.runs.iter().any(|run| run.outcome == RunOutcome::ChangesRequested)
+            || r.role_slots.values().any(|s| s.last_outcome == Some(RunOutcome::ChangesRequested))
+        {
+            return true;
+        }
+    }
+    edges.iter().any(|e| {
+        e.kind == EDGE_REQUESTS_CHANGES && e.dst.strip_prefix("node:").unwrap_or(&e.dst) == task_id
+    })
+}
+
 fn resolve_claim_model_for_dispatch(
     pool: &ResolvedRolePool,
     task: &Node,
     cfg: &TaskDispatchConfig,
     ledger: &DispatchLedger,
     cooled_models: &BTreeSet<String>,
+    is_rework: bool,
 ) -> Option<String> {
-    let primary = pool.resolve_model_for_node(task, cfg);
+    let primary = pool.resolve_model_for_node_with_rework(task, cfg, is_rework);
     if let Some((failed_model, _)) =
         last_claim_budget_exhaustion(task, &pool.role, ledger.tasks.get(&task.id))
     {
@@ -3077,6 +3053,7 @@ pub fn plan_dispatch_cycle(
     let isolated = primary_claim.map_or(cfg.dev_workspace.is_some(), ResolvedRolePool::is_isolated);
     let mut exclusive_scopes: Vec<String> = Vec::new();
     let mut soft_scopes: Vec<String> = Vec::new();
+    let mut active_scope_holds = ScopeHoldTable::default();
     let mut active_lease_ids: HashSet<&str> = HashSet::new();
     for lease in &lock_index.leases {
         let ttl_live = lease.expires_at_ms <= 0 || lease.expires_at_ms > now_ms;
@@ -3165,9 +3142,17 @@ pub fn plan_dispatch_cycle(
                 if let Some(cpool) = select_claim_pool(node, &pools, &default_role) {
                     *claim_active_by_role.entry(cpool.role.clone()).or_insert(0) += 1;
                 }
+                let node_scopes = extract_task_file_scopes(node);
                 let target = if isolated { &mut soft_scopes } else { &mut exclusive_scopes };
-                for s in extract_task_file_scopes(node) {
-                    push_scope(target, &s);
+                for s in &node_scopes {
+                    push_scope(target, s);
+                }
+                if isolated
+                    && !task_is_parked(node, ledger)
+                    && !has_tag(&node.tags, crate::dedup::TAG_SUPERSEDED)
+                    && cfg.scope_hold_policy.holds_status(&st, false)
+                {
+                    active_scope_holds.record(&node.id, &st, &node_scopes);
                 }
                 if st == "in_progress"
                     && node.body.get("auto_dispatched").and_then(Value::as_bool) == Some(true)
@@ -3203,9 +3188,19 @@ pub fn plan_dispatch_cycle(
                 if !eligible {
                     continue;
                 }
+                let node_scopes = extract_task_file_scopes(node);
                 let target = if isolated { &mut soft_scopes } else { &mut exclusive_scopes };
-                for s in extract_task_file_scopes(node) {
-                    push_scope(target, &s);
+                for s in &node_scopes {
+                    push_scope(target, s);
+                }
+                let has_submitted = task_effective_submitted_cl(node, ledger).is_some()
+                    || task_has_submitted_change(&node.body);
+                if isolated
+                    && !task_is_parked(node, ledger)
+                    && !has_tag(&node.tags, crate::dedup::TAG_SUPERSEDED)
+                    && cfg.scope_hold_policy.holds_status("approved", has_submitted)
+                {
+                    active_scope_holds.record(&node.id, "approved", &node_scopes);
                 }
                 let terminal_close_ready = task_effective_submitted_cl(node, ledger).is_none()
                     && task_terminal_done_resolution(&node.body)
@@ -3266,8 +3261,16 @@ pub fn plan_dispatch_cycle(
         || quota_scale.as_ref().is_some_and(|scale| {
             todo_candidates.iter().any(|cand| {
                 select_claim_pool(cand, &pools, &default_role).is_some_and(|pool| {
-                    let model =
-                        resolve_claim_model_for_dispatch(pool, cand, cfg, ledger, &cooled_models);
+                    let is_rework =
+                        task_has_review_changes(&cand.id, ledger.tasks.get(&cand.id), edges);
+                    let model = resolve_claim_model_for_dispatch(
+                        pool,
+                        cand,
+                        cfg,
+                        ledger,
+                        &cooled_models,
+                        is_rework,
+                    );
                     pool_effective_quota_cap(Some(scale), pool, model.as_deref(), Some(cand))
                         .is_scaled()
                 })
@@ -3325,7 +3328,15 @@ pub fn plan_dispatch_cycle(
             plan.deferred_blocked.push(cand.id.clone());
             continue;
         }
-        let model = resolve_claim_model_for_dispatch(claim_pool, cand, cfg, ledger, &cooled_models);
+        let is_rework = task_has_review_changes(&cand.id, ledger.tasks.get(&cand.id), edges);
+        let model = resolve_claim_model_for_dispatch(
+            claim_pool,
+            cand,
+            cfg,
+            ledger,
+            &cooled_models,
+            is_rework,
+        );
         if model.as_deref().is_some_and(|m| cooled_models.contains(&m.to_ascii_lowercase())) {
             plan.deferred_cooldown.push(cand.id.clone());
             continue;
@@ -3334,6 +3345,13 @@ pub fn plan_dispatch_cycle(
         if scopes_overlap(&scopes, &exclusive_scopes) {
             plan.deferred_lock_conflicts.push(cand.id.clone());
             continue;
+        }
+        if isolated {
+            if let Some(conflict) = active_scope_holds.find_conflict(&cand.id, &scopes) {
+                plan.deferred_lock_conflicts.push(cand.id.clone());
+                plan.deferred_scope_conflicts.push(conflict);
+                continue;
+            }
         }
         if isolated && scopes_overlap(&scopes, &soft_scopes) {
             soft_overlap_candidates.push((cand, claim_pool, scopes, model));
@@ -3357,11 +3375,21 @@ pub fn plan_dispatch_cycle(
         for s in &scopes {
             push_scope(target, s);
         }
+        if isolated && cfg.scope_hold_policy.holds_status("in_progress", false) {
+            active_scope_holds.record(&cand.id, "in_progress", &scopes);
+        }
         *planned_by_role.entry(claim_pool.role.clone()).or_insert(0) += 1;
         plan.dispatches.push(build_planned_dispatch(cand, claim_pool, scopes, model, ledger));
     }
 
     for (cand, claim_pool, scopes, model) in soft_overlap_candidates {
+        if isolated {
+            if let Some(conflict) = active_scope_holds.find_conflict(&cand.id, &scopes) {
+                plan.deferred_lock_conflicts.push(cand.id.clone());
+                plan.deferred_scope_conflicts.push(conflict);
+                continue;
+            }
+        }
         let (capped, eff) = at_claim_cap(
             claim_pool,
             cand,
@@ -3375,6 +3403,9 @@ pub fn plan_dispatch_cycle(
         if capped {
             plan.deferred_lock_conflicts.push(cand.id.clone());
             continue;
+        }
+        if isolated && cfg.scope_hold_policy.holds_status("in_progress", false) {
+            active_scope_holds.record(&cand.id, "in_progress", &scopes);
         }
         *planned_by_role.entry(claim_pool.role.clone()).or_insert(0) += 1;
         plan.dispatches.push(build_planned_dispatch(cand, claim_pool, scopes, model, ledger));
@@ -3564,6 +3595,7 @@ struct DispatchModelConfig {
     pool_models: BTreeMap<String, PoolModelEntry>,
     review_fast_track: ReviewFastTrackConfig,
     dag_reconcile: DagReconcileConfig,
+    scope_hold_policy: ScopeHoldPolicy,
     quota_scale_disabled: bool,
     disabled_quota_overlays: BTreeSet<String>,
 }
@@ -3590,6 +3622,7 @@ impl DispatchModelConfig {
             pool_models,
             review_fast_track: cfg.review_fast_track.clone(),
             dag_reconcile: cfg.dag_reconcile.clone(),
+            scope_hold_policy: cfg.scope_hold_policy,
             quota_scale_disabled: cfg.quota_scale_disabled,
             disabled_quota_overlays: cfg.disabled_quota_overlays.clone(),
         }
@@ -3606,6 +3639,7 @@ impl DispatchModelConfig {
         cfg.models_default_model = self.models_default_model.clone();
         cfg.review_fast_track = self.review_fast_track.clone();
         cfg.dag_reconcile = self.dag_reconcile.clone();
+        cfg.scope_hold_policy = self.scope_hold_policy;
         cfg.quota_scale_disabled = self.quota_scale_disabled;
         cfg.disabled_quota_overlays = self.disabled_quota_overlays.clone();
         if !removed_pools.is_empty() {
@@ -4845,6 +4879,76 @@ impl TaskDispatcher {
             .map_err(|e| format!("failed updating task '{}': {e}", task.id))
     }
 
+    /// Records deduped `body.last_dispatch_deferred` metadata and emits
+    /// [`EVENT_DISPATCH_DEFERRED_SCOPE_CONFLICT`] only when a deferred task's conflict reason
+    /// changes, and clears stale scope-conflict reasons on non-dispatched tasks whose hold lifted.
+    fn record_deferred_scope_conflicts(
+        &self,
+        caller: &Caller,
+        nodes: &[Node],
+        conflicts: &[DeferredScopeConflict],
+        dispatched: &[PlannedDispatch],
+    ) {
+        let by_id: HashMap<&str, &DeferredScopeConflict> =
+            conflicts.iter().map(|c| (c.task_id.as_str(), c)).collect();
+        let dispatched_ids: HashSet<&str> =
+            dispatched.iter().map(|d| d.task_id.as_str()).collect();
+        for task in nodes.iter().filter(|n| !n.deleted && has_tag(&n.tags, TAG_TASK)) {
+            if dispatched_ids.contains(task.id.as_str()) {
+                continue;
+            }
+            let current = task.body.get("last_dispatch_deferred").and_then(Value::as_str);
+            if let Some(conflict) = by_id.get(task.id.as_str()) {
+                let reason = conflict.format_reason();
+                if current == Some(reason.as_str()) {
+                    continue;
+                }
+                let mut body = if task.body.is_object() { task.body.clone() } else { json!({}) };
+                body["last_dispatch_deferred"] = json!(reason);
+                let pre = [Precondition::NodeVersion { id: task.id.clone(), expected: task.version }];
+                let ops = [CommitOp::PutNode {
+                    id: Some(task.id.clone()),
+                    tags: task.tags.clone(),
+                    owner: preserve_node_owner(task, caller),
+                    body,
+                }];
+                if self.store.commit_as(caller, &pre, &ops).is_ok() {
+                    let _ = self.store.emit_event(
+                        caller,
+                        EVENT_DISPATCH_DEFERRED_SCOPE_CONFLICT,
+                        &format!("node:{}", task.id),
+                        Some(json!({
+                            "task_id": conflict.task_id,
+                            "reason": reason,
+                            "holder_task_id": conflict.holder_task_id,
+                            "holder_status": conflict.holder_status,
+                            "candidate_scope": conflict.candidate_scope,
+                            "holder_scope": conflict.holder_scope,
+                        })),
+                    );
+                }
+            } else if current.is_some_and(is_scope_conflict_reason)
+                && matches!(
+                    status_of(&task.tags, &task.body).as_deref(),
+                    Some("todo" | "in_progress")
+                )
+            {
+                let mut body = task.body.clone();
+                if let Some(obj) = body.as_object_mut() {
+                    obj.remove("last_dispatch_deferred");
+                }
+                let pre = [Precondition::NodeVersion { id: task.id.clone(), expected: task.version }];
+                let ops = [CommitOp::PutNode {
+                    id: Some(task.id.clone()),
+                    tags: task.tags.clone(),
+                    owner: preserve_node_owner(task, caller),
+                    body,
+                }];
+                let _ = self.store.commit_as(caller, &pre, &ops);
+            }
+        }
+    }
+
     fn handle_task_failure(
         &self,
         caller: &Caller,
@@ -5066,6 +5170,7 @@ impl TaskDispatcher {
         edges.extend(self.store.edge_list_kind(None, None, Some(EDGE_KIND_CLAIMS))?);
         edges.extend(self.store.edge_list_kind(None, None, Some(EDGE_KIND_SUBTASK_OF))?);
         edges.extend(self.store.edge_list_kind(None, None, Some(EDGE_KIND_STEP_OF))?);
+        edges.extend(self.store.edge_list_kind(None, None, Some(EDGE_REQUESTS_CHANGES))?);
         for n in &nodes {
             if !n.deleted
                 && has_tag(&n.tags, TAG_TASK)
@@ -6320,6 +6425,7 @@ impl TaskDispatcher {
             self.save_ledger_if_dirty(&ledger, &mut saved_snapshot)?;
             report.active_in_flight = plan.active_in_flight;
             report.deferred_lock_conflicts = plan.deferred_lock_conflicts.clone();
+            report.deferred_scope_conflicts = plan.deferred_scope_conflicts.clone();
             report.deferred_wip_cap = plan.deferred_wip_cap.clone();
             report.deferred_blocked = plan.deferred_blocked.clone();
             report.deferred_cooldown = plan.deferred_cooldown.clone();
@@ -6474,6 +6580,7 @@ impl TaskDispatcher {
             );
             report.active_in_flight = plan.active_in_flight;
             report.deferred_lock_conflicts = plan.deferred_lock_conflicts.clone();
+            report.deferred_scope_conflicts = plan.deferred_scope_conflicts.clone();
             report.deferred_wip_cap = plan.deferred_wip_cap.clone();
             report.deferred_blocked = plan.deferred_blocked.clone();
             report.deferred_cooldown = plan.deferred_cooldown.clone();
@@ -6548,6 +6655,7 @@ impl TaskDispatcher {
             );
             report.active_in_flight = plan.active_in_flight;
             report.deferred_lock_conflicts = plan.deferred_lock_conflicts.clone();
+            report.deferred_scope_conflicts = plan.deferred_scope_conflicts.clone();
             report.deferred_wip_cap = plan.deferred_wip_cap.clone();
             report.deferred_blocked = plan.deferred_blocked.clone();
             report.deferred_cooldown = plan.deferred_cooldown.clone();
@@ -6593,10 +6701,11 @@ impl TaskDispatcher {
                 report.deferred_resource.push(item.task_id.clone());
                 continue;
             }
-            let model = item
-                .model
-                .clone()
-                .or_else(|| claim_pool.resolve_model_for_node(task, &eff_cfg));
+            let model = item.model.clone().or_else(|| {
+                let is_rework =
+                    task_has_review_changes(&task.id, ledger.tasks.get(&task.id), &edges);
+                claim_pool.resolve_model_for_node_with_rework(task, &eff_cfg, is_rework)
+            });
             let lock_id = lock_node_id_for_task(&task.id);
             let mut next_tags = replace_status_tag(&task.tags, "in_progress");
             next_tags = normalize_tags(&next_tags).unwrap_or(next_tags);
@@ -6633,6 +6742,70 @@ impl TaskDispatcher {
                 last_claim_budget_exhaustion(task, &claim_pool.role, prior_rec.as_ref())
                     .map(|(_, summary)| summary.to_string())
             });
+            let slot_key = role_slot_key(&claim_pool.role, 1);
+            let prior_slot = prior_rec.as_ref().and_then(|r| r.role_slots.get(&slot_key)).cloned();
+            let (mut resolved_worker_id, mut round, mut attempt, mut want_resume) =
+                compute_claim_identity(&claim_pool, &task.id, prior_rec.as_ref());
+            let mut resume_target = if want_resume {
+                prior_slot
+                    .as_ref()
+                    .and_then(|s| {
+                        resolve_resume_target(
+                            s,
+                            spawn_state_dir.as_deref(),
+                            &claim_pool.target_scheme,
+                            claim_pool.is_custom_cmd(),
+                        )
+                    })
+                    .filter(|tp| {
+                        claim_pool.is_custom_cmd()
+                            || !is_local_tape_scheme(&claim_pool.target_scheme)
+                            || is_readable_tape_file(Path::new(tp))
+                    })
+            } else {
+                None
+            };
+            let mut resume_ckpt = if want_resume && resume_target.is_some() {
+                prior_slot
+                    .as_ref()
+                    .filter(|s| s.last_outcome == Some(RunOutcome::Interrupted))
+                    .and_then(|s| {
+                        self.load_valid_slot_checkpoint(spawn_state_dir.as_deref(), s, &task.id)
+                    })
+            } else {
+                None
+            };
+            let eff_ws_id = prior_ws_id.clone().or_else(|| {
+                resume_ckpt.as_ref().and_then(|(_, c)| c.workspace_id.clone())
+            });
+            let eff_ws_path = prior_ws_path
+                .as_deref()
+                .filter(|p| Path::new(p).is_dir())
+                .map(str::to_string)
+                .or_else(|| resume_ckpt.as_ref().and_then(|(_, c)| c.cwd.clone()))
+                .or_else(|| prior_ws_path.clone());
+            let workspace_missing = claim_pool.workspace_mode != WorkspaceMode::None
+                && eff_ws_path.as_deref().is_some_and(|p| {
+                    let path = Path::new(p);
+                    !(path.is_dir() && self.spawn.allows_child_cwd(path))
+                });
+            let is_aod_resume = prior_slot
+                .as_ref()
+                .and_then(|s| s.last_error.as_deref())
+                == Some(AWAITING_TOOL_ACCESS_SUMMARY);
+            if want_resume && (resume_target.is_none() || workspace_missing) {
+                resume_target = None;
+                resume_ckpt = None;
+                if !is_aod_resume || workspace_missing {
+                    let (fresh_id, fresh_round, fresh_attempt) =
+                        compute_fresh_claim_identity(&claim_pool, &task.id, prior_rec.as_ref());
+                    resolved_worker_id = fresh_id;
+                    round = fresh_round;
+                    attempt = fresh_attempt;
+                    want_resume = false;
+                }
+            }
+            item.worker_id = resolved_worker_id;
             if let Some(obj) = next_body.as_object_mut() {
                 obj.remove("last_dispatch_deferred");
                 obj.remove("needs_redispatch");
@@ -6780,44 +6953,11 @@ impl TaskDispatcher {
                 }
             }
 
-            let slot_key = role_slot_key(&claim_pool.role, 1);
-            let prior_slot = prior_rec.as_ref().and_then(|r| r.role_slots.get(&slot_key)).cloned();
-            let (_, round, attempt, want_resume) =
-                compute_claim_identity(&claim_pool, &task.id, prior_rec.as_ref());
-            let resume_target = if want_resume {
-                prior_slot.as_ref().and_then(|s| {
-                    resolve_resume_target(
-                        s,
-                        spawn_state_dir.as_deref(),
-                        &claim_pool.target_scheme,
-                        claim_pool.is_custom_cmd(),
-                    )
-                })
-            } else {
-                None
-            };
-            let resume_ckpt = if want_resume && resume_target.is_some() {
-                prior_slot
-                    .as_ref()
-                    .filter(|s| s.last_outcome == Some(RunOutcome::Interrupted))
-                    .and_then(|s| {
-                        self.load_valid_slot_checkpoint(spawn_state_dir.as_deref(), s, &task.id)
-                    })
-            } else {
+            if !want_resume || resume_target.is_none() {
                 if let Some(ref ps) = prior_slot {
                     remove_checkpoint_for_principal(spawn_state_dir.as_deref(), &ps.principal);
                 }
-                None
-            };
-            let eff_ws_id = prior_ws_id.clone().or_else(|| {
-                resume_ckpt.as_ref().and_then(|(_, c)| c.workspace_id.clone())
-            });
-            let eff_ws_path = prior_ws_path
-                .as_deref()
-                .filter(|p| Path::new(p).is_dir())
-                .map(str::to_string)
-                .or_else(|| resume_ckpt.as_ref().and_then(|(_, c)| c.cwd.clone()))
-                .or_else(|| prior_ws_path.clone());
+            }
             let eff_pending_cl = if task_is_terminal_done_resolved(&task.body)
                 || task_submitted_cl(&task.body).is_some()
                 || has_submitted_change
@@ -6829,7 +6969,7 @@ impl TaskDispatcher {
                     .and_then(|(_, c)| c.pending_cl.clone())
                     .or_else(|| carried_pending_cl.clone())
             };
-            let session_id = if want_resume {
+            let session_id = if want_resume && resume_target.is_some() {
                 prior_slot
                     .as_ref()
                     .and_then(|s| s.session_id.clone())
@@ -6893,12 +7033,44 @@ impl TaskDispatcher {
                         "Round {round} continuation on task `{}` (prior worker was cleanly interrupted; prior session context {ctx_note}).\nContinue from your existing workspace edits and prior session without repeating completed work, verify, and move the task to `status:in_review`.{aod_note}{brief}\n\n{prompt}",
                         task.id,
                     )
+                } else if matches!(
+                    prior_slot.as_ref().and_then(|s| s.last_outcome),
+                    Some(RunOutcome::Failed | RunOutcome::Retired)
+                ) {
+                    format!(
+                        "Round {round} continuation on task `{}` (prior worker exited before review handoff; prior session context {ctx_note}).\nContinue from your existing workspace edits and prior session without repeating completed work, address any prior failure noted below, verify, and move the task to `status:in_review`.\n\n{prompt}",
+                        task.id,
+                    )
                 } else {
                     format!(
                         "Round {round} follow-up on task `{}` (returned to `in_progress` after review; prior session context {ctx_note}).\nInspect the latest review feedback/comments on the task thread, address all requested changes, re-verify, and move the task back to `status:in_review`.\n\n{prompt}",
                         task.id,
                     )
                 };
+            }
+            let mut consumed_prior_pp_ckpt = None;
+            if let Some(ref ps) = prior_slot {
+                if ps.principal != item.worker_id
+                    && !matches!(
+                        ps.last_outcome,
+                        Some(RunOutcome::Completed | RunOutcome::HandedOff)
+                    )
+                {
+                    if let Ok(Some(pp_ckpt)) =
+                        crate::actor_bridge::load_unconsumed_pre_promote_checkpoint(
+                            &self.store,
+                            &ps.principal,
+                        )
+                    {
+                        if pp_ckpt.active_task_id.as_deref() == Some(task.id.as_str()) {
+                            prompt = format!(
+                                "{}\n\n{prompt}",
+                                crate::actor_bridge::format_pre_promote_resume_brief(&pp_ckpt)
+                            );
+                            consumed_prior_pp_ckpt = Some((ps.principal.clone(), pp_ckpt.key()));
+                        }
+                    }
+                }
             }
             let forwarded_tags = collect_forwarded_scope_tags(task);
             let spec_res = build_pool_child_spec(PoolSpawnRequest {
@@ -6929,6 +7101,15 @@ impl TaskDispatcher {
             let pre_spawn_seq = self.store.head_seq().unwrap_or(0);
             let (spawn_res, newly_collided) = match spec_res {
                 Ok(spec) => {
+                    if want_resume && self.actor_last_turn_error(&item.worker_id).is_some() {
+                        let _ = crate::actors::actor_patch_meta(
+                            &self.store,
+                            &Caller::new(&item.worker_id),
+                            &item.worker_id,
+                            [("last_turn_error".into(), None)],
+                            None,
+                        );
+                    }
                     self.spawn_with_workspace_disambiguation(
                         &task.id,
                         attempt,
@@ -6943,6 +7124,13 @@ impl TaskDispatcher {
                 Ok(reply) => {
                     if let Some((ref ckpt_path, ref ckpt)) = resume_ckpt {
                         remove_checkpoint_if_trace(ckpt_path, &ckpt.trace_id);
+                    }
+                    if let Some((ref pp_principal, pp_key)) = consumed_prior_pp_ckpt {
+                        let _ = crate::actor_bridge::mark_pre_promote_checkpoint_consumed(
+                            &self.store,
+                            pp_principal,
+                            pp_key,
+                        );
                     }
                     let spawned_pid = reply.get("pid").and_then(Value::as_u64).map(|p| p as u32);
                     let spawned_ws_id = opt_trimmed_str(
@@ -7216,6 +7404,14 @@ impl TaskDispatcher {
             }
         }
 
+        if (!self.cfg.enabled || eff_cfg.enabled) && !ledger.is_externally_paused() {
+            self.record_deferred_scope_conflicts(
+                &caller,
+                &nodes,
+                &plan.deferred_scope_conflicts,
+                &report.dispatched,
+            );
+        }
         {
             let _lg = lock_or_recover(&self.ledger_lock);
             self.save_ledger_if_dirty(&ledger, &mut saved_snapshot)?;
@@ -7830,7 +8026,7 @@ impl TaskDispatcher {
                 let has_tape = slot
                     .tape_path
                     .as_deref()
-                    .is_some_and(|p| is_non_empty_file(Path::new(p)));
+                    .is_some_and(|p| is_readable_tape_file(Path::new(p)));
                 if !slot.retired
                     && slot.resumable
                     && has_tape
@@ -8132,6 +8328,7 @@ impl TaskDispatcher {
                         slot.active = false;
                         slot.pid = None;
                         slot.last_outcome = Some(outcome);
+                        slot.last_error = err_msg.clone();
                         slot.completed_at_ms = Some(now_ms);
                         self.emit_slot_exit(
                             caller,
@@ -8170,8 +8367,10 @@ impl TaskDispatcher {
                                     &slot.principal,
                                 );
                                 slot.consecutive_checkpoint_resumes = 0;
-                                slot.resumable =
-                                    slot.lifecycle == RoleLifecycle::Scoped && !had_error;
+                                slot.resumable = slot.lifecycle == RoleLifecycle::Scoped
+                                    && !err_msg
+                                        .as_deref()
+                                        .is_some_and(is_unrecoverable_resume_error);
                                 slot.pending_resume = returned_from_review;
                                 slot.consecutive_failures = 0;
                                 rec.consecutive_failures = 0;
@@ -8289,7 +8488,25 @@ impl TaskDispatcher {
                                         let has_tape = slot
                                             .tape_path
                                             .as_deref()
-                                            .is_some_and(|p| is_non_empty_file(Path::new(p)));
+                                            .is_some_and(|p| is_readable_tape_file(Path::new(p)));
+                                        let slot_scheme = slot
+                                            .scheme
+                                            .as_deref()
+                                            .unwrap_or(&cfg.worker_target_scheme);
+                                        let slot_custom_cmd = pools
+                                            .get(&slot.role)
+                                            .is_some_and(ResolvedRolePool::is_custom_cmd);
+                                        let has_readable_session = if !slot_custom_cmd
+                                            && is_local_tape_scheme(slot_scheme)
+                                        {
+                                            has_tape
+                                        } else {
+                                            slot_has_readable_session(
+                                                &slot,
+                                                slot_scheme,
+                                                slot_custom_cmd,
+                                            )
+                                        };
                                         let can_resume_interrupted = !pending_aod
                                             && (resolved_aod_resume
                                                 || (!rejected
@@ -8305,11 +8522,31 @@ impl TaskDispatcher {
                                         } else {
                                             err_msg
                                         };
+                                        // Resume-first on non-corrupt retries (still leaving
+                                        // `pending_resume = false` on `Failed` so
+                                        // `handle_task_failure` charges `consecutive_failures`).
+                                        // Fall back to fresh when a resumed run exits uncleanly
+                                        // without a recorded turn-level error (e.g. startup/tape
+                                        // crash or repeated SIGTERM) to prevent resume loops.
+                                        let has_turn_error = had_error
+                                            && self.actor_last_turn_error(&slot.principal).is_some();
+                                        let resumed_unclean_crash = had_error
+                                            && !has_turn_error
+                                            && last_slot_run_was_resumed(&rec.runs, &slot);
+                                        let can_resume_on_retry = !pending_aod
+                                            && !rejected
+                                            && !stopped_by_parent
+                                            && slot.lifecycle == RoleLifecycle::Scoped
+                                            && has_readable_session
+                                            && !resumed_unclean_crash
+                                            && !exit_summary
+                                                .as_deref()
+                                                .is_some_and(is_unrecoverable_resume_error);
                                         slot.awaiting_tool_access = pending_aod;
                                         slot.resumable = if pending_aod {
                                             slot.lifecycle == RoleLifecycle::Scoped
                                         } else {
-                                            can_resume_interrupted
+                                            can_resume_interrupted || can_resume_on_retry
                                         };
                                         slot.pending_resume = can_resume_interrupted;
                                         slot.last_outcome = Some(outcome);
@@ -8686,6 +8923,44 @@ impl TaskDispatcher {
                                         &task_id,
                                         Some(rec),
                                     )
+                                {
+                                    slot.pending_resume = true;
+                                    released_resume_locks.push(task_id.clone());
+                                }
+                            }
+                        }
+                        PoolBinding::TaskClaim
+                            if slot.retired
+                                && slot.lifecycle == RoleLifecycle::Scoped
+                                && matches!(
+                                    slot.last_status_seen.as_deref(),
+                                    Some("approved" | "blocked")
+                                )
+                                && matches!(cur_status.as_deref(), Some("todo" | "in_progress")) =>
+                        {
+                            if slot.tape_path.is_none() {
+                                self.refresh_slot_tape(&mut slot, state_dir.as_deref());
+                            }
+                            let slot_scheme =
+                                slot.scheme.as_deref().unwrap_or(&cfg.worker_target_scheme);
+                            let slot_custom_cmd = pools
+                                .get(&slot.role)
+                                .is_some_and(ResolvedRolePool::is_custom_cmd);
+                            let has_readable_session =
+                                slot_has_readable_session(&slot, slot_scheme, slot_custom_cmd);
+                            let stopped_by_parent = self.is_slot_stopped_by_parent(&slot.principal);
+                            if can_rearm_retired_claim_slot(
+                                &slot,
+                                &rec.runs,
+                                cur_status.as_deref(),
+                                stopped_by_parent,
+                                has_readable_session,
+                            ) {
+                                slot.retired = false;
+                                slot.resumable = true;
+                                if cur_status.as_deref() == Some("in_progress")
+                                    && (node.as_ref().is_some_and(|n| task_needs_redispatch(&n.body))
+                                        || event_cache.has_changes_requested(&task_id, &slot))
                                 {
                                     slot.pending_resume = true;
                                     released_resume_locks.push(task_id.clone());
@@ -11883,6 +12158,8 @@ impl TaskDispatcher {
                         deferred_ids.extend(rep.deferred_pool_cap);
                         deferred_ids.extend(rep.deferred_cooldown);
                         deferred_ids.extend(rep.deferred_resource);
+                        deferred_ids
+                            .extend(rep.deferred_scope_conflicts.into_iter().map(|c| c.task_id));
                         if deferred_ids.is_empty() {
                             deferred_seq = 0;
                         } else {

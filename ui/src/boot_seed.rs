@@ -31,7 +31,7 @@ use crate::{
         format_domain_rev_etag, resolve_viewer_principal, viewer_principal_hash, DomainRevTable,
     },
     server::{
-        blocking, build_private_weak_etag_response, compute_viewer_etag_scope, if_none_match_weak,
+        build_private_weak_etag_response, compute_viewer_etag_scope, if_none_match_weak,
         ApiErr, AppState,
     },
 };
@@ -573,10 +573,45 @@ fn encode_within_boot_budget(
     }
 }
 
+/// Pre-warms the critical `/api/boot` read caches (`DomainRevTable`, `ChromeSummary`, and the
+/// default `main` feed head when `auth_token` is unset) before `/readyz` flips to `200`.
+pub(crate) async fn warm_boot_caches(state: &AppState, target: &MountedStore) {
+    let _ = ensure_rev_table_fresh(state, target, true, true).await;
+    let headers = HeaderMap::new();
+    let viewer = ViewerIdentity::from_request(&state.cfg, &headers);
+    let chrome_fut = crate::sse::compute_chrome_summary_cached(
+        &state.cfg,
+        &state.read_cache,
+        &target.store_path,
+        &target.store_id,
+        &target.store,
+        &viewer,
+    );
+    let feed_fut = async {
+        if state.cfg.auth_token.is_none() {
+            let _ = crate::api_feed::handle_get_feed(
+                State(state.clone()),
+                Method::GET,
+                headers,
+                None,
+                Query(FeedQueryParams {
+                    store_id: Some(target.store_id.clone()),
+                    channel: Some(impromptu_swarm::MAIN_CHANNEL.to_string()),
+                    limit: Some(BOOT_FEED_SEED_LIMIT),
+                    ..Default::default()
+                }),
+            )
+            .await;
+        }
+    };
+    let _ = tokio::join!(chrome_fut, feed_fut);
+}
+
 /// `GET /api/boot?view=&channel=&store_id=` — single-RTT bootstrap with `O(1)` pre-query `304`.
 async fn compute_boot_chrome_summary(
     s: &AppState,
     t: &MountedStore,
+    table: &DomainRevTable,
     headers: &HeaderMap,
     as_of_seq: u64,
 ) -> Result<Value, ApiErr> {
@@ -590,18 +625,24 @@ async fn compute_boot_chrome_summary(
         &viewer,
     )
     .await?;
-    let (now_ms, cfg, st, sp) = (
-        impromptu_store::epoch_now_ms(),
-        s.cfg.clone(),
-        t.store.clone(),
-        t.store_path.clone(),
-    );
-    let extras = blocking(move || {
-        let mut ex = crate::chrome_summary::ChromeExtrasState::new(true);
-        ex.refresh_dirty_sync(&cfg, &st, &sp, now_ms);
-        Ok(ex.value)
-    })
-    .await?;
+    let revs = crate::chrome_summary::ChromeExtrasRevs::capture(table);
+    let extras = s
+        .read_cache
+        .chrome_extras
+        .get_or_refresh(
+            crate::chrome_summary::ChromeExtrasReq {
+                cfg: &s.cfg,
+                store: &t.store,
+                store_path: &t.store_path,
+                store_id: &t.store_id,
+                viewer: &viewer,
+                now_ms: impromptu_store::epoch_now_ms(),
+            },
+            revs,
+            crate::chrome_summary::ChromeExtrasDirty::default(),
+        )
+        .await?
+        .value;
     let (_, framed) =
         crate::chrome_summary::splice_chrome_summary_frame(as_of_seq, &raw, &extras)
             .ok_or_else(|| ApiErr::from("failed to splice chrome_summary".to_string()))?;
@@ -694,7 +735,7 @@ pub(crate) async fn finish_boot_response(
     }
 
     let chrome_summary =
-        compute_boot_chrome_summary(&state, &target, &headers, meta.head_seq).await?;
+        compute_boot_chrome_summary(&state, &target, &table, &headers, meta.head_seq).await?;
     let active_seed = Box::pin(build_active_seed(
         &state,
         &target,

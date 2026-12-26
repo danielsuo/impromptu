@@ -14,6 +14,10 @@ pub const DEFAULT_MAX_STEPS_PER_TURN: u32 = 200;
 pub const DEFAULT_MAX_COMPACTIONS_PER_TURN: u32 = 3;
 /// Default hard ceiling on consecutive identical tool-call batches within a single turn (`0` disables).
 pub const DEFAULT_MAX_IDENTICAL_TOOL_STEPS: u32 = 4;
+/// Default total wall-clock deadline in seconds for a single model response attempt (`0` disables).
+pub const DEFAULT_MODEL_TIMEOUT_SECS: u64 = 300;
+/// Default idle-chunk deadline in seconds for a single streaming model response (`0` disables).
+pub const DEFAULT_MODEL_STREAM_IDLE_TIMEOUT_SECS: u64 = 120;
 /// Hard safety ceiling on consecutive explicit `StepDecision::Retry` loops within a single step.
 pub const MAX_STEP_DECISION_RETRIES: u32 = 32;
 pub const DEFAULT_ERROR_MAX_CHARS: usize = 512;
@@ -38,6 +42,12 @@ fn default_max_compactions_per_turn() -> u32 {
 }
 fn default_max_identical_tool_steps() -> u32 {
     DEFAULT_MAX_IDENTICAL_TOOL_STEPS
+}
+fn default_model_timeout_secs() -> u64 {
+    DEFAULT_MODEL_TIMEOUT_SECS
+}
+fn default_model_stream_idle_timeout_secs() -> u64 {
+    DEFAULT_MODEL_STREAM_IDLE_TIMEOUT_SECS
 }
 fn default_timezone() -> String {
     DEFAULT_TIMEZONE.to_string()
@@ -77,6 +87,10 @@ pub struct TurnConfig {
     pub max_compactions_per_turn: u32,
     #[serde(default = "default_max_identical_tool_steps")]
     pub max_identical_tool_steps: u32,
+    #[serde(default = "default_model_timeout_secs")]
+    pub model_timeout_secs: u64,
+    #[serde(default = "default_model_stream_idle_timeout_secs")]
+    pub model_stream_idle_timeout_secs: u64,
     #[serde(default = "default_timezone")]
     pub timezone: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -92,6 +106,8 @@ impl Default for TurnConfig {
             max_steps_per_turn: DEFAULT_MAX_STEPS_PER_TURN,
             max_compactions_per_turn: DEFAULT_MAX_COMPACTIONS_PER_TURN,
             max_identical_tool_steps: DEFAULT_MAX_IDENTICAL_TOOL_STEPS,
+            model_timeout_secs: DEFAULT_MODEL_TIMEOUT_SECS,
+            model_stream_idle_timeout_secs: DEFAULT_MODEL_STREAM_IDLE_TIMEOUT_SECS,
             timezone: default_timezone(),
             effort: None,
             token_job: None,
@@ -106,12 +122,22 @@ struct TurnConfigOverlay {
     max_steps_per_turn: Option<u32>,
     max_compactions_per_turn: Option<u32>,
     max_identical_tool_steps: Option<u32>,
+    model_timeout_secs: Option<u64>,
+    model_stream_idle_timeout_secs: Option<u64>,
     timezone: Option<String>,
     effort: Option<crate::ReasoningEffort>,
     token_job: Option<crate::TokenJob>,
 }
 
 impl TurnConfig {
+    /// Returns the configured per-attempt total and idle-chunk streaming deadlines.
+    pub const fn stream_deadline(&self) -> crate::StreamDeadline {
+        crate::StreamDeadline::from_secs(
+            self.model_timeout_secs,
+            self.model_stream_idle_timeout_secs,
+        )
+    }
+
     /// Decodes a `plugin/hello` `config` JSON value (`Value::Null` yields [`TurnConfig::default()`];
     /// non-object or malformed values fail closed with a descriptive error).
     pub fn from_plugin_value(val: &Value) -> Result<Self, String> {
@@ -147,6 +173,12 @@ impl TurnConfig {
             }
             if let Some(i) = ov.max_identical_tool_steps {
                 out.max_identical_tool_steps = i;
+            }
+            if let Some(t) = ov.model_timeout_secs {
+                out.model_timeout_secs = t;
+            }
+            if let Some(idle) = ov.model_stream_idle_timeout_secs {
+                out.model_stream_idle_timeout_secs = idle;
             }
             if let Some(tz) = ov.timezone {
                 out.timezone = validate_timezone(&tz)

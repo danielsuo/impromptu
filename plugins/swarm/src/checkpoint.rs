@@ -630,6 +630,55 @@ fn detect_vcs(cwd: &Path) -> Option<VcsKind> {
     None
 }
 
+async fn run_bounded_vcs_cmd(
+    mut cmd: tokio::process::Command,
+    cwd: &Path,
+    timeout: Duration,
+    max_bytes: u64,
+) -> Option<(Vec<u8>, bool)> {
+    cmd.current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
+
+    let mut child = cmd.spawn().ok()?;
+    let pid = child.id();
+    let stdout = child.stdout.take()?;
+    let collect = async {
+        let mut buf = Vec::new();
+        let mut limited = stdout.take(max_bytes);
+        if limited.read_to_end(&mut buf).await.is_err() {
+            return None;
+        }
+        let hit_byte_cap = buf.len() as u64 >= max_bytes;
+        if hit_byte_cap {
+            return Some((buf, true));
+        }
+        let status = child.wait().await.ok()?;
+        status.success().then_some((buf, false))
+    };
+    let Some((buf, hit_byte_cap)) = tokio::time::timeout(timeout, collect).await.ok().flatten()
+    else {
+        #[cfg(unix)]
+        if let Some(pgid) = pid {
+            let _ = impromptu_core::child::signal_process_group_kill(pgid);
+        }
+        let _ = child.start_kill();
+        return None;
+    };
+    if hit_byte_cap {
+        #[cfg(unix)]
+        if let Some(pgid) = pid {
+            let _ = impromptu_core::child::signal_process_group_kill(pgid);
+        }
+        let _ = child.start_kill();
+    }
+    Some((buf, hit_byte_cap))
+}
+
 /// Captures a bounded dirty workspace file list using `jj` or `git` with a strict timeout.
 ///
 /// Returns `(None, false)` when `cwd` is not a `jj`/`git` workspace, when the VCS binary is
@@ -645,7 +694,7 @@ pub async fn capture_dirty_files_with_timeout(
     let Some(vcs) = detect_vcs(cwd) else {
         return (None, false);
     };
-    let mut cmd = match vcs {
+    let cmd = match vcs {
         VcsKind::Jj => {
             let mut c = tokio::process::Command::new("jj");
             c.args(["diff", "--summary", "--no-pager", "--color=never"]);
@@ -658,51 +707,11 @@ pub async fn capture_dirty_files_with_timeout(
             c
         }
     };
-    cmd.current_dir(cwd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-    #[cfg(unix)]
-    cmd.process_group(0);
-
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(_) => return (None, false),
-    };
-    let pid = child.id();
-    let Some(stdout) = child.stdout.take() else {
-        return (None, false);
-    };
-    let collect = async {
-        let mut buf = Vec::new();
-        let mut limited = stdout.take(MAX_DIRTY_STDOUT_BYTES);
-        if limited.read_to_end(&mut buf).await.is_err() {
-            return None;
-        }
-        let hit_byte_cap = buf.len() as u64 >= MAX_DIRTY_STDOUT_BYTES;
-        if hit_byte_cap {
-            return Some((buf, true));
-        }
-        let status = child.wait().await.ok()?;
-        status.success().then_some((buf, false))
-    };
-    let Some((buf, hit_byte_cap)) = tokio::time::timeout(timeout, collect).await.ok().flatten()
+    let Some((buf, hit_byte_cap)) =
+        run_bounded_vcs_cmd(cmd, cwd, timeout, MAX_DIRTY_STDOUT_BYTES).await
     else {
-        #[cfg(unix)]
-        if let Some(pgid) = pid {
-            let _ = impromptu_core::child::signal_process_group_kill(pgid);
-        }
-        let _ = child.start_kill();
         return (None, false);
     };
-    if hit_byte_cap {
-        #[cfg(unix)]
-        if let Some(pgid) = pid {
-            let _ = impromptu_core::child::signal_process_group_kill(pgid);
-        }
-        let _ = child.start_kill();
-    }
     let text = String::from_utf8_lossy(&buf);
     let mut files = Vec::new();
     let mut truncated = hit_byte_cap;
@@ -718,6 +727,44 @@ pub async fn capture_dirty_files_with_timeout(
         files.push(truncate_chars(&redact_secrets(line), MAX_DIRTY_PATH_CHARS));
     }
     (Some(files), truncated)
+}
+
+/// Captures a short, bounded VCS working-copy revision identifier (`jj` change ID or `git` HEAD)
+/// with a strict timeout, returning `None` outside a supported checkout or on error/timeout.
+pub async fn capture_workspace_rev_with_timeout(cwd: &Path, timeout: Duration) -> Option<String> {
+    if !cwd.is_dir() {
+        return None;
+    }
+    let vcs = detect_vcs(cwd)?;
+    let cmd = match vcs {
+        VcsKind::Jj => {
+            let mut c = tokio::process::Command::new("jj");
+            c.args([
+                "log",
+                "-r",
+                "@",
+                "--no-graph",
+                "--no-pager",
+                "--color=never",
+                "--ignore-working-copy",
+                "-T",
+                "change_id.short()",
+            ]);
+            c
+        }
+        VcsKind::Git => {
+            let mut c = tokio::process::Command::new("git");
+            c.args(["rev-parse", "--short=12", "HEAD"]);
+            c.env("GIT_OPTIONAL_LOCKS", "0");
+            c
+        }
+    };
+    let (buf, _) = run_bounded_vcs_cmd(cmd, cwd, timeout, 256).await?;
+    let line = String::from_utf8_lossy(&buf).lines().next()?.trim().to_string();
+    if line.is_empty() || line.chars().any(char::is_control) {
+        return None;
+    }
+    Some(truncate_chars(&redact_secrets(&line), MAX_SHORT_FIELD_CHARS))
 }
 
 /// Formats a concise, structured rehydration brief to prepend to the resumed agent's user prompt.
@@ -920,8 +967,18 @@ impl PauseCheckpointConfig {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CheckpointIdentity<'a> {
+    pub principal: &'a str,
+    pub role: &'a str,
+    pub scope_kind: Option<&'a str>,
+    pub scope_id: &'a str,
+    pub trace_id: &'a str,
+    pub session_id: Option<&'a str>,
+}
+
 #[derive(Debug)]
-struct TrackerState {
+pub(crate) struct TrackerState {
     cwd: Option<String>,
     tape_path: Option<String>,
     workspace_id: Option<String>,
@@ -942,11 +999,15 @@ struct TrackerState {
 
 impl TrackerState {
     fn new(cfg: &PauseCheckpointConfig) -> Self {
+        Self::with_seed(cfg.workspace_id.clone(), cfg.pending_cl.clone())
+    }
+
+    pub(crate) fn with_seed(workspace_id: Option<String>, pending_cl: Option<String>) -> Self {
         Self {
             cwd: std::env::current_dir().ok().map(|p| p.to_string_lossy().into_owned()),
             tape_path: None,
-            workspace_id: cfg.workspace_id.clone(),
-            pending_cl: cfg.pending_cl.clone(),
+            workspace_id,
+            pending_cl,
             active_form: None,
             steps: Vec::new(),
             in_turn: false,
@@ -962,7 +1023,128 @@ impl TrackerState {
         }
     }
 
-    fn capture_tape_path(&mut self, ctx: Option<&Context>) {
+    #[cfg(feature = "store")]
+    pub(crate) fn is_in_turn(&self) -> bool {
+        self.in_turn
+    }
+
+    pub(crate) fn on_turn_start(&mut self, pl: &Value, ctx: Option<&Context>) {
+        self.in_turn = true;
+        self.should_checkpoint = false;
+        self.turn = pl["turn"].as_u64().unwrap_or_else(|| self.turn.saturating_add(1));
+        self.step = 0;
+        self.phase = InterruptedPhase::BetweenSteps;
+        self.in_flight_tools.clear();
+        if let Some(cwd) = opt_trimmed(pl["cwd"].as_str()) {
+            self.cwd = Some(cwd);
+        }
+        self.capture_tape_path(ctx);
+    }
+
+    pub(crate) fn on_step_start(&mut self, pl: &Value, ctx: Option<&Context>) {
+        self.step = pl["step"].as_u64().unwrap_or_else(|| self.step.saturating_add(1));
+        self.phase = InterruptedPhase::ModelCall;
+        // Clear any tool call denied before `tool.done` in an earlier step.
+        self.in_flight_tools.clear();
+        self.capture_tape_path(ctx);
+    }
+
+    pub(crate) fn on_step_done(&mut self, pl: &Value) {
+        if pl.get("error").is_none_or(Value::is_null) {
+            self.completed_steps_in_run = self.completed_steps_in_run.saturating_add(1);
+        }
+        if self.in_flight_tools.is_empty() {
+            self.phase = InterruptedPhase::BetweenSteps;
+        }
+    }
+
+    pub(crate) fn on_tool_call(
+        &mut self,
+        scope_id: &str,
+        name: String,
+        raw_id: String,
+        args: &Value,
+        summary: String,
+    ) {
+        self.observe_task_metadata(scope_id, &name, args);
+        let key = if raw_id.is_empty() {
+            self.anon_tool_seq = self.anon_tool_seq.saturating_add(1);
+            format!("__anon_{}", self.anon_tool_seq)
+        } else {
+            raw_id.clone()
+        };
+        self.in_flight_tools
+            .insert(key, InterruptedToolCall { id: raw_id, name, args_summary: summary });
+        self.phase = InterruptedPhase::ToolCall;
+    }
+
+    pub(crate) fn on_tool_done(&mut self, pl: &Value) {
+        let id = pl["call"]["id"].as_str().unwrap_or("").trim();
+        if !id.is_empty() {
+            self.in_flight_tools.remove(id);
+        } else if let Some(name) = pl["call"]["name"].as_str() {
+            if let Some(k) =
+                self.in_flight_tools.iter().find(|(_, v)| v.name == name).map(|(k, _)| k.clone())
+            {
+                self.in_flight_tools.remove(&k);
+            }
+        }
+        if pl["ok"].as_bool() == Some(true) {
+            self.completed_tool_calls_in_run = self.completed_tool_calls_in_run.saturating_add(1);
+        }
+        if self.in_flight_tools.is_empty() {
+            self.phase = InterruptedPhase::BetweenSteps;
+        }
+    }
+
+    pub(crate) fn clear_turn(&mut self) {
+        self.in_turn = false;
+        self.phase = InterruptedPhase::Idle;
+        self.in_flight_tools.clear();
+    }
+
+    pub(crate) fn build_snapshot(
+        &self,
+        ident: CheckpointIdentity<'_>,
+        reason: ShutdownReason,
+    ) -> PauseCheckpoint {
+        let interrupted_tools: Vec<InterruptedToolCall> =
+            self.in_flight_tools.values().take(MAX_INTERRUPTED_TOOLS).cloned().collect();
+        let phase = if !interrupted_tools.is_empty() {
+            InterruptedPhase::ToolCall
+        } else {
+            self.phase
+        };
+        let created_at_ms =
+            SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
+        PauseCheckpoint {
+            schema_version: PAUSE_CHECKPOINT_SCHEMA_VERSION,
+            principal: ident.principal.to_string(),
+            role: ident.role.to_string(),
+            scope_kind: ident.scope_kind.map(str::to_string),
+            scope_id: ident.scope_id.to_string(),
+            trace_id: ident.trace_id.to_string(),
+            session_id: ident.session_id.map(str::to_string),
+            tape_path: self.tape_path.clone(),
+            cwd: self.cwd.clone(),
+            workspace_id: self.workspace_id.clone(),
+            pending_cl: self.pending_cl.clone(),
+            active_form: self.active_form.clone(),
+            steps: self.steps.clone(),
+            turn: self.turn,
+            step: self.step,
+            phase,
+            completed_steps_in_run: self.completed_steps_in_run,
+            completed_tool_calls_in_run: self.completed_tool_calls_in_run,
+            interrupted_tools,
+            dirty_files: None,
+            dirty_files_truncated: false,
+            shutdown_reason: reason,
+            created_at_ms,
+        }
+    }
+
+    pub(crate) fn capture_tape_path(&mut self, ctx: Option<&Context>) {
         if let Some(p) = ctx
             .and_then(|c| c.plugin_state_get("tape"))
             .as_ref()
@@ -976,10 +1158,12 @@ impl TrackerState {
     }
 
     fn observe_task_metadata(&mut self, scope_id: &str, tool_name: &str, args: &Value) {
-        if !matches!(
-            tool_name,
-            "task_update" | "node_put" | "node_update" | "node_patch" | "store_update"
-        ) {
+        if scope_id.is_empty()
+            || !matches!(
+                tool_name,
+                "task_update" | "node_put" | "node_update" | "node_patch" | "store_update"
+            )
+        {
             return;
         }
         let target_id = args
@@ -1195,6 +1379,17 @@ impl PauseCheckpointInner {
         );
     }
 
+    fn identity(&self) -> CheckpointIdentity<'_> {
+        CheckpointIdentity {
+            principal: &self.cfg.principal,
+            role: &self.cfg.role,
+            scope_kind: self.cfg.scope_kind.as_deref(),
+            scope_id: &self.cfg.scope_id,
+            trace_id: &self.cfg.trace_id,
+            session_id: self.cfg.session_id.as_deref(),
+        }
+    }
+
     fn snapshot_for_write(&self, ctx: Option<&Context>) -> Option<PauseCheckpoint> {
         let mut st = lock_or_recover(&self.state);
         st.capture_tape_path(ctx);
@@ -1203,40 +1398,7 @@ impl PauseCheckpointInner {
             return None;
         }
         let reason = st.shutdown_reason.unwrap_or(ShutdownReason::GracefulShutdown);
-        let interrupted_tools: Vec<InterruptedToolCall> =
-            st.in_flight_tools.values().take(MAX_INTERRUPTED_TOOLS).cloned().collect();
-        let phase = if !interrupted_tools.is_empty() {
-            InterruptedPhase::ToolCall
-        } else {
-            st.phase
-        };
-        let created_at_ms =
-            SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
-        Some(PauseCheckpoint {
-            schema_version: PAUSE_CHECKPOINT_SCHEMA_VERSION,
-            principal: self.cfg.principal.clone(),
-            role: self.cfg.role.clone(),
-            scope_kind: self.cfg.scope_kind.clone(),
-            scope_id: self.cfg.scope_id.clone(),
-            trace_id: self.cfg.trace_id.clone(),
-            session_id: self.cfg.session_id.clone(),
-            tape_path: st.tape_path.clone(),
-            cwd: st.cwd.clone(),
-            workspace_id: st.workspace_id.clone(),
-            pending_cl: st.pending_cl.clone(),
-            active_form: st.active_form.clone(),
-            steps: st.steps.clone(),
-            turn: st.turn,
-            step: st.step,
-            phase,
-            completed_steps_in_run: st.completed_steps_in_run,
-            completed_tool_calls_in_run: st.completed_tool_calls_in_run,
-            interrupted_tools,
-            dirty_files: None,
-            dirty_files_truncated: false,
-            shutdown_reason: reason,
-            created_at_ms,
-        })
+        Some(st.build_snapshot(self.identity(), reason))
     }
 }
 
@@ -1323,6 +1485,13 @@ impl PauseCheckpointHandle {
     pub fn checkpoint_path(&self) -> &Path {
         &self.inner.cfg.checkpoint_path
     }
+
+    /// Captures a non-destructive `(in_turn, snapshot)` of the currently tracked turn state
+    /// without requesting a pause, cancelling Store reconnects, or touching disk.
+    pub fn snapshot_live(&self, reason: ShutdownReason) -> (bool, PauseCheckpoint) {
+        let st = lock_or_recover(&self.inner.state);
+        (st.in_turn, st.build_snapshot(self.inner.identity(), reason))
+    }
 }
 
 /// Returns `true` when `err` is the turn-loop halt error produced by a graceful pause/cancel
@@ -1389,78 +1558,31 @@ pub fn install_pause_checkpoint(
                         inner.arm_background_watchers();
                     }
                     "turn.start" => {
-                        let mut st = lock_or_recover(&inner.state);
-                        st.in_turn = true;
-                        st.should_checkpoint = false;
-                        st.turn = pl["turn"].as_u64().unwrap_or_else(|| st.turn.saturating_add(1));
-                        st.step = 0;
-                        st.phase = InterruptedPhase::BetweenSteps;
-                        st.in_flight_tools.clear();
-                        if let Some(cwd) = opt_trimmed(pl["cwd"].as_str()) {
-                            st.cwd = Some(cwd);
-                        }
-                        st.capture_tape_path(c);
+                        lock_or_recover(&inner.state).on_turn_start(pl, c);
                     }
                     "step.start" => {
-                        let mut st = lock_or_recover(&inner.state);
-                        st.step = pl["step"].as_u64().unwrap_or_else(|| st.step.saturating_add(1));
-                        st.phase = InterruptedPhase::ModelCall;
-                        // Clear any tool call denied before `tool.done` in an earlier step.
-                        st.in_flight_tools.clear();
-                        st.capture_tape_path(c);
+                        lock_or_recover(&inner.state).on_step_start(pl, c);
                     }
                     "step.done" => {
-                        let mut st = lock_or_recover(&inner.state);
-                        if pl.get("error").is_none_or(Value::is_null) {
-                            st.completed_steps_in_run = st.completed_steps_in_run.saturating_add(1);
-                        }
-                        if st.in_flight_tools.is_empty() {
-                            st.phase = InterruptedPhase::BetweenSteps;
-                        }
+                        lock_or_recover(&inner.state).on_step_done(pl);
                     }
                     "tool.call" => {
                         let name = pl["name"].as_str().unwrap_or("").trim().to_string();
                         if !name.is_empty() {
                             let args = pl.get("args").unwrap_or(&Value::Null);
                             let summary = summarize_tool_args(args);
-                            let mut st = lock_or_recover(&inner.state);
-                            st.observe_task_metadata(&inner.cfg.scope_id, &name, args);
                             let raw_id = pl["id"].as_str().unwrap_or("").trim().to_string();
-                            let key = if raw_id.is_empty() {
-                                st.anon_tool_seq = st.anon_tool_seq.saturating_add(1);
-                                format!("__anon_{}", st.anon_tool_seq)
-                            } else {
-                                raw_id.clone()
-                            };
-                            st.in_flight_tools.insert(
-                                key,
-                                InterruptedToolCall { id: raw_id, name, args_summary: summary },
+                            lock_or_recover(&inner.state).on_tool_call(
+                                &inner.cfg.scope_id,
+                                name,
+                                raw_id,
+                                args,
+                                summary,
                             );
-                            st.phase = InterruptedPhase::ToolCall;
                         }
                     }
                     "tool.done" => {
-                        let mut st = lock_or_recover(&inner.state);
-                        let id = pl["call"]["id"].as_str().unwrap_or("").trim();
-                        if !id.is_empty() {
-                            st.in_flight_tools.remove(id);
-                        } else if let Some(name) = pl["call"]["name"].as_str() {
-                            if let Some(k) = st
-                                .in_flight_tools
-                                .iter()
-                                .find(|(_, v)| v.name == name)
-                                .map(|(k, _)| k.clone())
-                            {
-                                st.in_flight_tools.remove(&k);
-                            }
-                        }
-                        if pl["ok"].as_bool() == Some(true) {
-                            st.completed_tool_calls_in_run =
-                                st.completed_tool_calls_in_run.saturating_add(1);
-                        }
-                        if st.in_flight_tools.is_empty() {
-                            st.phase = InterruptedPhase::BetweenSteps;
-                        }
+                        lock_or_recover(&inner.state).on_tool_done(pl);
                     }
                     "trace.event" => {
                         if pl["input"]["mid_turn"] == true && pl["output"]["kind"] == "shutdown" {
@@ -1500,9 +1622,7 @@ pub fn install_pause_checkpoint(
                                 st.should_checkpoint = true;
                                 true
                             } else {
-                                st.in_turn = false;
-                                st.phase = InterruptedPhase::Idle;
-                                st.in_flight_tools.clear();
+                                st.clear_turn();
                                 false
                             }
                         };

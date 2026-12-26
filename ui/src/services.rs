@@ -1756,6 +1756,7 @@ pub(crate) struct UiReadCache {
     quota_summary_refreshing: StdMutex<HashSet<QuotaSummaryCacheKey>>,
     state_inflight: StdMutex<HashMap<StateInflightKey, watch::Receiver<StateInflightVal>>>,
     pub(crate) tasks: Arc<crate::tasks_cache::TasksReadCache>,
+    pub(crate) chrome_extras: Arc<crate::chrome_summary::ChromeExtrasCache>,
     pub catalog_ttl: Duration,
     pub observatory_ttl: Duration,
     pub state_ttl: Duration,
@@ -1830,6 +1831,7 @@ impl UiReadCache {
             quota_summary_refreshing: StdMutex::new(HashSet::new()),
             state_inflight: StdMutex::new(HashMap::new()),
             tasks: Arc::new(crate::tasks_cache::TasksReadCache::new()),
+            chrome_extras: Arc::new(crate::chrome_summary::ChromeExtrasCache::new()),
             catalog_ttl: CATALOG_CACHE_TTL,
             observatory_ttl: OBSERVATORY_CACHE_TTL,
             state_ttl: STATE_CACHE_TTL,
@@ -2670,6 +2672,9 @@ impl UiReadCache {
                     | Some("models")
                     | Some("usage")
                     | Some("usage_events")
+                    | Some("usage_rollup_1m")
+                    | Some("usage_rollup_1h")
+                    | Some("usage_rollup_1d")
                     | Some("quota_profiles")
                     | Some("quota_snapshots")
                     | Some("agents") => return (None, false),
@@ -2706,12 +2711,15 @@ impl UiReadCache {
         &self,
         key: UsageQueryCacheKey,
         head_seq: u64,
-        db_stamp: DbFileStamp,
+        stamps: (DbFileStamp, DbFileStamp),
         silent_marker: SilentTableMarker,
         body: axum::body::Bytes,
         has_usage: bool,
     ) {
-        let telemetry_stamp = telemetry_db_stamp(&key.store_path);
+        let (db_stamp, telemetry_stamp) = stamps;
+        if telemetry_db_stamp(&key.store_path) != telemetry_stamp {
+            return;
+        }
         let mut g = rw_write(&self.quota_history);
         if g.len() >= MAX_QUOTA_HISTORY_CACHE_ENTRIES && !g.contains_key(&key) {
             if let Some(oldest) =
@@ -4124,7 +4132,7 @@ mod read_cache_tests {
         cache.put_usage_query(
             key.clone(),
             seq,
-            db_file_stamp(&remote_path),
+            (db_file_stamp(&remote_path), telemetry_db_stamp(&remote_path)),
             marker,
             axum::body::Bytes::from_static(b"{\"requests\":1}"),
             true,
@@ -4413,11 +4421,12 @@ mod read_cache_tests {
             since_override: None,
             until_override: None,
         };
+        let qm = query_silent_usage_marker(&store);
         cache.put_usage_query(
             qkey.clone(),
             seq0,
-            db_file_stamp(&db),
-            query_silent_usage_marker(&store),
+            (db_file_stamp(&db), telemetry_db_stamp(&db)),
+            qm,
             axum::body::Bytes::from_static(b"{\"samples\":[]}"),
             true,
         );
@@ -4458,11 +4467,12 @@ mod read_cache_tests {
         });
         cache.put_observatory(&db, seq0, obs);
         // Re-populate state_snapshot & quota_history (put_observatory calls invalidate_state()).
+        let qm = query_silent_usage_marker(&store);
         cache.put_usage_query(
             qkey.clone(),
             seq0,
-            db_file_stamp(&db),
-            query_silent_usage_marker(&store),
+            (db_file_stamp(&db), telemetry_db_stamp(&db)),
+            qm,
             axum::body::Bytes::from_static(b"{\"samples\":[]}"),
             true,
         );

@@ -88,6 +88,13 @@
 
     :scope[hidden] {
       display: none;
+      content-visibility: hidden;
+      contain: strict;
+    }
+
+    :scope[data-state='closed'] {
+      content-visibility: hidden;
+      contain: strict;
     }
 
     :scope[data-state='exiting'] {
