@@ -1,8 +1,18 @@
 // workbench.settings — Unified rolled-up core + plugin Settings over GET/PATCH /api/settings & GET /api/settings/raw.
 import type { ImpClient } from '@imp/core/host/client';
 import { type DrivableRegistry } from '@imp/core/drivable';
+import { registerEscapePreemptor } from '@imp/core/focus';
 import { MISSING_VALUE, copyText, formatBytes, formatDate, formatRelativeTime } from '@imp/core/format';
-import { type KeymapPresetId, canonicalizeChord } from '@imp/core/key';
+import {
+  type KeyPlatform,
+  type KeymapPresetId,
+  KEYMAP_PRESET_IDS,
+  canonicalizeChord,
+  detectPlatform,
+  eventToStroke,
+  formatChord,
+  validateBindings,
+} from '@imp/core/key';
 import { LOADING_DELAY_MS, tierDurationMs, withHydrating } from '@imp/core/motion';
 import { type ReadonlySignal, type Signal, computed, effect, signal, untrack } from '@imp/core/reactive';
 import type { ShellWarmState } from './ios_shell_warm';
@@ -35,6 +45,7 @@ import {
   type PageSearchItem,
   type PageSearchTag,
   isPlainEscape,
+  makeEl,
   matchesSearchTags,
   registerPageSearch,
   sanitizeNodeSearchTag,
@@ -44,15 +55,24 @@ import { type ImpToast, createWorkingToasts, toast } from '@imp/components/toast
 import type { RevealPageSearchTargetOptions } from './omnibox';
 import { getLoadedOmniboxModule, loadOmniboxModule } from './omnibox_bar';
 import {
+  DEFAULT_WORKBENCH_SHORTCUTS,
+  PLUGIN_SHORTCUTS_SECTION_ID,
   SHELL_LOGO_DEFAULT_BG as DEFAULT_LOGO_BG,
   SHELL_LOGO_DEFAULT_FG as DEFAULT_LOGO_FG,
   SHELL_LOGO_REV as LOGO_ASSET_REV,
+  SHORTCUTS_SECTION_ID,
+  type ShortcutDoor,
+  type ShortcutPlatform,
+  type WorkbenchPluginShortcutDecl,
   applyShellSnapshotEffects,
   attachShellThemeLogoSync as attachThemeLogoSync,
   extractShellShortcutOverrides as extractShortcutOverrides,
   findSettingField,
   hasConfiguredFeedbackDestination,
+  isShortcutDefaultMuted,
+  isShortcutWholesaleUnbind,
   normalizeShellLogoHex as normalizeLogoHexColor,
+  parseShortcutOverrideEntries,
   readShellLogoOverrides,
   resolveFeedbackEnabled,
   resolveShellThemeLogo as resolveThemeLogoColors,
@@ -153,12 +173,48 @@ export interface SettingsFileView {
   readonly overrideCount: number;
 }
 
+export interface ShortcutDiagnostic {
+  readonly code: string;
+  readonly severity: 'error' | 'warning' | 'info';
+  readonly path: string;
+  readonly plugin?: string;
+  readonly command?: string;
+  readonly chord?: string;
+  readonly existingPlugin?: string;
+  readonly existingCommand?: string;
+  readonly existingChord?: string;
+  readonly platform?: KeyPlatform;
+  readonly message: string;
+}
+
+export interface InactivePluginShortcuts {
+  readonly plugin: string;
+  readonly path: string;
+  readonly reason: 'disabled' | 'not_installed';
+  readonly overrides: Readonly<Record<string, unknown>>;
+}
+
+export interface StructuredShortcutOverride {
+  readonly chord: string;
+  readonly when?: string;
+  readonly args?: Readonly<Record<string, unknown>>;
+  readonly platform?: ShortcutPlatform;
+}
+
+export type ShortcutOverrideValue =
+  | string
+  | readonly string[]
+  | StructuredShortcutOverride
+  | readonly StructuredShortcutOverride[];
+
 export interface SettingsSnapshot {
   readonly file: SettingsFileView;
   readonly pendingRestartKeys: readonly string[];
   readonly allowRestart: boolean;
   readonly sections: readonly SettingsSectionView[];
   readonly unmodeledSections: readonly string[];
+  readonly warnings?: readonly ShortcutDiagnostic[];
+  readonly inactiveShortcutOverrides?: readonly InactivePluginShortcuts[];
 }
 
 /** Sparse per-field provenance/lock/secret metadata emitted by `GET /api/settings?view=values`. */
@@ -183,6 +239,8 @@ export interface SettingsValuesResponse {
   /** Two-level map `{ [prefix]: { [leaf]: effectiveValue } }` (path is `prefix ? `${prefix}.${leaf}` : leaf`). */
   readonly values: Readonly<Record<string, Readonly<Record<string, unknown>>>>;
   readonly unmodeledSections?: readonly string[];
+  readonly warnings?: readonly ShortcutDiagnostic[];
+  readonly inactiveShortcutOverrides?: readonly InactivePluginShortcuts[];
   readonly meta?: Readonly<Record<string, SettingsValueMeta>>;
   /** `schemaHash`-keyed ordinals of fields with `source === 'user' && modified` matching default (or derived parent). */
   readonly userDefaults?: readonly number[];
@@ -319,6 +377,8 @@ export function mergeSettingsSchemaAndValues(
     allowRestart: Boolean(values.allowRestart),
     sections,
     unmodeledSections: Array.isArray(values.unmodeledSections) ? values.unmodeledSections : [],
+    ...(Array.isArray(values.warnings) ? { warnings: values.warnings } : {}),
+    ...(Array.isArray(values.inactiveShortcutOverrides) ? { inactiveShortcutOverrides: values.inactiveShortcutOverrides } : {}),
   };
 }
 
@@ -331,11 +391,18 @@ export type SettingsPatchOp =
   | { readonly op: 'set'; readonly path: string; readonly value: unknown }
   | { readonly op: 'unset'; readonly path: string };
 
+export interface SettingsPatchOptions {
+  readonly validateOnly?: boolean;
+  readonly signal?: AbortSignal;
+}
+
 export interface SettingDiagnostic {
   readonly path: string;
   readonly code: string;
   readonly message: string;
   readonly lockReason?: string;
+  readonly detailCode?: string;
+  readonly shortcut?: ShortcutDiagnostic;
 }
 
 export type SettingsPatchOutcome =
@@ -343,6 +410,7 @@ export type SettingsPatchOutcome =
       readonly ok: true;
       readonly changedPaths: readonly string[];
       readonly wrote: boolean;
+      readonly validatedOnly?: boolean;
       readonly snapshot: SettingsSnapshot;
     }
   | {
@@ -357,10 +425,179 @@ export type SettingsPatchOutcome =
 
 export interface ShortcutOverrides {
   readonly preset?: KeymapPresetId;
+  readonly chordTimeoutMs?: number | 'none';
   readonly focusOmni?: string;
   readonly openFeedback?: string;
   readonly bindings: Readonly<Record<string, string>>;
+  readonly plugins?: Readonly<Record<string, Readonly<Record<string, ShortcutOverrideValue>>>>;
 }
+
+const SC_OPT_PATHS = new Set(['ui.shortcuts.preset', 'ui.shortcuts.chord_timeout_ms']);
+const SC_PLUGIN_PFX = `${PLUGIN_SHORTCUTS_SECTION_ID}.`;
+const SC_UNBOUND_NOTE = 'Still available via Omnibox /';
+const isScPluginLeaf = (p: string): readonly [string, string] | null => {
+  if (!p.startsWith(SC_PLUGIN_PFX)) return null;
+  const rest = p.slice(SC_PLUGIN_PFX.length), dot = rest.indexOf('.');
+  if (dot <= 0) return null;
+  const raw = rest.slice(dot + 1);
+  let key = raw;
+  if (raw.startsWith('"') && raw.endsWith('"')) {
+    try { key = JSON.parse(raw) as string; } catch { return null; }
+  }
+  return key && key !== '__proto__' && key !== 'constructor' && key !== 'prototype'
+    ? [SC_PLUGIN_PFX + rest.slice(0, dot), key]
+    : null;
+};
+const scTitleCase = (s: string): string =>
+  s.replace(/[-_]+/g, ' ').replace(/\b[a-z]/g, (c) => c.toUpperCase());
+const scEventToPortable = (ev: KeyboardEvent, plat: KeyPlatform): string | null => {
+  const st = eventToStroke(ev, plat);
+  if (!st) return null;
+  const pm = plat === 'mac' ? 'Meta' : 'Ctrl';
+  const ps = st === '+' ? ['+'] : st.endsWith('++') ? [...st.slice(0, -2).split('+'), '+'] : st.split('+');
+  const mods = ps.slice(0, -1).map((m) => (m === pm ? 'Mod' : m));
+  return canonicalizeChord([...mods, ps[ps.length - 1]!].join('+'));
+};
+const scIsAllOff = (v: unknown, plat: KeyPlatform): boolean => {
+  const es = parseShortcutOverrideEntries(v);
+  return es !== null && isShortcutWholesaleUnbind(es, plat);
+};
+const scOverrideChords = (
+  v: unknown,
+  baseDefs: readonly WorkbenchPluginShortcutDecl[],
+  plat: KeyPlatform,
+): readonly string[] => {
+  const es = parseShortcutOverrideEntries(v);
+  if (!es) return baseDefs.map((d) => d.chord);
+  const kept = baseDefs.filter((d) => !isShortcutDefaultMuted(d, es, plat)).map((d) => d.chord);
+  const added = es.filter((e) => e.chord && (!e.platform || e.platform === 'all' || e.platform === plat)).map((e) => e.chord);
+  return [...kept, ...added];
+};
+const scFmtRaw = (v: unknown, plat: KeyPlatform): string => {
+  const es = parseShortcutOverrideEntries(v);
+  if (!es) return typeof v === 'string' ? v : JSON.stringify(v);
+  return es.length ? es.map((e) => (e.chord ? formatChord(e.chord, plat) : 'Unbound')).join(', ') : 'Unbound';
+};
+const scLeafPath = (plugin: string, cmd: string): string =>
+  formatSettingLeafPath(SC_PLUGIN_PFX + plugin, cmd);
+
+interface ScRowModel {
+  readonly plugin: string;
+  readonly command: string;
+  readonly title: string;
+  readonly desc: string;
+  readonly when: string;
+  readonly door?: ShortcutDoor;
+  readonly defChords: readonly string[];
+  readonly chords: readonly string[];
+  readonly modified: boolean;
+  readonly hasUser: boolean;
+  readonly userVal: unknown;
+  readonly leafPath: string;
+  readonly locked: boolean;
+}
+interface ScGroupModel {
+  readonly plugin: string;
+  readonly title: string;
+  readonly firstParty: boolean;
+  readonly field: SettingFieldView | null;
+  readonly rows: ScRowModel[];
+  readonly modified: number;
+}
+
+const buildShortcutGroups = (
+  snap: SettingsSnapshot,
+  decls: readonly WorkbenchPluginShortcutDecl[],
+  plat: KeyPlatform,
+): ScGroupModel[] => {
+  const rp = findSettingField(snap, 'ui.shortcuts.preset')?.effectiveValue;
+  const preset: KeymapPresetId = typeof rp === 'string' && (KEYMAP_PRESET_IDS as readonly string[]).includes(rp)
+    ? (rp as KeymapPresetId)
+    : 'minimal';
+  const inactive = new Set((snap.inactiveShortcutOverrides ?? []).map((x) => x.plugin));
+  const titles = new Map<string, string>();
+  for (const s of snap.sections) {
+    const p = s.plugin ?? (s.id.startsWith('plugins.') && !s.id.includes('.', 8) ? s.id.slice(8) : '');
+    if (p && s.title && (s.id === `plugins.${p}` || !titles.has(p))) titles.set(p, s.title);
+    if (p && p !== 'workbench' && s.enabledField?.path === `plugins.${p}.enabled` && s.enabledField.effectiveValue === false) {
+      inactive.add(p);
+    }
+  }
+  const byPlug = new Map<string, { fp: boolean; cmds: Map<string, WorkbenchPluginShortcutDecl[]> }>();
+  const ensure = (p: string, fp: boolean) => {
+    let g = byPlug.get(p);
+    if (!g) { g = { fp, cmds: new Map() }; byPlug.set(p, g); }
+    return g;
+  };
+  for (const d of decls) {
+    if (inactive.has(d.plugin) || (d.presets && !d.presets.includes(preset))) continue;
+    const g = ensure(d.plugin, d.firstParty !== false);
+    const l = g.cmds.get(d.command);
+    if (l) l.push(d); else g.cmds.set(d.command, [d]);
+  }
+  const fields = new Map<string, SettingFieldView>();
+  for (const s of snap.sections) {
+    for (const f of s.fields) {
+      if (!f.path.startsWith(SC_PLUGIN_PFX)) continue;
+      const p = f.path.slice(SC_PLUGIN_PFX.length);
+      if (!p || p.includes('.') || inactive.has(p)) continue;
+      fields.set(p, f);
+      if (isPlainSettingsObj(f.effectiveValue)) {
+        for (const cmd of Object.keys(f.effectiveValue)) {
+          if (cmd.endsWith('.switch_slot') && scIsAllOff(f.effectiveValue[cmd], plat)) continue;
+          const g = ensure(p, p === 'workbench');
+          if (!g.cmds.has(cmd)) g.cmds.set(cmd, []);
+        }
+      }
+    }
+  }
+  const groups: ScGroupModel[] = [];
+  for (const [plugin, { fp, cmds }] of byPlug) {
+    const field = fields.get(plugin) ?? null;
+    const eff = isPlainSettingsObj(field?.effectiveValue) ? field.effectiveValue : {};
+    const usr = isPlainSettingsObj(field?.userValue) ? field.userValue : {};
+    const allOff = Object.entries(eff).some(([k, v]) => k.endsWith('.switch_slot') && scIsAllOff(v, plat));
+    const rows: ScRowModel[] = [];
+    let modified = 0;
+    for (const [command, list] of cmds) {
+      const platList = list.filter((d) => !d.platform || d.platform === 'all' || d.platform === plat);
+      const d0 = platList[0] ?? list[0];
+      const platDefs = platList.filter((d) => d.chord);
+      const defChords = platDefs.map((d) => d.chord);
+      const hasEff = Object.hasOwn(eff, command), hasUser = Object.hasOwn(usr, command);
+      const isSlot = /\.switch_slot_(?:[1-9]|10)$/.test(command);
+      const baseDefs = allOff && isSlot ? [] : platDefs;
+      const chords = hasEff ? scOverrideChords(eff[command], baseDefs, plat) : baseDefs.map((d) => d.chord);
+      const isMod = hasUser || (hasEff && chords.join('\0') !== defChords.join('\0')) || (allOff && isSlot && defChords.length > 0);
+      if (isMod) modified++;
+      rows.push({
+        plugin, command,
+        title: d0?.title || command,
+        desc: d0?.description || '',
+        when: d0?.when || '',
+        ...(d0?.door ? { door: d0.door } : {}),
+        defChords, chords, modified: isMod, hasUser,
+        userVal: hasUser ? usr[command] : undefined,
+        leafPath: scLeafPath(plugin, command),
+        locked: Boolean(field?.locked),
+      });
+    }
+    if (rows.length) groups.push({ plugin, title: titles.get(plugin) || scTitleCase(plugin), firstParty: fp, field, rows, modified });
+  }
+  const rank = (g: ScGroupModel): number => (g.plugin === 'workbench' ? 0 : g.firstParty ? 1 : 2);
+  return groups.sort((a, b) => rank(a) - rank(b) || compareSectionId(a.plugin, b.plugin));
+};
+
+const scRowMatches = (r: ScRowModel, gTitle: string, q: string, plat: KeyPlatform): boolean =>
+  !q || [r.title, r.command, r.desc, r.plugin, gTitle, r.when, ...r.chords, ...r.chords.map((c) => formatChord(c, plat))]
+    .some((s) => s.toLowerCase().includes(q));
+
+const stripRawShortcutSections = (sections: readonly SettingsSectionView[]): SettingsSectionView[] =>
+  sections.flatMap((s) => {
+    if (s.id === PLUGIN_SHORTCUTS_SECTION_ID) return [];
+    if (s.id === SHORTCUTS_SECTION_ID) return [{ ...s, fields: s.fields.filter((f) => SC_OPT_PATHS.has(f.path)) }];
+    return [s];
+  });
 
 const BARE_TOML_KEY_RE = /^[A-Za-z0-9_-]+$/;
 const REDACTED_SENTINELS = new Set(['[REDACTED]', '[REDACTED_PRIVATE_KEY]']);
@@ -1705,7 +1942,7 @@ export interface WorkbenchSettingsApi extends Partial<WorkbenchDeviceAuthApi> {
   getSettingsValues?(): Promise<SettingsValuesResponse | SettingsSnapshot>;
   getSettingsSchema?(): Promise<SettingsSchemaResponse | SettingsSnapshot>;
   getRawSettings(): Promise<RawSettingsResponse>;
-  patchSettings(baseHash: string, ops: readonly SettingsPatchOp[]): Promise<SettingsPatchOutcome>;
+  patchSettings(baseHash: string, ops: readonly SettingsPatchOp[], opts?: SettingsPatchOptions): Promise<SettingsPatchOutcome>;
   requestRestart(): Promise<boolean>;
 }
 
@@ -1735,6 +1972,9 @@ export interface WorkbenchSettingsOptions {
   readonly defaultViewOptions?: ReadonlySignal<readonly SettingsDefaultViewOption[]>;
   /** True when zero non-`settings` pages are currently enabled (`specs/workbench.md` §7.3 #2). */
   readonly emptyWorkbench?: ReadonlySignal<boolean>;
+  /** Live enabled plugin-owned `[[ui.shortcuts]]` declarations for the unified Keyboard Shortcuts panel. */
+  readonly pluginShortcuts?: ReadonlySignal<readonly WorkbenchPluginShortcutDecl[]>;
+  readonly platform?: KeyPlatform;
   readonly setQuery: (q: string) => void;
   readonly setModifiedOnly: (on: boolean) => void;
   readonly setSection?: (section: string) => void;
@@ -2159,7 +2399,10 @@ export interface BuildSettingsSearchItemsOptions {
   readonly section?: string;
   readonly includePairedDevices?: boolean;
   readonly devices?: readonly PairedDeviceSummary[];
+  readonly pluginShortcuts?: readonly WorkbenchPluginShortcutDecl[];
+  readonly platform?: KeyPlatform;
   readonly onSelectField?: (field: SettingFieldView) => void;
+  readonly onSelectShortcut?: (plugin: string, command: string) => void;
   readonly onSelectDevices?: () => void;
   readonly onSelectDevice?: (device: PairedDeviceSummary) => void;
 }
@@ -2244,7 +2487,7 @@ export function buildSettingsSearchItems(
   const out: PageSearchItem[] = [];
   const modOnly = opts.modifiedOnly === true;
   if (snapshot) {
-    const filtered = filterSettingsSections(snapshot.sections, opts.query ?? '', modOnly, opts.section ?? '');
+    const filtered = filterSettingsSections(stripRawShortcutSections(snapshot.sections), opts.query ?? '', modOnly, opts.section ?? '');
     const seenPaths = new Set<string>();
     for (const cat of SETTINGS_CATEGORIES) {
       for (const sec of filtered) {
@@ -2279,6 +2522,36 @@ export function buildSettingsSearchItems(
         };
         if (sec.enabledField && (!modOnly || sec.enabledField.modified)) pushField(sec.enabledField);
         for (const field of sec.fields) pushField(field);
+      }
+    }
+    if (opts.pluginShortcuts) {
+      const plat = opts.platform ?? detectPlatform();
+      const scSec = snapshot.sections.find((s) => s.id === SHORTCUTS_SECTION_ID);
+      const sk = (opts.section ?? '').trim().toLowerCase();
+      const secOk = !sk || sk === SHORTCUTS_SECTION_ID || sk === PLUGIN_SHORTCUTS_SECTION_ID || (scSec && sk === scSec.category);
+      const qTok = splitSearchTagTokens((opts.query ?? '').trim());
+      const q = qTok.rest.trim().toLowerCase();
+      const gq = scSec && q && (scSec.title.toLowerCase().includes(q) || scSec.id.includes(q)) ? '' : q;
+      if (scSec && secOk && qTok.tags.length === 0) {
+        const catTitle = SETTINGS_CATEGORIES.find((c) => c.id === scSec.category)?.title ?? 'Appearance';
+        const category = `${catTitle} \u203a ${scSec.title || 'Keyboard Shortcuts'}`;
+        for (const g of buildShortcutGroups(snapshot, opts.pluginShortcuts, plat)) {
+          for (const r of g.rows) {
+            if ((modOnly && !r.modified) || !scRowMatches(r, g.title, gq, plat)) continue;
+            const fmt = r.chords.map((c) => formatChord(c, plat));
+            const badge = trimSearchBadge(fmt.join(', ') || 'Unbound');
+            out.push({
+              id: `setting:${r.leafPath}`,
+              label: r.title,
+              description: r.desc ? `${r.command} \u00b7 ${r.desc}` : r.command,
+              category,
+              ...(badge ? { badge } : {}),
+              icon: r.locked ? 'lock' : 'settings',
+              keywords: [r.command, r.leafPath, r.plugin, g.title, 'shortcut', 'keyboard', ...r.chords, ...fmt, ...(r.modified ? ['modified'] : [])],
+              ...(opts.onSelectShortcut ? { onSelect: () => opts.onSelectShortcut!(r.plugin, r.command) } : {}),
+            });
+          }
+        }
       }
     }
   }
@@ -3241,7 +3514,8 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
     const tokens = new Map<string, number>();
     for (const op of ops) {
       if (isAppearanceSettingPath(op.path)) continue;
-      const field = findSettingField(baseSnap, op.path);
+      const leaf = isScPluginLeaf(op.path);
+      const field = findSettingField(baseSnap, leaf ? leaf[0] : op.path);
       if (!field || field.locked || field.control === 'secret' || needsOneWayConfirm(field)) continue;
       const tok = ++fieldTokenSeq;
       pendingFieldOps.set(op.path, { token: tok, op });
@@ -3252,12 +3526,26 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
 
   const projectSettingField = (f: SettingFieldView): SettingFieldView => {
     const entry = pendingFieldOps.get(f.path);
-    if (!entry) return f;
-    if (entry.op.op === 'set') {
-      return { ...f, effectiveValue: entry.op.value, userValue: entry.op.value, modified: true, source: 'user' };
+    if (entry) {
+      if (entry.op.op === 'set') {
+        return { ...f, effectiveValue: entry.op.value, userValue: entry.op.value, modified: true, source: 'user' };
+      }
+      const { userValue: _u, ...rest } = f;
+      return { ...rest, effectiveValue: f.defaultValue, modified: false, source: 'default' };
     }
-    const { userValue: _u, ...rest } = f;
-    return { ...rest, effectiveValue: f.defaultValue, modified: false, source: 'default' };
+    if (!f.path.startsWith(SC_PLUGIN_PFX)) return f;
+    let eff: Record<string, unknown> | null = null, usr: Record<string, unknown> | null = null;
+    for (const [p, e] of pendingFieldOps) {
+      const leaf = isScPluginLeaf(p);
+      if (!leaf || leaf[0] !== f.path) continue;
+      eff ??= isPlainSettingsObj(f.effectiveValue) ? { ...f.effectiveValue } : {};
+      usr ??= isPlainSettingsObj(f.userValue) ? { ...f.userValue } : {};
+      if (e.op.op === 'set') { eff[leaf[1]] = e.op.value; usr[leaf[1]] = e.op.value; }
+      else { delete eff[leaf[1]]; delete usr[leaf[1]]; }
+    }
+    if (!eff || !usr) return f;
+    const mod = Object.keys(usr).length > 0;
+    return { ...f, effectiveValue: eff, userValue: usr, modified: mod, source: mod ? 'user' : 'default' };
   };
 
   const projectSettingsSnapshot = (raw: SettingsSnapshot | null): SettingsSnapshot | null => {
@@ -3808,54 +4096,6 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
       }
       wrap.append(line);
       return wrap;
-    } else if (field.control === 'chord') {
-      const cur = typeof field.effectiveValue === 'string' ? field.effectiveValue : '';
-      if (cur) {
-        defineKbd();
-        const kbd = doc.createElement('imp-kbd') as ImpKbd;
-        kbd.chord = cur;
-        line.append(kbd);
-      }
-      const inp = doc.createElement('imp-input') as ImpInput;
-      inp.type = 'text';
-      inp.size = 'sm';
-      inp.disabled = disabled;
-      inp.placeholder = 'Unbound';
-      inp.value = readDraft(field.path, cur) ?? cur;
-      inp.dataset['settingInput'] = field.path;
-      inp.dataset['focusCapture'] = 'true';
-      inp.setAttribute('aria-label', field.title);
-      inp.addEventListener('imp-input', () => {
-        writeDraft(field.path, cur, inp.value);
-      });
-      const commitChord = (): void => {
-        const raw = inp.value.trim();
-        if (raw === cur) {
-          fieldDrafts.delete(field.path);
-          return;
-        }
-        if (raw === '') {
-          void setFieldValue(field, '');
-          return;
-        }
-        const canon = canonicalizeChord(raw);
-        if (!canon) {
-          writeDraft(field.path, cur, inp.value);
-          fieldErrors.set(field.path, `Invalid chord "${raw}".`);
-          invalidatedPaths.add(field.path);
-          render();
-          return;
-        }
-        void setFieldValue(field, canon);
-      };
-      inp.addEventListener('imp-change', commitChord);
-      inp.addEventListener('keydown', (ev: KeyboardEvent) => {
-        if (ev.key === 'Enter') {
-          ev.preventDefault();
-          commitChord();
-        }
-      });
-      line.append(inp);
     } else if (field.control === 'string_list') {
       const box = doc.createElement('div');
       box.className = 'imp-wb-setting-chips';
@@ -3911,28 +4151,13 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
     } else if (field.control === 'record_map') {
       const mapBox = doc.createElement('div');
       mapBox.className = 'imp-wb-setting-map';
-      const obj = (field.effectiveValue && typeof field.effectiveValue === 'object' && !Array.isArray(field.effectiveValue))
-        ? (field.effectiveValue as Readonly<Record<string, unknown>>)
-        : {};
-      const isChordMap = field.path === 'ui.shortcuts.bindings' || field.path === 'ui.shortcuts.custom';
+      const obj = isPlainSettingsObj(field.effectiveValue) ? field.effectiveValue : {};
       for (const [k, v] of Object.entries(obj)) {
-        const r = doc.createElement('div');
-        r.className = 'imp-wb-setting-map-row';
-        const kEl = doc.createElement('span');
-        kEl.className = 'imp-wb-setting-map-key';
-        kEl.textContent = k;
-        r.append(kEl);
-        if (isChordMap && typeof v === 'string' && v) {
-          defineKbd();
-          const kbd = doc.createElement('imp-kbd') as ImpKbd;
-          kbd.chord = v;
-          r.append(kbd);
-        } else {
-          const vEl = doc.createElement('span');
-          vEl.className = 'imp-wb-setting-map-val';
-          vEl.textContent = typeof v === 'string' ? v : JSON.stringify(v);
-          r.append(vEl);
-        }
+        const r = makeEl(doc, 'div', 'imp-wb-setting-map-row');
+        r.append(
+          makeEl(doc, 'span', 'imp-wb-setting-map-key', undefined, k),
+          makeEl(doc, 'span', 'imp-wb-setting-map-val', undefined, typeof v === 'string' ? v : JSON.stringify(v)),
+        );
         if (!disabled) {
           const rm = doc.createElement('imp-button') as ImpButton;
           rm.size = 'sm';
@@ -3947,12 +4172,11 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
         mapBox.append(r);
       }
       if (!disabled) {
-        const addLine = doc.createElement('div');
-        addLine.className = 'imp-wb-setting-ctl-line';
+        const addLine = makeEl(doc, 'div', 'imp-wb-setting-ctl-line');
         const keyInp = doc.createElement('imp-input') as ImpInput;
         keyInp.type = 'text';
         keyInp.size = 'sm';
-        keyInp.placeholder = isChordMap ? 'Command id' : 'Key';
+        keyInp.placeholder = 'Key';
         const mapKeyDraft = `${field.path}\0mapKey`;
         const mapValDraft = `${field.path}\0mapVal`;
         keyInp.dataset['settingMapKey'] = field.path;
@@ -3964,9 +4188,8 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
         const valInp = doc.createElement('imp-input') as ImpInput;
         valInp.type = 'text';
         valInp.size = 'sm';
-        valInp.placeholder = isChordMap ? 'Chord (e.g. g c)' : 'Value';
+        valInp.placeholder = 'Value';
         valInp.dataset['settingMapValue'] = field.path;
-        if (isChordMap) valInp.dataset['focusCapture'] = 'true';
         valInp.setAttribute('aria-label', `${field.title} value`);
         valInp.value = readDraft(mapValDraft, '') ?? '';
         valInp.addEventListener('imp-input', () => {
@@ -3981,23 +4204,6 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
           const k = keyInp.value.trim();
           const rawV = valInp.value.trim();
           if (!k) return;
-          if (isChordMap) {
-            if (!rawV) {
-              void setMapEntry(field, k, '');
-              return;
-            }
-            const canon = canonicalizeChord(rawV);
-            if (!canon) {
-              writeDraft(mapKeyDraft, '', keyInp.value);
-              writeDraft(mapValDraft, '', valInp.value);
-              fieldErrors.set(field.path, `Invalid chord "${rawV}".`);
-              invalidatedPaths.add(field.path);
-              render();
-              return;
-            }
-            void setMapEntry(field, k, canon);
-            return;
-          }
           const parsed = parseRecordMapEntryValue(field.schema, rawV);
           if (!parsed.ok) {
             writeDraft(mapKeyDraft, '', keyInp.value);
@@ -4047,7 +4253,7 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
       line.append(inp);
     }
 
-    // Permit Reset even when locked by env/cli if a shadowed userValue exists (§3.3 #1).
+    // Permit Reset even when locked by env/cli if a shadowed userValue exists.
     const canReset =
       (opts.snapshot.peek()?.file.writable ?? true) &&
       (field.modified || field.userValue !== undefined) &&
@@ -6532,6 +6738,487 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
     return grp;
   };
 
+  const scPlat: KeyPlatform = opts.platform ?? detectPlatform();
+  const scDecls = (): readonly WorkbenchPluginShortcutDecl[] => opts.pluginShortcuts?.peek() ?? DEFAULT_WORKBENCH_SHORTCUTS;
+  const scPanel = makeEl(doc, 'div', 'imp-wb-sc', 'keyboard-shortcuts');
+  const scFilter = doc.createElement('imp-input') as ImpInput;
+  scFilter.type = 'search';
+  scFilter.size = 'sm';
+  scFilter.clearable = true;
+  scFilter.placeholder = 'Filter shortcuts\u2026';
+  scFilter.dataset['part'] = 'shortcuts-filter';
+  scFilter.setAttribute('aria-label', 'Filter keyboard shortcuts');
+  const scList = makeEl(doc, 'div', 'imp-wb-sc-list', 'shortcuts-list');
+  scPanel.append(scFilter, scList);
+  let scQuery = '', scInactiveOpen = false, scSwitching = false, scPressing = false, scValDirty = false, scGroupsCache: ScGroupModel[] = [], scValSeq = 0;
+  let scJumpAc: AbortController | null = null;
+  let scRec: {
+    row: ScRowModel;
+    strokes: string[];
+    diag: ShortcutDiagnostic | null;
+    swap: { readonly plugin: string; readonly command: string } | null;
+    pending: Promise<boolean> | null;
+    ac: AbortController;
+    valAc: AbortController | null;
+  } | null = null;
+  const scJumpEls = new Map<string, HTMLButtonElement>();
+  const scBtn = (cls: string, txt: string, label: string, dis: boolean, onClick: () => void): HTMLButtonElement => {
+    const b = makeEl(doc, 'button', cls, undefined, txt);
+    b.type = 'button';
+    b.disabled = dis;
+    if (label) b.setAttribute('aria-label', label);
+    b.addEventListener('click', onClick);
+    return b;
+  };
+  const scKbdOrTxt = (chords: readonly string[], host: HTMLElement): void => {
+    if (!chords.length) {
+      const u = makeEl(doc, 'span', 'imp-wb-sc-m', undefined, 'Unbound');
+      u.title = SC_UNBOUND_NOTE;
+      host.append(u);
+      return;
+    }
+    defineKbd();
+    for (const c of chords) {
+      const k = doc.createElement('imp-kbd') as ImpKbd;
+      k.platform = scPlat;
+      k.chord = c;
+      host.append(k);
+    }
+    host.append(makeEl(doc, 'span', 'imp-wb-sc-txt', undefined, chords.map((c) => formatChord(c, scPlat)).join(', ')));
+  };
+  const scRestoreOp = (r: ScRowModel): SettingsPatchOp =>
+    r.hasUser && !containsRedactedPlaceholder(r.userVal)
+      ? { op: 'set', path: r.leafPath, value: r.userVal }
+      : { op: 'unset', path: r.leafPath };
+  const scFindRow = (plugin: string, cmd: string): ScRowModel | undefined =>
+    scGroupsCache.find((g) => g.plugin === plugin)?.rows.find((r) => r.command === cmd);
+  const scFocusTrigger = (cmd: string): void => {
+    const el = scList.querySelector<HTMLElement>(`[data-shortcut-record="${escAttr(cmd)}"]`);
+    if (el?.isConnected) el.focus({ preventScroll: true });
+  };
+  const scFlushDeferred = (): void => {
+    if (deferredRender && !opts.signal.aborted) {
+      deferredRender = false;
+      queueMicrotask(() => { if (!opts.signal.aborted) render(true); });
+    }
+  };
+  scList.addEventListener('pointerdown', () => {
+    scJumpAc?.abort(); scJumpAc = null;
+    if (scPressing) return;
+    scPressing = true;
+    const pac = new AbortController();
+    const done = (): void => {
+      if (!scPressing) return;
+      scPressing = false;
+      pac.abort();
+      if (scValDirty) {
+        scValDirty = false;
+        setTimeout(() => { if (!opts.signal.aborted && !scPressing && scRec && filteredSnap) renderShortcutsPanel(filteredSnap, false); }, 0);
+      }
+      scFlushDeferred();
+    };
+    const later = (): void => { setTimeout(done, 0); };
+    opts.signal.addEventListener('abort', done, { once: true, signal: pac.signal });
+    doc.addEventListener('click', done, { capture: true, once: true, signal: pac.signal });
+    doc.addEventListener('pointerup', later, { capture: true, once: true, signal: pac.signal });
+    doc.addEventListener('pointercancel', later, { capture: true, once: true, signal: pac.signal });
+  }, { signal: opts.signal });
+  const scStopRec = (restoreFocus = false, cleanDom = true): void => {
+    const cur = scRec;
+    if (!cur) return;
+    scRec = null;
+    scSwitching = false;
+    scValDirty = false;
+    cur.valAc?.abort();
+    cur.ac.abort();
+    if (cleanDom) {
+      scList.querySelector('.imp-wb-sc-rec')?.remove();
+      scList.querySelector(`[data-shortcut-record="${escAttr(cur.row.command)}"]`)?.setAttribute('aria-expanded', 'false');
+    }
+    if (restoreFocus) scFocusTrigger(cur.row.command);
+    scFlushDeferred();
+  };
+  const scSwapOf = (d: ShortcutDiagnostic | null, row: ScRowModel): { plugin: string; command: string } | null => {
+    if (!d || (d.code !== 'E_DUPLICATE_CHORD' && d.code !== 'W_USER_SHADOWED_DEFAULT')) return null;
+    if (d.existingPlugin && d.existingCommand && d.existingCommand !== row.command) {
+      return { plugin: d.existingPlugin, command: d.existingCommand };
+    }
+    if (d.plugin && d.command && d.command !== row.command) {
+      return { plugin: d.plugin, command: d.command };
+    }
+    return null;
+  };
+  const scValidate = (chord: string): Promise<boolean> => {
+    const cur = scRec, snap = queuedBaseSnapshot ?? opts.snapshot.peek();
+    if (!cur || !chord || !snap) return Promise.resolve(false);
+    cur.valAc?.abort();
+    const vac = (cur.valAc = new AbortController()), seq = ++scValSeq, row = cur.row;
+    const loc = validateBindings(
+      [{ chord, command: row.command, ...(row.when ? { when: row.when } : {}), layer: 'user' }],
+      { getDoor: () => row.door },
+    )[0];
+    const locDiag: ShortcutDiagnostic | null = loc ? { code: loc.code, severity: 'error', path: row.leafPath, message: `${loc.code}: ${loc.code === 'E_SACRED_SHORTCUT' ? `${formatChord(chord, scPlat)} is reserved by the browser.` : loc.code === 'E_BARE_ONE_WAY' ? 'One-way commands require a modifier or multi-stroke chord.' : loc.message}` } : null;
+    cur.diag = locDiag;
+    cur.swap = null;
+    if (isOfflineNow()) {
+      cur.pending = null;
+      if (filteredSnap) renderShortcutsPanel(filteredSnap, true);
+      return Promise.resolve(!cur.diag);
+    }
+    const p = new Promise<boolean>((resolve) => {
+      const timer = setTimeout(() => {
+        if (scRec !== cur || seq !== scValSeq || vac.signal.aborted) { resolve(false); return; }
+        opts.api.patchSettings(
+          snap.file.baseHash,
+          [{ op: 'set', path: row.leafPath, value: chord }],
+          { validateOnly: true, signal: vac.signal },
+        ).then((res) => {
+          if (scRec !== cur || seq !== scValSeq || vac.signal.aborted) { resolve(false); return; }
+          cur.pending = null;
+          if (!res.ok) {
+            const d = res.diagnostics.find((x) => x.path === row.leafPath || x.shortcut?.command === row.command || x.shortcut?.existingCommand === row.command) ?? res.diagnostics[0];
+            cur.diag = d?.shortcut ?? { code: d?.detailCode || d?.code || res.code, severity: 'error', path: row.leafPath, message: d?.message || res.error };
+          } else {
+            const w = (res.snapshot.warnings ?? []).find(
+              (x) => x.code === 'W_USER_SHADOWED_DEFAULT' && x.command === row.command,
+            ) ?? null;
+            cur.diag = locDiag ?? w;
+          }
+          cur.swap = scSwapOf(cur.diag, row);
+          if (scPressing) scValDirty = true; else if (filteredSnap) renderShortcutsPanel(filteredSnap, false);
+          resolve(cur.diag?.severity !== 'error');
+        }, () => {
+          if (scRec !== cur || seq !== scValSeq || vac.signal.aborted) { resolve(false); return; }
+          cur.pending = null;
+          if (scPressing) scValDirty = true; else if (filteredSnap) renderShortcutsPanel(filteredSnap, false);
+          resolve(cur.diag?.severity !== 'error');
+        });
+      }, 60);
+      vac.signal.addEventListener('abort', () => { clearTimeout(timer); resolve(false); }, { once: true });
+    });
+    cur.pending = p;
+    if (filteredSnap) renderShortcutsPanel(filteredSnap, true);
+    return p;
+  };
+  const scCommitRec = async (swap = false): Promise<void> => {
+    const cur = scRec;
+    if (!cur || !cur.strokes.length) return;
+    if (!swap && cur.diag?.severity === 'error') return;
+    const chord = cur.strokes.join(' '), row = cur.row;
+    const sw = swap ? cur.swap : null;
+    if (swap && !sw) return;
+    const ops: SettingsPatchOp[] = [{ op: 'set', path: row.leafPath, value: chord }];
+    const undo: SettingsPatchOp[] = [scRestoreOp(row)];
+    let label = `Updated ${row.title}`;
+    if (sw) {
+      const other = scFindRow(sw.plugin, sw.command);
+      const opath = scLeafPath(sw.plugin, sw.command);
+      ops.push({ op: 'set', path: opath, value: row.chords[0] ?? '' });
+      undo.push(other ? scRestoreOp(other) : { op: 'unset', path: opath });
+      label = `Swapped ${row.title} and ${other?.title || sw.command}`;
+    }
+    scStopRec(true, true);
+    const ok = await commitOps(ops, { path: row.leafPath, restoreOps: undo, label }, row.leafPath);
+    if (!ok && filteredSnap) renderShortcutsPanel(filteredSnap);
+    if (!doc.activeElement || doc.activeElement === doc.body) scFocusTrigger(row.command);
+  };
+  const scStartRec = (row: ScRowModel): void => {
+    scJumpAc?.abort(); scJumpAc = null;
+    if (scRec?.row.command === row.command) { scStopRec(true); return; }
+    scStopRec(false, false);
+    const ac = new AbortController();
+    opts.signal.addEventListener('abort', () => scStopRec(false, false), { once: true, signal: ac.signal });
+    scRec = { row, strokes: [], diag: null, swap: null, pending: null, ac, valAc: null };
+    const liveBox = (): HTMLElement | null => {
+      const b = scList.querySelector<HTMLElement>('[data-part="shortcut-recorder"]');
+      return b?.isConnected && !b.closest('[hidden]') ? b : null;
+    };
+    registerEscapePreemptor(() => {
+      if (!scRec) return false;
+      if (!liveBox()) { scStopRec(false); return false; }
+      scStopRec(true);
+      return true;
+    }, ac.signal);
+    const onKey = (ev: KeyboardEvent): void => {
+      const cur = scRec;
+      if (!cur || ev.isComposing || ev.keyCode === 229) return;
+      const box = liveBox();
+      if (!box) { scStopRec(false); return; }
+      const rowEl = box.closest<HTMLElement>('.imp-wb-sc-row');
+      const t = ev.target as Element | null;
+      if (isPlainEscape(ev)) { ev.preventDefault(); ev.stopImmediatePropagation(); scStopRec(true); return; }
+      if (t && rowEl?.contains(t) && t !== box && t.closest?.('button')) return;
+      if (doc.activeElement !== box && t !== box) return;
+      const plain = !ev.ctrlKey && !ev.metaKey && !ev.altKey;
+      if (plain && ev.key === 'Tab') return;
+      ev.preventDefault();
+      ev.stopImmediatePropagation();
+      if (ev.repeat) return;
+      if (plain && !ev.shiftKey && ev.key === 'Enter') { void scCommitRec(false); return; }
+      if (plain && !ev.shiftKey && ev.key === 'Backspace') {
+        ++scValSeq; cur.valAc?.abort(); cur.strokes = []; cur.diag = null; cur.swap = null; cur.pending = null;
+        if (filteredSnap) renderShortcutsPanel(filteredSnap, true);
+        return;
+      }
+      const st = scEventToPortable(ev, scPlat);
+      if (!st) return;
+      cur.strokes = cur.strokes.length >= 4 || cur.diag?.code === 'E_SACRED_SHORTCUT' ? [st] : [...cur.strokes, st];
+      void scValidate(cur.strokes.join(' '));
+    };
+    doc.addEventListener('keydown', onKey, { capture: true, signal: ac.signal });
+    doc.addEventListener('pointerdown', (ev) => {
+      const t = ev.target as Element | null;
+      if (!t?.closest) return;
+      if (t.closest('[data-shortcut-record]')) {
+        scSwitching = true;
+        const end = (): void => { setTimeout(() => { scSwitching = false; }, 0); };
+        doc.addEventListener('pointerup', end, { capture: true, once: true, signal: ac.signal });
+        doc.addEventListener('pointercancel', end, { capture: true, once: true, signal: ac.signal });
+        return;
+      }
+      const rowEl = scList.querySelector('[data-part="shortcut-recorder"]')?.closest('.imp-wb-sc-row');
+      if (!rowEl?.contains(t)) scStopRec(false);
+    }, { capture: true, signal: ac.signal });
+    if (filteredSnap) renderShortcutsPanel(filteredSnap, true);
+  };
+  const scGlobalQuery = (snap: SettingsSnapshot): string => {
+    const raw = opts.query.peek().trim();
+    if (!raw) return '';
+    const q = splitSearchTagTokens(raw).rest.trim().toLowerCase();
+    if (!q) return '';
+    const sec = snap.sections.find((s) => s.id === SHORTCUTS_SECTION_ID);
+    return sec && (sec.title.toLowerCase().includes(q) || sec.id.includes(q)) ? '' : q;
+  };
+  const renderShortcutsPanel = (snap: SettingsSnapshot, keepRecFocus = false): void => {
+    const offline = isOfflineNow(), ro = offline || !snap.file.writable;
+    if (ro && scRec) scStopRec(false, false);
+    const groups = (scGroupsCache = buildShortcutGroups(snap, scDecls(), scPlat));
+    const gq = scGlobalQuery(snap), lq = scQuery.trim().toLowerCase(), modOnly = opts.modifiedOnly.peek();
+    const prevFocus = doc.activeElement, wasBox = prevFocus?.getAttribute?.('data-part') === 'shortcut-recorder';
+    let focusSel = '';
+    if (prevFocus && !wasBox && scList.contains(prevFocus)) {
+      for (const a of ['data-shortcut-record', 'data-shortcut-unbind', 'data-shortcut-reset', 'data-shortcut-reset-plugin', 'data-shortcut-save', 'data-shortcut-swap', 'data-shortcut-cancel', 'data-disc-key']) {
+        const v = prevFocus.getAttribute(a);
+        if (v) { focusSel = `[${a}="${escAttr(v)}"]`; break; }
+      }
+    }
+    const kids: HTMLElement[] = [];
+    for (const g of groups) {
+      const rows = g.rows.filter((r) => (!modOnly || r.modified) && scRowMatches(r, g.title, gq, scPlat) && scRowMatches(r, g.title, lq, scPlat));
+      if (!rows.length) continue;
+      const gEl = makeEl(doc, 'div', 'imp-wb-sc-grp');
+      gEl.dataset['shortcutGroup'] = g.plugin;
+      gEl.tabIndex = -1;
+      const gh = makeEl(doc, 'div', 'imp-wb-sc-gh');
+      gh.append(makeEl(doc, 'span', 'imp-wb-sc-gt', undefined, `${g.title} (${rows.length})`));
+      if (g.modified > 0) {
+        const gDis = ro || Boolean(g.field?.locked);
+        const rb = scBtn('imp-wb-sc-b', 'Reset', `Reset ${g.title} shortcuts`, gDis, () => {
+          const p = SC_PLUGIN_PFX + g.plugin, prev = g.field?.userValue;
+          void commitOps(
+            [{ op: 'unset', path: p }],
+            prev !== undefined && !containsRedactedPlaceholder(prev) ? { path: p, restoreOps: [{ op: 'set', path: p, value: prev }], label: `Reset ${g.title} shortcuts` } : undefined,
+            p,
+          );
+        });
+        rb.dataset['shortcutResetPlugin'] = g.plugin;
+        gh.append(rb);
+      }
+      gEl.append(gh);
+      for (const r of rows) {
+        const dis = ro || r.locked, isRec = scRec?.row.command === r.command, unbound = !r.chords.length;
+        const rowEl = makeEl(doc, 'div', 'imp-wb-sc-row');
+        rowEl.dataset['shortcutCmd'] = r.command;
+        rowEl.dataset['shortcutPlugin'] = r.plugin;
+        rowEl.dataset['settingPath'] = r.leafPath;
+        rowEl.dataset['modified'] = String(r.modified);
+        rowEl.dataset['unbound'] = String(unbound);
+        if (pendingFieldOps.has(r.leafPath) || pendingFieldOps.has(SC_PLUGIN_PFX + r.plugin)) rowEl.dataset['pending'] = 'true';
+        const line = makeEl(doc, 'div', 'imp-wb-sc-line');
+        const tEl = makeEl(doc, 'span', 'imp-wb-sc-title', undefined, r.title);
+        tEl.title = [r.desc || r.title, r.command, r.when ? `when: ${r.when}` : '', unbound ? SC_UNBOUND_NOTE : ''].filter(Boolean).join(' \u00b7 ');
+        const ctl = makeEl(doc, 'div', 'imp-wb-sc-ctl');
+        const chordLbl = unbound ? 'Unbound' : r.chords.map((c) => formatChord(c, scPlat)).join(', ');
+        const kb = scBtn('imp-wb-sc-b imp-wb-sc-key', '', `Change shortcut for ${r.title}: ${chordLbl}`, dis, () => scStartRec(r));
+        kb.dataset['shortcutRecord'] = r.command;
+        kb.setAttribute('aria-expanded', String(isRec));
+        if (offline) kb.title = UNAVAILABLE_OFFLINE;
+        scKbdOrTxt(r.chords, kb);
+        ctl.append(kb);
+        if (!unbound) {
+          const ub = scBtn('imp-wb-sc-b', 'Unbind', `Unbind ${r.title}`, dis, () => {
+            scStopRec(false, true); void commitOps([{ op: 'set', path: r.leafPath, value: '' }], { path: r.leafPath, restoreOps: [scRestoreOp(r)], label: `Unbound ${r.title} (${SC_UNBOUND_NOTE})` }, r.leafPath);
+          });
+          ub.dataset['shortcutUnbind'] = r.command;
+          ub.title = `Unbind (${SC_UNBOUND_NOTE})`;
+          ctl.append(ub);
+        }
+        if (r.modified) {
+          const rb = scBtn('imp-wb-sc-b', 'Reset', `Reset ${r.title}`, dis, () => {
+            const op: SettingsPatchOp = r.hasUser
+              ? { op: 'unset', path: r.leafPath }
+              : { op: 'set', path: r.leafPath, value: r.defChords.length <= 1 ? (r.defChords[0] ?? '') : r.defChords };
+            scStopRec(false, true); void commitOps([op], { path: r.leafPath, restoreOps: [scRestoreOp(r)], label: `Reset ${r.title}` }, r.leafPath);
+          });
+          rb.dataset['shortcutReset'] = r.command;
+          ctl.append(rb);
+        }
+        line.append(tEl, ctl);
+        rowEl.append(line);
+        if (isRec && scRec) {
+          const cur = scRec, recEl = makeEl(doc, 'div', 'imp-wb-sc-rec');
+          const box = makeEl(doc, 'div', 'imp-wb-sc-b imp-wb-sc-box', 'shortcut-recorder');
+          box.tabIndex = 0;
+          box.dataset['focusCapture'] = 'true';
+          box.dataset['impEsc'] = 'true';
+          box.dataset['chord'] = cur.strokes.join(' ');
+          if (cur.pending) box.dataset['validating'] = 'true';
+          box.setAttribute('role', 'textbox');
+          box.setAttribute('aria-readonly', 'true');
+          box.setAttribute('aria-label', `Press shortcut keys for ${r.title}`);
+          if (cur.strokes.length) scKbdOrTxt([cur.strokes.join(' ')], box);
+          else box.textContent = 'Press 1\u20134 keys \u00b7 Enter save \u00b7 Esc cancel';
+          const acts = makeEl(doc, 'div', 'imp-wb-sc-ctl');
+          const hasErr = cur.diag?.severity === 'error';
+          const save = scBtn('imp-wb-sc-b', 'Save', `Save shortcut for ${r.title}`, !cur.strokes.length || hasErr, () => { void scCommitRec(false); });
+          save.dataset['shortcutSave'] = r.command;
+          acts.append(save);
+          if (cur.swap) {
+            const sw = scBtn('imp-wb-sc-b', 'Swap', `Swap shortcut with ${cur.swap.command}`, false, () => { void scCommitRec(true); });
+            sw.dataset['shortcutSwap'] = cur.swap.command;
+            acts.append(sw);
+          }
+          const cancel = scBtn('imp-wb-sc-b', 'Cancel', 'Cancel recording', false, () => scStopRec(true));
+          cancel.dataset['shortcutCancel'] = r.command;
+          acts.append(cancel);
+          recEl.append(box, acts);
+          if (cur.diag) {
+            const msg = makeEl(doc, 'p', 'imp-wb-sc-msg', 'shortcut-diagnostic', cur.diag.message);
+            msg.dataset['diagCode'] = cur.diag.code;
+            msg.dataset['severity'] = cur.diag.severity;
+            msg.setAttribute('role', hasErr ? 'alert' : 'status');
+            recEl.append(msg);
+          }
+          rowEl.addEventListener('focusout', (ev) => {
+            const rt = ev.relatedTarget as Node | null;
+            if (!scSwitching && rt && !rowEl.contains(rt) && scRec === cur) scStopRec(false);
+          });
+          rowEl.append(recEl);
+        } else {
+          const err = fieldErrors.get(r.leafPath);
+          if (err) {
+            const msg = makeEl(doc, 'p', 'imp-wb-sc-msg', 'shortcut-diagnostic', err);
+            msg.dataset['severity'] = 'error';
+            msg.setAttribute('role', 'alert');
+            rowEl.append(msg);
+          }
+        }
+        gEl.append(rowEl);
+      }
+      kids.push(gEl);
+    }
+    const inact = (snap.inactiveShortcutOverrides ?? []).filter((x) => {
+      const m = (q: string): boolean => !q || x.plugin.toLowerCase().includes(q) || Object.keys(x.overrides).some((k) => k.toLowerCase().includes(q));
+      return m(gq) && m(lq);
+    });
+    if (inact.length) {
+      const host = makeEl(doc, 'div', 'imp-wb-sc-inact', 'inactive-shortcuts');
+      const total = inact.reduce((n, x) => n + Object.keys(x.overrides).length, 0);
+      const disc = createSettingsDisclosure(doc, {
+        host, key: 'sc:inactive', level: 3, title: 'Inactive plugin overrides',
+        onToggle: (next) => { scInactiveOpen = next; disc.setOpen(next); },
+      });
+      disc.setCues({ count: total, modified: total });
+      disc.setOpen(scInactiveOpen);
+      for (const x of inact) {
+        const gEl = makeEl(doc, 'div', 'imp-wb-sc-grp');
+        gEl.dataset['inactiveShortcutGroup'] = x.plugin;
+        gEl.tabIndex = -1;
+        const gh = makeEl(doc, 'div', 'imp-wb-sc-gh');
+        gh.append(makeEl(doc, 'span', 'imp-wb-sc-gt', undefined, `${scTitleCase(x.plugin)} \u00b7 ${x.reason === 'disabled' ? 'Disabled' : 'Not installed'}`));
+        const rb = scBtn('imp-wb-sc-b', 'Reset', `Clear ${x.plugin} shortcut overrides`, ro, () => {
+          void commitOps([{ op: 'unset', path: x.path }], undefined, x.path);
+        });
+        rb.dataset['shortcutResetPlugin'] = x.plugin;
+        gh.append(rb);
+        gEl.append(gh);
+        for (const [cmd, val] of Object.entries(x.overrides)) {
+          const line = makeEl(doc, 'div', 'imp-wb-sc-line');
+          line.dataset['inactiveShortcutCmd'] = cmd;
+          line.append(
+            makeEl(doc, 'span', 'imp-wb-sc-title', undefined, cmd),
+            makeEl(doc, 'span', 'imp-wb-sc-m', undefined, scFmtRaw(val, scPlat)),
+          );
+          gEl.append(line);
+        }
+        disc.panel.append(gEl);
+      }
+      kids.push(host);
+    }
+    if (!kids.length) kids.push(makeEl(doc, 'p', 'imp-wb-sc-m', 'shortcuts-empty', 'No matching shortcuts.'));
+    scList.replaceChildren(...kids);
+    if (scRec && (keepRecFocus || wasBox)) {
+      scList.querySelector<HTMLElement>('[data-part="shortcut-recorder"]')?.focus({ preventScroll: true });
+    } else if (focusSel) {
+      scList.querySelector<HTMLElement>(focusSel)?.focus({ preventScroll: true });
+    }
+  };
+  scFilter.addEventListener('imp-input', () => {
+    scQuery = scFilter.value;
+    if (filteredSnap) renderShortcutsPanel(filteredSnap);
+  }, { signal: opts.signal });
+  const scJumpTo = (plugin: string, command?: string): void => {
+    const clearedQ = Boolean(scQuery); if (clearedQ) { scQuery = ''; scFilter.value = ''; }
+    const clearFilters = (): void => {
+      if (opts.query.peek()) opts.setQuery('');
+      if (opts.modifiedOnly.peek()) opts.setModifiedOnly(false);
+      if (opts.section.peek()) opts.setSection?.(SHORTCUTS_SECTION_ID);
+      render();
+    };
+    if (!filteredNodes.has(SHORTCUTS_SECTION_ID)) clearFilters();
+    materializeSection(SHORTCUTS_SECTION_ID);
+    const snap = filteredSnap;
+    const isInact = Boolean(snap?.inactiveShortcutOverrides?.some((x) => x.plugin === plugin));
+    if ((isInact && !scInactiveOpen) || clearedQ) { if (isInact) scInactiveOpen = true; if (snap) renderShortcutsPanel(snap); }
+    const sel = command
+      ? `[data-shortcut-record="${escAttr(command)}"]`
+      : `[data-shortcut-group="${escAttr(plugin)}"], [data-inactive-shortcut-group="${escAttr(plugin)}"]`;
+    let tgt = scList.querySelector<HTMLElement>(sel);
+    if (!tgt && (opts.query.peek() || opts.modifiedOnly.peek())) {
+      clearFilters();
+      materializeSection(SHORTCUTS_SECTION_ID);
+      if (isInact) { scInactiveOpen = true; if (filteredSnap) renderShortcutsPanel(filteredSnap); }
+      tgt = scList.querySelector<HTMLElement>(sel);
+    }
+    const el = tgt ?? scPanel;
+    scJumpAc?.abort();
+    const jac = (scJumpAc = new AbortController());
+    opts.signal.addEventListener('abort', () => jac.abort(), { once: true, signal: jac.signal });
+    revealSearchTargetLazy(el, {
+      boundary: page,
+      focusTarget: el,
+      label: command || `${scTitleCase(plugin)} shortcuts`,
+      signal: jac.signal,
+    });
+  };
+  const scJumpForSection = (sec: SettingsSectionView, snap: SettingsSnapshot): HTMLButtonElement | null => {
+    if (sec.id === SHORTCUTS_SECTION_ID) return null;
+    const p = sec.id.startsWith('plugins.') && !sec.id.includes('.', 8) ? sec.id.slice(8) : (sec.plugin && !sec.id.includes('.') ? sec.plugin : '');
+    if (!p) return null;
+    const g = scGroupsCache.find((x) => x.plugin === p);
+    const inact = snap.inactiveShortcutOverrides?.find((x) => x.plugin === p);
+    const n = g ? g.rows.length : (inact ? Object.keys(inact.overrides).length : 0);
+    if (!n) return null;
+    let b = scJumpEls.get(sec.id);
+    if (!b) {
+      b = scBtn('imp-wb-sc-b imp-wb-sc-jump', '', '', false, () => scJumpTo(p));
+      b.dataset['shortcutJump'] = p;
+      scJumpEls.set(sec.id, b);
+    }
+    setTextIfChanged(b, `Keyboard shortcuts (${n})`);
+    return b;
+  };
+
   const syncSectionTail = (
     rec: LazySectionRecord,
     part: SectionPartition,
@@ -6542,6 +7229,13 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
     out: HTMLElement[],
   ): void => {
     const keepGrp = new Set<string>();
+    if (rec.id === SHORTCUTS_SECTION_ID) {
+      renderShortcutsPanel(rec.snap);
+      out.push(scPanel);
+    } else {
+      const jl = scJumpForSection(rec.sec, rec.snap);
+      if (jl) out.push(jl);
+    }
     for (const gs of part.groups) {
       keepGrp.add(gs.id);
       out.push(syncGroupRecord(rec, gs, visible, budget, compact, reconcile).el);
@@ -7109,6 +7803,9 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
   const findNodeForPath = (path: string): SettingsSectionNode | null => {
     const snap = filteredSnap;
     if (!snap) return null;
+    if (path.startsWith(SC_PLUGIN_PFX) || (path.startsWith(`${SHORTCUTS_SECTION_ID}.`) && !SC_OPT_PATHS.has(path))) {
+      return filteredNodes.get(SHORTCUTS_SECTION_ID) ?? null;
+    }
     const isLogo = LOGO_SETTING_PATHS.has(path);
     for (const node of filteredNodes.values()) {
       const { sec } = node;
@@ -7151,7 +7848,7 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
       return rec;
     }
     const gs = part.groups.find((g) => g.rows.some((r) => r.paths.includes(path)));
-    if (!gs) return rec;
+    if (!gs) { if (rec.state === 'deferred') expandSectionShell(rec, 0, () => true, compact, true, { rem: 0 }); return rec; }
     const gIdx = gs.rows.findIndex((r) => r.paths.includes(path));
     if (rec.state === 'deferred') {
       expandSectionShell(rec, 0, () => false, compact, true, { rem: 0 });
@@ -7394,6 +8091,10 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
       }
       return;
     }
+    if (deferFocusedInput && filtersUnchanged && (scRec || scPressing) && scPanel.isConnected && !scPanel.closest?.('[hidden]')) {
+      deferredRender = true;
+      return;
+    }
     const activeEl = deferFocusedInput && filtersUnchanged ? doc.activeElement : null;
     const isEditingField =
       activeEl !== null &&
@@ -7427,7 +8128,21 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
     lastRenderModOnly = modOnly;
     lastRenderSection = secFilter;
 
-    const filtered = filterSettingsSections(snap.sections, q, modOnly, secFilter);
+    scGroupsCache = buildShortcutGroups(snap, scDecls(), scPlat);
+    const scRawSec = snap.sections.find((s) => s.id === SHORTCUTS_SECTION_ID);
+    const filteredList = [...filterSettingsSections(stripRawShortcutSections(snap.sections), q, modOnly, secFilter)];
+    if (scRawSec && !filteredList.some((s) => s.id === SHORTCUTS_SECTION_ID)) {
+      const sk = secFilter.trim().toLowerCase();
+      const secOk = !sk || sk === SHORTCUTS_SECTION_ID || sk === PLUGIN_SHORTCUTS_SECTION_ID || sk === scRawSec.category;
+      const gq = scGlobalQuery(snap);
+      const hasSc = scGroupsCache.some((g) => g.rows.some((r) => (!modOnly || r.modified) && scRowMatches(r, g.title, gq, scPlat)))
+        || (snap.inactiveShortcutOverrides ?? []).some((x) => !gq || x.plugin.toLowerCase().includes(gq) || Object.keys(x.overrides).some((k) => k.toLowerCase().includes(gq)));
+      if (secOk && hasSc && splitSearchTagTokens(q).tags.length === 0) {
+        filteredList.push({ ...scRawSec, fields: [] });
+        filteredList.sort((a, b) => a.order - b.order || compareSectionId(a.id, b.id));
+      }
+    }
+    const filtered: readonly SettingsSectionView[] = filteredList;
     lastFilteredCount = filtered.length;
     if (filtered.length === 0) {
       clearLazySections();
@@ -7716,6 +8431,11 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
       section: opts.section.peek(),
       includePairedDevices: isDevicesSectionVisible(),
       devices,
+      ...(opts.pluginShortcuts ? {
+        pluginShortcuts: opts.pluginShortcuts.peek(),
+        platform: scPlat,
+        onSelectShortcut: (plugin: string, command: string) => scJumpTo(plugin, command),
+      } : {}),
       onSelectField: (field) => {
         focusField(field.path);
       },
@@ -8129,6 +8849,7 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
       void opts.section.value;
       void opts.defaultViewOptions?.value;
       void opts.emptyWorkbench?.value;
+      void opts.pluginShortcuts?.value;
       const offNow = opts.offline?.value === true;
       const offChanged = offNow !== lastOfflineFlag;
       lastOfflineFlag = offNow;

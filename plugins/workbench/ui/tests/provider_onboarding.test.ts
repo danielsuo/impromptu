@@ -78,7 +78,7 @@ describe('provider_onboarding pure contracts', () => {
     assert.equal(mod.safeHttpsUrl(undefined), null);
   });
 
-  it('computeProviderStatus stays quiet while OFF and distinguishes Auto-detected vs Ready vs Needs key vs Error', () => {
+  it('computeProviderStatus stays quiet while OFF and distinguishes CLI signed in, API key saved, CLI + API ready, API-only, Needs sign-in, Needs API key, and Error', () => {
     assert.deepEqual(mod.computeProviderStatus(makeReport({ enabled: false, state: 'error' })), {
       code: 'off',
       label: 'Off',
@@ -86,12 +86,12 @@ describe('provider_onboarding pure contracts', () => {
     });
     assert.deepEqual(mod.computeProviderStatus(makeReport({ enabled: true, state: 'needs_secret' })), {
       code: 'needs_key',
-      label: 'Needs key',
+      label: 'Needs API key',
       tone: 'warn',
     });
     assert.deepEqual(mod.computeProviderStatus(makeReport({ enabled: true, state: 'needs_auth' })), {
-      code: 'needs_key',
-      label: 'Needs key',
+      code: 'needs_auth',
+      label: 'Needs sign-in',
       tone: 'warn',
     });
     assert.deepEqual(mod.computeProviderStatus(makeReport({ enabled: true, state: 'needs_binary' })), {
@@ -109,27 +109,123 @@ describe('provider_onboarding pure contracts', () => {
         makeReport({
           enabled: true,
           state: 'ready',
-          onboarding: {
-            freshness: { status: 'fresh', max_age_days: 90 },
-            auto_detected: { already_authenticated: true, binaries_ready: true, sources: ['cli_auth'] },
-          },
+          cli_access: { declared: true, authenticated: true, has_login: true },
+          api_access: { declared: true, configured: false },
+          both_configured: false,
+          credential_mode: 'auto',
+          effective_access: 'cli_login',
         }),
       ),
-      { code: 'auto_detected', label: 'Auto-detected', tone: 'ok' },
+      { code: 'cli_ready', label: 'CLI signed in', tone: 'ok' },
     );
     assert.deepEqual(
       mod.computeProviderStatus(
         makeReport({
           enabled: true,
           state: 'ready',
-          onboarding: {
-            freshness: { status: 'fresh', max_age_days: 90 },
-            auto_detected: { already_authenticated: true, binaries_ready: true, sources: ['vault'] },
-          },
+          cli_access: { declared: false, authenticated: false },
+          api_access: { declared: true, configured: true, configured_keys: ['GEMINI_API_KEY'], backends: ['vault'], has_stored_key: true },
+          both_configured: false,
+          credential_mode: 'auto',
+          effective_access: 'api_key',
         }),
       ),
-      { code: 'ready', label: 'Ready', tone: 'ok' },
+      { code: 'api_ready', label: 'API key saved', tone: 'ok' },
     );
+    assert.deepEqual(
+      mod.computeProviderStatus(
+        makeReport({
+          enabled: true,
+          state: 'ready',
+          cli_access: { declared: true, authenticated: false, has_login: true },
+          api_access: { declared: true, configured: true, configured_keys: ['OPENAI_API_KEY'], backends: ['environment'], has_env_key: true },
+          both_configured: false,
+          credential_mode: 'auto',
+          effective_access: 'api_key',
+        }),
+      ),
+      { code: 'api_ready', label: 'API key (env)', tone: 'ok' },
+    );
+    assert.deepEqual(
+      mod.computeProviderStatus(
+        makeReport({
+          enabled: true,
+          state: 'ready',
+          cli_access: { declared: true, authenticated: true, has_login: true, has_device_login: true, has_logout: true },
+          api_access: { declared: true, configured: true, configured_keys: ['OPENAI_API_KEY'], backends: ['keychain'], has_stored_key: true },
+          both_configured: true,
+          credential_mode: 'cli_login',
+          effective_access: 'cli_login',
+        }),
+      ),
+      { code: 'both_ready', label: 'CLI + API ready', tone: 'ok' },
+    );
+  });
+
+  it('resolveDualTrack derives accurate dual-track projection, API-only detection, and ACP preset login commands', () => {
+    const dual = mod.resolveDualTrack(
+      makeReport({
+        enabled: true,
+        state: 'ready',
+        cli_access: {
+          declared: true,
+          authenticated: true,
+          has_login: true,
+          has_device_login: true,
+          has_logout: true,
+          device_auth_recommended: true,
+          login_cmd: ['codex', 'login'],
+          device_login_cmd: ['codex', 'login', '--device-auth'],
+          logout_cmd: ['codex', 'logout'],
+        },
+        api_access: {
+          declared: true,
+          configured: true,
+          configured_keys: ['OPENAI_API_KEY'],
+          backends: ['environment'],
+          has_env_key: true,
+        },
+        both_configured: true,
+        credential_mode: 'auto',
+        effective_access: 'cli_login',
+      }),
+    );
+    assert.equal(dual.both_configured, true);
+    assert.equal(dual.effective_access, 'cli_login');
+    assert.equal(dual.cli_access.device_auth_recommended, true);
+    assert.equal(dual.api_access.has_env_key, true);
+    assert.equal(dual.api_access.has_stored_key, false);
+
+    const apiOnly = mod.resolveDualTrack(
+      makeReport({
+        plugin: 'gemini',
+        enabled: true,
+        state: 'needs_secret',
+        cli_access: { declared: false, authenticated: false },
+        api_access: { declared: true, configured: false },
+      }),
+    );
+    assert.equal(apiOnly.cli_access.declared, false);
+    assert.equal(apiOnly.api_access.declared, true);
+
+    const acpPresets = mod.extractPresetCliRows(
+      makeReport({
+        plugin: 'acp',
+        binaries: [
+          { name: 'Gemini CLI (gemini preset)', binary: 'gemini', optional: true, state: 'ready', detected_version: '0.9.2' },
+          { name: 'OpenCode CLI (opencode preset)', binary: 'opencode', optional: true, state: 'needs_binary' },
+        ],
+        cli_access: {
+          declared: true,
+          authenticated: false,
+          help: 'Sign in with your selected ACP CLI (`agy acp --login`, `gemini`, `opencode auth login`, or `muse login`).',
+        },
+      }),
+    );
+    assert.deepEqual(acpPresets, [
+      { name: 'Gemini CLI (gemini preset)', binary: 'gemini', installed: true, version: '0.9.2', command: 'gemini' },
+      { name: 'OpenCode CLI (opencode preset)', binary: 'opencode', installed: false, command: 'opencode auth login' },
+    ]);
   });
 
   it('checkKeyFormatHint is advisory and never echoes any secret bytes or length', () => {
@@ -201,17 +297,58 @@ describe('provider_onboarding pure contracts', () => {
     await api.listSetup();
     await (api.listSetup as (s?: AbortSignal, o?: { refresh?: boolean }) => Promise<unknown>)(undefined, { refresh: true });
     await api.putSecret('alpha', { key: 'ALPHA_API_KEY', value: 'al-123' });
+    await api.deleteSecret!('alpha', 'ALPHA_API_KEY');
+    await api.startAuth!('alpha', { action: 'device_login', confirmed: true });
+    await api.getAuthStatus!('alpha');
+    await api.cancelAuth!('alpha', 'auth-1');
     await api.verifySetup('alpha', 'ALPHA_API_KEY');
+    await api.verifySetup('alpha', { target: 'both' });
     await api.verifySetup('alpha');
     await api.togglePlugin('alpha', true);
     assert.deepEqual(calls, [
       { url: '/api/plugins/setup', method: 'GET', cache: 'no-cache' },
       { url: '/api/plugins/setup?refresh=1', method: 'GET', cache: 'no-store' },
       { url: '/api/plugins/alpha/secrets', method: 'PUT', cache: 'no-store', body: '{"key":"ALPHA_API_KEY","value":"al-123"}' },
+      { url: '/api/plugins/alpha/secrets?key=ALPHA_API_KEY', method: 'DELETE', cache: 'no-store' },
+      { url: '/api/plugins/alpha/setup/auth', method: 'POST', cache: 'no-store', body: '{"action":"device_login","confirmed":true}' },
+      { url: '/api/plugins/alpha/setup/auth', method: 'GET', cache: 'no-store' },
+      { url: '/api/plugins/alpha/setup/auth/cancel', method: 'POST', cache: 'no-store', body: '{"confirmed":true,"session_id":"auth-1"}' },
       { url: '/api/plugins/alpha/setup/verify', method: 'POST', cache: 'no-store', body: '{"secret_key":"ALPHA_API_KEY"}' },
+      { url: '/api/plugins/alpha/setup/verify', method: 'POST', cache: 'no-store', body: '{"target":"both"}' },
       { url: '/api/plugins/alpha/setup/verify', method: 'POST', cache: 'no-store', body: '{}' },
       { url: '/api/plugins/alpha/toggle', method: 'POST', cache: 'no-store', body: '{"enabled":true}' },
     ]);
+  });
+
+  it('createHttpProviderSetupApi.setCredentialMode patches [plugins.<id>].credential_mode via baseHash CAS', async () => {
+    const calls: Array<{ url: string; method: string; body?: Record<string, unknown> }> = [];
+    const client = createImpClient({
+      fetch: async (input, init) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        const body = typeof init?.body === 'string' ? (JSON.parse(init.body) as Record<string, unknown>) : undefined;
+        calls.push({ url, method, ...(body ? { body } : {}) });
+        if (url.startsWith('/api/settings') && method === 'GET') {
+          return new Response(JSON.stringify({ view: 'values', file: { baseHash: 'sha-base-1' }, values: {} }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        return new Response(JSON.stringify({ ok: true, changedPaths: ['plugins.codex.credential_mode'] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      },
+    });
+    const api = mod.createHttpProviderSetupApi(client);
+    await api.setCredentialMode!('codex', 'cli_login');
+    assert.equal(calls.length, 2);
+    assert.equal(calls[0]?.url, '/api/settings?view=values');
+    assert.equal(calls[0]?.method, 'GET');
+    assert.equal(calls[1]?.url, '/api/settings');
+    assert.equal(calls[1]?.method, 'PATCH');
+    assert.equal(calls[1]?.body?.['baseHash'], 'sha-base-1');
+    assert.deepEqual(calls[1]?.body?.['ops'], [{ op: 'set', path: 'plugins.codex.credential_mode', value: 'cli_login' }]);
   });
 
   it('sanitizeProviderSetupForCache strips raw secrets, diagnostics, vault paths, unsafe URLs, and non-providers', () => {
@@ -239,8 +376,37 @@ describe('provider_onboarding pure contracts', () => {
             authenticated: false,
             diagnostic: 'raw-auth-diag-secret',
             login_cmd: ['alpha', 'login'],
+            device_login_cmd: ['alpha', 'login', '--device-auth'],
+            logout_cmd: ['alpha', 'logout'],
             docs_url: 'http://insecure.example.com',
           },
+          cli_access: {
+            declared: true,
+            authenticated: true,
+            has_login: true,
+            has_device_login: true,
+            has_logout: true,
+            device_auth_recommended: true,
+            login_cmd: ['alpha', 'login'],
+            device_login_cmd: ['alpha', 'login', '--device-auth'],
+            logout_cmd: ['alpha', 'logout'],
+            diagnostic: 'raw-cli-diag-secret',
+            docs_url: 'javascript:alert(2)',
+            challenge: { verification_url: 'https://auth.example.com/device', user_code: 'LEAK-CODE-99' },
+          },
+          api_access: {
+            declared: true,
+            configured: true,
+            configured_keys: ['ALPHA_API_KEY'],
+            backends: ['vault'],
+            has_stored_key: true,
+            shareable_from: { OTHER_KEY: 'beta' },
+          },
+          both_configured: true,
+          credential_mode: 'cli_login',
+          effective_access: 'cli_login',
+          precedence_note: 'CLI login active.',
+          auth_session: { session_id: 's-leak', challenge: { user_code: 'LEAK-CODE-99' } },
           secrets: [{
             key: 'ALPHA_API_KEY',
             present: true,
@@ -261,7 +427,8 @@ describe('provider_onboarding pure contracts', () => {
     const json = JSON.stringify(clean);
     for (const forbidden of [
       'raw-top-token', 'raw-secret-val', 'raw-secret-tok', 'sk-secret-diag',
-      'raw-auth-diag-secret', '/private/secrets.vault', '/private/bin/alpha',
+      'raw-auth-diag-secret', 'raw-cli-diag-secret', 'LEAK-CODE-99', 's-leak',
+      '/private/secrets.vault', '/private/bin/alpha',
       'leak-issue', 'user:pass', 'insecure.example.com', 'Bearer x', 'Not a provider',
     ]) {
       assert.equal(json.includes(forbidden), false, `must strip ${forbidden}`);
@@ -269,6 +436,9 @@ describe('provider_onboarding pure contracts', () => {
     const list = clean['plugins'] as Array<Record<string, unknown>>;
     assert.equal(list.length, 1);
     assert.equal(list[0]!['plugin'], 'alpha');
+    assert.equal(list[0]!['both_configured'], true);
+    assert.equal(list[0]!['credential_mode'], 'cli_login');
+    assert.equal(list[0]!['effective_access'], 'cli_login');
     assert.deepEqual(clean['secret_store'], { default_backend: 'vault' });
   });
 

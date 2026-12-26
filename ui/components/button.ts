@@ -1,4 +1,4 @@
-// Flagship Exemplar #1: <imp-button> — zero-shift Light-DOM button, icon-button & 1.5s copy-button (ui/SPEC.md §§2.5, 7.1, 7.3 #1).
+// Flagship Exemplar #1: <imp-button> — zero-shift Light-DOM button, icon-button & 1.5s copy-button (ui/SPEC.md).
 
 import type { DrivableSpec, JsonObject } from '../core/drivable';
 import { announce } from '../core/focus';

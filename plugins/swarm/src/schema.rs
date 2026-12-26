@@ -591,6 +591,7 @@ pub fn register_swarm_graph_schemas(reg: &mut GraphSchemaRegistry) -> Result<(),
     register_typed_edge_idempotent::<ProposesEdge>(reg)?;
     register_typed_edge_idempotent::<DismissesEdge>(reg)?;
     register_typed_edge_idempotent::<MentionsEdge>(reg)?;
+    register_typed_edge_idempotent::<crate::edges::OwnedByEdge>(reg)?;
     register_typed_edge_idempotent::<crate::waiting::AwaitsEdge>(reg)?;
     Ok(())
 }

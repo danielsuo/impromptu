@@ -1,4 +1,4 @@
-// Gallery Lookbook + Motion Lab fixture for <imp-dialog> (ui/SPEC.md §§2.5, 7.3 #90).
+// Gallery Lookbook + Motion Lab fixture for <imp-dialog> (ui/SPEC.md).
 import { type ImpDialog } from '../../components/dialog';
 import '../../components/dialog';
 

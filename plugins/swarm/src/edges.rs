@@ -8,11 +8,17 @@ use crate::conversation::{
 use impromptu_store::backend::{
     canonical_caller_principal, epoch_now_ms, next_node_id, validate_id, validate_non_empty,
 };
+use impromptu_store::policy::{
+    actor_has_fork_marker, can_act_in_owner_namespace, controller_of_in_store,
+    effective_controller_in_store, immediate_parent_agents, is_multi_user_store,
+    parse_owned_agent_id, validate_member_id, validate_team_agent_id, MAX_OWNED_AGENT_LOCAL_LEN,
+    OWNER_HANDLE_DELIM,
+};
 use impromptu_store::{
-    host_protected_writes_rules, is_authorized_self_target_caller, matches_urgent_kind,
-    store_table, urgent_targets_principal, Caller, CommitOp, Handle, Node,
-    ProtectedWritesRules, Store, StoreError, StoreEvent, StoreRecord, StoreWatchFilter,
-    StoreWatcherConfig, StoreWatcherHooks,
+    host_protected_writes_rules, is_authorized_self_target_caller, is_store_principal,
+    matches_urgent_kind, store_table, urgent_targets_principal, ActorHandleKind, Caller, CommitOp,
+    EdgeKind, EdgeSchema, Handle, Node, ProtectedWritesRules, Store, StoreError, StoreEvent,
+    StoreRecord, StoreWatchFilter, StoreWatcherConfig, StoreWatcherHooks, TypedEdge,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -226,6 +232,222 @@ pub const EDGE_KIND_RELATES_TO: &str = "relates_to";
 pub const EDGE_KIND_REPLIES_TO: &str = "replies_to";
 pub const EDGE_KIND_SUPERSEDED_BY: &str = "superseded_by";
 pub const EDGE_KIND_DERIVED_FROM: &str = "derived_from";
+pub use impromptu_store::policy::EDGE_KIND_OWNED_BY;
+
+/// Immutable single-source user-owned agent ownership edge:
+/// `agent:<owner>--<name> --owned_by--> human:<owner>` (`specs/multi-user.md` §3.2).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OwnedByEdge;
+
+impl TypedEdge for OwnedByEdge {
+    const KIND: &'static str = EDGE_KIND_OWNED_BY;
+
+    fn schema() -> EdgeSchema {
+        EdgeSchema::new(
+            EdgeKind::parse(Self::KIND).expect("canonical owned_by EdgeKind"),
+            std::iter::empty(),
+            std::iter::empty(),
+        )
+        .with_from_actors([ActorHandleKind::Agent])
+        .with_to_actors([ActorHandleKind::Human])
+    }
+}
+
+/// Validates multi-user handle grammar, bare-ID uniqueness, namespace binding, and 1-hop parent
+/// ownership inheritance for an actor write, appending an atomic direct `owned_by` `PutEdge` when
+/// registering (or repairing an un-edged) `agent:<owner>--<name>`.
+pub(crate) fn prepare_actor_ownership_ops(
+    store: &Store,
+    caller_principal: &str,
+    actor_id: &str,
+    existing: Option<&Node>,
+    tags: &[String],
+    meta: Option<&Value>,
+    ops: &mut Vec<CommitOp>,
+) -> Result<(), String> {
+    let is_multi_user = is_multi_user_store(store)?;
+    if let Some(bare) = actor_id.strip_prefix("human:") {
+        if bare.contains(OWNER_HANDLE_DELIM) {
+            return Err(format!(
+                "invalid human principal '{actor_id}': '{OWNER_HANDLE_DELIM}' is reserved for user-owned agent handles"
+            ));
+        }
+        if is_multi_user && existing.is_none() {
+            validate_member_id(bare)?;
+            if store.node_get(&format!("agent:{bare}"))?.is_some_and(|n| !n.deleted) {
+                return Err(format!(
+                    "human principal '{actor_id}' collides with existing team agent 'agent:{bare}'"
+                ));
+            }
+        }
+        return Ok(());
+    }
+    let Some(bare) = actor_id.strip_prefix("agent:") else {
+        return Ok(());
+    };
+    let is_fork = actor_has_fork_marker(tags, meta)
+        || existing.is_some_and(|n| actor_has_fork_marker(&n.tags, n.body.get("meta")));
+    let mut expected_ctrl: Option<String> = None;
+    if bare.contains(OWNER_HANDLE_DELIM) {
+        let (owner, _) = parse_owned_agent_id(bare, is_fork)?;
+        if !is_store_principal(caller_principal)
+            && !can_act_in_owner_namespace(caller_principal, owner)
+        {
+            return Err(format!(
+                "permission denied: caller '{caller_principal}' cannot register or modify '{actor_id}' (requires 'human:{owner}' or delegated 'agent:{owner}--*')"
+            ));
+        }
+        let target = format!("human:{owner}");
+        match controller_of_in_store(store, actor_id)? {
+            Some(prev) if prev != target => {
+                return Err(format!(
+                    "permission denied: edge '{EDGE_KIND_OWNED_BY}' on '{actor_id}' is immutable and cannot be repointed from '{prev}' to '{target}'"
+                ));
+            }
+            Some(_) => {}
+            None => ops.push(CommitOp::PutEdge {
+                actor: caller_principal.to_string(),
+                src: actor_id.to_string(),
+                dst: Handle::Human(owner.to_string()),
+                kind: Some(EDGE_KIND_OWNED_BY.to_string()),
+            }),
+        }
+        expected_ctrl = Some(target);
+    } else if is_multi_user && existing.is_none() {
+        validate_team_agent_id(bare, is_fork)?;
+        if store.node_get(&format!("human:{bare}"))?.is_some_and(|n| !n.deleted) {
+            return Err(format!(
+                "team agent '{actor_id}' collides with existing human 'human:{bare}'"
+            ));
+        }
+    }
+    for parent in immediate_parent_agents(tags, meta) {
+        if let Some(parent_ctrl) = effective_controller_in_store(store, &parent)? {
+            if expected_ctrl.as_deref() != Some(parent_ctrl.as_str()) {
+                return Err(format!(
+                    "permission denied: child agent '{actor_id}' of '{parent}' must reside in '{parent_ctrl}' namespace and carry direct '{EDGE_KIND_OWNED_BY}' edge to '{parent_ctrl}'"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Verifies bidirectional ownership binding for an `ActorBridge` spawn:
+/// 1. Any child of a user-owned agent must stay in that parent's `<owner>--*` namespace.
+/// 2. Any `agent:<owner>--*` child may only be spawned by `"store"` or a parent (`human:<owner>` or
+///    `agent:<owner>--*`) whose `effective_controller_in_store` equals `Some("human:<owner>")`.
+pub(crate) fn validate_spawn_child_ownership(
+    store: &Store,
+    parent: &str,
+    child_principal: &str,
+    is_fork: bool,
+) -> Result<(), String> {
+    let parent_trimmed = parent.trim();
+    let child_bare = crate::actors::strip_agent_prefix(child_principal).trim();
+    if is_store_principal(parent_trimmed) {
+        if child_bare.contains(OWNER_HANDLE_DELIM) {
+            parse_owned_agent_id(child_bare, is_fork)?;
+        }
+        return Ok(());
+    }
+    let parent_id = canonical_actor_id(parent_trimmed).map_err(|e| {
+        format!(
+            "permission denied: invalid spawn parent '{parent}' for child 'agent:{child_bare}': {e}"
+        )
+    })?;
+    if child_bare.contains(OWNER_HANDLE_DELIM) {
+        let (owner, _) = parse_owned_agent_id(child_bare, is_fork).map_err(|e| {
+            format!(
+                "permission denied: invalid user-owned child 'agent:{child_bare}' spawned by '{parent_id}': {e}"
+            )
+        })?;
+        let expected = format!("human:{owner}");
+        let parent_ctrl = effective_controller_in_store(store, &parent_id)?;
+        if parent_ctrl.as_deref() != Some(expected.as_str()) {
+            return Err(format!(
+                "permission denied: parent '{parent_id}' cannot spawn user-owned child 'agent:{child_bare}' outside '{expected}' namespace"
+            ));
+        }
+        return Ok(());
+    }
+    if parent_id.starts_with("agent:") {
+        if let Some(parent_ctrl) = effective_controller_in_store(store, &parent_id)? {
+            return Err(format!(
+                "permission denied: child agent 'agent:{child_bare}' of '{parent_id}' must inherit '{parent_ctrl}' namespace"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn sanitize_fork_segment(raw: &str, max_len: usize, fallback: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(max_len));
+    let mut prev_dash = false;
+    for c in raw.chars() {
+        if out.len() >= max_len {
+            break;
+        }
+        let ch = if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') { c } else { '-' };
+        if ch == '-' && prev_dash {
+            continue;
+        }
+        prev_dash = ch == '-';
+        out.push(ch);
+    }
+    let trimmed = out.trim_matches(['-', '_', '.']);
+    if trimmed.is_empty() {
+        fallback.chars().take(max_len.max(1)).collect()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Formats a fork principal `<base>-f-<hex>` within `max_len`, preserving `<owner>--` intact and
+/// never introducing a duplicate `--` delimiter (even across repeated grandchild forks).
+pub(crate) fn format_fork_principal(bare_trunk: &str, counter: u64, max_len: usize) -> String {
+    let suffix = format!("-f-{counter:x}");
+    let clean = bare_trunk.trim();
+    if let Some((owner, local)) = clean.split_once(OWNER_HANDLE_DELIM) {
+        let prefix_len = owner.len() + OWNER_HANDLE_DELIM.len();
+        if validate_member_id(owner).is_ok() && prefix_len + 1 + suffix.len() <= max_len {
+            let max_local = max_len - prefix_len - suffix.len();
+            let stem = sanitize_fork_segment(local, max_local, "f");
+            return format!("{owner}{OWNER_HANDLE_DELIM}{stem}{suffix}");
+        }
+    }
+    let max_base = max_len.saturating_sub(suffix.len()).max(1);
+    let base = sanitize_fork_segment(clean, max_base, "trunk");
+    format!("{base}{suffix}")
+}
+
+/// Sanitizes a role prefix into a lowercase local-name stem fitting `<owner>--<stem><num>` within
+/// [`MAX_OWNED_AGENT_LOCAL_LEN`] without introducing `--`.
+pub(crate) fn format_owned_child_candidate(owner: &str, raw_prefix: &str, idx: u32) -> String {
+    let num = idx.to_string();
+    let max_stem = MAX_OWNED_AGENT_LOCAL_LEN.saturating_sub(num.len()).max(1);
+    let mut stem = String::with_capacity(max_stem);
+    let mut prev_dash = false;
+    for ch in raw_prefix.trim().chars() {
+        if stem.len() >= max_stem {
+            break;
+        }
+        let lc = ch.to_ascii_lowercase();
+        let out = if lc.is_ascii_alphanumeric() || matches!(lc, '_' | '-' | '.') { lc } else { '-' };
+        if stem.is_empty() && !out.is_ascii_alphanumeric() {
+            continue;
+        }
+        if out == '-' && prev_dash {
+            continue;
+        }
+        prev_dash = out == '-';
+        stem.push(out);
+    }
+    if stem.is_empty() {
+        stem.push('w');
+    }
+    format!("{owner}{OWNER_HANDLE_DELIM}{stem}{num}")
+}
 
 pub const ACTOR_SUBJECT_EDGE_KINDS: &[&str] = &[
     EDGE_KIND_APPROVES,
@@ -639,3 +861,380 @@ pub fn steer_in_store(s: &Store, c: &Caller, req: SteerReq) -> Result<SteerOutco
 #[path = "workflow.rs"]
 pub(crate) mod workflow;
 pub use self::workflow::*;
+
+#[cfg(test)]
+mod m03_ownership_tests {
+    use super::*;
+    use crate::actors::{actor_upsert, validate_new_agent_id, ActorUpsertReq};
+    use crate::review_gate::{check_not_self_approver, ReviewGate};
+    use crate::role_fork::{next_fork_principal, MAX_FORK_PRINCIPAL_LEN};
+    use impromptu_core::Plugin;
+    use impromptu_store::in_memory_store;
+
+    fn make_task(store: &Store, caller: &Caller, id: &str, req_approvals: u64, body_extra: Value) {
+        let mut body = json!({
+            "title": id,
+            "status": "in_review",
+            "required_approvals": req_approvals,
+        });
+        if let (Some(dst), Some(src)) = (body.as_object_mut(), body_extra.as_object()) {
+            for (k, v) in src {
+                dst.insert(k.clone(), v.clone());
+            }
+        }
+        store
+            .commit_as(
+                caller,
+                &[],
+                &[CommitOp::PutNode {
+                    id: Some(id.into()),
+                    tags: vec!["task".into(), "status:in_review".into()],
+                    owner: caller.principal.clone(),
+                    body,
+                }],
+            )
+            .unwrap();
+    }
+
+    fn approve(store: &Store, caller: &Caller, task_id: &str) -> Result<(), String> {
+        store
+            .commit_as(
+                caller,
+                &[],
+                &[CommitOp::PutEdge {
+                    actor: caller.principal.clone(),
+                    src: caller.principal.clone(),
+                    dst: Handle::Node(task_id.into()),
+                    kind: Some(EDGE_KIND_APPROVES.into()),
+                }],
+            )
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn m03_fork_principals_preserve_owner_prefix_and_64b_cap() {
+        assert!(validate_new_agent_id("alice--lead").is_err());
+        let owner = "a".repeat(24);
+        let local = "b12345678901234567-90123"; // 24 B with '-' right at truncation offset 19
+        let trunk = format!("{owner}--{local}");
+        let child = next_fork_principal(&trunk, u64::MAX);
+        assert!(child.len() <= MAX_FORK_PRINCIPAL_LEN, "len={}: {child}", child.len());
+        assert!(child.starts_with(&format!("{owner}--")), "{child}");
+        let child_local = child.strip_prefix(&format!("{owner}--")).unwrap();
+        assert!(!child_local.contains("--"), "unexpected -- in {child}");
+
+        let grandchild = next_fork_principal(&child, 0x2a);
+        assert!(grandchild.len() <= MAX_FORK_PRINCIPAL_LEN, "{grandchild}");
+        assert!(grandchild.starts_with(&format!("{owner}--")), "{grandchild}");
+        assert!(!grandchild.strip_prefix(&format!("{owner}--")).unwrap().contains("--"));
+
+        let dotted = next_fork_principal("alice.s--lead", 7);
+        assert_eq!(dotted, "alice.s--lead-f-7");
+
+        // `format_owned_child_candidate` stays within MAX_OWNED_AGENT_LOCAL_LEN without `--`.
+        for (raw, idx) in [
+            ("worker", 1),
+            ("very-long-role-prefix--with--dashes-1234567890", 42),
+            ("---///...", 9),
+            ("", 3),
+        ] {
+            let cand = format_owned_child_candidate("alice", raw, idx);
+            let (own, local) = parse_owned_agent_id(&cand, false)
+                .unwrap_or_else(|e| panic!("invalid candidate '{cand}' for '{raw}': {e}"));
+            assert_eq!(own, "alice");
+            assert!(local.len() <= MAX_OWNED_AGENT_LOCAL_LEN, "{cand}");
+        }
+    }
+
+    #[test]
+    fn m03_actor_upsert_stamps_direct_owned_by_and_review_gate_vetoes_collusion() {
+        let store = in_memory_store();
+        configure_swarm_store(&store);
+        assert!(store.graph_schema_registry().edge_schema("owned_by").is_some());
+        store
+            .mutate_hook_context(|hctx| Plugin::register(&ReviewGate::default(), hctx))
+            .unwrap();
+
+        let alice = Caller::human("alice").unwrap();
+        let bob = Caller::human("bob").unwrap();
+        let carol = Caller::human("carol").unwrap();
+
+        // Register alice's worker, rev1, rev2, child fork, and grandchild fork.
+        for (id, parent) in [
+            ("agent:alice--w", None),
+            ("agent:alice--rev1", None),
+            ("agent:alice--rev2", None),
+            ("agent:alice--rev1-f-1", Some("agent:alice--rev1")),
+            ("agent:alice--rev1-f-1-f-2", Some("agent:alice--rev1-f-1")),
+        ] {
+            let meta = parent.map(|p| json!({ "parent_agent_id": p, "fork_of": p }));
+            let caller = Caller::new(id);
+            actor_upsert(
+                &store,
+                &caller,
+                ActorUpsertReq { id: Some(id.into()), meta, ..Default::default() },
+            )
+            .unwrap();
+            let edges = store.edge_list_kind(Some(id), None, Some("owned_by")).unwrap();
+            assert_eq!(edges.len(), 1, "missing direct owned_by on {id}");
+            assert_eq!(edges[0].dst, "human:alice");
+            let node = store.node_get(id).unwrap().unwrap();
+            assert!(node.body.get("controller").is_none(), "zero duplicated body.controller");
+        }
+        // Owned parent cannot spawn an unprefixed child escaping its namespace.
+        assert!(actor_upsert(
+            &store,
+            &Caller::agent("escaped").unwrap(),
+            ActorUpsertReq {
+                id: Some("agent:escaped".into()),
+                meta: Some(json!({ "parent_agent_id": "agent:alice--rev1" })),
+                ..Default::default()
+            },
+        )
+        .is_err());
+
+        // Bidirectional `validate_spawn_child_ownership`: unowned team agent, another human, or
+        // another user's agent cannot spawn `agent:alice--spoof`; invalid parents fail closed.
+        for bad_parent in ["agent:lead", "lead", "human:bob", "human:carol", "agent:bob--rev1", "", "human"] {
+            assert!(
+                validate_spawn_child_ownership(&store, bad_parent, "alice--spoof", false).is_err(),
+                "parent '{bad_parent}' must not spawn agent:alice--spoof"
+            );
+        }
+        assert!(
+            validate_spawn_child_ownership(&store, "agent:alice--rev1", "escaped", false).is_err(),
+            "owned parent must not spawn unprefixed child"
+        );
+        for ok_parent in ["human:alice", "agent:alice--rev1", "store"] {
+            validate_spawn_child_ownership(&store, ok_parent, "alice--child1", false)
+                .unwrap_or_else(|e| panic!("parent '{ok_parent}' should spawn alice--child1: {e}"));
+        }
+        validate_spawn_child_ownership(&store, "agent:lead", "worker-1", false)
+            .expect("team parent spawns team child");
+        validate_spawn_child_ownership(&store, "human:bob", "worker-1", false)
+            .expect("human parent spawns team child");
+        // human:alice can also directly upsert agent:alice--cos; human:bob cannot.
+        actor_upsert(
+            &store,
+            &alice,
+            ActorUpsertReq { id: Some("agent:alice--cos".into()), ..Default::default() },
+        )
+        .unwrap();
+        assert!(actor_upsert(
+            &store,
+            &bob,
+            ActorUpsertReq { id: Some("agent:alice--spoof".into()), ..Default::default() },
+        )
+        .is_err());
+        assert!(actor_upsert(
+            &store,
+            &alice,
+            ActorUpsertReq { id: Some("human:alice--ops".into()), ..Default::default() },
+        )
+        .is_err());
+
+        let bob_rev = Caller::agent("bob--rev1").unwrap();
+        actor_upsert(
+            &store,
+            &bob_rev,
+            ActorUpsertReq { id: Some("agent:bob--rev1".into()), ..Default::default() },
+        )
+        .unwrap();
+
+        let alice_w = Caller::agent("alice--w").unwrap();
+        let alice_rev1 = Caller::agent("alice--rev1").unwrap();
+        let alice_rev2 = Caller::agent("alice--rev2").unwrap();
+        let alice_gc = Caller::agent("alice--rev1-f-1-f-2").unwrap();
+
+        // Tasks created by human:alice, created by agent:alice--w, or created by human:carol
+        // and worked on (`assigned_to` / `working_on`) by agent:alice--w: rev1, grandchild fork,
+        // and human:alice are all vetoed.
+        make_task(&store, &alice, "t-alice", 1, json!({}));
+        make_task(&store, &alice_w, "t-alice-w", 1, json!({}));
+        make_task(&store, &carol, "t-carol-worked", 1, json!({}));
+        store
+            .commit_as(
+                &alice_w,
+                &[],
+                &[
+                    CommitOp::PutEdge {
+                        actor: alice_w.principal.clone(),
+                        src: alice_w.principal.clone(),
+                        dst: Handle::Node("t-carol-worked".into()),
+                        kind: Some(EDGE_KIND_WORKING_ON.into()),
+                    },
+                    CommitOp::PutEdge {
+                        actor: alice_w.principal.clone(),
+                        src: alice_w.principal.clone(),
+                        dst: Handle::Node("t-carol-worked".into()),
+                        kind: Some(EDGE_KIND_ASSIGNED_TO.into()),
+                    },
+                ],
+            )
+            .unwrap();
+        for tid in ["t-alice", "t-alice-w", "t-carol-worked"] {
+            let task = store.node_get(tid).unwrap().unwrap();
+            for rev in [&alice_rev1, &alice_gc, &alice] {
+                let err = approve(&store, rev, tid).unwrap_err();
+                assert!(err.contains("self-approval forbidden"), "{tid} {}: {err}", rev.principal);
+                assert!(check_not_self_approver(&store, &task, &rev.principal).is_err());
+            }
+        }
+        approve(&store, &bob_rev, "t-alice").expect("agent:bob--rev1 approves t-alice");
+        approve(&store, &bob, "t-alice-w").expect("human:bob approves t-alice-w");
+        approve(&store, &bob_rev, "t-carol-worked").expect("agent:bob--rev1 approves t-carol-worked");
+
+        // 2/2 quorum on Carol's task: alice--rev1 + alice--rev2 (or human:alice) blocked at 1/2.
+        make_task(&store, &carol, "t-carol", 2, json!({}));
+        approve(&store, &alice_rev1, "t-carol").expect("first alice approval");
+        approve(&store, &alice_rev1, "t-carol").expect("idempotent same-reviewer re-approval");
+        let dup_err = approve(&store, &alice_rev2, "t-carol").unwrap_err();
+        assert!(dup_err.contains("self-approval forbidden"), "{dup_err}");
+        let dup_human = approve(&store, &alice, "t-carol").unwrap_err();
+        assert!(dup_human.contains("self-approval forbidden"), "{dup_human}");
+        let carol_node = store.node_get("t-carol").unwrap().unwrap();
+        assert!(carol_node.has_tag("status:in_review"));
+        approve(&store, &bob_rev, "t-carol").expect("bob--rev1 completes 2/2 quorum");
+        store
+            .commit_as(
+                &bob_rev,
+                &[],
+                &[
+                    CommitOp::RemoveTags {
+                        id: "t-carol".into(),
+                        tags: vec!["status:in_review".into()],
+                        actor: bob_rev.principal.clone(),
+                    },
+                    CommitOp::AddTags {
+                        id: "t-carol".into(),
+                        tags: vec!["status:approved".into()],
+                        actor: bob_rev.principal.clone(),
+                    },
+                    CommitOp::PatchNode {
+                        id: "t-carol".into(),
+                        patch: json!({ "status": "approved" }),
+                        actor: bob_rev.principal.clone(),
+                    },
+                ],
+            )
+            .expect("2/2 distinct controllers reach approved");
+
+        // Pre-seeded duplicate-controller approves edges still cap quorum at 1/2.
+        make_task(&store, &carol, "t-preseed", 2, json!({}));
+        store
+            .backend()
+            .commit(
+                &[],
+                &[
+                    CommitOp::PutEdge {
+                        actor: "agent:alice--rev1".into(),
+                        src: "agent:alice--rev1".into(),
+                        dst: Handle::Node("t-preseed".into()),
+                        kind: Some(EDGE_KIND_APPROVES.into()),
+                    },
+                    CommitOp::PutEdge {
+                        actor: "agent:alice--rev2".into(),
+                        src: "agent:alice--rev2".into(),
+                        dst: Handle::Node("t-preseed".into()),
+                        kind: Some(EDGE_KIND_APPROVES.into()),
+                    },
+                ],
+            )
+            .unwrap();
+        let cap_err = store
+            .commit_as(
+                &bob_rev,
+                &[],
+                &[
+                    CommitOp::RemoveTags {
+                        id: "t-preseed".into(),
+                        tags: vec!["status:in_review".into()],
+                        actor: bob_rev.principal.clone(),
+                    },
+                    CommitOp::AddTags {
+                        id: "t-preseed".into(),
+                        tags: vec!["status:approved".into()],
+                        actor: bob_rev.principal.clone(),
+                    },
+                    CommitOp::PatchNode {
+                        id: "t-preseed".into(),
+                        patch: json!({ "status": "approved" }),
+                        actor: bob_rev.principal.clone(),
+                    },
+                ],
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(cap_err.contains("1/2 required approvals"), "{cap_err}");
+
+        // Two distinct unowned team reviewers satisfy 2/2; solo human:owner approves worker task.
+        make_task(&store, &carol, "t-team", 2, json!({}));
+        let rev1 = Caller::agent("rev-1").unwrap();
+        let rev2 = Caller::agent("rev-2").unwrap();
+        approve(&store, &rev1, "t-team").unwrap();
+        approve(&store, &rev2, "t-team").unwrap();
+        make_task(&store, &Caller::agent("worker-task-1").unwrap(), "t-solo", 1, json!({}));
+        approve(&store, &Caller::human_owner(), "t-solo").unwrap();
+
+        // Fast-track completion by same-controller agent is rejected.
+        store
+            .backend()
+            .commit(
+                &[],
+                &[CommitOp::PutNode {
+                    id: Some("t-ft".into()),
+                    tags: vec!["task".into(), "status:in_review".into()],
+                    owner: "human:alice".into(),
+                    body: json!({
+                        "title": "ft",
+                        "status": "in_review",
+                        "required_approvals": 1,
+                        "dispatched_worker": "agent:bob--rev1",
+                        "pending_change": "12345",
+                    }),
+                }],
+            )
+            .unwrap();
+        let ft_err = store
+            .commit_as(
+                &alice_rev1,
+                &[],
+                &[
+                    CommitOp::RemoveTags {
+                        id: "t-ft".into(),
+                        tags: vec!["status:in_review".into()],
+                        actor: alice_rev1.principal.clone(),
+                    },
+                    CommitOp::AddTags {
+                        id: "t-ft".into(),
+                        tags: vec!["status:approved".into()],
+                        actor: alice_rev1.principal.clone(),
+                    },
+                    CommitOp::PatchNode {
+                        id: "t-ft".into(),
+                        patch: json!({
+                            "status": "approved",
+                            "fast_track_approval": {
+                                "change_id": "12345",
+                                "snapshot_hash": "sha256:deadbeef",
+                                "non_test_lines": 1,
+                                "test_lines": 0,
+                                "dist_lines": 0,
+                                "total_lines": 1,
+                                "file_count": 1,
+                                "scope": "docs",
+                                "files": ["README.md"],
+                                "summary": "typo",
+                                "approved_at_ms": 1
+                            }
+                        }),
+                        actor: alice_rev1.principal.clone(),
+                    },
+                ],
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(ft_err.contains("cannot fast-track its own task"), "{ft_err}");
+    }
+}

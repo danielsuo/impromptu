@@ -1093,6 +1093,20 @@ fn exec_query(
                 let name = p_text(params, 1);
                 let cnt = sd.store_tables.keys().filter(|(_, n)| n == &name).count() as i64;
                 Ok(vec![PgRow::new(vec![PgValue::int64(cnt)])])
+            } else if sql.starts_with("SELECT name, spec_json ") {
+                let scope = p_text(params, 1);
+                let rows = sd
+                    .store_tables
+                    .iter()
+                    .filter(|((s, _), _)| s == &scope)
+                    .map(|((_, n), rec)| {
+                        PgRow::new(vec![
+                            PgValue::text(n.clone()),
+                            PgValue::jsonb(rec.spec_json.clone()),
+                        ])
+                    })
+                    .collect();
+                Ok(rows)
             } else if sql.starts_with("SELECT scope, spec_json, version ") {
                 let name = p_text(params, 1);
                 let rows = sd
@@ -1191,30 +1205,21 @@ fn query_nodes(sd: &SchemaData, sql: &str, params: &[PgValue]) -> Result<Vec<PgR
             .count() as i64;
         return Ok(vec![PgRow::new(vec![PgValue::int64(cnt)])]);
     }
+    if sql.starts_with("SELECT MAX(updated_at) ") {
+        let max_ts = sd
+            .nodes
+            .iter()
+            .filter(|((s, _), _)| s == &scope)
+            .map(|(_, n)| n.updated_at)
+            .max();
+        return Ok(vec![PgRow::new(vec![PgValue::opt_int64(max_ts)])]);
+    }
     if sql.contains("AND id = ANY($2)") {
         let ids: BTreeSet<String> = p_text_arr(params, 2).into_iter().collect();
         return Ok(ids
             .into_iter()
             .filter_map(|id| sd.nodes.get(&(scope.clone(), id)))
             .map(node_to_pg_row)
-            .collect());
-    }
-    if sql.contains("ORDER BY id COLLATE \"C\" ASC") {
-        let require_live = sql.contains("AND NOT deleted");
-        let after = parse_param_after(sql, "AND id COLLATE \"C\" > $").map(|i| p_text(params, i));
-        let limit = parse_param_after(sql, "LIMIT $")
-            .map(|i| p_i64(params, i).max(0) as usize)
-            .unwrap_or(usize::MAX);
-        return Ok(sd
-            .nodes
-            .iter()
-            .filter(|((s, id), n)| {
-                s == &scope
-                    && (!require_live || !n.deleted)
-                    && after.as_ref().is_none_or(|c| id > c)
-            })
-            .take(limit)
-            .map(|(_, n)| node_to_pg_row(n))
             .collect());
     }
     if sql.starts_with("SELECT version FROM ") {
@@ -1238,6 +1243,9 @@ fn query_nodes(sd: &SchemaData, sql: &str, params: &[PgValue]) -> Result<Vec<PgR
             .into_iter()
             .collect());
     }
+    let require_live = sql.contains("AND NOT deleted");
+    let after_id = parse_param_after(sql, "AND id COLLATE \"C\" > $").map(|i| p_text(params, i));
+    let min_updated_at = parse_param_after(sql, "AND updated_at >= $").map(|i| p_i64(params, i));
     let owner_f = parse_param_after(sql, "AND owner = $").map(|i| p_text(params, i));
     let body_contains = parse_param_after(sql, "AND body @> $").map(|i| p_json(params, i));
     let req_tags = parse_param_after(sql, "AND tags @> $").map(|i| p_text_arr(params, i));
@@ -1250,8 +1258,14 @@ fn query_nodes(sd: &SchemaData, sql: &str, params: &[PgValue]) -> Result<Vec<PgR
     let mut matched: Vec<&NodeRec> = sd
         .nodes
         .iter()
-        .filter(|((s, _), n)| {
-            if s != &scope || n.deleted {
+        .filter(|((s, id), n)| {
+            if s != &scope || (require_live && n.deleted) {
+                return false;
+            }
+            if after_id.as_ref().is_some_and(|c| id <= c) {
+                return false;
+            }
+            if min_updated_at.is_some_and(|ts| n.updated_at < ts) {
                 return false;
             }
             if let Some(ref o) = owner_f {
@@ -1283,11 +1297,23 @@ fn query_nodes(sd: &SchemaData, sql: &str, params: &[PgValue]) -> Result<Vec<PgR
         })
         .map(|(_, n)| n)
         .collect();
-    matched.sort_by(|a, b| {
-        b.updated_at
-            .cmp(&a.updated_at)
-            .then_with(|| a.id.cmp(&b.id))
-    });
+    if sql.contains("ORDER BY id COLLATE \"C\" ASC") || sql.contains("ORDER BY id ASC") {
+        matched.sort_by(|a, b| a.id.cmp(&b.id));
+    } else if sql.contains("ORDER BY id COLLATE \"C\" DESC") || sql.contains("ORDER BY id DESC") {
+        matched.sort_by(|a, b| b.id.cmp(&a.id));
+    } else if sql.contains("ORDER BY updated_at ASC") {
+        matched.sort_by(|a, b| {
+            a.updated_at
+                .cmp(&b.updated_at)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+    } else {
+        matched.sort_by(|a, b| {
+            b.updated_at
+                .cmp(&a.updated_at)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+    }
     matched.truncate(limit);
     Ok(matched.into_iter().map(node_to_pg_row).collect())
 }
@@ -1494,6 +1520,23 @@ fn query_edges(sd: &SchemaData, sql: &str, params: &[PgValue]) -> Result<Vec<PgR
 
 fn query_events(sd: &SchemaData, sql: &str, params: &[PgValue]) -> Result<Vec<PgRow>, PgError> {
     let scope = p_text(params, 1);
+    if sql.starts_with("SELECT COUNT(*), MIN(seq), MAX(seq)") {
+        let mut cnt = 0i64;
+        let mut min_seq: Option<i64> = None;
+        let mut max_seq: Option<i64> = None;
+        for (s, seq) in sd.events.keys() {
+            if s == &scope {
+                cnt += 1;
+                min_seq = Some(min_seq.map_or(*seq, |m| m.min(*seq)));
+                max_seq = Some(max_seq.map_or(*seq, |m| m.max(*seq)));
+            }
+        }
+        return Ok(vec![PgRow::new(vec![
+            PgValue::int64(cnt),
+            PgValue::opt_int64(min_seq),
+            PgValue::opt_int64(max_seq),
+        ])]);
+    }
     if sql.starts_with("SELECT COUNT(*), COALESCE(MAX(seq), 0)") {
         let mut cnt = 0i64;
         let mut max_seq = 0i64;
@@ -2489,31 +2532,37 @@ fn exec_dml(db: &mut DbState, raw_sql: &str, params: &[PgValue]) -> Result<u64, 
             "op_dedupe" => {
                 let scope = p_text(params, 1);
                 let before = sd.op_dedupe.len();
-                if sql.contains("created_at < $2") {
+                if sql.contains("created_at <= $2") || sql.contains("created_at < $2") {
+                    let inclusive = sql.contains("created_at <= $2");
                     let cutoff = p_i64(params, 2);
                     let lim = p_i64(params, 3).max(0) as usize;
                     let mut expired: Vec<((String, String, String), i64)> = sd
                         .op_dedupe
                         .iter()
                         .filter(|((s, _, _), d)| {
-                            s == &scope && d.status != "pending" && d.created_at < cutoff
+                            s == &scope
+                                && if inclusive {
+                                    d.created_at <= cutoff
+                                } else {
+                                    d.created_at < cutoff
+                                }
                         })
                         .map(|(k, d)| (k.clone(), d.created_at))
                         .collect();
-                    expired.sort_by_key(|(_, ts)| *ts);
+                    expired.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
                     for (k, _) in expired.into_iter().take(lim) {
                         sd.op_dedupe.remove(&k);
                     }
                 } else {
                     let excess = p_i64(params, 2).max(0) as usize;
-                    let mut evictable: Vec<((String, String, String), i64)> = sd
+                    let mut evictable: Vec<(u8, i64, (String, String, String))> = sd
                         .op_dedupe
                         .iter()
-                        .filter(|((s, _, _), d)| s == &scope && d.status != "pending")
-                        .map(|(k, d)| (k.clone(), d.created_at))
+                        .filter(|((s, _, _), _)| s == &scope)
+                        .map(|(k, d)| (u8::from(d.status == "pending"), d.created_at, k.clone()))
                         .collect();
-                    evictable.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
-                    for (k, _) in evictable.into_iter().take(excess) {
+                    evictable.sort();
+                    for (_, _, k) in evictable.into_iter().take(excess) {
                         sd.op_dedupe.remove(&k);
                     }
                 }

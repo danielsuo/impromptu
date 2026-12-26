@@ -2171,3 +2171,42 @@ fn retry_etxtbsy_recovers_transient_busy_and_propagates_non_busy_or_exhausted() 
     assert_eq!(exhausted.kind(), ErrorKind::ExecutableFileBusy);
     assert!(exhausted_attempts > 1, "ETXTBSY should retry until bounded budget");
 }
+
+#[test]
+fn copy_executable_resolves_symlinks_and_preserves_source_mode() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::process::Command;
+
+    let tmp = tempfile::tempdir().unwrap();
+
+    // Executable reached via symlink: stages a regular file (never a symlink)
+    // and preserves the source's read-only 0o555 mode.
+    let ro_src = common::write_executable(&tmp.path().join("ro.sh"), "#!/bin/sh\necho ro-ok\n");
+    std::fs::set_permissions(&ro_src, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let link = tmp.path().join("ro-link.sh");
+    std::os::unix::fs::symlink(&ro_src, &link).unwrap();
+    let ro_dst = tmp.path().join("iso/ro-dst.sh");
+    common::copy_executable(&link, &ro_dst);
+    let ro_dst_meta = std::fs::symlink_metadata(&ro_dst).unwrap();
+    assert!(!ro_dst_meta.file_type().is_symlink(), "must not stage a symlink");
+    assert_eq!(std::fs::metadata(&ro_src).unwrap().permissions().mode() & 0o777, 0o555);
+    assert_eq!(ro_dst_meta.ino(), std::fs::metadata(&ro_src).unwrap().ino());
+    let ro_out = common::retry_etxtbsy(|| Command::new(&ro_dst).output()).unwrap();
+    assert!(ro_out.status.success());
+    assert_eq!(String::from_utf8_lossy(&ro_out.stdout), "ro-ok\n");
+
+    // Non-executable source: exercises the out-of-process `cp` fallback, sets
+    // 0o755 on the staged copy, and leaves the source inode and mode intact.
+    let plain_src = tmp.path().join("plain.sh");
+    std::fs::write(&plain_src, "#!/bin/sh\necho plain-ok\n").unwrap();
+    std::fs::set_permissions(&plain_src, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let plain_dst = tmp.path().join("iso/plain-dst.sh");
+    common::copy_executable(&plain_src, &plain_dst);
+    let plain_dst_meta = std::fs::symlink_metadata(&plain_dst).unwrap();
+    assert_ne!(plain_dst_meta.ino(), std::fs::metadata(&plain_src).unwrap().ino());
+    assert_eq!(plain_dst_meta.permissions().mode() & 0o777, 0o755);
+    assert_eq!(std::fs::metadata(&plain_src).unwrap().permissions().mode() & 0o777, 0o644);
+    let plain_out = Command::new(&plain_dst).output().unwrap();
+    assert!(plain_out.status.success());
+    assert_eq!(String::from_utf8_lossy(&plain_out.stdout), "plain-ok\n");
+}

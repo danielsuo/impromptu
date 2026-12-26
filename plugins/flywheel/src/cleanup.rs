@@ -1272,6 +1272,13 @@ fn prune_agent_state_dirs(
     };
     let grace = Duration::from_secs(config.cleanup.tmp_grace_secs);
     let now = SystemTime::now();
+    let Some(live_proc_dirs) = collect_live_proc_agent_dirs(&canon_root) else {
+        report.preserved_workers.push(PreservedEntry {
+            target: canon_root.display().to_string(),
+            reason: "proc_unreadable".to_string(),
+        });
+        return;
+    };
     let mut seen = BTreeSet::new();
 
     for ent in rd.flatten() {
@@ -1283,16 +1290,13 @@ fn prune_agent_state_dirs(
             || protected_names.contains(&fname)
             || actor_has_active_task(&fname, task_by_id, active_task_ids, snap.working_edges)
                 .is_some()
-            || fname
-                .strip_prefix("worker-")
-                .or_else(|| fname.strip_prefix("reviewer-"))
-                .is_some_and(|tid| active_task_ids.contains(tid))
+            || agent_dir_matches_active_task(&fname, active_task_ids)
         {
             continue;
         }
         let just_reaped = reaped_bare.contains(&fname);
         let known_retired = retired_ephemeral_names.contains(&fname);
-        let is_orphan_ephemeral_dir = fname.starts_with("w-") || fname.starts_with("worker-");
+        let is_orphan_ephemeral_dir = is_orphan_ephemeral_dir_name(&fname);
         if filter_task.is_some() && !just_reaped {
             continue;
         }
@@ -1316,18 +1320,25 @@ fn prune_agent_state_dirs(
         {
             continue;
         }
-        if has_live_holder_pid(&canon_entry) {
+        if live_proc_dirs.contains(&fname) || has_live_holder_pid(&canon_entry) {
             report.preserved_workers.push(PreservedEntry {
                 target: canon_entry.display().to_string(),
                 reason: "live_holder_pid".to_string(),
             });
             continue;
         }
-        // Orphaned directories not just reaped and not already marked retired respect tmp_grace_secs.
+        let (protected_marker, newest_mtime) = inspect_agent_state_dir(&canon_entry, &meta);
+        if let Some(marker) = protected_marker {
+            report.preserved_workers.push(PreservedEntry {
+                target: canon_entry.display().to_string(),
+                reason: format!("protected_marker:{marker}"),
+            });
+            continue;
+        }
+        // Orphaned directories not just reaped and not already marked retired respect
+        // tmp_grace_secs against their newest nested activity mtime (not just spawn-time dir mtime).
         if !just_reaped && !known_retired && !grace.is_zero() {
-            let old_enough = meta
-                .modified()
-                .ok()
+            let old_enough = newest_mtime
                 .and_then(|m| now.duration_since(m).ok())
                 .is_some_and(|age| age >= grace);
             if !old_enough {
@@ -1341,8 +1352,145 @@ fn prune_agent_state_dirs(
     }
 }
 
+const EPHEMERAL_AGENT_PREFIXES: &[&str] = &["w-", "worker-", "reviewer-", "pm-", "lead-f-"];
+const TASK_BOUND_AGENT_PREFIXES: &[&str] = &["w-", "worker-", "reviewer-", "pm-"];
+const PROTECTED_AGENT_STATE_MARKERS: &[&str] = &[
+    "store.db",
+    "swarm.db",
+    "telemetry.db",
+    "traces.db",
+    "pause_checkpoint.json",
+    ".git",
+    ".jj",
+    ".hg",
+];
+
+fn is_orphan_ephemeral_dir_name(name: &str) -> bool {
+    EPHEMERAL_AGENT_PREFIXES
+        .iter()
+        .any(|prefix| name.strip_prefix(prefix).is_some_and(|rest| !rest.is_empty()))
+}
+
+fn agent_dir_matches_active_task(name: &str, active_task_ids: &BTreeSet<&str>) -> bool {
+    TASK_BOUND_AGENT_PREFIXES.iter().any(|prefix| {
+        name.strip_prefix(prefix)
+            .is_some_and(|suffix| active_task_ids.iter().any(|&tid| tmp_suffix_matches_task(suffix, tid)))
+    })
+}
+
+/// Scans `dir` (without following symlinks) for protected state/VCS markers and
+/// returns the newest observed mtime. Avoids walking inside dense `blobs/`
+/// directories (whose own mtime advances on insert/remove), probing only the
+/// fixed marker names inside `blobs/` in O(1).
+fn inspect_agent_state_dir(
+    dir: &Path,
+    root_meta: &fs::Metadata,
+) -> (Option<&'static str>, Option<SystemTime>) {
+    let mut newest = root_meta.modified().ok();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&cur) else {
+            return (Some("unreadable"), newest);
+        };
+        for ent in rd {
+            let Ok(ent) = ent else {
+                return (Some("unreadable"), newest);
+            };
+            let name = ent.file_name().to_string_lossy().into_owned();
+            if let Some(&marker) =
+                PROTECTED_AGENT_STATE_MARKERS.iter().find(|&&m| m == name.as_str())
+            {
+                return (Some(marker), newest);
+            }
+            let path = ent.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                return (Some("unreadable"), newest);
+            };
+            if let Ok(m) = meta.modified() {
+                newest = Some(newest.map_or(m, |prev| prev.max(m)));
+            }
+            if meta.is_dir() && !meta.file_type().is_symlink() {
+                if name == "blobs" {
+                    for &marker in PROTECTED_AGENT_STATE_MARKERS {
+                        if fs::symlink_metadata(path.join(marker)).is_ok() {
+                            return (Some(marker), newest);
+                        }
+                    }
+                } else {
+                    stack.push(path);
+                }
+            }
+        }
+    }
+    (None, newest)
+}
+
+#[cfg(target_os = "linux")]
+fn record_proc_child_dir(canon_root: &Path, raw: &Path, out: &mut BTreeSet<String>) {
+    let Ok(rel) = raw.strip_prefix(canon_root) else {
+        return;
+    };
+    if let Some(std::path::Component::Normal(first)) = rel.components().next() {
+        let name = first.to_string_lossy();
+        let cleaned = name.strip_suffix(" (deleted)").unwrap_or(&name);
+        if !cleaned.is_empty() {
+            out.insert(cleaned.to_string());
+        }
+    }
+}
+
+fn collect_live_proc_agent_dirs(canon_root: &Path) -> Option<BTreeSet<String>> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut held = BTreeSet::new();
+        let rd = fs::read_dir("/proc").ok()?;
+        for ent in rd.flatten() {
+            let fname = ent.file_name();
+            let Some(s) = fname.to_str() else {
+                continue;
+            };
+            if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            let pdir = ent.path();
+            for link in ["cwd", "exe"] {
+                if let Ok(target) = fs::read_link(pdir.join(link)) {
+                    record_proc_child_dir(canon_root, &target, &mut held);
+                }
+            }
+            if let Ok(fds) = fs::read_dir(pdir.join("fd")) {
+                for fd in fds.flatten() {
+                    if let Ok(target) = fs::read_link(fd.path()) {
+                        record_proc_child_dir(canon_root, &target, &mut held);
+                    }
+                }
+            }
+            if let Ok(env_bytes) = fs::read(pdir.join("environ")) {
+                for item in env_bytes.split(|&b| b == 0) {
+                    if let Some(val) = item.strip_prefix(b"XDG_STATE_HOME=") {
+                        if let Ok(val_str) = std::str::from_utf8(val) {
+                            let p = Path::new(val_str.trim());
+                            if p.starts_with(canon_root) {
+                                record_proc_child_dir(canon_root, p, &mut held);
+                            } else if let Ok(canon) = fs::canonicalize(p) {
+                                record_proc_child_dir(canon_root, &canon, &mut held);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Some(held)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = canon_root;
+        Some(BTreeSet::new())
+    }
+}
+
 fn is_standing_dir_name(name: &str) -> bool {
-    if matches!(name, "lead" | "reviewer") {
+    if matches!(name, "lead" | "reviewer" | "worker" | "cos") {
         return true;
     }
     if let Some(rest) = name.strip_prefix("worker") {
@@ -1366,18 +1514,24 @@ fn tmp_suffix_matches_task(suffix: &str, task_id: &str) -> bool {
 }
 
 fn has_live_holder_pid(dir: &Path) -> bool {
-    let Ok(rd) = fs::read_dir(dir) else {
-        return false;
-    };
-    for ent in rd.flatten() {
-        let name = ent.file_name().to_string_lossy().into_owned();
-        if name == "pid" || name == ".pid" || name.ends_with(".pid") {
-            let Ok(raw) = fs::read_to_string(ent.path()) else {
-                continue;
-            };
-            if let Ok(pid) = raw.trim().parse::<u32>() {
-                if pid > 0 && is_pid_alive(pid) {
-                    return true;
+    let nested = dir.join("impromptu");
+    for candidate in [dir, nested.as_path()] {
+        if fs::symlink_metadata(candidate).is_ok_and(|m| m.file_type().is_symlink()) {
+            continue;
+        }
+        let Ok(rd) = fs::read_dir(candidate) else {
+            continue;
+        };
+        for ent in rd.flatten() {
+            let name = ent.file_name().to_string_lossy().into_owned();
+            if name == "pid" || name == ".pid" || name.ends_with(".pid") {
+                let Ok(raw) = fs::read_to_string(ent.path()) else {
+                    continue;
+                };
+                if let Ok(pid) = raw.trim().parse::<u32>() {
+                    if pid > 0 && is_pid_alive(pid) {
+                        return true;
+                    }
                 }
             }
         }

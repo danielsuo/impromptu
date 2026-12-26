@@ -233,7 +233,7 @@ describe('Tasks Global, Explore, list-detail drawer & keyboard CDP (task-183)', 
     done: Array<Record<string, unknown>>;
     triage: Array<Record<string, unknown>>;
     workstreams: Array<Record<string, unknown>>;
-    mergeTrain: Record<string, unknown>;
+    mergeTrain: Record<string, unknown> | null;
     etag: string;
     allow304: boolean;
     notModifiedCount: number;
@@ -499,7 +499,7 @@ describe('Tasks Global, Explore, list-detail drawer & keyboard CDP (task-183)', 
         const sc = document.querySelector('#pane-tasks .imp-tasks-scroll');
         const small = [];
         if (${mobile}) {
-          const sels = '.imp-tasks-batch-pill, .imp-tasks-done-summary, .imp-tasks-ws-head, .imp-tasks-dag-node, .imp-tasks-toggle-btn, .imp-tasks-options-row > imp-button';
+          const sels = '.imp-tasks-stage-toggle, .imp-tasks-batch-pill, .imp-tasks-done-summary, .imp-tasks-ws-head, .imp-tasks-dag-node, .imp-tasks-toggle-btn, .imp-tasks-options-row > imp-button';
           for (const el of document.querySelectorAll(sels)) {
             const r = el.getBoundingClientRect();
             if (r.width === 0 && r.height === 0) continue;
@@ -527,7 +527,7 @@ describe('Tasks Global, Explore, list-detail drawer & keyboard CDP (task-183)', 
     const snap = await evalJs<{
       tabs: string[]; tabParam: string; buckets: string[]; blast: string;
       autoInNy: boolean; ipNote: string; revRound: string; batchText: string;
-      batchRows: number; doneText: string; doneOpen: boolean;
+      batchRows: number; batchPills: number; approvedToggles: number; doneText: string; doneOpen: boolean;
     }>(`(() => ({
       tabs: [...document.querySelectorAll('#tb-tabs button')].map((b) => b.textContent),
       tabParam: window.__t183.getParams().tab,
@@ -536,8 +536,10 @@ describe('Tasks Global, Explore, list-detail drawer & keyboard CDP (task-183)', 
       autoInNy: Boolean(document.querySelector('[data-part="needs-you"] [data-task-id="t-rev-auto"]')),
       ipNote: document.querySelector('[data-stage="in_progress"] .imp-tasks-stage-note')?.textContent ?? '',
       revRound: document.querySelector('[data-task-id="t-rev-auto"] [data-part="review-round"]')?.textContent ?? '',
-      batchText: document.querySelector('.imp-tasks-batch-pill')?.textContent ?? '',
+      batchText: document.querySelector('[data-stage="approved"] [data-batch-key="batch:83"]')?.textContent ?? '',
       batchRows: document.querySelectorAll('[data-stage="approved"] article').length,
+      batchPills: document.querySelectorAll('[data-stage="approved"] .imp-tasks-batch-pill').length,
+      approvedToggles: document.querySelectorAll('[data-stage="approved"] [aria-expanded]').length,
       doneText: document.querySelector('.imp-tasks-done-summary')?.textContent ?? '',
       doneOpen: Boolean(document.querySelector('details.imp-tasks-achieved')?.open),
     }))()`);
@@ -549,6 +551,8 @@ describe('Tasks Global, Explore, list-detail drawer & keyboard CDP (task-183)', 
     assert.equal(snap.ipNote, '· 2 in Needs You');
     assert.equal(snap.revRound, 'r2');
     assert.ok(snap.batchText.includes('batch:83 · 3 assembling/verifying · +1 queued'), snap.batchText);
+    assert.equal(snap.batchPills, 0, 'single batch folds into stage header with no duplicate pill');
+    assert.equal(snap.approvedToggles, 1, 'single batch has exactly one disclosure toggle');
     assert.equal(snap.batchRows, 0, 'batch starts collapsed');
     assert.equal(snap.doneText, '1 landed (30m) · 2 (24h) — expand');
     assert.equal(snap.doneOpen, false);
@@ -591,8 +595,8 @@ describe('Tasks Global, Explore, list-detail drawer & keyboard CDP (task-183)', 
     assert.equal(stallAndChip.chipStartClipped, false, 'workstream chip starts at leading edge, never center-clipped');
     await checkGeom('global-1440', false);
 
-    // 2. Expand batch pill & lazy-load Done rollup.
-    await evalJs(`document.querySelector('.imp-tasks-batch-pill').click()`);
+    // 2. Expand single-batch Approved stage header & lazy-load Done rollup.
+    await evalJs(`document.querySelector('[data-stage="approved"] [data-batch-key="batch:83"]').click()`);
     assert.equal(await evalJs<number>(`document.querySelectorAll('[data-stage="approved"] article').length`), 4);
     await evalJs(`document.querySelector('.imp-tasks-done-summary').click()`);
     await waitFor(`document.querySelectorAll('details.imp-tasks-achieved article').length === 3`, 'done lazy loaded');
@@ -1091,7 +1095,7 @@ describe('Tasks Global, Explore, list-detail drawer & keyboard CDP (task-183)', 
           }
         }
         if (${mobile}) {
-          const sels = '.imp-tasks-stage-toggle, .imp-tasks-batch-pill, .imp-tasks-todo-pill, .imp-tasks-done-summary, .imp-tasks-ws-head, .imp-tasks-dag-node, .imp-tasks-toggle-btn, .imp-tasks-triage-toggle, .imp-tasks-options-row > imp-button';
+          const sels = '.imp-tasks-stage-toggle, .imp-tasks-batch-pill, .imp-tasks-done-summary, .imp-tasks-ws-head, .imp-tasks-dag-node, .imp-tasks-toggle-btn, .imp-tasks-triage-toggle, .imp-tasks-options-row > imp-button';
           for (const el of sh.querySelectorAll(sels)) {
             const r = el.getBoundingClientRect();
             if (r.width === 0 && r.height === 0) continue;
@@ -2674,6 +2678,281 @@ describe('Tasks Global, Explore, list-detail drawer & keyboard CDP (task-183)', 
     } finally {
       await send('Emulation.setTouchEmulationEnabled', { enabled: false }).catch(() => {});
       mockExtraTasks = [];
+    }
+  });
+
+  it('deduplicates Approved and Todo stage disclosures with symmetric round-trips across mobile, desktop, and RTL', async () => {
+    errors.length = 0;
+    const shotDir = process.env['IMP_COLLAPSE_SHOT_DIR'] || '';
+    if (shotDir) mkdirSync(shotDir, { recursive: true });
+    const now = Date.now();
+    const mkTodos = () => Array.from({ length: 18 }, (_, i) => ({
+      id: `t-td-${i + 1}`,
+      title: `Queued slice ${i + 1}`,
+      status: 'todo',
+      priority: i < 4 ? 1 : 2,
+      version: 1,
+      areas: [i % 2 === 0 ? 'services' : 'ui'],
+      created_ms: now - (60 - i) * 1_000,
+      updated_at: now - (60 - i) * 1_000,
+      attention: null,
+      ...(i >= 4 ? {
+        depends_on: ['t-rev-1'],
+        prerequisites: [{ id: 't-rev-1', exists: true, title: 'Retire legacy fallback', status: 'in_review', resolved: false }],
+      } : {}),
+    }));
+    const active = [
+      {
+        id: 't-rev-1',
+        title: 'Retire legacy fallback and tighten dispatch policy',
+        status: 'in_review',
+        priority: 1,
+        version: 2,
+        areas: ['services'],
+        review: { reviewers: ['agent:reviewer-1'], round: 1, approvals: 0, required_approvals: 1 },
+        change: { pending_change: 'chg-455', conflict_files: [] },
+        active_form: 'Awaiting review after passing checks',
+        updated_at: now - 900_000,
+        attention: null,
+      },
+      { id: 't-app-1', title: 'Approved slice one', status: 'approved', priority: 1, version: 1, areas: ['ui'], change: { pending_change: 'chg-101', conflict_files: [] }, updated_at: now - 300_000, attention: null },
+      { id: 't-app-2', title: 'Approved slice two', status: 'approved', priority: 1, version: 1, areas: ['store'], change: { pending_change: 'chg-102', conflict_files: [] }, updated_at: now - 240_000, attention: null },
+      { id: 't-app-3', title: 'Approved slice three', status: 'approved', priority: 2, version: 1, areas: ['swarm'], change: { pending_change: 'chg-103', conflict_files: [] }, updated_at: now - 180_000, attention: null },
+      ...mkTodos(),
+    ];
+    largeFixture = {
+      active,
+      done: [{ id: 't-done-1', title: 'Landed one', status: 'done', priority: 2, version: 1, updated_at: now - 600_000, completed_at_ms: now - 600_000, attention: null }],
+      triage: [],
+      workstreams: [],
+      mergeTrain: { in_train_count: 3, unbatched_count: 3, batches: [] },
+      etag: 'W/"u:1:alice:col-1"',
+      allow304: false,
+      notModifiedCount: 0,
+      holdDetailId: null,
+      releaseDetail: null,
+    };
+
+    const raf2 = () => evalJs(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`);
+    const applyOneDark = () => evalJs(`(async () => {
+      if (!document.getElementById('t-one-dark')) {
+        const l = document.createElement('link');
+        l.id = 't-one-dark';
+        l.rel = 'stylesheet';
+        l.href = '/theme/themes/terminal-one-dark.css';
+        await new Promise((res, rej) => { l.onload = res; l.onerror = rej; document.head.appendChild(l); });
+      }
+      document.documentElement.dataset.theme = 'terminal-one-dark';
+      document.documentElement.dataset.scheme = 'dark';
+    })()`);
+    const snap = async (name: string) => {
+      if (!shotDir) return;
+      await raf2();
+      const { data } = await send<{ data: string }>('Page.captureScreenshot', { format: 'png' });
+      writeFileSync(resolve(shotDir, `${name}.png`), Buffer.from(data, 'base64'));
+    };
+    const auditVp = async (width: number, height: number, mobile: boolean, tag: string) => {
+      await send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: mobile ? 2 : 1, mobile });
+      await raf2();
+      const g = await evalJs<{ docOv: number; scOv: number; small: string[]; tall: string[] }>(`(() => {
+        const sc = document.querySelector('#pane-tasks .imp-tasks-scroll');
+        const small = [];
+        const tall = [];
+        const maxH = ${mobile ? 56.5 : 40.5};
+        for (const el of document.querySelectorAll('[data-stage="approved"] .imp-tasks-stage-toggle, [data-stage="approved"] .imp-tasks-batch-pill, [data-stage="todo"] .imp-tasks-stage-toggle')) {
+          const r = el.getBoundingClientRect();
+          if (r.width === 0 && r.height === 0) continue;
+          if (${mobile} && (r.width < 43.5 || r.height < 43.5)) small.push(el.className + ':' + Math.round(r.width) + 'x' + Math.round(r.height));
+          if (r.height > maxH) tall.push(el.className + ':' + Math.round(r.height));
+        }
+        return {
+          docOv: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+          scOv: sc ? sc.scrollWidth - sc.clientWidth : 0,
+          small,
+          tall,
+        };
+      })()`);
+      assert.ok(g.docOv <= 0, `${tag} docOv=${g.docOv}`);
+      assert.ok(g.scOv <= 0, `${tag} scOv=${g.scOv}`);
+      assert.deepEqual(g.small, [], `${tag} touch targets < 44px`);
+      assert.deepEqual(g.tall, [], `${tag} header/pill exceeds density ceiling`);
+    };
+    const appSel = '[data-stage="approved"] .imp-tasks-stage-toggle';
+    const todoSel = '[data-stage="todo"] .imp-tasks-stage-toggle';
+    const tapCenter = async (selector: string, modality: 'mouse' | 'touch') => {
+      const pt = await evalJs<{ x: number; y: number }>(`(() => {
+        const el = document.querySelector(${JSON.stringify(selector)});
+        el.scrollIntoView({ block: 'center' });
+        const r = el.getBoundingClientRect();
+        return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+      })()`);
+      await raf2();
+      await dispatchPointerTap({ send }, pt, modality);
+    };
+
+    try {
+      // 1. Single fallback (active merge_train, empty batches) + collapsed Todo (18) in terminal-one-dark.
+      await send('Emulation.setDeviceMetricsOverride', { width: 443, height: 862, deviceScaleFactor: 2, mobile: true });
+      await send('Page.navigate', { url: `${origin}/?tab=global` });
+      await waitFor(`Boolean(document.querySelector('[data-stage="approved"]') && document.querySelector('[data-stage="todo"]'))`, 'approved and todo stages');
+      await applyOneDark();
+      await snap('fallback-443');
+
+      const fb = await evalJs<{
+        appToggles: number; appPills: number; appRows: number; appLabel: string; appNote: string;
+        todoToggles: number; todoPills: number; todoRows: number; todoLabel: string; todoNote: string;
+      }>(`(() => ({
+        appToggles: document.querySelectorAll('[data-stage="approved"] [aria-expanded]').length,
+        appPills: document.querySelectorAll('[data-stage="approved"] .imp-tasks-batch-pill').length,
+        appRows: document.querySelectorAll('[data-stage="approved"] article').length,
+        appLabel: document.querySelector('${appSel} .imp-tasks-section-label')?.textContent ?? '',
+        appNote: document.querySelector('${appSel} .imp-tasks-stage-note')?.textContent ?? '',
+        todoToggles: document.querySelectorAll('[data-stage="todo"] [aria-expanded]').length,
+        todoPills: document.querySelectorAll('[data-stage="todo"] .imp-tasks-todo-pill').length,
+        todoRows: document.querySelectorAll('[data-stage="todo"] article').length,
+        todoLabel: document.querySelector('${todoSel} .imp-tasks-section-label')?.textContent ?? '',
+        todoNote: document.querySelector('${todoSel} .imp-tasks-stage-note')?.textContent ?? '',
+      }))()`);
+      assert.deepEqual(fb, {
+        appToggles: 1,
+        appPills: 0,
+        appRows: 0,
+        appLabel: 'Approved \u2192 Merge Train (3)',
+        appNote: '· awaiting close',
+        todoToggles: 1,
+        todoPills: 0,
+        todoRows: 0,
+        todoLabel: 'Todo (18)',
+        todoNote: '· 4 ready, 14 waiting on deps',
+      });
+
+      for (const [w, h, mobile, mod] of [
+        [443, 862, true, 'touch'],
+        [375, 812, true, 'touch'],
+        [1440, 900, false, 'mouse'],
+      ] as const) {
+        await send('Emulation.setTouchEmulationEnabled', { enabled: mobile });
+        await auditVp(w, h, mobile, `fb-${w}`);
+        if (w !== 443) await snap(`fallback-${w}`);
+        for (const [name, sel] of [['approved', appSel], ['todo', todoSel]] as const) {
+          const rt = await auditDisclosureRoundtrip({ send }, {
+            label: `fb-${name}-${w}-${mod}`,
+            triggerSelector: sel,
+            modality: mod,
+            hitTarget: 'icon',
+            keyboard: true,
+          });
+          assert.equal(rt.ok, true, formatRoundtripReport(rt));
+        }
+      }
+
+      // Keyboard j/Enter/j keeps cursor anchored on Todo header and enters first todo row.
+      await evalJs(`document.activeElement?.blur()`);
+      await pressKey('j', 'KeyJ');
+      await pressKey('j', 'KeyJ');
+      await pressKey('j', 'KeyJ');
+      assert.equal(await evalJs<string>(`document.activeElement?.dataset?.navKey ?? ''`), 'pill:todo');
+      await dispatchKey({ send }, 'Enter');
+      assert.equal(await evalJs<number>(`document.querySelectorAll('[data-stage="todo"] article').length`), 18);
+      assert.equal(await evalJs<string>(`document.activeElement?.dataset?.navKey ?? ''`), 'pill:todo');
+      await pressKey('j', 'KeyJ');
+      assert.equal(await evalJs<string>(`document.activeElement?.dataset?.navKey ?? ''`), 'task:t-td-1');
+      await pressKey('k', 'KeyK');
+      await dispatchKey({ send }, 'Enter');
+      assert.equal(await evalJs<number>(`document.querySelectorAll('[data-stage="todo"] article').length`), 0);
+
+      // RTL at 443x862 mirrors chevron and keeps 0px overflow.
+      await evalJs(`document.documentElement.dir = 'rtl'`);
+      await send('Emulation.setTouchEmulationEnabled', { enabled: true });
+      await auditVp(443, 862, true, 'fb-443-rtl');
+      assert.equal(
+        await evalJs<string>(`getComputedStyle(document.querySelector('${appSel} .imp-tasks-chevron')).transform`),
+        'matrix(-1, 0, 0, 1, 0, 0)',
+        'RTL mirrors collapsed stage chevron',
+      );
+      await snap('fallback-443-rtl');
+      await evalJs(`document.documentElement.dir = 'ltr'`);
+
+      // 2. Single active batch folds into the stage header cleanly at 375, 443, and 1440.
+      largeFixture.mergeTrain = {
+        in_train_count: 3,
+        unbatched_count: 1,
+        batches: [{ batch_id: '83', phase: 'assembling/verifying', tier: 'rust', task_ids: ['t-app-1', 't-app-2'], count: 2, started_at_ms: now - 60_000 }],
+      };
+      largeFixture.etag = 'W/"u:1:alice:col-2"';
+      await evalJs(`window.__t183.board.refresh()`);
+      await waitFor(`document.querySelector('${appSel}')?.dataset.batchKey === 'batch:83'`, 'single batch header');
+      assert.equal(await evalJs<number>(`document.querySelectorAll('[data-stage="approved"] [aria-expanded]').length`), 1);
+      assert.equal(await evalJs<number>(`document.querySelectorAll('[data-stage="approved"] .imp-tasks-batch-pill').length`), 0);
+      await auditVp(375, 812, true, 'single-batch-375');
+      await snap('single-batch-375');
+      await auditVp(443, 862, true, 'single-batch-443');
+      await snap('single-batch-443');
+      const rtSingle = await auditDisclosureRoundtrip({ send }, {
+        label: 'single-batch-443-touch',
+        triggerSelector: appSel,
+        modality: 'touch',
+        hitTarget: 'icon',
+        keyboard: true,
+      });
+      assert.equal(rtSingle.ok, true, formatRoundtripReport(rtSingle));
+      await send('Emulation.setTouchEmulationEnabled', { enabled: false });
+      await auditVp(1440, 900, false, 'single-batch-1440');
+
+      // 3. Multi-batch (2 batches + 1 unbatched): header defaults open (▾), genuinely hides pills on collapse.
+      largeFixture.mergeTrain = {
+        in_train_count: 3,
+        unbatched_count: 1,
+        batches: [
+          { batch_id: '83', phase: 'verifying', tier: 'ui', task_ids: ['t-app-1'], count: 1, started_at_ms: now - 60_000 },
+          { batch_id: '84', phase: 'promoting -> main', tier: 'rust', task_ids: ['t-app-2'], count: 1, started_at_ms: now - 30_000 },
+        ],
+      };
+      largeFixture.etag = 'W/"u:1:alice:col-3"';
+      await evalJs(`window.__t183.board.refresh()`);
+      await waitFor(`document.querySelectorAll('[data-stage="approved"] .imp-tasks-batch-pill').length === 3`, '3 batch pills');
+      assert.equal(await evalJs<string>(`document.querySelector('${appSel}')?.getAttribute('aria-expanded') ?? ''`), 'true');
+      await auditVp(1440, 900, false, 'multi-batch-open-1440');
+      await send('Emulation.setTouchEmulationEnabled', { enabled: true });
+      await auditVp(375, 812, true, 'multi-batch-open-375');
+      await auditVp(443, 862, true, 'multi-batch-open-443');
+      await snap('multi-batch-open-443');
+      const rtPill = await auditDisclosureRoundtrip({ send }, {
+        label: 'multi-batch-pill-443-touch',
+        triggerSelector: '[data-stage="approved"] [data-batch-key="batch:83"]',
+        modality: 'touch',
+        hitTarget: 'icon',
+        keyboard: true,
+      });
+      assert.equal(rtPill.ok, true, formatRoundtripReport(rtPill));
+      const rtMulti = await auditDisclosureRoundtrip({ send }, {
+        label: 'multi-batch-hdr-443-touch',
+        triggerSelector: appSel,
+        modality: 'touch',
+        hitTarget: 'icon',
+        keyboard: true,
+      });
+      assert.equal(rtMulti.ok, true, formatRoundtripReport(rtMulti));
+      await tapCenter(appSel, 'touch');
+      await waitFor(`document.querySelector('${appSel}')?.getAttribute('aria-expanded') === 'false'`, 'multi-batch collapsed');
+      assert.equal(await evalJs<number>(`document.querySelectorAll('[data-stage="approved"] .imp-tasks-batch-pill').length`), 0);
+      assert.equal(await evalJs<string>(`document.querySelector('${appSel} .imp-tasks-stage-note')?.textContent ?? ''`), '· 2 batches · +1 queued');
+      await auditVp(443, 862, true, 'multi-batch-collapsed-443');
+      await snap('multi-batch-collapsed-443');
+
+      // 4. Flywheel disabled (merge_train: null): domain-neutral single Approved header.
+      largeFixture.mergeTrain = null;
+      largeFixture.etag = 'W/"u:1:alice:col-4"';
+      await send('Page.navigate', { url: `${origin}/?tab=global` });
+      await waitFor(`document.querySelector('${appSel} .imp-tasks-section-label')?.textContent === 'Approved (3)'`, 'neutral Approved header');
+      assert.equal(await evalJs<string>(`document.querySelector('${appSel} .imp-tasks-stage-note')?.textContent ?? ''`), '· awaiting close');
+      assert.equal(await evalJs<number>(`document.querySelectorAll('[data-stage="approved"] [aria-expanded]').length`), 1);
+      assert.equal(await evalJs<number>(`document.querySelectorAll('[data-stage="approved"] .imp-tasks-batch-pill').length`), 0);
+      assert.deepEqual(errors, []);
+    } finally {
+      await send('Emulation.setTouchEmulationEnabled', { enabled: false }).catch(() => {});
+      await evalJs(`document.documentElement.dir = 'ltr'; delete document.documentElement.dataset.theme; delete document.documentElement.dataset.scheme;`).catch(() => {});
+      largeFixture = null;
     }
   });
 });

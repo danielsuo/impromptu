@@ -51,14 +51,13 @@ fn find_bin(name: &str, cargo_env: Option<&str>) -> PathBuf {
         .map(PathBuf::from)
         .filter(|p| p.is_file())
         .or_else(|| {
-            exe.as_ref()
-                .and_then(|e| Some(e.parent()?.join(name)))
-                .filter(|p| p.is_file())
-        })
-        .or_else(|| {
-            exe.as_ref()
-                .and_then(|e| Some(e.parent()?.parent()?.join(name)))
-                .filter(|p| p.is_file())
+            exe.as_ref().and_then(|e| {
+                e.ancestors()
+                    .skip(1)
+                    .take(6)
+                    .map(|d| d.join(name))
+                    .find(|p| p.is_file())
+            })
         })
         .or_else(|| {
             std::env::var_os("TEST_SRCDIR")

@@ -1,4 +1,4 @@
-// Cohort-S Component #98: <imp-nav-stack> — mobile live-child push/pop stack w/ RTL edge swipe-back, CloseWatcher & keepAlive (ui/SPEC.md §§3.1, 7.3 #98).
+// Cohort-S Component #98: <imp-nav-stack> — mobile live-child push/pop stack w/ RTL edge swipe-back, CloseWatcher & keepAlive (ui/SPEC.md).
 import { type DrivableHandle, type JsonObject, attachDrivable } from '../core/drivable';
 import { getActiveModalRoot, getResponderChain, hasOpenOverlay, isEditableElement, isElementInert, isElementVisible, registerEscapePreemptor } from '../core/focus';
 import { APP_EDGE_BACK_MAX_PX, OS_EDGE_GUARD_PX, attachDrag } from '../core/gesture';

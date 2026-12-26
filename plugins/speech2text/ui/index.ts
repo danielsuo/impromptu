@@ -9,6 +9,7 @@ import {
   type DictationInputElement,
   type DictationTarget,
   observeDictationTargets,
+  scrollSelectionIntoView,
 } from '@imp/components/omnibox_helpers';
 import { toast } from '@imp/components/toast';
 import {
@@ -77,6 +78,25 @@ interface FallbackSelection {
   readonly end: number;
 }
 
+function scrollDictatedCursorIntoView(inp: DictationInputElement, cursorPos: number, len: number): void {
+  const maxScroll = inp.scrollHeight - inp.clientHeight;
+  if (maxScroll <= 0) return;
+  if (len === 0 || cursorPos >= len) {
+    inp.scrollTop = maxScroll;
+    return;
+  }
+  if (inp.isContentEditable && inp.ownerDocument?.activeElement === inp) {
+    scrollSelectionIntoView(inp);
+    return;
+  }
+  const approxTop = Math.round((cursorPos / len) * inp.scrollHeight);
+  if (approxTop > inp.scrollTop + inp.clientHeight - 24) {
+    inp.scrollTop = Math.min(maxScroll, Math.max(0, approxTop - inp.clientHeight + 24));
+  } else if (approxTop < inp.scrollTop) {
+    inp.scrollTop = Math.max(0, approxTop);
+  }
+}
+
 function makeSurface(
   getInput: () => DictationInputElement,
   fallbackSel: WeakMap<DictationInputElement, FallbackSelection>,
@@ -87,7 +107,8 @@ function makeSurface(
     setValue: (next: string, cursorPos: number) => {
       const inp = getInput();
       inp.value = next;
-      const clamped = Math.max(0, Math.min(inp.value.length, cursorPos));
+      const actual = inp.value;
+      const clamped = Math.max(0, Math.min(actual.length, cursorPos));
       let applied = false;
       try {
         inp.setSelectionRange(clamped, clamped);
@@ -96,11 +117,12 @@ function makeSurface(
       if (applied) {
         fallbackSel.delete(inp);
       } else {
-        fallbackSel.set(inp, { value: inp.value, start: clamped, end: clamped });
+        fallbackSel.set(inp, { value: actual, start: clamped, end: clamped });
       }
       setApplying(true);
       try {
         inp.dispatchEvent(new Event('input', { bubbles: true }));
+        scrollDictatedCursorIntoView(inp, clamped, actual.length);
       } finally {
         setApplying(false);
       }
@@ -108,13 +130,23 @@ function makeSurface(
     getSelection: () => {
       const inp = getInput();
       const fb = fallbackSel.get(inp);
-      if (fb && fb.value === inp.value) {
-        return { start: fb.start, end: fb.end };
+      if (fb) {
+        const val = inp.value;
+        if (fb.value === val) {
+          return { start: fb.start, end: fb.end };
+        }
+        return {
+          start: inp.selectionStart ?? val.length,
+          end: inp.selectionEnd ?? val.length,
+        };
       }
-      return {
-        start: inp.selectionStart ?? inp.value.length,
-        end: inp.selectionEnd ?? inp.value.length,
-      };
+      const start = inp.selectionStart;
+      const end = inp.selectionEnd;
+      if (start !== null && end !== null) {
+        return { start, end };
+      }
+      const len = inp.value.length;
+      return { start: start ?? len, end: end ?? len };
     },
   };
 }
@@ -301,7 +333,10 @@ export function attachSpeech2TextSurface(
   };
 
   const cancelActive = (): boolean => {
-    if (!ctrl.isActive()) return false;
+    if (!ctrl.isActive()) {
+      if (ctrl.isFlushing()) ctrl.cancel();
+      return false;
+    }
     ctrl.cancel();
     return true;
   };
@@ -377,9 +412,12 @@ export function attachSpeech2TextSurface(
         ev.ctrlKey ||
         ev.metaKey ||
         ev.altKey ||
-        ev.shiftKey ||
-        !ctrl.isActive()
+        ev.shiftKey
       ) {
+        return;
+      }
+      if (!ctrl.isActive()) {
+        if (ctrl.isFlushing()) ctrl.cancel();
         return;
       }
       if (isElementInert(root)) return;
@@ -506,7 +544,7 @@ export function mountSpeech2Text(wb: Speech2TextWorkbenchLike): Speech2TextMount
       onError: notifyError,
       onBeforeStart: () => {
         for (const other of surfaces) {
-          if (other !== handle && other.controller.isActive()) {
+          if (other !== handle && (other.controller.isActive() || other.controller.isFlushing())) {
             other.controller.stopOnSend();
           }
         }
@@ -571,22 +609,28 @@ export function mountSpeech2Text(wb: Speech2TextWorkbenchLike): Speech2TextMount
 
   // Stop active omnibox dictation when switching thread target so speech does not cross-bleed.
   let prevThread = wb.thread.peek();
-  const stopThreadEffect = effect(() => {
-    const nextThread = wb.thread.value;
-    if (nextThread !== prevThread) {
-      prevThread = nextThread;
-      primary.controller.stopOnSend();
-    }
-  });
+  const stopThreadEffect = effect(
+    () => {
+      const nextThread = wb.thread.value;
+      if (nextThread !== prevThread) {
+        prevThread = nextThread;
+        primary.controller.stopOnSend();
+      }
+    },
+    { lane: 'P0' },
+  );
 
   // Hot-reload settings changes from [plugins.speech2text] and disabledPlugins across all surfaces.
-  const stopConfigEffect = effect(() => {
-    const cfg = readSpeech2TextConfig(
-      wb.settingsSnapshot.value,
-      wb.disabledPlugins?.value,
-    );
-    for (const s of surfaces) s.controller.updateConfig(cfg);
-  });
+  const stopConfigEffect = effect(
+    () => {
+      const cfg = readSpeech2TextConfig(
+        wb.settingsSnapshot.value,
+        wb.disabledPlugins?.value,
+      );
+      for (const s of surfaces) s.controller.updateConfig(cfg);
+    },
+    { lane: 'P0' },
+  );
 
   const applyOfflineAll = (off: boolean): void => {
     for (const s of surfaces) s.controller.setOffline(off);

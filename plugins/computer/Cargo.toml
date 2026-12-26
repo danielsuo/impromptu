@@ -26,6 +26,14 @@ path = "tests/rpc_contract_test.rs"
 name = "browser_cdp_test"
 path = "tests/browser_cdp_test.rs"
 
+[[test]]
+name = "desktop_test"
+path = "tests/desktop_test.rs"
+
+[[test]]
+name = "host_test"
+path = "tests/host_test.rs"
+
 [dependencies]
 async-trait.workspace = true
 base64.workspace = true
@@ -35,6 +43,7 @@ image.workspace = true
 impromptu_core.workspace = true
 impromptu_store.workspace = true
 impromptu_turn.workspace = true
+nix.workspace = true
 reqwest.workspace = true
 schemars.workspace = true
 serde.workspace = true
@@ -44,8 +53,8 @@ tempfile.workspace = true
 tokio.workspace = true
 tokio-tungstenite.workspace = true
 tokio-util.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 axum.workspace = true
 impromptu_services.workspace = true
-nix.workspace = true

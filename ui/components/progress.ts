@@ -1,4 +1,4 @@
-// <imp-progress> — determinate & indeterminate linear bar (ui/SPEC.md §7.1, §7.3 #39).
+// <imp-progress> — determinate & indeterminate linear bar (ui/SPEC.md).
 import { formatNumber } from '../core/format';
 
 export type ProgressTone = 'neutral' | 'accent' | 'ok' | 'warn' | 'danger' | 'info';

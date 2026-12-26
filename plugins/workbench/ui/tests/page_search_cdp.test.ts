@@ -129,8 +129,9 @@ describe('page-scoped search omnibox CDP (task-200)', { skip: SKIP }, () => {
     assert.ok(pt, `missing visible element: ${sel}`);
     await clickAt(pt.x, pt.y);
   };
-  const pressKey = async (key: string, code: string, vk: number): Promise<void> => {
-    await cdp.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key, code, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk });
+  const pressKey = async (key: string, code: string, vk: number, text?: string): Promise<void> => {
+    await cdp.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key, code, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk, ...(text ? { text } : {}) });
+    if (text) await cdp.send('Input.dispatchKeyEvent', { type: 'char', key, code, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk, text });
     await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key, code, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk });
   };
   const OMNI = '#workbench-omnibox';
@@ -735,6 +736,19 @@ describe('page-scoped search omnibox CDP (task-200)', { skip: SKIP }, () => {
       assert.equal(st.overlay, expectOverlay, `${tag}: page-search overlay open=${st.overlay} expected=${expectOverlay}`);
       assert.ok(st.docOv <= 0, `${tag}: doc overflow ${st.docOv}`);
     };
+    const mergedBadgeSel = (key: string) => `#pane-topbar [data-filter-key="${key}"][aria-pressed="true"][data-filter-merged="true"]:not([hidden])`;
+    const mergedBadgeState = (key: string) => ev<{ merged: boolean; cue: string; text: string; kids: string[]; dupPill: boolean; inBottombar: boolean }>(`
+      const b = document.querySelector(${JSON.stringify(mergedBadgeSel(key))});
+      const p = b?.querySelector('imp-badge');
+      return {
+        merged: Boolean(b),
+        cue: p ? getComputedStyle(p, '::after').content : 'none',
+        text: b?.textContent ?? '',
+        kids: p ? [...p.children].map((c) => c.tagName) : [],
+        dupPill: Boolean(document.querySelector(${JSON.stringify(activePill('chat'))})),
+        inBottombar: Boolean(document.querySelector('#pane-bottombar [data-part="active-filters"]')),
+      };
+    `);
     const pillState = (scope: string) => ev<{ visible: boolean; expanded: string | null; controls: string | null }>(`
       const btn = document.querySelector(${JSON.stringify(activeEdit(scope))});
       return {
@@ -766,8 +780,10 @@ describe('page-scoped search omnibox CDP (task-200)', { skip: SKIP }, () => {
     await assertNoDockedFilterBox('chat-open-before-unread', true);
     await clickChip(`${PS} [data-shortcut-id="unread"]`);
     await waitFor(`!document.querySelector('${PS}') && new URLSearchParams(location.search).get('filter') === 'unread'`, 'unread shortcut applied & overlay dismissed');
+    await waitFor(`Boolean(document.querySelector('${mergedBadgeSel('unread')}'))`, 'unread folds into pressed header badge');
     await assertNoDockedFilterBox('chat-after-unread-dismiss');
-    assert.deepEqual(await pillState('chat'), { visible: true, expanded: 'false', controls: null });
+    assert.deepEqual(await pillState('chat'), { visible: false, expanded: null, controls: null });
+    assert.deepEqual(await mergedBadgeState('unread'), { merged: true, cue: '"\u00d7"', text: '1', kids: ['IMP-ICON', 'SPAN'], dupPill: false, inBottombar: false });
 
     // Switch to Tasks tab and back to Chat (exact owner repro), plus channel switch & viewport checks.
     const navBtn = (slotId: string) => `[data-widget="workbench.nav"] button[data-slot-id="${slotId}"]`;
@@ -777,7 +793,8 @@ describe('page-scoped search omnibox CDP (task-200)', { skip: SKIP }, () => {
     await waitFor(`document.querySelector('[data-widget="workbench.shell"]')?.dataset.view === 'chat' && new URLSearchParams(location.search).get('filter') === 'unread'`, 'returned to chat with persisted filter=unread');
     await ev('await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));');
     await assertNoDockedFilterBox('chat-tab-return-443');
-    assert.deepEqual(await pillState('chat'), { visible: true, expanded: 'false', controls: null });
+    assert.deepEqual(await pillState('chat'), { visible: false, expanded: null, controls: null });
+    assert.equal((await mergedBadgeState('unread')).merged, true, 'merged unread badge restored after tab return');
     assert.equal(await ev<number>(`document.querySelector('#pane-chat imp-feed')?.items?.length ?? 0`), 1, 'unread filter stays applied after tab return');
     await shot('chat_unread_return_443x862.png');
 
@@ -795,15 +812,14 @@ describe('page-scoped search omnibox CDP (task-200)', { skip: SKIP }, () => {
     await shot('chat_unread_return_1440x900.png');
     await setVp(443, 862, 2, true);
 
-    // Tap active-filter pill -> omnibox ? shows active Unread + Clear; Escape keeps filter & restores focus to pill.
-    await clickSel(activeEdit('chat'));
+    // Reopen omnibox ? -> shows active Unread + Clear; Escape keeps filter; also verify unmerged pill focus restore in 5d.
+    await openPageSearch('chat');
     await waitFor(`Boolean(document.querySelector('${PS} [data-shortcut-id="unread"][aria-pressed="true"][data-active]') && document.querySelector('${PS} [data-action="clear-page-filters"]'))`, 'reopened chat omnibox shows active Unread + Clear');
     await assertNoDockedFilterBox('chat-reopen-443', true);
     await assertOverlayGeometry('chat-unread-reopen-443', true);
-    assert.deepEqual(await pillState('chat'), { visible: true, expanded: 'true', controls: 'workbench-omnibox' });
     await shot('chat_unread_reopen_443x862.png');
     await pressKey('Escape', 'Escape', 27);
-    await waitFor(`!document.querySelector('${PS}') && document.activeElement === document.querySelector('${activeEdit('chat')}')`, 'Escape closes chat search & restores pill focus');
+    await waitFor(`!document.querySelector('${PS}')`, 'Escape closes chat search');
     assert.equal(await ev<string | null>(`new URLSearchParams(location.search).get('filter')`), 'unread', 'Escape on overlay preserves active filter');
 
     // Backspacing '?' also preserves active filter; one-tap Clear in omnibox clears & dismisses.
@@ -884,28 +900,35 @@ describe('page-scoped search omnibox CDP (task-200)', { skip: SKIP }, () => {
     // 5d. Cold deep-link /?filter=unread (plus reload) and combined ?filter=unread&q= query-chip removal.
     await cdp.send('Page.navigate', { url: `${baseUrl}/?filter=unread` });
     await waitFor(`Boolean(window.__impWorkbench && document.querySelector('#pane-chat imp-filter-box')) && new URLSearchParams(location.search).get('filter') === 'unread'`, 'cold deep-link /?filter=unread ready');
-    await waitFor(`Boolean(document.querySelector('${activeEdit('chat')}'))`, 'deep-link active-filter pill visible');
+    await waitFor(`Boolean(document.querySelector('${mergedBadgeSel('unread')}'))`, 'deep-link merged unread badge visible');
     await assertNoDockedFilterBox('chat-deeplink-unread');
-    assert.deepEqual(await pillState('chat'), { visible: true, expanded: 'false', controls: null });
+    assert.deepEqual(await pillState('chat'), { visible: false, expanded: null, controls: null });
     await ev(`window.__impWorkbench.dispatcher.dispatch('workbench.navigate', { view: 'chat', thread: ${JSON.stringify(rootMsgId)} })`);
     await waitFor(`new URLSearchParams(location.search).get('thread') === ${JSON.stringify(rootMsgId)}`, 'mobile thread opened');
     await ev(`window.__impWorkbench.dispatcher.dispatch('workbench.navigate', { view: 'chat', thread: '' })`);
-    await waitFor(`!new URLSearchParams(location.search).get('thread') && new URLSearchParams(location.search).get('filter') === 'unread' && Boolean(document.querySelector('${activeEdit('chat')}'))`, 'returned from mobile thread');
+    await waitFor(`!new URLSearchParams(location.search).get('thread') && new URLSearchParams(location.search).get('filter') === 'unread' && Boolean(document.querySelector('${mergedBadgeSel('unread')}'))`, 'returned from mobile thread with merged 0-count unread badge');
     await assertNoDockedFilterBox('chat-thread-return');
+    assert.equal((await mergedBadgeState('unread')).text, '0', '0-count pressed unread badge stays merged');
     await ev(`window.__impWorkbench.dispatcher.dispatch('workbench.navigate', { view: 'chat', filter: 'unread', q: 'Zephyr' })`);
-    await waitFor(`document.querySelector('#pane-chat imp-filter-box')?.value === 'Zephyr'`, 'combined filter+q synced');
+    await waitFor(`document.querySelector('#pane-chat imp-filter-box')?.value === 'Zephyr' && Boolean(document.querySelector('${activeEdit('chat')}'))`, 'combined filter+q synced & unmerged');
     await assertNoDockedFilterBox('chat-combined-filter-q');
+    assert.equal((await mergedBadgeState('unread')).merged, false, 'combined filter+q unmerges unread badge');
     await clickSel(activeEdit('chat'));
     await waitFor(`document.querySelector('${PS} [data-part="page-filter-query"] .imp-wb-page-search-query-label')?.textContent === 'Zephyr'`, 'chat query chip visible');
+    assert.deepEqual(await pillState('chat'), { visible: true, expanded: 'true', controls: 'workbench-omnibox' });
+    await pressKey('Escape', 'Escape', 27);
+    await waitFor(`!document.querySelector('${PS}') && document.activeElement === document.querySelector('${activeEdit('chat')}')`, 'Escape closes chat search & restores pill focus');
+    await clickSel(activeEdit('chat'));
+    await waitFor(`document.querySelector('${PS} [data-part="page-filter-query"] .imp-wb-page-search-query-label')?.textContent === 'Zephyr'`, 'chat query chip reopened');
     await clickChip(`${PS} [data-action="clear-page-query"]`);
-    await waitFor(`!new URLSearchParams(location.search).get('q') && new URLSearchParams(location.search).get('filter') === 'unread' && !document.querySelector('${PS} [data-part="page-filter-query"]')`, 'query chip clears q while preserving filter=unread');
+    await waitFor(`!new URLSearchParams(location.search).get('q') && new URLSearchParams(location.search).get('filter') === 'unread' && !document.querySelector('${PS} [data-part="page-filter-query"]') && Boolean(document.querySelector('${mergedBadgeSel('unread')}'))`, 'query chip clears q, preserves & re-merges filter=unread');
     await assertNoDockedFilterBox('chat-after-query-chip-clear', true);
     await pressKey('Escape', 'Escape', 27);
     await waitFor(`!document.querySelector('${PS}')`, 'chat overlay closed');
     // Filtered empty-state Clear button stays functional after reading the lone unread thread.
     await waitFor(`Boolean(document.querySelector('#pane-chat imp-state-card:not([hidden]) imp-button:not([hidden])'))`, 'chat filtered empty-state Clear visible');
     await clickSel('#pane-chat imp-state-card:not([hidden]) imp-button:not([hidden])');
-    await waitFor(`!new URLSearchParams(location.search).get('filter') && !document.querySelector('${activePill('chat')}')`, 'empty-state Clear resets filter & pill');
+    await waitFor(`!new URLSearchParams(location.search).get('filter') && !document.querySelector('${activePill('chat')}') && !document.querySelector('${mergedBadgeSel('unread')}')`, 'empty-state Clear resets filter & merged badge');
     await assertNoDockedFilterBox('chat-after-empty-clear');
 
     assert.deepEqual(errors, [], `unexpected browser/HTTP errors: ${errors.join('; ')}`);
@@ -1596,6 +1619,294 @@ describe('page-scoped search omnibox CDP (task-200)', { skip: SKIP }, () => {
         }
       }
     }
+
+    assert.deepEqual(errors, [], `unexpected browser/HTTP errors: ${errors.join('; ')}`);
+  });
+
+  it('mounts slim active-filter pills inline in #pane-topbar and merges pressed header badges (task-fw-3d944bc5523d3a17)', async () => {
+    errors.length = 0;
+    // Seed after task-217 (+90s) and task-222 (+100s) timestamps so mark-read stays strictly earlier.
+    const now = Date.now() + 200_000;
+    await postJson('/api/commit', {
+      ops: [
+        {
+          PutNode: {
+            id: 'msg-af-root',
+            tags: ['message', 'channel:main'],
+            body: { author: 'human:tester', text: 'FilterChipAnchor root message', channel: 'main', created_at: now },
+          },
+        },
+        {
+          PutNode: {
+            id: 'msg-af-unread',
+            tags: ['message', 'channel:main'],
+            body: { author: 'human:tester', text: 'FilterChipAnchor unread message', channel: 'main', created_at: now + 100 },
+          },
+        },
+      ],
+    });
+
+    const measurePill = (scope: string) => ev<{
+      inTopbar: boolean; inBottombar: boolean; beforeRight: boolean; afterTitle: boolean;
+      topH: number; bbH: number; topOv: number; docOv: number;
+      pillH: number; pillW: number; labelDisplay: string; count: string | null; countAfter: string;
+      edit: { l: number; r: number; t: number; b: number; w: number; h: number };
+      clear: { l: number; r: number; t: number; b: number; w: number; h: number };
+      strip: { l: number; r: number; w: number };
+      right: { l: number; r: number };
+      editHit: boolean; clearHit: boolean; rtl: boolean;
+    }>(`
+      const tb = document.querySelector('#pane-topbar .imp-wb-topbar');
+      const bb = document.querySelector('#pane-bottombar');
+      const title = tb.querySelector('[data-part="context-title"]');
+      const right = tb.querySelector('.imp-wb-topbar-right');
+      const strip = document.querySelector('[data-part="active-filters"]:not([hidden])');
+      const pill = strip.querySelector('[data-part="active-filter"][data-scope-id=${JSON.stringify(scope)}]');
+      const edit = pill.querySelector('.imp-wb-active-filter-edit');
+      const clear = pill.querySelector('.imp-wb-active-filter-clear');
+      const lbl = pill.querySelector('.imp-wb-active-filter-label');
+      const bcs = getComputedStyle(pill, '::before');
+      const rc = (el) => { const r = el.getBoundingClientRect(); return { l: r.left, r: r.right, t: r.top, b: r.bottom, w: r.width, h: r.height }; };
+      const er = rc(edit), cr = rc(clear), sr = rc(strip), rr = rc(right);
+      const kids = [...tb.children];
+      return {
+        inTopbar: tb.contains(strip),
+        inBottombar: Boolean(bb?.querySelector('[data-part="active-filters"]')),
+        beforeRight: kids.indexOf(strip) >= 0 && kids.indexOf(strip) < kids.indexOf(right),
+        afterTitle: kids.indexOf(strip) > kids.indexOf(title),
+        topH: tb.getBoundingClientRect().height,
+        bbH: bb.getBoundingClientRect().height,
+        topOv: tb.scrollWidth - tb.clientWidth,
+        docOv: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+        pillH: parseFloat(bcs.height) || 0,
+        pillW: parseFloat(bcs.width) || 0,
+        labelDisplay: getComputedStyle(lbl).display,
+        count: edit.getAttribute('data-count'),
+        countAfter: getComputedStyle(edit, '::after').content,
+        edit: er, clear: cr,
+        strip: { l: sr.l, r: sr.r, w: sr.w },
+        right: { l: rr.l, r: rr.r },
+        editHit: Boolean(edit.contains(document.elementFromPoint(er.l + er.w / 2, er.t + er.h / 2))),
+        clearHit: Boolean(clear.contains(document.elementFromPoint(cr.l + cr.w / 2, cr.t + cr.h / 2))),
+        rtl: getComputedStyle(tb).direction === 'rtl',
+      };
+    `);
+    const assertPillGeo = async (tag: string, scope: string, mobile: boolean, baseBbH?: number) => {
+      const g = await measurePill(scope);
+      assert.equal(g.inTopbar && !g.inBottombar && g.afterTitle && g.beforeRight, true, `${tag}: placement ${JSON.stringify(g)}`);
+      assert.ok(g.topOv <= 0 && g.docOv <= 0 && g.topH <= 52.5, `${tag}: overflow/topH ${JSON.stringify(g)}`);
+      assert.ok(g.pillH >= 22 && g.pillH <= 30, `${tag}: slim painted pill height ${g.pillH}px`);
+      assert.ok(g.edit.l >= g.strip.l - 0.5 && g.edit.r <= g.strip.r + 0.5, `${tag}: edit clipped ${JSON.stringify(g)}`);
+      assert.ok(g.clear.l >= g.strip.l - 0.5 && g.clear.r <= g.strip.r + 0.5, `${tag}: clear clipped ${JSON.stringify(g)}`);
+      const noOverlap = g.rtl ? g.clear.r <= g.edit.l + 0.5 : g.edit.r <= g.clear.l + 0.5;
+      assert.equal(noOverlap, true, `${tag}: edit/clear overlap ${JSON.stringify(g)}`);
+      assert.equal(g.editHit && g.clearHit, true, `${tag}: hit-test ${JSON.stringify(g)}`);
+      if (mobile) {
+        assert.ok(g.edit.w >= 44 && g.edit.h >= 44 && g.clear.w >= 44 && g.clear.h >= 44, `${tag}: coarse <44px ${JSON.stringify(g)}`);
+      }
+      if (baseBbH !== undefined) {
+        assert.ok(Math.abs(g.bbH - baseBbH) <= 1, `${tag}: bottombar height jumped ${baseBbH} -> ${g.bbH}`);
+      }
+      return g;
+    };
+
+    // 1. Cold /?filter=unread @ 443x862: merged header badge, zero duplicate pill, zero bottombar row.
+    await setVp(443, 862, 2, true);
+    await cdp.send('Page.navigate', { url: `${baseUrl}/` });
+    await waitFor(`Boolean(window.__impWorkbench && document.querySelector('#pane-chat imp-filter-box') && document.querySelector('#pane-chat article[data-message-id="msg-af-unread"]'))`, 'chat ready');
+    await waitFor(`await new Promise((r) => {
+      const k = Object.keys(localStorage).find((x) => x.endsWith(':dbs'));
+      if (!k) return r(false);
+      const req = indexedDB.open(JSON.parse(localStorage.getItem(k))[0]);
+      req.onerror = () => r(false);
+      req.onsuccess = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains('local')) return r(false);
+        const g = db.transaction('local', 'readonly').objectStore('local').get('widget:swarm.feed:swarm.thread.read');
+        g.onsuccess = () => r(Boolean(g.result));
+        g.onerror = () => r(false);
+      };
+    })`, 'thread read cursor seeded');
+    const base443 = await ev<{ topH: number; bbH: number }>(`return {
+      topH: document.querySelector('#pane-topbar .imp-wb-topbar').getBoundingClientRect().height,
+      bbH: document.querySelector('#pane-bottombar').getBoundingClientRect().height,
+    };`);
+    const tUnread = now + 10_000;
+    await postJson('/api/commit', {
+      ops: [
+        {
+          PutNode: {
+            id: 'msg-af-reply',
+            tags: ['message', 'channel:main'],
+            body: { author: 'agent:alpha-sentinel', text: 'FilterChipAnchor unread reply', reply_to: 'msg-af-unread', thread_id: 'msg-af-unread', channel: 'main', created_at: tUnread + 10 },
+          },
+        },
+        { PutEdge: { src: 'msg-af-reply', kind: 'replies_to', dst: 'node:msg-af-unread' } },
+      ],
+    });
+    const { identifier: flashId } = await cdp.send('Page.addScriptToEvaluateOnNewDocument', {
+      source: `window.__afSawDup = false; new MutationObserver(() => {
+        if (document.querySelector('[data-filter-key="unread"][aria-pressed="true"]:not([hidden])')
+          && document.querySelector('[data-part="active-filters"]:not([hidden]) [data-scope-id="chat"]')) {
+          window.__afSawDup = true;
+        }
+      }).observe(document, { childList: true, subtree: true, attributes: true });`,
+    }) as { identifier: string };
+    await cdp.send('Page.navigate', { url: `${baseUrl}/?filter=unread` });
+    await waitFor(`Number(document.querySelector('#pane-topbar [data-filter-key="unread"][data-filter-merged="true"]:not([hidden])')?.textContent || '0') >= 1 && Boolean(document.querySelector('#pane-chat article[data-message-id="msg-af-unread"]'))`, 'cold unread merged & hydrated');
+    await ev('await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));');
+    await cdp.send('Page.removeScriptToEvaluateOnNewDocument', { identifier: flashId });
+    const coldUnread = await ev<{ dup: boolean; sawDup: boolean; topH: number; bbH: number; cue: string; inBb: boolean }>(`
+      const p = document.querySelector('#pane-topbar [data-filter-key="unread"] imp-badge');
+      return {
+        dup: Boolean(document.querySelector('[data-part="active-filters"]:not([hidden])')),
+        sawDup: Boolean(window.__afSawDup),
+        topH: document.querySelector('#pane-topbar .imp-wb-topbar').getBoundingClientRect().height,
+        bbH: document.querySelector('#pane-bottombar').getBoundingClientRect().height,
+        cue: p ? getComputedStyle(p, '::after').content : 'none',
+        inBb: Boolean(document.querySelector('#pane-bottombar [data-part="active-filters"]')),
+      };
+    `);
+    assert.equal(coldUnread.dup, false);
+    assert.equal(coldUnread.sawDup, false, 'no duplicate pill flash while unread badge is pressed');
+    assert.equal(coldUnread.inBb, false);
+    assert.equal(coldUnread.cue, '"\u00d7"');
+    assert.ok(Math.abs(coldUnread.topH - base443.topH) <= 1 && Math.abs(coldUnread.bbH - base443.bbH) <= 1, `0px chrome jump: ${JSON.stringify({ base443, coldUnread })}`);
+    await shot('af_chat_unread_merged_443x862_dark.png');
+
+    // 2. Desktop split /?filter=unread&thread=msg-af-root hides channel badge -> restores slim topbar pill.
+    await setVp(1440, 900, 1, false);
+    await ev(`window.__impWorkbench.dispatcher.dispatch('workbench.navigate', { view: 'chat', filter: 'unread', thread: 'msg-af-root' })`);
+    await waitFor(`Boolean(document.querySelector('#pane-chat-detail .swarm-thread[data-open="true"]') && document.querySelector('${activePill('chat')}'))`, 'split thread restores chat unread pill');
+    assert.equal(await ev<boolean>(`!document.querySelector('#pane-topbar [data-filter-merged="true"]')`), true);
+    await assertPillGeo('split-thread-1440', 'chat', false);
+    await shot('af_chat_split_unread_1440x900_dark.png');
+    await ev(`window.__impWorkbench.dispatcher.dispatch('workbench.navigate', { view: 'chat', thread: '', filter: 'working', q: '' })`);
+    await waitFor(`Boolean(document.querySelector('${activePill('chat')}')) && document.querySelector('${activePill('chat')} .imp-wb-active-filter-label')?.textContent === 'Working'`, 'working pill on 1440');
+    const w1440 = await assertPillGeo('chat-working-1440', 'chat', false);
+    const resFiltered = await ev<number>(`parseFloat(getComputedStyle(document.getElementById('views')).getPropertyValue('--imp-reserve-bottom')) || 0`);
+    await ev(`const h = document.documentElement; window.__afPrevTh = [h.dataset.theme, h.dataset.scheme, h.style.colorScheme]; h.dataset.theme = 'default'; h.dataset.scheme = 'light'; h.style.colorScheme = 'light'; await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));`);
+    await shot('af_chat_working_1440x900_light.png');
+    await ev(`const h = document.documentElement; const [t, s, c] = window.__afPrevTh; h.dataset.theme = t; h.dataset.scheme = s; h.style.colorScheme = c;`);
+    await clickSel(activeClear('chat'));
+    await waitFor(`!document.querySelector('${activePill('chat')}')`, '1440 working pill cleared');
+    await ev('await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));');
+    const clear1440 = await ev<{ reserve: number; topH: number; aboveInViews: boolean }>(`
+      const bb = document.getElementById('pane-bottombar').getBoundingClientRect();
+      const views = document.getElementById('views');
+      return {
+        reserve: parseFloat(getComputedStyle(views).getPropertyValue('--imp-reserve-bottom')) || 0,
+        topH: document.querySelector('#pane-topbar .imp-wb-topbar').getBoundingClientRect().height,
+        aboveInViews: Boolean(views.contains(document.elementFromPoint(bb.left + bb.width / 2, bb.top - 8))),
+      };
+    `);
+    assert.ok(Math.abs(resFiltered - clear1440.reserve) <= 2 && Math.abs(w1440.topH - clear1440.topH) <= 1 && clear1440.aboveInViews, `1440 flat reserve/topH: ${JSON.stringify({ resFiltered, topH: w1440.topH, clear1440 })}`);
+    await ev(`window.__impWorkbench.dispatcher.dispatch('workbench.navigate', { view: 'chat', filter: 'working', q: '' })`);
+    await waitFor(`Boolean(document.querySelector('${activePill('chat')}'))`, 'working pill restored');
+
+    // 3. Mobile 443x862 & 375x812: working pill, combined unread+q (dark/light/RTL), 3 badges + q, Tasks tabs, mobile thread depth=3.
+    await setVp(443, 862, 2, true);
+    await assertPillGeo('chat-working-443', 'chat', true, base443.bbH);
+    await shot('af_chat_working_443x862_dark.png');
+
+    await ev(`window.__impWorkbench.dispatcher.dispatch('workbench.navigate', { view: 'chat', filter: 'unread', q: 'ZephyrLongQueryFilter' })`);
+    await waitFor(`document.querySelector('${activeEdit('chat')}')?.getAttribute('data-count') === '2'`, 'combined unread+q count=2');
+    await assertPillGeo('chat-unread-q-443', 'chat', true, base443.bbH);
+    await shot('af_chat_unread_q_443x862_dark.png');
+
+    // Symmetric open/close (1st tap icon opens, 2nd tap closes, 3rd reopens, Escape restores focus, 2nd Escape clears w/o autofocus).
+    await clickSel(`${activeEdit('chat')} imp-icon`);
+    await waitFor(`document.querySelector('${activeEdit('chat')}')?.getAttribute('aria-expanded') === 'true' && Boolean(document.querySelector('${PS} [data-part="popup"][data-state="open"]'))`, '1st tap opens ?');
+    const chipH = await ev<number>(`parseFloat(getComputedStyle(document.querySelector('${PS} .imp-wb-page-search-chip'), '::before').height) || 0`);
+    assert.ok(chipH >= 22 && chipH <= 30, `page-search chip ::before decoupled from 44px (${chipH}px)`);
+    await clickSel(`${activeEdit('chat')} imp-icon`);
+    await waitFor(`!document.querySelector('${PS}') && document.querySelector('${activeEdit('chat')}')?.getAttribute('aria-expanded') === 'false'`, '2nd tap closes ?');
+    await clickSel(activeEdit('chat'));
+    await waitFor(`document.querySelector('${activeEdit('chat')}')?.getAttribute('aria-expanded') === 'true'`, '3rd tap reopens ?');
+    await pressKey('Escape', 'Escape', 27);
+    await waitFor(`!document.querySelector('${PS}') && document.activeElement === document.querySelector('${activeEdit('chat')}')`, 'Escape closes & restores focus');
+    await pressKey('Escape', 'Escape', 27);
+    await waitFor(`!document.querySelector('${activePill('chat')}') && !new URLSearchParams(location.search).get('q') && !new URLSearchParams(location.search).get('filter')`, '2nd Escape clears filter');
+    assert.equal(await ev<boolean>(`document.activeElement !== document.querySelector('${OMNI} [data-part="input"]')`), true, 'no mobile omnibox autofocus on Escape clear');
+
+    // Keyboard Enter/Space on edit & clear + forced-colors + density/text-scale + 3 pressed badges + q @ 375x812.
+    await ev(`window.__impWorkbench.dispatcher.dispatch('workbench.navigate', { view: 'chat', filter: 'unread,mentions,waiting', q: 'Zephyr' })`);
+    await waitFor(`document.querySelector('${activeEdit('chat')}')?.getAttribute('data-count') === '4'`, '3 badges + q count=4');
+    await setVp(375, 812, 2, true);
+    const crowded375 = await assertPillGeo('chat-3badges-q-375', 'chat', true);
+    assert.equal(crowded375.labelDisplay, 'none', 'tight 375px collapses label');
+    assert.equal(crowded375.countAfter, '"4"', 'tight 375px shows [filter 4 x] count');
+    const clippedBadges = await ev<number>(`
+      const tr = document.querySelector('#pane-topbar [data-part="context-title"]').getBoundingClientRect();
+      return [...document.querySelectorAll('#pane-topbar .imp-wb-breadcrumb-badge-btn:not([hidden])')]
+        .filter((b) => { const r = b.getBoundingClientRect(); return r.width > 0 && (r.left < tr.left - 0.5 || r.right > tr.right + 0.5); }).length;
+    `);
+    assert.equal(clippedBadges, 0, 'no half-clipped breadcrumb badge beside tight 375px filter pill');
+    await shot('af_chat_3badges_q_375x812_dark.png');
+
+    await ev(`document.documentElement.dir = 'rtl'; await new Promise((r) => requestAnimationFrame(r));`);
+    await assertPillGeo('chat-3badges-q-375-rtl', 'chat', true);
+    await shot('af_chat_3badges_q_375x812_rtl.png');
+    await ev(`document.documentElement.dir = 'ltr';`);
+
+    await cdp.send('Emulation.setEmulatedMedia', { features: [{ name: 'forced-colors', value: 'active' }] });
+    const fc = await ev<{ bg: string; fg: string }>(`
+      const p = document.querySelector('${activePill('chat')}');
+      return { bg: getComputedStyle(p, '::before').backgroundColor, fg: getComputedStyle(p.querySelector('.imp-wb-active-filter-edit')).color };
+    `);
+    assert.notEqual(fc.bg, fc.fg, 'forced-colors pill contrasts');
+    await cdp.send('Emulation.setEmulatedMedia', { features: [] });
+
+    await ev(`document.documentElement.style.setProperty('--imp-density', '1.15'); document.documentElement.style.setProperty('--imp-text-scale', '1.15'); await new Promise((r) => requestAnimationFrame(r));`);
+    const scaledH = await ev<number>(`parseFloat(getComputedStyle(document.querySelector('${activePill('chat')}'), '::before').height) || 0`);
+    assert.ok(scaledH > crowded375.pillH, `pill scales with density/text-scale (${crowded375.pillH} -> ${scaledH})`);
+    await ev(`document.documentElement.style.removeProperty('--imp-density'); document.documentElement.style.removeProperty('--imp-text-scale');`);
+
+    await ev(`document.querySelector('${activeEdit('chat')}').focus()`);
+    await pressKey(' ', 'Space', 32, ' ');
+    await waitFor(`document.querySelector('${activeEdit('chat')}')?.getAttribute('aria-expanded') === 'true'`, 'Space on edit opens ?');
+    await pressKey('Escape', 'Escape', 27);
+    await waitFor(`!document.querySelector('${PS}') && document.activeElement === document.querySelector('${activeEdit('chat')}')`, 'Escape closes after Space open');
+    await ev(`document.querySelector('${activeClear('chat')}').focus()`);
+    await pressKey('Enter', 'Enter', 13, '\r');
+    await waitFor(`!document.querySelector('${activePill('chat')}') && !document.querySelector('${PS}') && !new URLSearchParams(location.search).get('q')`, 'Enter on clear dismisses without opening ?');
+    assert.equal(await ev<boolean>(`document.activeElement !== document.querySelector('${OMNI} [data-part="input"]')`), true, 'no mobile autofocus on Enter clear');
+
+    // Tasks with tabs @ 443x862 & 375x812 (active tab scrollable + fade, after tabs, before right).
+    for (const [w, h] of [[443, 862], [375, 812]] as const) {
+      await setVp(w, h, 2, true);
+      await ev(`window.__impWorkbench.navigateView('tasks', { tab: 'global', status: 'in_progress', q: 'alpha' })`);
+      await waitFor(`Boolean(document.querySelector('#pane-topbar [data-part="view-tabs"]') && document.querySelector('${activePill('tasks')}'))`, `tasks tabs + pill ${w}`);
+      await ev('await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));');
+      const tg = await assertPillGeo(`tasks-tabs-${w}`, 'tasks', true);
+      const tabOrder = await ev<{ afterTabs: boolean; tabsW: number; hasFade: boolean }>(`
+        const tb = document.querySelector('#pane-topbar .imp-wb-topbar');
+        const tabs = tb.querySelector('[data-part="view-tabs"]');
+        const strip = tb.querySelector('[data-part="active-filters"]');
+        const kids = [...tb.children];
+        return {
+          afterTabs: kids.indexOf(strip) > kids.indexOf(tabs),
+          tabsW: tabs.getBoundingClientRect().width,
+          hasFade: tabs.scrollWidth <= tabs.clientWidth + 1 || tabs.hasAttribute('data-fade-start') || tabs.hasAttribute('data-fade-end'),
+        };
+      `);
+      assert.equal(tabOrder.afterTabs && tabOrder.hasFade, true, `tasks ${w} tab order/fade: ${JSON.stringify(tabOrder)}`);
+      assert.ok(tabOrder.tabsW >= 40, `tasks ${w} tabs remain visible (${tabOrder.tabsW}px, strip=${tg.strip.w}px)`);
+      await shot(`af_tasks_tabs_${w}x${h}_dark.png`);
+    }
+    await clickSel(activeClear('tasks'));
+    await waitFor(`!document.querySelector('${activePill('tasks')}') && !document.querySelector('${PS}')`, 'tasks 1-tap clear');
+
+    // Mobile thread depth=3 @ 375x812 with active thread filter.
+    await setVp(375, 812, 2, true);
+    await ev(`window.__impWorkbench.navigateView('chat', { thread: 'msg-af-root', q: '', filter: '' })`);
+    await waitFor(`Boolean(document.querySelector('#pane-chat-detail .swarm-thread[data-open="true"]'))`, 'mobile thread open');
+    await ev(`const { findPageSearch } = await import('@imp/components/omnibox_search.js'); findPageSearch(document.querySelector('#pane-chat-detail')).applyFilter('unread');`);
+    await waitFor(`Boolean(document.querySelector('${activePill('thread')}'))`, 'mobile thread pill');
+    await assertPillGeo('thread-375', 'thread', true);
+    await shot('af_thread_375x812_dark.png');
+    await clickSel(activeClear('thread'));
+    await waitFor(`!document.querySelector('${activePill('thread')}')`, 'mobile thread pill cleared');
 
     assert.deepEqual(errors, [], `unexpected browser/HTTP errors: ${errors.join('; ')}`);
   });

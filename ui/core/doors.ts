@@ -1,4 +1,4 @@
-// Headless action doors, write-once ConfirmGate seal, strict taint clamp & undo (ui/SPEC.md §3.5).
+// Headless action doors, write-once ConfirmGate seal, strict taint clamp & undo (ui/SPEC.md).
 
 import { type ReadonlySignal, computed } from './reactive';
 

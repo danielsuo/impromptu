@@ -3,27 +3,38 @@
 //! auto-clearing `INBOX_KIND_SETUP_REQUIRED` Store `Inbox` cards, and shared write-only setup/secret
 //! API handlers.
 
+mod auth;
 mod onboarding;
 mod verify;
+pub use auth::{
+    api_cancel_setup_auth, api_get_setup_auth_status, api_setup_auth_action, AuthCompleteHook,
+    HttpSetupAuthBody, HttpSetupAuthCancelBody, HttpSetupAuthCancelQuery, SetupAuthAction,
+    SetupAuthChallenge, SetupAuthExecOptions, SetupAuthExecRequest, SetupAuthManager,
+    SetupAuthResponse, SetupAuthSessionState, SetupAuthSessionView, DEFAULT_AUTH_SESSION_TTL,
+};
 pub use onboarding::{
     audit_provider_onboarding, check_secret_format_hint, evaluate_onboarding_freshness,
-    is_harness_provider, is_harness_provider_contracts, manifest_default_enabled,
-    parse_iso_date_ymd, validate_setup_onboarding, AutoDetectedAuthSource, OnboardingFreshness,
-    OnboardingFreshnessStatus, SetupAutoDetect, SetupOnboardingReport, SetupStepStatus,
-    SetupStepView, MAX_PROBE_EXTRA_HEADERS, ONBOARDING_FRESHNESS_MAX_AGE_DAYS,
-    ONBOARDING_FUTURE_SKEW_DAYS, PROVIDER_CONTRACTS,
+    is_harness_provider, is_harness_provider_contracts, is_headless_host_env,
+    manifest_default_enabled, parse_iso_date_ymd, resolve_credential_mode,
+    validate_setup_onboarding, ApiAccessStatus, AutoDetectedAuthSource, CliAccessStatus,
+    CredentialMode, EffectiveAccess, OnboardingFreshness, OnboardingFreshnessStatus,
+    SetupAutoDetect, SetupOnboardingReport, SetupStepStatus, SetupStepView,
+    MAX_PROBE_EXTRA_HEADERS, ONBOARDING_FRESHNESS_MAX_AGE_DAYS, ONBOARDING_FUTURE_SKEW_DAYS,
+    PROVIDER_CONTRACTS,
 };
 pub use verify::{
     api_verify_plugin_setup, append_builtin_setup_entries, execute_setup_verify,
     insert_registered_builtin_setup_specs, is_blocked_probe_host, is_blocked_probe_ip,
     load_merged_config_root, parse_and_validate_probe_url, reconcile_setup_entries_with_overlay,
     HttpSetupVerifyBody, ReqwestVerifyTransport, SetupVerifyCheck, SetupVerifyOptions,
-    SetupVerifyRequest, SetupVerifyResponse, SetupVerifyStatus, SystemDnsResolver,
-    VerifyDnsResolver, VerifyHttpError, VerifyHttpRequest, VerifyHttpTransport, VerifyRpcFn,
-    DEFAULT_VERIFY_CONNECT_TIMEOUT, DEFAULT_VERIFY_TIMEOUT, MAX_VERIFY_TIMEOUT,
+    SetupVerifyRequest, SetupVerifyResponse, SetupVerifyStatus, SetupVerifyTarget,
+    SetupVerifyTrack, SystemDnsResolver, VerifyDnsResolver, VerifyHttpError, VerifyHttpRequest,
+    VerifyHttpTransport, VerifyRpcFn, DEFAULT_VERIFY_CONNECT_TIMEOUT, DEFAULT_VERIFY_TIMEOUT,
+    MAX_VERIFY_TIMEOUT,
 };
 use onboarding::{
-    annotate_secret_auth_flags, auth_alt_keys_satisfied, build_onboarding_report, OnboardingInputs,
+    annotate_secret_auth_flags, auth_alt_keys_satisfied, build_dual_track_projection,
+    build_onboarding_report, OnboardingInputs,
 };
 
 use crate::inbox::{
@@ -36,6 +47,7 @@ use crate::secrets::{
     SetSecretOptions,
 };
 use impromptu_core::child::{run_command_pgid, scrub_std_child_env, CommandRunOutcome};
+use impromptu_core::plugin::validate::is_shell_wrapper_cmd;
 use impromptu_core::plugin::{
     validate_plugin_name, ManifestSetup, PluginSpec, SetupAuthDecl, SetupAuthProbeFormat,
     SetupBinaryDecl, SetupOsRecipes, SetupRecipe,
@@ -215,6 +227,18 @@ pub struct PluginSetupReport {
     pub auth: Option<AuthSetupStatus>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub secrets: Vec<PluginSecretStatus>,
+    #[serde(default)]
+    pub cli_access: CliAccessStatus,
+    #[serde(default)]
+    pub api_access: ApiAccessStatus,
+    #[serde(default)]
+    pub both_configured: bool,
+    #[serde(default)]
+    pub credential_mode: CredentialMode,
+    #[serde(default)]
+    pub effective_access: EffectiveAccess,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub precedence_note: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub onboarding: Option<SetupOnboardingReport>,
     pub checked_at_ms: i64,
@@ -357,6 +381,15 @@ impl SetupProbe for HostSetupProbe {
         let Some((prog, args)) = decl.probe_cmd.split_first() else {
             return AuthProbeOutcome::Unauthenticated { detail: None };
         };
+        if !is_valid_binary_override(prog)
+            || args.iter().any(|a| a.bytes().any(|b| b < 0x20 || b == 0x7f))
+            || is_shell_wrapper_cmd(&decl.probe_cmd)
+        {
+            return AuthProbeOutcome::Error(format!(
+                "configured auth probe command for '{}' is invalid or uses a shell wrapper",
+                redact_secrets(plugin)
+            ));
+        }
         let prog_path = Path::new(prog);
         let exe = if prog_path.components().count() > 1 {
             if !is_executable_file(prog_path) {
@@ -395,6 +428,66 @@ impl SetupProbe for HostSetupProbe {
             }
         }
     }
+}
+
+/// Evaluates a JSON reply from `[setup.auth] probe_rpc` (e.g. `agent_runtime/auth_status`) for the
+/// CLI-login track into an [`AuthProbeOutcome`], redacting any optional `detail` string.
+pub fn evaluate_rpc_auth_probe_value(
+    val: &Value,
+    ok_json_path: Option<&str>,
+) -> AuthProbeOutcome {
+    evaluate_rpc_probe_value(val, ok_json_path, true)
+}
+
+/// Shared RPC JSON probe evaluator for both CLI-track (`cli_track = true`) and API-track
+/// (`cli_track = false`) checks. On the CLI track, when `ok_json_path` is omitted or
+/// `"authenticated"` and the runtime emits a boolean `cli_authenticated` field (e.g. `acp`,
+/// `claude`, `codex`), `cli_authenticated` is authoritative so an API-key-only runtime never
+/// falsely reports an active CLI login (while preserving `mode == "enterprise"` readiness).
+pub(super) fn evaluate_rpc_probe_value(
+    val: &Value,
+    ok_json_path: Option<&str>,
+    cli_track: bool,
+) -> AuthProbeOutcome {
+    let detail = val
+        .get("detail")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(redact_secrets);
+    let norm_path = ok_json_path.map(str::trim).filter(|s| !s.is_empty());
+    if cli_track && matches!(norm_path, None | Some("authenticated")) {
+        if let Some(cli_ok) = val.get("cli_authenticated").and_then(Value::as_bool) {
+            let enterprise_ok = val.get("mode").and_then(Value::as_str) == Some("enterprise")
+                && val.get("authenticated").and_then(Value::as_bool) == Some(true);
+            return if cli_ok || enterprise_ok {
+                AuthProbeOutcome::Authenticated { detail }
+            } else {
+                AuthProbeOutcome::Unauthenticated {
+                    detail: detail.or_else(|| Some("CLI login is not authenticated".into())),
+                }
+            };
+        }
+    }
+    if let Some(path) = norm_path {
+        return if json_path_is_truthy(val, path) {
+            AuthProbeOutcome::Authenticated { detail }
+        } else {
+            AuthProbeOutcome::Unauthenticated {
+                detail: detail.or_else(|| Some(format!("auth probe field '{path}' is not truthy"))),
+            }
+        };
+    }
+    for field in ["authenticated", "ok", "valid", "loggedIn"] {
+        if let Some(flag) = val.get(field).and_then(Value::as_bool) {
+            return if flag {
+                AuthProbeOutcome::Authenticated { detail }
+            } else {
+                AuthProbeOutcome::Unauthenticated { detail }
+            };
+        }
+    }
+    AuthProbeOutcome::Error("RPC auth probe returned an unexpected JSON shape".into())
 }
 
 pub(super) fn json_path_is_truthy(val: &Value, path: &str) -> bool {
@@ -644,8 +737,33 @@ pub fn evaluate_plugin_setup(
         rep.badge = PluginSetupState::Error.badge_label().into();
         rep.summary = redact_secrets(&e);
         rep.next_action = Some(format!("Fix [setup] in plugin '{}' manifest", spec.name));
+        rep.cli_access.declared = setup.auth.is_some();
+        rep.api_access.declared = !setup.secrets.is_empty();
         return rep;
     }
+    let credential_mode = match resolve_credential_mode(spec) {
+        Ok(mode) => mode,
+        Err(e) => {
+            let mut rep = ready_report(
+                &spec.name,
+                enabled,
+                default_enabled,
+                harness_provider,
+                true,
+                checked_at_ms,
+            );
+            rep.state = PluginSetupState::Error;
+            rep.badge = PluginSetupState::Error.badge_label().into();
+            rep.summary = redact_secrets(&e);
+            rep.next_action = Some(format!(
+                "Set [plugins.{}].credential_mode to one of: auto, cli_login, api_key, subscription, enterprise",
+                spec.name
+            ));
+            rep.cli_access.declared = setup.auth.is_some();
+            rep.api_access.declared = !setup.secrets.is_empty();
+            return rep;
+        }
+    };
     let meta = |binaries_ready: bool| ReportMeta {
         plugin: &spec.name,
         enabled,
@@ -653,6 +771,8 @@ pub fn evaluate_plugin_setup(
         is_harness_provider: harness_provider,
         setup,
         binaries_ready,
+        credential_mode,
+        headless_or_remote: is_headless_host_env(),
         checked_at_ms,
     };
 
@@ -675,7 +795,7 @@ pub fn evaluate_plugin_setup(
     let binaries: Vec<BinarySetupStatus> = setup
         .requires_binaries
         .iter()
-        .map(|decl| evaluate_binary(&spec.name, &spec.config, decl, os, &receipts, probe))
+        .map(|decl| evaluate_binary(spec, decl, os, &receipts, probe))
         .collect();
     let binary_gate = resolve_binary_gate(&spec.name, setup, &binaries);
     let binaries_ready = binary_gate.is_none();
@@ -697,7 +817,10 @@ pub fn evaluate_plugin_setup(
     };
 
     if let Some((bin_state, summary, next)) = binary_gate {
-        let auth = setup.auth.as_ref().map(|a| unprobed_auth_status(a, &secrets));
+        let auth = setup.auth.as_ref().map(|a| {
+            let resolved = resolve_auth_decl(a, spec, &setup.requires_binaries);
+            unprobed_auth_status(&resolved, &secrets)
+        });
         return build_report(
             meta(false),
             bin_state,
@@ -713,7 +836,7 @@ pub fn evaluate_plugin_setup(
     let mut auth_status: Option<AuthSetupStatus> = None;
     if let Some(ref auth_decl) = setup.auth {
         let alt_keys_satisfied = auth_alt_keys_satisfied(auth_decl, &secrets);
-        let resolved_auth = resolve_auth_probe_decl(auth_decl, &spec.config, &setup.requires_binaries);
+        let resolved_auth = resolve_auth_decl(auth_decl, spec, &setup.requires_binaries);
 
         let (ast, gate_err) = evaluate_auth(&spec.name, &resolved_auth, alt_keys_satisfied, probe);
         if ast.authenticated || ast.satisfied_by_secret {
@@ -792,6 +915,12 @@ fn ready_report(
         binaries: Vec::new(),
         auth: None,
         secrets: Vec::new(),
+        cli_access: CliAccessStatus::default(),
+        api_access: ApiAccessStatus::default(),
+        both_configured: false,
+        credential_mode: CredentialMode::Auto,
+        effective_access: EffectiveAccess::Unconfigured,
+        precedence_note: None,
         onboarding: None,
         checked_at_ms: ts,
     }
@@ -804,6 +933,8 @@ struct ReportMeta<'a> {
     is_harness_provider: bool,
     setup: &'a ManifestSetup,
     binaries_ready: bool,
+    credential_mode: CredentialMode,
+    headless_or_remote: bool,
     checked_at_ms: i64,
 }
 
@@ -817,6 +948,13 @@ fn build_report(
     mut secrets: Vec<PluginSecretStatus>,
 ) -> PluginSetupReport {
     annotate_secret_auth_flags(&mut secrets, auth.as_ref());
+    let dual = build_dual_track_projection(
+        meta.setup,
+        auth.as_ref(),
+        &secrets,
+        meta.credential_mode,
+        meta.headless_or_remote,
+    );
     let onboarding = build_onboarding_report(&OnboardingInputs {
         setup: meta.setup,
         is_harness_provider: meta.is_harness_provider,
@@ -841,8 +979,22 @@ fn build_report(
         binaries,
         auth,
         secrets,
+        cli_access: dual.cli_access,
+        api_access: dual.api_access,
+        both_configured: dual.both_configured,
+        credential_mode: dual.credential_mode,
+        effective_access: dual.effective_access,
+        precedence_note: dual.precedence_note,
         onboarding,
         checked_at_ms: meta.checked_at_ms,
+    }
+}
+
+/// Applies an HTTP/session remote-client hint to a report so remote browsers recommend
+/// `device_login_cmd` even when the host itself has a local desktop display.
+pub fn apply_remote_auth_hint(report: &mut PluginSetupReport, remote_session: bool) {
+    if remote_session && report.cli_access.has_device_login {
+        report.cli_access.device_auth_recommended = true;
     }
 }
 
@@ -869,22 +1021,40 @@ fn rank_recipe_views(recipes: &[SetupRecipe], probe: &dyn SetupProbe) -> Vec<Set
     views
 }
 
+pub(super) fn lookup_config_value<'a>(spec: &'a PluginSpec, key: &str) -> Option<&'a Value> {
+    spec.config
+        .get(key)
+        .or_else(|| spec.group_configs.get(&spec.name).and_then(|g| g.config.get(key)))
+        .or_else(|| spec.group_configs.values().find_map(|g| g.config.get(key)))
+}
+
+fn lookup_config_string<'a>(spec: &'a PluginSpec, key: &str) -> Option<&'a str> {
+    lookup_config_value(spec, key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+pub(super) fn is_valid_binary_override(raw: &str) -> bool {
+    !raw.is_empty()
+        && !raw.starts_with('-')
+        && !raw.bytes().any(|b| b < 0x20 || b == 0x7f)
+        && !is_shell_wrapper_cmd(&[raw.to_string()])
+}
+
 fn evaluate_binary(
-    plugin: &str,
-    plugin_config: &Value,
+    spec: &PluginSpec,
     decl: &SetupBinaryDecl,
     os: &str,
     receipts: &[InstallReceipt],
     probe: &dyn SetupProbe,
 ) -> BinarySetupStatus {
+    let plugin = spec.name.as_str();
     let bin = decl.effective_binary().to_string();
     let override_path = decl
         .config_key
         .as_deref()
-        .and_then(|k| plugin_config.get(k))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+        .and_then(|k| lookup_config_string(spec, k));
     let receipt = receipts
         .iter()
         .find(|r| r.plugin == plugin && r.binary == bin && r.installed_by_imp);
@@ -1253,16 +1423,13 @@ fn unprobed_auth_status(decl: &SetupAuthDecl, secrets: &[PluginSecretStatus]) ->
     }
 }
 
-/// Substitutes a configured `[[setup.requires_binaries]]` `config_key` override path into
-/// `auth.probe_cmd[0]` when it names that binary (e.g. `plugins.claude.binary_path`), leaving
-/// `login_cmd`/`logout_cmd` and un-overridden probes untouched.
-fn resolve_auth_probe_decl<'a>(
-    decl: &'a SetupAuthDecl,
-    plugin_config: &Value,
+fn substitute_binary_override(
+    argv: &mut [String],
+    spec: &PluginSpec,
     requires_binaries: &[SetupBinaryDecl],
-) -> std::borrow::Cow<'a, SetupAuthDecl> {
-    let Some(prog) = decl.probe_cmd.first().map(String::as_str) else {
-        return std::borrow::Cow::Borrowed(decl);
+) {
+    let Some(prog) = argv.first().map(String::as_str) else {
+        return;
     };
     let override_path = requires_binaries.iter().find_map(|bin| {
         if bin.effective_binary() != prog {
@@ -1270,18 +1437,30 @@ fn resolve_auth_probe_decl<'a>(
         }
         bin.config_key
             .as_deref()
-            .and_then(|k| plugin_config.get(k))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .and_then(|k| lookup_config_string(spec, k))
     });
-    match override_path {
-        Some(custom) => {
-            let mut cloned = decl.clone();
-            cloned.probe_cmd[0] = custom.to_string();
-            std::borrow::Cow::Owned(cloned)
-        }
-        None => std::borrow::Cow::Borrowed(decl),
+    if let Some(custom) = override_path.filter(|c| is_valid_binary_override(c)) {
+        argv[0] = custom.to_string();
+    }
+}
+
+/// Substitutes validated `[[setup.requires_binaries]].config_key` override paths consistently
+/// across `probe_cmd`, `login_cmd`, `device_login_cmd`, and `logout_cmd` whenever `argv[0]` names
+/// that binary (e.g. `[plugins.claude].binary_path`).
+pub(super) fn resolve_auth_decl<'a>(
+    decl: &'a SetupAuthDecl,
+    spec: &PluginSpec,
+    requires_binaries: &[SetupBinaryDecl],
+) -> std::borrow::Cow<'a, SetupAuthDecl> {
+    let mut cloned = decl.clone();
+    substitute_binary_override(&mut cloned.probe_cmd, spec, requires_binaries);
+    substitute_binary_override(&mut cloned.login_cmd, spec, requires_binaries);
+    substitute_binary_override(&mut cloned.device_login_cmd, spec, requires_binaries);
+    substitute_binary_override(&mut cloned.logout_cmd, spec, requires_binaries);
+    if cloned == *decl {
+        std::borrow::Cow::Borrowed(decl)
+    } else {
+        std::borrow::Cow::Owned(cloned)
     }
 }
 
@@ -1871,13 +2050,27 @@ pub enum SetupApiError {
     BadRequest(String),
     Forbidden(String),
     NotFound(String),
+    Conflict(String),
+    Unsupported { message: String, guidance: String },
     Internal(String),
 }
 
 impl SetupApiError {
     pub fn message(&self) -> &str {
         match self {
-            Self::BadRequest(m) | Self::Forbidden(m) | Self::NotFound(m) | Self::Internal(m) => m,
+            Self::BadRequest(m)
+            | Self::Forbidden(m)
+            | Self::NotFound(m)
+            | Self::Conflict(m)
+            | Self::Unsupported { message: m, .. }
+            | Self::Internal(m) => m,
+        }
+    }
+
+    pub fn guidance(&self) -> Option<&str> {
+        match self {
+            Self::Unsupported { guidance, .. } => Some(guidance.as_str()),
+            _ => None,
         }
     }
 

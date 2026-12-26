@@ -1,4 +1,4 @@
-// Gallery Lookbook fixture for <imp-field> (ui/SPEC.md §7.3 #16).
+// Gallery Lookbook fixture for <imp-field> (ui/SPEC.md).
 import { type FieldOrientation, type ImpField } from '../../components/field';
 import '../../components/field';
 import '../../components/input';

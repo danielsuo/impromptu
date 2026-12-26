@@ -6219,3 +6219,138 @@ fn watchdog_stall_nudge_targets_active_assignee_never_creator_owner_and_skips_un
     assert_eq!(esc_ids, vec!["t-assigned", "t-dispatched", "t-paged", "t-working"]);
     assert!(r_esc.nudges.iter().all(|n| n.kind == NudgeKind::Escalate && n.target == "agent:lead"));
 }
+
+#[tokio::test]
+async fn peer_runtime_standing_actor_protected_from_watchdog_and_bridge() {
+    use impromptu_swarm::{
+        is_ephemeral_actor, is_peer_runtime_actor, is_protected_standing_actor, is_retired_actor,
+        MANAGED_BY_AGENTS, META_MANUALLY_STOPPED,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let store = impromptu_store::in_memory_store();
+    let marker = tmp.path().join("spawned.marker");
+    let bin = tmp.path().join("fake-imp.sh");
+    write_exec_script(&bin, &format!("#!/bin/sh\necho \"$@\" >> \"{}\"\nsleep 30\n", marker.display()));
+
+    let peer_caller = Caller::agent("peer-lead").unwrap();
+    let t0 = store.now_ms();
+    store
+        .commit_with_delegated_tags(
+            &peer_caller,
+            &[],
+            &[impromptu_store::CommitOp::PutNode {
+                id: Some("agent:peer-lead".into()),
+                tags: vec![
+                    "actor".into(),
+                    "agent".into(),
+                    "standing".into(),
+                    "role:lead".into(),
+                    "runtime:acp".into(),
+                    "spawned_by:lead".into(),
+                ],
+                owner: "agent:peer-lead".into(),
+                body: json!({
+                    "heartbeat_ms": t0,
+                    "spec": {
+                        "keep_alive": true,
+                        "runtime": "acp",
+                        "agent_id": "peer-lead-prof",
+                        "role": "lead",
+                    },
+                    "meta": {
+                        "lifecycle": "standing",
+                        "managed_by": MANAGED_BY_AGENTS,
+                        "last_turn_ms": t0,
+                    },
+                }),
+            }],
+            vec!["role:lead".into()],
+        )
+        .unwrap();
+
+    let actor = actor_get(&store, "peer-lead").unwrap().unwrap();
+    assert!(is_peer_runtime_actor(&actor));
+    assert!(is_protected_standing_actor(&actor));
+    assert!(!is_ephemeral_actor(&actor));
+    assert!(!is_retired_actor(&actor));
+    assert!(!impromptu_swarm::actor_bridge::is_paged_out_wakeable_actor(&actor));
+
+    let sup = TestSup::new(TestSupConfig {
+        store: store.clone(),
+        extra_stores: Vec::new(),
+        self_principal: "lead".into(),
+        is_lead: true,
+        depth: 0,
+        max_depth: MAX_SPAWN_DEPTH as usize,
+        max_children: MAX_CHILDREN_PER_PARENT,
+        state_root: tmp.path().join("state"),
+        default_model: None,
+        child_base_args: Vec::new(),
+        persistent: true,
+        fast_backoff: true,
+        bin_override: Some(bin),
+        store_socket: None,
+    });
+    let sh = sup.reload_handle();
+    let bridge = sup.bridge.clone();
+    let mut ctx = Context::new();
+    sup.register(&mut ctx);
+
+    // Boot reconcile must never proc://-respawn or mark the peer-managed standing actor offline.
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(!marker.exists(), "ActorBridge must not proc://-respawn peer-managed actor");
+    assert!(!sh.is_running("peer-lead"));
+    let after_boot = actor_get(&store, "peer-lead").unwrap().unwrap();
+    assert!(!after_boot.offline);
+
+    // CapacityWatchdog must never page out, retire, or reap it even after hours idle.
+    let mut wd = SwarmCapacityWatchdog::new(CapacityWatchdogConfig {
+        enabled: true,
+        page_out_idle_mins: 1,
+        ..Default::default()
+    });
+    let _ = bridge.run_watchdog_sweep_once(&mut wd, t0).await.unwrap();
+    let rep = bridge
+        .run_watchdog_sweep_once(&mut wd, t0 + 3_600_000)
+        .await
+        .unwrap();
+    assert!(!rep.paged_out.iter().any(|p| p.contains("peer-lead")), "rep={rep:?}");
+    let after_wd = actor_get(&store, "peer-lead").unwrap().unwrap();
+    assert!(!after_wd.offline);
+    assert!(!is_retired_actor(&after_wd));
+    assert!(!impromptu_swarm::actor_bridge::is_paged_out_actor(&after_wd));
+
+    // Direct native spawn is refused; agent.stop/agent.start toggle manually_stopped without spawn.
+    assert!(
+        sh.tool_start(impromptu_swarm::AgentStartArgs {
+            principal: "peer-lead".into(),
+            ..Default::default()
+        })
+        .await
+        .is_err()
+    );
+    let human = Caller::human("owner").unwrap();
+    let stop_ev = store
+        .emit_event(&human, "agent.stop", "supervisor:lead", Some(json!({ "principal": "peer-lead" })))
+        .unwrap();
+    assert!(bridge.handle_control_event(&stop_ev).await.unwrap());
+    assert_eq!(
+        actor_get(&store, "peer-lead").unwrap().unwrap().meta.get(META_MANUALLY_STOPPED),
+        Some(&json!(true))
+    );
+    let start_ev = store
+        .emit_event(&human, "agent.start", "supervisor:lead", Some(json!({ "principal": "peer-lead" })))
+        .unwrap();
+    assert!(bridge.handle_control_event(&start_ev).await.unwrap());
+    assert_ne!(
+        actor_get(&store, "peer-lead").unwrap().unwrap().meta.get(META_MANUALLY_STOPPED),
+        Some(&json!(true))
+    );
+    let del_ev = store
+        .emit_event(&human, "agent.delete", "supervisor:lead", Some(json!({ "principal": "peer-lead" })))
+        .unwrap();
+    assert!(bridge.handle_control_event(&del_ev).await.is_err());
+    assert!(!marker.exists(), "control events must never spawn peer-managed actor");
+    sh.shutdown_all().await;
+}

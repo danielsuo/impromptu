@@ -72,6 +72,9 @@ const HTML = `<!doctype html><html lang="en"><head>
 <link rel="stylesheet" href="/theme/boot.css" />
 <link rel="stylesheet" href="/theme/theme.css" />
 <link rel="stylesheet" href="/components/icon.css" />
+<link rel="stylesheet" href="/components/badge.css" />
+<link rel="stylesheet" href="/components/dialog.css" />
+<link rel="stylesheet" href="/components/confirm_gate.css" />
 <link rel="stylesheet" href="/components/select.css" />
 <link rel="stylesheet" href="/components/toast.css" />
 <link rel="stylesheet" href="/agents/agents.css" />
@@ -137,6 +140,22 @@ describe('agents.runtimes headless Chrome CDP suite', { skip: !CHROME && !REQUIR
   let codexEnabled = false;
   let codexInstalled = false;
   let codexKeyPresent = false;
+  let codexCliAuth = false;
+  let codexMode: 'auto' | 'cli_login' | 'api_key' = 'auto';
+  let codexShareable = false;
+  let codexAuthSession: Record<string, unknown> | null = null;
+  let codexNextAuthMode: 'insecure' | 'device' | 'immediate_ok' | 'wipe' = 'insecure';
+  let codexVerifyMode: 'partial' | 'full' = 'partial';
+  let acpDualFixture = false;
+  let acpSharedKey = false;
+  let settingsBaseHash = 'ag-bh-1';
+  const authPosts: Array<Record<string, unknown>> = [];
+  const authPollUrls: string[] = [];
+  const authCancels: Array<Record<string, unknown>> = [];
+  const verifyPosts: Array<Record<string, unknown>> = [];
+  const settingsPatches: Array<Record<string, unknown>> = [];
+  const secretDeletes: string[] = [];
+  let nextPatchGate: ((body: Record<string, unknown>) => Promise<GateReply | null>) | null = null;
   let wakeActive = true;
   let revertedTo: string | null = null;
   let runtimesGetCount = 0;
@@ -147,20 +166,27 @@ describe('agents.runtimes headless Chrome CDP suite', { skip: !CHROME && !REQUIR
   let nextWakeGate: (() => Promise<GateReply | null>) | null = null;
 
   const baseNow = () => Date.now();
-  const buildCodexSetup = () => ({
+  const buildCodexSetup = () => {
+    const ready = codexKeyPresent || codexCliAuth;
+    const eff = codexMode === 'cli_login'
+      ? (codexCliAuth ? 'cli_login' : 'unconfigured')
+      : codexMode === 'api_key'
+        ? (codexKeyPresent ? 'api_key' : 'unconfigured')
+        : codexKeyPresent ? 'api_key' : codexCliAuth ? 'cli_login' : 'unconfigured';
+    return {
     plugin: 'codex',
     enabled: codexEnabled,
     has_setup: true,
-    state: !codexInstalled ? 'needs_binary' : !codexKeyPresent ? 'needs_secret' : 'ready',
-    badge: !codexInstalled ? 'Needs CLI' : !codexKeyPresent ? 'Needs API Key' : 'Ready',
+    state: !codexInstalled ? 'needs_binary' : !ready ? 'needs_secret' : 'ready',
+    badge: !codexInstalled ? 'Needs CLI' : !ready ? 'Needs API Key' : 'Ready',
     summary: !codexInstalled
       ? 'Codex CLI binary `codex` is not installed yet.'
-      : !codexKeyPresent
+      : !ready
         ? 'Add OPENAI_API_KEY in Secret Vault or sign in via `codex login`.'
         : 'OpenAI Codex CLI and Secret Vault key verified.',
     next_action: !codexInstalled
       ? 'Install `codex` with one click below or keep Codex disabled.'
-      : !codexKeyPresent
+      : !ready
         ? 'Save OPENAI_API_KEY (write-only) to enable API-key turns.'
         : undefined,
     binaries: [
@@ -189,10 +215,35 @@ describe('agents.runtimes headless Chrome CDP suite', { skip: !CHROME && !REQUIR
     ],
     auth: {
       label: 'Codex account',
-      authenticated: false,
+      authenticated: codexCliAuth,
       satisfied_by_secret: codexKeyPresent,
       login_cmd: ['codex', 'login'],
+      device_login_cmd: ['codex', 'login', '--device-auth'],
+      logout_cmd: ['codex', 'logout'],
     },
+    cli_access: {
+      declared: true,
+      authenticated: codexCliAuth,
+      label: 'Codex account',
+      login_cmd: ['codex', 'login'],
+      device_login_cmd: ['codex', 'login', '--device-auth'],
+      logout_cmd: ['codex', 'logout'],
+      has_login: true,
+      has_device_login: true,
+      has_logout: true,
+      device_auth_recommended: true,
+    },
+    api_access: {
+      declared: true,
+      configured: codexKeyPresent,
+      configured_keys: codexKeyPresent ? ['OPENAI_API_KEY'] : [],
+      backends: codexKeyPresent ? ['keychain'] : [],
+      has_stored_key: codexKeyPresent,
+      has_env_key: false,
+    },
+    both_configured: codexCliAuth && codexKeyPresent,
+    credential_mode: codexMode,
+    effective_access: eff,
     secrets: [
       {
         key: 'OPENAI_API_KEY',
@@ -201,11 +252,13 @@ describe('agents.runtimes headless Chrome CDP suite', { skip: !CHROME && !REQUIR
         present: codexKeyPresent,
         backend: codexKeyPresent ? 'keychain' : undefined,
         fingerprint: codexKeyPresent ? '9c4e21b8' : undefined,
+        ...(!codexKeyPresent && codexShareable ? { grant_required: true, shareable_from: 'models' } : {}),
         description: 'Stored in OS keychain / AEAD vault; never returned to the browser.',
       },
     ],
     checked_at_ms: baseNow(),
-  });
+  };
+  };
 
   const buildClaudeSetup = () => ({
     plugin: 'claude',
@@ -245,10 +298,29 @@ describe('agents.runtimes headless Chrome CDP suite', { skip: !CHROME && !REQUIR
     badge: 'Ready',
     summary: 'Universal ACP runtime (agy, gemini, opencode, muse) — opt-in.',
     require_any_binary: true,
-    binaries: [
-      { name: 'Gemini CLI', binary: 'gemini', optional: true, any_of: 'acp_cli', state: 'ready', detected_version: '0.9.2' },
-    ],
-    secrets: [],
+    binaries: acpDualFixture
+      ? [
+          { name: 'Gemini CLI', binary: 'gemini', optional: true, any_of: 'acp_cli', state: 'ready', detected_version: '0.9.2' },
+          { name: 'OpenCode', binary: 'opencode', optional: true, any_of: 'acp_cli', state: 'needs_binary' },
+        ]
+      : [
+          { name: 'Gemini CLI', binary: 'gemini', optional: true, any_of: 'acp_cli', state: 'ready', detected_version: '0.9.2' },
+        ],
+    ...(acpDualFixture ? {
+      cli_access: {
+        declared: true,
+        authenticated: false,
+        label: 'ACP preset CLI',
+        help: 'Sign in with `gemini` or `opencode auth login`.',
+      },
+    } : {}),
+    secrets: acpDualFixture ? [{
+      key: 'ANTHROPIC_API_KEY',
+      env_var: 'ANTHROPIC_API_KEY',
+      optional: true,
+      present: acpSharedKey,
+      ...(acpSharedKey ? { backend: 'vault', fingerprint: 'aa22cc44' } : { grant_required: true, shareable_from: 'claude' }),
+    }] : [],
     checked_at_ms: baseNow(),
   });
 
@@ -634,13 +706,137 @@ describe('agents.runtimes headless Chrome CDP suite', { skip: !CHROME && !REQUIR
           const body = await readJson(req);
           const val = typeof body['value'] === 'string' ? body['value'] : '';
           secretWrites.push({ plugin: 'codex', key: String(body['key'] ?? ''), byteLen: val.length });
-          codexKeyPresent = val.length > 0;
+          codexKeyPresent = val.length > 0 || (body['grant_existing'] === true && body['confirmed'] === true);
           json(200, { ok: true, plugin: 'codex', key: body['key'], present: codexKeyPresent, fingerprint: '9c4e21b8', backend: 'keychain' });
           return;
         }
         if (method === 'DELETE') {
+          secretDeletes.push(req.url ?? path);
           codexKeyPresent = false;
           json(200, { ok: true, plugin: 'codex', key: 'OPENAI_API_KEY', present: false });
+          return;
+        }
+      }
+      if (path === '/api/plugins/acp/secrets' && method === 'PUT') {
+        const body = await readJson(req);
+        if (body['grant_existing'] === true && body['confirmed'] === true) acpSharedKey = true;
+        json(200, { ok: true, plugin: 'acp', key: body['key'], present: acpSharedKey, fingerprint: 'aa22cc44', backend: 'vault' });
+        return;
+      }
+      if (path === '/api/plugins/codex/setup/auth') {
+        if (method === 'POST') {
+          const body = await readJson(req);
+          authPosts.push(body);
+          if (body['action'] === 'logout') {
+            codexCliAuth = false;
+            codexAuthSession = null;
+            json(200, { ok: true, plugin: 'codex', message: 'Signed out of codex CLI.', setup: buildCodexSetup() });
+            return;
+          }
+          if (codexNextAuthMode === 'immediate_ok') {
+            codexCliAuth = true;
+            codexAuthSession = null;
+            json(200, { ok: true, plugin: 'codex', message: 'Signed in to codex CLI.', setup: buildCodexSetup() });
+            return;
+          }
+          const isInsec = codexNextAuthMode === 'insecure';
+          const code = isInsec ? 'AGBD-0001' : codexNextAuthMode === 'wipe' ? 'AGWP-9999' : 'AGCD-4321';
+          codexAuthSession = {
+            session_id: `ag-${code}`,
+            plugin: 'codex',
+            action: body['action'],
+            effective_action: body['action'],
+            state: 'awaiting_user',
+            challenge: {
+              verification_url: isInsec ? 'http://insecure.example.com/bad' : 'https://auth.example.com/device',
+              user_code: code,
+            },
+            message: 'Complete login in browser.',
+          };
+          json(200, { ok: true, plugin: 'codex', session: codexAuthSession });
+          return;
+        }
+        if (method === 'GET') {
+          authPollUrls.push(req.url ?? path);
+          const st = codexAuthSession?.['state'];
+          const active = st === 'running' || st === 'awaiting_user';
+          json(200, {
+            ok: true,
+            plugin: 'codex',
+            ...(codexAuthSession ? { session: codexAuthSession } : {}),
+            ...(!active ? { setup: buildCodexSetup() } : {}),
+          });
+          return;
+        }
+      }
+      if (path === '/api/plugins/codex/setup/auth/cancel' && method === 'POST') {
+        const body = await readJson(req);
+        authCancels.push(body);
+        codexAuthSession = null;
+        json(200, { ok: true, plugin: 'codex', setup: buildCodexSetup() });
+        return;
+      }
+      if (path === '/api/plugins/codex/setup/verify' && method === 'POST') {
+        const body = await readJson(req);
+        verifyPosts.push(body);
+        const target = String(body['target'] ?? 'both');
+        if (target === 'auth') {
+          json(200, { ok: true, plugin: 'codex', status: 'verified', target, latency_ms: 10, message: 'CLI verified.', checks: [{ ok: true, status: 'verified', track: 'cli', latency_ms: 10, message: 'ok' }], setup: buildCodexSetup() });
+          return;
+        }
+        if (target === 'secret') {
+          json(200, { ok: true, plugin: 'codex', status: 'verified', target, latency_ms: 12, message: 'API verified.', checks: [{ ok: true, status: 'verified', track: 'api', secret_key: 'OPENAI_API_KEY', latency_ms: 12, message: 'ok' }], setup: buildCodexSetup() });
+          return;
+        }
+        if (codexVerifyMode === 'partial') {
+          json(200, {
+            ok: false, plugin: 'codex', status: 'key_rejected', target, latency_ms: 25,
+            message: 'CLI passed; API key rejected.',
+            checks: [
+              { ok: true, status: 'verified', track: 'cli', latency_ms: 9, message: 'ok' },
+              { ok: false, status: 'key_rejected', track: 'api', secret_key: 'OPENAI_API_KEY', latency_ms: 16, message: '401' },
+            ],
+            setup: buildCodexSetup(),
+          });
+          return;
+        }
+        json(200, {
+          ok: true, plugin: 'codex', status: 'verified', target, latency_ms: 20,
+          message: 'Both tracks verified.',
+          checks: [
+            { ok: true, status: 'verified', track: 'cli', latency_ms: 8, message: 'ok' },
+            { ok: true, status: 'verified', track: 'api', secret_key: 'OPENAI_API_KEY', latency_ms: 12, message: 'ok' },
+          ],
+          setup: buildCodexSetup(),
+        });
+        return;
+      }
+      if (path === '/api/settings') {
+        if (method === 'GET') {
+          json(200, { view: 'values', file: { baseHash: settingsBaseHash }, values: {} });
+          return;
+        }
+        if (method === 'PATCH') {
+          const body = await readJson(req);
+          settingsPatches.push(body);
+          if (nextPatchGate) {
+            const g = nextPatchGate;
+            nextPatchGate = null;
+            const rep = await g(body);
+            if (rep) {
+              if ('drop' in rep) { res.destroy(); return; }
+              json(rep.status, rep.body);
+              return;
+            }
+          }
+          const ops = Array.isArray(body['ops']) ? (body['ops'] as Array<Record<string, unknown>>) : [];
+          for (const op of ops) {
+            if (op['path'] === 'plugins.codex.credential_mode') {
+              codexMode = op['value'] as 'auto' | 'cli_login' | 'api_key';
+            }
+          }
+          settingsBaseHash = `ag-bh-${settingsPatches.length + 1}`;
+          json(200, { ok: true, changedPaths: ['plugins.codex.credential_mode'] });
           return;
         }
       }
@@ -1433,5 +1629,281 @@ describe('agents.runtimes headless Chrome CDP suite', { skip: !CHROME && !REQUIR
     await new Promise((r) => setTimeout(r, 60));
     assert.equal(await evalJs<number>("[...document.querySelectorAll('imp-toast')].filter((t) => !t.dismissed).length"), 0);
     assert.deepEqual(errors, [], 'zero console.error or uncaught exceptions during optimistic-UI CDP run');
+  });
+
+  it('task-443: dual-track CLI login/device-code/logout, Share/Delete confirm-gate, mode rollback, Verify both, SSE preserveDom, offline, sign-out wipe & 44px LTR/RTL', async () => {
+    const trustedClick = async (selector: string): Promise<void> => {
+      await waitFor(`(() => { const e = document.querySelector(${JSON.stringify(selector)}); return Boolean(e && !e.disabled); })()`, `enabled selector ${selector}`);
+      const pt = await evalJs<{ x: number; y: number; w: number; h: number }>(`(async () => {
+        document.querySelector(${JSON.stringify(selector)})?.scrollIntoView({ block: 'center', inline: 'center' });
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const el = document.querySelector(${JSON.stringify(selector)});
+        if (!el) return { x: 0, y: 0, w: 0, h: 0 };
+        const r = el.getBoundingClientRect();
+        return { x: r.left + r.width / 2, y: r.top + r.height / 2, w: r.width, h: r.height };
+      })()`);
+      assert.ok(pt.w > 0 && pt.h > 0, `expected visible rect for ${selector}: ${JSON.stringify(pt)}`);
+      await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: pt.x, y: pt.y });
+      await send('Input.dispatchMouseEvent', { type: 'mousePressed', x: pt.x, y: pt.y, button: 'left', clickCount: 1 });
+      await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: pt.x, y: pt.y, button: 'left', clickCount: 1 });
+    };
+    const confirmTrusted = async (part: string): Promise<void> => {
+      await waitFor("Boolean(document.querySelector('imp-confirm-gate[open]'))", `confirm gate ${part}`);
+      const title = await evalJs<string>("document.querySelector('imp-confirm-gate[open]').title");
+      assert.ok(title.includes(part), `expected "${part}" in "${title}"`);
+      await trustedClick('imp-confirm-gate[open] [data-part="confirm"]');
+      await waitFor("!document.querySelector('imp-confirm-gate[open]')", `gate closed ${part}`);
+      assert.equal(await evalJs<number>("[...document.querySelectorAll('[inert]')].filter((e) => !e.hidden && !e.closest('[hidden]') && getComputedStyle(e).display !== 'none' && !e.matches('imp-toast[data-state=\"exiting\"]')).length"), 0, '0 stuck inert');
+    };
+    const waitUntil = async (pred: () => boolean, label: string, ms = 5_000): Promise<void> => {
+      const end = Date.now() + ms;
+      while (Date.now() < end) {
+        if (pred()) return;
+        await new Promise((r) => setTimeout(r, 30));
+      }
+      assert.fail(`timed out waiting for ${label}`);
+    };
+
+    errors.length = 0;
+    codexEnabled = true;
+    codexInstalled = true;
+    codexKeyPresent = true;
+    codexCliAuth = false;
+    codexMode = 'auto';
+    codexShareable = true;
+    codexAuthSession = null;
+    codexNextAuthMode = 'insecure';
+    codexVerifyMode = 'partial';
+    acpDualFixture = true;
+    acpSharedKey = false;
+    authPosts.length = 0;
+    authPollUrls.length = 0;
+    authCancels.length = 0;
+    verifyPosts.length = 0;
+    settingsPatches.length = 0;
+    secretDeletes.length = 0;
+
+    await setViewport(1440, 900, false);
+    await send('Page.navigate', { url: `${origin}/` });
+    await waitFor("window.__agentsMounted === true && Boolean(document.querySelector('[data-testid=\"runtime-setup-banner\"]'))", 'agents mounted');
+    await evalJs("localStorage.clear(); document.querySelector('imp-agents-view').selectRuntime('codex');");
+    await waitFor("Boolean(document.querySelector('[data-testid=\"runtime-setup-toggle\"]'))", 'setup toggle');
+
+    // Symmetric open -> draft -> close (wipes draft) -> reopen.
+    await evalJs("document.querySelector('[data-testid=\"runtime-setup-toggle\"]').click()");
+    await waitFor("Boolean(document.querySelector('[data-testid=\"cli-device-login\"]'))", 'lazy setup drawer open');
+    const sym = await evalJs<{ e1: string | null; e2: string | null; e3: string | null; draftAfter: string }>(`(() => {
+      const t = () => document.querySelector('[data-testid="runtime-setup-toggle"]');
+      const e1 = t().getAttribute('aria-expanded');
+      const inp = document.querySelector('[data-testid="secret-input-OPENAI_API_KEY"]');
+      inp.value = 'sk-collapse-leak';
+      inp.dispatchEvent(new Event('input', { bubbles: true }));
+      t().click();
+      const e2 = t().getAttribute('aria-expanded');
+      t().click();
+      const e3 = t().getAttribute('aria-expanded');
+      return { e1, e2, e3, draftAfter: document.querySelector('[data-testid="secret-input-OPENAI_API_KEY"]').value };
+    })()`);
+    assert.deepEqual(sym, { e1: 'true', e2: 'false', e3: 'true', draftAfter: '' }, 'collapse must wipe secret draft');
+
+    // Sign in confirm-gate: untrusted click rejected, Cancel aborts, trusted rejects non-HTTPS, Escape cancels.
+    await trustedClick('[data-testid="cli-sign-in"]');
+    await waitFor("Boolean(document.querySelector('imp-confirm-gate[open]'))", 'sign-in gate');
+    await evalJs("document.querySelector('imp-confirm-gate[open] [data-part=\"confirm\"]').click()");
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(authPosts.length, 0, 'untrusted click must not confirm');
+    await trustedClick('imp-confirm-gate[open] [data-part="cancel"]');
+    await waitFor("!document.querySelector('imp-confirm-gate[open]')", 'gate cancelled');
+    assert.equal(authPosts.length, 0);
+
+    await trustedClick('[data-testid="cli-sign-in"]');
+    await confirmTrusted('Sign in');
+    await waitFor("Boolean(document.querySelector('[data-testid=\"setup-auth-challenge\"]'))", 'insecure challenge');
+    assert.equal(await evalJs<boolean>("Boolean(document.querySelector('[data-testid=\"auth-challenge-link\"]'))"), false, 'non-HTTPS link dropped');
+    await evalJs("document.querySelector('[data-testid=\"auth-cancel-btn\"]').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))");
+    await waitUntil(() => authCancels.length === 1, 'Escape cancel POST');
+    await waitFor("!document.querySelector('[data-testid=\"setup-auth-challenge\"]') && Boolean(document.querySelector('[data-testid=\"runtime-setup-panel\"]'))", 'challenge wiped, drawer open');
+
+    // Device-code flow + SSE preserveDom (draft + focus + challenge) + poll without ?refresh=1 -> completed.
+    codexNextAuthMode = 'device';
+    await trustedClick('[data-testid="cli-device-login"]');
+    await confirmTrusted('Start device code');
+    await waitFor("document.querySelector('[data-testid=\"auth-user-code\"]')?.textContent === 'AGCD-4321'", 'device code');
+    assert.equal(await evalJs<string | null>("document.querySelector('[data-testid=\"auth-challenge-link\"]')?.getAttribute('href')"), 'https://auth.example.com/device');
+    assert.equal(await evalJs<boolean>("JSON.stringify(Object.entries(localStorage)).includes('AGCD-4321') || location.href.includes('AGCD-4321')"), false);
+    await evalJs(`(() => {
+      const inp = document.querySelector('[data-testid="secret-input-OPENAI_API_KEY"]');
+      inp.focus();
+      inp.value = 'sk-ag-draft-9';
+      inp.dispatchEvent(new Event('input', { bubbles: true }));
+    })()`);
+    const getsBefore = sessionsGetCount;
+    const sseEv = JSON.stringify({ seq: 99, session_id: 'sess-01', runtime_id: 'claude', origin: 'claude', ts_ms: Date.now(), event: { kind: 'diff_updated', files: [] } });
+    for (const c of sseClients) c.write(`event: agent.event\ndata: ${sseEv}\n\n`);
+    await waitUntil(() => sessionsGetCount > getsBefore && authPollUrls.length >= 1, 'SSE refresh + active poll');
+    assert.equal(authPollUrls.some((u) => u.includes('refresh=1')), false, 'active poll must omit ?refresh=1');
+    const kept = await evalJs<{ val: string; code: string | null; focused: boolean }>(`(() => {
+      const inp = document.querySelector('[data-testid="secret-input-OPENAI_API_KEY"]');
+      return {
+        val: inp?.value ?? '',
+        code: document.querySelector('[data-testid="auth-user-code"]')?.textContent ?? null,
+        focused: document.activeElement === inp,
+      };
+    })()`);
+    assert.deepEqual(kept, { val: 'sk-ag-draft-9', code: 'AGCD-4321', focused: true });
+
+    codexCliAuth = true;
+    codexAuthSession = { ...codexAuthSession!, state: 'completed', message: 'Signed in to codex CLI.' };
+    await waitFor("document.querySelector('.ag-setup-pill')?.textContent === 'CLI + API ready' && !document.querySelector('[data-testid=\"setup-auth-challenge\"]')", 'CLI + API ready');
+    assert.equal(await evalJs<boolean>("document.body.textContent.includes('AGCD-4321')"), false);
+
+    // credential_mode 0ms switch + toast morph + 500 rollback.
+    let resPatch!: (r: GateReply | null) => void;
+    nextPatchGate = () => new Promise((r) => { resPatch = r; });
+    const m0 = await evalJs<{ pressed: string | null; dur: number | undefined }>(`(() => {
+      for (const t of document.querySelectorAll('imp-toast')) { t.dismiss?.(); t.remove(); }
+      document.querySelector('[data-testid="credential-mode-cli_login"]').click();
+      window.__agWt = [...document.querySelectorAll('imp-toast')].find((t) => !t.dismissed);
+      return {
+        pressed: document.querySelector('[data-testid="credential-mode-cli_login"]').getAttribute('aria-pressed'),
+        dur: window.__agWt?.duration,
+      };
+    })()`);
+    assert.deepEqual(m0, { pressed: 'true', dur: 0 });
+    await waitUntil(() => settingsPatches.length === 1, 'mode PATCH sent');
+    resPatch(null);
+    await waitFor("window.__agWt?.tone === 'ok' && !document.querySelector('[data-testid=\"credential-mode-api_key\"]').disabled", 'mode ok');
+
+    nextPatchGate = () => new Promise((r) => { resPatch = r; });
+    await evalJs(`(() => {
+      for (const t of document.querySelectorAll('imp-toast')) { t.dismiss?.(); t.remove(); }
+      document.querySelector('[data-testid="credential-mode-api_key"]').click();
+      window.__agWt = [...document.querySelectorAll('imp-toast')].find((t) => !t.dismissed);
+    })()`);
+    await waitUntil(() => settingsPatches.length === 2, 'mode fail PATCH sent');
+    resPatch({ status: 500, body: { ok: false, error: 'patch boom' } });
+    await waitFor("window.__agWt?.tone === 'danger' && document.querySelector('[data-testid=\"credential-mode-cli_login\"]').getAttribute('aria-pressed') === 'true'", 'mode rollback');
+
+    // Verify CLI, Verify API key, Verify both (partial + full).
+    await evalJs("document.querySelector('[data-testid=\"verify-cli-btn\"]').click()");
+    await waitFor("document.querySelector('[data-testid=\"setup-verify-receipt\"]')?.textContent?.includes('CLI verified.')", 'verify cli');
+    await evalJs("document.querySelector('[data-testid=\"verify-api-btn\"]').click()");
+    await waitFor("document.querySelector('[data-testid=\"setup-verify-receipt\"]')?.textContent?.includes('API verified.')", 'verify api');
+    await evalJs("document.querySelector('[data-testid=\"verify-both-btn\"]').click()");
+    await waitFor("document.querySelector('[data-testid=\"setup-verify-receipt\"]')?.textContent?.includes('OPENAI_API_KEY: Failed')", 'verify both partial');
+    assert.ok(await evalJs<boolean>("document.querySelector('[data-testid=\"setup-verify-receipt\"]').textContent.includes('CLI: OK')"));
+    codexVerifyMode = 'full';
+    await evalJs("document.querySelector('[data-testid=\"verify-both-btn\"]').click()");
+    await waitFor("document.querySelector('[data-testid=\"setup-verify-receipt\"]')?.textContent?.includes('OPENAI_API_KEY: OK')", 'verify both full');
+    assert.deepEqual(verifyPosts.map((v) => v['target']), ['auth', 'secret', 'both', 'both']);
+
+    // Offline flip immediately disables setup controls and surfaces E_OFFLINE_ONE_WAY.
+    const off = await evalJs<Record<string, unknown>>(`(() => {
+      window.__agentsSync.value = { ...window.__agentsSync.peek(), phase: 'offline', state: 'offline' };
+      const dis = (id) => Boolean(document.querySelector('[data-testid="' + id + '"]')?.disabled);
+      const r = {
+        code: document.querySelector('[data-testid="setup-offline-note"]')?.getAttribute('data-code') ?? null,
+        signIn: dis('cli-sign-in'),
+        device: dis('cli-device-login'),
+        signOut: dis('cli-sign-out'),
+        del: dis('secret-delete-OPENAI_API_KEY'),
+        mode: dis('credential-mode-auto'),
+        ver: dis('verify-both-btn'),
+      };
+      window.__agentsSync.value = { ...window.__agentsSync.peek(), phase: 'live', state: 'live' };
+      return { ...r, back: !dis('cli-sign-out') };
+    })()`);
+    assert.deepEqual(off, { code: 'E_OFFLINE_ONE_WAY', signIn: true, device: true, signOut: true, del: true, mode: true, ver: true, back: true });
+
+    // 1440x900, 443x862, 375x812 x LTR & RTL: 0px overflow & >= 44x44px hit boxes in setup drawer.
+    for (const vp of [
+      { w: 1440, h: 900, m: false },
+      { w: 443, h: 862, m: true },
+      { w: 375, h: 812, m: true },
+    ]) {
+      await setViewport(vp.w, vp.h, vp.m);
+      await send('Emulation.setTouchEmulationEnabled', { enabled: vp.m });
+      for (const dir of ['ltr', 'rtl'] as const) {
+        const chk = await evalJs<{ docOv: number; scOv: number; small: string[] }>(`(async () => {
+          document.documentElement.dir = ${JSON.stringify(dir)};
+          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+          const de = document.documentElement;
+          const sc = document.querySelector('.ag-scroll');
+          const panel = document.querySelector('[data-testid="runtime-setup-panel"]');
+          const small = [];
+          if (${vp.m}) {
+            for (const el of panel.querySelectorAll('button, a[href], input')) {
+              const r = el.getBoundingClientRect();
+              if (r.width === 0 && r.height === 0) continue;
+              if (r.width < 43.5 || r.height < 43.5) {
+                small.push((el.getAttribute('data-testid') || el.textContent?.trim() || el.tagName) + ':' + Math.round(r.width) + 'x' + Math.round(r.height));
+              }
+            }
+          }
+          return { docOv: de.scrollWidth - de.clientWidth, scOv: sc.scrollWidth - sc.clientWidth, small };
+        })()`);
+        assert.equal(chk.docOv, 0, `doc overflow ${vp.w}x${vp.h} ${dir}`);
+        assert.equal(chk.scOv, 0, `scroll overflow ${vp.w}x${vp.h} ${dir}`);
+        assert.deepEqual(chk.small, [], `hit boxes < 44x44px at ${vp.w}x${vp.h} ${dir}`);
+        if (dir === 'ltr' && (vp.w === 1440 || vp.w === 375)) {
+          if (vp.w === 1440) {
+            const recH = await evalJs<number>(`document.querySelector('[data-testid="setup-verify-receipt"]')?.getBoundingClientRect().height ?? 0`);
+            assert.ok(recH > 0 && recH <= 80, `verify receipt must stay compact (got ${recH}px)`);
+          }
+          await evalJs(`document.querySelector('[data-testid="runtime-setup-banner"]')?.scrollIntoView({ block: 'start' })`);
+          await saveShot(`agents_dual_track_${vp.w}.png`);
+        }
+      }
+    }
+    await setViewport(1440, 900, false);
+    await send('Emulation.setTouchEmulationEnabled', { enabled: false });
+    await evalJs("document.documentElement.dir = 'ltr'");
+
+    // Sign out keeps API key; Delete key keeps CLI sign-in; Share from <plugin> grants key.
+    await trustedClick('[data-testid="cli-sign-out"]');
+    await confirmTrusted('Sign out');
+    await waitFor("document.querySelector('.ag-setup-pill')?.textContent === 'API key saved'", 'sign out keeps API key');
+    assert.equal(secretDeletes.length, 0);
+
+    codexNextAuthMode = 'immediate_ok';
+    await trustedClick('[data-testid="cli-sign-in"]');
+    await confirmTrusted('Sign in');
+    await waitFor("document.querySelector('.ag-setup-pill')?.textContent === 'CLI + API ready'", 're-signed in');
+
+    await trustedClick('[data-testid="secret-delete-OPENAI_API_KEY"]');
+    await confirmTrusted('Delete OPENAI_API_KEY');
+    await waitFor("document.querySelector('.ag-setup-pill')?.textContent === 'CLI signed in'", 'delete key keeps CLI');
+    assert.equal(secretDeletes.length, 1);
+
+    await trustedClick('[data-testid="secret-grant-OPENAI_API_KEY"]');
+    await confirmTrusted('Share OPENAI_API_KEY from models');
+    await waitFor("document.querySelector('.ag-setup-pill')?.textContent === 'CLI + API ready'", 'share grant restored key');
+
+    // Sign-out (authRequired) wipes active challenge AND secret draft from DOM immediately.
+    codexNextAuthMode = 'wipe';
+    await trustedClick('[data-testid="cli-device-login"]');
+    await confirmTrusted('Start device code');
+    await waitFor("document.querySelector('[data-testid=\"auth-user-code\"]')?.textContent === 'AGWP-9999'", 'wipe challenge');
+    const wiped = await evalJs<{ hasCh: boolean; leaked: boolean; draft: string }>(`(() => {
+      const inp = document.querySelector('[data-testid="secret-input-OPENAI_API_KEY"]');
+      inp.value = 'sk-wipe-me';
+      inp.dispatchEvent(new Event('input', { bubbles: true }));
+      window.__agentsSync.value = { ...window.__agentsSync.peek(), authRequired: true };
+      return {
+        hasCh: Boolean(document.querySelector('[data-testid="setup-auth-challenge"]')),
+        leaked: document.body.textContent.includes('AGWP-9999'),
+        draft: document.querySelector('[data-testid="secret-input-OPENAI_API_KEY"]')?.value ?? '',
+      };
+    })()`);
+    assert.deepEqual(wiped, { hasCh: false, leaked: false, draft: '' }, 'authRequired must wipe challenge and secret draft from DOM');
+
+    // ACP per-preset CLI login commands alongside scoped shareable key.
+    await evalJs("window.__agentsSync.value = { ...window.__agentsSync.peek(), authRequired: false }; document.querySelector('imp-agents-view').selectRuntime('acp');");
+    await waitFor("Boolean(document.querySelector('[data-testid=\"secret-grant-ANTHROPIC_API_KEY\"]'))", 'acp drawer');
+    const acpCmds = await evalJs<string[]>("[...document.querySelectorAll('[data-testid=\"setup-preset-row\"] .ag-cmd-preview')].map((e) => e.textContent)");
+    assert.deepEqual(acpCmds, ['gemini', 'opencode auth login']);
+
+    await evalJs('window.__agentsAbort()');
+    assert.deepEqual(errors, [], 'zero console.error or uncaught exceptions in task-443 CDP run');
   });
 });

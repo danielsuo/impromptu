@@ -1,6 +1,6 @@
-// Offline M3.1-M3.3 deterministic unit tests (specs/offline.md §§4.3, 5.4, 6.1-6.3, 8).
+// Offline M3.1-M3.3 deterministic unit tests (specs/offline.md).
 // Covers sync-chip formatting, conflict diff/rebase, IdbStorage.stats(), Clear offline cache,
-// QuotaExceededError cascade + rollback, mid-flight drop probeOp, §6.1 E_OFFLINE_ONE_WAY gating,
+// QuotaExceededError cascade + rollback, mid-flight drop probeOp, E_OFFLINE_ONE_WAY gating,
 // and 401 AUTH_EXPIRED (preserving IDB + principal isolation) vs sibling-safe Sign out wipe.
 
 import assert from 'node:assert/strict';

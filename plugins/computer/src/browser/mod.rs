@@ -853,6 +853,7 @@ impl DisplayBackend for BrowserBackend {
             accessibility: true,
             navigation: true,
             tabs: !self.direct_page,
+            windows: false,
             attached: self.attached,
             managed_process: self.managed_pid.is_some(),
         }

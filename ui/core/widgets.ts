@@ -1,4 +1,4 @@
-// Two-tier WidgetTrust ('first-party' | 'sandboxed') registry & lifecycle host (ui/SPEC.md §8.1).
+// Two-tier WidgetTrust ('first-party' | 'sandboxed') registry & lifecycle host (ui/SPEC.md).
 
 import { type CommandSpec, type DispatchResult, type Dispatcher, type JsonSchema, defaultDispatcher, validateJsonSchema } from './dispatch';
 import type { CapabilityManifest } from './doors';

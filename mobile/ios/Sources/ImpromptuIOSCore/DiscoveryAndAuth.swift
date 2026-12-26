@@ -948,7 +948,7 @@ public struct ImpromptuAPIClient: Sendable {
             }
         }
 
-        // Both discovery paths returned 404: check /readyz for a pre-M1 legacy server (§3.4).
+        // Both discovery paths returned 404: check /readyz for a pre-M1 legacy server (specs/mobile-native.md).
         if let readyURL = serverURL.endpointURL("/readyz") {
             do {
                 let ready = try await transport.send(HTTPRequest(

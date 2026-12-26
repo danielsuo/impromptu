@@ -2303,7 +2303,7 @@ fn m1_2_projects_local_midnight_today_post_recovery_cycle_promoting_roles_and_me
     }
 
     // Two submitted changes awaiting promotion: @109 and @112 (target_tip = @112), while
-    // live_promoted_rev = @106 and last_promoted_binary_rev = @104 (docs/UI fast-path ahead).
+    // live_promoted_rev = @106 and last_promoted_binary_rev = @104 (docs and UI fast-path ahead).
     for (id, cl) in [("task-prom-1", 109u64), ("task-prom-2", 112u64)] {
         store
             .node_put(

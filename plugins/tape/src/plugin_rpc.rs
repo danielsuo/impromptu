@@ -665,7 +665,9 @@ async fn resolve_readonly_db(
 ) -> Result<Option<TraceDb>, RpcError> {
     if let Some(sp) = store_path.and_then(non_empty) {
         let raw = std::path::Path::new(sp);
-        let p = if raw.file_name().is_some_and(|n| n == "traces.db") {
+        let p = if !impromptu_store::is_remote_store_target(sp)
+            && raw.file_name().is_some_and(|n| n == "traces.db")
+        {
             raw.to_path_buf()
         } else {
             traces_db_path_for_store(raw)

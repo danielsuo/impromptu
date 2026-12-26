@@ -289,7 +289,7 @@ pub struct PostgresConfig {
     pub host: String,
     pub port: u16,
     pub user: Option<String>,
-    password: Option<String>,
+    pub(crate) password: Option<String>,
     pub dbname: Option<String>,
     pub options: Option<String>,
     pub application_name: String,

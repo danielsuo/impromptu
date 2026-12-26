@@ -1,6 +1,6 @@
 // QR pairing URI validation, 8-char Crockford Base32 short-code normalization,
 // mandatory origin-confirmation model, and typed pairing error mapping
-// (specs/mobile-native.md §2.4, §4.2; mirrors ui/src/device_auth.rs).
+// (specs/mobile-native.md; mirrors ui/src/device_auth.rs).
 
 import {
   type DiscoveryHandshake,

@@ -8,9 +8,11 @@
 
 pub mod backend;
 pub mod config;
+pub mod cutover;
 pub mod driver;
 pub mod listen;
 pub mod mirror;
+pub mod oop_driver;
 pub mod orm;
 pub mod schema;
 pub mod server;
@@ -29,6 +31,14 @@ pub use config::{
     ENV_POSTGRES_TARGET, ENV_POSTGRES_URL, MAX_CONNECT_TIMEOUT_MS, MAX_POLL_MS,
     MAX_POOL_CONNECTIONS, MAX_SCOPE_LEN, MAX_STATEMENT_CACHE_CAPACITY, SUPABASE_TX_POOLER_PORT,
 };
+pub use cutover::{
+    load_strict_postgres_env_file, render_postgres_cutover_config, run_cutover, run_rollback,
+    CutoverConfigPatch, CutoverManifest, CutoverOptions, CutoverReport, RollbackMode,
+    RollbackOptions, RollbackReport, ServiceLifecycle, CUTOVER_BLOBS_BACKUP_DIRNAME,
+    CUTOVER_CONFIG_BACKUP_FILENAME, CUTOVER_IMPORT_REPORT_FILENAME, CUTOVER_MANIFEST_FILENAME,
+    CUTOVER_MANIFEST_SCHEMA_VERSION, CUTOVER_MIRROR_REPORT_FILENAME, CUTOVER_STORE_BACKUP_FILENAME,
+    ENV_POSTGRES_STORE_BIN,
+};
 pub use driver::{
     LruStatementCache, PgDriver, PgError, PgIsolation, PgListener, PgNotification, PgRow, PgTx,
     PgValue, StatementCacheStats,
@@ -42,6 +52,7 @@ pub use mirror::{
     NulSanitizationCounts, TableParityReport, DEFAULT_MIRROR_BATCH_SIZE, MAX_MIRROR_BATCH_SIZE,
     MIRROR_META_PREFIX, NUL_REPLACEMENT,
 };
+pub use oop_driver::{run_io_pg_driver_server, run_stdio_pg_driver_server, OopPgDriver};
 pub use orm::{
     build_table_ddl, pg_col_type, pg_default_literal, pg_physical_col_name, quote_col_ident,
     sql_val_to_pg, TableScope, ESCAPED_SCOPE_COLUMN,

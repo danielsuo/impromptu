@@ -3,12 +3,13 @@
 
 use crate::backend::{
     is_actor_principal, is_agent_principal, is_human_principal, is_store_principal, normalize_tag,
-    normalize_tags, validate_edge_kind, validate_put_edge_kind, CommitError, CommitOp, Handle,
+    normalize_tags, validate_edge_kind, validate_put_edge_kind, CommitError, CommitOp, Edge, Handle,
     Node, NodeTagEntry, Precondition, SqlVal, OMITTED_ACTOR, STORE_PRINCIPAL,
 };
 use crate::orm::{
     EdgeSchema, GraphSchemaHandle, GraphSchemaRegistry, NodeSchema, TypedEdge, TypedNode,
 };
+use crate::store::Store;
 use impromptu_core::{state_get_typed, Context, Func, Output, Plugin, StateFn};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -83,7 +84,14 @@ impl ProtectedWritesRules {
 /// safety-classification tag prefixes, and privileged `role:*` delegation ceilings.
 pub fn host_protected_writes_rules() -> ProtectedWritesRules {
     ProtectedWritesRules {
-        protected_node_tags: ["tool", "disabled", "pinned", "status:suspended", "plugin_channel"]
+        protected_node_tags: [
+            "tool",
+            "disabled",
+            "pinned",
+            "status:suspended",
+            "rbac:denied",
+            "plugin_channel",
+        ]
             .into_iter()
             .map(str::to_string)
             .collect(),
@@ -365,10 +373,11 @@ impl ProtectedWrites {
     pub fn is_protected_node_id(&self, id: &str) -> bool {
         let clean = id.trim();
         !clean.is_empty()
-            && self
-                .protected_node_id_prefixes
-                .iter()
-                .any(|p| clean.starts_with(p.as_str()))
+            && (clean == STORE_META_NODE_ID
+                || self
+                    .protected_node_id_prefixes
+                    .iter()
+                    .any(|p| clean.starts_with(p.as_str())))
     }
 
     pub fn is_protected_node_tag(&self, tag: &str) -> bool {
@@ -470,6 +479,7 @@ impl ProtectedWrites {
         let mut initial_node_tags: BTreeMap<String, Option<Vec<String>>> = BTreeMap::new();
         let mut pending_put_edges: BTreeMap<(String, Handle, String), &EdgeSchema> =
             BTreeMap::new();
+        let mut staged_owned_by: BTreeMap<String, String> = BTreeMap::new();
 
         // Check Precondition::NodeVersion probes before ops (including create-only expected: 0 CAS)
         // so unauthorized callers cannot probe existence or version on visibility-restricted nodes.
@@ -956,7 +966,18 @@ impl ProtectedWrites {
                     let k =
                         validate_put_edge_kind(kind.as_deref()).map_err(CommitError::Validation)?;
                     let src_trimmed = src.trim();
-                    if !is_store
+                    if k == EDGE_KIND_OWNED_BY {
+                        validate_owned_by_put_async(
+                            caller,
+                            is_store,
+                            src_trimmed,
+                            dst,
+                            &mut staged_owned_by,
+                            state,
+                        )
+                        .await
+                        .map_err(deny)?;
+                    } else if !is_store
                         && (is_actor_principal(src_trimmed) || self.is_actor_subject_edge(&k))
                         && src_trimmed != caller
                     {
@@ -994,6 +1015,11 @@ impl ProtectedWrites {
                     check_op_actor(caller, actor, is_store)?;
                     let k = validate_edge_kind(kind.as_deref()).map_err(CommitError::Validation)?;
                     let src_trimmed = src.trim();
+                    if k == EDGE_KIND_OWNED_BY {
+                        return Err(deny(format!(
+                            "edge '{EDGE_KIND_OWNED_BY}' on '{src_trimmed}' is immutable and cannot be deleted"
+                        )));
+                    }
                     if !is_store
                         && (is_actor_principal(src_trimmed) || self.is_actor_subject_edge(&k))
                         && src_trimmed != caller
@@ -1678,4 +1704,755 @@ pub fn read_admin_token_env() -> Option<[u8; 32]> {
 /// untrusted child processes or `Shell` commands unless explicitly minted for that child.
 pub fn is_store_secret_env(key: &str) -> bool {
     matches!(key, STORE_ADMIN_TOKEN_ENV | STORE_AUTH_TOKEN_ENV)
+}
+
+// ---------------------------------------------------------------------------
+// Canonical multi-user principal/handle grammar & O(1) `owned_by` ownership
+// ---------------------------------------------------------------------------
+
+/// Single authoritative, immutable agent-ownership edge kind (`agent:<owner>--<name> -> human:<owner>`).
+pub const EDGE_KIND_OWNED_BY: &str = "owned_by";
+/// Reserved delimiter separating `<owner>` from `<name>` on user-owned agent principals.
+pub const OWNER_HANDLE_DELIM: &str = "--";
+/// Maximum byte length of a multi-user human member ID `<owner>`.
+pub const MAX_MEMBER_ID_LEN: usize = 24;
+/// Maximum byte length of a user-owned agent's base local `<name>` (before `-f-<hex>` fork suffix).
+pub const MAX_OWNED_AGENT_LOCAL_LEN: usize = 24;
+/// Maximum byte length of an unprefixed shared team-agent `<name>` (before `-f-<hex>` fork suffix).
+pub const MAX_TEAM_AGENT_ID_LEN: usize = 48;
+/// Maximum byte length of a bare agent principal including `-f-<hex>` fork suffixes.
+pub const MAX_AGENT_PRINCIPAL_LEN: usize = 64;
+/// Store metadata node declaring `profile = "shared" | "personal"` (or `tenancy = "multi_user"`).
+pub const STORE_META_NODE_ID: &str = "store:meta";
+
+/// Bare tokens forbidden as multi-user human member IDs (`specs/multi-user.md` §3.2).
+pub const RESERVED_MEMBER_IDS: &[&str] = &[
+    "store", "system", "plugin", "agent", "role", "human", "owner", "local", "user", "you", "all",
+    "personal", "team",
+];
+
+fn is_lower_alnum(b: u8) -> bool {
+    b.is_ascii_lowercase() || b.is_ascii_digit()
+}
+
+/// Validates `^[a-z0-9](?:[a-z0-9._-]{0,max_len-2}[a-z0-9])?$` without `--`.
+pub fn is_valid_handle_segment(raw: &str, max_len: usize) -> bool {
+    let bytes = raw.as_bytes();
+    if bytes.is_empty() || bytes.len() > max_len || raw.contains(OWNER_HANDLE_DELIM) {
+        return false;
+    }
+    is_lower_alnum(bytes[0])
+        && is_lower_alnum(bytes[bytes.len() - 1])
+        && bytes.iter().all(|&b| is_lower_alnum(b) || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// Returns `true` when `raw` matches a reserved multi-user member token (case-insensitive).
+pub fn is_reserved_member_id(raw: &str) -> bool {
+    let t = raw.trim();
+    RESERVED_MEMBER_IDS.iter().any(|tok| t.eq_ignore_ascii_case(tok))
+}
+
+/// Returns `true` when `raw` ends with a non-empty `-f-<hex>` fork suffix after a non-empty stem.
+pub fn has_fork_suffix(raw: &str) -> bool {
+    let Some((stem, hex)) = raw.rsplit_once("-f-") else {
+        return false;
+    };
+    !stem.is_empty()
+        && (1..=16).contains(&hex.len())
+        && hex.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Validates a bare multi-user human member ID (`1..=24` B, no `--`, not reserved).
+pub fn validate_member_id(raw: &str) -> Result<&str, String> {
+    if raw.contains(OWNER_HANDLE_DELIM) {
+        return Err(format!(
+            "invalid member id '{raw}': '{OWNER_HANDLE_DELIM}' is reserved for user-owned agent handles"
+        ));
+    }
+    if is_reserved_member_id(raw) {
+        return Err(format!("invalid member id '{raw}': reserved multi-user member token"));
+    }
+    if !is_valid_handle_segment(raw, MAX_MEMBER_ID_LEN) {
+        return Err(format!(
+            "invalid member id '{raw}': expected 1..={MAX_MEMBER_ID_LEN} bytes matching [a-z0-9]([a-z0-9._-]*[a-z0-9])?"
+        ));
+    }
+    Ok(raw)
+}
+
+/// Validates a bare unprefixed shared team-agent ID (`1..=48` B, or `<= 64` B with `-f-<hex>` fork suffix).
+pub fn validate_team_agent_id(raw: &str, allow_fork_suffix: bool) -> Result<&str, String> {
+    if raw.contains(OWNER_HANDLE_DELIM) {
+        return Err(format!(
+            "invalid team agent id '{raw}': '{OWNER_HANDLE_DELIM}' is reserved for user-owned agent handles"
+        ));
+    }
+    let max_len = if allow_fork_suffix && has_fork_suffix(raw) {
+        MAX_AGENT_PRINCIPAL_LEN
+    } else {
+        MAX_TEAM_AGENT_ID_LEN
+    };
+    if !is_valid_handle_segment(raw, max_len) {
+        return Err(format!(
+            "invalid team agent id '{raw}': expected 1..={max_len} bytes matching [a-z0-9]([a-z0-9._-]*[a-z0-9])?"
+        ));
+    }
+    Ok(raw)
+}
+
+/// Parses and validates a bare user-owned agent ID `<owner>--<local>` (unique `--` split).
+pub fn parse_owned_agent_id(raw: &str, allow_fork_suffix: bool) -> Result<(&str, &str), String> {
+    let Some((owner, local)) = raw.split_once(OWNER_HANDLE_DELIM) else {
+        return Err(format!(
+            "invalid owned agent id '{raw}': missing '{OWNER_HANDLE_DELIM}' owner delimiter"
+        ));
+    };
+    validate_member_id(owner)?;
+    if local.contains(OWNER_HANDLE_DELIM) {
+        return Err(format!(
+            "invalid owned agent id '{raw}': local name '{local}' must not contain '{OWNER_HANDLE_DELIM}'"
+        ));
+    }
+    if raw.len() > MAX_AGENT_PRINCIPAL_LEN {
+        return Err(format!(
+            "invalid owned agent id '{raw}': exceeds {MAX_AGENT_PRINCIPAL_LEN} bytes"
+        ));
+    }
+    let max_local = if allow_fork_suffix && has_fork_suffix(local) {
+        MAX_AGENT_PRINCIPAL_LEN.saturating_sub(owner.len() + OWNER_HANDLE_DELIM.len())
+    } else {
+        MAX_OWNED_AGENT_LOCAL_LEN
+    };
+    if !is_valid_handle_segment(local, max_local) {
+        return Err(format!(
+            "invalid owned agent id '{raw}': local name '{local}' must be 1..={max_local} bytes matching [a-z0-9]([a-z0-9._-]*[a-z0-9])?"
+        ));
+    }
+    Ok((owner, local))
+}
+
+/// Returns `Some("human:<owner>")` when `principal` is an `agent:<owner>--<local>` handle.
+pub fn owned_agent_namespace_owner(principal: &str) -> Option<String> {
+    let bare = principal.trim().strip_prefix("agent:")?;
+    let (owner, _) = bare.split_once(OWNER_HANDLE_DELIM)?;
+    let owner = owner.trim();
+    (!owner.is_empty() && !owner.contains(':')).then(|| format!("human:{}", owner.to_ascii_lowercase()))
+}
+
+/// Returns `true` iff `caller` is `human:<owner>` or a valid `agent:<owner>--*` principal.
+pub fn can_act_in_owner_namespace(caller: &str, owner: &str) -> bool {
+    let c = caller.trim();
+    let o = owner.trim();
+    if o.is_empty() {
+        return false;
+    }
+    if let Some(h) = c.strip_prefix("human:") {
+        return h == o;
+    }
+    if let Some(a) = c.strip_prefix("agent:") {
+        return parse_owned_agent_id(a, true).is_ok_and(|(ao, _)| ao == o);
+    }
+    false
+}
+
+/// Returns `true` when `node` (`store:meta`) marks a Store as shared / `MultiUser`.
+pub fn is_multi_user_meta_body(body: &serde_json::Value) -> bool {
+    body.get("profile").and_then(serde_json::Value::as_str) == Some("shared")
+        || body.get("tenancy").and_then(serde_json::Value::as_str) == Some("multi_user")
+        || body.pointer("/tenancy/mode").and_then(serde_json::Value::as_str) == Some("multi_user")
+        || body.get("multi_user").and_then(serde_json::Value::as_bool) == Some(true)
+}
+
+/// `O(1)` lookup checking whether `store` declares a shared / `MultiUser` `store:meta` node.
+pub fn is_multi_user_store(store: &Store) -> Result<bool, String> {
+    Ok(store
+        .node_get(STORE_META_NODE_ID)?
+        .filter(|n| !n.deleted)
+        .is_some_and(|n| is_multi_user_meta_body(&n.body)))
+}
+
+/// `O(1)` `StateFn` lookup checking whether `store:meta` declares a shared / `MultiUser` Store.
+pub async fn is_multi_user_state(state: &Option<StateFn>) -> Result<bool, String> {
+    let Some(node) = fetch_live_actor_json(state, STORE_META_NODE_ID).await? else {
+        return Ok(false);
+    };
+    Ok(node.get("body").is_some_and(is_multi_user_meta_body))
+}
+
+fn direct_owned_by_from_edges(edges: &[Edge]) -> Option<String> {
+    edges.iter().find_map(|e| {
+        let d = e.dst.trim();
+        (e.kind.trim() == EDGE_KIND_OWNED_BY && is_human_principal(d))
+            .then(|| d.to_ascii_lowercase())
+    })
+}
+
+/// Authoritative `O(1)` `controller_of(p)` using strictly the direct `owned_by -> human:<x>` edge
+/// (zero `body.controller` read and zero transitive `spawned_by` ancestor walk).
+pub fn controller_of_in_store(store: &Store, principal: &str) -> Result<Option<String>, String> {
+    let p = principal.trim();
+    if is_human_principal(p) {
+        return Ok(Some(p.to_ascii_lowercase()));
+    }
+    if !is_agent_principal(p) {
+        return Ok(None);
+    }
+    let edges = store.edge_list_kind(Some(p), None, Some(EDGE_KIND_OWNED_BY))?;
+    Ok(direct_owned_by_from_edges(&edges))
+}
+
+/// Authoritative `O(1)` `controller_of(p)` over `StateFn` plus optional in-batch `owned_by` edges.
+pub async fn controller_of_state(
+    state: &Option<StateFn>,
+    principal: &str,
+    ops: &[CommitOp],
+) -> Result<Option<String>, String> {
+    let p = principal.trim();
+    if is_human_principal(p) {
+        return Ok(Some(p.to_ascii_lowercase()));
+    }
+    if !is_agent_principal(p)
+        || !p.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'.' | b'_' | b'-'))
+    {
+        return Ok(None);
+    }
+    let key = format!("edges?src={p}&kind={EDGE_KIND_OWNED_BY}");
+    let edges = state_get_typed::<Vec<Edge>>(state, &key).await?.unwrap_or_default();
+    if let Some(existing) = direct_owned_by_from_edges(&edges) {
+        return Ok(Some(existing));
+    }
+    for op in ops {
+        if let CommitOp::PutEdge { src, dst: Handle::Human(h), kind, .. } = op {
+            if src.trim() == p && kind.as_deref().map(str::trim) == Some(EDGE_KIND_OWNED_BY) {
+                return Ok(Some(format!("human:{}", h.trim().to_ascii_lowercase())));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Fail-closed controller lookup for conflict-of-interest vetoes: reads the direct `owned_by` edge
+/// first and falls back to the reserved `agent:<owner>--*` prefix only when an actor node has not
+/// yet been registered on a Store without `Rbac` (never reads `body.controller`).
+pub fn effective_controller_in_store(
+    store: &Store,
+    principal: &str,
+) -> Result<Option<String>, String> {
+    Ok(controller_of_in_store(store, principal)?
+        .or_else(|| owned_agent_namespace_owner(principal)))
+}
+
+/// Async `StateFn` counterpart of [`effective_controller_in_store`].
+pub async fn effective_controller_state(
+    state: &Option<StateFn>,
+    principal: &str,
+    ops: &[CommitOp],
+) -> Result<Option<String>, String> {
+    Ok(controller_of_state(state, principal, ops)
+        .await?
+        .or_else(|| owned_agent_namespace_owner(principal)))
+}
+
+/// Shared canonical controller conflict-of-interest check used by both `ReviewGate` and
+/// `plugins/tasks::review`: rejects when `reviewer_ctrl` is `Some(h)` and equals `candidate_ctrl`.
+pub fn check_controller_conflict(
+    task_id: &str,
+    reviewer: &str,
+    reviewer_ctrl: Option<&str>,
+    candidate: &str,
+    candidate_ctrl: Option<&str>,
+    relation: &str,
+) -> Result<(), String> {
+    if let (Some(rc), Some(cc)) = (reviewer_ctrl, candidate_ctrl) {
+        if rc.eq_ignore_ascii_case(cc) {
+            return Err(format!(
+                "self-approval forbidden on '{task_id}': '{reviewer}' shares controller '{rc}' with {relation} '{candidate}'"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Counts distinct counting approvers, collapsing multiple actors sharing one `Some(controller)`
+/// to a single vote while counting each unowned (`None`) actor independently.
+pub fn count_distinct_approvers_in_store<'a>(
+    store: &Store,
+    approvers: impl IntoIterator<Item = &'a str>,
+) -> Result<usize, String> {
+    let mut keys = BTreeSet::new();
+    for a in approvers {
+        let clean = a.trim();
+        if clean.is_empty() {
+            continue;
+        }
+        let key = effective_controller_in_store(store, clean)?
+            .unwrap_or_else(|| clean.to_ascii_lowercase());
+        keys.insert(key);
+    }
+    Ok(keys.len())
+}
+
+/// Validates a single `PutEdge` of `owned_by` (`agent:<owner>--<name> -> human:<owner>`),
+/// enforcing namespace binding and immutability against both staged and persisted edges.
+pub async fn validate_owned_by_put_async(
+    caller: &str,
+    is_system: bool,
+    src: &str,
+    dst: &Handle,
+    staged: &mut BTreeMap<String, String>,
+    state: &Option<StateFn>,
+) -> Result<(), String> {
+    let bare = src.strip_prefix("agent:").ok_or_else(|| {
+        format!("edge '{EDGE_KIND_OWNED_BY}' source '{src}' must be a user-owned 'agent:<owner>--<name>' principal")
+    })?;
+    let (owner, _) = parse_owned_agent_id(bare, true).map_err(|e| {
+        format!("edge '{EDGE_KIND_OWNED_BY}' forbidden on '{src}': {e}")
+    })?;
+    let expected_dst = format!("human:{owner}");
+    let actual_dst = dst.as_str();
+    if actual_dst != expected_dst {
+        return Err(format!(
+            "edge '{EDGE_KIND_OWNED_BY}' on '{src}' is immutable and must target '{expected_dst}', got '{actual_dst}'"
+        ));
+    }
+    if !is_system && !can_act_in_owner_namespace(caller, owner) {
+        return Err(format!(
+            "caller '{caller}' cannot bind '{EDGE_KIND_OWNED_BY}' for '{src}' (requires '{expected_dst}' or delegated 'agent:{owner}--*')"
+        ));
+    }
+    if let Some(prev) = staged.get(src) {
+        if prev != &expected_dst {
+            return Err(format!(
+                "edge '{EDGE_KIND_OWNED_BY}' on '{src}' is immutable and cannot be repointed from '{prev}' to '{expected_dst}'"
+            ));
+        }
+    }
+    if state.is_some() {
+        let key = format!("edges?src={src}&kind={EDGE_KIND_OWNED_BY}");
+        let existing = state_get_typed::<Vec<Edge>>(state, &key)
+            .await
+            .map_err(|e| format!("failed to verify existing '{EDGE_KIND_OWNED_BY}' edge on '{src}': {e}"))?
+            .unwrap_or_default();
+        for edge in existing {
+            if edge.dst.trim() != expected_dst {
+                return Err(format!(
+                    "edge '{EDGE_KIND_OWNED_BY}' on '{src}' is immutable and cannot be repointed from '{}' to '{expected_dst}'",
+                    edge.dst
+                ));
+            }
+        }
+    }
+    staged.insert(src.to_string(), expected_dst);
+    Ok(())
+}
+
+/// Extracts immediate (1-hop, non-transitive) parent `agent:<id>` principals from actor tags/meta.
+pub fn immediate_parent_agents(tags: &[String], meta: Option<&serde_json::Value>) -> Vec<String> {
+    let mut out = BTreeSet::new();
+    let mut push = |raw: &str| {
+        let t = raw.trim();
+        if t.is_empty() || t == STORE_PRINCIPAL || t.starts_with("human:") || t.starts_with("role:") || t.starts_with("node:") {
+            return;
+        }
+        let cand = if t.starts_with("agent:") { t.to_string() } else { format!("agent:{t}") };
+        if is_agent_principal(&cand) {
+            out.insert(cand);
+        }
+    };
+    for tag in tags {
+        let clean = tag.trim().to_ascii_lowercase();
+        if let Some(p) = clean.strip_prefix("spawned_by:").or_else(|| clean.strip_prefix("fork_of:")) {
+            push(p);
+        }
+    }
+    if let Some(m) = meta {
+        for key in ["parent_agent_id", "parent_actor_id", "fork_of"] {
+            if let Some(p) = m.get(key).and_then(serde_json::Value::as_str) {
+                push(p);
+            }
+        }
+    }
+    out.into_iter().collect()
+}
+
+/// Returns `true` when actor `tags` or `meta` mark a fork (`fork_of:` tag or `meta.fork_of`).
+pub fn actor_has_fork_marker(tags: &[String], meta: Option<&serde_json::Value>) -> bool {
+    tags.iter().any(|t| {
+        t.trim()
+            .to_ascii_lowercase()
+            .strip_prefix("fork_of:")
+            .is_some_and(|v| !v.trim().is_empty())
+    })
+        || meta
+            .and_then(|m| m.get("fork_of"))
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|v| !v.trim().is_empty())
+}
+
+fn commit_op_actor(op: &CommitOp) -> Option<&str> {
+    match op {
+        CommitOp::PutNode { .. } => None,
+        CommitOp::PatchNode { actor, .. }
+        | CommitOp::DeleteNode { actor, .. }
+        | CommitOp::AddTags { actor, .. }
+        | CommitOp::RemoveTags { actor, .. }
+        | CommitOp::PutEdge { actor, .. }
+        | CommitOp::DeleteEdge { actor, .. }
+        | CommitOp::EmitEvent { actor, .. }
+        | CommitOp::TablePut { actor, .. }
+        | CommitOp::TablePatch { actor, .. }
+        | CommitOp::TableDelete { actor, .. } => Some(actor.trim()),
+    }
+}
+
+fn check_owned_namespace_actor(caller: &str, claimed: &str, label: &str) -> Result<(), String> {
+    if claimed.is_empty() || claimed == OMITTED_ACTOR {
+        return Ok(());
+    }
+    if let Some(bare) = claimed.strip_prefix("agent:") {
+        if bare.contains(OWNER_HANDLE_DELIM) {
+            let (owner, _) = parse_owned_agent_id(bare, true)?;
+            if !can_act_in_owner_namespace(caller, owner) {
+                return Err(format!(
+                    "caller '{caller}' cannot act as {label} '{claimed}' outside 'human:{owner}' namespace"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn fetch_live_actor_json(
+    state: &Option<StateFn>,
+    id: &str,
+) -> Result<Option<serde_json::Value>, String> {
+    let Some(sf) = state.as_ref() else {
+        return Ok(None);
+    };
+    let val = sf(format!("node:{id}")).await?;
+    Ok(val.filter(|n| n.get("deleted").and_then(serde_json::Value::as_bool) != Some(true)))
+}
+
+fn actor_json_tags(node: &serde_json::Value) -> Vec<String> {
+    node.get("tags")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+        .map(|s| s.trim().to_string())
+        .collect()
+}
+
+/// Caller and tenancy inputs for [`validate_handles_and_ownership_batch_async`].
+pub struct OwnershipBatchCtx<'a> {
+    pub caller: &'a str,
+    pub is_system: bool,
+    pub is_store_owner: bool,
+    pub multi_user_cfg: bool,
+    pub roster_humans: &'a BTreeSet<String>,
+    pub meta: &'a serde_json::Value,
+    pub state: &'a Option<StateFn>,
+}
+
+async fn check_parent_ownership_inheritance(
+    id: &str,
+    tags: &[String],
+    meta: Option<&serde_json::Value>,
+    ops: &[CommitOp],
+    state: &Option<StateFn>,
+) -> Result<(), String> {
+    for parent in immediate_parent_agents(tags, meta) {
+        if let Some(parent_ctrl) = effective_controller_state(state, &parent, ops).await? {
+            let child_ctrl = controller_of_state(state, id, ops).await?;
+            if child_ctrl.as_deref() != Some(parent_ctrl.as_str()) {
+                return Err(format!(
+                    "child agent '{id}' of '{parent}' must carry direct '{EDGE_KIND_OWNED_BY}' edge to '{parent_ctrl}'"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validates multi-user `--` handle grammar, reserved member tokens, human/team-agent bare-ID
+/// uniqueness, `agent:<owner>--*` namespace binding, zero `body.controller`, and immutable direct
+/// `owned_by` edges across a single commit batch (zero transitive walks, zero external I/O).
+pub async fn validate_handles_and_ownership_batch_async(
+    ctx: &OwnershipBatchCtx<'_>,
+    ops: &[CommitOp],
+) -> Result<(), String> {
+    let OwnershipBatchCtx {
+        caller,
+        is_system,
+        is_store_owner,
+        multi_user_cfg,
+        roster_humans: _,
+        meta,
+        state,
+    } = *ctx;
+    let mut staged_owned_by: BTreeMap<String, String> = BTreeMap::new();
+    let mut batch_humans: BTreeSet<String> = BTreeSet::new();
+    let mut batch_team_agents: BTreeSet<String> = BTreeSet::new();
+    let mut touches_actor = caller
+        .strip_prefix("agent:")
+        .is_some_and(|b| b.contains(OWNER_HANDLE_DELIM));
+
+    for op in ops {
+        if !is_system {
+            if let Some(act) = commit_op_actor(op) {
+                check_owned_namespace_actor(caller, act, "actor")?;
+            }
+        }
+        match op {
+            CommitOp::DeleteEdge { src, kind, .. }
+                if kind.as_deref().map(str::trim) == Some(EDGE_KIND_OWNED_BY) =>
+            {
+                return Err(format!(
+                    "edge '{EDGE_KIND_OWNED_BY}' on '{}' is immutable and cannot be deleted",
+                    src.trim()
+                ));
+            }
+            CommitOp::PutEdge { src, dst, kind, .. }
+                if kind.as_deref().map(str::trim) == Some(EDGE_KIND_OWNED_BY) =>
+            {
+                validate_owned_by_put_async(
+                    caller,
+                    is_system,
+                    src.trim(),
+                    dst,
+                    &mut staged_owned_by,
+                    state,
+                )
+                .await?;
+            }
+            CommitOp::PutNode { id: Some(raw_id), .. } | CommitOp::PatchNode { id: raw_id, .. } => {
+                let id = raw_id.trim();
+                if id == STORE_META_NODE_ID && !is_system && !is_store_owner {
+                    return Err(format!(
+                        "caller '{caller}' cannot modify '{STORE_META_NODE_ID}' (owner-only)"
+                    ));
+                }
+                if let Some(h) = id.strip_prefix("human:") {
+                    touches_actor = true;
+                    batch_humans.insert(h.to_ascii_lowercase());
+                } else if let Some(a) = id.strip_prefix("agent:") {
+                    touches_actor = true;
+                    if !a.contains(OWNER_HANDLE_DELIM) {
+                        batch_team_agents.insert(a.to_ascii_lowercase());
+                    }
+                }
+            }
+            CommitOp::DeleteNode { id, .. }
+            | CommitOp::AddTags { id, .. }
+            | CommitOp::RemoveTags { id, .. } => {
+                let id = id.trim();
+                if id == STORE_META_NODE_ID && !is_system && !is_store_owner {
+                    return Err(format!(
+                        "caller '{caller}' cannot modify '{STORE_META_NODE_ID}' (owner-only)"
+                    ));
+                }
+                if id.starts_with("agent:") || id.starts_with("human:") {
+                    touches_actor = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if !touches_actor {
+        return Ok(());
+    }
+
+    let is_multi_user = multi_user_cfg || is_multi_user_state(state).await?;
+
+    if !is_system {
+        if let Some(bare) = caller.strip_prefix("agent:") {
+            if bare.contains(OWNER_HANDLE_DELIM) {
+                let (owner, _) = parse_owned_agent_id(bare, true)?;
+                for key in ["session_principal", "delegated_by", "controller"] {
+                    if let Some(bound) = meta
+                        .get(key)
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        if !can_act_in_owner_namespace(bound, owner) {
+                            return Err(format!(
+                                "session '{bound}' ({key}) cannot commit as '{caller}' (requires 'human:{owner}' or delegated 'agent:{owner}--*')"
+                            ));
+                        }
+                    }
+                }
+                if is_multi_user && state.is_some() {
+                    let expected = format!("human:{owner}");
+                    let bound = controller_of_state(state, caller, ops).await?;
+                    if bound.as_deref() != Some(expected.as_str()) {
+                        return Err(format!(
+                            "user-owned agent '{caller}' cannot commit without direct '{EDGE_KIND_OWNED_BY}' edge to '{expected}'"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    let batch = ActorWriteBatch {
+        ctx,
+        is_multi_user,
+        staged_owned_by: &staged_owned_by,
+        batch_humans: &batch_humans,
+        batch_team_agents: &batch_team_agents,
+        ops,
+    };
+    for op in ops {
+        match op {
+            CommitOp::PutNode { id: Some(raw_id), tags, owner: node_owner, body } => {
+                validate_actor_write_op_async(
+                    &batch,
+                    raw_id.trim(),
+                    tags,
+                    Some(node_owner.trim()),
+                    body,
+                    false,
+                )
+                .await?;
+            }
+            CommitOp::PatchNode { id, patch, .. } => {
+                validate_actor_write_op_async(&batch, id.trim(), &[], None, patch, true).await?;
+            }
+            CommitOp::DeleteNode { id, .. } => {
+                let id = id.trim();
+                if let Some(bare) = id.strip_prefix("agent:") {
+                    if bare.contains(OWNER_HANDLE_DELIM) {
+                        let (owner, _) = parse_owned_agent_id(bare, true)?;
+                        if !is_system && !is_store_owner && !can_act_in_owner_namespace(caller, owner)
+                        {
+                            return Err(format!(
+                                "caller '{caller}' cannot delete '{id}' outside 'human:{owner}' namespace"
+                            ));
+                        }
+                    }
+                }
+            }
+            CommitOp::AddTags { id, tags, .. } | CommitOp::RemoveTags { id, tags, .. } => {
+                let id = id.trim();
+                if let Some(bare) = id.strip_prefix("agent:") {
+                    if bare.contains(OWNER_HANDLE_DELIM) {
+                        let (owner, _) = parse_owned_agent_id(bare, true)?;
+                        let owner_admin_tag = is_store_owner
+                            && tags.iter().all(|t| {
+                                let lc = t.trim().to_ascii_lowercase();
+                                lc.starts_with("role:")
+                                    || matches!(
+                                        lc.as_str(),
+                                        "status:suspended" | "rbac:denied" | "offline"
+                                    )
+                            });
+                        if !is_system
+                            && !owner_admin_tag
+                            && !can_act_in_owner_namespace(caller, owner)
+                        {
+                            return Err(format!(
+                                "caller '{caller}' cannot retag '{id}' outside 'human:{owner}' namespace"
+                            ));
+                        }
+                    }
+                    if matches!(op, CommitOp::AddTags { .. }) {
+                        check_parent_ownership_inheritance(id, tags, None, ops, state).await?;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+struct ActorWriteBatch<'a> {
+    ctx: &'a OwnershipBatchCtx<'a>,
+    is_multi_user: bool,
+    staged_owned_by: &'a BTreeMap<String, String>,
+    batch_humans: &'a BTreeSet<String>,
+    batch_team_agents: &'a BTreeSet<String>,
+    ops: &'a [CommitOp],
+}
+
+async fn validate_actor_write_op_async(
+    batch: &ActorWriteBatch<'_>,
+    id: &str,
+    tags: &[String],
+    node_owner: Option<&str>,
+    body: &serde_json::Value,
+    is_patch: bool,
+) -> Result<(), String> {
+    let OwnershipBatchCtx { caller, is_system, roster_humans, state, .. } = *batch.ctx;
+    if let Some(bare) = id.strip_prefix("human:") {
+        if bare.contains(OWNER_HANDLE_DELIM) {
+            return Err(format!(
+                "invalid human principal '{id}': '{OWNER_HANDLE_DELIM}' is reserved for user-owned agent handles"
+            ));
+        }
+        if batch.is_multi_user && fetch_live_actor_json(state, id).await?.is_none() {
+            validate_member_id(bare)?;
+            if batch.batch_team_agents.contains(&bare.to_ascii_lowercase())
+                || fetch_live_actor_json(state, &format!("agent:{bare}")).await?.is_some()
+            {
+                return Err(format!(
+                    "human principal '{id}' collides with existing team agent 'agent:{bare}'"
+                ));
+            }
+        }
+        return Ok(());
+    }
+    let Some(bare) = id.strip_prefix("agent:") else {
+        return Ok(());
+    };
+    let has_controller = if is_patch {
+        body.get("controller").is_some_and(|v| !v.is_null())
+    } else {
+        body.get("controller").is_some()
+    };
+    if has_controller {
+        return Err(format!(
+            "agent node '{id}' must not set duplicated body.controller; use immutable '{EDGE_KIND_OWNED_BY}' edge"
+        ));
+    }
+    let existing = fetch_live_actor_json(state, id).await?;
+    if let Some(own) = node_owner {
+        if !is_system && existing.is_none() {
+            check_owned_namespace_actor(caller, own, "owner")?;
+        }
+    }
+    let is_fork = actor_has_fork_marker(tags, body.get("meta"))
+        || existing.as_ref().is_some_and(|n| {
+            actor_has_fork_marker(&actor_json_tags(n), n.pointer("/body/meta"))
+        });
+    if bare.contains(OWNER_HANDLE_DELIM) {
+        let (owner, _) = parse_owned_agent_id(bare, is_fork)?;
+        if !is_system && !can_act_in_owner_namespace(caller, owner) {
+            return Err(format!(
+                "caller '{caller}' cannot register or modify '{id}' (requires 'human:{owner}' or delegated 'agent:{owner}--*')"
+            ));
+        }
+        let expected = format!("human:{owner}");
+        let has_edge = batch.staged_owned_by.get(id).map(String::as_str) == Some(expected.as_str())
+            || (state.is_some()
+                && controller_of_state(state, id, &[]).await?.as_deref()
+                    == Some(expected.as_str()));
+        if !has_edge {
+            return Err(format!(
+                "user-owned agent '{id}' requires an atomic direct '{EDGE_KIND_OWNED_BY}' edge to '{expected}'"
+            ));
+        }
+    } else if batch.is_multi_user && existing.is_none() {
+        validate_team_agent_id(bare, is_fork)?;
+        let low = bare.to_ascii_lowercase();
+        if batch.batch_humans.contains(&low)
+            || roster_humans.contains(&low)
+            || fetch_live_actor_json(state, &format!("human:{bare}")).await?.is_some()
+        {
+            return Err(format!("team agent '{id}' collides with existing human 'human:{bare}'"));
+        }
+    }
+    check_parent_ownership_inheritance(id, tags, body.get("meta"), batch.ops, state).await
 }

@@ -314,6 +314,101 @@ describe('omnibox/composer focus retention & mobile scroll-to-dismiss (task-394)
     assert.equal(btn.listenerCount(), 0, 'zero leaked listeners on abort');
   });
 
+  it('shouldDismissKeyboardOnSend & settleComposerFocusAfterSend blur on mobile phones (<=768px coarse) and retain focus on desktop/tablet/fine-pointer', async () => {
+    const helpers = (await import('../components/dist/omnibox_helpers.js')) as Record<string, unknown>;
+    const DISMISS_KEYBOARD_ON_SEND_MEDIA = helpers['DISMISS_KEYBOARD_ON_SEND_MEDIA'] as string;
+    const shouldDismissKeyboardOnSend = helpers['shouldDismissKeyboardOnSend'] as (
+      view?: { readonly innerWidth?: number; readonly matchMedia?: (q: string) => { readonly matches: boolean } } | null,
+    ) => boolean;
+    const dismissComposerFocus = helpers['dismissComposerFocus'] as (
+      inp: HTMLElement | null,
+      sendBtn?: HTMLElement | null,
+    ) => void;
+    const settleComposerFocusAfterSend = helpers['settleComposerFocusAfterSend'] as (
+      inp: (HTMLElement & { readonly value: string; setSelectionRange(s: number, e: number): void }) | null,
+      sendBtn?: HTMLElement | null,
+      wasFocused?: boolean,
+    ) => void;
+
+    assert.equal(typeof DISMISS_KEYBOARD_ON_SEND_MEDIA, 'string', 'omnibox_helpers must export DISMISS_KEYBOARD_ON_SEND_MEDIA');
+    assert.match(DISMISS_KEYBOARD_ON_SEND_MEDIA, /\(max-width:\s*768px\)/);
+    assert.match(DISMISS_KEYBOARD_ON_SEND_MEDIA, /\((?:any-)?pointer:\s*coarse\)/);
+    assert.equal(typeof shouldDismissKeyboardOnSend, 'function', 'omnibox_helpers must export shouldDismissKeyboardOnSend');
+    assert.equal(typeof dismissComposerFocus, 'function', 'omnibox_helpers must export dismissComposerFocus');
+    assert.equal(typeof settleComposerFocusAfterSend, 'function', 'omnibox_helpers must export settleComposerFocusAfterSend');
+
+    // Boundary matrix: mobile phone coarse <=768px blurs; desktop, narrow fine-pointer, touch laptop, and tablet keep focus.
+    assert.equal(shouldDismissKeyboardOnSend(null), false);
+    assert.equal(shouldDismissKeyboardOnSend({}), false);
+    assert.equal(shouldDismissKeyboardOnSend({ innerWidth: 375, matchMedia: () => ({ matches: true }) }), true, '375px coarse phone');
+    assert.equal(shouldDismissKeyboardOnSend({ innerWidth: 443, matchMedia: () => ({ matches: true }) }), true, '443px coarse phone');
+    assert.equal(shouldDismissKeyboardOnSend({ innerWidth: 768, matchMedia: () => ({ matches: true }) }), true, '768px coarse mobile boundary');
+    assert.equal(shouldDismissKeyboardOnSend({ innerWidth: 600, matchMedia: () => ({ matches: false }) }), false, 'narrow fine-pointer desktop');
+    assert.equal(shouldDismissKeyboardOnSend({ innerWidth: 769, matchMedia: () => ({ matches: true }) }), false, '769px tablet with coarse pointer');
+    assert.equal(shouldDismissKeyboardOnSend({ innerWidth: 1024, matchMedia: () => ({ matches: true }) }), false, '1024px tablet / hardware keyboard');
+    assert.equal(shouldDismissKeyboardOnSend({ innerWidth: 1440, matchMedia: () => ({ matches: false }) }), false, '1440px desktop fine pointer');
+    assert.equal(shouldDismissKeyboardOnSend({ innerWidth: 1440, matchMedia: () => ({ matches: true }) }), false, '1440px desktop touch laptop');
+
+    // Mobile phone (375x812 coarse): settleComposerFocusAfterSend blurs active input or sendBtn once, never steals focus when unfocused or on other controls.
+    const mobWin = new FakeWin();
+    mobWin.innerWidth = 375;
+    mobWin.coarse = true;
+    const mobDoc = new FakeDoc(mobWin);
+    const mobInp = new FakeEl('div', { contenteditable: 'true' });
+    const mobChild = new FakeEl('p');
+    mobInp.append(mobChild);
+    const mobBtn = new FakeEl('button');
+    const mobOther = new FakeEl('input');
+    mobDoc.body.append(mobInp, mobBtn, mobOther);
+
+    mobInp.focus();
+    settleComposerFocusAfterSend(mobInp as unknown as HTMLTextAreaElement, mobBtn as unknown as HTMLElement, true);
+    assert.equal(mobDoc.activeElement, mobDoc.body, 'mobile send blurs focused input');
+    assert.equal(mobInp.blurCount, 1);
+
+    // Calling settle again when already blurred is a no-op (no double blur, no focus flash).
+    const mobFocusBefore = mobInp.focusCount;
+    settleComposerFocusAfterSend(mobInp as unknown as HTMLTextAreaElement, mobBtn as unknown as HTMLElement, false);
+    assert.equal(mobDoc.activeElement, mobDoc.body);
+    assert.equal(mobInp.blurCount, 1);
+    assert.equal(mobInp.focusCount, mobFocusBefore, 'unfocused mobile send never flashes focus');
+
+    // If sendBtn somehow held focus (e.g. synthetic click), dismissComposerFocus blurs it without focusing input.
+    mobBtn.focus();
+    settleComposerFocusAfterSend(mobInp as unknown as HTMLTextAreaElement, mobBtn as unknown as HTMLElement, true);
+    assert.equal(mobDoc.activeElement, mobDoc.body, 'mobile send blurs focused send button');
+    assert.equal(mobBtn.blurCount, 1);
+    assert.equal(mobInp.focusCount, mobFocusBefore);
+
+    // Unrelated focused control is untouched.
+    mobOther.focus();
+    settleComposerFocusAfterSend(mobInp as unknown as HTMLTextAreaElement, mobBtn as unknown as HTMLElement, false);
+    assert.equal(mobDoc.activeElement, mobOther);
+    assert.equal(mobOther.blurCount, 0);
+
+    // Desktop (1440x900 fine): settleComposerFocusAfterSend retains focus & caret with 0 blurs when wasFocused=true, and stays unfocused when wasFocused=false.
+    const deskWin = new FakeWin();
+    deskWin.innerWidth = 1440;
+    deskWin.coarse = false;
+    const deskDoc = new FakeDoc(deskWin);
+    const deskInp = new FakeEl('textarea');
+    const deskBtn = new FakeEl('button');
+    deskDoc.body.append(deskInp, deskBtn);
+
+    deskInp.focus();
+    deskInp.value = '';
+    settleComposerFocusAfterSend(deskInp as unknown as HTMLTextAreaElement, deskBtn as unknown as HTMLElement, true);
+    assert.equal(deskDoc.activeElement, deskInp, 'desktop send retains input focus');
+    assert.equal(deskInp.blurCount, 0);
+    assert.deepEqual(deskInp.lastSel, [0, 0]);
+
+    deskInp.blur();
+    const deskFocusCount = deskInp.focusCount;
+    settleComposerFocusAfterSend(deskInp as unknown as HTMLTextAreaElement, deskBtn as unknown as HTMLElement, false);
+    assert.equal(deskDoc.activeElement, deskDoc.body, 'unfocused desktop send stays unfocused');
+    assert.equal(deskInp.focusCount, deskFocusCount);
+  });
+
   it('attachKeyboardScrollDismiss blurs once on downward drag or active scrollTop advance and ignores noise/exclusions/desktop', async () => {
     const mod = (await import('../components/dist/scroll_helpers.js')) as Record<string, unknown>;
     const attach = mod['attachKeyboardScrollDismiss'] as (

@@ -249,7 +249,9 @@
     -webkit-tap-highlight-color: transparent;
   }
 
-  .imp-tasks-card :is(imp-button, button, a) {
+  .imp-tasks-card :is(imp-button, button, a),
+  .imp-tasks-stage-toggle,
+  .imp-tasks-batch-pill {
     -webkit-tap-highlight-color: transparent;
   }
 
@@ -1696,9 +1698,10 @@
   .imp-tasks-stage-toggle {
     display: flex;
     flex-wrap: wrap;
+    align-content: center;
     align-items: center;
     justify-content: flex-start;
-    gap: var(--imp-space-1);
+    gap: var(--imp-space-0h) var(--imp-space-1);
     inline-size: 100%;
     min-inline-size: 0;
     min-block-size: var(--imp-control-sm);
@@ -1719,16 +1722,22 @@
     cursor: default;
   }
 
+  :is(.imp-tasks-stage-toggle, .imp-tasks-batch-pill):where([data-pressed], :active):not(:disabled) {
+    transform: none;
+    background: var(--imp-state-press);
+  }
+
   .imp-tasks-stage-note {
+    min-inline-size: 0;
     font-size: var(--imp-fs-xs);
     font-weight: var(--imp-fw-regular);
     color: var(--imp-fg-subtle);
     text-transform: none;
     letter-spacing: normal;
+    overflow-wrap: anywhere;
   }
 
   .imp-tasks-batch-pill,
-  .imp-tasks-todo-pill,
   .imp-tasks-done-summary {
     display: flex;
     flex-wrap: wrap;
@@ -1761,7 +1770,6 @@
   }
 
   .imp-tasks-batch-pill:hover,
-  .imp-tasks-todo-pill:hover,
   .imp-tasks-done-summary:hover {
     border-color: var(--imp-border-strong);
   }
@@ -1831,6 +1839,10 @@
     flex: 0 0 auto;
     color: var(--imp-fg-muted);
     font-size: var(--imp-fs-xs);
+  }
+
+  .imp-tasks-chevron:dir(rtl) {
+    transform: scaleX(-1);
   }
 
   .imp-tasks-ws-meta > .imp-tasks-rollup-row {
@@ -2552,7 +2564,6 @@
     .imp-tasks-toggle-btn,
     .imp-tasks-stage-toggle,
     .imp-tasks-batch-pill,
-    .imp-tasks-todo-pill,
     .imp-tasks-done-summary,
     .imp-tasks-ws-head,
     .imp-tasks-dag-node,

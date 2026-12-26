@@ -1,79 +1,2579 @@
-// plugins/flywheel/ui/flywheel_render.ts — Pure synchronous, dirty-gated, keyed DOM
-// renderer for the Flywheel page (`/?view=flywheel`, `specs/flywheel.md`):
-// verdict + Triaging, Sources & Executors, Auto-Fixing, and Project Health.
-// Enforced by `verifiers/doctor.sh` (`*_render.ts`): zero network/storage I/O, zero raw-HTML wipes,
-// zero timers/frame scheduling, and zero forced sync layout reads. Zero cross-plugin imports.
-
-import { formatNumber, isSafeUrl } from '@imp/core/format';
+import '@imp/components/drawer';
+import '@imp/components/popover';
+import '@imp/components/sheet';
+import { formatDuration, formatNumber, isSafeUrl } from '@imp/core/format';
 import { attachDrag, rubberBand } from '@imp/core/gesture';
 import { getMotionScale, hapticTick, withHydrating } from '@imp/core/motion';
 import { signal } from '@imp/core/reactive';
-import { type ImpBadge, defineBadge } from '@imp/components/badge';
-import '@imp/components/drawer';
+import { defineBadge } from '@imp/components/badge';
+import type { ImpBadge } from '@imp/components/badge';
 import type { ImpDrawer } from '@imp/components/drawer';
 import { defineIcon } from '@imp/components/icon';
-import { type ImpSelect, defineSelect } from '@imp/components/select';
-import {
-  type PageSearchItem,
-  type PageSearchTag,
-  hasPageSearchHost,
-  isPlainEscape,
-  recoverFilterFocus,
-  registerPageSearch,
-  sanitizeNodeSearchTag,
-  splitSearchTagTokens,
-} from '@imp/components/omnibox_search';
-import '@imp/components/popover';
+import { defineSelect } from '@imp/components/select';
+import type { ImpSelect } from '@imp/components/select';
+import { hasPageSearchHost, isPlainEscape, recoverFilterFocus, registerPageSearch, sanitizeNodeSearchTag, splitSearchTagTokens } from '@imp/components/omnibox_search';
+import type { PageSearchItem, PageSearchTag } from '@imp/components/omnibox_search';
 import type { ImpPopover } from '@imp/components/popover';
-import { type StableScrollBodyHandle, createStableScrollBody } from '@imp/components/scroll_helpers';
-import '@imp/components/sheet';
+import { createStableScrollBody } from '@imp/components/scroll_helpers';
+import type { StableScrollBodyHandle } from '@imp/components/scroll_helpers';
 import type { ImpSheet } from '@imp/components/sheet';
 import { defineSkeleton } from '@imp/components/skeleton';
 import { defineStateCard } from '@imp/components/state_card';
-import {
-  FlywheelHealthRenderer,
-  clampCount as intCount,
-  defaultSuiteDrawerTab,
-  describeHealthSuite,
-  extractTaskRefs,
-  hEl as el,
-  hIcon as iconEl,
-  isNum,
-  normalizeTriageCounts,
-  parseHealthViolation,
-  plural,
-  presentHealthSuite,
-  renderInlineDagPreview,
-  renderSuiteDrawerContent,
-  setData,
-  setOfflineHint,
-  setTxt as setText,
-  syncKids as syncChildren,
-  type FlywheelHealthData,
-  type FlywheelHealthFindingAction,
-  type FlywheelHealthGateSummary,
-  type FlywheelHealthHistoryPoint,
-  type FlywheelHealthMetric,
-  type FlywheelHealthSeverityCounts,
-  type FlywheelHealthSuite,
-  type FlywheelHealthViolation,
-  type FlywheelSuiteDrawerTab,
-  type FlywheelTriageCounts,
-} from './flywheel_health_render.js';
-import type { FlywheelConnectionState, FlywheelQueuedTriageEntry } from './flywheel_offline.js';
 
-export type {
-  FlywheelHealthData,
-  FlywheelHealthFindingAction,
-  FlywheelHealthGateSummary,
-  FlywheelHealthHistoryPoint,
-  FlywheelHealthMetric,
-  FlywheelHealthSeverityCounts,
-  FlywheelHealthSuite,
-  FlywheelHealthViolation,
-  FlywheelSuiteDrawerTab,
-  FlywheelTriageCounts,
-};
+type PendingStatus = 'queued' | 'inflight' | 'acked' | 'conflict' | 'failed' | 'unknown';
+
+export type FlywheelQueueableTriageAction = 'defer' | 'reject' | 'reopen';
+export type FlywheelConnectionState = 'live' | 'reconnecting' | 'offline';
+export interface FlywheelQueuedTriageEntry {
+  readonly clientOpId: string;
+  readonly bindingId: string;
+  readonly action: FlywheelQueueableTriageAction;
+  readonly expectedRevision: string;
+  readonly status: PendingStatus;
+  readonly reason?: string;
+  readonly untilMs?: number;
+  readonly createdAt: number;
+  readonly conflictReason?: string;
+  readonly currentRevision?: string | null;
+  readonly errorMessage?: string;
+}
+
+// plugins/flywheel/ui/flywheel_render.ts — Unified pure synchronous, dirty-gated, keyed DOM
+// renderer for Flywheel page, Project Health scorecard, Suite drawer, and Glance summary.
+// Enforced by `verifiers/doctor.sh` (`*_f.ts`): zero network/storage I/O, zero raw-HTML wipes,
+// zero timers/frame scheduling, and zero forced sync layout reads. Zero cross-plugin imports.
+
+
+
+/** Active sub-tab in the docked Suite Detail drawer (`specs/flywheel.md` §4.2). */
+export type FlywheelSuiteDrawerTab = 'findings' | 'checks' | 'runs';
+
+/** Number of findings rendered per page inside the Suite Detail drawer. */
+export const FLYWHEEL_HEALTH_FINDINGS_PAGE_SIZE = 12;
+/** Maximum number of recent suite execution rows rendered in the Runs tab. */
+export const FLYWHEEL_HEALTH_RUNS_LIMIT = 12;
+const DEFAULT_HEALTH_SUITE_SLOTS = 5;
+const MAX_HEALTH_SUITE_SLOTS = 12;
+const MINUTE_MS = 60_000;
+const HOUR_MS = 3_600_000;
+const DAY_MS = 86_400_000;
+const PATH_GRACE_MS = 5 * MINUTE_MS;
+const MIN_CRON_BUDGET_MS = 30 * MINUTE_MS;
+const DEFAULT_MANUAL_STALE_MS = 4 * HOUR_MS;
+const MAX_ERROR_PREVIEW_CHARS = 140;
+const RUN_ALL_CONFIRM_THRESHOLD = 3;
+const MOBILE_FILTER_THRESHOLD = 6;
+const TASK_REF_RE = /\btask-[a-z0-9][a-z0-9_-]*\b/gi;
+
+export interface FlywheelTriageCounts {
+  readonly pending: number;
+  readonly fixing: number;
+  readonly snoozed: number;
+  readonly dismissed: number;
+}
+
+export interface FlywheelHealthSeverityCounts {
+  readonly error: number;
+  readonly warning: number;
+  readonly info: number;
+}
+
+export interface FlywheelHealthGateSummary {
+  readonly gate_id: string;
+  readonly total: number;
+  readonly error: number;
+  readonly warning: number;
+  readonly info: number;
+}
+
+export interface FlywheelHealthMetric {
+  readonly id: string;
+  readonly label: string;
+  readonly description?: string | null;
+  readonly value: number;
+  readonly unit: string;
+  readonly direction: string;
+  readonly baseline: number | null;
+  readonly target: number | null;
+}
+
+export interface FlywheelFindingResolution {
+  readonly binding_id: string;
+  readonly triage_status: 'pending' | 'accepted' | 'deferred' | 'rejected';
+  readonly expected_revision?: string | null;
+  readonly task_id?: string | null;
+  readonly task_status?: string | null;
+  readonly task_owner?: string | null;
+  readonly change_ref?: string | null;
+  readonly deferred_until_ms?: number | null;
+  readonly reason?: string | null;
+  readonly triaged_by?: string | null;
+}
+
+export interface FlywheelHealthViolation {
+  readonly id?: string;
+  readonly gate_id?: string;
+  readonly title?: string;
+  readonly summary?: string;
+  readonly severity: string;
+  readonly fingerprint: string;
+  readonly detail?: string | null;
+  readonly path?: string | null;
+  readonly line?: number | null;
+  readonly first_seen_ms?: number | null;
+  readonly last_seen_ms?: number | null;
+  readonly occurrence?: number | null;
+  readonly binding_id?: string | null;
+  readonly baseline_capped?: boolean;
+  readonly referenced_task_ids?: readonly string[];
+  readonly resolution?: FlywheelFindingResolution | null;
+}
+
+export interface FlywheelHealthHistoryPoint {
+  readonly ts_ms: number;
+  readonly status: string;
+  readonly ratchet_ok: boolean;
+  readonly violation_count: number;
+  readonly duration_ms: number;
+  readonly trigger?: string | null;
+  readonly revision?: string | null;
+  readonly promoted_rev?: number | null;
+  readonly error_summary?: string | null;
+  readonly severity_counts?: FlywheelHealthSeverityCounts | null;
+  readonly metric_values?: Readonly<Record<string, number>> | null;
+}
+
+export type HealthDisplayStatus =
+  | 'blocking_fail'
+  | 'run_error'
+  | 'needs_triage'
+  | 'fixing'
+  | 'advisory'
+  | 'passing'
+  | 'not_run';
+
+export interface FlywheelHealthSuiteCounts {
+  readonly unhandled_errors: number;
+  readonly unhandled_warnings: number;
+  readonly fixing: number;
+  readonly snoozed: number;
+  readonly dismissed: number;
+  readonly baseline_capped: number;
+  readonly over_limit: number;
+  readonly within_limit: number;
+  readonly above_goal: number;
+  readonly at_goal: number;
+}
+
+export interface FlywheelHealthFreshnessPayload {
+  readonly state: string;
+  readonly label: string;
+  readonly detail?: string | null;
+  readonly next_due_at_ms?: number | null;
+  readonly last_relevant_rev?: number | null;
+  readonly fix_promoted_since_run?: boolean;
+}
+
+export interface FlywheelHealthSuite {
+  readonly suite_id: string;
+  readonly label: string;
+  readonly description?: string | null;
+  readonly kind: string;
+  readonly gate: string;
+  readonly enabled?: boolean;
+  readonly configured?: boolean;
+  readonly schedule_cron?: string | null;
+  readonly trigger_paths?: readonly string[];
+  readonly ratchet_file?: string | null;
+  readonly timeout_secs?: number | null;
+  readonly last_run_at_ms: number | null;
+  readonly last_duration_ms?: number | null;
+  readonly last_trigger?: string | null;
+  readonly last_revision?: string | null;
+  readonly last_promoted_rev?: number | null;
+  readonly last_relevant_rev?: number | null;
+  readonly last_relevant_at_ms?: number | null;
+  readonly last_status: string;
+  readonly last_error?: string | null;
+  readonly has_ratchet?: boolean;
+  readonly ratchet_ok: boolean;
+  readonly ratchet_failures?: readonly string[];
+  readonly ratchet_resolution?: FlywheelFindingResolution | null;
+  readonly display_status?: HealthDisplayStatus | string | null;
+  readonly display_subtext?: string | null;
+  readonly freshness?: FlywheelHealthFreshnessPayload | null;
+  readonly counts?: Partial<FlywheelHealthSuiteCounts> | null;
+  readonly linked_tasks?: readonly string[];
+  readonly triage_counts?: Partial<FlywheelTriageCounts> | null;
+  readonly open_triage_count?: number;
+  readonly open_violations_count?: number;
+  readonly violation_counts?: FlywheelHealthSeverityCounts | null;
+  readonly violation_gates?: readonly FlywheelHealthGateSummary[];
+  readonly metrics: readonly FlywheelHealthMetric[];
+  readonly open_violations: readonly FlywheelHealthViolation[];
+  readonly history_count?: number;
+  readonly history: readonly FlywheelHealthHistoryPoint[];
+  readonly snapshot_version?: number | null;
+}
+
+export interface FlywheelHealthData {
+  readonly enabled: boolean;
+  readonly detail_full?: boolean;
+  readonly now_ms: number;
+  readonly ratchet_warn_pct: number;
+  readonly current_promoted_rev?: number | null;
+  readonly live_promoted_rev?: number | null;
+  readonly open_triage_count: number;
+  readonly triage_counts?: Partial<FlywheelTriageCounts> | null;
+  readonly suites: readonly FlywheelHealthSuite[];
+}
+
+export type HealthTone = 'ok' | 'warn' | 'danger' | 'info' | 'accent' | 'neutral';
+export type HealthMetricState = 'over_limit' | 'within_limit' | 'above_goal' | 'at_goal' | 'observed';
+export type HealthFreshnessState =
+  | 'retired'
+  | 'disabled'
+  | 'never'
+  | 'stale'
+  | 'current'
+  | 'scheduled_ok';
+export type HealthQuickFilter = 'all' | 'needs_triage' | 'fixing' | 'passing';
+
+export interface ClassifiedHealthMetric {
+  readonly metric: FlywheelHealthMetric;
+  readonly state: HealthMetricState;
+  readonly tone: HealthTone;
+  readonly goalGap: boolean;
+  readonly valueText: string;
+  readonly statusText: string;
+  readonly boundsText: string;
+}
+
+export interface HealthFreshness {
+  readonly state: HealthFreshnessState;
+  readonly label: string;
+  readonly tone: HealthTone;
+  readonly detail: string;
+  readonly fixPromotedSinceRun: boolean;
+}
+
+export interface HealthSuiteDescriptor {
+  readonly title: string;
+  readonly gate: 'blocking' | 'triage' | 'advisory';
+  readonly gateTag: string;
+  readonly blocksLanding: boolean;
+  readonly cadenceText: string;
+}
+
+export interface HealthSuitePresentation {
+  readonly status: HealthDisplayStatus;
+  readonly badgeLabel: string;
+  readonly tone: HealthTone;
+  readonly icon: string;
+  readonly hasRatchet: boolean;
+  readonly ratchetOk: boolean;
+  readonly counts: FlywheelHealthSuiteCounts;
+  readonly towardGoal: number;
+  readonly actionCount: number;
+  readonly summary: string;
+  readonly subtext: string | null;
+  readonly linkedTasks: readonly string[];
+}
+
+export interface ParsedHealthViolation {
+  readonly severity: 'error' | 'warning' | 'info';
+  readonly severityLabel: string;
+  readonly tone: HealthTone;
+  readonly gateId: string | null;
+  readonly summary: string;
+  readonly location: string | null;
+  readonly baselineCapped: boolean;
+  readonly taskRefs: readonly string[];
+  readonly resolution: FlywheelFindingResolution | null;
+}
+
+export interface HealthOverviewSummary {
+  readonly active: readonly FlywheelHealthSuite[];
+  readonly inactive: readonly FlywheelHealthSuite[];
+  readonly blockingCount: number;
+  readonly errorCount: number;
+  readonly needsTriageCount: number;
+  readonly fixingCount: number;
+  readonly advisoryCount: number;
+  readonly passingCount: number;
+  readonly notRunCount: number;
+  readonly retiredCount: number;
+  readonly disabledCount: number;
+  readonly triageCounts: FlywheelTriageCounts;
+}
+
+export interface FlywheelHealthFindingAction {
+  readonly kind: 'bound' | 'unbound';
+  readonly action: 'accept' | 'defer' | 'reject' | 'reopen';
+  readonly suiteId: string;
+  readonly bindingId?: string;
+  readonly expectedRevision?: string | null;
+  readonly expectedVersion?: number | null;
+  readonly gateId?: string | null;
+  readonly fingerprints?: readonly string[];
+  readonly reason?: string;
+  readonly untilMs?: number;
+}
+
+export interface FlywheelHealthRenderInput {
+  readonly card: HTMLElement;
+  readonly doc: Document;
+  readonly nowMs: number;
+  readonly data: FlywheelHealthData | null;
+  readonly dashboardHealthTriage: FlywheelTriageCounts | null;
+  readonly unavailable: boolean;
+  readonly error: string | null;
+  readonly offline: boolean;
+  readonly runningSuite: string | null;
+  readonly busyKey: string | null;
+  readonly detailLoading: boolean;
+  readonly loadingVisible?: boolean;
+  readonly expectedSuiteCount?: number | null;
+  readonly fallbackPromotedRev: number | null;
+  readonly activeSuiteId?: string | null;
+  readonly mobileLayout?: boolean;
+  readonly onRunHealth: ((opts: { suiteId?: string; onlyDue?: boolean; force?: boolean }) => void) | null;
+  readonly onLoadFullHealth: (() => void) | null;
+  readonly onTriageFinding: ((req: FlywheelHealthFindingAction) => void) | null;
+  readonly onArchiveSuite: ((suiteId: string) => void) | null;
+  readonly onSyncDag: ((taskIds: readonly string[]) => void) | null;
+  readonly onSelectSuite: ((suiteId: string, opener?: HTMLElement | null) => void) | null;
+  readonly onSelectTriage?: ((bindingId: string, opener?: HTMLElement | null) => void) | null;
+  readonly onSelectTask?: ((taskId: string, opener?: HTMLElement | null) => void) | null;
+  readonly onNavigate: ((url: string) => void) | null;
+}
+
+/** Dry-run DAG edge synchronization preview rendered inside Suite and Task drawers. */
+export interface FlywheelSuiteDrawerDagPreview {
+  readonly taskIds: readonly string[];
+  readonly loading: boolean;
+  readonly error: string | null;
+  readonly cycleOk: boolean;
+  readonly proposedEdges: ReadonlyArray<{ readonly src: string; readonly dst: string; readonly dst_terminal: boolean }>;
+  readonly existingEdges: ReadonlyArray<{ readonly src: string; readonly dst: string; readonly dst_terminal: boolean }>;
+  readonly cycleEdges: ReadonlyArray<{ readonly src: string; readonly dst: string }>;
+  readonly unresolvedRefs: ReadonlyArray<{ readonly src: string; readonly dst: string; readonly reason: string }>;
+  readonly autoUnblockTaskIds: readonly string[];
+}
+
+/** Pure synchronous render input for the Suite Detail drawer (`specs/flywheel.md` §4.2). */
+export interface FlywheelSuiteDrawerInput {
+  readonly doc: Document;
+  readonly body: HTMLElement;
+  readonly suite: FlywheelHealthSuite;
+  readonly tab: FlywheelSuiteDrawerTab;
+  readonly baselineOpen: boolean;
+  readonly findingsPage: number;
+  readonly expandedRunTs: number | null;
+  readonly detailFull: boolean;
+  readonly detailLoading: boolean;
+  readonly nowMs: number;
+  readonly promotedRev: number | null;
+  readonly offline: boolean;
+  readonly canQueueOfflineTriage?: boolean;
+  readonly runningSuite: string | null;
+  readonly busyKey: string | null;
+  readonly armedArchive: boolean;
+  readonly dagPreview: FlywheelSuiteDrawerDagPreview | null;
+  readonly onSelectTab: (tab: FlywheelSuiteDrawerTab) => void;
+  readonly onToggleBaseline: () => void;
+  readonly onShowMoreFindings: () => void;
+  readonly onToggleRunError: (tsMs: number) => void;
+  readonly onRunHealth: ((opts: { suiteId?: string; onlyDue?: boolean; force?: boolean }) => void) | null;
+  readonly onLoadFullHealth: (() => void) | null;
+  readonly onTriageFinding: ((req: FlywheelHealthFindingAction) => void) | null;
+  readonly onArchiveSuite: ((suiteId: string, ev: MouseEvent) => void) | null;
+  readonly onPreviewDag: ((taskIds: readonly string[]) => void) | null;
+  readonly onApplyDag: ((taskIds: readonly string[], ev: MouseEvent) => void) | null;
+  readonly onSelectTask: (taskId: string, opener?: HTMLElement | null) => void;
+  readonly onSelectTriage: (bindingId: string, opener?: HTMLElement | null) => void;
+  readonly onNavigate: ((url: string) => void) | null;
+  readonly diffEnabled: boolean;
+  readonly mobileLayout?: boolean;
+}
+
+const STATUS_SORT_RANK: Readonly<Record<HealthDisplayStatus, number>> = Object.freeze({
+  blocking_fail: 0,
+  run_error: 1,
+  needs_triage: 2,
+  fixing: 3,
+  advisory: 4,
+  passing: 5,
+  not_run: 6,
+});
+
+const QUICK_FILTERS: readonly { readonly id: HealthQuickFilter; readonly label: string }[] = Object.freeze([
+  { id: 'all', label: 'All' },
+  { id: 'needs_triage', label: 'Needs Triage' },
+  { id: 'fixing', label: 'Fixing' },
+  { id: 'passing', label: 'Passing' },
+]);
+
+export function hEl<K extends keyof HTMLElementTagNameMap>(
+  doc: Document,
+  tag: K,
+  className?: string,
+  text?: string,
+): HTMLElementTagNameMap[K] {
+  const n = doc.createElement(tag);
+  if (tag === 'button') (n as HTMLButtonElement).type = 'button';
+  if (className) n.className = className;
+  if (text !== undefined) n.textContent = text;
+  return n;
+}
+
+function hBtn(doc: Document, className: string, text?: string): HTMLButtonElement {
+  return hEl(doc, 'button', className, text);
+}
+
+function hChip(doc: Document, text: string, tone?: HealthTone, className = 'fw-chip'): HTMLSpanElement {
+  const c = hEl(doc, 'span', className, text);
+  if (tone) c.dataset['tone'] = tone;
+  return c;
+}
+
+/** Creates a small `<imp-icon>` element shared across Flywheel renderers. */
+export function hIcon(doc: Document, name?: string, hidden = false): HTMLElement {
+  const ic = doc.createElement('imp-icon');
+  if (name) ic.setAttribute('name', name);
+  ic.setAttribute('size', 'sm');
+  if (hidden) ic.setAttribute('aria-hidden', 'true');
+  return ic;
+}
+
+/** Syncs offline reason/queueable dataset attributes and tooltip text on a button. */
+export function setOfflineHint(
+  btn: HTMLButtonElement,
+  offline: boolean,
+  queueable = false,
+  onlineTitle?: string,
+): void {
+  setData(btn, 'offlineReason', offline && !queueable ? 'Needs connection' : null);
+  setData(btn, 'offlineQueueable', offline && queueable ? 'true' : null);
+  if (offline) btn.title = queueable ? 'Queues offline until reconnected' : 'Needs connection';
+  else if (onlineTitle !== undefined) btn.title = onlineTitle;
+}
+
+export function setTxt(node: Node, text: string): void {
+  if (node.textContent !== text) node.textContent = text;
+}
+
+export function setData(node: HTMLElement, key: string, val: string | null): void {
+  if (val === null) {
+    if (key in node.dataset) delete node.dataset[key];
+  } else if (node.dataset[key] !== val) {
+    node.dataset[key] = val;
+  }
+}
+
+export function syncKids(parent: HTMLElement, next: readonly HTMLElement[]): void {
+  const cur = parent.children;
+  if (cur.length === next.length && next.every((n, i) => cur[i] === n)) return;
+  const keep = new Set<Element>(next);
+  for (let i = cur.length - 1; i >= 0; i--) {
+    const ch = cur[i]!;
+    if (!keep.has(ch)) ch.remove();
+  }
+  for (let i = 0; i < next.length; i++) {
+    const want = next[i]!;
+    const at = parent.children[i] ?? null;
+    if (at !== want) parent.insertBefore(want, at);
+  }
+}
+
+/** Returns true when `v` is a finite number. */
+export function isNum(v: unknown): v is number {
+  return typeof v === 'number' && Number.isFinite(v);
+}
+
+/** Formats a count with a simple singular/plural English noun suffix. */
+export function plural(n: number, word: string): string {
+  return `${n} ${word}${n === 1 ? '' : 's'}`;
+}
+
+export function clampCount(v: unknown): number {
+  return isNum(v) && v > 0 ? Math.floor(v) : 0;
+}
+
+function formatMetricNum(v: number, unit: string): string {
+  if (!isNum(v)) return '—';
+  const num = formatNumber(v, { maxDecimals: Number.isInteger(v) ? 0 : 2 });
+  const u = unit.trim();
+  if (!u || u === 'count') return num;
+  return /^(%|ms|s|px|B|KB|MB)$/.test(u) ? `${num}${u}` : `${num} ${u}`;
+}
+
+function compactAge(ms: number): string {
+  const clamped = Math.max(0, ms);
+  if (clamped < MINUTE_MS) return `${Math.floor(clamped / 1000)}s`;
+  if (clamped < HOUR_MS) return `${Math.floor(clamped / MINUTE_MS)}m`;
+  if (clamped < DAY_MS) {
+    const h = Math.floor(clamped / HOUR_MS);
+    const m = Math.floor((clamped % HOUR_MS) / MINUTE_MS);
+    return h < 6 && m > 0 ? `${h}h ${m}m` : `${h}h`;
+  }
+  return `${Math.floor(clamped / DAY_MS)}d`;
+}
+
+function humanizeId(id: string): string {
+  const clean = id.trim().replace(/[_-]+/g, ' ');
+  return clean ? clean.replace(/\b[a-z]/g, (c) => c.toUpperCase()) : 'Health Suite';
+}
+
+function normalizeGate(raw: string | null | undefined): 'blocking' | 'triage' | 'advisory' {
+  const g = (raw ?? 'triage').trim().toLowerCase();
+  return g === 'blocking' || g === 'advisory' ? g : 'triage';
+}
+
+export function normalizeTriageCounts(
+  raw: Partial<FlywheelTriageCounts> | null | undefined,
+  fallbackPending = 0,
+): FlywheelTriageCounts {
+  return {
+    pending: clampCount(raw?.pending !== undefined ? raw.pending : fallbackPending),
+    fixing: clampCount(raw?.fixing),
+    snoozed: clampCount(raw?.snoozed),
+    dismissed: clampCount(raw?.dismissed),
+  };
+}
+
+export function isHealthSuiteConfigured(suite: Pick<FlywheelHealthSuite, 'configured'>): boolean {
+  return suite.configured !== false;
+}
+
+export function isHealthSuiteActive(
+  suite: Pick<FlywheelHealthSuite, 'enabled' | 'configured'>,
+): boolean {
+  return suite.configured !== false && suite.enabled !== false;
+}
+
+/** Estimates cadence interval (ms) for standard 5-field cron expressions (`specs/flywheel.md` §2.3). */
+export function estimateHealthCronIntervalMs(expr: string | null | undefined): number | null {
+  const parts = (expr ?? '').trim().split(/\s+/);
+  if (parts.length !== 5) return null;
+  const [min, hour, dom, , dow] = parts as [string, string, string, string, string];
+  if (dom !== '*') return null;
+  const isInt = (s: string): boolean => /^\d+$/.test(s);
+  const step = (s: string, unit: number): number | null => {
+    const n = Number(/^\*\/(\d+)$/.exec(s)?.[1]);
+    return n > 0 ? n * unit : null;
+  };
+  if (dow === '*') {
+    if (hour === '*') return isInt(min) ? HOUR_MS : step(min, MINUTE_MS);
+    if (isInt(min)) return isInt(hour) ? DAY_MS : step(hour, HOUR_MS);
+  } else if (isInt(min) && isInt(hour) && isInt(dow)) {
+    return 7 * DAY_MS;
+  }
+  return null;
+}
+
+export function formatHealthCron(expr: string | null | undefined): string | null {
+  const ms = estimateHealthCronIntervalMs(expr);
+  if (ms !== null) {
+    if (ms % DAY_MS === 0) return ms === DAY_MS ? 'Daily' : `Every ${ms / DAY_MS}d`;
+    if (ms % HOUR_MS === 0) return ms === HOUR_MS ? 'Hourly' : `Every ${ms / HOUR_MS}h`;
+    return `Every ${Math.round(ms / MINUTE_MS)}m`;
+  }
+  const trimmed = (expr ?? '').trim();
+  return trimmed ? `Cron ${trimmed}` : null;
+}
+
+/**
+ * Classifies one health metric strictly per `specs/flywheel.md` §2.3 (`OD-2`):
+ * - `over_limit` iff a configured hard `baseline` was breached;
+ * - `within_limit` when holding at or inside `baseline` (including `value === baseline` and `>= 80%`
+ *   goal-to-limit span) — NEVER emits a proximity false warning;
+ * - `above_goal` for unratcheted (`baseline === null`) goal-only metrics not yet at `target`;
+ * - `at_goal` when `target` (or `0` ceiling) is met; `observed` when unbounded.
+ */
+export function classifyHealthMetric(metric: FlywheelHealthMetric): ClassifiedHealthMetric {
+  const up = metric.direction.trim().toLowerCase() === 'up';
+  const finite = isNum(metric.value);
+  const val = finite ? metric.value : NaN;
+  const lim = isNum(metric.baseline) ? metric.baseline : null;
+  const tgt = isNum(metric.target) ? metric.target : null;
+  const valueText = formatMetricNum(val, metric.unit);
+  const missed = tgt !== null && finite && (up ? val < tgt : val > tgt);
+
+  let [state, tone, statusText]: [HealthMetricState, HealthTone, string] = ['observed', 'neutral', 'Observed'];
+  if (lim !== null) {
+    if (!finite || (up ? val < lim : val > lim)) {
+      const delta = finite ? Math.abs(val - lim) : NaN;
+      [state, tone, statusText] = [
+        'over_limit',
+        'warn',
+        isNum(delta) ? `Over limit (${up ? '-' : '+'}${formatMetricNum(delta, metric.unit)})` : 'Over limit',
+      ];
+    } else if (tgt !== null ? !missed : !up && lim === 0 && val <= 0) {
+      [state, tone, statusText] = ['at_goal', 'ok', 'At goal'];
+    } else {
+      [state, tone, statusText] = ['within_limit', 'neutral', 'Within limit'];
+    }
+  } else if (tgt !== null && finite) {
+    [state, tone, statusText] = missed
+      ? ['above_goal', 'info', up ? 'Below goal' : 'Above goal']
+      : ['at_goal', 'ok', 'At goal'];
+  }
+
+  const goalGap = state !== 'over_limit' && missed;
+  const boundParts: string[] = [];
+  if (lim !== null) boundParts.push(`limit ${formatMetricNum(lim, metric.unit)}`);
+  if (tgt !== null) boundParts.push(`goal ${formatMetricNum(tgt, metric.unit)}`);
+
+  return {
+    metric,
+    state,
+    tone,
+    goalGap,
+    valueText,
+    statusText,
+    boundsText: boundParts.join(' · '),
+  };
+}
+
+export function describeHealthSuite(suite: FlywheelHealthSuite): HealthSuiteDescriptor {
+  const gate = normalizeGate(suite.gate);
+  const gateTag =
+    gate === 'blocking' ? 'Blocks landing' : gate === 'advisory' ? 'Advisory' : 'Triage';
+  const rawLabel = suite.label.trim();
+  const title = rawLabel && rawLabel !== suite.suite_id ? rawLabel : humanizeId(suite.suite_id);
+  const cron = formatHealthCron(suite.schedule_cron);
+  const paths = suite.trigger_paths?.length ?? 0;
+  const cadenceText =
+    cron && paths > 0
+      ? `${cron} + path changes`
+      : cron
+        ? cron
+        : paths > 0
+          ? 'On matching path changes'
+          : 'Manual';
+  return {
+    title,
+    gate,
+    gateTag,
+    blocksLanding: gate === 'blocking',
+    cadenceText,
+  };
+}
+
+/** Shortens verbose freshness labels for compact rows and chips (full text stays in `title`). */
+export function compactHealthFreshnessLabel(label: string, short = false): string {
+  const clean = label.trim().replace(/^Current\s*·\s*no matching changes since\s+(@\S+)$/i, 'Unchanged · $1');
+  if (!short) return clean;
+  return clean
+    .replace(/^(Current|Unchanged)\s*·\s*@\S+$/i, '$1')
+    .replace(/\s*·\s*(?:next|behind)\s+.+$/i, '');
+}
+
+/** Schedule- and path-aware suite freshness (`specs/flywheel.md` §2.3, Edge Case #3, `OD-8`). */
+export function evaluateHealthFreshness(
+  suite: FlywheelHealthSuite,
+  nowMs: number,
+  currentPromotedRev?: number | null,
+): HealthFreshness {
+  const mk = (
+    state: HealthFreshnessState,
+    label: string,
+    detail: string,
+    fixPromotedSinceRun = false,
+  ): HealthFreshness => ({
+    state,
+    label,
+    tone: state === 'stale' ? 'warn' : fixPromotedSinceRun ? 'accent' : 'neutral',
+    detail,
+    fixPromotedSinceRun,
+  });
+  const srv = suite.freshness;
+  const srvLabel = typeof srv?.label === 'string' ? srv.label.trim() : '';
+  if (srv && srvLabel) {
+    const raw = srv.state.trim().toLowerCase();
+    const state = (
+      /^(retired|disabled|never|stale|scheduled_ok)$/.test(raw) ? raw : 'current'
+    ) as HealthFreshnessState;
+    return mk(state, srvLabel, (srv.detail ?? '').trim() || srvLabel, srv.fix_promoted_since_run === true);
+  }
+  if (!isHealthSuiteConfigured(suite)) {
+    return mk('retired', 'Retired', 'Removed from configuration; historical snapshot kept until archived.');
+  }
+  if (!isHealthSuiteActive(suite)) {
+    return mk('disabled', 'Disabled', 'Paused in configuration; excluded from active health counts.');
+  }
+  if (!isNum(suite.last_run_at_ms)) {
+    return mk('never', 'Not run', 'No saved run yet.');
+  }
+
+  const refNow = isNum(nowMs) ? nowMs : suite.last_run_at_ms;
+  const ageMs = Math.max(0, refNow - suite.last_run_at_ms);
+  const age = compactAge(ageMs);
+  const cronMs = estimateHealthCronIntervalMs(suite.schedule_cron);
+  const hasCron = Boolean((suite.schedule_cron ?? '').trim());
+  const hasPaths = (suite.trigger_paths?.length ?? 0) > 0;
+  const pos = (v?: number | null): number | null => (v && v > 0 ? v : null);
+  const lastRev = pos(suite.last_promoted_rev);
+  const curRev = pos(currentPromotedRev);
+  const relRev = pos(suite.last_relevant_rev);
+  const cronBudget = cronMs !== null ? Math.max(MIN_CRON_BUDGET_MS, Math.round(cronMs * 1.5)) : null;
+
+  // Path staleness compares strictly against `last_relevant_rev` (never unrelated promotions).
+  const pathBehind =
+    hasPaths &&
+    relRev !== null &&
+    (lastRev === null || relRev > lastRev) &&
+    (suite.last_relevant_at_ms == null || refNow - suite.last_relevant_at_ms > PATH_GRACE_MS);
+
+  if (hasCron && !hasPaths) {
+    if (ageMs > (cronBudget ?? DEFAULT_MANUAL_STALE_MS)) {
+      return mk('stale', `Stale · ${age} ago`, `Schedule overdue (last run ${age} ago).`);
+    }
+    const nextMs = cronMs !== null ? Math.max(0, suite.last_run_at_ms + cronMs - refNow) : 0;
+    const label = nextMs > 0 ? `${age} ago · next ${compactAge(nextMs)}` : `${age} ago`;
+    return mk('scheduled_ok', label, `On schedule (last run ${age} ago).`);
+  }
+
+  if (hasPaths) {
+    if (pathBehind || (hasCron && cronBudget !== null && ageMs > cronBudget)) {
+      return pathBehind && relRev
+        ? mk('stale', `Stale · behind @${relRev}`, `Matching path promoted at @${relRev} (last checked ${lastRev ? `@${lastRev}` : `${age} ago`}).`)
+        : mk('stale', `Stale · ${age} ago`, `Schedule overdue (last run ${age} ago).`);
+    }
+    const unchanged = lastRev !== null && curRev !== null && curRev > lastRev;
+    return mk(
+      'current',
+      unchanged ? 'Current' : `Current · ${lastRev !== null ? `@${lastRev}` : `${age} ago`}`,
+      unchanged
+        ? `Current · no matching changes since @${lastRev} (live @${curRev}, ran ${age} ago).`
+        : `Checked ${lastRev ? `at @${lastRev} ` : ''}(${age} ago).`,
+    );
+  }
+
+  const stale = ageMs > DEFAULT_MANUAL_STALE_MS;
+  return mk(stale ? 'stale' : 'current', `${stale ? 'Stale' : 'Current'} · ${age} ago`, `Last run ${age} ago.`);
+}
+
+/** Projects strict `ratchet_ok`, gate-aware `display_status`, honest badge, and 1-line summary. */
+export function presentHealthSuite(suite: FlywheelHealthSuite): HealthSuitePresentation {
+  const gate = normalizeGate(suite.gate);
+  const hasRatchetFile = Boolean((suite.ratchet_file ?? '').trim());
+  const linked = new Set<string>(suite.linked_tasks ?? []);
+
+  const counts: Record<keyof FlywheelHealthSuiteCounts, number> = {
+    unhandled_errors: 0,
+    unhandled_warnings: 0,
+    fixing: 0,
+    snoozed: 0,
+    dismissed: 0,
+    baseline_capped: 0,
+    over_limit: 0,
+    within_limit: 0,
+    above_goal: 0,
+    at_goal: 0,
+  };
+
+  if (!isNum(suite.last_run_at_ms)) {
+    return {
+      status: 'not_run',
+      badgeLabel: 'Not run',
+      tone: 'neutral',
+      icon: 'target',
+      hasRatchet: suite.has_ratchet ?? hasRatchetFile,
+      ratchetOk: true,
+      counts,
+      towardGoal: 0,
+      actionCount: 0,
+      summary: 'Awaiting first run',
+      subtext: null,
+      linkedTasks: [],
+    };
+  }
+
+  let towardGoal = 0;
+  let anyBaseline = false;
+  for (const m of suite.metrics) {
+    if (isNum(m.baseline)) anyBaseline = true;
+    const cm = classifyHealthMetric(m);
+    if (cm.state !== 'observed') counts[cm.state] += 1;
+    if (cm.goalGap) towardGoal += 1;
+  }
+
+  const hasRatchet = suite.has_ratchet ?? (hasRatchetFile || anyBaseline);
+  const hasMetricFailureText = (suite.ratchet_failures ?? []).some(
+    (f) => f.includes('missing from HealthReport') || f.includes('regressed '),
+  );
+  // Strict hard-limit compliance: unratcheted findings and goal-only metrics never flip ratchet_ok false.
+  const ratchetOk =
+    counts.over_limit === 0 &&
+    !hasMetricFailureText &&
+    (suite.display_status !== undefined || (hasRatchet && suite.metrics.length === 0)
+      ? suite.ratchet_ok !== false
+      : true);
+
+  const tallyRes = (res: FlywheelFindingResolution | null | undefined, inc: boolean): boolean => {
+    const st = res?.triage_status;
+    const key = st === 'accepted' ? 'fixing' : st === 'deferred' ? 'snoozed' : st === 'rejected' ? 'dismissed' : null;
+    if (!key) return false;
+    if (inc) counts[key] += 1;
+    if (key === 'fixing' && res?.task_id) linked.add(res.task_id);
+    return true;
+  };
+
+  let uInfo = 0;
+  for (const v of suite.open_violations) {
+    if (v.baseline_capped === true) {
+      counts.baseline_capped += 1;
+      continue;
+    }
+    if (tallyRes(v.resolution, true)) continue;
+    const sev = v.severity.trim().toLowerCase();
+    if (sev === 'error') counts.unhandled_errors += 1;
+    else if (sev === 'info') uInfo += 1;
+    else counts.unhandled_warnings += 1;
+  }
+
+  const sc = suite.counts;
+  if (!sc && suite.open_violations.length === 0 && suite.violation_counts) {
+    counts.unhandled_errors = clampCount(suite.violation_counts.error);
+    counts.unhandled_warnings = clampCount(suite.violation_counts.warning);
+    uInfo = clampCount(suite.violation_counts.info);
+  }
+
+  const ratchetBreachUnhandled = !ratchetOk && !tallyRes(suite.ratchet_resolution, !sc);
+
+  if (sc) {
+    for (const k of Object.keys(counts) as Array<keyof FlywheelHealthSuiteCounts>) {
+      if (sc[k] !== undefined) counts[k] = clampCount(sc[k]);
+    }
+    towardGoal = Math.max(towardGoal, counts.within_limit + counts.above_goal);
+  }
+
+  const rawStatus = suite.last_status.trim().toLowerCase();
+  const errText = (suite.last_error ?? '').trim();
+  const isExecError = rawStatus === 'error' || errText.length > 0;
+  const isRawFail = rawStatus === 'fail';
+  const hasResolvedOrCapped =
+    counts.fixing > 0 || counts.snoozed > 0 || counts.dismissed > 0 || counts.baseline_capped > 0;
+
+  let status: HealthDisplayStatus;
+  const srvStatus = typeof suite.display_status === 'string' ? suite.display_status.trim().toLowerCase() : '';
+  if (Object.hasOwn(STATUS_SORT_RANK, srvStatus)) {
+    const candidate = srvStatus as HealthDisplayStatus;
+    // Enforce hard invariant: non-blocking suites NEVER render as red `blocking_fail`.
+    status = candidate === 'blocking_fail' && gate !== 'blocking'
+      ? (gate === 'advisory' ? 'advisory' : 'needs_triage')
+      : candidate;
+  } else if (gate === 'blocking') {
+    status =
+      isExecError || isRawFail || !ratchetOk || counts.unhandled_errors > 0
+        ? 'blocking_fail'
+        : counts.unhandled_warnings > 0
+          ? 'advisory'
+          : 'passing';
+  } else if (gate === 'advisory') {
+    status = isExecError
+      ? 'run_error'
+      : ratchetBreachUnhandled ||
+          counts.unhandled_errors > 0 ||
+          counts.unhandled_warnings > 0 ||
+          uInfo > 0 ||
+          (isRawFail && !hasResolvedOrCapped)
+        ? 'advisory'
+        : 'passing';
+  } else {
+    status = isExecError
+      ? 'run_error'
+      : ratchetBreachUnhandled || counts.unhandled_errors > 0 || (isRawFail && !hasResolvedOrCapped)
+        ? 'needs_triage'
+        : counts.fixing > 0
+          ? 'fixing'
+          : counts.unhandled_warnings > 0
+            ? 'advisory'
+            : 'passing';
+  }
+
+  const linkedTasks = [...linked];
+  const breachTotal = counts.unhandled_errors + counts.over_limit;
+  const advisoryTotal = counts.unhandled_errors + counts.unhandled_warnings + counts.over_limit + uInfo;
+
+  const badgeMap: Record<HealthDisplayStatus, readonly [string, HealthTone, string, number, boolean?]> = {
+    blocking_fail: ['Blocking', 'danger', 'x-circle', Math.max(1, breachTotal)],
+    run_error: ['Check error', 'warn', 'alert-circle', 1],
+    needs_triage: ['Needs triage', 'warn', 'inbox', Math.max(1, breachTotal), true],
+    fixing: ['Fixing', 'accent', 'pinwheel', Math.max(1, counts.fixing || linkedTasks.length), true],
+    advisory: ['Advisory', 'info', 'info', Math.max(1, advisoryTotal), true],
+    passing: ['Passing', 'ok', 'check-circle', 0],
+    not_run: ['Not run', 'neutral', 'target', 0],
+  };
+  const [baseLabel, tone, icon, actionCount, showCount] = badgeMap[status];
+  const badgeLabel = showCount ? `${baseLabel} (${actionCount})` : baseLabel;
+
+  const subParts: string[] = [];
+  if (status === 'passing') {
+    if (towardGoal > 0) subParts.push(`${towardGoal} toward goal`);
+    if (counts.snoozed > 0) subParts.push(`${counts.snoozed} snoozed`);
+  }
+  const subtext =
+    status === 'passing'
+      ? ((suite.display_subtext ?? '').trim() || (subParts.length > 0 ? subParts.join(' · ') : null))
+      : null;
+
+  const summary = buildSuiteOneLine(suite, status, counts, towardGoal, linkedTasks, errText);
+
+  return {
+    status,
+    badgeLabel,
+    tone,
+    icon,
+    hasRatchet,
+    ratchetOk,
+    counts,
+    towardGoal,
+    actionCount,
+    summary,
+    subtext,
+    linkedTasks,
+  };
+}
+
+function buildSuiteOneLine(
+  suite: FlywheelHealthSuite,
+  status: HealthDisplayStatus,
+  c: FlywheelHealthSuiteCounts,
+  towardGoal: number,
+  linkedTasks: readonly string[],
+  errText: string,
+): string {
+  if (status === 'run_error' || (status === 'blocking_fail' && errText)) {
+    const clean = errText.replace(/\s+/g, ' ').trim();
+    if (clean) {
+      return clean.length > MAX_ERROR_PREVIEW_CHARS
+        ? `${clean.slice(0, MAX_ERROR_PREVIEW_CHARS - 1)}…`
+        : clean;
+    }
+    return 'Suite command failed — re-run to verify';
+  }
+
+  const parts: string[] = [];
+  if (c.over_limit > 0) parts.push(`${plural(c.over_limit, 'limit')} breached`);
+  const unhandled = c.unhandled_errors + c.unhandled_warnings;
+  if (unhandled > 0) {
+    const lead = suite.open_violations.find(
+      (v) => v.baseline_capped !== true && (!v.resolution || v.resolution.triage_status === 'pending'),
+    );
+    const leadText = (lead?.summary ?? lead?.title ?? '').replace(/\s+/g, ' ').trim();
+    if (unhandled === 1 && leadText) {
+      parts.push(leadText.length > 96 ? `${leadText.slice(0, 95)}…` : leadText);
+    } else {
+      const sevParts: string[] = [];
+      if (c.unhandled_errors > 0) sevParts.push(plural(c.unhandled_errors, 'error'));
+      if (c.unhandled_warnings > 0) sevParts.push(plural(c.unhandled_warnings, 'warning'));
+      const topGate = suite.violation_gates?.[0]?.gate_id;
+      parts.push(`${sevParts.join(', ')}${topGate && topGate !== 'general' ? ` (${topGate})` : ''}`);
+    }
+  }
+  if (c.fixing > 0) {
+    const taskHint = linkedTasks[0] ? ` (${linkedTasks[0]}${linkedTasks.length > 1 ? ` +${linkedTasks.length - 1}` : ''})` : '';
+    parts.push(`${c.fixing} fixing${taskHint}`);
+  }
+
+  if (parts.length === 0) {
+    const ratchetedTotal = suite.metrics.filter((m) => isNum(m.baseline)).length;
+    if (ratchetedTotal > 0) {
+      parts.push(`${plural(ratchetedTotal, 'limit')} OK`);
+    } else if (suite.metrics.length > 0) {
+      parts.push(`${plural(suite.metrics.length, 'check')} clean`);
+    } else {
+      parts.push(status === 'passing' ? 'Clean' : 'Needs review');
+    }
+    if (towardGoal > 0) parts.push(`${towardGoal} toward goal`);
+    if (c.baseline_capped > 0) parts.push(`${c.baseline_capped} capped`);
+  }
+
+  if (c.snoozed > 0) parts.push(`${c.snoozed} snoozed`);
+  if (c.dismissed > 0 && status === 'passing' && c.snoozed === 0 && towardGoal === 0) {
+    parts.push(`${c.dismissed} dismissed`);
+  }
+  if (suite.last_duration_ms && suite.last_duration_ms >= 1000 && parts.length === 1 && status === 'passing') {
+    parts.push(formatDuration(suite.last_duration_ms));
+  }
+  return parts.join(' · ');
+}
+
+export function extractTaskRefs(text: string): readonly string[] {
+  const out: string[] = [];
+  for (const m of text.matchAll(TASK_REF_RE)) {
+    const id = m[0].toLowerCase();
+    if (!out.includes(id)) out.push(id);
+  }
+  return out;
+}
+
+export function parseHealthViolation(v: FlywheelHealthViolation): ParsedHealthViolation {
+  const rawSev = v.severity.trim().toLowerCase();
+  const severity: 'error' | 'warning' | 'info' =
+    rawSev === 'error' ? 'error' : rawSev === 'info' ? 'info' : 'warning';
+  const baselineCapped = v.baseline_capped === true;
+  const tone: HealthTone = baselineCapped
+    ? 'neutral'
+    : severity === 'error'
+      ? 'warn'
+      : severity === 'warning'
+        ? 'info'
+        : 'neutral';
+  const severityLabel = baselineCapped
+    ? 'Capped'
+    : severity === 'error'
+      ? 'Error'
+      : severity === 'warning'
+        ? 'Warning'
+        : 'Info';
+  const gateId = (v.gate_id ?? '').trim() || null;
+  const summary = ((v.summary ?? v.title ?? '').replace(/\s+/g, ' ').trim()) || gateId || v.fingerprint;
+  const path = (v.path ?? '').trim();
+  const location = path
+    ? isNum(v.line) && v.line > 0
+      ? `${path}:${Math.floor(v.line)}`
+      : path
+    : null;
+  const refs = new Set<string>();
+  for (const r of v.referenced_task_ids ?? []) {
+    const clean = r.trim();
+    if (clean) refs.add(clean);
+  }
+  for (const r of extractTaskRefs(summary)) refs.add(r);
+  return {
+    severity,
+    severityLabel,
+    tone,
+    gateId,
+    summary,
+    location,
+    baselineCapped,
+    taskRefs: [...refs],
+    resolution: v.resolution ?? null,
+  };
+}
+
+export function summarizeHealthOverview(
+  suites: readonly FlywheelHealthSuite[],
+  rawTriage?: Partial<FlywheelTriageCounts> | null,
+  fallbackPending = 0,
+): HealthOverviewSummary {
+  const active: FlywheelHealthSuite[] = [];
+  const inactive: FlywheelHealthSuite[] = [];
+  const by: Record<HealthDisplayStatus, number> = {
+    blocking_fail: 0, run_error: 0, needs_triage: 0, fixing: 0, advisory: 0, passing: 0, not_run: 0,
+  };
+  let retiredCount = 0;
+  let disabledCount = 0;
+
+  for (const s of suites) {
+    if (!isHealthSuiteActive(s)) {
+      inactive.push(s);
+      if (!isHealthSuiteConfigured(s)) retiredCount += 1;
+      else disabledCount += 1;
+    } else {
+      active.push(s);
+      by[presentHealthSuite(s).status] += 1;
+    }
+  }
+
+  active.sort((a, b) =>
+    STATUS_SORT_RANK[presentHealthSuite(a).status] - STATUS_SORT_RANK[presentHealthSuite(b).status] ||
+    a.suite_id.localeCompare(b.suite_id),
+  );
+  inactive.sort((a, b) => a.suite_id.localeCompare(b.suite_id));
+
+  return {
+    active,
+    inactive,
+    blockingCount: by.blocking_fail,
+    errorCount: by.run_error,
+    needsTriageCount: by.needs_triage,
+    fixingCount: by.fixing,
+    advisoryCount: by.advisory,
+    passingCount: by.passing,
+    notRunCount: by.not_run,
+    retiredCount,
+    disabledCount,
+    triageCounts: normalizeTriageCounts(rawTriage, fallbackPending),
+  };
+}
+
+function matchesQuickFilter(status: HealthDisplayStatus, filter: HealthQuickFilter): boolean {
+  if (filter === 'all') return true;
+  if (filter === 'needs_triage') {
+    return status === 'blocking_fail' || status === 'run_error' || status === 'needs_triage' || status === 'advisory';
+  }
+  if (filter === 'fixing') return status === 'fixing';
+  return status === 'passing';
+}
+
+interface SuiteRowRefs {
+  readonly row: HTMLElement;
+  readonly badge: HTMLElement;
+  readonly icon: HTMLElement;
+  readonly badgeText: HTMLElement;
+  readonly title: HTMLButtonElement;
+  readonly gate: HTMLElement;
+  readonly summary: HTMLElement;
+  readonly recheck: HTMLElement;
+  readonly freshness: HTMLElement;
+  readonly triageBtn: HTMLButtonElement;
+  readonly taskBtn: HTMLButtonElement;
+  readonly runBtn: HTMLButtonElement;
+  readonly runIcon: HTMLElement;
+  readonly runLabel: HTMLElement;
+  suiteId: string;
+  taskId: string;
+}
+
+interface InactiveRowRefs {
+  readonly row: HTMLElement;
+  readonly state: HTMLElement;
+  readonly title: HTMLButtonElement;
+  readonly meta: HTMLElement;
+  readonly actionBtn: HTMLButtonElement;
+  suiteId: string;
+  retired: boolean;
+}
+
+const SUITE_DRAWER_TABS: ReadonlyArray<{ readonly id: FlywheelSuiteDrawerTab; readonly label: string }> = Object.freeze([
+  { id: 'findings', label: 'Findings' },
+  { id: 'checks', label: 'Checks' },
+  { id: 'runs', label: 'Runs' },
+]);
+
+const METRIC_STATE_ORDER: Readonly<Record<HealthMetricState, number>> = Object.freeze({
+  over_limit: 0,
+  above_goal: 1,
+  within_limit: 2,
+  at_goal: 3,
+  observed: 4,
+});
+
+function splitLocationFile(loc: string): { file: string; line: number | null } | null {
+  const clean = loc.trim();
+  if (!clean || clean.includes('..') || /^https?:\/\//.test(clean)) return null;
+  const m = clean.match(/^([A-Za-z0-9_./-]+\.[A-Za-z0-9]+)(?::(\d+))?(?::\d+)?$/);
+  if (!m?.[1]) return null;
+  const line = m[2] ? Number(m[2]) : null;
+  return { file: m[1], line: isNum(line) && line > 0 ? line : null };
+}
+
+function formatMetricDelta(metric: FlywheelHealthMetric, history: readonly FlywheelHealthHistoryPoint[]): string | null {
+  if (history.length < 2 || !isNum(metric.value)) return null;
+  const sorted = [...history].sort((a, b) => b.ts_ms - a.ts_ms);
+  const prev = sorted[1]?.metric_values?.[metric.id];
+  if (!isNum(prev)) return null;
+  const diff = metric.value - prev;
+  if (Math.abs(diff) < 1e-6) return null;
+  const sign = diff > 0 ? '+' : '−';
+  const mag = formatNumber(Math.abs(diff), { maxDecimals: Number.isInteger(diff) ? 0 : 1 });
+  return `${sign}${mag} vs prev`;
+}
+
+/** Compact Band 3b `Project Health` scorecard: 1 keyed compact row per active suite, zero card wall. */
+export class FlywheelHealthRenderer {
+  private _g = false;
+  declare private _bX: HTMLElement | undefined;
+  declare private _bO: HTMLElement | undefined;
+  private _cM = new Map<HealthQuickFilter, HTMLButtonElement>();
+  declare private _cf: HTMLButtonElement | undefined;
+  declare private _ci: HTMLButtonElement | undefined;
+  declare private _bL: HTMLElement | undefined;
+  declare private _bD: HTMLElement | undefined;
+  declare private _bf: HTMLElement | undefined;
+  declare private _aM: HTMLElement | undefined;
+  declare private _aa: HTMLElement | undefined;
+  private _cD: HTMLElement[] = [];
+  declare private _ai: HTMLElement | undefined;
+  declare private _cA: HTMLElement | undefined;
+  declare private _aU: HTMLElement | undefined;
+  declare private _be: HTMLElement | undefined;
+  declare private _de: HTMLButtonElement | undefined;
+  declare private _cE: HTMLElement | undefined;
+  declare private _cP: HTMLElement | undefined;
+  declare private _aD: HTMLElement | undefined;
+  declare private _aW: HTMLElement | undefined;
+  declare private _cC: HTMLButtonElement | undefined;
+  declare private _cT: HTMLElement | undefined;
+  declare private _dc: HTMLElement | undefined;
+  declare private _bE: HTMLElement | undefined;
+  private _ag = new Map<string, SuiteRowRefs>();
+  private _ak = new Map<string, InactiveRowRefs>();
+  private _dk: HTMLElement[] = [];
+  private _x: HealthQuickFilter = 'all';
+  private _P = false;
+  private _ab = false;
+  private _T = false;
+  private _w: string | null = null;
+  private _n: FlywheelHealthRenderInput | null = null;
+  private _co: string | null = null;
+  private _bg: string | null = null;
+  private _bM = 0;
+
+  hasArmedAction(): boolean {
+    return this._T || this._w !== null;
+  }
+
+  private _bT(): void {
+    if (this._n) this.render(this._n);
+  }
+
+  private _cU(next: HealthQuickFilter): void {
+    if (this._x === next) return;
+    this._x = next;
+    this.disarmActions();
+    this._bT();
+  }
+
+  private _cB(): void {
+    this._bM = 0;
+    this._ag.clear();
+    this._ak.clear();
+    if (!this._g) return;
+    for (const n of [this._bX!, this._aM!, this._ai!, this._aD!, this._bE!]) {
+      syncKids(n, []);
+    }
+    for (const n of [this._aM!, this._ai!, this._aD!, this._be!, this._aW!]) {
+      n.hidden = true;
+    }
+  }
+
+  private _cL(): void {
+    syncKids(this._aa!, []);
+    this._aa!.hidden = true;
+    for (const k of ['loading', 'reserved', 'emptySlots']) setData(this._bL!, k, null);
+  }
+
+  /** Disarms any pending `inline_double_tap` state (`specs/flywheel.md` §4.3); returns true when disarmed. */
+  disarmActions(): boolean {
+    if (!this.hasArmedAction()) return false;
+    this._T = false;
+    this._w = null;
+    this._bT();
+    return true;
+  }
+
+  closePopovers(): void {
+    this.disarmActions();
+  }
+
+  /** Clears rendered suite DOM and cached input references on scope switch or sign-out. */
+  reset(): void {
+    this.disarmActions();
+    this._n = null;
+    this._co = null;
+    this._bg = null;
+    this._P = false;
+    this._cB();
+    if (!this._g) return;
+    this._cL();
+    this._bD!.hidden = true;
+    setTxt(this._bf!, '');
+  }
+
+  /** Deep-link helper for `?section=health&focus=suite:<id>` (`specs/flywheel.md` §4.4). */
+  focusSuite(suiteId: string): HTMLElement | null {
+    const clean = suiteId.trim();
+    if (!clean) return null;
+    const active = this._ag.get(clean);
+    if (active) return active.row;
+    const inp = this._n;
+    if (!inp?.data) return null;
+    const target = inp.data.suites.find((s) => s.suite_id === clean);
+    if (!target) return null;
+    if (isHealthSuiteActive(target)) {
+      let changed = false;
+      if (this._x !== 'all') {
+        this._x = 'all';
+        changed = true;
+      }
+      if (inp.mobileLayout && !this._P && presentHealthSuite(target).status === 'passing') {
+        this._P = true;
+        changed = true;
+      }
+      if (changed) this.render(inp);
+      return this._ag.get(clean)?.row ?? null;
+    }
+    if (!isHealthSuiteActive(target) && !this._ab) {
+      this._ab = true;
+      this.render(inp);
+    }
+    return this._ak.get(clean)?.row ?? null;
+  }
+
+  render(inp: FlywheelHealthRenderInput): void {
+    this._n = inp;
+    const { card, doc, data, unavailable, error } = inp;
+    if ((unavailable && !data && !error) || (data && !data.enabled && data.suites.length === 0 && !error)) {
+      card.hidden = true;
+      this.closePopovers();
+      return;
+    }
+    card.hidden = false;
+    if (!this._g) this._by(card, doc);
+
+    if (error !== this._co) {
+      this._co = error;
+      this._bg = null;
+    }
+    const body = this._bL!;
+    const errBar = this._bD!;
+    const showErr = Boolean(error) && (!data || error !== this._bg);
+    if (showErr && error) {
+      errBar.hidden = false;
+      setData(errBar, 'overlay', data ? 'true' : null);
+      setTxt(this._bf!, data ? error : `Project Health unavailable: ${error}`);
+    } else {
+      errBar.hidden = true;
+      setData(errBar, 'overlay', null);
+      setTxt(this._bf!, '');
+    }
+
+    const busyAll = inp.runningSuite === '__all__' || inp.runningSuite === '__due__';
+    const canRun = Boolean(inp.onRunHealth) && !inp.offline && inp.runningSuite === null;
+    const isMobile = inp.mobileLayout === true;
+
+    if (!data) {
+      this._cB();
+      const rawExpected = inp.expectedSuiteCount;
+      const slots =
+        isNum(rawExpected) && rawExpected >= 0
+          ? Math.min(MAX_HEALTH_SUITE_SLOTS, Math.floor(rawExpected))
+          : DEFAULT_HEALTH_SUITE_SLOTS;
+      setData(body, 'emptySlots', slots === 0 ? 'true' : null);
+      body.style.setProperty('--_fw-suite-slots', String(slots));
+      this._bO!.hidden = isMobile && slots <= MOBILE_FILTER_THRESHOLD && this._x === 'all';
+      if (error) {
+        setData(body, 'loading', null);
+        setData(body, 'reserved', 'true');
+        syncKids(this._aa!, []);
+        this._aa!.hidden = true;
+      } else {
+        setData(body, 'loading', inp.loadingVisible ? 'skeleton' : 'quiet');
+        setData(body, 'reserved', null);
+        this._aa!.hidden = false;
+        if (inp.loadingVisible) {
+          const count = Math.max(1, slots);
+          const skels: HTMLElement[] = [];
+          for (let i = 0; i < count; i++) {
+            let row = this._cD[i];
+            if (!row) {
+              row = hEl(doc, 'div', 'fw-health-skel-row');
+              const sk = doc.createElement('imp-skeleton');
+              sk.className = 'fw-skel';
+              sk.setAttribute('variant', 'rect');
+              sk.setAttribute('delay', '0');
+              row.append(sk);
+              this._cD.push(row);
+            }
+            skels.push(row);
+          }
+          syncKids(this._aa!, skels);
+        } else {
+          syncKids(this._aa!, []);
+        }
+      }
+      this._cf!.disabled = !canRun;
+      this._ci!.disabled = !canRun;
+      return;
+    }
+
+    this._cL();
+
+    const promotedRev = data.live_promoted_rev ?? data.current_promoted_rev ?? inp.fallbackPromotedRev;
+    // Reconcile health triage counts identically with dashboard `health_triage_counts` when supplied.
+    const triageRaw = data.triage_counts ?? inp.dashboardHealthTriage;
+    const ov = summarizeHealthOverview(data.suites, triageRaw, data.open_triage_count);
+    this._bM = ov.active.length;
+
+    this._dA(doc, ov);
+
+    for (const [fid, btn] of this._cM) {
+      const active = fid === this._x;
+      btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+      setData(btn, 'active', active ? 'true' : null);
+    }
+
+    const runDue = this._cf!;
+    runDue.disabled = !canRun || ov.active.length === 0;
+    setTxt(runDue, inp.runningSuite === '__due__' ? 'Running…' : 'Run Due');
+    runDue.title = inp.offline ? 'Needs connection' : 'Run overdue and path-triggered health suites';
+
+    const runAll = this._ci!;
+    runAll.disabled = !canRun || ov.active.length === 0;
+    if (!canRun) this._T = false;
+    setTxt(
+      runAll,
+      inp.runningSuite === '__all__'
+        ? 'Running…'
+        : this._T
+          ? 'Confirm Run All'
+          : 'Run All',
+    );
+    setData(runAll, 'armed', this._T ? 'true' : null);
+    runAll.title = inp.offline ? 'Needs connection' : 'Force re-run all active health suites';
+
+    this._bO!.hidden = isMobile && ov.active.length <= MOBILE_FILTER_THRESHOLD && this._x === 'all';
+    const collapsePassing = isMobile && this._x === 'all';
+    const visible = ov.active.filter((s) => matchesQuickFilter(presentHealthSuite(s).status, this._x));
+    const primarySuites: FlywheelHealthSuite[] = [];
+    const foldedPassing: FlywheelHealthSuite[] = [];
+    for (const suite of visible) {
+      if (collapsePassing && presentHealthSuite(suite).status === 'passing') {
+        foldedPassing.push(suite);
+      } else {
+        primarySuites.push(suite);
+      }
+    }
+
+    const seen = new Set<string>();
+    const mapRows = (arr: readonly FlywheelHealthSuite[]): HTMLElement[] =>
+      arr.map((suite) => {
+        seen.add(suite.suite_id);
+        const refs = this._do(doc, suite.suite_id);
+        this._dx(refs, suite, inp, promotedRev, busyAll);
+        return refs.row;
+      });
+    const nextRows = mapRows(primarySuites);
+    syncKids(this._aM!, nextRows);
+    this._aM!.hidden = nextRows.length === 0;
+
+    const passWrap = this._be!;
+    const passList = this._aD!;
+    const hasFolded = foldedPassing.length > 0;
+    passWrap.hidden = !hasFolded;
+    passList.hidden = !(hasFolded && this._P);
+    if (hasFolded) {
+      setTxt(
+        this._cE!,
+        primarySuites.length === 0
+          ? (foldedPassing.length === 1 ? '1 suite passing' : `All ${foldedPassing.length} suites passing`)
+          : `Passing suites (${foldedPassing.length})`,
+      );
+      this._de!.setAttribute('aria-expanded', String(this._P));
+      this._cP!.setAttribute('name', this._P ? 'chevron-down' : 'chevron-right');
+    }
+    syncKids(passList, hasFolded && this._P ? mapRows(foldedPassing) : []);
+
+    for (const sid of [...this._ag.keys()]) {
+      if (!seen.has(sid)) this._ag.delete(sid);
+    }
+
+    if (nextRows.length === 0 && foldedPassing.length === 0) {
+      const isFiltered = this._x !== 'all';
+      const label = QUICK_FILTERS.find((f) => f.id === this._x)?.label ?? this._x;
+      let sc = this._cA;
+      if (!sc) {
+        sc = doc.createElement('imp-state-card');
+        this._cA = sc;
+      }
+      sc.setAttribute('kind', 'empty');
+      setData(sc, 'filtered', isFiltered ? 'true' : 'false');
+      sc.title = isFiltered ? 'No matching health suites' : 'No active health suites';
+      sc.setAttribute(
+        'description',
+        isFiltered ? `No suites matching "${label}".` : 'No active health suites configured.',
+      );
+      if (isFiltered) {
+        let acts = this._aU;
+        if (!acts) {
+          acts = hEl(doc, 'div');
+          acts.dataset['slot'] = 'actions';
+          const clearBtn = hBtn(doc, 'fw-btn', 'Clear filter');
+          clearBtn.dataset['healthAction'] = 'clear-filter';
+          clearBtn.dataset['action'] = 'clear-filter';
+          clearBtn.addEventListener('click', () => this._cU('all'));
+          acts.append(clearBtn);
+          this._aU = acts;
+        }
+        if (acts.parentElement !== sc) sc.append(acts);
+      } else if (this._aU?.parentElement === sc) {
+        this._aU.remove();
+      }
+      syncKids(this._ai!, [sc]);
+      this._ai!.hidden = false;
+    } else {
+      syncKids(this._ai!, []);
+      this._ai!.hidden = true;
+    }
+
+    this._dm(doc, ov, inp, busyAll);
+  }
+
+  private _by(card: HTMLElement, doc: Document): void {
+    defineSkeleton();
+    defineStateCard();
+    this._g = true;
+    card.classList.add('fw-health-card');
+    card.dataset['band'] = 'health';
+
+    const head = hEl(doc, 'div', 'fw-health-head');
+    const title = hEl(doc, 'h2', 'fw-section-title', 'Project Health');
+    const chips = (this._bX = hEl(doc, 'div', 'fw-health-chips'));
+
+    const ctrls = hEl(doc, 'div', 'fw-health-controls');
+    const seg = (this._bO = hEl(doc, 'div', 'fw-seg'));
+    seg.setAttribute('role', 'group');
+    seg.setAttribute('aria-label', 'Filter health suites');
+    for (const f of QUICK_FILTERS) {
+      const b = hBtn(doc, 'fw-seg-btn', f.label);
+      b.dataset['healthFilter'] = f.id;
+      b.addEventListener('click', () => this._cU(f.id));
+      this._cM.set(f.id, b);
+      seg.append(b);
+    }
+
+    const runDue = (this._cf = hBtn(doc, 'fw-btn', 'Run Due'));
+    runDue.dataset['healthAction'] = 'run-due';
+    runDue.addEventListener('click', () => {
+      this._T = false;
+      this._n?.onRunHealth?.({ onlyDue: true });
+    });
+
+    const runAll = (this._ci = hBtn(doc, 'fw-btn', 'Run All'));
+    runAll.dataset['healthAction'] = 'run-all';
+    runAll.addEventListener('click', (ev) => {
+      const cur = this._n;
+      if (!cur?.onRunHealth || cur.offline) return;
+      if (this._bM > RUN_ALL_CONFIRM_THRESHOLD) {
+        if (!ev.isTrusted) return;
+        if (!this._T) {
+          this._T = true;
+          this.render(cur);
+          return;
+        }
+      }
+      this._T = false;
+      cur.onRunHealth({ force: true });
+    });
+
+    ctrls.append(seg, runDue, runAll);
+    head.append(title, chips, ctrls);
+
+    const body = (this._bL = hEl(doc, 'div', 'fw-health-body'));
+
+    const errBar = (this._bD = hEl(doc, 'div', 'fw-inline-notice fw-health-notice'));
+    errBar.dataset['tone'] = 'warn';
+    errBar.setAttribute('role', 'status');
+    errBar.hidden = true;
+    const errText = (this._bf = hEl(doc, 'span', 'fw-notice-text'));
+    const errDismiss = hBtn(doc, 'fw-icon-btn fw-notice-dismiss');
+    errDismiss.dataset['healthAction'] = 'dismiss-error';
+    errDismiss.setAttribute('aria-label', 'Dismiss health notice');
+    errDismiss.append(hIcon(doc, 'x'));
+    errDismiss.addEventListener('click', () => {
+      if (!this._n?.error || !this._n.data) return;
+      this._bg = this._n.error;
+      this.render(this._n);
+    });
+    errBar.append(errText, errDismiss);
+
+    const list = (this._aM = hEl(doc, 'div', 'fw-suite-list'));
+    list.setAttribute('role', 'list');
+    const slot = (this._aa = hEl(doc, 'div', 'fw-health-slot fw-skel-wrap'));
+    slot.setAttribute('aria-hidden', 'true');
+    slot.hidden = true;
+    const empty = (this._ai = hEl(doc, 'div', 'fw-empty-slot'));
+    empty.hidden = true;
+
+    const mkFold = (kind: string, listCls: string, flip: () => void) => {
+      const wrap = hEl(doc, 'div', `fw-${kind}-wrap`);
+      const toggle = hBtn(doc, 'fw-disclosure-btn');
+      toggle.dataset['healthAction'] = `toggle-${kind}`;
+      toggle.setAttribute('aria-expanded', 'false');
+      const icon = hIcon(doc, 'chevron-right');
+      const label = hEl(doc, 'span', 'fw-disclosure-label');
+      toggle.append(icon, label);
+      toggle.addEventListener('click', () => {
+        flip();
+        this._bT();
+      });
+      const items = hEl(doc, 'div', listCls);
+      wrap.hidden = items.hidden = true;
+      wrap.append(toggle, items);
+      return [wrap, toggle, icon, label, items] as const;
+    };
+    [this._be, this._de, this._cP, this._cE, this._aD] = mkFold(
+      'passing',
+      'fw-suite-list fw-passing-list',
+      () => { this._P = !this._P; },
+    );
+    this._aD.setAttribute('role', 'list');
+    [this._aW, this._cC, this._dc, this._cT, this._bE] = mkFold(
+      'inactive',
+      'fw-inactive-list',
+      () => { this._ab = !this._ab; },
+    );
+
+    body.append(list, slot, empty, this._be, this._aW, errBar);
+    card.replaceChildren(head, body);
+  }
+
+  private _dA(doc: Document, ov: HealthOverviewSummary): void {
+    const specs: ReadonlyArray<readonly [number, string, HealthTone]> = [
+      [ov.blockingCount, 'blocking', 'danger'],
+      [ov.errorCount, 'check error', 'warn'],
+      [ov.needsTriageCount, 'needs triage', 'warn'],
+      [ov.fixingCount, 'fixing', 'accent'],
+      [ov.advisoryCount, 'advisory', 'info'],
+      [ov.passingCount, 'passing', 'ok'],
+      [ov.notRunCount, 'not run', 'neutral'],
+      [ov.needsTriageCount === 0 ? ov.triageCounts.pending : 0, 'to triage', 'warn'],
+      [ov.triageCounts.snoozed, 'snoozed', 'neutral'],
+    ];
+    const nodes: HTMLElement[] = [];
+    for (const [n, label, tone] of specs) {
+      if (n <= 0) continue;
+      const chip = (this._dk[nodes.length] ??= hChip(doc, ''));
+      chip.dataset['tone'] = tone;
+      setTxt(chip, `${n} ${label}`);
+      nodes.push(chip);
+    }
+    syncKids(this._bX!, nodes);
+  }
+
+  private _do(doc: Document, suiteId: string): SuiteRowRefs {
+    const hit = this._ag.get(suiteId);
+    if (hit) return hit;
+
+    const row = hEl(doc, 'div', 'fw-suite-row');
+    row.setAttribute('role', 'listitem');
+    row.dataset['suiteId'] = suiteId;
+    row.dataset['fwNav'] = `suite:${suiteId}`;
+
+    const badge = hEl(doc, 'span', 'fw-suite-badge');
+    const icon = hIcon(doc);
+    const badgeText = hEl(doc, 'span', 'fw-suite-badge-text');
+    badge.append(icon, badgeText);
+
+    const title = hBtn(doc, 'fw-suite-title');
+
+    const gate = hEl(doc, 'span', 'fw-gate-tag');
+    const summaryWrap = hEl(doc, 'div', 'fw-suite-summary-wrap');
+    const summary = hEl(doc, 'span', 'fw-suite-summary');
+    const recheck = hChip(doc, 'Fix landed · re-checking', 'accent');
+    recheck.hidden = true;
+    summaryWrap.append(summary, recheck);
+
+    const freshness = hEl(doc, 'span', 'fw-suite-fresh');
+    const meta = hEl(doc, 'div', 'fw-suite-meta');
+    meta.append(summaryWrap, freshness);
+    const actions = hEl(doc, 'div', 'fw-row-actions');
+
+    const triageBtn = hBtn(doc, 'fw-btn', 'Triage');
+    triageBtn.dataset['suiteAction'] = 'triage';
+
+    const taskBtn = hBtn(doc, 'fw-btn', 'View Task');
+    taskBtn.dataset['suiteAction'] = 'view-task';
+
+    const runBtn = hBtn(doc, 'fw-btn');
+    runBtn.dataset['suiteAction'] = 'run';
+    const runIcon = hIcon(doc, 'play');
+    runIcon.className = 'fw-suite-run-icon';
+    const runLabel = hEl(doc, 'span', 'fw-suite-run-label', 'Run');
+    runBtn.append(runIcon, runLabel);
+
+    actions.append(triageBtn, taskBtn, runBtn);
+    row.append(badge, title, gate, meta, actions);
+
+    const refs: SuiteRowRefs = {
+      row,
+      badge,
+      icon,
+      badgeText,
+      title,
+      gate,
+      summary,
+      recheck,
+      freshness,
+      triageBtn,
+      taskBtn,
+      runBtn,
+      runIcon,
+      runLabel,
+      suiteId,
+      taskId: '',
+    };
+
+    row.addEventListener('click', (ev) => {
+      const target = ev.target instanceof Element ? ev.target : null;
+      if (target?.closest('button, a')) return;
+      this._n?.onSelectSuite?.(refs.suiteId, refs.title);
+    });
+    title.addEventListener('click', () => {
+      this._n?.onSelectSuite?.(refs.suiteId, refs.title);
+    });
+    triageBtn.addEventListener('click', () => {
+      this._n?.onSelectSuite?.(refs.suiteId, refs.triageBtn);
+    });
+    taskBtn.addEventListener('click', () => {
+      if (refs.taskId) {
+        this._n?.onNavigate?.(`/?view=tasks&task=${encodeURIComponent(refs.taskId)}`);
+      }
+    });
+    runBtn.addEventListener('click', () => {
+      this._n?.onRunHealth?.({ suiteId: refs.suiteId });
+    });
+
+    this._ag.set(suiteId, refs);
+    return refs;
+  }
+
+  private _dx(
+    refs: SuiteRowRefs,
+    suite: FlywheelHealthSuite,
+    inp: FlywheelHealthRenderInput,
+    promotedRev: number | null | undefined,
+    busyAll: boolean,
+  ): void {
+    const desc = describeHealthSuite(suite);
+    const pres = presentHealthSuite(suite);
+    const fresh = evaluateHealthFreshness(suite, inp.nowMs, promotedRev);
+
+    const isMobile = inp.mobileLayout === true;
+    refs.suiteId = suite.suite_id;
+    refs.row.dataset['status'] = pres.status;
+    refs.row.dataset['gate'] = desc.gate;
+    refs.row.dataset['ratchetOk'] = pres.ratchetOk ? 'true' : 'false';
+    refs.badge.dataset['tone'] = pres.tone;
+    refs.badge.setAttribute('aria-label', pres.badgeLabel);
+    refs.badge.title = pres.badgeLabel;
+    if (refs.icon.getAttribute('name') !== pres.icon) refs.icon.setAttribute('name', pres.icon);
+    setTxt(refs.badgeText, isMobile ? pres.badgeLabel.replace('Needs triage', 'Triage') : pres.badgeLabel);
+
+    setTxt(refs.title, desc.title);
+    refs.title.title = `${desc.title} (${suite.suite_id}) · ${desc.cadenceText}`;
+
+    setTxt(refs.gate, desc.gateTag);
+    refs.gate.dataset['gate'] = desc.gate;
+
+    setTxt(refs.summary, pres.summary);
+    refs.summary.title = pres.summary;
+    refs.recheck.hidden = !fresh.fixPromotedSinceRun;
+
+    const showInlineRecheck = fresh.fixPromotedSinceRun && fresh.label === 'Fix landed · re-checking';
+    setTxt(refs.freshness, showInlineRecheck ? 'Current' : compactHealthFreshnessLabel(fresh.label, isMobile));
+    refs.freshness.dataset['tone'] = fresh.state === 'stale' ? 'warn' : 'neutral';
+    refs.freshness.title = fresh.detail || fresh.label;
+
+    const hasTriageableFindings = suite.open_violations.some(
+      (v) => v.baseline_capped !== true && v.resolution?.triage_status !== 'accepted',
+    );
+    const hasReopenable = pres.counts.snoozed > 0 || pres.counts.dismissed > 0 || Boolean(
+      suite.ratchet_resolution &&
+      (suite.ratchet_resolution.triage_status === 'deferred' ||
+        suite.ratchet_resolution.triage_status === 'rejected'),
+    );
+    const hasPendingRatchet = suite.ratchet_resolution?.triage_status === 'pending';
+    const showTriageBtn =
+      (hasTriageableFindings || hasReopenable || hasPendingRatchet) &&
+      (pres.status === 'needs_triage' ||
+        pres.status === 'blocking_fail' ||
+        pres.status === 'advisory' ||
+        hasReopenable);
+    refs.triageBtn.hidden = isMobile || !showTriageBtn;
+    const isReopenOnly =
+      pres.status === 'passing' && hasReopenable && !hasPendingRatchet &&
+      pres.counts.unhandled_errors === 0 && pres.counts.unhandled_warnings === 0;
+    setTxt(refs.triageBtn, isReopenOnly ? 'Review' : 'Triage');
+    const drawerOpen = inp.activeSuiteId === suite.suite_id;
+    setData(refs.row, 'drawerOpen', drawerOpen ? 'true' : null);
+    refs.title.setAttribute('aria-expanded', drawerOpen ? 'true' : 'false');
+    refs.triageBtn.setAttribute('aria-expanded', drawerOpen ? 'true' : 'false');
+
+    refs.taskId = pres.linkedTasks[0] ?? '';
+    refs.taskBtn.hidden = isMobile || !refs.taskId;
+    if (refs.taskId) {
+      refs.taskBtn.setAttribute('aria-label', `View ${refs.taskId}`);
+    }
+
+    const isRunning = busyAll || inp.runningSuite === suite.suite_id;
+    const isRerun = pres.status === 'run_error';
+    const runVerb = isRunning ? 'Running' : isRerun ? 'Re-run' : 'Run';
+    refs.runBtn.disabled = !inp.onRunHealth || inp.offline || inp.runningSuite !== null;
+    refs.runBtn.setAttribute('aria-busy', isRunning ? 'true' : 'false');
+    const wantIcon = isRunning || isRerun ? 'refresh-cw' : 'play';
+    if (refs.runIcon.getAttribute('name') !== wantIcon) refs.runIcon.setAttribute('name', wantIcon);
+    setTxt(refs.runLabel, isRunning ? 'Running…' : runVerb);
+    const runAria = `${runVerb} ${desc.title}`;
+    refs.runBtn.setAttribute('aria-label', runAria);
+    refs.runBtn.title = inp.offline ? 'Needs connection' : runAria;
+  }
+
+  private _dm(
+    doc: Document,
+    ov: HealthOverviewSummary,
+    inp: FlywheelHealthRenderInput,
+    busyAll: boolean,
+  ): void {
+    const wrap = this._aW!;
+    if (ov.inactive.length === 0) {
+      this._w = null;
+      wrap.hidden = true;
+      return;
+    }
+    wrap.hidden = false;
+    setTxt(this._cT!, `Inactive suites (${ov.inactive.length})`);
+    this._cC!.setAttribute('aria-expanded', this._ab ? 'true' : 'false');
+    this._dc!.setAttribute('name', this._ab ? 'chevron-down' : 'chevron-right');
+    const list = this._bE!;
+    list.hidden = !this._ab;
+    if (!this._ab) {
+      this._w = null;
+      return;
+    }
+
+    const nodes: HTMLElement[] = [];
+    const seen = new Set<string>();
+    for (const s of ov.inactive) {
+      seen.add(s.suite_id);
+      let refs = this._ak.get(s.suite_id);
+      if (!refs) {
+        const row = hEl(doc, 'div', 'fw-inactive-row');
+        row.dataset['inactiveSuiteId'] = s.suite_id;
+        row.dataset['fwNav'] = `suite:${s.suite_id}`;
+        const state = hChip(doc, '', 'neutral');
+        const title = hBtn(doc, 'fw-suite-title fw-inactive-title');
+        const meta = hEl(doc, 'span', 'fw-inactive-meta');
+        const actionBtn = hBtn(doc, 'fw-btn');
+        const created: InactiveRowRefs = {
+          row,
+          state,
+          title,
+          meta,
+          actionBtn,
+          suiteId: s.suite_id,
+          retired: !isHealthSuiteConfigured(s),
+        };
+        title.addEventListener('click', () => {
+          this._n?.onSelectSuite?.(created.suiteId, created.title);
+        });
+        actionBtn.addEventListener('click', (ev) => {
+          const cur = this._n;
+          if (!cur || cur.offline) return;
+          if (created.retired) {
+            if (!cur.onArchiveSuite || !ev.isTrusted) return;
+            if (this._w !== created.suiteId) {
+              this._w = created.suiteId;
+              this.render(cur);
+              return;
+            }
+            this._w = null;
+            cur.onArchiveSuite(created.suiteId);
+          } else {
+            this._w = null;
+            cur.onRunHealth?.({ suiteId: created.suiteId, force: true });
+          }
+        });
+        row.append(state, title, meta, actionBtn);
+        this._ak.set(s.suite_id, created);
+        refs = created;
+      }
+      const retired = !isHealthSuiteConfigured(s);
+      const desc = describeHealthSuite(s);
+      refs.suiteId = s.suite_id;
+      refs.retired = retired;
+      const drawerOpen = inp.activeSuiteId === s.suite_id;
+      setData(refs.row, 'drawerOpen', drawerOpen ? 'true' : null);
+      refs.title.setAttribute('aria-expanded', drawerOpen ? 'true' : 'false');
+      setTxt(refs.state, retired ? 'Retired' : 'Disabled');
+      setTxt(refs.title, desc.title);
+      refs.title.title = `${desc.title} (${s.suite_id})`;
+      setTxt(
+        refs.meta,
+        s.last_run_at_ms !== null
+          ? `Last run ${compactAge(Math.max(0, inp.nowMs - s.last_run_at_ms))} ago`
+          : 'No saved run',
+      );
+      if (retired) {
+        const busy = inp.busyKey === `archive:${s.suite_id}`;
+        const armed = !busy && !inp.offline && this._w === s.suite_id;
+        setTxt(refs.actionBtn, busy ? 'Archiving…' : armed ? 'Confirm archive' : 'Archive snapshot');
+        setData(refs.actionBtn, 'armed', armed ? 'true' : null);
+        refs.actionBtn.dataset['inactiveAction'] = 'archive';
+        refs.actionBtn.disabled = !inp.onArchiveSuite || inp.offline || busy;
+        refs.actionBtn.hidden = !inp.onArchiveSuite;
+      } else {
+        const running = busyAll || inp.runningSuite === s.suite_id;
+        setTxt(refs.actionBtn, running ? 'Running…' : 'Run');
+        setData(refs.actionBtn, 'armed', null);
+        refs.actionBtn.dataset['inactiveAction'] = 'run';
+        refs.actionBtn.disabled = !inp.onRunHealth || inp.offline || inp.runningSuite !== null;
+        refs.actionBtn.hidden = !inp.onRunHealth;
+      }
+      setOfflineHint(refs.actionBtn, inp.offline, false, '');
+      nodes.push(refs.row);
+    }
+    if (this._w && !seen.has(this._w)) {
+      this._w = null;
+    }
+    for (const sid of [...this._ak.keys()]) {
+      if (!seen.has(sid)) this._ak.delete(sid);
+    }
+    syncKids(list, nodes);
+  }
+}
+
+/** Renders the inline dry-run `sync_dag_edges` diff card and apply action. */
+export function renderInlineDagPreview(
+  doc: Document,
+  dag: FlywheelSuiteDrawerDagPreview,
+  offline: boolean,
+  busyKey: string | null,
+  onApply: ((taskIds: readonly string[], ev: MouseEvent) => void) | null,
+): HTMLElement {
+  const box = hEl(doc, 'div', 'fw-dag-preview');
+  box.dataset['dagPreview'] = dag.taskIds.join(',');
+  if (dag.loading) {
+    box.append(hEl(doc, 'span', 'fw-drawer-muted', 'Previewing dependency edges…'));
+    return box;
+  }
+  if (dag.error) {
+    const err = hEl(doc, 'div', 'fw-inline-notice', dag.error);
+    err.dataset['tone'] = 'warn';
+    box.append(err);
+    return box;
+  }
+  box.append(hEl(doc, 'div', 'fw-dag-head', `DAG sync preview (${dag.taskIds.join(', ')})`));
+
+  if (dag.proposedEdges.length > 0) {
+    const list = hEl(doc, 'div', 'fw-dag-edges');
+    for (const e of dag.proposedEdges) {
+      list.append(
+        hEl(
+          doc,
+          'div',
+          'fw-dag-edge',
+          `+ ${e.src} → ${e.dst}${e.dst_terminal ? ' (resolved)' : ''}`,
+        ),
+      );
+    }
+    box.append(list);
+  } else {
+    const msg = dag.existingEdges.length > 0
+      ? `All ${dag.existingEdges.length} dependency ${dag.existingEdges.length === 1 ? 'edge is' : 'edges are'} already recorded.`
+      : 'No new dependency edges proposed.';
+    box.append(hEl(doc, 'div', 'fw-drawer-muted', msg));
+  }
+
+  if (dag.cycleEdges.length > 0) {
+    const cyc = hEl(
+      doc,
+      'div',
+      'fw-inline-notice',
+      `Cycle blocked: ${dag.cycleEdges.map((e) => `${e.src} → ${e.dst}`).join(', ')}`,
+    );
+    cyc.dataset['tone'] = 'danger';
+    box.append(cyc);
+  }
+  if (dag.unresolvedRefs.length > 0) {
+    box.append(
+      hEl(
+        doc,
+        'div',
+        'fw-drawer-muted',
+        `Unresolved: ${dag.unresolvedRefs.map((u) => `${u.dst} (${u.reason})`).join(', ')}`,
+      ),
+    );
+  }
+  if (dag.autoUnblockTaskIds.length > 0) {
+    box.append(
+      hEl(
+        doc,
+        'div',
+        'fw-drawer-muted',
+        `Auto-unblocks when resolved: ${dag.autoUnblockTaskIds.join(', ')}`,
+      ),
+    );
+  }
+  if (dag.proposedEdges.length > 0 && dag.cycleOk && onApply) {
+    const applying = busyKey === 'control:sync_dag_edges';
+    const applyBtn = hBtn(
+      doc,
+      'fw-btn fw-btn-primary',
+      applying ? 'Applying…' : `Apply ${plural(dag.proposedEdges.length, 'edge')}`,
+    );
+    applyBtn.dataset['dagAction'] = 'apply';
+    applyBtn.disabled = offline || applying;
+    setOfflineHint(applyBtn, offline);
+    applyBtn.addEventListener('click', (ev) => onApply(dag.taskIds, ev));
+    box.append(applyBtn);
+  }
+  return box;
+}
+
+const FINDING_TRIAGE_ACTIONS = [
+  ['accept', 'Create Task', true],
+  ['defer', 'Snooze', false],
+  ['reject', 'Dismiss', false],
+] as const;
+
+function appendBoundSuiteActions(
+  doc: Document,
+  bar: HTMLElement,
+  res: FlywheelFindingResolution,
+  inp: FlywheelSuiteDrawerInput,
+): void {
+  const busy = inp.busyKey === `triage:${res.binding_id}`;
+  const onlineDisabled = !inp.onTriageFinding || inp.offline || busy;
+  const canQueue = inp.offline && inp.canQueueOfflineTriage === true;
+  const twoWayDisabled = !inp.onTriageFinding || (inp.offline && !canQueue) || busy;
+  if (res.triage_status === 'pending') {
+    for (const [act, lbl, primary] of FINDING_TRIAGE_ACTIONS) {
+      const b = hBtn(doc, primary ? 'fw-btn fw-btn-tonal' : 'fw-btn', lbl);
+      const isOnlineOnly = act === 'accept';
+      b.disabled = isOnlineOnly ? onlineDisabled : twoWayDisabled;
+      setOfflineHint(b, inp.offline, !isOnlineOnly && canQueue);
+      b.dataset['findingAction'] = act;
+      b.addEventListener('click', () => {
+        inp.onTriageFinding?.({
+          kind: 'bound',
+          action: act,
+          suiteId: inp.suite.suite_id,
+          bindingId: res.binding_id,
+          expectedRevision: res.expected_revision ?? null,
+          ...(act === 'defer' ? { untilMs: inp.nowMs + 7 * DAY_MS } : {}),
+          ...(act === 'reject' ? { reason: 'wont_fix' } : {}),
+        });
+      });
+      bar.append(b);
+    }
+    const evBtn = hBtn(doc, 'fw-btn', 'Evidence');
+    evBtn.dataset['findingAction'] = 'inspect-triage';
+    evBtn.addEventListener('click', () => inp.onSelectTriage(res.binding_id, evBtn));
+    bar.append(evBtn);
+  } else if (res.triage_status === 'deferred' || res.triage_status === 'rejected') {
+    const label = res.triage_status === 'deferred' ? 'Unsnooze' : 'Reopen';
+    const b = hBtn(doc, 'fw-btn', label);
+    b.disabled = twoWayDisabled;
+    setOfflineHint(b, inp.offline, canQueue);
+    b.dataset['findingAction'] = 'reopen';
+    b.addEventListener('click', () => {
+      inp.onTriageFinding?.({
+        kind: 'bound',
+        action: 'reopen',
+        suiteId: inp.suite.suite_id,
+        bindingId: res.binding_id,
+        expectedRevision: res.expected_revision ?? null,
+      });
+    });
+    bar.append(b);
+  } else if (res.triage_status === 'accepted' && res.task_id) {
+    const tid = res.task_id;
+    const b = hBtn(doc, 'fw-btn', `View ${tid}`);
+    b.dataset['findingAction'] = 'view-task';
+    b.addEventListener('click', () => inp.onSelectTask(tid, b));
+    bar.append(b);
+  }
+}
+
+function appendSuiteFindingRow(
+  doc: Document,
+  rows: HTMLElement[],
+  v: FlywheelHealthViolation,
+  inp: FlywheelSuiteDrawerInput,
+  baselineTag: boolean,
+): void {
+  const { suite } = inp;
+  const pv = parseHealthViolation(v);
+  const fRow = hEl(doc, 'div', 'fw-finding-row');
+  fRow.dataset['severity'] = pv.severity;
+  if (baselineTag) fRow.dataset['baseline'] = 'true';
+
+  const fMain = hEl(doc, 'div', 'fw-finding-main');
+  const fTop = hEl(doc, 'div', 'fw-finding-top');
+  fTop.append(hChip(doc, pv.severityLabel, pv.tone));
+  if (baselineTag) fTop.append(hChip(doc, 'Baseline', 'neutral'));
+  if (pv.gateId) fTop.append(hEl(doc, 'span', 'fw-finding-gate', pv.gateId));
+  if (pv.resolution?.triage_status === 'deferred') {
+    const rem = pv.resolution.deferred_until_ms
+      ? `Snoozed (${compactAge(pv.resolution.deferred_until_ms - inp.nowMs)} left)`
+      : 'Snoozed';
+    fTop.append(hChip(doc, rem));
+  } else if (pv.resolution?.triage_status === 'rejected') {
+    fTop.append(hChip(doc, pv.resolution.reason ? `Dismissed (${pv.resolution.reason})` : 'Dismissed'));
+  }
+  const parsedLoc = pv.location && inp.diffEnabled && inp.onNavigate ? splitLocationFile(pv.location) : null;
+  if (pv.location && !parsedLoc) {
+    const loc = hEl(doc, 'code', 'fw-code-ref', pv.location);
+    loc.title = pv.location;
+    fTop.append(loc);
+  }
+  const fText = hEl(doc, 'span', 'fw-finding-text', pv.summary);
+  fMain.append(fTop, fText);
+
+  if (parsedLoc || pv.taskRefs.length > 0) {
+    const meta = hEl(doc, 'div', 'fw-finding-meta');
+    if (parsedLoc && pv.location) {
+      const locBtn = hBtn(doc, 'fw-link-chip fw-code-ref', pv.location);
+      locBtn.dataset['findingAction'] = 'open-diff';
+      const targetUrl =
+        `/?view=diff&file=${encodeURIComponent(parsedLoc.file)}` +
+        (parsedLoc.line !== null ? `&line=${parsedLoc.line}` : '');
+      locBtn.addEventListener('click', () => inp.onNavigate?.(targetUrl));
+      meta.append(locBtn);
+    }
+    for (const tid of pv.taskRefs) {
+      const tb = hBtn(doc, 'fw-link-chip', tid);
+      tb.dataset['findingAction'] = 'inspect-task-ref';
+      tb.addEventListener('click', () => inp.onSelectTask(tid, tb));
+      meta.append(tb);
+    }
+    fMain.append(meta);
+  }
+
+  const fActs = hEl(doc, 'div', 'fw-row-actions');
+  const isDagFinding =
+    !baselineTag &&
+    (suite.suite_id === 'coordination-axioms' ||
+      (pv.gateId !== null && pv.gateId.toLowerCase().includes('dag')));
+  if (isDagFinding && pv.taskRefs.length > 0 && inp.onPreviewDag) {
+    // Send only the subject task (`taskRefs[0]`): target IDs are its prose dependencies and must
+    // not be rewritten (and may include unresolved refs that `/control` 404s on).
+    const subjectTaskId = pv.taskRefs[0]!;
+    const dagBtn = hBtn(doc, 'fw-btn', 'Sync DAG');
+    dagBtn.disabled = inp.offline || inp.busyKey === 'control:sync_dag_edges';
+    setOfflineHint(dagBtn, inp.offline);
+    dagBtn.dataset['findingAction'] = 'sync-dag';
+    dagBtn.addEventListener('click', () => inp.onPreviewDag?.([subjectTaskId]));
+    fActs.append(dagBtn);
+  }
+  if (pv.resolution) {
+    appendBoundSuiteActions(doc, fActs, pv.resolution, inp);
+  } else if (!baselineTag) {
+    // Unbound finding -> atomic `POST /api/flywheel/health/findings` (`M2.1`).
+    const busy = inp.busyKey === `finding:${suite.suite_id}:${v.fingerprint}`;
+    const disabled = !inp.onTriageFinding || inp.offline || busy;
+    for (const [act, lbl, primary] of FINDING_TRIAGE_ACTIONS) {
+      const b = hBtn(doc, primary ? 'fw-btn fw-btn-tonal' : 'fw-btn', lbl);
+      b.disabled = disabled;
+      setOfflineHint(b, inp.offline);
+      b.dataset['findingAction'] = `unbound-${act}`;
+      b.addEventListener('click', () => {
+        inp.onTriageFinding?.({
+          kind: 'unbound',
+          action: act,
+          suiteId: suite.suite_id,
+          gateId: pv.gateId,
+          fingerprints: [v.fingerprint],
+          expectedVersion: suite.snapshot_version ?? null,
+          ...(act === 'defer' ? { untilMs: inp.nowMs + 7 * DAY_MS } : {}),
+          ...(act === 'reject' ? { reason: 'wont_fix' } : {}),
+        });
+      });
+      fActs.append(b);
+    }
+  }
+  fRow.append(fMain);
+  if (fActs.childElementCount > 0) fRow.append(fActs);
+  rows.push(fRow);
+
+  const dag = inp.dagPreview;
+  if (
+    isDagFinding &&
+    dag &&
+    pv.taskRefs.length > 0 &&
+    dag.taskIds.length === 1 &&
+    dag.taskIds[0] === pv.taskRefs[0]
+  ) {
+    rows.push(renderInlineDagPreview(doc, dag, inp.offline, inp.busyKey, inp.onApplyDag));
+  }
+}
+
+function suiteFindingTotals(suite: FlywheelHealthSuite, baselineCapped: number) {
+  const activeViolations = suite.open_violations.filter((v) => v.baseline_capped !== true);
+  const baselineViolations = suite.open_violations.filter((v) => v.baseline_capped === true);
+  const totalOpen = clampCount(suite.open_violations_count);
+  const cappedTotal = Math.max(baselineViolations.length, baselineCapped);
+  const activeTotal =
+    Math.max(activeViolations.length, totalOpen - cappedTotal) +
+    (suite.ratchet_resolution && suite.ratchet_resolution.triage_status !== 'accepted' ? 1 : 0);
+  return { activeViolations, baselineViolations, totalOpen, cappedTotal, activeTotal };
+}
+
+/** Picks the initial suite drawer tab: `checks` for clean executed suites with metrics, else `findings`. */
+export function defaultSuiteDrawerTab(suite: FlywheelHealthSuite): FlywheelSuiteDrawerTab {
+  if (suite.metrics.length === 0 || suite.last_run_at_ms === null || (suite.last_error ?? '').trim()) {
+    return 'findings';
+  }
+  const pres = presentHealthSuite(suite);
+  if (suiteFindingTotals(suite, pres.counts.baseline_capped).activeTotal > 0) return 'findings';
+  return suite.metrics.some((m) => classifyHealthMetric(m).state === 'over_limit') ? 'findings' : 'checks';
+}
+
+/** Builds the concise suite drawer metadata line, omitting `@rev` when already shown in `freshLabel`. */
+export function buildSuiteDrawerSubline(
+  suite: FlywheelHealthSuite,
+  cadenceText: string,
+  freshLabel: string,
+): string {
+  const parts = [suite.suite_id, cadenceText];
+  if (suite.last_promoted_rev != null) {
+    const rev = `@${suite.last_promoted_rev}`;
+    if (!freshLabel.match(/@\d+/g)?.includes(rev)) parts.push(`run ${rev}`);
+  } else if (suite.last_revision) {
+    parts.push(`rev ${suite.last_revision.slice(0, 12)}`);
+  }
+  if (typeof suite.last_duration_ms === 'number' && suite.last_duration_ms > 0) {
+    parts.push(formatDuration(suite.last_duration_ms));
+  }
+  return parts.join(' · ');
+}
+
+/** Pure DOM renderer for the 3-tab (`Findings | Checks | Runs`) Suite inspection drawer (`specs/flywheel.md` §4.2). */
+export function renderSuiteDrawerContent(inp: FlywheelSuiteDrawerInput): void {
+  const { doc, body, suite } = inp;
+  const configured = isHealthSuiteConfigured(suite);
+  const active = isHealthSuiteActive(suite);
+  const desc = describeHealthSuite(suite);
+  const pres = presentHealthSuite(suite);
+  const fresh = evaluateHealthFreshness(suite, inp.nowMs, inp.promotedRev);
+
+  const metaStrip = hEl(doc, 'div', 'fw-drawer-strip');
+  const statusChip = hChip(
+    doc,
+    !configured ? 'Retired' : !active ? 'Disabled' : pres.badgeLabel,
+    !active ? 'neutral' : pres.tone,
+  );
+  const gateChip = hChip(doc, desc.gateTag, desc.blocksLanding ? 'danger' : 'neutral', 'fw-chip fw-drawer-gate');
+  gateChip.dataset['gate'] = desc.gate;
+  const freshLabel = compactHealthFreshnessLabel(fresh.label);
+  const freshChip = hChip(doc, freshLabel, fresh.tone);
+  freshChip.title = fresh.detail;
+  metaStrip.append(statusChip, gateChip, freshChip);
+  if (fresh.fixPromotedSinceRun && fresh.label !== 'Fix landed · re-checking') {
+    metaStrip.append(hChip(doc, 'Fix landed · re-checking', 'accent'));
+  }
+
+  const subText = buildSuiteDrawerSubline(suite, desc.cadenceText, freshLabel);
+  const subLine = hEl(doc, 'div', 'fw-drawer-sub', subText);
+  subLine.title = subText;
+
+  const actRow = hEl(doc, 'div', 'fw-drawer-actions');
+  if (configured && inp.onRunHealth) {
+    const isRunning =
+      inp.runningSuite === suite.suite_id ||
+      inp.runningSuite === '__all__' ||
+      inp.runningSuite === '__due__';
+    const runVerb = isRunning ? 'Running' : inp.mobileLayout || pres.status === 'run_error' ? 'Re-run' : 'Run';
+    const runBtn = hBtn(doc, 'fw-btn fw-btn-primary', isRunning ? 'Running…' : runVerb);
+    runBtn.dataset['drawerAction'] = 'run-suite';
+    runBtn.setAttribute('aria-label', `${runVerb} suite`);
+    runBtn.disabled = inp.offline || inp.runningSuite !== null;
+    setOfflineHint(runBtn, inp.offline);
+    runBtn.addEventListener('click', () => {
+      inp.onRunHealth?.(active ? { suiteId: suite.suite_id } : { suiteId: suite.suite_id, force: true });
+    });
+    actRow.append(runBtn);
+  }
+  if (!configured && inp.onArchiveSuite) {
+    const busy = inp.busyKey === `archive:${suite.suite_id}`;
+    const armed = !busy && !inp.offline && inp.armedArchive;
+    const archBtn = hBtn(doc, 'fw-btn', busy ? 'Archiving…' : armed ? 'Confirm archive' : 'Archive snapshot');
+    archBtn.dataset['drawerAction'] = 'archive-suite';
+    setData(archBtn, 'armed', armed ? 'true' : null);
+    archBtn.disabled = inp.offline || busy;
+    setOfflineHint(archBtn, inp.offline);
+    archBtn.addEventListener('click', (ev) => inp.onArchiveSuite?.(suite.suite_id, ev));
+    actRow.append(archBtn);
+  }
+  for (const tid of pres.linkedTasks.slice(0, 3)) {
+    const tb = hBtn(doc, 'fw-btn', `View ${tid}`);
+    tb.dataset['drawerAction'] = 'inspect-task';
+    tb.addEventListener('click', () => inp.onSelectTask(tid, tb));
+    actRow.append(tb);
+  }
+
+  const { activeViolations, baselineViolations, totalOpen, cappedTotal, activeTotal } =
+    suiteFindingTotals(suite, pres.counts.baseline_capped);
+
+  const tabCounts: Readonly<Record<FlywheelSuiteDrawerTab, number>> = {
+    findings: activeTotal,
+    checks: suite.metrics.length,
+    runs: Math.min(suite.history.length, FLYWHEEL_HEALTH_RUNS_LIMIT),
+  };
+
+  const tablist = hEl(doc, 'div', 'fw-drawer-tabs');
+  tablist.setAttribute('role', 'tablist');
+  tablist.setAttribute('aria-label', 'Suite inspection sections');
+  for (const t of SUITE_DRAWER_TABS) {
+    const selected = inp.tab === t.id;
+    const count = tabCounts[t.id];
+    const btn = hBtn(doc, 'fw-drawer-tab', count > 0 ? `${t.label} (${count})` : t.label);
+    btn.id = `fw-suite-tab-${t.id}`;
+    btn.dataset['suiteTab'] = t.id;
+    btn.setAttribute('role', 'tab');
+    btn.setAttribute('aria-selected', selected ? 'true' : 'false');
+    btn.setAttribute('aria-controls', `fw-suite-panel-${t.id}`);
+    btn.tabIndex = selected ? 0 : -1;
+    btn.addEventListener('click', () => inp.onSelectTab(t.id));
+    tablist.append(btn);
+  }
+  tablist.addEventListener('keydown', (ev) => {
+    const curIdx = SUITE_DRAWER_TABS.findIndex((t) => t.id === inp.tab);
+    let nextIdx = -1;
+    if (ev.key === 'ArrowRight') nextIdx = (curIdx + 1) % SUITE_DRAWER_TABS.length;
+    else if (ev.key === 'ArrowLeft') nextIdx = (curIdx - 1 + SUITE_DRAWER_TABS.length) % SUITE_DRAWER_TABS.length;
+    else if (ev.key === 'Home') nextIdx = 0;
+    else if (ev.key === 'End') nextIdx = SUITE_DRAWER_TABS.length - 1;
+    if (nextIdx >= 0) {
+      ev.preventDefault();
+      const target = SUITE_DRAWER_TABS[nextIdx]!;
+      inp.onSelectTab(target.id);
+      body.querySelector<HTMLButtonElement>(`button[data-suite-tab="${target.id}"]`)?.focus();
+    }
+  });
+
+  const panel = hEl(doc, 'div', 'fw-drawer-tabpanel');
+  panel.id = `fw-suite-panel-${inp.tab}`;
+  panel.setAttribute('role', 'tabpanel');
+  panel.setAttribute('aria-labelledby', `fw-suite-tab-${inp.tab}`);
+
+  if (inp.tab === 'findings') {
+    const rows: HTMLElement[] = [];
+    if (suite.ratchet_resolution && suite.ratchet_resolution.triage_status !== 'accepted') {
+      const rRow = hEl(doc, 'div', 'fw-finding-row');
+      const rMain = hEl(doc, 'div', 'fw-finding-main');
+      const rTop = hEl(doc, 'div', 'fw-finding-top');
+      rTop.append(hChip(doc, 'Limit', 'danger'));
+      rMain.append(
+        rTop,
+        hEl(
+          doc,
+          'span',
+          'fw-finding-text',
+          suite.ratchet_failures?.[0] ?? `Ratchet ceiling (${suite.ratchet_resolution.triage_status})`,
+        ),
+      );
+      const rActs = hEl(doc, 'div', 'fw-row-actions');
+      appendBoundSuiteActions(doc, rActs, suite.ratchet_resolution, inp);
+      rRow.append(rMain, rActs);
+      rows.push(rRow);
+    }
+
+    const ordered = [...activeViolations].sort((a, b) => {
+      const rankOf = (v: FlywheelHealthViolation): number => {
+        const st = v.resolution?.triage_status;
+        if (!st || st === 'pending') return 0;
+        if (st === 'accepted') return 1;
+        return 2;
+      };
+      const sevOf = (v: FlywheelHealthViolation): number => {
+        const s = v.severity.trim().toLowerCase();
+        return s === 'error' ? 0 : s === 'warning' ? 1 : 2;
+      };
+      return rankOf(a) - rankOf(b) || sevOf(a) - sevOf(b);
+    });
+    const limit = Math.max(1, inp.findingsPage) * FLYWHEEL_HEALTH_FINDINGS_PAGE_SIZE;
+    for (const v of ordered.slice(0, limit)) {
+      appendSuiteFindingRow(doc, rows, v, inp, false);
+    }
+
+    if (rows.length > 0) {
+      const list = hEl(doc, 'div', 'fw-finding-list');
+      list.append(...rows);
+      panel.append(list);
+    } else {
+      const overMetrics = suite.metrics.map(classifyHealthMetric).filter((cm) => cm.state === 'over_limit');
+      if (overMetrics.length > 0) {
+        const mList = hEl(doc, 'div', 'fw-metric-list');
+        for (const cm of overMetrics) {
+          const mRow = hEl(doc, 'div', 'fw-metric-row');
+          mRow.dataset['state'] = cm.state;
+          mRow.append(
+            hEl(doc, 'span', 'fw-metric-name', cm.metric.label || cm.metric.id),
+            hEl(doc, 'span', 'fw-metric-val', cm.valueText),
+            hEl(doc, 'span', 'fw-metric-bounds', cm.boundsText || cm.statusText),
+            hChip(doc, cm.statusText, cm.tone),
+          );
+          mList.append(mRow);
+        }
+        panel.append(mList);
+      } else {
+        const emptyMsg =
+          (suite.last_error ?? '').trim() ||
+          (suite.last_run_at_ms === null
+            ? 'Suite has not run yet.'
+            : 'No unhandled findings on this suite.');
+        panel.append(hEl(doc, 'div', 'fw-empty-line', emptyMsg));
+      }
+    }
+
+    const hasMoreLocal = ordered.length > limit;
+    const serverTruncated = !inp.detailFull && totalOpen > suite.open_violations.length;
+    if (hasMoreLocal || (serverTruncated && inp.onLoadFullHealth)) {
+      const foot = hEl(doc, 'div', 'fw-drawer-foot');
+      if (hasMoreLocal) {
+        const nextBtn = hBtn(doc, 'fw-btn', `Show more (${ordered.length - limit} remaining)`);
+        nextBtn.dataset['healthAction'] = 'more-findings';
+        nextBtn.addEventListener('click', () => inp.onShowMoreFindings());
+        foot.append(nextBtn);
+      }
+      if (serverTruncated && inp.onLoadFullHealth) {
+        const more = hBtn(doc, 'fw-btn', inp.detailLoading ? 'Loading…' : `Load all ${totalOpen}`);
+        more.disabled = inp.detailLoading;
+        more.dataset['healthAction'] = 'load-full';
+        more.addEventListener('click', () => inp.onLoadFullHealth?.());
+        foot.append(more);
+      }
+      panel.append(foot);
+    }
+
+    if (cappedTotal > 0) {
+      const disc = hEl(doc, 'div', 'fw-baseline-wrap');
+      const toggle = hBtn(doc, 'fw-disclosure-btn');
+      toggle.dataset['healthAction'] = 'toggle-baseline';
+      toggle.setAttribute('aria-expanded', String(inp.baselineOpen));
+      toggle.append(
+        hIcon(doc, inp.baselineOpen ? 'chevron-down' : 'chevron-right'),
+        hEl(
+          doc,
+          'span',
+          'fw-disclosure-label',
+          `Baseline-capped (${cappedTotal} within ratchet ceiling)`,
+        ),
+      );
+      toggle.addEventListener('click', () => {
+        if (!inp.baselineOpen && !inp.detailFull && baselineViolations.length < cappedTotal) {
+          inp.onLoadFullHealth?.();
+        }
+        inp.onToggleBaseline();
+      });
+      disc.append(toggle);
+      if (inp.baselineOpen) {
+        const bList = hEl(doc, 'div', 'fw-finding-list fw-baseline-list');
+        if (baselineViolations.length > 0) {
+          const bRows: HTMLElement[] = [];
+          for (const bv of baselineViolations) {
+            appendSuiteFindingRow(doc, bRows, bv, inp, true);
+          }
+          bList.append(...bRows);
+        } else {
+          bList.append(
+            hEl(
+              doc,
+              'div',
+              'fw-drawer-muted',
+              inp.detailLoading
+                ? 'Loading baseline findings…'
+                : `${cappedTotal} findings covered by ratchet ceiling.`,
+            ),
+          );
+        }
+        disc.append(bList);
+      }
+      panel.append(disc);
+    }
+  } else if (inp.tab === 'checks') {
+    if (suite.metrics.length === 0) {
+      panel.append(hEl(doc, 'div', 'fw-empty-line', 'No metric checks reported for this suite.'));
+    } else {
+      const classified = suite.metrics
+        .map(classifyHealthMetric)
+        .sort((a, b) => METRIC_STATE_ORDER[a.state] - METRIC_STATE_ORDER[b.state]);
+      const list = hEl(doc, 'div', 'fw-metric-list');
+      for (const cm of classified) {
+        const m = cm.metric;
+        const mRow = hEl(doc, 'div', 'fw-check-row');
+        mRow.dataset['state'] = cm.state;
+        mRow.dataset['metricId'] = m.id;
+        const top = hEl(doc, 'div', 'fw-check-top');
+        const nameEl = hEl(doc, 'span', 'fw-metric-name', m.label || m.id);
+        nameEl.title = nameEl.textContent!;
+        top.append(nameEl, hEl(doc, 'span', 'fw-metric-val', cm.valueText), hChip(doc, cm.statusText, cm.tone));
+        mRow.append(top);
+
+        const bound = isNum(m.baseline) && m.baseline > 0 ? m.baseline : isNum(m.target) && m.target > 0 ? m.target : null;
+        const bText = [cm.boundsText, formatMetricDelta(m, suite.history)].filter(Boolean).join(' · ');
+        const hasBar = bound !== null && isNum(m.value) && m.value >= 0;
+        if (bText || hasBar) {
+          const sub = hEl(doc, 'div', 'fw-check-sub');
+          if (bText) {
+            const bEl = hEl(doc, 'span', 'fw-metric-bounds', bText);
+            bEl.title = bText;
+            sub.append(bEl);
+          }
+          if (hasBar) {
+            const pct = Math.min(100, Math.max(0, Math.round((m.value / bound) * 100)));
+            const bar = hEl(doc, 'div', 'fw-check-meter');
+            const fill = hEl(doc, 'div', 'fw-check-meter-fill');
+            fill.dataset['tone'] = cm.tone;
+            fill.style.width = `${pct}%`;
+            bar.append(fill);
+            sub.append(bar);
+          }
+          mRow.append(sub);
+        }
+        list.append(mRow);
+      }
+      panel.append(list);
+    }
+  } else {
+    const runs = [...suite.history]
+      .sort((a, b) => b.ts_ms - a.ts_ms)
+      .slice(0, FLYWHEEL_HEALTH_RUNS_LIMIT);
+    if (runs.length === 0) {
+      panel.append(hEl(doc, 'div', 'fw-empty-line', 'No recorded runs for this suite yet.'));
+    } else {
+      const list = hEl(doc, 'div', 'fw-run-list');
+      for (const run of runs) {
+        const runPassed =
+          (run.status === 'pass' || run.status === 'ok' || run.status === 'passed') &&
+          run.ratchet_ok !== false;
+        const rRow = hEl(doc, 'div', 'fw-run-row');
+        rRow.dataset['passed'] = runPassed ? 'true' : 'false';
+        const line = hEl(doc, 'div', 'fw-run-line');
+        const chip = hChip(doc, runPassed ? 'Passed' : 'Failed', runPassed ? 'ok' : desc.blocksLanding ? 'danger' : 'warn');
+        const metaParts: string[] = [`${compactAge(inp.nowMs - run.ts_ms)} ago`];
+        if (isNum(run.duration_ms) && run.duration_ms >= 0) metaParts.push(formatDuration(run.duration_ms));
+        if (run.promoted_rev != null) metaParts.push(`@${run.promoted_rev}`);
+        else if (run.revision) metaParts.push(run.revision.slice(0, 10));
+        if (run.trigger) metaParts.push(run.trigger.replace(/_/g, ' '));
+        const vCount = clampCount(run.violation_count);
+        const metaEl = hEl(doc, 'span', 'fw-run-meta', metaParts.join(' · '));
+        metaEl.title = metaEl.textContent!;
+        line.append(chip, metaEl, hEl(doc, 'span', 'fw-run-count', vCount > 0 ? plural(vCount, 'finding') : 'Clean'));
+
+        const errText = (run.error_summary ?? '').trim();
+        if (errText) {
+          const open = inp.expandedRunTs === run.ts_ms;
+          const errBtn = hBtn(doc, 'fw-btn', open ? 'Hide error' : 'Error');
+          errBtn.dataset['runAction'] = 'toggle-error';
+          errBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
+          errBtn.addEventListener('click', () => inp.onToggleRunError(run.ts_ms));
+          line.append(errBtn);
+          rRow.append(line);
+          if (open) {
+            rRow.append(hEl(doc, 'pre', 'fw-run-error', errText));
+          }
+        } else {
+          rRow.append(line);
+        }
+        list.append(rRow);
+      }
+      panel.append(list);
+    }
+  }
+
+  const head = hEl(doc, 'div', 'fw-suite-head');
+  head.append(metaStrip, subLine);
+  if (actRow.childElementCount > 0) head.append(actRow);
+  const out: HTMLElement[] = [head];
+  const lastErr = (suite.last_error ?? '').trim();
+  if (lastErr && inp.tab !== 'findings') {
+    const notice = hEl(doc, 'div', 'fw-inline-notice', lastErr);
+    notice.dataset['tone'] = 'warn';
+    out.push(notice);
+  }
+  out.push(tablist, panel);
+  body.replaceChildren(...out);
+}
 
 export const IMP_FLYWHEEL_VIEW_TAG = 'imp-flywheel-view' as const;
 
@@ -98,9 +2598,6 @@ export const FLYWHEEL_SWIPE_THRESHOLD_PX = 88;
 export const FLYWHEEL_MOBILE_SHEET_DETENTS: readonly number[] = Object.freeze([0.55, 0.92]);
 export const FLYWHEEL_UNPARK_ALL_CONFIRM_THRESHOLD = 3;
 
-const MINUTE_MS = 60_000;
-const HOUR_MS = 3_600_000;
-const DAY_MS = 86_400_000;
 const DEFAULT_STALE_AFTER_MS = 5 * 60 * 1_000;
 
 export type FlywheelWindowId = '6h' | '24h' | '4d' | '7d';
@@ -1512,161 +4009,161 @@ export function attentionDrawerTarget(it: FlywheelAttentionItem): FlywheelDrawer
 
 /** Flywheel page custom element (`<imp-flywheel-view>`). */
 export class ImpFlywheelView extends HTMLElement {
-  private _cb: FlywheelViewCallbacks = {};
+  private _a: FlywheelViewCallbacks = {};
   private _data: FlywheelDashboardData | null = null;
-  private _loading = true;
-  private _loadingVisible = false;
-  private _revalidating = false;
-  private _revalidatingVisible = false;
-  private _error: string | null = null;
-  private _actionError: string | null = null;
-  private _actionErrorCode: string | null = null;
-  private _lastNotice: string | null = null;
-  private _dismissedNotice: string | null = null;
-  private _lastStatusKind: 'offline' | 'reconnecting' | 'stale' | null = null;
-  private _dismissedStatusKind: 'offline' | 'reconnecting' | 'stale' | null = null;
-  private _busyKey: string | null = null;
-  private _offline = false;
-  private _connectionState: FlywheelConnectionState = 'live';
-  private _fromCache = false;
-  private _fetchedAtMs: number | null = null;
-  private _lastSyncedAtMs: number | null = null;
-  private _canQueueOfflineTriage = false;
-  private _queuedTriage: readonly FlywheelQueuedTriageEntry[] = [];
-  private _executor = 'all';
-  private _source = 'all';
-  private _sourcesOpen = false;
-  private _section: FlywheelSectionId = '';
-  private _lastCrumbSig = '';
-  private _showAllNeedsYou = false;
-  private _autoFixOpen: boolean | null = null;
-  private _armedKey: string | null = null;
-  private _health: FlywheelHealthData | null = null;
-  private _healthUnavailable = false;
-  private _healthError: string | null = null;
-  private _healthLoadingVisible = false;
-  private _healthRunningSuite: string | null = null;
-  private _healthDetailLoading = false;
-  private _resolvedTriage: readonly FlywheelResolvedTriageItem[] | null = null;
-  private _resolvedTriageLoading = false;
-  private _dagPreview: FlywheelDagPreview | null = null;
-  private _taskDetail: FlywheelTaskDetail | null = null;
-  private _triageDetail: FlywheelTriageDetail | null = null;
-  private _triageConflict: FlywheelViewStatePatch['triageConflict'] = null;
-  private _drawerTarget: FlywheelDrawerTarget | null = null;
-  private _drawerDocked = true;
-  private _mobileLayout = false;
-  private _mobileAuxSheet: MobileAuxSheetKind | null = null;
-  private _mobileAuxOpener: HTMLElement | null = null;
-  private _suppressAttentionClickUntilMs = 0;
-  private _drawerOpener: HTMLElement | null = null;
-  private _drawerClosingSync = false;
-  private _drawerRenderKey = '';
-  private _cbGen = 0;
-  private _suiteTab: FlywheelSuiteDrawerTab | null = null;
-  private _suiteBaselineOpen = false;
-  private _suiteFindingsPage = 1;
-  private _suiteExpandedRunTs: number | null = null;
-  private _triageDraftPriority: number | null = null;
-  private _triageDraftExecutor: string | null = null;
-  private _triageDraftReason = 'wont_fix';
-  private _selectedNavKey: string | null = null;
+  private _ad = true;
+  private _ck = false;
+  private _N = false;
+  private _aN = false;
+  private _E: string | null = null;
+  private _as: string | null = null;
+  private _aT: string | null = null;
+  private _cm: string | null = null;
+  private _aA: string | null = null;
+  private _aK: 'offline' | 'reconnecting' | 'stale' | null = null;
+  private _aV: 'offline' | 'reconnecting' | 'stale' | null = null;
+  private _o: string | null = null;
+  private _b = false;
+  private _bo: FlywheelConnectionState = 'live';
+  private _am = false;
+  private _cr: number | null = null;
+  private _bJ: number | null = null;
+  private _I = false;
+  private _M: readonly FlywheelQueuedTriageEntry[] = [];
+  private _i = 'all';
+  private _h = 'all';
+  private _s = false;
+  private _bd: FlywheelSectionId = '';
+  private _bQ = '';
+  private _ao = false;
+  private _av: boolean | null = null;
+  private _p: string | null = null;
+  private _t: FlywheelHealthData | null = null;
+  private _bA = false;
+  private _bn: string | null = null;
+  private _cn = false;
+  private _Y: string | null = null;
+  private _bw = false;
+  private _S: readonly FlywheelResolvedTriageItem[] | null = null;
+  private _bq = false;
+  private _X: FlywheelDagPreview | null = null;
+  private _bt: FlywheelTaskDetail | null = null;
+  private _A: FlywheelTriageDetail | null = null;
+  private _aI: FlywheelViewStatePatch['triageConflict'] = null;
+  private _e: FlywheelDrawerTarget | null = null;
+  private _C = true;
+  private _c = false;
+  private _k: MobileAuxSheetKind | null = null;
+  private _U: HTMLElement | null = null;
+  private _br = 0;
+  private _ar: HTMLElement | null = null;
+  private _bH = false;
+  private _z = '';
+  private _aY = 0;
+  private _Z: FlywheelSuiteDrawerTab | null = null;
+  private _bk = false;
+  private _bV = 1;
+  private _ba: number | null = null;
+  private _bu: number | null = null;
+  private _au: string | null = null;
+  private _bx = 'wont_fix';
+  private _u: string | null = null;
 
-  private _built = false;
-  declare private _verdictDot: HTMLElement | null;
-  declare private _verdictHeadline: HTMLElement | null;
-  declare private _revBtn: HTMLButtonElement | null;
-  declare private _syncChip: HTMLElement | null;
+  private _g = false;
+  declare private _bY: HTMLElement | null;
+  declare private _aF: HTMLElement | null;
+  declare private _ae: HTMLButtonElement | null;
+  declare private _Q: HTMLElement | null;
 
-  declare private _filterBtn: HTMLButtonElement | null;
-  declare private _filterIcon: HTMLElement | undefined;
-  declare private _filterLabel: HTMLElement | undefined;
-  declare private _refreshBtn: HTMLButtonElement | null;
-  declare private _statusStrip: HTMLElement | null;
-  declare private _statusStripText: HTMLElement | null;
-  private _statusStripRetry: HTMLButtonElement | null = null;
-  declare private _outboxBanner: HTMLElement | undefined;
-  private _outboxBannerSig = '';
-  declare private _noticeBar: HTMLElement | undefined;
-  declare private _noticeText: HTMLElement | undefined;
-  declare private _stateWrap: HTMLElement | undefined;
-  declare private _stateCard: HTMLElement | undefined;
-  declare private _stateCardActions: HTMLElement | undefined;
-  declare private _skeletonStack: HTMLElement | undefined;
-  declare private _mainStack: HTMLElement | undefined;
-  declare private _calmCard: HTMLElement | undefined;
-  declare private _calmDot: HTMLElement | undefined;
-  declare private _calmText: HTMLElement | undefined;
-  declare private _band1: HTMLElement | undefined;
-  declare private _band1Title: HTMLElement | undefined;
-  declare private _unparkAllBtn: HTMLButtonElement | undefined;
-  declare private _resolvedBtn: HTMLButtonElement | undefined;
-  declare private _attentionList: HTMLElement | undefined;
-  declare private _attentionMoreBtn: HTMLButtonElement | undefined;
-  private _attentionRefs = new Map<string, AttentionRowRefs>();
-  declare private _sourcesCard: HTMLElement | undefined;
-  declare private _sourcesToggle: HTMLButtonElement | undefined;
-  declare private _sourcesIcon: HTMLElement | undefined;
-  declare private _sourcesSummary: HTMLElement | undefined;
-  declare private _sourcesBody: HTMLElement | undefined;
-  declare private _sourcesFilterBar: HTMLElement | undefined;
-  declare private _sourcesFilterText: HTMLElement | undefined;
-  declare private _sourcesGroup: HTMLElement | undefined;
-  declare private _sourcesList: HTMLElement | undefined;
-  declare private _executorsGroup: HTMLElement | undefined;
-  declare private _executorsList: HTMLElement | undefined;
-  declare private _sourcesEmpty: HTMLElement | undefined;
-  declare private _sourcesEmptyCard: HTMLElement | undefined;
-  declare private _sourcesEmptyActions: HTMLElement | undefined;
-  private _sourceRefs = new Map<string, StackRowRefs>();
-  private _executorRefs = new Map<string, StackRowRefs>();
-  declare private _autoFixCard: HTMLElement | undefined;
-  declare private _autoFixToggle: HTMLButtonElement | undefined;
-  declare private _autoFixIcon: HTMLElement | undefined;
-  declare private _autoFixLabel: HTMLElement | undefined;
-  declare private _autoFixList: HTMLElement | undefined;
-  private _autoFixRefs = new Map<string, AutoFixRowRefs>();
-  declare private _healthCard: HTMLElement | undefined;
-  private _healthRenderer = new FlywheelHealthRenderer();
-  declare private _searchClearChip: HTMLButtonElement | undefined;
-  declare private _searchClearText: HTMLElement | undefined;
-  private _workspace: HTMLElement | null = null;
-  declare private _drawer: ImpDrawer | null;
-  declare private _sheet: ImpSheet | null;
-  declare private _drawerBody: HTMLElement | null;
-  private _drawerStable: StableScrollBodyHandle | null = null;
-  declare private _pop: ImpPopover | undefined;
-  declare private _popBody: HTMLElement | undefined;
-  private _popKind:
+  declare private _R: HTMLButtonElement | null;
+  declare private _bU: HTMLElement | undefined;
+  declare private _bc: HTMLElement | undefined;
+  declare private _ay: HTMLButtonElement | null;
+  declare private _v: HTMLElement | null;
+  declare private _al: HTMLElement | null;
+  private _ct: HTMLButtonElement | null = null;
+  declare private _aQ: HTMLElement | undefined;
+  private _aB = '';
+  declare private _aq: HTMLElement | undefined;
+  declare private _cj: HTMLElement | undefined;
+  declare private _K: HTMLElement | undefined;
+  declare private _bP: HTMLElement | undefined;
+  declare private _an: HTMLElement | undefined;
+  declare private _bZ: HTMLElement | undefined;
+  declare private _H: HTMLElement | undefined;
+  declare private _y: HTMLElement | undefined;
+  declare private _cp: HTMLElement | undefined;
+  declare private _aL: HTMLElement | undefined;
+  declare private _aj: HTMLElement | undefined;
+  declare private _cy: HTMLElement | undefined;
+  declare private _L: HTMLButtonElement | undefined;
+  declare private _B: HTMLButtonElement | undefined;
+  declare private _aP: HTMLElement | undefined;
+  declare private _bm: HTMLButtonElement | undefined;
+  private _r = new Map<string, AttentionRowRefs>();
+  declare private _dd: HTMLElement | undefined;
+  declare private _bb: HTMLButtonElement | undefined;
+  declare private _cF: HTMLElement | undefined;
+  declare private _cg: HTMLElement | undefined;
+  declare private _cG: HTMLElement | undefined;
+  declare private _ac: HTMLElement | undefined;
+  declare private _bI: HTMLElement | undefined;
+  declare private _da: HTMLElement | undefined;
+  declare private _ce: HTMLElement | undefined;
+  declare private _cW: HTMLElement | undefined;
+  declare private _bF: HTMLElement | undefined;
+  declare private _ah: HTMLElement | undefined;
+  declare private _cx: HTMLElement | undefined;
+  declare private _bv: HTMLElement | undefined;
+  private _ax = new Map<string, StackRowRefs>();
+  private _az = new Map<string, StackRowRefs>();
+  declare private _aR: HTMLElement | undefined;
+  declare private _cl: HTMLButtonElement | undefined;
+  declare private _cY: HTMLElement | undefined;
+  declare private _cV: HTMLElement | undefined;
+  declare private _aJ: HTMLElement | undefined;
+  private _D = new Map<string, AutoFixRowRefs>();
+  declare private _at: HTMLElement | undefined;
+  private _G = new FlywheelHealthRenderer();
+  declare private _aE: HTMLButtonElement | undefined;
+  declare private _cJ: HTMLElement | undefined;
+  private _cq: HTMLElement | null = null;
+  declare private _q: ImpDrawer | null;
+  declare private _d: ImpSheet | null;
+  declare private _F: HTMLElement | null;
+  private _V: StableScrollBodyHandle | null = null;
+  declare private _l: ImpPopover | undefined;
+  declare private _aH: HTMLElement | undefined;
+  private _J:
     | { readonly type: 'filters' }
     | { readonly type: 'kpi'; readonly id: FlywheelKpiExplainId }
     | { readonly type: 'resolved' }
     | null = null;
 
-  private _searchText = '';
-  private _searchFilter = signal('');
-  private _searchActive = signal(false);
-  private _searchVersion = signal(0);
-  private _disposeSearch: (() => void) | null = null;
-  private _gestureAc: AbortController | null = null;
+  private _j = '';
+  private _bC = signal('');
+  private _bi = signal(false);
+  private _bS = signal(0);
+  private _aX: (() => void) | null = null;
+  private _aZ: AbortController | null = null;
 
   connectedCallback(): void {
-    if (!this._built) this._build();
-    this._bindAttentionSwipe();
-    this._disposeSearch?.();
-    this._disposeSearch = registerPageSearch(this, {
+    if (!this._g) this._by();
+    this._dt();
+    this._aX?.();
+    this._aX = registerPageSearch(this, {
       id: 'flywheel.dashboard',
       label: 'Search Flywheel',
       placeholder: 'Search flywheel or #tag…',
-      version: this._searchVersion,
-      filterActive: this._searchActive,
+      version: this._bS,
+      filterActive: this._bi,
       getTags: () => FLYWHEEL_SEARCH_TAGS,
-      getFilter: () => this._searchFilter.value,
-      applyFilter: (q) => this._applySearchFilter(q),
-      clearFilter: () => this._applySearchFilter(''),
-      getItems: () => this._buildSearchItems(),
+      getFilter: () => this._bC.value,
+      applyFilter: (q) => this._bh(q),
+      clearFilter: () => this._bh(''),
+      getItems: () => this._dz(),
     });
-    withHydrating(() => this._render());
+    withHydrating(() => this._f());
   }
 
   connectedMoveCallback(): void {
@@ -1674,33 +4171,33 @@ export class ImpFlywheelView extends HTMLElement {
   }
 
   disconnectedCallback(): void {
-    this._gestureAc?.abort();
-    this._gestureAc = null;
-    this._disposeSearch?.();
-    this._disposeSearch = null;
-    this._lastCrumbSig = '';
+    this._aZ?.abort();
+    this._aZ = null;
+    this._aX?.();
+    this._aX = null;
+    this._bQ = '';
     this.closeFilters();
-    this._withDrawerSync(() => {
-      if (this._drawer?.open) this._drawer.close('programmatic', undefined, { restoreFocus: false });
-      if (this._sheet?.open) this._sheet.close('programmatic');
+    this._O(() => {
+      if (this._q?.open) this._q.close('programmatic', undefined, { restoreFocus: false });
+      if (this._d?.open) this._d.close('programmatic');
     });
   }
 
-  private _withDrawerSync(fn: () => void): void {
-    this._drawerClosingSync = true;
+  private _O(fn: () => void): void {
+    this._bH = true;
     try {
       fn();
     } finally {
-      this._drawerClosingSync = false;
+      this._bH = false;
     }
   }
 
-  private _bindAttentionSwipe(): void {
-    this._gestureAc?.abort();
+  private _dt(): void {
+    this._aZ?.abort();
     const ac = new AbortController();
-    this._gestureAc = ac;
-    this._drawerStable?.bind(ac.signal);
-    const list = this._attentionList;
+    this._aZ = ac;
+    this._V?.bind(ac.signal);
+    const list = this._aP;
     if (!list) return;
     let active: {
       ref: AttentionRowRefs;
@@ -1724,9 +4221,9 @@ export class ImpFlywheelView extends HTMLElement {
       axis: 'x',
       canStart: (ev) => {
         if (
-          !this._mobileLayout ||
-          (this._offline && !this._canQueueOfflineTriage) ||
-          !this._cb.onTriage ||
+          !this._c ||
+          (this._b && !this._I) ||
+          !this._a.onTriage ||
           !this._data
         ) {
           return false;
@@ -1736,7 +4233,7 @@ export class ImpFlywheelView extends HTMLElement {
         const row = t.closest<HTMLElement>('.fw-attention-row[data-swipe-snooze]');
         const bindingId = row?.dataset['swipeSnooze']?.trim() ?? '';
         const subject = row?.dataset['subject'] ?? '';
-        const ref = subject ? this._attentionRefs.get(subject) : undefined;
+        const ref = subject ? this._r.get(subject) : undefined;
         if (!row || !bindingId || !ref) return false;
         active = {
           ref,
@@ -1763,14 +4260,14 @@ export class ImpFlywheelView extends HTMLElement {
             !reduced && pos > 0 ? `translate3d(${Math.round(pos)}px, 0, 0)` : '';
           return;
         }
-        this._suppressAttentionClickUntilMs = Date.now() + 260;
+        this._br = Date.now() + 260;
         const commit =
           f.phase === 'end' &&
           computeFlywheelSwipeCommit(f.inlineDx, FLYWHEEL_SWIPE_THRESHOLD_PX) &&
-          this._mobileLayout &&
-          (!this._offline || this._canQueueOfflineTriage) &&
-          Boolean(this._cb.onTriage) &&
-          this._busyKey !== `triage:${bindingId}`;
+          this._c &&
+          (!this._b || this._I) &&
+          Boolean(this._a.onTriage) &&
+          this._o !== `triage:${bindingId}`;
         resetActive();
         const d = this._data;
         if (!commit || !d) return;
@@ -1779,122 +4276,122 @@ export class ImpFlywheelView extends HTMLElement {
         );
         if (!item) return;
         if (!reduced) hapticTick('confirm');
-        this._cb.onTriage?.({
+        this._a.onTriage?.({
           bindingId,
           action: 'defer',
-          expectedRevision: this._lookupBindingRevision(bindingId, item.expected_revision),
+          expectedRevision: this._aS(bindingId, item.expected_revision),
           untilMs: d.now_ms + FLYWHEEL_MOBILE_SNOOZE_MS,
         });
       },
     });
   }
 
-  private _syncSearchState(): void {
+  private _bp(): void {
     const parts: string[] = [];
-    if (this._executor !== 'all') {
-      const ex = sanitizeNodeSearchTag(`executor:${this._executor}`);
+    if (this._i !== 'all') {
+      const ex = sanitizeNodeSearchTag(`executor:${this._i}`);
       if (ex) parts.push(`#${ex}`);
     }
-    if (this._source !== 'all') {
-      const src = sanitizeNodeSearchTag(`source:${this._source}`);
+    if (this._h !== 'all') {
+      const src = sanitizeNodeSearchTag(`source:${this._h}`);
       if (src) parts.push(`#${src}`);
     }
-    if (this._searchText) parts.push(this._searchText);
+    if (this._j) parts.push(this._j);
     const q = parts.join(' ');
-    const active = q.length > 0 || this._executor !== 'all' || this._source !== 'all';
-    if (this._searchFilter.peek() !== q) this._searchFilter.value = q;
-    if (this._searchActive.peek() !== active) this._searchActive.value = active;
-    this._searchVersion.value = this._searchVersion.peek() + 1;
+    const active = q.length > 0 || this._i !== 'all' || this._h !== 'all';
+    if (this._bC.peek() !== q) this._bC.value = q;
+    if (this._bi.peek() !== active) this._bi.value = active;
+    this._bS.value = this._bS.peek() + 1;
   }
 
-  private _applySearchFilter(raw: string): void {
+  private _bh(raw: string): void {
     const { tags, rest } = splitSearchTagTokens(raw);
     let nextExec = 'all';
     let nextSrc = 'all';
     for (const t of tags) {
       if (t === 'source' || t === 'executor') {
-        this._sourcesOpen = true;
+        this._s = true;
       } else if (t === 'auto_fixing') {
-        this._autoFixOpen = true;
+        this._av = true;
       } else if (t.startsWith('executor:')) {
         nextExec = normalizeFlywheelFacet(t.slice('executor:'.length));
       } else if (t.startsWith('source:')) {
         nextSrc = normalizeFlywheelFacet(t.slice('source:'.length));
       }
     }
-    const prevExec = this._executor;
-    const prevSrc = this._source;
-    this._searchText = rest.trim();
-    this._executor = nextExec;
-    this._source = nextSrc;
-    this._render();
-    this._syncSearchState();
+    const prevExec = this._i;
+    const prevSrc = this._h;
+    this._j = rest.trim();
+    this._i = nextExec;
+    this._h = nextSrc;
+    this._f();
+    this._bp();
     if (
       nextExec === 'all' &&
       nextSrc === 'all' &&
       (nextExec !== prevExec || nextSrc !== prevSrc) &&
-      this._cb.onResetFilters
+      this._a.onResetFilters
     ) {
-      this._cb.onResetFilters();
+      this._a.onResetFilters();
     } else {
-      if (nextExec !== prevExec) this._cb.onSelectExecutor?.(nextExec);
-      if (nextSrc !== prevSrc) this._cb.onSelectSource?.(nextSrc);
+      if (nextExec !== prevExec) this._a.onSelectExecutor?.(nextExec);
+      if (nextSrc !== prevSrc) this._a.onSelectSource?.(nextSrc);
     }
   }
 
-  private _hasActiveFilter(): boolean {
+  private _aO(): boolean {
     return hasActiveFlywheelFilter({
-      executor: this._executor,
-      source: this._source,
-      searchText: this._searchText,
+      executor: this._i,
+      source: this._h,
+      searchText: this._j,
     });
   }
 
-  private _clearActiveFilters(): void {
-    const hadFacet = this._executor !== 'all' || this._source !== 'all';
-    const prevExec = this._executor;
-    const prevSrc = this._source;
-    this._searchText = '';
-    this._executor = 'all';
-    this._source = 'all';
-    if (this._built) this._render();
-    this._syncSearchState();
+  private _dj(): void {
+    const hadFacet = this._i !== 'all' || this._h !== 'all';
+    const prevExec = this._i;
+    const prevSrc = this._h;
+    this._j = '';
+    this._i = 'all';
+    this._h = 'all';
+    if (this._g) this._f();
+    this._bp();
     if (hadFacet) {
-      if (this._cb.onResetFilters) {
-        this._cb.onResetFilters();
+      if (this._a.onResetFilters) {
+        this._a.onResetFilters();
       } else {
-        if (prevExec !== 'all') this._cb.onSelectExecutor?.('all');
-        if (prevSrc !== 'all') this._cb.onSelectSource?.('all');
+        if (prevExec !== 'all') this._a.onSelectExecutor?.('all');
+        if (prevSrc !== 'all') this._a.onSelectSource?.('all');
       }
     }
   }
 
-  private _openPipeline(focus?: string | null): void {
-    if (isTasksViewAvailable(this.ownerDocument) && this._cb.onNavigate) {
+  private _aw(focus?: string | null): void {
+    if (isTasksViewAvailable(this.ownerDocument) && this._a.onNavigate) {
       const qs = new URLSearchParams({ view: 'tasks', tab: 'pipeline' });
       if (focus) qs.set('focus', focus);
-      this._cb.onNavigate(`/?${qs.toString()}`);
+      this._a.onNavigate(`/?${qs.toString()}`);
       return;
     }
-    this._actionError = FLYWHEEL_PIPELINE_MOVED_MSG;
-    this._actionErrorCode = null;
-    this._dismissedNotice = null;
-    if (this._built) this._render();
+    this._as = FLYWHEEL_PIPELINE_MOVED_MSG;
+    this._aT = null;
+    this._aA = null;
+    if (this._g) this._f();
   }
 
-  private _openTask(taskId: string, opener?: HTMLElement | null): void {
+  private _ap(taskId: string, opener?: HTMLElement | null): void {
     if (!taskId) return;
-    if (isTasksViewAvailable(this.ownerDocument) && this._cb.onNavigate) {
-      this._cb.onNavigate(`/?view=tasks&task=${encodeURIComponent(taskId)}`);
+    if (isTasksViewAvailable(this.ownerDocument) && this._a.onNavigate) {
+      this._a.onNavigate(`/?view=tasks&task=${encodeURIComponent(taskId)}`);
       return;
     }
     this.openDrawer({ kind: 'task', id: taskId }, opener ?? null, { focusDrawer: true });
   }
 
-  private _buildSearchItems(): readonly PageSearchItem[] {
+  private _dz(): readonly PageSearchItem[] {
     const d = this._data;
     if (!d) return [];
-    const needle = this._searchText.toLowerCase();
+    const needle = this._j.toLowerCase();
     const matches = (hay: string): boolean => !needle || hay.toLowerCase().includes(needle);
     const out: PageSearchItem[] = [];
 
@@ -1930,23 +4427,23 @@ export class ImpFlywheelView extends HTMLElement {
         ...(target
           ? {
               onSelect: () => {
-                const row = this._attentionRefs.get(att.subject)?.row ?? null;
+                const row = this._r.get(att.subject)?.row ?? null;
                 this.openDrawer(target, row);
               },
             }
           : pipeFocus
-            ? { onSelect: () => this._openPipeline(pipeFocus) }
+            ? { onSelect: () => this._aw(pipeFocus) }
             : {}),
         resolveTarget: () => {
-          this._showAllNeedsYou = true;
-          this._render();
-          return this._attentionRefs.get(att.subject)?.row ?? this._band1 ?? null;
+          this._ao = true;
+          this._f();
+          return this._r.get(att.subject)?.row ?? this._aj ?? null;
         },
       });
     }
 
     // 2. `Project Health` suites + open rule/gate findings
-    for (const suite of this._health?.suites ?? []) {
+    for (const suite of this._t?.suites ?? []) {
       const desc = describeHealthSuite(suite);
       const pres = presentHealthSuite(suite);
       const ruleIds = new Set<string>();
@@ -1968,10 +4465,10 @@ export class ImpFlywheelView extends HTMLElement {
           keywords: [suite.suite_id, desc.gateTag, ...ruleIds],
           tags: stags,
           onSelect: () => {
-            const row = this._healthRenderer.focusSuite(suite.suite_id);
+            const row = this._G.focusSuite(suite.suite_id);
             this.openDrawer({ kind: 'suite', id: suite.suite_id }, row);
           },
-          resolveTarget: () => this._healthRenderer.focusSuite(suite.suite_id) ?? this._healthCard ?? null,
+          resolveTarget: () => this._G.focusSuite(suite.suite_id) ?? this._at ?? null,
         });
       }
       for (const v of suite.open_violations.slice(0, 6)) {
@@ -1998,7 +4495,7 @@ export class ImpFlywheelView extends HTMLElement {
             ...pv.taskRefs,
           ],
           tags: ['triage', 'suite'],
-          onSelect: () => this.openDrawer(fTarget, this._healthRenderer.focusSuite(suite.suite_id)),
+          onSelect: () => this.openDrawer(fTarget, this._G.focusSuite(suite.suite_id)),
         });
       }
     }
@@ -2020,14 +4517,14 @@ export class ImpFlywheelView extends HTMLElement {
         keywords: [s.id, s.kind, s.triage, s.executor, ...(s.stackLayer ? [s.stackLayer] : [])],
         tags,
         onSelect: () => {
-          this._sourcesOpen = true;
-          this._render();
-          this._cb.onSelectSource?.(toggleFlywheelFacet(this._source, s.filterId));
+          this._s = true;
+          this._f();
+          this._a.onSelectSource?.(toggleFlywheelFacet(this._h, s.filterId));
         },
         resolveTarget: () => {
-          this._sourcesOpen = true;
-          this._render();
-          return this._sourceRefs.get(s.id.toLowerCase())?.btn ?? this._sourcesToggle ?? null;
+          this._s = true;
+          this._f();
+          return this._ax.get(s.id.toLowerCase())?.btn ?? this._bb ?? null;
         },
       });
     }
@@ -2046,14 +4543,14 @@ export class ImpFlywheelView extends HTMLElement {
         keywords: [ex.id, ex.kind, ...(ex.stackLayer ? [ex.stackLayer] : [])],
         tags,
         onSelect: () => {
-          this._sourcesOpen = true;
-          this._render();
-          this._cb.onSelectExecutor?.(toggleFlywheelFacet(this._executor, ex.id));
+          this._s = true;
+          this._f();
+          this._a.onSelectExecutor?.(toggleFlywheelFacet(this._i, ex.id));
         },
         resolveTarget: () => {
-          this._sourcesOpen = true;
-          this._render();
-          return this._executorRefs.get(ex.id.toLowerCase())?.btn ?? this._sourcesToggle ?? null;
+          this._s = true;
+          this._f();
+          return this._az.get(ex.id.toLowerCase())?.btn ?? this._bb ?? null;
         },
       });
     }
@@ -2074,21 +4571,21 @@ export class ImpFlywheelView extends HTMLElement {
         keywords: [af.subject, ...(af.task_id ? [af.task_id] : []), ...(af.change_ref ? [af.change_ref] : [])],
         tags,
         ...(af.task_id
-          ? { onSelect: () => this._openTask(af.task_id!, this._autoFixRefs.get(af.subject)?.row ?? null) }
+          ? { onSelect: () => this._ap(af.task_id!, this._D.get(af.subject)?.row ?? null) }
           : {}),
         resolveTarget: () => {
-          this._autoFixOpen = true;
-          this._render();
-          return this._autoFixRefs.get(af.subject)?.row ?? this._autoFixToggle ?? null;
+          this._av = true;
+          this._f();
+          return this._D.get(af.subject)?.row ?? this._cl ?? null;
         },
       });
     }
 
     // 5. Flywheel actions
     if (
-      this._cb.onRunHealth &&
-      !this._offline &&
-      this._healthRunningSuite === null &&
+      this._a.onRunHealth &&
+      !this._b &&
+      this._Y === null &&
       matches('run due health suites check')
     ) {
       out.push({
@@ -2100,10 +4597,10 @@ export class ImpFlywheelView extends HTMLElement {
         badge: 'Action',
         keywords: ['health', 'run_due', 'suites'],
         tags: ['command', 'suite'],
-        onSelect: () => this._cb.onRunHealth?.({ onlyDue: true }),
+        onSelect: () => this._a.onRunHealth?.({ onlyDue: true }),
       });
     }
-    if (this._cb.onOpenResolvedTriage) {
+    if (this._a.onOpenResolvedTriage) {
       const resolvedLabel = formatResolvedTriageLabel(
         normalizeTriageCounts(d.triage_counts ?? d.summary.triage_counts, d.summary.pending_triage_count),
       );
@@ -2117,12 +4614,12 @@ export class ImpFlywheelView extends HTMLElement {
           badge: 'View',
           keywords: ['open_resolved', 'snoozed', 'dismissed', 'triage', 'reopen'],
           tags: ['command', 'triage'],
-          onSelect: () => this._openResolvedTriage(null, false),
+          onSelect: () => this._cZ(null, false),
         });
       }
     }
     if (
-      this._cb.onNavigate &&
+      this._a.onNavigate &&
       isTasksViewAvailable(this.ownerDocument) &&
       matches('open tasks pipeline lanes items trends dwell')
     ) {
@@ -2135,16 +4632,16 @@ export class ImpFlywheelView extends HTMLElement {
         badge: 'Tasks',
         keywords: ['pipeline', 'lanes', 'items', 'trends', 'dwell'],
         tags: ['command'],
-        onSelect: () => this._openPipeline(),
+        onSelect: () => this._aw(),
       });
     }
     return out;
   }
 
   setCallbacks(cb: FlywheelViewCallbacks): void {
-    this._cb = cb;
-    this._cbGen += 1;
-    if (this._built) this._render();
+    this._a = cb;
+    this._aY += 1;
+    if (this._g) this._f();
   }
 
   setState(patch: FlywheelViewStatePatch): void {
@@ -2160,128 +4657,128 @@ export class ImpFlywheelView extends HTMLElement {
         this._data = nextData;
       }
     }
-    if (patch.loading !== undefined) this._loading = patch.loading;
-    if (patch.loadingVisible !== undefined) this._loadingVisible = patch.loadingVisible;
+    if (patch.loading !== undefined) this._ad = patch.loading;
+    if (patch.loadingVisible !== undefined) this._ck = patch.loadingVisible;
     if (patch.revalidating !== undefined) {
-      this._revalidating = patch.revalidating;
-      if (patch.revalidatingVisible === undefined) this._revalidatingVisible = patch.revalidating;
+      this._N = patch.revalidating;
+      if (patch.revalidatingVisible === undefined) this._aN = patch.revalidating;
     }
-    if (patch.revalidatingVisible !== undefined) this._revalidatingVisible = patch.revalidatingVisible;
-    if (patch.error !== undefined) this._error = patch.error;
+    if (patch.revalidatingVisible !== undefined) this._aN = patch.revalidatingVisible;
+    if (patch.error !== undefined) this._E = patch.error;
     if (patch.actionError !== undefined) {
-      this._actionError = patch.actionError;
+      this._as = patch.actionError;
       if (patch.actionError === null && patch.actionErrorCode === undefined) {
-        this._actionErrorCode = null;
+        this._aT = null;
       }
     }
-    if (patch.actionErrorCode !== undefined) this._actionErrorCode = patch.actionErrorCode;
-    if (patch.busyKey !== undefined) this._busyKey = patch.busyKey;
+    if (patch.actionErrorCode !== undefined) this._aT = patch.actionErrorCode;
+    if (patch.busyKey !== undefined) this._o = patch.busyKey;
     if (patch.offline !== undefined) {
-      this._offline = patch.offline;
+      this._b = patch.offline;
       if (patch.connectionState === undefined) {
-        this._connectionState = patch.offline ? 'offline' : 'live';
+        this._bo = patch.offline ? 'offline' : 'live';
       }
     }
     if (patch.connectionState !== undefined) {
-      this._connectionState = patch.connectionState;
+      this._bo = patch.connectionState;
       if (patch.offline === undefined) {
-        this._offline = patch.connectionState !== 'live';
+        this._b = patch.connectionState !== 'live';
       }
     }
-    if (patch.fromCache !== undefined) this._fromCache = patch.fromCache;
-    if (patch.fetchedAtMs !== undefined) this._fetchedAtMs = patch.fetchedAtMs;
-    if (patch.lastSyncedAtMs !== undefined) this._lastSyncedAtMs = patch.lastSyncedAtMs;
+    if (patch.fromCache !== undefined) this._am = patch.fromCache;
+    if (patch.fetchedAtMs !== undefined) this._cr = patch.fetchedAtMs;
+    if (patch.lastSyncedAtMs !== undefined) this._bJ = patch.lastSyncedAtMs;
     if (patch.canQueueOfflineTriage !== undefined) {
-      this._canQueueOfflineTriage = patch.canQueueOfflineTriage;
+      this._I = patch.canQueueOfflineTriage;
     }
-    if (patch.queuedTriage !== undefined) this._queuedTriage = patch.queuedTriage;
-    if (patch.executor !== undefined) this._executor = normalizeFlywheelFacet(patch.executor);
-    if (patch.source !== undefined) this._source = normalizeFlywheelFacet(patch.source);
+    if (patch.queuedTriage !== undefined) this._M = patch.queuedTriage;
+    if (patch.executor !== undefined) this._i = normalizeFlywheelFacet(patch.executor);
+    if (patch.source !== undefined) this._h = normalizeFlywheelFacet(patch.source);
     if (patch.section !== undefined) {
-      this._section = patch.section;
-      if (patch.section === 'sources') this._sourcesOpen = true;
-      else if (patch.section === 'auto-fixing') this._autoFixOpen = true;
-      else if (patch.section === 'attention') this._showAllNeedsYou = true;
+      this._bd = patch.section;
+      if (patch.section === 'sources') this._s = true;
+      else if (patch.section === 'auto-fixing') this._av = true;
+      else if (patch.section === 'attention') this._ao = true;
     }
-    if (patch.health !== undefined) this._health = patch.health;
-    if (patch.healthUnavailable !== undefined) this._healthUnavailable = patch.healthUnavailable;
-    if (patch.healthError !== undefined) this._healthError = patch.healthError;
+    if (patch.health !== undefined) this._t = patch.health;
+    if (patch.healthUnavailable !== undefined) this._bA = patch.healthUnavailable;
+    if (patch.healthError !== undefined) this._bn = patch.healthError;
     if (patch.healthLoadingVisible !== undefined) {
-      this._healthLoadingVisible = patch.healthLoadingVisible;
+      this._cn = patch.healthLoadingVisible;
     }
-    if (patch.healthRunningSuite !== undefined) this._healthRunningSuite = patch.healthRunningSuite;
-    if (patch.healthDetailLoading !== undefined) this._healthDetailLoading = patch.healthDetailLoading;
-    if (patch.resolvedTriage !== undefined) this._resolvedTriage = patch.resolvedTriage;
+    if (patch.healthRunningSuite !== undefined) this._Y = patch.healthRunningSuite;
+    if (patch.healthDetailLoading !== undefined) this._bw = patch.healthDetailLoading;
+    if (patch.resolvedTriage !== undefined) this._S = patch.resolvedTriage;
     if (patch.resolvedTriageLoading !== undefined) {
-      this._resolvedTriageLoading = patch.resolvedTriageLoading;
+      this._bq = patch.resolvedTriageLoading;
     }
-    if (patch.dagPreview !== undefined) this._dagPreview = patch.dagPreview;
-    if (patch.taskDetail !== undefined) this._taskDetail = patch.taskDetail;
-    if (patch.triageDetail !== undefined) this._triageDetail = patch.triageDetail;
-    if (patch.triageConflict !== undefined) this._triageConflict = patch.triageConflict;
-    if (patch.drawerDocked !== undefined && patch.drawerDocked !== this._drawerDocked) {
-      this._drawerDocked = patch.drawerDocked;
+    if (patch.dagPreview !== undefined) this._X = patch.dagPreview;
+    if (patch.taskDetail !== undefined) this._bt = patch.taskDetail;
+    if (patch.triageDetail !== undefined) this._A = patch.triageDetail;
+    if (patch.triageConflict !== undefined) this._aI = patch.triageConflict;
+    if (patch.drawerDocked !== undefined && patch.drawerDocked !== this._C) {
+      this._C = patch.drawerDocked;
       hydrate = true;
     }
-    if (patch.mobileLayout !== undefined && patch.mobileLayout !== this._mobileLayout) {
+    if (patch.mobileLayout !== undefined && patch.mobileLayout !== this._c) {
       hydrate = true;
-      this._mobileLayout = patch.mobileLayout;
-      this._drawerRenderKey = '';
-      if (this._mobileLayout) {
-        this._popKind = null;
-        if (this._pop?.open) this._pop.hide();
+      this._c = patch.mobileLayout;
+      this._z = '';
+      if (this._c) {
+        this._J = null;
+        if (this._l?.open) this._l.hide();
       } else {
-        this._mobileAuxSheet = null;
-        this._mobileAuxOpener = null;
+        this._k = null;
+        this._U = null;
       }
     }
     if (patch.drawerTarget !== undefined) {
-      this._setDrawerTargetInternal(patch.drawerTarget, null, false);
+      this._bN(patch.drawerTarget, null, false);
     } else if (patch.focusTarget !== undefined && patch.focusTarget !== null) {
       const parsed = parseFlywheelDrawerTarget(patch.focusTarget);
-      if (parsed) this._setDrawerTargetInternal(parsed, null, false);
+      if (parsed) this._bN(parsed, null, false);
     }
 
-    if (!this._built && this.isConnected) this._build();
-    if (this._built) {
-      if (hydrate) withHydrating(() => this._render());
-      else this._render();
+    if (!this._g && this.isConnected) this._by();
+    if (this._g) {
+      if (hydrate) withHydrating(() => this._f());
+      else this._f();
     }
 
     if (patch.focusTarget) this.resolveFocusElement(patch.focusTarget);
   }
 
   get drawerTarget(): FlywheelDrawerTarget | null {
-    return this._drawerTarget;
+    return this._e;
   }
 
   get drawerOpen(): boolean {
     return Boolean(
-      (this._drawerTarget && (this._drawer?.open || this._sheet?.open)) ||
-        (this._mobileAuxSheet && this._sheet?.open),
+      (this._e && (this._q?.open || this._d?.open)) ||
+        (this._k && this._d?.open),
     );
   }
 
   get sheetOpen(): boolean {
-    return Boolean(this._sheet?.open && (this._drawerTarget !== null || this._mobileAuxSheet !== null));
+    return Boolean(this._d?.open && (this._e !== null || this._k !== null));
   }
 
   get mobileLayout(): boolean {
-    return this._mobileLayout;
+    return this._c;
   }
 
   get selectedRowKey(): string | null {
-    return this._selectedNavKey;
+    return this._u;
   }
 
   setDrawerDocked(docked: boolean): void {
-    if (this._drawerDocked === docked) return;
-    this._drawerDocked = docked;
-    if (this._built) withHydrating(() => this._syncDrawerChrome());
+    if (this._C === docked) return;
+    this._C = docked;
+    if (this._g) withHydrating(() => this._cc());
   }
 
   setMobileLayout(mobile: boolean): void {
-    if (this._mobileLayout === mobile) return;
+    if (this._c === mobile) return;
     this.setState({ mobileLayout: mobile });
   }
 
@@ -2292,14 +4789,14 @@ export class ImpFlywheelView extends HTMLElement {
     opts?: { readonly emit?: boolean; readonly focusDrawer?: boolean },
   ): void {
     this.closeFilters();
-    this._mobileAuxSheet = null;
-    this._mobileAuxOpener = null;
-    const changed = this._setDrawerTargetInternal(target, opener ?? null, opts?.emit !== false);
-    if (this._built) this._render();
+    this._k = null;
+    this._U = null;
+    const changed = this._bN(target, opener ?? null, opts?.emit !== false);
+    if (this._g) this._f();
     if (opts?.focusDrawer && (changed || opener)) {
-      const host = this._mobileLayout
-        ? (this._sheet?.open ? this._sheet : null)
-        : (this._drawer?.open && this._drawerDocked ? this._drawer : null);
+      const host = this._c
+        ? (this._d?.open ? this._d : null)
+        : (this._q?.open && this._C ? this._q : null);
       host
         ?.querySelector<HTMLElement>(
           '[data-initial-focus], .fw-drawer-tab[aria-selected="true"], .fw-drawer-body button:not([disabled]), .imp-drawer-close, .imp-sheet-close',
@@ -2310,86 +4807,86 @@ export class ImpFlywheelView extends HTMLElement {
 
   /** Closes the active detail `<imp-drawer>` or `<imp-sheet>`, clears `focus=`, and restores opener focus. */
   closeDrawer(opts?: { readonly emit?: boolean; readonly restoreFocus?: boolean }): boolean {
-    return this._closeDrawer(opts?.emit !== false, opts?.restoreFocus !== false);
+    return this._cQ(opts?.emit !== false, opts?.restoreFocus !== false);
   }
 
-  private _closeDrawer(emit: boolean, restore: boolean, fromSheet = false): boolean {
-    const hadAux = this._mobileAuxSheet !== null;
-    const hadTarget = this._drawerTarget !== null;
-    if (!hadAux && !hadTarget && !this._drawer?.open && !this._sheet?.open) return false;
+  private _cQ(emit: boolean, restore: boolean, fromSheet = false): boolean {
+    const hadAux = this._k !== null;
+    const hadTarget = this._e !== null;
+    if (!hadAux && !hadTarget && !this._q?.open && !this._d?.open) return false;
     if (hadAux && !hadTarget) {
-      const auxOpener = this._mobileAuxOpener;
-      this._mobileAuxSheet = null;
-      this._mobileAuxOpener = null;
-      this._drawerRenderKey = '';
-      this._armedKey = null;
-      if (this._sheet?.open) this._withDrawerSync(() => this._sheet!.close('programmatic'));
-      if (this._built) this._render();
-      if (restore) this._ensureRestoredFocus(auxOpener, null);
+      const auxOpener = this._U;
+      this._k = null;
+      this._U = null;
+      this._z = '';
+      this._p = null;
+      if (this._d?.open) this._O(() => this._d!.close('programmatic'));
+      if (this._g) this._f();
+      if (restore) this._cX(auxOpener, null);
       return true;
     }
-    const prevTarget = this._drawerTarget;
-    const opener = this._drawerOpener;
-    const wasDocked = !fromSheet && !this._mobileLayout && this._drawerDocked;
-    const wasSheet = fromSheet || this._mobileLayout || Boolean(this._sheet?.open);
-    this._mobileAuxSheet = null;
-    this._mobileAuxOpener = null;
-    this._drawerTarget = null;
-    this._drawerOpener = null;
-    this._drawerRenderKey = '';
-    if (this._armedKey?.startsWith('drawer_')) this._armedKey = null;
-    this._dagPreview = null;
-    this._withDrawerSync(() => {
-      if (this._drawer?.open) this._drawer.close('programmatic', undefined, { restoreFocus: restore && !wasDocked });
-      if (this._sheet?.open) this._sheet.close('programmatic');
+    const prevTarget = this._e;
+    const opener = this._ar;
+    const wasDocked = !fromSheet && !this._c && this._C;
+    const wasSheet = fromSheet || this._c || Boolean(this._d?.open);
+    this._k = null;
+    this._U = null;
+    this._e = null;
+    this._ar = null;
+    this._z = '';
+    if (this._p?.startsWith('drawer_')) this._p = null;
+    this._X = null;
+    this._O(() => {
+      if (this._q?.open) this._q.close('programmatic', undefined, { restoreFocus: restore && !wasDocked });
+      if (this._d?.open) this._d.close('programmatic');
     });
-    if (this._built) this._render();
-    if (emit) this._cb.onDrawerChange?.(null);
+    if (this._g) this._f();
+    if (emit) this._a.onDrawerChange?.(null);
     if (restore) {
-      if (wasDocked) this._restoreOpenerFocus(opener, prevTarget);
-      else if (wasSheet) this._ensureRestoredFocus(opener, prevTarget);
+      if (wasDocked) this._cs(opener, prevTarget);
+      else if (wasSheet) this._cX(opener, prevTarget);
     }
     return true;
   }
 
-  private _openAuxSheet(kind: MobileAuxSheetKind, opener: HTMLElement): void {
-    if (this._mobileAuxSheet === kind && this._sheet?.open) {
+  private _ca(kind: MobileAuxSheetKind, opener: HTMLElement): void {
+    if (this._k === kind && this._d?.open) {
       this.closeDrawer({ emit: false, restoreFocus: true });
       return;
     }
-    const hadCanonical = this._drawerTarget !== null;
+    const hadCanonical = this._e !== null;
     if (hadCanonical) {
-      this._drawerTarget = null;
-      this._drawerOpener = null;
-      this._dagPreview = null;
-      this._cb.onDrawerChange?.(null);
+      this._e = null;
+      this._ar = null;
+      this._X = null;
+      this._a.onDrawerChange?.(null);
     }
-    this._armedKey = null;
-    this._mobileAuxSheet = kind;
-    this._mobileAuxOpener = opener;
-    this._drawerRenderKey = '';
-    if (this._built) this._render();
-    if (this._sheet?.open) {
+    this._p = null;
+    this._k = kind;
+    this._U = opener;
+    this._z = '';
+    if (this._g) this._f();
+    if (this._d?.open) {
       const initial =
         (kind === 'filters'
-          ? this._sheet.querySelector<HTMLElement>('.fw-drawer-body button[data-active="true"]:not([disabled])')
+          ? this._d.querySelector<HTMLElement>('.fw-drawer-body button[data-active="true"]:not([disabled])')
           : null) ??
-        this._sheet.querySelector<HTMLElement>('.fw-drawer-body button:not([disabled])') ??
-        this._sheet.querySelector<HTMLElement>('.imp-sheet-close') ??
+        this._d.querySelector<HTMLElement>('.fw-drawer-body button:not([disabled])') ??
+        this._d.querySelector<HTMLElement>('.imp-sheet-close') ??
         null;
       initial?.focus({ preventScroll: true });
     }
   }
 
-  private _ensureRestoredFocus(
+  private _cX(
     opener: HTMLElement | null,
     prevTarget: FlywheelDrawerTarget | null,
   ): void {
     const doc = this.ownerDocument;
     const active = doc.activeElement;
-    if (opener && opener.isConnected && !this._isHiddenInView(opener)) {
+    if (opener && opener.isConnected && !this._af(opener)) {
       if (active === opener || (active instanceof HTMLElement && opener.contains(active))) return;
-      this._restoreOpenerFocus(opener, prevTarget);
+      this._cs(opener, prevTarget);
       return;
     }
     if (
@@ -2397,66 +4894,66 @@ export class ImpFlywheelView extends HTMLElement {
       active !== doc.body &&
       active !== doc.documentElement &&
       active.isConnected &&
-      !this._isHiddenInView(active) &&
-      !this._sheet?.contains(active) &&
-      !this._drawer?.contains(active)
+      !this._af(active) &&
+      !this._d?.contains(active) &&
+      !this._q?.contains(active)
     ) {
       return;
     }
-    this._restoreOpenerFocus(opener, prevTarget);
+    this._cs(opener, prevTarget);
   }
 
-  private _setDrawerTargetInternal(
+  private _bN(
     rawNext: FlywheelDrawerTarget | null,
     opener: HTMLElement | null,
     emit: boolean,
   ): boolean {
     const next = rawNext;
-    const same = sameFlywheelDrawerTarget(this._drawerTarget, next);
-    if (opener && !this._drawer?.contains(opener) && !this._sheet?.contains(opener)) {
-      this._drawerOpener = opener;
-    } else if (next && !this._drawerOpener && this._built) {
-      this._drawerOpener = this._resolveOpenerForTarget(next);
+    const same = sameFlywheelDrawerTarget(this._e, next);
+    if (opener && !this._q?.contains(opener) && !this._d?.contains(opener)) {
+      this._ar = opener;
+    } else if (next && !this._ar && this._g) {
+      this._ar = this._cN(next);
     }
     if (same) return false;
-    this._drawerTarget = next;
-    this._drawerRenderKey = '';
-    this._armedKey = null;
-    this._dagPreview = null;
-    this._suiteTab = null;
-    this._suiteBaselineOpen = false;
-    this._suiteFindingsPage = 1;
-    this._suiteExpandedRunTs = null;
-    this._triageDraftPriority = null;
-    this._triageDraftExecutor = null;
-    this._triageDraftReason = 'wont_fix';
+    this._e = next;
+    this._z = '';
+    this._p = null;
+    this._X = null;
+    this._Z = null;
+    this._bk = false;
+    this._bV = 1;
+    this._ba = null;
+    this._bu = null;
+    this._au = null;
+    this._bx = 'wont_fix';
     if (emit) {
-      if (next?.kind === 'suite') this._cb.onSelectSuite?.(next.id);
-      this._cb.onDrawerChange?.(next);
+      if (next?.kind === 'suite') this._a.onSelectSuite?.(next.id);
+      this._a.onDrawerChange?.(next);
     }
     return true;
   }
 
-  private _resolveOpenerForTarget(target: FlywheelDrawerTarget | null): HTMLElement | null {
-    if (!target || !this._built) return null;
+  private _cN(target: FlywheelDrawerTarget | null): HTMLElement | null {
+    if (!target || !this._g) return null;
     switch (target.kind) {
       case 'suite': {
-        const row = this._healthRenderer.focusSuite(target.id);
+        const row = this._G.focusSuite(target.id);
         return row?.querySelector<HTMLElement>('.fw-suite-title, button') ?? row;
       }
       case 'kpi':
-        return this._revBtn;
+        return this._ae;
       case 'triage': {
-        for (const ref of this._attentionRefs.values()) {
+        for (const ref of this._r.values()) {
           if (ref.row.dataset['fwNav'] === `triage:${target.id}`) return ref.row;
         }
         return null;
       }
       case 'task': {
-        for (const ref of this._attentionRefs.values()) {
+        for (const ref of this._r.values()) {
           if (ref.row.dataset['fwNav'] === `task:${target.id}`) return ref.row;
         }
-        for (const ref of this._autoFixRefs.values()) {
+        for (const ref of this._D.values()) {
           if (ref.taskId === target.id) return ref.row;
         }
         return null;
@@ -2466,7 +4963,7 @@ export class ImpFlywheelView extends HTMLElement {
     }
   }
 
-  private _restoreOpenerFocus(
+  private _cs(
     opener: HTMLElement | null,
     prevTarget: FlywheelDrawerTarget | null,
   ): void {
@@ -2474,16 +4971,16 @@ export class ImpFlywheelView extends HTMLElement {
       Boolean(
         node &&
           node.isConnected &&
-          !this._isHiddenInView(node) &&
+          !this._af(node) &&
           !('disabled' in node && node.disabled === true),
       );
-    const headerOrder = this._mobileLayout
-      ? [this._filterBtn, this._refreshBtn]
-      : [this._refreshBtn, this._filterBtn];
+    const headerOrder = this._c
+      ? [this._R, this._ay]
+      : [this._ay, this._R];
     const candidate = [
       opener,
-      this._resolveOpenerForTarget(prevTarget),
-      this._collectNavigableRows()[0],
+      this._cN(prevTarget),
+      this._bK()[0],
       ...headerOrder,
     ].find(usable);
     if (!candidate) return;
@@ -2498,47 +4995,47 @@ export class ImpFlywheelView extends HTMLElement {
     candidate.focus({ preventScroll: true });
   }
 
-  private _isHiddenInView(node: HTMLElement): boolean {
+  private _af(node: HTMLElement): boolean {
     for (let cur: HTMLElement | null = node; cur && cur !== this; cur = cur.parentElement) {
       if (cur.hidden || cur.hasAttribute('hidden')) return true;
     }
     return false;
   }
 
-  private _collectNavigableRows(): HTMLElement[] {
-    if (!this._mainStack || this._mainStack.hidden) return [];
+  private _bK(): HTMLElement[] {
+    if (!this._H || this._H.hidden) return [];
     const out: HTMLElement[] = [];
-    for (const row of this._mainStack.querySelectorAll<HTMLElement>('[data-fw-nav]')) {
+    for (const row of this._H.querySelectorAll<HTMLElement>('[data-fw-nav]')) {
       if (!row.dataset['fwNav']) continue;
-      if (this._isHiddenInView(row)) continue;
+      if (this._af(row)) continue;
       out.push(row);
     }
     return out;
   }
 
-  private _syncNavSelection(rows?: readonly HTMLElement[]): void {
-    if (!this._mainStack) return;
-    const key = this._selectedNavKey;
-    const all = rows ?? this._mainStack.querySelectorAll<HTMLElement>('[data-fw-nav]');
+  private _bB(rows?: readonly HTMLElement[]): void {
+    if (!this._H) return;
+    const key = this._u;
+    const all = rows ?? this._H.querySelectorAll<HTMLElement>('[data-fw-nav]');
     let found = false;
     for (const row of all) {
-      const sel = key !== null && !found && row.dataset['fwNav'] === key && !this._isHiddenInView(row);
+      const sel = key !== null && !found && row.dataset['fwNav'] === key && !this._af(row);
       if (sel) found = true;
       setData(row, 'fwSelected', sel ? 'true' : null);
     }
-    if (key !== null && !found) this._selectedNavKey = null;
+    if (key !== null && !found) this._u = null;
   }
 
   /** Moves `j`/`k` row selection across visible Triaging, Auto-Fixing, and Project Health rows. */
   moveRowCursor(delta: 1 | -1): boolean {
-    if (!this._built) return false;
-    const rows = this._collectNavigableRows();
+    if (!this._g) return false;
+    const rows = this._bK();
     if (rows.length === 0) {
-      this._selectedNavKey = null;
+      this._u = null;
       return false;
     }
-    const curIdx = this._selectedNavKey
-      ? rows.findIndex((r) => r.dataset['fwNav'] === this._selectedNavKey)
+    const curIdx = this._u
+      ? rows.findIndex((r) => r.dataset['fwNav'] === this._u)
       : -1;
     const nextIdx =
       curIdx < 0
@@ -2547,8 +5044,8 @@ export class ImpFlywheelView extends HTMLElement {
           : rows.length - 1
         : Math.max(0, Math.min(rows.length - 1, curIdx + delta));
     const target = rows[nextIdx]!;
-    this._selectedNavKey = target.dataset['fwNav'] ?? null;
-    this._syncNavSelection(rows);
+    this._u = target.dataset['fwNav'] ?? null;
+    this._bB(rows);
     if (target.tabIndex < 0) target.tabIndex = -1;
     target.focus();
     return true;
@@ -2556,19 +5053,19 @@ export class ImpFlywheelView extends HTMLElement {
 
   /** Opens or updates the right `<imp-drawer>` for the active `j`/`k` row (`Enter`). */
   activateRowCursor(): boolean {
-    if (!this._built || !this._selectedNavKey) return false;
-    const rows = this._collectNavigableRows();
-    const row = rows.find((r) => r.dataset['fwNav'] === this._selectedNavKey) ?? null;
+    if (!this._g || !this._u) return false;
+    const rows = this._bK();
+    const row = rows.find((r) => r.dataset['fwNav'] === this._u) ?? null;
     if (!row) return false;
     const pipeFocus = row.dataset['fwPipeline'];
     if (pipeFocus) {
-      this._openPipeline(pipeFocus);
+      this._aw(pipeFocus);
       return true;
     }
     const target = parseFlywheelDrawerTarget(row.dataset['fwNav']);
     if (!target) return false;
     if (target.kind === 'task' && row.classList.contains('fw-autofix-row')) {
-      this._openTask(target.id, row);
+      this._ap(target.id, row);
       return true;
     }
     const focusEl =
@@ -2580,22 +5077,22 @@ export class ImpFlywheelView extends HTMLElement {
   /** `r` shortcut: re-runs focused suite when idle & online, else refreshes Flywheel snapshot. */
   runFocusedOrRefresh(): boolean {
     const focused =
-      (this._selectedNavKey ? parseFlywheelDrawerTarget(this._selectedNavKey) : null) ??
-      (this._drawerTarget?.kind === 'suite' ? this._drawerTarget : null);
+      (this._u ? parseFlywheelDrawerTarget(this._u) : null) ??
+      (this._e?.kind === 'suite' ? this._e : null);
     if (
       focused?.kind === 'suite' &&
-      this._cb.onRunHealth &&
-      !this._offline &&
-      this._healthRunningSuite === null
+      this._a.onRunHealth &&
+      !this._b &&
+      this._Y === null
     ) {
-      const suite = this._health?.suites.find((s) => s.suite_id === focused.id);
+      const suite = this._t?.suites.find((s) => s.suite_id === focused.id);
       if (suite && suite.configured !== false && suite.enabled !== false) {
-        this._cb.onRunHealth({ suiteId: suite.suite_id });
+        this._a.onRunHealth({ suiteId: suite.suite_id });
         return true;
       }
     }
-    if (this._cb.onRefresh) {
-      this._cb.onRefresh();
+    if (this._a.onRefresh) {
+      this._a.onRefresh();
       return true;
     }
     return false;
@@ -2603,15 +5100,15 @@ export class ImpFlywheelView extends HTMLElement {
 
   /** Fallback `/` search focus when no enclosing Workbench `PageSearchHost` is mounted. */
   focusInlineSearch(): boolean {
-    if (!this._built) return false;
-    const anchor = this._filterBtn;
+    if (!this._g) return false;
+    const anchor = this._R;
     if (!anchor) return false;
-    if (this._mobileLayout) {
-      if (this._mobileAuxSheet !== 'filters' || !this._sheet?.open) this._openAuxSheet('filters', anchor);
-    } else if (!this._pop?.open || this._popKind?.type !== 'filters') {
-      this._openPopover({ type: 'filters' }, anchor);
+    if (this._c) {
+      if (this._k !== 'filters' || !this._d?.open) this._ca('filters', anchor);
+    } else if (!this._l?.open || this._J?.type !== 'filters') {
+      this._cd({ type: 'filters' }, anchor);
     }
-    const host = this._mobileLayout ? this._drawerBody : this._popBody;
+    const host = this._c ? this._F : this._aH;
     const inp = host?.querySelector<HTMLInputElement>('input[data-fw-search="true"]');
     if (!inp) return false;
     inp.focus({ preventScroll: true });
@@ -2622,22 +5119,22 @@ export class ImpFlywheelView extends HTMLElement {
   /** Returns true when a double-tap confirmation is currently armed (disarmed first on `Escape`). */
   disarmPendingConfirm(): boolean {
     let disarmed = false;
-    if (this._armedKey !== null) {
-      this._armedKey = null;
+    if (this._p !== null) {
+      this._p = null;
       disarmed = true;
     }
-    if (this._healthRenderer.disarmActions()) disarmed = true;
-    if (disarmed && this._built) this._render();
+    if (this._G.disarmActions()) disarmed = true;
+    if (disarmed && this._g) this._f();
     return disarmed;
   }
 
   /** Ordered `Escape` ladder: armed double-tap -> popover -> drawer -> active filter -> row cursor. */
   stepEscape(opts?: { readonly overlayOnly?: boolean }): boolean {
-    if (!this._built) return false;
+    if (!this._g) return false;
     if (this.disarmPendingConfirm()) return true;
-    if (this._pop?.open) {
-      const anchor = this._pop.anchor instanceof HTMLElement ? this._pop.anchor : null;
-      this._hidePopover();
+    if (this._l?.open) {
+      const anchor = this._l.anchor instanceof HTMLElement ? this._l.anchor : null;
+      this._aC();
       anchor?.focus({ preventScroll: true });
       return true;
     }
@@ -2645,15 +5142,15 @@ export class ImpFlywheelView extends HTMLElement {
       return this.closeDrawer({ emit: true, restoreFocus: true });
     }
     if (opts?.overlayOnly) return false;
-    if (!hasPageSearchHost(this) && (this._searchActive.peek() || this._hasActiveFilter())) {
+    if (!hasPageSearchHost(this) && (this._bi.peek() || this._aO())) {
       const prev = this.ownerDocument.activeElement;
-      this._applySearchFilter('');
+      this._bh('');
       recoverFilterFocus(this.ownerDocument, prev, this);
       return true;
     }
-    if (this._selectedNavKey !== null) {
-      this._selectedNavKey = null;
-      this._syncNavSelection();
+    if (this._u !== null) {
+      this._u = null;
+      this._bB();
       return true;
     }
     return false;
@@ -2662,127 +5159,127 @@ export class ImpFlywheelView extends HTMLElement {
   /** Resolves a target element for URL `focus=` or `section=` (controller handles scrolling). */
   resolveFocusElement(raw: string): HTMLElement | null {
     const clean = raw.trim();
-    if (!clean || !this._built) return null;
-    if (clean === 'section:health') return this._healthCard!;
-    if (clean === 'section:sources') return this._sourcesCard!;
-    if (clean === 'section:auto-fixing') return this._autoFixCard!;
-    if (clean === 'section:attention') return this._band1!;
+    if (!clean || !this._g) return null;
+    if (clean === 'section:health') return this._at!;
+    if (clean === 'section:sources') return this._dd!;
+    if (clean === 'section:auto-fixing') return this._aR!;
+    if (clean === 'section:attention') return this._aj!;
     if (clean.startsWith('suite:')) {
-      return this._healthRenderer.focusSuite(clean.slice('suite:'.length));
+      return this._G.focusSuite(clean.slice('suite:'.length));
     }
     const att =
-      this._attentionRefs.get(clean) ??
-      this._attentionRefs.get(`task:${clean}`) ??
-      this._attentionRefs.get(`binding:${clean}`);
+      this._r.get(clean) ??
+      this._r.get(`task:${clean}`) ??
+      this._r.get(`binding:${clean}`);
     if (att) return att.row;
     const itemId = clean.startsWith('task:') ? clean.slice('task:'.length) : clean;
-    for (const ref of this._autoFixRefs.values()) {
+    for (const ref of this._D.values()) {
       if (ref.taskId === itemId) return ref.row;
     }
     return null;
   }
 
   closeFilters(): void {
-    this._armedKey = null;
-    this._hidePopover();
-    this._healthRenderer.closePopovers();
+    this._p = null;
+    this._aC();
+    this._G.closePopovers();
   }
 
   /** Drops all cached snapshot references and rendered row DOM on unmount, store change, or sign-out. */
   clearSnapshot(): void {
     this._data = null;
-    this._health = null;
-    this._healthUnavailable = false;
-    this._healthError = null;
-    this._healthLoadingVisible = false;
-    this._healthDetailLoading = false;
-    this._resolvedTriage = null;
-    this._resolvedTriageLoading = false;
-    this._taskDetail = null;
-    this._triageDetail = null;
-    this._dagPreview = null;
-    this._triageConflict = null;
+    this._t = null;
+    this._bA = false;
+    this._bn = null;
+    this._cn = false;
+    this._bw = false;
+    this._S = null;
+    this._bq = false;
+    this._bt = null;
+    this._A = null;
+    this._X = null;
+    this._aI = null;
 
-    this._error = null;
-    this._actionError = null;
-    this._actionErrorCode = null;
-    this._lastNotice = null;
-    this._dismissedNotice = null;
-    this._lastStatusKind = null;
-    this._dismissedStatusKind = null;
-    this._mobileAuxSheet = null;
-    this._mobileAuxOpener = null;
-    this._fromCache = false;
-    this._fetchedAtMs = null;
-    this._lastSyncedAtMs = null;
-    this._queuedTriage = [];
-    this._loading = true;
-    this._loadingVisible = false;
-    this._revalidating = false;
-    this._revalidatingVisible = false;
-    this._purgeRenderedRows();
-    if (this._built) this._render();
+    this._E = null;
+    this._as = null;
+    this._aT = null;
+    this._cm = null;
+    this._aA = null;
+    this._aK = null;
+    this._aV = null;
+    this._k = null;
+    this._U = null;
+    this._am = false;
+    this._cr = null;
+    this._bJ = null;
+    this._M = [];
+    this._ad = true;
+    this._ck = false;
+    this._N = false;
+    this._aN = false;
+    this._cu();
+    if (this._g) this._f();
   }
 
-  private _purgeRenderedRows(): void {
+  private _cu(): void {
     this.closeFilters();
-    this._attentionRefs.clear();
-    this._sourceRefs.clear();
-    this._executorRefs.clear();
-    this._autoFixRefs.clear();
-    this._healthRenderer.reset();
-    if (!this._built) return;
-    syncChildren(this._attentionList!, []);
-    syncChildren(this._sourcesList!, []);
-    syncChildren(this._executorsList!, []);
-    syncChildren(this._sourcesFilterBar!, []);
-    this._sourcesFilterBar!.hidden = true;
-    syncChildren(this._sourcesEmpty!, []);
-    this._sourcesEmpty!.hidden = true;
-    setText(this._sourcesSummary!, '');
-    syncChildren(this._autoFixList!, []);
-    this._band1!.hidden = true;
-    if (this._resolvedBtn) {
-      this._resolvedBtn.hidden = true;
-      setText(this._resolvedBtn, '');
+    this._r.clear();
+    this._ax.clear();
+    this._az.clear();
+    this._D.clear();
+    this._G.reset();
+    if (!this._g) return;
+    syncChildren(this._aP!, []);
+    syncChildren(this._ce!, []);
+    syncChildren(this._bF!, []);
+    syncChildren(this._ac!, []);
+    this._ac!.hidden = true;
+    syncChildren(this._ah!, []);
+    this._ah!.hidden = true;
+    setText(this._cg!, '');
+    syncChildren(this._aJ!, []);
+    this._aj!.hidden = true;
+    if (this._B) {
+      this._B.hidden = true;
+      setText(this._B, '');
     }
-    if (this._calmCard) this._calmCard.hidden = true;
-    if (this._outboxBanner) {
-      syncChildren(this._outboxBanner, []);
-      this._outboxBanner.hidden = true;
-      this._outboxBannerSig = '';
+    if (this._y) this._y.hidden = true;
+    if (this._aQ) {
+      syncChildren(this._aQ, []);
+      this._aQ.hidden = true;
+      this._aB = '';
     }
-    if (this._calmText) setText(this._calmText, '');
-    if (this._statusStrip) this._statusStrip.hidden = true;
-    if (this._statusStripText) setText(this._statusStripText, '');
-    this._autoFixCard!.hidden = true;
-    this._healthCard!.hidden = true;
-    if (this._popBody) syncChildren(this._popBody, []);
-    this._drawerRenderKey = '';
-    this._drawerStable?.reset();
-    if (this._drawerBody) syncChildren(this._drawerBody, []);
-    if (this._drawer && this._drawer.title !== '') this._drawer.title = '';
-    if (this._sheet && this._sheet.title !== '') this._sheet.title = '';
+    if (this._aL) setText(this._aL, '');
+    if (this._v) this._v.hidden = true;
+    if (this._al) setText(this._al, '');
+    this._aR!.hidden = true;
+    this._at!.hidden = true;
+    if (this._aH) syncChildren(this._aH, []);
+    this._z = '';
+    this._V?.reset();
+    if (this._F) syncChildren(this._F, []);
+    if (this._q && this._q.title !== '') this._q.title = '';
+    if (this._d && this._d.title !== '') this._d.title = '';
 
   }
 
-  private _armOrRun(key: string, ev: MouseEvent, run: () => void): void {
+  private _cv(key: string, ev: MouseEvent, run: () => void): void {
     if (!ev.isTrusted) return;
-    if (this._armedKey !== key) {
-      this._armedKey = key;
-      this._render();
+    if (this._p !== key) {
+      this._p = key;
+      this._f();
       return;
     }
-    this._armedKey = null;
+    this._p = null;
     run();
   }
 
-  private _build(): void {
+  private _by(): void {
     defineBadge();
     defineIcon();
     defineSkeleton();
     defineStateCard();
-    this._built = true;
+    this._g = true;
     const doc = this.ownerDocument;
 
     const scroll = el(doc, 'div', 'fw-scroll');
@@ -2801,7 +5298,7 @@ export class ImpFlywheelView extends HTMLElement {
     const revBtn = el(doc, 'button', 'fw-rev-pill');
     revBtn.dataset['kpiExplain'] = 'revision';
     revBtn.hidden = true;
-    revBtn.addEventListener('click', () => this._togglePopover({ type: 'kpi', id: 'revision' }, revBtn));
+    revBtn.addEventListener('click', () => this._bW({ type: 'kpi', id: 'revision' }, revBtn));
     const syncChip = el(doc, 'span', 'fw-sync-chip');
     syncChip.setAttribute('role', 'status');
     syncChip.setAttribute('aria-live', 'polite');
@@ -2812,29 +5309,29 @@ export class ImpFlywheelView extends HTMLElement {
     const searchClearChip = el(doc, 'button', 'fw-filter-pill');
     searchClearChip.dataset['action'] = 'clear-search-filter';
     searchClearChip.hidden = true;
-    const searchClearText = (this._searchClearText = el(doc, 'span', 'fw-filter-pill-text'));
+    const searchClearText = (this._cJ = el(doc, 'span', 'fw-filter-pill-text'));
     const searchClearX = el(doc, 'span', 'fw-filter-pill-x', '×');
     searchClearX.setAttribute('aria-hidden', 'true');
     searchClearChip.append(searchClearText, searchClearX);
     searchClearChip.addEventListener('click', () => {
-      this._searchText = '';
-      this._render();
+      this._j = '';
+      this._f();
     });
 
     const filterBtn = el(doc, 'button', 'fw-btn');
     filterBtn.dataset['action'] = 'filters';
     filterBtn.setAttribute('aria-haspopup', 'dialog');
-    const filterIcon = (this._filterIcon = iconEl(doc, 'filter', true));
-    const filterLabel = (this._filterLabel = el(doc, 'span', undefined, 'Filters'));
+    const filterIcon = (this._bU = iconEl(doc, 'filter', true));
+    const filterLabel = (this._bc = el(doc, 'span', undefined, 'Filters'));
     filterBtn.append(filterIcon, filterLabel);
-    filterBtn.addEventListener('click', () => this._togglePopover({ type: 'filters' }, filterBtn));
+    filterBtn.addEventListener('click', () => this._bW({ type: 'filters' }, filterBtn));
 
     const refreshBtn = el(doc, 'button', 'fw-icon-btn');
     refreshBtn.dataset['action'] = 'refresh';
     refreshBtn.setAttribute('aria-label', 'Refresh Flywheel');
     refreshBtn.title = 'Refresh Flywheel';
     refreshBtn.append(iconEl(doc, 'refresh-cw'));
-    refreshBtn.addEventListener('click', () => this._cb.onRefresh?.());
+    refreshBtn.addEventListener('click', () => this._a.onRefresh?.());
 
     b0End.append(searchClearChip, filterBtn, refreshBtn);
     band0.append(b0Start, b0End);
@@ -2847,161 +5344,161 @@ export class ImpFlywheelView extends HTMLElement {
     const statusStripText = el(doc, 'span', 'fw-status-strip-text');
     const statusStripRetry = el(doc, 'button', 'fw-btn', 'Retry');
     statusStripRetry.dataset['action'] = 'status-retry';
-    statusStripRetry.addEventListener('click', () => this._cb.onRefresh?.());
+    statusStripRetry.addEventListener('click', () => this._a.onRefresh?.());
     const statusStripDismiss = el(doc, 'button', 'fw-icon-btn fw-notice-dismiss');
     statusStripDismiss.dataset['action'] = 'dismiss-status';
     statusStripDismiss.setAttribute('aria-label', 'Dismiss status');
     statusStripDismiss.append(iconEl(doc, 'x'));
     statusStripDismiss.addEventListener('click', () => {
-      if (!this._lastStatusKind) return;
-      this._dismissedStatusKind = this._lastStatusKind;
-      this._render();
+      if (!this._aK) return;
+      this._aV = this._aK;
+      this._f();
     });
     statusStrip.append(statusStripText, statusStripRetry, statusStripDismiss);
 
-    const outboxBanner = (this._outboxBanner = el(doc, 'div', 'fw-outbox-banner'));
+    const outboxBanner = (this._aQ = el(doc, 'div', 'fw-outbox-banner'));
     outboxBanner.dataset['band'] = 'outbox';
     outboxBanner.setAttribute('role', 'region');
     outboxBanner.setAttribute('aria-label', 'Offline triage queue and conflicts');
     outboxBanner.hidden = true;
 
-    const noticeBar = (this._noticeBar = el(doc, 'div', 'fw-inline-notice fw-notice-banner'));
+    const noticeBar = (this._aq = el(doc, 'div', 'fw-inline-notice fw-notice-banner'));
     noticeBar.setAttribute('role', 'status');
     noticeBar.hidden = true;
-    const noticeText = (this._noticeText = el(doc, 'span', 'fw-notice-text'));
+    const noticeText = (this._cj = el(doc, 'span', 'fw-notice-text'));
     const noticeDismiss = el(doc, 'button', 'fw-icon-btn fw-notice-dismiss');
     noticeDismiss.dataset['action'] = 'dismiss-notice';
     noticeDismiss.setAttribute('aria-label', 'Dismiss notice');
     noticeDismiss.append(iconEl(doc, 'x'));
     noticeDismiss.addEventListener('click', () => {
-      const cur = this._actionError ?? (this._data ? this._error : null);
+      const cur = this._as ?? (this._data ? this._E : null);
       if (!cur) return;
-      this._dismissedNotice = cur;
-      this._render();
+      this._aA = cur;
+      this._f();
     });
     noticeBar.append(noticeText, noticeDismiss);
 
-    const stateWrap = (this._stateWrap = el(doc, 'div', 'fw-state-wrap'));
+    const stateWrap = (this._K = el(doc, 'div', 'fw-state-wrap'));
     stateWrap.hidden = true;
 
-    const mainStack = (this._mainStack = el(doc, 'div', 'fw-main'));
+    const mainStack = (this._H = el(doc, 'div', 'fw-main'));
 
     // Mobile calm summary card (`specs/flywheel.md` — shown on `< 768 px` when `K == 0`)
-    const calmCard = (this._calmCard = el(doc, 'section', 'fw-card fw-calm-card'));
+    const calmCard = (this._y = el(doc, 'section', 'fw-card fw-calm-card'));
     calmCard.dataset['band'] = 'calm-status';
     calmCard.setAttribute('aria-label', 'Flywheel status');
     calmCard.hidden = true;
-    const calmDot = (this._calmDot = el(doc, 'span', 'fw-verdict-dot'));
+    const calmDot = (this._cp = el(doc, 'span', 'fw-verdict-dot'));
     calmDot.dataset['tone'] = 'ok';
     calmDot.setAttribute('aria-hidden', 'true');
-    const calmText = (this._calmText = el(doc, 'span', 'fw-calm-text'));
+    const calmText = (this._aL = el(doc, 'span', 'fw-calm-text'));
     calmCard.append(calmDot, calmText);
 
     // Band 1 — Triaging queue (0 px / hidden when nothing needs human action)
-    const band1 = (this._band1 = el(doc, 'section', 'fw-card fw-band1'));
+    const band1 = (this._aj = el(doc, 'section', 'fw-card fw-band1'));
     band1.dataset['band'] = 'needs-you';
     band1.setAttribute('aria-label', 'Triaging');
     band1.hidden = true;
     const b1Head = el(doc, 'div', 'fw-band1-head');
-    const b1Title = (this._band1Title = el(doc, 'h2', 'fw-section-title', 'Triaging'));
+    const b1Title = (this._cy = el(doc, 'h2', 'fw-section-title', 'Triaging'));
     const b1Acts = el(doc, 'div', 'fw-row-actions');
-    const resolvedBtn = (this._resolvedBtn = el(doc, 'button', 'fw-link-btn'));
+    const resolvedBtn = (this._B = el(doc, 'button', 'fw-link-btn'));
     resolvedBtn.dataset['action'] = 'resolved-triage';
     resolvedBtn.setAttribute('aria-haspopup', 'dialog');
     resolvedBtn.hidden = true;
-    resolvedBtn.addEventListener('click', () => this._openResolvedTriage(resolvedBtn, true));
-    const unparkAllBtn = (this._unparkAllBtn = el(doc, 'button', 'fw-btn'));
+    resolvedBtn.addEventListener('click', () => this._cZ(resolvedBtn, true));
+    const unparkAllBtn = (this._L = el(doc, 'button', 'fw-btn'));
     unparkAllBtn.dataset['action'] = 'unpark-all';
     unparkAllBtn.hidden = true;
-    unparkAllBtn.addEventListener('click', (ev) => this._handleUnparkAll(ev));
+    unparkAllBtn.addEventListener('click', (ev) => this._ds(ev));
     b1Acts.append(resolvedBtn, unparkAllBtn);
     b1Head.append(b1Title, b1Acts);
-    const attentionList = (this._attentionList = el(doc, 'div', 'fw-attention-list'));
+    const attentionList = (this._aP = el(doc, 'div', 'fw-attention-list'));
     attentionList.setAttribute('role', 'list');
-    const attentionMore = (this._attentionMoreBtn = el(doc, 'button', 'fw-disclosure-btn fw-more-btn'));
+    const attentionMore = (this._bm = el(doc, 'button', 'fw-disclosure-btn fw-more-btn'));
     attentionMore.dataset['action'] = 'toggle-all-attention';
     attentionMore.hidden = true;
     attentionMore.addEventListener('click', () => {
-      this._showAllNeedsYou = !this._showAllNeedsYou;
-      this._render();
+      this._ao = !this._ao;
+      this._f();
     });
     band1.append(b1Head, attentionList, attentionMore);
 
     // Band 2 — Compact `Sources & Executors` disclosure ([[stack]] layer provenance & filter)
-    const sourcesCard = (this._sourcesCard = el(doc, 'section', 'fw-card fw-fold-card fw-sources-card'));
+    const sourcesCard = (this._dd = el(doc, 'section', 'fw-card fw-fold-card fw-sources-card'));
     sourcesCard.dataset['band'] = 'sources';
     sourcesCard.setAttribute('aria-label', 'Sources and Executors');
-    const sourcesToggle = (this._sourcesToggle = el(doc, 'button', 'fw-fold-toggle'));
+    const sourcesToggle = (this._bb = el(doc, 'button', 'fw-fold-toggle'));
     sourcesToggle.dataset['action'] = 'toggle-sources';
     sourcesToggle.setAttribute('aria-expanded', 'false');
     sourcesToggle.append(
-      (this._sourcesIcon = iconEl(doc, 'chevron-right')),
+      (this._cF = iconEl(doc, 'chevron-right')),
       el(doc, 'span', 'fw-fold-title', 'Sources & Executors'),
-      (this._sourcesSummary = el(doc, 'span', 'fw-fold-meta')),
+      (this._cg = el(doc, 'span', 'fw-fold-meta')),
     );
     sourcesToggle.addEventListener('click', () => {
-      this._sourcesOpen = !this._sourcesOpen;
-      this._section = this._sourcesOpen ? 'sources' : '';
-      this._cb.onSectionChange?.(this._section);
-      this._render();
+      this._s = !this._s;
+      this._bd = this._s ? 'sources' : '';
+      this._a.onSectionChange?.(this._bd);
+      this._f();
     });
-    const sourcesBody = (this._sourcesBody = el(doc, 'div', 'fw-fold-body fw-sources-body'));
+    const sourcesBody = (this._cG = el(doc, 'div', 'fw-fold-body fw-sources-body'));
     sourcesBody.hidden = true;
-    const sourcesFilterBar = (this._sourcesFilterBar = el(doc, 'div', 'fw-sources-filter-bar'));
+    const sourcesFilterBar = (this._ac = el(doc, 'div', 'fw-sources-filter-bar'));
     sourcesFilterBar.hidden = true;
-    this._sourcesFilterText = el(doc, 'span', 'fw-sources-filter-text');
-    const sourcesGroup = (this._sourcesGroup = el(doc, 'div', 'fw-stack-group'));
+    this._bI = el(doc, 'span', 'fw-sources-filter-text');
+    const sourcesGroup = (this._da = el(doc, 'div', 'fw-stack-group'));
     sourcesGroup.dataset['stackGroup'] = 'sources';
     sourcesGroup.append(el(doc, 'h3', 'fw-stack-heading', 'Sources'));
-    const sourcesList = (this._sourcesList = el(doc, 'div', 'fw-stack-list'));
+    const sourcesList = (this._ce = el(doc, 'div', 'fw-stack-list'));
     sourcesList.setAttribute('role', 'group');
     sourcesList.setAttribute('aria-label', 'Filter by intake source');
     sourcesGroup.append(sourcesList);
-    const executorsGroup = (this._executorsGroup = el(doc, 'div', 'fw-stack-group'));
+    const executorsGroup = (this._cW = el(doc, 'div', 'fw-stack-group'));
     executorsGroup.dataset['stackGroup'] = 'executors';
     executorsGroup.append(el(doc, 'h3', 'fw-stack-heading', 'Executors'));
-    const executorsList = (this._executorsList = el(doc, 'div', 'fw-stack-list'));
+    const executorsList = (this._bF = el(doc, 'div', 'fw-stack-list'));
     executorsList.setAttribute('role', 'group');
     executorsList.setAttribute('aria-label', 'Filter by executor');
     executorsGroup.append(executorsList);
-    const sourcesEmpty = (this._sourcesEmpty = el(doc, 'div', 'fw-empty-slot'));
+    const sourcesEmpty = (this._ah = el(doc, 'div', 'fw-empty-slot'));
     sourcesEmpty.hidden = true;
     sourcesBody.append(sourcesFilterBar, sourcesGroup, executorsGroup, sourcesEmpty);
     sourcesCard.append(sourcesToggle, sourcesBody);
 
     // Band 3 — `Auto-Fixing` strip (disjoint from Triaging; hidden when 0)
-    const autoFixCard = (this._autoFixCard = el(doc, 'section', 'fw-card fw-autofix-card'));
+    const autoFixCard = (this._aR = el(doc, 'section', 'fw-card fw-autofix-card'));
     autoFixCard.dataset['band'] = 'auto-fixing';
     autoFixCard.setAttribute('aria-label', 'Auto-Fixing');
     autoFixCard.hidden = true;
-    const afToggle = (this._autoFixToggle = el(doc, 'button', 'fw-disclosure-btn fw-autofix-head'));
+    const afToggle = (this._cl = el(doc, 'button', 'fw-disclosure-btn fw-autofix-head'));
     afToggle.dataset['action'] = 'toggle-autofix';
     afToggle.append(
-      (this._autoFixIcon = iconEl(doc, 'chevron-right')),
-      (this._autoFixLabel = el(doc, 'span', 'fw-disclosure-label', 'Auto-Fixing')),
+      (this._cY = iconEl(doc, 'chevron-right')),
+      (this._cV = el(doc, 'span', 'fw-disclosure-label', 'Auto-Fixing')),
     );
     afToggle.addEventListener('click', () => {
       const count = this._data?.auto_fixing?.length ?? 0;
-      const cur = this._autoFixOpen ?? (!this._mobileLayout && count <= 2);
-      this._autoFixOpen = !cur;
-      this._render();
+      const cur = this._av ?? (!this._c && count <= 2);
+      this._av = !cur;
+      this._f();
     });
-    autoFixCard.append(afToggle, (this._autoFixList = el(doc, 'div', 'fw-autofix-list')));
+    autoFixCard.append(afToggle, (this._aJ = el(doc, 'div', 'fw-autofix-list')));
 
     // Band 4 — Compact 1-Row-Per-Suite `Project Health` Scorecard
-    const healthCard = (this._healthCard = el(doc, 'section', 'fw-card'));
+    const healthCard = (this._at = el(doc, 'section', 'fw-card'));
     healthCard.setAttribute('aria-label', 'Project Health');
     healthCard.hidden = true;
 
     mainStack.append(calmCard, band1, sourcesCard, autoFixCard, healthCard);
 
-    const pop = (this._pop = doc.createElement('imp-popover') as ImpPopover);
+    const pop = (this._l = doc.createElement('imp-popover') as ImpPopover);
     pop.id = `fw-pop-${++popUid}`;
     pop.className = 'fw-popover';
     pop.setAttribute('trigger', 'manual');
     pop.setAttribute('placement', 'bottom-end');
-    pop.append((this._popBody = el(doc, 'div', 'fw-popover-body')));
-    pop.addEventListener('imp-close', () => this._hidePopover(false));
+    pop.append((this._aH = el(doc, 'div', 'fw-popover-body')));
+    pop.addEventListener('imp-close', () => this._aC(false));
 
     // Unified Right Detail Drawer (`specs/flywheel.md`: docked 420 px at >= 1200 px,
     // modal overlay at < 1200 px, single keyed surface switching in place across Flywheel focus kinds).
@@ -3010,13 +5507,13 @@ export class ImpFlywheelView extends HTMLElement {
     drawer.className = 'fw-detail-drawer';
     drawer.side = 'end';
     drawer.width = '420';
-    drawer.pin = this._drawerDocked ? 'docked' : 'none';
-    drawer.modal = !this._drawerDocked;
+    drawer.pin = this._C ? 'docked' : 'none';
+    drawer.modal = !this._C;
     drawer.hidden = true;
     const drawerBody = el(doc, 'div', 'fw-drawer-body');
     drawer.append(drawerBody);
     const onDetailEsc = (ev: KeyboardEvent): void => {
-      if (ev.key === 'Escape' && !ev.metaKey && !ev.ctrlKey && !ev.altKey && !ev.shiftKey && this._armedKey !== null) {
+      if (ev.key === 'Escape' && !ev.metaKey && !ev.ctrlKey && !ev.altKey && !ev.shiftKey && this._p !== null) {
         ev.preventDefault();
         ev.stopImmediatePropagation();
         this.disarmPendingConfirm();
@@ -3024,13 +5521,13 @@ export class ImpFlywheelView extends HTMLElement {
     };
     const onDetailClose = (fromSheet: boolean): void => {
       if (
-        this._drawerClosingSync ||
-        (this._drawerTarget === null && (!fromSheet || this._mobileAuxSheet === null))
+        this._bH ||
+        (this._e === null && (!fromSheet || this._k === null))
       ) {
         return;
       }
-      this._armedKey = null;
-      this._closeDrawer(true, true, fromSheet);
+      this._p = null;
+      this._cQ(true, true, fromSheet);
     };
     drawer.addEventListener('keydown', onDetailEsc, { capture: true });
     drawer.addEventListener('imp-close', () => onDetailClose(false));
@@ -3055,270 +5552,270 @@ export class ImpFlywheelView extends HTMLElement {
     // Keep the fixed mobile sheet outside `.fw-scroll` so scrolled snapshot transforms never clip it.
     this.replaceChildren(workspace, statusStrip, noticeBar, sheet);
 
-    this._verdictDot = dot;
-    this._verdictHeadline = headline;
-    this._revBtn = revBtn;
-    this._syncChip = syncChip;
-    this._filterBtn = filterBtn;
-    this._refreshBtn = refreshBtn;
-    this._statusStrip = statusStrip;
-    this._statusStripText = statusStripText;
-    this._statusStripRetry = statusStripRetry;
-    this._searchClearChip = searchClearChip;
-    this._workspace = workspace;
-    this._drawer = drawer;
-    this._sheet = sheet;
-    this._drawerBody = drawerBody;
-    this._drawerStable = createStableScrollBody({
+    this._bY = dot;
+    this._aF = headline;
+    this._ae = revBtn;
+    this._Q = syncChip;
+    this._R = filterBtn;
+    this._ay = refreshBtn;
+    this._v = statusStrip;
+    this._al = statusStripText;
+    this._ct = statusStripRetry;
+    this._aE = searchClearChip;
+    this._cq = workspace;
+    this._q = drawer;
+    this._d = sheet;
+    this._F = drawerBody;
+    this._V = createStableScrollBody({
       body: drawerBody,
-      getScroller: () => (this._mobileLayout ? this._drawerBody : this._drawer),
+      getScroller: () => (this._c ? this._F : this._q),
     });
   }
 
-  private _handleUnparkAll(ev: MouseEvent): void {
+  private _ds(ev: MouseEvent): void {
     if (!ev.isTrusted) return;
     const parked = this._data?.lane_health?.circuit_breaker?.parked_items ?? [];
     const ids = parked.map((p) => p.task_id).filter(Boolean).slice(0, 100);
-    if (ids.length === 0 || !this._cb.onControl || this._offline) return;
+    if (ids.length === 0 || !this._a.onControl || this._b) return;
     // `specs/flywheel.md`: `2..=3` -> `inline_double_tap`; `> 3` -> modal `<imp-confirm-gate>`.
     if (ids.length >= 2 && ids.length <= FLYWHEEL_UNPARK_ALL_CONFIRM_THRESHOLD) {
-      this._armOrRun('unpark_all', ev, () => {
-        this._cb.onControl?.({ action: 'unpark_all', task_ids: ids, confirmed: true });
+      this._cv('unpark_all', ev, () => {
+        this._a.onControl?.({ action: 'unpark_all', task_ids: ids, confirmed: true });
       });
       return;
     }
-    this._armedKey = null;
-    this._cb.onControl({ action: 'unpark_all', task_ids: ids, confirmed: true });
+    this._p = null;
+    this._a.onControl({ action: 'unpark_all', task_ids: ids, confirmed: true });
   }
 
-  private _togglePopover(
-    kind: NonNullable<ImpFlywheelView['_popKind']>,
+  private _bW(
+    kind: NonNullable<ImpFlywheelView['_J']>,
     anchor: HTMLElement,
   ): void {
-    if (this._mobileLayout) {
+    if (this._c) {
       if (kind.type === 'kpi') {
         const target: FlywheelDrawerTarget = { kind: 'kpi', id: kind.id };
-        if (this.sheetOpen && sameFlywheelDrawerTarget(this._drawerTarget, target)) {
+        if (this.sheetOpen && sameFlywheelDrawerTarget(this._e, target)) {
           this.closeDrawer({ emit: true, restoreFocus: true });
         } else {
           this.openDrawer(target, anchor, { focusDrawer: true });
         }
         return;
       }
-      this._openAuxSheet(kind.type, anchor);
+      this._ca(kind.type, anchor);
       return;
     }
-    const cur = this._popKind;
+    const cur = this._J;
     const same =
-      Boolean(this._pop?.open) &&
+      Boolean(this._l?.open) &&
       cur !== null &&
       cur.type === kind.type &&
       (!('id' in kind) || ('id' in cur && cur.id === kind.id));
     if (same) {
-      this._hidePopover();
+      this._aC();
       return;
     }
-    this._openPopover(kind, anchor);
+    this._cd(kind, anchor);
   }
 
-  private _hidePopover(hide = true): void {
-    this._popKind = null;
-    if (hide && this._pop?.open) this._pop.hide();
-    this._syncPopoverExpanded();
+  private _aC(hide = true): void {
+    this._J = null;
+    if (hide && this._l?.open) this._l.hide();
+    this._bj();
   }
 
-  private _openPopover(
-    kind: NonNullable<ImpFlywheelView['_popKind']>,
+  private _cd(
+    kind: NonNullable<ImpFlywheelView['_J']>,
     anchor: HTMLElement,
   ): void {
-    const pop = this._pop;
+    const pop = this._l;
     if (!pop) return;
-    this._healthRenderer.closePopovers();
-    this._popKind = kind;
-    this._renderPopover();
+    this._G.closePopovers();
+    this._J = kind;
+    this._cS();
     pop.anchor = anchor;
     pop.show();
-    this._syncPopoverExpanded();
+    this._bj();
   }
 
-  private _openResolvedTriage(anchor: HTMLElement | null, toggle: boolean): void {
-    if (this._resolvedTriage === null && this._cb.onOpenResolvedTriage) {
-      this._resolvedTriageLoading = true;
+  private _cZ(anchor: HTMLElement | null, toggle: boolean): void {
+    if (this._S === null && this._a.onOpenResolvedTriage) {
+      this._bq = true;
     }
-    this._cb.onOpenResolvedTriage?.();
+    this._a.onOpenResolvedTriage?.();
     const target =
-      (anchor && anchor.isConnected && !this._isHiddenInView(anchor) ? anchor : null) ??
-      (this._resolvedBtn && !this._isHiddenInView(this._resolvedBtn) ? this._resolvedBtn : null) ??
-      this._filterBtn!;
+      (anchor && anchor.isConnected && !this._af(anchor) ? anchor : null) ??
+      (this._B && !this._af(this._B) ? this._B : null) ??
+      this._R!;
     if (toggle) {
-      this._togglePopover({ type: 'resolved' }, target);
+      this._bW({ type: 'resolved' }, target);
       return;
     }
-    if (this._mobileLayout) {
-      if (this._mobileAuxSheet === 'resolved' && this._sheet?.open) this._renderAuxSheet();
-      else this._openAuxSheet('resolved', target);
+    if (this._c) {
+      if (this._k === 'resolved' && this._d?.open) this._ch();
+      else this._ca('resolved', target);
     } else {
-      this._openPopover({ type: 'resolved' }, target);
+      this._cd({ type: 'resolved' }, target);
     }
   }
 
-  private _syncPopoverExpanded(): void {
-    const popOpen = !this._mobileLayout && Boolean(this._pop?.open);
-    const sheetOpen = this._mobileLayout && Boolean(this._sheet?.open);
+  private _bj(): void {
+    const popOpen = !this._c && Boolean(this._l?.open);
+    const sheetOpen = this._c && Boolean(this._d?.open);
     const isAuxOpen = (kind: 'filters' | 'resolved'): boolean =>
-      this._mobileLayout ? sheetOpen && this._mobileAuxSheet === kind : popOpen && this._popKind?.type === kind;
-    this._filterBtn?.setAttribute('aria-expanded', String(isAuxOpen('filters')));
-    this._resolvedBtn?.setAttribute('aria-expanded', String(isAuxOpen('resolved')));
+      this._c ? sheetOpen && this._k === kind : popOpen && this._J?.type === kind;
+    this._R?.setAttribute('aria-expanded', String(isAuxOpen('filters')));
+    this._B?.setAttribute('aria-expanded', String(isAuxOpen('resolved')));
   }
 
-  private _render(): void {
+  private _f(): void {
     const doc = this.ownerDocument;
     const d = this._data;
-    const mobile = this._mobileLayout;
+    const mobile = this._c;
     setData(this, 'mobile', mobile ? 'true' : null);
 
-    const activeFilterCount = (this._executor !== 'all' ? 1 : 0) + (this._source !== 'all' ? 1 : 0);
+    const activeFilterCount = (this._i !== 'all' ? 1 : 0) + (this._h !== 'all' ? 1 : 0);
     const filterText = activeFilterCount > 0 ? `Filters (${activeFilterCount})` : 'Filters';
-    if (this._filterIcon) this._filterIcon.hidden = !mobile;
-    if (this._filterLabel) {
+    if (this._bU) this._bU.hidden = !mobile;
+    if (this._bc) {
       const shortText = mobile ? (activeFilterCount > 0 ? String(activeFilterCount) : '') : filterText;
-      this._filterLabel.hidden = shortText === '';
-      setText(this._filterLabel, shortText);
+      this._bc.hidden = shortText === '';
+      setText(this._bc, shortText);
     }
-    this._filterBtn!.setAttribute('aria-label', filterText);
-    this._filterBtn!.title = filterText;
-    setData(this._filterBtn!, 'active', activeFilterCount > 0 ? 'true' : null);
-    this._syncPopoverExpanded();
-    if (this._searchClearChip) {
-      this._searchClearChip.hidden = !this._searchText;
-      if (this._searchText) {
-        const clearLabel = `Clear search "${this._searchText}"`;
-        setText(this._searchClearText!, `"${this._searchText.slice(0, 24)}"`);
-        this._searchClearChip.setAttribute('aria-label', clearLabel);
-        this._searchClearChip.title = clearLabel;
+    this._R!.setAttribute('aria-label', filterText);
+    this._R!.title = filterText;
+    setData(this._R!, 'active', activeFilterCount > 0 ? 'true' : null);
+    this._bj();
+    if (this._aE) {
+      this._aE.hidden = !this._j;
+      if (this._j) {
+        const clearLabel = `Clear search "${this._j}"`;
+        setText(this._cJ!, `"${this._j.slice(0, 24)}"`);
+        this._aE.setAttribute('aria-label', clearLabel);
+        this._aE.title = clearLabel;
       }
     }
-    const refreshBusy = this._loading || (this._revalidating && this._revalidatingVisible);
-    this._refreshBtn!.disabled = this._loading || this._revalidating;
-    if (refreshBusy) this._refreshBtn!.setAttribute('aria-busy', 'true');
-    else this._refreshBtn!.removeAttribute('aria-busy');
+    const refreshBusy = this._ad || (this._N && this._aN);
+    this._ay!.disabled = this._ad || this._N;
+    if (refreshBusy) this._ay!.setAttribute('aria-busy', 'true');
+    else this._ay!.removeAttribute('aria-busy');
 
     const conn: FlywheelConnectionState =
-      this._connectionState === 'reconnecting'
+      this._bo === 'reconnecting'
         ? 'reconnecting'
-        : this._offline
+        : this._b
           ? 'offline'
-          : this._connectionState;
+          : this._bo;
     const isOffline = conn === 'offline';
     const isReconnecting = conn === 'reconnecting';
     setData(this, 'connection', conn);
-    setData(this, 'fromCache', this._fromCache ? 'true' : null);
+    setData(this, 'fromCache', this._am ? 'true' : null);
 
-    const notice = this._actionError ?? (d ? this._error : null);
-    if (notice !== this._lastNotice) {
-      this._lastNotice = notice;
-      this._dismissedNotice = null;
+    const notice = this._as ?? (d ? this._E : null);
+    if (notice !== this._cm) {
+      this._cm = notice;
+      this._aA = null;
     }
-    if (notice && notice !== this._dismissedNotice) {
-      this._noticeBar!.hidden = false;
-      this._noticeBar!.dataset['tone'] = 'warn';
-      setData(this._noticeBar!, 'errorCode', this._actionError ? this._actionErrorCode : null);
-      setText(this._noticeText!, notice);
+    if (notice && notice !== this._aA) {
+      this._aq!.hidden = false;
+      this._aq!.dataset['tone'] = 'warn';
+      setData(this._aq!, 'errorCode', this._as ? this._aT : null);
+      setText(this._cj!, notice);
     } else {
-      this._noticeBar!.hidden = true;
-      setData(this._noticeBar!, 'errorCode', null);
-      setText(this._noticeText!, '');
+      this._aq!.hidden = true;
+      setData(this._aq!, 'errorCode', null);
+      setText(this._cj!, '');
     }
 
     if (!d) {
       if (
-        this._attentionRefs.size > 0 ||
-        this._sourceRefs.size > 0 ||
-        this._executorRefs.size > 0 ||
-        this._autoFixRefs.size > 0 ||
-        !this._healthCard!.hidden ||
-        (this._calmCard && !this._calmCard.hidden) ||
-        (this._resolvedBtn && !this._resolvedBtn.hidden) ||
-        this._drawerRenderKey !== ''
+        this._r.size > 0 ||
+        this._ax.size > 0 ||
+        this._az.size > 0 ||
+        this._D.size > 0 ||
+        !this._at!.hidden ||
+        (this._y && !this._y.hidden) ||
+        (this._B && !this._B.hidden) ||
+        this._z !== ''
       ) {
-        this._purgeRenderedRows();
+        this._cu();
       }
-      this._syncDrawerChrome();
-      if (this._mobileLayout && this._mobileAuxSheet !== null) this._renderAuxSheet();
-      const isFiltered = this._hasActiveFilter();
+      this._cc();
+      if (this._c && this._k !== null) this._ch();
+      const isFiltered = this._aO();
       const loadState = resolveFlywheelLoadState({
         hasData: false,
-        loading: this._loading,
-        loadingVisible: this._loadingVisible,
-        hasError: Boolean(this._error),
+        loading: this._ad,
+        loadingVisible: this._ck,
+        hasError: Boolean(this._E),
         filtered: isFiltered,
       });
       setData(this, 'loadState', loadState);
       setData(this, 'verdict', null);
-      this._mainStack!.hidden = true;
-      this._revBtn!.hidden = true;
-      if (this._statusStrip) this._statusStrip.hidden = true;
-      this._renderOutboxBanner(doc, null);
-      this._verdictDot!.dataset['tone'] = isOffline || isReconnecting || this._error ? 'warn' : 'neutral';
-      setText(this._verdictHeadline!, 'Flywheel');
-      this._verdictHeadline!.title = '';
+      this._H!.hidden = true;
+      this._ae!.hidden = true;
+      if (this._v) this._v.hidden = true;
+      this._db(doc, null);
+      this._bY!.dataset['tone'] = isOffline || isReconnecting || this._E ? 'warn' : 'neutral';
+      setText(this._aF!, 'Flywheel');
+      this._aF!.title = '';
       setText(
-        this._syncChip!,
+        this._Q!,
         isOffline
           ? 'Offline'
           : isReconnecting
             ? 'Reconnecting…'
-            : this._error
+            : this._E
               ? 'Error'
               : loadState === 'skeleton'
                 ? 'Loading…'
                 : '',
       );
-      setData(this._revBtn!, 'live', null);
-      setData(this._revBtn!, 'sizer', null);
-      this._revBtn!.title = '';
-      this._syncChip!.title = '';
-      setData(this._syncChip!, 'tone', isOffline || isReconnecting || this._error ? 'warn' : 'neutral');
-      setData(this._syncChip!, 'connection', conn);
-      setData(this._syncChip!, 'live', 'false');
-      setData(this._syncChip!, 'quiet', null);
-      this._syncChip!.removeAttribute('aria-hidden');
-      this._stateWrap!.hidden = false;
-      setData(this._stateWrap!, 'state', loadState);
+      setData(this._ae!, 'live', null);
+      setData(this._ae!, 'sizer', null);
+      this._ae!.title = '';
+      this._Q!.title = '';
+      setData(this._Q!, 'tone', isOffline || isReconnecting || this._E ? 'warn' : 'neutral');
+      setData(this._Q!, 'connection', conn);
+      setData(this._Q!, 'live', 'false');
+      setData(this._Q!, 'quiet', null);
+      this._Q!.removeAttribute('aria-hidden');
+      this._K!.hidden = false;
+      setData(this._K!, 'state', loadState);
       if (loadState === 'quiet') {
-        syncChildren(this._stateWrap!, []);
+        syncChildren(this._K!, []);
       } else if (loadState === 'skeleton') {
-        syncChildren(this._stateWrap!, [this._ensureSkeletonStack(doc)]);
+        syncChildren(this._K!, [this._dh(doc)]);
       } else {
         defineStateCard();
-        const sc = this._ensureStateCard(doc);
-        const isOfflineEmpty = isOffline && !this._loading;
+        const sc = this._dn(doc);
+        const isOfflineEmpty = isOffline && !this._ad;
         let retryBtn = sc.querySelector<HTMLButtonElement>('button[data-action="state-retry"]');
         if (isOfflineEmpty || loadState === 'error') {
-          sc.setAttribute('kind', isOfflineEmpty || this._offline ? 'offline' : 'error');
+          sc.setAttribute('kind', isOfflineEmpty || this._b ? 'offline' : 'error');
           setData(sc, 'filtered', null);
           const cardTitle = isOfflineEmpty
             ? 'Offline — no cached snapshot'
-            : this._offline
+            : this._b
               ? 'Flywheel offline'
               : 'Flywheel unavailable';
           const cardDesc = isOfflineEmpty
-            ? (this._error ??
+            ? (this._E ??
               'No Flywheel snapshot is cached yet. Reconnect and retry to load triage, sources, and health state.')
-            : (this._error ?? 'Unable to read live Flywheel state.');
+            : (this._E ?? 'Unable to read live Flywheel state.');
           sc.title = cardTitle;
           sc.setAttribute('title', cardTitle);
           sc.setAttribute('description', cardDesc);
-          if (this._stateCardActions?.parentElement === sc) this._stateCardActions.remove();
+          if (this._an?.parentElement === sc) this._an.remove();
           if (!retryBtn) {
             retryBtn = el(doc, 'button', 'fw-btn fw-btn-primary', 'Retry');
             retryBtn.slot = 'actions';
             retryBtn.dataset['action'] = 'state-retry';
-            retryBtn.addEventListener('click', () => this._cb.onRefresh?.());
+            retryBtn.addEventListener('click', () => this._a.onRefresh?.());
             sc.append(retryBtn);
           }
           retryBtn.hidden = false;
-          retryBtn.disabled = this._loading || this._revalidating;
+          retryBtn.disabled = this._ad || this._N;
         } else {
           if (retryBtn) retryBtn.remove();
           const filtered = loadState === 'empty_filtered';
@@ -3332,24 +5829,24 @@ export class ImpFlywheelView extends HTMLElement {
               : 'No triage, source, or health snapshots are recorded yet.',
           );
           if (filtered) {
-            const acts = this._ensureClearFilterActions(doc, 'root');
+            const acts = this._bR(doc, 'root');
             if (acts.parentElement !== sc) sc.append(acts);
-          } else if (this._stateCardActions?.parentElement === sc) {
-            this._stateCardActions.remove();
+          } else if (this._an?.parentElement === sc) {
+            this._an.remove();
           }
         }
-        syncChildren(this._stateWrap!, [sc]);
+        syncChildren(this._K!, [sc]);
       }
-      this._emitDetailBreadcrumb(null);
-      this._syncSearchState();
+      this._cO(null);
+      this._bp();
       return;
     }
 
     setData(this, 'loadState', 'content');
-    setData(this._stateWrap!, 'state', null);
-    syncChildren(this._stateWrap!, []);
-    this._stateWrap!.hidden = true;
-    this._mainStack!.hidden = false;
+    setData(this._K!, 'state', null);
+    syncChildren(this._K!, []);
+    this._K!.hidden = true;
+    this._H!.hidden = false;
 
     const verdict = resolveFlywheelVerdict(d);
     const vTone =
@@ -3358,20 +5855,20 @@ export class ImpFlywheelView extends HTMLElement {
         : verdict.state === 'swarm_working'
           ? 'accent'
           : 'ok';
-    const notLive = isOffline || isReconnecting || this._fromCache;
-    this._verdictDot!.dataset['tone'] = notLive && vTone === 'ok' ? 'neutral' : vTone;
-    if (this._calmDot) this._calmDot.dataset['tone'] = notLive ? 'neutral' : 'ok';
+    const notLive = isOffline || isReconnecting || this._am;
+    this._bY!.dataset['tone'] = notLive && vTone === 'ok' ? 'neutral' : vTone;
+    if (this._cp) this._cp.dataset['tone'] = notLive ? 'neutral' : 'ok';
     setData(this, 'verdict', verdict.state);
     setText(
-      this._verdictHeadline!,
+      this._aF!,
       mobile ? formatMobileVerdictLabel(verdict) : verdict.headline,
     );
-    this._verdictHeadline!.title = verdict.headline;
+    this._aF!.title = verdict.headline;
 
     const liveRev = verdict.live_promoted_rev ?? null;
     const hasLiveRev = Boolean(liveRev && liveRev > 0);
-    const revBtn = this._revBtn!;
-    const syncChip = this._syncChip!;
+    const revBtn = this._ae!;
+    const syncChip = this._Q!;
     const revLabel = hasLiveRev ? `${isOffline ? 'Cached' : 'Live'} revision @${liveRev}` : '';
     revBtn.hidden = !hasLiveRev;
     if (hasLiveRev) {
@@ -3381,7 +5878,7 @@ export class ImpFlywheelView extends HTMLElement {
     }
 
     const staleAfter = d.stale_after_ms ?? DEFAULT_STALE_AFTER_MS;
-    const snapRefMs = this._fetchedAtMs ?? this._lastSyncedAtMs;
+    const snapRefMs = this._cr ?? this._bJ;
     const snapAge = snapRefMs !== null ? Math.max(0, Date.now() - snapRefMs) : 0;
     const ageLabel = snapRefMs !== null ? formatCacheAge(snapAge) : null;
     const isStale = !isOffline && snapRefMs !== null && snapAge > staleAfter;
@@ -3395,7 +5892,7 @@ export class ImpFlywheelView extends HTMLElement {
     const cachedAge = ageLabel ? ` · cached ${ageLabel}` : '';
     const reconnLabel = ageLabel ? `Reconnecting${cachedAge}` : 'Reconnecting…';
     const staleLabel = `Stale${cachedAge}`;
-    const showReval = this._revalidating && this._revalidatingVisible;
+    const showReval = this._N && this._aN;
     const syncText = isOffline
       ? `Offline${cachedAge}`
       : isReconnecting
@@ -3406,7 +5903,7 @@ export class ImpFlywheelView extends HTMLElement {
             ? 'Syncing…'
             : isStale
               ? staleLabel
-              : this._fromCache
+              : this._am
                 ? (ageLabel ? `Cached · ${ageLabel}` : 'Cached')
                 : 'Live';
     const isLiveChip = syncText === 'Live';
@@ -3415,7 +5912,7 @@ export class ImpFlywheelView extends HTMLElement {
     setData(syncChip, 'connection', conn);
     setData(syncChip, 'live', isLiveChip ? 'true' : 'false');
     const quietSync = isLiveChip && hasLiveRev;
-    const syncTip = this._revalidating && isLiveChip ? 'Syncing…' : syncText;
+    const syncTip = this._N && isLiveChip ? 'Syncing…' : syncText;
     setData(syncChip, 'quiet', quietSync ? 'true' : null);
     syncChip.title = quietSync ? '' : syncTip;
     if (quietSync) syncChip.setAttribute('aria-hidden', 'true');
@@ -3427,73 +5924,73 @@ export class ImpFlywheelView extends HTMLElement {
         ? null
         : statusKind
           ? 'warn'
-          : this._fromCache
+          : this._am
             ? 'cached'
-            : isLiveChip && !this._revalidating
+            : isLiveChip && !this._N
               ? 'ok'
               : 'syncing',
     );
     revBtn.title = hasLiveRev ? `${revLabel} · ${syncTip}` : '';
 
-    if (statusKind !== this._lastStatusKind) {
-      this._lastStatusKind = statusKind;
-      this._dismissedStatusKind = null;
+    if (statusKind !== this._aK) {
+      this._aK = statusKind;
+      this._aV = null;
     }
-    if (this._statusStrip && this._statusStripText && this._statusStripRetry) {
-      if (statusKind !== null && statusKind !== this._dismissedStatusKind) {
-        this._statusStrip.hidden = false;
-        this._statusStrip.dataset['tone'] = 'warn';
-        this._statusStrip.dataset['state'] = statusKind;
-        this._statusStrip.dataset['stale'] = isStale ? 'true' : 'false';
+    if (this._v && this._al && this._ct) {
+      if (statusKind !== null && statusKind !== this._aV) {
+        this._v.hidden = false;
+        this._v.dataset['tone'] = 'warn';
+        this._v.dataset['state'] = statusKind;
+        this._v.dataset['stale'] = isStale ? 'true' : 'false';
         const stripLabel = isOffline
           ? (ageLabel ? `Offline${cachedAge}` : 'Offline · live actions need connection')
           : isReconnecting
             ? reconnLabel
             : staleLabel;
-        setText(this._statusStripText, stripLabel);
-        this._statusStripText.title = stripLabel;
-        this._statusStripRetry.disabled = this._loading || this._revalidating;
+        setText(this._al, stripLabel);
+        this._al.title = stripLabel;
+        this._ct.disabled = this._ad || this._N;
       } else {
-        this._statusStrip.hidden = true;
-        setData(this._statusStrip, 'state', null);
-        setData(this._statusStrip, 'stale', null);
+        this._v.hidden = true;
+        setData(this._v, 'state', null);
+        setData(this._v, 'stale', null);
       }
     }
 
     const stack = projectFlywheelStackModel(d);
-    this._renderOutboxBanner(doc, d);
-    this._renderBand1(doc, d, verdict, stack);
-    this._renderSourcesBand(doc, stack);
-    this._renderAutoFixing(doc, d, stack);
-    this._healthRenderer.render({
-      card: this._healthCard!,
+    this._db(doc, d);
+    this._dq(doc, d, verdict, stack);
+    this._dl(doc, stack);
+    this._du(doc, d, stack);
+    this._G.render({
+      card: this._at!,
       doc,
-      nowMs: this._health?.now_ms ?? d.now_ms,
-      data: this._health,
+      nowMs: this._t?.now_ms ?? d.now_ms,
+      data: this._t,
       dashboardHealthTriage: d.health_triage_counts
         ? normalizeTriageCounts(d.health_triage_counts)
         : null,
-      unavailable: this._healthUnavailable,
-      error: this._healthError,
-      offline: this._offline,
-      runningSuite: this._healthRunningSuite,
-      busyKey: this._busyKey,
-      detailLoading: this._healthDetailLoading,
-      loadingVisible: this._healthLoadingVisible,
+      unavailable: this._bA,
+      error: this._bn,
+      offline: this._b,
+      runningSuite: this._Y,
+      busyKey: this._o,
+      detailLoading: this._bw,
+      loadingVisible: this._cn,
       expectedSuiteCount: verdict.active_suites_count ?? null,
       fallbackPromotedRev: liveRev,
-      activeSuiteId: this._drawerTarget?.kind === 'suite' ? this._drawerTarget.id : null,
+      activeSuiteId: this._e?.kind === 'suite' ? this._e.id : null,
       mobileLayout: mobile,
-      onRunHealth: this._cb.onRunHealth ?? null,
-      onLoadFullHealth: this._cb.onLoadFullHealth ?? null,
-      onTriageFinding: this._cb.onTriageFinding ?? null,
-      onArchiveSuite: this._cb.onControl
-        ? (suiteId) => this._cb.onControl?.({ action: 'archive_retired_suite', suite_id: suiteId })
+      onRunHealth: this._a.onRunHealth ?? null,
+      onLoadFullHealth: this._a.onLoadFullHealth ?? null,
+      onTriageFinding: this._a.onTriageFinding ?? null,
+      onArchiveSuite: this._a.onControl
+        ? (suiteId) => this._a.onControl?.({ action: 'archive_retired_suite', suite_id: suiteId })
         : null,
-      onSyncDag: this._cb.onPreviewDagSync ?? null,
+      onSyncDag: this._a.onPreviewDagSync ?? null,
       onSelectSuite: (suiteId, opener) => {
         const target: FlywheelDrawerTarget = { kind: 'suite', id: suiteId };
-        if (this.drawerOpen && sameFlywheelDrawerTarget(this._drawerTarget, target)) {
+        if (this.drawerOpen && sameFlywheelDrawerTarget(this._e, target)) {
           this.closeDrawer({ emit: true, restoreFocus: true });
         } else {
           this.openDrawer(target, opener ?? null, { focusDrawer: true });
@@ -3503,19 +6000,19 @@ export class ImpFlywheelView extends HTMLElement {
         this.openDrawer({ kind: 'triage', id: bindingId }, opener ?? null, { focusDrawer: true }),
       onSelectTask: (taskId, opener) =>
         this.openDrawer({ kind: 'task', id: taskId }, opener ?? null, { focusDrawer: true }),
-      onNavigate: this._cb.onNavigate ?? null,
+      onNavigate: this._a.onNavigate ?? null,
     });
-    this._renderDrawer(doc, d);
-    this._syncNavSelection();
+    this._aG(doc, d);
+    this._bB();
 
-    if (this._pop?.open && this._popKind) this._renderPopover();
-    this._emitDetailBreadcrumb(d);
-    this._syncSearchState();
+    if (this._l?.open && this._J) this._cS();
+    this._cO(d);
+    this._bp();
   }
 
-  private _emitDetailBreadcrumb(d: FlywheelDashboardData | null): void {
-    const target = d ? this._drawerTarget : null;
-    const sec = d ? this._section : '';
+  private _cO(d: FlywheelDashboardData | null): void {
+    const target = d ? this._e : null;
+    const sec = d ? this._bd : '';
     let keys: string[] = [];
     let segments: Array<{ readonly label: string; readonly title?: string; readonly patch?: Record<string, string> }> = [];
     if (target) {
@@ -3524,14 +6021,14 @@ export class ImpFlywheelView extends HTMLElement {
       let label = target.id;
       let title: string | undefined;
       if (target.kind === 'suite') {
-        const suite = this._health?.suites.find((s) => s.suite_id === target.id);
+        const suite = this._t?.suites.find((s) => s.suite_id === target.id);
         label = suite ? describeHealthSuite(suite).title : target.id;
       } else if (target.kind === 'task') {
         label = formatCompactTaskId(target.id);
         if (label !== target.id) title = target.id;
       } else if (target.kind === 'triage') {
         const att = (d?.attention_items ?? []).find((a) => a.binding_id === target.id);
-        const td = this._triageDetail?.bindingId === target.id ? this._triageDetail : null;
+        const td = this._A?.bindingId === target.id ? this._A : null;
         label = td?.title || att?.title || 'Triage Finding';
       } else if (target.kind === 'kpi') {
         label = KPI_CRUMB_LABELS[target.id];
@@ -3544,8 +6041,8 @@ export class ImpFlywheelView extends HTMLElement {
     }
     const model = !target && sec ? '' : undefined;
     const sig = `${keys.join('\0')}\x01${model ?? '*'}\x01${segments.map((s) => `${s.label}\x02${s.title ?? ''}`).join('\0')}`;
-    if (sig === this._lastCrumbSig) return;
-    this._lastCrumbSig = sig;
+    if (sig === this._bQ) return;
+    this._bQ = sig;
     this.dispatchEvent(
       new CustomEvent('imp-workbench-detail', {
         bubbles: true,
@@ -3556,27 +6053,27 @@ export class ImpFlywheelView extends HTMLElement {
     );
   }
 
-  private _ensureStateCard(doc: Document): HTMLElement {
-    if (!this._stateCard) this._stateCard = doc.createElement('imp-state-card');
-    return this._stateCard;
+  private _dn(doc: Document): HTMLElement {
+    if (!this._bP) this._bP = doc.createElement('imp-state-card');
+    return this._bP;
   }
 
-  private _ensureClearFilterActions(doc: Document, slot: 'root' | 'sources'): HTMLElement {
-    const existing = slot === 'root' ? this._stateCardActions : this._sourcesEmptyActions;
+  private _bR(doc: Document, slot: 'root' | 'sources'): HTMLElement {
+    const existing = slot === 'root' ? this._an : this._bv;
     if (existing) return existing;
     const acts = el(doc, 'div');
     acts.dataset['slot'] = 'actions';
     const btn = el(doc, 'button', 'fw-btn', 'Clear filter');
     btn.dataset['action'] = 'clear-filter';
-    btn.addEventListener('click', () => this._clearActiveFilters());
+    btn.addEventListener('click', () => this._dj());
     acts.append(btn);
-    if (slot === 'root') this._stateCardActions = acts;
-    else this._sourcesEmptyActions = acts;
+    if (slot === 'root') this._an = acts;
+    else this._bv = acts;
     return acts;
   }
 
-  private _ensureSkeletonStack(doc: Document): HTMLElement {
-    if (this._skeletonStack) return this._skeletonStack;
+  private _dh(doc: Document): HTMLElement {
+    if (this._bZ) return this._bZ;
     const mkSkel = (cls: string): HTMLElement => {
       const sk = doc.createElement('imp-skeleton');
       sk.className = `fw-skel ${cls}`;
@@ -3603,18 +6100,18 @@ export class ImpFlywheelView extends HTMLElement {
     hc.append(hh, hb);
 
     stack.append(sf, hc);
-    this._skeletonStack = stack;
+    this._bZ = stack;
     return stack;
   }
 
-  private _renderBand1(
+  private _dq(
     doc: Document,
     d: FlywheelDashboardData,
     verdict: FlywheelVerdict,
     stack: FlywheelStackModel,
   ): void {
     const allItems = d.attention_items ?? [];
-    const needle = this._searchText.toLowerCase();
+    const needle = this._j.toLowerCase();
     const items = needle
       ? allItems.filter((it) =>
           `${it.subject} ${it.title} ${it.detail} ${it.kind} ${it.source_id ?? ''} ${it.executor_id ?? ''}`
@@ -3626,50 +6123,50 @@ export class ImpFlywheelView extends HTMLElement {
       d.triage_counts ?? d.summary.triage_counts,
       d.summary.pending_triage_count,
     );
-    const resolvedLabel = this._cb.onOpenResolvedTriage ? formatResolvedTriageLabel(triage) : '';
-    const resolvedBtn = this._resolvedBtn!;
+    const resolvedLabel = this._a.onOpenResolvedTriage ? formatResolvedTriageLabel(triage) : '';
+    const resolvedBtn = this._B!;
     resolvedBtn.hidden = resolvedLabel === '';
     setText(resolvedBtn, resolvedLabel);
     const total = Math.max(allItems.length, intCount(d.attention_items_total));
 
-    const mobile = this._mobileLayout;
+    const mobile = this._c;
     if (allItems.length === 0 && verdict.needs_you_count === 0) {
-      this._band1!.hidden = true;
-      syncChildren(this._attentionList!, []);
-      this._attentionRefs.clear();
-      if (this._calmCard && this._calmText) {
-        this._calmCard.hidden = !mobile;
-        if (mobile) setText(this._calmText, formatMobileCalmSummary(d));
+      this._aj!.hidden = true;
+      syncChildren(this._aP!, []);
+      this._r.clear();
+      if (this._y && this._aL) {
+        this._y.hidden = !mobile;
+        if (mobile) setText(this._aL, formatMobileCalmSummary(d));
       }
-      if (mobile && this._calmCard) {
-        if (resolvedBtn.parentElement !== this._calmCard) this._calmCard.append(resolvedBtn);
-      } else if (resolvedBtn.parentElement !== this._mainStack) {
-        this._mainStack!.insertBefore(resolvedBtn, this._band1!);
+      if (mobile && this._y) {
+        if (resolvedBtn.parentElement !== this._y) this._y.append(resolvedBtn);
+      } else if (resolvedBtn.parentElement !== this._H) {
+        this._H!.insertBefore(resolvedBtn, this._aj!);
       }
       return;
     }
 
-    if (this._calmCard) this._calmCard.hidden = true;
-    this._band1!.hidden = false;
+    if (this._y) this._y.hidden = true;
+    this._aj!.hidden = false;
     const headlineTotal = Math.max(verdict.needs_you_count, total);
     setText(
-      this._band1Title!,
+      this._cy!,
       needle ? `Triaging (${items.length} of ${headlineTotal})` : `Triaging (${headlineTotal})`,
     );
-    const b1Acts = this._unparkAllBtn!.parentElement!;
-    if (resolvedBtn.parentElement !== b1Acts) b1Acts.insertBefore(resolvedBtn, this._unparkAllBtn!);
+    const b1Acts = this._L!.parentElement!;
+    if (resolvedBtn.parentElement !== b1Acts) b1Acts.insertBefore(resolvedBtn, this._L!);
 
     const parked = d.lane_health?.circuit_breaker?.parked_items ?? [];
     const batchCount = Math.min(parked.length, 100);
-    if (batchCount >= 2 && this._cb.onControl) {
-      const busy = this._busyKey === 'control:unpark_all';
-      this._unparkAllBtn!.hidden = false;
-      this._unparkAllBtn!.disabled = this._offline || busy;
-      setOfflineHint(this._unparkAllBtn!, this._offline, false, '');
-      const armed = this._armedKey === 'unpark_all';
-      setData(this._unparkAllBtn!, 'armed', armed ? 'true' : null);
+    if (batchCount >= 2 && this._a.onControl) {
+      const busy = this._o === 'control:unpark_all';
+      this._L!.hidden = false;
+      this._L!.disabled = this._b || busy;
+      setOfflineHint(this._L!, this._b, false, '');
+      const armed = this._p === 'unpark_all';
+      setData(this._L!, 'armed', armed ? 'true' : null);
       setText(
-        this._unparkAllBtn!,
+        this._L!,
         busy
           ? 'Unparking…'
           : armed
@@ -3677,16 +6174,16 @@ export class ImpFlywheelView extends HTMLElement {
             : `Unpark All (${batchCount})`,
       );
     } else {
-      this._unparkAllBtn!.hidden = true;
+      this._L!.hidden = true;
     }
 
     const cap = mobile ? FLYWHEEL_MOBILE_NEEDS_YOU_CAP : FLYWHEEL_NEEDS_YOU_CAP;
-    const shown = this._showAllNeedsYou ? items : items.slice(0, cap);
+    const shown = this._ao ? items : items.slice(0, cap);
     const nodes: HTMLElement[] = [];
     const seen = new Set<string>();
     for (const it of shown) {
       seen.add(it.subject);
-      let ref = this._attentionRefs.get(it.subject);
+      let ref = this._r.get(it.subject);
       if (!ref) {
         const row = el(doc, 'div', 'fw-attention-row');
         row.setAttribute('role', 'listitem');
@@ -3710,18 +6207,18 @@ export class ImpFlywheelView extends HTMLElement {
         surface.append(main, meta, actions, conflictBar);
         row.append(reveal, surface);
         row.addEventListener('pointerdown', () => {
-          this._suppressAttentionClickUntilMs = 0;
+          this._br = 0;
         });
         row.addEventListener('click', (ev) => {
-          if (Date.now() < this._suppressAttentionClickUntilMs) {
-            this._suppressAttentionClickUntilMs = 0;
+          if (Date.now() < this._br) {
+            this._br = 0;
             return;
           }
           const t = ev.target instanceof Element ? ev.target : null;
           if (t?.closest('button, a, input, select')) return;
           const pipeFocus = row.dataset['fwPipeline'];
           if (pipeFocus) {
-            this._openPipeline(pipeFocus);
+            this._aw(pipeFocus);
             return;
           }
           const nav = parseFlywheelDrawerTarget(row.dataset['fwNav']);
@@ -3740,12 +6237,12 @@ export class ImpFlywheelView extends HTMLElement {
           conflictBar,
           actionSig: '',
         };
-        this._attentionRefs.set(it.subject, ref);
+        this._r.set(it.subject, ref);
       }
       const attTarget = attentionDrawerTarget(it);
       const attPipe = attTarget ? null : attentionPipelineFocus(it);
       const attKey = serializeFlywheelDrawerTarget(attTarget) || (attPipe ?? '');
-      const queuedForRow = it.binding_id ? this._findQueuedTriage(it.binding_id) : null;
+      const queuedForRow = it.binding_id ? this._bs(it.binding_id) : null;
       const rowPending =
         queuedForRow !== null &&
         (queuedForRow.status === 'queued' || queuedForRow.status === 'inflight');
@@ -3754,9 +6251,9 @@ export class ImpFlywheelView extends HTMLElement {
         it.primary_action === 'accept_triage' &&
         Boolean(it.binding_id) &&
         !rowPending &&
-        (!this._offline || this._canQueueOfflineTriage) &&
-        Boolean(this._cb.onTriage) &&
-        this._busyKey !== `triage:${it.binding_id}`
+        (!this._b || this._I) &&
+        Boolean(this._a.onTriage) &&
+        this._o !== `triage:${it.binding_id}`
           ? it.binding_id!
           : null;
       setData(ref.row, 'fwNav', attKey || null);
@@ -3766,7 +6263,7 @@ export class ImpFlywheelView extends HTMLElement {
       setData(
         ref.row,
         'drawerOpen',
-        attTarget && sameFlywheelDrawerTarget(this._drawerTarget, attTarget) ? 'true' : null,
+        attTarget && sameFlywheelDrawerTarget(this._e, attTarget) ? 'true' : null,
       );
       ref.row.dataset['severity'] = it.severity;
       ref.row.dataset['kind'] = it.kind;
@@ -3820,35 +6317,35 @@ export class ImpFlywheelView extends HTMLElement {
         setText(ref.meta, metaParts.join(' · '));
       }
 
-      this._syncAttentionActions(doc, d, ref, it);
-      this._syncAttentionConflict(doc, ref, it);
+      this._dw(doc, d, ref, it);
+      this._di(doc, ref, it);
       nodes.push(ref.row);
     }
-    for (const k of [...this._attentionRefs.keys()]) {
-      if (!seen.has(k)) this._attentionRefs.delete(k);
+    for (const k of [...this._r.keys()]) {
+      if (!seen.has(k)) this._r.delete(k);
     }
     if (nodes.length === 0 && needle) {
-      nodes.push(el(doc, 'div', 'fw-empty-line', `No triage items match "${this._searchText}".`));
+      nodes.push(el(doc, 'div', 'fw-empty-line', `No triage items match "${this._j}".`));
     }
-    syncChildren(this._attentionList!, nodes);
+    syncChildren(this._aP!, nodes);
 
     if (items.length > cap) {
-      this._attentionMoreBtn!.hidden = false;
+      this._bm!.hidden = false;
       const allCount = d.attention_items_truncated ? total : items.length;
       setText(
-        this._attentionMoreBtn!,
-        this._showAllNeedsYou
+        this._bm!,
+        this._ao
           ? `Show top ${cap}`
           : mobile
             ? `Show all ${allCount} items`
             : `Show all ${allCount}`,
       );
     } else {
-      this._attentionMoreBtn!.hidden = true;
+      this._bm!.hidden = true;
     }
   }
 
-  private _syncAttentionActions(
+  private _dw(
     doc: Document,
     d: FlywheelDashboardData,
     ref: AttentionRowRefs,
@@ -3859,7 +6356,7 @@ export class ImpFlywheelView extends HTMLElement {
     const isPromote = it.subject === 'lane:promote';
     const lanePaused = isPromote ? pl?.paused === true : sl?.paused === true;
     const culprit = isPromote ? (pl?.blocked_culprit_rev ?? null) : null;
-    const queued = it.binding_id ? this._findQueuedTriage(it.binding_id) : null;
+    const queued = it.binding_id ? this._bs(it.binding_id) : null;
     const queuedSig =
       queued && (queued.status === 'queued' || queued.status === 'inflight')
         ? `${queued.clientOpId}:${queued.action}:${queued.status}`
@@ -3868,9 +6365,9 @@ export class ImpFlywheelView extends HTMLElement {
       isFlywheelExternalExecutorInData(it.executor_id, d) ||
       Boolean(
         it.binding_id &&
-          this._triageDetail?.bindingId === it.binding_id &&
-          (this._triageDetail.externalExecutor ||
-            isFlywheelExternalExecutorInData(this._triageDetail.executorName, d)),
+          this._A?.bindingId === it.binding_id &&
+          (this._A.externalExecutor ||
+            isFlywheelExternalExecutorInData(this._A.executorName, d)),
       );
     const tasksAvail = isTasksViewAvailable(doc);
     const sig = [
@@ -3883,15 +6380,15 @@ export class ImpFlywheelView extends HTMLElement {
       String(isExternalBinding),
       String(lanePaused),
       String(culprit ?? ''),
-      String(this._offline),
-      String(this._canQueueOfflineTriage),
+      String(this._b),
+      String(this._I),
       queuedSig,
-      this._busyKey ?? '',
-      this._healthRunningSuite ?? '',
-      this._armedKey ?? '',
-      String(this._mobileLayout),
+      this._o ?? '',
+      this._Y ?? '',
+      this._p ?? '',
+      String(this._c),
       String(tasksAvail),
-      String(this._cbGen),
+      String(this._aY),
     ].join('|');
     if (ref.actionSig === sig) return;
     ref.actionSig = sig;
@@ -3913,7 +6410,7 @@ export class ImpFlywheelView extends HTMLElement {
       b.dataset['attentionAction'] = actionTag;
       b.disabled = Boolean(opts?.disabled);
       if (opts?.armed) b.dataset['armed'] = 'true';
-      if (this._offline && !opts?.navOnly) {
+      if (this._b && !opts?.navOnly) {
         setOfflineHint(b, true, opts?.offlineQueueable === true);
       }
       b.addEventListener('click', onClick);
@@ -3922,59 +6419,59 @@ export class ImpFlywheelView extends HTMLElement {
 
     if (it.primary_action === 'unpark_task' && it.task_id) {
       const tid = it.task_id;
-      const busy = this._busyKey === `control:unpark_task:${tid}`;
+      const busy = this._o === `control:unpark_task:${tid}`;
       btns.push(
         mkBtn(
           busy ? 'Unparking…' : 'Unpark & Retry',
           'unpark_task',
-          () => this._cb.onControl?.({ action: 'unpark_task', task_id: tid }),
-          { primary: true, disabled: !this._cb.onControl || this._offline || busy },
+          () => this._a.onControl?.({ action: 'unpark_task', task_id: tid }),
+          { primary: true, disabled: !this._a.onControl || this._b || busy },
         ),
         mkBtn('Open', 'open_task', () => {
-          this._openTask(tid, ref.row);
+          this._ap(tid, ref.row);
         }, { navOnly: true }),
       );
     } else if (it.primary_action === 'reset_breaker') {
-      const busy = this._busyKey === 'control:reset_breaker';
+      const busy = this._o === 'control:reset_breaker';
       btns.push(
         mkBtn(
           busy ? 'Resetting…' : 'Reset Breaker',
           'reset_breaker',
           (ev) => {
             if (!ev.isTrusted) return;
-            this._cb.onControl?.({ action: 'reset_breaker', confirmed: true });
+            this._a.onControl?.({ action: 'reset_breaker', confirmed: true });
           },
-          { primary: true, disabled: !this._cb.onControl || this._offline || busy },
+          { primary: true, disabled: !this._a.onControl || this._b || busy },
         ),
       );
     } else if (it.primary_action === 'resume_dispatch') {
-      const busy = this._busyKey === 'control:resume_dispatch';
+      const busy = this._o === 'control:resume_dispatch';
       btns.push(
         mkBtn(
           busy ? 'Resuming…' : 'Resume',
           'resume_dispatch',
-          () => this._cb.onControl?.({ action: 'resume_dispatch' }),
-          { primary: true, disabled: !this._cb.onControl || this._offline || busy },
+          () => this._a.onControl?.({ action: 'resume_dispatch' }),
+          { primary: true, disabled: !this._a.onControl || this._b || busy },
         ),
       );
     } else if (it.primary_action === 'kick_train') {
       const lane: FlywheelTrainLane = isPromote ? 'promote' : 'submit';
       const act = lanePaused ? 'resume_train' : 'kick_train';
-      const busy = this._busyKey === `control:${act}:${lane}`;
+      const busy = this._o === `control:${act}:${lane}`;
       btns.push(
         mkBtn(
           busy ? 'Working…' : lanePaused ? 'Resume' : 'Kick Lane',
           act,
-          () => this._cb.onControl?.({ action: act, lane }),
-          { primary: true, disabled: !this._cb.onControl || this._offline || busy },
+          () => this._a.onControl?.({ action: act, lane }),
+          { primary: true, disabled: !this._a.onControl || this._b || busy },
         ),
       );
       if (culprit && !lanePaused) {
         const ovBtn = mkBtn(
           `Override @${culprit}`,
           'override_culprit',
-          () => this._openPipeline('lane:promote'),
-          { disabled: !tasksAvail || !this._cb.onNavigate, navOnly: true },
+          () => this._aw('lane:promote'),
+          { disabled: !tasksAvail || !this._a.onNavigate, navOnly: true },
         );
         ovBtn.title = tasksAvail
           ? `Open Promote lane in Tasks Pipeline to override @${culprit}`
@@ -3986,26 +6483,26 @@ export class ImpFlywheelView extends HTMLElement {
       const fallbackRev = it.expected_revision;
       const prio = it.priority;
       if (queued && (queued.status === 'queued' || queued.status === 'inflight')) {
-        btns.push(this._buildQueuedChip(doc, queued));
+        btns.push(this._bl(doc, queued));
       } else {
-        const busy = this._busyKey === `triage:${bid}`;
-        const acceptDisabled = !this._cb.onTriage || this._offline || busy;
-        const canQueue = this._offline && this._canQueueOfflineTriage;
-        const twoWayDisabled = !this._cb.onTriage || (this._offline && !canQueue) || busy;
-        const snoozeMs = this._mobileLayout ? FLYWHEEL_MOBILE_SNOOZE_MS : 7 * DAY_MS;
+        const busy = this._o === `triage:${bid}`;
+        const acceptDisabled = !this._a.onTriage || this._b || busy;
+        const canQueue = this._b && this._I;
+        const twoWayDisabled = !this._a.onTriage || (this._b && !canQueue) || busy;
+        const snoozeMs = this._c ? FLYWHEEL_MOBILE_SNOOZE_MS : 7 * DAY_MS;
         const snoozeBtn = mkBtn(
-          this._mobileLayout ? 'Snooze 24h' : 'Snooze',
+          this._c ? 'Snooze 24h' : 'Snooze',
           'defer',
           () =>
-            this._cb.onTriage?.({
+            this._a.onTriage?.({
               bindingId: bid,
               action: 'defer',
-              expectedRevision: this._lookupBindingRevision(bid, fallbackRev),
+              expectedRevision: this._aS(bid, fallbackRev),
               untilMs: (this._data?.now_ms ?? d.now_ms) + snoozeMs,
             }),
           { disabled: twoWayDisabled, offlineQueueable: canQueue },
         );
-        if (this._mobileLayout) {
+        if (this._c) {
           snoozeBtn.setAttribute('aria-label', `Snooze ${it.title} for 24 hours`);
         }
         btns.push(
@@ -4013,28 +6510,28 @@ export class ImpFlywheelView extends HTMLElement {
             busy ? 'Saving…' : 'Accept',
             'accept',
             () =>
-              this._cb.onTriage?.({
+              this._a.onTriage?.({
                 bindingId: bid,
                 action: 'accept',
-                expectedRevision: this._lookupBindingRevision(bid, fallbackRev),
+                expectedRevision: this._aS(bid, fallbackRev),
                 priority: prio,
               }),
             { primary: true, disabled: acceptDisabled },
           ),
           snoozeBtn,
         );
-        if (!this._mobileLayout) {
+        if (!this._c) {
           const canQueueReject = canQueue && !isExternalBinding;
-          const rejectDisabled = !this._cb.onTriage || (this._offline && !canQueueReject) || busy;
+          const rejectDisabled = !this._a.onTriage || (this._b && !canQueueReject) || busy;
           btns.push(
             mkBtn(
               'Dismiss',
               'reject',
               () =>
-                this._cb.onTriage?.({
+                this._a.onTriage?.({
                   bindingId: bid,
                   action: 'reject',
-                  expectedRevision: this._lookupBindingRevision(bid, fallbackRev),
+                  expectedRevision: this._aS(bid, fallbackRev),
                   reason: 'wont_fix',
                 }),
               { disabled: rejectDisabled, offlineQueueable: canQueueReject },
@@ -4044,27 +6541,27 @@ export class ImpFlywheelView extends HTMLElement {
       }
     } else if (it.primary_action === 'run_health_suite' && it.suite_id) {
       const sid = it.suite_id;
-      const running = this._healthRunningSuite !== null;
+      const running = this._Y !== null;
       btns.push(
         mkBtn(
-          this._healthRunningSuite === sid ? 'Running…' : 'Re-run',
+          this._Y === sid ? 'Running…' : 'Re-run',
           'run_health_suite',
-          () => this._cb.onRunHealth?.({ suiteId: sid }),
-          { primary: true, disabled: !this._cb.onRunHealth || this._offline || running },
+          () => this._a.onRunHealth?.({ suiteId: sid }),
+          { primary: true, disabled: !this._a.onRunHealth || this._b || running },
         ),
       );
     } else if (it.task_id) {
       const tid = it.task_id;
       const proseDeps = extractTaskRefs(it.detail).filter((r) => r !== tid.toLowerCase());
-      if (proseDeps.length > 0 && this._cb.onPreviewDagSync) {
+      if (proseDeps.length > 0 && this._a.onPreviewDagSync) {
         const dagBtn = mkBtn(
           'Sync DAG',
           'sync_dag_edges',
           () => {
             this.openDrawer({ kind: 'task', id: tid }, dagBtn, { focusDrawer: true });
-            this._cb.onPreviewDagSync?.([tid]);
+            this._a.onPreviewDagSync?.([tid]);
           },
-          { primary: true, disabled: this._offline || this._busyKey === 'control:sync_dag_edges' },
+          { primary: true, disabled: this._b || this._o === 'control:sync_dag_edges' },
         );
         btns.push(dagBtn);
       }
@@ -4072,7 +6569,7 @@ export class ImpFlywheelView extends HTMLElement {
         mkBtn(
           it.kind === 'gate' ? 'Decide' : 'Open Task',
           'open_task',
-          () => this._openTask(tid, ref.row),
+          () => this._ap(tid, ref.row),
           { primary: proseDeps.length === 0, navOnly: true },
         ),
       );
@@ -4081,10 +6578,10 @@ export class ImpFlywheelView extends HTMLElement {
     ref.actions.replaceChildren(...btns);
   }
 
-  private _lookupBindingRevision(bindingId: string, direct?: string | null): string | null {
+  private _aS(bindingId: string, direct?: string | null): string | null {
     if (direct) return direct;
-    if (!this._health) return null;
-    for (const s of this._health.suites) {
+    if (!this._t) return null;
+    for (const s of this._t.suites) {
       if (s.ratchet_resolution?.binding_id === bindingId) {
         return s.ratchet_resolution.expected_revision ?? null;
       }
@@ -4097,15 +6594,15 @@ export class ImpFlywheelView extends HTMLElement {
     return null;
   }
 
-  private _findQueuedTriage(bindingId: string): FlywheelQueuedTriageEntry | null {
-    for (let i = this._queuedTriage.length - 1; i >= 0; i -= 1) {
-      const entry = this._queuedTriage[i]!;
+  private _bs(bindingId: string): FlywheelQueuedTriageEntry | null {
+    for (let i = this._M.length - 1; i >= 0; i -= 1) {
+      const entry = this._M[i]!;
       if (entry.bindingId === bindingId) return entry;
     }
     return null;
   }
 
-  private _buildQueuedChip(
+  private _bl(
     doc: Document,
     entry: FlywheelQueuedTriageEntry,
     includeBinding = false,
@@ -4121,7 +6618,7 @@ export class ImpFlywheelView extends HTMLElement {
     const label = el(doc, 'span', 'fw-queued-chip-label', inflight ? `${prefix}Syncing…` : queuedText);
     label.dataset['sizer'] = queuedText;
     chip.append(label);
-    if ((entry.status === 'queued' || inflight) && this._cb.onUndoQueuedTriage) {
+    if ((entry.status === 'queued' || inflight) && this._a.onUndoQueuedTriage) {
       const undoBtn = el(doc, 'button', 'fw-btn fw-queued-undo', 'Undo');
       undoBtn.dataset['attentionAction'] = 'undo-queued';
       undoBtn.dataset['clientOpId'] = entry.clientOpId;
@@ -4132,15 +6629,15 @@ export class ImpFlywheelView extends HTMLElement {
         `Undo queued ${queuedActionLabel(entry.action).toLowerCase()} for ${entry.bindingId}`,
       );
       undoBtn.addEventListener('click', () => {
-        this._cb.onUndoQueuedTriage?.(entry.clientOpId);
+        this._a.onUndoQueuedTriage?.(entry.clientOpId);
       });
       chip.append(undoBtn);
     }
     return chip;
   }
 
-  private _renderOutboxBanner(doc: Document, d: FlywheelDashboardData | null): void {
-    const host = this._outboxBanner;
+  private _db(doc: Document, d: FlywheelDashboardData | null): void {
+    const host = this._aQ;
     if (!host) return;
     const inlineBindings = new Set<string>();
     if (d?.attention_items) {
@@ -4150,15 +6647,15 @@ export class ImpFlywheelView extends HTMLElement {
         }
       }
     }
-    const conflicts = this._queuedTriage.filter((e) => e.status === 'conflict');
-    const unresolved = this._queuedTriage.filter(
+    const conflicts = this._M.filter((e) => e.status === 'conflict');
+    const unresolved = this._M.filter(
       (e) => e.status === 'failed' || e.status === 'unknown',
     );
-    const detachedQueued = this._queuedTriage.filter(
+    const detachedQueued = this._M.filter(
       (e) => (e.status === 'queued' || e.status === 'inflight') && !inlineBindings.has(e.bindingId),
     );
     const sig = [
-      String(this._offline),
+      String(this._b),
       ...conflicts.map(
         (e) => `c:${e.clientOpId}:${e.bindingId}:${e.action}:${e.currentRevision ?? ''}:${e.conflictReason ?? ''}`,
       ),
@@ -4169,15 +6666,15 @@ export class ImpFlywheelView extends HTMLElement {
     ].join('|');
     if (conflicts.length === 0 && unresolved.length === 0 && detachedQueued.length === 0) {
       host.hidden = true;
-      if (this._outboxBannerSig !== '') {
-        this._outboxBannerSig = '';
+      if (this._aB !== '') {
+        this._aB = '';
         host.replaceChildren();
       }
       return;
     }
     host.hidden = false;
-    if (this._outboxBannerSig === sig) return;
-    this._outboxBannerSig = sig;
+    if (this._aB === sig) return;
+    this._aB = sig;
 
     const nodes: HTMLElement[] = [];
     const mkCard = (key: string, val: string, opId: string, text: string): HTMLElement => {
@@ -4204,11 +6701,11 @@ export class ImpFlywheelView extends HTMLElement {
         'outboxConflict', c.bindingId, c.clientOpId,
         `Needs review · ${queuedActionLabel(c.action)} ${c.bindingId} conflicted (409)${revHint}. Server state was kept.`,
       );
-      if (this._cb.onResolveTriageConflict) {
+      if (this._a.onResolveTriageConflict) {
         if (c.currentRevision) {
-          acts.append(mkAct('fw-btn fw-btn-primary', 'Confirm latest', 'conflictAction', 'apply-latest', c.clientOpId, () => this._cb.onResolveTriageConflict?.(c, 'apply-latest')));
+          acts.append(mkAct('fw-btn fw-btn-primary', 'Confirm latest', 'conflictAction', 'apply-latest', c.clientOpId, () => this._a.onResolveTriageConflict?.(c, 'apply-latest')));
         }
-        acts.append(mkAct('fw-btn', 'Keep server', 'conflictAction', 'take-server', c.clientOpId, () => this._cb.onResolveTriageConflict?.(c, 'take-server')));
+        acts.append(mkAct('fw-btn', 'Keep server', 'conflictAction', 'take-server', c.clientOpId, () => this._a.onResolveTriageConflict?.(c, 'take-server')));
       }
     }
     for (const u of unresolved) {
@@ -4218,22 +6715,22 @@ export class ImpFlywheelView extends HTMLElement {
           ? `Outcome unknown · ${queuedActionLabel(u.action)} ${u.bindingId} may have applied — inspect state before retrying.`
           : `Failed · ${queuedActionLabel(u.action)} ${u.bindingId}${u.errorMessage ? `: ${u.errorMessage}` : ''}.`,
       );
-      if (this._cb.onDismissQueuedTriage) {
-        acts.append(mkAct('fw-btn', 'Dismiss', 'outboxAction', 'dismiss', u.clientOpId, () => this._cb.onDismissQueuedTriage?.(u.clientOpId)));
+      if (this._a.onDismissQueuedTriage) {
+        acts.append(mkAct('fw-btn', 'Dismiss', 'outboxAction', 'dismiss', u.clientOpId, () => this._a.onDismissQueuedTriage?.(u.clientOpId)));
       }
     }
     if (detachedQueued.length > 0) {
       const row = el(doc, 'div', 'fw-outbox-queued-row');
       for (const q of detachedQueued) {
-        row.append(this._buildQueuedChip(doc, q, true));
+        row.append(this._bl(doc, q, true));
       }
       nodes.push(row);
     }
     host.replaceChildren(...nodes);
   }
 
-  private _canQueueTriageRetry(retry: FlywheelTriageMutation, externalBinding: boolean): boolean {
-    if (!this._offline || !this._canQueueOfflineTriage) return false;
+  private _dv(retry: FlywheelTriageMutation, externalBinding: boolean): boolean {
+    if (!this._b || !this._I) return false;
     if (retry.action === 'accept') return false;
     if (
       retry.action === 'reject' &&
@@ -4244,7 +6741,7 @@ export class ImpFlywheelView extends HTMLElement {
     return true;
   }
 
-  private _buildConflictNodes(
+  private _cI(
     doc: Document,
     attr: 'attentionAction' | 'triageAction',
     oc: FlywheelQueuedTriageEntry | null,
@@ -4260,10 +6757,10 @@ export class ImpFlywheelView extends HTMLElement {
       const add = (cls: string, label: string, act: string, res: 'apply-latest' | 'take-server'): void => {
         const b = el(doc, 'button', cls, label);
         b.dataset[attr] = act;
-        b.addEventListener('click', () => this._cb.onResolveTriageConflict?.(oc, res));
+        b.addEventListener('click', () => this._a.onResolveTriageConflict?.(oc, res));
         out.push(b);
       };
-      if (this._cb.onResolveTriageConflict) {
+      if (this._a.onResolveTriageConflict) {
         if (oc.currentRevision) add('fw-btn fw-btn-primary', 'Confirm latest', 'confirm-conflict', 'apply-latest');
         add('fw-btn', 'Keep server', 'dismiss-conflict', 'take-server');
       }
@@ -4276,28 +6773,28 @@ export class ImpFlywheelView extends HTMLElement {
       'fw-conflict-msg',
       `${prefix}Source updated (${c.currentRevision.slice(0, 12)}) — confirm on latest revision?`,
     );
-    const canQueueRetry = this._canQueueTriageRetry(c.retry, isExt);
+    const canQueueRetry = this._dv(c.retry, isExt);
     const retryBtn = el(doc, 'button', 'fw-btn fw-btn-primary', 'Confirm latest');
     retryBtn.dataset[attr] = 'confirm-conflict';
-    retryBtn.disabled = !this._cb.onTriage || (this._offline && !canQueueRetry);
-    setOfflineHint(retryBtn, this._offline, canQueueRetry);
+    retryBtn.disabled = !this._a.onTriage || (this._b && !canQueueRetry);
+    setOfflineHint(retryBtn, this._b, canQueueRetry);
     retryBtn.addEventListener('click', () => {
-      this._cb.onTriage?.({ ...c.retry, expectedRevision: c.currentRevision });
+      this._a.onTriage?.({ ...c.retry, expectedRevision: c.currentRevision });
     });
     return [msg, retryBtn];
   }
 
-  private _syncAttentionConflict(
+  private _di(
     doc: Document,
     ref: AttentionRowRefs,
     it: FlywheelAttentionItem,
   ): void {
     const outboxC = it.binding_id
-      ? (this._queuedTriage.find(
+      ? (this._M.find(
           (e) => e.bindingId === it.binding_id && e.status === 'conflict',
         ) ?? null)
       : null;
-    const c = this._triageConflict;
+    const c = this._aI;
     const direct = !outboxC && c && it.binding_id && c.bindingId === it.binding_id ? c : null;
     if (!direct && !outboxC) {
       ref.conflictBar.hidden = true;
@@ -4307,35 +6804,35 @@ export class ImpFlywheelView extends HTMLElement {
     const isExt = Boolean(
       direct &&
         (isFlywheelExternalExecutorInData(it.executor_id, this._data) ||
-          (this._triageDetail?.bindingId === direct.bindingId &&
-            (this._triageDetail.externalExecutor ||
-              isFlywheelExternalExecutorInData(this._triageDetail.executorName, this._data)))),
+          (this._A?.bindingId === direct.bindingId &&
+            (this._A.externalExecutor ||
+              isFlywheelExternalExecutorInData(this._A.executorName, this._data)))),
     );
     ref.conflictBar.replaceChildren(
-      ...this._buildConflictNodes(doc, 'attentionAction', outboxC, direct, isExt, 'Needs review · '),
+      ...this._cI(doc, 'attentionAction', outboxC, direct, isExt, 'Needs review · '),
     );
   }
 
-  private _renderSourcesBand(doc: Document, stack: FlywheelStackModel): void {
+  private _dl(doc: Document, stack: FlywheelStackModel): void {
     const summaryParts = [
       plural(stack.enabledSourceCount, 'source'),
       plural(stack.enabledExecutorCount, 'executor'),
     ];
     if (stack.disabledCount > 0) summaryParts.push(`${stack.disabledCount} disabled`);
-    if (this._source !== 'all' || this._executor !== 'all') summaryParts.push('filtered');
-    setText(this._sourcesSummary!, summaryParts.join(' · '));
-    this._sourcesToggle!.setAttribute('aria-expanded', this._sourcesOpen ? 'true' : 'false');
-    this._sourcesIcon!.setAttribute('name', this._sourcesOpen ? 'chevron-down' : 'chevron-right');
-    this._sourcesBody!.hidden = !this._sourcesOpen;
-    if (!this._sourcesOpen) {
-      if (!this._hasActiveFilter()) {
-        this._sourcesFilterBar!.hidden = true;
-        syncChildren(this._sourcesFilterBar!, []);
+    if (this._h !== 'all' || this._i !== 'all') summaryParts.push('filtered');
+    setText(this._cg!, summaryParts.join(' · '));
+    this._bb!.setAttribute('aria-expanded', this._s ? 'true' : 'false');
+    this._cF!.setAttribute('name', this._s ? 'chevron-down' : 'chevron-right');
+    this._cG!.hidden = !this._s;
+    if (!this._s) {
+      if (!this._aO()) {
+        this._ac!.hidden = true;
+        syncChildren(this._ac!, []);
       }
       return;
     }
 
-    const needle = this._searchText.toLowerCase();
+    const needle = this._j.toLowerCase();
     const matchText = (hay: string): boolean => !needle || hay.toLowerCase().includes(needle);
     const visSources = stack.sources.filter((s) =>
       matchText(`${s.id} ${s.label} ${s.kind} ${s.triage} ${s.executor} ${s.executorLabel} ${s.stackLayer ?? ''} ${s.shadowedLayers.join(' ')}`),
@@ -4345,27 +6842,27 @@ export class ImpFlywheelView extends HTMLElement {
     );
 
     const activeParts: string[] = [];
-    if (this._source !== 'all') {
-      const s = stack.sources.find((r) => r.filterId === this._source || r.id.toLowerCase() === this._source);
-      activeParts.push(`Source: ${s?.label ?? this._source}`);
+    if (this._h !== 'all') {
+      const s = stack.sources.find((r) => r.filterId === this._h || r.id.toLowerCase() === this._h);
+      activeParts.push(`Source: ${s?.label ?? this._h}`);
     }
-    if (this._executor !== 'all') {
-      const e = stack.executors.find((r) => r.id.toLowerCase() === this._executor);
-      activeParts.push(`Executor: ${e?.label ?? this._executor}`);
+    if (this._i !== 'all') {
+      const e = stack.executors.find((r) => r.id.toLowerCase() === this._i);
+      activeParts.push(`Executor: ${e?.label ?? this._i}`);
     }
-    if (this._searchText) activeParts.push(`Search: "${this._searchText}"`);
+    if (this._j) activeParts.push(`Search: "${this._j}"`);
     const hasFilter = activeParts.length > 0;
     const isEmpty = visSources.length === 0 && visExecs.length === 0;
     const showFilterBar = hasFilter && !isEmpty;
-    this._sourcesFilterBar!.hidden = !showFilterBar;
+    this._ac!.hidden = !showFilterBar;
     if (showFilterBar) {
-      setText(this._sourcesFilterText!, activeParts.join(' · '));
-      syncChildren(this._sourcesFilterBar!, [
-        this._sourcesFilterText!,
-        this._ensureClearFilterActions(doc, 'sources'),
+      setText(this._bI!, activeParts.join(' · '));
+      syncChildren(this._ac!, [
+        this._bI!,
+        this._bR(doc, 'sources'),
       ]);
     } else {
-      syncChildren(this._sourcesFilterBar!, []);
+      syncChildren(this._ac!, []);
     }
 
     const ensureRow = (
@@ -4401,11 +6898,11 @@ export class ImpFlywheelView extends HTMLElement {
     for (const s of visSources) {
       const key = s.id.toLowerCase();
       seenSrc.add(key);
-      const ref = ensureRow(this._sourceRefs, key, (fid) =>
-        this._cb.onSelectSource?.(toggleFlywheelFacet(this._source, fid)),
+      const ref = ensureRow(this._ax, key, (fid) =>
+        this._a.onSelectSource?.(toggleFlywheelFacet(this._h, fid)),
       );
       ref.filterId = s.filterId;
-      const active = this._source !== 'all' && (this._source === s.filterId || this._source === key);
+      const active = this._h !== 'all' && (this._h === s.filterId || this._h === key);
       ref.btn.dataset['sourceId'] = s.id;
       setData(ref.btn, 'sourceKind', s.kind || null);
       setData(ref.btn, 'triagePolicy', s.triage || null);
@@ -4441,22 +6938,22 @@ export class ImpFlywheelView extends HTMLElement {
       setText(ref.counts, fmtCounts(s.pendingCount, s.activeCount));
       srcNodes.push(ref.btn);
     }
-    for (const k of [...this._sourceRefs.keys()]) {
-      if (!seenSrc.has(k)) this._sourceRefs.delete(k);
+    for (const k of [...this._ax.keys()]) {
+      if (!seenSrc.has(k)) this._ax.delete(k);
     }
-    syncChildren(this._sourcesList!, srcNodes);
-    this._sourcesGroup!.hidden = srcNodes.length === 0;
+    syncChildren(this._ce!, srcNodes);
+    this._da!.hidden = srcNodes.length === 0;
 
     const execNodes: HTMLElement[] = [];
     const seenExec = new Set<string>();
     for (const ex of visExecs) {
       const key = ex.id.toLowerCase();
       seenExec.add(key);
-      const ref = ensureRow(this._executorRefs, key, (fid) =>
-        this._cb.onSelectExecutor?.(toggleFlywheelFacet(this._executor, fid)),
+      const ref = ensureRow(this._az, key, (fid) =>
+        this._a.onSelectExecutor?.(toggleFlywheelFacet(this._i, fid)),
       );
       ref.filterId = key;
-      const active = this._executor !== 'all' && this._executor === key;
+      const active = this._i !== 'all' && this._i === key;
       ref.btn.dataset['executorId'] = ex.id;
       setData(ref.btn, 'executorKind', ex.kind || null);
       ref.btn.dataset['enabled'] = ex.enabled ? 'true' : 'false';
@@ -4484,16 +6981,16 @@ export class ImpFlywheelView extends HTMLElement {
       setText(ref.counts, fmtCounts(ex.pendingCount, ex.activeCount));
       execNodes.push(ref.btn);
     }
-    for (const k of [...this._executorRefs.keys()]) {
-      if (!seenExec.has(k)) this._executorRefs.delete(k);
+    for (const k of [...this._az.keys()]) {
+      if (!seenExec.has(k)) this._az.delete(k);
     }
-    syncChildren(this._executorsList!, execNodes);
-    this._executorsGroup!.hidden = execNodes.length === 0;
+    syncChildren(this._bF!, execNodes);
+    this._cW!.hidden = execNodes.length === 0;
 
     if (isEmpty) {
       defineStateCard();
-      const sc = this._sourcesEmptyCard ?? (this._sourcesEmptyCard = doc.createElement('imp-state-card'));
-      const filtered = this._hasActiveFilter();
+      const sc = this._cx ?? (this._cx = doc.createElement('imp-state-card'));
+      const filtered = this._aO();
       sc.setAttribute('kind', 'empty');
       setData(sc, 'filtered', filtered ? 'true' : 'false');
       sc.title = filtered ? 'No matching sources or executors' : 'No sources or executors configured';
@@ -4504,29 +7001,29 @@ export class ImpFlywheelView extends HTMLElement {
           : 'Configure [[plugins.flywheel.sources]] and [[plugins.flywheel.executors]] to enable intake.',
       );
       if (filtered) {
-        const acts = this._ensureClearFilterActions(doc, 'sources');
+        const acts = this._bR(doc, 'sources');
         if (acts.parentElement !== sc) sc.append(acts);
-      } else if (this._sourcesEmptyActions?.parentElement === sc) {
-        this._sourcesEmptyActions.remove();
+      } else if (this._bv?.parentElement === sc) {
+        this._bv.remove();
       }
-      this._sourcesEmpty!.hidden = false;
-      syncChildren(this._sourcesEmpty!, [sc]);
+      this._ah!.hidden = false;
+      syncChildren(this._ah!, [sc]);
     } else {
-      this._sourcesEmpty!.hidden = true;
-      syncChildren(this._sourcesEmpty!, []);
+      this._ah!.hidden = true;
+      syncChildren(this._ah!, []);
     }
   }
 
-  private _renderAutoFixing(doc: Document, d: FlywheelDashboardData, stack: FlywheelStackModel): void {
+  private _du(doc: Document, d: FlywheelDashboardData, stack: FlywheelStackModel): void {
     const allItems = d.auto_fixing ?? [];
     const total = Math.max(allItems.length, intCount(d.auto_fixing_total));
     if (allItems.length === 0) {
-      this._autoFixCard!.hidden = true;
-      syncChildren(this._autoFixList!, []);
-      this._autoFixRefs.clear();
+      this._aR!.hidden = true;
+      syncChildren(this._aJ!, []);
+      this._D.clear();
       return;
     }
-    const needle = this._searchText.toLowerCase();
+    const needle = this._j.toLowerCase();
     const items = needle
       ? allItems.filter((af) =>
           `${af.subject} ${af.title} ${af.task_id ?? ''} ${af.source_id ?? ''} ${af.change_ref ?? ''}`
@@ -4534,27 +7031,27 @@ export class ImpFlywheelView extends HTMLElement {
             .includes(needle),
         )
       : allItems;
-    this._autoFixCard!.hidden = false;
-    const expanded = this._autoFixOpen ?? (!this._mobileLayout && allItems.length <= 2);
+    this._aR!.hidden = false;
+    const expanded = this._av ?? (!this._c && allItems.length <= 2);
     setText(
-      this._autoFixLabel!,
-      this._mobileLayout
+      this._cV!,
+      this._c
         ? `Auto-fixing ${plural(total, 'item')}`
         : needle
           ? `Auto-Fixing (${items.length} of ${total})`
           : `Auto-Fixing (${total})`,
     );
-    this._autoFixToggle!.setAttribute('aria-expanded', expanded ? 'true' : 'false');
-    this._autoFixIcon!.setAttribute('name', expanded ? 'chevron-down' : 'chevron-right');
-    this._autoFixList!.hidden = !expanded;
+    this._cl!.setAttribute('aria-expanded', expanded ? 'true' : 'false');
+    this._cY!.setAttribute('name', expanded ? 'chevron-down' : 'chevron-right');
+    this._aJ!.hidden = !expanded;
     if (!expanded) return;
 
-    const diffAvail = isDiffViewAvailable(doc) && Boolean(this._cb.onNavigate);
+    const diffAvail = isDiffViewAvailable(doc) && Boolean(this._a.onNavigate);
     const nodes: HTMLElement[] = [];
     const seen = new Set<string>();
     for (const af of items) {
       seen.add(af.subject);
-      let ref = this._autoFixRefs.get(af.subject);
+      let ref = this._D.get(af.subject);
       if (!ref) {
         const row = el(doc, 'div', 'fw-autofix-row');
         row.dataset['autofixSubject'] = af.subject;
@@ -4571,19 +7068,19 @@ export class ImpFlywheelView extends HTMLElement {
           if (!created.changeRef) return;
           const qs = new URLSearchParams({ view: 'diff', change: created.changeRef });
           if (created.taskId) qs.set('task', created.taskId);
-          this._cb.onNavigate?.(`/?${qs.toString()}`);
+          this._a.onNavigate?.(`/?${qs.toString()}`);
         });
         taskBtn.addEventListener('click', () => {
-          if (created.taskId) this._openTask(created.taskId, taskBtn);
+          if (created.taskId) this._ap(created.taskId, taskBtn);
         });
         actions.append(changeBtn, taskBtn);
         row.append(title, meta, actions);
         row.addEventListener('click', (ev) => {
           const t = ev.target instanceof Element ? ev.target : null;
           if (t?.closest('button, a')) return;
-          if (created.taskId) this._openTask(created.taskId, row);
+          if (created.taskId) this._ap(created.taskId, row);
         });
-        this._autoFixRefs.set(af.subject, created);
+        this._D.set(af.subject, created);
         ref = created;
       }
       setInlineCodeText(doc, ref.title, af.title);
@@ -4633,7 +7130,7 @@ export class ImpFlywheelView extends HTMLElement {
       setData(
         ref.row,
         'drawerOpen',
-        ref.taskId && this._drawerTarget?.kind === 'task' && this._drawerTarget.id === ref.taskId
+        ref.taskId && this._e?.kind === 'task' && this._e.id === ref.taskId
           ? 'true'
           : null,
       );
@@ -4641,44 +7138,44 @@ export class ImpFlywheelView extends HTMLElement {
       ref.actions.hidden = !ref.taskId && !showChangeBtn;
       nodes.push(ref.row);
     }
-    for (const k of [...this._autoFixRefs.keys()]) {
-      if (!seen.has(k)) this._autoFixRefs.delete(k);
+    for (const k of [...this._D.keys()]) {
+      if (!seen.has(k)) this._D.delete(k);
     }
     if (nodes.length === 0 && needle) {
-      nodes.push(el(doc, 'div', 'fw-empty-line', `No auto-fixing items match "${this._searchText}".`));
+      nodes.push(el(doc, 'div', 'fw-empty-line', `No auto-fixing items match "${this._j}".`));
     }
-    syncChildren(this._autoFixList!, nodes);
+    syncChildren(this._aJ!, nodes);
   }
 
-  private _renderPopover(): void {
-    const kind = this._popKind;
-    const body = this._popBody;
+  private _cS(): void {
+    const kind = this._J;
+    const body = this._aH;
     if (!kind || !body) return;
     const doc = this.ownerDocument;
     const d = this._data;
-    if (this._pop) setData(this._pop, 'popKind', kind.type);
+    if (this._l) setData(this._l, 'popKind', kind.type);
 
     const mkHead = (title: string): HTMLElement => {
-      this._pop?.setAttribute('aria-label', title);
+      this._l?.setAttribute('aria-label', title);
       const h = el(doc, 'div', 'fw-pop-head');
       h.append(el(doc, 'span', 'fw-pop-title', title));
       const close = el(doc, 'button', 'fw-icon-btn');
       close.setAttribute('aria-label', 'Close popover');
       close.append(iconEl(doc, 'x'));
-      close.addEventListener('click', () => this._hidePopover());
+      close.addEventListener('click', () => this._aC());
       h.append(close);
       return h;
     };
 
     if (kind.type === 'kpi' && d) {
       const info = buildKpiExplainContent(d, kind.id);
-      const list = this._kvList(doc, info.rows.map((r) => [r.label, r.value]));
+      const list = this._bz(doc, info.rows.map((r) => [r.label, r.value]));
       const foot = el(doc, 'div', 'fw-pop-foot');
       foot.append(el(doc, 'span', 'fw-pop-scope', info.scope));
       const pinBtn = el(doc, 'button', 'fw-btn', 'Open in drawer');
       pinBtn.dataset['kpiAction'] = 'open-drawer';
       pinBtn.addEventListener('click', () => {
-        const anchor = this._pop?.anchor instanceof HTMLElement ? this._pop.anchor : null;
+        const anchor = this._l?.anchor instanceof HTMLElement ? this._l.anchor : null;
         this.openDrawer({ kind: 'kpi', id: kind.id }, anchor, { focusDrawer: true });
       });
       foot.append(pinBtn);
@@ -4697,39 +7194,39 @@ export class ImpFlywheelView extends HTMLElement {
       if (active instanceof HTMLInputElement && body.contains(active) && active.dataset['fwSearch'] === 'true') {
         return;
       }
-      this._withFacetFocus(doc, body, () =>
-        body.replaceChildren(mkHead('Filters'), ...this._buildFiltersNodes(doc, d)),
+      this._cH(doc, body, () =>
+        body.replaceChildren(mkHead('Filters'), ...this._cw(doc, d)),
       );
       return;
     }
 
     if (kind.type === 'resolved') {
-      body.replaceChildren(mkHead('Snoozed & Dismissed Triage'), ...this._buildResolvedNodes(doc));
+      body.replaceChildren(mkHead('Snoozed & Dismissed Triage'), ...this._cz(doc));
     }
   }
 
-  private _buildFiltersNodes(doc: Document, d: FlywheelDashboardData | null): HTMLElement[] {
+  private _cw(doc: Document, d: FlywheelDashboardData | null): HTMLElement[] {
     const parts: HTMLElement[] = [];
     const inp = el(doc, 'input', 'fw-search');
     inp.type = 'search';
     inp.dataset['fwSearch'] = 'true';
     inp.placeholder = 'Filter triage, sources, fixes…';
     inp.maxLength = 160;
-    inp.value = this._searchText;
+    inp.value = this._j;
     inp.setAttribute('aria-label', 'Filter Flywheel');
     inp.addEventListener('input', () => {
-      this._searchText = inp.value.trim();
-      this._render();
+      this._j = inp.value.trim();
+      this._f();
     });
     let composing = false;
     inp.addEventListener('compositionstart', () => { composing = true; });
     inp.addEventListener('compositionend', () => { composing = false; });
     inp.addEventListener('keydown', (ev) => {
-      if (isPlainEscape(ev, composing) && (inp.value.length > 0 || this._hasActiveFilter())) {
+      if (isPlainEscape(ev, composing) && (inp.value.length > 0 || this._aO())) {
         ev.preventDefault();
         ev.stopPropagation();
         inp.value = '';
-        this._applySearchFilter('');
+        this._bh('');
       }
     });
     parts.push(inp);
@@ -4757,28 +7254,28 @@ export class ImpFlywheelView extends HTMLElement {
     };
     const stack = d ? projectFlywheelStackModel(d) : null;
     parts.push(
-      mkFacetGroup('executor', 'Executor', stack?.executors ?? [], this._executor, (id) => this._cb.onSelectExecutor?.(id)),
+      mkFacetGroup('executor', 'Executor', stack?.executors ?? [], this._i, (id) => this._a.onSelectExecutor?.(id)),
       mkFacetGroup(
         'source',
         'Source',
         (stack?.sources ?? []).map((s) => ({ id: s.filterId, label: s.label })),
-        this._source,
-        (id) => this._cb.onSelectSource?.(id),
+        this._h,
+        (id) => this._a.onSelectSource?.(id),
       ),
     );
-    if (this._executor !== 'all' || this._source !== 'all') {
+    if (this._i !== 'all' || this._h !== 'all') {
       const foot = el(doc, 'div', 'fw-pop-foot');
       const reset = el(doc, 'button', 'fw-btn', 'Reset filters');
       reset.dataset['action'] = 'reset-filters';
       reset.dataset['facetSlot'] = 'facet:reset';
-      reset.addEventListener('click', () => this._cb.onResetFilters?.());
+      reset.addEventListener('click', () => this._a.onResetFilters?.());
       foot.append(reset);
       parts.push(foot);
     }
     return parts;
   }
 
-  private _withFacetFocus(doc: Document, body: HTMLElement, update: () => void): void {
+  private _cH(doc: Document, body: HTMLElement, update: () => void): void {
     const active = doc.activeElement;
     const slot =
       active instanceof HTMLElement && body.contains(active) ? (active.dataset['facetSlot'] ?? null) : null;
@@ -4789,40 +7286,40 @@ export class ImpFlywheelView extends HTMLElement {
     next?.focus({ preventScroll: true });
   }
 
-  private _buildResolvedNodes(doc: Document): HTMLElement[] {
-    if (this._resolvedTriageLoading && !this._resolvedTriage) {
+  private _cz(doc: Document): HTMLElement[] {
+    if (this._bq && !this._S) {
       const sk = doc.createElement('imp-skeleton');
       sk.setAttribute('lines', '2');
       sk.setAttribute('delay', '120');
       return [sk];
     }
-    if (!this._resolvedTriage) {
+    if (!this._S) {
       return [el(doc, 'div', 'fw-empty-line', 'Unable to load resolved triage.')];
     }
-    if (this._resolvedTriage.length === 0) {
+    if (this._S.length === 0) {
       return [el(doc, 'div', 'fw-empty-line', 'No snoozed or dismissed items.')];
     }
     const list = el(doc, 'div', 'fw-finding-list');
-    for (const it of this._resolvedTriage) {
+    for (const it of this._S) {
       const r = el(doc, 'div', 'fw-finding-row');
       const m = el(doc, 'div', 'fw-finding-main');
       const st = el(doc, 'span', 'fw-chip', it.triage_status === 'deferred' ? 'Snoozed' : 'Dismissed');
       const titleBtn = el(doc, 'button', 'fw-suite-title', it.title);
       titleBtn.addEventListener('click', () => {
-        const anchor = this._mobileLayout
-          ? this._mobileAuxOpener
-          : this._pop?.anchor instanceof HTMLElement
-            ? this._pop.anchor
+        const anchor = this._c
+          ? this._U
+          : this._l?.anchor instanceof HTMLElement
+            ? this._l.anchor
             : null;
         this.openDrawer({ kind: 'triage', id: it.binding_id }, anchor, { focusDrawer: true });
       });
       m.append(st, titleBtn);
-      const queued = this._findQueuedTriage(it.binding_id);
+      const queued = this._bs(it.binding_id);
       if (queued && (queued.status === 'queued' || queued.status === 'inflight')) {
-        r.append(m, this._buildQueuedChip(doc, queued));
+        r.append(m, this._bl(doc, queued));
       } else {
-        const busy = this._busyKey === `triage:${it.binding_id}`;
-        const canQueue = this._offline && this._canQueueOfflineTriage;
+        const busy = this._o === `triage:${it.binding_id}`;
+        const canQueue = this._b && this._I;
         const btn = el(
           doc,
           'button',
@@ -4830,10 +7327,10 @@ export class ImpFlywheelView extends HTMLElement {
           busy ? 'Reopening…' : it.triage_status === 'deferred' ? 'Unsnooze' : 'Reopen',
         );
         btn.dataset['triageAction'] = 'reopen';
-        btn.disabled = !this._cb.onTriage || (this._offline && !canQueue) || busy;
-        setOfflineHint(btn, this._offline, canQueue);
+        btn.disabled = !this._a.onTriage || (this._b && !canQueue) || busy;
+        setOfflineHint(btn, this._b, canQueue);
         btn.addEventListener('click', () => {
-          this._cb.onTriage?.({
+          this._a.onTriage?.({
             bindingId: it.binding_id,
             action: 'reopen',
             expectedRevision: it.revision_fingerprint ?? null,
@@ -4846,37 +7343,37 @@ export class ImpFlywheelView extends HTMLElement {
     return [list];
   }
 
-  private _renderAuxSheet(): void {
-    const aux = this._mobileAuxSheet;
-    const body = this._drawerBody;
+  private _ch(): void {
+    const aux = this._k;
+    const body = this._F;
     if (!aux || !body) return;
     const doc = this.ownerDocument;
     const d = this._data;
-    const prevKey = this._drawerRenderKey;
+    const prevKey = this._z;
     const auxKey = `aux:${aux}`;
-    this._drawerRenderKey = auxKey;
+    this._z = auxKey;
     if (aux === 'filters' && prevKey === auxKey) {
       const active = doc.activeElement;
       if (active instanceof HTMLInputElement && body.contains(active) && active.dataset['fwSearch'] === 'true') {
         return;
       }
     }
-    if (prevKey === '') this._drawerStable?.reset();
-    this._withFacetFocus(doc, body, () => {
-      this._drawerStable?.commit({ key: auxKey, token: String(this._cbGen) }, (t) => {
+    if (prevKey === '') this._V?.reset();
+    this._cH(doc, body, () => {
+      this._V?.commit({ key: auxKey, token: String(this._aY) }, (t) => {
         if (aux === 'filters') {
-          this._setDrawerHeader('Filters');
-          t.replaceChildren(...this._buildFiltersNodes(doc, d));
+          this._W('Filters');
+          t.replaceChildren(...this._cw(doc, d));
           return;
         }
-        this._setDrawerHeader('Snoozed & Dismissed');
-        t.replaceChildren(...this._buildResolvedNodes(doc));
-        return (this._resolvedTriage ?? []).map((r) => `${r.binding_id}:${r.revision_fingerprint ?? ''}`).join('|');
+        this._W('Snoozed & Dismissed');
+        t.replaceChildren(...this._cz(doc));
+        return (this._S ?? []).map((r) => `${r.binding_id}:${r.revision_fingerprint ?? ''}`).join('|');
       });
     });
   }
 
-  private _kvList(
+  private _bz(
     doc: Document,
     rows: ReadonlyArray<readonly [string, string] | null | false | undefined>,
   ): HTMLElement {
@@ -4890,32 +7387,32 @@ export class ImpFlywheelView extends HTMLElement {
     return kv;
   }
 
-  private _mountDetailHost(host: HTMLElement): void {
-    if (this._drawerBody && this._drawerBody.parentElement !== host) {
-      host.append(this._drawerBody);
+  private _cR(host: HTMLElement): void {
+    if (this._F && this._F.parentElement !== host) {
+      host.append(this._F);
     }
   }
 
-  private _syncDrawerChrome(): void {
-    const drawer = this._drawer;
-    const sheet = this._sheet;
+  private _cc(): void {
+    const drawer = this._q;
+    const sheet = this._d;
     if (!drawer) return;
 
-    if (this._mobileLayout) {
-      setData(this._workspace!, 'drawerOpen', null);
+    if (this._c) {
+      setData(this._cq!, 'drawerOpen', null);
       delete drawer.dataset['drawerKind'];
       delete drawer.dataset['drawerFocus'];
-      if (drawer.open) this._withDrawerSync(() => drawer.close('programmatic', undefined, { restoreFocus: false }));
+      if (drawer.open) this._O(() => drawer.close('programmatic', undefined, { restoreFocus: false }));
       if (!sheet) return;
-      this._mountDetailHost(sheet);
-      const hasAux = this._mobileAuxSheet !== null;
-      const hasDetail = !hasAux && this._drawerTarget !== null && this._data !== null;
+      this._cR(sheet);
+      const hasAux = this._k !== null;
+      const hasDetail = !hasAux && this._e !== null && this._data !== null;
       if (hasAux || hasDetail) {
-        setData(sheet, 'drawerKind', hasDetail ? this._drawerTarget!.kind : null);
-        setData(sheet, 'drawerFocus', hasDetail ? serializeFlywheelDrawerTarget(this._drawerTarget) : null);
-        setData(sheet, 'sheetAux', hasAux ? this._mobileAuxSheet : null);
+        setData(sheet, 'drawerKind', hasDetail ? this._e!.kind : null);
+        setData(sheet, 'drawerFocus', hasDetail ? serializeFlywheelDrawerTarget(this._e) : null);
+        setData(sheet, 'sheetAux', hasAux ? this._k : null);
         if (!sheet.open) {
-          this._withDrawerSync(() => {
+          this._O(() => {
             sheet.snapTo(FLYWHEEL_MOBILE_SHEET_DETENTS[0]!);
             sheet.show();
           });
@@ -4924,10 +7421,10 @@ export class ImpFlywheelView extends HTMLElement {
         delete sheet.dataset['drawerKind'];
         delete sheet.dataset['drawerFocus'];
         delete sheet.dataset['sheetAux'];
-        this._drawerStable?.reset();
-        if (sheet.open) this._withDrawerSync(() => sheet.close('programmatic'));
+        this._V?.reset();
+        if (sheet.open) this._O(() => sheet.close('programmatic'));
       }
-      this._syncPopoverExpanded();
+      this._bj();
       return;
     }
 
@@ -4935,50 +7432,50 @@ export class ImpFlywheelView extends HTMLElement {
       delete sheet.dataset['drawerKind'];
       delete sheet.dataset['drawerFocus'];
       delete sheet.dataset['sheetAux'];
-      if (sheet.open) this._withDrawerSync(() => sheet.close('programmatic'));
+      if (sheet.open) this._O(() => sheet.close('programmatic'));
     }
-    this._mobileAuxSheet = null;
-    this._mobileAuxOpener = null;
-    this._mountDetailHost(drawer);
+    this._k = null;
+    this._U = null;
+    this._cR(drawer);
 
-    const wantPin = this._drawerDocked ? 'docked' : 'none';
+    const wantPin = this._C ? 'docked' : 'none';
     if (drawer.pin !== wantPin) drawer.pin = wantPin;
-    const wantModal = !this._drawerDocked;
+    const wantModal = !this._C;
     if (drawer.modal !== wantModal) drawer.modal = wantModal;
-    const open = this._drawerTarget !== null && this._data !== null;
-    setData(this._workspace!, 'drawerOpen', open && this._drawerDocked ? 'true' : null);
-    setData(drawer, 'drawerKind', open ? this._drawerTarget!.kind : null);
-    setData(drawer, 'drawerFocus', open ? serializeFlywheelDrawerTarget(this._drawerTarget) : null);
+    const open = this._e !== null && this._data !== null;
+    setData(this._cq!, 'drawerOpen', open && this._C ? 'true' : null);
+    setData(drawer, 'drawerKind', open ? this._e!.kind : null);
+    setData(drawer, 'drawerFocus', open ? serializeFlywheelDrawerTarget(this._e) : null);
     if (open) {
-      if (!drawer.open) this._withDrawerSync(() => drawer.show());
+      if (!drawer.open) this._O(() => drawer.show());
     } else {
-      this._drawerStable?.reset();
-      if (drawer.open) this._withDrawerSync(() => drawer.close('programmatic', undefined, { restoreFocus: false }));
+      this._V?.reset();
+      if (drawer.open) this._O(() => drawer.close('programmatic', undefined, { restoreFocus: false }));
     }
   }
 
-  private _setDrawerHeader(title: string): void {
-    const host = this._mobileLayout ? this._sheet : this._drawer;
+  private _W(title: string): void {
+    const host = this._c ? this._d : this._q;
     if (host && host.title !== title) host.title = title;
   }
 
-  private _renderDrawer(doc: Document, d: FlywheelDashboardData, immediate = false): void {
-    this._syncDrawerChrome();
-    if (this._mobileLayout && this._mobileAuxSheet !== null) {
-      this._renderAuxSheet();
+  private _aG(doc: Document, d: FlywheelDashboardData, immediate = false): void {
+    this._cc();
+    if (this._c && this._k !== null) {
+      this._ch();
       return;
     }
-    const target = this._drawerTarget;
-    const body = this._drawerBody;
+    const target = this._e;
+    const body = this._F;
     if (!target || !body) return;
 
     // Preserve active typing or open select inside a drawer/sheet across background SSE refreshes.
     const ser = serializeFlywheelDrawerTarget(target);
-    const mode = this._mobileLayout ? 'm' : 'd';
-    const focusKey = `${mode}:${this._offline ? 'off' : 'on'}:${ser}`;
+    const mode = this._c ? 'm' : 'd';
+    const focusKey = `${mode}:${this._b ? 'off' : 'on'}:${ser}`;
     const activeEl = doc.activeElement;
     if (
-      this._drawerRenderKey === focusKey &&
+      this._z === focusKey &&
       ((activeEl instanceof HTMLElement &&
         body.contains(activeEl) &&
         (activeEl.tagName === 'INPUT' || activeEl.tagName === 'TEXTAREA' || activeEl.tagName === 'SELECT')) ||
@@ -4986,60 +7483,60 @@ export class ImpFlywheelView extends HTMLElement {
     ) {
       return;
     }
-    if (this._drawerRenderKey === '') this._drawerStable?.reset();
-    this._drawerRenderKey = focusKey;
+    if (this._z === '') this._V?.reset();
+    this._z = focusKey;
 
-    if (target.kind === 'suite' && this._suiteTab === null) {
-      const suite = this._health?.suites.find((s) => s.suite_id === target.id);
-      if (suite) this._suiteTab = defaultSuiteDrawerTab(suite);
+    if (target.kind === 'suite' && this._Z === null) {
+      const suite = this._t?.suites.find((s) => s.suite_id === target.id);
+      if (suite) this._Z = defaultSuiteDrawerTab(suite);
     }
-    const key = `${mode}:${ser}${target.kind === 'suite' ? `:${this._suiteTab}` : ''}`;
-    this._drawerStable?.commit(
-      { key, token: String(this._cbGen), immediate },
+    const key = `${mode}:${ser}${target.kind === 'suite' ? `:${this._Z}` : ''}`;
+    this._V?.commit(
+      { key, token: String(this._aY), immediate },
       (t) => {
         switch (target.kind) {
           case 'suite':
-            return this._renderSuiteDrawer(doc, d, target.id, t);
+            return this._dr(doc, d, target.id, t);
           case 'task':
-            return this._renderTaskDrawer(doc, d, target.id, t);
+            return this._dp(doc, d, target.id, t);
           case 'triage':
-            return this._renderTriageDrawer(doc, d, target.id, t);
+            return this._dy(doc, d, target.id, t);
           case 'kpi':
-            return this._renderKpiDrawer(doc, d, target.id, t);
+            return this._dg(doc, d, target.id, t);
         }
       },
     );
   }
 
-  private _renderSuiteDrawer(
+  private _dr(
     doc: Document,
     d: FlywheelDashboardData,
     suiteId: string,
     body: HTMLElement,
   ): string | void {
-    const h = this._health;
+    const h = this._t;
     if (!h) {
-      this._setDrawerHeader(suiteId);
+      this._W(suiteId);
       body.replaceChildren(
         el(
           doc,
           'div',
           'fw-empty-line',
-          this._healthUnavailable
+          this._bA
             ? 'Project Health is not configured.'
-            : this._healthError ?? 'Loading suite details…',
+            : this._bn ?? 'Loading suite details…',
         ),
       );
       return;
     }
     const suite = h.suites.find((s) => s.suite_id === suiteId);
     if (!suite) {
-      this._setDrawerHeader(suiteId);
+      this._W(suiteId);
       body.replaceChildren(el(doc, 'div', 'fw-empty-line', `Suite "${suiteId}" was not found.`));
       return;
     }
     const desc = describeHealthSuite(suite);
-    this._setDrawerHeader(desc.title);
+    this._W(desc.title);
     const promotedRev =
       h.live_promoted_rev ??
       h.current_promoted_rev ??
@@ -5047,65 +7544,65 @@ export class ImpFlywheelView extends HTMLElement {
       d.lane_health?.promote_lane?.live_promoted_rev ??
       null;
     const archiveKey = `drawer_archive:${suite.suite_id}`;
-    const tab = (this._suiteTab ??= defaultSuiteDrawerTab(suite));
+    const tab = (this._Z ??= defaultSuiteDrawerTab(suite));
     renderSuiteDrawerContent({
       doc,
       body,
       suite,
       tab,
-      baselineOpen: this._suiteBaselineOpen,
-      findingsPage: this._suiteFindingsPage,
-      expandedRunTs: this._suiteExpandedRunTs,
+      baselineOpen: this._bk,
+      findingsPage: this._bV,
+      expandedRunTs: this._ba,
       detailFull: h.detail_full === true,
-      detailLoading: this._healthDetailLoading,
+      detailLoading: this._bw,
       nowMs: h.now_ms ?? d.now_ms,
       promotedRev,
-      offline: this._offline,
-      canQueueOfflineTriage: this._canQueueOfflineTriage,
-      runningSuite: this._healthRunningSuite,
-      busyKey: this._busyKey,
-      armedArchive: this._armedKey === archiveKey,
-      dagPreview: this._dagPreview,
+      offline: this._b,
+      canQueueOfflineTriage: this._I,
+      runningSuite: this._Y,
+      busyKey: this._o,
+      armedArchive: this._p === archiveKey,
+      dagPreview: this._X,
       diffEnabled: isDiffViewAvailable(doc),
-      mobileLayout: this._mobileLayout,
+      mobileLayout: this._c,
       onSelectTab: (tab) => {
-        if (this._suiteTab === tab) return;
-        this._suiteTab = tab;
-        this._renderDrawer(doc, this._data ?? d, true);
+        if (this._Z === tab) return;
+        this._Z = tab;
+        this._aG(doc, this._data ?? d, true);
       },
       onToggleBaseline: () => {
-        this._suiteBaselineOpen = !this._suiteBaselineOpen;
-        this._renderDrawer(doc, this._data ?? d, true);
+        this._bk = !this._bk;
+        this._aG(doc, this._data ?? d, true);
       },
       onShowMoreFindings: () => {
-        this._suiteFindingsPage += 1;
-        this._renderDrawer(doc, this._data ?? d, true);
+        this._bV += 1;
+        this._aG(doc, this._data ?? d, true);
       },
       onToggleRunError: (tsMs) => {
-        this._suiteExpandedRunTs = this._suiteExpandedRunTs === tsMs ? null : tsMs;
-        this._renderDrawer(doc, this._data ?? d, true);
+        this._ba = this._ba === tsMs ? null : tsMs;
+        this._aG(doc, this._data ?? d, true);
       },
-      onRunHealth: this._cb.onRunHealth ?? null,
-      onLoadFullHealth: this._cb.onLoadFullHealth ?? null,
-      onTriageFinding: this._cb.onTriageFinding
+      onRunHealth: this._a.onRunHealth ?? null,
+      onLoadFullHealth: this._a.onLoadFullHealth ?? null,
+      onTriageFinding: this._a.onTriageFinding
         ? (req) =>
-            this._cb.onTriageFinding?.(
+            this._a.onTriageFinding?.(
               req.action === 'defer'
-                ? { ...req, untilMs: (this._health?.now_ms ?? this._data?.now_ms ?? d.now_ms) + 7 * DAY_MS }
+                ? { ...req, untilMs: (this._t?.now_ms ?? this._data?.now_ms ?? d.now_ms) + 7 * DAY_MS }
                 : req,
             )
         : null,
-      onArchiveSuite: this._cb.onControl
+      onArchiveSuite: this._a.onControl
         ? (sid, ev) =>
-            this._armOrRun(archiveKey, ev, () => {
-              this._cb.onControl?.({ action: 'archive_retired_suite', suite_id: sid });
+            this._cv(archiveKey, ev, () => {
+              this._a.onControl?.({ action: 'archive_retired_suite', suite_id: sid });
             })
         : null,
-      onPreviewDag: this._cb.onPreviewDagSync ?? null,
-      onApplyDag: this._cb.onControl
+      onPreviewDag: this._a.onPreviewDagSync ?? null,
+      onApplyDag: this._a.onControl
         ? (taskIds, ev) => {
             if (!ev.isTrusted || taskIds.length === 0) return;
-            this._cb.onControl?.({
+            this._a.onControl?.({
               action: 'sync_dag_edges',
               task_ids: [taskIds[0]!],
               dry_run: false,
@@ -5114,7 +7611,7 @@ export class ImpFlywheelView extends HTMLElement {
         : null,
       onSelectTask: (tid, opener) => this.openDrawer({ kind: 'task', id: tid }, opener),
       onSelectTriage: (bid, opener) => this.openDrawer({ kind: 'triage', id: bid }, opener),
-      onNavigate: this._cb.onNavigate ?? null,
+      onNavigate: this._a.onNavigate ?? null,
     });
     const rr = suite.ratchet_resolution;
     return [
@@ -5122,15 +7619,15 @@ export class ImpFlywheelView extends HTMLElement {
       h.detail_full ? 1 : 0,
       rr?.binding_id ?? '',
       rr?.expected_revision ?? '',
-      this._dagPreview?.taskIds.join(',') ?? '',
-      this._suiteTab === 'runs' ? suite.history.map((r) => r.ts_ms).join(',') : '',
+      this._X?.taskIds.join(',') ?? '',
+      this._Z === 'runs' ? suite.history.map((r) => r.ts_ms).join(',') : '',
       ...suite.open_violations.map(
         (v) => `${v.fingerprint}:${v.resolution?.binding_id ?? ''}:${v.resolution?.expected_revision ?? ''}`,
       ),
     ].join('|');
   }
 
-  private _renderTaskDrawer(
+  private _dp(
     doc: Document,
     d: FlywheelDashboardData,
     taskId: string,
@@ -5140,10 +7637,10 @@ export class ImpFlywheelView extends HTMLElement {
     const att = (d.attention_items ?? []).find((a) => a.task_id === taskId) ?? null;
     const parked =
       (d.lane_health?.circuit_breaker?.parked_items ?? []).find((p) => p.task_id === taskId) ?? null;
-    const td = this._taskDetail?.taskId === taskId ? this._taskDetail : null;
+    const td = this._bt?.taskId === taskId ? this._bt : null;
 
     const title = td?.title ?? qItem?.title ?? parked?.title ?? att?.title ?? taskId;
-    this._setDrawerHeader(title);
+    this._W(title);
 
     const strip = el(doc, 'div', 'fw-drawer-strip');
     const stageLabel =
@@ -5187,14 +7684,14 @@ export class ImpFlywheelView extends HTMLElement {
         : '';
 
     const acts = el(doc, 'div', 'fw-drawer-actions');
-    if (isParked && this._cb.onControl) {
-      const busy = this._busyKey === `control:unpark_task:${taskId}`;
+    if (isParked && this._a.onControl) {
+      const busy = this._o === `control:unpark_task:${taskId}`;
       const ub = el(doc, 'button', 'fw-btn fw-btn-primary', busy ? 'Unparking…' : 'Unpark & Retry');
       ub.dataset['taskAction'] = 'unpark_task';
-      ub.disabled = this._offline || busy;
-      setOfflineHint(ub, this._offline);
+      ub.disabled = this._b || busy;
+      setOfflineHint(ub, this._b);
       ub.addEventListener('click', () => {
-        this._cb.onControl?.({ action: 'unpark_task', task_id: taskId });
+        this._a.onControl?.({ action: 'unpark_task', task_id: taskId });
       });
       acts.append(ub);
     }
@@ -5205,12 +7702,12 @@ export class ImpFlywheelView extends HTMLElement {
       isDecision ? 'Decide in Tasks' : 'Open in Tasks',
     );
     openBtn.dataset['taskAction'] = 'open_tasks';
-    openBtn.addEventListener('click', () => this._cb.onNavigate?.(tasksUrl));
+    openBtn.addEventListener('click', () => this._a.onNavigate?.(tasksUrl));
     acts.append(openBtn);
     if (diffUrl) {
       const dBtn = el(doc, 'button', 'fw-btn', 'Open Diff');
       dBtn.dataset['taskAction'] = 'open_diff';
-      dBtn.addEventListener('click', () => this._cb.onNavigate?.(diffUrl));
+      dBtn.addEventListener('click', () => this._a.onNavigate?.(diffUrl));
       acts.append(dBtn);
     }
 
@@ -5246,7 +7743,7 @@ export class ImpFlywheelView extends HTMLElement {
       intCount(att?.blocks_count),
       td?.unblocks.length ?? 0,
     );
-    const kv = this._kvList(doc, [
+    const kv = this._bz(doc, [
       qItem && ['Stage age', formatDur(qItem.stage_age_ms)],
       qItem && ['Total age', formatDur(qItem.total_age_ms)],
       qItem && ['Executor / Source', `${qItem.executor_label} · ${formatFlywheelSourceLabel(qItem.source_label)}`],
@@ -5324,30 +7821,30 @@ export class ImpFlywheelView extends HTMLElement {
             `Prose-only refs missing typed depends_on: ${proseMissing.join(', ')}`,
           ),
         );
-        if (this._cb.onPreviewDagSync) {
+        if (this._a.onPreviewDagSync) {
           const syncBtn = el(doc, 'button', 'fw-btn', 'Sync DAG Edges');
           syncBtn.dataset['taskAction'] = 'sync_dag_edges';
-          syncBtn.disabled = this._offline || this._busyKey === 'control:sync_dag_edges';
-          setOfflineHint(syncBtn, this._offline);
+          syncBtn.disabled = this._b || this._o === 'control:sync_dag_edges';
+          setOfflineHint(syncBtn, this._b);
           // Subject-only `[taskId]`: never rewrite target tasks (`specs/flywheel.md`).
-          syncBtn.addEventListener('click', () => this._cb.onPreviewDagSync?.([taskId]));
+          syncBtn.addEventListener('click', () => this._a.onPreviewDagSync?.([taskId]));
           missBox.append(syncBtn);
         }
         dagSec.append(missBox);
       }
 
-      const dp = this._dagPreview;
+      const dp = this._X;
       if (dp && dp.taskIds.length === 1 && dp.taskIds[0] === taskId) {
         dagSec.append(
           renderInlineDagPreview(
             doc,
             dp,
-            this._offline,
-            this._busyKey,
-            this._cb.onControl
+            this._b,
+            this._o,
+            this._a.onControl
               ? (_ids, ev) => {
                   if (!ev.isTrusted) return;
-                  this._cb.onControl?.({
+                  this._a.onControl?.({
                     action: 'sync_dag_edges',
                     task_ids: [taskId],
                     dry_run: false,
@@ -5398,19 +7895,19 @@ export class ImpFlywheelView extends HTMLElement {
     body.replaceChildren(...parts);
   }
 
-  private _renderTriageDrawer(
+  private _dy(
     doc: Document,
     d: FlywheelDashboardData,
     bindingId: string,
     body: HTMLElement,
   ): string {
     const att = (d.attention_items ?? []).find((a) => a.binding_id === bindingId) ?? null;
-    const resolved = (this._resolvedTriage ?? []).find((r) => r.binding_id === bindingId) ?? null;
-    const td = this._triageDetail?.bindingId === bindingId ? this._triageDetail : null;
+    const resolved = (this._S ?? []).find((r) => r.binding_id === bindingId) ?? null;
+    const td = this._A?.bindingId === bindingId ? this._A : null;
 
     // Cross-reference any suite finding attached to this binding for instant display before hydration.
     let suiteMatch: { suiteId: string; suiteTitle: string; summaries: string[]; locs: string[]; status: string | null; rev: string | null; taskId: string | null } | null = null;
-    for (const s of this._health?.suites ?? []) {
+    for (const s of this._t?.suites ?? []) {
       const sTitle = describeHealthSuite(s).title;
       if (s.ratchet_resolution?.binding_id === bindingId) {
         suiteMatch = {
@@ -5449,26 +7946,26 @@ export class ImpFlywheelView extends HTMLElement {
 
     const title =
       td?.title ?? att?.title ?? resolved?.title ?? suiteMatch?.summaries[0] ?? bindingId;
-    this._setDrawerHeader(title);
+    this._W(title);
 
     const status =
       td?.triageStatus ??
       resolved?.triage_status ??
       (suiteMatch?.status as FlywheelTriageDetail['triageStatus']) ??
       (att ? 'pending' : null);
-    const rev = this._lookupBindingRevision(
+    const rev = this._aS(
       bindingId,
       td?.revisionFingerprint ?? att?.expected_revision ?? resolved?.revision_fingerprint ?? suiteMatch?.rev ?? null,
     );
     const prio =
-      this._triageDraftPriority ?? td?.priority ?? att?.priority ?? 2;
+      this._bu ?? td?.priority ?? att?.priority ?? 2;
     const stack = projectFlywheelStackModel(d);
     const enabledExecutors = stack.executors.filter((ex) => ex.enabled);
     const rawSourceId = td?.sourceName ?? att?.source_id ?? resolved?.source_name ?? null;
     const suiteId = td?.suiteId ?? suiteMatch?.suiteId ?? att?.suite_id ?? null;
     const srcRow = findStackSource(stack, rawSourceId, Boolean(suiteId));
     const configuredExec = td?.executorName ?? att?.executor_id ?? srcRow?.executor ?? '';
-    const defaultExec = this._triageDraftExecutor !== null ? this._triageDraftExecutor : configuredExec;
+    const defaultExec = this._au !== null ? this._au : configuredExec;
     const taskId = td?.taskId ?? suiteMatch?.taskId ?? att?.task_id ?? null;
 
     const strip = el(doc, 'div', 'fw-drawer-strip');
@@ -5509,28 +8006,28 @@ export class ImpFlywheelView extends HTMLElement {
 
     // Inline 409 revision-conflict confirmation inside drawer (outbox conflict takes precedence).
     const outboxConflict =
-      this._queuedTriage.find((e) => e.bindingId === bindingId && e.status === 'conflict') ?? null;
-    const conflict = this._triageConflict?.bindingId === bindingId ? this._triageConflict : null;
+      this._M.find((e) => e.bindingId === bindingId && e.status === 'conflict') ?? null;
+    const conflict = this._aI?.bindingId === bindingId ? this._aI : null;
     if (outboxConflict || conflict) {
       const cbar = el(doc, 'div', 'fw-conflict-bar');
-      cbar.append(...this._buildConflictNodes(doc, 'triageAction', outboxConflict, conflict, isExternalBinding));
+      cbar.append(...this._cI(doc, 'triageAction', outboxConflict, conflict, isExternalBinding));
       parts.push(cbar);
     }
 
-    const busy = this._busyKey === `triage:${bindingId}`;
-    const canAccept = Boolean(this._cb.onTriage) && !this._offline && !busy;
-    const canQueue = this._offline && this._canQueueOfflineTriage;
-    const canTwoWay = Boolean(this._cb.onTriage) && (!this._offline || canQueue) && !busy;
-    const queuedEntry = this._findQueuedTriage(bindingId);
+    const busy = this._o === `triage:${bindingId}`;
+    const canAccept = Boolean(this._a.onTriage) && !this._b && !busy;
+    const canQueue = this._b && this._I;
+    const canTwoWay = Boolean(this._a.onTriage) && (!this._b || canQueue) && !busy;
+    const queuedEntry = this._bs(bindingId);
     if (queuedEntry && (queuedEntry.status === 'queued' || queuedEntry.status === 'inflight')) {
-      parts.push(this._buildQueuedChip(doc, queuedEntry));
+      parts.push(this._bl(doc, queuedEntry));
     }
 
     if (status === 'pending') {
       defineSelect();
       const controls = el(doc, 'div', 'fw-triage-controls');
       const canQueueReject = canQueue && !isExternalBinding;
-      const canReject = Boolean(this._cb.onTriage) && (!this._offline || canQueueReject) && !busy;
+      const canReject = Boolean(this._a.onTriage) && (!this._b || canQueueReject) && !busy;
       const addSel = (
         input: string,
         label: string,
@@ -5556,7 +8053,7 @@ export class ImpFlywheelView extends HTMLElement {
         String(Math.max(0, Math.min(4, prio))),
         (v) => {
           const parsed = Number(v);
-          if (Number.isInteger(parsed)) this._triageDraftPriority = parsed;
+          if (Number.isInteger(parsed)) this._bu = parsed;
         },
         !canAccept,
       );
@@ -5567,7 +8064,7 @@ export class ImpFlywheelView extends HTMLElement {
           'Target executor',
           [{ value: '', label: 'Default executor' }, ...enabledExecutors.map((ex) => ({ value: ex.id, label: ex.label }))],
           selectedExec,
-          (v) => { this._triageDraftExecutor = v; },
+          (v) => { this._au = v; },
           !canAccept,
         );
       }
@@ -5575,8 +8072,8 @@ export class ImpFlywheelView extends HTMLElement {
         'reason',
         'Dismiss reason',
         FLYWHEEL_DISMISS_REASONS.map((rr) => ({ value: rr.id, label: rr.label })),
-        this._triageDraftReason,
-        (v) => { if (v) this._triageDraftReason = v; },
+        this._bx,
+        (v) => { if (v) this._bx = v; },
         !canReject,
       );
       parts.push(controls);
@@ -5590,29 +8087,29 @@ export class ImpFlywheelView extends HTMLElement {
       );
       acceptBtn.dataset['triageAction'] = 'accept';
       acceptBtn.disabled = !canAccept;
-      setOfflineHint(acceptBtn, this._offline);
+      setOfflineHint(acceptBtn, this._b);
       acceptBtn.addEventListener('click', (ev) => {
         const chosenExec =
-          this._triageDraftExecutor !== null ? this._triageDraftExecutor : (td?.executorName ?? '');
+          this._au !== null ? this._au : (td?.executorName ?? '');
         const isExt =
           td?.externalExecutor === true || isFlywheelExternalExecutorInData(chosenExec, d);
         if (isExt && !ev.isTrusted) return;
-        this._cb.onTriage?.({
+        this._a.onTriage?.({
           bindingId,
           action: 'accept',
           expectedRevision: rev,
-          priority: this._triageDraftPriority ?? prio,
+          priority: this._bu ?? prio,
           ...(chosenExec ? { executor: chosenExec } : {}),
         });
       });
 
-      const snoozeMs = this._mobileLayout ? FLYWHEEL_MOBILE_SNOOZE_MS : 7 * DAY_MS;
-      const snoozeBtn = el(doc, 'button', 'fw-btn', this._mobileLayout ? 'Snooze 24h' : 'Snooze 7d');
+      const snoozeMs = this._c ? FLYWHEEL_MOBILE_SNOOZE_MS : 7 * DAY_MS;
+      const snoozeBtn = el(doc, 'button', 'fw-btn', this._c ? 'Snooze 24h' : 'Snooze 7d');
       snoozeBtn.dataset['triageAction'] = 'defer';
       snoozeBtn.disabled = !canTwoWay;
-      setOfflineHint(snoozeBtn, this._offline, canQueue);
+      setOfflineHint(snoozeBtn, this._b, canQueue);
       snoozeBtn.addEventListener('click', () => {
-        this._cb.onTriage?.({
+        this._a.onTriage?.({
           bindingId,
           action: 'defer',
           expectedRevision: rev,
@@ -5623,13 +8120,13 @@ export class ImpFlywheelView extends HTMLElement {
       const dismissBtn = el(doc, 'button', 'fw-btn', 'Dismiss');
       dismissBtn.dataset['triageAction'] = 'reject';
       dismissBtn.disabled = !canReject;
-      setOfflineHint(dismissBtn, this._offline, canQueueReject);
+      setOfflineHint(dismissBtn, this._b, canQueueReject);
       dismissBtn.addEventListener('click', () => {
-        this._cb.onTriage?.({
+        this._a.onTriage?.({
           bindingId,
           action: 'reject',
           expectedRevision: rev,
-          reason: this._triageDraftReason || 'wont_fix',
+          reason: this._bx || 'wont_fix',
         });
       });
       acts.append(acceptBtn, snoozeBtn, dismissBtn);
@@ -5644,9 +8141,9 @@ export class ImpFlywheelView extends HTMLElement {
       );
       reopenBtn.dataset['triageAction'] = 'reopen';
       reopenBtn.disabled = !canTwoWay;
-      setOfflineHint(reopenBtn, this._offline, canQueue);
+      setOfflineHint(reopenBtn, this._b, canQueue);
       reopenBtn.addEventListener('click', () => {
-        this._cb.onTriage?.({ bindingId, action: 'reopen', expectedRevision: rev });
+        this._a.onTriage?.({ bindingId, action: 'reopen', expectedRevision: rev });
       });
       acts.append(reopenBtn);
       parts.push(acts);
@@ -5657,7 +8154,7 @@ export class ImpFlywheelView extends HTMLElement {
       tb.addEventListener('click', () => this.openDrawer({ kind: 'task', id: taskId }, tb));
       const ob = el(doc, 'button', 'fw-btn', 'Open in Tasks');
       ob.addEventListener('click', () =>
-        this._cb.onNavigate?.(`/?view=tasks&task=${encodeURIComponent(taskId)}`),
+        this._a.onNavigate?.(`/?view=tasks&task=${encodeURIComponent(taskId)}`),
       );
       acts.append(tb, ob);
       parts.push(acts);
@@ -5694,7 +8191,7 @@ export class ImpFlywheelView extends HTMLElement {
 
     const reason = td?.decisionReason || resolved?.reason;
     parts.push(
-      this._kvList(doc, [
+      this._bz(doc, [
         ['Binding ID', bindingId],
         configuredExec
           ? ['Executor', stack.executors.find((e) => e.id.toLowerCase() === configuredExec.toLowerCase())?.label ?? configuredExec]
@@ -5746,26 +8243,26 @@ export class ImpFlywheelView extends HTMLElement {
     ].join('|');
   }
 
-  private _renderKpiDrawer(
+  private _dg(
     doc: Document,
     d: FlywheelDashboardData,
     kpiId: FlywheelKpiExplainId,
     body: HTMLElement,
   ): void {
     const info = buildKpiExplainContent(d, kpiId);
-    this._setDrawerHeader(info.title);
-    const list = this._kvList(doc, info.rows.map((r) => [r.label, r.value]));
+    this._W(info.title);
+    const list = this._bz(doc, info.rows.map((r) => [r.label, r.value]));
     const parts: HTMLElement[] = [
       el(doc, 'div', 'fw-pop-headline', info.headline),
       el(doc, 'p', 'fw-pop-def', info.definition),
       list,
       el(doc, 'div', 'fw-pop-scope', info.scope),
     ];
-    if (this._cb.onNavigate && isTasksViewAvailable(doc)) {
+    if (this._a.onNavigate && isTasksViewAvailable(doc)) {
       const acts = el(doc, 'div', 'fw-drawer-actions');
       const pipeBtn = el(doc, 'button', 'fw-btn fw-btn-primary', 'Open in Tasks Pipeline');
       pipeBtn.dataset['kpiAction'] = 'open-pipeline';
-      pipeBtn.addEventListener('click', () => this._openPipeline('lane:promote'));
+      pipeBtn.addEventListener('click', () => this._aw('lane:promote'));
       acts.append(pipeBtn);
       parts.push(acts);
     }
@@ -5778,3 +8275,449 @@ export function defineFlywheelView(): void {
     customElements.define(IMP_FLYWHEEL_VIEW_TAG, ImpFlywheelView);
   }
 }
+
+const intCount = clampCount;
+const safeCount = clampCount;
+const el = hEl;
+const gEl = hEl;
+const iconEl = hIcon;
+const setText = setTxt;
+const syncChildren = syncKids;
+const KIND_LABELS = ATTENTION_KIND_LABELS;
+
+
+export const FLYWHEEL_GLANCE_PARADIGM = 'imp.view@1' as const;
+export const FLYWHEEL_GLANCE_BLOCK_KIND = 'flywheel.dashboard' as const;
+export const FLYWHEEL_GLANCE_SPEC_ID = 'flywheel-dashboard-glance' as const;
+export const FLYWHEEL_GLANCE_SPEC_REF = 'ui/glance.view.json' as const;
+export const FLYWHEEL_GLANCE_OFFLINE_MODE = 'snapshot' as const;
+export const FLYWHEEL_GLANCE_PRIVACY_REDACTED = 'redact_locked' as const;
+export const FLYWHEEL_GLANCE_REDACTED_LABEL = 'Unlock to view item' as const;
+export const FLYWHEEL_GLANCE_REDACTED_SUMMARY = 'Unlock to view items' as const;
+export const FLYWHEEL_GLANCE_MAX_ITEMS_MD = 3;
+export const IMP_FLYWHEEL_GLANCE_TAG = 'imp-flywheel-glance' as const;
+
+export type FlywheelGlanceDisplayMode = 'inline' | 'glance';
+export type FlywheelGlanceSizeSlot = 'sm' | 'md';
+export type FlywheelGlancePrivacy = 'public' | 'redact_locked';
+export type FlywheelGlanceTone = 'ok' | 'warn' | 'danger' | 'accent' | 'neutral';
+
+export const FLYWHEEL_GLANCE_DISPLAY_MODES: readonly FlywheelGlanceDisplayMode[] = Object.freeze([
+  'inline',
+  'glance',
+]);
+export const FLYWHEEL_GLANCE_SIZE_SLOTS: readonly FlywheelGlanceSizeSlot[] = Object.freeze([
+  'sm',
+  'md',
+]);
+
+export interface FlywheelGlanceAtom {
+  readonly id: string;
+  readonly label: string;
+  readonly value: string;
+  readonly privacy: FlywheelGlancePrivacy;
+  readonly redacted: boolean;
+  readonly tone?: FlywheelGlanceTone;
+}
+
+export interface FlywheelGlanceItem {
+  readonly privacy: 'redact_locked';
+  readonly redacted: boolean;
+  readonly kind: FlywheelAttentionKind;
+  readonly severity: 'blocking' | 'action_needed';
+  readonly title: string;
+  readonly focus: string | null;
+  readonly deepLink: string;
+}
+
+export interface FlywheelGlanceSummary {
+  readonly paradigm: typeof FLYWHEEL_GLANCE_PARADIGM;
+  readonly blockKind: typeof FLYWHEEL_GLANCE_BLOCK_KIND;
+  readonly specRef: typeof FLYWHEEL_GLANCE_SPEC_REF;
+  readonly displayMode: FlywheelGlanceDisplayMode;
+  readonly sizeSlot: FlywheelGlanceSizeSlot;
+  readonly offline: typeof FLYWHEEL_GLANCE_OFFLINE_MODE;
+  readonly locked: boolean;
+  readonly verdict: FlywheelVerdictState;
+  readonly verdictHeadline: string;
+  readonly verdictTone: FlywheelGlanceTone;
+  readonly needs_you_count: number;
+  readonly auto_fixing_count: number;
+  readonly health_suites: string;
+  readonly sources_count: number;
+  readonly live_promoted_rev: number | null;
+  readonly connection: FlywheelConnectionState;
+  readonly cachedAtMs: number | null;
+  readonly deepLink: string;
+  readonly atoms: readonly FlywheelGlanceAtom[];
+  readonly items: readonly FlywheelGlanceItem[];
+}
+
+export interface FlywheelGlanceOptions {
+  readonly displayMode?: FlywheelGlanceDisplayMode;
+  readonly sizeSlot?: FlywheelGlanceSizeSlot;
+  readonly locked?: boolean;
+  readonly connection?: FlywheelConnectionState;
+  readonly cachedAtMs?: number | null;
+}
+
+export interface FlywheelGlanceViewSpecAtom {
+  readonly kind: 'text';
+  readonly id: string;
+  readonly variant: 'heading' | 'body' | 'muted';
+  readonly title: string;
+  readonly template: string;
+}
+
+export interface FlywheelGlanceViewSpec {
+  readonly v: 1;
+  readonly id: typeof FLYWHEEL_GLANCE_SPEC_ID;
+  readonly title: string;
+  readonly layout: 'stack';
+  readonly params: Readonly<
+    Record<string, { readonly type: 'string' | 'number' | 'boolean'; readonly default: string | number | boolean }>
+  >;
+  readonly capabilities: readonly ['ui.read', 'state.read:flywheel'];
+  readonly atoms: readonly FlywheelGlanceViewSpecAtom[];
+}
+
+function formatAge(ms: number): string {
+  const s = Math.max(0, Math.floor(ms / 1_000));
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m}m`;
+  const h = Math.floor(m / 60);
+  if (h < 24) return `${h}h`;
+  return `${Math.floor(h / 24)}d`;
+}
+
+function summarizeHealthSuites(
+  activeRaw: number | undefined,
+  cleanRaw: number | undefined,
+): { readonly label: string; readonly tone: FlywheelGlanceTone } {
+  const active = safeCount(activeRaw);
+  if (active <= 0) return { label: '—', tone: 'neutral' };
+  const clean = Math.min(active, safeCount(cleanRaw));
+  return {
+    label: `${formatNumber(clean)}/${formatNumber(active)} clean`,
+    tone: clean >= active ? 'ok' : 'warn',
+  };
+}
+
+/** Builds a canonical `/?view=flywheel` deep link (with optional `focus=` drawer/sheet target). */
+export function buildFlywheelDeepLink(focus?: string | null): string {
+  const clean = typeof focus === 'string' ? focus.trim() : '';
+  if (!clean) return '/?view=flywheel';
+  return `/?view=flywheel&focus=${encodeURIComponent(clean)}`;
+}
+
+/**
+ * Projects a deterministic, 0-token glanceable summary from a `FlywheelDashboardData` snapshot.
+ * When `locked` is true, every `redact_locked` attention item strips its title, detail, and
+ * target IDs/focus deep-link, and `verdictHeadline` falls back to count-only
+ * canonical strings so zero sensitive text can leak on a locked surface.
+ */
+export function projectFlywheelGlanceSummary(
+  data: FlywheelDashboardData,
+  opts?: FlywheelGlanceOptions,
+): FlywheelGlanceSummary {
+  const displayMode: FlywheelGlanceDisplayMode = opts?.displayMode === 'inline' ? 'inline' : 'glance';
+  const sizeSlot: FlywheelGlanceSizeSlot = opts?.sizeSlot === 'md' ? 'md' : 'sm';
+  const locked = opts?.locked === true;
+  const connection: FlywheelConnectionState = opts?.connection ?? 'live';
+  const cachedAtMs =
+    typeof opts?.cachedAtMs === 'number' && Number.isFinite(opts.cachedAtMs)
+      ? opts.cachedAtMs
+      : null;
+
+  const verdict = resolveFlywheelVerdict(data);
+  const rawTone: FlywheelGlanceTone =
+    verdict.state === 'needs_you'
+      ? verdict.blocking_count > 0 || verdict.severity === 'blocking'
+        ? 'danger'
+        : 'warn'
+      : verdict.state === 'swarm_working'
+        ? 'accent'
+        : 'ok';
+  // Never display a green `ok` live dot on offline/cached data (`specs/flywheel.md`).
+  const verdictTone: FlywheelGlanceTone =
+    connection !== 'live' && rawTone === 'ok' ? 'neutral' : rawTone;
+  const verdictHeadline = locked ? formatMobileVerdictLabel(verdict) : verdict.headline;
+
+  const s = data.summary;
+  const needsYou = safeCount(verdict.needs_you_count);
+  const autoFixing = safeCount(
+    data.verdict?.auto_fixing_count ?? s.auto_fixing_count ?? data.auto_fixing_total ?? data.auto_fixing?.length,
+  );
+  const suites = summarizeHealthSuites(verdict.active_suites_count, verdict.clean_suites_count);
+  const sourcesCount = projectFlywheelStackModel(data).enabledSourceCount;
+  const rawRev =
+    verdict.live_promoted_rev ??
+    s.live_promoted_rev ??
+    data.lane_health?.promote_lane?.live_promoted_rev ??
+    null;
+  const liveRev = typeof rawRev === 'number' && Number.isFinite(rawRev) && rawRev > 0
+    ? Math.trunc(rawRev)
+    : null;
+  const revLabel = liveRev !== null ? `@${liveRev}` : '—';
+
+  const rawItems = sizeSlot === 'md' ? (data.attention_items ?? []).slice(0, FLYWHEEL_GLANCE_MAX_ITEMS_MD) : [];
+  const items: FlywheelGlanceItem[] = rawItems.map((it) => {
+    const focus = locked ? null : (serializeFlywheelDrawerTarget(attentionDrawerTarget(it)) || null);
+    return Object.freeze({
+      privacy: FLYWHEEL_GLANCE_PRIVACY_REDACTED,
+      redacted: locked,
+      kind: it.kind,
+      severity: it.severity,
+      title: locked ? FLYWHEEL_GLANCE_REDACTED_LABEL : it.title,
+      focus,
+      deepLink: buildFlywheelDeepLink(focus),
+    });
+  });
+
+  const pubAtom = (id: string, label: string, value: string, tone: FlywheelGlanceTone = 'neutral'): FlywheelGlanceAtom =>
+    Object.freeze({ id, label, value, privacy: 'public', redacted: false, tone });
+  const atoms: FlywheelGlanceAtom[] = [
+    pubAtom('verdict', 'Verdict', verdictHeadline, verdictTone),
+    pubAtom('needs_you_count', 'Needs triage', formatNumber(needsYou), needsYou > 0 ? (verdict.blocking_count > 0 ? 'danger' : 'warn') : 'neutral'),
+    pubAtom('auto_fixing_count', 'Auto-fixing', formatNumber(autoFixing), autoFixing > 0 ? 'accent' : 'neutral'),
+    pubAtom('health_suites', 'Suites', suites.label, connection !== 'live' && suites.tone === 'ok' ? 'neutral' : suites.tone),
+  ];
+
+  if (sizeSlot === 'md') {
+    atoms.push(
+      pubAtom('sources_count', 'Sources', formatNumber(sourcesCount)),
+      pubAtom('live_promoted_rev', 'Promoted', revLabel),
+    );
+    for (let i = 0; i < items.length; i += 1) {
+      const it = items[i]!;
+      atoms.push(
+        Object.freeze({
+          id: `attention_item_${i}`,
+          label: KIND_LABELS[it.kind] ?? 'Item',
+          value: it.title,
+          privacy: FLYWHEEL_GLANCE_PRIVACY_REDACTED,
+          redacted: it.redacted,
+          tone: it.severity === 'blocking' ? 'danger' : 'warn',
+        }),
+      );
+    }
+  }
+
+  return Object.freeze({
+    paradigm: FLYWHEEL_GLANCE_PARADIGM,
+    blockKind: FLYWHEEL_GLANCE_BLOCK_KIND,
+    specRef: FLYWHEEL_GLANCE_SPEC_REF,
+    displayMode,
+    sizeSlot,
+    offline: FLYWHEEL_GLANCE_OFFLINE_MODE,
+    locked,
+    verdict: verdict.state,
+    verdictHeadline,
+    verdictTone,
+    needs_you_count: needsYou,
+    auto_fixing_count: autoFixing,
+    health_suites: suites.label,
+    sources_count: sourcesCount,
+    live_promoted_rev: liveRev,
+    connection,
+    cachedAtMs,
+    deepLink: buildFlywheelDeepLink(null),
+    atoms: Object.freeze(atoms),
+    items: Object.freeze(items),
+  });
+}
+
+function stripTemplateBraces(text: string): string {
+  return text.replace(/[\u0000-\u001f\u007f]/g, ' ').replaceAll('{', '(').replaceAll('}', ')').trim();
+}
+
+/**
+ * Emits a strictly valid `imp.view@1` `ViewSpec` document matching `ui/glance.view.json`
+ * (zero unknown fields, zero item-title leakage when `summary.locked` is true).
+ */
+export function buildFlywheelGlanceViewSpec(
+  summary: FlywheelGlanceSummary,
+): FlywheelGlanceViewSpec {
+  const revLabel = summary.live_promoted_rev !== null ? `@${summary.live_promoted_rev}` : '—';
+  const headline = stripTemplateBraces(summary.verdictHeadline).slice(0, 240) || 'Flywheel';
+  const suitesLabel = stripTemplateBraces(summary.health_suites).slice(0, 240) || '—';
+  const attentionSummary =
+    summary.needs_you_count === 0
+      ? 'No items need attention'
+      : summary.locked
+        ? `${summary.needs_you_count} ${summary.needs_you_count === 1 ? 'item' : 'items'} — ${FLYWHEEL_GLANCE_REDACTED_SUMMARY}`
+        : summary.items.length > 0
+          ? summary.items.map((it) => stripTemplateBraces(it.title)).join(' · ').slice(0, 240)
+          : `${summary.needs_you_count} needing attention`;
+
+  const textAtom = (
+    id: string,
+    variant: FlywheelGlanceViewSpecAtom['variant'],
+    title: string,
+    template: string,
+  ): FlywheelGlanceViewSpecAtom => ({ kind: 'text', id, variant, title, template });
+  const atoms: FlywheelGlanceViewSpecAtom[] = [
+    textAtom('verdict', 'heading', 'Flywheel status', `${headline} · ${summary.needs_you_count} need triage · ${summary.auto_fixing_count} auto-fixing`),
+    textAtom('needs_you_count', 'body', 'Needs triage', `${summary.needs_you_count} needing triage`),
+    textAtom('auto_fixing_count', 'body', 'Auto-fixing', `${summary.auto_fixing_count} auto-fixing`),
+    textAtom('health_suites', 'muted', 'Project health', `Suites: ${suitesLabel}`),
+  ];
+  if (summary.sizeSlot === 'md') {
+    atoms.push(
+      textAtom('sources_count', 'body', 'Sources', `${summary.sources_count} ${summary.sources_count === 1 ? 'source' : 'sources'} enabled`),
+      textAtom('live_promoted_rev', 'muted', 'Promoted revision', `Promoted: ${revLabel}`),
+      textAtom('attention_items', 'muted', 'Attention items', attentionSummary),
+    );
+  }
+
+  return Object.freeze({
+    v: 1,
+    id: FLYWHEEL_GLANCE_SPEC_ID,
+    title: 'Flywheel',
+    layout: 'stack',
+    params: Object.freeze<FlywheelGlanceViewSpec['params']>({
+      verdict: { type: 'string', default: headline },
+      needs_you_count: { type: 'number', default: summary.needs_you_count },
+      auto_fixing_count: { type: 'number', default: summary.auto_fixing_count },
+      health_suites: { type: 'string', default: suitesLabel },
+      sources_count: { type: 'number', default: summary.sources_count },
+      live_promoted_rev: { type: 'string', default: revLabel },
+      attention_summary: { type: 'string', default: attentionSummary },
+      item_title_privacy: { type: 'string', default: FLYWHEEL_GLANCE_PRIVACY_REDACTED },
+      locked: { type: 'boolean', default: summary.locked },
+      size_slot: { type: 'string', default: summary.sizeSlot },
+    }),
+    capabilities: Object.freeze(['ui.read', 'state.read:flywheel'] as const),
+    atoms: Object.freeze(atoms),
+  });
+}
+
+/** Renders a `FlywheelGlanceSummary` card synchronously using pure `textContent` DOM nodes. */
+export function renderFlywheelGlance(
+  root: HTMLElement,
+  summary: FlywheelGlanceSummary,
+  opts?: { readonly onNavigate?: (url: string) => void; readonly nowMs?: number },
+): void {
+  const doc = root.ownerDocument;
+  const nav = opts?.onNavigate;
+  const mkLink = (cls: string, href: string, text?: string): HTMLAnchorElement => {
+    const a = gEl(doc, 'a', cls, text);
+    a.href = href;
+    if (nav) a.addEventListener('click', (ev) => { ev.preventDefault(); nav(href); });
+    return a;
+  };
+  const card = gEl(doc, 'section', 'fw-glance');
+  card.dataset['paradigm'] = summary.paradigm;
+  card.dataset['blockKind'] = summary.blockKind;
+  card.dataset['displayMode'] = summary.displayMode;
+  card.dataset['sizeSlot'] = summary.sizeSlot;
+  card.dataset['offlineMode'] = summary.offline;
+  card.dataset['locked'] = summary.locked ? 'true' : 'false';
+  card.dataset['verdict'] = summary.verdict;
+  card.dataset['connection'] = summary.connection;
+  card.setAttribute('aria-label', `Flywheel: ${summary.verdictHeadline}`);
+
+  const head = gEl(doc, 'div', 'fw-glance-head');
+  const titleLink = mkLink('fw-glance-title', summary.deepLink);
+  titleLink.dataset['glanceLink'] = 'root';
+  const dot = gEl(doc, 'span', 'fw-verdict-dot');
+  dot.dataset['tone'] = summary.verdictTone;
+  dot.setAttribute('aria-hidden', 'true');
+  const headline = gEl(doc, 'span', 'fw-glance-headline', summary.verdictHeadline);
+  headline.dataset['atom'] = 'verdict';
+  headline.dataset['privacy'] = 'public';
+  titleLink.append(dot, headline);
+  head.append(titleLink);
+
+  const nowMs = typeof opts?.nowMs === 'number' ? opts.nowMs : Date.now();
+  const ageSuffix =
+    summary.cachedAtMs !== null ? ` · cached ${formatAge(nowMs - summary.cachedAtMs)} ago` : '';
+  const statusText =
+    summary.connection === 'offline'
+      ? `Offline${ageSuffix}`
+      : summary.connection === 'reconnecting'
+        ? `Reconnecting${ageSuffix}`
+        : summary.live_promoted_rev !== null && summary.sizeSlot === 'sm'
+          ? `@${summary.live_promoted_rev}`
+          : 'Live';
+  const statusChip = gEl(doc, 'span', 'fw-sync-chip fw-glance-status', statusText);
+  statusChip.dataset['tone'] = summary.connection === 'live' ? 'ok' : 'warn';
+  head.append(statusChip);
+  card.append(head);
+
+  const grid = gEl(doc, 'dl', 'fw-glance-metrics');
+  for (const atom of summary.atoms) {
+    if (atom.id === 'verdict' || atom.privacy === FLYWHEEL_GLANCE_PRIVACY_REDACTED) continue;
+    const cell = gEl(doc, 'div', 'fw-glance-metric');
+    cell.dataset['atom'] = atom.id;
+    cell.dataset['privacy'] = atom.privacy;
+    if (atom.tone) cell.dataset['tone'] = atom.tone;
+    const dt = gEl(doc, 'dt', 'fw-glance-label', atom.label);
+    const dd = gEl(doc, 'dd', 'fw-glance-value', atom.value);
+    cell.append(dt, dd);
+    grid.append(cell);
+  }
+  card.append(grid);
+
+  if (summary.sizeSlot === 'md' && summary.items.length > 0) {
+    const list = gEl(doc, 'ul', 'fw-glance-items');
+    list.setAttribute('aria-label', summary.locked ? 'Attention items (locked)' : 'Attention items');
+    for (const it of summary.items) {
+      const li = gEl(doc, 'li', 'fw-glance-item');
+      li.dataset['privacy'] = it.privacy;
+      li.dataset['redacted'] = it.redacted ? 'true' : 'false';
+      li.dataset['kind'] = it.kind;
+      li.dataset['severity'] = it.severity;
+      const badge = gEl(doc, 'span', 'fw-glance-item-kind', KIND_LABELS[it.kind] ?? 'Item');
+      badge.dataset['tone'] = it.severity === 'blocking' ? 'danger' : 'warn';
+      if (it.redacted) {
+        const placeholder = gEl(doc, 'span', 'fw-glance-item-title', FLYWHEEL_GLANCE_REDACTED_LABEL);
+        placeholder.dataset['redacted'] = 'true';
+        li.append(badge, placeholder);
+      } else {
+        const link = mkLink('fw-glance-item-title', it.deepLink, it.title);
+        if (it.focus) link.dataset['focus'] = it.focus;
+        li.append(badge, link);
+      }
+      list.append(li);
+    }
+    card.append(list);
+  }
+
+  root.replaceChildren(card);
+}
+
+/** Lightweight custom element hosting the 0-token `imp.view@1` Flywheel glanceable card. */
+export class ImpFlywheelGlance extends HTMLElement {
+  declare private _bG: FlywheelGlanceSummary | undefined;
+  declare private _df: { readonly onNavigate?: (url: string) => void; readonly nowMs?: number } | undefined;
+
+  setSummary(
+    summary: FlywheelGlanceSummary,
+    opts?: { readonly onNavigate?: (url: string) => void; readonly nowMs?: number },
+  ): void {
+    this._bG = summary;
+    this._df = opts;
+    if (this.isConnected) this._cK();
+  }
+
+  connectedCallback(): void {
+    this._cK();
+  }
+
+  connectedMoveCallback(): void {
+    /* moveBefore() safe */
+  }
+
+  private _cK(): void {
+    if (this._bG) renderFlywheelGlance(this, this._bG, this._df);
+  }
+}
+
+export function defineFlywheelGlance(): void {
+  if (typeof customElements !== 'undefined' && !customElements.get(IMP_FLYWHEEL_GLANCE_TAG)) {
+    customElements.define(IMP_FLYWHEEL_GLANCE_TAG, ImpFlywheelGlance);
+  }
+}
+

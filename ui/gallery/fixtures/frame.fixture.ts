@@ -1,4 +1,4 @@
-// Dev-only Lookbook fixture for <imp-frame> (ui/SPEC.md §§2.5, 7.2.6, 7.3 #100).
+// Dev-only Lookbook fixture for <imp-frame> (ui/SPEC.md).
 // Never packed into production ui/dist/asset_manifest.json.
 
 import { DEFAULT_FRAME_CAPABILITIES, type FrameHostBridge, type FrameProtocol, IMP_FRAME_TAG, type ImpFrame } from '../../components/frame';

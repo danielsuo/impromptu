@@ -1,9 +1,9 @@
-// Real headless Chrome CDP E2E resilience suite for Offline M3.1-M3.3 (specs/offline.md §§4.3, 5.4, 6.1-6.3, 8).
+// Real headless Chrome CDP E2E resilience suite for Offline M3.1-M3.3 (specs/offline.md).
 // Covers:
 // 1. Quiet topbar sync chip (0px #pane-topbar overflow at 375x812, 443x862, 1440x900, MAX_TOP_STATUS_SLOTS,
 //    keyboard/ARIA), Sync & Queue popover + Swarm inline Queued edit/cancel (restore-to-draft + cascade)
 //    and Needs review conflict-resolution round-trip (Keep mine, Take server, Edit & retry, Check status, Discard).
-// 2. §6.1 offline-disabled safety gating across Workbench, Settings (incl. uncached re-hydrate on live),
+// 2. Offline-disabled safety gating across Workbench, Settings (incl. uncached re-hydrate on live),
 //    Swarm (channels/agents/detail/lifecycle), Models (incl. non-blanking offline quota cache + authRequired),
 //    and Speech2Text (mic + speech2text.toggle E_OFFLINE_ONE_WAY), plus re-enable on live.
 // 3. Settings `Offline & Storage` (quota/breakdown, persist(), iOS warm status, Clear offline cache sparing

@@ -50,7 +50,7 @@ use crate::store::{Store, StoreOpener, StoreTarget};
 use crate::adapter::{
     is_remote_store_target, parse_store_uri_scheme, redact_store_uri,
     redact_uri_passwords_in_text, uri_has_query_key, CoreStoreSection, StoreBackendKind,
-    STORE_BACKEND_ENV_SCOPE, STORE_BACKEND_ENV_TARGET,
+    DRIVERLESS_BACKEND_ERR_MARKER, STORE_BACKEND_ENV_SCOPE, STORE_BACKEND_ENV_TARGET,
 };
 use impromptu_core::config::{opt_trimmed, resolve_path};
 use crate::rpc::StoreOkResult;
@@ -86,6 +86,12 @@ use tokio::sync::{mpsc, RwLock};
 use tokio_util::sync::CancellationToken;
 
 pub const STORE_SOCKET_ENV: &str = "IMP_STORE_SOCKET";
+/// Optional backend identifier naming the Store backend served by [`STORE_SOCKET_ENV`]
+/// (for example `"postgres"`). When unset, [`STORE_SOCKET_ENV`] applies strictly to SQLite
+/// targets so remote/plugin stores and local SQLite stores never cross-dial each other.
+pub const STORE_SOCKET_BACKEND_ENV: &str = "IMP_STORE_SOCKET_BACKEND";
+/// Environment override selecting the standalone `impromptu-store` executable path.
+pub const STORE_BIN_ENV: &str = "IMP_STORE_BIN";
 const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -140,6 +146,35 @@ fn is_transient_socket_error(err: &std::io::Error) -> bool {
             | ErrorKind::BrokenPipe
             | ErrorKind::UnexpectedEof
     )
+}
+
+fn short_backend_name(kind: &StoreBackendKind) -> String {
+    match kind {
+        StoreBackendKind::Sqlite => "sqlite".to_string(),
+        StoreBackendKind::Memory => "memory".to_string(),
+        StoreBackendKind::Plugin(name) => {
+            let low = name.trim().to_ascii_lowercase();
+            let short = low
+                .strip_suffix("_store")
+                .or_else(|| low.strip_suffix("-store"))
+                .unwrap_or(&low);
+            if short == "postgresql" {
+                "postgres".to_string()
+            } else {
+                short.to_string()
+            }
+        }
+    }
+}
+
+fn socket_backend_matches(kind: &StoreBackendKind, raw_backend: Option<&str>) -> bool {
+    let Some(raw) = raw_backend.and_then(|s| opt_trimmed(Some(s))) else {
+        return matches!(kind, StoreBackendKind::Sqlite);
+    };
+    let Ok(parsed) = StoreBackendKind::parse(&raw) else {
+        return false;
+    };
+    short_backend_name(kind) == short_backend_name(&parsed)
 }
 
 fn is_socket_connectable(sock: &Path) -> bool {
@@ -908,6 +943,9 @@ impl RpcStoreBackend {
         let auth_fn: AuthTokenFn = Arc::new(move || hello_token.clone());
         let pname = entry.name.clone();
         let factory = entry.factory;
+        let factory_err: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let factory_err_slot = Arc::clone(&factory_err);
+        let take_factory_err = || factory_err.lock().ok().and_then(|mut g| g.take());
         let driver = spawn_driver(
             move |_rt| {
                 let (client_io, server_io) = tokio::io::duplex(INPROC_DUPLEX_BUFFER_BYTES);
@@ -919,7 +957,13 @@ impl RpcStoreBackend {
                 };
                 tokio::spawn(async move {
                     if let Err(e) = factory(launch, server_r, server_w).await {
-                        eprintln!("[plugin:{pname}] {}", redact_uri_passwords_in_text(&e));
+                        let scrubbed = redact_uri_passwords_in_text(&e);
+                        if !scrubbed.contains(DRIVERLESS_BACKEND_ERR_MARKER) {
+                            eprintln!("[plugin:{pname}] {scrubbed}");
+                        }
+                        if let Ok(mut slot) = factory_err_slot.lock() {
+                            *slot = Some(scrubbed);
+                        }
                     }
                 });
                 Ok((
@@ -928,9 +972,21 @@ impl RpcStoreBackend {
                 ))
             },
             auth_fn,
-        )?;
-        Self::open_on_driver(driver, open, watch_filter)
-            .map_err(|e| redact_uri_passwords_in_text(&String::from(e)))
+        )
+        .map_err(|e| {
+            let scrubbed = redact_uri_passwords_in_text(&e);
+            match take_factory_err() {
+                Some(fe) => format!("{fe} ({scrubbed})"),
+                None => scrubbed,
+            }
+        })?;
+        Self::open_on_driver(driver, open, watch_filter).map_err(|e| {
+            let scrubbed = redact_uri_passwords_in_text(&String::from(e));
+            match take_factory_err() {
+                Some(fe) if !scrubbed.contains(&fe) => format!("{fe} ({scrubbed})"),
+                _ => scrubbed,
+            }
+        })
     }
 
     /// Opens an additional `store_id` on the same underlying store plugin process (e.g. for
@@ -1288,7 +1344,7 @@ impl RpcStoreOpener {
         Some((entry, spec))
     }
 
-    pub(crate) fn resolve_plugin_cmd(&self, kind: &StoreBackendKind) -> Option<(PathBuf, Vec<String>)> {
+    pub fn resolve_plugin_cmd(&self, kind: &StoreBackendKind) -> Option<(PathBuf, Vec<String>)> {
         let bin_name = kind.binary_name()?;
         if let Some(p) = self.explicit_or_env_bin(kind) {
             return Some((p, Vec::new()));
@@ -1313,10 +1369,8 @@ impl RpcStoreOpener {
                 PathBuf::from(prog)
             } else if prog.contains('/') || prog.contains('\\') {
                 spec.root_dir.join(prog)
-            } else if let Some(found) = resolve_bare_plugin_exe(prog) {
-                found
             } else {
-                PathBuf::from(prog)
+                resolve_bare_store_exe(prog, matches!(kind, StoreBackendKind::Plugin(_)))
             };
             return Some((resolved, args));
         }
@@ -1333,7 +1387,7 @@ impl RpcStoreOpener {
             return Some((p, Vec::new()));
         }
         Some((
-            resolve_bare_plugin_exe(&bin_name).unwrap_or_else(|| PathBuf::from(&bin_name)),
+            resolve_bare_store_exe(&bin_name, matches!(kind, StoreBackendKind::Plugin(_))),
             Vec::new(),
         ))
     }
@@ -1432,7 +1486,27 @@ impl RpcStoreOpener {
         };
         let watch_filter = normalize_opt_watch_filter(self.watch_filter.clone())?;
         let is_sqlite = matches!(kind, StoreBackendKind::Sqlite);
-        let explicit_sock = is_sqlite.then(|| self.effective_store_socket()).flatten();
+        let env_sock = std::env::var(STORE_SOCKET_ENV)
+            .ok()
+            .and_then(|v| opt_trimmed(Some(&v)))
+            .map(PathBuf::from);
+        let env_sock_backend = std::env::var(STORE_SOCKET_BACKEND_ENV)
+            .ok()
+            .and_then(|v| opt_trimmed(Some(&v)));
+        let explicit_sock = match self.store_socket.clone() {
+            Some(sock) => {
+                let is_env_sock = env_sock.as_deref() == Some(sock.as_path());
+                let matches = if is_env_sock {
+                    socket_backend_matches(&kind, env_sock_backend.as_deref())
+                } else {
+                    is_sqlite || socket_backend_matches(&kind, env_sock_backend.as_deref())
+                };
+                matches.then_some(sock)
+            }
+            None => self
+                .effective_store_socket()
+                .filter(|_| socket_backend_matches(&kind, env_sock_backend.as_deref())),
+        };
         let discovered_sock = if is_sqlite && explicit_sock.is_none() {
             match target {
                 StoreTarget::Sqlite(p) => active_shared_socket_for_db(p),
@@ -1597,13 +1671,43 @@ impl RpcStoreOpener {
             }
             let env_refs: Vec<(&str, &str)> =
                 child_env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-            RpcStoreBackend::connect_in_process_factory_filtered(
+            let inproc_res = RpcStoreBackend::connect_in_process_factory_filtered(
                 entry,
                 spec,
                 &env_refs,
-                open_params,
-                watch_filter,
-            )
+                open_params.clone(),
+                watch_filter.clone(),
+            );
+            match inproc_res {
+                Ok(be) => Ok(be),
+                Err(inproc_err)
+                    if matches!(kind, StoreBackendKind::Plugin(_))
+                        && inproc_err.contains(DRIVERLESS_BACKEND_ERR_MARKER) =>
+                {
+                    if let Some((program, args)) =
+                        self.resolve_plugin_cmd(kind).filter(|(p, _)| p.is_file())
+                    {
+                        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+                        match RpcStoreBackend::connect_stdio_filtered(
+                            &program,
+                            &arg_refs,
+                            &env_refs,
+                            open_params,
+                            watch_filter,
+                        ) {
+                            Ok(be) => return Ok(be),
+                            Err(oop_err) => {
+                                return Err(redact_uri_passwords_in_text(&format!(
+                                    "{inproc_err}; out-of-process fallback '{}' failed: {oop_err}",
+                                    program.display()
+                                )));
+                            }
+                        }
+                    }
+                    Err(redact_uri_passwords_in_text(&inproc_err))
+                }
+                Err(err) => Err(redact_uri_passwords_in_text(&err)),
+            }
         } else {
             let env_refs: Vec<(&str, &str)> =
                 child_env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
@@ -2178,6 +2282,32 @@ pub fn mint_principal_token_for_socket(
             .filter(|s| !s.is_empty())
     });
     mint_store_auth_token(&secret, eff_scope.as_deref(), principal).ok()
+}
+
+pub(crate) fn resolve_bare_store_exe(prog: &str, allow_cargo_bin: bool) -> PathBuf {
+    if let Some(found) = resolve_bare_plugin_exe(prog) {
+        return found;
+    }
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            let cand = dir.join(prog);
+            if cand.is_file() {
+                return cand;
+            }
+        }
+    }
+    if allow_cargo_bin {
+        if let Some(cargo_home) = std::env::var_os("CARGO_HOME").filter(|v| !v.is_empty()) {
+            let cand = PathBuf::from(cargo_home).join("bin").join(prog);
+            if cand.is_file() {
+                return cand;
+            }
+        }
+        if let Some(cand) = resolve_path(&format!("~/.cargo/bin/{prog}")).filter(|p| p.is_file()) {
+            return cand;
+        }
+    }
+    PathBuf::from(prog)
 }
 
 fn spawn_driver<F>(init: F, auth_fn: AuthTokenFn) -> Result<Arc<DriverHandle>, String>

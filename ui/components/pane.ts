@@ -1,4 +1,4 @@
-// <imp-pane> — split/float workspace pane with 3-level pin, quiet grab pill & >=8px safeWorkRect clamp (ui/SPEC.md §§6.2–6.4, 7.3 #73).
+// <imp-pane> — split/float workspace pane with 3-level pin, quiet grab pill & >=8px safeWorkRect clamp (ui/SPEC.md).
 import { type DrivableHandle, attachDrivable } from '../core/drivable';
 import { resolveSafeWorkRect } from '../core/floating';
 import { registerFocusRegion } from '../core/focus';

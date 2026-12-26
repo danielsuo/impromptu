@@ -1,4 +1,4 @@
-// <imp-code-block> — Zero-dep P2 token highlighter, 1.5s copyText(), highlightLines & >500-line virtualizer (ui/SPEC.md §7.3 #58).
+// <imp-code-block> — Zero-dep P2 token highlighter, 1.5s copyText(), highlightLines & >500-line virtualizer (ui/SPEC.md).
 import { type DrivableHandle, attachDrivable } from '../core/drivable';
 import { announce } from '../core/focus';
 import { copyText } from '../core/format';

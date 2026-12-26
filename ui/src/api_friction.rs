@@ -13,7 +13,7 @@ use axum::body::Bytes;
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::response::Response;
-use impromptu_core::config::traces_db_path_for_store;
+use impromptu_tape::traces_db_path_for_store;
 use impromptu_store::{
     epoch_now_ms, normalize_fingerprint, CommitOp, Handle, Node, NodeQuery, Store,
 };
@@ -338,7 +338,7 @@ pub(crate) async fn handle_get_friction(
     } else {
         let params = json!({
             "agent_id": agent_id,
-            "store_path": store_path.to_string_lossy(),
+            "store_path": impromptu_store::redact_store_path(&store_path),
             "limit": limit,
             "max_suggestions": max_suggestions,
             "max_tips": max_tips,

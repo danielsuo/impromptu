@@ -1,4 +1,4 @@
-// <imp-message> — Editorial stream & reply entry w/ 0-reparent slots, 0px action bar & provenance cues (ui/SPEC.md §7.3 #63).
+// <imp-message> — Editorial stream & reply entry w/ 0-reparent slots, 0px action bar & provenance cues (ui/SPEC.md).
 import { type DrivableHandle, attachDrivable } from '../core/drivable';
 import { formatCount, formatDate } from '../core/format';
 import { attachPress } from '../core/press';

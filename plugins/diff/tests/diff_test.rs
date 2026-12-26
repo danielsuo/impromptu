@@ -3177,3 +3177,188 @@ fn ingest_snapshot_is_noop_when_unchanged_and_review_batches_over_64_comments() 
         "expected batched Store::read_snapshot calls (<= 6) for 81 comments, got {read_calls}"
     );
 }
+
+#[test]
+fn m03_diff_policy_blocks_cross_user_owned_agent_resolve_and_author_spoof() {
+    use impromptu_store::{ActorHandleKind, EdgeKind, EdgeSchema};
+
+    let store = make_store_with_policy();
+    store
+        .register_node_schema(NodeSchema::new(NodeKind::new("actor").unwrap()))
+        .unwrap();
+    store
+        .register_edge_schema(
+            EdgeSchema::new(
+                EdgeKind::new("owned_by").unwrap(),
+                std::iter::empty(),
+                std::iter::empty(),
+            )
+            .with_from_actors([ActorHandleKind::Agent])
+            .with_to_actors([ActorHandleKind::Human]),
+        )
+        .unwrap();
+
+    let alice = human("alice");
+    let bob = human("bob");
+    let alice_agent = Caller::agent("alice--rev").unwrap();
+    let bob_agent = Caller::agent("bob--rev").unwrap();
+
+    store
+        .commit_as(
+            &alice_agent,
+            &[],
+            &[
+                CommitOp::PutNode {
+                    id: Some("agent:alice--rev".into()),
+                    tags: vec!["actor".into(), "agent".into()],
+                    owner: "agent:alice--rev".into(),
+                    body: json!({}),
+                },
+                CommitOp::PutEdge {
+                    actor: "agent:alice--rev".into(),
+                    src: "agent:alice--rev".into(),
+                    dst: Handle::Human("alice".into()),
+                    kind: Some("owned_by".into()),
+                },
+            ],
+        )
+        .unwrap();
+    store
+        .commit_as(
+            &bob_agent,
+            &[],
+            &[
+                CommitOp::PutNode {
+                    id: Some("agent:bob--rev".into()),
+                    tags: vec!["actor".into(), "agent".into()],
+                    owner: "agent:bob--rev".into(),
+                    body: json!({}),
+                },
+                CommitOp::PutEdge {
+                    actor: "agent:bob--rev".into(),
+                    src: "agent:bob--rev".into(),
+                    dst: Handle::Human("bob".into()),
+                    kind: Some("owned_by".into()),
+                },
+            ],
+        )
+        .unwrap();
+
+    for kind in ["note", "finding", "action", "question"] {
+        let cid = format!("dc-bob-{kind}");
+        commit_diff_checked(
+            &store,
+            &bob,
+            &[],
+            &[CommitOp::PutNode {
+                id: Some(cid.clone()),
+                tags: vec![
+                    "diff_comment".into(),
+                    "change:ck1".into(),
+                    format!("diff:kind:{kind}"),
+                    "diff:author:human".into(),
+                    "diff:publish:local_draft".into(),
+                    "status:open".into(),
+                ],
+                owner: "human:bob".into(),
+                body: json!({
+                    "change_key": "ck1",
+                    "kind": kind,
+                    "status": "open",
+                    "publish_state": "local_draft",
+                    "anchor": { "kind": "change", "rev_id": "r1", "snapshot_hash": "sha256:s1" },
+                    "body": "Please double-check this invariant.",
+                    "author": {
+                        "id": "bob",
+                        "display_name": "Bob",
+                        "principal": "human:bob",
+                        "kind": "human"
+                    }
+                }),
+            }],
+        )
+        .unwrap();
+
+        let resolve_ops = |actor: &str| {
+            vec![
+                CommitOp::RemoveTags {
+                    id: cid.clone(),
+                    tags: vec!["status:open".into()],
+                    actor: actor.into(),
+                },
+                CommitOp::AddTags {
+                    id: cid.clone(),
+                    tags: vec!["status:resolved".into()],
+                    actor: actor.into(),
+                },
+                CommitOp::PatchNode {
+                    id: cid.clone(),
+                    patch: json!({ "status": "resolved" }),
+                    actor: actor.into(),
+                },
+            ]
+        };
+
+        // agent:alice--rev can never resolve human:bob's comment of ANY kind.
+        let denied = commit_diff_checked(
+            &store,
+            &alice_agent,
+            &[],
+            &resolve_ops(&alice_agent.principal),
+        );
+        assert!(
+            matches!(denied, Err(CommitError::PermissionDenied(_))),
+            "agent:alice--rev must not resolve human:bob's {kind} comment, got {denied:?}"
+        );
+
+        // agent:alice--rev cannot rewrite human:bob's author principal to human:alice.
+        let spoof = commit_diff_checked(
+            &store,
+            &alice_agent,
+            &[],
+            &[CommitOp::PatchNode {
+                id: cid.clone(),
+                patch: json!({ "author": { "principal": "human:alice", "id": "alice" } }),
+                actor: alice_agent.principal.clone(),
+            }],
+        );
+        assert!(
+            matches!(spoof, Err(CommitError::PermissionDenied(_))),
+            "agent:alice--rev must not rewrite author identity on {kind}, got {spoof:?}"
+        );
+
+        if matches!(kind, "action" | "question") {
+            // Even bob's own agent cannot resolve bob's action/question thread.
+            let own_denied =
+                commit_diff_checked(&store, &bob_agent, &[], &resolve_ops(&bob_agent.principal));
+            assert!(matches!(own_denied, Err(CommitError::PermissionDenied(_))));
+            // Opt-in `require_author_or_reviewer_resolve` restricts resolution to author or Owner/Admin.
+            let strict = DiffPolicy::default().with_require_author_or_reviewer_resolve(true);
+            assert!(strict
+                .validate_ops_on_store_with_role(
+                    &store,
+                    &alice.principal,
+                    &resolve_ops(&alice.principal),
+                    false,
+                )
+                .is_err());
+            assert!(strict
+                .validate_ops_on_store_with_role(
+                    &store,
+                    &alice.principal,
+                    &resolve_ops(&alice.principal),
+                    true,
+                )
+                .is_ok());
+            assert!(strict
+                .validate_ops_on_store(&store, &bob.principal, &resolve_ops(&bob.principal))
+                .is_ok());
+            // Human reviewer alice (default policy) can resolve.
+            commit_diff_checked(&store, &alice, &[], &resolve_ops(&alice.principal)).unwrap();
+        } else {
+            // Bob's own agent can resolve bob's note/finding.
+            commit_diff_checked(&store, &bob_agent, &[], &resolve_ops(&bob_agent.principal))
+                .unwrap();
+        }
+    }
+}

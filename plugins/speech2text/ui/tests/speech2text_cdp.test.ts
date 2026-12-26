@@ -166,6 +166,10 @@ const FAKE_SPEECH_INIT_SCRIPT = `(() => {
     const rec = instances[idx];
     if (rec && rec.onerror) rec.onerror({ error });
   };
+  window.__emitSpeechEnd = (idx) => {
+    const rec = instances[idx];
+    if (rec && rec.onend) rec.onend();
+  };
   const mediaRecorders = [];
   const fakeStream = { getTracks: () => [{ stop() {} }] };
   Object.defineProperty(navigator, 'mediaDevices', {
@@ -289,11 +293,11 @@ async function startHarness(): Promise<LiveHarness> {
 
     const waitMicReady = async (): Promise<void> => {
       await evalJs(`(async () => {
-        for (let i = 0; i < 120; i++) {
+        for (let i = 0; i < 160; i++) {
           const mic = document.querySelector('imp-omnibox [data-part="mic"]');
           const inp = document.querySelector('imp-omnibox [data-part="input"]');
-          if (mic && inp) return true;
-          await new Promise((r) => setTimeout(r, 40));
+          if (mic && !mic.hidden && !mic.disabled && inp) return true;
+          await new Promise((r) => setTimeout(r, 50));
         }
         throw new Error('Timed out waiting for speech2text mic button');
       })()`);
@@ -597,11 +601,11 @@ describe('Speech-to-Text Omnibox Dictation (CDP, task-6244)', () => {
     });
     assert.equal(patchOff.status, 200);
     await h.evalJs(`(async () => {
-      for (let i = 0; i < 60; i++) {
+      for (let i = 0; i < 200; i++) {
         const mic = document.querySelector('imp-omnibox [data-part="mic"]');
         const send = document.querySelector('imp-omnibox [data-part="send"]');
         if (mic && mic.hidden && send && getComputedStyle(send).display !== 'none' && send.disabled) return true;
-        await new Promise((r) => setTimeout(r, 40));
+        await new Promise((r) => setTimeout(r, 50));
       }
       throw new Error('mic did not hide / Send fallback did not appear after PATCH plugins.speech2text.enabled = false');
     })()`);
@@ -617,11 +621,11 @@ describe('Speech-to-Text Omnibox Dictation (CDP, task-6244)', () => {
     });
     assert.equal(patchOn.status, 200);
     await h.evalJs(`(async () => {
-      for (let i = 0; i < 60; i++) {
+      for (let i = 0; i < 200; i++) {
         const mic = document.querySelector('imp-omnibox [data-part="mic"]');
         const send = document.querySelector('imp-omnibox [data-part="send"]');
         if (mic && !mic.hidden && send && getComputedStyle(send).display !== 'none' && send.disabled) return true;
-        await new Promise((r) => setTimeout(r, 40));
+        await new Promise((r) => setTimeout(r, 50));
       }
       throw new Error('mic did not unhide / disabled Send did not remain visible after PATCH plugins.speech2text.enabled = true');
     })()`);
@@ -2099,6 +2103,245 @@ describe('Speech-to-Text Omnibox Dictation (CDP, task-6244)', () => {
     } finally {
       offFetch();
       offConsole();
+      await h.cdp.send('Fetch.disable').catch(() => {});
+      if (noSwId) {
+        await h.cdp.send('Page.removeScriptToEvaluateOnNewDocument', { identifier: noSwId }).catch(() => {});
+      }
+    }
+  });
+
+  it('task-449: live streaming skips duplicate/split dispatches, reuses plain-text DOM, debounces drafts, auto-scrolls overflow unfocused, flushes on stop & recovers from transient network errors', async () => {
+    await h.cdp.send('Page.navigate', { url: 'about:blank' });
+    h.pageErrors.length = 0;
+    const noSwScript = await h.cdp.send('Page.addScriptToEvaluateOnNewDocument', {
+      source: 'try { delete window.SharedWorker; } catch {}',
+    });
+    const noSwId = String(noSwScript['identifier'] ?? '');
+
+    let transcribeCalls = 0;
+    const offFetch = h.cdp.on('Fetch.requestPaused', (params) => {
+      const requestId = String(params['requestId'] ?? '');
+      const req = params['request'] as { url?: string; method?: string } | undefined;
+      const url = req?.url ?? '';
+      const method = (req?.method ?? 'GET').toUpperCase();
+      if (url.includes('/api/transcribe/status') && method === 'GET') {
+        const body = Buffer.from(JSON.stringify({ enabled: true, provider: 'server', max_duration_secs: 60 })).toString('base64');
+        void h.cdp.send('Fetch.fulfillRequest', {
+          requestId,
+          responseCode: 200,
+          responseHeaders: [{ name: 'content-type', value: 'application/json' }],
+          body,
+        }).catch(() => {});
+        return;
+      }
+      if (url.includes('/api/transcribe') && method === 'POST') {
+        transcribeCalls += 1;
+        const body = Buffer.from(JSON.stringify({ text: 'batch once' })).toString('base64');
+        void h.cdp.send('Fetch.fulfillRequest', {
+          requestId,
+          responseCode: 200,
+          responseHeaders: [{ name: 'content-type', value: 'application/json' }],
+          body,
+        }).catch(() => {});
+        return;
+      }
+      void h.cdp.send('Fetch.continueRequest', { requestId }).catch(() => {});
+    });
+
+    try {
+      await h.cdp.send('Fetch.enable', {
+        patterns: [{ urlPattern: '*/api/transcribe*', requestStage: 'Request' }],
+      });
+      await h.cdp.send('Emulation.setDeviceMetricsOverride', {
+        width: 1440,
+        height: 900,
+        deviceScaleFactor: 1,
+        mobile: false,
+      });
+      await h.cdp.send('Page.navigate', { url: `${h.baseUrl}/` });
+      await h.waitMicReady();
+      await h.evalJs(`(async () => {
+        for (let i = 0; i < 120; i++) {
+          const w = document.querySelector('[data-widget="workbench.omnibox"]');
+          if (window.__impWorkbench?.pluginsSettled?.peek() && w?.dataset.composerMode === 'compose') {
+            await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+            return;
+          }
+          await new Promise((r) => setTimeout(r, 30));
+        }
+      })()`);
+
+      const res = await h.evalJs<{
+        inputAfterCombined: number;
+        inputAfterDup: number;
+        reusedPlainTextNode: boolean;
+        storageWritesDuringBurst: number;
+        storageWritesAfterPagehide: number;
+        storedDraftAfterPagehide: string;
+        overflowScrollHeight: number;
+        overflowClientHeight: number;
+        overflowScrollTop: number;
+        focusCalls: number;
+        activeIsInput: boolean;
+        valAfterManualFlush: string;
+        valAfterGhost: string;
+        valAfterSendGhost: string;
+        speechCountAfterTransient: number;
+        valAfterRecovery: string;
+      }>(`(async () => {
+        const box = document.querySelector('imp-omnibox');
+        const mic = box.querySelector('[data-part="mic"]');
+        const send = box.querySelector('[data-part="send"]');
+        const inp = box.querySelector('[data-part="input"]');
+        inp.value = '';
+        inp.dispatchEvent(new Event('input', { bubbles: true }));
+        await new Promise((r) => requestAnimationFrame(r));
+
+        let focusCalls = 0;
+        inp.addEventListener('focus', () => { focusCalls += 1; });
+        let inputEvents = 0;
+        inp.addEventListener('input', () => { inputEvents += 1; });
+
+        const origSetItem = Storage.prototype.setItem;
+        let draftWrites = 0;
+        Storage.prototype.setItem = function(k, v) {
+          if (k === 'imp.omnibox.drafts.v2') draftWrites += 1;
+          return origSetItem.call(this, k, v);
+        };
+        try {
+          // 1. Start unfocused; emit combined finText + intmText -> 1 input event & 0 sync localStorage writes.
+          mic.click();
+          const idx0 = window.__fakeSpeechInstances.length - 1;
+          window.__emitSpeechResult(idx0, [
+            { isFinal: true, transcript: 'alpha' },
+            { isFinal: false, transcript: 'beta' },
+          ], 0);
+          const inputAfterCombined = inputEvents;
+          const p0 = inp.firstChild;
+          const tn0 = p0?.firstChild;
+
+          // 2. Duplicate confidence-only interim -> 0 extra input events & plain text node preserved.
+          window.__emitSpeechResult(idx0, [
+            { isFinal: true, transcript: 'alpha' },
+            { isFinal: false, transcript: 'beta' },
+          ], 0);
+          const inputAfterDup = inputEvents;
+
+          // 3. Overflowing multi-line dictation keeps live tail scrolled into view without focusing input.
+          const longChunk = Array.from({ length: 40 }, (_, i) => 'word' + i + ' streaming voice line').join(' ');
+          window.__emitSpeechResult(idx0, [
+            { isFinal: true, transcript: 'alpha' },
+            { isFinal: false, transcript: longChunk },
+          ], 0);
+          const reusedPlainTextNode = inp.firstChild === p0 && inp.firstChild?.firstChild === tn0;
+          const storageWritesDuringBurst = draftWrites;
+          const overflowScrollHeight = inp.scrollHeight;
+          const overflowClientHeight = inp.clientHeight;
+          const overflowScrollTop = inp.scrollTop;
+          const activeIsInput = document.activeElement === inp;
+
+          // 4. Manual stop flushes trailing final word until onend, then blocks ghosts.
+          mic.click();
+          window.__emitSpeechResult(idx0, [
+            { isFinal: true, transcript: 'alpha' },
+            { isFinal: true, transcript: longChunk + ' finale' },
+          ], 0);
+          const valAfterManualFlush = inp.value;
+          window.__emitSpeechEnd(idx0);
+          window.__emitSpeechResult(idx0, [
+            { isFinal: true, transcript: 'alpha' },
+            { isFinal: true, transcript: longChunk + ' finale' },
+            { isFinal: true, transcript: 'ghost' },
+          ], 2);
+          const valAfterGhost = inp.value;
+
+          // 5. Send while recording still cuts off synchronously (0 post-send ghost bleed).
+          mic.click();
+          const idx1 = window.__fakeSpeechInstances.length - 1;
+          window.__emitSpeechResult(idx1, [{ isFinal: false, transcript: 'ready' }], 0);
+          send.click();
+          for (let i = 0; i < 60; i++) {
+            if (inp.value === '') break;
+            await new Promise((r) => setTimeout(r, 25));
+          }
+          window.__emitSpeechResult(idx1, [{ isFinal: true, transcript: 'ready post-send-ghost' }], 0);
+          const valAfterSendGhost = inp.value;
+
+          // 6. Transient network error falls back to MediaRecorder once, then next tap retries Web Speech.
+          const countBeforeTransient = window.__fakeSpeechInstances.length;
+          mic.click();
+          const idx2 = window.__fakeSpeechInstances.length - 1;
+          window.__emitSpeechError(idx2, 'network');
+          for (let i = 0; i < 60; i++) {
+            if (window.__fakeMediaRecorders.length > 0 && window.__fakeMediaRecorders.at(-1).state === 'recording') break;
+            await new Promise((r) => setTimeout(r, 20));
+          }
+          mic.click(); // stop MediaRecorder -> /api/transcribe
+          for (let i = 0; i < 60; i++) {
+            if (inp.value.includes('batch once') && mic.getAttribute('data-busy') === 'false') break;
+            await new Promise((r) => setTimeout(r, 20));
+          }
+          // Next tap retries streaming Web Speech (new SpeechRecognition instance created).
+          mic.click();
+          const speechCountAfterTransient = window.__fakeSpeechInstances.length - countBeforeTransient;
+          const idx3 = window.__fakeSpeechInstances.length - 1;
+          window.__emitSpeechResult(idx3, [{ isFinal: true, transcript: 'live recovered' }], 0);
+          const valAfterRecovery = inp.value;
+          mic.click();
+          window.__emitSpeechEnd(idx3);
+
+          // 7. pagehide flushes debounced draft synchronously to localStorage.
+          const writesBeforePagehide = draftWrites;
+          window.dispatchEvent(new Event('pagehide'));
+          const storageWritesAfterPagehide = draftWrites - writesBeforePagehide;
+          const storedMap = JSON.parse(localStorage.getItem('imp.omnibox.drafts.v2') || '{}');
+          const storedDraftAfterPagehide = Object.values(storedMap).find((v) => typeof v === 'string' && v.includes('live recovered')) || '';
+
+          return {
+            inputAfterCombined,
+            inputAfterDup,
+            reusedPlainTextNode,
+            storageWritesDuringBurst,
+            storageWritesAfterPagehide,
+            storedDraftAfterPagehide,
+            overflowScrollHeight,
+            overflowClientHeight,
+            overflowScrollTop,
+            focusCalls,
+            activeIsInput,
+            valAfterManualFlush,
+            valAfterGhost,
+            valAfterSendGhost,
+            speechCountAfterTransient,
+            valAfterRecovery,
+          };
+        } finally {
+          Storage.prototype.setItem = origSetItem;
+        }
+      })()`);
+
+      assert.equal(res.inputAfterCombined, 1, 'combined finText + intmText dispatches one input event');
+      assert.equal(res.inputAfterDup, 1, 'duplicate confidence-only interim dispatches zero input events');
+      assert.equal(res.reusedPlainTextNode, true, 'plain-text fast path reuses <p> and Text node in place');
+      assert.equal(res.storageWritesDuringBurst, 0, 'rapid interim streaming performs 0 sync localStorage writes');
+      assert.equal(res.storageWritesAfterPagehide, 1, 'pagehide flushes debounced draft synchronously');
+      assert.ok(res.storedDraftAfterPagehide.includes('live recovered'), 'flushed draft contains latest streamed text');
+      assert.ok(res.overflowScrollHeight > res.overflowClientHeight, 'multi-line dictation overflows input');
+      assert.ok(
+        res.overflowScrollHeight - res.overflowClientHeight - res.overflowScrollTop <= 2,
+        `overflowing unfocused input must auto-scroll tail into view (scrollTop=${res.overflowScrollTop}, max=${res.overflowScrollHeight - res.overflowClientHeight})`,
+      );
+      assert.equal(res.focusCalls, 0, 'overflow auto-scroll and streaming never focus input');
+      assert.equal(res.activeIsInput, false, 'input stays unfocused');
+      assert.ok(res.valAfterManualFlush.endsWith('finale'), 'manual stop flushes trailing words before onend');
+      assert.equal(res.valAfterGhost, res.valAfterManualFlush, 'results after onend are ignored');
+      assert.equal(res.valAfterSendGhost, '', 'Send cuts off Web Speech synchronously with zero ghost bleed');
+      assert.equal(transcribeCalls, 1, 'transient network error used MediaRecorder fallback for that attempt');
+      assert.equal(res.speechCountAfterTransient, 2, 'next tap after transient network error retries Web Speech');
+      assert.equal(res.valAfterRecovery, 'batch once live recovered');
+      assert.deepEqual(h.pageErrors, [], `unexpected page errors: ${h.pageErrors.join('; ')}`);
+    } finally {
+      offFetch();
       await h.cdp.send('Fetch.disable').catch(() => {});
       if (noSwId) {
         await h.cdp.send('Page.removeScriptToEvaluateOnNewDocument', { identifier: noSwId }).catch(() => {});

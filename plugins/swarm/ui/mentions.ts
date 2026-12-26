@@ -593,6 +593,7 @@ export interface ChatBreadcrumbBadgeAction {
   readonly ariaLabel?: string;
   readonly title?: string;
   readonly focusKey?: string;
+  readonly filterKey?: string;
 }
 
 /** Interactive action payload published on a Chat channel-view leaf breadcrumb segment. */
@@ -668,6 +669,7 @@ function buildChannelBadgeActions(
       onActivate: on, pressed, ariaLabel,
       title: `${label} · ${pressed ? `${onTip} filter on` : `Filter ${offTip}`}`,
       focusKey: `swarm-channel-${key}-badge`,
+      filterKey: key,
     });
   };
   const badgeAction = mk(toggle.isActive, toggle.onToggle, `${m > 0 ? `${u - m} other unread (${u} total)` : `${u} unread`}, filter unread`, 'Unread', 'unread', 'unread')!;

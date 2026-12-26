@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Deterministic zero-dependency ES2022 lexical identifier mangler for compiled
-// `tsc` output (specs/instant-local-ui.md §5.2 M1.3).
+// `tsc` output (specs/instant-local-ui.md M1.3).
 //
 // Uses only Node.js built-ins and the already-resolved TypeScript compiler API
 // (`--tsc <path>`, matching the `tsc` binary used by `build_frontend.sh`) so

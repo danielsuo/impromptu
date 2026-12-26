@@ -73,8 +73,13 @@ fn open_args() -> SessionArgs {
         session_id: None,
         backend: Some(BackendKind::Browser),
         mode: Some(SessionMode::Isolated),
+        driver: None,
         profile: None,
         cdp_url: None,
+        container_endpoint: None,
+        xauthority_path: None,
+        app_cmd: Vec::new(),
+        window_id: None,
         url: None,
         viewport_width: None,
         viewport_height: None,
@@ -738,6 +743,7 @@ async fn session_lifecycle_takeover_sensitivity_zoom_and_held_input_cleanup() {
         principal: Some("agent:worker-1".into()),
         turn: 1,
         cancel: CancellationToken::new(),
+        is_subagent: false,
     };
 
     // Bounded concurrent sessions (max 2).

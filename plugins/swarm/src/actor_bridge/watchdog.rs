@@ -1546,6 +1546,9 @@ fn is_spawnable_target_uri(raw: &str) -> bool {
 /// respawn the agent on demand (rejecting empty specs, `{"args": []}`, invalid URIs, logical
 /// `agent://` handles, and zero-supervision external endpoints).
 fn has_respawn_spec(row: &Actor) -> bool {
+    if crate::actors::is_peer_runtime_actor(row) {
+        return false;
+    }
     let Some(spec) = row.spec.as_object() else {
         return false;
     };
@@ -1604,12 +1607,13 @@ fn actor_last_turn_ms(row: &Actor) -> Option<i64> {
 }
 
 fn is_page_out_exempt(row: &Actor) -> bool {
-    collect_agent_tags(row).iter().any(|t| {
-        matches!(
-            t.trim().to_ascii_lowercase().as_str(),
-            "service" | "role:service" | "no-page-out" | "no_page_out"
-        )
-    })
+    crate::actors::is_peer_runtime_actor(row)
+        || collect_agent_tags(row).iter().any(|t| {
+            matches!(
+                t.trim().to_ascii_lowercase().as_str(),
+                "service" | "role:service" | "no-page-out" | "no_page_out"
+            )
+        })
 }
 
 fn is_meta_workspace_dirty(row: &Actor) -> bool {
@@ -1620,7 +1624,7 @@ fn is_meta_workspace_dirty(row: &Actor) -> bool {
 pub(crate) fn is_owned_by_supervisor(row: &Actor, spawn: &SpawnHandle, self_principal: &str) -> bool {
     let bare = row.short_id();
     let self_bare = strip_agent_prefix(self_principal);
-    if bare.is_empty() || bare == self_bare {
+    if bare.is_empty() || bare == self_bare || crate::actors::is_peer_runtime_actor(row) {
         return false;
     }
     spawn.is_running(bare)
@@ -2208,6 +2212,9 @@ impl SwarmCapacityWatchdog {
             open_node_count,
         };
         let mut decision = AgentDecision::default();
+        if crate::actors::is_peer_runtime_actor(row) {
+            return (entry, decision);
+        }
         let store_skip = |bound: &[String], skip_dirty: bool| -> Option<WatchdogSkipReason> {
             if sctx.live_parents.contains(&principal) {
                 Some(WatchdogSkipReason::LiveChild)

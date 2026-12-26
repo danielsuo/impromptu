@@ -1,5 +1,5 @@
 # Impromptu UI
-> Zero-dependency, domain-free ES2022 Light-DOM UI system: 44 OKLCH tokens (ui/theme/), 31 headless core modules (ui/core/), 55 <imp-*> components (ui/components/). Full CEM 2.1.0: /custom-elements.json
+> Zero-dependency, domain-free ES2022 Light-DOM UI system: 44 OKLCH tokens (ui/theme/), 32 headless core modules (ui/core/), 55 <imp-*> components (ui/components/). Full CEM 2.1.0: /custom-elements.json
 
 ## Authoring Rules
 - DAG: `theme -> core -> components -> plugins/<name>/ui/*` (0 cross-plugin imports, 0 3P deps, 0 Shadow DOM, 0 inline styles/raw colors/`!important`).
@@ -14,7 +14,7 @@
 - Data-Viz (13): --imp-chart-1, --imp-chart-2, --imp-chart-3, --imp-chart-4, --imp-chart-5, --imp-chart-6, --imp-chart-7, --imp-chart-8, --imp-chart-seq-low, --imp-chart-seq-mid, --imp-chart-seq-high, --imp-chart-div-neg, --imp-chart-div-pos
 - Type, Shape, Depth & Motion (12): --imp-font-sans, --imp-font-mono, --imp-measure, --imp-border-width, --imp-radius-sm, --imp-radius-md, --imp-radius-lg, --imp-shadow-1, --imp-shadow-2, --imp-shadow-3, --imp-ease-standard, --imp-ease-spring
 
-## Core Primitives (31 modules in ui/core/)
+## Core Primitives (32 modules in ui/core/)
 - `ui/core/dispatch.js`: createDispatcher, defaultDispatcher (+8)
 - `ui/core/doors.js`: DoorError, can (+19)
 - `ui/core/drivable.js`: actOnDrivable, attachDrivable (+4)
@@ -28,17 +28,18 @@
 - `ui/core/host/store.js`: createStoreTransport, isValidClientOpId
 - `ui/core/host/sw.js`: 
 - `ui/core/host/webmcp_server.js`: attachServerWebMcp, constantTimeEqual (+1)
-- `ui/core/idb.js`: createIdbStorage, createLeaderLock (+13)
-- `ui/core/key.js`: canonicalizeChord, compileWhen (+12)
+- `ui/core/idb.js`: createIdbStorage, createLeaderLock (+15)
+- `ui/core/key.js`: applyAutoSafetyGuard, canonicalizeChord (+14)
 - `ui/core/layout.js`: applyLayoutMutation, applyReservedInsets (+24)
 - `ui/core/motion.js`: getMotionScale, glide (+11)
 - `ui/core/mount.js`: MountError, checkCapabilities (+21)
 - `ui/core/plot_math.js`: computeContinuousDomain, computeSeriesStats (+23)
+- `ui/core/prefetch.js`: createPrefetchScheduler
 - `ui/core/press.js`: attachPress
 - `ui/core/queue.js`: createIngestor, createQueue
 - `ui/core/reactive.js`: ReactiveCycleError, batch (+9)
-- `ui/core/state.js`: StateError, applyMergePatch (+8)
-- `ui/core/state_ops.js`: stateOps
+- `ui/core/state.js`: StateError, applyMergePatch (+9)
+- `ui/core/state_ops.js`: stateOps, MAX_L1_CACHE_BYTES
 - `ui/core/sw.js`: createSwController, instanceCachePrefix (+3)
 - `ui/core/transports/frame.js`: bindFramePort, createFrameChannel (+4)
 - `ui/core/transports/memory.js`: createMemoryTransport

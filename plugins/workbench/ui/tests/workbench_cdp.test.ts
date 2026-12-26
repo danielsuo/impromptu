@@ -1,6 +1,6 @@
 // W2 (task-6135) live headless Chrome CDP verification against a REAL `imp ui` server
 // (`start_server` + real SQLite Store + real sparse commented config.toml + real CLI/env overrides).
-// Verifies every `specs/workbench.md §6.2` W2 oracle (#1, #2, #3, #4a-g, #5 lazy load/CLS/0 errors,
+// Verifies every `specs/workbench.md` W2 oracle (#1, #2, #3, #4a-g, #5 lazy load/CLS/0 errors,
 // #6d disabled-plugin resilience + peer-plugin slot auto-mount, #6e legacy `/` untouched) across
 // 3 themes (`default`, `warm-paper`, `terminal`) x light/dark x `contrast: more` x reduced-motion
 // x RTL x 6 responsive viewports (`1440, 1280, 1024, 768, 390, 320 px`) + mobile `repeat(4, 1fr)`
@@ -862,10 +862,12 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
     await setViewport(cdp, 1440, 900, false);
     await navigateMvp(cdp, `${srv.baseUrl}/`);
 
-    // Verify activeBindings('builtin') is strictly Mod+1..9, Mod+Shift+f, Mod+Shift+p, Mod+p AND dispatch
-    // every forbidden default shortcut outside inputs (0 workbench commands may trigger)!
+    // Verify activeBindings('builtin') includes Workbench's 3 chords plus `views`-owned Mod+1..9 iff `views` is enabled,
+    // AND dispatch every forbidden default shortcut outside inputs (0 workbench commands may trigger)!
+    const mvpPlugins = (await (await fetch(`${srv.baseUrl}/api/mvp/plugins`)).json()) as { enabled?: Array<{ name?: string }> };
+    const hasViews = Boolean(mvpPlugins.enabled?.some((p) => p.name === 'views'));
     const expectedBuiltins = [
-      'Mod+1', 'Mod+2', 'Mod+3', 'Mod+4', 'Mod+5', 'Mod+6', 'Mod+7', 'Mod+8', 'Mod+9',
+      ...(hasViews ? ['Mod+1', 'Mod+2', 'Mod+3', 'Mod+4', 'Mod+5', 'Mod+6', 'Mod+7', 'Mod+8', 'Mod+9'] : []),
       'Mod+Shift+f', 'Mod+Shift+p', 'Mod+p',
     ];
     const builtinList = await evalJs<string[]>(cdp, `[...window.__impWorkbench.activeBindings('builtin')].sort()`);
@@ -1093,8 +1095,8 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
         };
         window.__impWorkbench.applyShortcutOverrides({ bindings: {} });
 
-        // Bubbled imp-frame-key Mod+p focuses plainly without '?'.
-        document.dispatchEvent(new CustomEvent('imp-frame-key', { detail: { chord: 'Mod+p' } }));
+        // Bubbled imp-frame-chord Mod+p focuses plainly without '?'.
+        document.dispatchEvent(new CustomEvent('imp-frame-chord', { detail: { frameId: 'f-omni', chord: 'Mod+p', dir: 'prev' } }));
         await raf2();
         const modPFrameKey = {
           focused: document.activeElement === inp,
@@ -1182,7 +1184,7 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
     })()`);
     assert.deepEqual(trustedModP, { focused: true, value: '', popupOpen: false, bp: 0 });
 
-    // Add `workbench.view.settings = "Mod+,"` via live Settings UI (map editor on `ui.shortcuts.bindings`),
+    // Record `workbench.view.settings = "Mod+,"` via the unified Settings Keyboard Shortcuts panel,
     // verify `Mod+,` immediately navigates from chat -> settings with 0 reload, then click Reset and verify
     // `Mod+,` is inert again AND `config.toml` is byte-for-byte identical to INITIAL_CONFIG_TOML!
     const customChord = await evalJs<{
@@ -1200,7 +1202,7 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
           for (const k of ['cat:appearance', 'sec:ui', 'sec:ui.shortcuts']) {
             document.querySelector('[data-disc-key="' + k + '"][aria-expanded="false"]')?.click();
           }
-          if (document.querySelector('[data-setting-path="ui.shortcuts.bindings"]')) break;
+          if (document.querySelector('[data-shortcut-cmd="workbench.view.settings"]')) break;
           document.querySelector('[data-section-id="ui.shortcuts"]')?.scrollIntoView({ block: 'start', behavior: 'instant' });
           await new Promise((r) => setTimeout(r, 40));
         }
@@ -1222,28 +1224,24 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
               && !om.popupOpen;
           }
         }
-        const row = document.querySelector('[data-setting-path="ui.shortcuts.bindings"]');
-        if (!row) return { pageSearchClosedByModP, addedOk: false, viewAfterCustomChord: '', resetOk: false, viewAfterResetChord: '' };
-        const keyHost = row.querySelector('[data-setting-map-key="ui.shortcuts.bindings"]');
-        const valHost = row.querySelector('[data-setting-map-value="ui.shortcuts.bindings"]');
-        const addBtn = row.querySelector('[data-setting-map-add="ui.shortcuts.bindings"]');
-        const setInp = (el, v) => {
-          const native = el.querySelector('input') || el;
-          el.value = v;
-          native.value = v;
-          native.dispatchEvent(new Event('input', { bubbles: true }));
-          native.dispatchEvent(new Event('change', { bubbles: true }));
-        };
-        setInp(keyHost, 'workbench.view.settings');
-        setInp(valHost, 'Mod+,');
-        (addBtn.querySelector('button') || addBtn).click();
-        // Wait for PATCH round-trip (row becomes data-modified="true")
-        for (let i = 0; i < 60; i++) {
-          const cur = document.querySelector('[data-setting-path="ui.shortcuts.bindings"]');
-          if (cur && cur.dataset.modified === 'true') break;
+        const recBtn = document.querySelector('[data-shortcut-record="workbench.view.settings"]');
+        if (!recBtn || document.querySelector('[data-setting-path="ui.shortcuts.bindings"]')) {
+          return { pageSearchClosedByModP, addedOk: false, viewAfterCustomChord: '', resetOk: false, viewAfterResetChord: '' };
+        }
+        recBtn.click();
+        const box = document.querySelector('[data-part="shortcut-recorder"]');
+        if (!box) return { pageSearchClosedByModP, addedOk: false, viewAfterCustomChord: '', resetOk: false, viewAfterResetChord: '' };
+        box.dispatchEvent(new KeyboardEvent('keydown', { key: ',', ctrlKey: true, bubbles: true, cancelable: true }));
+        const box2 = document.querySelector('[data-part="shortcut-recorder"]');
+        box2?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+        // Wait for PATCH round-trip (row becomes data-modified="true" and settles past data-pending)
+        for (let i = 0; i < 80; i++) {
+          const cur = document.querySelector('[data-shortcut-cmd="workbench.view.settings"]');
+          if (cur && cur.dataset.modified === 'true' && !cur.dataset.pending) break;
           await new Promise((r) => setTimeout(r, 40));
         }
-        const addedOk = document.querySelector('[data-setting-path="ui.shortcuts.bindings"]')?.dataset.modified === 'true';
+        const addedRow = document.querySelector('[data-shortcut-cmd="workbench.view.settings"]');
+        const addedOk = addedRow?.dataset.modified === 'true' && !addedRow.dataset.pending;
 
         // Return to chat and press Ctrl+, WITHOUT reloading!
         document.querySelector('button[data-slot-id="chat"]').click();
@@ -1253,15 +1251,16 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
         await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
         const viewAfterCustomChord = document.querySelector('[data-widget="workbench.shell"]').dataset.view || '';
 
-        // Click per-field Reset on ui.shortcuts.bindings
-        const resetHost = document.querySelector('[data-setting-reset="ui.shortcuts.bindings"]');
-        if (resetHost) (resetHost.querySelector('button') || resetHost).click();
-        for (let i = 0; i < 60; i++) {
-          const cur = document.querySelector('[data-setting-path="ui.shortcuts.bindings"]');
-          if (cur && cur.dataset.modified === 'false') break;
+        // Click per-row Reset on workbench.view.settings
+        const resetBtn = document.querySelector('[data-shortcut-reset="workbench.view.settings"]');
+        resetBtn?.click();
+        for (let i = 0; i < 80; i++) {
+          const cur = document.querySelector('[data-shortcut-cmd="workbench.view.settings"]');
+          if (cur && cur.dataset.modified === 'false' && !cur.dataset.pending) break;
           await new Promise((r) => setTimeout(r, 40));
         }
-        const resetOk = document.querySelector('[data-setting-path="ui.shortcuts.bindings"]')?.dataset.modified === 'false';
+        const resetRow = document.querySelector('[data-shortcut-cmd="workbench.view.settings"]');
+        const resetOk = resetRow?.dataset.modified === 'false' && !resetRow.dataset.pending;
 
         // Return to chat and verify Ctrl+, no longer opens settings!
         document.querySelector('button[data-slot-id="chat"]').click();
@@ -1275,14 +1274,14 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
     );
 
     assert.equal(customChord.pageSearchClosedByModP, true, 'Mod+P must close open pageSearch overlay and focus dock omnibox');
-    assert.equal(customChord.addedOk, true, 'PATCH [ui.shortcuts].bindings via Settings UI must succeed');
+    assert.equal(customChord.addedOk, true, 'PATCH [ui.shortcuts.plugins.workbench] via Settings UI must succeed');
     assert.equal(customChord.viewAfterCustomChord, 'settings', 'live custom Mod+, must navigate to settings with 0 reload');
-    assert.equal(customChord.resetOk, true, 'Reset on ui.shortcuts.bindings must succeed');
+    assert.equal(customChord.resetOk, true, 'Reset on workbench.view.settings must succeed');
     assert.equal(customChord.viewAfterResetChord, 'chat', 'Mod+, must become inert immediately after Reset');
     assert.equal(
       readFileSync(srv.configPath, 'utf8'),
       INITIAL_CONFIG_TOML,
-      'config.toml must be byte-for-byte identical after Reset on ui.shortcuts.bindings',
+      'config.toml must be byte-for-byte identical after Reset on workbench.view.settings',
     );
   });
 
@@ -1293,6 +1292,34 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
     chrome.badHttp.length = 0;
     await setViewport(cdp, 1440, 900, false);
     await navigateMvp(cdp, `${srv.baseUrl}/`);
+    const mvp2b = (await (await fetch(`${srv.baseUrl}/api/mvp/plugins`)).json()) as { enabled?: Array<{ name?: string }> };
+    const hasViews2b = Boolean(mvp2b.enabled?.some((p) => p.name === 'views'));
+    if (!hasViews2b) {
+      const omitted = await evalJs<{ builtins: string[]; hints: number; anyPrevented: boolean; view: string }>(
+        cdp,
+        `(() => {
+          let anyPrevented = false;
+          for (let s = 1; s <= 9; s++) {
+            const ev = new KeyboardEvent('keydown', { key: String(s), ctrlKey: true, bubbles: true, cancelable: true });
+            document.dispatchEvent(ev);
+            if (ev.defaultPrevented) anyPrevented = true;
+          }
+          return {
+            builtins: [...window.__impWorkbench.activeBindings('builtin')].sort(),
+            hints: document.querySelectorAll('#imp-wb-nav button[data-slot-id][aria-keyshortcuts]').length,
+            anyPrevented,
+            view: window.__impWorkbench.view.peek(),
+          };
+        })()`,
+      );
+      assert.deepEqual(omitted, {
+        builtins: ['Mod+Shift+f', 'Mod+Shift+p', 'Mod+p'],
+        hints: 0,
+        anyPrevented: false,
+        view: 'chat',
+      }, 'hosts omitting views must cleanly omit Mod+1..9');
+      return;
+    }
 
     const patchSettings = async (ops: ReadonlyArray<Record<string, unknown>>): Promise<void> => {
       const snap = (await (await fetch(`${srv.baseUrl}/api/settings`)).json()) as { file: { baseHash: string } };
@@ -1340,7 +1367,7 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
         frameInModal: string;
       };
       frameSwitch: { afterChord: string; afterKey: string; afterUnbound: string };
-      settingsCapture: { found: boolean; mapValView: string; mapValPrevented: boolean; chordView: string; chordPrevented: boolean };
+      settingsCapture: { found: boolean; recView: string; recPrevented: boolean; recorded: string; escView: string; focusRestored: boolean };
     }>(
       cdp,
       `(async () => {
@@ -1559,10 +1586,10 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
         const capture = { view: wb.view.peek(), prevented: capEv.defaultPrevented };
         capInp.remove();
 
-        // Forwarded imp-frame-chord & imp-frame-key switch views and honor unbinds.
+        // Forwarded imp-frame-chord switches views and honors unbinds.
         viewsEl.dispatchEvent(new CustomEvent('imp-frame-chord', { bubbles: true, detail: { frameId: 'f1', chord: 'Mod+2', dir: 'prev' } }));
         const afterChord = wb.view.peek();
-        document.dispatchEvent(new CustomEvent('imp-frame-key', { detail: { chord: 'Mod+1' } }));
+        document.dispatchEvent(new CustomEvent('imp-frame-chord', { detail: { frameId: 'f1', chord: 'Mod+1', dir: 'prev' } }));
         const afterKey = wb.view.peek();
         wb.applyShortcutOverrides({ bindings: { 'layout.switch_view_2': '' } });
         viewsEl.dispatchEvent(new CustomEvent('imp-frame-chord', { bubbles: true, detail: { frameId: 'f1', chord: 'Mod+2', dir: 'prev' } }));
@@ -1570,29 +1597,37 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
         wb.applyShortcutOverrides({ bindings: {} });
         const frameSwitch = { afterChord, afterKey, afterUnbound };
 
-        // Settings chord inputs block Mod+1 while focused.
+        // Settings press-to-record chord control captures Mod+1 instead of switching views, and Escape cancels + restores focus.
         fire(String(settingsSlot), { ctrl: true });
         for (let i = 0; i < 60; i++) {
           for (const k of ['cat:appearance', 'sec:ui', 'sec:ui.shortcuts']) {
             document.querySelector('[data-disc-key="' + k + '"][aria-expanded="false"]')?.click();
           }
-          if (document.querySelector('[data-setting-map-value="ui.shortcuts.bindings"]') && document.querySelector('[data-setting-input="ui.shortcuts.toggle_omni"]')) break;
+          if (document.querySelector('[data-shortcut-record="workbench.view.settings"]')) break;
           document.querySelector('[data-section-id="ui.shortcuts"]')?.scrollIntoView({ block: 'start', behavior: 'instant' });
           await new Promise((r) => setTimeout(r, 40));
         }
-        const mapValHost = document.querySelector('[data-setting-map-value="ui.shortcuts.bindings"]');
-        const chordHost = document.querySelector('[data-setting-input="ui.shortcuts.toggle_omni"]');
-        let settingsCapture = { found: false, mapValView: '', mapValPrevented: true, chordView: '', chordPrevented: true };
-        if (mapValHost && chordHost) {
-          const mv = mapValHost.querySelector('input') || mapValHost;
-          mv.focus();
-          const mvEv = fire('1', { ctrl: true }, mv);
-          const mapValView = wb.view.peek();
-          const ci = chordHost.querySelector('input') || chordHost;
-          ci.focus();
-          const ciEv = fire('1', { ctrl: true }, ci);
-          settingsCapture = { found: true, mapValView, mapValPrevented: mvEv.defaultPrevented, chordView: wb.view.peek(), chordPrevented: ciEv.defaultPrevented };
-          ci.blur();
+        const recBtn = document.querySelector('[data-shortcut-record="workbench.view.settings"]');
+        let settingsCapture = { found: false, recView: '', recPrevented: false, recorded: '', escView: '', focusRestored: false };
+        if (recBtn) {
+          recBtn.click();
+          const box = document.querySelector('[data-part="shortcut-recorder"]');
+          if (box && box.dataset.focusCapture === 'true') {
+            const rEv = fire('1', { ctrl: true }, box);
+            const recView = wb.view.peek();
+            const boxAfter = document.querySelector('[data-part="shortcut-recorder"]');
+            const recorded = boxAfter?.dataset.chord || '';
+            fire('Escape', {}, boxAfter || document);
+            const trigAfter = document.querySelector('[data-shortcut-record="workbench.view.settings"]');
+            settingsCapture = {
+              found: true,
+              recView,
+              recPrevented: rEv.defaultPrevented,
+              recorded,
+              escView: wb.view.peek(),
+              focusRestored: document.activeElement === trigAfter && !document.querySelector('[data-part="shortcut-recorder"]'),
+            };
+          }
         }
         fire('1', { ctrl: true });
         await raf2();
@@ -1638,7 +1673,14 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
     assert.deepEqual(desktop.modals.capture, { view: 'chat', prevented: false });
     assert.equal(desktop.modals.frameInModal, 'chat');
     assert.deepEqual(desktop.frameSwitch, { afterChord: 'drafts', afterKey: 'chat', afterUnbound: 'chat' });
-    assert.deepEqual(desktop.settingsCapture, { found: true, mapValView: 'settings', mapValPrevented: false, chordView: 'settings', chordPrevented: false });
+    assert.deepEqual(desktop.settingsCapture, {
+      found: true,
+      recView: 'settings',
+      recPrevented: true,
+      recorded: 'Mod+1',
+      escView: 'settings',
+      focusRestored: true,
+    });
 
     // Trusted hardware Ctrl+2 via CDP Input.dispatchKeyEvent.
     await cdp.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: '2', code: 'Digit2', windowsVirtualKeyCode: 50, modifiers: 2 });
@@ -4522,7 +4564,13 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
         return document.querySelector('[data-widget="workbench.shell"]').dataset.view || '';
       })()`,
     );
-    assert.equal(viewAfterResetMod1, 'chat', 'SSE reset must restore default Mod+1 -> slot 1 (chat)');
+    const mvp7 = (await (await fetch(`${srv.baseUrl}/api/mvp/plugins`)).json()) as { enabled?: Array<{ name?: string }> };
+    const hasViews7 = Boolean(mvp7.enabled?.some((p) => p.name === 'views'));
+    assert.equal(
+      viewAfterResetMod1,
+      hasViews7 ? 'chat' : 'settings',
+      hasViews7 ? 'SSE reset must restore default Mod+1 -> slot 1 (chat)' : 'SSE reset must leave Mod+1 unbound when views is omitted',
+    );
 
     // 7b. `/model custom-model-v2` and `/layout reset` via real Omnibox:
     const slashRes = await evalJs<{ modelPatched: boolean; layoutCleared: boolean }>(
@@ -5811,7 +5859,7 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
     assert.deepEqual(chrome.badHttp, [], `Oracle #9 badHttp: ${JSON.stringify(chrome.badHttp)}`);
   });
 
-  it('Oracle #10 (task-6311, task-394): 4-viewport (360/443/851/1440) unclipped "Message · ? · > · # · / · @" placeholder, 0 thread chips across ?thread=... views, and focus retention on send', async () => {
+  it('Oracle #10 (task-6311, task-394, task-488): 4-viewport (360/443/851/1440) unclipped "Message · ? · > · # · / · @" placeholder, 0 thread chips across ?thread=... views, desktop focus retention & mobile keyboard dismiss on send', async () => {
     const { cdp } = chrome;
     const viewports: Array<{ width: number; height: number; mobile: boolean; path: string }> = [
       { width: 360, height: 800, mobile: true, path: '/?view=quota&thread=msg-42' },
@@ -5890,11 +5938,13 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
           await raf2();
           const activeAfterCompletion = document.activeElement === inp ? 'input' : (document.activeElement?.tagName ?? 'none');
 
-          // Clicking Send with text must keep input focused (keyboard open) with 0px shift on [Mic] [Send].
+          // Clicking Send with text keeps input focused on desktop, and blurs cleanly on mobile
+          // coarse-pointer phones (without shifting focus onto Send), with 0px shift on [Mic] [Send].
           inp.focus();
           inp.value = 'hello click send';
           inp.dispatchEvent(new Event('input', { bubbles: true }));
           send.click();
+          for (let i = 0; i < 40 && inp.value !== ''; i++) await new Promise((r) => setTimeout(r, 25));
           await raf2();
           const activeAfterClickSend = document.activeElement === inp ? 'input' : (document.activeElement?.tagName ?? 'none');
           const r1m = mic ? mic.getBoundingClientRect() : { x: 0, y: 0, width: 0, height: 0 };
@@ -5939,12 +5989,14 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
       assert.ok(m.textW > 0 && m.textW <= m.inpW, `${vp.width}x${vp.height} ${vp.path}: placeholder missing or clipped (${m.textW} vs ${m.inpW})`);
       assert.ok(m.barH <= 52, `${vp.width}x${vp.height} ${vp.path}: omnibox must stay 1-row <=52px (got ${m.barH}px)`);
       assert.equal(m.chipCount, 0, `${vp.width}x${vp.height} ${vp.path}: 0 thread chips allowed in omnibox`);
-      assert.equal(m.activeAfterClickSend, 'input', `${vp.width}x${vp.height} ${vp.path}: clicking Send must keep input focused`);
       if (vp.mobile) {
+        assert.notEqual(m.activeAfterClickSend, 'input', `${vp.width}x${vp.height} ${vp.path}: mobile Send must blur input to dismiss keyboard`);
+        assert.notEqual(m.activeAfterClickSend, 'BUTTON', `${vp.width}x${vp.height} ${vp.path}: mobile Send must not leave focus on Send button`);
         assert.equal(m.enterKeyHint, 'enter', `${vp.width}x${vp.height} ${vp.path}: mobile enterkeyhint must be enter`);
         assert.equal(m.activeAfterEnterSend, 'input', `${vp.width}x${vp.height} ${vp.path}: mobile bare Enter must keep focus`);
         assert.equal(m.valueAfterEnter, 'hello enter send\n', `${vp.width}x${vp.height} ${vp.path}: mobile bare Enter must insert newline`);
       } else {
+        assert.equal(m.activeAfterClickSend, 'input', `${vp.width}x${vp.height} ${vp.path}: desktop Send must keep input focused`);
         assert.equal(m.enterKeyHint, 'send', `${vp.width}x${vp.height} ${vp.path}: desktop enterkeyhint must be send`);
         assert.equal(m.activeAfterEnterSend, 'input', `${vp.width}x${vp.height} ${vp.path}: pressing Enter must keep input focused`);
         assert.equal(m.valueAfterEnter, '', `${vp.width}x${vp.height} ${vp.path}: desktop bare Enter must submit and clear`);

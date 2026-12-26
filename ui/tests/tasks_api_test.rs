@@ -3366,3 +3366,219 @@ owners = ["human:owner"]
     http_json(u_dis.addr, "POST", "/api/tasks/pipeline/control", &[], Some(&json!({ "action": "pause_dispatch" })), 404).await;
     u_dis.end().await;
 }
+
+#[tokio::test]
+async fn multi_user_m01_viewer_isolation_across_needs_you_and_summary() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_path = tmp.path().join("mu.toml");
+    // Enforce strict MultiUser isolation even when rbac.enabled = false (matching brief_rpc & views_rpc).
+    std::fs::write(
+        &cfg_path,
+        r#"
+[plugins.rbac]
+enabled = false
+
+[plugins.rbac.tenancy]
+mode = "multi_user"
+owners = ["human:alice"]
+
+[plugins.rbac.tenancy.members]
+"human:bob" = "member"
+"human:ops" = "admin"
+
+[plugins.tasks.badge]
+preset = "needs_you"
+"#,
+    )
+    .unwrap();
+
+    let cfg_clone = cfg_path.clone();
+    let (u, _db, _store) = Ui::start_seeded(
+        "mu_m01_isolation.db",
+        |s, _| {
+            let lead = Caller::new("agent:lead");
+            let put_task = |id: &str, title: &str, status: &str, wait: &str| {
+                s.node_put(
+                    &lead,
+                    NodePutReq {
+                        id: Some(id.into()),
+                        tags: vec!["task".into(), format!("status:{status}"), wait.into()],
+                        body: json!({ "title": title, "status": status, "priority": 1 }),
+                        expected_version: None,
+                    },
+                )
+                .unwrap();
+            };
+            put_task("t-bob", "Bob only", "needs_decision", "waiting:human:bob");
+            put_task("t-alice", "Alice only", "in_progress", "waiting:human:alice");
+            put_task("t-owner-role", "Owner role escalation", "in_progress", "waiting:role:owner");
+            put_task("t-admin-role", "Admin role escalation", "in_progress", "waiting:role:admin");
+            put_task("t-role-human", "Generic role:human wait", "in_progress", "waiting:role:human");
+            put_task("t-legacy-owner", "Legacy human:owner wait", "in_progress", "waiting:human:owner");
+            put_task("t-cfguser", "Config human_user wait", "in_progress", "waiting:human:cfguser");
+            // Untagged legacy waiting_on_human goal is visible only to Store owner in MultiUser.
+            s.node_put(
+                &lead,
+                NodePutReq {
+                    id: Some("g-untagged".into()),
+                    tags: vec!["goal".into(), "status:waiting_on_human".into()],
+                    body: json!({ "title": "Untagged legacy goal", "status": "waiting_on_human" }),
+                    expected_version: None,
+                },
+            )
+            .unwrap();
+            // Pending tool-access approval targeting Bob must never leak into Alice's counts.
+            s.node_put(
+                &lead,
+                NodePutReq {
+                    id: Some("inbox-aod-bob".into()),
+                    tags: vec!["inbox".into(), "status:pending".into(), "waiting:human:bob".into()],
+                    body: json!({
+                        "inbox_kind": "tool_access_request",
+                        "status": "pending",
+                        "tool": "run_shell_command",
+                        "reason": "Bob host command",
+                    }),
+                    expected_version: None,
+                },
+            )
+            .unwrap();
+        },
+        move |mut c| {
+            c.config_path = Some(cfg_clone.clone());
+            c.with_human_user("cfguser")
+        },
+    )
+    .await;
+
+    let task_ids = |v: &Value| -> Vec<String> {
+        let mut ids: Vec<String> = v["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["id"].as_str().unwrap().to_string())
+            .collect();
+        ids.sort();
+        ids
+    };
+
+    // Alice (owner): sees her direct wait + role:owner + untagged goal; NEVER Bob, role:human,
+    // human:owner, cfguser, or Bob's pending tool-access approval.
+    let alice_hdrs = [("x-impromptu-principal", "human:alice"), ("x-forwarded-user", "bob")];
+    let alice_ny = http_json(u.addr, "GET", "/api/tasks?view=needs_you", &alice_hdrs, None, 200).await;
+    assert_eq!(task_ids(&alice_ny), vec!["g-untagged", "t-alice", "t-owner-role"]);
+    let alice_sum = http_json(u.addr, "GET", "/api/tasks/summary", &alice_hdrs, None, 200).await;
+    assert_eq!(alice_sum["needs_you_counts"]["total"], 3, "{alice_sum}");
+    assert_eq!(alice_sum["count"], 3, "{alice_sum}");
+    assert_eq!(alice_sum["pending_tool_access_count"], 0, "{alice_sum}");
+
+    // Bob (member): sees strictly t-bob (+ his own pending approval), NEVER Alice, role:owner,
+    // role:admin, role:human, human:owner, or the untagged legacy goal.
+    let bob_hdrs = [("x-impromptu-principal", "human:bob")];
+    let bob_ny = http_json(u.addr, "GET", "/api/tasks?view=needs_you", &bob_hdrs, None, 200).await;
+    assert_eq!(task_ids(&bob_ny), vec!["t-bob"]);
+    let bob_sum = http_json(u.addr, "GET", "/api/tasks/summary", &bob_hdrs, None, 200).await;
+    assert_eq!(bob_sum["needs_you_counts"]["total"], 2, "{bob_sum}");
+    assert_eq!(bob_sum["count"], 2, "{bob_sum}");
+    assert_eq!(bob_sum["pending_tool_access_count"], 1, "{bob_sum}");
+
+    // Ops (admin): sees role:admin only.
+    let ops_ny = http_json(
+        u.addr,
+        "GET",
+        "/api/tasks?view=needs_you",
+        &[("x-impromptu-principal", "human:ops")],
+        None,
+        200,
+    )
+    .await;
+    assert_eq!(task_ids(&ops_ny), vec!["t-admin-role"]);
+
+    // Explicit human:owner in MultiUser never widens to role:human, role:owner, X-Forwarded-User, or cfg.human_user.
+    let owner_ny = http_json(
+        u.addr,
+        "GET",
+        "/api/tasks?view=needs_you",
+        &[("x-impromptu-principal", "human:owner"), ("x-forwarded-user", "bob")],
+        None,
+        200,
+    )
+    .await;
+    assert_eq!(task_ids(&owner_ny), vec!["t-legacy-owner"]);
+
+    // Bare/unnamed/duplicate principal headers in MultiUser match zero viewer waits and approvals.
+    for hdrs in [
+        vec![],
+        vec![("x-impromptu-principal", "human")],
+        vec![("x-impromptu-principal", "human:human")],
+        vec![
+            ("x-impromptu-principal", "human:alice"),
+            ("x-impromptu-principal", "human:bob"),
+        ],
+    ] {
+        let ny = http_json(u.addr, "GET", "/api/tasks?view=needs_you", &hdrs, None, 200).await;
+        assert!(task_ids(&ny).is_empty(), "header {hdrs:?} leaked waits: {ny}");
+        let sum = http_json(u.addr, "GET", "/api/tasks/summary", &hdrs, None, 200).await;
+        assert_eq!(sum["needs_you_counts"]["total"], 0, "{hdrs:?}: {sum}");
+        assert_eq!(sum["pending_tool_access_count"], 0, "{hdrs:?}: {sum}");
+    }
+
+    u.end().await;
+
+    // Invalid [plugins.rbac.tenancy] fails closed to an empty strict viewer (never SingleUser).
+    let bad_cfg = tmp.path().join("bad_rbac.toml");
+    std::fs::write(&bad_cfg, "[plugins.rbac.tenancy]\nmode = \"bogus\"\n").unwrap();
+    let bad_clone = bad_cfg.clone();
+    let (u_bad, _, _) = Ui::start_seeded(
+        "mu_m01_bad_rbac.db",
+        |s, _| {
+            s.node_put(
+                &Caller::new("agent:lead"),
+                NodePutReq {
+                    id: Some("t-owner".into()),
+                    tags: vec!["task".into(), "status:in_progress".into(), "waiting:human:owner".into()],
+                    body: json!({ "title": "Owner wait", "status": "in_progress" }),
+                    expected_version: None,
+                },
+            )
+            .unwrap();
+        },
+        move |mut c| {
+            c.config_path = Some(bad_clone.clone());
+            c
+        },
+    )
+    .await;
+    let bad_ny = http_json(u_bad.addr, "GET", "/api/tasks?view=needs_you", &[], None, 200).await;
+    assert!(task_ids(&bad_ny).is_empty(), "invalid rbac config widened viewer: {bad_ny}");
+    u_bad.end().await;
+
+    // Unconfigured solo SingleUser fixture preserves human:owner + cfg.human_user parity.
+    let (u_solo, _, _) = Ui::start_seeded(
+        "mu_m01_solo.db",
+        |s, _| {
+            let lead = Caller::new("agent:lead");
+            for (id, wait) in [
+                ("t-owner", "waiting:human:owner"),
+                ("t-cfg", "waiting:human:cfguser"),
+                ("t-bob", "waiting:human:bob"),
+            ] {
+                s.node_put(
+                    &lead,
+                    NodePutReq {
+                        id: Some(id.into()),
+                        tags: vec!["task".into(), "status:in_progress".into(), wait.into()],
+                        body: json!({ "title": id, "status": "in_progress" }),
+                        expected_version: None,
+                    },
+                )
+                .unwrap();
+            }
+        },
+        |c| c.with_human_user("cfguser"),
+    )
+    .await;
+    let solo_ny = http_json(u_solo.addr, "GET", "/api/tasks?view=needs_you", &[], None, 200).await;
+    assert_eq!(task_ids(&solo_ny), vec!["t-cfg", "t-owner"]);
+    u_solo.end().await;
+}

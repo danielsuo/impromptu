@@ -1,4 +1,4 @@
-// Gallery Lookbook + Motion Lab fixture for Flagship Exemplar #2 <imp-input> (ui/SPEC.md §§7.1, 7.3 #6).
+// Gallery Lookbook + Motion Lab fixture for Flagship Exemplar #2 <imp-input> (ui/SPEC.md).
 import { svgEl } from '../../components/element';
 import { type ImpInput, type InputSize, type InputType } from '../../components/input';
 import '../../components/input';

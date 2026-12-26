@@ -1,4 +1,4 @@
-// <imp-statusbar> — compact priority-slotted passive status strip with polite aria-live (ui/SPEC.md §7.2.5, §7.3 #79).
+// <imp-statusbar> — compact priority-slotted passive status strip with polite aria-live (ui/SPEC.md).
 import { type DrivableHandle, attachDrivable } from '../core/drivable';
 import { attachPress } from '../core/press';
 

@@ -7,8 +7,9 @@ use super::watchdog::{
 use super::{ActorBridge, HUMAN_SCHEME, TAG_STATUS_STARTING};
 use crate::actors::{
     actor_delete, actor_get, actor_handles_for, actor_patch_meta, agent_list, canonical_actor_id,
-    is_retired_actor, mark_actor_offline, mark_actor_retired_as, strip_agent_prefix,
-    strip_human_prefix, Actor, META_MANUALLY_STOPPED, TAG_STANDING, TAG_USER_CREATED,
+    is_peer_runtime_actor, is_retired_actor, mark_actor_offline, mark_actor_retired_as,
+    strip_agent_prefix, strip_human_prefix, Actor, META_MANUALLY_STOPPED, TAG_STANDING,
+    TAG_USER_CREATED,
 };
 use crate::edges::{
     configure_swarm_store, is_authorized_supervisor_caller, is_swarm_control_event,
@@ -567,7 +568,7 @@ impl ActorBridge {
                 let Some(actor) = actor_get(&st, &aid)? else {
                     return Ok(Vec::new());
                 };
-                if actor.offline {
+                if actor.offline || is_peer_runtime_actor(&actor) {
                     return Ok(Vec::new());
                 }
                 Ok(actor.endpoints)
@@ -756,6 +757,16 @@ impl ActorBridge {
                 let Some(principal) = p.get("principal").and_then(Value::as_str) else {
                     return Err("agent.start missing 'principal'".into());
                 };
+                let start_bare = strip_agent_prefix(principal);
+                if actor_get(&self.cfg.store, start_bare)
+                    .ok()
+                    .flatten()
+                    .as_ref()
+                    .is_some_and(is_peer_runtime_actor)
+                {
+                    self.patch_manually_stopped(start_bare, false).await;
+                    return Ok(true);
+                }
                 let resume = p.get("resume").and_then(Value::as_bool).unwrap_or(false);
                 let workspace = match p.get("workspace").filter(|v| !v.is_null()) {
                     Some(v) => Some(
@@ -895,6 +906,20 @@ impl ActorBridge {
                 if let Ok(cid) = canonical_actor_id(&bare) {
                     self.cancel_page_in_retry(&cid);
                 }
+                if actor_get(&self.cfg.store, &bare)
+                    .ok()
+                    .flatten()
+                    .as_ref()
+                    .is_some_and(is_peer_runtime_actor)
+                {
+                    if delete {
+                        return Err(format!(
+                            "cannot delete peer-managed standing actor '{bare}' via supervisor control; remove its [deploy] entry"
+                        ));
+                    }
+                    self.patch_manually_stopped(&bare, true).await;
+                    return Ok(true);
+                }
                 if !delete {
                     let outcome = self
                         .stop_task_worker_via_bridge(
@@ -928,8 +953,19 @@ impl ActorBridge {
                 let Some(principal) = p.get("principal").and_then(Value::as_str) else {
                     return Err("agent.delete missing 'principal'".into());
                 };
-                if let Ok(cid) = canonical_actor_id(strip_agent_prefix(principal)) {
+                let del_bare = strip_agent_prefix(principal);
+                if let Ok(cid) = canonical_actor_id(del_bare) {
                     self.cancel_page_in_retry(&cid);
+                }
+                if actor_get(&self.cfg.store, del_bare)
+                    .ok()
+                    .flatten()
+                    .as_ref()
+                    .is_some_and(is_peer_runtime_actor)
+                {
+                    return Err(format!(
+                        "cannot delete peer-managed standing actor '{del_bare}' via supervisor control; remove its [deploy] entry"
+                    ));
                 }
                 self.cfg
                     .spawn
@@ -1205,6 +1241,8 @@ impl ActorBridge {
         if let Some(ref cwd) = spec.cwd {
             spec_json["cwd"] = json!(cwd);
         }
+        impromptu_store::redact_json_uri_passwords_in_place(&mut spec_json);
+        impromptu_store::redact_json_uri_passwords_in_place(&mut meta);
         (tags, handles, spec_json, meta, model)
     }
 
@@ -1237,7 +1275,7 @@ impl ActorBridge {
                 return;
             }
             let bare = actor.short_id().to_string();
-            if bare == self_bare {
+            if bare == self_bare || is_peer_runtime_actor(&actor) {
                 continue;
             }
             if actor.parent_actor_id().as_deref().map(strip_agent_prefix)

@@ -31,20 +31,12 @@ pub const MAX_DRAFT_LIMIT: usize = 64;
 pub const MAX_PAGE_ID_LEN: usize = 32;
 pub const WORKBENCH_STATE_KEY: &str = "workbench.config";
 
-/// Default built-in global keymap (`Mod+1..9`, `Mod+Shift+f`, `Mod+Shift+p`, `Mod+p`).
+/// Default Workbench-owned global keymap (`Mod+Shift+f`, `Mod+Shift+p`, `Mod+p`).
+/// Navigation view-slot chords (`Mod+1..9`) are declared by their owning plugin's `[[ui.shortcuts]]`.
 pub const BUILTIN_GLOBAL_CHORDS: &[(&str, &str)] = &[
-    ("Mod+1", "layout.switch_view_1"),
-    ("Mod+2", "layout.switch_view_2"),
-    ("Mod+3", "layout.switch_view_3"),
-    ("Mod+4", "layout.switch_view_4"),
-    ("Mod+5", "layout.switch_view_5"),
-    ("Mod+6", "layout.switch_view_6"),
-    ("Mod+7", "layout.switch_view_7"),
-    ("Mod+8", "layout.switch_view_8"),
-    ("Mod+9", "layout.switch_view_9"),
     ("Mod+Shift+f", "workbench.feedback.open"),
     ("Mod+Shift+p", "workbench.omnibox.focus"),
-    ("Mod+p", "omnibox.focus"),
+    ("Mod+p", "workbench.omnibox.input"),
 ];
 
 /// Compile-time embedded `/plugin-assets/workbench/<sha16>/*` bundle for standalone `imp` binaries.

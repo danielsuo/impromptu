@@ -73,6 +73,110 @@ export interface PluginSecretStatus {
   readonly placeholder?: string;
 }
 
+export type CredentialMode = 'auto' | 'cli_login' | 'api_key' | 'subscription' | 'enterprise';
+export type EffectiveAccess = 'cli_login' | 'api_key' | 'unconfigured';
+export type SetupVerifyTarget = 'auth' | 'secret' | 'both';
+export type SetupAuthAction = 'login' | 'device_login' | 'logout' | 'cancel';
+export type SetupAuthSessionState =
+  | 'running'
+  | 'awaiting_user'
+  | 'completed'
+  | 'failed'
+  | 'cancelled'
+  | 'timed_out';
+
+export interface CliAccessStatus {
+  readonly declared: boolean;
+  readonly authenticated: boolean;
+  readonly label?: string;
+  readonly login_cmd?: readonly string[];
+  readonly device_login_cmd?: readonly string[];
+  readonly logout_cmd?: readonly string[];
+  readonly has_login?: boolean;
+  readonly has_device_login?: boolean;
+  readonly has_logout?: boolean;
+  readonly device_auth_recommended?: boolean;
+  readonly docs_url?: string;
+  readonly help?: string;
+  readonly diagnostic?: string;
+}
+
+export interface ApiAccessStatus {
+  readonly declared: boolean;
+  readonly configured: boolean;
+  readonly configured_keys?: readonly string[];
+  readonly backends?: readonly string[];
+  readonly has_stored_key?: boolean;
+  readonly has_env_key?: boolean;
+  readonly ungranted_shareable_keys?: readonly string[];
+  readonly shareable_from?: Readonly<Record<string, string>>;
+}
+
+export interface DualTrackView {
+  readonly cli_access: CliAccessStatus;
+  readonly api_access: ApiAccessStatus;
+  readonly both_configured: boolean;
+  readonly credential_mode: CredentialMode;
+  readonly effective_access: EffectiveAccess;
+  readonly precedence_note?: string;
+}
+
+export interface SetupAuthChallenge {
+  readonly verification_url?: string;
+  readonly user_code?: string;
+}
+
+export interface SetupAuthSession {
+  readonly session_id: string;
+  readonly plugin: string;
+  readonly action: SetupAuthAction;
+  readonly effective_action: SetupAuthAction;
+  readonly state: SetupAuthSessionState;
+  readonly command?: string;
+  readonly challenge?: SetupAuthChallenge;
+  readonly message?: string;
+  readonly guidance?: string;
+}
+
+export interface SetupAuthRequest {
+  readonly action: SetupAuthAction;
+  readonly confirmed: boolean;
+  readonly session_id?: string;
+  readonly headless?: boolean;
+}
+
+export interface SetupAuthResponse {
+  readonly ok: boolean;
+  readonly plugin: string;
+  readonly session?: SetupAuthSession;
+  readonly message?: string;
+  readonly guidance?: string;
+  readonly setup?: PluginSetupReport;
+}
+
+export interface SetupVerifyCheck {
+  readonly ok: boolean;
+  readonly status: string;
+  readonly track?: 'cli' | 'api';
+  readonly secret_key?: string;
+  readonly latency_ms: number;
+  readonly message: string;
+  readonly recovery?: string;
+}
+
+export interface SetupVerifyResponse {
+  readonly ok: boolean;
+  readonly plugin: string;
+  readonly status: string;
+  readonly target?: SetupVerifyTarget;
+  readonly secret_key?: string;
+  readonly latency_ms: number;
+  readonly message: string;
+  readonly recovery?: string;
+  readonly checks?: readonly SetupVerifyCheck[];
+  readonly setup?: PluginSetupReport;
+}
+
 export interface PluginSetupReport {
   readonly plugin: string;
   readonly enabled: boolean;
@@ -85,6 +189,12 @@ export interface PluginSetupReport {
   readonly binaries?: readonly BinarySetupStatus[];
   readonly auth?: AuthSetupStatus;
   readonly secrets?: readonly PluginSecretStatus[];
+  readonly cli_access?: CliAccessStatus;
+  readonly api_access?: ApiAccessStatus;
+  readonly both_configured?: boolean;
+  readonly credential_mode?: CredentialMode;
+  readonly effective_access?: EffectiveAccess;
+  readonly precedence_note?: string;
   readonly checked_at_ms: number;
 }
 
@@ -465,6 +575,11 @@ export interface AgentsTransport {
   uninstallBinary(plugin: string, req: BinaryRecipeRequest): Promise<BinaryRecipeResponse>;
   putSecret(plugin: string, req: SecretWriteRequest): Promise<SecretWriteResponse>;
   deleteSecret(plugin: string, key: string, global?: boolean): Promise<SecretWriteResponse>;
+  startAuth?(plugin: string, req: SetupAuthRequest): Promise<SetupAuthResponse>;
+  getAuthStatus?(plugin: string, refresh?: boolean): Promise<SetupAuthResponse>;
+  cancelAuth?(plugin: string, sessionId?: string): Promise<SetupAuthResponse>;
+  verifySetup?(plugin: string, opts?: { readonly target?: SetupVerifyTarget; readonly secretKey?: string }): Promise<SetupVerifyResponse>;
+  setCredentialMode?(plugin: string, mode: CredentialMode): Promise<void>;
   fetchSessions(signal?: AbortSignal): Promise<SessionsListResponse>;
   fetchSession(sessionId: string, signal?: AbortSignal): Promise<SessionDetailResponse>;
   fetchTape(sessionId: string, afterSeq?: number, signal?: AbortSignal): Promise<readonly AgentEventEnvelope[]>;
@@ -559,7 +674,7 @@ export function createHttpAgentsTransport(client: ImpClient = getDefaultImpClien
   const pp = (p: string, tail: string): string => `/api/plugins/${e(p)}${tail}`;
   const get = <T>(u: string, signal?: AbortSignal): Promise<T> =>
     requestJson<T>(client, u, signal ? { method: 'GET', signal } : { method: 'GET' });
-  const send = <T>(u: string, body: unknown, method: 'POST' | 'PUT' = 'POST'): Promise<T> =>
+  const send = <T>(u: string, body: unknown, method: 'POST' | 'PUT' | 'PATCH' = 'POST'): Promise<T> =>
     requestJson<T>(client, u, { method, headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
   const postSess = async (u: string, body: unknown): Promise<AgentSessionRecord> =>
     (await send<{ readonly session: AgentSessionRecord }>(u, body)).session;
@@ -573,6 +688,26 @@ export function createHttpAgentsTransport(client: ImpClient = getDefaultImpClien
     putSecret: (p, req) => send(pp(p, '/secrets'), req, 'PUT'),
     deleteSecret: (p, key, global = false) =>
       requestJson(client, pp(p, `/secrets?key=${e(key)}${global ? '&global=true' : ''}`), { method: 'DELETE' }),
+    startAuth: (p, req) => send(pp(p, '/setup/auth'), req),
+    getAuthStatus: (p, refresh = false) =>
+      requestJson(client, pp(p, refresh ? '/setup/auth?refresh=1' : '/setup/auth'), { method: 'GET', cache: 'no-store' }),
+    cancelAuth: (p, sid) => send(pp(p, '/setup/auth/cancel'), { confirmed: true, ...(sid ? { session_id: sid } : {}) }),
+    verifySetup: (p, o) =>
+      send(pp(p, '/setup/verify'), {
+        ...(o?.target ? { target: o.target } : {}),
+        ...(o?.secretKey ? { secret_key: o.secretKey } : {}),
+      }),
+    async setCredentialMode(p, mode) {
+      const snap = await get<{ readonly file?: { readonly baseHash?: string } }>('/api/settings?view=values');
+      const baseHash = snap.file?.baseHash;
+      if (!baseHash) throw new Error('Settings baseHash unavailable.');
+      const res = await send<{ readonly ok?: boolean; readonly error?: string }>('/api/settings', {
+        clientOpId: `ag-mode-${p}-${Date.now().toString(36)}`,
+        baseHash,
+        ops: [{ op: 'set', path: `plugins.${p}.credential_mode`, value: mode }],
+      }, 'PATCH');
+      if (res.ok === false) throw new Error(res.error || 'Could not update credential mode.');
+    },
     fetchSessions: (s) => get('/api/agents/sessions', s),
     fetchSession: (id, s) => get(sp(id), s),
     fetchTape: async (id, after = 0, s) =>
@@ -609,6 +744,75 @@ const SETUP_META: Record<PluginSetupState, readonly [string, StatusTone]> = {
   needs_secret: ['Needs API Key', 'warn'],
   error: ['Setup Error', 'danger'],
 };
+
+export function safeHttpsUrl(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const s = raw.trim();
+  if (!s.startsWith('https://') || /\s/.test(s)) return null;
+  try {
+    const u = new URL(s);
+    return u.protocol === 'https:' && !u.username && !u.password ? u.toString() : null;
+  } catch {
+    return null;
+  }
+}
+
+const isStoredBe = (b?: string): boolean => b === 'vault' || b === 'keychain';
+
+export function resolveDualTrack(rep: PluginSetupReport): DualTrackView {
+  const ca = rep.cli_access, a = rep.auth, cs = ca ?? a, aa = rep.api_access, secs = rep.secrets ?? [];
+  const hl = ca?.has_login ?? !!cs?.login_cmd?.length;
+  const hd = ca?.has_device_login ?? !!cs?.device_login_cmd?.length;
+  const ho = ca?.has_logout ?? !!cs?.logout_cmd?.length;
+  const cli: CliAccessStatus = ca
+    ? { ...ca, has_login: hl, has_device_login: hd, has_logout: ho }
+    : {
+        ...a,
+        declared: !!a,
+        authenticated: !!a?.authenticated,
+        has_login: hl,
+        has_device_login: hd,
+        has_logout: ho,
+        device_auth_recommended: hd && !hl,
+      };
+  const pres = secs.filter((s) => s.present);
+  const be = aa ? aa.backends ?? [] : [...new Set(pres.flatMap((s) => (s.backend ? [s.backend] : [])))];
+  const hs = aa?.has_stored_key ?? be.some(isStoredBe), he = aa?.has_env_key ?? be.includes('environment');
+  const api: ApiAccessStatus = aa
+    ? { ...aa, has_stored_key: hs, has_env_key: he }
+    : { declared: secs.length > 0, configured: pres.length > 0, configured_keys: pres.map((s) => s.key), backends: be, has_stored_key: hs, has_env_key: he };
+  const mode: CredentialMode = rep.credential_mode ?? 'auto', cOk = cli.authenticated, aOk = api.configured;
+  const eff: EffectiveAccess = rep.effective_access ?? (
+    mode === 'cli_login' || mode === 'subscription' ? (cOk ? 'cli_login' : 'unconfigured')
+    : mode === 'api_key' ? (aOk ? 'api_key' : 'unconfigured')
+    : hs ? 'api_key' : cOk ? 'cli_login' : aOk ? 'api_key' : 'unconfigured'
+  );
+  return {
+    cli_access: cli,
+    api_access: api,
+    both_configured: rep.both_configured ?? (cOk && aOk),
+    credential_mode: mode,
+    effective_access: eff,
+    ...(rep.precedence_note ? { precedence_note: rep.precedence_note } : {}),
+  };
+}
+
+export function dualTrackBadgeMeta(
+  dual: DualTrackView,
+  state: PluginSetupState | undefined,
+  enabled: boolean,
+): SetupBadgeMeta {
+  const base = setupStateMeta(state, enabled);
+  if (!enabled || base.state !== 'ready') return base;
+  const label = dual.both_configured
+    ? 'CLI + API ready'
+    : dual.cli_access.authenticated
+      ? 'CLI signed in'
+      : dual.api_access.configured
+        ? (dual.api_access.has_stored_key ? 'API key saved' : 'API key (env)')
+        : base.label;
+  return { ...base, label };
+}
 
 export function setupStateMeta(state: PluginSetupState | undefined, enabled: boolean): SetupBadgeMeta {
   const s: PluginSetupState = state ?? 'ready';

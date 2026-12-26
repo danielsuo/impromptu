@@ -1,18 +1,21 @@
-// Lazy, 100% declarative harness-provider onboarding & API-key update section for Settings.
-// Every label, step, URL, prefix, hint, and instruction comes from GET /api/plugins/setup.
+// Lazy, 100% declarative dual-track harness-provider onboarding (CLI sign-in + API key) for Settings.
+// Every label, step, URL, prefix, hint, command, and instruction comes from GET /api/plugins/setup.
 import {type BadgeTone, defineBadge, type ImpBadge} from '@imp/components/badge';
 import {type ButtonVariant, defineButton, type ImpButton} from '@imp/components/button';
 import {type CalloutTone, defineCallout, type ImpCallout} from '@imp/components/callout';
+import {confirmGate, defineConfirmGate} from '@imp/components/confirm_gate';
 import {defineInput, type ImpInput} from '@imp/components/input';
 import {defineStateCard, type ImpStateCard} from '@imp/components/state_card';
 import {defineSwitch, type ImpSwitch} from '@imp/components/switch';
-import {toast} from '@imp/components/toast';
+import {createWorkingToasts, toast} from '@imp/components/toast';
 import {copyText} from '@imp/core/format';
 import type {ImpClient} from '@imp/core/host/client';
 import {LOADING_DELAY_MS} from '@imp/core/motion';
 
 /** Canonical Settings section ID for harness and model provider onboarding. */
 export const PROVIDERS_SECTION_ID = 'providers' as const;
+/** Offline error code surfaced when OneWay mutations are attempted offline. */
+export const PROVIDER_OFFLINE_CODE = 'E_OFFLINE_ONE_WAY' as const;
 
 /** Six-state readiness enum reported by `/api/plugins/setup`. */
 export type ProviderSetupState =
@@ -27,6 +30,24 @@ export type ProviderSetupState =
 export type ProviderSecretBackend = 'keychain' | 'vault' | 'environment';
 /** Detected authentication source satisfying a provider plugin. */
 export type ProviderAuthSource = 'cli_auth' | ProviderSecretBackend;
+/** Declared credential-selection preference (`[plugins.<id>].credential_mode`). */
+export type ProviderCredentialMode = 'auto' | 'cli_login' | 'api_key' | 'subscription' | 'enterprise';
+/** Effective runtime authentication track selected for a provider plugin. */
+export type ProviderEffectiveAccess = 'cli_login' | 'api_key' | 'unconfigured';
+/** Target track selector for `POST /api/plugins/{name}/setup/verify`. */
+export type ProviderVerifyTarget = 'auth' | 'secret' | 'both';
+/** Access track attached to a single verification check receipt. */
+export type ProviderVerifyTrack = 'cli' | 'api';
+/** Closed action set for `POST /api/plugins/{name}/setup/auth`. */
+export type ProviderAuthAction = 'login' | 'device_login' | 'logout' | 'cancel';
+/** Lifecycle state of a managed CLI authentication subprocess session. */
+export type ProviderAuthSessionState =
+  | 'running'
+  | 'awaiting_user'
+  | 'completed'
+  | 'failed'
+  | 'cancelled'
+  | 'timed_out';
 /** Declarative onboarding walkthrough step category. */
 export type ProviderStepKind = 'detect' | 'install' | 'auth' | 'secret' | 'verify';
 /** Evaluated completion state of an onboarding walkthrough step. */
@@ -34,7 +55,17 @@ export type ProviderStepStatus = 'complete' | 'skipped' | 'action_required' | 'o
 /** Freshness audit classification for a manifest `last_verified` date. */
 export type ProviderFreshnessStatus = 'fresh' | 'stale' | 'future' | 'missing' | 'invalid';
 /** UI-facing readiness code rendered on a provider card badge. */
-export type ProviderStatusCode = 'off' | 'needs_key' | 'needs_cli' | 'auto_detected' | 'ready' | 'error';
+export type ProviderStatusCode =
+  | 'off'
+  | 'needs_key'
+  | 'needs_auth'
+  | 'needs_cli'
+  | 'cli_ready'
+  | 'api_ready'
+  | 'both_ready'
+  | 'auto_detected'
+  | 'ready'
+  | 'error';
 
 /** Structured outcome code returned by the live setup verify probe. */
 export type ProviderVerifyStatus =
@@ -66,6 +97,7 @@ export interface ProviderBinaryStatus {
   readonly name: string;
   readonly binary: string;
   readonly optional?: boolean;
+  readonly any_of?: string;
   readonly state: ProviderSetupState;
   readonly detected_version?: string;
   readonly min_version?: string;
@@ -80,9 +112,103 @@ export interface ProviderAuthStatus {
   readonly authenticated: boolean;
   readonly satisfied_by_secret?: boolean;
   readonly login_cmd?: readonly string[];
+  readonly device_login_cmd?: readonly string[];
+  readonly logout_cmd?: readonly string[];
+  readonly satisfies_secrets?: readonly string[];
   readonly docs_url?: string;
   readonly help?: string;
   readonly diagnostic?: string;
+}
+
+/** Structured readiness projection for a plugin's CLI-login (`[setup.auth]`) track. */
+export interface ProviderCliAccess {
+  readonly declared: boolean;
+  readonly authenticated: boolean;
+  readonly label?: string;
+  readonly login_cmd?: readonly string[];
+  readonly device_login_cmd?: readonly string[];
+  readonly logout_cmd?: readonly string[];
+  readonly has_login?: boolean;
+  readonly has_device_login?: boolean;
+  readonly has_logout?: boolean;
+  readonly device_auth_recommended?: boolean;
+  readonly docs_url?: string;
+  readonly help?: string;
+  readonly diagnostic?: string;
+}
+
+/** Structured readiness projection for a plugin's API-key (`[[setup.secrets]]`) track. */
+export interface ProviderApiAccess {
+  readonly declared: boolean;
+  readonly configured: boolean;
+  readonly configured_keys?: readonly string[];
+  readonly backends?: readonly ProviderSecretBackend[];
+  readonly has_stored_key?: boolean;
+  readonly has_env_key?: boolean;
+  readonly ungranted_shareable_keys?: readonly string[];
+  readonly shareable_from?: Readonly<Record<string, string>>;
+}
+
+/** Normalized dual-track CLI-login vs API-key projection for rendering. */
+export interface ProviderDualTrackView {
+  readonly cli_access: ProviderCliAccess;
+  readonly api_access: ProviderApiAccess;
+  readonly both_configured: boolean;
+  readonly credential_mode: ProviderCredentialMode;
+  readonly effective_access: ProviderEffectiveAccess;
+  readonly precedence_note?: string;
+}
+
+/** Per-preset CLI summary derived declaratively from multi-preset binary/help metadata. */
+export interface ProviderPresetCliRow {
+  readonly name: string;
+  readonly binary: string;
+  readonly installed: boolean;
+  readonly version?: string;
+  readonly command?: string;
+}
+
+/** Sanitized device-code / OAuth browser challenge surfaced from CLI login output. */
+export interface ProviderAuthChallenge {
+  readonly verification_url?: string;
+  readonly user_code?: string;
+}
+
+/** Plaintext-free status snapshot of a CLI login/device-login/logout session. */
+export interface ProviderAuthSessionView {
+  readonly session_id: string;
+  readonly plugin: string;
+  readonly action: ProviderAuthAction;
+  readonly effective_action: ProviderAuthAction;
+  readonly state: ProviderAuthSessionState;
+  readonly command: string;
+  readonly started_at_ms: number;
+  readonly updated_at_ms: number;
+  readonly finished_at_ms?: number;
+  readonly expires_at_ms: number;
+  readonly exit_code?: number;
+  readonly challenge?: ProviderAuthChallenge;
+  readonly output_lines?: readonly string[];
+  readonly message?: string;
+  readonly guidance?: string;
+}
+
+/** Request body for `POST /api/plugins/{name}/setup/auth`. */
+export interface ProviderAuthRequest {
+  readonly action: ProviderAuthAction;
+  readonly confirmed: boolean;
+  readonly session_id?: string;
+  readonly headless?: boolean;
+}
+
+/** Response payload for `POST|GET|DELETE /api/plugins/{name}/setup/auth`. */
+export interface ProviderAuthResponse {
+  readonly ok: boolean;
+  readonly plugin: string;
+  readonly session?: ProviderAuthSessionView;
+  readonly message?: string;
+  readonly guidance?: string;
+  readonly setup?: ProviderSetupReport;
 }
 
 /** Declarative live credential validation probe descriptor. */
@@ -124,7 +250,7 @@ export interface ProviderFreshness {
   readonly stale?: boolean;
 }
 
-/** Auto-detected binary and credential readiness summary for smart skipping. */
+/** Auto-detected binary and credential readiness summary. */
 export interface ProviderAutoDetect {
   readonly already_authenticated: boolean;
   readonly binaries_ready: boolean;
@@ -169,9 +295,16 @@ export interface ProviderSetupReport {
   readonly badge: string;
   readonly summary: string;
   readonly next_action?: string;
+  readonly require_any_binary?: boolean;
   readonly binaries?: readonly ProviderBinaryStatus[];
   readonly auth?: ProviderAuthStatus;
   readonly secrets?: readonly ProviderSecretStatus[];
+  readonly cli_access?: ProviderCliAccess;
+  readonly api_access?: ProviderApiAccess;
+  readonly both_configured?: boolean;
+  readonly credential_mode?: ProviderCredentialMode;
+  readonly effective_access?: ProviderEffectiveAccess;
+  readonly precedence_note?: string;
   readonly onboarding?: ProviderOnboardingReport;
   readonly checked_at_ms?: number;
 }
@@ -186,17 +319,34 @@ export interface ProviderSetupOverview {
 export interface ProviderPutSecretRequest {
   readonly key: string;
   readonly value?: string;
+  readonly global?: boolean;
   readonly grant_existing?: boolean;
   readonly confirmed?: boolean;
 }
 
-/** Response returned after saving a plugin secret (never echoes values). */
+/** Response returned after saving or deleting a plugin secret (never echoes values). */
 export interface ProviderSecretMutationResponse {
   readonly ok: boolean;
   readonly plugin: string;
   readonly key: string;
+  readonly deleted?: boolean;
   readonly format_warning?: string;
   readonly setup: ProviderSetupReport;
+}
+
+/** Single per-track check entry inside a `ProviderVerifyResponse`. */
+export interface ProviderVerifyCheck {
+  readonly ok: boolean;
+  readonly status: ProviderVerifyStatus;
+  readonly track?: ProviderVerifyTrack;
+  readonly kind?: 'http_get' | 'auth_probe' | 'rpc';
+  readonly secret_key?: string;
+  readonly backend?: ProviderSecretBackend;
+  readonly http_status?: number;
+  readonly latency_ms: number;
+  readonly message: string;
+  readonly recovery?: string;
+  readonly help_url?: string;
 }
 
 /** Receipt returned by `POST /api/plugins/{name}/setup/verify`. */
@@ -204,20 +354,41 @@ export interface ProviderVerifyResponse {
   readonly ok: boolean;
   readonly plugin: string;
   readonly status: ProviderVerifyStatus;
+  readonly target?: ProviderVerifyTarget;
   readonly secret_key?: string;
   readonly http_status?: number;
   readonly latency_ms: number;
   readonly message: string;
   readonly recovery?: string;
   readonly help_url?: string;
+  readonly checks?: readonly ProviderVerifyCheck[];
   readonly setup?: ProviderSetupReport;
 }
 
-/** Typed client contract for provider setup, secrets, verify, and toggle routes. */
+/** Optional verify selector accepted by `ProviderSetupApi.verifySetup`. */
+export interface ProviderVerifyOptions {
+  readonly secretKey?: string;
+  readonly target?: ProviderVerifyTarget;
+}
+
+/** Typed client contract for provider setup, CLI auth, secrets, verify, mode, and toggle routes. */
 export interface ProviderSetupApi {
   listSetup(signal?: AbortSignal, opts?: { readonly refresh?: boolean }): Promise<ProviderSetupOverview>;
   putSecret(plugin: string, req: ProviderPutSecretRequest, signal?: AbortSignal): Promise<ProviderSecretMutationResponse>;
-  verifySetup(plugin: string, secretKey?: string, signal?: AbortSignal): Promise<ProviderVerifyResponse>;
+  deleteSecret?(plugin: string, key: string, signal?: AbortSignal): Promise<ProviderSecretMutationResponse>;
+  startAuth?(plugin: string, req: ProviderAuthRequest, signal?: AbortSignal): Promise<ProviderAuthResponse>;
+  getAuthStatus?(
+    plugin: string,
+    signal?: AbortSignal,
+    opts?: { readonly refresh?: boolean },
+  ): Promise<ProviderAuthResponse>;
+  cancelAuth?(plugin: string, sessionId?: string, signal?: AbortSignal): Promise<ProviderAuthResponse>;
+  verifySetup(
+    plugin: string,
+    secretKeyOrOpts?: string | ProviderVerifyOptions,
+    signal?: AbortSignal,
+  ): Promise<ProviderVerifyResponse>;
+  setCredentialMode?(plugin: string, mode: ProviderCredentialMode, signal?: AbortSignal): Promise<void>;
   togglePlugin(plugin: string, enabled: boolean, signal?: AbortSignal): Promise<void>;
 }
 
@@ -250,6 +421,7 @@ export interface ProviderOnboardingOptions {
   readonly isOffline: () => boolean;
   readonly getMeta?: (plugin: string) => ProviderMeta | null;
   readonly setEnabled: (plugin: string, enabled: boolean) => Promise<boolean>;
+  readonly setCredentialMode?: (plugin: string, mode: ProviderCredentialMode) => Promise<boolean>;
   readonly onVisibilityChange?: (visible: boolean) => void;
   readonly container?: HTMLElement;
   readonly isExpanded?: () => boolean;
@@ -278,23 +450,38 @@ export interface KeyFormatFeedback {
   readonly text: string;
 }
 
-const EXPLICIT_SECTIONS = new Set([
-  PROVIDERS_SECTION_ID,
-  'provider',
-  'agent-runtimes',
-  'agent_runtimes',
-  'onboarding',
-]);
-const BROAD_SECTIONS = new Set([
-  '',
-  ...EXPLICIT_SECTIONS,
-  'plugins',
-  'models',
-  'runtimes',
-  'setup',
-]);
-const SEARCH_TERMS =
-  'provider providers harness runtime runtimes api key keys secret secrets onboarding setup verify plugin plugins model models auth credential';
+type Kid = Node | null | undefined | false | '';
+type Ds = Readonly<Record<string, string>>;
+type Notice = { readonly tone: CalloutTone; readonly text: string; readonly extra?: string };
+type Rec = Record<string, unknown>;
+type ToastTone = 'ok' | 'warn' | 'danger' | 'info';
+
+const mkSet = (s: string): Set<string> => new Set(s.split(' '));
+const EXPLICIT_SECTIONS = mkSet(`${PROVIDERS_SECTION_ID} provider agent-runtimes agent_runtimes onboarding`);
+const BROAD_SECTIONS = new Set(['', ...EXPLICIT_SECTIONS, ...mkSet('plugins models runtimes setup')]);
+const SEARCH_TERMS = 'providers harness runtimes api keys secrets onboarding setup verify plugins models auth credential';
+const SETUP_STATES = mkSet('ready needs_binary outdated needs_auth needs_secret error');
+const SECRET_BACKENDS = mkSet('keychain vault environment');
+const AUTH_SOURCES = new Set(['cli_auth', ...SECRET_BACKENDS]);
+const CREDENTIAL_MODES = mkSet('auto cli_login api_key subscription enterprise');
+const EFFECTIVE_ACCESSES = mkSet('cli_login api_key unconfigured');
+const STEP_KINDS = mkSet('detect install auth secret verify');
+const STEP_STATUSES = mkSet('complete skipped action_required optional pending');
+const FRESH_STATUSES = mkSet('fresh stale future missing invalid');
+const VALIDATE_KINDS = mkSet('http_get auth_probe rpc');
+const CMD_KEYS = ['login_cmd', 'device_login_cmd', 'logout_cmd'] as const;
+const REOPEN_STATUSES = mkSet('key_rejected invalid_secret_format missing_secret');
+const READY_CODES = mkSet('cli_ready api_ready both_ready');
+
+const P = 'imp-wb-prov-';
+const CLI_LOGIN = 'cli_login';
+const API_KEY = 'api_key';
+const UNCONF = 'unconfigured';
+const ENV = 'environment';
+const DEV_LOGIN = 'device_login';
+const VERIFYING = 'Verifying\u2026';
+const V_FAIL: readonly [CalloutTone, string] = ['danger', 'Verification failed'];
+const V_BLOCK: readonly [CalloutTone, string] = ['danger', 'Verification blocked'];
 
 const SOURCE_LABELS: Readonly<Record<ProviderAuthSource, string>> = {
   cli_auth: 'CLI sign-in',
@@ -307,11 +494,11 @@ const VERIFY_TITLES: Readonly<Record<ProviderVerifyStatus, readonly [CalloutTone
   verified: ['success', 'Connection verified'],
   key_rejected: ['danger', 'Key rejected'],
   rate_limited: ['warning', 'Rate limited'],
-  redirect_blocked: ['danger', 'Verification blocked'],
-  blocked: ['danger', 'Verification blocked'],
+  redirect_blocked: V_BLOCK,
+  blocked: V_BLOCK,
   timeout: ['danger', 'Verification timed out'],
   network_error: ['danger', 'Could not reach provider'],
-  upstream_error: ['danger', 'Verification failed'],
+  upstream_error: V_FAIL,
   missing_secret: ['warning', 'API key required'],
   invalid_secret_format: ['danger', 'Check key format'],
   unauthenticated: ['warning', 'Sign in required'],
@@ -319,163 +506,224 @@ const VERIFY_TITLES: Readonly<Record<ProviderVerifyStatus, readonly [CalloutTone
   unsupported: ['info', 'Manual check'],
 };
 
+const STATE_BADGES: Partial<Record<ProviderSetupState, readonly [ProviderStatusCode, string, BadgeTone]>> = {
+  error: ['error', 'Error', 'danger'],
+  needs_binary: ['needs_cli', 'Needs CLI', 'warn'],
+  outdated: ['needs_cli', 'Update CLI', 'warn'],
+  needs_auth: ['needs_auth', 'Needs sign-in', 'warn'],
+  needs_secret: ['needs_key', 'Needs API key', 'warn'],
+};
+
+const MODE_OPTIONS: ReadonlyArray<readonly [ProviderCredentialMode, string]> = [
+  ['auto', 'Auto'],
+  [CLI_LOGIN, 'CLI login'],
+  [API_KEY, 'API key'],
+];
+
 const STYLES = `@layer widgets{
-section.imp-wb-prov{content-visibility:visible;contain-intrinsic-size:none}
+section.imp-wb-prov,.imp-wb-prov .imp-wb-settings-sec{content-visibility:visible;contain-intrinsic-size:none}
 .imp-wb-prov[hidden],.imp-wb-prov [hidden]{display:none}
-.imp-wb-prov .imp-wb-settings-sec{gap:var(--imp-space-3);content-visibility:visible;contain-intrinsic-size:none}
-.imp-wb-prov-list{display:flex;flex-direction:column;gap:var(--imp-space-2);min-inline-size:0}
-.imp-wb-prov-card{display:flex;flex-direction:column;border:var(--imp-border-width) solid var(--imp-border-subtle);border-radius:var(--imp-radius-md);background:var(--imp-surface-1);min-inline-size:0;overflow:clip}
+.imp-wb-prov .imp-wb-settings-sec,.imp-wb-prov-guide{gap:var(--imp-space-3)}
+.imp-wb-prov-col,.imp-wb-prov-card,.imp-wb-prov-guide,.imp-wb-prov-box,.imp-wb-prov-track,.imp-wb-prov-challenge,.imp-wb-prov-secret,.imp-wb-prov-preset,.imp-wb-prov-checks,.imp-wb-prov-rb{display:flex;flex-direction:column;min-inline-size:0;gap:var(--imp-space-2)}
+.imp-wb-prov-card{gap:0;border:var(--imp-border-width) solid var(--imp-border-subtle);border-radius:var(--imp-radius-md);background:var(--imp-surface-1);overflow:clip}
 .imp-wb-prov-card[data-enabled='true']{border-color:var(--imp-border)}
-.imp-wb-prov-card[data-status='ready'],.imp-wb-prov-card[data-status='auto_detected']{border-inline-start:3px solid var(--imp-ok)}
-.imp-wb-prov-card[data-status='needs_key'],.imp-wb-prov-card[data-status='needs_cli']{border-inline-start:3px solid var(--imp-warn)}
+.imp-wb-prov-card:is([data-status='ready'],[data-status='auto_detected']){border-inline-start:3px solid var(--imp-ok)}
+.imp-wb-prov-card:is([data-status='needs_key'],[data-status='needs_auth'],[data-status='needs_cli']){border-inline-start:3px solid var(--imp-warn)}
 .imp-wb-prov-card[data-status='error']{border-inline-start:3px solid var(--imp-danger)}
-.imp-wb-prov-head{display:flex;align-items:center;justify-content:space-between;gap:var(--imp-space-3);padding:var(--imp-space-3);min-inline-size:0}
-.imp-wb-prov-info{display:flex;flex-direction:column;gap:var(--imp-space-0h);flex:1 1 auto;min-inline-size:0}
-.imp-wb-prov-title-row{display:flex;align-items:center;flex-wrap:wrap;gap:var(--imp-space-1) var(--imp-space-2);min-inline-size:0}
-.imp-wb-prov-title{margin:0;font-size:var(--imp-fs-sm);font-weight:var(--imp-fw-semibold);line-height:var(--imp-lh-heading);color:var(--imp-fg);overflow-wrap:anywhere}
-.imp-wb-prov-card[data-enabled='false'] .imp-wb-prov-title{color:var(--imp-fg-muted)}
-.imp-wb-prov-sub{margin:0;font-size:var(--imp-fs-xs);line-height:var(--imp-lh-prose);color:var(--imp-fg-muted);overflow-wrap:anywhere}
-.imp-wb-prov-ctrls{display:flex;align-items:center;gap:var(--imp-space-2);flex:0 0 auto}
-.imp-wb-prov-guide{display:flex;flex-direction:column;gap:var(--imp-space-3);padding:var(--imp-space-3);border-block-start:var(--imp-border-width) solid var(--imp-border-subtle);background:var(--imp-surface-2);min-inline-size:0}
-.imp-wb-prov-steps{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:var(--imp-space-3);min-inline-size:0}
-.imp-wb-prov-step{display:grid;grid-template-columns:1.5rem minmax(0,1fr);gap:var(--imp-space-2);align-items:start;min-inline-size:0}
-.imp-wb-prov-num{display:inline-flex;align-items:center;justify-content:center;inline-size:1.5rem;block-size:1.5rem;border-radius:var(--imp-radius-sm);background:var(--imp-accent-soft);color:var(--imp-on-accent-soft);font-size:var(--imp-fs-xs);font-weight:var(--imp-fw-semibold);font-variant-numeric:tabular-nums}
-.imp-wb-prov-step[data-done='true'] .imp-wb-prov-num{background:var(--imp-surface-3);color:var(--imp-on-ok-soft)}
-.imp-wb-prov-step-body{display:flex;flex-direction:column;gap:var(--imp-space-2);min-inline-size:0}
-.imp-wb-prov-step-title{margin:0;font-size:var(--imp-fs-sm);font-weight:var(--imp-fw-medium);line-height:var(--imp-lh-heading);color:var(--imp-fg);overflow-wrap:anywhere}
-.imp-wb-prov-copy{margin:0;font-size:var(--imp-fs-xs);line-height:var(--imp-lh-prose);color:var(--imp-fg-muted);overflow-wrap:anywhere}
-.imp-wb-prov-row{display:flex;align-items:center;flex-wrap:wrap;gap:var(--imp-space-2);min-inline-size:0}
-.imp-wb-prov-row>imp-input{flex:1 1 200px;min-inline-size:0}
-.imp-wb-prov-secret{display:flex;flex-direction:column;gap:var(--imp-space-2);padding:var(--imp-space-2) var(--imp-space-3);border:var(--imp-border-width) solid var(--imp-border-subtle);border-radius:var(--imp-radius-sm);background:var(--imp-surface-1);min-inline-size:0}
-.imp-wb-prov-secret-head{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:var(--imp-space-2);min-inline-size:0}
-.imp-wb-prov-key{font-family:var(--imp-font-mono);font-size:var(--imp-fs-xs);color:var(--imp-fg);overflow-wrap:anywhere}
-.imp-wb-prov-key-muted{color:var(--imp-fg-muted)}
-.imp-wb-prov-hint{margin:0;font-size:var(--imp-fs-xs);line-height:var(--imp-lh-prose);color:var(--imp-fg-muted);overflow-wrap:anywhere}
+.imp-wb-prov-head,.imp-wb-prov-row,.imp-wb-prov-tr,.imp-wb-prov-sb,.imp-wb-prov-secret-head,.imp-wb-prov-cmd,.imp-wb-prov-foot,.imp-wb-prov-ctrls{display:flex;align-items:center;gap:var(--imp-space-2);min-inline-size:0}
+.imp-wb-prov-row,.imp-wb-prov-tr,.imp-wb-prov-sb,.imp-wb-prov-secret-head,.imp-wb-prov-foot{flex-wrap:wrap}
+.imp-wb-prov-head,.imp-wb-prov-sb,.imp-wb-prov-secret-head,.imp-wb-prov-cmd,.imp-wb-prov-foot{justify-content:space-between}
+.imp-wb-prov-head{gap:var(--imp-space-3);padding:var(--imp-space-3)}
+.imp-wb-prov-info{gap:var(--imp-space-0h);flex:1 1 auto}
+.imp-wb-prov-tr{row-gap:var(--imp-space-1)}
+.imp-wb-prov-ctrls{flex:0 0 auto}
+.imp-wb-prov-title,.imp-wb-prov-step-title{margin:0;font-size:var(--imp-fs-sm);font-weight:var(--imp-fw-semibold);line-height:var(--imp-lh-heading);color:var(--imp-fg);overflow-wrap:anywhere}
+.imp-wb-prov-step-title{font-weight:var(--imp-fw-medium)}
+.imp-wb-prov-sub,.imp-wb-prov-copy,.imp-wb-prov-hint{margin:0;font-size:var(--imp-fs-xs);line-height:var(--imp-lh-prose);color:var(--imp-fg-muted);overflow-wrap:anywhere}
 .imp-wb-prov-hint[data-tone='warn']{color:var(--imp-on-warn-soft)}
 .imp-wb-prov-hint[data-tone='ok']{color:var(--imp-on-ok-soft)}
-.imp-wb-prov-link{display:inline-flex;align-items:center;gap:var(--imp-space-1);min-block-size:var(--imp-control-sm);padding-inline:var(--imp-space-2);border:var(--imp-border-width) solid var(--imp-border);border-radius:var(--imp-radius-sm);background:var(--imp-surface-1);color:var(--imp-accent-text);font-size:var(--imp-fs-xs);font-weight:var(--imp-fw-medium);text-decoration:none;max-inline-size:100%;box-sizing:border-box;overflow-wrap:anywhere}
+.imp-wb-prov-guide{padding:var(--imp-space-3);border-block-start:var(--imp-border-width) solid var(--imp-border-subtle);background:var(--imp-surface-2)}
+.imp-wb-prov-box,.imp-wb-prov-track,.imp-wb-prov-challenge,.imp-wb-prov-secret,.imp-wb-prov-preset,.imp-wb-prov-cmd,.imp-wb-prov-seg{border:var(--imp-border-width) solid var(--imp-border-subtle);border-radius:var(--imp-radius-sm);background:var(--imp-surface-1)}
+.imp-wb-prov-box,.imp-wb-prov-challenge,.imp-wb-prov-secret{padding:var(--imp-space-2) var(--imp-space-3)}
+.imp-wb-prov-track{padding:var(--imp-space-3)}
+.imp-wb-prov-track[data-active='true']{border-color:var(--imp-ok)}
+.imp-wb-prov-secret,.imp-wb-prov-preset,.imp-wb-prov-cmd,.imp-wb-prov-seg{background:var(--imp-surface-2)}
+.imp-wb-prov-challenge{border-color:var(--imp-accent);background:var(--imp-accent-soft);color:var(--imp-on-accent-soft)}
+.imp-wb-prov-preset,.imp-wb-prov-cmd,.imp-wb-prov-code{border-radius:var(--imp-radius-xs)}
+.imp-wb-prov-preset{gap:var(--imp-space-1);padding:var(--imp-space-2)}
+.imp-wb-prov-cmd,.imp-wb-prov-code{padding:var(--imp-space-1) var(--imp-space-2)}
+.imp-wb-prov-tracks{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,18rem),1fr));gap:var(--imp-space-3);min-inline-size:0}
+.imp-wb-prov-seg{display:inline-flex;align-items:center;flex-wrap:wrap;gap:var(--imp-space-0h);padding:var(--imp-space-0h);max-inline-size:100%}
+.imp-wb-prov-seg-btn{appearance:none;border:0;background:transparent;color:var(--imp-fg-muted);font-family:inherit;font-size:var(--imp-fs-xs);font-weight:var(--imp-fw-medium);min-block-size:var(--imp-control-xs);padding:var(--imp-space-1) var(--imp-space-2);border-radius:var(--imp-radius-xs);cursor:pointer;white-space:nowrap;touch-action:manipulation}
+.imp-wb-prov-seg-btn[aria-pressed='true']{background:var(--imp-surface-1);color:var(--imp-fg);box-shadow:var(--imp-shadow-1)}
+.imp-wb-prov-seg-btn:disabled{opacity:.46;cursor:not-allowed}
+.imp-wb-prov-key,.imp-wb-prov-code,.imp-wb-prov-cmd>code{font-family:var(--imp-font-mono);font-size:var(--imp-fs-xs);color:var(--imp-fg);overflow-wrap:anywhere}
+.imp-wb-prov-card[data-enabled='false'] .imp-wb-prov-title,.imp-wb-prov-key-muted{color:var(--imp-fg-muted)}
+.imp-wb-prov-code{font-size:var(--imp-fs-sm);font-weight:var(--imp-fw-semibold);letter-spacing:.06em;background:var(--imp-surface-1);border:var(--imp-border-width) solid var(--imp-border)}
+.imp-wb-prov-cmd>code{overflow-x:auto;overscroll-behavior-x:contain;-webkit-overflow-scrolling:touch;white-space:nowrap;min-inline-size:0;flex:1 1 auto}
+.imp-wb-prov-row>imp-input{flex:1 1 200px;min-inline-size:0}
+.imp-wb-prov-link,.imp-wb-prov-tlink{display:inline-flex;align-items:center;color:var(--imp-accent-text);font-size:var(--imp-fs-xs);overflow-wrap:anywhere}
+.imp-wb-prov-track>.imp-wb-prov-link,.imp-wb-prov-box>.imp-wb-prov-link{align-self:flex-start}
+.imp-wb-prov-link{gap:var(--imp-space-1);min-block-size:var(--imp-control-sm);padding-inline:var(--imp-space-2);border:var(--imp-border-width) solid var(--imp-border);border-radius:var(--imp-radius-sm);background:var(--imp-surface-1);font-weight:var(--imp-fw-medium);text-decoration:none;max-inline-size:100%;box-sizing:border-box}
 .imp-wb-prov-link:hover{border-color:var(--imp-accent);background:var(--imp-accent-soft);color:var(--imp-on-accent-soft)}
-.imp-wb-prov-link:focus-visible,.imp-wb-prov-text-link:focus-visible{outline:2px solid var(--imp-focus-ring);outline-offset:2px}
-.imp-wb-prov-text-link{color:var(--imp-accent-text);font-size:var(--imp-fs-xs);text-decoration:underline;overflow-wrap:anywhere}
-.imp-wb-prov-cmd{display:flex;align-items:center;justify-content:space-between;gap:var(--imp-space-2);padding:var(--imp-space-1) var(--imp-space-2);border:var(--imp-border-width) solid var(--imp-border-subtle);border-radius:var(--imp-radius-xs);background:var(--imp-surface-1);min-inline-size:0}
-.imp-wb-prov-cmd>code{font-family:var(--imp-font-mono);font-size:var(--imp-fs-xs);color:var(--imp-fg);overflow-x:auto;white-space:nowrap;min-inline-size:0;flex:1 1 auto}
-.imp-wb-prov-foot{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:var(--imp-space-2);padding-block-start:var(--imp-space-2);border-block-start:var(--imp-border-width) solid var(--imp-border-subtle);font-size:var(--imp-fs-2xs);color:var(--imp-fg-subtle);font-variant-numeric:tabular-nums;min-inline-size:0}
-.imp-wb-prov-receipt-body{display:flex;flex-direction:column;gap:var(--imp-space-1);min-inline-size:0;font-size:var(--imp-fs-xs);overflow-wrap:anywhere}
-@media (max-width:520px){
+.imp-wb-prov-tlink{text-decoration:underline}
+.imp-wb-prov-seg-btn:focus-visible,.imp-wb-prov-link:focus-visible,.imp-wb-prov-tlink:focus-visible{outline:2px solid var(--imp-focus-ring);outline-offset:2px}
+.imp-wb-prov-checks,.imp-wb-prov-rb,.imp-wb-prov-g1{gap:var(--imp-space-1)}
+.imp-wb-prov-checks{list-style:none;margin:var(--imp-space-1) 0 0;padding:0}
+.imp-wb-prov-rb{font-size:var(--imp-fs-xs);overflow-wrap:anywhere}
+.imp-wb-prov-foot{padding-block-start:var(--imp-space-2);border-block-start:var(--imp-border-width) solid var(--imp-border-subtle);font-size:var(--imp-fs-2xs);color:var(--imp-fg-subtle);font-variant-numeric:tabular-nums}
+@media (any-pointer:coarse),(max-width:520px){
 .imp-wb-prov-head{align-items:flex-start}
 .imp-wb-prov-row>imp-input{flex-basis:100%}
-.imp-wb-prov-link{min-block-size:var(--imp-touch-min)}
+.imp-wb-prov-link,.imp-wb-prov-tlink,.imp-wb-prov-seg-btn,.imp-wb-prov imp-button{min-block-size:var(--imp-touch-min);min-inline-size:var(--imp-touch-min)}
+.imp-wb-prov imp-input{min-block-size:var(--imp-touch-min)}
 }}`;
 
 const styledDocs = new WeakSet<Document>();
-
-function ensureStyles(doc: Document): void {
-  if (styledDocs.has(doc)) return;
-  const Ctor = doc.defaultView?.CSSStyleSheet ?? (typeof CSSStyleSheet === 'function' ? CSSStyleSheet : null);
-  if (!Ctor || !Array.isArray(doc.adoptedStyleSheets)) return;
-  try {
-    const sh = new Ctor();
-    sh.replaceSync(STYLES);
-    doc.adoptedStyleSheets = [...doc.adoptedStyleSheets, sh];
-    styledDocs.add(doc);
-  } catch {
-    // Non-browser DOM shims may reject constructable stylesheets.
+const isStored = (b?: string): boolean => b === 'vault' || b === 'keychain';
+const normMode = (m?: ProviderCredentialMode): ProviderCredentialMode => (m === 'subscription' ? CLI_LOGIN : m ?? 'auto');
+const isActive = (s?: ProviderAuthSessionView | null): s is ProviderAuthSessionView & { readonly state: 'running' | 'awaiting_user' } =>
+  s?.state === 'running' || s?.state === 'awaiting_user';
+const isObj = (v: unknown): v is Rec => !!v && typeof v === 'object' && !Array.isArray(v);
+const isStr = (v: unknown): v is string => typeof v === 'string';
+const nonEmpty = (v: unknown): v is string => isStr(v) && !!v;
+const isBool = (v: unknown): v is boolean => typeof v === 'boolean';
+const isNum = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
+const inSet = (v: unknown, s: Set<string>): v is string => isStr(v) && s.has(v);
+const pick = (src: Rec, dst: Rec, keys: string, pred: (v: unknown) => boolean): void => {
+  for (const k of keys.split(' ')) if (pred(src[k])) dst[k] = src[k];
+};
+const pickUrl = (src: Rec, dst: Rec, k: string): void => {
+  const u = isStr(src[k]) ? safeHttpsUrl(src[k]) : null;
+  if (u) dst[k] = u;
+};
+const pickArrs = (src: Rec, dst: Rec, keys: readonly string[], allow?: Set<string>): void => {
+  for (const k of keys) {
+    const v = src[k];
+    if (Array.isArray(v)) dst[k] = v.filter((x): x is string => isStr(x) && (!allow || allow.has(x)));
   }
-}
+};
+const mapObj = <T>(raw: unknown, fn: (o: Rec) => T | null): T[] | undefined => {
+  if (!Array.isArray(raw)) return;
+  const out: T[] = [];
+  for (const x of raw) { const y = isObj(x) ? fn(x) : null; if (y) out.push(y); }
+  return out;
+};
 
 /** Returns a normalized `https://` URL without whitespace or credentials, else null. */
 export function safeHttpsUrl(raw: string | null | undefined): string | null {
-  if (!raw) return null;
-  const s = raw.trim();
+  const s = raw?.trim() ?? '';
   if (!s.startsWith('https://') || /\s/.test(s)) return null;
   try {
     const u = new URL(s);
     return u.protocol === 'https:' && !u.username && !u.password ? u.toString() : null;
-  } catch {
-    return null;
-  }
+  } catch { return null; }
 }
 
 /** Returns true when a setup report belongs in the provider onboarding section. */
-export function isProviderReport(r: ProviderSetupReport): boolean {
-  return r.has_setup && (r.is_harness_provider === true || r.onboarding !== undefined);
-}
+export const isProviderReport = (r: ProviderSetupReport): boolean =>
+  r.has_setup && (r.is_harness_provider === true || r.onboarding !== undefined);
 
 /** Formats a human-readable provider card title from metadata or plugin ID. */
 export function formatProviderTitle(plugin: string, meta?: ProviderMeta | null): string {
   const t = meta?.title?.trim();
-  if (t) return t.replace(/^Enable\s+/i, '') || t;
-  return plugin
-    .split(/[_-]+/)
-    .filter(Boolean)
-    .map((w) => (w.length <= 3 ? w.toUpperCase() : w[0]!.toUpperCase() + w.slice(1)))
-    .join(' ');
+  return t
+    ? t.replace(/^Enable\s+/i, '') || t
+    : plugin.split(/[_-]+/).filter(Boolean).map((w) => (w.length <= 3 ? w.toUpperCase() : w[0]!.toUpperCase() + w.slice(1))).join(' ');
 }
 
 /** Formats detected authentication sources into concise plain-English text. */
 export function formatAuthSources(sources: readonly ProviderAuthSource[] | undefined): string {
-  if (!sources || sources.length === 0) return 'existing credentials';
-  const out: string[] = [];
-  for (const s of sources) {
-    const lbl = SOURCE_LABELS[s];
-    if (lbl && !out.includes(lbl)) out.push(lbl);
-  }
-  return out.length > 0 ? out.join(' + ') : 'existing credentials';
+  const out = [...new Set((sources ?? []).map((s) => SOURCE_LABELS[s]).filter(Boolean))];
+  return out.length ? out.join(' + ') : 'existing credentials';
 }
 
-/** Maps a setup report to a quiet-when-off readiness badge. */
+/** Normalizes dual-track CLI-login vs API-key state from a setup report. */
+export function resolveDualTrack(r: ProviderSetupReport): ProviderDualTrackView {
+  const ca = r.cli_access, a = r.auth, cs = ca ?? a;
+  const hl = ca?.has_login ?? !!cs?.login_cmd?.length;
+  const hd = ca?.has_device_login ?? !!cs?.device_login_cmd?.length;
+  const ho = ca?.has_logout ?? !!cs?.logout_cmd?.length;
+  let cli: ProviderCliAccess;
+  if (ca) {
+    cli = { ...ca, has_login: hl, has_device_login: hd, has_logout: ho };
+  } else {
+    const co: Rec = { declared: !!a, authenticated: !!a?.authenticated, has_login: hl, has_device_login: hd, has_logout: ho, device_auth_recommended: hd && !hl };
+    if (a) {
+      pick(a as unknown as Rec, co, 'label docs_url help diagnostic', nonEmpty);
+      for (const k of CMD_KEYS) if (a[k]?.length) co[k] = a[k];
+    }
+    cli = co as unknown as ProviderCliAccess;
+  }
+  const aa = r.api_access, secs = r.secrets ?? [], pres = secs.filter((s) => s.present);
+  const be = aa ? aa.backends ?? [] : [...new Set(pres.flatMap((s) => (s.backend ? [s.backend] : [])))];
+  const hs = aa?.has_stored_key ?? be.some(isStored), he = aa?.has_env_key ?? be.includes(ENV);
+  const api: ProviderApiAccess = aa
+    ? { ...aa, has_stored_key: hs, has_env_key: he }
+    : {
+        declared: secs.length > 0, configured: pres.length > 0, configured_keys: pres.map((s) => s.key),
+        backends: be, has_stored_key: hs, has_env_key: he,
+        ungranted_shareable_keys: secs.filter((s) => !s.present && (s.grant_required || s.shareable_from)).map((s) => s.key),
+        shareable_from: Object.fromEntries(secs.flatMap((s) => (!s.present && s.shareable_from ? [[s.key, s.shareable_from]] : []))),
+      };
+  const mode = r.credential_mode ?? 'auto', nm = normMode(mode), cOk = cli.authenticated, aOk = api.configured;
+  const eff: ProviderEffectiveAccess = r.effective_access ?? (
+    nm === CLI_LOGIN ? (cOk ? CLI_LOGIN : UNCONF)
+    : nm === API_KEY ? (aOk ? API_KEY : UNCONF)
+    : hs ? API_KEY : cOk ? CLI_LOGIN : he || aOk ? API_KEY : UNCONF
+  );
+  return {
+    cli_access: cli, api_access: api, both_configured: r.both_configured ?? (cOk && aOk),
+    credential_mode: mode, effective_access: eff,
+    ...(r.precedence_note ? { precedence_note: r.precedence_note } : {}),
+  };
+}
+
+/** Extracts per-preset CLI rows for multi-preset providers from binary & help metadata. */
+export function extractPresetCliRows(r: ProviderSetupReport): readonly ProviderPresetCliRow[] {
+  const bins = r.binaries ?? [], cli = resolveDualTrack(r).cli_access;
+  if (bins.length < 2 || cli.has_login || cli.has_device_login) return [];
+  const txt = [cli.help, r.auth?.help, ...(r.onboarding?.steps ?? []).map((s) => (s.kind === 'auth' ? s.body : ''))].join(' ');
+  const cmds = new Map<string, string>();
+  for (const m of txt.matchAll(/`([^`]+)`/g)) {
+    const raw = m[1]?.trim() ?? '', prog = raw.split(/\s+/)[0] ?? '';
+    if (prog && !cmds.has(prog) && !raw.includes('=')) cmds.set(prog, raw);
+  }
+  return bins.map((b) => {
+    const command = cmds.get(b.binary);
+    return { name: b.name, binary: b.binary, installed: b.state === 'ready', ...(b.detected_version ? { version: b.detected_version } : {}), ...(command ? { command } : {}) };
+  });
+}
+
+/** Maps a setup report to a quiet-when-off dual-track readiness badge. */
 export function computeProviderStatus(r: ProviderSetupReport): ProviderStatusBadge {
   if (!r.enabled) return { code: 'off', label: 'Off', tone: 'neutral' };
-  if (r.state === 'error') return { code: 'error', label: 'Error', tone: 'danger' };
-  if (r.state === 'ready') {
-    const auto = r.onboarding?.auto_detected;
-    const srcs = auto?.sources ?? [];
-    const hasStored = srcs.includes('vault') || srcs.includes('keychain');
-    if (auto?.already_authenticated && !hasStored && (srcs.includes('cli_auth') || srcs.includes('environment'))) {
-      return { code: 'auto_detected', label: 'Auto-detected', tone: 'ok' };
-    }
-    return { code: 'ready', label: 'Ready', tone: 'ok' };
-  }
-  if (r.state === 'needs_binary' || r.state === 'outdated') {
-    return { code: 'needs_cli', label: r.state === 'outdated' ? 'Update CLI' : 'Needs CLI', tone: 'warn' };
-  }
-  return { code: 'needs_key', label: 'Needs key', tone: 'warn' };
+  const sb = STATE_BADGES[r.state];
+  if (sb) return { code: sb[0], label: sb[1], tone: sb[2] };
+  const d = resolveDualTrack(r), ok = (code: ProviderStatusCode, label: string): ProviderStatusBadge => ({ code, label, tone: 'ok' });
+  if (d.both_configured) return ok('both_ready', 'CLI + API ready');
+  if (d.cli_access.authenticated) return ok('cli_ready', 'CLI signed in');
+  if (d.api_access.configured) return ok('api_ready', d.api_access.has_stored_key ? 'API key saved' : 'API key (env)');
+  const ad = r.onboarding?.auto_detected, srcs = ad?.sources ?? [];
+  return ad?.already_authenticated && !srcs.some(isStored) && (srcs.includes('cli_auth') || srcs.includes(ENV))
+    ? ok('auto_detected', 'Auto-detected')
+    : ok('ready', 'Ready');
 }
 
 /** Computes advisory format feedback without echoing secret bytes or length. */
 export function checkKeyFormatHint(
   secret: Pick<ProviderSecretStatus, 'key' | 'key_prefix' | 'format_hint'>,
-  rawValue: string,
+  raw: string,
 ): KeyFormatFeedback | null {
-  const hint = secret.format_hint?.trim() || '';
-  if (!rawValue.trim()) {
-    return hint ? { tone: 'neutral', text: hint } : null;
-  }
-  if (/\s/.test(rawValue)) {
-    return {
-      tone: 'warn',
-      text: `${secret.key} contains whitespace; check for extra spaces or newlines.`,
-    };
-  }
-  if (/^['"]|['"]$/.test(rawValue)) {
-    return {
-      tone: 'warn',
-      text: `${secret.key} looks wrapped in quotes; remove quotes if copied from a config file.`,
-    };
-  }
-  const prefix = secret.key_prefix?.trim();
-  if (prefix) {
-    if (!rawValue.startsWith(prefix)) {
-      return {
-        tone: 'warn',
-        text: hint
-          ? `${secret.key} usually starts with '${prefix}' (${hint}).`
-          : `${secret.key} usually starts with '${prefix}'.`,
-      };
-    }
-    return { tone: 'ok', text: `Matches expected '${prefix}' prefix.` };
-  }
-  return hint ? { tone: 'neutral', text: hint } : null;
+  const hint = secret.format_hint?.trim() || '', pfx = secret.key_prefix?.trim(), k = secret.key;
+  const base = hint ? { tone: 'neutral' as const, text: hint } : null;
+  if (!raw.trim()) return base;
+  if (/\s/.test(raw)) return { tone: 'warn', text: `${k} contains whitespace; remove extra spaces or newlines.` };
+  if (/^['"]|['"]$/.test(raw)) return { tone: 'warn', text: `${k} looks wrapped in quotes; remove surrounding quotes.` };
+  if (!pfx) return base;
+  return raw.startsWith(pfx)
+    ? { tone: 'ok', text: `Matches expected '${pfx}' prefix.` }
+    : { tone: 'warn', text: `${k} usually starts with '${pfx}'${hint ? ` (${hint})` : ''}.` };
 }
 
 /** Returns true when a Settings section filter targets a specific plugin ID. */
@@ -493,222 +741,114 @@ export function filterProviders(
   getMeta?: (plugin: string) => ProviderMeta | null,
 ): readonly ProviderSetupReport[] {
   if (modifiedOnly) return [];
-  const sec = sectionFilter.trim().toLowerCase();
-  const bySec = BROAD_SECTIONS.has(sec)
-    ? providers
-    : providers.filter((p) => matchesPluginSection(sec, p.plugin));
-  const q = query.trim().toLowerCase();
-  if (!q || SEARCH_TERMS.includes(q)) return bySec;
-  return bySec.filter((p) => {
-    const meta = getMeta?.(p.plugin);
-    const hay = [
-      p.plugin,
-      formatProviderTitle(p.plugin, meta),
-      meta?.description ?? '',
-      p.summary,
+  const sec = sectionFilter.trim().toLowerCase(), q = query.trim().toLowerCase();
+  const list = BROAD_SECTIONS.has(sec) ? providers : providers.filter((p) => matchesPluginSection(sec, p.plugin));
+  if (!q || SEARCH_TERMS.includes(q)) return list;
+  return list.filter((p) => {
+    const m = getMeta?.(p.plugin);
+    return [
+      p.plugin, formatProviderTitle(p.plugin, m), m?.description ?? '', p.summary,
       ...(p.secrets ?? []).flatMap((s) => [s.key, s.label ?? '']),
-      ...(p.onboarding?.steps ?? []).map((st) => st.title),
-    ];
-    return hay.some((v) => v.toLowerCase().includes(q));
+      ...(p.onboarding?.steps ?? []).map((s) => s.title),
+    ].some((v) => v.toLowerCase().includes(q));
   });
 }
 
-const SETUP_STATES = new Set(['ready', 'needs_binary', 'outdated', 'needs_auth', 'needs_secret', 'error']);
-const SECRET_BACKENDS = new Set(['keychain', 'vault', 'environment']);
-const AUTH_SOURCES = new Set(['cli_auth', 'keychain', 'vault', 'environment']);
-const STEP_KINDS = new Set(['detect', 'install', 'auth', 'secret', 'verify']);
-const STEP_STATUSES = new Set(['complete', 'skipped', 'action_required', 'optional', 'pending']);
-const FRESH_STATUSES = new Set(['fresh', 'stale', 'future', 'missing', 'invalid']);
-const VALIDATE_KINDS = new Set(['http_get', 'auth_probe', 'rpc']);
-
-const isObj = (v: unknown): v is Record<string, unknown> =>
-  Boolean(v) && typeof v === 'object' && !Array.isArray(v);
-const asStr = (v: unknown): string | undefined => (typeof v === 'string' ? v : undefined);
-const asNum = (v: unknown): number | undefined =>
-  typeof v === 'number' && Number.isFinite(v) ? v : undefined;
-const asUrl = (v: unknown): string | undefined =>
-  typeof v === 'string' ? (safeHttpsUrl(v) ?? undefined) : undefined;
-const asStrArr = (v: unknown): string[] | undefined =>
-  Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : undefined;
-const pickStrs = (src: Record<string, unknown>, dst: Record<string, unknown>, keys: readonly string[]): void => {
-  for (const k of keys) {
-    const v = src[k];
-    if (typeof v === 'string') dst[k] = v;
-  }
-};
-const pickBools = (src: Record<string, unknown>, dst: Record<string, unknown>, keys: readonly string[]): void => {
-  for (const k of keys) {
-    const v = src[k];
-    if (typeof v === 'boolean') dst[k] = v;
-  }
-};
-
 function sanitizeProviderReport(raw: unknown): ProviderSetupReport | null {
-  if (!isObj(raw)) return null;
-  const plugin = asStr(raw['plugin']);
-  const state = asStr(raw['state']);
-  const badge = asStr(raw['badge']);
-  const summary = asStr(raw['summary']);
-  if (
-    !plugin ||
-    typeof raw['enabled'] !== 'boolean' ||
-    raw['has_setup'] !== true ||
-    !state ||
-    !SETUP_STATES.has(state) ||
-    badge === undefined ||
-    summary === undefined
-  ) {
-    return null;
-  }
-  const out: Record<string, unknown> = {
-    plugin,
-    enabled: raw['enabled'],
-    has_setup: true,
-    state,
-    badge,
-    summary,
+  if (!isObj(raw) || !nonEmpty(raw['plugin']) || !isBool(raw['enabled']) || raw['has_setup'] !== true || !inSet(raw['state'], SETUP_STATES) || !isStr(raw['badge']) || !isStr(raw['summary'])) return null;
+  const out: Rec = { has_setup: true };
+  pick(raw, out, 'plugin state badge summary next_action precedence_note', isStr);
+  pick(raw, out, 'enabled default_enabled is_harness_provider require_any_binary both_configured', isBool);
+  if (inSet(raw['credential_mode'], CREDENTIAL_MODES)) out['credential_mode'] = raw['credential_mode'];
+  if (inSet(raw['effective_access'], EFFECTIVE_ACCESSES)) out['effective_access'] = raw['effective_access'];
+
+  const bins = mapObj(raw['binaries'], (b) => {
+    if (!isStr(b['name']) || !nonEmpty(b['binary']) || !inSet(b['state'], SETUP_STATES)) return null;
+    const o: Rec = {};
+    pick(b, o, 'name binary state any_of detected_version min_version', isStr);
+    pick(b, o, 'optional', isBool);
+    pickUrl(b, o, 'docs_url');
+    const recs = mapObj(b['install_recipes'], (rc) => {
+      if (!nonEmpty(rc['id']) || !nonEmpty(rc['command'])) return null;
+      const ro: Rec = {};
+      pick(rc, ro, 'id command label', isStr);
+      pick(rc, ro, 'prerequisite_present', isBool);
+      pickUrl(rc, ro, 'docs_url');
+      return ro;
+    });
+    if (recs) o['install_recipes'] = recs;
+    return o;
+  });
+  if (bins) out['binaries'] = bins;
+
+  const cleanAuth = (src: unknown, bools: string, arrs: readonly string[], needDecl = false): Rec | null => {
+    if (!isObj(src) || !isBool(src['authenticated']) || (needDecl && !isBool(src['declared']))) return null;
+    const o: Rec = {};
+    pick(src, o, 'label help', isStr);
+    pick(src, o, bools, isBool);
+    pickArrs(src, o, arrs);
+    pickUrl(src, o, 'docs_url');
+    return o;
   };
-  pickBools(raw, out, ['default_enabled', 'is_harness_provider']);
-  pickStrs(raw, out, ['next_action']);
+  const ao = cleanAuth(raw['auth'], 'authenticated satisfied_by_secret', [...CMD_KEYS, 'satisfies_secrets']);
+  if (ao) out['auth'] = ao;
+  const cao = cleanAuth(raw['cli_access'], 'declared authenticated has_login has_device_login has_logout device_auth_recommended', CMD_KEYS, true);
+  if (cao) out['cli_access'] = cao;
 
-  if (Array.isArray(raw['binaries'])) {
-    const bins: Record<string, unknown>[] = [];
-    for (const b of raw['binaries']) {
-      if (!isObj(b)) continue;
-      const name = asStr(b['name']);
-      const binary = asStr(b['binary']);
-      const bs = asStr(b['state']);
-      if (name === undefined || !binary || !bs || !SETUP_STATES.has(bs)) continue;
-      const bo: Record<string, unknown> = { name, binary, state: bs };
-      pickBools(b, bo, ['optional']);
-      pickStrs(b, bo, ['detected_version', 'min_version']);
-      const du = asUrl(b['docs_url']);
-      if (du) bo['docs_url'] = du;
-      if (Array.isArray(b['install_recipes'])) {
-        const recs: Record<string, unknown>[] = [];
-        for (const rc of b['install_recipes']) {
-          if (!isObj(rc)) continue;
-          const id = asStr(rc['id']);
-          const command = asStr(rc['command']);
-          if (!id || !command) continue;
-          const ro: Record<string, unknown> = { id, command };
-          pickStrs(rc, ro, ['label']);
-          pickBools(rc, ro, ['prerequisite_present']);
-          const rdu = asUrl(rc['docs_url']);
-          if (rdu) ro['docs_url'] = rdu;
-          recs.push(ro);
-        }
-        bo['install_recipes'] = recs;
-      }
-      bins.push(bo);
+  const aa = raw['api_access'];
+  if (isObj(aa) && isBool(aa['declared']) && isBool(aa['configured'])) {
+    const o: Rec = {};
+    pick(aa, o, 'declared configured has_stored_key has_env_key', isBool);
+    pickArrs(aa, o, ['configured_keys', 'ungranted_shareable_keys']);
+    pickArrs(aa, o, ['backends'], SECRET_BACKENDS);
+    if (isObj(aa['shareable_from'])) {
+      const sf = Object.entries(aa['shareable_from']).filter(([, v]) => isStr(v));
+      if (sf.length) o['shareable_from'] = Object.fromEntries(sf);
     }
-    out['binaries'] = bins;
+    out['api_access'] = o;
   }
 
-  if (isObj(raw['auth']) && typeof raw['auth']['authenticated'] === 'boolean') {
-    const a = raw['auth'];
-    const ao: Record<string, unknown> = { authenticated: a['authenticated'] };
-    pickStrs(a, ao, ['label', 'help']);
-    pickBools(a, ao, ['satisfied_by_secret']);
-    const cmd = asStrArr(a['login_cmd']);
-    if (cmd) ao['login_cmd'] = cmd;
-    const du = asUrl(a['docs_url']);
-    if (du) ao['docs_url'] = du;
-    out['auth'] = ao;
-  }
-
-  if (Array.isArray(raw['secrets'])) {
-    const secs: Record<string, unknown>[] = [];
-    for (const s of raw['secrets']) {
-      if (!isObj(s)) continue;
-      const key = asStr(s['key']);
-      if (!key || typeof s['present'] !== 'boolean') continue;
-      const so: Record<string, unknown> = { key, present: s['present'] };
-      pickStrs(s, so, [
-        'env_var', 'fingerprint', 'shareable_from', 'label', 'description',
-        'placeholder', 'key_prefix', 'format_hint', 'find_instructions', 'update_instructions',
-      ]);
-      pickBools(s, so, ['optional', 'grant_required', 'satisfied_by_auth', 'can_override']);
-      const be = asStr(s['backend']);
-      if (be && SECRET_BACKENDS.has(be)) so['backend'] = be;
-      const hu = asUrl(s['help_url']);
-      if (hu) so['help_url'] = hu;
-      if (isObj(s['validate'])) {
-        const vk = asStr(s['validate']['kind']);
-        if (vk && VALIDATE_KINDS.has(vk)) {
-          const vo: Record<string, unknown> = { kind: vk };
-          const vu = asUrl(s['validate']['url']);
-          if (vu) vo['url'] = vu;
-          pickStrs(s['validate'], vo, ['method']);
-          so['validate'] = vo;
-        }
-      }
-      secs.push(so);
+  const secs = mapObj(raw['secrets'], (s) => {
+    if (!nonEmpty(s['key']) || !isBool(s['present'])) return null;
+    const o: Rec = {};
+    pick(s, o, 'key env_var fingerprint shareable_from label description placeholder key_prefix format_hint find_instructions update_instructions', isStr);
+    pick(s, o, 'present optional grant_required satisfied_by_auth can_override', isBool);
+    if (inSet(s['backend'], SECRET_BACKENDS)) o['backend'] = s['backend'];
+    pickUrl(s, o, 'help_url');
+    const v = s['validate'];
+    if (isObj(v) && inSet(v['kind'], VALIDATE_KINDS)) {
+      const vo: Rec = {};
+      pick(v, vo, 'kind method', isStr);
+      pickUrl(v, vo, 'url');
+      o['validate'] = vo;
     }
-    out['secrets'] = secs;
-  }
+    return o;
+  });
+  if (secs) out['secrets'] = secs;
 
-  if (isObj(raw['onboarding'])) {
-    const ob = raw['onboarding'];
-    const fr = ob['freshness'];
-    const ad = ob['auto_detected'];
-    if (isObj(fr) && isObj(ad)) {
-      const fs = asStr(fr['status']);
-      const maxAge = asNum(fr['max_age_days']);
-      if (
-        fs &&
-        FRESH_STATUSES.has(fs) &&
-        maxAge !== undefined &&
-        typeof ad['already_authenticated'] === 'boolean' &&
-        typeof ad['binaries_ready'] === 'boolean'
-      ) {
-        const fo: Record<string, unknown> = { status: fs, max_age_days: maxAge };
-        pickStrs(fr, fo, ['last_verified']);
-        pickBools(fr, fo, ['stale']);
-        const age = asNum(fr['age_days']);
-        if (age !== undefined) fo['age_days'] = age;
-
-        const ado: Record<string, unknown> = {
-          already_authenticated: ad['already_authenticated'],
-          binaries_ready: ad['binaries_ready'],
-        };
-        pickBools(ad, ado, ['can_override_key']);
-        const db = asStrArr(ad['detected_binaries']);
-        if (db) ado['detected_binaries'] = db;
-        const dk = asStrArr(ad['detected_secret_keys']);
-        if (dk) ado['detected_secret_keys'] = dk;
-        const srcs = asStrArr(ad['sources'])?.filter((x) => AUTH_SOURCES.has(x));
-        if (srcs) ado['sources'] = srcs;
-
-        const obo: Record<string, unknown> = { freshness: fo, auto_detected: ado };
-        const du = asUrl(ob['docs_url']);
-        if (du) obo['docs_url'] = du;
-        pickStrs(ob, obo, ['update_instructions']);
-        if (Array.isArray(ob['steps'])) {
-          const steps: Record<string, unknown>[] = [];
-          for (const st of ob['steps']) {
-            if (!isObj(st)) continue;
-            const id = asStr(st['id']);
-            const kind = asStr(st['kind']);
-            const title = asStr(st['title']);
-            const body = asStr(st['body']);
-            const status = asStr(st['status']);
-            if (
-              !id || !kind || !STEP_KINDS.has(kind) ||
-              title === undefined || body === undefined ||
-              !status || !STEP_STATUSES.has(status)
-            ) continue;
-            const sto: Record<string, unknown> = { id, kind, title, body, status };
-            const su = asUrl(st['url']);
-            if (su) sto['url'] = su;
-            pickStrs(st, sto, ['url_label', 'secret_key', 'detail']);
-            pickBools(st, sto, ['optional', 'can_override']);
-            steps.push(sto);
-          }
-          obo['steps'] = steps;
-        }
-        out['onboarding'] = obo;
-      }
+  const ob = raw['onboarding'];
+  if (isObj(ob)) {
+    const fr = ob['freshness'], ad = ob['auto_detected'];
+    if (isObj(fr) && isObj(ad) && inSet(fr['status'], FRESH_STATUSES) && isNum(fr['max_age_days']) && isBool(ad['already_authenticated']) && isBool(ad['binaries_ready'])) {
+      const fo: Rec = {}, ado: Rec = {}, obo: Rec = { freshness: fo, auto_detected: ado };
+      pick(fr, fo, 'status last_verified', isStr);
+      pick(fr, fo, 'stale', isBool);
+      pick(fr, fo, 'max_age_days age_days', isNum);
+      pick(ad, ado, 'already_authenticated binaries_ready can_override_key', isBool);
+      pickArrs(ad, ado, ['detected_binaries', 'detected_secret_keys']);
+      pickArrs(ad, ado, ['sources'], AUTH_SOURCES);
+      pickUrl(ob, obo, 'docs_url');
+      pick(ob, obo, 'update_instructions', isStr);
+      const steps = mapObj(ob['steps'], (st) => {
+        if (!nonEmpty(st['id']) || !inSet(st['kind'], STEP_KINDS) || !isStr(st['title']) || !isStr(st['body']) || !inSet(st['status'], STEP_STATUSES)) return null;
+        const so: Rec = {};
+        pick(st, so, 'id kind title body status url_label secret_key detail', isStr);
+        pick(st, so, 'optional can_override', isBool);
+        pickUrl(st, so, 'url');
+        return so;
+      });
+      if (steps) obo['steps'] = steps;
+      out['onboarding'] = obo;
     }
   }
 
@@ -718,1231 +858,918 @@ function sanitizeProviderReport(raw: unknown): ProviderSetupReport | null {
 
 /** Allowlist-sanitizes a provider setup overview for client caching (zero secrets, diagnostics, or local paths). */
 export function sanitizeProviderSetupForCache(raw: unknown): ProviderSetupOverview | null {
-  if (!isObj(raw) || !Array.isArray(raw['plugins'])) return null;
-  const plugins: ProviderSetupReport[] = [];
-  for (const item of raw['plugins']) {
-    const clean = sanitizeProviderReport(item);
-    if (clean) plugins.push(clean);
-  }
-  const ss = raw['secret_store'];
-  const backend = isObj(ss) ? asStr(ss['default_backend']) : undefined;
-  return {
-    plugins,
-    ...(backend && SECRET_BACKENDS.has(backend)
-      ? { secret_store: { default_backend: backend as ProviderSecretBackend } }
-      : {}),
-  };
+  if (!isObj(raw)) return null;
+  const plugins = mapObj(raw['plugins'], sanitizeProviderReport);
+  if (!plugins) return null;
+  const ss = raw['secret_store'], be = isObj(ss) ? ss['default_backend'] : null;
+  return { plugins, ...(inSet(be, SECRET_BACKENDS) ? { secret_store: { default_backend: be as ProviderSecretBackend } } : {}) };
 }
 
 /** Creates HTTP callers for provider setup backed by `ImpClient` (`no-cache` GET, `no-store` refresh/mutations). */
 export function createHttpProviderSetupApi(client: ImpClient): ProviderSetupApi {
-  const enc = encodeURIComponent;
-  const send = <T>(
-    path: string,
-    method: string,
-    body?: unknown,
-    signal?: AbortSignal,
-    cache: RequestCache = 'no-store',
-  ): Promise<T> =>
+  const enc = encodeURIComponent, pp = (p: string, t: string): string => `/api/plugins/${enc(p)}${t}`;
+  const send = <T>(path: string, method: string, body?: unknown, signal?: AbortSignal, cache: RequestCache = 'no-store'): Promise<T> =>
     client.json<T>(path, {
-      method,
-      cache,
-      ...(body !== undefined
-        ? { headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }
-        : {}),
+      method, cache,
+      ...(body !== undefined ? { headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) } : {}),
       ...(signal ? { signal } : {}),
     });
   return {
-    listSetup: (sig, opts) =>
-      opts?.refresh
-        ? send<ProviderSetupOverview>('/api/plugins/setup?refresh=1', 'GET', undefined, sig, 'no-store')
-        : send<ProviderSetupOverview>('/api/plugins/setup', 'GET', undefined, sig, 'no-cache'),
-    putSecret: (p, req, sig) =>
-      send<ProviderSecretMutationResponse>(`/api/plugins/${enc(p)}/secrets`, 'PUT', req, sig),
-    verifySetup: (p, key, sig) =>
-      send<ProviderVerifyResponse>(
-        `/api/plugins/${enc(p)}/setup/verify`,
-        'POST',
-        key ? { secret_key: key } : {},
-        sig,
-      ),
-    async togglePlugin(p, enabled, sig) {
-      await send<unknown>(`/api/plugins/${enc(p)}/toggle`, 'POST', { enabled }, sig);
+    listSetup: (s, o) => send(`/api/plugins/setup${o?.refresh ? '?refresh=1' : ''}`, 'GET', undefined, s, o?.refresh ? 'no-store' : 'no-cache'),
+    putSecret: (p, req, s) => send(pp(p, '/secrets'), 'PUT', req, s),
+    deleteSecret: (p, k, s) => send(pp(p, `/secrets?key=${enc(k)}`), 'DELETE', undefined, s),
+    startAuth: (p, req, s) => send(pp(p, '/setup/auth'), 'POST', req, s),
+    getAuthStatus: (p, s, o) => send(pp(p, `/setup/auth${o?.refresh ? '?refresh=1' : ''}`), 'GET', undefined, s),
+    cancelAuth: (p, sid, s) => send(pp(p, '/setup/auth/cancel'), 'POST', { confirmed: true, ...(sid ? { session_id: sid } : {}) }, s),
+    verifySetup: (p, o, s) => send(pp(p, '/setup/verify'), 'POST', isStr(o)
+      ? (o ? { secret_key: o } : {})
+      : { ...(o?.target ? { target: o.target } : {}), ...(o?.secretKey ? { secret_key: o.secretKey } : {}) }, s),
+    async setCredentialMode(p, mode, s) {
+      const baseHash = (await send<{ readonly file?: { readonly baseHash?: string } }>('/api/settings?view=values', 'GET', undefined, s)).file?.baseHash;
+      if (!baseHash) throw new Error('Settings baseHash unavailable.');
+      const res = await send<{ readonly ok?: boolean; readonly error?: string }>('/api/settings', 'PATCH', {
+        clientOpId: `prov-mode-${p}-${Date.now().toString(36)}`, baseHash,
+        ops: [{ op: 'set', path: `plugins.${p}.credential_mode`, value: mode }],
+      }, s);
+      if (res.ok === false) throw new Error(res.error || 'Could not update credential mode.');
     },
+    async togglePlugin(p, enabled, s) { await send(pp(p, '/toggle'), 'POST', { enabled }, s); },
   };
 }
 
-function errStatus(err: unknown): number {
-  const s = (err as { status?: unknown } | null)?.status;
+const errStatus = (e: unknown): number => {
+  const s = (e as { status?: unknown } | null)?.status;
   return typeof s === 'number' ? s : 0;
-}
-
-function stripLiteral(msg: string, secret?: string): string {
-  if (!secret) return msg;
-  const trimmed = secret.trim();
-  let out = msg.split(secret).join('[REDACTED]');
-  if (trimmed && trimmed !== secret) out = out.split(trimmed).join('[REDACTED]');
-  return out;
-}
-
-function errMsg(err: unknown, secret?: string): string {
-  const raw = err instanceof Error && err.message.trim() ? err.message : 'Request failed.';
-  return stripLiteral(raw, secret);
-}
-
-function mk<K extends keyof HTMLElementTagNameMap>(
-  doc: Document,
-  tag: K,
-  cls?: string,
-  text?: string,
-): HTMLElementTagNameMap[K] {
-  const el = doc.createElement(tag);
-  if (cls) el.className = cls;
-  if (text !== undefined) el.textContent = text;
-  return el;
-}
-
-function mkBadge(doc: Document, text: string, tone: BadgeTone, part?: string): ImpBadge {
-  const b = doc.createElement('imp-badge') as ImpBadge;
-  b.tone = tone;
-  b.variant = 'soft';
-  if (part) b.dataset['part'] = part;
-  b.textContent = text;
-  return b;
-}
-
-function mkBtn(
-  doc: Document,
-  text: string,
-  variant: ButtonVariant,
-  action: string,
-  onClick: () => void,
-  disabled = false,
-): ImpButton {
-  const b = doc.createElement('imp-button') as ImpButton;
-  b.size = 'sm';
-  b.variant = variant;
-  b.disabled = disabled;
-  b.dataset['action'] = action;
-  b.textContent = text;
-  b.addEventListener('click', onClick);
-  return b;
-}
-
-function mkExtLink(
-  doc: Document,
-  rawUrl: string | undefined,
-  label: string,
-  cls = 'imp-wb-prov-link',
-  part?: string,
-): HTMLAnchorElement | null {
-  const href = safeHttpsUrl(rawUrl);
-  if (!href) return null;
-  const a = mk(doc, 'a', cls, label);
-  a.href = href;
-  a.target = '_blank';
-  a.rel = 'noopener noreferrer';
-  if (part) a.dataset['part'] = part;
-  return a;
-}
-
-function mkCmdRow(doc: Document, cmd: string, label: string): HTMLElement {
-  const row = mk(doc, 'div', 'imp-wb-prov-cmd');
-  row.append(
-    mk(doc, 'code', undefined, cmd),
-    mkBtn(doc, 'Copy', 'ghost', 'copy-command', () => {
-      void copyText(cmd).then((ok) => {
-        if (ok) toast({ title: `Copied ${label}`, tone: 'info', durationMs: 2200, document: doc });
-      });
-    }),
-  );
-  return row;
-}
-
-function focusControl(el: HTMLElement | null | undefined): void {
-  if (!el) return;
-  if (el.tagName === 'IMP-INPUT') {
-    const inner = (el as ImpInput).inputElement;
-    if (inner) {
-      inner.focus();
+};
+const stripLit = (msg: string, sec?: string): string => {
+  if (!sec) return msg;
+  const t = sec.trim(), out = msg.split(sec).join('[REDACTED]');
+  return t && t !== sec ? out.split(t).join('[REDACTED]') : out;
+};
+const errMsg = (e: unknown, sec?: string): string =>
+  stripLit(e instanceof Error && e.message.trim() ? e.message : 'Request failed.', sec);
+const trackLabel = (a: ProviderEffectiveAccess): string =>
+  a === CLI_LOGIN ? 'CLI login (subscription)' : a === API_KEY ? 'API key (metered)' : 'none active';
+const sortProviders = (rows: readonly ProviderSetupReport[]): ProviderSetupReport[] =>
+  rows.filter(isProviderReport).sort((a, b) => (a.plugin < b.plugin ? -1 : a.plugin > b.plugin ? 1 : 0));
+const delPfx = (col: { keys(): Iterable<string>; delete(k: string): boolean }, pfx: string): void => {
+  for (const k of [...col.keys()]) if (k.startsWith(pfx)) col.delete(k);
+};
+const onEsc = (el: HTMLElement, fn: () => void): void => {
+  el.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape' && !ev.isComposing) { ev.preventDefault(); ev.stopPropagation(); fn(); }
+  });
+};
+const focusFirst = (root: HTMLElement | null | undefined, ...sels: string[]): void => {
+  if (!root) return;
+  for (const s of sels) {
+    const el = s ? root.querySelector<HTMLElement>(s) : null;
+    if (el) {
+      const inp = el.tagName === 'IMP-INPUT' ? (el as ImpInput).inputElement : null;
+      (inp ?? el.querySelector<HTMLElement>('input, button, a[href], [tabindex="0"]') ?? el).focus();
       return;
     }
   }
-  const inner = el.querySelector<HTMLElement>('input, button, a[href], [tabindex="0"]');
-  (inner ?? el).focus();
-}
+};
 
-function quietSubtitle(r: ProviderSetupReport, meta?: ProviderMeta | null): string {
-  const hasCred =
-    Boolean(r.onboarding?.auto_detected.already_authenticated) ||
-    (r.secrets ?? []).some((s) => s.present);
+function quietSubtitle(r: ProviderSetupReport, d: ProviderDualTrackView, meta?: ProviderMeta | null): string {
+  const { cli_access: c, api_access: a, effective_access: eff } = d, ad = r.onboarding?.auto_detected;
   if (!r.enabled) {
-    if (hasCred) {
-      const hasStored = (r.secrets ?? []).some(
-        (s) => s.present && (s.backend === 'vault' || s.backend === 'keychain'),
-      );
-      return hasStored
-        ? 'Off \u00b7 saved key kept in vault. Enable to resume.'
-        : 'Off \u00b7 existing credentials detected. Enable to use.';
-    }
-    return 'Off by default \u00b7 enable for guided setup.';
+    return c.authenticated || a.configured || ad?.already_authenticated
+      ? (a.has_stored_key ? 'Off \u00b7 saved key kept in vault. Enable to resume.' : 'Off \u00b7 existing credentials detected. Enable to use.')
+      : 'Off by default \u00b7 enable for guided setup.';
   }
-  if (r.state === 'ready' && r.onboarding?.auto_detected.already_authenticated) {
-    return `Authenticated via ${formatAuthSources(r.onboarding.auto_detected.sources)}.`;
+  if (r.state === 'ready') {
+    if (d.both_configured) {
+      return `CLI + API ready \u00b7 active: ${trackLabel(eff)}${a.has_env_key && !a.has_stored_key && eff === CLI_LOGIN ? ' \u00b7 ambient env overridden' : ''}.`;
+    }
+    if (c.authenticated) {
+      return eff === UNCONF ? 'CLI signed in \u00b7 API key mode selected (no key set).' : `Active: ${trackLabel(CLI_LOGIN)}.${a.declared ? ' API key optional.' : ''}`;
+    }
+    if (a.configured) {
+      const src = a.has_stored_key ? 'saved in vault/keychain' : 'ambient env key';
+      return eff === UNCONF ? `API key (${src}) \u00b7 CLI login mode selected (not signed in).` : `Active: API key (${src}).${c.declared ? ' CLI sign-in also available.' : ''}`;
+    }
+    if (ad?.already_authenticated) return `Authenticated via ${formatAuthSources(ad.sources)}.`;
   }
   return r.summary || meta?.description || '';
 }
 
-function isStepSkipped(st: ProviderStepView, alreadyAuth: boolean): boolean {
-  if (st.kind === 'detect' || st.kind === 'auth') {
-    return alreadyAuth || st.status === 'complete' || st.status === 'skipped';
-  }
-  if (st.kind === 'install') {
-    return st.status === 'complete' || st.status === 'skipped';
-  }
-  return false;
-}
-
-function effectiveSteps(r: ProviderSetupReport): readonly ProviderStepView[] {
-  const declared = r.onboarding?.steps;
-  if (declared && declared.length > 0) return declared;
-  const out: ProviderStepView[] = [];
-  if ((r.binaries ?? []).some((b) => b.state !== 'ready')) {
-    out.push({ id: 'install', kind: 'install', title: 'Install CLI', body: r.next_action ?? '', status: 'action_required' });
-  }
-  if (r.auth && !r.auth.authenticated && !r.auth.satisfied_by_secret) {
-    out.push({ id: 'auth', kind: 'auth', title: r.auth.label ?? 'Sign in', body: r.auth.help ?? '', status: 'action_required' });
-  }
-  if ((r.secrets ?? []).length > 0) {
-    const done = (r.secrets ?? []).some((s) => s.present || s.satisfied_by_auth);
-    out.push({ id: 'secret', kind: 'secret', title: 'Add an API key', body: '', status: done ? 'complete' : 'action_required' });
-  }
-  out.push({ id: 'verify', kind: 'verify', title: 'Verify connection', body: '', status: 'pending' });
-  return out;
-}
-
-interface SecretNotice {
-  readonly tone: CalloutTone;
-  readonly text: string;
-  readonly warning?: string;
-}
-
-/** Mounts the declarative provider onboarding section into `section`. */
+/** Mounts the declarative dual-track provider onboarding section into `section`. */
 export function mountProviderOnboarding(
   section: HTMLElement,
   opts: ProviderOnboardingOptions,
 ): MountedProviderOnboarding {
-  const doc = section.ownerDocument;
-  defineBadge();
-  defineButton();
-  defineCallout();
-  defineInput();
-  defineStateCard();
-  defineSwitch();
-  ensureStyles(doc);
+  const doc = section.ownerDocument, { api, signal: sig, isOffline, cache } = opts;
+  defineBadge(); defineButton(); defineCallout(); defineConfirmGate(); defineInput(); defineStateCard(); defineSwitch();
+  if (!styledDocs.has(doc)) {
+    const Ctor = doc.defaultView?.CSSStyleSheet ?? (typeof CSSStyleSheet === 'function' ? CSSStyleSheet : null);
+    if (Ctor && Array.isArray(doc.adoptedStyleSheets)) {
+      try {
+        const sh = new Ctor(); sh.replaceSync(STYLES);
+        doc.adoptedStyleSheets = [...doc.adoptedStyleSheets, sh]; styledDocs.add(doc);
+      } catch { /* non-browser DOM shim */ }
+    }
+  }
+  const toasts = createWorkingToasts(doc, sig);
+  const h = <K extends keyof HTMLElementTagNameMap>(tag: K, cls?: string, text?: string, ds?: Ds, ...kids: Kid[]): HTMLElementTagNameMap[K] => {
+    const el = doc.createElement(tag);
+    if (cls) el.className = cls;
+    if (text !== undefined) el.textContent = text;
+    if (ds) Object.assign(el.dataset, ds);
+    for (const k of kids) if (k) el.append(k);
+    return el;
+  };
+  const div = (cls: string, ...kids: Kid[]): HTMLDivElement => h('div', cls, undefined, undefined, ...kids);
+  const pdiv = (cls: string, ds: Ds, ...kids: Kid[]): HTMLDivElement => h('div', P + cls, undefined, ds, ...kids);
+  const span = (t: string, part?: string): HTMLSpanElement => h('span', undefined, t, part ? { part } : undefined);
+  const copy = (t: string, part?: string): HTMLParagraphElement => h('p', P + 'copy', t, part ? { part } : undefined);
+  const badge = (text: string, tone: BadgeTone, part?: string): ImpBadge => {
+    const b = doc.createElement('imp-badge') as ImpBadge;
+    b.tone = tone; b.variant = 'soft'; b.textContent = text;
+    if (part) b.dataset['part'] = part;
+    return b;
+  };
+  const btn = (text: string, variant: ButtonVariant, action: string, fn: () => void, dis = false, ds?: Ds): ImpButton => {
+    const b = doc.createElement('imp-button') as ImpButton;
+    b.size = 'sm'; b.variant = variant; b.disabled = dis; b.textContent = text;
+    Object.assign(b.dataset, { action, ...ds });
+    b.addEventListener('click', fn);
+    return b;
+  };
+  const link = (raw: string | undefined, label: string, cls = 'link', part?: string): HTMLAnchorElement | null => {
+    const href = safeHttpsUrl(raw);
+    if (!href) return null;
+    const a = h('a', P + cls, label, part ? { part } : undefined);
+    a.href = href; a.target = '_blank'; a.rel = 'noopener noreferrer';
+    return a;
+  };
+  const callout = (tone: CalloutTone, ds: Ds, kids: Kid[], title?: string): ImpCallout => {
+    const co = doc.createElement('imp-callout') as ImpCallout;
+    co.tone = tone; if (title) co.title = title;
+    Object.assign(co.dataset, ds);
+    co.append(div(P + 'rb', ...kids));
+    return co;
+  };
+  const copyBtn = (val: string, label: string, txt: string, variant: ButtonVariant, action: string): ImpButton =>
+    btn(txt, variant, action, () => {
+      void copyText(val).then((ok) => { if (ok) toast({ title: `Copied ${label}`, tone: 'info', durationMs: 2200, document: doc }); });
+    });
+  const cmdRow = (cmd: string, label: string): HTMLElement =>
+    div(P + 'cmd', h('code', undefined, cmd), copyBtn(cmd, label, 'Copy', 'ghost', 'copy-command'));
 
   section.className = 'imp-wb-settings-cat imp-wb-prov';
   delete section.dataset['category'];
-  section.dataset['part'] = 'provider-onboarding';
-  section.dataset['sectionId'] = PROVIDERS_SECTION_ID;
+  Object.assign(section.dataset, { part: 'provider-onboarding', sectionId: PROVIDERS_SECTION_ID });
   if (!opts.container) section.hidden = true;
 
-  const sec = mk(doc, 'div', 'imp-wb-settings-sec');
-  const head = mk(doc, 'div', 'imp-wb-settings-sec-head imp-wb-devices-head');
-  const headText = mk(doc, 'div', 'imp-wb-devices-head-text');
-  headText.append(
-    mk(doc, 'h3', 'imp-wb-settings-sec-title', 'Harness & Model Providers'),
-    mk(
-      doc,
-      'p',
-      'imp-wb-settings-sec-desc',
-      'Providers start off by default. Turn one on for guided setup; turning it off keeps saved keys.',
-    ),
-  );
-  const actions = mk(doc, 'div', 'imp-wb-devices-actions');
-  const refreshBtn = mkBtn(doc, 'Refresh', 'ghost', 'refresh-providers', () => {
-    void refresh({ force: true });
-  });
-  actions.append(refreshBtn);
-  head.append(headText, actions);
-
-  const loadingEl = mk(doc, 'p', 'imp-wb-devices-loading', 'Loading providers\u2026');
+  const refreshBtn = btn('Refresh', 'ghost', 'refresh-providers', () => { void refresh({ force: true }); });
+  const loadingEl = h('p', 'imp-wb-devices-loading', 'Loading providers\u2026');
   loadingEl.setAttribute('role', 'status');
   loadingEl.hidden = true;
   const stateCard = doc.createElement('imp-state-card') as ImpStateCard;
   stateCard.dataset['part'] = 'providers-state';
   stateCard.hidden = true;
-  const retryBtn = mkBtn(doc, 'Retry', 'secondary', 'retry-providers', () => {
-    void refresh();
-  });
+  const retryBtn = btn('Retry', 'secondary', 'retry-providers', () => { void refresh(); });
   stateCard.append(retryBtn);
-  const list = mk(doc, 'div', 'imp-wb-prov-list');
-  list.dataset['part'] = 'providers-list';
-  sec.append(head, loadingEl, stateCard, list);
+  const list = pdiv('col', { part: 'providers-list' });
+  const sec = div(
+    'imp-wb-settings-sec',
+    div(
+      'imp-wb-settings-sec-head imp-wb-devices-head',
+      div('imp-wb-devices-head-text', h('h3', 'imp-wb-settings-sec-title', 'Harness & Model Providers'), h('p', 'imp-wb-settings-sec-desc', 'Providers start off by default. Turn one on for guided setup; turning it off keeps saved keys.')),
+      div('imp-wb-devices-actions', refreshBtn),
+    ),
+    loadingEl, stateCard, list,
+  );
   if (opts.container) opts.container.replaceChildren(sec);
-  else section.replaceChildren(mk(doc, 'h2', 'imp-wb-settings-cat-title', 'Providers'), sec);
+  else section.replaceChildren(h('h2', 'imp-wb-settings-cat-title', 'Providers'), sec);
 
-  let providers: ProviderSetupReport[] = [];
-  let secretStoreMeta: ProviderSetupOverview['secret_store'];
-  let loaded = false;
-  let loading = false;
-  let loadingShown = false;
-  let loadingTimer: ReturnType<typeof setTimeout> | null = null;
-  let loadError: string | null = null;
-  let reqGen = 0;
-  let fetchAc: AbortController | null = null;
-  const expanded = new Set<string>();
-  const busyToggle = new Set<string>();
-  const busyVerify = new Set<string>();
-  const busySave = new Set<string>();
-  const openEditors = new Set<string>();
-  // Ephemeral in-memory drafts (never persisted or echoed in DOM text/attrs); wiped on verify ok/close/off/abort.
-  const drafts = new Map<string, string>();
-  const secretNotices = new Map<string, SecretNotice>();
-  const cardErrors = new Map<string, string>();
-  const receipts = new Map<string, ProviderVerifyResponse>();
-  const cardEls = new Map<string, HTMLElement>();
-  const cardSigs = new Map<string, string>();
+  let providers: ProviderSetupReport[] = [], storeMeta: ProviderSetupOverview['secret_store'];
+  let loaded = false, loading = false, loadingShown = false, loadError: string | null = null;
+  let loadingTimer: ReturnType<typeof setTimeout> | null = null, fetchAc: AbortController | null = null;
+  let reqGen = 0, resetGen = 0, lastAutoSec = '', lastMatched = 0, lastSumKey = '';
+  const expanded = new Set<string>(), openEditors = new Set<string>();
+  const busy = new Map<string, string>(), modeOv = new Map<string, ProviderCredentialMode>();
+  // Ephemeral in-memory drafts & login challenges (never persisted to cache/storage/URL).
+  const drafts = new Map<string, string>(), authSess = new Map<string, ProviderAuthSessionView>();
+  const authPolls = new Map<string, ReturnType<typeof setTimeout>>();
+  const authNotices = new Map<string, Notice>(), secNotices = new Map<string, Notice>();
+  const cardErrors = new Map<string, string>(), receipts = new Map<string, ProviderVerifyResponse>();
+  const cardEls = new Map<string, HTMLElement>(), cardSigs = new Map<string, string>();
+  const ephemeral = [openEditors, drafts, authSess, authNotices, modeOv, secNotices, receipts, cardEls, cardSigs];
 
-  const clearLoadingTimer = (): void => {
-    if (loadingTimer !== null) {
-      clearTimeout(loadingTimer);
-      loadingTimer = null;
-    }
+  const sk = (p: string, k: string): string => `${p}\0${k}`;
+  const esc = (s: string): string => s.replace(/["\\]/g, '\\$&');
+  const inpSel = (k: string): string => `imp-input[data-secret-key="${esc(k)}"]`;
+  const actSel = (a: string): string => `[data-action="${a}"]`;
+  const findRep = (p: string): ProviderSetupReport | undefined => providers.find((x) => x.plugin === p);
+  const stopLoadTimer = (): void => {
+    if (loadingTimer !== null) { clearTimeout(loadingTimer); loadingTimer = null; }
     loadingShown = false;
   };
-  const sk = (plugin: string, key: string): string => `${plugin}\0${key}`;
-  const esc = (s: string): string => s.replace(/["\\]/g, '\\$&');
-  const clearPluginDrafts = (plugin: string): void => {
-    const pfx = `${plugin}\0`;
-    for (const k of [...drafts.keys()]) if (k.startsWith(pfx)) drafts.delete(k);
-    for (const k of [...openEditors]) if (k.startsWith(pfx)) openEditors.delete(k);
+  const cancelFetch = (): number => { fetchAc?.abort(); fetchAc = null; loading = false; return ++reqGen; };
+  const stopPoll = (p?: string): void => {
+    if (p) { const t = authPolls.get(p); if (t !== undefined) { clearTimeout(t); authPolls.delete(p); } return; }
+    for (const t of authPolls.values()) clearTimeout(t);
+    authPolls.clear();
   };
-  const captureCardDrafts = (plugin: string, card: HTMLElement): void => {
+  const cancelRemote = (p: string, sid: string): void => {
+    if (!isOffline() && api.cancelAuth) void api.cancelAuth(p, sid, sig).catch(() => {});
+  };
+  const wipeAuth = (p: string, remote = false): void => {
+    const cur = authSess.get(p);
+    stopPoll(p); authSess.delete(p);
+    if (remote && isActive(cur)) cancelRemote(p, cur.session_id);
+  };
+  const scrubDraft = (p: string, k?: string): void => {
+    if (k !== undefined) drafts.delete(sk(p, k)); else delPfx(drafts, `${p}\0`);
+    for (const inp of cardEls.get(p)?.querySelectorAll<ImpInput>('imp-input[data-secret-key]') ?? []) {
+      if (k === undefined || inp.dataset['secretKey'] === k) inp.value = '';
+    }
+  };
+  const clearPlugin = (p: string): void => { scrubDraft(p); delPfx(openEditors, `${p}\0`); wipeAuth(p, true); };
+  const captureDrafts = (p: string, card: HTMLElement): void => {
     for (const inp of card.querySelectorAll<ImpInput>('imp-input[data-secret-key]')) {
       const k = inp.dataset['secretKey'];
-      if (k && inp.value) drafts.set(sk(plugin, k), inp.value);
+      if (k) { if (inp.value) drafts.set(sk(p, k), inp.value); else drafts.delete(sk(p, k)); }
     }
   };
-  const persistCache = (): void => {
-    if (!opts.cache || opts.signal.aborted) return;
-    const clean = sanitizeProviderSetupForCache({
-      plugins: providers,
-      ...(secretStoreMeta ? { secret_store: secretStoreMeta } : {}),
-    });
-    if (clean) opts.cache.save(clean);
+  const persist = (): void => {
+    if (!cache || sig.aborted) return;
+    const clean = sanitizeProviderSetupForCache({ plugins: providers, ...(storeMeta ? { secret_store: storeMeta } : {}) });
+    if (clean) cache.save(clean);
   };
-  const computeCardSig = (r: ProviderSetupReport, off: boolean): string => {
-    const pfx = `${r.plugin}\0`;
-    const meta = opts.getMeta?.(r.plugin) ?? null;
-    const rec = receipts.get(r.plugin);
-    const saving: string[] = [];
-    for (const k of busySave) if (k.startsWith(pfx)) saving.push(k);
-    const opened: string[] = [];
-    for (const k of openEditors) if (k.startsWith(pfx)) opened.push(k);
-    const notices: Array<[string, SecretNotice]> = [];
-    for (const [k, v] of secretNotices) if (k.startsWith(pfx)) notices.push([k, v]);
+  const setOverview = (ov: ProviderSetupOverview): void => {
+    providers = sortProviders(ov.plugins ?? []); storeMeta = ov.secret_store; persist();
+  };
+  const upsert = (rep: ProviderSetupReport): void => {
+    const i = providers.findIndex((p) => p.plugin === rep.plugin);
+    if (i >= 0) providers[i] = rep; else if (isProviderReport(rep)) providers.push(rep);
+  };
+  const applySetup = (setup?: ProviderSetupReport): void => {
+    cancelFetch(); refreshBtn.disabled = isOffline();
+    if (setup) { upsert(setup); persist(); } else cache?.clear();
+  };
+  const applyOrReload = async (setup?: ProviderSetupReport): Promise<void> => {
+    if (setup) { applySetup(setup); return; }
+    const rg = resetGen, fresh = await api.listSetup(sig, { refresh: true }).catch(() => null);
+    if (!sig.aborted && rg === resetGen && fresh) setOverview(fresh);
+  };
+  const effRep = (r: ProviderSetupReport): ProviderSetupReport => {
+    const ov = modeOv.get(r.plugin);
+    if (!ov || ov === r.credential_mode) return r;
+    const { effective_access: _e, precedence_note: _n, ...rest } = r;
+    const next = { ...rest, credential_mode: ov };
+    return { ...next, effective_access: resolveDualTrack(next).effective_access };
+  };
+  const cardSig = (r: ProviderSetupReport, off: boolean): string => {
+    const p = r.plugin, pfx = `${p}\0`, m = opts.getMeta?.(p), rec = receipts.get(p), s = authSess.get(p);
     return JSON.stringify([
       sanitizeProviderReport(r) ?? { ...r, checked_at_ms: 0 },
-      meta?.title ?? '',
-      meta?.description ?? '',
-      off,
-      expanded.has(r.plugin),
-      busyToggle.has(r.plugin),
-      busyVerify.has(r.plugin),
-      saving,
-      opened,
-      notices,
-      cardErrors.get(r.plugin) ?? '',
-      rec ? [rec.ok, rec.status, rec.secret_key, rec.http_status, rec.latency_ms, rec.message, rec.recovery, rec.help_url] : null,
+      modeOv.get(p), m?.title, m?.description, off, expanded.has(p),
+      [...busy].filter(([k]) => k.slice(2) === p || k.slice(2).startsWith(pfx)),
+      [...openEditors].filter((k) => k.startsWith(pfx)),
+      [...secNotices].filter(([k]) => k.startsWith(pfx)),
+      authNotices.get(p), cardErrors.get(p),
+      s && [s.session_id, s.state, s.effective_action, s.challenge?.verification_url, s.challenge?.user_code, s.message, s.guidance],
+      rec && [rec.ok, rec.status, rec.target, rec.secret_key, rec.http_status, rec.latency_ms, rec.message, rec.recovery, rec.help_url, rec.checks],
     ]);
   };
-  const upsertReport = (rep: ProviderSetupReport): void => {
-    const i = providers.findIndex((p) => p.plugin === rep.plugin);
-    if (i >= 0) providers[i] = rep;
-    else if (isProviderReport(rep)) providers.push(rep);
-  };
-  const sortProviders = (rows: readonly ProviderSetupReport[]): ProviderSetupReport[] =>
-    rows
-      .filter(isProviderReport)
-      .sort((a, b) => (a.plugin < b.plugin ? -1 : a.plugin > b.plugin ? 1 : 0));
-
-  const isEditorOpen = (r: ProviderSetupReport, s: ProviderSecretStatus, count: number): boolean => {
-    const id = sk(r.plugin, s.key);
-    if (openEditors.has(id)) return true;
-    if (s.present || s.satisfied_by_auth) return false;
-    return count === 1 || !s.optional;
-  };
-
-  const replaceCard = (plugin: string): HTMLElement | null => {
-    const rep = providers.find((p) => p.plugin === plugin);
-    const old = cardEls.get(plugin);
-    if (!rep || !old || !old.isConnected) {
-      sync();
-      return cardEls.get(plugin) ?? null;
-    }
+  const replaceCard = (p: string): HTMLElement | null => {
+    const rep = findRep(p), old = cardEls.get(p);
+    if (!rep || !old || !old.isConnected) { sync(); return cardEls.get(p) ?? null; }
+    captureDrafts(p, old);
     const next = buildCard(rep);
     old.replaceWith(next);
-    cardEls.set(plugin, next);
-    cardSigs.set(plugin, computeCardSig(rep, opts.isOffline()));
+    cardEls.set(p, next);
+    cardSigs.set(p, cardSig(rep, isOffline()));
     return next;
   };
-
-  const handleToggle = async (plugin: string, next: boolean): Promise<void> => {
-    if (busyToggle.has(plugin) || opts.signal.aborted) return;
-    busyToggle.add(plugin);
-    cardErrors.delete(plugin);
-    replaceCard(plugin);
+  const rejectOff = (label: string): boolean => {
+    if (!isOffline()) return false;
+    toasts.emit({ title: `${label} unavailable offline`, description: `${PROVIDER_OFFLINE_CODE}: reconnect to continue.`, tone: 'warn', durationMs: 3600 });
+    return true;
+  };
+  const askConfirm = (title: string, description: string, confirmLabel: string, tone: 'warn' | 'danger'): Promise<boolean> =>
+    rejectOff(confirmLabel) ? Promise.resolve(false) : confirmGate({
+      title, description, confirmLabel, cancelLabel: 'Cancel', tone,
+      reversibility: 'one-way', requireTrusted: true, signal: sig, host: doc.body ?? section,
+    });
+  const setGuideOpen = (p: string, open: boolean): void => {
+    if (open) expanded.add(p); else { expanded.delete(p); clearPlugin(p); }
+    focusFirst(replaceCard(p), actSel('toggle-provider-guide'), actSel('toggle-provider'));
+  };
+  const runOp = async (
+    p: string, bk: string, bv: string, working: string,
+    work: (dead: () => boolean) => Promise<readonly [string, ToastTone] | null>,
+    onErr: (err: unknown) => readonly [string, ToastTone],
+    after: (card: HTMLElement | null) => void,
+  ): Promise<void> => {
+    const rg = resetGen, dead = (): boolean => sig.aborted || rg !== resetGen;
+    busy.set(bk, bv); replaceCard(p);
+    const wt = toasts.open(working);
     try {
-      const ok = await opts.setEnabled(plugin, next);
-      if (opts.signal.aborted) return;
-      if (!ok) {
-        cardErrors.set(plugin, `Could not ${next ? 'enable' : 'disable'} provider.`);
-        return;
-      }
-      const cur = providers.find((p) => p.plugin === plugin);
-      const tGen = ++reqGen;
-      fetchAc?.abort();
-      fetchAc = null;
-      loading = false;
-      refreshBtn.disabled = opts.isOffline();
-      if (cur) {
-        upsertReport({ ...cur, enabled: next });
-        persistCache();
-      }
-      if (next) {
-        expanded.add(plugin);
-      } else {
-        expanded.delete(plugin);
-        clearPluginDrafts(plugin);
-      }
+      const out = await work(dead);
+      if (!out || dead()) toasts.dismiss(wt);
+      else toasts.settle(wt, { title: out[0], tone: out[1], durationMs: out[1] === 'ok' || out[1] === 'info' ? 3200 : 4500 });
+    } catch (err) {
+      if (dead()) toasts.dismiss(wt);
+      else { const [title, tone] = onErr(err); toasts.settle(wt, { title, tone, durationMs: 4500 }); }
+    } finally {
+      if (rg === resetGen) { busy.delete(bk); if (!sig.aborted) after(replaceCard(p)); }
+    }
+  };
+
+  const handleToggle = async (p: string, next: boolean): Promise<void> => {
+    const bk = `t:${p}`;
+    if (busy.has(bk) || sig.aborted) return;
+    busy.set(bk, '1'); cardErrors.delete(p); replaceCard(p);
+    try {
+      const ok = await opts.setEnabled(p, next);
+      if (sig.aborted) return;
+      if (!ok) { cardErrors.set(p, `Could not ${next ? 'enable' : 'disable'} provider.`); return; }
+      const gen = cancelFetch(), cur = findRep(p);
+      refreshBtn.disabled = isOffline();
+      if (cur) { upsert({ ...cur, enabled: next }); persist(); }
+      if (next) expanded.add(p); else { expanded.delete(p); clearPlugin(p); }
       try {
-        const fresh = await opts.api.listSetup(opts.signal);
-        if (!opts.signal.aborted && tGen === reqGen) {
-          providers = sortProviders(fresh.plugins ?? []);
-          secretStoreMeta = fresh.secret_store;
-          loaded = true;
-          loadError = null;
-          persistCache();
-        }
+        const fresh = await api.listSetup(sig);
+        if (!sig.aborted && gen === reqGen) { loaded = true; loadError = null; setOverview(fresh); }
       } catch (err) {
         const st = errStatus(err);
-        if (!opts.signal.aborted && tGen === reqGen && (st === 401 || st === 403)) {
-          opts.cache?.clear(st);
-        }
-        // Keep optimistic enabled state if follow-up refresh fails transiently.
+        if (!sig.aborted && gen === reqGen && (st === 401 || st === 403)) cache?.clear(st);
       }
     } catch (err) {
-      if (!opts.signal.aborted) cardErrors.set(plugin, errMsg(err));
+      if (!sig.aborted) cardErrors.set(p, errMsg(err));
     } finally {
-      busyToggle.delete(plugin);
-      if (!opts.signal.aborted) {
-        const card = replaceCard(plugin);
-        emitSummary();
-        if (next && expanded.has(plugin) && card) {
-          const target =
-            card.querySelector<HTMLElement>('imp-input[data-secret="1"]') ??
-            card.querySelector<HTMLElement>('[data-action="verify-provider"]') ??
-            card.querySelector<HTMLElement>('[data-action="toggle-provider-guide"]');
-          focusControl(target);
-        } else if (card) {
-          focusControl(card.querySelector<HTMLElement>('[data-action="toggle-provider"]'));
-        }
+      busy.delete(bk);
+      if (!sig.aborted) {
+        const card = replaceCard(p); emitSummary();
+        if (next && expanded.has(p)) focusFirst(card, 'imp-input[data-secret="1"]', actSel('verify-provider'), actSel('toggle-provider-guide'));
+        else focusFirst(card, actSel('toggle-provider'));
       }
     }
   };
 
-  const handleSaveSecret = async (
-    plugin: string,
-    s: ProviderSecretStatus,
-    value: string,
-    grantExisting = false,
-  ): Promise<void> => {
-    const id = sk(plugin, s.key);
-    if (busySave.has(id) || opts.signal.aborted) return;
-    if (!grantExisting && !value.trim()) {
-      secretNotices.set(id, { tone: 'warning', text: `Paste a value for ${s.key} before saving.` });
-      replaceCard(plugin);
-      return;
-    }
-    if (!grantExisting) drafts.set(id, value);
-    busySave.add(id);
-    secretNotices.delete(id);
-    replaceCard(plugin);
+  const handleSaveSecret = async (p: string, s: ProviderSecretStatus, val: string, grant = false): Promise<void> => {
+    const k = s.key, id = sk(p, k), bk = `s:${id}`, rg = resetGen;
+    if (busy.has(bk) || sig.aborted || rejectOff(grant ? 'Share key' : 'Save key')) return;
+    if (grant) {
+      const from = s.shareable_from ? ` from ${s.shareable_from}` : '';
+      if (!(await askConfirm(`Share ${k}${from}?`, `Grant ${p} access to shared global ${k}${from}.`, 'Share key', 'warn')) || sig.aborted || rg !== resetGen) return;
+    } else if (!val.trim()) {
+      secNotices.set(id, { tone: 'warning', text: `Paste a value for ${k} before saving.` });
+      replaceCard(p); return;
+    } else drafts.set(id, val);
+    secNotices.delete(id);
+    await runOp(p, bk, '1', `${grant ? 'Sharing' : 'Saving'} ${k}\u2026`, async (dead) => {
+      const res = await api.putSecret(p, grant ? { key: k, grant_existing: true, confirmed: true } : { key: k, value: val }, sig);
+      if (dead()) return null;
+      applySetup(res.setup); openEditors.delete(id);
+      if (grant || !s.validate) scrubDraft(p, k);
+      receipts.delete(p);
+      const be = res.setup?.secrets?.find((x) => x.key === k)?.backend;
+      const warn = res.format_warning ? stripLit(res.format_warning, val) : undefined;
+      const text = grant ? `Granted shared ${k}.` : `Saved ${k} to ${be ? SOURCE_LABELS[be] : 'encrypted vault'}.`;
+      secNotices.set(id, { tone: warn ? 'warning' : 'success', text, ...(warn ? { extra: warn } : {}) });
+      return [text, warn ? 'warn' : 'ok'];
+    }, (err) => {
+      if (!grant) openEditors.add(id);
+      const msg = errMsg(err, val);
+      secNotices.set(id, { tone: 'danger', text: msg });
+      return [msg, 'danger'];
+    }, (card) => focusFirst(card, inpSel(k), actSel('verify-api'), actSel('verify-provider')));
+  };
+
+  const handleDeleteSecret = async (p: string, k: string): Promise<void> => {
+    const id = sk(p, k), bk = `d:${id}`, rg = resetGen;
+    if (busy.has(bk) || busy.has(`s:${id}`) || sig.aborted || !api.deleteSecret) return;
+    if (!(await askConfirm(`Delete ${k} for ${p}?`, `Removes stored ${k}. Active CLI sign-in stays intact.`, 'Delete key', 'danger')) || sig.aborted || rg !== resetGen) return;
+    secNotices.delete(id);
+    await runOp(p, bk, '1', `Deleting ${k}\u2026`, async (dead) => {
+      const res = await api.deleteSecret!(p, k, sig);
+      if (dead()) return null;
+      await applyOrReload(res.setup);
+      if (dead()) return null;
+      scrubDraft(p, k); openEditors.delete(id); receipts.delete(p);
+      secNotices.set(id, { tone: 'info', text: `Deleted ${k}. CLI sign-in unchanged.` });
+      return [`Deleted ${k}`, 'ok'];
+    }, (err) => {
+      const msg = errMsg(err); secNotices.set(id, { tone: 'danger', text: msg }); return [msg, 'danger'];
+    }, (card) => focusFirst(card, `${actSel('add-key')}[data-secret-key="${esc(k)}"]`, actSel('toggle-provider-guide')));
+  };
+
+  const schedulePoll = (p: string, sid: string): void => {
+    stopPoll(p);
+    if (!sig.aborted && api.getAuthStatus) authPolls.set(p, setTimeout(() => { authPolls.delete(p); void pollAuth(p, sid); }, 1200));
+  };
+
+  const pollAuth = async (p: string, sid: string): Promise<void> => {
+    const cur = authSess.get(p);
+    if (sig.aborted || !api.getAuthStatus || cur?.session_id !== sid || !isActive(cur)) return;
+    if (isOffline()) { schedulePoll(p, sid); return; }
     try {
-      const req: ProviderPutSecretRequest = grantExisting
-        ? { key: s.key, grant_existing: true, confirmed: true }
-        : { key: s.key, value };
-      const res = await opts.api.putSecret(plugin, req, opts.signal);
-      if (opts.signal.aborted) return;
-      reqGen++;
-      fetchAc?.abort();
-      fetchAc = null;
-      loading = false;
-      refreshBtn.disabled = opts.isOffline();
-      if (res.setup) {
-        upsertReport(res.setup);
-        persistCache();
+      // Omit ?refresh=1 on active polls; backend auto-refreshes setup once terminal.
+      const res = await api.getAuthStatus(p, sig);
+      if (sig.aborted || authSess.get(p)?.session_id !== sid) return;
+      const sess = res.session;
+      if (isActive(sess)) { authSess.set(p, sess); sync(); schedulePoll(p, sid); return; }
+      const rg = resetGen;
+      wipeAuth(p);
+      await applyOrReload(res.setup);
+      if (sig.aborted || rg !== resetGen) return;
+      const rep = res.setup ?? findRep(p), st = sess?.state, g = sess?.guidance ?? res.guidance;
+      if (st === 'completed' || (!sess && res.ok && rep && resolveDualTrack(rep).cli_access.authenticated)) {
+        authNotices.set(p, { tone: 'success', text: sess?.message || res.message || 'CLI sign-in completed.' });
+        toasts.emit({ title: `${p}: Signed in`, tone: 'ok', durationMs: 3200 });
+      } else if (st === 'cancelled') {
+        authNotices.set(p, { tone: 'info', text: sess?.message || 'CLI sign-in cancelled.' });
       } else {
-        opts.cache?.clear();
+        authNotices.set(p, { tone: 'danger', text: sess?.message || res.message || `CLI sign-in ${st === 'timed_out' ? 'timed out' : 'failed'}.`, ...(g ? { extra: g } : {}) });
       }
-      openEditors.delete(id);
-      if (grantExisting || !s.validate) drafts.delete(id);
-      receipts.delete(plugin);
-      const saved = res.setup?.secrets?.find((x) => x.key === s.key);
-      const where = saved?.backend ? SOURCE_LABELS[saved.backend] : 'encrypted vault';
-      const warn = res.format_warning ? stripLiteral(res.format_warning, value) : undefined;
-      secretNotices.set(id, {
-        tone: warn ? 'warning' : 'success',
-        text: grantExisting ? `Granted shared ${s.key}.` : `Saved ${s.key} to ${where}.`,
-        ...(warn ? { warning: warn } : {}),
-      });
+      sync();
     } catch (err) {
-      if (!opts.signal.aborted) {
-        openEditors.add(id);
-        secretNotices.set(id, { tone: 'danger', text: errMsg(err, value) });
-      }
-    } finally {
-      busySave.delete(id);
-      if (!opts.signal.aborted) {
-        const card = replaceCard(plugin);
-        const inp = card?.querySelector<HTMLElement>(`imp-input[data-secret-key="${esc(s.key)}"]`);
-        focusControl(inp ?? card?.querySelector<HTMLElement>('[data-action="verify-provider"]'));
-      }
+      if (sig.aborted) return;
+      const st = errStatus(err);
+      if (st === 401 || st === 403) { cache?.clear(st); reset(); return; }
+      if (authSess.get(p)?.session_id === sid) schedulePoll(p, sid);
     }
   };
 
-  const handleVerify = async (plugin: string, secretKey?: string): Promise<void> => {
-    if (busyVerify.has(plugin) || opts.signal.aborted) return;
-    const rep = providers.find((p) => p.plugin === plugin);
-    if (!rep) return;
-    // Snapshot any currently open input value before re-rendering so verify never clears user input.
-    const curCard = cardEls.get(plugin);
-    if (curCard) {
-      for (const inp of curCard.querySelectorAll<ImpInput>('imp-input[data-secret-key]')) {
-        const k = inp.dataset['secretKey'];
-        if (k && inp.value) drafts.set(sk(plugin, k), inp.value);
+  const handleAuth = async (p: string, action: 'login' | 'device_login' | 'logout'): Promise<void> => {
+    const bk = `a:${p}`, rg = resetGen;
+    if (busy.has(bk) || sig.aborted || !api.startAuth) return;
+    const rep = findRep(p), cli = rep ? resolveDualTrack(rep).cli_access : null;
+    const isDev = action === DEV_LOGIN, isOut = action === 'logout';
+    const cmd = (isDev ? cli?.device_login_cmd : isOut ? cli?.logout_cmd : cli?.login_cmd)?.join(' '), cs = cmd ? ` (${cmd})` : '';
+    const lbl = isDev ? 'Start device code' : isOut ? 'Sign out' : 'Sign in';
+    const title = isDev ? `Start ${p} device-code sign-in?` : isOut ? `Sign out of ${p} CLI?` : `Sign in to ${p} CLI?`;
+    const desc = isOut ? `Runs declared CLI sign-out${cs}. Stored API keys stay intact.` : `Runs declared CLI ${isDev ? 'device-code ' : ''}sign-in${cs} with API keys scrubbed.`;
+    if (!(await askConfirm(title, desc, lbl, isOut ? 'danger' : 'warn')) || sig.aborted || rg !== resetGen) return;
+    if (isOut) wipeAuth(p);
+    authNotices.delete(p);
+    await runOp(p, bk, action, `${lbl} (${p})\u2026`, async (dead) => {
+      const res = await api.startAuth!(p, { action, confirmed: true }, sig);
+      if (dead()) return null;
+      const sess = res.session;
+      if (isActive(sess)) {
+        if (!expanded.has(p)) { cancelRemote(p, sess.session_id); return null; }
+        authSess.set(p, sess); schedulePoll(p, sess.session_id);
+        return [isDev ? 'Device code ready' : 'CLI sign-in started', 'info'];
       }
-    }
-    busyVerify.add(plugin);
-    replaceCard(plugin);
-    const activeSecret = secretKey ? drafts.get(sk(plugin, secretKey)) : undefined;
-    try {
-      const res = await opts.api.verifySetup(plugin, secretKey, opts.signal);
-      if (opts.signal.aborted) return;
-      const targetKey = res.secret_key ?? secretKey ?? rep.secrets?.[0]?.key;
-      const lit = targetKey ? drafts.get(sk(plugin, targetKey)) : activeSecret;
+      wipeAuth(p); await applyOrReload(res.setup); if (dead()) return null; receipts.delete(p);
+      const ok = res.ok && (!sess || sess.state === 'completed'), g = sess?.guidance ?? res.guidance;
+      const msg = sess?.message || res.message || (ok ? (isOut ? 'Signed out of CLI. Stored API keys stay intact.' : 'Signed in to CLI.') : `CLI ${action.replace('_', ' ')} failed.`);
+      authNotices.set(p, { tone: ok ? 'success' : 'danger', text: msg, ...(!ok && g ? { extra: g } : {}) });
+      return [msg, ok ? 'ok' : 'danger'];
+    }, (err) => {
+      wipeAuth(p);
+      const msg = errMsg(err), g = (err as { guidance?: unknown } | null)?.guidance;
+      authNotices.set(p, { tone: 'danger', text: msg, ...(isStr(g) && g.trim() ? { extra: g } : {}) });
+      return [msg, 'danger'];
+    }, (card) => {
+      emitSummary();
+      focusFirst(card, actSel('copy-auth-code'), actSel('cancel-auth'), actSel('cli-sign-in'), actSel('cli-device-login'), actSel('cli-sign-out'));
+    });
+  };
+
+  const handleCancelAuth = (p: string): void => {
+    const cur = authSess.get(p);
+    if (!cur || sig.aborted) return;
+    wipeAuth(p);
+    void runOp(p, `a:${p}`, 'cancel', `Cancelling ${p} sign-in\u2026`, async (dead) => {
+      if (!isOffline() && api.cancelAuth) {
+        const res = await api.cancelAuth(p, cur.session_id, sig);
+        if (!dead() && res.setup) applySetup(res.setup);
+      }
+      if (dead()) return null;
+      authNotices.set(p, { tone: 'info', text: 'CLI sign-in cancelled.' });
+      return ['CLI sign-in cancelled', 'info'];
+    }, (err) => {
+      authNotices.set(p, { tone: 'warning', text: `Cancelled locally (${errMsg(err)}).` });
+      return ['Sign-in cancelled locally', 'warn'];
+    }, (card) => focusFirst(card, actSel('cli-device-login'), actSel('cli-sign-in'), actSel('toggle-provider-guide')));
+  };
+
+  const handleMode = (p: string, next: ProviderCredentialMode): void => {
+    const bk = `m:${p}`, rep = findRep(p);
+    if (busy.has(bk) || sig.aborted || rejectOff('Switch credential mode') || !rep) return;
+    if (normMode(modeOv.get(p) ?? rep.credential_mode) === next) return;
+    const lbl = MODE_OPTIONS.find(([m]) => m === next)?.[1] ?? next;
+    modeOv.set(p, next); cardErrors.delete(p);
+    void runOp(p, bk, '1', `Switching ${p} to ${lbl}\u2026`, async (dead) => {
+      if (opts.setCredentialMode) {
+        if (!(await opts.setCredentialMode(p, next))) throw new Error(`Could not set mode to ${lbl}.`);
+      } else if (api.setCredentialMode) await api.setCredentialMode(p, next, sig);
+      else throw new Error('Credential mode unavailable.');
+      if (dead()) return null;
+      const gen = cancelFetch();
+      try {
+        const fresh = await api.listSetup(sig, { refresh: true });
+        if (!dead() && gen === reqGen) setOverview(fresh);
+      } catch {
+        const cur = findRep(p);
+        if (cur) { upsert(effRep(cur)); persist(); }
+      }
+      modeOv.delete(p);
+      return [`${p}: mode set to ${lbl}`, 'ok'];
+    }, (err) => {
+      modeOv.delete(p); const msg = errMsg(err); cardErrors.set(p, msg); return [msg, 'danger'];
+    }, (card) => focusFirst(card, `${actSel('set-credential-mode')}[data-mode="${next}"]`));
+  };
+
+  const handleVerify = (p: string, target: ProviderVerifyTarget): void => {
+    const bk = `v:${p}`, rep = findRep(p);
+    if (busy.has(bk) || sig.aborted || rejectOff('Verify') || !rep) return;
+    void runOp(p, bk, target, `Verifying ${target === 'auth' ? 'CLI sign-in' : target === 'secret' ? 'API key' : 'CLI & API key'}\u2026`, async (dead) => {
+      const res = await api.verifySetup(p, { target }, sig);
+      if (dead()) return null;
+      const tk = res.secret_key ?? rep.secrets?.[0]?.key, lit = tk ? drafts.get(sk(p, tk)) : undefined;
+      const checks = res.checks?.map((c) => ({ ...c, message: stripLit(c.message, lit), ...(c.recovery ? { recovery: stripLit(c.recovery, lit) } : {}) }));
       const clean: ProviderVerifyResponse = {
-        ...res,
-        message: stripLiteral(res.message, lit),
-        ...(res.recovery ? { recovery: stripLiteral(res.recovery, lit) } : {}),
+        ...res, target: res.target ?? target, message: stripLit(res.message, lit),
+        ...(res.recovery ? { recovery: stripLit(res.recovery, lit) } : {}), ...(checks ? { checks } : {}),
       };
-      receipts.set(plugin, clean);
-      reqGen++;
-      fetchAc?.abort();
-      fetchAc = null;
-      loading = false;
-      refreshBtn.disabled = opts.isOffline();
-      if (res.setup) {
-        upsertReport(res.setup);
-        persistCache();
-      } else {
-        opts.cache?.clear();
-      }
+      receipts.set(p, clean); applySetup(res.setup);
       if (res.ok) {
-        if (targetKey) {
-          drafts.delete(sk(plugin, targetKey));
-          openEditors.delete(sk(plugin, targetKey));
-        } else {
-          clearPluginDrafts(plugin);
+        if (target !== 'auth') {
+          if (tk) { scrubDraft(p, tk); openEditors.delete(sk(p, tk)); }
+          else { scrubDraft(p); delPfx(openEditors, `${p}\0`); }
         }
-      } else if (
-        targetKey &&
-        (res.status === 'key_rejected' ||
-          res.status === 'invalid_secret_format' ||
-          res.status === 'missing_secret' ||
-          res.http_status === 400)
-      ) {
-        openEditors.add(sk(plugin, targetKey));
+        return [clean.message || 'Verified', 'ok'];
       }
-    } catch (err) {
-      if (!opts.signal.aborted) {
-        const help =
-          (secretKey ? rep.secrets?.find((s) => s.key === secretKey)?.help_url : undefined) ??
-          rep.onboarding?.docs_url;
-        receipts.set(plugin, {
-          ok: false,
-          plugin,
-          status: 'network_error',
-          ...(secretKey ? { secret_key: secretKey } : {}),
-          latency_ms: 0,
-          message: opts.isOffline()
-            ? 'You appear to be offline. Reconnect and try verifying again.'
-            : errMsg(err, activeSecret),
-          recovery: 'Your saved key and input were kept. Check your connection and retry.',
-          ...(help ? { help_url: help } : {}),
-        });
-      }
-    } finally {
-      busyVerify.delete(plugin);
-      if (!opts.signal.aborted) {
-        const card = replaceCard(plugin);
-        const rec = receipts.get(plugin);
-        const inp =
-          rec && !rec.ok && rec.secret_key
-            ? card?.querySelector<HTMLElement>(`imp-input[data-secret-key="${esc(rec.secret_key)}"]`)
-            : null;
-        focusControl(inp ?? card?.querySelector<HTMLElement>('[data-action="verify-provider"]'));
-      }
-    }
+      const fa = checks?.find((c) => !c.ok && c.track === 'api') ?? (target !== 'auth' ? clean : undefined);
+      const fk = fa?.secret_key ?? tk;
+      if (fk && (REOPEN_STATUSES.has(fa?.status ?? res.status) || fa?.http_status === 400)) openEditors.add(sk(p, fk));
+      return [clean.message || 'Verification failed', 'warn'];
+    }, (err) => {
+      const help = rep.onboarding?.docs_url, msg = isOffline() ? 'Offline. Reconnect and retry verifying.' : errMsg(err);
+      receipts.set(p, { ok: false, plugin: p, status: 'network_error', target, latency_ms: 0, message: msg, recovery: 'Saved key and input were kept. Retry when ready.', ...(help ? { help_url: help } : {}) });
+      return [msg, 'danger'];
+    }, (card) => {
+      const rec = receipts.get(p);
+      focusFirst(card, rec && !rec.ok && rec.secret_key ? inpSel(rec.secret_key) : '', actSel(target === 'auth' ? 'verify-cli' : target === 'secret' ? 'verify-api' : 'verify-provider'), actSel('verify-provider'));
+    });
   };
 
-  const buildSecretBox = (
-    r: ProviderSetupReport,
-    s: ProviderSecretStatus,
-    step: ProviderStepView,
-    count: number,
-  ): HTMLElement => {
-    const id = sk(r.plugin, s.key);
-    const configured = s.present || Boolean(s.satisfied_by_auth);
-    const open = isEditorOpen(r, s, count);
-    const saving = busySave.has(id);
-    const offline = opts.isOffline();
-    const box = mk(doc, 'div', 'imp-wb-prov-secret');
-    box.dataset['secretKey'] = s.key;
-    box.dataset['part'] = 'provider-secret';
-
-    const sh = mk(doc, 'div', 'imp-wb-prov-secret-head');
-    const left = mk(doc, 'div', 'imp-wb-prov-title-row');
-    if (s.label && s.label !== s.key) {
-      left.append(mk(doc, 'span', 'imp-wb-prov-step-title', s.label));
-      left.append(mk(doc, 'span', 'imp-wb-prov-key imp-wb-prov-key-muted', s.key));
-    } else {
-      left.append(mk(doc, 'span', 'imp-wb-prov-key', s.key));
-    }
-    if (s.present) {
-      const src = s.backend ? SOURCE_LABELS[s.backend] : 'saved';
-      left.append(mkBadge(doc, `Saved \u00b7 ${src}`, 'ok', 'secret-status'));
-      if (s.fingerprint) left.append(mk(doc, 'span', 'imp-wb-prov-sub', s.fingerprint));
-    } else if (s.satisfied_by_auth) {
-      left.append(mkBadge(doc, 'Covered by CLI sign-in', 'info', 'secret-status'));
-    } else if (s.optional) {
-      left.append(mkBadge(doc, 'Optional', 'neutral', 'secret-status'));
-    }
-    sh.append(left);
-
-    const right = mk(doc, 'div', 'imp-wb-prov-row');
-    if (configured && !open) {
-      const lbl = s.present ? 'Update key' : 'Update / override API key';
-      const upd = mkBtn(doc, lbl, 'outline', 'update-key', () => {
-        drafts.delete(id);
-        openEditors.add(id);
-        const card = replaceCard(r.plugin);
-        focusControl(card?.querySelector<HTMLElement>(`imp-input[data-secret-key="${esc(s.key)}"]`));
-      }, offline);
-      upd.dataset['secretKey'] = s.key;
-      right.append(upd);
-    } else if (!configured && !open) {
-      const add = mkBtn(doc, 'Add key', 'outline', 'add-key', () => {
-        openEditors.add(id);
-        const card = replaceCard(r.plugin);
-        focusControl(card?.querySelector<HTMLElement>(`imp-input[data-secret-key="${esc(s.key)}"]`));
-      }, offline);
-      add.dataset['secretKey'] = s.key;
-      right.append(add);
-    }
-    if (right.childElementCount > 0) sh.append(right);
-    box.append(sh);
-
-    const notice = secretNotices.get(id);
-    if (notice) {
-      const co = doc.createElement('imp-callout') as ImpCallout;
-      co.tone = notice.tone;
-      co.dataset['part'] = 'secret-notice';
-      const wrap = mk(doc, 'div', 'imp-wb-prov-receipt-body');
-      wrap.append(mk(doc, 'span', undefined, notice.text));
-      if (notice.warning) {
-        const w = mk(doc, 'span', undefined, notice.warning);
-        w.dataset['part'] = 'format-warning';
-        wrap.append(w);
-      }
-      co.append(wrap);
-      box.append(co);
-    }
-
+  const buildSecretBox = (r: ProviderSetupReport, cli: ProviderCliAccess, s: ProviderSecretStatus, step: ProviderStepView | undefined, count: number, off: boolean): HTMLElement => {
+    const p = r.plugin, k = s.key, id = sk(p, k), kds = { secretKey: k }, upd = s.present;
+    const open = openEditors.has(id) || (!upd && !cli.authenticated && !s.satisfied_by_auth && !cli.declared && (count === 1 || !s.optional));
+    const saving = busy.has(`s:${id}`), deleting = busy.has(`d:${id}`), isBusy = saving || deleting, dis = isBusy || off;
+    const isEnv = s.backend === ENV, from = s.shareable_from ? ` from ${s.shareable_from}` : '', notice = secNotices.get(id);
+    const hasLbl = !!(s.label && s.label !== k);
+    const right = div(
+      P + 'row',
+      s.grant_required && !upd && btn(saving ? 'Sharing\u2026' : `Share${from}`, 'secondary', 'grant-secret', () => { void handleSaveSecret(p, s, '', true); }, dis, kds),
+      !open && btn(upd ? (isEnv ? 'Override in vault' : 'Update key') : 'Add API key', 'outline', upd ? 'update-key' : 'add-key', () => {
+        if (upd) drafts.delete(id);
+        openEditors.add(id); focusFirst(replaceCard(p), inpSel(k));
+      }, dis, kds),
+      upd && !isEnv && api.deleteSecret && btn(deleting ? 'Deleting\u2026' : 'Delete key', 'ghost', 'delete-secret', () => { void handleDeleteSecret(p, k); }, dis, kds),
+    );
+    const box = pdiv(
+      'secret', { secretKey: k, part: 'provider-secret' },
+      div(
+        P + 'secret-head',
+        div(
+          P + 'tr',
+          hasLbl && h('span', P + 'step-title', s.label),
+          h('span', hasLbl ? `${P}key ${P}key-muted` : P + 'key', k),
+          upd ? badge(`${isEnv ? 'Env' : 'Saved'} \u00b7 ${s.backend ? SOURCE_LABELS[s.backend] : 'saved'}`, isEnv ? 'info' : 'ok', 'secret-status')
+            : s.grant_required ? badge('Shareable key available', 'info', 'secret-status')
+            : (s.optional || s.satisfied_by_auth) && badge('Optional', 'neutral', 'secret-status'),
+          upd && s.fingerprint && h('span', P + 'sub', s.fingerprint),
+        ),
+        right.children.length > 0 && right,
+      ),
+      notice && callout(notice.tone, { part: 'secret-notice' }, [span(notice.text), notice.extra && span(notice.extra, 'format-warning')]),
+    );
     if (!open) return box;
 
-    const isUpdate = configured;
-    const instr = isUpdate
-      ? s.update_instructions || r.onboarding?.update_instructions || s.find_instructions
-      : s.find_instructions || step.body || s.description;
-    if (instr) {
-      const p = mk(doc, 'p', 'imp-wb-prov-copy', instr);
-      p.dataset['part'] = isUpdate ? 'update-instructions' : 'find-instructions';
-      box.append(p);
-    }
+    const instr = upd ? s.update_instructions || r.onboarding?.update_instructions || s.find_instructions : s.find_instructions || step?.body || s.description;
+    if (instr) box.append(copy(instr, upd ? 'update-instructions' : 'find-instructions'));
+    const cLink = link(s.help_url ?? step?.url ?? r.onboarding?.docs_url, (step?.secret_key === k ? step.url_label : '') || (upd ? 'Manage API keys' : 'Open API key console'), 'link', 'console-link');
+    if (cLink) box.append(div(P + 'row', cLink));
 
-    const linkRow = mk(doc, 'div', 'imp-wb-prov-row');
-    const consoleUrl = s.help_url ?? step.url ?? r.onboarding?.docs_url;
-    const consoleLabel =
-      (step.secret_key === s.key ? step.url_label : undefined) ||
-      (isUpdate ? 'Manage API keys' : 'Open API key console');
-    const link = mkExtLink(doc, consoleUrl, consoleLabel, 'imp-wb-prov-link', 'console-link');
-    if (link) linkRow.append(link);
-    if (s.grant_required && !s.present) {
-      const from = s.shareable_from ? ` from ${s.shareable_from}` : '';
-      linkRow.append(
-        mkBtn(doc, `Grant shared key${from}`, 'secondary', 'grant-secret', () => {
-          void handleSaveSecret(r.plugin, s, '', true);
-        }, saving || offline),
-      );
-    }
-    if (linkRow.childElementCount > 0) box.append(linkRow);
-
-    const hintEl = mk(doc, 'p', 'imp-wb-prov-hint');
-    hintEl.dataset['part'] = 'format-hint';
+    const hintEl = h('p', P + 'hint', undefined, { part: 'format-hint' });
     hintEl.setAttribute('aria-live', 'polite');
-    const applyHint = (val: string): void => {
-      const fb = checkKeyFormatHint(s, val);
-      hintEl.hidden = !fb;
-      hintEl.textContent = fb?.text ?? '';
-      if (fb) hintEl.dataset['tone'] = fb.tone;
-      else delete hintEl.dataset['tone'];
+    const applyHint = (v: string): void => {
+      const fb = checkKeyFormatHint(s, v);
+      hintEl.hidden = !fb; hintEl.textContent = fb?.text ?? '';
+      if (fb) hintEl.dataset['tone'] = fb.tone; else delete hintEl.dataset['tone'];
     };
-
     const inp = doc.createElement('imp-input') as ImpInput;
-    inp.type = 'password';
-    inp.size = 'sm';
-    inp.disabled = saving || offline;
-    inp.placeholder = s.placeholder || (isUpdate ? 'Paste replacement API key\u2026' : 'Paste API key\u2026');
-    inp.dataset['impSecret'] = '1';
-    inp.dataset['secret'] = '1';
-    inp.dataset['secretKey'] = s.key;
+    inp.type = 'password'; inp.size = 'sm'; inp.disabled = dis;
+    inp.placeholder = s.placeholder || `Paste ${upd ? 'replacement ' : ''}API key\u2026`;
+    Object.assign(inp.dataset, { impSecret: '1', secret: '1', secretKey: k });
     inp.setAttribute('autocomplete', 'off');
-    inp.setAttribute('aria-label', s.label || s.key);
-    const initialDraft = drafts.get(id) ?? '';
-    if (initialDraft) inp.value = initialDraft;
-    applyHint(initialDraft);
-    inp.addEventListener('imp-input', () => {
-      if (inp.value) drafts.set(id, inp.value);
-      else drafts.delete(id);
-      applyHint(inp.value);
-    });
-    inp.addEventListener('keydown', (ev) => {
-      if (ev.key === 'Enter' && !saving && !offline) {
-        ev.preventDefault();
-        void handleSaveSecret(r.plugin, s, inp.value);
-      }
-    });
-
-    const closeEditor = (): void => {
-      drafts.delete(id);
-      openEditors.delete(id);
-      const card = replaceCard(r.plugin);
-      const sel = `[data-action="${configured ? 'update-key' : 'add-key'}"][data-secret-key="${esc(s.key)}"]`;
-      focusControl(card?.querySelector<HTMLElement>(sel));
-    };
-
-    const canClose = configured || (count > 1 && Boolean(s.optional));
-    if (canClose) {
-      box.addEventListener('keydown', (ev) => {
-        if (ev.key === 'Escape') {
-          ev.preventDefault();
-          ev.stopPropagation();
-          closeEditor();
-        }
-      });
-    }
-
-    const row = mk(doc, 'div', 'imp-wb-prov-row');
-    const saveBtn = mkBtn(
-      doc,
-      saving ? 'Saving\u2026' : isUpdate ? 'Save new key' : 'Save key',
-      'primary',
-      'save-secret',
-      () => {
-        void handleSaveSecret(r.plugin, s, inp.value);
-      },
-      saving || offline,
+    inp.setAttribute('aria-label', s.label || k);
+    const init = drafts.get(id) ?? '';
+    if (init) inp.value = init;
+    applyHint(init);
+    inp.addEventListener('imp-input', () => { if (inp.value) drafts.set(id, inp.value); else drafts.delete(id); applyHint(inp.value); });
+    inp.addEventListener('keydown', (ev) => { if (ev.key === 'Enter' && !ev.isComposing && ev.keyCode !== 229 && !dis) { ev.preventDefault(); void handleSaveSecret(p, s, inp.value); } });
+    const canClose = upd || cli.declared || (count > 1 && !!s.optional);
+    const close = (): void => { scrubDraft(p, k); openEditors.delete(id); focusFirst(replaceCard(p), `${actSel(upd ? 'update-key' : 'add-key')}[data-secret-key="${esc(k)}"]`); };
+    if (canClose) onEsc(box, close);
+    box.append(
+      div(P + 'row', inp, btn(saving ? 'Saving\u2026' : upd ? 'Save new key' : 'Save key', 'primary', 'save-secret', () => { void handleSaveSecret(p, s, inp.value); }, dis, kds), canClose && btn('Cancel', 'ghost', 'cancel-secret', close, isBusy)),
+      hintEl,
     );
-    saveBtn.dataset['secretKey'] = s.key;
-    row.append(inp, saveBtn);
-    if (canClose) {
-      row.append(mkBtn(doc, 'Cancel', 'ghost', 'cancel-secret', closeEditor, saving));
-    }
-    box.append(row, hintEl);
     return box;
   };
 
-  const buildCard = (r: ProviderSetupReport): HTMLElement => {
-    const meta = opts.getMeta?.(r.plugin) ?? null;
-    const title = formatProviderTitle(r.plugin, meta);
-    const st = computeProviderStatus(r);
-    const isOpen = expanded.has(r.plugin);
-    const toggling = busyToggle.has(r.plugin);
-    const verifying = busyVerify.has(r.plugin);
-    const offline = opts.isOffline();
-    const guideId = `imp-wb-prov-guide-${r.plugin.replace(/[^a-zA-Z0-9_-]/g, '-')}`;
+  const trackShell = (pfx: string, title: string, active: boolean, stLbl: string, stTone: BadgeTone, ...kids: Kid[]): HTMLElement => {
+    const el = h(
+      'section', P + 'track', undefined, { part: `${pfx}-access-track`, active: String(active) },
+      div(P + 'sb', h('h5', P + 'title', title), div(P + 'tr', badge(stLbl, stTone, `${pfx}-track-status`), active && badge('Active', 'ok', `${pfx}-track-active`))),
+      ...kids,
+    );
+    el.setAttribute('aria-label', title);
+    return el;
+  };
 
-    const card = mk(doc, 'article', 'imp-wb-prov-card');
-    card.dataset['provider'] = r.plugin;
-    card.dataset['enabled'] = String(r.enabled);
-    card.dataset['status'] = st.code;
-
-    const hd = mk(doc, 'div', 'imp-wb-prov-head');
-    const info = mk(doc, 'div', 'imp-wb-prov-info');
-    const tr = mk(doc, 'div', 'imp-wb-prov-title-row');
-    tr.append(mk(doc, 'h4', 'imp-wb-prov-title', title), mkBadge(doc, st.label, st.tone, 'provider-status'));
-    const fr = r.onboarding?.freshness;
+  const buildCard = (raw: ProviderSetupReport): HTMLElement => {
+    const r = effRep(raw), p = r.plugin, d = resolveDualTrack(r), { cli_access: cli, api_access: ap, effective_access: eff } = d;
+    const meta = opts.getMeta?.(p) ?? null, title = formatProviderTitle(p, meta), st = computeProviderStatus(r);
+    const isOpen = expanded.has(p), off = isOffline(), vCur = busy.get(`v:${p}`), vDis = !!vCur || off;
+    const guideId = `${P}guide-${p.replace(/[^a-zA-Z0-9_-]/g, '-')}`, fr = r.onboarding?.freshness, docs = r.onboarding?.docs_url;
+    let fb: ImpBadge | null = null;
     if (fr && (fr.stale || fr.status === 'stale')) {
-      const fb = mkBadge(
-        doc,
-        fr.last_verified ? `Guide stale \u00b7 ${fr.last_verified}` : 'Guide stale',
-        'warn',
-        'freshness-badge',
-      );
-      fb.title = `Last verified ${fr.last_verified ?? 'unknown'} (over ${fr.max_age_days} days ago). Check official docs.`;
-      tr.append(fb);
+      fb = badge(fr.last_verified ? `Guide stale \u00b7 ${fr.last_verified}` : 'Guide stale', 'warn', 'freshness-badge');
+      fb.title = `Last verified ${fr.last_verified ?? 'unknown'} (>${fr.max_age_days}d ago).`;
     } else if (fr && (fr.status === 'missing' || fr.status === 'invalid')) {
-      tr.append(mkBadge(doc, 'Unverified guide', 'neutral', 'freshness-badge'));
+      fb = badge('Unverified guide', 'neutral', 'freshness-badge');
     }
-    info.append(tr, mk(doc, 'p', 'imp-wb-prov-sub', quietSubtitle(r, meta)));
-
-    const ctrls = mk(doc, 'div', 'imp-wb-prov-ctrls');
-    if (r.enabled || isOpen) {
-      const gBtn = mkBtn(
-        doc,
-        isOpen ? 'Hide' : r.state === 'ready' ? 'Manage' : 'Setup',
-        'ghost',
-        'toggle-provider-guide',
-        () => {
-          if (expanded.has(r.plugin)) {
-            expanded.delete(r.plugin);
-            clearPluginDrafts(r.plugin);
-          } else {
-            expanded.add(r.plugin);
-          }
-          const next = replaceCard(r.plugin);
-          focusControl(next?.querySelector<HTMLElement>('[data-action="toggle-provider-guide"]'));
-        },
-      );
-      gBtn.setAttribute('aria-expanded', String(isOpen));
-      gBtn.setAttribute('aria-controls', guideId);
-      ctrls.append(gBtn);
-    }
-
+    const gBtn = r.enabled || isOpen ? btn(isOpen ? 'Hide' : r.state === 'ready' ? 'Manage' : 'Setup', 'ghost', 'toggle-provider-guide', () => setGuideOpen(p, !expanded.has(p))) : null;
+    if (gBtn) { gBtn.setAttribute('aria-expanded', String(isOpen)); gBtn.setAttribute('aria-controls', guideId); }
     const sw = doc.createElement('imp-switch') as ImpSwitch;
-    sw.checked = r.enabled;
-    sw.disabled = toggling || offline;
-    sw.dataset['action'] = 'toggle-provider';
-    sw.dataset['provider'] = r.plugin;
+    sw.checked = r.enabled; sw.disabled = busy.has(`t:${p}`) || off;
+    Object.assign(sw.dataset, { action: 'toggle-provider', provider: p });
     sw.setAttribute('aria-label', `Enable ${title}`);
-    sw.addEventListener('imp-change', () => {
-      void handleToggle(r.plugin, sw.checked);
-    });
-    ctrls.append(sw);
-    hd.append(info, ctrls);
-    card.append(hd);
-
-    const cErr = cardErrors.get(r.plugin);
-    if (cErr && !isOpen) {
-      const co = doc.createElement('imp-callout') as ImpCallout;
-      co.tone = 'danger';
-      co.dataset['part'] = 'provider-error';
-      co.append(mk(doc, 'span', undefined, cErr));
-      card.append(co);
-    }
-
+    sw.addEventListener('imp-change', () => { void handleToggle(p, sw.checked); });
+    const cErr = cardErrors.get(p), errCo = cErr ? callout('danger', { part: 'provider-error' }, [span(cErr)]) : null;
+    const card = h(
+      'article', P + 'card', undefined,
+      { provider: p, enabled: String(r.enabled), status: READY_CODES.has(st.code) ? 'ready' : st.code, accessStatus: st.code, effectiveAccess: eff },
+      div(P + 'head', div(`${P}col ${P}info`, div(P + 'tr', h('h4', P + 'title', title), badge(st.label, st.tone, 'provider-status'), fb), h('p', P + 'sub', quietSubtitle(r, d, meta))), div(P + 'ctrls', gBtn, sw)),
+      !isOpen && errCo,
+    );
     if (!isOpen) return card;
 
-    const guide = mk(doc, 'div', 'imp-wb-prov-guide');
-    guide.id = guideId;
-    guide.dataset['part'] = 'provider-guide';
-    guide.addEventListener('keydown', (ev) => {
-      if (ev.key === 'Escape') {
-        ev.preventDefault();
-        ev.stopPropagation();
-        expanded.delete(r.plugin);
-        clearPluginDrafts(r.plugin);
-        const next = replaceCard(r.plugin);
-        focusControl(
-          next?.querySelector<HTMLElement>('[data-action="toggle-provider-guide"]') ??
-            next?.querySelector<HTMLElement>('[data-action="toggle-provider"]'),
+    const steps = r.onboarding?.steps ?? [], stepOf = (k: ProviderStepKind) => steps.find((s) => s.kind === k);
+    const badBins = (r.binaries ?? []).filter((b) => b.state !== 'ready');
+    const inst = steps.length
+      ? steps.find((s) => s.kind === 'install' && s.status !== 'complete' && s.status !== 'skipped')
+      : badBins.length ? { id: 'install', kind: 'install' as const, title: 'Install CLI', body: r.next_action ?? '', status: 'action_required' as const } : undefined;
+    const authStep = stepOf('auth'), secStep = stepOf('secret'), verStep = stepOf('verify');
+    const hasBoth = cli.declared && ap.declared, curMode = normMode(d.credential_mode);
+    const vBtn = (t: ProviderVerifyTarget, lbl: string, act: string, variant: ButtonVariant = 'ghost', ds?: Ds): ImpButton =>
+      btn(vCur === t || (act === 'verify-provider' && vCur) ? VERIFYING : lbl, variant, act, () => handleVerify(p, t), vDis, ds);
+
+    let modeBar: HTMLElement | null = null;
+    if (hasBoth) {
+      const mDis = busy.has(`m:${p}`) || off || !(opts.setCredentialMode || api.setCredentialMode);
+      const seg = pdiv('seg', { part: 'credential-mode-selector' }, ...MODE_OPTIONS.map(([m, lbl]) => {
+        const b = h('button', P + 'seg-btn', lbl, { action: 'set-credential-mode', mode: m });
+        b.type = 'button'; b.disabled = mDis; b.setAttribute('aria-pressed', String(curMode === m));
+        b.addEventListener('click', () => handleMode(p, m));
+        return b;
+      }));
+      seg.setAttribute('role', 'group'); seg.setAttribute('aria-label', `Credential mode for ${p}`);
+      const base = curMode === CLI_LOGIN ? 'CLI login scrubs API keys and bills your subscription.'
+        : curMode === API_KEY ? 'API key uses metered billing only (no CLI fallback).'
+        : 'Auto prefers stored API key, then active CLI login, then ambient env.';
+      const tail = d.precedence_note ? ` ${d.precedence_note}`
+        : curMode === 'auto' && cli.authenticated && ap.has_env_key && !ap.has_stored_key ? ' Ambient env key detected; active CLI login wins.' : '';
+      modeBar = pdiv('box', { part: 'credential-mode-bar' }, div(P + 'sb', div(P + 'tr', h('span', P + 'step-title', 'Active access'), badge(`Active: ${trackLabel(eff)}`, eff === UNCONF ? 'warn' : 'ok', 'effective-access-badge')), seg), copy(base + tail, 'credential-mode-note'));
+    }
+
+    let cliTrack: HTMLElement | null = null;
+    if (cli.declared) {
+      const rawS = authSess.get(p), live = isActive(rawS) ? rawS : null, aCur = busy.get(`a:${p}`), aDis = !!aCur || off;
+      const aNot = authNotices.get(p), recDev = !!(cli.device_auth_recommended && cli.has_device_login);
+      const canAuth = !!api.startAuth, help = authStep?.body || cli.help, presets = extractPresetCliRows(r);
+      let bodyEl: HTMLElement;
+      if (live) {
+        const ch = live.challenge;
+        bodyEl = pdiv(
+          'challenge', { part: 'auth-challenge', sessionState: live.state },
+          h('span', P + 'step-title', `Complete ${live.effective_action === DEV_LOGIN ? 'device-code' : 'CLI'} sign-in`),
+          live.message && copy(live.message),
+          div(
+            P + 'row',
+            link(ch?.verification_url, 'Open sign-in page', 'link', 'auth-challenge-link'),
+            ch?.user_code && h('code', P + 'code', ch.user_code, { part: 'auth-user-code' }),
+            ch?.user_code && copyBtn(ch.user_code, 'device code', 'Copy code', 'secondary', 'copy-auth-code'),
+            btn(aCur === 'cancel' ? 'Cancelling\u2026' : 'Cancel', 'ghost', 'cancel-auth', () => handleCancelAuth(p), aCur === 'cancel'),
+          ),
+        );
+        bodyEl.setAttribute('role', 'status');
+        onEsc(bodyEl, () => handleCancelAuth(p));
+      } else {
+        const devB = canAuth && cli.has_device_login && btn(aCur === DEV_LOGIN ? 'Starting\u2026' : 'Device code', recDev ? (cli.authenticated ? 'outline' : 'primary') : 'secondary', 'cli-device-login', () => { void handleAuth(p, DEV_LOGIN); }, aDis);
+        bodyEl = div(
+          P + 'row',
+          recDev && devB,
+          canAuth && cli.has_login && btn(aCur === 'login' ? 'Signing in\u2026' : cli.authenticated ? 'Re-authenticate' : 'Sign in', !cli.authenticated && !recDev ? 'primary' : 'outline', 'cli-sign-in', () => { void handleAuth(p, 'login'); }, aDis),
+          !recDev && devB,
+          canAuth && cli.authenticated && cli.has_logout && btn(aCur === 'logout' ? 'Signing out\u2026' : 'Sign out', 'ghost', 'cli-sign-out', () => { void handleAuth(p, 'logout'); }, aDis),
+          vBtn('auth', 'Verify CLI', 'verify-cli'),
         );
       }
-    });
-
-    if (cErr) {
-      const co = doc.createElement('imp-callout') as ImpCallout;
-      co.tone = 'danger';
-      co.dataset['part'] = 'provider-error';
-      co.append(mk(doc, 'span', undefined, cErr));
-      guide.append(co);
-    }
-
-    const auto = r.onboarding?.auto_detected;
-    const alreadyAuth = Boolean(auto?.already_authenticated);
-    const allSteps = effectiveSteps(r);
-    const skipped = allSteps.filter((s) => isStepSkipped(s, alreadyAuth));
-    const visibleSteps = allSteps.filter((s) => !isStepSkipped(s, alreadyAuth));
-
-    if (alreadyAuth) {
-      const co = doc.createElement('imp-callout') as ImpCallout;
-      co.tone = 'success';
-      co.dataset['part'] = 'auto-detected-banner';
-      const src = formatAuthSources(auto?.sources);
-      co.title =
-        r.state === 'ready'
-          ? `Already authenticated via ${src} \u2014 Ready to use`
-          : `Already authenticated via ${src}`;
-      const note =
-        skipped.length > 0
-          ? `Skipped ${skipped.length} completed ${skipped.length === 1 ? 'step' : 'steps'}.`
-          : '';
-      const extra = auto?.can_override_key ? ' You can update or override the API key below anytime.' : '';
-      if (note || extra) co.append(mk(doc, 'span', 'imp-wb-prov-copy', `${note}${extra}`.trim()));
-      guide.append(co);
-    } else if (skipped.length > 0) {
-      const skp = mk(
-        doc,
-        'p',
-        'imp-wb-prov-copy',
-        `Skipped ${skipped.length} completed ${skipped.length === 1 ? 'step' : 'steps'}.`,
+      cliTrack = trackShell(
+        'cli', 'CLI Sign-In (Subscription)', eff === CLI_LOGIN,
+        live ? 'Awaiting sign-in' : cli.authenticated ? 'CLI signed in' : 'Not signed in',
+        live ? 'info' : cli.authenticated ? 'ok' : 'warn',
+        help && copy(help),
+        aNot && callout(aNot.tone, { part: 'auth-notice' }, [span(aNot.text), aNot.extra && span(aNot.extra)]),
+        bodyEl,
+        recDev && !live && h('p', P + 'hint', 'Remote/headless host \u2014 Device code recommended.', { part: 'device-auth-hint' }),
+        cli.login_cmd?.length ? cmdRow(cli.login_cmd.join(' '), 'CLI sign-in command') : null,
+        cli.device_login_cmd?.length ? cmdRow(cli.device_login_cmd.join(' '), 'device-code command') : null,
+        presets.length > 0 && h('div', `${P}col ${P}g1`, undefined, { part: 'preset-cli-list' }, ...presets.map((pr) => pdiv(
+          'preset', { presetBinary: pr.binary },
+          div(P + 'tr', h('span', P + 'step-title', pr.name), h('span', `${P}key ${P}key-muted`, pr.binary), badge(pr.installed ? 'CLI installed' : 'Not installed', pr.installed ? 'ok' : 'neutral')),
+          pr.command && cmdRow(pr.command, `${pr.name} login command`),
+        ))),
+        link(cli.docs_url ?? authStep?.url, authStep?.url_label || 'CLI sign-in docs'),
       );
-      skp.dataset['part'] = 'skipped-summary';
-      guide.append(skp);
     }
 
-    const ol = mk(doc, 'ol', 'imp-wb-prov-steps');
-    const rec = receipts.get(r.plugin);
-    let stepNum = 0;
-    let renderedVerify = false;
+    const secs = r.secrets ?? [];
+    const apiTrack = ap.declared && trackShell(
+      'api', 'API Key (Metered)', eff === API_KEY,
+      ap.configured ? (ap.has_stored_key ? 'API key saved' : 'API key (env)') : 'Not configured',
+      ap.configured ? 'ok' : cli.authenticated ? 'neutral' : 'warn',
+      ap.has_env_key && !ap.has_stored_key && copy(eff === CLI_LOGIN ? 'Ambient env API key detected, overridden by active CLI sign-in.' : 'Using ambient env API key. Save a vault key to manage it here.', 'ambient-env-note'),
+      ...secs.map((s) => buildSecretBox(r, cli, s, secStep, secs.length, off)),
+      cli.declared && secs.length > 0 && div(P + 'row', vBtn('secret', 'Verify API key', 'verify-api')),
+    );
 
-    const appendVerifyBody = (body: HTMLElement, step?: ProviderStepView): void => {
-      renderedVerify = true;
-      if (step?.body) body.append(mk(doc, 'p', 'imp-wb-prov-copy', step.body));
-      const vRow = mk(doc, 'div', 'imp-wb-prov-row');
-      const vBtn = mkBtn(
-        doc,
-        verifying ? 'Verifying\u2026' : 'Verify connection',
-        r.state === 'ready' || alreadyAuth ? 'primary' : 'secondary',
-        'verify-provider',
-        () => {
-          void handleVerify(r.plugin);
-        },
-        verifying || offline,
+    const pTgt: ProviderVerifyTarget = hasBoth ? 'both' : cli.declared ? 'auth' : 'secret';
+    const pBtn = vBtn(pTgt, hasBoth ? 'Verify both' : cli.declared ? 'Verify CLI' : 'Verify API key', 'verify-provider', r.state === 'ready' ? 'primary' : 'secondary', { verifyTarget: pTgt });
+    if (vCur) pBtn.setAttribute('aria-busy', 'true');
+    const rec = receipts.get(p);
+    let recCo: ImpCallout | null = null;
+    if (rec) {
+      const [tone, heading] = VERIFY_TITLES[rec.status] ?? V_FAIL;
+      recCo = callout(
+        tone, { part: 'verify-receipt', status: rec.status, ...(rec.target ? { target: rec.target } : {}) },
+        [
+          span(`${rec.message}${rec.latency_ms > 0 ? ` (${rec.latency_ms} ms)` : ''}`),
+          rec.checks?.length ? h('ul', P + 'checks', undefined, { part: 'verify-checks' }, ...rec.checks.map((ck) => h(
+            'li', P + 'tr', undefined, { track: ck.track ?? 'api', ok: String(ck.ok) },
+            badge(`${ck.track === 'cli' ? 'CLI' : ck.secret_key || 'API key'}: ${ck.ok ? 'OK' : 'Failed'}`, ck.ok ? 'ok' : 'danger', 'verify-check-badge'),
+            span(ck.message),
+          ))) : null,
+          rec.recovery && span(rec.recovery),
+          !rec.ok && link(rec.help_url ?? docs, 'Open provider console', 'tlink', 'verify-help-link'),
+        ],
+        heading,
       );
-      if (verifying) vBtn.setAttribute('aria-busy', 'true');
-      vRow.append(vBtn);
-      body.append(vRow);
-
-      if (rec) {
-        const [tone, heading] = VERIFY_TITLES[rec.status] ?? ['danger', 'Verification failed'];
-        const co = doc.createElement('imp-callout') as ImpCallout;
-        co.tone = tone;
-        co.title = heading;
-        co.dataset['part'] = 'verify-receipt';
-        co.dataset['status'] = rec.status;
-        co.setAttribute('role', 'status');
-        const rb = mk(doc, 'div', 'imp-wb-prov-receipt-body');
-        const latency = rec.latency_ms > 0 ? ` (${rec.latency_ms} ms)` : '';
-        rb.append(mk(doc, 'span', undefined, `${rec.message}${latency}`));
-        if (rec.recovery) rb.append(mk(doc, 'span', undefined, rec.recovery));
-        if (!rec.ok) {
-          const hUrl = rec.help_url ?? r.onboarding?.docs_url;
-          const hl = mkExtLink(doc, hUrl, 'Open provider console', 'imp-wb-prov-text-link', 'verify-help-link');
-          if (hl) rb.append(hl);
-        }
-        co.append(rb);
-        body.append(co);
-      }
-    };
-
-    for (const step of visibleSteps) {
-      stepNum += 1;
-      const done =
-        step.kind === 'verify'
-          ? Boolean(rec?.ok)
-          : step.status === 'complete' || step.status === 'skipped';
-      const li = mk(doc, 'li', 'imp-wb-prov-step');
-      li.dataset['stepId'] = step.id;
-      li.dataset['stepKind'] = step.kind;
-      li.dataset['done'] = String(done);
-      li.append(mk(doc, 'span', 'imp-wb-prov-num', done ? '\u2713' : String(stepNum)));
-      const sb = mk(doc, 'div', 'imp-wb-prov-step-body');
-      sb.append(mk(doc, 'h5', 'imp-wb-prov-step-title', step.title));
-
-      if (step.kind === 'secret') {
-        const all = r.secrets ?? [];
-        const targets = step.secret_key ? all.filter((s) => s.key === step.secret_key) : all;
-        if (targets.length === 0 && step.body) sb.append(mk(doc, 'p', 'imp-wb-prov-copy', step.body));
-        for (const s of targets) sb.append(buildSecretBox(r, s, step, targets.length));
-      } else if (step.kind === 'verify') {
-        appendVerifyBody(sb, step);
-      } else {
-        if (step.body) sb.append(mk(doc, 'p', 'imp-wb-prov-copy', step.body));
-        if (step.detail) sb.append(mk(doc, 'p', 'imp-wb-prov-copy', step.detail));
-        if (step.kind === 'install') {
-          for (const b of (r.binaries ?? []).filter((x) => x.state !== 'ready')) {
-            const recipe =
-              b.install_recipes?.find((rc) => rc.prerequisite_present) ?? b.install_recipes?.[0];
-            if (recipe?.command) sb.append(mkCmdRow(doc, recipe.command, `${b.name} install command`));
-          }
-        } else if (step.kind === 'auth' && r.auth) {
-          if (r.auth.login_cmd && r.auth.login_cmd.length > 0) {
-            sb.append(mkCmdRow(doc, r.auth.login_cmd.join(' '), 'sign-in command'));
-          }
-          if (r.auth.help && r.auth.help !== step.body) {
-            sb.append(mk(doc, 'p', 'imp-wb-prov-copy', r.auth.help));
-          }
-        }
-        const lnk = mkExtLink(doc, step.url ?? r.onboarding?.docs_url, step.url_label || 'Open documentation');
-        if (lnk) sb.append(lnk);
-      }
-      li.append(sb);
-      ol.append(li);
+      recCo.setAttribute('role', 'status');
     }
 
-    if (!renderedVerify) {
-      stepNum += 1;
-      const li = mk(doc, 'li', 'imp-wb-prov-step');
-      li.dataset['stepKind'] = 'verify';
-      li.dataset['done'] = String(Boolean(rec?.ok));
-      li.append(mk(doc, 'span', 'imp-wb-prov-num', rec?.ok ? '\u2713' : String(stepNum)));
-      const sb = mk(doc, 'div', 'imp-wb-prov-step-body');
-      sb.append(mk(doc, 'h5', 'imp-wb-prov-step-title', 'Verify connection'));
-      appendVerifyBody(sb);
-      li.append(sb);
-      ol.append(li);
-    }
-    guide.append(ol);
-
-    const foot = mk(doc, 'div', 'imp-wb-prov-foot');
-    if (fr?.last_verified) {
-      foot.append(mk(doc, 'span', undefined, `Instructions verified ${fr.last_verified}`));
-    }
-    const docsLink = mkExtLink(doc, r.onboarding?.docs_url, 'Official docs', 'imp-wb-prov-text-link', 'docs-link');
-    if (docsLink) foot.append(docsLink);
-    if (foot.childElementCount > 0) guide.append(foot);
-
+    const foot = div(P + 'foot', fr?.last_verified && span(`Instructions verified ${fr.last_verified}`), link(docs, 'Official docs', 'tlink', 'docs-link'));
+    const guide = pdiv(
+      'guide', { part: 'provider-guide' },
+      errCo,
+      off && h('p', P + 'hint', `Offline \u2014 actions disabled (${PROVIDER_OFFLINE_CODE}).`, { part: 'offline-note', code: PROVIDER_OFFLINE_CODE, tone: 'warn' }),
+      inst && pdiv(
+        'box', { part: 'install-section', stepKind: 'install' },
+        h('h5', P + 'step-title', inst.title),
+        inst.body && copy(inst.body),
+        ...badBins.map((b) => {
+          const rc = b.install_recipes?.find((x) => x.prerequisite_present) ?? b.install_recipes?.[0];
+          return rc?.command && cmdRow(rc.command, `${b.name} install command`);
+        }),
+        link(inst.url ?? docs, inst.url_label || 'Open documentation'),
+      ),
+      modeBar,
+      (cliTrack || apiTrack) && pdiv('tracks', { part: 'provider-tracks' }, cliTrack, apiTrack),
+      pdiv('box', { part: 'verify-section', stepKind: 'verify' }, verStep?.body && copy(verStep.body), div(P + 'row', pBtn), recCo),
+      foot.children.length > 0 && foot,
+    );
+    guide.id = guideId;
+    onEsc(guide, () => setGuideOpen(p, false));
     card.append(guide);
     return card;
   };
 
-  let lastAutoSec = '';
-  let lastMatched = 0;
-  let lastSumKey = '';
-
-  const emitSummary = (matchedCount = lastMatched): void => {
-    lastMatched = matchedCount;
+  const emitSummary = (matched = lastMatched): void => {
+    lastMatched = matched;
     if (!opts.onSummaryChange) return;
-    let enabled = 0;
-    for (const p of providers) if (p.enabled) enabled++;
-    const k = `${providers.length}:${enabled}:${matchedCount}:${loaded ? 1 : 0}`;
-    if (k === lastSumKey) return;
-    lastSumKey = k;
-    opts.onSummaryChange({ total: providers.length, enabled, matched: matchedCount, loaded });
+    const enabled = providers.filter((p) => p.enabled).length;
+    const k = `${providers.length}:${enabled}:${matched}:${loaded ? 1 : 0}`;
+    if (k !== lastSumKey) { lastSumKey = k; opts.onSummaryChange({ total: providers.length, enabled, matched, loaded }); }
   };
 
   const sync = (): void => {
-    const prevVisible = !section.hidden;
-    const { query, modifiedOnly, section: secFilter } = opts.getFilter();
-    const secKey = secFilter.trim().toLowerCase();
-    const explicit = !modifiedOnly && EXPLICIT_SECTIONS.has(secKey);
-    const matched = filterProviders(providers, query, modifiedOnly, secFilter, opts.getMeta);
-    const hostUnfiltered = Boolean(opts.container) && !modifiedOnly && !query.trim() && !secKey;
-    const visible =
-      matched.length > 0 ||
-      ((explicit || hostUnfiltered) && (!loaded || loading || loadError !== null || providers.length === 0));
-    section.hidden = !visible;
-    const off = opts.isOffline();
+    const prevVis = !section.hidden, { query, modifiedOnly, section: sf } = opts.getFilter();
+    const skey = sf.trim().toLowerCase(), off = isOffline();
+    const matched = filterProviders(providers, query, modifiedOnly, sf, opts.getMeta);
+    const showEmpty = !modifiedOnly && (EXPLICIT_SECTIONS.has(skey) || (!!opts.container && !query.trim() && !skey));
+    const vis = matched.length > 0 || (showEmpty && (!loaded || loading || loadError !== null || !providers.length));
+    section.hidden = !vis;
     refreshBtn.disabled = loading || off;
     emitSummary(matched.length);
     const open = opts.isExpanded ? opts.isExpanded() : true;
 
-    if (visible && open) {
-      if (BROAD_SECTIONS.has(secKey)) {
-        lastAutoSec = '';
-      } else if (matched.length === 1 && secKey !== lastAutoSec) {
-        lastAutoSec = secKey;
-        if (matched[0]!.enabled && !expanded.has(matched[0]!.plugin)) {
-          expanded.add(matched[0]!.plugin);
-        }
+    if (vis && open) {
+      if (BROAD_SECTIONS.has(skey)) lastAutoSec = '';
+      else if (matched.length === 1 && skey !== lastAutoSec) {
+        lastAutoSec = skey;
+        if (matched[0]!.enabled) expanded.add(matched[0]!.plugin);
       }
       if (loading && !loaded) {
         loadingEl.hidden = !loadingShown;
-        if (!loadingShown && loadingTimer === null && !opts.signal.aborted) {
+        if (!loadingShown && loadingTimer === null && !sig.aborted) {
           loadingTimer = setTimeout(() => {
             loadingTimer = null;
-            if (!opts.signal.aborted && loading && !loaded) {
-              loadingShown = true;
-              loadingEl.hidden = false;
-            }
+            if (!sig.aborted && loading && !loaded) { loadingShown = true; loadingEl.hidden = false; }
           }, LOADING_DELAY_MS);
         }
-        stateCard.hidden = true;
-        list.hidden = true;
-      } else if (loadError && providers.length === 0) {
-        clearLoadingTimer();
-        loadingEl.hidden = true;
-        stateCard.hidden = false;
-        stateCard.kind = off ? 'offline' : 'error';
-        stateCard.title = off ? 'Offline' : 'Could not load providers';
-        stateCard.description = loadError;
-        retryBtn.hidden = false;
-        list.hidden = true;
-      } else if (matched.length === 0) {
-        clearLoadingTimer();
-        loadingEl.hidden = true;
-        stateCard.hidden = !loaded;
-        stateCard.kind = 'empty';
-        stateCard.title = 'No provider plugins found';
-        stateCard.description = 'Install a harness or model provider plugin declaring setup metadata.';
-        retryBtn.hidden = true;
-        list.hidden = true;
+        stateCard.hidden = list.hidden = true;
       } else {
-        clearLoadingTimer();
-        loadingEl.hidden = true;
-        stateCard.hidden = true;
-        list.hidden = false;
-        const active = doc.activeElement;
-        const nextIds = new Set(matched.map((p) => p.plugin));
-        for (const [id, el] of [...cardEls]) {
-          if (!nextIds.has(id)) {
-            cardEls.delete(id);
-            cardSigs.delete(id);
-            el.remove();
-          }
-        }
-        for (let i = 0; i < matched.length; i++) {
-          const p = matched[i]!;
-          const sig = computeCardSig(p, off);
-          const prev = cardEls.get(p.plugin);
-          let node = prev;
-          if (!prev || cardSigs.get(p.plugin) !== sig) {
-            if (prev) captureCardDrafts(p.plugin, prev);
-            const focusedKey = prev && active && typeof prev.contains === 'function' && prev.contains(active)
-              ? active.closest?.<HTMLElement>('imp-input[data-secret-key]')?.dataset['secretKey'] ?? null
-              : null;
-            node = buildCard(p);
-            cardEls.set(p.plugin, node);
-            cardSigs.set(p.plugin, sig);
-            if (prev && prev.parentNode === list) prev.replaceWith(node);
-            if (focusedKey) {
-              focusControl(node.querySelector<HTMLElement>(`imp-input[data-secret-key="${esc(focusedKey)}"]`));
+        stopLoadTimer(); loadingEl.hidden = true;
+        const isErr = !!loadError && !providers.length;
+        if (isErr || !matched.length) {
+          stateCard.hidden = !isErr && !loaded;
+          stateCard.kind = isErr ? (off ? 'offline' : 'error') : 'empty';
+          stateCard.title = isErr ? (off ? 'Offline' : 'Could not load providers') : 'No provider plugins found';
+          stateCard.description = isErr ? loadError! : 'Install a provider plugin declaring setup metadata.';
+          retryBtn.hidden = !isErr; list.hidden = true;
+        } else {
+          stateCard.hidden = true; list.hidden = false;
+          const act = doc.activeElement, ids = new Set(matched.map((p) => p.plugin));
+          for (const [id, el] of [...cardEls]) if (!ids.has(id)) { cardEls.delete(id); cardSigs.delete(id); el.remove(); }
+          matched.forEach((p, i) => {
+            const cs = cardSig(p, off), prev = cardEls.get(p.plugin);
+            let node = prev;
+            if (!prev || cardSigs.get(p.plugin) !== cs) {
+              if (prev) captureDrafts(p.plugin, prev);
+              const fk = prev && act && prev.contains?.(act) ? act.closest?.<HTMLElement>('imp-input[data-secret-key]')?.dataset['secretKey'] : null;
+              node = buildCard(p);
+              cardEls.set(p.plugin, node); cardSigs.set(p.plugin, cs);
+              if (prev?.parentNode === list) prev.replaceWith(node);
+              if (fk) focusFirst(node, inpSel(fk));
             }
-          }
-          const curAt = list.children[i] ?? null;
-          if (curAt !== node) list.insertBefore(node!, curAt);
+            const cur = list.children[i] ?? null;
+            if (cur !== node) list.insertBefore(node!, cur);
+          });
         }
       }
-    } else if (!loading || loaded) {
-      clearLoadingTimer();
-      loadingEl.hidden = true;
+    } else {
+      if (!open && authSess.size) {
+        for (const p of [...authSess.keys()]) {
+          wipeAuth(p, true); cardSigs.delete(p);
+          for (const ch of cardEls.get(p)?.querySelectorAll('[data-part="auth-challenge"]') ?? []) ch.remove();
+        }
+      }
+      if (!loading || loaded) { stopLoadTimer(); loadingEl.hidden = true; }
     }
-
-    if (prevVisible !== visible) opts.onVisibilityChange?.(visible);
+    if (prevVis !== vis) opts.onVisibilityChange?.(vis);
   };
 
+  const wipeAll = (): void => { stopPoll(); for (const c of ephemeral) c.clear(); };
+
   const refresh = async (rOpts?: { readonly force?: boolean }): Promise<void> => {
-    if (opts.signal.aborted) return;
-    if (opts.isOffline()) {
-      if (!loaded) loadError = 'Reconnect to load provider setup status.';
-      sync();
-      return;
-    }
-    fetchAc?.abort();
-    const ac = new AbortController();
-    fetchAc = ac;
-    const onAbort = (): void => ac.abort();
-    opts.signal.addEventListener('abort', onAbort, { once: true });
-    const gen = ++reqGen;
-    loading = true;
-    sync();
+    if (sig.aborted) return;
+    if (isOffline()) { if (!loaded) loadError = 'Reconnect to load provider setup.'; sync(); return; }
+    const gen = cancelFetch(), ac = (fetchAc = new AbortController()), onAb = (): void => ac.abort();
+    sig.addEventListener('abort', onAb, { once: true });
+    loading = true; sync();
     try {
-      const res = rOpts?.force
-        ? await opts.api.listSetup(ac.signal, { refresh: true })
-        : await opts.api.listSetup(ac.signal);
-      if (opts.signal.aborted || gen !== reqGen) return;
-      providers = sortProviders(res.plugins ?? []);
-      secretStoreMeta = res.secret_store;
-      loaded = true;
-      loadError = null;
-      persistCache();
+      const res = rOpts?.force ? await api.listSetup(ac.signal, { refresh: true }) : await api.listSetup(ac.signal);
+      if (sig.aborted || gen !== reqGen) return;
+      loaded = true; loadError = null; setOverview(res);
     } catch (err) {
-      if (opts.signal.aborted || gen !== reqGen) return;
+      if (sig.aborted || gen !== reqGen) return;
       const st = errStatus(err);
       if (st === 401 || st === 403) {
-        providers = [];
-        secretStoreMeta = undefined;
-        cardEls.clear();
-        cardSigs.clear();
-        list.replaceChildren();
-        opts.cache?.clear(st);
+        wipeAll(); providers = []; storeMeta = undefined; list.replaceChildren(); cache?.clear(st);
       }
-      loadError = errMsg(err);
-      loaded = true;
+      loadError = errMsg(err); loaded = true;
     } finally {
-      opts.signal.removeEventListener('abort', onAbort);
-      if (gen === reqGen && !opts.signal.aborted) {
-        fetchAc = null;
-        loading = false;
-        sync();
-      }
+      sig.removeEventListener('abort', onAb);
+      if (gen === reqGen && !sig.aborted) { fetchAc = null; loading = false; sync(); }
     }
   };
 
   const reset = (): void => {
-    reqGen++;
-    fetchAc?.abort();
-    fetchAc = null;
-    clearLoadingTimer();
-    providers = [];
-    secretStoreMeta = undefined;
-    loaded = false;
-    loading = false;
-    loadError = null;
-    expanded.clear();
-    openEditors.clear();
-    drafts.clear();
-    secretNotices.clear();
-    cardErrors.clear();
-    receipts.clear();
-    cardEls.clear();
-    cardSigs.clear();
-    list.replaceChildren();
-    lastAutoSec = '';
-    sync();
+    resetGen++; cancelFetch(); stopLoadTimer(); toasts.clear(); wipeAll();
+    expanded.clear(); cardErrors.clear(); busy.clear();
+    providers = []; storeMeta = undefined; loaded = false; loadError = null; lastAutoSec = '';
+    list.replaceChildren(); sync();
   };
 
-  opts.signal.addEventListener(
-    'abort',
-    () => {
-      clearLoadingTimer();
-      fetchAc?.abort();
-      fetchAc = null;
-      drafts.clear();
-      openEditors.clear();
-      cardEls.clear();
-      cardSigs.clear();
-    },
-    { once: true },
-  );
+  sig.addEventListener('abort', () => { stopLoadTimer(); cancelFetch(); toasts.clear(); wipeAll(); }, { once: true });
 
-  const seeded = opts.cache ? sanitizeProviderSetupForCache(opts.cache.peek()) : null;
-  if (seeded) {
-    providers = sortProviders(seeded.plugins);
-    secretStoreMeta = seeded.secret_store;
-    loaded = true;
-  }
-
+  const seeded = cache ? sanitizeProviderSetupForCache(cache.peek()) : null;
+  if (seeded) { providers = sortProviders(seeded.plugins); storeMeta = seeded.secret_store; loaded = true; }
   sync();
   void refresh();
-
-  return {
-    sync,
-    refresh,
-    reset,
-    isVisible: () => !section.hidden,
-  };
+  return { sync, refresh, reset, isVisible: () => !section.hidden };
 }

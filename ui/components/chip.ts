@@ -1,4 +1,4 @@
-// <imp-chip> — Interactive filter/tag pill with attachPress, aria-pressed, removable action & focus handoff (ui/SPEC.md §7.3 #32).
+// <imp-chip> — Interactive filter/tag pill with attachPress, aria-pressed, removable action & focus handoff (ui/SPEC.md).
 import { type DrivableHandle, attachDrivable } from '../core/drivable';
 import { announce, isElementVisible } from '../core/focus';
 import { type InputModality, attachPress } from '../core/press';

@@ -1,4 +1,4 @@
-// <imp-grid> — 2D responsive CSS Grid primitive with narrow-viewport span clamping (ui/SPEC.md §7.1, §7.3 #75).
+// <imp-grid> — 2D responsive CSS Grid primitive with narrow-viewport span clamping (ui/SPEC.md).
 const SPACES = new Set(['0', '0h', '1', '2', '3', '4', '5', '6', '8', '10', '11', '12', '16']);
 const SAFE_LEN_RE = /^(?:0|\d+(?:\.\d+)?(?:px|rem|em|ch|%)|var\(--imp-space-(?:0h?|\d+)\))$/;
 const SAFE_TPL_RE = /^[a-zA-Z0-9\s.,()%_-]+$/;

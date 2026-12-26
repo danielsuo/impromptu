@@ -1163,3 +1163,860 @@ async fn setup_get_caches_probes_with_private_etag_and_invalidates_on_refresh_ve
     assert_ne!(assert_private_etag(&hrep, "replaced store"), et7);
     srv2.shutdown().await;
 }
+
+fn pid_alive_http(pid: u32) -> bool {
+    std::process::Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+async fn wait_pid_file(path: &std::path::Path) -> u32 {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        if let Ok(raw) = fs::read_to_string(path) {
+            if let Ok(pid) = raw.trim().parse::<u32>() {
+                return pid;
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for pid file {}",
+            path.display()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    }
+}
+
+#[tokio::test]
+async fn setup_auth_http_gates_device_code_pgid_reap_dual_verify_and_live_probe_rpc() {
+    use impromptu_ui::device_auth::{
+        DeviceAuthStore, DeviceScope, PairStartInput, DEFAULT_PAIR_TTL_SECS,
+    };
+
+    let tmp = TempDir::new().expect("tempdir");
+    let store_dir = tmp.path().join("stores");
+    fs::create_dir_all(&store_dir).unwrap();
+    let db = store_dir.join("store.db");
+    let store = open_store_path(&db).expect("open store");
+    let auth_dir = tmp.path().join("device_auth");
+    let secret_store =
+        Arc::new(SecretStore::vault_only(tmp.path().join("secret_state")).with_env_fallback(false));
+
+    let auth_flag = tmp.path().join("cli_logged_in");
+    let device_finish_flag = tmp.path().join("device_finish_now");
+    let env_dump = tmp.path().join("cli_env.txt");
+    let pid_file = tmp.path().join("grandchild.pid");
+    let rpcoff_spawn_marker = tmp.path().join("rpcoff_spawned.marker");
+    let canary = "dp-dual-http-canary-fixture-55667788";
+
+    const HTTP_AMBIENT_SCRUB_KEY: &str = "DUALPROV_HTTP_SCRUB_CANARY_API_KEY";
+    struct HttpEnvGuard(&'static str);
+    impl Drop for HttpEnvGuard {
+        fn drop(&mut self) {
+            std::env::remove_var(self.0);
+        }
+    }
+    std::env::set_var(HTTP_AMBIENT_SCRUB_KEY, "dp-http-ambient-must-scrub-4433");
+    let _http_env_guard = HttpEnvGuard(HTTP_AMBIENT_SCRUB_KEY);
+
+    let fake_cli = tmp.path().join("fake-http-auth-cli");
+    fs::write(
+        &fake_cli,
+        format!(
+            r#"#!/bin/sh
+set -eu
+case "${{1:-}}" in
+  --version) echo "2.3.0" ;;
+  status)
+    if [ -f "{flag}" ]; then
+      echo '{{"loggedIn":true}}'
+      exit 0
+    fi
+    echo '{{"loggedIn":false}}'
+    exit 1
+    ;;
+  login)
+    printf 'ANTHROPIC=%s\nOPENAI=%s\nGEMINI=%s\nMETA=%s\nCUSTOM=%s\n' \
+      "${{ANTHROPIC_API_KEY:-}}" "${{OPENAI_API_KEY:-}}" "${{GEMINI_API_KEY:-}}" "${{META_API_KEY:-}}" "${{DUALPROV_HTTP_SCRUB_CANARY_API_KEY:-}}" > "{env_dump}"
+    if [ "${{2:-}}" = "--device-auth" ]; then
+      echo "Bad URL javascript:alert(1)"
+      echo "access_token=should_be_dropped_123456"
+      echo "Canary {canary}"
+      echo "Visit https://auth.example.com/device and enter code: ZXCV-4321"
+      sleep 30 &
+      child=$!
+      echo "$child" > "{pid_file}"
+      while [ ! -f "{finish}" ]; do
+        sleep 0.05
+      done
+      kill "$child" 2>/dev/null || true
+      echo "1" > "{flag}"
+      echo "Device login completed"
+      exit 0
+    fi
+    echo "1" > "{flag}"
+    echo "CLI signed in"
+    exit 0
+    ;;
+  logout)
+    printf 'ANTHROPIC=%s\nCUSTOM=%s\n' "${{ANTHROPIC_API_KEY:-}}" "${{DUALPROV_HTTP_SCRUB_CANARY_API_KEY:-}}" > "{env_dump}"
+    rm -f "{flag}"
+    echo "CLI signed out"
+    exit 0
+    ;;
+  *) exit 2 ;;
+esac
+"#,
+            flag = auth_flag.display(),
+            finish = device_finish_flag.display(),
+            env_dump = env_dump.display(),
+            pid_file = pid_file.display(),
+            canary = canary,
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&fake_cli, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Fake OOP plugin answering live `agent_runtime/auth_status` RPC (pure POSIX /bin/sh for
+    // hermetic sandboxes).
+    let rpc_auth_flag = tmp.path().join("rpc_authed");
+    let rpc_server_script = tmp.path().join("fake-rpc-auth-plugin.sh");
+    fs::write(
+        &rpc_server_script,
+        format!(
+            r#"#!/bin/sh
+set -eu
+while IFS= read -r line; do
+  [ -z "$line" ] && continue
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"plugin/hello"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"name":"rpcprov","version":"0.1.0","rpc_version":1}}}}\n' "$id"
+      ;;
+    *'"method":"agent_runtime/auth_status"'*)
+      if [ -f "{flag}" ]; then
+        printf '{{"jsonrpc":"2.0","id":%s,"result":{{"authenticated":true,"cli_authenticated":true,"detail":"live-rpc-ok"}}}}\n' "$id"
+      else
+        printf '{{"jsonrpc":"2.0","id":%s,"result":{{"authenticated":true,"cli_authenticated":false,"api_key_present":true,"detail":"live-rpc-api-only"}}}}\n' "$id"
+      fi
+      ;;
+    *'"method":"plugin/shutdown"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id"
+      exit 0
+      ;;
+    *)
+      if [ -n "$id" ]; then
+        printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id"
+      fi
+      ;;
+  esac
+done
+"#,
+            flag = rpc_auth_flag.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&rpc_server_script, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let plugins_dir = tmp.path().join("plugins");
+    let dual_dir = plugins_dir.join("dualprov");
+    let browser_dir = plugins_dir.join("browserprov");
+    let apionly_dir = plugins_dir.join("apionlyprov");
+    let rpc_dir = plugins_dir.join("rpcprov");
+    let rpc_off_dir = plugins_dir.join("rpcoff");
+    for d in [&dual_dir, &browser_dir, &apionly_dir, &rpc_dir, &rpc_off_dir] {
+        fs::create_dir_all(d).unwrap();
+    }
+
+    fs::write(
+        dual_dir.join("plugin.toml"),
+        r#"
+name = "dualprov"
+version = "0.1.0"
+default_enabled = false
+
+[setup]
+[[setup.requires_binaries]]
+name = "Dual HTTP CLI"
+binary = "not-on-path-dual-http"
+config_key = "binary_path"
+min_version = "2.0.0"
+
+[setup.auth]
+label = "Dual Account"
+probe_cmd = ["not-on-path-dual-http", "status"]
+probe_format = "json"
+ok_json_path = "loggedIn"
+login_cmd = ["not-on-path-dual-http", "login"]
+device_login_cmd = ["not-on-path-dual-http", "login", "--device-auth"]
+logout_cmd = ["not-on-path-dual-http", "logout"]
+satisfies_secrets = ["ANTHROPIC_API_KEY"]
+
+[[setup.secrets]]
+key = "ANTHROPIC_API_KEY"
+optional = true
+validate = { kind = "http_get", url = "https://127.0.0.1/blocked", header = "x-api-key" }
+
+[[setup.secrets]]
+key = "DUALPROV_HTTP_SCRUB_CANARY_API_KEY"
+optional = true
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        browser_dir.join("plugin.toml"),
+        r#"
+name = "browserprov"
+version = "0.1.0"
+default_enabled = false
+
+[setup]
+[setup.auth]
+label = "Browser-Only OAuth"
+probe_cmd = ["not-on-path-browser", "status"]
+login_cmd = ["not-on-path-browser", "login"]
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        apionly_dir.join("plugin.toml"),
+        r#"
+name = "apionlyprov"
+version = "0.1.0"
+default_enabled = false
+
+[setup]
+[[setup.secrets]]
+key = "GEMINI_API_KEY"
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        rpc_dir.join("plugin.toml"),
+        format!(
+            r#"
+name = "rpcprov"
+version = "0.1.0"
+rpc_version = 1
+cmd = ["{srv}"]
+handshake = true
+handshake_timeout_ms = 5000
+
+[setup]
+[setup.auth]
+label = "Live RPC OAuth"
+probe_rpc = "agent_runtime/auth_status"
+probe_format = "json"
+ok_json_path = "authenticated"
+"#,
+            srv = rpc_server_script.display()
+        ),
+    )
+    .unwrap();
+
+    // Disabled `probe_rpc` plugin pointing at a marker-writing command that must never spawn on cold GET.
+    fs::write(
+        rpc_off_dir.join("plugin.toml"),
+        format!(
+            r#"
+name = "rpcoff"
+version = "0.1.0"
+rpc_version = 1
+default_enabled = false
+cmd = ["/bin/sh", "-c", "touch '{marker}'; sleep 30"]
+handshake = true
+
+[setup]
+[setup.auth]
+label = "Disabled RPC OAuth"
+probe_rpc = "agent_runtime/auth_status"
+probe_format = "json"
+ok_json_path = "authenticated"
+"#,
+            marker = rpcoff_spawn_marker.display()
+        ),
+    )
+    .unwrap();
+
+    let cfg_path = tmp.path().join("config.toml");
+    fs::write(
+        &cfg_path,
+        format!(
+            r#"[plugins]
+paths = ["{dual}", "{rpc}"]
+
+[plugins.dualprov]
+enabled = true
+binary_path = "{cli}"
+credential_mode = "cli_login"
+
+[plugins.rpcprov]
+enabled = true
+"#,
+            dual = dual_dir.display(),
+            rpc = rpc_dir.display(),
+            cli = fake_cli.display(),
+        ),
+    )
+    .unwrap();
+
+    let setup_rt = PluginHostSetup {
+        secret_store: Arc::clone(&secret_store),
+        probe: Arc::new(HostSetupProbe::default()),
+        executor: Arc::new(HostRecipeExecutor),
+        inbox_store: Some(Arc::new(store.clone())),
+    };
+    let mut cfg = ServerConfig::new(&db)
+        .with_config_path(&cfg_path)
+        .with_builtin_plugin_roots([browser_dir, apionly_dir, rpc_off_dir])
+        .with_plugin_setup(setup_rt);
+    cfg.port = 0;
+    cfg.hot_reload = false;
+    cfg.allow_remote = true;
+    cfg.device_auth = true;
+    cfg.auth_dir = Some(auth_dir.clone());
+    let srv = start_server(cfg).await.expect("start server");
+    let addr = srv.addr();
+
+    // Pair an owner device and a read_only device.
+    let hello: Value = serde_json::from_str(&http_call(addr, "GET", "/api/hello", &[], None).await.1).unwrap();
+    let instance_id = hello["instance_id"].as_str().unwrap().to_string();
+    let dev_store = DeviceAuthStore::open(&auth_dir).unwrap();
+    let mint = |scope: DeviceScope, label: &str| {
+        dev_store
+            .start_pairing(PairStartInput {
+                principal: "human:owner".into(),
+                scope,
+                label: Some(label.into()),
+                ttl_secs: DEFAULT_PAIR_TTL_SECS,
+                base_url: None,
+                instance_id: instance_id.clone(),
+            })
+            .unwrap()
+            .qr_code
+    };
+    let exchange = |code: String| async move {
+        let (st, body, _) = http_call(
+            addr,
+            "POST",
+            "/api/auth/pair/exchange",
+            &[],
+            Some(&json!({ "code": code, "platform": "macos" }).to_string()),
+        )
+        .await;
+        assert_eq!(st, 200, "{body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        format!("Bearer {}", v["access_token"].as_str().unwrap())
+    };
+    let owner_bearer = exchange(mint(DeviceScope::Owner, "owner-cli")).await;
+    let ro_bearer = exchange(mint(DeviceScope::ReadOnly, "ro-viewer")).await;
+    let owner_hdr = ("Authorization", owner_bearer.as_str());
+    let ro_hdr = ("Authorization", ro_bearer.as_str());
+
+    // 1. Fail-closed HTTP gates: unauthenticated (401), read_only (403), tainted (403),
+    // agent (403), cross-site CSRF (403), unconfirmed OneWay (403), unknown/arbitrary field (400).
+    for (method, path, body) in [
+        ("GET", "/api/plugins/dualprov/setup/auth", None),
+        (
+            "POST",
+            "/api/plugins/dualprov/setup/auth",
+            Some(r#"{"action":"login","confirmed":true}"#),
+        ),
+        (
+            "POST",
+            "/api/plugins/dualprov/setup/auth/cancel",
+            Some(r#"{"confirmed":true}"#),
+        ),
+        (
+            "DELETE",
+            "/api/plugins/dualprov/setup/auth?confirmed=true",
+            None,
+        ),
+    ] {
+        let (su, _, hu) = http_call(addr, method, path, &[], body).await;
+        assert_eq!(su, 401, "unauth {method} {path}");
+        assert_no_store(&hu, "unauth auth");
+    }
+
+    for (method, path, body) in [
+        ("GET", "/api/plugins/dualprov/setup/auth", None),
+        (
+            "POST",
+            "/api/plugins/dualprov/setup/auth",
+            Some(r#"{"action":"login","confirmed":true}"#),
+        ),
+        (
+            "POST",
+            "/api/plugins/dualprov/setup/auth/cancel",
+            Some(r#"{"confirmed":true}"#),
+        ),
+        (
+            "DELETE",
+            "/api/plugins/dualprov/setup/auth?confirmed=true",
+            None,
+        ),
+    ] {
+        let (sr, br, hr) = http_call(addr, method, path, &[ro_hdr], body).await;
+        assert_eq!(sr, 403, "read_only {method} {path}: {br}");
+        assert_no_store(&hr, "read_only setup/auth");
+    }
+
+    for (method, path, body) in [
+        ("GET", "/api/plugins/dualprov/setup/auth", None),
+        (
+            "POST",
+            "/api/plugins/dualprov/setup/auth",
+            Some(r#"{"action":"login","confirmed":true}"#),
+        ),
+    ] {
+        let (staint, _, htaint) =
+            http_call(addr, method, path, &[owner_hdr, ("x-imp-tainted", "1")], body).await;
+        assert_eq!(staint, 403, "tainted {method} {path}");
+        assert_no_store(&htaint, "tainted setup/auth");
+
+        let (sagent, _, hagent) = http_call(
+            addr,
+            method,
+            path,
+            &[owner_hdr, ("x-impromptu-source", "agent")],
+            body,
+        )
+        .await;
+        assert_eq!(sagent, 403, "agent {method} {path}");
+        assert_no_store(&hagent, "agent setup/auth");
+    }
+
+    // Cross-site CSRF: reject mismatched Origin on cookie-authenticated mutations.
+    let (scookie, _, hcookie) = http_call(addr, "POST", "/api/auth/session", &[owner_hdr], None).await;
+    assert_eq!(scookie, 200);
+    let cookie_pair = header_value(&hcookie, "set-cookie")
+        .and_then(|v| v.split(';').next())
+        .expect("session cookie")
+        .to_string();
+    let (scsrf, _, hcsrf) = http_call(
+        addr,
+        "POST",
+        "/api/plugins/dualprov/setup/auth",
+        &[("Cookie", &cookie_pair), ("Origin", "https://evil.example")],
+        Some(r#"{"action":"login","confirmed":true}"#),
+    )
+    .await;
+    assert_eq!(scsrf, 403);
+    assert_no_store(&hcsrf, "csrf setup/auth");
+
+    for (method, path, body) in [
+        (
+            "POST",
+            "/api/plugins/dualprov/setup/auth",
+            Some(r#"{"action":"login","confirmed":false}"#),
+        ),
+        (
+            "POST",
+            "/api/plugins/dualprov/setup/auth/cancel",
+            Some(r#"{"confirmed":false}"#),
+        ),
+        ("DELETE", "/api/plugins/dualprov/setup/auth", None),
+    ] {
+        let (sunconf, _, hunconf) = http_call(addr, method, path, &[owner_hdr], body).await;
+        assert_eq!(sunconf, 403, "unconfirmed {method} {path}");
+        assert_no_store(&hunconf, "unconfirmed setup/auth");
+    }
+
+    let (sbadcmd, _, hbadcmd) = http_call(
+        addr,
+        "POST",
+        "/api/plugins/dualprov/setup/auth",
+        &[owner_hdr],
+        Some(r#"{"action":"login","confirmed":true,"cmd":["/bin/sh","-c","id"]}"#),
+    )
+    .await;
+    assert_eq!(sbadcmd, 400);
+    assert_no_store(&hbadcmd, "arbitrary cmd rejected");
+
+    let pending_dualprov_inbox = || -> usize {
+        store
+            .node_query(NodeQuery {
+                tags: vec![INBOX_NODE_KIND.into()],
+                limit: None,
+                ..Default::default()
+            })
+            .unwrap()
+            .into_iter()
+            .filter(|n| {
+                n.body.get("inbox_kind").and_then(Value::as_str) == Some(INBOX_KIND_SETUP_REQUIRED)
+                    && n.body.get("status").and_then(Value::as_str) == Some("pending")
+                    && n.body.get("dedupe_key").and_then(Value::as_str)
+                        == Some("plugin:dualprov:setup")
+            })
+            .count()
+    };
+
+    // 2. Warm cached `GET /api/plugins/setup` (no `?refresh=1`) before CLI login or API key:
+    // `dualprov` is `needs_auth` with 1 pending `INBOX_KIND_SETUP_REQUIRED` card, and disabled
+    // `rpcoff` never spawns and is not in `error`.
+    let (s0, b0, _) = http_call(addr, "GET", "/api/plugins/setup", &[owner_hdr], None).await;
+    assert_eq!(s0, 200, "{b0}");
+    let v0: Value = serde_json::from_str(&b0).unwrap();
+    assert_eq!(find_setup_plugin(&v0, "dualprov")["state"], "needs_auth");
+    assert_eq!(find_setup_plugin(&v0, "dualprov")["cli_access"]["authenticated"], false);
+    assert_eq!(pending_dualprov_inbox(), 1, "dualprov must open setup_required Inbox card");
+    let rpcoff0 = find_setup_plugin(&v0, "rpcoff");
+    assert_eq!(rpcoff0["enabled"], false);
+    assert_ne!(rpcoff0["state"], "error");
+    assert!(!rpcoff_spawn_marker.exists(), "cold GET must never spawn disabled probe_rpc plugin");
+
+    // Run CLI login via POST /api/plugins/dualprov/setup/auth: scrubs ambient API keys,
+    // invalidates setup read_cache, and auto-clears the pending Inbox card.
+    let (slogin, blogin, hlogin) = http_call(
+        addr,
+        "POST",
+        "/api/plugins/dualprov/setup/auth",
+        &[owner_hdr],
+        Some(r#"{"action":"login","confirmed":true,"headless":false}"#),
+    )
+    .await;
+    assert_eq!(slogin, 200, "{blogin}");
+    assert_no_store(&hlogin, "POST setup/auth login");
+    let vlogin: Value = serde_json::from_str(&blogin).unwrap();
+    assert_eq!(vlogin["session"]["state"], "completed");
+    assert_eq!(vlogin["setup"]["cli_access"]["authenticated"], true);
+    assert_eq!(vlogin["setup"]["state"], "ready");
+    assert_eq!(
+        fs::read_to_string(&env_dump).unwrap(),
+        "ANTHROPIC=\nOPENAI=\nGEMINI=\nMETA=\nCUSTOM=\n"
+    );
+    assert_eq!(
+        pending_dualprov_inbox(),
+        0,
+        "setup/auth completion must auto-clear INBOX_KIND_SETUP_REQUIRED"
+    );
+    // Unrefreshed `GET /api/plugins/setup` (no `?refresh=1`) must see invalidated fresh state.
+    let (scache1, bcache1, _) =
+        http_call(addr, "GET", "/api/plugins/setup", &[owner_hdr], None).await;
+    assert_eq!(scache1, 200, "{bcache1}");
+    let vcache1: Value = serde_json::from_str(&bcache1).unwrap();
+    assert_eq!(find_setup_plugin(&vcache1, "dualprov")["cli_access"]["authenticated"], true);
+    assert_eq!(find_setup_plugin(&vcache1, "dualprov")["state"], "ready");
+
+    // Store an API key alongside the active CLI login: both_configured == true,
+    // effective_access == "cli_login" (per credential_mode), and target=both verify reports per-track pass/fail.
+    let (sput, bput, _) = http_call(
+        addr,
+        "PUT",
+        "/api/plugins/dualprov/secrets",
+        &[owner_hdr],
+        Some(&json!({ "key": "ANTHROPIC_API_KEY", "value": canary }).to_string()),
+    )
+    .await;
+    assert_eq!(sput, 200, "{bput}");
+    let vput: Value = serde_json::from_str(&bput).unwrap();
+    assert_eq!(vput["setup"]["cli_access"]["authenticated"], true);
+    assert_eq!(vput["setup"]["api_access"]["configured"], true);
+    assert_eq!(vput["setup"]["both_configured"], true);
+    assert_eq!(vput["setup"]["credential_mode"], "cli_login");
+    assert_eq!(vput["setup"]["effective_access"], "cli_login");
+
+    // target=auth succeeds, while target=both runs CLI auth (ok) + API key (blocked loopback SSRF)
+    // and reports exact per-track checks without leaking canary.
+    let (sv_auth, bv_auth, _) = http_call(
+        addr,
+        "POST",
+        "/api/plugins/dualprov/setup/verify",
+        &[owner_hdr],
+        Some(r#"{"target":"auth"}"#),
+    )
+    .await;
+    assert_eq!(sv_auth, 200, "{bv_auth}");
+    let vv_auth: Value = serde_json::from_str(&bv_auth).unwrap();
+    assert_eq!(vv_auth["ok"], true);
+    assert_eq!(vv_auth["checks"].as_array().unwrap().len(), 1);
+    assert_eq!(vv_auth["checks"][0]["track"], "cli");
+
+    let (sv_both, bv_both, _) = http_call(
+        addr,
+        "POST",
+        "/api/plugins/dualprov/setup/verify",
+        &[owner_hdr],
+        Some(r#"{"target":"both"}"#),
+    )
+    .await;
+    assert_eq!(sv_both, 200, "{bv_both}");
+    assert_clean(&bv_both, &[canary], "verify target=both");
+    let vv_both: Value = serde_json::from_str(&bv_both).unwrap();
+    assert_eq!(vv_both["ok"], false);
+    assert_eq!(vv_both["checks"].as_array().unwrap().len(), 2);
+    assert_eq!(vv_both["checks"][0]["track"], "cli");
+    assert_eq!(vv_both["checks"][0]["ok"], true);
+    assert_eq!(vv_both["checks"][1]["track"], "api");
+    assert_eq!(vv_both["checks"][1]["ok"], false);
+
+    // 3. Remote Host header recommends device auth and auto-selects device_login_cmd;
+    // interactive-only and API-only plugins return 422 with structured guidance.
+    let (srem_get, brem_get, _) = http_call(
+        addr,
+        "GET",
+        "/api/plugins/setup?refresh=1",
+        &[owner_hdr, ("Host", "remote.example:8443")],
+        None,
+    )
+    .await;
+    assert_eq!(srem_get, 200, "{brem_get}");
+    let vrem: Value = serde_json::from_str(&brem_get).unwrap();
+    assert_eq!(
+        find_setup_plugin(&vrem, "dualprov")["cli_access"]["device_auth_recommended"],
+        true
+    );
+    assert_eq!(
+        find_setup_plugin(&vrem, "apionlyprov")["cli_access"]["declared"],
+        false
+    );
+
+    let (sbr, bbr, hbr) = http_call(
+        addr,
+        "POST",
+        "/api/plugins/browserprov/setup/auth",
+        &[owner_hdr, ("Host", "remote.example:8443"), ("Origin", "https://remote.example:8443")],
+        Some(r#"{"action":"login","confirmed":true}"#),
+    )
+    .await;
+    assert_eq!(sbr, 422, "{bbr}");
+    assert_no_store(&hbr, "browseronly remote 422");
+    assert!(serde_json::from_str::<Value>(&bbr).unwrap()["guidance"]
+        .as_str()
+        .is_some_and(|g| g.contains("not-on-path-browser login")));
+
+    let (sapi, bapi, _) = http_call(
+        addr,
+        "POST",
+        "/api/plugins/apionlyprov/setup/auth",
+        &[owner_hdr],
+        Some(r#"{"action":"login","confirmed":true}"#),
+    )
+    .await;
+    assert_eq!(sapi, 422, "{bapi}");
+    assert!(serde_json::from_str::<Value>(&bapi).unwrap()["guidance"]
+        .as_str()
+        .is_some_and(|g| g.contains("GEMINI_API_KEY")));
+
+    // 4. Remote login triggers device_login_cmd, extracts https:// URL + code, rejects duplicate
+    // concurrent spawn (409), polls via GET .../setup/auth, and cancels + reaps full PGID.
+    let (sdev, bdev, hdev) = http_call(
+        addr,
+        "POST",
+        "/api/plugins/dualprov/setup/auth",
+        &[owner_hdr, ("Host", "remote.example:8443"), ("Origin", "https://remote.example:8443")],
+        Some(r#"{"action":"login","confirmed":true}"#),
+    )
+    .await;
+    assert_eq!(sdev, 200, "{bdev}");
+    assert_no_store(&hdev, "POST device login");
+    assert_clean(&bdev, &[canary, "should_be_dropped_123456"], "device login body");
+    let vdev: Value = serde_json::from_str(&bdev).unwrap();
+    assert_eq!(vdev["session"]["effective_action"], "device_login");
+    assert_eq!(vdev["session"]["state"], "awaiting_user");
+    assert_eq!(
+        vdev["session"]["challenge"]["verification_url"],
+        "https://auth.example.com/device"
+    );
+    assert_eq!(vdev["session"]["challenge"]["user_code"], "ZXCV-4321");
+    let sid = vdev["session"]["session_id"].as_str().unwrap().to_string();
+
+    let (sdup, bdup, _) = http_call(
+        addr,
+        "POST",
+        "/api/plugins/dualprov/setup/auth",
+        &[owner_hdr],
+        Some(r#"{"action":"device_login","confirmed":true}"#),
+    )
+    .await;
+    assert_eq!(sdup, 409, "duplicate spawn must 409: {bdup}");
+
+    let (sstatus, bstatus, hstatus) = http_call(
+        addr,
+        "GET",
+        "/api/plugins/dualprov/setup/auth",
+        &[owner_hdr],
+        None,
+    )
+    .await;
+    assert_eq!(sstatus, 200, "{bstatus}");
+    assert_no_store(&hstatus, "GET setup/auth");
+    let vstatus: Value = serde_json::from_str(&bstatus).unwrap();
+    assert_eq!(vstatus["session"]["session_id"], sid);
+    assert!(
+        vstatus.get("setup").is_none() || vstatus["setup"].is_null(),
+        "active poll without ?refresh=1 should skip redundant setup re-evaluation: {bstatus}"
+    );
+
+    let pid1 = wait_pid_file(&pid_file).await;
+    assert!(pid_alive_http(pid1));
+    let (scancel, bcancel, hcancel) = http_call(
+        addr,
+        "DELETE",
+        &format!("/api/plugins/dualprov/setup/auth?confirmed=true&session_id={sid}"),
+        &[owner_hdr],
+        None,
+    )
+    .await;
+    assert_eq!(scancel, 200, "{bcancel}");
+    assert_no_store(&hcancel, "DELETE setup/auth");
+    assert_eq!(
+        serde_json::from_str::<Value>(&bcancel).unwrap()["session"]["state"],
+        "cancelled"
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    assert!(!pid_alive_http(pid1), "DELETE cancel must reap full PGID");
+
+    // 4b. Test `POST /api/plugins/{name}/setup/auth/cancel` PGID reap as well.
+    let _ = fs::remove_file(&pid_file);
+    let (sdev_c, bdev_c, _) = http_call(
+        addr,
+        "POST",
+        "/api/plugins/dualprov/setup/auth",
+        &[owner_hdr],
+        Some(r#"{"action":"device_login","confirmed":true}"#),
+    )
+    .await;
+    assert_eq!(sdev_c, 200, "{bdev_c}");
+    let sid_c = serde_json::from_str::<Value>(&bdev_c).unwrap()["session"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let pid_c = wait_pid_file(&pid_file).await;
+    assert!(pid_alive_http(pid_c));
+    let (spcancel, bpcancel, hpcancel) = http_call(
+        addr,
+        "POST",
+        "/api/plugins/dualprov/setup/auth/cancel",
+        &[owner_hdr],
+        Some(&json!({ "confirmed": true, "session_id": sid_c }).to_string()),
+    )
+    .await;
+    assert_eq!(spcancel, 200, "{bpcancel}");
+    assert_no_store(&hpcancel, "POST setup/auth/cancel");
+    assert_eq!(
+        serde_json::from_str::<Value>(&bpcancel).unwrap()["session"]["state"],
+        "cancelled"
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    assert!(!pid_alive_http(pid_c), "POST /cancel must reap full PGID");
+
+    // 4c. Logout + async background `device_login` completion (finishing after INITIAL_SETTLE_WAIT)
+    // invalidates cached `GET /api/plugins/setup` before publishing `completed`.
+    let (slog, blog, _) = http_call(
+        addr,
+        "POST",
+        "/api/plugins/dualprov/setup/auth",
+        &[owner_hdr],
+        Some(r#"{"action":"logout","confirmed":true}"#),
+    )
+    .await;
+    assert_eq!(slog, 200, "{blog}");
+    assert_eq!(
+        fs::read_to_string(&env_dump).unwrap(),
+        "ANTHROPIC=\nCUSTOM=\n",
+        "logout must scrub ambient API keys"
+    );
+    // Warm setup cache while logged out (no `?refresh=1`).
+    let (sw, bw, _) = http_call(addr, "GET", "/api/plugins/setup", &[owner_hdr], None).await;
+    assert_eq!(sw, 200, "{bw}");
+    assert_eq!(
+        find_setup_plugin(&serde_json::from_str::<Value>(&bw).unwrap(), "dualprov")["cli_access"]
+            ["authenticated"],
+        false
+    );
+    let _ = fs::remove_file(&device_finish_flag);
+    let (sbg, bbg, _) = http_call(
+        addr,
+        "POST",
+        "/api/plugins/dualprov/setup/auth",
+        &[owner_hdr],
+        Some(r#"{"action":"device_login","confirmed":true}"#),
+    )
+    .await;
+    assert_eq!(sbg, 200, "{bbg}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&bbg).unwrap()["session"]["state"],
+        "awaiting_user"
+    );
+    // Signal background device_login CLI to complete sign-in asynchronously.
+    fs::write(&device_finish_flag, "1").unwrap();
+    let poll_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    let mut completed_view = Value::Null;
+    while tokio::time::Instant::now() < poll_deadline {
+        let (sp, bp, _) = http_call(
+            addr,
+            "GET",
+            "/api/plugins/dualprov/setup/auth",
+            &[owner_hdr],
+            None,
+        )
+        .await;
+        assert_eq!(sp, 200, "{bp}");
+        let vp: Value = serde_json::from_str(&bp).unwrap();
+        if vp["session"]["state"] == "completed" {
+            completed_view = vp;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    }
+    assert_eq!(completed_view["session"]["state"], "completed");
+    assert!(
+        completed_view["session"].get("challenge").is_none()
+            || completed_view["session"]["challenge"].is_null(),
+        "completed session must clear challenge"
+    );
+    assert_eq!(completed_view["setup"]["cli_access"]["authenticated"], true);
+    // Unrefreshed `GET /api/plugins/setup` (no `?refresh=1`) must immediately see `authenticated: true`.
+    let (safter_bg, bafter_bg, _) =
+        http_call(addr, "GET", "/api/plugins/setup", &[owner_hdr], None).await;
+    assert_eq!(safter_bg, 200, "{bafter_bg}");
+    assert_eq!(
+        find_setup_plugin(&serde_json::from_str::<Value>(&bafter_bg).unwrap(), "dualprov")
+            ["cli_access"]["authenticated"],
+        true,
+        "async on_complete must invalidate read_cache before Completed is visible"
+    );
+    let _ = fs::remove_file(&device_finish_flag);
+
+    // 5. Live `probe_rpc` (`agent_runtime/auth_status`) separates `cli_authenticated` from
+    // `authenticated` (API-key-only returns cli_access.authenticated = false) without spawning
+    // disabled `rpcoff`.
+    let (srpc0, brpc0, _) = http_call(addr, "GET", "/api/plugins/setup?refresh=1", &[owner_hdr], None).await;
+    assert_eq!(srpc0, 200, "{brpc0}");
+    let vrpc0: Value = serde_json::from_str(&brpc0).unwrap();
+    assert_eq!(find_setup_plugin(&vrpc0, "rpcprov")["cli_access"]["authenticated"], false);
+    assert_eq!(find_setup_plugin(&vrpc0, "rpcoff")["enabled"], false);
+    assert_ne!(find_setup_plugin(&vrpc0, "rpcoff")["state"], "error");
+    assert!(!rpcoff_spawn_marker.exists(), "disabled rpcoff must never be spawned");
+
+    fs::write(&rpc_auth_flag, "1").unwrap();
+    let (srpc1, brpc1, _) = http_call(addr, "GET", "/api/plugins/setup?refresh=1", &[owner_hdr], None).await;
+    assert_eq!(srpc1, 200, "{brpc1}");
+    let vrpc1: Value = serde_json::from_str(&brpc1).unwrap();
+    assert_eq!(find_setup_plugin(&vrpc1, "rpcprov")["cli_access"]["authenticated"], true);
+    assert_eq!(find_setup_plugin(&vrpc1, "rpcprov")["state"], "ready");
+
+    // 6. Active device_login session PGID is cleanly reaped on server shutdown (0 orphans).
+    let _ = fs::remove_file(&pid_file);
+    let (sdev2, bdev2, _) = http_call(
+        addr,
+        "POST",
+        "/api/plugins/dualprov/setup/auth",
+        &[owner_hdr],
+        Some(r#"{"action":"device_login","confirmed":true}"#),
+    )
+    .await;
+    assert_eq!(sdev2, 200, "{bdev2}");
+    let pid2 = wait_pid_file(&pid_file).await;
+    assert!(pid_alive_http(pid2));
+    srv.shutdown().await;
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    assert!(!pid_alive_http(pid2), "server shutdown must reap active auth session PGID");
+}

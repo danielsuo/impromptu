@@ -1,4 +1,4 @@
-// Cohort-S Component #8: <imp-textarea> — IME-safe, 0px-jump auto-growing Light-DOM textarea (ui/SPEC.md §§2.5, 7.1, 7.3 #8).
+// Cohort-S Component #8: <imp-textarea> — IME-safe, 0px-jump auto-growing Light-DOM textarea (ui/SPEC.md).
 import type { DrivableSpec, JsonObject } from '../core/drivable';
 import { announce } from '../core/focus';
 import { ImpElement, type PropSpec, controlLabel, defineComponent } from './element';

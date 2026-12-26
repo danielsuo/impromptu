@@ -410,7 +410,7 @@ fn classify_store_queued_bucket(
             | BlockerCategory::Parked
             | BlockerCategory::Other => return QueuedBucket::AttentionBlocked,
             // Typed `depends_on` waits are healthy `dag_waiting`; prose-only task blockers
-            // lacking an active typed `depends_on` edge are stranded (`specs/flywheel.md` §2.2).
+            // lacking an active typed `depends_on` edge are stranded (`specs/flywheel.md`).
             BlockerCategory::Dependency if !has_active_typed_dep => {
                 return QueuedBucket::AttentionBlocked;
             }

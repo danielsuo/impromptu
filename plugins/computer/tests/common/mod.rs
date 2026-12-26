@@ -138,6 +138,7 @@ impl DisplayBackend for FakeDisplayBackend {
             accessibility: true,
             navigation: true,
             tabs: true,
+            windows: false,
             attached: self.attached,
             managed_process: !self.attached,
         }

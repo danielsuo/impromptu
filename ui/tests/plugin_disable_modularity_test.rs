@@ -1691,7 +1691,7 @@ async fn mvp_plugins_publishes_first_party_pages_and_omits_disabled_or_absent_pl
         .await;
     assert_eq!(collect_page_map(&fetch_mvp_plugins_and_assert_inline_parity(ui_disk.addr).await)["flywheel"], vec!["flywheel"]);
 
-    // Group-config `[flywheel] enabled = false` also disables `flywheel` per specs/workbench.md §7.3.1.
+    // Group-config `[flywheel] enabled = false` also disables `flywheel` per specs/workbench.md.
     std::fs::write(&cfg_path, "[flywheel]\nenabled = false\n").expect("write [flywheel] disable");
     let after_fw_section_off = fetch_mvp_plugins_and_assert_inline_parity(ui_disk.addr).await;
     assert!(!collect_page_map(&after_fw_section_off).contains_key("flywheel"));

@@ -881,7 +881,9 @@ pub fn diagnose_friction(input: &FrictionDiagnosisInput) -> Result<FrictionDiagn
     let db = match input.store_path.as_deref().and_then(non_empty) {
         Some(sp) => {
             let p = Path::new(sp);
-            let db_path = if p.file_name().is_some_and(|n| n == "traces.db") {
+            let db_path = if !impromptu_store::is_remote_store_target(sp)
+                && p.file_name().is_some_and(|n| n == "traces.db")
+            {
                 p.to_path_buf()
             } else {
                 traces_db_path_for_store(p)

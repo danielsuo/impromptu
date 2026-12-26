@@ -1,4 +1,4 @@
-// Cohort-S Component #84: <imp-row> — dense list/popover/settings row w/ 0-reparent leading/trailing slots & press.ts (ui/SPEC.md §7.3 #84).
+// Cohort-S Component #84: <imp-row> — dense list/popover/settings row w/ 0-reparent leading/trailing slots & press.ts (ui/SPEC.md).
 import { type DrivableHandle, type JsonObject, attachDrivable } from '../core/drivable';
 import { type InputModality, type PressEvent, attachPress } from '../core/press';
 import { ImpElement, type PropSpec, defineComponent } from './element';

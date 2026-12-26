@@ -1,4 +1,4 @@
-// M4-S (task-6129) Node unit & structural verification for the 5 paired WORKBENCH.md §1.5 Cohort-S leaf components:
+// M4-S (task-6129) Node unit & structural verification for the 5 paired specs/workbench.md Cohort-S leaf components:
 // <imp-textarea> (#8), <imp-kpi> (#50), <imp-list> (#83), <imp-row> (#84), <imp-nav-stack> (#98) + 5 fixtures.
 
 import assert from 'node:assert/strict';

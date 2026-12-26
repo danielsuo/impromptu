@@ -7,9 +7,10 @@
 use agent_test_common as common;
 use clap::Parser;
 use impromptu::cli::setup::{
-    render_launchd_plist, render_systemd_unit, setup_init, setup_service, setup_tailscale,
-    InitOpts, ServiceOpts, ServicePlatform, SetupCommand, SetupEnv, TailscaleOpts, LAUNCHD_LABEL,
-    SYSTEMD_UNIT_NAME,
+    render_launchd_plist, render_systemd_unit, setup_init, setup_service, setup_service_status,
+    setup_service_uninstall, setup_tailscale, setup_tailscale_async, setup_tailscale_off,
+    setup_tailscale_status, InitOpts, ServiceOpts, ServicePlatform, SetupCommand, SetupEnv,
+    TailscaleOpts, DEFAULT_HTTPS_PORT, LAUNCHD_LABEL, SYSTEMD_UNIT_NAME,
 };
 use impromptu::{AgentCli, EngineCommand};
 use serde_json::Value;
@@ -18,6 +19,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 use tempfile::TempDir;
 
 fn write_exec(path: &Path, body: &str) -> PathBuf {
@@ -43,12 +45,24 @@ fn test_env(tmp: &TempDir, platform: ServicePlatform, bin_dir: &Path) -> SetupEn
         path: Some(OsString::from(bin_dir.as_os_str())),
         cwd: tmp.path().to_path_buf(),
         euid: 501,
+        user: Some("alice".into()),
         has_env_ui_token: false,
+        macos_tailscale_app: tmp.path().join("Applications/Tailscale.app"),
+        https_probe_url_override: None,
+        https_probe_timeout: Duration::from_millis(250),
+        https_probe_retry_delay: Duration::from_millis(25),
     }
 }
 
 fn fake_imp(tmp: &TempDir) -> PathBuf {
     write_exec(&tmp.path().join("opt/bin/imp"), "#!/bin/sh\necho 'imp 0.5.0'\n")
+}
+
+/// Reserves and releases an unused ephemeral loopback port so hermetic tests never collide
+/// with a real `imp ui`/`gimp` (or any other service) bound on `127.0.0.1:7700`.
+fn unused_loopback_port() -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+    listener.local_addr().expect("ephemeral local_addr").port()
 }
 
 #[test]
@@ -70,20 +84,99 @@ fn cli_setup_parses_subcommands_and_rejects_port_zero() {
             command: SetupCommand::Service {
                 port: None,
                 imp_bin: None,
+                status: false,
+                uninstall: false,
                 dry_run: false,
                 json: true,
             },
         })
     );
 
-    let ts = AgentCli::try_parse_from(["imp", "setup", "tailscale", "--port", "9000", "--dry-run"])
-        .expect("parse setup tailscale");
+    let svc_status = AgentCli::try_parse_from(["imp", "setup", "service", "--status", "--json"])
+        .expect("parse setup service --status");
+    assert_eq!(
+        svc_status.command,
+        Some(EngineCommand::Setup {
+            command: SetupCommand::Service {
+                port: None,
+                imp_bin: None,
+                status: true,
+                uninstall: false,
+                dry_run: false,
+                json: true,
+            },
+        })
+    );
+
+    let svc_uninst =
+        AgentCli::try_parse_from(["imp", "setup", "service", "--uninstall", "--dry-run"])
+            .expect("parse setup service --uninstall");
+    assert_eq!(
+        svc_uninst.command,
+        Some(EngineCommand::Setup {
+            command: SetupCommand::Service {
+                port: None,
+                imp_bin: None,
+                status: false,
+                uninstall: true,
+                dry_run: true,
+                json: false,
+            },
+        })
+    );
+    assert!(
+        AgentCli::try_parse_from(["imp", "setup", "service", "--status", "--uninstall"]).is_err()
+    );
+
+    let ts = AgentCli::try_parse_from([
+        "imp",
+        "setup",
+        "tailscale",
+        "--port",
+        "9000",
+        "--https-port",
+        "8443",
+        "--pair",
+        "--force",
+        "--dry-run",
+    ])
+    .expect("parse setup tailscale");
     assert_eq!(
         ts.command,
         Some(EngineCommand::Setup {
-            command: SetupCommand::Tailscale { port: Some(9000), dry_run: true, json: false },
+            command: SetupCommand::Tailscale {
+                port: Some(9000),
+                https_port: 8443,
+                pair: true,
+                force: true,
+                status: false,
+                off: false,
+                dry_run: true,
+                json: false,
+            },
         })
     );
+
+    let ts_default = AgentCli::try_parse_from(["imp", "setup", "tailscale"]).expect("ts default");
+    assert_eq!(
+        ts_default.command,
+        Some(EngineCommand::Setup {
+            command: SetupCommand::Tailscale {
+                port: None,
+                https_port: DEFAULT_HTTPS_PORT,
+                pair: false,
+                force: false,
+                status: false,
+                off: false,
+                dry_run: false,
+                json: false,
+            },
+        })
+    );
+
+    assert!(AgentCli::try_parse_from(["imp", "setup", "tailscale", "--status", "--off"]).is_err());
+    assert!(AgentCli::try_parse_from(["imp", "setup", "tailscale", "--off", "--pair"]).is_err());
+    assert!(AgentCli::try_parse_from(["imp", "setup", "tailscale", "--https-port", "0"]).is_err());
 
     for bad in ["0", "65536", "-1", "abc"] {
         assert!(
@@ -386,12 +479,14 @@ fn service_renderers_escape_special_paths_and_missing_manager_is_actionable() {
 fn setup_tailscale_handles_missing_logged_out_active_and_dry_run() {
     let tmp = TempDir::new().expect("tempdir");
     let bin = tmp.path().join("bin");
+    let free_port = unused_loopback_port();
+    let cfg_port = unused_loopback_port();
 
     // 1. Missing tailscale binary: actionable Linux & macOS guidance, dry-run still succeeds.
     let linux_env = test_env(&tmp, ServicePlatform::Linux, &bin);
     let err_linux = setup_tailscale(
         &linux_env,
-        &TailscaleOpts { port: Some(7700), dry_run: false, ..Default::default() },
+        &TailscaleOpts { port: Some(free_port), dry_run: false, ..Default::default() },
     )
     .expect_err("missing tailscale on linux");
     assert!(err_linux.contains("https://tailscale.com/download/linux"), "got: {err_linux}");
@@ -400,7 +495,7 @@ fn setup_tailscale_handles_missing_logged_out_active_and_dry_run() {
     let mac_env = test_env(&tmp, ServicePlatform::MacOs, &bin);
     let err_mac = setup_tailscale(
         &mac_env,
-        &TailscaleOpts { port: Some(7700), dry_run: false, ..Default::default() },
+        &TailscaleOpts { port: Some(free_port), dry_run: false, ..Default::default() },
     )
     .expect_err("missing tailscale on macos");
     assert!(err_mac.contains("https://tailscale.com/download/mac"), "got: {err_mac}");
@@ -436,6 +531,10 @@ fn setup_tailscale_handles_missing_logged_out_active_and_dry_run() {
                /bin/cat '{state}'\n\
                exit 0\n\
              fi\n\
+             if [ \"$1\" = \"serve\" ] && [ \"$2\" = \"status\" ]; then\n\
+               printf '{{}}\\n'\n\
+               exit 0\n\
+             fi\n\
              if [ \"$1\" = \"serve\" ]; then\n\
                # Hardening must already be persisted to config.toml BEFORE serve opens HTTPS.\n\
                /bin/grep -q 'auth_token = ' '{cfg}' || exit 91\n\
@@ -451,21 +550,30 @@ fn setup_tailscale_handles_missing_logged_out_active_and_dry_run() {
     );
 
     fs::write(&state_file, r#"{"BackendState":"NeedsLogin"}"#).unwrap();
-    let err_login = setup_tailscale(&linux_env, &TailscaleOpts::default())
-        .expect_err("NeedsLogin must fail");
+    let err_login = setup_tailscale(
+        &linux_env,
+        &TailscaleOpts { port: Some(free_port), ..Default::default() },
+    )
+    .expect_err("NeedsLogin must fail");
     assert!(err_login.contains("NeedsLogin") && err_login.contains("sudo tailscale up"), "got: {err_login}");
     assert!(!serve_log.exists(), "must not invoke tailscale serve when logged out");
     assert!(!cfg_path.exists(), "logged-out failure must not create config.toml");
 
     fs::write(&state_file, r#"{"BackendState":"Stopped"}"#).unwrap();
-    let err_stopped =
-        setup_tailscale(&mac_env, &TailscaleOpts::default()).expect_err("Stopped must fail");
+    let err_stopped = setup_tailscale(
+        &mac_env,
+        &TailscaleOpts { port: Some(free_port), ..Default::default() },
+    )
+    .expect_err("Stopped must fail");
     assert!(err_stopped.contains("stopped") && err_stopped.contains("tailscale up"), "got: {err_stopped}");
     assert!(!serve_log.exists());
 
     fs::write(&state_file, r#"{"BackendState":"NeedsMachineAuth"}"#).unwrap();
-    let err_auth = setup_tailscale(&linux_env, &TailscaleOpts::default())
-        .expect_err("NeedsMachineAuth must fail");
+    let err_auth = setup_tailscale(
+        &linux_env,
+        &TailscaleOpts { port: Some(free_port), ..Default::default() },
+    )
+    .expect_err("NeedsMachineAuth must fail");
     assert!(err_auth.contains("admin/machines"), "got: {err_auth}");
     assert!(!serve_log.exists());
 
@@ -483,8 +591,8 @@ fn setup_tailscale_handles_missing_logged_out_active_and_dry_run() {
     )
     .unwrap();
     fs::create_dir_all(cfg_path.parent().unwrap()).unwrap();
-    let orig_cfg = "# user comment\n[ui]\nport = 7910\n";
-    fs::write(&cfg_path, orig_cfg).unwrap();
+    let orig_cfg = format!("# user comment\n[ui]\nport = {cfg_port}\n");
+    fs::write(&cfg_path, &orig_cfg).unwrap();
     fs::set_permissions(&cfg_path, fs::Permissions::from_mode(0o644)).unwrap();
 
     let dry_active = setup_tailscale(
@@ -493,7 +601,7 @@ fn setup_tailscale_handles_missing_logged_out_active_and_dry_run() {
     )
     .expect("dry-run active");
     assert_eq!(dry_active.https_url, "https://workstation.tail99aa.ts.net");
-    assert_eq!(dry_active.target_url, "http://127.0.0.1:7910");
+    assert_eq!(dry_active.target_url, format!("http://127.0.0.1:{cfg_port}"));
     assert!(dry_active.config_updated);
     assert!(dry_active.auth_token_generated);
     assert_eq!(
@@ -519,7 +627,7 @@ fn setup_tailscale_handles_missing_logged_out_active_and_dry_run() {
     assert!(hardened_raw.contains("# user comment"), "must preserve comments: {hardened_raw}");
     let doc: toml::Value = toml::from_str(&hardened_raw).expect("valid hardened toml");
     let ui = doc.get("ui").and_then(toml::Value::as_table).expect("[ui] table");
-    assert_eq!(ui.get("port").and_then(toml::Value::as_integer), Some(7910));
+    assert_eq!(ui.get("port").and_then(toml::Value::as_integer), Some(i64::from(cfg_port)));
     assert_eq!(
         ui.get("public_url").and_then(toml::Value::as_str),
         Some("https://workstation.tail99aa.ts.net")
@@ -547,12 +655,10 @@ fn setup_tailscale_handles_missing_logged_out_active_and_dry_run() {
     assert!(live2.updated_keys.is_empty());
     assert_eq!(live2.https_url, live1.https_url);
     assert_eq!(fs::read_to_string(&cfg_path).unwrap(), hardened_raw);
+    let expected_call = format!("serve --bg --https=443 http://127.0.0.1:{cfg_port}");
     assert_eq!(
         fs::read_to_string(&serve_log).unwrap().lines().collect::<Vec<_>>(),
-        vec![
-            "serve --bg --https=443 http://127.0.0.1:7910",
-            "serve --bg --https=443 http://127.0.0.1:7910",
-        ]
+        vec![expected_call.as_str(), expected_call.as_str()]
     );
 }
 
@@ -560,6 +666,7 @@ fn setup_tailscale_handles_missing_logged_out_active_and_dry_run() {
 fn setup_tailscale_preserves_custom_ui_auth_env_token_and_allow_unauthenticated() {
     let tmp = TempDir::new().expect("tempdir");
     let bin = tmp.path().join("bin");
+    let free_port = unused_loopback_port();
     write_exec(
         &bin.join("tailscale"),
         "#!/bin/sh\n\
@@ -571,31 +678,56 @@ fn setup_tailscale_preserves_custom_ui_auth_env_token_and_allow_unauthenticated(
          exit 2\n",
     );
 
-    // Case A: Explicit user settings (custom token, custom proxy CIDR, custom public_url,
-    // explicit device_auth = false, and other sections/comments) are untouched.
+    // Case A: Explicit user settings (custom token, custom proxy CIDR, explicit device_auth = false,
+    // and other sections/comments) are preserved, while missing loopback proxy CIDR and MagicDNS
+    // public_url rename are converged cleanly, and a follow-up run is a zero-diff no-op.
     let env_a = test_env(&tmp, ServicePlatform::Linux, &bin);
     let cfg_a = tmp.path().join("custom.toml");
-    let custom_raw = "# keep top comment\n\
+    let custom_raw = format!(
+        "# keep top comment\n\
         [models]\n\
         default = \"custom-model\"\n\n\
         [ui]\n\
         bind = \"127.0.0.1\"\n\
-        port = 7700\n\
+        port = {free_port}\n\
         auth_token = \"user-managed-secret\"\n\
         device_auth = false\n\
-        public_url = \"https://custom.tail42.ts.net\"\n\
-        trusted_proxies = [\"127.0.0.1/32\"]\n";
+        public_url = \"https://old-box.tail42.ts.net\"\n\
+        trusted_proxies = [\"10.0.0.0/8\", \"127.0.0.1/32\"]\n"
+    );
     fs::write(&cfg_a, custom_raw).unwrap();
     let rep_a = setup_tailscale(
         &env_a,
         &TailscaleOpts { config: Some(cfg_a.clone()), ..Default::default() },
     )
     .expect("custom ui config");
-    assert!(!rep_a.config_updated);
+    assert!(rep_a.config_updated);
     assert!(!rep_a.auth_token_generated);
-    assert!(rep_a.updated_keys.is_empty());
-    assert_eq!(fs::read_to_string(&cfg_a).unwrap(), custom_raw);
+    assert_eq!(rep_a.updated_keys, vec!["ui.trusted_proxies", "ui.public_url"]);
+    let converged_raw = fs::read_to_string(&cfg_a).unwrap();
+    assert!(converged_raw.contains("# keep top comment"));
+    assert!(converged_raw.contains("default = \"custom-model\""));
+    let doc_a: toml::Value = toml::from_str(&converged_raw).unwrap();
+    assert_eq!(doc_a["ui"]["auth_token"].as_str(), Some("user-managed-secret"));
+    assert_eq!(doc_a["ui"]["device_auth"].as_bool(), Some(false));
+    assert_eq!(doc_a["ui"]["public_url"].as_str(), Some("https://box.tail42.ts.net"));
+    let proxies_a: Vec<&str> = doc_a["ui"]["trusted_proxies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(toml::Value::as_str)
+        .collect();
+    assert_eq!(proxies_a, vec!["10.0.0.0/8", "127.0.0.1/32", "::1/128"]);
     assert_eq!(fs::metadata(&cfg_a).unwrap().permissions().mode() & 0o777, 0o600);
+
+    let rep_a2 = setup_tailscale(
+        &env_a,
+        &TailscaleOpts { config: Some(cfg_a.clone()), ..Default::default() },
+    )
+    .expect("converged custom ui config re-run");
+    assert!(!rep_a2.config_updated);
+    assert!(rep_a2.updated_keys.is_empty());
+    assert_eq!(fs::read_to_string(&cfg_a).unwrap(), converged_raw);
 
     // Case B: IMP_UI_TOKEN / IMP_UI_AUTH_TOKEN set in env -> populate trusted_proxies,
     // public_url, and device_auth, but do NOT write a duplicate auth_token to disk.
@@ -604,7 +736,7 @@ fn setup_tailscale_preserves_custom_ui_auth_env_token_and_allow_unauthenticated(
     let cfg_b = tmp.path().join("env_token.toml");
     let rep_b = setup_tailscale(
         &env_b,
-        &TailscaleOpts { config: Some(cfg_b.clone()), ..Default::default() },
+        &TailscaleOpts { config: Some(cfg_b.clone()), port: Some(free_port), ..Default::default() },
     )
     .expect("env token tailscale");
     assert!(rep_b.config_updated);
@@ -623,7 +755,7 @@ fn setup_tailscale_preserves_custom_ui_auth_env_token_and_allow_unauthenticated(
     // leave auth_token and device_auth unset (no invalid config mix), and emit warning.
     let env_c = test_env(&tmp, ServicePlatform::Linux, &bin);
     let cfg_c = tmp.path().join("allow_unauth.toml");
-    fs::write(&cfg_c, "[ui]\nallow_unauthenticated = true\n").unwrap();
+    fs::write(&cfg_c, format!("[ui]\nport = {free_port}\nallow_unauthenticated = true\n")).unwrap();
     let rep_c = setup_tailscale(
         &env_c,
         &TailscaleOpts { config: Some(cfg_c.clone()), ..Default::default() },
@@ -647,6 +779,7 @@ fn setup_tailscale_preserves_custom_ui_auth_env_token_and_allow_unauthenticated(
 fn setup_macos_config_path_matches_core_default_and_respects_xdg_override() {
     let tmp = TempDir::new().expect("tempdir");
     let bin = tmp.path().join("bin");
+    let mac_port = unused_loopback_port();
     write_exec(
         &bin.join("tailscale"),
         "#!/bin/sh\n\
@@ -663,17 +796,17 @@ fn setup_macos_config_path_matches_core_default_and_respects_xdg_override() {
     // Without XDG_CONFIG_HOME, macOS uses ~/Library/Application Support/impromptu/config.toml.
     let init_rep = setup_init(
         &env,
-        &InitOpts { port: Some(7844), ..Default::default() },
+        &InitOpts { port: Some(mac_port), ..Default::default() },
     )
     .expect("macos init");
     assert_eq!(init_rep.config_path, app_support_cfg);
     assert!(app_support_cfg.is_file());
     assert!(!home.join(".config/impromptu/config.toml").exists());
 
-    // `setup_tailscale` reads port 7844 from and hardens that exact same path.
+    // `setup_tailscale` reads `mac_port` from and hardens that exact same path.
     let ts_rep = setup_tailscale(&env, &TailscaleOpts::default()).expect("macos tailscale");
     assert_eq!(ts_rep.config_path, app_support_cfg);
-    assert_eq!(ts_rep.target_url, "http://127.0.0.1:7844");
+    assert_eq!(ts_rep.target_url, format!("http://127.0.0.1:{mac_port}"));
     assert!(ts_rep.auth_token_generated);
     assert!(!home.join(".config/impromptu/config.toml").exists());
 
@@ -689,6 +822,7 @@ fn setup_macos_config_path_matches_core_default_and_respects_xdg_override() {
 fn setup_tailscale_operator_permission_error_gives_actionable_hint() {
     let tmp = TempDir::new().expect("tempdir");
     let bin = tmp.path().join("bin");
+    let free_port = unused_loopback_port();
     write_exec(
         &bin.join("tailscale"),
         "#!/bin/sh\n\
@@ -696,11 +830,19 @@ fn setup_tailscale_operator_permission_error_gives_actionable_hint() {
            printf '%s\\n' '{\"BackendState\":\"Running\",\"Self\":{\"DNSName\":\"box.tail1.ts.net.\"}}'\n\
            exit 0\n\
          fi\n\
+         if [ \"$1\" = \"serve\" ] && [ \"$2\" = \"status\" ]; then\n\
+           printf '{}\\n'\n\
+           exit 0\n\
+         fi\n\
          echo 'Access denied: serve config denied' >&2\n\
          exit 1\n",
     );
     let env = test_env(&tmp, ServicePlatform::Linux, &bin);
-    let err = setup_tailscale(&env, &TailscaleOpts::default()).expect_err("denied serve");
+    let err = setup_tailscale(
+        &env,
+        &TailscaleOpts { port: Some(free_port), ..Default::default() },
+    )
+    .expect_err("denied serve");
     assert!(err.contains("--operator="), "expected operator hint, got: {err}");
 }
 
@@ -710,6 +852,7 @@ fn setup_service_and_tailscale_inherit_configured_port_and_reject_bad_toml() {
     let imp = fake_imp(&tmp);
     let bin = tmp.path().join("bin");
     let ts_log = tmp.path().join("ts.log");
+    let free_port = unused_loopback_port();
     write_exec(&bin.join("systemctl"), "#!/bin/sh\nexit 0\n");
     write_exec(
         &bin.join("tailscale"),
@@ -736,22 +879,26 @@ fn setup_service_and_tailscale_inherit_configured_port_and_reject_bad_toml() {
     .expect_err("malformed config.toml must fail explicitly");
     assert!(bad.contains("TOML") || bad.contains("parse") || bad.contains("config"), "got: {bad}");
 
-    // Valid [ui] port = 8123 is inherited by both setup_service and setup_tailscale.
-    fs::write(&cfg, "[ui]\nport = 8123\n").unwrap();
+    // Valid `[ui] port` is inherited by both setup_service and setup_tailscale.
+    let cfg_body = format!("[ui]\nport = {free_port}\n");
+    fs::write(&cfg, &cfg_body).unwrap();
     let svc = setup_service(
         &env,
         &ServiceOpts { imp_bin: Some(imp), ..Default::default() },
     )
-    .expect("service inherits port 8123");
-    assert_eq!(svc.listen_url, "http://127.0.0.1:8123");
-    assert_eq!(fs::read_to_string(&cfg).unwrap(), "[ui]\nport = 8123\n");
+    .expect("service inherits configured port");
+    assert_eq!(svc.listen_url, format!("http://127.0.0.1:{free_port}"));
+    assert_eq!(fs::read_to_string(&cfg).unwrap(), cfg_body);
 
     let ts = setup_tailscale(&env, &TailscaleOpts::default())
-        .expect("tailscale inherits port 8123");
-    assert_eq!(ts.target_url, "http://127.0.0.1:8123");
+        .expect("tailscale inherits configured port");
+    assert_eq!(ts.target_url, format!("http://127.0.0.1:{free_port}"));
     assert_eq!(ts.https_url, "https://box.tail01.ts.net");
     let calls = fs::read_to_string(&ts_log).unwrap();
-    assert!(calls.contains("serve --bg --https=443 http://127.0.0.1:8123"), "{calls}");
+    assert!(
+        calls.contains(&format!("serve --bg --https=443 http://127.0.0.1:{free_port}")),
+        "{calls}"
+    );
 }
 
 #[test]
@@ -761,15 +908,23 @@ fn imp_binary_setup_e2e_preserves_builtin_plugin_discovery() {
     let xdg_cfg = tmp.path().join("xdg_cfg");
     let xdg_state = tmp.path().join("xdg_state");
     let stub_bin = tmp.path().join("stub_bin");
+    let e2e_port = unused_loopback_port();
+    let e2e_port_s = e2e_port.to_string();
     fs::create_dir_all(&home).unwrap();
     write_exec(
         &stub_bin.join("tailscale"),
-        "#!/bin/sh\n\
-         if [ \"$1\" = \"status\" ]; then\n\
-           printf '%s\\n' '{\"BackendState\":\"Running\",\"Self\":{\"DNSName\":\"mini.example.ts.net.\"}}'\n\
-           exit 0\n\
-         fi\n\
-         [ \"$1\" = \"serve\" ] && [ \"$2\" = \"--bg\" ] && [ \"$3\" = \"--https=443\" ] && [ \"$4\" = \"http://127.0.0.1:7820\" ]\n",
+        &format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"status\" ]; then\n\
+               printf '%s\\n' '{{\"BackendState\":\"Running\",\"Self\":{{\"DNSName\":\"mini.example.ts.net.\"}}}}'\n\
+               exit 0\n\
+             fi\n\
+             if [ \"$1\" = \"serve\" ] && [ \"$2\" = \"status\" ]; then\n\
+               printf '{{}}\\n'\n\
+               exit 0\n\
+             fi\n\
+             [ \"$1\" = \"serve\" ] && [ \"$2\" = \"--bg\" ] && [ \"$3\" = \"--https=443\" ] && [ \"$4\" = \"http://127.0.0.1:{e2e_port}\" ]\n"
+        ),
     );
     let imp = common::find_imp_binary();
 
@@ -778,13 +933,13 @@ fn imp_binary_setup_e2e_preserves_builtin_plugin_discovery() {
         .env("XDG_CONFIG_HOME", &xdg_cfg)
         .env("XDG_STATE_HOME", &xdg_state)
         .env("PATH", &stub_bin)
-        .args(["setup", "init", "--port", "7820", "--json"])
+        .args(["setup", "init", "--port", &e2e_port_s, "--json"])
         .output()
         .expect("run imp setup init");
     assert!(out_init.status.success(), "stderr: {}", String::from_utf8_lossy(&out_init.stderr));
     let init_json: Value = serde_json::from_slice(&out_init.stdout).expect("init json");
     assert_eq!(init_json["config_created"], true);
-    assert_eq!(init_json["port"], 7820);
+    assert_eq!(init_json["port"], e2e_port);
 
     // Starter config.toml must not break `imp inspect plugins --json`.
     let out_plugins = Command::new(&imp)
@@ -802,7 +957,7 @@ fn imp_binary_setup_e2e_preserves_builtin_plugin_discovery() {
     let plugins: Value = serde_json::from_slice(&out_plugins.stdout).expect("plugins json");
     assert!(!plugins.as_array().expect("plugins array").is_empty());
 
-    // `imp setup tailscale` inherits port 7820, hardens `[ui]` in config.toml (0600) with
+    // `imp setup tailscale` inherits `e2e_port`, hardens `[ui]` in config.toml (0600) with
     // auth_token + device_auth + public_url + trusted_proxies, and never prints the secret.
     let out_ts = Command::new(&imp)
         .env("HOME", &home)
@@ -818,7 +973,7 @@ fn imp_binary_setup_e2e_preserves_builtin_plugin_discovery() {
     let ts_stdout = String::from_utf8_lossy(&out_ts.stdout);
     let ts_stderr = String::from_utf8_lossy(&out_ts.stderr);
     assert!(ts_stdout.contains("https://mini.example.ts.net"), "stdout: {ts_stdout}");
-    assert!(ts_stdout.contains("http://127.0.0.1:7820"), "stdout: {ts_stdout}");
+    assert!(ts_stdout.contains(&format!("http://127.0.0.1:{e2e_port}")), "stdout: {ts_stdout}");
     assert!(ts_stdout.contains("auth_token"), "stdout: {ts_stdout}");
 
     let cfg_file = xdg_cfg.join("impromptu/config.toml");
@@ -869,7 +1024,7 @@ fn imp_binary_setup_e2e_preserves_builtin_plugin_discovery() {
             "--config",
             env_cfg.to_str().unwrap(),
             "--port",
-            "7820",
+            &e2e_port_s,
             "--json",
         ])
         .output()
@@ -885,4 +1040,904 @@ fn imp_binary_setup_e2e_preserves_builtin_plugin_discovery() {
     let env_doc: toml::Value = toml::from_str(&env_cfg_raw).unwrap();
     assert!(env_doc["ui"].get("auth_token").is_none());
     assert_eq!(env_doc["ui"]["device_auth"].as_bool(), Some(true));
+}
+
+#[test]
+fn setup_tailscale_preflight_diagnostics_and_loopback_bind_guard() {
+    let tmp = TempDir::new().expect("tempdir");
+    let bin = tmp.path().join("bin");
+    let free_port = unused_loopback_port();
+    fs::create_dir_all(&bin).unwrap();
+
+    // 1. macOS Tailscale.app detected when `tailscale` is absent from PATH.
+    let mac_env = test_env(&tmp, ServicePlatform::MacOs, &bin);
+    fs::create_dir_all(&mac_env.macos_tailscale_app).unwrap();
+    let err_app = setup_tailscale(
+        &mac_env,
+        &TailscaleOpts { port: Some(free_port), ..Default::default() },
+    )
+    .expect_err("missing cli");
+    assert!(err_app.contains("Tailscale.app"), "got: {err_app}");
+    assert!(err_app.contains("Enable CLI integration"), "got: {err_app}");
+
+    // 2. Non-loopback `[ui].bind` rejected fail-closed before touching tailscale.
+    let env = test_env(&tmp, ServicePlatform::Linux, &bin);
+    let bad_bind_cfg = tmp.path().join("bad_bind.toml");
+    fs::write(&bad_bind_cfg, format!("[ui]\nbind = \"0.0.0.0\"\nport = {free_port}\n")).unwrap();
+    let err_bind = setup_tailscale(
+        &env,
+        &TailscaleOpts { config: Some(bad_bind_cfg), ..Default::default() },
+    )
+    .expect_err("non-loopback bind must fail");
+    assert!(err_bind.contains("non-loopback"), "got: {err_bind}");
+
+    // 3. Detailed §5 states via stubbed `tailscale` (daemon stopped, AuthURL, expired key,
+    //    Tailnet Lock unsigned, MagicDNS disabled, CertDomains disabled).
+    let state_file = tmp.path().join("ts_diag.json");
+    let lock_file = tmp.path().join("ts_lock.json");
+    let status_rc = tmp.path().join("ts_status.rc");
+    fs::write(&status_rc, "0").unwrap();
+    fs::write(&lock_file, "{}").unwrap();
+    write_exec(
+        &bin.join("tailscale"),
+        &format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"status\" ]; then\n\
+               rc=\"$(/bin/cat '{rc}')\"\n\
+               if [ \"$rc\" != \"0\" ]; then\n\
+                 echo 'failed to connect to local tailscaled' >&2\n\
+                 exit \"$rc\"\n\
+               fi\n\
+               /bin/cat '{state}'\n\
+               exit 0\n\
+             fi\n\
+             if [ \"$1\" = \"lock\" ] && [ \"$2\" = \"status\" ]; then\n\
+               /bin/cat '{lock}'\n\
+               exit 0\n\
+             fi\n\
+             if [ \"$1\" = \"serve\" ] && [ \"$2\" = \"status\" ]; then\n\
+               printf '{{}}\\n'\n\
+               exit 0\n\
+             fi\n\
+             exit 0\n",
+            rc = status_rc.display(),
+            state = state_file.display(),
+            lock = lock_file.display(),
+        ),
+    );
+    let opts = TailscaleOpts { port: Some(free_port), ..Default::default() };
+
+    // Daemon stopped.
+    fs::write(&status_rc, "1").unwrap();
+    let err_daemon = setup_tailscale(&env, &opts).expect_err("daemon stopped");
+    assert!(err_daemon.contains("systemctl status tailscaled"), "got: {err_daemon}");
+    fs::write(&status_rc, "0").unwrap();
+
+    // Logged out with AuthURL surfaced.
+    fs::write(
+        &state_file,
+        r#"{"BackendState":"NeedsLogin","AuthURL":"https://login.tailscale.com/a/abc123"}"#,
+    )
+    .unwrap();
+    let err_auth_url = setup_tailscale(&env, &opts).expect_err("needs login");
+    assert!(
+        err_auth_url.contains("https://login.tailscale.com/a/abc123"),
+        "expected AuthURL, got: {err_auth_url}"
+    );
+
+    // Expired node key.
+    fs::write(
+        &state_file,
+        r#"{"BackendState":"Running","Self":{"DNSName":"box.tail.ts.net.","KeyExpiry":"2020-01-01T00:00:00Z"}}"#,
+    )
+    .unwrap();
+    let err_exp = setup_tailscale(&env, &opts).expect_err("expired key");
+    assert!(err_exp.contains("expired"), "got: {err_exp}");
+
+    // Non-ASCII UTF-8 and malformed offset KeyExpiry must never panic or falsely mark expired.
+    fs::write(
+        &state_file,
+        "{\"BackendState\":\"Running\",\"Self\":{\"DNSName\":\"box.tail.ts.net.\",\"KeyExpiry\":\"2020-01-01T00:00:0éZ\"}}",
+    )
+    .unwrap();
+    setup_tailscale(&env, &opts).expect("non-ASCII KeyExpiry must not panic or misclassify");
+
+    fs::write(
+        &state_file,
+        r#"{"BackendState":"Running","Self":{"DNSName":"box.tail.ts.net.","KeyExpiry":"2020-01-01T00:00:00+-5:00"}}"#,
+    )
+    .unwrap();
+    setup_tailscale(&env, &opts).expect("malformed signed-offset KeyExpiry must not misclassify");
+
+    // Tailnet Lock unsigned key (via `tailscale lock status --json`).
+    fs::write(
+        &state_file,
+        r#"{"BackendState":"Running","Self":{"DNSName":"box.tail.ts.net.","PublicKey":"nodekey:deadbeef"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        &lock_file,
+        r#"{"Enabled":true,"NodeKey":"nodekey:deadbeef","NodeKeySigned":false}"#,
+    )
+    .unwrap();
+    let err_lock = setup_tailscale(&env, &opts).expect_err("unsigned lock");
+    assert!(
+        err_lock.contains("tailscale lock sign nodekey:deadbeef"),
+        "got: {err_lock}"
+    );
+    fs::write(&lock_file, r#"{"Enabled":false}"#).unwrap();
+
+    // MagicDNS disabled.
+    fs::write(
+        &state_file,
+        r#"{"BackendState":"Running","Self":{"DNSName":"box.tail.ts.net."},"CurrentTailnet":{"MagicDNSEnabled":false}}"#,
+    )
+    .unwrap();
+    let err_dns = setup_tailscale(&env, &opts).expect_err("magicdns off");
+    assert!(err_dns.contains("admin/dns"), "got: {err_dns}");
+
+    // HTTPS Certificates disabled (empty CertDomains AND explicit JSON null CertDomains).
+    fs::write(
+        &state_file,
+        r#"{"BackendState":"Running","Self":{"DNSName":"box.tail.ts.net."},"CurrentTailnet":{"MagicDNSEnabled":true},"CertDomains":[]}"#,
+    )
+    .unwrap();
+    let err_cert = setup_tailscale(&env, &opts).expect_err("certs disabled");
+    assert!(err_cert.contains("HTTPS Certificates") && err_cert.contains("admin/dns"), "got: {err_cert}");
+
+    fs::write(
+        &state_file,
+        r#"{"BackendState":"Running","Self":{"DNSName":"box.tail.ts.net."},"CurrentTailnet":{"MagicDNSEnabled":true},"CertDomains":null}"#,
+    )
+    .unwrap();
+    let err_cert_null = setup_tailscale(&env, &opts).expect_err("CertDomains: null must fail closed");
+    assert!(
+        err_cert_null.contains("HTTPS Certificates") && err_cert_null.contains("admin/dns"),
+        "got: {err_cert_null}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn setup_tailscale_refuses_foreign_port_funnel_and_serve_conflict_and_preserves_base_path() {
+    let tmp = TempDir::new().expect("tempdir");
+    let bin = tmp.path().join("bin");
+    let serve_state = tmp.path().join("serve.json");
+    let serve_calls = tmp.path().join("serve_calls.log");
+    let free_port = unused_loopback_port();
+    fs::write(&serve_state, "{}").unwrap();
+    write_exec(
+        &bin.join("tailscale"),
+        &format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"status\" ]; then\n\
+               printf '%s\\n' '{{\"BackendState\":\"Running\",\"Self\":{{\"DNSName\":\"studio.tail1.ts.net.\"}},\"CurrentTailnet\":{{\"Name\":\"example.com\",\"MagicDNSEnabled\":true}},\"CertDomains\":[\"studio.tail1.ts.net\"]}}'\n\
+               exit 0\n\
+             fi\n\
+             if [ \"$1\" = \"serve\" ] && [ \"$2\" = \"status\" ]; then\n\
+               /bin/cat '{serve}'\n\
+               exit 0\n\
+             fi\n\
+             if [ \"$1\" = \"lock\" ]; then\n\
+               printf '{{\"Enabled\":false}}\\n'\n\
+               exit 0\n\
+             fi\n\
+             printf '%s\\n' \"$*\" >> '{calls}'\n\
+             exit 0\n",
+            serve = serve_state.display(),
+            calls = serve_calls.display(),
+        ),
+    );
+    let env = test_env(&tmp, ServicePlatform::Linux, &bin);
+
+    // 1. Foreign service bound on 127.0.0.1:<port> aborts BEFORE running `tailscale serve`.
+    let foreign_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let foreign_port = foreign_listener.local_addr().unwrap().port();
+    let foreign_task = tokio::spawn(async move {
+        if let Ok((mut sock, _)) = foreign_listener.accept().await {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut buf = [0u8; 512];
+            let _ = sock.read(&mut buf).await;
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 20\r\n\r\n{\"service\":\"other!!\"}")
+                .await;
+        }
+    });
+    let err_foreign = setup_tailscale_async(
+        &env,
+        &TailscaleOpts { port: Some(foreign_port), ..Default::default() },
+    )
+    .await
+    .expect_err("foreign local service must abort");
+    foreign_task.await.unwrap();
+    assert!(err_foreign.contains("non-Impromptu"), "got: {err_foreign}");
+    assert!(!serve_calls.exists(), "must not run tailscale serve on foreign port");
+
+    // 2. Active AllowFunnel on :443 fails closed.
+    fs::write(
+        &serve_state,
+        r#"{"AllowFunnel":{"studio.tail1.ts.net:443":true}}"#,
+    )
+    .unwrap();
+    let err_funnel = setup_tailscale_async(
+        &env,
+        &TailscaleOpts { port: Some(free_port), ..Default::default() },
+    )
+    .await
+    .expect_err("AllowFunnel must fail closed");
+    assert!(
+        err_funnel.contains("tailscale funnel --https=443 off"),
+        "got: {err_funnel}"
+    );
+    assert!(!serve_calls.exists());
+
+    // 3. Different upstream on :443 refuses without `--force`, succeeds on `--https-port 8443`,
+    //    and succeeds on `:443` with `--force`.
+    fs::write(
+        &serve_state,
+        r#"{
+          "TCP": {"443": {"HTTPS": true}},
+          "Web": {"studio.tail1.ts.net:443": {"Handlers": {"/": {"Proxy": "http://127.0.0.1:9999"}}}}
+        }"#,
+    )
+    .unwrap();
+    let err_conflict = setup_tailscale_async(
+        &env,
+        &TailscaleOpts { port: Some(free_port), ..Default::default() },
+    )
+    .await
+    .expect_err("serve conflict must fail without --force");
+    assert!(
+        err_conflict.contains("http://127.0.0.1:9999") && err_conflict.contains("--https-port 8443"),
+        "got: {err_conflict}"
+    );
+    assert!(!serve_calls.exists());
+
+    let alt = setup_tailscale_async(
+        &env,
+        &TailscaleOpts { port: Some(free_port), https_port: 8443, ..Default::default() },
+    )
+    .await
+    .expect("alternate https port 8443");
+    assert_eq!(alt.https_url, "https://studio.tail1.ts.net:8443");
+    assert_eq!(alt.command, format!("tailscale serve --bg --https=8443 http://127.0.0.1:{free_port}"));
+
+    let forced = setup_tailscale_async(
+        &env,
+        &TailscaleOpts { port: Some(free_port), force: true, ..Default::default() },
+    )
+    .await
+    .expect("forced override");
+    assert_eq!(forced.command, format!("tailscale serve --bg --https=443 http://127.0.0.1:{free_port}"));
+
+    // 4. Same target already mapped on current host in background: succeeds idempotently.
+    fs::write(&serve_calls, "").unwrap();
+    fs::write(
+        &serve_state,
+        format!(
+            r#"{{
+              "TCP": {{"443": {{"HTTPS": true}}}},
+              "Web": {{"studio.tail1.ts.net:443": {{"Handlers": {{"/": {{"Proxy": "http://127.0.0.1:{free_port}"}}}}}}}}
+            }}"#
+        ),
+    )
+    .unwrap();
+    let idem = setup_tailscale_async(
+        &env,
+        &TailscaleOpts { port: Some(free_port), ..Default::default() },
+    )
+    .await
+    .expect("idempotent serve");
+    assert!(idem.already_configured);
+    assert!(fs::read_to_string(&serve_calls).unwrap().trim().is_empty());
+
+    // 4b. MagicDNS rename (stale host in Web) must NOT short-circuit as already_configured.
+    fs::write(&serve_calls, "").unwrap();
+    fs::write(
+        &serve_state,
+        format!(
+            r#"{{
+              "TCP": {{"443": {{"HTTPS": true}}}},
+              "Web": {{"old-studio.tail1.ts.net:443": {{"Handlers": {{"/": {{"Proxy": "http://127.0.0.1:{free_port}"}}}}}}}}
+            }}"#
+        ),
+    )
+    .unwrap();
+    let renamed = setup_tailscale_async(
+        &env,
+        &TailscaleOpts { port: Some(free_port), ..Default::default() },
+    )
+    .await
+    .expect("renamed host re-applies serve");
+    assert!(!renamed.already_configured, "stale host must re-run tailscale serve");
+    assert!(
+        fs::read_to_string(&serve_calls)
+            .unwrap()
+            .contains(&format!("serve --bg --https=443 http://127.0.0.1:{free_port}")),
+        "expected tailscale serve --bg after MagicDNS rename"
+    );
+
+    // 4c. Foreground-only Serve entry must NOT skip installing a persistent `--bg` mapping.
+    fs::write(&serve_calls, "").unwrap();
+    fs::write(
+        &serve_state,
+        format!(
+            r#"{{
+              "Foreground": {{
+                "fg1": {{
+                  "TCP": {{"443": {{"HTTPS": true}}}},
+                  "Web": {{"studio.tail1.ts.net:443": {{"Handlers": {{"/": {{"Proxy": "http://127.0.0.1:{free_port}"}}}}}}}}
+                }}
+              }}
+            }}"#
+        ),
+    )
+    .unwrap();
+    let fg_only = setup_tailscale_async(
+        &env,
+        &TailscaleOpts { port: Some(free_port), ..Default::default() },
+    )
+    .await
+    .expect("foreground-only entry installs persistent bg serve");
+    assert!(!fg_only.already_configured, "foreground entry must not count as bg configured");
+    assert!(
+        fs::read_to_string(&serve_calls)
+            .unwrap()
+            .contains(&format!("serve --bg --https=443 http://127.0.0.1:{free_port}")),
+        "expected tailscale serve --bg when only Foreground matched"
+    );
+
+    // 5. `[ui].base_path = "/imp"` uses `--set-path=/imp` on enable AND `--set-path=/imp off` on --off,
+    //    preserving sibling handlers on `:443`.
+    let bp_cfg = tmp.path().join("subpath.toml");
+    fs::write(&bp_cfg, format!("[ui]\nport = {free_port}\nbase_path = \"/imp\"\n")).unwrap();
+    fs::write(
+        &serve_state,
+        r#"{
+          "TCP": {"443": {"HTTPS": true}},
+          "Web": {"studio.tail1.ts.net:443": {"Handlers": {"/other": {"Proxy": "http://127.0.0.1:5000"}}}}
+        }"#,
+    )
+    .unwrap();
+    fs::write(&serve_calls, "").unwrap();
+    let sub = setup_tailscale_async(
+        &env,
+        &TailscaleOpts { config: Some(bp_cfg.clone()), ..Default::default() },
+    )
+    .await
+    .expect("subpath serve");
+    assert_eq!(sub.https_url, "https://studio.tail1.ts.net/imp");
+    assert_eq!(
+        sub.command,
+        format!("tailscale serve --bg --https=443 --set-path=/imp http://127.0.0.1:{free_port}/imp")
+    );
+
+    fs::write(
+        &serve_state,
+        format!(
+            r#"{{
+              "TCP": {{"443": {{"HTTPS": true}}}},
+              "Web": {{"studio.tail1.ts.net:443": {{"Handlers": {{
+                "/other": {{"Proxy": "http://127.0.0.1:5000"}},
+                "/imp": {{"Proxy": "http://127.0.0.1:{free_port}/imp"}}
+              }}}}}}
+            }}"#
+        ),
+    )
+    .unwrap();
+    fs::write(&serve_calls, "").unwrap();
+    let st = setup_tailscale_status(
+        &env,
+        &TailscaleOpts { config: Some(bp_cfg.clone()), status: true, ..Default::default() },
+    )
+    .await
+    .expect("status subpath");
+    assert_eq!(st.state, "active");
+    assert_eq!(st.https_url.as_deref(), Some("https://studio.tail1.ts.net/imp"));
+    assert!(!st.public_url_drift);
+
+    let off = setup_tailscale_off(
+        &env,
+        &TailscaleOpts { config: Some(bp_cfg.clone()), off: true, ..Default::default() },
+    )
+    .expect("off subpath");
+    assert!(off.removed);
+    assert!(!off.already_off);
+    assert_eq!(off.command, "tailscale serve --https=443 --set-path=/imp off");
+    assert_eq!(
+        fs::read_to_string(&serve_calls).unwrap().trim(),
+        "serve --https=443 --set-path=/imp off"
+    );
+
+    // Second `--off` when already unmapped is a clean idempotent no-op.
+    fs::write(
+        &serve_state,
+        r#"{
+          "TCP": {"443": {"HTTPS": true}},
+          "Web": {"studio.tail1.ts.net:443": {"Handlers": {"/other": {"Proxy": "http://127.0.0.1:5000"}}}}
+        }"#,
+    )
+    .unwrap();
+    fs::write(&serve_calls, "").unwrap();
+    let off2 = setup_tailscale_off(
+        &env,
+        &TailscaleOpts { config: Some(bp_cfg), off: true, ..Default::default() },
+    )
+    .expect("idempotent off");
+    assert!(!off2.removed);
+    assert!(off2.already_off);
+    assert!(fs::read_to_string(&serve_calls).unwrap().trim().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn setup_tailscale_pair_cert_readiness_gate_withholds_until_verified() {
+    let tmp = TempDir::new().expect("tempdir");
+    let bin = tmp.path().join("bin");
+    write_exec(
+        &bin.join("tailscale"),
+        "#!/bin/sh\n\
+         if [ \"$1\" = \"status\" ]; then\n\
+           printf '%s\\n' '{\"BackendState\":\"Running\",\"Self\":{\"DNSName\":\"studio.tail1.ts.net.\"},\"CurrentTailnet\":{\"Name\":\"example.com\",\"MagicDNSEnabled\":true},\"CertDomains\":[\"studio.tail1.ts.net\"]}'\n\
+           exit 0\n\
+         fi\n\
+         if [ \"$1\" = \"serve\" ] && [ \"$2\" = \"status\" ]; then\n\
+           printf '{}\\n'\n\
+           exit 0\n\
+         fi\n\
+         exit 0\n",
+    );
+
+    // 1. When `imp ui` is NOT running, `--pair` configures Serve and withholds QR with start-service hint.
+    let env_down = test_env(&tmp, ServicePlatform::Linux, &bin);
+    let unused_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let unused_port = unused_listener.local_addr().unwrap().port();
+    drop(unused_listener);
+    let rep_down = setup_tailscale_async(
+        &env_down,
+        &TailscaleOpts { port: Some(unused_port), pair: true, ..Default::default() },
+    )
+    .await
+    .expect("tailscale --pair when ui down");
+    assert!(!rep_down.local_ui_running);
+    assert!(
+        rep_down
+            .pair_withheld_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("imp setup service") && r.contains("imp pair")),
+        "expected start-service hint, got: {:?}",
+        rep_down.pair_withheld_reason
+    );
+
+    // 2. Start a real in-process `impromptu_ui` server with device_auth enabled.
+    let auth_dir = tmp.path().join("live_auth");
+    let store_path = tmp.path().join("live_state/store.db");
+    fs::create_dir_all(store_path.parent().unwrap()).unwrap();
+    impromptu::register_oss_builtins();
+    impromptu_ui::register_ui_assets!(impromptu_ui_assets);
+    let mut ui_cfg = impromptu_ui::ServerConfig::new(&store_path);
+    ui_cfg.bind = "127.0.0.1".into();
+    ui_cfg.port = 0;
+    ui_cfg.device_auth = true;
+    ui_cfg.auth_dir = Some(auth_dir.clone());
+    let server = impromptu_ui::start_server(ui_cfg).await.expect("start ui server");
+    let ui_port = server.addr().port();
+
+    let live_cfg = tmp.path().join("live_cfg.toml");
+    fs::write(
+        &live_cfg,
+        format!(
+            "[store]\npath = \"{}\"\n[ui]\nbind = \"127.0.0.1\"\nport = {ui_port}\ndevice_auth = true\nauth_dir = \"{}\"\n",
+            store_path.display(),
+            auth_dir.display()
+        ),
+    )
+    .unwrap();
+
+    // 2a. Broken HTTPS probe times out cleanly within bounded timeout and withholds QR.
+    let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_port = dead_listener.local_addr().unwrap().port();
+    drop(dead_listener);
+    let mut env_timeout = test_env(&tmp, ServicePlatform::Linux, &bin);
+    env_timeout.https_probe_url_override =
+        Some(format!("http://127.0.0.1:{dead_port}/.well-known/impromptu"));
+    env_timeout.https_probe_timeout = Duration::from_millis(120);
+    env_timeout.https_probe_retry_delay = Duration::from_millis(20);
+    let err_timeout = setup_tailscale_async(
+        &env_timeout,
+        &TailscaleOpts {
+            config: Some(live_cfg.clone()),
+            port: Some(ui_port),
+            pair: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .expect_err("pending HTTPS cert must withhold QR on timeout");
+    assert!(
+        err_timeout.contains("Pairing QR withheld") && err_timeout.contains("tailscale cert"),
+        "got: {err_timeout}"
+    );
+
+    // 2b. Healthy probe passes cert-readiness gate and unlocks `--pair` via `imp` binary E2E.
+    let imp = common::find_imp_binary();
+    let home = tmp.path().join("e2e_home");
+    fs::create_dir_all(&home).unwrap();
+    let out_pair = Command::new(&imp)
+        .env("HOME", &home)
+        .env("PATH", &bin)
+        .env(
+            "IMP_TAILSCALE_HTTPS_PROBE_URL",
+            format!("http://127.0.0.1:{ui_port}/.well-known/impromptu"),
+        )
+        .env("IMP_TAILSCALE_CERT_TIMEOUT_MS", "1000")
+        .args([
+            "setup",
+            "tailscale",
+            "--config",
+            live_cfg.to_str().unwrap(),
+            "--port",
+            &ui_port.to_string(),
+            "--pair",
+            "--json",
+        ])
+        .output()
+        .expect("run imp setup tailscale --pair --json");
+    assert!(
+        out_pair.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out_pair.stderr)
+    );
+    let val: Value = serde_json::from_slice(&out_pair.stdout).expect("pair json");
+    assert_eq!(val["cert_ready"], true);
+    assert_eq!(val["local_ui_running"], true);
+    let web_url = val["pairing"]["web_pair_url"].as_str().expect("pairing web_pair_url");
+    assert!(web_url.starts_with("https://studio.tail1.ts.net/pair#code="));
+    assert!(!web_url.contains("?code="));
+
+    server.shutdown().await;
+}
+
+#[test]
+fn setup_service_status_and_uninstall_preserve_data_and_report_linger() {
+    let tmp = TempDir::new().expect("tempdir");
+    let bin = tmp.path().join("bin");
+    let sys_log = tmp.path().join("sys_life.log");
+    let active_marker = tmp.path().join("sys.active");
+    write_exec(
+        &bin.join("systemctl"),
+        &format!(
+            "#!/bin/sh\n\
+             printf '%s\\n' \"$*\" >> '{log}'\n\
+             case \"$2\" in\n\
+               is-active) [ -f '{act}' ] && {{ echo active; exit 0; }} || {{ echo inactive; exit 3; }} ;;\n\
+               is-enabled) [ -f '{act}' ] && {{ echo enabled; exit 0; }} || {{ echo disabled; exit 1; }} ;;\n\
+               enable) : > '{act}'; exit 0 ;;\n\
+               disable) /bin/rm -f '{act}'; exit 0 ;;\n\
+               daemon-reload|restart) exit 0 ;;\n\
+               *) exit 1 ;;\n\
+             esac\n",
+            log = sys_log.display(),
+            act = active_marker.display(),
+        ),
+    );
+    write_exec(&bin.join("loginctl"), "#!/bin/sh\necho 'Linger=no'\nexit 0\n");
+
+    let imp = fake_imp(&tmp);
+    let env = test_env(&tmp, ServicePlatform::Linux, &bin);
+    let svc_opts = ServiceOpts {
+        port: Some(7733),
+        imp_bin: Some(imp.clone()),
+        ..Default::default()
+    };
+
+    // 1. Status before install: read-only, no files created, reports Linger=no hint.
+    let st_before = setup_service_status(&env, &svc_opts).expect("status before install");
+    assert!(!st_before.installed);
+    assert!(!st_before.active);
+    assert_eq!(st_before.linger_enabled, Some(false));
+    assert!(st_before.hints.iter().any(|h| h.contains("enable-linger")));
+    assert!(!st_before.unit_path.exists());
+
+    // 2. Install service and populate user data (config.toml, store.db, devices.db).
+    let installed = setup_service(&env, &svc_opts).expect("install service");
+    let devices_db = installed.config_path.parent().unwrap().join("auth/devices.db");
+    fs::create_dir_all(devices_db.parent().unwrap()).unwrap();
+    fs::write(&installed.store_path, b"precious-store").unwrap();
+    fs::write(&devices_db, b"precious-devices").unwrap();
+    let cfg_before = fs::read_to_string(&installed.config_path).unwrap();
+
+    let st_active = setup_service_status(&env, &svc_opts).expect("status active");
+    assert!(st_active.installed);
+    assert!(st_active.active);
+    assert_eq!(st_active.active_state, "active");
+    assert_eq!(st_active.enabled, Some(true));
+    assert_eq!(st_active.configured_port, Some(7733));
+    assert_eq!(st_active.configured_bin.as_deref(), Some(imp.as_path()));
+    assert_eq!(st_active.linger_enabled, Some(false));
+
+    // 3. Dry-run uninstall leaves unit intact.
+    let uninst_dry = setup_service_uninstall(
+        &env,
+        &ServiceOpts { dry_run: true, ..svc_opts.clone() },
+    )
+    .expect("dry-run uninstall");
+    assert!(uninst_dry.dry_run);
+    assert!(uninst_dry.unit_existed);
+    assert!(!uninst_dry.removed);
+    assert!(installed.unit_path.is_file());
+
+    // 4. Live uninstall stops/disables and deletes ONLY unit file; preserves config, store.db, devices.db.
+    let uninst = setup_service_uninstall(&env, &svc_opts).expect("uninstall");
+    assert!(uninst.removed);
+    assert!(!uninst.already_uninstalled);
+    assert!(!installed.unit_path.exists());
+    assert_eq!(fs::read_to_string(&installed.config_path).unwrap(), cfg_before);
+    assert_eq!(fs::read(&installed.store_path).unwrap(), b"precious-store");
+    assert_eq!(fs::read(&devices_db).unwrap(), b"precious-devices");
+
+    // 5. Re-running uninstall when already removed is idempotent.
+    let uninst2 = setup_service_uninstall(&env, &svc_opts).expect("idempotent uninstall");
+    assert!(!uninst2.removed);
+    assert!(uninst2.already_uninstalled);
+}
+
+async fn spawn_one_shot_http_json_server(body: String, max_reqs: usize) -> (u16, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let handle = tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for _ in 0..max_reqs {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+            let _ = sock.shutdown().await;
+        }
+    });
+    (port, handle)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn setup_tailscale_refuses_live_unauth_ui_and_validates_https_probe_and_null_json() {
+    let tmp = TempDir::new().expect("tempdir");
+    let bin = tmp.path().join("bin");
+    let serve_calls = tmp.path().join("serve_calls.log");
+    let status_file = tmp.path().join("status.json");
+    let serve_file = tmp.path().join("serve.json");
+    fs::write(
+        &status_file,
+        r#"{
+          "BackendState": "Running",
+          "AuthURL": null,
+          "Health": null,
+          "Self": {"DNSName": "studio.tail1.ts.net.", "KeyExpiry": null, "HostName": null, "PublicKey": null},
+          "CurrentTailnet": {"Name": "example.com", "MagicDNSSuffix": null, "MagicDNSEnabled": true},
+          "CertDomains": ["studio.tail1.ts.net"]
+        }"#,
+    )
+    .unwrap();
+    fs::write(
+        &serve_file,
+        r#"{"TCP":null,"Web":null,"AllowFunnel":null,"Foreground":null}"#,
+    )
+    .unwrap();
+    write_exec(
+        &bin.join("tailscale"),
+        &format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"status\" ]; then\n\
+               /bin/cat '{status}'\n\
+               exit 0\n\
+             fi\n\
+             if [ \"$1\" = \"serve\" ] && [ \"$2\" = \"status\" ]; then\n\
+               /bin/cat '{serve}'\n\
+               exit 0\n\
+             fi\n\
+             if [ \"$1\" = \"lock\" ]; then\n\
+               printf '{{\"Enabled\":null,\"NodeKey\":null}}\\n'\n\
+               exit 0\n\
+             fi\n\
+             printf '%s\\n' \"$*\" >> '{calls}'\n\
+             exit 0\n",
+            status = status_file.display(),
+            serve = serve_file.display(),
+            calls = serve_calls.display(),
+        ),
+    );
+    let env = test_env(&tmp, ServicePlatform::Linux, &bin);
+
+    // 1. Go `encoding/json` explicit `null` values in `tailscale status --json` and
+    //    `tailscale serve status --json` parse cleanly on both `--status` and live setup.
+    let free_port = unused_loopback_port();
+    let st_null = setup_tailscale_status(
+        &env,
+        &TailscaleOpts { port: Some(free_port), status: true, ..Default::default() },
+    )
+    .await
+    .expect("status with explicit null fields");
+    assert_eq!(st_null.state, "off", "must not misclassify null Health as daemon_stopped");
+    assert_eq!(st_null.dns_name.as_deref(), Some("studio.tail1.ts.net"));
+
+    // 2. Live unauthenticated `imp ui` (`auth_modes: []`) is REFUSED BEFORE calling
+    //    `tailscale serve`, both with and without `--pair`, while still hardening `config.toml` (0600).
+    let unauth_body = r#"{"service":"impromptu","instance_id":"iid-unauth","base_path":"","auth_modes":[]}"#;
+    let (unauth_port, unauth_srv) = spawn_one_shot_http_json_server(unauth_body.into(), 2).await;
+    let unauth_cfg = tmp.path().join("unauth_live.toml");
+
+    let err_no_pair = setup_tailscale_async(
+        &env,
+        &TailscaleOpts {
+            config: Some(unauth_cfg.clone()),
+            port: Some(unauth_port),
+            pair: false,
+            ..Default::default()
+        },
+    )
+    .await
+    .expect_err("unauthenticated live imp ui must refuse tailscale serve");
+    assert!(
+        err_no_pair.contains("without device or token authentication")
+            && err_no_pair.contains("Restart imp ui"),
+        "got: {err_no_pair}"
+    );
+    assert!(!serve_calls.exists(), "must NEVER call tailscale serve against unauth imp ui");
+    assert_eq!(fs::metadata(&unauth_cfg).unwrap().permissions().mode() & 0o777, 0o600);
+    let hardened = fs::read_to_string(&unauth_cfg).unwrap();
+    let doc: toml::Value = toml::from_str(&hardened).unwrap();
+    let tok = doc["ui"]["auth_token"].as_str().expect("hardened auth_token");
+    assert!(!err_no_pair.contains(tok), "error message must never leak auth_token");
+
+    let err_with_pair = setup_tailscale_async(
+        &env,
+        &TailscaleOpts {
+            config: Some(unauth_cfg),
+            port: Some(unauth_port),
+            pair: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .expect_err("unauthenticated live imp ui with --pair must refuse before serve");
+    assert!(err_with_pair.contains("without device or token authentication"), "got: {err_with_pair}");
+    assert!(!serve_calls.exists(), "must NEVER call tailscale serve with --pair on unauth imp ui");
+    unauth_srv.abort();
+
+    // 3. Step-6 HTTPS cert-readiness probe rejects BOTH `instance_id` mismatch AND missing `auth_modes`.
+    let local_auth_body =
+        r#"{"service":"impromptu","instance_id":"iid-expected","base_path":"","auth_modes":["device_pair"]}"#;
+    let (local_port, local_srv) = spawn_one_shot_http_json_server(local_auth_body.into(), 2).await;
+
+    let (wrong_id_port, wrong_id_srv) = spawn_one_shot_http_json_server(
+        r#"{"service":"impromptu","instance_id":"iid-other","base_path":"","auth_modes":["device_pair"]}"#.into(),
+        8,
+    )
+    .await;
+    let mut env_wrong_id = test_env(&tmp, ServicePlatform::Linux, &bin);
+    env_wrong_id.https_probe_url_override =
+        Some(format!("http://127.0.0.1:{wrong_id_port}/.well-known/impromptu"));
+    env_wrong_id.https_probe_timeout = Duration::from_millis(200);
+    env_wrong_id.https_probe_retry_delay = Duration::from_millis(30);
+    let err_id = setup_tailscale_async(
+        &env_wrong_id,
+        &TailscaleOpts {
+            config: Some(tmp.path().join("id_cfg.toml")),
+            port: Some(local_port),
+            pair: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .expect_err("HTTPS probe instance_id mismatch must fail");
+    assert!(err_id.contains("instance_id") && err_id.contains("iid-expected"), "got: {err_id}");
+    wrong_id_srv.abort();
+
+    let (no_modes_port, no_modes_srv) = spawn_one_shot_http_json_server(
+        r#"{"service":"impromptu","instance_id":"iid-expected","base_path":"","auth_modes":[]}"#.into(),
+        8,
+    )
+    .await;
+    let mut env_no_modes = test_env(&tmp, ServicePlatform::Linux, &bin);
+    env_no_modes.https_probe_url_override =
+        Some(format!("http://127.0.0.1:{no_modes_port}/.well-known/impromptu"));
+    env_no_modes.https_probe_timeout = Duration::from_millis(200);
+    env_no_modes.https_probe_retry_delay = Duration::from_millis(30);
+    let err_modes = setup_tailscale_async(
+        &env_no_modes,
+        &TailscaleOpts {
+            config: Some(tmp.path().join("modes_cfg.toml")),
+            port: Some(local_port),
+            pair: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .expect_err("HTTPS probe missing auth_modes must fail");
+    assert!(err_modes.contains("no device/token auth enabled"), "got: {err_modes}");
+    no_modes_srv.abort();
+    local_srv.abort();
+}
+
+#[test]
+fn setup_service_macos_status_and_uninstall_parse_plist_and_preserve_custom_auth_dir() {
+    let tmp = TempDir::new().expect("tempdir");
+    let bin = tmp.path().join("bin");
+    let launch_log = tmp.path().join("launchctl.log");
+    let loaded_marker = tmp.path().join("launchd.loaded");
+    write_exec(
+        &bin.join("launchctl"),
+        &format!(
+            "#!/bin/sh\n\
+             printf '%s\\n' \"$*\" >> '{log}'\n\
+             case \"$1\" in\n\
+               print) [ -f '{loaded}' ] && exit 0 || exit 113 ;;\n\
+               bootstrap) : > '{loaded}'; exit 0 ;;\n\
+               kickstart) exit 0 ;;\n\
+               bootout) /bin/rm -f '{loaded}'; exit 0 ;;\n\
+               *) exit 1 ;;\n\
+             esac\n",
+            log = launch_log.display(),
+            loaded = loaded_marker.display(),
+        ),
+    );
+
+    let imp = fake_imp(&tmp);
+    let env = test_env(&tmp, ServicePlatform::MacOs, &bin);
+    let custom_auth_dir = tmp.path().join("custom_auth");
+    let cfg_path = env
+        .home
+        .as_ref()
+        .unwrap()
+        .join("Library/Application Support/impromptu/config.toml");
+    fs::create_dir_all(cfg_path.parent().unwrap()).unwrap();
+    fs::write(
+        &cfg_path,
+        format!(
+            "[ui]\nport = 7744\nauth_dir = \"{}\"\n",
+            custom_auth_dir.display()
+        ),
+    )
+    .unwrap();
+
+    let svc_opts = ServiceOpts {
+        port: Some(7744),
+        imp_bin: Some(imp.clone()),
+        ..Default::default()
+    };
+    let installed = setup_service(&env, &svc_opts).expect("install macos service");
+    let st = setup_service_status(&env, &svc_opts).expect("macos status");
+    assert!(st.installed);
+    assert!(st.active);
+    assert_eq!(st.active_state, "loaded");
+    assert_eq!(st.configured_port, Some(7744));
+    assert_eq!(st.configured_bin.as_deref(), Some(imp.as_path()));
+    assert_eq!(st.linger_enabled, None);
+
+    // Uninstall preserves custom `[ui].auth_dir/devices.db`.
+    let uninst = setup_service_uninstall(&env, &svc_opts).expect("macos uninstall");
+    assert!(uninst.removed);
+    assert!(!installed.unit_path.exists());
+    assert!(
+        uninst.preserved_paths.contains(&custom_auth_dir.join("devices.db")),
+        "expected custom auth_dir/devices.db in {:?}",
+        uninst.preserved_paths
+    );
+
+    // Orphaned loaded service (`loaded && !unit_existed`) uses `launchctl bootout gui/<euid>/<label>`.
+    fs::write(&loaded_marker, "").unwrap();
+    fs::write(&launch_log, "").unwrap();
+    let orphan = setup_service_uninstall(&env, &svc_opts).expect("orphan macos bootout");
+    assert!(!orphan.unit_existed);
+    assert!(!orphan.already_uninstalled);
+    let expected_bootout = format!("bootout gui/{}/{LAUNCHD_LABEL}", env.euid);
+    assert!(
+        fs::read_to_string(&launch_log).unwrap().contains(&expected_bootout),
+        "expected {expected_bootout} in {}",
+        fs::read_to_string(&launch_log).unwrap()
+    );
 }

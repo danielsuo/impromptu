@@ -1,4 +1,4 @@
-// Flagship Exemplar #11: <imp-table> — CSS-Grid 100k virtualized data grid (ui/SPEC.md §§4.3, 5.1, 7.2.3, 7.3 #86).
+// Flagship Exemplar #11: <imp-table> — CSS-Grid 100k virtualized data grid (ui/SPEC.md).
 
 import type { CommandSpec, JsonSchema } from '../core/dispatch';
 import { type Capability, defaultUndoStack } from '../core/doors';

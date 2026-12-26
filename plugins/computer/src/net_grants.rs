@@ -186,12 +186,17 @@ impl NetGrantResolver {
         Ok(Some((chosen, true)))
     }
 
-    fn load_grants_blocking(&self, principal: &str) -> Result<Option<Vec<NetGrantRow>>, String> {
+    /// Runs a read-only closure against the injected or cached `RpcStoreBackend`
+    /// [`Store`], returning `Ok(None)` when no Store source is reachable.
+    pub(crate) fn with_store_blocking<T>(
+        &self,
+        f: impl FnOnce(&Store) -> Result<T, String>,
+    ) -> Result<Option<T>, String> {
         let Some((store, from_cache)) = self.resolve_store_blocking()? else {
             return Ok(None);
         };
-        match query_active_net_grants(&store, principal) {
-            Ok(rows) => Ok(Some(rows)),
+        match f(&store) {
+            Ok(val) => Ok(Some(val)),
             Err(err) => {
                 if from_cache {
                     *lock_or_recover(&self.cached_rpc_store) = None;
@@ -199,6 +204,10 @@ impl NetGrantResolver {
                 Err(err)
             }
         }
+    }
+
+    fn load_grants_blocking(&self, principal: &str) -> Result<Option<Vec<NetGrantRow>>, String> {
+        self.with_store_blocking(|store| query_active_net_grants(store, principal))
     }
 }
 

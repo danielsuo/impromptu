@@ -1,4 +1,4 @@
-// Standalone static-shell loader for cacheable GET /shell.html (specs/offline.md §4.1).
+// Standalone static-shell loader for cacheable GET /shell.html (specs/offline.md).
 // Reads the non-secret boot pointer and version-coherent cached snap:mvp_plugins:<uiVersion>
 // (falling back to snap:mvp_plugins only on exact version + manifest-hash match, or
 // GET /api/mvp/plugins when online) and refuses mixed-version plugin imports offline.

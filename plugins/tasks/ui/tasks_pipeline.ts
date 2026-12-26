@@ -28,7 +28,7 @@ import {
   mkTaskEl as mkEl,
   priorityTone,
   setTaskInlineMarkdown,
-} from './tasks_detail.js';
+} from './index.js';
 import {
   PIPELINE_STAGE_IDS,
   PIPELINE_WINDOWS,
@@ -52,8 +52,8 @@ import {
   singleFlightTasksGet,
   tasksPipelineCacheKey,
   tasksPipelineScopeKey,
-} from './tasks_offline.js';
-import { reconcileTaskElements as syncKids } from './tasks_views.js';
+} from './index.js';
+import { reconcileTaskElements as syncKids } from './tasks_model.js';
 
 export type PipelineActiveLaneId = 'breaker' | 'workers' | 'submit' | 'promote';
 export type PipelineLaneId = PipelineActiveLaneId | 'train';

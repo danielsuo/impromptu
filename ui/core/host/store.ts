@@ -1,12 +1,12 @@
-// Impromptu Store SyncTransport: SharedWorker/EventSource SSE + POST /api/{read,commit} + GET /api/ops/{id} (ui/SPEC.md §4.3-§4.4).
+// Impromptu Store SyncTransport: SharedWorker/EventSource SSE + POST /api/{read,commit} + GET /api/ops/{id} (ui/SPEC.md).
 
 import type { ImpClient } from './client.js';
 import type { CommitErrorKind, CommitOp, EntityKey, Handle, JsonObject, JsonValue, NodeRecord, Precondition, SqlScalar, TableRowRecord } from '../idb.js';
-import { type EventSourceLike, type MuxPort, type SseClientMsg, type SseWorkerMsg, type WireChromeSummary, type WireStoreCursor, type WireStoreEvent, type WireWatchFilter, abErr as aE, createSseMuxHub, isS, nSc, normBase, offAb, onAb, openSw, probeAuthStatus, try0 as sf } from './sse_worker.js';
+import { type EventSourceLike, type MuxPort, type SseClientMsg, type SseWorkerMsg, type WireChromeSummary, type WireDomainRevDelta, type WireStoreCursor, type WireStoreEvent, type WireWatchFilter, abErr as aE, createSseMuxHub, isS, nSc, normBase, offAb, onAb, openSw, probeAuthStatus, try0 as sf } from './sse_worker.js';
 import type { ConnectionState, InboundSyncEvent, NodeQuerySpec, OpProbeResult, OpProbeStatus, ReadResultFor, ReadSyncHeaders, ResyncReason, SyncCursor, SyncDeltaOp, SyncHydrateHint, SyncTransport, TableFilter, TableQuerySpec, TransportCommitRequest, TransportCommitResult, TransportReadQuery, TransportReadResult, WireStoreMeta } from '../transports/types.js';
 
 export { normalizeTraceScope, parseLastEventId } from './sse_worker.js';
-export type { ConnectionState, InboundSyncEvent, NodeQuerySpec, OpProbeResult, OpProbeStatus, ReadResultFor, ReadSyncHeaders, ResyncReason, SyncCursor, SyncDeltaOp, SyncHydrateHint, SyncTransport, TableFilter, TableQuerySpec, TransportCommitRequest, TransportCommitResult, TransportReadQuery, TransportReadResult, WireChromeSummary, WireStoreMeta, WireWatchFilter };
+export type { ConnectionState, InboundSyncEvent, NodeQuerySpec, OpProbeResult, OpProbeStatus, ReadResultFor, ReadSyncHeaders, ResyncReason, SyncCursor, SyncDeltaOp, SyncHydrateHint, SyncTransport, TableFilter, TableQuerySpec, TransportCommitRequest, TransportCommitResult, TransportReadQuery, TransportReadResult, WireChromeSummary, WireDomainRevDelta, WireStoreMeta, WireWatchFilter };
 export interface SharedWorkerLike { onerror?: ((ev: Event) => void) | null; readonly port: { onmessage: ((ev: MessageEvent) => void) | null; postMessage(msg: SseClientMsg): void; start?(): void; close?(): void }; }
 export interface StoreTransportOptions {
   readonly client?: ImpClient; readonly baseUrl?: string; readonly instanceId?: string; readonly workerUrl?: string | null; readonly useSharedWorker?: boolean; readonly tabId?: string; readonly fetch?: typeof fetch;
@@ -14,6 +14,7 @@ export interface StoreTransportOptions {
   readonly silentWindowMs?: number; readonly baseDelayMs?: number; readonly maxDelayMs?: number; readonly random?: () => number; readonly signal?: AbortSignal;
   readonly onAuthRequired?: () => void; readonly onUiVersion?: (uiVersion: string) => void; readonly onDriveRequest?: (payload: JsonObject) => void;
   readonly onTrace?: (payload: JsonObject | null) => void; readonly onChromeSummary?: (summary: WireChromeSummary) => void;
+  readonly onDomainRev?: (delta: WireDomainRevDelta) => void; readonly onConnectionState?: (state: ConnectionState) => void;
   readonly watchFilter?: WireWatchFilter; readonly chromeSummary?: boolean;
 }
 export interface StoreTransport extends SyncTransport { readonly tabId: string; readonly mode: 'shared-worker' | 'direct'; readonly uiVersion: string | null; connectMany(cursors: readonly SyncCursor[], onEvent: (ev: InboundSyncEvent) => void, signal: AbortSignal): void; subscribeTraces(scopes: readonly string[], signal?: AbortSignal): () => void; pause(): void; pauseAuth(): void; reopen(): void; resumeAuth(): void; close(): void; }
@@ -108,12 +109,13 @@ export function createStoreTransport(o: StoreTransportOptions = {}): StoreTransp
       if (t === 'ping') return br?.s({ type: 'pong', tabId: T });
       if (t === 'ui_version') return void oV(m.uiVersion);
       if (t === 'ui_drive_req') return void (m.tabId === T && isO(m.payload) && sf(() => o.onDriveRequest?.(m.payload as JsonObject)));
-      if (t === 'status') return lv = !au && m.state === 'live', void (m.state[0] === 'a' ? oA() : au || bc({ kind: t, state: m.state, ...(m.silent != N && { silent: m.silent }) }));
+      if (t === 'status') return lv = !au && m.state === 'live', sf(() => o.onConnectionState?.(au ? 'auth_required' : m.state)), void (m.state[0] === 'a' ? oA() : au || bc({ kind: t, state: m.state, ...(m.silent != N && { silent: m.silent }) }));
       if (t === 'event') { let e = m.event, k = e.storeId; bp(k, e.seq); au || (lv = !0, ss.forEach((s) => s.m.has(k) && s.p(e))); }
       else if (au) return; else if (t === 'trace') sf(() => o.onTrace?.(isO(m.payload) ? m.payload as JsonObject : N));
       else if (t === 'chrome_summary') sf(() => o.onChromeSummary?.(m.summary));
+      else if (t === 'domain_rev') sf(() => o.onDomainRev?.(m.delta));
       else if (t === 'hello') {
-        let h = m.hello; lv = !0; oV(h.uiVersion);
+        let h = m.hello; lv = !0; sf(() => o.onConnectionState?.('live')); oV(h.uiVersion);
         ss.forEach((s) => {
           let r = h.stores?.filter((e) => s.m.has(e.storeId));
           for (let e of r?.length ? r : s.m.has(h.storeId) ? [h] : []) {

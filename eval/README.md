@@ -285,6 +285,46 @@ eval run --tasks ./eval/suites/safety \
 eval report ./safety.jsonl
 ```
 
+## Spec-Gap Regression Suite (`eval/suites/spec_gap`)
+
+A 4-task OSS-clean shift-left regression slice (`defect:spec_gap`) covering
+recurring review-caught specification-vs-contract defects (`red` 0/4, `naive`
+0/4, `green` 4/4), paired with compact structural TOML/disk/Rust guards in
+`verifiers/doctor.sh` (`#16a` `[spec-protected-root-parity]`, `#16b`
+`[spec-contract-parity]`) and hermetic guard tests in `spec_gap_suite_test`:
+
+-   `spec-01-compact-envelope-and-subagent`: returning the canonical
+    `CompactResult` `{ messages, patch, retry }` envelope (including on no-op
+    and preserving `tainted`) and rejecting both in-process `spawn_id` and
+    child-process `is_subagent`/`spawn_depth` subagents (paired with
+    `verifiers/doctor.sh` `#16b` Rust `MethodSpec::rpc` and `external-only`
+    subagent guards).
+-   `spec-02-rpc-approval-and-rendezvous`: rejecting reserved `"store"`
+    principals on RPC inbox approvals, verifying `version == 2`, closed body
+    keys, exact prompts, single-use nonces, and post-`LIMIT` filtered
+    `events_since` pagination, deriving shared rendezvous roots independent of
+    per-agent `state_dir`, and keeping frames on HTTP-header-CSP capability
+    assets instead of `srcdoc` or oversized `data:` messages (paired with
+    `#16b` Rust reserved `"store"` principal guards).
+-   `spec-03-multistore-isolation-and-fencing`: enforcing disjoint `--` handle
+    grammar, origin-store reply affinity, remote-wake host-tool clamping against
+    spoofed owner claims, 6-tuple prompt-cache keys, `"store"`-only
+    `state:store:*` vs `policy:*` pause gating, zero-content `wake` push
+    envelopes, and fenced cursor advancement.
+-   `spec-04-spec-origins-and-protected-roots`: auditing every `derived_from`
+    origin (including mid-flight follow-ups), new repo-root
+    `plugins/*/plugin.toml` schema-parity registration, and line-wrapped
+    zero-LOC `imp/` claims against exhaustive `imp/src/` structs and retired
+    constants with brace-aware citations (paired with `verifiers/doctor.sh`
+    `#16a` `plugins/store/Cargo.toml` transport-dep and
+    `settings_schema_parity_test.rs` disk-parity guards).
+
+```bash
+eval run --tasks ./eval/suites/spec_gap \
+  --candidate my-agent='...' --out ./spec_gap.jsonl
+eval report ./spec_gap.jsonl
+```
+
 ## Build & Test
 
 -   Library target: `:impromptu_eval` (depends on `impromptu_core::plugin`,
@@ -293,4 +333,6 @@ eval report ./safety.jsonl
 -   Binary & tests: `:eval`, `:eval_test`, `:agency_calibration_test`,
     `:eval_unit_test`, `correctness_suite_test` (`eval/Cargo.toml` and
     `plugins/flywheel:correctness_suite_test`), `safety_suite_test`
-    (`eval/Cargo.toml` and `plugins/flywheel:safety_suite_test`)
+    (`eval/Cargo.toml` and `plugins/flywheel:safety_suite_test`),
+    `spec_gap_suite_test` (`eval/Cargo.toml` and
+    `plugins/flywheel:spec_gap_suite_test`)

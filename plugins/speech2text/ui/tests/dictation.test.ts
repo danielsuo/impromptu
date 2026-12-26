@@ -32,6 +32,10 @@ function makeSurface(initial = '', cursor = initial.length) {
       selStart = pos;
       selEnd = pos;
     },
+    userSelect: (start, end) => {
+      selStart = start;
+      selEnd = end;
+    },
     getFocusCalls: () => focusCalls,
   };
 }
@@ -827,4 +831,521 @@ await runTest('Web Speech and MediaRecorder lifecycles never call surface.focus(
   assert.equal(selStart, 'hello everyone'.length);
   assert.equal(mrFocusCalls, 0, 'MediaRecorder transcription settle must never focus input');
   mrCtrl.destroy();
+});
+
+await runTest('task-449: skips no-op setValue on duplicate confidence-only interim/final results', () => {
+  let value = 'note: ';
+  let selStart = 6;
+  let selEnd = 6;
+  let setValueCalls = 0;
+  const surface = {
+    getValue: () => value,
+    setValue: (next: string, pos: number) => {
+      setValueCalls += 1;
+      value = next;
+      selStart = pos;
+      selEnd = pos;
+    },
+    getSelection: () => ({ start: selStart, end: selEnd }),
+  };
+  const { FakeSpeechRecognition, instances } = makeFakeSpeechRecognitionClass();
+  const ctrl = createSpeech2TextController({
+    surface,
+    env: { speechRecognitionCtor: FakeSpeechRecognition },
+    onStateChange: () => {},
+  });
+  ctrl.start();
+  const rec = instances[0];
+
+  rec.emitResult([{ isFinal: false, length: 1, 0: { transcript: 'hello world' } }], 0);
+  assert.equal(value, 'note: hello world');
+  assert.equal(setValueCalls, 1);
+
+  // Duplicate confidence-only interim update produces identical (next, pos) -> 0 DOM writes.
+  rec.emitResult([{ isFinal: false, length: 1, 0: { transcript: 'hello world' } }], 0);
+  assert.equal(value, 'note: hello world');
+  assert.equal(setValueCalls, 1);
+
+  // Finalizing with identical text also skips redundant setValue, while clearing interimSpan.
+  rec.emitResult([{ isFinal: true, length: 1, 0: { transcript: 'hello world' } }], 0);
+  assert.equal(value, 'note: hello world');
+  assert.equal(setValueCalls, 1);
+
+  // Next slot still appends cleanly after the finalized text.
+  rec.emitResult(
+    [
+      { isFinal: true, length: 1, 0: { transcript: 'hello world' } },
+      { isFinal: false, length: 1, 0: { transcript: 'next' } },
+    ],
+    0,
+  );
+  assert.equal(value, 'note: hello world next');
+  assert.equal(setValueCalls, 2);
+  ctrl.destroy();
+});
+
+await runTest('task-449: merges simultaneous finText + intmText into one setValue and preserves interimSpan & user edits', () => {
+  let value = 'prefix suffix';
+  let selStart = 6;
+  let selEnd = 6;
+  let setValueCalls = 0;
+  const surface = {
+    getValue: () => value,
+    setValue: (next: string, pos: number) => {
+      setValueCalls += 1;
+      value = next;
+      selStart = pos;
+      selEnd = pos;
+    },
+    getSelection: () => ({ start: selStart, end: selEnd }),
+    userEdit: (next: string, pos: number) => {
+      value = next;
+      selStart = pos;
+      selEnd = pos;
+    },
+  };
+  const { FakeSpeechRecognition, instances } = makeFakeSpeechRecognitionClass();
+  const ctrl = createSpeech2TextController({
+    surface,
+    env: { speechRecognitionCtor: FakeSpeechRecognition },
+    onStateChange: () => {},
+  });
+  ctrl.start();
+  const rec = instances[0];
+
+  // Simultaneous final + interim in a single onresult -> exactly ONE setValue call.
+  rec.emitResult(
+    [
+      { isFinal: true, length: 1, 0: { transcript: 'one' } },
+      { isFinal: false, length: 1, 0: { transcript: 'two' } },
+    ],
+    0,
+  );
+  assert.equal(value, 'prefix one two suffix');
+  assert.equal(setValueCalls, 1, 'simultaneous finText + intmText must dispatch one single setValue');
+
+  // Interim revision replaces ONLY the interim tail, leaving finalized "one" intact.
+  rec.emitResult(
+    [
+      { isFinal: true, length: 1, 0: { transcript: 'one' } },
+      { isFinal: false, length: 1, 0: { transcript: 'three' } },
+    ],
+    0,
+  );
+  assert.equal(value, 'prefix one three suffix');
+  assert.equal(setValueCalls, 2);
+
+  // Interim retraction erases ONLY the interim tail (and its separator space).
+  rec.emitResult(
+    [
+      { isFinal: true, length: 1, 0: { transcript: 'one' } },
+      { isFinal: false, length: 1, 0: { transcript: '' } },
+    ],
+    0,
+  );
+  assert.equal(value, 'prefix one suffix');
+  assert.equal(setValueCalls, 3);
+
+  // Re-emit combined fin + intm, then user edits mid-stream -> suppressedByIndex protects edit.
+  rec.emitResult(
+    [
+      { isFinal: true, length: 1, 0: { transcript: 'one' } },
+      { isFinal: true, length: 1, 0: { transcript: 'alpha' } },
+      { isFinal: false, length: 1, 0: { transcript: 'beta gamma' } },
+    ],
+    0,
+  );
+  assert.equal(value, 'prefix one alpha beta gamma suffix');
+  assert.equal(setValueCalls, 4);
+
+  surface.userEdit('prefix one alpha beta suffix', 21);
+  ctrl.syncExternalChange();
+  rec.emitResult(
+    [
+      { isFinal: true, length: 1, 0: { transcript: 'one' } },
+      { isFinal: true, length: 1, 0: { transcript: 'alpha' } },
+      { isFinal: true, length: 1, 0: { transcript: 'beta gamma delta' } },
+      { isFinal: false, length: 1, 0: { transcript: 'omega' } },
+    ],
+    0,
+  );
+  assert.equal(value, 'prefix one alpha beta delta omega suffix');
+  assert.equal(setValueCalls, 5);
+  ctrl.destroy();
+});
+
+await runTest('task-449: manual stop & max-duration flush trailing words until onend (<= 600ms), while stopOnSend/cancel/edit/restart cut off immediately', () => {
+  const timers = new Map<number, { fn: () => void; ms: number }>();
+  let nextTimerId = 1;
+  const setTimer = (fn: () => void, ms: number) => {
+    const id = nextTimerId++;
+    timers.set(id, { fn, ms });
+    return id as unknown as ReturnType<typeof setTimeout>;
+  };
+  const clearTimer = (id: ReturnType<typeof setTimeout>) => {
+    timers.delete(id as unknown as number);
+  };
+
+  // 1. Deliberate toggle() stop accepts trailing flushed onresult through onend, then ignores ghosts.
+  const s1 = makeSurface('', 0);
+  const f1 = makeFakeSpeechRecognitionClass();
+  const c1 = createSpeech2TextController({
+    surface: s1,
+    env: { speechRecognitionCtor: f1.FakeSpeechRecognition, setTimer, clearTimer },
+    onStateChange: () => {},
+  });
+  c1.toggle();
+  const r1 = f1.instances[0];
+  r1.emitResult([{ isFinal: false, length: 1, 0: { transcript: 'hello' } }], 0);
+  assert.equal(s1.getValue(), 'hello');
+  c1.toggle(); // deliberate manual stop
+  assert.equal(c1.isActive(), false);
+  assert.equal(c1.getState().phase, 'idle');
+  assert.equal(r1.stopped, true);
+  assert.equal(r1.aborted, false);
+  const flushTimers1 = [...timers.values()].filter((t) => t.ms <= 600);
+  assert.equal(flushTimers1.length, 1, 'deliberate stop schedules bounded <= 600ms flush timer');
+
+  r1.emitResult([{ isFinal: true, length: 1, 0: { transcript: 'hello trailing words' } }], 0);
+  assert.equal(s1.getValue(), 'hello trailing words');
+  assert.equal(c1.isFlushing(), true);
+  r1.emitEnd();
+  assert.equal(c1.isFlushing(), false, 'onend ends flush window');
+  assert.equal(timers.size, 0, 'onend clears flush timer');
+  r1.emitResult(
+    [
+      { isFinal: true, length: 1, 0: { transcript: 'hello trailing words' } },
+      { isFinal: true, length: 1, 0: { transcript: 'ghost' } },
+    ],
+    1,
+  );
+  assert.equal(s1.getValue(), 'hello trailing words');
+  assert.equal(s1.getFocusCalls(), 0);
+  c1.destroy();
+
+  // 2. Bounded timeout (<= 600ms) aborts flush when onend never fires.
+  const s2 = makeSurface('', 0);
+  const f2 = makeFakeSpeechRecognitionClass();
+  const c2 = createSpeech2TextController({
+    surface: s2,
+    env: { speechRecognitionCtor: f2.FakeSpeechRecognition, setTimer, clearTimer },
+    onStateChange: () => {},
+  });
+  c2.toggle();
+  const r2 = f2.instances[0];
+  r2.emitResult([{ isFinal: false, length: 1, 0: { transcript: 'first' } }], 0);
+  c2.toggle();
+  const flushEntry = [...timers.entries()].find(([, v]) => v.ms <= 600);
+  assert.ok(flushEntry && flushEntry[1].ms > 0 && flushEntry[1].ms <= 600);
+  flushEntry[1].fn();
+  assert.equal(r2.aborted, true, 'flush timeout aborts recognizer');
+  r2.emitResult([{ isFinal: true, length: 1, 0: { transcript: 'first late' } }], 0);
+  assert.equal(s2.getValue(), 'first');
+  c2.destroy();
+
+  // 3. Max-duration timer also enters flush window and accepts trailing words.
+  const s3 = makeSurface('', 0);
+  const f3 = makeFakeSpeechRecognitionClass();
+  const c3 = createSpeech2TextController({
+    surface: s3,
+    initialConfig: {
+      enabled: true,
+      provider: 'web_speech',
+      language: 'en-US',
+      continuous: true,
+      interim_results: true,
+      max_duration_secs: 10,
+    },
+    env: { speechRecognitionCtor: f3.FakeSpeechRecognition, setTimer, clearTimer },
+    onStateChange: () => {},
+  });
+  c3.toggle();
+  const r3 = f3.instances[0];
+  r3.emitResult([{ isFinal: false, length: 1, 0: { transcript: 'almost' } }], 0);
+  const maxDurEntry = [...timers.entries()].find(([, v]) => v.ms === 10_000);
+  assert.ok(maxDurEntry);
+  maxDurEntry[1].fn();
+  assert.equal(r3.stopped, true);
+  r3.emitResult([{ isFinal: true, length: 1, 0: { transcript: 'almost done' } }], 0);
+  assert.equal(s3.getValue(), 'almost done');
+  r3.emitEnd();
+  c3.destroy();
+
+  // 4. stopOnSend(), cancel(), edit, caret move, restart, config disable, provider change, and destroy during flush all abort cleanly.
+  for (const action of ['send', 'cancel', 'edit', 'move', 'restart', 'disable', 'provider', 'destroy'] as const) {
+    const s = makeSurface('', 0);
+    const f = makeFakeSpeechRecognitionClass();
+    const c = createSpeech2TextController({
+      surface: s,
+      env: { speechRecognitionCtor: f.FakeSpeechRecognition, setTimer, clearTimer },
+      onStateChange: () => {},
+    });
+    c.toggle();
+    const recA = f.instances[0];
+    recA.emitResult([{ isFinal: action === 'move', length: 1, 0: { transcript: 'draft' } }], 0);
+    c.toggle(); // enter flush window
+    assert.equal(c.isFlushing(), true);
+
+    if (action === 'send') {
+      c.stopOnSend();
+      assert.equal(c.isFlushing(), false);
+      assert.equal(recA.aborted, true);
+      s.userEdit('', 0);
+      recA.emitResult(
+        [
+          { isFinal: true, length: 1, 0: { transcript: 'draft' } },
+          { isFinal: true, length: 1, 0: { transcript: 'leaked' } },
+        ],
+        0,
+      );
+      assert.equal(s.getValue(), '', 'stopOnSend during flush must block late results');
+    } else if (action === 'cancel') {
+      c.cancel();
+      assert.equal(c.isFlushing(), false);
+      assert.equal(recA.aborted, true);
+      recA.emitResult([{ isFinal: true, length: 1, 0: { transcript: 'draft leaked' } }], 0);
+      assert.equal(s.getValue(), 'draft', 'cancel during flush must block late results');
+    } else if (action === 'edit') {
+      s.userEdit('manual', 6);
+      c.syncExternalChange();
+      assert.equal(c.isFlushing(), false);
+      assert.equal(recA.aborted, true);
+      recA.emitResult([{ isFinal: true, length: 1, 0: { transcript: 'draft leaked' } }], 0);
+      assert.equal(s.getValue(), 'manual', 'conflicting user edit during flush must block late results');
+    } else if (action === 'move') {
+      s.userMoveCursor(0);
+      c.syncExternalChange();
+      assert.equal(c.isFlushing(), false);
+      assert.equal(recA.aborted, true);
+      recA.emitResult(
+        [
+          { isFinal: true, length: 1, 0: { transcript: 'draft' } },
+          { isFinal: true, length: 1, 0: { transcript: 'leaked' } },
+        ],
+        0,
+      );
+      assert.equal(s.getValue(), 'draft', 'caret move during post-final flush must abort flush');
+    } else if (action === 'disable') {
+      c.updateConfig({
+        enabled: false,
+        provider: 'auto',
+        language: 'en-US',
+        continuous: true,
+        interim_results: true,
+        max_duration_secs: 60,
+      });
+      assert.equal(c.isFlushing(), false);
+      assert.equal(recA.aborted, true);
+      recA.emitResult([{ isFinal: true, length: 1, 0: { transcript: 'draft leaked' } }], 0);
+      assert.equal(s.getValue(), 'draft', 'config disable during flush must block late results');
+    } else if (action === 'provider') {
+      c.updateConfig({
+        enabled: true,
+        provider: 'server',
+        language: 'en-US',
+        continuous: true,
+        interim_results: true,
+        max_duration_secs: 60,
+      });
+      assert.equal(c.isFlushing(), false);
+      assert.equal(recA.aborted, true);
+      recA.emitResult([{ isFinal: true, length: 1, 0: { transcript: 'draft leaked' } }], 0);
+      assert.equal(s.getValue(), 'draft', 'provider change during flush must block late results');
+    } else if (action === 'destroy') {
+      c.destroy();
+      assert.equal(c.isFlushing(), false);
+      assert.equal(recA.aborted, true);
+      recA.emitResult([{ isFinal: true, length: 1, 0: { transcript: 'draft leaked' } }], 0);
+      assert.equal(s.getValue(), 'draft', 'destroy during flush must block late results');
+    } else {
+      c.toggle(); // restart new session immediately during flush window
+      assert.equal(f.instances.length, 2);
+      assert.equal(recA.aborted, true);
+      recA.emitResult([{ isFinal: true, length: 1, 0: { transcript: 'draft duplicate' } }], 0);
+      assert.equal(s.getValue(), 'draft', 'old flushing rec must not duplicate into restarted session');
+      f.instances[1].emitResult([{ isFinal: true, length: 1, 0: { transcript: 'fresh' } }], 0);
+      assert.equal(s.getValue(), 'draft fresh');
+    }
+    assert.equal(s.getFocusCalls(), 0);
+    c.destroy();
+  }
+
+  // 5. Selection-snapshot flush conflict invariants (regression for P1-1):
+  // (a) Post-stop selection change BEFORE any result arrives must abort flush instead of wiping draft.
+  for (const syncFirst of [true, false]) {
+    const s = makeSurface('hello world', 11);
+    const f = makeFakeSpeechRecognitionClass();
+    const c = createSpeech2TextController({
+      surface: s,
+      env: { speechRecognitionCtor: f.FakeSpeechRecognition, setTimer, clearTimer },
+      onStateChange: () => {},
+    });
+    c.toggle(); // start (no results yet)
+    const r = f.instances[0];
+    c.toggle(); // enter stop_flush with flushSel={11,11}
+    assert.equal(c.isFlushing(), true);
+    s.userSelect(0, 11);
+    if (syncFirst) c.syncExternalChange();
+    r.emitResult([{ isFinal: true, length: 1, 0: { transcript: 'hi' } }], 0);
+    assert.equal(s.getValue(), 'hello world', 'post-stop selection before first result must not overwrite draft');
+    assert.equal(r.aborted, true);
+    assert.equal(c.isFlushing(), false);
+    c.destroy();
+  }
+
+  // (b) Mid-recording caret move before stop MUST still accept trailing flush at the moved caret.
+  {
+    const s = makeSurface('', 0);
+    const f = makeFakeSpeechRecognitionClass();
+    const c = createSpeech2TextController({
+      surface: s,
+      env: { speechRecognitionCtor: f.FakeSpeechRecognition, setTimer, clearTimer },
+      onStateChange: () => {},
+    });
+    c.toggle();
+    const r = f.instances[0];
+    r.emitResult([{ isFinal: true, length: 1, 0: { transcript: 'world' } }], 0);
+    assert.equal(s.getValue(), 'world');
+    s.userMoveCursor(0);
+    c.syncExternalChange();
+    c.toggle(); // deliberate stop after caret moved to 0; no edit/move after stop
+    assert.equal(c.isFlushing(), true);
+    r.emitResult(
+      [
+        { isFinal: true, length: 1, 0: { transcript: 'world' } },
+        { isFinal: true, length: 1, 0: { transcript: 'hello' } },
+      ],
+      1,
+    );
+    assert.equal(s.getValue(), 'hello world', 'trailing flush after mid-recording caret move must succeed');
+    assert.equal(r.aborted, false);
+    r.emitEnd();
+    assert.equal(c.isFlushing(), false);
+    c.destroy();
+  }
+
+  // (c) Intentional pre-stop selection range when !gotAnyResult is preserved and replaced by flushed final.
+  {
+    const s = makeSurface('hello world', 11);
+    s.userSelect(6, 11);
+    const f = makeFakeSpeechRecognitionClass();
+    const c = createSpeech2TextController({
+      surface: s,
+      env: { speechRecognitionCtor: f.FakeSpeechRecognition, setTimer, clearTimer },
+      onStateChange: () => {},
+    });
+    c.toggle();
+    const r = f.instances[0];
+    c.toggle(); // enter stop_flush with flushSel={6,11}
+    r.emitResult([{ isFinal: true, length: 1, 0: { transcript: 'earth' } }], 0);
+    assert.equal(s.getValue(), 'hello earth', 'intentional pre-stop range must still be replaced on flush');
+    assert.equal(r.aborted, false);
+    r.emitEnd();
+    assert.equal(c.isFlushing(), false);
+    c.destroy();
+  }
+});
+
+await runTest('task-449: transient network/audio-capture errors retry Web Speech next session; service-not-allowed stays sticky', async () => {
+  for (const transientErr of ['network', 'audio-capture'] as const) {
+    const surface = makeSurface('', 0);
+    const { FakeSpeechRecognition, instances } = makeFakeSpeechRecognitionClass();
+    let mrCount = 0;
+    const ctrl = createSpeech2TextController({
+      surface,
+      env: {
+        speechRecognitionCtor: FakeSpeechRecognition,
+        hasMediaRecorder: true,
+        getUserMedia: async () => ({ getTracks: () => [{ stop() {} }] }),
+        createMediaRecorder: () => {
+          mrCount += 1;
+          return {
+            mimeType: 'audio/webm',
+            state: 'recording',
+            ondataavailable: null,
+            onstop: null,
+            onerror: null,
+            start() {},
+            stop() {
+              this.state = 'inactive';
+              this.onstop?.();
+            },
+          };
+        },
+        fetch: async () =>
+          new Response(JSON.stringify({ enabled: true, provider: 'server' }), { status: 200 }),
+      },
+      onStateChange: () => {},
+    });
+
+    ctrl.start();
+    assert.equal(instances.length, 1);
+    instances[0].emitError(transientErr);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(mrCount, 1, `${transientErr} falls back to MediaRecorder for current attempt`);
+    ctrl.cancel();
+
+    // Subsequent mic tap MUST retry streaming Web Speech instead of staying locked in batch mode.
+    ctrl.start();
+    assert.equal(instances.length, 2, `${transientErr} must NOT set sticky speechBlocked`);
+    assert.equal(mrCount, 1);
+    instances[1].emitResult([{ isFinal: true, length: 1, 0: { transcript: 'live again' } }], 0);
+    assert.equal(surface.getValue(), 'live again');
+    ctrl.destroy();
+  }
+
+  // Permanent service-not-allowed keeps speechBlocked sticky until config changes.
+  const permSurface = makeSurface('', 0);
+  const permF = makeFakeSpeechRecognitionClass();
+  let permMr = 0;
+  const permCtrl = createSpeech2TextController({
+    surface: permSurface,
+    env: {
+      speechRecognitionCtor: permF.FakeSpeechRecognition,
+      hasMediaRecorder: true,
+      getUserMedia: async () => ({ getTracks: () => [{ stop() {} }] }),
+      createMediaRecorder: () => {
+        permMr += 1;
+        return {
+          mimeType: 'audio/webm',
+          state: 'recording',
+          ondataavailable: null,
+          onstop: null,
+          onerror: null,
+          start() {},
+          stop() {
+            this.state = 'inactive';
+            this.onstop?.();
+          },
+        };
+      },
+      fetch: async () =>
+        new Response(JSON.stringify({ enabled: true, provider: 'server' }), { status: 200 }),
+    },
+    onStateChange: () => {},
+  });
+  permCtrl.start();
+  permF.instances[0].emitError('service-not-allowed');
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(permMr, 1);
+  permCtrl.cancel();
+
+  permCtrl.start();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(permF.instances.length, 1, 'service-not-allowed stays sticky in auto mode');
+  assert.equal(permMr, 2);
+  permCtrl.cancel();
+
+  // Changing language/provider resets sticky speechBlocked.
+  permCtrl.updateConfig({
+    enabled: true,
+    provider: 'auto',
+    language: 'en-GB',
+    continuous: true,
+    interim_results: true,
+    max_duration_secs: 60,
+  });
+  permCtrl.start();
+  assert.equal(permF.instances.length, 2, 'config change clears sticky speechBlocked');
+  permCtrl.destroy();
 });

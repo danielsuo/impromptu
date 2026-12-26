@@ -439,10 +439,10 @@ describe('Unified Escape & responsive list-detail panes CDP (task-334)', { skip:
     await pressEscape(8); // Shift+Escape
     assert.equal(await ev<string>(`return window.__impWorkbench.params.peek().thread;`), threadId, 'IME/Shift Escape keeps thread');
 
-    // Inner popover closes first without double-closing thread (and blocks forwarded imp-frame-key Escape).
+    // Inner popover closes first without double-closing thread (and blocks forwarded imp-frame-chord Escape).
     await openTempPopover('#pane-chat-detail .swarm-thread');
-    await ev(`document.dispatchEvent(new CustomEvent('imp-frame-key', { detail: { key: 'Escape' } }));`);
-    assert.equal(await ev<string>(`return window.__impWorkbench.params.peek().thread;`), threadId, 'imp-frame-key blocked by popover');
+    await ev(`document.dispatchEvent(new CustomEvent('imp-frame-chord', { detail: { frameId: 'f-test', chord: 'Escape', dir: 'prev' } }));`);
+    assert.equal(await ev<string>(`return window.__impWorkbench.params.peek().thread;`), threadId, 'imp-frame-chord blocked by popover');
     await pressEscape();
     await waitFor(`!document.getElementById('t334-pop')?.open`, 'popover closed on 1st Escape');
     assert.equal(await ev<string>(`return window.__impWorkbench.params.peek().thread;`), threadId, 'thread stays open after popover Escape');
@@ -541,11 +541,11 @@ describe('Unified Escape & responsive list-detail panes CDP (task-334)', { skip:
     await pressEscape();
     await waitFor(`!window.__impWorkbench.params.peek().task`, '2nd Escape closes task detail');
 
-    // Stepwise task -> focus unwind (including forwarded imp-frame-key Escape).
+    // Stepwise task -> focus unwind (including forwarded imp-frame-chord Escape).
     await ev(`window.__impWorkbench.setParams({ view: 'tasks', tab: 'explore', focus: ${JSON.stringify(parentTaskId)}, task: ${JSON.stringify(childTaskId)} }, { history: 'push' });`);
     await waitFor(`Boolean(document.querySelector('#pane-tasks-detail .imp-tasks-detail-title'))`, 'explore task+focus open');
-    await ev(`document.dispatchEvent(new CustomEvent('imp-frame-key', { detail: { chord: 'Escape' } }));`);
-    await waitFor(`!window.__impWorkbench.params.peek().task && window.__impWorkbench.params.peek().focus === ${JSON.stringify(parentTaskId)}`, 'imp-frame-key Escape closes task keeping focus');
+    await ev(`document.dispatchEvent(new CustomEvent('imp-frame-chord', { detail: { frameId: 'f-test', chord: 'Escape', dir: 'prev' } }));`);
+    await waitFor(`!window.__impWorkbench.params.peek().task && window.__impWorkbench.params.peek().focus === ${JSON.stringify(parentTaskId)}`, 'imp-frame-chord Escape closes task keeping focus');
     await pressEscape();
     await waitFor(`!window.__impWorkbench.params.peek().focus`, 'next Escape clears tasks focus');
 
@@ -782,7 +782,7 @@ describe('Unified Escape & responsive list-detail panes CDP (task-334)', { skip:
     `);
     assert.deepEqual(afterQuotaEsc, { dw: 0, q: 'acme', tab: 'slots', focusedBucket: 'acme:api:beta-pool' });
 
-    // List-focus Escape & forwarded imp-frame-key Escape both close Quota detail.
+    // List-focus Escape & forwarded imp-frame-chord Escape both close Quota detail.
     const alphaBtnSel = '#pane-quota [data-part="slot-card"][data-bucket-key="acme:api:alpha-pool"] [data-part="slot-title-btn"]';
     await clickEl(alphaBtnSel);
     await waitFor(`Boolean(document.querySelector('#pane-quota-detail imp-models-quota-drawer[data-pane-docked="true"]')?.open)`, 'quota reopened for list Esc');
@@ -792,8 +792,8 @@ describe('Unified Escape & responsive list-detail panes CDP (task-334)', { skip:
 
     await clickEl(alphaBtnSel);
     await waitFor(`Boolean(document.querySelector('#pane-quota-detail imp-models-quota-drawer[data-pane-docked="true"]')?.open)`, 'quota reopened for frame Esc');
-    await ev(`document.dispatchEvent(new CustomEvent('imp-frame-key', { detail: { key: 'Escape' } }));`);
-    await waitFor(`!window.__impWorkbench.params.peek().focus && document.getElementById('pane-quota-detail')?.hidden === true`, 'quota imp-frame-key Escape');
+    await ev(`document.dispatchEvent(new CustomEvent('imp-frame-chord', { detail: { frameId: 'f-test', chord: 'Escape', dir: 'prev' } }));`);
+    await waitFor(`!window.__impWorkbench.params.peek().focus && document.getElementById('pane-quota-detail')?.hidden === true`, 'quota imp-frame-chord Escape');
 
     // Resize persistence across reload, drag-collapse close, and workbench.layout.reset.
     await ev(`window.__impWorkbench.setParams({ q: '', focus: 'acme:api:alpha-pool' }, { history: 'push' });`);
@@ -1015,11 +1015,11 @@ describe('Unified Escape & responsive list-detail panes CDP (task-334)', { skip:
       await new Promise((r) => setTimeout(r, 150));
     `);
 
-    // Forwarded imp-frame-key Escape clears Chat filter.
+    // Forwarded imp-frame-chord Escape clears Chat filter.
     await ev(`window.__impWorkbench.setParams({ view: 'chat', channel: 'ops', q: 'framed' }, { history: 'replace' });`);
     await waitFor(`window.__impWorkbench.params.peek().q === 'framed'`, 'framed q set');
-    await ev(`document.dispatchEvent(new CustomEvent('imp-frame-key', { detail: { key: 'Escape' } }));`);
-    await waitFor(`!window.__impWorkbench.params.peek().q`, 'imp-frame-key cleared chat q');
+    await ev(`document.dispatchEvent(new CustomEvent('imp-frame-chord', { detail: { frameId: 'f-test', chord: 'Escape', dir: 'prev' } }));`);
+    await waitFor(`!window.__impWorkbench.params.peek().q`, 'imp-frame-chord cleared chat q');
 
     // --- 3. Tasks: task detail -> q/status/filter/tag clear keeping tab ---
     await navigate(`/?view=tasks&tab=global&q=${encodeURIComponent('#ui alpha')}&status=in_progress&filter=needs_you&task=${encodeURIComponent(childTaskId)}`);

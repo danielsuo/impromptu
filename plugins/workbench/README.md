@@ -43,9 +43,12 @@ zero edits to `plugins/workbench/`.
     targeting (degrading cleanly to command/navigation mode when no plugin
     registers a `composer`), isolated 64-target drafts, `@mention`, `/`, `?`,
     `>`, and `#` providers, code-fence-safe mention extraction, durable offline
-    outbox, and default keymap (`Mod+1..9` live pinned nav view slots,
-    `Mod+Shift+f`, `Mod+Shift+p`, `Mod+p`) + live user
-    `[ui.shortcuts].bindings` reload.
+    outbox, and unified plugin-owned `[[ui.shortcuts]]` keymap (Workbench owns
+    `Mod+Shift+f`, `Mod+Shift+p`, `Mod+p`, plus default-unbound
+    `workbench.view.settings` and `workbench.shortcuts.help`; `views` owns
+    `Mod+1..9` and unbound slot 10 via `nav.switchSlot`) + live
+    `[ui.shortcuts.plugins.<name>]` reload (legacy `[ui.shortcuts].bindings`
+    compatible).
 -   `ui/feedback.{ts,css}` (`workbench.feedback`): Silent pre-dialog
     secret-masked viewport capture, lazy-loaded `<imp-canvas-annotator>`,
     sanitized diagnostic context, and `POST /api/feedback` submission with toast
@@ -55,4 +58,7 @@ zero edits to `plugins/workbench/`.
     `PATCH /api/settings` (6-layer provenance, sparse comment-preserving
     `Reset` + `Undo`, locked `env`/`cli` badges, opaque secrets, `one-way`
     `<imp-confirm-gate>`, reversible `Restart required` banner,
-    `409 E_CONFIG_CHANGED` recovery, and redacted raw TOML dialog).
+    `409 E_CONFIG_CHANGED` recovery, redacted raw TOML dialog, and the unified
+    **Keyboard Shortcuts** editor grouped by owning plugin with press-to-record,
+    `validateOnly` conflict preview, atomic `Swap`, `Unbind`, `Reset`, plugin
+    jump links, and collapsed **Inactive plugin overrides**).

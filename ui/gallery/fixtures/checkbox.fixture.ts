@@ -1,4 +1,4 @@
-// Gallery Lookbook fixture for <imp-checkbox> (ui/SPEC.md §7.3 #11).
+// Gallery Lookbook fixture for <imp-checkbox> (ui/SPEC.md).
 import { type ImpCheckbox } from '../../components/checkbox';
 import '../../components/checkbox';
 

@@ -1,0 +1,207 @@
+# Canonical OSS Store contract propagation matrix.
+#
+# Single source of truth enforced fail-closed by:
+#   - `verifiers/doctor.sh` (`[store-contract-parity]`)
+#   - `plugins/store/tests/conformance_test.rs`
+#   - `plugins/{store,postgres_store}/verifiers/verify.sh`
+#
+# Every `pub trait StoreBackend` method must either be explicitly overridden by
+# each production OSS `impl StoreBackend` or appear under
+# `[backends.<Name>.defaults]` with `kind = "delegate" | "na"` and a non-empty
+# `reason` (>= 12 chars). Stale entries fail closed.
+#
+# Every inherent `pub fn` on a registered backend struct must appear under
+# `[backends.<Name>.pub_fns]` with `category` in
+# `constructor | config | ops | diagnostics | backend_extension` and a `reason`,
+# preventing ad-hoc backend-only data APIs from bypassing `StoreBackend` and
+# `store/*` RPC.
+
+schema_version = 1
+
+[rpc_methods]
+# `surface = "backend"` -> listed in `store_methods()`, registered & gated via
+# `require_method_auth` in `rpc_server.rs`, called in `rpc_backend.rs`, and
+# classified in `STORE_METHOD_AUTH_TIERS` (`rpc_server/auth.rs`).
+# `surface = "host_bridge"` -> listed in `store_host_methods()` and classified
+# as `host_bridge` in `STORE_METHOD_AUTH_TIERS` (dispatched by host bridge).
+METHOD_STORE_OPEN = { wire = "store/open", surface = "backend", auth = "open_anchored", api = "StoreServerOpener::open" }
+METHOD_STORE_OPEN_SIBLING = { wire = "store/open_sibling", surface = "backend", auth = "scoped_read", api = "StoreBackend::open_sibling" }
+METHOD_STORE_CLOSE = { wire = "store/close", surface = "backend", auth = "scoped_write", api = "RpcStoreBackend session close" }
+METHOD_STORE_ENSURE_TABLE = { wire = "store/ensure_table", surface = "backend", auth = "scoped_write", api = "StoreBackend::ensure_table_spec" }
+METHOD_STORE_DROP_TABLE = { wire = "store/drop_table", surface = "backend", auth = "admin_only", api = "StoreBackend::drop_table" }
+METHOD_STORE_READ = { wire = "store/read", surface = "backend", auth = "scoped_read_head_seq", api = "StoreBackend::read" }
+METHOD_STORE_ACTIVE_NODES_PAGE = { wire = "store/active_nodes_page", surface = "backend", auth = "scoped_read", api = "StoreBackend::active_nodes_page" }
+METHOD_STORE_TAGGED_PAGE = { wire = "store/tagged_page", surface = "backend", auth = "scoped_read", api = "StoreBackend::query_tagged_page" }
+METHOD_STORE_INCOMING_TREE = { wire = "store/incoming_tree", surface = "backend", auth = "scoped_read", api = "StoreBackend::query_incoming_tree" }
+METHOD_STORE_TRY_READ_TABLE = { wire = "store/try_read_table", surface = "backend", auth = "scoped_read", api = "StoreBackend::try_read_table_spec" }
+METHOD_STORE_COMMIT = { wire = "store/commit", surface = "backend", auth = "scoped_write", api = "StoreBackend::commit_with_meta" }
+METHOD_STORE_SIMULATE_SCRATCH = { wire = "store/simulate_scratch", surface = "backend", auth = "scoped_read", api = "StoreBackend::simulate_scratch*" }
+METHOD_STORE_FILE_ACTION = { wire = "store/file_action", surface = "backend", auth = "scoped_read", api = "StoreBackend::file_action" }
+METHOD_STORE_RESERVE_OP = { wire = "store/reserve_op", surface = "backend", auth = "scoped_write", api = "StoreBackend::reserve_op" }
+METHOD_STORE_COMPLETE_OP = { wire = "store/complete_op", surface = "backend", auth = "scoped_write", api = "StoreBackend::complete_op" }
+METHOD_STORE_FAIL_OP_UNKNOWN = { wire = "store/fail_op_unknown", surface = "backend", auth = "scoped_write", api = "StoreBackend::fail_op_unknown" }
+METHOD_STORE_OP_STATUS = { wire = "store/op_status", surface = "backend", auth = "scoped_write", api = "StoreBackend::op_status / lookup_commit_dedupe" }
+METHOD_STORE_PRUNE_EVENTS = { wire = "store/prune_events", surface = "backend", auth = "admin_only", api = "StoreBackend::prune_events_through" }
+METHOD_STORE_EXPORT = { wire = "store/export", surface = "backend", auth = "admin_only", api = "StoreBackend::export" }
+METHOD_STORE_WATCH = { wire = "store/watch", surface = "backend", auth = "scoped_read", api = "StoreBackend::subscribe_filtered" }
+METHOD_STORE_ENSURE_TABLES = { wire = "store/ensure_tables", surface = "host_bridge", auth = "host_bridge", api = "plugin_bridge::ensure_plugin_tables" }
+METHOD_STORE_TABLE_QUERY = { wire = "store/table_query", surface = "host_bridge", auth = "host_bridge", api = "plugin_bridge::exec_store_table_rpc" }
+METHOD_STORE_TABLE_GET = { wire = "store/table_get", surface = "host_bridge", auth = "host_bridge", api = "plugin_bridge::exec_store_table_rpc" }
+METHOD_STORE_TABLE_PUT = { wire = "store/table_put", surface = "host_bridge", auth = "host_bridge", api = "plugin_bridge::exec_store_table_rpc" }
+METHOD_STORE_TABLE_PATCH = { wire = "store/table_patch", surface = "host_bridge", auth = "host_bridge", api = "plugin_bridge::exec_store_table_rpc" }
+METHOD_STORE_TABLE_DELETE = { wire = "store/table_delete", surface = "host_bridge", auth = "host_bridge", api = "plugin_bridge::exec_store_table_rpc" }
+
+[backends.MemoryBackend]
+file = "plugins/store/src/memory.rs"
+role = "reference"
+
+[backends.MemoryBackend.defaults]
+commit_as_caller = { kind = "delegate", reason = "In-process backend; StoreHooks stamps caller and enforces policy before delegating to commit." }
+query_tagged_page = { kind = "delegate", reason = "Uses default_query_tagged_page over in-memory NodeTagEntries/Nodes/Edges reads." }
+query_incoming_tree = { kind = "delegate", reason = "Uses default_query_incoming_tree over in-memory Edges/Nodes reads." }
+try_read_table = { kind = "delegate", reason = "Delegates directly to try_read_table_spec via TableSpec::from(schema)." }
+path = { kind = "na", reason = "Pure in-memory reference backend has no filesystem database path." }
+is_distributed = { kind = "na", reason = "Single-process mutex-serialized reference backend (returns false)." }
+is_remote_rpc = { kind = "na", reason = "In-process backend; commit hooks execute locally (returns false)." }
+cancel_reconnect = { kind = "na", reason = "In-process backend maintains no network or IPC reconnect loop." }
+
+[backends.MemoryBackend.pub_fns]
+new = { category = "constructor", reason = "Constructs an empty in-memory reference backend." }
+from_snapshot = { category = "constructor", reason = "Seeds an ephemeral in-memory backend for scratch simulation." }
+with_clock = { category = "config", reason = "Injects a deterministic ClockFn for timestamp and TTL tests." }
+with_dedupe_limits = { category = "config", reason = "Configures OpDedupeLimits retention bounds on construction." }
+set_dedupe_limits = { category = "config", reason = "Updates OpDedupeLimits retention bounds at runtime." }
+op_dedupe_len = { category = "diagnostics", reason = "Reports retained op_dedupe entry count for pruning checks." }
+
+[backends.SqliteBackend]
+file = "plugins/store/src/sqlite.rs"
+role = "reference"
+
+[backends.SqliteBackend.defaults]
+commit_as_caller = { kind = "delegate", reason = "In-process backend; StoreHooks stamps caller and enforces policy before delegating to commit." }
+try_read_table = { kind = "delegate", reason = "Delegates directly to try_read_table_spec via TableSpec::from(schema)." }
+is_distributed = { kind = "na", reason = "Single-writer local SQLite WAL reference backend (returns false)." }
+is_remote_rpc = { kind = "na", reason = "In-process backend; commit hooks execute locally (returns false)." }
+cancel_reconnect = { kind = "na", reason = "Local SQLite file backend maintains no remote reconnect loop." }
+
+[backends.SqliteBackend.pub_fns]
+open = { category = "constructor", reason = "Opens or creates a file-backed SQLite WAL reference store." }
+open_read_only = { category = "constructor", reason = "Opens an existing SQLite file strictly read-only without DDL." }
+open_in_memory = { category = "constructor", reason = "Opens an ephemeral :memory: SQLite reference store." }
+is_read_only = { category = "diagnostics", reason = "Reports whether this SQLite handle was opened read-only." }
+read_pool_capacity = { category = "diagnostics", reason = "Reports configured SQLite WAL read-only connection pool size." }
+with_clock = { category = "config", reason = "Injects a deterministic ClockFn for timestamp and TTL tests." }
+with_dedupe_limits = { category = "config", reason = "Configures OpDedupeLimits retention bounds on construction." }
+set_dedupe_limits = { category = "config", reason = "Updates OpDedupeLimits retention bounds at runtime." }
+op_dedupe_len = { category = "diagnostics", reason = "Reports retained op_dedupe row count for pruning checks." }
+compact = { category = "ops", reason = "SQLite-specific VACUUM, WAL checkpoint, and offline file compaction." }
+
+[backends.RpcStoreBackend]
+file = "plugins/store/src/rpc_backend.rs"
+role = "proxy"
+
+[backends.RpcStoreBackend.defaults]
+try_read_table = { kind = "delegate", reason = "Delegates directly to try_read_table_spec over store/try_read_table." }
+after_cursor = { kind = "delegate", reason = "Delegates directly to read(StoreRead::AfterCursor) over store/read." }
+now_ms = { kind = "delegate", reason = "Uses local epoch_now_ms() without an extra synchronous RPC round-trip." }
+deleted_node_tags = { kind = "na", reason = "Relies on inline node.deleted payload.tags without extra RPC reads." }
+advance_after_cursor = { kind = "na", reason = "Authoritative store server owns store.commit.after and its cursor." }
+is_distributed = { kind = "na", reason = "Client proxy stays unhooked; server runs hooks with backing store flag." }
+
+[backends.RpcStoreBackend.pub_fns]
+connect_stdio = { category = "constructor", reason = "Connects an RPC client to a stdio store plugin subprocess." }
+connect_stdio_with_token = { category = "constructor", reason = "Connects an authenticated RPC client to a stdio store plugin." }
+connect_unix = { category = "constructor", reason = "Connects an auto-reconnecting RPC client to a Unix socket daemon." }
+connect_unix_with_token = { category = "constructor", reason = "Connects an authenticated RPC client to a Unix socket daemon." }
+connect_in_process_registry = { category = "constructor", reason = "Connects an in-process duplex RPC client to an RpcRegistry." }
+connect_in_process_registry_with_token = { category = "constructor", reason = "Connects an authenticated in-process duplex RPC client." }
+connect_in_process_factory = { category = "constructor", reason = "Connects an in-process duplex RPC client via a server factory." }
+open_another = { category = "constructor", reason = "Opens a second store_id session over the same RPC peer driver." }
+store_id = { category = "diagnostics", reason = "Returns the logical RPC session store_id." }
+backend_name = { category = "diagnostics", reason = "Returns the remote backend identifier from StoreOpenResult." }
+
+[backends.SessionScopedBackend]
+file = "plugins/store/src/rpc_server/auth.rs"
+role = "wrapper"
+
+[backends.SessionScopedBackend.defaults]
+
+[backends.SessionScopedBackend.pub_fns]
+
+[backends.NoopBackend]
+file = "plugins/store/src/store.rs"
+role = "sink"
+
+[backends.NoopBackend.defaults]
+commit_with_meta = { kind = "na", reason = "Stateless sink rejects client_op_id dedupe and delegates plain commits." }
+commit_as_caller = { kind = "delegate", reason = "Stateless sink delegates to validating no-op commit." }
+lookup_commit_dedupe = { kind = "na", reason = "Stateless sink retains no op_dedupe entries (returns Ok(None))." }
+reserve_op = { kind = "na", reason = "Stateless sink cannot persist two-phase op reservations." }
+complete_op = { kind = "na", reason = "Stateless sink cannot finalize two-phase op reservations." }
+fail_op_unknown = { kind = "na", reason = "Stateless sink cannot record unknown op reservation outcomes." }
+op_status = { kind = "na", reason = "Stateless sink retains no op reservation status rows." }
+prune_events_through = { kind = "na", reason = "Stateless sink retains no event log to prune." }
+active_nodes_page = { kind = "delegate", reason = "Uses default_active_nodes_page over empty reads." }
+query_tagged_page = { kind = "delegate", reason = "Uses default_query_tagged_page over empty reads." }
+query_incoming_tree = { kind = "delegate", reason = "Uses default_query_incoming_tree over empty reads." }
+try_read_table = { kind = "delegate", reason = "Delegates directly to try_read_table_spec via TableSpec::from(schema)." }
+subscribe_filtered = { kind = "delegate", reason = "Stateless sink never emits events; delegates to quiet subscribe." }
+deleted_node_tags = { kind = "na", reason = "Stateless sink retains no soft-deleted node tombstones." }
+isolate_edge_kind = { kind = "na", reason = "Stateless sink never emits edge events to isolate." }
+isolated_edge_kinds = { kind = "na", reason = "Stateless sink tracks no isolated edge kinds." }
+path = { kind = "na", reason = "Stateless sink has no filesystem database path." }
+after_cursor = { kind = "delegate", reason = "Delegates to read(StoreRead::AfterCursor), returning Ok(0)." }
+advance_after_cursor = { kind = "na", reason = "Stateless sink persists no after_cursor (returns Ok(0))." }
+is_distributed = { kind = "na", reason = "Stateless local sink is not distributed (returns false)." }
+is_remote_rpc = { kind = "na", reason = "Stateless local sink is not an RPC proxy (returns false)." }
+simulate_scratch = { kind = "na", reason = "Stateless sink does not support scratch simulation." }
+simulate_scratch_empty = { kind = "na", reason = "Stateless sink does not support empty scratch simulation." }
+file_action = { kind = "na", reason = "Stateless sink has no blob or file storage." }
+open_sibling = { kind = "na", reason = "Stateless sink has no sibling stores (returns Ok(None))." }
+drop_table = { kind = "na", reason = "Stateless sink validates table name and returns Ok(false)." }
+export = { kind = "na", reason = "Stateless sink retains no state to export." }
+cancel_reconnect = { kind = "na", reason = "Stateless sink maintains no reconnect loop." }
+
+[backends.NoopBackend.pub_fns]
+new = { category = "constructor", reason = "Constructs a stateless NoopBackend." }
+with_clock = { category = "config", reason = "Injects a deterministic ClockFn for tests." }
+
+[backends.PostgresBackend]
+file = "plugins/postgres_store/src/backend.rs"
+role = "primary"
+
+[backends.PostgresBackend.defaults]
+commit_as_caller = { kind = "delegate", reason = "In-process backend; StoreHooks stamps caller and enforces policy before delegating to commit." }
+query_tagged_page = { kind = "delegate", reason = "Uses default_query_tagged_page over indexed NodeTagEntries/Nodes/Edges reads." }
+query_incoming_tree = { kind = "delegate", reason = "Uses default_query_incoming_tree over indexed Edges/Nodes reads." }
+try_read_table = { kind = "delegate", reason = "Delegates directly to try_read_table_spec via TableSpec::from(schema)." }
+path = { kind = "na", reason = "Network/socket PostgreSQL backend has no local database file path." }
+after_cursor = { kind = "delegate", reason = "Delegates directly to read(StoreRead::AfterCursor) from store_meta." }
+is_remote_rpc = { kind = "na", reason = "Direct SQL backend; authoritative server runs hooks locally (returns false)." }
+open_sibling = { kind = "na", reason = "Single-namespace scoped PostgreSQL schema stores all tables together (Ok(None))." }
+
+[backends.PostgresBackend.pub_fns]
+open = { category = "constructor", reason = "Opens a pooled PostgresBackend from a validated PostgresConfig." }
+open_dsn = { category = "constructor", reason = "Parses a PostgreSQL URI and opens a pooled PostgresBackend." }
+from_driver = { category = "constructor", reason = "Constructs a PostgresBackend over an injected PgDriver." }
+with_scope = { category = "constructor", reason = "Opens a sibling tenant-scope handle sharing the connection pool lease." }
+with_clock = { category = "config", reason = "Injects a deterministic ClockFn for timestamp and TTL tests." }
+set_dedupe_limits = { category = "config", reason = "Updates OpDedupeLimits retention bounds at runtime." }
+config = { category = "diagnostics", reason = "Returns the active redacted-Debug PostgresConfig." }
+scope = { category = "diagnostics", reason = "Returns the active logical tenant scope name." }
+pg_schema = { category = "diagnostics", reason = "Returns the active PostgreSQL schema namespace." }
+redacted_url = { category = "diagnostics", reason = "Returns the password-redacted PostgreSQL connection URI." }
+statement_cache_stats = { category = "diagnostics", reason = "Reports per-connection prepared-statement LRU cache counters." }
+listen_stats = { category = "diagnostics", reason = "Reports LISTEN/NOTIFY supervisor connection and wakeup counters." }
+catchup_notifications = { category = "ops", reason = "Triggers an immediate PostgreSQL LISTEN/NOTIFY sequence catch-up poll." }
+migrate = { category = "ops", reason = "Runs idempotent advisory-locked PostgreSQL core DDL migrations." }
+op_dedupe_len = { category = "diagnostics", reason = "Reports retained op_dedupe row count for pruning checks." }
+query_nodes_jsonb_contains = { category = "backend_extension", reason = "PostgreSQL-only JSONB @> GIN query; promote to StoreRead before cross-backend use." }
+
+[backends.DomainRevBackend]
+file = "ui/src/rev_http.rs"
+role = "wrapper"
+
+[backends.DomainRevBackend.defaults]
+
+[backends.DomainRevBackend.pub_fns]

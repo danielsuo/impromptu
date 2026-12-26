@@ -4,10 +4,22 @@
 //! Keeps `plugins/store/` strictly focused on generic coordination graph + ORM primitives while
 //! enforcing per-turn and initiating-principal access control above the substrate.
 
-use crate::elevations::{has_active_elevation, PowerGroup};
+mod elev_match;
+mod protected_roots;
+
+use crate::elevations::{
+    batch_approves_elevation_row, check_admin_elevation_approval_async,
+    check_rbac_batch_ownership_async, check_rbac_owner_scoped_tables_async,
+    check_self_owned_agent_delete, check_self_owned_agent_tags, has_active_elevation,
+    is_self_owned_agent_human, sql_int, sql_text, sql_val_to_json, AdminElevationApprovalCtx,
+    ElevationApprovalPolicy, PowerGroup, REVOKED_PRINCIPAL_TAGS,
+};
+use elev_match::{elev_node_active_for, elevs_grant_group, elevs_grant_kind};
 use impromptu_store::{store_table, Caller, Store, StoreRecord, TableQuery, VersionedRow};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+
+pub use protected_roots::PROTECTED_ROOT_APPROVALS_NODE_ID;
 
 pub const CHANNEL_ACLS_TABLE: &str = "channel_acls";
 
@@ -702,6 +714,9 @@ pub struct RbacConfig {
     /// `policy:elevations` is absent (defaults to empty; overridden by `policy:elevations`).
     #[serde(skip)]
     pub elevation_self_serve_groups: BTreeSet<String>,
+    /// Operator-configured `[plugins.elevations]` two-person and admin-approval fallback policy.
+    #[serde(skip)]
+    pub elevation_approval_policy: ElevationApprovalPolicy,
 }
 
 impl Default for RbacConfig {
@@ -713,6 +728,7 @@ impl Default for RbacConfig {
             protected_kinds: Vec::new(),
             elevation_lead_roles: crate::elevations::default_lead_roles(),
             elevation_self_serve_groups: BTreeSet::new(),
+            elevation_approval_policy: ElevationApprovalPolicy::default(),
         }
     }
 }
@@ -725,6 +741,10 @@ impl RbacConfig {
         elev: &crate::elevations::ElevationsConfig,
     ) -> Result<(), String> {
         let valid = elev.clone().validate()?;
+        self.elevation_approval_policy = ElevationApprovalPolicy {
+            require_two_person_elevation: valid.require_two_person_elevation,
+            admin_approval_groups: valid.admin_approval_groups,
+        };
         if valid.enabled && valid.self_serve != Some(false) {
             self.elevation_lead_roles = valid.lead_roles;
             self.elevation_self_serve_groups = valid.self_serve_groups;
@@ -845,7 +865,16 @@ impl Rbac {
             return Err(rbac_deny("tainted commit rejected"));
         }
         if caller == "system" || caller == impromptu_store::STORE_PRINCIPAL {
-            return Ok(());
+            if ops.iter().any(protected_roots::targets_approvals_node) {
+                return Err(rbac_deny(&format!(
+                    "caller '{caller}' cannot modify '{PROTECTED_ROOT_APPROVALS_NODE_ID}'"
+                )));
+            }
+            return check_rbac_batch_ownership_async(
+                &self.config.tenancy, caller, true, true, ops, meta, state,
+            )
+            .await
+            .map_err(|e| rbac_deny(&e));
         }
 
         let caller_node_key = if caller.starts_with("human:") || caller.starts_with("agent:") {
@@ -885,8 +914,36 @@ impl Rbac {
             }
         }
 
+        protected_roots::validate_batch(
+            protected_roots::ApprovalCaller {
+                tenancy: &self.config.tenancy,
+                caller,
+                bare_caller,
+                is_human,
+                is_owner,
+                caller_node: caller_node.as_ref(),
+            },
+            ops,
+            state,
+        )
+        .await?;
+
+        check_rbac_batch_ownership_async(
+            &self.config.tenancy, caller, false, is_owner, ops, meta, state,
+        )
+        .await
+        .map_err(|e| rbac_deny(&e))?;
+
         if is_owner {
-            return Ok(());
+            return check_rbac_owner_scoped_tables_async(
+                &self.config.tenancy,
+                &self.config.elevation_approval_policy,
+                caller,
+                ops,
+                state,
+            )
+            .await
+            .map_err(|e| rbac_deny(&e));
         }
 
         // Resolve active elevation grants (`node:elev:<id>` when `meta["elevation_id"]` is passed,
@@ -952,8 +1009,11 @@ impl Rbac {
             active_elevs: &active_elevs,
             state,
         };
-        for op in ops {
-            self.validate_op(&ctx, op).await?;
+        for (op_idx, op) in ops.iter().enumerate() {
+            if protected_roots::targets_approvals_node(op) {
+                continue;
+            }
+            self.validate_op(&ctx, op_idx, op).await?;
         }
         Ok(())
     }
@@ -961,6 +1021,7 @@ impl Rbac {
     async fn validate_op(
         &self,
         ctx: &CommitOpCtx<'_>,
+        op_idx: usize,
         op: &impromptu_store::CommitOp,
     ) -> Result<(), String> {
         use impromptu_store::CommitOp;
@@ -1005,15 +1066,17 @@ impl Rbac {
                             .as_ref()
                             .is_some_and(|_| is_agent_node_target(id_str, &existing_tags)))
                 {
-                    check_agent_node_put(
-                        caller,
-                        id_str,
-                        tags,
-                        body,
-                        existing.as_ref(),
-                        &existing_tags,
-                        host_delegated,
-                    )?;
+                    if is_self_owned_agent_human(&self.config.tenancy, caller, id_str) {
+                        check_self_owned_agent_tags(
+                            &self.config.tenancy, caller, id_str, tags, &existing_tags,
+                        )
+                        .map_err(|e| rbac_deny(&e))?;
+                    } else {
+                        check_agent_node_put(
+                            caller, id_str, tags, body, existing.as_ref(), &existing_tags,
+                            host_delegated,
+                        )?;
+                    }
                 }
                 if let Some(ref existing) = existing {
                     self.check_target_id_and_tags(NodeTargetCheck {
@@ -1073,7 +1136,10 @@ impl Rbac {
                     active_elevs,
                     is_existing: existing.is_some(),
                 })?;
-                if !roster_elev && is_agent_node_target(id_str, &existing_tags) {
+                if !roster_elev
+                    && !is_self_owned_agent_human(&self.config.tenancy, caller, id_str)
+                    && is_agent_node_target(id_str, &existing_tags)
+                {
                     check_agent_node_put(
                         caller,
                         id_str,
@@ -1140,9 +1206,14 @@ impl Rbac {
                         .is_some_and(|_| is_agent_node_target(id_str, &existing_tags)))
                     && !roster_elev
                 {
-                    return Err(rbac_deny(&format!(
-                        "caller '{caller}' cannot delete agent node '{id_str}' without Owner directive or roster_admin elevation"
-                    )));
+                    if is_self_owned_agent_human(&self.config.tenancy, caller, id_str) {
+                        check_self_owned_agent_delete(caller, id_str, &existing_tags)
+                            .map_err(|e| rbac_deny(&e))?;
+                    } else {
+                        return Err(rbac_deny(&format!(
+                            "caller '{caller}' cannot delete agent node '{id_str}' without Owner directive or roster_admin elevation"
+                        )));
+                    }
                 }
                 if let Some(node) = existing {
                     self.check_target_id_and_tags(NodeTargetCheck {
@@ -1190,15 +1261,25 @@ impl Rbac {
                         .is_some_and(|_| is_agent_node_target(id_str, &existing_tags)))
                     && !roster_elev
                 {
-                    let only_runtime_presence = id_str == caller
-                        && !tags.is_empty()
-                        && tags.iter().all(|t| {
-                            matches!(t.trim().to_ascii_lowercase().as_str(), "offline" | "starting")
-                        });
-                    if !only_runtime_presence {
-                        return Err(rbac_deny(&format!(
-                            "caller '{caller}' cannot mutate tags on agent node '{id_str}' without Owner directive or roster_admin elevation"
-                        )));
+                    if is_self_owned_agent_human(&self.config.tenancy, caller, id_str) {
+                        let (next, prev) = if matches!(op, CommitOp::AddTags { .. }) {
+                            (tags.as_slice(), &[][..])
+                        } else {
+                            (&[][..], tags.as_slice())
+                        };
+                        check_self_owned_agent_tags(&self.config.tenancy, caller, id_str, next, prev)
+                            .map_err(|e| rbac_deny(&e))?;
+                    } else {
+                        let only_runtime_presence = id_str == caller
+                            && !tags.is_empty()
+                            && tags.iter().all(|t| {
+                                matches!(t.trim().to_ascii_lowercase().as_str(), "offline" | "starting")
+                            });
+                        if !only_runtime_presence {
+                            return Err(rbac_deny(&format!(
+                                "caller '{caller}' cannot mutate tags on agent node '{id_str}' without Owner directive or roster_admin elevation"
+                            )));
+                        }
                     }
                 }
                 if let Some(node) = existing {
@@ -1225,10 +1306,16 @@ impl Rbac {
             }
             CommitOp::EmitEvent { kind, target, .. } => {
                 let kind_lc = kind.trim().to_ascii_lowercase();
+                if kind_lc == "elevation.approved"
+                    && !(is_human && batch_approves_elevation_row(ctx.ops, target))
+                {
+                    return Err(rbac_deny(&format!(
+                        "caller '{caller}' cannot emit '{kind}' (owner-only)"
+                    )));
+                }
                 if matches!(
                     kind_lc.as_str(),
-                    "elevation.approved"
-                        | "elevation.expired"
+                    "elevation.expired"
                         | "elevation.policy_updated"
                         | "policy.auto_mode"
                         | "model.judge.completed"
@@ -1263,9 +1350,21 @@ impl Rbac {
             CommitOp::TablePut { table, pk, values, .. } => {
                 let t_lc = table.trim().to_ascii_lowercase();
                 match t_lc.as_str() {
-                    "tool_grants" => Err(rbac_deny(&format!(
-                        "caller '{caller}' cannot modify tool_grants table (owner-only)"
-                    ))),
+                    "tool_grants" => {
+                        let tg_ctx = crate::tool_access::tool_access_aod::ToolGrantCheckCtx {
+                            tenancy: &self.config.tenancy,
+                            caller,
+                            is_owner: false,
+                            state,
+                            prior_ops: &ctx.ops[..op_idx],
+                            ops: ctx.ops,
+                        };
+                        crate::tool_access::tool_access_aod::check_rbac_tool_grant_put_async(
+                            &tg_ctx, pk, values,
+                        )
+                        .await
+                        .map_err(|e| rbac_deny(&e))
+                    }
                     "channel_acls" => {
                         if elevs_grant_group(active_elevs, "channels_admin", None) {
                             Ok(())
@@ -1498,36 +1597,6 @@ fn is_model_selection_state_node(id: &str) -> bool {
         || key.starts_with("models.virtual.")
 }
 
-fn sql_val_to_json(v: &impromptu_store::SqlVal) -> serde_json::Value {
-    use impromptu_store::SqlVal;
-    match v {
-        SqlVal::Null => serde_json::Value::Null,
-        SqlVal::Text(s) => serde_json::Value::String(s.clone()),
-        SqlVal::Int(i) => serde_json::json!(i),
-        SqlVal::Real(f) => serde_json::json!(f),
-        SqlVal::Bool(b) => serde_json::Value::Bool(*b),
-        SqlVal::Blob(b) => serde_json::json!(b),
-        SqlVal::Json(j) => j.clone(),
-    }
-}
-
-fn sql_text<'a>(
-    values: &'a BTreeMap<String, impromptu_store::SqlVal>,
-    key: &str,
-) -> Option<&'a str> {
-    match values.get(key)? {
-        impromptu_store::SqlVal::Text(s) => Some(s.trim()),
-        _ => None,
-    }
-}
-
-fn sql_int(values: &BTreeMap<String, impromptu_store::SqlVal>, key: &str) -> Option<i64> {
-    match values.get(key)? {
-        impromptu_store::SqlVal::Int(i) => Some(*i),
-        _ => None,
-    }
-}
-
 async fn state_has_live_message(sf: &impromptu_core::StateFn, msg_id: &str) -> bool {
     let clean = msg_id.trim();
     if clean.is_empty() {
@@ -1542,8 +1611,6 @@ async fn state_has_live_message(sf: &impromptu_core::StateFn, msg_id: &str) -> b
                 && json_node_has_any_tag(&n, &["message"])
         })
 }
-
-const REVOKED_PRINCIPAL_TAGS: &[&str] = &["status:suspended", "role:revoked", "rbac:denied"];
 
 /// Single human-owner predicate shared between `validate_commit_at` and elevation policy /
 /// `initiating_principal` checks (works identically for `tenancy: Some(...)` and `tenancy: None`).
@@ -1568,7 +1635,7 @@ fn eval_human_owner(
         || (tenancy.is_none() && human_node.is_none() && p == "human:owner")
 }
 
-async fn state_is_human_owner(
+pub(crate) async fn state_is_human_owner(
     tenancy: &Option<TenancyMode>,
     principal: &str,
     sf: &impromptu_core::StateFn,
@@ -1850,20 +1917,13 @@ async fn check_elevation_table_put(
     }
     let principal = sql_text(values, "principal").unwrap_or("");
     let next_status = sql_text(values, "status").unwrap_or("");
-    let existing = match sf("table:elevations".into()).await {
-        Ok(Some(serde_json::Value::Array(rows))) => rows.into_iter().find(|r| {
-            r.get("id")
-                .and_then(serde_json::Value::as_str)
-                .map(str::trim)
-                == Some(pk_str)
-        }),
-        Ok(_) => None,
-        Err(_) => {
-            return Err(rbac_deny(&format!(
-                "caller '{caller}' cannot verify existing elevations row '{pk_str}'"
-            )));
-        }
-    };
+    let existing = crate::elevations::fetch_table_row_state_strict(
+        ctx.state,
+        crate::elevations::ELEVATIONS_TABLE,
+        pk_str,
+    )
+    .await
+    .map_err(|e| rbac_deny(&format!("caller '{caller}' {e}")))?;
     match existing {
         None => {
             if next_status == "active" {
@@ -1902,6 +1962,25 @@ async fn check_elevation_table_put(
             Ok(())
         }
         Some(prev) => {
+            if next_status == "active"
+                && prev.get("status").and_then(serde_json::Value::as_str).map(str::trim)
+                    == Some("pending")
+                && ctx.is_human
+            {
+                return check_admin_elevation_approval_async(&AdminElevationApprovalCtx {
+                    tenancy: &rbac_cfg.tenancy,
+                    fallback: &rbac_cfg.elevation_approval_policy,
+                    caller,
+                    pk_str,
+                    prev: &prev,
+                    values,
+                    ops: ctx.ops,
+                    state: ctx.state,
+                    now_ms: ctx.now_ms,
+                })
+                .await
+                .map_err(|e| rbac_deny(&e));
+            }
             use crate::elevations::same_agent_principal;
             let prev_principal = prev
                 .get("principal")
@@ -2178,110 +2257,6 @@ fn extract_op_channel(tags: &[String], body: &serde_json::Value) -> Option<Strin
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
-}
-
-fn elev_node_active_for(
-    node: &serde_json::Value,
-    caller: &str,
-    bare_caller: &str,
-    now_ms: i64,
-    require_expiry: bool,
-) -> bool {
-    if node.get("deleted").and_then(serde_json::Value::as_bool) == Some(true) {
-        return false;
-    }
-    let body = node.get("body").unwrap_or(node);
-    if body.get("consumed_at").is_some_and(|v| !v.is_null())
-        || body.get("one_shot_action").is_some_and(|v| !v.is_null())
-        || body.get("target_host").is_some_and(|v| !v.is_null())
-    {
-        return false;
-    }
-    let active = json_node_has_any_tag(node, &["status:active"])
-        || body.get("status").and_then(serde_json::Value::as_str) == Some("active");
-    if !active {
-        return false;
-    }
-    let exp = body
-        .get("expires_at_ms")
-        .or_else(|| body.get("expires_at"))
-        .and_then(serde_json::Value::as_i64);
-    match exp {
-        Some(exp) if exp <= now_ms => return false,
-        None if require_expiry => return false,
-        _ => {}
-    }
-    if let Some(principal) = body
-        .get("principal")
-        .or_else(|| body.get("target"))
-        .and_then(serde_json::Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        if principal != caller && principal != bare_caller {
-            return false;
-        }
-    } else if require_expiry {
-        return false;
-    }
-    true
-}
-
-fn elev_grants_group_one(
-    node: &serde_json::Value,
-    group: &str,
-    scope: Option<&str>,
-) -> bool {
-    let body = node.get("body").unwrap_or(node);
-    let pg = body
-        .get("power_group")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("");
-    if !pg.eq_ignore_ascii_case(group) {
-        return false;
-    }
-    if let Some(req_scope) = scope {
-        let parsed_scopes: Option<Vec<String>> = match body.get("scopes") {
-            None | Some(serde_json::Value::Null) => None,
-            Some(serde_json::Value::Array(arr)) => {
-                arr.iter().map(|v| v.as_str().map(|s| s.trim().to_string())).collect()
-            }
-            Some(serde_json::Value::String(raw)) => serde_json::from_str::<Vec<String>>(raw).ok(),
-            _ => return false,
-        };
-        if let Some(scopes) = parsed_scopes {
-            if !scopes.is_empty() && !scopes.iter().any(|s| s == "*" || s == req_scope) {
-                return false;
-            }
-        }
-    }
-    true
-}
-
-fn elevs_grant_group(elevs: &[serde_json::Value], group: &str, scope: Option<&str>) -> bool {
-    elevs
-        .iter()
-        .any(|node| elev_grants_group_one(node, group, scope))
-}
-
-fn elev_grants_kind_one(node: &serde_json::Value, kind: &str) -> bool {
-    let body = node.get("body").unwrap_or(node);
-    if let Some(kinds) = body.get("kinds").and_then(serde_json::Value::as_array) {
-        if kinds.iter().any(|v| {
-            v.as_str()
-                .map(str::trim)
-                .is_some_and(|s| s == "*" || s.eq_ignore_ascii_case(kind))
-        }) {
-            return true;
-        }
-    }
-    body.get("power_group")
-        .and_then(serde_json::Value::as_str)
-        .is_some_and(|pg| pg.eq_ignore_ascii_case(kind))
-}
-
-fn elevs_grant_kind(elevs: &[serde_json::Value], kind: &str) -> bool {
-    elevs.iter().any(|node| elev_grants_kind_one(node, kind))
 }
 
 impl impromptu_core::Plugin for Rbac {

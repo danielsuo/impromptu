@@ -1,4 +1,4 @@
-// Feature-detected PlatformAdapter with web defaults and imp-host-v1 bridge (specs/mobile-native.md §4.4).
+// Feature-detected PlatformAdapter with web defaults and imp-host-v1 bridge (specs/mobile-native.md).
 
 export interface SafeInsets {
   readonly top: number;

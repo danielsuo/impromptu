@@ -10,6 +10,7 @@ pub mod mcp_bridge;
 pub mod quota_wake;
 pub mod registry;
 pub mod rpc_runtime;
+pub mod standing;
 pub mod usage_bridge;
 pub mod wire;
 
@@ -22,6 +23,7 @@ pub use mcp_bridge::*;
 pub use quota_wake::*;
 pub use registry::*;
 pub use rpc_runtime::*;
+pub use standing::*;
 pub use usage_bridge::*;
 
 use impromptu_core::contracts::{
@@ -89,6 +91,7 @@ pub const METHOD_AGENTS_QUOTA_OVERVIEW: &str = "agents/quota_overview";
 pub const METHOD_AGENTS_SYNC_RUNTIMES: &str = "agents/sync_runtimes";
 pub const METHOD_AGENTS_EVENT_INGEST: &str = "agents/event_ingest";
 pub const METHOD_HOST_AGENT_RUNTIME_CALL: &str = "host/agent_runtime_call";
+pub const METHOD_HOST_AGENT_WAITING: &str = "host/agent_waiting";
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
@@ -96,6 +99,8 @@ pub struct SyncRuntimesParams {
     pub plugin_ids: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub config_root: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub runtime_generations: Option<BTreeMap<String, String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -143,6 +148,56 @@ impl RpcAgentRuntimeCaller for HostPeerRuntimeCaller {
                     "plugin_id": plugin_id,
                     "method": method,
                     "params": params,
+                }),
+            )
+            .await
+    }
+}
+
+struct HostWaitingHandler(Arc<std::sync::Mutex<Option<impromptu_turn::plugin::PluginEmitter>>>);
+
+#[async_trait::async_trait]
+impl McpWaitingHandler for HostWaitingHandler {
+    async fn plan_initial_waits(
+        &self,
+        caller: &Caller,
+        node_id: &str,
+        targets: &[String],
+    ) -> Result<PlannedWaitOps, String> {
+        let emitter = impromptu_core::lock_or_recover(&self.0)
+            .clone()
+            .ok_or_else(|| "agents host RPC channel not yet initialized".to_string())?;
+        let val = emitter
+            .call_host(
+                METHOD_HOST_AGENT_WAITING,
+                serde_json::json!({
+                    "op": "plan_initial",
+                    "caller": caller.principal,
+                    "node_id": node_id,
+                    "targets": targets,
+                }),
+            )
+            .await?;
+        serde_json::from_value(val)
+            .map_err(|e| format!("invalid {METHOD_HOST_AGENT_WAITING} plan_initial response: {e}"))
+    }
+
+    async fn set_waiting_on(
+        &self,
+        _store: &Arc<impromptu_store::Store>,
+        caller: &Caller,
+        request: Value,
+    ) -> Result<Value, String> {
+        let emitter = impromptu_core::lock_or_recover(&self.0)
+            .clone()
+            .ok_or_else(|| "agents host RPC channel not yet initialized".to_string())?;
+        emitter
+            .call_host(
+                METHOD_HOST_AGENT_WAITING,
+                serde_json::json!({
+                    "op": "set",
+                    "caller": caller.principal,
+                    "request": request,
                 }),
             )
             .await
@@ -436,6 +491,14 @@ fn apply_rpc_coordinator_config(
 }
 
 pub fn plugin_builder_with(coord: Arc<AgentCoordinator>) -> PluginBuilder {
+    let standing = StandingSupervisor::new(Arc::clone(&coord), StandingSupervisorConfig::default());
+    plugin_builder_with_standing(coord, standing)
+}
+
+pub fn plugin_builder_with_standing(
+    coord: Arc<AgentCoordinator>,
+    standing: StandingSupervisor,
+) -> PluginBuilder {
     let (c0, c1, c2, c3, c4, c5, c6, c7, c8) = (
         coord.clone(),
         coord.clone(),
@@ -821,18 +884,28 @@ pub fn plugin_builder_with(coord: Arc<AgentCoordinator>) -> PluginBuilder {
         });
     let emitter_slot: Arc<std::sync::Mutex<Option<impromptu_turn::plugin::PluginEmitter>>> =
         Arc::new(std::sync::Mutex::new(None));
+    c7.set_waiting_handler_if_unset(Arc::new(HostWaitingHandler(Arc::clone(&emitter_slot))));
     let sync_slot = Arc::clone(&emitter_slot);
     let source_slot = Arc::clone(&emitter_slot);
     let sync_coord = c7.clone();
+    let sync_standing = standing.clone();
     let ingest_coord = c7.clone();
     let source_coord = c7;
+    let source_standing = standing;
     builder
         .rpc_method(METHOD_AGENTS_SYNC_RUNTIMES, move |p: SyncRuntimesParams| {
             let c = sync_coord.clone();
+            let sup = sync_standing.clone();
             let slot = Arc::clone(&sync_slot);
             async move {
                 let caller: Arc<dyn RpcAgentRuntimeCaller> = Arc::new(HostPeerRuntimeCaller(slot));
-                let mut warnings = c.sync_rpc_runtimes(&p.plugin_ids, caller).await;
+                let mut warnings = c
+                    .sync_rpc_runtimes_with_generations(
+                        &p.plugin_ids,
+                        p.runtime_generations.as_ref(),
+                        caller,
+                    )
+                    .await;
                 if let Some(root) = p.config_root {
                     match AgentsConfigSet::from_root_value(&root) {
                         Ok(mut cfg) => {
@@ -872,6 +945,8 @@ pub fn plugin_builder_with(coord: Arc<AgentCoordinator>) -> PluginBuilder {
                         Err(err) => warnings.push(err.to_string()),
                     }
                 }
+                let deployments = c.registry().config().deployments;
+                warnings.extend(sup.reconcile(&deployments).await);
                 Ok(SyncRuntimesResult {
                     coordinator: c.registry().coordinator_config(),
                     runtimes: c.registry().list_runtimes(),
@@ -893,6 +968,7 @@ pub fn plugin_builder_with(coord: Arc<AgentCoordinator>) -> PluginBuilder {
         .source(move |_host, emitter, stop| {
             *impromptu_core::lock_or_recover(&source_slot) = Some(emitter.clone());
             let c = source_coord.clone();
+            let sup = source_standing.clone();
             async move {
                 let mut rx = c.subscribe_events();
                 loop {
@@ -910,6 +986,7 @@ pub fn plugin_builder_with(coord: Arc<AgentCoordinator>) -> PluginBuilder {
                         },
                     }
                 }
+                sup.shutdown().await;
             }
         })
 }
@@ -929,7 +1006,13 @@ where
     R: AsyncRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin + Send + 'static,
 {
-    plugin_builder_with(coordinator).serve_io(reader, writer).await
+    let standing =
+        StandingSupervisor::new(Arc::clone(&coordinator), StandingSupervisorConfig::default());
+    let res = plugin_builder_with_standing(coordinator, standing.clone())
+        .serve_io(reader, writer)
+        .await;
+    standing.shutdown().await;
+    res
 }
 
 pub async fn run_plugin_io_with_env<R, W>(
@@ -997,14 +1080,29 @@ where
     // enabled peer runtime plugins and applies `config_root`, since zero runtimes are registered
     // at plugin boot and `sync_rpc_runtimes` registers runtimes incrementally.
     cfg.agents.clear();
+    cfg.deployments.clear();
     cfg.coordinator.default_agent = None;
     let coord = Arc::new(AgentCoordinator::with_config(
         shared,
         Caller::agent(PLUGIN_NAME)?,
         cfg,
     )?);
+    let standing = StandingSupervisor::new(
+        Arc::clone(&coord),
+        StandingSupervisorConfig {
+            config_dir: cfg_path
+                .as_deref()
+                .and_then(std::path::Path::parent)
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(std::path::Path::to_path_buf),
+            ..Default::default()
+        },
+    );
     let wake_loop = coord.spawn_cron_wake_loop(std::time::Duration::from_secs(2));
-    let res = plugin_builder_with(coord).serve_io(reader, writer).await;
+    let res = plugin_builder_with_standing(coord, standing.clone())
+        .serve_io(reader, writer)
+        .await;
+    standing.shutdown().await;
     wake_loop.shutdown().await;
     res
 }

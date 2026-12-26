@@ -1,4 +1,4 @@
-// Canonical `{ v: 1, type }` FrameBridgeMsg envelope, port guard & SyncTransport (ui/SPEC.md §7.2.6, specs/blocks.md §4.2).
+// Canonical `{ v: 1, type }` FrameBridgeMsg envelope, port guard & SyncTransport (ui/SPEC.md, specs/blocks.md).
 
 import type { JsonObject, JsonValue } from '../idb.js';
 import type { InboundSyncEvent, OpProbeResult, ReadResultFor, SyncTransport, TransportCommitResult, TransportReadQuery } from './types.js';
@@ -6,8 +6,9 @@ import type { InboundSyncEvent, OpProbeResult, ReadResultFor, SyncTransport, Tra
 export type EscapeFocusDir = 'prev' | 'next' | 'region';
 /** Allowlisted trusted keyboard chords forwarded out of a sandboxed frame. */
 export type FrameChord =
-  | 'F6' | 'Shift+F6' | 'Escape' | 'Mod+Shift+p' | 'Mod+Shift+f'
-  | 'Mod+1' | 'Mod+2' | 'Mod+3' | 'Mod+4' | 'Mod+5' | 'Mod+6' | 'Mod+7' | 'Mod+8' | 'Mod+9';
+  | 'F6' | 'Shift+F6' | 'Escape' | 'Mod+Shift+p' | 'Mod+Shift+f' | 'Mod+p'
+  | 'Mod+1' | 'Mod+2' | 'Mod+3' | 'Mod+4' | 'Mod+5' | 'Mod+6' | 'Mod+7' | 'Mod+8' | 'Mod+9'
+  | (string & {});
 export type FrameStateMethod = 'read' | 'commit' | 'local' | 'probeOp' | 'sub' | 'unsub';
 export type FrameAvailabilityStatus = 'ready' | 'starting' | 'degraded' | 'unavailable' | 'disabled';
 export interface FrameAvailability {
@@ -22,6 +23,7 @@ export type FrameBridgeMsg<TTheme = JsonObject, TTool = JsonObject> =
   | { readonly v: 1; readonly type: 'host.sync'; readonly event: InboundSyncEvent; readonly subId?: string }
   | { readonly v: 1; readonly type: 'host.params'; readonly params: JsonObject }
   | { readonly v: 1; readonly type: 'host.availability'; readonly availability: FrameAvailability }
+  | { readonly v: 1; readonly type: 'host.chords'; readonly chords: readonly string[] }
   | { readonly v: 1; readonly type: 'host.tool_call'; readonly callId: string; readonly name: string; readonly args: Record<string, unknown> }
   | { readonly v: 1; readonly type: 'host.rpc_result'; readonly reqId: string; readonly ok: boolean; readonly data?: unknown; readonly error?: FrameRpcError }
   | { readonly v: 1; readonly type: 'frame.ready' } | { readonly v: 1; readonly type: 'frame.resize'; readonly height: number }
@@ -66,7 +68,7 @@ let mkS = (s: string): ReadonlySet<string> => new Set(s.split(' ')),
   emsg = (e: unknown): string => e instanceof Error && e.message ? e.message.slice(0, 256) : 'Frame error',
   fan = <T>(s: Set<(v: T) => void>, v: T): void => { for (let fn of [...s]) try { fn(v); } catch { /* isolate */ } },
   UNSENT = mkS('E_CAP_DENIED E_INVALID_ARGS E_BUSY E_NOT_FOUND');
-export const ESCAPE_FOCUS_DIRS = mkS('prev next region'), FRAME_CHORDS = mkS('F6 Shift+F6 Escape Mod+Shift+p Mod+Shift+f Mod+1 Mod+2 Mod+3 Mod+4 Mod+5 Mod+6 Mod+7 Mod+8 Mod+9'),
+export const ESCAPE_FOCUS_DIRS = mkS('prev next region'), FRAME_CHORDS = mkS('F6 Shift+F6 Escape Mod+Shift+p Mod+Shift+f Mod+p Mod+1 Mod+2 Mod+3 Mod+4 Mod+5 Mod+6 Mod+7 Mod+8 Mod+9'),
   FRAME_READ_KINDS = mkS('nodes table node table_get edges tag_counts sync_meta snapshot');
 
 // Exact bounded UTF-8 byte count without allocating a host-side copy on huge strings.

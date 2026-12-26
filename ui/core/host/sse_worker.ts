@@ -1,9 +1,10 @@
-// SharedWorker multi-tab `/api/events` SSE mux (`chrome_summary`, `WatchFilter`) + GET/read coalescer & semaphore (ui/SPEC.md §4.4, §5.2).
+// SharedWorker multi-tab `/api/events` SSE mux (`chrome_summary`, `WatchFilter`) + GET/read coalescer & semaphore (ui/SPEC.md).
 export const DEFAULT_MAX_CONCURRENT_READS = 4;
 export type ReadSnap = readonly [status: number, statusText: string, headers: [string, string][], body: ArrayBuffer];
 export type ReadInit = { method?: string; headers?: [string, string][]; credentials?: RequestCredentials; cache?: RequestCache; redirect?: RequestRedirect; mode?: RequestMode; referrer?: string; referrerPolicy?: ReferrerPolicy; integrity?: string; priority?: RequestPriority };
-export interface ReadCoalescerOptions { readonly maxConcurrent?: number | undefined; readonly fetch?: typeof fetch | undefined; readonly baseOrigin?: string | undefined; }
-export interface ReadCoalescer { readonly maxConcurrent: number; readonly activeCount: number; run(url: string, init?: RequestInit, scope?: string, signal?: AbortSignal): Promise<ReadSnap>; fetch(url: string, init?: RequestInit, authScope?: string): Promise<Response>; fence(): void; dispose(): void; }
+export type ReadYieldHandler = (keep?: () => void) => void;
+export interface ReadCoalescerOptions { readonly maxConcurrent?: number | undefined; readonly maxLowConcurrent?: number | undefined; readonly fetch?: typeof fetch | undefined; readonly baseOrigin?: string | undefined; }
+export interface ReadCoalescer { readonly maxConcurrent: number; readonly activeCount: number; readonly lowActiveCount?: number; run(url: string, init?: RequestInit, scope?: string, signal?: AbortSignal, onYield?: ReadYieldHandler): Promise<ReadSnap>; fetch(url: string, init?: RequestInit, authScope?: string): Promise<Response>; setMutating?(delta: 1 | -1): void; setMaxLow?(max: number): void; fence(): void; dispose(): void; }
 export type ResyncReason = 'gap_exceeded' | 'cursor_ahead' | 'store_changed' | 'schema_changed';
 export type ConnectionState = 'live' | 'reconnecting' | 'offline' | 'auth_required';
 export interface WireStoreCursor { readonly storeId: string; readonly storeUid?: string | null; readonly sinceSeq: number; readonly schemaVersion?: number; }
@@ -12,9 +13,10 @@ export interface WireHello extends WireStoreMeta { readonly maxGap?: number; rea
 export interface WireResync { readonly storeId: string; readonly reason: ResyncReason; readonly storeUid?: string; readonly schemaVersion?: number; readonly headSeq?: number; readonly eventsFloorSeq?: number; readonly requestedSince?: number; readonly maxGap?: number; }
 export interface WireStoreEvent { readonly storeId: string; readonly seq: number; readonly kind: string; readonly actor: string; readonly target: string; readonly payload: unknown; readonly createdAt: number; readonly clientOpId?: string; }
 export interface WireChromeSummary { readonly seq: number; readonly storeId: string; readonly waitingCount: number; readonly waitingForMeCount: number; readonly openApprovals: number; readonly activeTasks: number; readonly tasks: Readonly<Record<string, unknown>> | null; readonly extras?: Readonly<Record<string, unknown>>; }
+export interface WireDomainRevDelta { readonly storeId: string; readonly storeUid: string; readonly asOfSeq?: number; readonly revs?: Readonly<Record<string, number>>; readonly viewer?: string; readonly viewerRevs?: Readonly<Record<string, number>>; readonly resync?: boolean; }
 export interface WireWatchFilter { readonly includePrefixes?: readonly string[]; readonly excludePrefixes?: readonly string[]; readonly includeTags?: readonly string[]; readonly excludeTags?: readonly string[]; }
-export type SseClientMsg = { readonly type: 'init'; readonly baseUrl?: string; readonly instanceId?: string; readonly watchFilter?: WireWatchFilter; readonly chromeSummary?: boolean } | { readonly type: 'subscribe'; readonly tabId: string; readonly visible?: boolean; readonly tabLock?: string; readonly cursors: readonly WireStoreCursor[] } | { readonly type: 'trace_subscribe'; readonly tabId: string; readonly scopes: readonly string[]; readonly tabLock?: string } | { readonly type: 'trace_unsubscribe'; readonly tabId: string; readonly scopes?: readonly string[] } | { readonly type: 'visibility'; readonly tabId: string; readonly visible: boolean } | { readonly type: 'unsubscribe'; readonly tabId: string; readonly storeIds?: readonly string[] } | { readonly type: 'pong' | 'close'; readonly tabId: string; readonly tabLock?: string } | { readonly type: 'retry'; readonly force?: boolean } | { readonly type: 'pause_auth' | 'resume_auth' | 'rfence' } | { readonly type: 'rget'; readonly id: string; readonly tabId?: string; readonly u: string; readonly i: ReadInit; readonly s?: string } | { readonly type: 'rab'; readonly id: string };
-export type SseWorkerMsg = { readonly type: 'hello'; readonly tabId: string; readonly hello: WireHello } | { readonly type: 'event'; readonly tabId: string; readonly event: WireStoreEvent } | { readonly type: 'chrome_summary'; readonly tabId: string; readonly summary: WireChromeSummary } | { readonly type: 'resync'; readonly tabId: string; readonly resync: WireResync } | { readonly type: 'ui_version'; readonly tabId: string; readonly uiVersion: string } | { readonly type: 'ui_drive_req' | 'trace'; readonly tabId: string; readonly payload: unknown } | { readonly type: 'status'; readonly tabId: string; readonly state: ConnectionState; readonly silent?: boolean } | { readonly type: 'ping' | 'locked'; readonly tabId: string } | { readonly type: 'rack'; readonly id: string } | { readonly type: 'rok'; readonly id: string; readonly s: ReadSnap } | { readonly type: 'rerr'; readonly id: string; readonly m: string; readonly n?: string };
+export type SseClientMsg = { readonly type: 'init'; readonly baseUrl?: string; readonly instanceId?: string; readonly watchFilter?: WireWatchFilter; readonly chromeSummary?: boolean } | { readonly type: 'subscribe'; readonly tabId: string; readonly visible?: boolean; readonly tabLock?: string; readonly cursors: readonly WireStoreCursor[] } | { readonly type: 'trace_subscribe'; readonly tabId: string; readonly scopes: readonly string[]; readonly tabLock?: string } | { readonly type: 'trace_unsubscribe'; readonly tabId: string; readonly scopes?: readonly string[] } | { readonly type: 'visibility'; readonly tabId: string; readonly visible: boolean } | { readonly type: 'unsubscribe'; readonly tabId: string; readonly storeIds?: readonly string[] } | { readonly type: 'pong' | 'close'; readonly tabId: string; readonly tabLock?: string } | { readonly type: 'retry'; readonly force?: boolean } | { readonly type: 'pause_auth' | 'resume_auth' | 'rfence' } | { readonly type: 'rget'; readonly id: string; readonly tabId?: string; readonly u: string; readonly i: ReadInit; readonly s?: string; readonly y?: 1 } | { readonly type: 'rab' | 'rkeep'; readonly id: string } | { readonly type: 'rmut'; readonly d: 1 | -1; readonly tabId?: string } | { readonly type: 'rlow'; readonly m: 1 | 2 };
+export type SseWorkerMsg = { readonly type: 'hello'; readonly tabId: string; readonly hello: WireHello } | { readonly type: 'event'; readonly tabId: string; readonly event: WireStoreEvent } | { readonly type: 'chrome_summary'; readonly tabId: string; readonly summary: WireChromeSummary } | { readonly type: 'domain_rev'; readonly tabId: string; readonly delta: WireDomainRevDelta } | { readonly type: 'resync'; readonly tabId: string; readonly resync: WireResync } | { readonly type: 'ui_version'; readonly tabId: string; readonly uiVersion: string } | { readonly type: 'ui_drive_req' | 'trace'; readonly tabId: string; readonly payload: unknown } | { readonly type: 'status'; readonly tabId: string; readonly state: ConnectionState; readonly silent?: boolean } | { readonly type: 'ping' | 'locked'; readonly tabId: string } | { readonly type: 'rack' | 'ryield'; readonly id: string } | { readonly type: 'rok'; readonly id: string; readonly s: ReadSnap } | { readonly type: 'rerr'; readonly id: string; readonly m: string; readonly n?: string };
 export interface MuxPort { onmessage: ((ev: MessageEvent) => void) | null; postMessage(msg: SseWorkerMsg): void; start?(): void; close?(): void; }
 export interface EventSourceLike { onopen: ((ev: Event) => void) | null; onerror: ((ev: Event) => void) | null; addEventListener(type: string, fn: (ev: MessageEvent) => void): void; close(): void; }
 export interface SseMuxHubOptions { readonly baseUrl?: string; readonly eventsUrl?: string; readonly authProbeUrl?: string; readonly createEventSource?: (url: string, opts?: { readonly lastEventId?: string }) => EventSourceLike; readonly probeAuth?: (url: string) => Promise<boolean>; readonly silentWindowMs?: number; readonly baseDelayMs?: number; readonly maxDelayMs?: number; readonly heartbeatMs?: number; readonly random?: () => number; readonly watchFilter?: WireWatchFilter; readonly chromeSummary?: boolean; readonly fetch?: typeof fetch; readonly maxConcurrentReads?: number; readonly baseOrigin?: string; }
@@ -72,30 +74,53 @@ export const buildReadCoalesceKey = (u: string, i?: RequestInit, bo?: string, sc
 
 export function createReadCoalescer(o: ReadCoalescerOptions = {}): ReadCoalescer {
   type W = (s?: ReadSnap, e?: unknown) => void;
-  type F = { k: string; u: string; i: ReadInit; a: AbortController; w: Set<W>; o?: 1; x?: 1 };
-  let mx = o.maxConcurrent! >= 1 ? Math.trunc(o.maxConcurrent!) : 4, bo = o.baseOrigin ?? '', inf = new Map<string, F>(), q: F[] = [], act = 0, dead = !1,
-    end = (f: F, s?: ReadSnap, e?: unknown) => { let a = [...f.w]; f.w.clear(); a.forEach((w, i) => w(s && (a[i + 1] ? [s[0], s[1], s[2], s[3].slice(0)] : s), e)); },
+  type F = { k: string; u: string; i: ReadInit; a: AbortController; w: Set<W>; y: Set<() => void>; n: number; p: number; l?: 1 | undefined; g?: 1 | undefined; z?: () => void; o?: 1; x?: 1 };
+  let mx = o.maxConcurrent! >= 1 ? Math.trunc(o.maxConcurrent!) : 4, ml = o.maxLowConcurrent! >= 2 ? 2 : 1, bo = o.baseOrigin ?? '',
+    inf = new Map<string, F>(), q: F[] = [], lq: F[] = [], lf = new Set<F>(), act = 0, lp = 0, mut = 0, pm = 0, dead = !1,
+    end = (f: F, s?: ReadSnap, e?: unknown) => { f.y.clear(); let a = [...f.w]; f.w.clear(); a.forEach((w, i) => w(s && (a[i + 1] ? [s[0], s[1], s[2], s[3].slice(0)] : s), e)); },
     df = (f: F) => { f.x = 1; inf.get(f.k) === f && inf.delete(f.k); },
+    kl = (f: F) => { df(f); f.o && (f.a.abort(), f.z?.()); },
+    yld = (n: number) => { for (let f of [...lf].reverse()) if (n > 0 && f.l && !f.x && !f.g) { n--; if (f.y.size) { f.g = 1; let ys = [...f.y]; f.y.clear(); ys.forEach(try0); !f.l ? n++ : !f.p && !f.x && kl(f); } else kl(f); } },
     pump = () => {
-      for (let f: F, fin: W, p: Promise<Response>; !dead && act < mx && (f = q.shift()!);) if (!f.x && f.w.size) {
-        f.o = 1; act++; fin = (s, e) => (df(f), act--, end(f, s, e), pump());
-        try { p = (o.fetch ?? G.fetch!.bind(G))(f.u, { ...f.i, signal: f.a.signal }); } catch (e) { fin(U, e); continue; }
-        p.then(async (r): Promise<ReadSnap> => { let h: [string, string][] = []; r.headers.forEach((v, k) => h.push([k, v])); return [r.status, r.statusText, h, f.i.method === 'HEAD' || nb(r.status) ? new ArrayBuffer(0) : await r.arrayBuffer()]; }).then(fin, (e) => fin(U, e));
-      }
+      if (pm || dead) return;
+      pm = 1;
+      try {
+        mut && lp && yld(lp);
+        q.length && act >= mx && lp && yld(q.length);
+        act > lp && lp > 1 && yld(lp - 1);
+        for (let f: F | undefined, p: Promise<Response>; !dead;) {
+          if (act >= mx) { q.length && lp && yld(q.length); if (act >= mx) break; }
+          if (!(f = q.shift()) && (mut || act > lp || lp >= ml || !(f = lq.shift()))) break;
+          if (f.x || f.o || !f.w.size) continue;
+          let cf = f, dn = 0, fin: W = (s, e) => { dn || (dn = 1, df(cf), act--, cf.l && (cf.l = U, lp--, lf.delete(cf)), end(cf, s, e), pump()); };
+          cf.o = 1; cf.z = () => fin(U, abErr()); act++; !cf.n && (cf.l = 1, lp++, lf.add(cf));
+          act > lp && lp > 1 && yld(lp - 1);
+          try { p = (o.fetch ?? G.fetch!.bind(G))(cf.u, { ...cf.i, signal: cf.a.signal }); } catch (e) { fin(U, e); continue; }
+          p.then(async (r): Promise<ReadSnap> => { let h: [string, string][] = []; r.headers.forEach((v, k) => h.push([k, v])); return [r.status, r.statusText, h, cf.i.method === 'HEAD' || nb(r.status) ? new ArrayBuffer(0) : await r.arrayBuffer()]; }).then(fin, (e) => fin(U, e));
+        }
+      } finally { pm = 0; }
     },
-    run = (u: string, i?: RequestInit, sc?: string, g?: AbortSignal): Promise<ReadSnap> => {
+    run = (u: string, i?: RequestInit, sc?: string, g?: AbortSignal, oy?: ReadYieldHandler): Promise<ReadSnap> => {
       let c = !dead && !g?.aborted && prepR(u, i, bo, sc);
       if (!c) return Promise.reject(dead || g?.aborted ? abErr() : new TypeError());
-      let f = inf.get(c[0]); (!f || f.x) && (inf.set(c[0], f = { k: c[0], u: c[1], i: c[2], a: nA(), w: new Set() }), q.push(f));
+      let lo = c[2].priority === 'low', pr = lo ? 0 : 1, yp = 0, f = inf.get(c[0]),
+        up = (p?: RequestPriority) => f!.o ? f!.l && (f!.l = f!.g = U, lp--, lf.delete(f!)) : (p ? f!.i.priority = p : delete f!.i.priority, lq = lq.filter((x) => x !== f), q.push(f!));
+      if (!f || f.x) inf.set(c[0], f = { k: c[0], u: c[1], i: c[2], a: nA(), w: new Set(), y: new Set(), n: 0, p: 0 }), (lo ? lq : q).push(f);
+      else if (pr && !f.n) up(c[2].priority);
       return new Promise((rs, rj) => {
-        let w: W = (s, e) => (offAb(g, ab), s ? rs(s) : rj(e)), ab = () => (offAb(g, ab), f.w.delete(w) && (!f.w.size && !f.x && (df(f), f.o && f.a.abort()), rj(abErr())));
+        let w: W = (s, e) => (offAb(g, ab), yh && f.y.delete(yh), s ? rs(s) : rj(e)),
+          yh = lo && oy ? () => (yp = 1, f.p++, oy(() => { yp && (yp = 0, f.p--); !pr && !dead && f.w.has(w) && (pr = 1, !f.n++ && up(), pump()); })) : U,
+          ab = () => (offAb(g, ab), yh && f.y.delete(yh), yp && (yp = 0, f.p--), f.w.delete(w) && (pr && !--f.n && f.w.size && !f.x && (f.o ? (f.l = 1, lp++, lf.add(f), (mut || (q.length && act >= mx) || lp > (act > lp ? 1 : ml)) && yld(1)) : (f.i.priority = 'low', q = q.filter((x) => x !== f), lq.includes(f) || lq.unshift(f))), !f.x && (!f.w.size ? kl(f) : f.g && !f.p && f.l && (f.y.size ? (f.g = U, pump()) : kl(f))), rj(abErr())));
+        yh ? f.y.add(yh) : pr && f.n++;
         f.w.add(w); onAb(g, ab); pump();
       });
     };
   return {
-    maxConcurrent: mx, get activeCount() { return act; }, run, fence: () => inf.clear(),
+    maxConcurrent: mx, get activeCount() { return act; }, get lowActiveCount() { return lp; }, run, fence: () => inf.clear(),
+    setMutating(d) { d > 0 ? (mut++, lp && yld(lp)) : mut > 0 && !--mut && pump(); },
+    setMaxLow(m) { ml = m >= 2 ? 2 : 1; lp > ml && yld(lp - ml); pump(); },
     fetch: (u, i, sc) => run(u, i, sc, i?.signal ?? U).then(toResp),
-    dispose() { dead || (dead = !0, [...new Set([...inf.values(), ...q])].forEach((f) => (f.x = 1, f.o && f.a.abort(), end(f, U, abErr()))), inf.clear(), q = []); },
+    dispose() { dead || (dead = !0, [...new Set([...inf.values(), ...q, ...lq])].forEach((f) => (f.x = 1, f.o && f.a.abort(), end(f, U, abErr()))), inf.clear(), lf.clear(), q = [], lq = [], act = lp = mut = 0); },
   };
 }
 
@@ -139,7 +164,7 @@ export async function probeAuthStatus(u: string, fx = G.fetch, ms = 2500, cr: Re
 }
 
 interface Sh { storeId: string; storeUid: string | null; sinceSeq: number; schemaVersion?: number; m?: WireStoreMeta; y?: WireChromeSummary; }
-interface Sl { t: string; g?: 1; s: Map<string, number>; w: Map<string, number>; r: Map<string, AbortController>; u?: () => void; k?: AbortController; }
+interface Sl { t: string; g?: 1; m?: number; l?: 1 | undefined; s: Map<string, number>; w: Map<string, number>; r: Map<string, AbortController>; p: Map<string, () => void>; u?: () => void; k?: AbortController; }
 
 export function createSseMuxHub(o: SseMuxHubOptions = {}): SseMuxHub {
   let b0 = normBase(o.baseUrl), eu = o.eventsUrl ?? b0 + '/api/events', au = o.authProbeUrl ?? b0 + '/api/auth/status', ni = !!(o.baseUrl || o.eventsUrl || o.authProbeUrl),
@@ -172,8 +197,9 @@ export function createSseMuxHub(o: SseMuxHubOptions = {}): SseMuxHub {
       return sh.size || (clr(), shut()), c;
     },
     roG = () => { (+gc() | +sT(!1)) && !af && sh.size && open(!0); },
-    cP = (p: MuxPort, s?: Sl) => { s?.r.forEach((a) => a.abort()); s?.r.clear(); s?.w.clear(); s?.k?.abort(); s?.u?.(); p.onmessage = N; try0(() => p.close?.()); },
-    drop = (p: MuxPort) => { let s = ps.get(p); ps.delete(p) && (cP(p, s), ps.size || (clearInterval(hb), hb = U), roG()); },
+    sL = () => rd.setMaxLow!([...ps.values()].some((x) => x.l) ? 2 : 1),
+    cP = (p: MuxPort, s?: Sl) => { s?.r.forEach((a) => a.abort()); s?.r.clear(); s?.p.clear(); while (s?.m) s.m--, rd.setMutating!(-1); s && (s.l = U); s?.w.clear(); s?.k?.abort(); s?.u?.(); p.onmessage = N; try0(() => p.close?.()); },
+    drop = (p: MuxPort) => { let s = ps.get(p); ps.delete(p) && (cP(p, s), sL(), ps.size || (clearInterval(hb), hb = U), roG()); },
     sI = (d: Record<string, unknown>): string => str(d.store_id) || sh.keys().next().value || 'default',
     mO = (d: Record<string, unknown>): WireStoreMeta | null => isQ(d.head_seq) ? { storeId: sI(d), storeUid: str(d.store_uid), schemaVersion: qv(d.schema_version), headSeq: d.head_seq, eventsFloorSeq: qv(d.events_floor_seq) } : N,
     fR = (x: Record<string, unknown>, u: unknown, v: unknown, f: unknown) => (sIf(x, 'storeUid', u, isS), sIf(x, 'schemaVersion', v, isQ), sIf(x, 'eventsFloorSeq', f, isQ)),
@@ -221,6 +247,14 @@ export function createSseMuxHub(o: SseMuxHubOptions = {}): SseMuxHub {
         for (let k in d) /^(seq|store_id|waiting_(for_me_)?count|open_approvals|active_tasks|tasks|__proto__|constructor|prototype)$/.test(k) || (e[k] = d[k], hx = !0);
         isQ(w) && isQ(a) && isQ(t) && (y = { seq: qv(d.seq), storeId: i, waitingCount: w, waitingForMeCount: qv(d.waiting_for_me_count), openApprovals: a, activeTasks: t, tasks: isO(d.tasks) ? d.tasks : N, ...(hx && { extras: e }) }, x && (x.y = y), each((p, s) => { s.s.has(i) && tx(p, { type: 'chrome_summary', tabId: s.t, summary: y }); }));
       });
+      on('domain_rev', (d) => {
+        let u = str(d.store_uid); if (!u) return;
+        let i = sI(d), rm = (o: unknown) => { if (!isO(o)) return U; let r: Record<string, number> = {}, n = 0; for (let k in o) if (k && !/^(__proto__|constructor|prototype)$/.test(k) && isQ(o[k])) r[k] = o[k], n = 1; return n ? r : U; },
+          revs = rm(d.revs), vr = rm(d.viewer_revs), vw = str(d.viewer), rs = d.resync === !0, q = isQ(d.as_of_seq) ? d.as_of_seq : isQ(d.store_seq) ? d.store_seq : U;
+        if (!revs && !vr && !rs) return;
+        let delta: WireDomainRevDelta = { storeId: i, storeUid: u, ...(q !== U && { asOfSeq: q }), ...(revs && { revs }), ...(vw && { viewer: vw }), ...(vr && { viewerRevs: vr }), ...(rs && { resync: !0 }) };
+        each((p, s) => { s.s.has(i) && tx(p, { type: 'domain_rev', tabId: s.t, delta }); });
+      });
       src.onerror = () => {
         if (es !== src || dead) return; shut(); let n = ++tr;
         void pr(au).then((na) => {
@@ -237,7 +271,7 @@ export function createSseMuxHub(o: SseMuxHubOptions = {}): SseMuxHub {
     get clientCount() { return ps.size; }, get upstreamCount() { return +!!es; }, reads: rd,
     attachPort(port) {
       if (dead || ps.has(port)) return;
-      let sl: Sl = { t: '', s: new Map(), w: new Map(), r: new Map() }, aS = { type: 'status', state: 'auth_required' },
+      let sl: Sl = { t: '', s: new Map(), w: new Map(), r: new Map(), p: new Map() }, aS = { type: 'status', state: 'auth_required' },
         sp = (m: object) => tx(port, { tabId: sl.t, ...m }),
         bt = (t: unknown, tl?: unknown) => {
           let f = !sl.t, k = str(tl), l: string, a: AbortController; sl.t = str(t);
@@ -250,12 +284,15 @@ export function createSseMuxHub(o: SseMuxHubOptions = {}): SseMuxHub {
         if (dead || !isO(m) || !isS(m.type)) return;
         delete sl.g; let k = m.type, id = str(m.id), d = !1, t = str(m.tabId), b: string;
         if (k === 'rfence') return rd.fence();
-        if (k === 'rab' && id) return sl.r.get(id)?.abort(), void sl.r.delete(id);
+        if (k === 'rmut') return t && bt(t), void (m.d === 1 ? (sl.m = (sl.m ?? 0) + 1, rd.setMutating!(1)) : m.d === -1 && sl.m && (sl.m--, rd.setMutating!(-1)));
+        if (k === 'rlow') return sl.l = m.m === 2 ? 1 : U, sL();
+        if (k === 'rab' && id) return sl.p.delete(id), sl.r.get(id)?.abort(), void sl.r.delete(id);
+        if (k === 'rkeep' && id) { let kp = sl.p.get(id); return sl.p.delete(id), void kp?.(); }
         if (k === 'rget' && id && isS(m.u) && isO(m.i)) {
           t && bt(t); if (sl.r.has(id)) return;
-          let a = nA(), ok = () => (sl.r.delete(id), !a.signal.aborted && !dead && ps.has(port));
+          let a = nA(), ok = () => (sl.p.delete(id), sl.r.delete(id), !a.signal.aborted && !dead && ps.has(port));
           sl.r.set(id, a); tx(port, { type: 'rack', id });
-          return void rd.run(m.u, m.i as RequestInit, isS(m.s) ? m.s : U, a.signal).then((s) => { ok() && tx(port, { type: 'rok', id, s }); }, (e: unknown) => { let n = str((e as Error)?.name); ok() && tx(port, { type: 'rerr', id, m: (e as Error)?.message ?? '' + e, ...(n && { n }) }); });
+          return void rd.run(m.u, m.i as RequestInit, isS(m.s) ? m.s : U, a.signal, m.y === 1 ? (kp) => { sl.r.has(id) && (kp && sl.p.set(id, kp), tx(port, { type: 'ryield', id })); } : U).then((s) => { ok() && tx(port, { type: 'rok', id, s }); }, (e: unknown) => { let n = str((e as Error)?.name); ok() && tx(port, { type: 'rerr', id, m: (e as Error)?.message ?? '' + e, ...(n && { n }) }); });
         }
         if (k === 'init') {
           !es && !ni && isS(m.baseUrl) && (eu = (b = normBase(m.baseUrl)) + '/api/events', au = b + '/api/auth/status', ni = !0);

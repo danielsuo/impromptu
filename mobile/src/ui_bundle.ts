@@ -1,5 +1,5 @@
 // Fail-closed content-hashed UI hot-reload bundle verifier, manifest contract,
-// and state-preserving reload helper (`specs/mobile-native.md` §2.6).
+// and state-preserving reload helper (`specs/mobile-native.md`).
 //
 // Enforces Apple App Store Guideline 2.5.2 (interpreted HTML/JS/CSS/JSON/SVG/image/font
 // assets only; zero native binaries, scripts, or WASM), semantic min_app_version gating,

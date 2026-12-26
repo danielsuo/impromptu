@@ -1050,6 +1050,39 @@ fn frontend_and_backend_route_coverage() {
         }
     }
 
+    fn find_template_interp_end(s: &str) -> Option<usize> {
+        let b = s.as_bytes();
+        let mut k = 0usize;
+        let mut depth = 1usize;
+        let mut in_quote: Option<u8> = None;
+        while k < b.len() {
+            if b[k] == b'\\' {
+                k += 2;
+                continue;
+            }
+            if let Some(sq) = in_quote {
+                if b[k] == sq {
+                    in_quote = None;
+                }
+                k += 1;
+                continue;
+            }
+            match b[k] {
+                b'\'' | b'"' => in_quote = Some(b[k]),
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(k);
+                    }
+                }
+                _ => {}
+            }
+            k += 1;
+        }
+        None
+    }
+
     fn extract_frontend_paths(src: &str) -> Vec<String> {
         let mut out = Vec::new();
         let bytes = src.as_bytes();
@@ -1098,7 +1131,7 @@ fn frontend_and_backend_route_coverage() {
             {
                 let start = i + 1;
                 let mut j = start;
-                let mut depth = 0usize;
+                let mut query_start: Option<usize> = None;
                 while j < bytes.len() {
                     if bytes[j] == b'\\' {
                         j += 2;
@@ -1106,41 +1139,43 @@ fn frontend_and_backend_route_coverage() {
                     }
                     if q == b'`' && bytes[j] == b'$' && j + 1 < bytes.len() && bytes[j + 1] == b'{'
                     {
-                        depth += 1;
-                        j += 2;
-                        continue;
-                    }
-                    if depth > 0 {
-                        if bytes[j] == b'}' {
-                            depth -= 1;
+                        if let Some(end) = find_template_interp_end(&src[j + 2..]) {
+                            j += 2 + end + 1;
+                            continue;
                         }
-                        j += 1;
-                        continue;
+                        j = bytes.len();
+                        break;
+                    }
+                    if bytes[j] == b'?' && query_start.is_none() {
+                        query_start = Some(j);
                     }
                     if bytes[j] == q {
                         break;
                     }
                     j += 1;
                 }
-                let lit = &src[start..j.min(src.len())];
-                let clean = lit.split('?').next().unwrap_or(lit);
+                let lit_end = j.min(src.len());
+                let clean = &src[start..query_start.unwrap_or(lit_end).min(lit_end)];
                 // Normalize template expressions like `/${encodeURIComponent(id)}` -> `/{*}`,
-                // while stripping trailing query-param interpolations like `/api/windows${q}`.
+                // while stripping trailing query-param interpolations like `/api/windows${q}`
+                // (including optional chaining, ternaries, and nested `${...}` inside them).
                 let mut norm = String::new();
                 let mut rest = clean;
-                while let Some(pos) = rest.find("${") {
-                    norm.push_str(&rest[..pos]);
-                    let after = &rest[pos + 2..];
-                    if let Some(end) = after.find('}') {
-                        let preceded_by_slash = norm.ends_with('/');
-                        let followed_by_slash = after[end + 1..].starts_with('/');
-                        if preceded_by_slash || followed_by_slash {
-                            norm.push_str("{*}");
+                if q == b'`' {
+                    while let Some(pos) = rest.find("${") {
+                        norm.push_str(&rest[..pos]);
+                        let after = &rest[pos + 2..];
+                        if let Some(end) = find_template_interp_end(after) {
+                            let preceded_by_slash = norm.ends_with('/');
+                            let followed_by_slash = after[end + 1..].starts_with('/');
+                            if preceded_by_slash || followed_by_slash {
+                                norm.push_str("{*}");
+                            }
+                            rest = &after[end + 1..];
+                        } else {
+                            norm.push_str("${");
+                            rest = after;
                         }
-                        rest = &after[end + 1..];
-                    } else {
-                        norm.push_str("${");
-                        rest = after;
                     }
                 }
                 norm.push_str(rest);
@@ -1164,6 +1199,29 @@ fn frontend_and_backend_route_coverage() {
             .zip(call.iter())
             .all(|(p, c)| p == "{*}" || c == "{*}" || p == c)
     }
+
+    assert_eq!(
+        extract_frontend_paths("send(`/api/plugins/setup${o?.refresh ? '?refresh=1' : ''}`)"),
+        vec!["/api/plugins/setup"]
+    );
+    assert_eq!(
+        extract_frontend_paths(
+            "cls(`/api/${rel}${sid === def ? '' : `${rel.includes('?') ? '&' : '?'}store_id=${encodeURIComponent(sid)}`}`)"
+        ),
+        vec!["/api/{*}"]
+    );
+    assert_eq!(
+        extract_frontend_paths("fetch(`/api/foo/${cond ? 'a' : 'b'}/bar?x=${y}`)"),
+        vec!["/api/foo/{*}/bar"]
+    );
+    assert_eq!(
+        extract_frontend_paths("fetch(`/api/missing${cond ? '?a=1' : ''}`)"),
+        vec!["/api/missing"]
+    );
+    assert_eq!(
+        extract_frontend_paths("fetch(`/api/foo?a=${x}`)"),
+        vec!["/api/foo"]
+    );
 
     let manifest = std::env::var("CARGO_MANIFEST_DIR")
         .ok()
@@ -6762,7 +6820,7 @@ async fn hot_reload_live_chrome_cdp_auto_reload_busy_defer_and_settings_button()
     let u = Ui::start_cfg("hot_reload_cdp.db", move |c| {
         // Include `models` (`quota`, default_priority 50) so `settings` (1000) is
         // non-default and `/?view=settings` is retained rather than elided to `/`
-        // (specs/workbench.md §7.3 #2-#3).
+        // (specs/workbench.md).
         let mut c = c.with_embedded_plugin_assets([
             impromptu_ui::EmbeddedPluginAssetPack {
                 plugin: "workbench",

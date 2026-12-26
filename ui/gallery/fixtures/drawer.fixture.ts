@@ -1,4 +1,4 @@
-// Gallery Lookbook + Motion Lab fixture for <imp-drawer> (ui/SPEC.md §§2.5, 7.3 #91).
+// Gallery Lookbook + Motion Lab fixture for <imp-drawer> (ui/SPEC.md).
 import { type ImpDrawer } from '../../components/drawer';
 import '../../components/drawer';
 

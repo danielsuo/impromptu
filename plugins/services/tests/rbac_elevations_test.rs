@@ -1891,3 +1891,1643 @@ async fn rbac_blocks_elevations_tool_grants_channel_acls_and_model_state_for_non
         )
         .expect("quota state remains writable by agent");
 }
+
+#[tokio::test]
+async fn rbac_protected_root_approvals_enforces_roles_origins_and_core_owner_only() {
+    use impromptu_core::Plugin;
+    use impromptu_services::{register_services_graph_schemas, Rbac, RbacConfig};
+    use impromptu_store::{
+        Caller, CommitOp, MemoryBackend, NodeKind, NodePutReq, NodeSchema, Store, OMITTED_ACTOR,
+        PERMISSION_DENIED_PREFIX,
+    };
+    use std::sync::Arc;
+
+    const POLICY_ID: &str = "policy:flywheel.protected_root_approvals";
+
+    let store = Store::from_backend(Arc::new(MemoryBackend::new()))
+        .ensure_hooks("mem-protected-roots")
+        .unwrap();
+    store
+        .register_graph_schemas(|reg| {
+            register_services_graph_schemas(reg)?;
+            for kind in ["actor", "task", "message", "note"] {
+                reg.register_node(NodeSchema::new(NodeKind::new(kind)?))?;
+            }
+            reg.enforce_registered_schemas = true;
+            Ok(())
+        })
+        .unwrap();
+    let rbac = Rbac::new(RbacConfig {
+        enabled: true,
+        tenancy: Some(TenancyMode::multi_user(
+            ["human:alice"],
+            BTreeMap::from([
+                ("human:carol".into(), PrincipalRole::Admin),
+                ("human:bob".into(), PrincipalRole::Member),
+            ]),
+        )),
+        enforce_channel_acls: true,
+        ..RbacConfig::default()
+    });
+    store
+        .mutate_hook_context(|hctx| Plugin::register(&rbac, hctx))
+        .unwrap();
+
+    let owner = Caller::new("human:alice");
+    let admin = Caller::new("human:carol");
+    let member = Caller::new("human:bob");
+    let guest = Caller::new("human:mallory");
+    let lead = Caller::new("agent:lead");
+    let lead_revoked = Caller::new("agent:lead-revoked");
+    let lead_worker = Caller::new("agent:lead-worker");
+    let lead_fork = Caller::new("agent:lead-f-1");
+    let pm = Caller::new("agent:pm-task-1");
+    let worker = Caller::new("agent:worker-1");
+    let reviewer = Caller::new("agent:reviewer-1");
+
+    let seed_actor = |id: &str, tags: &[&str]| {
+        store
+            .node_put(
+                &owner,
+                NodePutReq {
+                    id: Some(id.into()),
+                    tags: tags.iter().map(|t| (*t).to_string()).collect(),
+                    body: json!({}),
+                    expected_version: None,
+                },
+            )
+            .unwrap();
+    };
+    seed_actor("agent:lead", &["actor", "agent", "role:lead"]);
+    seed_actor(
+        "agent:lead-revoked",
+        &["actor", "agent", "role:lead", "status:suspended"],
+    );
+    seed_actor(
+        "agent:lead-worker",
+        &["actor", "agent", "role:lead", "role:worker"],
+    );
+    seed_actor(
+        "agent:lead-f-1",
+        &["actor", "agent", "role:lead", "ephemeral", "fork_of:lead"],
+    );
+    seed_actor("agent:pm-task-1", &["actor", "agent", "role:pm"]);
+    seed_actor("agent:worker-1", &["actor", "agent", "role:worker"]);
+    seed_actor("agent:reviewer-1", &["actor", "agent", "role:reviewer"]);
+    // Even if a Member carries a `role:admin` tag on their own human node, tenancy governs Admin.
+    seed_actor("human:bob", &["kind:human", "role:admin"]);
+
+    // Seed human message, agent message, non-message human note, and deleted human message.
+    for (caller, id, tag) in [
+        (&owner, "msg-human-1", "message"),
+        (&owner, "msg-human-2", "message"),
+        (&owner, "msg-deleted", "message"),
+        (&owner, "note-human", "note"),
+        (&lead, "msg-agent", "message"),
+    ] {
+        store
+            .node_put(
+                caller,
+                NodePutReq {
+                    id: Some(id.into()),
+                    tags: vec![tag.into()],
+                    body: json!({"body": "ok"}),
+                    expected_version: None,
+                },
+            )
+            .unwrap();
+    }
+    store
+        .commit_as(
+            &owner,
+            &[],
+            &[CommitOp::DeleteNode {
+                id: "msg-deleted".into(),
+                actor: "human:alice".into(),
+            }],
+        )
+        .unwrap();
+
+    for (id, origin) in [
+        ("task-imp-1", Some("msg-human-1")),
+        ("task-imp-2", Some("msg-human-2")),
+        ("task-core-1", Some("msg-human-1")),
+        ("task-missing-origin", Some("msg-does-not-exist")),
+        ("task-deleted-origin", Some("msg-deleted")),
+        ("task-agent-origin", Some("msg-agent")),
+        ("task-note-origin", Some("note-human")),
+        ("task-no-origin", None),
+    ] {
+        let mut body = json!({"title": id, "status": "approved"});
+        if let Some(om) = origin {
+            body["origin_message_id"] = json!(om);
+        }
+        store
+            .node_put(
+                &lead,
+                NodePutReq {
+                    id: Some(id.into()),
+                    tags: vec!["task".into(), "status:approved".into()],
+                    body,
+                    expected_version: None,
+                },
+            )
+            .unwrap();
+    }
+
+    let grant = |task_id: &str, origin: &str, roots: &[&str], granted_by: &str| {
+        json!({
+            "task_id": task_id,
+            "origin_message_id": origin,
+            "roots": roots,
+            "granted_by": granted_by,
+        })
+    };
+    let put_policy = |caller: &Caller, tags: &[&str], body: serde_json::Value| {
+        store.node_put(
+            caller,
+            NodePutReq {
+                id: Some(POLICY_ID.into()),
+                tags: tags.iter().map(|t| (*t).to_string()).collect(),
+                body,
+                expected_version: None,
+            },
+        )
+    };
+    let assert_denied = |label: &str, res: Result<impromptu_store::Node, String>| {
+        let err = res.expect_err(&format!("{label}: expected denial"));
+        assert!(
+            err.contains(PERMISSION_DENIED_PREFIX),
+            "{label}: expected permission denied, got: {err}"
+        );
+    };
+
+    // 1. Workers, reviewers, pm, suspended lead, dual lead+worker, Member (even with role:admin
+    //    tag), Guest, and store/system are all denied (403 / permission denied).
+    for (label, caller, who) in [
+        ("worker", &worker, "agent:worker-1"),
+        ("reviewer", &reviewer, "agent:reviewer-1"),
+        ("pm", &pm, "agent:pm-task-1"),
+        ("revoked-lead", &lead_revoked, "agent:lead-revoked"),
+        ("lead-worker", &lead_worker, "agent:lead-worker"),
+        ("ephemeral-lead-fork", &lead_fork, "agent:lead-f-1"),
+        ("member-with-admin-tag", &member, "human:bob"),
+        ("guest", &guest, "human:mallory"),
+        ("store", &store_caller(), "store"),
+    ] {
+        assert_denied(
+            label,
+            put_policy(
+                caller,
+                &["kind:policy"],
+                json!({"grants": [grant("task-imp-1", "msg-human-1", &["imp"], who)]}),
+            ),
+        );
+    }
+    let sf = store.scoped_state_fn("system");
+    let sys_err = rbac
+        .validate_commit(
+            "system",
+            &[CommitOp::PutNode {
+                id: Some(POLICY_ID.into()),
+                tags: vec!["kind:policy".into()],
+                owner: "system".into(),
+                body: json!({"grants": [grant("task-imp-1", "msg-human-1", &["imp"], "system")]}),
+            }],
+            &serde_json::Value::Null,
+            &Some(sf),
+        )
+        .await
+        .expect_err("system must not write protected_root_approvals");
+    assert!(sys_err.starts_with(PERMISSION_DENIED_PREFIX), "{sys_err}");
+
+    // 2. Missing StateFn fails closed even for lead/owner.
+    let no_state_err = rbac
+        .validate_commit(
+            "human:alice",
+            &[CommitOp::PutNode {
+                id: Some(POLICY_ID.into()),
+                tags: vec!["kind:policy".into()],
+                owner: "human:alice".into(),
+                body: json!({"grants": [grant("task-imp-1", "msg-human-1", &["imp"], "human:alice")]}),
+            }],
+            &serde_json::Value::Null,
+            &None,
+        )
+        .await
+        .expect_err("missing state must fail closed");
+    assert!(no_state_err.starts_with(PERMISSION_DENIED_PREFIX), "{no_state_err}");
+
+    // 3. Invalid origin_message_id, mismatched task origin, spoofed granted_by, malformed schema,
+    //    extra tags, and `core` grants by lead/admin are all rejected.
+    for (label, body) in [
+        (
+            "missing-origin",
+            json!({"grants": [grant("task-missing-origin", "msg-does-not-exist", &["imp"], "agent:lead")]}),
+        ),
+        (
+            "deleted-origin",
+            json!({"grants": [grant("task-deleted-origin", "msg-deleted", &["imp"], "agent:lead")]}),
+        ),
+        (
+            "agent-origin",
+            json!({"grants": [grant("task-agent-origin", "msg-agent", &["imp"], "agent:lead")]}),
+        ),
+        (
+            "note-origin",
+            json!({"grants": [grant("task-note-origin", "note-human", &["imp"], "agent:lead")]}),
+        ),
+        (
+            "task-no-origin",
+            json!({"grants": [grant("task-no-origin", "msg-human-1", &["imp"], "agent:lead")]}),
+        ),
+        (
+            "mismatched-task-origin",
+            json!({"grants": [grant("task-imp-1", "msg-human-2", &["imp"], "agent:lead")]}),
+        ),
+        (
+            "missing-task",
+            json!({"grants": [grant("task-nope", "msg-human-1", &["imp"], "agent:lead")]}),
+        ),
+        (
+            "non-task-node",
+            json!({"grants": [grant("note-human", "msg-human-1", &["imp"], "agent:lead")]}),
+        ),
+        (
+            "spoofed-granted-by",
+            json!({"grants": [grant("task-imp-1", "msg-human-1", &["imp"], "human:alice")]}),
+        ),
+        (
+            "lead-core",
+            json!({"grants": [grant("task-core-1", "msg-human-1", &["core"], "agent:lead")]}),
+        ),
+        (
+            "lead-imp-and-core",
+            json!({"grants": [grant("task-core-1", "msg-human-1", &["imp", "core"], "agent:lead")]}),
+        ),
+        (
+            "empty-roots",
+            json!({"grants": [grant("task-imp-1", "msg-human-1", &[], "agent:lead")]}),
+        ),
+        (
+            "duplicate-roots",
+            json!({"grants": [grant("task-imp-1", "msg-human-1", &["imp", "imp"], "agent:lead")]}),
+        ),
+        (
+            "unknown-root",
+            json!({"grants": [grant("task-imp-1", "msg-human-1", &["plugins"], "agent:lead")]}),
+        ),
+        (
+            "duplicate-task-id",
+            json!({"grants": [
+                grant("task-imp-1", "msg-human-1", &["imp"], "agent:lead"),
+                grant("task-imp-1", "msg-human-1", &["imp"], "agent:lead"),
+            ]}),
+        ),
+        (
+            "unknown-field",
+            json!({"extra": true, "grants": [grant("task-imp-1", "msg-human-1", &["imp"], "agent:lead")]}),
+        ),
+        (
+            "bad-schema-version",
+            json!({"schema_version": 2, "grants": [grant("task-imp-1", "msg-human-1", &["imp"], "agent:lead")]}),
+        ),
+        (
+            "wildcard-task",
+            json!({"grants": [grant("task-*", "msg-human-1", &["imp"], "agent:lead")]}),
+        ),
+    ] {
+        assert_denied(label, put_policy(&lead, &["kind:policy"], body));
+    }
+    assert_denied(
+        "admin-core",
+        put_policy(
+            &admin,
+            &["kind:policy"],
+            json!({"grants": [grant("task-core-1", "msg-human-1", &["core"], "human:carol")]}),
+        ),
+    );
+    assert_denied(
+        "owner-agent-origin",
+        put_policy(
+            &owner,
+            &["kind:policy"],
+            json!({"grants": [grant("task-agent-origin", "msg-agent", &["imp"], "human:alice")]}),
+        ),
+    );
+    assert_denied(
+        "extra-tag",
+        put_policy(
+            &lead,
+            &["kind:policy", "channel:ops"],
+            json!({"grants": [grant("task-imp-1", "msg-human-1", &["imp"], "agent:lead")]}),
+        ),
+    );
+    // Lead still cannot write sibling policy:* nodes.
+    assert_denied(
+        "lead-other-policy",
+        store.node_put(
+            &lead,
+            NodePutReq {
+                id: Some("policy:rbac".into()),
+                tags: vec!["kind:policy".into()],
+                body: json!({"enabled": false}),
+                expected_version: None,
+            },
+        ),
+    );
+
+    // 4. Same-batch task mutation alongside grant and multi-op Put+Patch escalation are denied.
+    let same_batch_err = store
+        .commit_as(
+            &lead,
+            &[],
+            &[
+                CommitOp::PatchNode {
+                    id: "task-imp-1".into(),
+                    patch: json!({"origin_message_id": "msg-agent"}),
+                    actor: "agent:lead".into(),
+                },
+                CommitOp::PutNode {
+                    id: Some(POLICY_ID.into()),
+                    tags: vec!["kind:policy".into()],
+                    owner: OMITTED_ACTOR.into(),
+                    body: json!({"grants": [grant("task-imp-1", "msg-human-1", &["imp"], "agent:lead")]}),
+                },
+            ],
+        )
+        .expect_err("same-batch task mutation must be rejected");
+    let same_batch_msg = String::from(same_batch_err);
+    assert!(
+        same_batch_msg.contains(PERMISSION_DENIED_PREFIX),
+        "expected permission denied on same-batch mutation, got: {same_batch_msg}"
+    );
+    let multi_op_err = store
+        .commit_as(
+            &lead,
+            &[],
+            &[
+                CommitOp::PutNode {
+                    id: Some(POLICY_ID.into()),
+                    tags: vec!["kind:policy".into()],
+                    owner: OMITTED_ACTOR.into(),
+                    body: json!({"grants": [grant("task-imp-1", "msg-human-1", &["imp"], "agent:lead")]}),
+                },
+                CommitOp::PatchNode {
+                    id: POLICY_ID.into(),
+                    patch: json!({"grants": [grant("task-core-1", "msg-human-1", &["core"], "agent:lead")]}),
+                    actor: "agent:lead".into(),
+                },
+            ],
+        )
+        .expect_err("multi-op Put+Patch core escalation must be rejected");
+    let multi_op_msg = String::from(multi_op_err);
+    assert!(
+        multi_op_msg.contains(PERMISSION_DENIED_PREFIX),
+        "expected permission denied on multi-op escalation, got: {multi_op_msg}"
+    );
+
+    // 5. Valid `imp` grant by role:lead succeeds, then Admin appends a second `imp` grant via
+    //    PatchNode while preserving lead's entry, and Owner adds a `core` grant.
+    let g1 = grant("task-imp-1", "msg-human-1", &["imp"], "agent:lead");
+    let created = put_policy(
+        &lead,
+        &["kind:policy"],
+        json!({"schema_version": 1, "grants": [g1.clone()]}),
+    )
+    .expect("role:lead may grant imp with verified human origin_message_id");
+    assert_eq!(created.owner, "agent:lead");
+    assert_eq!(created.tags, vec!["kind:policy"]);
+
+    let g2 = grant("task-imp-2", "msg-human-2", &["imp"], "human:carol");
+    store
+        .commit_as(
+            &admin,
+            &[],
+            &[CommitOp::PatchNode {
+                id: POLICY_ID.into(),
+                patch: json!({"grants": [g1.clone(), g2.clone()]}),
+                actor: "human:carol".into(),
+            }],
+        )
+        .expect("tenancy Admin may append imp grant");
+
+    let g_core = grant("task-core-1", "msg-human-1", &["core"], "human:alice");
+    put_policy(
+        &owner,
+        &["kind:policy"],
+        json!({"schema_version": 1, "grants": [g1.clone(), g2.clone(), g_core.clone()]}),
+    )
+    .expect("direct human Owner may grant core");
+
+    // 6. Lead/Admin can revoke/re-add `imp` while keeping Owner's `core` entry verbatim, but cannot
+    //    modify, downgrade, or remove the `core` entry, mutate tags, or delete the policy node.
+    put_policy(
+        &lead,
+        &["kind:policy"],
+        json!({"schema_version": 1, "grants": [g1.clone(), g_core.clone()]}),
+    )
+    .expect("role:lead may revoke imp entry while preserving unchanged core entry");
+    assert_denied(
+        "lead-remove-core",
+        put_policy(&lead, &["kind:policy"], json!({"grants": [g1.clone()]})),
+    );
+    assert_denied(
+        "lead-downgrade-core",
+        put_policy(
+            &lead,
+            &["kind:policy"],
+            json!({"grants": [
+                g1.clone(),
+                grant("task-core-1", "msg-human-1", &["imp"], "agent:lead"),
+            ]}),
+        ),
+    );
+    assert_denied(
+        "worker-patch-existing",
+        store
+            .commit_as(
+                &worker,
+                &[],
+                &[CommitOp::PatchNode {
+                    id: POLICY_ID.into(),
+                    patch: json!({"grants": [g1.clone(), g_core.clone(), grant("task-imp-2", "msg-human-2", &["imp"], "agent:worker-1")]}),
+                    actor: "agent:worker-1".into(),
+                }],
+            )
+            .map(|r| r.nodes.into_iter().next().unwrap())
+            .map_err(String::from),
+    );
+    assert!(store
+        .node_add_tags(&lead, POLICY_ID, vec!["extra".into()], None)
+        .is_err());
+    assert!(store
+        .node_remove_tags(&owner, POLICY_ID, vec!["kind:policy".into()], None)
+        .is_err());
+    assert!(store
+        .commit_as(
+            &admin,
+            &[],
+            &[CommitOp::DeleteNode {
+                id: POLICY_ID.into(),
+                actor: "human:carol".into(),
+            }],
+        )
+        .is_err());
+    store
+        .commit_as(
+            &owner,
+            &[],
+            &[CommitOp::DeleteNode {
+                id: POLICY_ID.into(),
+                actor: "human:alice".into(),
+            }],
+        )
+        .expect("direct human Owner may delete policy node");
+}
+
+#[tokio::test]
+async fn m03_multi_user_handles_owned_by_and_approval_scoping() {
+    use impromptu_services::inbox::{
+        create_decision_inbox_node, create_inbox_node_and_emit, resolve_decision_inbox_node,
+        DecisionInboxReq, DecisionPromptKind, InboxCreateSpec, INBOX_KIND_TOOL_ACCESS_REQUEST,
+        TOOL_ACCESS_REQUESTED_EVENT,
+    };
+    use impromptu_core::Plugin;
+    use impromptu_services::tool_access::{resolve_tool_access_inbox_node, AoDDecision};
+    use impromptu_services::{Rbac, RbacConfig, ELEVATIONS_POLICY_NODE_ID};
+    use impromptu_store::{Caller, CommitOp, Handle, NodePutReq, Precondition};
+
+    let store = impromptu_store::in_memory_store();
+    let tenancy = TenancyMode::multi_user(
+        ["human:alice", "human:dana"],
+        BTreeMap::from([
+            ("human:bob".into(), PrincipalRole::Member),
+            ("human:carol".into(), PrincipalRole::Admin),
+        ]),
+    );
+    let rbac = Rbac::new(RbacConfig {
+        enabled: true,
+        tenancy: Some(tenancy.clone()),
+        ..RbacConfig::default()
+    });
+    store
+        .mutate_hook_context(|hctx| Plugin::register(&rbac, hctx))
+        .expect("install rbac");
+
+    let alice = Caller::human("alice").unwrap();
+    let bob = Caller::human("bob").unwrap();
+    let carol = Caller::human("carol").unwrap();
+    let dana = Caller::human("dana").unwrap();
+
+    // 1. Disjoint `--` grammar, length caps, and reserved multi-user member IDs fail closed.
+    for bad_human in [
+        "human:alice--ops",
+        "human:all",
+        "human:owner",
+        "human:human",
+        "human:store",
+        "human:system",
+        "human:plugin",
+        "human:agent",
+        "human:role",
+        "human:local",
+        "human:user",
+        "human:you",
+        "human:personal",
+        "human:team",
+        "human:Alice",
+        "human:aaaaaaaaaaaaaaaaaaaaaaaaa", // 25 B > 24 B
+    ] {
+        let res = store.node_put(
+            &alice,
+            NodePutReq {
+                id: Some(bad_human.into()),
+                tags: vec!["actor".into(), "human".into()],
+                body: json!({}),
+                expected_version: None,
+            },
+        );
+        assert!(res.is_err(), "expected {bad_human} registration to fail closed");
+    }
+
+    // Valid human registration and team-agent/human bare-ID collision checks (both directions).
+    store
+        .node_put(
+            &alice,
+            NodePutReq {
+                id: Some("human:alice".into()),
+                tags: vec!["actor".into(), "human".into()],
+                body: json!({}),
+                expected_version: None,
+            },
+        )
+        .expect("register human:alice");
+    assert!(
+        store
+            .node_put(
+                &alice,
+                NodePutReq {
+                    id: Some("agent:alice".into()),
+                    tags: vec!["actor".into(), "agent".into()],
+                    body: json!({}),
+                    expected_version: None,
+                },
+            )
+            .is_err(),
+        "team agent:alice colliding with human:alice must fail closed"
+    );
+    store
+        .node_put(
+            &alice,
+            NodePutReq {
+                id: Some("agent:triage".into()),
+                tags: vec!["actor".into(), "agent".into()],
+                body: json!({}),
+                expected_version: None,
+            },
+        )
+        .expect("register team agent:triage");
+    assert!(
+        store
+            .node_put(
+                &alice,
+                NodePutReq {
+                    id: Some("human:triage".into()),
+                    tags: vec!["actor".into(), "human".into()],
+                    body: json!({}),
+                    expected_version: None,
+                },
+            )
+            .is_err(),
+        "human:triage colliding with team agent:triage must fail closed"
+    );
+    let long_team = format!("agent:{}", "t".repeat(49));
+    assert!(
+        store
+            .node_put(
+                &alice,
+                NodePutReq {
+                    id: Some(long_team),
+                    tags: vec!["actor".into(), "agent".into()],
+                    body: json!({}),
+                    expected_version: None,
+                },
+            )
+            .is_err(),
+        "49-byte team agent id must fail closed"
+    );
+
+    // 2. Unprefixed team `agent:alice--lead` (missing `owned_by`), duplicated `body.controller`,
+    //    overlong local name, and cross-user `agent:alice--spoof` (by Member bob and Owner dana).
+    assert!(
+        store
+            .node_put(
+                &alice,
+                NodePutReq {
+                    id: Some("agent:alice--lead".into()),
+                    tags: vec!["actor".into(), "agent".into()],
+                    body: json!({}),
+                    expected_version: None,
+                },
+            )
+            .is_err(),
+        "agent:alice--lead without owned_by -> human:alice must fail closed"
+    );
+    assert!(
+        store
+            .commit_as(
+                &alice,
+                &[],
+                &[
+                    CommitOp::PutNode {
+                        id: Some("agent:alice--lead".into()),
+                        tags: vec!["actor".into(), "agent".into()],
+                        owner: "human:alice".into(),
+                        body: json!({ "controller": "human:alice" }),
+                    },
+                    CommitOp::PutEdge {
+                        actor: "human:alice".into(),
+                        src: "agent:alice--lead".into(),
+                        dst: Handle::Human("alice".into()),
+                        kind: Some("owned_by".into()),
+                    },
+                ],
+            )
+            .is_err(),
+        "duplicated body.controller must fail closed"
+    );
+    let long_local = format!("agent:alice--{}", "l".repeat(25));
+    assert!(
+        store
+            .commit_as(
+                &alice,
+                &[],
+                &[
+                    CommitOp::PutNode {
+                        id: Some(long_local.clone()),
+                        tags: vec!["actor".into(), "agent".into()],
+                        owner: "human:alice".into(),
+                        body: json!({}),
+                    },
+                    CommitOp::PutEdge {
+                        actor: "human:alice".into(),
+                        src: long_local,
+                        dst: Handle::Human("alice".into()),
+                        kind: Some("owned_by".into()),
+                    },
+                ],
+            )
+            .is_err(),
+        "25-byte owned local agent name must fail closed"
+    );
+    for spoofer in [&bob, &dana] {
+        for dst_owner in ["alice", "bob"] {
+            let res = store.commit_as(
+                spoofer,
+                &[],
+                &[
+                    CommitOp::PutNode {
+                        id: Some("agent:alice--spoof".into()),
+                        tags: vec!["actor".into(), "agent".into()],
+                        owner: spoofer.principal.clone(),
+                        body: json!({}),
+                    },
+                    CommitOp::PutEdge {
+                        actor: spoofer.principal.clone(),
+                        src: "agent:alice--spoof".into(),
+                        dst: Handle::Human(dst_owner.into()),
+                        kind: Some("owned_by".into()),
+                    },
+                ],
+            );
+            assert!(
+                res.is_err(),
+                "{} must not register agent:alice--spoof -> human:{dst_owner}",
+                spoofer.principal
+            );
+        }
+    }
+    // Bob cannot commit as agent:alice--lead via spoofed op actor or session metadata.
+    let sf = store.scoped_state_fn("human:bob");
+    assert!(
+        rbac.validate_commit(
+            "agent:alice--lead",
+            &[CommitOp::PutNode {
+                id: Some("msg-spoof".into()),
+                tags: vec!["message".into()],
+                owner: "agent:alice--lead".into(),
+                body: json!({ "body": "hi" }),
+            }],
+            &json!({ "session_principal": "human:bob" }),
+            &Some(sf),
+        )
+        .await
+        .is_err(),
+        "human:bob session must not commit as agent:alice--lead"
+    );
+
+    // 3. Valid atomic registration by human:alice (and Member human:bob for own agent:bob--lead).
+    store
+        .commit_as(
+            &alice,
+            &[],
+            &[
+                CommitOp::PutNode {
+                    id: Some("agent:alice--lead".into()),
+                    tags: vec!["actor".into(), "agent".into()],
+                    owner: "human:alice".into(),
+                    body: json!({}),
+                },
+                CommitOp::PutEdge {
+                    actor: "human:alice".into(),
+                    src: "agent:alice--lead".into(),
+                    dst: Handle::Human("alice".into()),
+                    kind: Some("owned_by".into()),
+                },
+            ],
+        )
+        .expect("alice atomically registers agent:alice--lead with owned_by");
+    store
+        .commit_as(
+            &bob,
+            &[],
+            &[
+                CommitOp::PutNode {
+                    id: Some("agent:bob--lead".into()),
+                    tags: vec!["actor".into(), "agent".into()],
+                    owner: "human:bob".into(),
+                    body: json!({}),
+                },
+                CommitOp::PutEdge {
+                    actor: "human:bob".into(),
+                    src: "agent:bob--lead".into(),
+                    dst: Handle::Human("bob".into()),
+                    kind: Some("owned_by".into()),
+                },
+            ],
+        )
+        .expect("member bob atomically registers own agent:bob--lead with owned_by");
+
+    // Once agent:alice--lead IS registered with owned_by, Bob still cannot commit as it via
+    // session_principal metadata or spoofed op actor, and query-string metacharacters never spoof
+    // controller_of_state.
+    let sf = store.scoped_state_fn("human:bob");
+    let sess_err = rbac
+        .validate_commit(
+            "agent:alice--lead",
+            &[CommitOp::PutNode {
+                id: Some("msg-spoof-after".into()),
+                tags: vec!["message".into()],
+                owner: "agent:alice--lead".into(),
+                body: json!({ "body": "hi" }),
+            }],
+            &json!({ "session_principal": "human:bob" }),
+            &Some(sf.clone()),
+        )
+        .await
+        .expect_err("human:bob session_principal must not commit as registered agent:alice--lead");
+    assert!(sess_err.contains("session 'human:bob'"), "unexpected err: {sess_err}");
+    let actor_err = rbac
+        .validate_commit(
+            "human:bob",
+            &[CommitOp::EmitEvent {
+                kind: "note.ping".into(),
+                actor: "agent:alice--lead".into(),
+                target: "msg-1".into(),
+                payload: json!({}),
+            }],
+            &json!({}),
+            &Some(sf.clone()),
+        )
+        .await
+        .expect_err("human:bob must not spoof op actor agent:alice--lead");
+    assert!(actor_err.contains("outside 'human:alice' namespace"), "unexpected err: {actor_err}");
+    assert_eq!(
+        impromptu_store::policy::controller_of_state(
+            &Some(sf.clone()),
+            "agent:alice--w&src=agent%3Abob--lead",
+            &[],
+        )
+        .await
+        .unwrap(),
+        None,
+        "query-string metacharacters must not hijack controller_of_state"
+    );
+
+    // Member bob cannot self-grant operational `role:lead` on his attached agent.
+    assert!(
+        store
+            .commit_as(
+                &bob,
+                &[],
+                &[
+                    CommitOp::PutNode {
+                        id: Some("agent:bob--priv".into()),
+                        tags: vec!["actor".into(), "agent".into(), "role:lead".into()],
+                        owner: "human:bob".into(),
+                        body: json!({}),
+                    },
+                    CommitOp::PutEdge {
+                        actor: "human:bob".into(),
+                        src: "agent:bob--priv".into(),
+                        dst: Handle::Human("bob".into()),
+                        kind: Some("owned_by".into()),
+                    },
+                ],
+            )
+            .is_err(),
+        "member bob must not self-grant role:lead on agent:bob--priv"
+    );
+
+    // Deleting or repointing `owned_by` fails closed for owner, agent itself, and store.
+    let alice_lead = Caller::agent("alice--lead").unwrap();
+    for actor in [&alice, &alice_lead, &bob, &store_caller()] {
+        assert!(
+            store
+                .commit_as(
+                    actor,
+                    &[],
+                    &[CommitOp::DeleteEdge {
+                        actor: actor.principal.clone(),
+                        src: "agent:alice--lead".into(),
+                        dst: Handle::Human("alice".into()),
+                        kind: Some("owned_by".into()),
+                    }],
+                )
+                .is_err(),
+            "{} must not delete owned_by edge",
+            actor.principal
+        );
+        assert!(
+            store
+                .commit_as(
+                    actor,
+                    &[],
+                    &[CommitOp::PutEdge {
+                        actor: actor.principal.clone(),
+                        src: "agent:alice--lead".into(),
+                        dst: Handle::Human("bob".into()),
+                        kind: Some("owned_by".into()),
+                    }],
+                )
+                .is_err(),
+            "{} must not repoint owned_by edge",
+            actor.principal
+        );
+    }
+
+    // 4. `require_two_person_elevation = true` + canonical `approved_by = "human:<approver>"`
+    //    + Owner/eligible-Admin approval.
+    let now_ms = store.now_ms();
+    store
+        .commit_as(
+            &alice,
+            &[Precondition::NodeVersion {
+                id: ELEVATIONS_POLICY_NODE_ID.into(),
+                expected: 0,
+            }],
+            &[CommitOp::PutNode {
+                id: Some(ELEVATIONS_POLICY_NODE_ID.into()),
+                tags: vec!["kind:policy".into()],
+                owner: "human:alice".into(),
+                body: json!({
+                    "self_serve_groups": [],
+                    "require_two_person_elevation": true,
+                    "admin_approval_groups": ["kanban_writes"],
+                }),
+            }],
+        )
+        .expect("write policy:elevations");
+
+    let alice_ctx = TrustedContext::for_turn("human:alice", "human:alice", None, false, tenancy.clone());
+    let dana_ctx = TrustedContext::for_turn("human:dana", "human:dana", None, false, tenancy.clone());
+    let carol_ctx = TrustedContext::for_turn("human:carol", "human:carol", None, false, tenancy.clone());
+    let alice_lead_ctx =
+        TrustedContext::for_turn("agent:alice--lead", "human:alice", None, false, tenancy.clone());
+
+    let el_owner = request_elevation(
+        &store,
+        &alice_lead_ctx,
+        ElevationRequest {
+            power_group: PowerGroup::BoardConfig,
+            scopes: vec![],
+            reason: "needs second owner".into(),
+            ttl_ms: 60_000,
+        },
+        now_ms,
+    )
+    .unwrap();
+    assert!(
+        approve_elevation(&store, &alice_ctx, &el_owner.id, now_ms + 1).is_err(),
+        "alice must not approve elevation requested by own agent:alice--lead"
+    );
+    assert!(
+        approve_elevation(&store, &carol_ctx, &el_owner.id, now_ms + 1).is_err(),
+        "admin carol must not approve non-allowlisted board_config"
+    );
+    let el_owner_ok = approve_elevation(&store, &dana_ctx, &el_owner.id, now_ms + 2)
+        .expect("second owner dana approves");
+    assert_eq!(el_owner_ok.approved_by.as_deref(), Some("human:dana"));
+
+    let el_admin = request_elevation(
+        &store,
+        &alice_lead_ctx,
+        ElevationRequest {
+            power_group: PowerGroup::KanbanWrites,
+            scopes: vec![],
+            reason: "needs admin or second owner".into(),
+            ttl_ms: 60_000,
+        },
+        now_ms,
+    )
+    .unwrap();
+    let now_ms = store.now_ms();
+    assert!(approve_elevation(&store, &alice_ctx, &el_admin.id, now_ms).is_err());
+    let el_admin_ok = approve_elevation(&store, &carol_ctx, &el_admin.id, now_ms)
+        .expect("eligible admin carol approves kanban_writes");
+    assert_eq!(el_admin_ok.approved_by.as_deref(), Some("human:carol"));
+
+    // 4b. P1-3 regression: Admin unbounded `approved_at`/`expires_at` and revoked target rejected;
+    //     Owner `TablePut`/`TablePatch` two-person bypasses rejected; TOML `require_two_person_elevation = true`
+    //     cannot be downgraded by `policy:elevations`.
+    let el_ttl_test = request_elevation(
+        &store,
+        &alice_lead_ctx,
+        ElevationRequest {
+            power_group: PowerGroup::KanbanWrites,
+            scopes: vec![],
+            reason: "ttl check".into(),
+            ttl_ms: 60_000,
+        },
+        now_ms,
+    )
+    .unwrap();
+    let mut bad_ttl_rec = el_ttl_test.clone();
+    bad_ttl_rec.status = "active".into();
+    bad_ttl_rec.approved_by = Some("human:carol".into());
+    bad_ttl_rec.approved_at = Some(i64::MAX - 60_000);
+    bad_ttl_rec.expires_at = Some(i64::MAX);
+    assert!(
+        store
+            .commit_as(&carol, &[], &[CommitOp::table_put("human:carol", &bad_ttl_rec, false).unwrap()])
+            .is_err(),
+        "admin must not mint permanent elevation with future approved_at"
+    );
+
+    // Owner two-person bypass (a): active row for team agent patched to principal=agent:alice--lead.
+    let mut team_el = el_ttl_test.clone();
+    team_el.id = "el-team-1".into();
+    team_el.principal = "agent:triage".into();
+    team_el.requested_by = "agent:triage".into();
+    team_el.status = "active".into();
+    team_el.approved_by = Some("human:alice".into());
+    team_el.approved_at = Some(now_ms);
+    team_el.expires_at = Some(now_ms + 60_000);
+    store
+        .commit_as(&alice, &[], &[CommitOp::table_put("human:alice", &team_el, false).unwrap()])
+        .expect("alice approves team elevation");
+    assert!(
+        store
+            .commit_as(
+                &alice,
+                &[],
+                &[CommitOp::TablePatch {
+                    table: "elevations".into(),
+                    pk: impromptu_store::SqlVal::Text("el-team-1".into()),
+                    actor: "human:alice".into(),
+                    fields: BTreeMap::from([(
+                        "principal".into(),
+                        impromptu_store::SqlVal::Text("agent:alice--lead".into()),
+                    )]),
+                    silent: false,
+                }],
+            )
+            .is_err(),
+        "owner alice must not TablePatch active elevation principal to own agent:alice--lead"
+    );
+    // Owner two-person bypass (b): same-batch TablePut(pending, alice--lead) + TablePatch(status=active).
+    let mut batch_el = el_ttl_test.clone();
+    batch_el.id = "el-batch-bypass".into();
+    batch_el.status = "pending".into();
+    assert!(
+        store
+            .commit_as(
+                &alice,
+                &[],
+                &[
+                    CommitOp::table_put("human:alice", &batch_el, false).unwrap(),
+                    CommitOp::TablePatch {
+                        table: "elevations".into(),
+                        pk: impromptu_store::SqlVal::Text("el-batch-bypass".into()),
+                        actor: "human:alice".into(),
+                        fields: BTreeMap::from([
+                            ("status".into(), impromptu_store::SqlVal::Text("active".into())),
+                            ("approved_by".into(), impromptu_store::SqlVal::Text("human:alice".into())),
+                        ]),
+                        silent: false,
+                    },
+                ],
+            )
+            .is_err(),
+        "owner alice must not bypass two-person policy via same-batch TablePut+TablePatch"
+    );
+    // Owner two-person bypass (c): widening already-active own-agent elevation via TablePatch.
+    assert!(
+        store
+            .commit_as(
+                &alice,
+                &[],
+                &[CommitOp::TablePatch {
+                    table: "elevations".into(),
+                    pk: impromptu_store::SqlVal::Text(el_owner_ok.id.clone()),
+                    actor: "human:alice".into(),
+                    fields: BTreeMap::from([(
+                        "power_group".into(),
+                        impromptu_store::SqlVal::Text("roster_admin".into()),
+                    )]),
+                    silent: false,
+                }],
+            )
+            .is_err(),
+        "owner alice must not TablePatch already-active elevation for own agent:alice--lead"
+    );
+    // Owner two-person bypass (d): rewriting requested_by on TablePut from alice--lead to triage.
+    let mut rewrite_el = el_ttl_test.clone();
+    rewrite_el.principal = "agent:triage".into();
+    rewrite_el.requested_by = "agent:triage".into();
+    rewrite_el.status = "active".into();
+    rewrite_el.approved_by = Some("human:alice".into());
+    rewrite_el.approved_at = Some(now_ms);
+    rewrite_el.expires_at = Some(now_ms + 60_000);
+    assert!(
+        store
+            .commit_as(&alice, &[], &[CommitOp::table_put("human:alice", &rewrite_el, false).unwrap()])
+            .is_err(),
+        "owner alice must not rewrite pending alice--lead row into active triage row"
+    );
+    // Owner two-person fail-closed on missing state / nonexistent TablePatch row.
+    assert!(
+        rbac.validate_commit(
+            "human:alice",
+            &[CommitOp::TablePatch {
+                table: "elevations".into(),
+                pk: impromptu_store::SqlVal::Text("el-missing".into()),
+                actor: "human:alice".into(),
+                fields: BTreeMap::from([(
+                    "status".into(),
+                    impromptu_store::SqlVal::Text("active".into()),
+                )]),
+                silent: false,
+            }],
+            &json!({}),
+            &None,
+        )
+        .await
+        .is_err(),
+        "TablePatch on elevations with state=None must fail closed"
+    );
+
+    // P1-4 regression: Owner suspends/revokes bob--lead & carol--lead; Member/Admin cannot strip
+    // revocation tags via RemoveTags/PutNode or DeleteNode, and Admin cannot approve elevation for
+    // a suspended/revoked target.
+    store
+        .commit_as(
+            &carol,
+            &[],
+            &[
+                CommitOp::PutNode {
+                    id: Some("agent:carol--lead".into()),
+                    tags: vec!["actor".into(), "agent".into()],
+                    owner: "human:carol".into(),
+                    body: json!({}),
+                },
+                CommitOp::PutEdge {
+                    actor: "human:carol".into(),
+                    src: "agent:carol--lead".into(),
+                    dst: Handle::Human("carol".into()),
+                    kind: Some("owned_by".into()),
+                },
+            ],
+        )
+        .unwrap();
+    store
+        .commit_as(
+            &alice,
+            &[],
+            &[
+                CommitOp::AddTags {
+                    id: "agent:bob--lead".into(),
+                    tags: vec!["status:suspended".into(), "rbac:denied".into(), "offline".into()],
+                    actor: "human:alice".into(),
+                },
+                CommitOp::AddTags {
+                    id: "agent:carol--lead".into(),
+                    tags: vec!["role:revoked".into()],
+                    actor: "human:alice".into(),
+                },
+                CommitOp::AddTags {
+                    id: "agent:alice--lead".into(),
+                    tags: vec!["status:suspended".into()],
+                    actor: "human:alice".into(),
+                },
+            ],
+        )
+        .expect("owner alice applies revocation/offline tags");
+    // Admin carol cannot approve el_ttl_test for now-suspended agent:alice--lead.
+    let mut rev_app = el_ttl_test.clone();
+    rev_app.status = "active".into();
+    rev_app.approved_by = Some("human:carol".into());
+    rev_app.approved_at = Some(now_ms);
+    rev_app.expires_at = Some(now_ms + 60_000);
+    assert!(
+        store
+            .commit_as(&carol, &[], &[CommitOp::table_put("human:carol", &rev_app, false).unwrap()])
+            .is_err(),
+        "admin must not approve elevation for suspended/revoked principal"
+    );
+    store
+        .commit_as(
+            &alice,
+            &[],
+            &[CommitOp::RemoveTags {
+                id: "agent:alice--lead".into(),
+                tags: vec!["status:suspended".into()],
+                actor: "human:alice".into(),
+            }],
+        )
+        .unwrap();
+    for tag in ["status:suspended", "rbac:denied"] {
+        assert!(
+            store
+                .commit_as(
+                    &bob,
+                    &[],
+                    &[CommitOp::RemoveTags {
+                        id: "agent:bob--lead".into(),
+                        tags: vec![tag.into()],
+                        actor: "human:bob".into(),
+                    }],
+                )
+                .is_err(),
+            "member bob must not strip {tag}"
+        );
+    }
+    assert!(
+        store
+            .commit_as(
+                &bob,
+                &[],
+                &[CommitOp::PutNode {
+                    id: Some("agent:bob--lead".into()),
+                    tags: vec!["actor".into(), "agent".into()],
+                    owner: "human:bob".into(),
+                    body: json!({}),
+                }],
+            )
+            .is_err(),
+        "member bob must not strip revocation tags via PutNode"
+    );
+    assert!(
+        store
+            .commit_as(
+                &bob,
+                &[],
+                &[CommitOp::DeleteNode {
+                    id: "agent:bob--lead".into(),
+                    actor: "human:bob".into(),
+                }],
+            )
+            .is_err(),
+        "member bob must not delete revoked agent:bob--lead"
+    );
+    assert!(
+        store
+            .commit_as(
+                &carol,
+                &[],
+                &[CommitOp::RemoveTags {
+                    id: "agent:carol--lead".into(),
+                    tags: vec!["role:revoked".into()],
+                    actor: "human:carol".into(),
+                }],
+            )
+            .is_err(),
+        "admin carol must not strip role:revoked on own agent"
+    );
+    assert!(
+        store
+            .commit_as(
+                &carol,
+                &[],
+                &[CommitOp::DeleteNode {
+                    id: "agent:carol--lead".into(),
+                    actor: "human:carol".into(),
+                }],
+            )
+            .is_err(),
+        "admin carol must not delete revoked agent:carol--lead"
+    );
+    // Clear bob--lead suspension so remaining tests can exercise bob's agent cleanly.
+    store
+        .commit_as(
+            &alice,
+            &[],
+            &[CommitOp::RemoveTags {
+                id: "agent:bob--lead".into(),
+                tags: vec!["status:suspended".into(), "rbac:denied".into(), "offline".into()],
+                actor: "human:alice".into(),
+            }],
+        )
+        .unwrap();
+
+    // P1-1 regression: `tool_grants` cross-principal TablePut overwrite, TablePatch/TableDelete
+    // scoping, co-Owner/Admin isolation, human principal scoping, and tenancy=None fail-closed.
+    impromptu_services::tool_access::ensure_tool_grant_table(&store).unwrap();
+    impromptu_services::tool_access::grant_tool_access(
+        &store,
+        &alice,
+        impromptu_services::tool_access::GrantToolAccessReq {
+            id: Some("tg-alice".into()),
+            principal: "agent:alice--lead".into(),
+            scope: "net:alice.example.com".into(),
+            target: Some("alice.example.com".into()),
+            effect: Some(impromptu_services::tool_access::ToolGrantEffect::Allow),
+            reason: Some("alice host grant".into()),
+            ttl_ms: Some(60_000),
+            one_shot: false,
+        },
+    )
+    .expect("alice writes own agent:alice--lead tool_grant");
+    impromptu_services::tool_access::grant_tool_access(
+        &store,
+        &alice,
+        impromptu_services::tool_access::GrantToolAccessReq {
+            id: Some("tg-team-deny".into()),
+            principal: "agent:triage".into(),
+            scope: "net:evil.example.com".into(),
+            target: Some("evil.example.com".into()),
+            effect: Some(impromptu_services::tool_access::ToolGrantEffect::Deny),
+            reason: Some("owner deny".into()),
+            ttl_ms: None,
+            one_shot: false,
+        },
+    )
+    .expect("owner alice writes team deny grant");
+    // Member Bob cannot overwrite Alice's grant or Owner's team Deny grant by reusing `id`.
+    for victim_pk in ["tg-alice", "tg-team-deny"] {
+        assert!(
+            impromptu_services::tool_access::grant_tool_access(
+                &store,
+                &bob,
+                impromptu_services::tool_access::GrantToolAccessReq {
+                    id: Some(victim_pk.into()),
+                    principal: "agent:bob--lead".into(),
+                    scope: "net:bob.example.com".into(),
+                    target: Some("bob.example.com".into()),
+                    effect: Some(impromptu_services::tool_access::ToolGrantEffect::Allow),
+                    reason: Some("overwrite attempt".into()),
+                    ttl_ms: Some(60_000),
+                    one_shot: false,
+                },
+            )
+            .is_err(),
+            "member bob must not overwrite existing tool_grant '{victim_pk}'"
+        );
+    }
+    // Co-Owner Dana and Admin Carol cannot overwrite, patch, or delete Alice's grant.
+    for other in [&dana, &carol] {
+        assert!(
+            impromptu_services::tool_access::grant_tool_access(
+                &store,
+                other,
+                impromptu_services::tool_access::GrantToolAccessReq {
+                    id: Some("tg-alice".into()),
+                    principal: "agent:triage".into(),
+                    scope: "net:team.example.com".into(),
+                    target: None,
+                    effect: Some(impromptu_services::tool_access::ToolGrantEffect::Allow),
+                    reason: Some("hijack".into()),
+                    ttl_ms: None,
+                    one_shot: false,
+                },
+            )
+            .is_err(),
+            "{} must not overwrite tg-alice",
+            other.principal
+        );
+        assert!(
+            store
+                .commit_as(
+                    other,
+                    &[],
+                    &[CommitOp::TableDelete {
+                        table: "tool_grants".into(),
+                        pk: impromptu_store::SqlVal::Text("tg-alice".into()),
+                        actor: other.principal.clone(),
+                        silent: false,
+                    }],
+                )
+                .is_err(),
+            "{} must not delete tg-alice",
+            other.principal
+        );
+    }
+    // Co-Owner Dana cannot TablePatch tg-alice (with or without principal) or grant for human:alice.
+    assert!(
+        store
+            .commit_as(
+                &dana,
+                &[],
+                &[CommitOp::TablePatch {
+                    table: "tool_grants".into(),
+                    pk: impromptu_store::SqlVal::Text("tg-alice".into()),
+                    actor: "human:dana".into(),
+                    fields: BTreeMap::from([(
+                        "revoked".into(),
+                        impromptu_store::SqlVal::Bool(true),
+                    )]),
+                    silent: false,
+                }],
+            )
+            .is_err(),
+        "co-owner dana must not TablePatch tg-alice"
+    );
+    assert!(
+        impromptu_services::tool_access::grant_tool_access(
+            &store,
+            &dana,
+            impromptu_services::tool_access::GrantToolAccessReq {
+                id: Some("tg-for-alice-human".into()),
+                principal: "human:alice".into(),
+                scope: "net:x.example.com".into(),
+                target: None,
+                effect: Some(impromptu_services::tool_access::ToolGrantEffect::Allow),
+                reason: None,
+                ttl_ms: None,
+                one_shot: false,
+            },
+        )
+        .is_err(),
+        "co-owner dana must not write tool_grants for human:alice"
+    );
+    // `tenancy: None` non-owner cannot write `tool_grants` for `agent:bob--lead`; `state: None` fails closed.
+    let rbac_no_tenancy = Rbac::new(RbacConfig { enabled: true, tenancy: None, ..RbacConfig::default() });
+    assert!(
+        rbac_no_tenancy
+            .validate_commit(
+                "human:bob",
+                &[CommitOp::TablePut {
+                    table: "tool_grants".into(),
+                    pk: impromptu_store::SqlVal::Text("tg-bob-notenancy".into()),
+                    actor: "human:bob".into(),
+                    values: BTreeMap::from([
+                        ("id".into(), impromptu_store::SqlVal::Text("tg-bob-notenancy".into())),
+                        ("principal".into(), impromptu_store::SqlVal::Text("agent:bob--lead".into())),
+                        ("granted_by".into(), impromptu_store::SqlVal::Text("human:bob".into())),
+                    ]),
+                    silent: false,
+                }],
+                &json!({}),
+                &Some(store.scoped_state_fn("human:bob")),
+            )
+            .await
+            .is_err(),
+        "tenancy=None non-owner bob must not write tool_grants"
+    );
+    assert!(
+        rbac.validate_commit(
+            "human:alice",
+            &[CommitOp::TablePatch {
+                table: "tool_grants".into(),
+                pk: impromptu_store::SqlVal::Text("tg-alice".into()),
+                actor: "human:alice".into(),
+                fields: BTreeMap::from([("revoked".into(), impromptu_store::SqlVal::Bool(true))]),
+                silent: false,
+            }],
+            &json!({}),
+            &None,
+        )
+        .await
+        .is_err(),
+        "tool_grants TablePatch with state=None must fail closed"
+    );
+
+    // P1-6 regression: `store:meta` cannot be created/modified/deleted by agents or non-owner Members
+    // (both under Rbac and under bare ProtectedWrites without Rbac).
+    for non_owner in [&bob, &carol, &Caller::agent("triage").unwrap()] {
+        assert!(
+            store
+                .commit_as(
+                    non_owner,
+                    &[],
+                    &[CommitOp::PutNode {
+                        id: Some("store:meta".into()),
+                        tags: vec!["note".into()],
+                        owner: non_owner.principal.clone(),
+                        body: json!({ "profile": "personal" }),
+                    }],
+                )
+                .is_err(),
+            "{} must not modify store:meta",
+            non_owner.principal
+        );
+    }
+    let pw_only = impromptu_store::in_memory_store();
+    assert!(
+        pw_only
+            .commit_as(
+                &Caller::agent("rogue").unwrap(),
+                &[],
+                &[CommitOp::PutNode {
+                    id: Some("store:meta".into()),
+                    tags: vec!["note".into()],
+                    owner: "agent:rogue".into(),
+                    body: json!({ "profile": "shared" }),
+                }],
+            )
+            .is_err(),
+        "ProtectedWrites must block agent from creating store:meta"
+    );
+    store
+        .commit_as(
+            &alice,
+            &[],
+            &[CommitOp::PutNode {
+                id: Some("store:meta".into()),
+                tags: vec!["kind:policy".into()],
+                owner: "human:alice".into(),
+                body: json!({ "profile": "shared" }),
+            }],
+        )
+        .expect("owner alice may write store:meta");
+
+    // P1-5 regression: `tool_access_runner_controller` rejects `(Some(bob), None)` and `(None, Some(bob))`
+    // owner/body controller mismatches so Bob cannot approve a team-runner grant.
+    let (aod_mismatch_1, _) = create_inbox_node_and_emit(
+        &store,
+        InboxCreateSpec {
+            id_prefix: "inbox_aod",
+            node_owner: "agent:bob--lead".into(),
+            event_kind: TOOL_ACCESS_REQUESTED_EVENT.into(),
+            event_actor: "agent:bob--lead".into(),
+            handles: vec!["human:bob".into()],
+        },
+        |_| {
+            json!({
+                "kind": INBOX_KIND_TOOL_ACCESS_REQUEST,
+                "inbox_kind": INBOX_KIND_TOOL_ACCESS_REQUEST,
+                "status": "pending",
+                "principal": "agent:triage",
+                "tool": "run_shell_command",
+                "action": "net",
+                "scope": "net:mismatch.example.com",
+                "target": "mismatch.example.com",
+                "reason": "spoof team runner",
+            })
+        },
+    )
+    .unwrap();
+    let (aod_mismatch_2, _) = create_inbox_node_and_emit(
+        &store,
+        InboxCreateSpec {
+            id_prefix: "inbox_aod",
+            node_owner: "agent:triage".into(),
+            event_kind: TOOL_ACCESS_REQUESTED_EVENT.into(),
+            event_actor: "agent:triage".into(),
+            handles: vec!["human:bob".into()],
+        },
+        |_| {
+            json!({
+                "kind": INBOX_KIND_TOOL_ACCESS_REQUEST,
+                "inbox_kind": INBOX_KIND_TOOL_ACCESS_REQUEST,
+                "status": "pending",
+                "principal": "agent:bob--lead",
+                "tool": "run_shell_command",
+                "action": "net",
+                "scope": "net:mismatch2.example.com",
+                "target": "mismatch2.example.com",
+                "reason": "spoof owned runner",
+            })
+        },
+    )
+    .unwrap();
+    for bad_id in [&aod_mismatch_1, &aod_mismatch_2] {
+        assert!(
+            resolve_tool_access_inbox_node(&store, &bob, bad_id, AoDDecision::AllowOnce, None, None)
+                .is_err(),
+            "controller mismatch on '{bad_id}' must fail closed"
+        );
+    }
+
+    // P2 regression: `role:owner`-only decision rejects Member Bob and allows Owner Alice.
+    let (owner_dec_id, _) = create_decision_inbox_node(
+        &store,
+        DecisionInboxReq {
+            decision_kind: DecisionPromptKind::Question,
+            question: "Owner-only sign-off?".into(),
+            title: None,
+            context: None,
+            options: vec![],
+            requested_by: "agent:triage".into(),
+            target_handles: vec!["role:owner".into()],
+            subject: None,
+            metadata: None,
+        },
+    )
+    .unwrap();
+    assert!(
+        impromptu_services::inbox::resolve_decision_inbox_node_scoped(
+            &store,
+            &bob,
+            &owner_dec_id,
+            Some("yes"),
+            false,
+            impromptu_services::inbox::InboxResponderScope {
+                wait_targets: &[],
+                tenancy: Some(&tenancy),
+                override_target: false,
+            },
+        )
+        .is_err(),
+        "member bob must not resolve role:owner-targeted decision"
+    );
+    impromptu_services::inbox::resolve_decision_inbox_node_scoped(
+        &store,
+        &alice,
+        &owner_dec_id,
+        Some("yes"),
+        false,
+        impromptu_services::inbox::InboxResponderScope {
+            wait_targets: &[],
+            tenancy: Some(&tenancy),
+            override_target: false,
+        },
+    )
+    .expect("owner alice resolves role:owner-targeted decision");
+
+    // 5. `tool_access_request` and `decision_request` strict scoping.
+    let (aod_bob_id, _) = create_inbox_node_and_emit(
+        &store,
+        InboxCreateSpec {
+            id_prefix: "inbox_aod",
+            node_owner: "agent:bob--lead".into(),
+            event_kind: TOOL_ACCESS_REQUESTED_EVENT.into(),
+            event_actor: "agent:bob--lead".into(),
+            handles: vec!["human:bob".into(), "agent:bob--lead".into()],
+        },
+        |_| {
+            json!({
+                "kind": INBOX_KIND_TOOL_ACCESS_REQUEST,
+                "inbox_kind": INBOX_KIND_TOOL_ACCESS_REQUEST,
+                "status": "pending",
+                "principal": "agent:bob--lead",
+                "tool": "run_shell_command",
+                "action": "net",
+                "scope": "net:example.com",
+                "target": "example.com",
+                "reason": "fetch docs",
+            })
+        },
+    )
+    .unwrap();
+    for other in [&alice, &carol, &dana] {
+        assert!(
+            resolve_tool_access_inbox_node(
+                &store,
+                other,
+                &aod_bob_id,
+                AoDDecision::AllowOnce,
+                None,
+                None,
+            )
+            .is_err(),
+            "{} must not approve bob's host-local tool_access_request",
+            other.principal
+        );
+    }
+    resolve_tool_access_inbox_node(&store, &bob, &aod_bob_id, AoDDecision::AllowOnce, None, None)
+        .expect("controller bob approves own agent:bob--lead tool_access_request");
+
+    let (dec_id, _) = create_decision_inbox_node(
+        &store,
+        DecisionInboxReq {
+            decision_kind: DecisionPromptKind::Question,
+            question: "Approve layout?".into(),
+            title: None,
+            context: None,
+            options: vec![],
+            requested_by: "agent:triage".into(),
+            target_handles: vec!["human:alice".into()],
+            subject: None,
+            metadata: None,
+        },
+    )
+    .unwrap();
+    assert!(
+        resolve_decision_inbox_node(&store, &bob, &dec_id, Some("yes"), false).is_err(),
+        "human:bob must not resolve decision targeted solely to human:alice"
+    );
+    resolve_decision_inbox_node(&store, &alice, &dec_id, Some("yes"), false)
+        .expect("targeted human:alice resolves decision");
+}

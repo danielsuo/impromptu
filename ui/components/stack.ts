@@ -1,4 +1,4 @@
-// <imp-stack> — 0-reparent 1D logical flex layout primitive (ui/SPEC.md §7.1, §7.3 #74).
+// <imp-stack> — 0-reparent 1D logical flex layout primitive (ui/SPEC.md).
 
 export type StackDirection = 'row' | 'column';
 export type StackAlign = 'stretch' | 'start' | 'center' | 'end' | 'baseline';

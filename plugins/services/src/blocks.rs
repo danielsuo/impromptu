@@ -1232,7 +1232,7 @@ fn validate_affordance(
 }
 
 // ---------------------------------------------------------------------------
-// Legacy `[[widgets]]` read-only `sandboxed` adapter (specs/blocks.md §7.2)
+// Legacy `[[widgets]]` read-only `sandboxed` adapter (specs/blocks.md)
 // ---------------------------------------------------------------------------
 
 /// Adapts a single legacy `core::plugin::WidgetDecl` (`[[widgets]]`) read-only into a
@@ -1422,7 +1422,7 @@ pub fn adapt_legacy_widgets(
 }
 
 // ---------------------------------------------------------------------------
-// Stage-A server-side fail-closed filter (specs/blocks.md §§3.3, 6.1)
+// Stage-A server-side fail-closed filter (specs/blocks.md)
 // ---------------------------------------------------------------------------
 
 /// Server-side Stage-A filtering policy applied before advertising `BlockKindDecl`s.

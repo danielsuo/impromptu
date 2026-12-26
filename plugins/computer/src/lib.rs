@@ -3,23 +3,32 @@
 //!
 //! Exposes:
 //! - [`Computer`] (`group = "computer"`, `kind = "capability"`): backend-agnostic
-//!   [`DisplayBackend`] + optional [`AccessibilityBackend`] / [`NavigationBackend`],
-//!   [`SessionManager`], Phase 1 direct CDP [`BrowserBackend`], and the six
-//!   canonical tools (`computer_session`, `computer_snapshot`,
-//!   `computer_screenshot`, `computer_zoom`, `computer_act`, `computer_navigate`).
+//!   [`DisplayBackend`] + optional [`AccessibilityBackend`] / [`NavigationBackend`]
+//!   / [`WindowBackend`], [`SessionManager`], direct CDP [`BrowserBackend`],
+//!   isolated Linux virtual [`DesktopBackend`], and the six canonical tools
+//!   (`computer_session`, `computer_snapshot`, `computer_screenshot`,
+//!   `computer_zoom`, `computer_act`, `computer_navigate`).
 //! - [`ComputerPolicy`] (`group = "computer_policy"`, `kind = "policy"`):
 //!   decoupled `Func`-only guard enforcing URL scheme, two-phase DNS/IP SSRF,
 //!   domain allow/deny + read-only `net:<domain>` grants, sensitive-action gates,
 //!   monotonic turn `tainted = true`, and rolling `keep_last_screenshots`
 //!   pruning on `step.start` (via `state = "meta"` -> `compact: true` ->
 //!   `context/compact` over OOP `core::rpc`).
+//! - [`ComputerHost`] (`group = "computer_host"`, `kind = "capability"`,
+//!   `default_enabled = false`, `requires = ["computer", "computer_policy"]`):
+//!   separately gated native macOS and Linux host-desktop driver exposing the
+//!   `DoorClass::OneWay` `computer_host_open` tool with app/window scoping,
+//!   single-use human approval verification, physical-input contention yield,
+//!   emergency stop/revoke (`computer/host_stop`), and idle auto-pause/close.
 
 pub mod backend;
 pub mod browser;
 pub mod config;
 pub mod contract;
 pub mod coords;
+pub mod desktop;
 pub mod framing;
+pub mod host;
 pub mod imaging;
 pub mod net_grants;
 pub mod policy;
@@ -28,35 +37,49 @@ pub mod session;
 
 pub use backend::{
     A11yNodeSummary, A11ySnapshot, AccessibilityBackend, BackendCapabilities, BackendKind,
-    DisplayBackend, HeldInputTracker, KeyModifier, MouseButton, NavigationBackend,
+    DisplayBackend, HeldInputTracker, HostControl, KeyModifier, MouseButton, NavigationBackend,
     NavigationOutcome, RawCapture, ResolvedRef, SnapshotOptions, TabInfo, TargetInfo,
-    TargetSensitivity,
+    TargetSensitivity, WindowBackend, WindowInfo,
 };
 pub use browser::launch::{find_chromium_bin, LaunchOptions, ManagedChromium};
 pub use browser::{BrowserBackend, BrowserOpenOptions};
 pub use config::{
     resolve_config, resolve_confined_profile_dir, validate_profile_name, ComputerConfig,
-    ComputerPolicyConfig, ConfigResolveInput, ResolvedConfig, DEFAULT_KEEP_LAST_SCREENSHOTS,
-    GROUP_COMPUTER, GROUP_COMPUTER_POLICY, PLUGIN_NAME, PLUGIN_VERSION,
+    ComputerHostConfig, ComputerPolicyConfig, ConfigResolveInput, ResolvedConfig,
+    DEFAULT_HOST_IDLE_CLOSE_SECS, DEFAULT_HOST_IDLE_PAUSE_SECS, DEFAULT_KEEP_LAST_SCREENSHOTS,
+    GROUP_COMPUTER, GROUP_COMPUTER_HOST, GROUP_COMPUTER_POLICY, PLUGIN_NAME, PLUGIN_VERSION,
 };
 pub use contract::{
     find_forbidden_schema_keywords, policy_callbacks, sanitize_gemini_schema, ActArgs, ActKind,
-    CompactParams, CompactResult, ControlAction, NavigateAction, NavigateArgs, ScreenshotArgs,
-    SessionAction, SessionArgs, SessionControlParams, SessionMode, SessionState,
-    SessionsListParams, SnapshotArgs, ZoomArgs, ALL_TOOL_NAMES, COMPUTER_BIN_NAME,
-    EVENT_STEP_START, EVENT_TOOL_CALL, EVENT_TOOL_DONE, METHOD_COMPUTER_CONTROL,
-    METHOD_COMPUTER_SESSIONS, METHOD_CONTEXT_COMPACT, NETWORK_BLOCKED_PREFIX,
+    BrowserProbeStatus, CompactParams, CompactResult, ControlAction, DesktopDriver,
+    DesktopProbeStatus, HostDriver, HostOpenArgs, HostProbeStatus, HostScope, HostStopParams,
+    HostStopResult, NavigateAction, NavigateArgs, ScreenshotArgs, SessionAction, SessionArgs,
+    SessionControlParams, SessionMode, SessionState, SessionsListParams, SetupProbeParams,
+    SetupProbeResult, SnapshotArgs, ZoomArgs, ALL_TOOL_NAMES, COMPUTER_BIN_NAME,
+    COMPUTER_TOOL_NAMES, ERR_APPROVAL_REQUIRED, ERR_BACKEND_UNAVAILABLE, ERR_HUMAN_ONLY,
+    ERR_HUMAN_TAKEOVER, ERR_OS_PERMISSION_DENIED, ERR_PAUSED_TAKEOVER, ERR_POLICY_DISABLED,
+    ERR_SCOPE_MISMATCH, ERR_STALE_FRAME, ERR_SUBAGENT_FORBIDDEN, EVENT_STEP_START, EVENT_TOOL_CALL,
+    EVENT_TOOL_DONE, METHOD_COMPUTER_CONTROL, METHOD_COMPUTER_HOST_STOP, METHOD_COMPUTER_SESSIONS,
+    METHOD_COMPUTER_SETUP_PROBE, METHOD_CONTEXT_COMPACT, NETWORK_BLOCKED_PREFIX,
     POLICY_BLOCKED_PREFIX, RPC_VERSION, STATE_KEY_TAINT_PENDING, TOOL_COMPUTER_ACT,
-    TOOL_COMPUTER_NAVIGATE,
-    TOOL_COMPUTER_SCREENSHOT, TOOL_COMPUTER_SESSION, TOOL_COMPUTER_SNAPSHOT, TOOL_COMPUTER_ZOOM,
+    TOOL_COMPUTER_HOST_OPEN, TOOL_COMPUTER_NAVIGATE, TOOL_COMPUTER_SCREENSHOT,
+    TOOL_COMPUTER_SESSION, TOOL_COMPUTER_SNAPSHOT, TOOL_COMPUTER_ZOOM,
 };
 pub use coords::{
     CoordSpace, DisplayGeometry, LogicalPoint, NormPoint, NormRect, PixelPoint, PixelRect,
     ZoomRegion, NORM_MAX,
 };
+pub use desktop::{
+    enforce_namespace_mode, find_grim_bin, find_wayland_compositor_bin, find_wtype_bin,
+    find_xvfb_bin, probe_desktop, DesktopBackend, DesktopOpenOptions, DesktopTransport,
+};
 pub use framing::{
     generate_nonce, sanitize_untrusted_text, scrub_url_for_display, wrap_untrusted_content,
     wrap_untrusted_with_nonce, FramedContent, UNTRUSTED_TAG,
+};
+pub use host::{
+    probe_host, HostBackend, HostCaptureFrame, HostCaptureTarget, HostOpenOptions,
+    HostPlatformDriver,
 };
 pub use imaging::{
     crop_rgba, decode_png_base64, decode_png_bytes, draw_cursor_overlay, encode_png_bytes,
@@ -67,7 +90,7 @@ pub use net_grants::{
     normalize_net_grant_target, NetGrantEffect, NetGrantResolver, NetGrantRow, NetGrantVerdict,
 };
 pub use policy::{
-    canonical_ip_addr, check_resolved_ip, is_metadata_host, is_metadata_ip,
+    canonical_ip_addr, check_resolved_ip, is_clipboard_chord, is_metadata_host, is_metadata_ip,
     is_private_or_loopback_host, is_private_or_loopback_ip, is_untrusted_url,
     tool_done_observed_untrusted, CheckedUrl, ComputerPolicy, DnsResolver, PolicyHandle,
     SystemDnsResolver, UrlCheckContext,
@@ -200,10 +223,15 @@ impl Computer {
             Some(c) => c.cancel.child_token(),
             None => self.stop.child_token(),
         };
+        let is_subagent = inp
+            .ctx()
+            .is_some_and(|c| c.trusted().contains_key("spawn_id"))
+            || self.policy().is_host_subagent();
         CallContext {
             principal,
             turn: inp.turn(),
             cancel,
+            is_subagent,
         }
     }
 
@@ -219,7 +247,7 @@ impl Computer {
         vec![
             Func::tool_typed_with_door(
                 "computer_session",
-                "Open, inspect, pause, take over, resume, list, or close a computer-use session (isolated ephemeral browser by default; persistent profile and opt-in CDP attach supported).",
+                "Open, inspect, pause, take over, resume, list, close, or list/focus windows on a computer-use session (isolated browser by default; isolated Linux desktop via Xvfb/Wayland and opt-in CDP or container/VM display attach supported).",
                 DoorClass::TwoWay,
                 move |args: SessionArgs, inp: Input| {
                     let c = c_sess.clone();
@@ -334,6 +362,65 @@ impl Plugin for Computer {
     }
 }
 
+/// Separately gated, default-off capability `core::Plugin` (`"computer_host"`)
+/// exposing the `DoorClass::OneWay` `computer_host_open` tool for native local
+/// macOS and Linux host-desktop sessions.
+#[derive(Clone)]
+pub struct ComputerHost {
+    computer: Computer,
+}
+
+impl ComputerHost {
+    pub fn new(computer: Computer) -> Self {
+        Self { computer }
+    }
+
+    pub fn computer(&self) -> &Computer {
+        &self.computer
+    }
+
+    /// Returns the `DoorClass::OneWay` `computer_host_open` tool [`Func`].
+    pub fn funcs(&self) -> Vec<Func> {
+        let c = self.computer.clone();
+        vec![Func::tool_typed_with_door(
+            "computer_host_open",
+            "Open a scoped native local macOS or Linux host-desktop session (requires default-off computer_host + computer_policy enabled, top-level non-subagent caller, explicit allow_apps scope, and one-way human approval; yields immediately on physical human input or Mod+Period).",
+            DoorClass::OneWay,
+            move |args: HostOpenArgs, inp: Input| {
+                let c = c.clone();
+                async move {
+                    let ctx = c.call_ctx(&inp);
+                    c.policy()
+                        .check_host_not_subagent(ctx.is_subagent, TOOL_COMPUTER_HOST_OPEN)?;
+                    c.require_enabled()?;
+                    c.policy()
+                        .check_host_caller(ctx.is_subagent, TOOL_COMPUTER_HOST_OPEN)?;
+                    let out = c.manager.handle_host_open(args, &ctx).await?;
+                    Ok(outcome_to_output(out, c.policy().is_enabled()))
+                }
+            },
+        )]
+    }
+}
+
+impl Plugin for ComputerHost {
+    fn name(&self) -> &str {
+        GROUP_COMPUTER_HOST
+    }
+
+    fn register(&self, ctx: &mut Context) -> Result<(), String> {
+        ctx.declare_plugin_contract(
+            PluginContractMeta::new(GROUP_COMPUTER_HOST, EntityScope::Agent)
+                .kind(PluginGroupKind::Capability)
+                .binary(COMPUTER_BIN_NAME),
+        );
+        for func in self.funcs() {
+            ctx.func(func);
+        }
+        Ok(())
+    }
+}
+
 fn outcome_to_output(outcome: ToolOutcome, policy_enabled: bool) -> Output {
     let mut out = Output::text(outcome.text);
     if !outcome.parts.is_empty() {
@@ -381,6 +468,9 @@ impl OopRuntime {
             policy,
             factory,
         );
+        if !env.is_empty() {
+            manager.set_host_env(env.clone());
+        }
         let computer = Computer {
             manager,
             enabled: Arc::new(AtomicBool::new(true)),
@@ -403,30 +493,56 @@ impl OopRuntime {
     }
 }
 
-fn build_plugin(rt: OopRuntime, slot: PluginPeerSlot) -> PluginBuilder {
-    let tool_funcs = rt.computer.funcs();
-    let all_tool_decls: Vec<_> = tool_funcs
+fn build_tool_decls(funcs: &[Func]) -> Vec<impromptu_core::plugin::ToolDecl> {
+    funcs
         .iter()
         .map(|f| {
             let mut d = tool_decl_from_func(f, None);
             sanitize_gemini_schema(&mut d.parameters);
             d
         })
-        .collect();
+        .collect()
+}
+
+fn active_tool_decls(
+    computer_decls: &[impromptu_core::plugin::ToolDecl],
+    host_decls: &[impromptu_core::plugin::ToolDecl],
+    computer_enabled: bool,
+    host_active: bool,
+) -> Vec<impromptu_core::plugin::ToolDecl> {
+    let mut out = Vec::new();
+    if computer_enabled {
+        out.extend_from_slice(computer_decls);
+    }
+    if host_active {
+        out.extend_from_slice(host_decls);
+    }
+    out
+}
+
+fn build_plugin(rt: OopRuntime, slot: PluginPeerSlot) -> PluginBuilder {
+    let tool_funcs = rt.computer.funcs();
+    let host_funcs = ComputerHost::new(rt.computer.clone()).funcs();
+    let computer_decls = build_tool_decls(&tool_funcs);
+    let host_decls = build_tool_decls(&host_funcs);
     let all_callbacks = policy_callbacks();
 
     let rt_hello = rt.clone();
-    let decls_hello = all_tool_decls.clone();
+    let decls_hello = computer_decls.clone();
+    let host_decls_hello = host_decls.clone();
     let cbs_hello = all_callbacks.clone();
 
     let rt_reload = rt.clone();
-    let decls_reload = all_tool_decls.clone();
+    let decls_reload = computer_decls;
+    let host_decls_reload = host_decls;
     let cbs_reload = all_callbacks.clone();
 
     let rt_ev = rt.clone();
     let rt_compact = rt.clone();
     let rt_list = rt.clone();
-    let rt_ctrl = rt;
+    let rt_ctrl = rt.clone();
+    let rt_stop = rt.clone();
+    let rt_probe = rt;
 
     let mut builder = PluginBuilder::new(PLUGIN_NAME)
         .version(PLUGIN_VERSION)
@@ -435,7 +551,7 @@ fn build_plugin(rt: OopRuntime, slot: PluginPeerSlot) -> PluginBuilder {
         .has_background_source(false)
         .callbacks(all_callbacks);
 
-    for func in tool_funcs {
+    for func in tool_funcs.into_iter().chain(host_funcs) {
         builder = builder.tool_func(func);
     }
 
@@ -469,8 +585,18 @@ fn build_plugin(rt: OopRuntime, slot: PluginPeerSlot) -> PluginBuilder {
                     &rt_hello.env,
                 );
                 rt_hello.computer.policy().set_grants(resolver);
+            } else if let Some(p) = opt_trimmed(hello.host.principal.as_deref()) {
+                let cur = rt_hello.computer.policy().grants();
+                if cur.host_principal().is_none() {
+                    rt_hello
+                        .computer
+                        .policy()
+                        .set_grants(cur.with_host_principal(p));
+                }
             }
 
+            let is_subagent = hello.host.is_subagent || hello.host.spawn_depth > 0;
+            rt_hello.computer.policy().set_host_subagent(is_subagent);
             rt_hello.computer.set_enabled(resolved.computer_enabled);
             rt_hello
                 .computer
@@ -478,14 +604,23 @@ fn build_plugin(rt: OopRuntime, slot: PluginPeerSlot) -> PluginBuilder {
                 .update(resolved.policy_enabled, resolved.policy);
             rt_hello
                 .computer
+                .policy()
+                .update_host(resolved.host_enabled, resolved.host);
+            rt_hello
+                .computer
                 .manager()
                 .set_config_sync(resolved.computer, resolved.state_dir);
 
-            reply.tools = if resolved.computer_enabled {
-                decls_hello.clone()
-            } else {
-                Vec::new()
-            };
+            let host_active = resolved.computer_enabled
+                && resolved.policy_enabled
+                && resolved.host_enabled
+                && !is_subagent;
+            reply.tools = active_tool_decls(
+                &decls_hello,
+                &host_decls_hello,
+                resolved.computer_enabled,
+                host_active,
+            );
             reply.events = if resolved.policy_enabled {
                 cbs_hello.clone()
             } else {
@@ -496,6 +631,7 @@ fn build_plugin(rt: OopRuntime, slot: PluginPeerSlot) -> PluginBuilder {
         .on_config_reload(move |params: ConfigReloadParams| {
             let rt = rt_reload.clone();
             let decls = decls_reload.clone();
+            let hdecls = host_decls_reload.clone();
             let cbs = cbs_reload.clone();
             async move {
                 let (cfg_path, host_state_dir) = {
@@ -523,10 +659,18 @@ fn build_plugin(rt: OopRuntime, slot: PluginPeerSlot) -> PluginBuilder {
                     .manager()
                     .apply_config(resolved.computer, resolved.state_dir)
                     .await;
+                rt.computer
+                    .manager()
+                    .apply_host_config(resolved.host_enabled, resolved.host)
+                    .await;
                 if !resolved.computer_enabled {
                     rt.computer.manager().shutdown_all().await;
                 }
 
+                let host_active = resolved.computer_enabled
+                    && resolved.policy_enabled
+                    && resolved.host_enabled
+                    && !rt.computer.policy().is_host_subagent();
                 let mut active_groups = Vec::new();
                 if resolved.computer_enabled {
                     active_groups.push(GROUP_COMPUTER.to_string());
@@ -534,14 +678,18 @@ fn build_plugin(rt: OopRuntime, slot: PluginPeerSlot) -> PluginBuilder {
                 if resolved.policy_enabled {
                     active_groups.push(GROUP_COMPUTER_POLICY.to_string());
                 }
+                if host_active {
+                    active_groups.push(GROUP_COMPUTER_HOST.to_string());
+                }
                 Ok(ConfigReloadResult {
                     ok: true,
                     active_groups,
-                    tools: if resolved.computer_enabled {
-                        decls
-                    } else {
-                        Vec::new()
-                    },
+                    tools: active_tool_decls(
+                        &decls,
+                        &hdecls,
+                        resolved.computer_enabled,
+                        host_active,
+                    ),
                     events: if resolved.policy_enabled {
                         cbs
                     } else {
@@ -600,6 +748,109 @@ fn build_plugin(rt: OopRuntime, slot: PluginPeerSlot) -> PluginBuilder {
                 }
             },
         )
+        .rpc_method(
+            METHOD_COMPUTER_HOST_STOP,
+            move |params: HostStopParams| {
+                let mgr = rt_stop.computer.manager().clone();
+                async move {
+                    mgr.host_stop(params)
+                        .await
+                        .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))
+                }
+            },
+        )
+        .rpc_method(
+            METHOD_COMPUTER_SETUP_PROBE,
+            move |_params: SetupProbeParams| {
+                let cfg = rt_probe.computer.manager().config();
+                let pol = rt_probe.computer.policy().config();
+                let host_enabled = rt_probe.computer.policy().is_host_enabled();
+                let host_cfg = rt_probe.computer.policy().host_config();
+                let host_env =
+                    (!rt_probe.env.is_empty()).then(|| host::filter_host_env(&rt_probe.env));
+                async move {
+                    Ok(probe_setup_with_host_env(
+                        &cfg,
+                        &pol,
+                        host_enabled,
+                        &host_cfg,
+                        host_env.as_ref(),
+                    )
+                    .await)
+                }
+            },
+        )
+}
+
+/// Runs the non-interactive readiness probe with `computer_host` disabled
+/// (never touching the host display).
+pub async fn probe_setup(
+    cfg: &ComputerConfig,
+    policy: &ComputerPolicyConfig,
+) -> SetupProbeResult {
+    probe_setup_with_host(cfg, policy, false, &ComputerHostConfig::default()).await
+}
+
+/// Runs the non-interactive readiness probe served by `computer/setup_probe`.
+///
+/// When `host_enabled` is `false`, the host display is not probed and missing
+/// host OS grants never block `browser`- or `desktop`-only users. When
+/// `host_enabled` is `true`, `ready` reflects `host.available` (including
+/// host-only setups without Chromium or `Xvfb`).
+pub async fn probe_setup_with_host(
+    cfg: &ComputerConfig,
+    policy: &ComputerPolicyConfig,
+    host_enabled: bool,
+    host_cfg: &ComputerHostConfig,
+) -> SetupProbeResult {
+    probe_setup_with_host_env(cfg, policy, host_enabled, host_cfg, None).await
+}
+
+async fn probe_setup_with_host_env(
+    cfg: &ComputerConfig,
+    policy: &ComputerPolicyConfig,
+    host_enabled: bool,
+    host_cfg: &ComputerHostConfig,
+    host_env: Option<&BTreeMap<String, String>>,
+) -> SetupProbeResult {
+    let browser_bin = find_chromium_bin(cfg.browser_bin.as_deref())
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
+    let browser = BrowserProbeStatus {
+        available: browser_bin.is_some(),
+        binary: browser_bin,
+    };
+    let desktop = probe_desktop(cfg).await;
+    let attach_enabled = policy.allow_attach;
+    let host = if host_enabled {
+        host::probe_host_with_env(true, cfg, host_cfg, host_env).await
+    } else {
+        HostProbeStatus {
+            enabled: false,
+            supported: cfg!(any(target_os = "linux", target_os = "macos")),
+            available: false,
+            ..HostProbeStatus::default()
+        }
+    };
+    let ready = if host_enabled {
+        host.available
+    } else {
+        browser.available || desktop.available || attach_enabled
+    };
+    let remediation = if host_enabled && !host.available {
+        host.remediation.clone()
+    } else if !ready {
+        desktop.remediation.clone()
+    } else {
+        None
+    };
+    SetupProbeResult {
+        ready,
+        attach_enabled,
+        browser,
+        desktop,
+        host,
+        remediation,
+    }
 }
 
 /// Builds the default [`PluginBuilder`] for `impromptu-computer`.
@@ -652,6 +903,8 @@ pub fn computer_plugin_methods() -> Vec<MethodSpec> {
         MethodSpec::rpc::<CompactParams, CompactResult>(METHOD_CONTEXT_COMPACT),
         MethodSpec::rpc::<SessionsListParams, SessionsListResult>(METHOD_COMPUTER_SESSIONS),
         MethodSpec::rpc::<SessionControlParams, SessionSummary>(METHOD_COMPUTER_CONTROL),
+        MethodSpec::rpc::<HostStopParams, HostStopResult>(METHOD_COMPUTER_HOST_STOP),
+        MethodSpec::rpc::<SetupProbeParams, SetupProbeResult>(METHOD_COMPUTER_SETUP_PROBE),
     ]);
     specs.sort_by(|a, b| a.method.cmp(&b.method));
     specs
@@ -671,7 +924,13 @@ fn spawn_idle_reaper(
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         loop {
-            let ttl_secs = manager.config().idle_ttl_secs;
+            let mut ttl_secs = manager.config().idle_ttl_secs;
+            if manager.policy().is_host_enabled() {
+                let hcfg = manager.policy().host_config();
+                ttl_secs = ttl_secs
+                    .min(hcfg.idle_pause_secs)
+                    .min(hcfg.idle_close_secs);
+            }
             let interval = Duration::from_secs(ttl_secs.max(1)).min(IDLE_REAP_INTERVAL);
             tokio::select! {
                 biased;

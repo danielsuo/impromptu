@@ -141,15 +141,21 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use walkdir::WalkDir;
 
 const SPILL_BYTES: usize = 2048;
+/// Size of the blank-line recovery probe written (and immediately truncated back) after a failed
+/// tape write; 4 KiB crosses a standard filesystem block boundary so a full disk still returns
+/// `ENOSPC` instead of fitting inside the tail of an already-allocated block.
+const RECOVERY_PROBE_BYTES: usize = 4096;
 const BLOB_KEY: &str = "$blob";
 pub(crate) const ACTIVE_GRACE: Duration = Duration::from_secs(300);
+static NEXT_BLOB_TMP_ID: AtomicU64 = AtomicU64::new(1);
 
 fn is_zero_i32(v: &i32) -> bool {
     *v == 0
@@ -297,14 +303,51 @@ pub struct TapeTargetSpec {
     pub branch_summary: Option<TapeBranchSummary>,
 }
 
+#[derive(Debug, Clone)]
+enum RecorderError {
+    Open(String),
+    Write(String),
+    Blob(String),
+    Sync(String),
+}
+
+impl RecorderError {
+    fn message(&self) -> &str {
+        match self {
+            Self::Open(m) | Self::Write(m) | Self::Blob(m) | Self::Sync(m) => m,
+        }
+    }
+
+    fn into_message(self) -> String {
+        match self {
+            Self::Open(m) | Self::Write(m) | Self::Blob(m) | Self::Sync(m) => m,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RecordOutcome {
+    Skipped,
+    Recorded,
+    Failed,
+}
+
+struct PendingOpen {
+    rid: u64,
+    spec: TapeTargetSpec,
+    header: TapeHeader,
+    started: Instant,
+}
+
 pub struct TapeRecorder {
     target: Option<TapeTargetSpec>,
+    pending_open: Option<PendingOpen>,
     active: Option<(u64, TapeWriter, Instant, u64)>,
     branch_meta: Option<TapeBranchMeta>,
     subscriptions: Vec<Subscription>,
     trace_id_override: Option<String>,
     model_override: Option<String>,
-    open_error: Option<String>,
+    open_error: Option<RecorderError>,
 }
 
 impl TapeRecorder {
@@ -316,6 +359,7 @@ impl TapeRecorder {
     ) -> Self {
         Self {
             target: Some(target),
+            pending_open: None,
             active: None,
             branch_meta: None,
             subscriptions,
@@ -326,11 +370,15 @@ impl TapeRecorder {
     }
 
     pub fn error(&self) -> Option<&str> {
-        self.open_error.as_deref()
+        self.open_error.as_ref().map(RecorderError::message)
     }
 
     pub fn take_error(&mut self) -> Option<String> {
-        self.open_error.take()
+        self.open_error.take().map(RecorderError::into_message)
+    }
+
+    pub(crate) fn can_open(&self) -> bool {
+        self.target.is_some() || self.pending_open.is_some()
     }
 
     pub fn branch_meta(&self) -> Option<&TapeBranchMeta> {
@@ -338,9 +386,45 @@ impl TapeRecorder {
     }
 
     pub fn preview_branch_meta(&self) -> Option<TapeBranchMeta> {
-        self.branch_meta
-            .clone()
-            .or_else(|| self.target.as_ref().map(|spec| resolve_tape_branch_meta(spec, None)))
+        self.branch_meta.clone().or_else(|| {
+            self.pending_open
+                .as_ref()
+                .map(|p| &p.spec)
+                .or(self.target.as_ref())
+                .map(|spec| resolve_tape_branch_meta(spec, None))
+        })
+    }
+
+    fn try_open_pending(&mut self) -> Result<Option<TapeBranchMeta>, String> {
+        let Some(pending) = self.pending_open.take() else {
+            return Ok(None);
+        };
+        let meta = resolve_tape_branch_meta(&pending.spec, None);
+        let wr = if pending.spec.is_append {
+            TapeWriter::open(&pending.spec.path, None, pending.spec.parent_node_id.clone())
+        } else {
+            let mut hdr = pending.header.clone();
+            hdr.session_id = Some(meta.session_id.clone());
+            hdr.branch_id = Some(meta.branch_id.clone());
+            if let (Some(init_st), Ok(mv)) = (hdr.init_state.as_mut(), serde_json::to_value(&meta))
+            {
+                init_st.plugin_state.insert(TAPE_STATE_KEY.to_string(), mv);
+            }
+            TapeWriter::open(&pending.spec.path, Some(hdr), None)
+        };
+        match wr {
+            Ok(w) => {
+                self.active = Some((pending.rid, w, pending.started, 0));
+                self.branch_meta = Some(meta.clone());
+                self.open_error = None;
+                Ok(Some(meta))
+            }
+            Err(e) => {
+                self.pending_open = Some(pending);
+                self.open_error = Some(RecorderError::Open(e.clone()));
+                Err(e)
+            }
+        }
     }
 
     pub fn on_app_start(
@@ -352,51 +436,39 @@ impl TapeRecorder {
         ctx_trace_id: Option<String>,
         ctx_model: Option<String>,
     ) -> Option<TapeBranchMeta> {
-        let spec = self.target.take()?;
-        let meta = resolve_tape_branch_meta(&spec, None);
-        let mut init_st = app_st.clone();
-        if let Ok(mv) = serde_json::to_value(&meta) {
-            init_st.plugin_state.insert(TAPE_STATE_KEY.to_string(), mv);
-        }
+        let spec = self.target.take().or_else(|| self.pending_open.take().map(|p| p.spec))?;
         let subs = if !ctx_subs.is_empty() { ctx_subs } else { self.subscriptions.clone() };
-        let hdr = TapeHeader {
-            init_state: Some(init_st),
+        let header = TapeHeader {
+            init_state: Some(app_st.clone()),
             base_tools,
             subscriptions: subs,
             trace_id: ctx_trace_id.or_else(|| self.trace_id_override.clone()),
-            session_id: Some(meta.session_id.clone()),
-            branch_id: Some(meta.branch_id.clone()),
             model: active_model(app_st, None)
                 .or(ctx_model)
                 .or_else(|| self.model_override.clone()),
-            parent_tape: spec.parent_tape,
-            parent_node_id: spec.parent_node_id,
-            branch_summary: spec.branch_summary,
+            parent_tape: spec.parent_tape.clone(),
+            parent_node_id: spec.parent_node_id.clone(),
+            branch_summary: spec.branch_summary.clone(),
             ..Default::default()
         };
-        let wr = if spec.is_append {
-            TapeWriter::open(&spec.path, None, hdr.parent_node_id)
-        } else {
-            TapeWriter::open(&spec.path, Some(hdr), None)
-        };
-        match wr {
-            Ok(w) => {
-                self.active = Some((rid, w, Instant::now(), 0));
-                self.branch_meta = Some(meta.clone());
-                Some(meta)
-            }
-            Err(e) => {
-                self.open_error.get_or_insert(e);
-                None
-            }
-        }
+        self.pending_open = Some(PendingOpen { rid, spec, header, started: Instant::now() });
+        self.try_open_pending().ok().flatten()
     }
 
     pub fn on_app_shutdown(&mut self, rid: u64) {
+        if self.pending_open.as_ref().is_some_and(|p| p.rid == rid) {
+            self.pending_open = None;
+            return;
+        }
         if let Some((active_rid, wr, _, _)) = self.active.as_mut() {
             if *active_rid == rid {
-                if let Err(e) = wr.flush_sync() {
-                    self.open_error.get_or_insert(e);
+                match wr.flush_sync() {
+                    Ok(()) => {
+                        if matches!(self.open_error, Some(RecorderError::Sync(_))) {
+                            self.open_error = None;
+                        }
+                    }
+                    Err(e) => self.open_error = Some(RecorderError::Sync(e)),
                 }
                 self.active = None;
             }
@@ -405,8 +477,72 @@ impl TapeRecorder {
 
     pub fn flush(&mut self) -> Result<(), String> {
         if let Some((_, wr, _, _)) = self.active.as_mut() {
-            wr.flush_sync()?;
+            match wr.flush_sync() {
+                Ok(()) => {
+                    // Only clear a prior sync failure; a flush/sync alone does not allocate and
+                    // must not clear a prior write or blob failure while the disk may stay full.
+                    if matches!(self.open_error, Some(RecorderError::Sync(_))) {
+                        self.open_error = None;
+                    }
+                }
+                Err(e) => {
+                    self.open_error = Some(match self.open_error {
+                        Some(RecorderError::Write(_)) => RecorderError::Write(e.clone()),
+                        Some(RecorderError::Blob(_)) => RecorderError::Blob(e.clone()),
+                        _ => RecorderError::Sync(e.clone()),
+                    });
+                    return Err(e);
+                }
+            }
         }
+        Ok(())
+    }
+
+    /// Attempts to recover from a previously recorded transient open, write, blob, or sync error
+    /// without altering committed JSONL bytes. No-op when healthy (`self.open_error` is `None`).
+    pub(crate) fn probe_recovery(&mut self) -> Result<(), String> {
+        let Some(prev) = self.open_error.as_ref() else {
+            return Ok(());
+        };
+        let check_blobs = matches!(prev, RecorderError::Blob(_));
+        if self.active.is_none() {
+            let Some(was_append) = self.pending_open.as_ref().map(|p| p.spec.is_append) else {
+                return Err(prev.message().to_owned());
+            };
+            self.try_open_pending()?;
+            if let Some((_, wr, _, _)) = self.active.as_mut() {
+                let res = if was_append {
+                    wr.probe_writable().map_err(RecorderError::Write)
+                } else {
+                    wr.flush_sync().map_err(RecorderError::Sync)
+                };
+                if let Err(err) = res {
+                    let msg = err.message().to_owned();
+                    self.open_error = Some(err);
+                    return Err(msg);
+                }
+            }
+            self.open_error = None;
+            return Ok(());
+        }
+        let Some((_, wr, _, _)) = self.active.as_mut() else {
+            return Ok(());
+        };
+        if let Err(e) = wr.probe_writable() {
+            self.open_error = Some(if check_blobs {
+                RecorderError::Blob(e.clone())
+            } else {
+                RecorderError::Write(e.clone())
+            });
+            return Err(e);
+        }
+        if check_blobs {
+            if let Err(e) = wr.probe_blobs_dir() {
+                self.open_error = Some(RecorderError::Blob(e.clone()));
+                return Err(e);
+            }
+        }
+        self.open_error = None;
         Ok(())
     }
 
@@ -424,28 +560,51 @@ impl TapeRecorder {
 
     pub fn set_branch_head(&mut self, head_id: Option<String>) -> Result<(), String> {
         if let Some((_, wr, _, _)) = self.active.as_mut() {
+            wr.recover_pending_rollback()?;
             wr.file.flush().map_err(str_err)?;
             wr.set_branch_head(head_id);
+        } else if let Some(pending) = self.pending_open.as_mut() {
+            pending.spec.parent_node_id = head_id.clone();
+            pending.header.parent_node_id = head_id;
         } else if let Some(spec) = self.target.as_mut() {
             spec.parent_node_id = head_id;
         }
         Ok(())
     }
 
-    pub fn on_event(&mut self, raw_kind: &str, mut pl: Value, app_st: &State) {
+    #[cfg(test)]
+    pub(crate) fn wrap_sink_for_test<F>(&mut self, wrap: F)
+    where
+        F: FnOnce(Box<dyn TapeSink>) -> Box<dyn TapeSink>,
+    {
+        let (_, wr, _, _) = self.active.as_mut().expect("recorder must be active");
+        let prev = std::mem::replace(&mut wr.file, Box::new(NullSink));
+        wr.file = wrap(prev);
+    }
+
+    pub fn on_event(&mut self, raw_kind: &str, pl: Value, app_st: &State) {
+        let _ = self.record_event(raw_kind, pl, app_st);
+    }
+
+    pub(crate) fn record_event(
+        &mut self,
+        raw_kind: &str,
+        mut pl: Value,
+        app_st: &State,
+    ) -> RecordOutcome {
         let kind = raw_kind.strip_prefix("trace.").unwrap_or(raw_kind).to_string();
         let (mut inp_v, mut out, ms) =
             (pl["input"].take(), pl["output"].take(), pl["ms"].as_u64().unwrap_or(0));
         if kind == "callback"
             && matches!(inp_v["name"].as_str(), Some("tape" | "oop.tape"))
         {
-            return;
+            return RecordOutcome::Skipped;
         }
         let model = active_model(app_st, Some(&pl));
         let mut sync_now = false;
         if kind == "turn.done" {
             if !should_record_turn_done(&pl) {
-                return;
+                return RecordOutcome::Skipped;
             }
             // Flush and sync completed and preempted turns immediately so post-tape hooks
             // (priority `i32::MAX`) observe a durable `turn.done` node in both in-proc and OOP modes.
@@ -453,14 +612,22 @@ impl TapeRecorder {
             inp_v = json!({"turn": pl["turn"], "steps": pl["steps"], "status": pl["status"]});
             out = json!({"reply": pl["reply"]});
         }
+        let had_error = self.open_error.is_some();
+        let had_blob_error = matches!(self.open_error, Some(RecorderError::Blob(_)));
+        if self.active.is_none()
+            && self.pending_open.is_some()
+            && self.try_open_pending().is_err()
+        {
+            return RecordOutcome::Failed;
+        }
         let Some((_, wr, started, seq)) = self.active.as_mut() else {
-            return;
+            return RecordOutcome::Skipped;
         };
-        *seq += 1;
+        let next_seq = seq.saturating_add(1);
         let ts_ms = started.elapsed().as_millis() as u64;
-        if let Err(e) = wr.append(
+        match wr.append(
             TapeRecord {
-                seq: *seq,
+                seq: next_seq,
                 ts_ms,
                 kind,
                 input: inp_v,
@@ -471,10 +638,36 @@ impl TapeRecorder {
             },
             &app_st.plugin_state,
         ) {
-            self.open_error.get_or_insert(e);
-        } else if sync_now {
-            if let Err(e) = wr.flush_sync() {
-                self.open_error.get_or_insert(e);
+            Ok(()) => {
+                // Advance `seq` once the complete JSONL line is committed so failed appends leave
+                // no gaps and a subsequent `sync_data` failure never reuses this record's `seq`.
+                *seq = next_seq;
+                if sync_now || had_error {
+                    if let Err(e) = wr.flush_sync() {
+                        self.open_error = Some(if had_blob_error {
+                            RecorderError::Blob(e)
+                        } else {
+                            RecorderError::Sync(e)
+                        });
+                        return RecordOutcome::Failed;
+                    }
+                    if had_blob_error {
+                        if let Err(e) = wr.probe_blobs_dir() {
+                            self.open_error = Some(RecorderError::Blob(e));
+                            return RecordOutcome::Failed;
+                        }
+                    }
+                }
+                self.open_error = None;
+                RecordOutcome::Recorded
+            }
+            Err(err) => {
+                self.open_error = Some(if had_blob_error {
+                    RecorderError::Blob(err.message().to_owned())
+                } else {
+                    err
+                });
+                RecordOutcome::Failed
             }
         }
     }
@@ -533,27 +726,34 @@ impl Tape {
         self.open_error.clone()
     }
 
-    pub fn into_spec(mut self, restore_on_turn_start: bool) -> Result<TapeTargetSpec, String> {
+    fn target_spec(&self, restore_on_turn_start: bool) -> TapeTargetSpec {
         let (path, is_append) = match &self.target {
             Target::Session(root, session) => {
                 let day = Utc::now().format("%Y-%m-%d").to_string();
-                let path = root.join("trajectories").join(day).join(format!("{session}.jsonl"));
-                fs::create_dir_all(path.parent().unwrap()).map_err(str_err)?;
-                File::create(&path).map_err(str_err)?;
-                self.target = Target::Create(path.clone());
-                (path, false)
+                (root.join("trajectories").join(day).join(format!("{session}.jsonl")), false)
             }
             Target::Create(p) => (p.clone(), false),
             Target::Append(p) => (p.clone(), true),
         };
-        Ok(TapeTargetSpec {
+        TapeTargetSpec {
             path,
             is_append,
-            parent_tape: self.parent_tape,
-            parent_node_id: self.parent_node_id,
+            parent_tape: self.parent_tape.clone(),
+            parent_node_id: self.parent_node_id.clone(),
             restore_on_turn_start,
-            branch_summary: self.branch_summary,
-        })
+            branch_summary: self.branch_summary.clone(),
+        }
+    }
+
+    pub fn into_spec(self, restore_on_turn_start: bool) -> Result<TapeTargetSpec, String> {
+        let spec = self.target_spec(restore_on_turn_start);
+        if matches!(self.target, Target::Session(_, _)) {
+            if let Some(par) = spec.path.parent().filter(|d| !d.as_os_str().is_empty()) {
+                fs::create_dir_all(par).map_err(str_err)?;
+            }
+            File::create(&spec.path).map_err(str_err)?;
+        }
+        Ok(spec)
     }
 
     pub fn into_tape(mut self) -> Result<(PathBuf, Tape), String> {
@@ -638,8 +838,16 @@ impl impromptu_core::Plugin for Tape {
 impl Tape {
     pub fn attach(self, ctx: &mut Context) {
         let err = self.open_error.clone();
-        let rec_res = self.into_spec(false).map(|spec| TapeRecorder::new(spec, Vec::new(), None, None));
-        if let Ok(ref rec) = rec_res {
+        let fallback = self.target_spec(false);
+        let rec = match self.into_spec(false) {
+            Ok(spec) => TapeRecorder::new(spec, Vec::new(), None, None),
+            Err(e) => {
+                let mut r = TapeRecorder::new(fallback, Vec::new(), None, None);
+                r.open_error = Some(RecorderError::Open(e));
+                r
+            }
+        };
+        if rec.error().is_none() {
             if let Some(meta) = rec.preview_branch_meta() {
                 if let Ok(mv) = serde_json::to_value(&meta) {
                     use impromptu_turn::ContextTurnExt as _;
@@ -647,7 +855,7 @@ impl Tape {
                 }
             }
         }
-        let slot = Arc::new(Mutex::new(rec_res));
+        let slot = Arc::new(Mutex::new(rec));
         let f = Func::on(
             "tape",
             ["app.start", "turn.done", "app.shutdown", "trace.*"],
@@ -655,14 +863,7 @@ impl Tape {
                 let (err, slot) = (err.clone(), slot.clone());
                 async move {
                     let app_st = overlay_state_keys(&inp.turn_state(), &state, []).await;
-                    let mut guard = lock_or_recover(&slot);
-                    let rec = match &mut *guard {
-                        Ok(r) => r,
-                        Err(e) => {
-                            lock_or_recover(&err).get_or_insert_with(|| e.clone());
-                            return Ok(Output::default());
-                        }
-                    };
+                    let mut rec = lock_or_recover(&slot);
                     let mut pl = inp.event.payload;
                     let mut out = Output::default();
                     match inp.event.kind.as_str() {
@@ -706,7 +907,14 @@ impl Tape {
                             } else {
                                 Vec::new()
                             };
+                            let had_meta = rec.branch_meta().is_some();
                             rec.on_event(kind, pl, &app_st);
+                            if !had_meta {
+                                if let Some(meta) = rec.branch_meta().cloned() {
+                                    use impromptu_turn::OutputTurnExt as _;
+                                    out = out.with_plugin_state(TAPE_STATE_KEY, &meta);
+                                }
+                            }
                             for warn in undeclared {
                                 out.emit.push(impromptu_core::Event::new(
                                     impromptu_core::contracts::TRACE_CONTRACT_UNDECLARED_EMIT,
@@ -724,9 +932,7 @@ impl Tape {
                             }
                         }
                     }
-                    if let Some(msg) = rec.take_error() {
-                        lock_or_recover(&err).get_or_insert(msg);
-                    }
+                    *lock_or_recover(&err) = rec.error().map(str::to_owned);
                     Ok(out)
                 }
             },
@@ -759,7 +965,7 @@ fn io_err(path: &Path) -> impl FnOnce(std::io::Error) -> String + '_ {
     move |err| format!("{}: {err}", path.display())
 }
 
-fn blobs_dir(path: &Path) -> PathBuf {
+pub(crate) fn blobs_dir(path: &Path) -> PathBuf {
     let par = path.parent().unwrap_or(Path::new("."));
     par.parent()
         .filter(|gd| gd.ends_with("trajectories"))
@@ -867,14 +1073,111 @@ struct EncodedInput {
     raw_messages: Option<Vec<Value>>,
 }
 
+pub(crate) trait TapeSink: Write + Send {
+    fn seek_end(&mut self) -> std::io::Result<u64>;
+    /// Discards any uncommitted buffered bytes, truncates the underlying file to `len`, and resets
+    /// the write cursor to `len`.
+    fn rollback(&mut self, len: u64) -> std::io::Result<()>;
+    fn sync_data(&mut self) -> std::io::Result<()>;
+}
+
+impl TapeSink for File {
+    fn seek_end(&mut self) -> std::io::Result<u64> {
+        self.seek(SeekFrom::End(0))
+    }
+
+    fn rollback(&mut self, len: u64) -> std::io::Result<()> {
+        self.set_len(len)?;
+        self.seek(SeekFrom::Start(len))?;
+        Ok(())
+    }
+
+    fn sync_data(&mut self) -> std::io::Result<()> {
+        File::sync_data(self)
+    }
+}
+
+#[cfg(test)]
+struct NullSink;
+
+#[cfg(test)]
+impl Write for NullSink {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+impl TapeSink for NullSink {
+    fn seek_end(&mut self) -> std::io::Result<u64> {
+        Ok(0)
+    }
+
+    fn rollback(&mut self, _len: u64) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    fn sync_data(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+pub(crate) struct WriteLineError {
+    err: std::io::Error,
+    pending_rollback: Option<u64>,
+    rollback_err: Option<std::io::Error>,
+}
+
+impl WriteLineError {
+    fn format(&self) -> String {
+        match &self.rollback_err {
+            Some(rb) => format!("{} (rollback failed: {rb})", self.err),
+            None => self.err.to_string(),
+        }
+    }
+}
+
+pub(crate) fn write_line_with_rollback(
+    sink: &mut dyn TapeSink,
+    line: &[u8],
+) -> Result<(), WriteLineError> {
+    let good_len = sink.seek_end().map_err(|err| WriteLineError {
+        err,
+        pending_rollback: None,
+        rollback_err: None,
+    })?;
+    if let Err(err) = sink.write_all(line).and_then(|()| sink.flush()) {
+        return match sink.rollback(good_len) {
+            Ok(()) => Err(WriteLineError { err, pending_rollback: None, rollback_err: None }),
+            Err(rb) => {
+                Err(WriteLineError { err, pending_rollback: Some(good_len), rollback_err: Some(rb) })
+            }
+        };
+    }
+    Ok(())
+}
+
+fn next_blob_tmp_path(blobs_dir: &Path, stem: &str) -> PathBuf {
+    let seq = NEXT_BLOB_TMP_ID.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    blobs_dir.join(format!(".{stem}.tmp.{}.{nanos}.{seq}", std::process::id()))
+}
+
 struct TapeWriter {
     blobs_dir: PathBuf,
-    file: File,
+    file: Box<dyn TapeSink>,
     session_id: String,
     last_id: Option<String>,
     known_ids: HashSet<String>,
     next_seq: u64,
     dirty: bool,
+    pending_rollback_len: Option<u64>,
     // Unredacted baselines for the active branch so unchanged keys/prefixes skip `redact_json`
     // and serialization. Reset on open (create/append/fork) and `set_branch_head` so every new
     // segment starts with a self-contained keyframe.
@@ -894,7 +1197,10 @@ impl TapeWriter {
             hdr.session_id.get_or_insert_with(|| sid.clone());
             let mut file = File::create(p).map_err(io_err(p))?;
             let hdr_val = redact_json(&serde_json::to_value(&hdr).map_err(str_err)?);
-            writeln!(file, "{}", json!({"header": hdr_val})).map_err(io_err(p))?;
+            let mut line = serde_json::to_string(&json!({"header": hdr_val})).map_err(str_err)?;
+            line.push('\n');
+            write_line_with_rollback(&mut file, line.as_bytes())
+                .map_err(|e| format!("{}: {}", p.display(), e.format()))?;
             (file, sid, hdr.parent_node_id, HashSet::new(), 0, true)
         } else {
             let idx = read_tape_index(p)?;
@@ -911,24 +1217,80 @@ impl TapeWriter {
         };
         Ok(Self {
             blobs_dir,
-            file,
+            file: Box::new(file),
             session_id,
             last_id,
             known_ids,
             next_seq,
             dirty,
+            pending_rollback_len: None,
             last_plugin_state: None,
             last_model_messages: None,
         })
     }
 
+    fn recover_pending_rollback(&mut self) -> Result<(), String> {
+        let Some(good_len) = self.pending_rollback_len else {
+            return Ok(());
+        };
+        self.file.rollback(good_len).map_err(|e| format!("tape rollback failed: {e}"))?;
+        self.pending_rollback_len = None;
+        Ok(())
+    }
+
     fn flush_sync(&mut self) -> Result<(), String> {
+        self.recover_pending_rollback()?;
         if !self.dirty {
             return Ok(());
         }
         self.file.flush().and_then(|()| self.file.sync_data()).map_err(str_err)?;
         self.dirty = false;
         Ok(())
+    }
+
+    /// Probes that the tape sink can allocate, flush, and sync a fresh block, then truncates back
+    /// to the prior committed length. Uses newlines so even a concurrent reader or crash mid-probe
+    /// sees only ignorable blank lines.
+    fn probe_writable(&mut self) -> Result<(), String> {
+        self.recover_pending_rollback()?;
+        let good_len = self.file.seek_end().map_err(str_err)?;
+        let probe_res = self
+            .file
+            .write_all(&[b'\n'; RECOVERY_PROBE_BYTES])
+            .and_then(|()| self.file.flush())
+            .and_then(|()| self.file.sync_data());
+        let rollback_res = self.file.rollback(good_len);
+        if rollback_res.is_err() {
+            self.pending_rollback_len = Some(good_len);
+            self.dirty = true;
+        }
+        match (probe_res, rollback_res) {
+            (Ok(()), Ok(())) => {
+                // Mark dirty so the truncated file length is synced on the next `flush_sync`.
+                self.dirty = true;
+                Ok(())
+            }
+            (Err(e), Ok(())) => Err(str_err(e)),
+            (Err(e), Err(rb)) => Err(format!("{e} (rollback failed: {rb})")),
+            (Ok(()), Err(rb)) => Err(format!("tape probe rollback failed: {rb}")),
+        }
+    }
+
+    fn probe_blobs_dir(&self) -> Result<(), String> {
+        fs::create_dir_all(&self.blobs_dir).map_err(io_err(&self.blobs_dir))?;
+        let tmp = next_blob_tmp_path(&self.blobs_dir, "probe");
+        let mut file = File::options()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .map_err(io_err(&self.blobs_dir))?;
+        let res = file
+            .write_all(&[b'\n'; RECOVERY_PROBE_BYTES])
+            .and_then(|()| file.flush())
+            .and_then(|()| file.sync_data());
+        drop(file);
+        let _ = fs::remove_file(&tmp);
+        res.map_err(io_err(&self.blobs_dir))
     }
 
     fn set_branch_head(&mut self, head_id: Option<String>) {
@@ -946,12 +1308,43 @@ impl TapeWriter {
         }
         let sha = hex::encode(Sha256::digest(raw.as_bytes()));
         let bp = self.blobs_dir.join(format!("{sha}.json"));
-        let touch = File::options()
-            .write(true)
-            .open(&bp)
-            .and_then(|f| f.set_modified(SystemTime::now()));
+        let expected_len = raw.len() as u64;
+        let touch = File::options().write(true).open(&bp).and_then(|f| {
+            if f.metadata()?.len() != expected_len {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "truncated cached tape blob",
+                ));
+            }
+            f.set_modified(SystemTime::now())
+        });
         if touch.is_err() {
-            fs::write(&bp, raw).map_err(io_err(&bp))?;
+            // Stage via a sibling temp file + rename without `sync_all` (unlike
+            // `impromptu_core::config::write_file_atomic`) to preserve the deferred-fsync hot
+            // path while ensuring a short write never leaves a truncated `{sha}.json`.
+            let tmp = next_blob_tmp_path(&self.blobs_dir, &sha);
+            let open_tmp = || File::options().write(true).create_new(true).open(&tmp);
+            let mut file = open_tmp()
+                .or_else(|e| {
+                    if e.kind() == std::io::ErrorKind::NotFound {
+                        fs::create_dir_all(&self.blobs_dir)?;
+                        open_tmp()
+                    } else {
+                        Err(e)
+                    }
+                })
+                .map_err(io_err(&bp))?;
+            let write_res = file
+                .write_all(raw.as_bytes())
+                .and_then(|()| file.flush())
+                .and_then(|()| {
+                    drop(file);
+                    fs::rename(&tmp, &bp)
+                });
+            if let Err(err) = write_res {
+                let _ = fs::remove_file(&tmp);
+                return Err(io_err(&bp)(err));
+            }
         }
         Ok((json!({ BLOB_KEY: sha }), true))
     }
@@ -1053,7 +1446,8 @@ impl TapeWriter {
         &mut self,
         mut rec: TapeRecord,
         plugin_state: &BTreeMap<String, Value>,
-    ) -> Result<(), String> {
+    ) -> Result<(), RecorderError> {
+        self.recover_pending_rollback().map_err(RecorderError::Write)?;
         let base = if rec.kind == "turn.done" {
             format!("{}:turn-{}", self.session_id, rec.input["turn"].as_u64().unwrap_or(1))
         } else {
@@ -1063,10 +1457,13 @@ impl TapeWriter {
         while self.known_ids.contains(&id) {
             (id, idx) = (format!("{base}.b{idx}"), idx + 1);
         }
-        let enc_input = self.encode_input(&rec.kind, std::mem::take(&mut rec.input))?;
+        let enc_input = self
+            .encode_input(&rec.kind, std::mem::take(&mut rec.input))
+            .map_err(RecorderError::Blob)?;
         rec.input = enc_input.value;
-        rec.output = self.spill_value(redact_json(&rec.output))?.0;
-        let (full_ps, plugin_state_delta) = self.encode_plugin_state(plugin_state)?;
+        rec.output = self.spill_value(redact_json(&rec.output)).map_err(RecorderError::Blob)?.0;
+        let (full_ps, plugin_state_delta) =
+            self.encode_plugin_state(plugin_state).map_err(RecorderError::Blob)?;
         rec.plugin_state = full_ps;
 
         let rec_seq = rec.seq;
@@ -1077,10 +1474,17 @@ impl TapeWriter {
             plugin_state_delta,
             input_messages_prefix: enc_input.messages_prefix,
         };
-        let mut line = serde_json::to_string(&wire).map_err(str_err)?;
+        let mut line =
+            serde_json::to_string(&wire).map_err(|e| RecorderError::Write(str_err(e)))?;
         line.push('\n');
+        if let Err(werr) = write_line_with_rollback(self.file.as_mut(), line.as_bytes()) {
+            if let Some(len) = werr.pending_rollback {
+                self.pending_rollback_len = Some(len);
+                self.dirty = true;
+            }
+            return Err(RecorderError::Write(werr.format()));
+        }
         self.dirty = true;
-        self.file.write_all(line.as_bytes()).map_err(str_err)?;
 
         self.commit_plugin_state(plugin_state, wire.plugin_state_delta.as_ref());
         if let Some(msgs) = enc_input.raw_messages {

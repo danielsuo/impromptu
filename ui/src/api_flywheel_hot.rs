@@ -407,7 +407,7 @@ pub(crate) fn project_dashboard_json_with_tz(
     });
 
     // Healthy `dag_waiting` and intentional `stopped` tasks NEVER trigger a false `queued`
-    // bottleneck (`specs/flywheel.md` §2.2): `Queued` competes only when `attention_blocked > 0`
+    // bottleneck (`specs/flywheel.md`): `Queued` competes only when `attention_blocked > 0`
     // or `ready > 0` with oldest ready wait breaching `QUEUE_READY_SLA_MS` (`45m`).
     let queued_bottleneck_eligible = attention_blocked_count > 0
         || (ready_count > 0 && oldest_ready_age_ms.is_some_and(|age| age > QUEUE_READY_SLA_MS));
@@ -625,7 +625,7 @@ pub(crate) fn project_dashboard_json_with_tz(
     });
 
     // Build deduplicated `attention_items[]` (`Needs You`) and disjoint `auto_fixing[]`
-    // (`Swarm Auto-Fixing`) per `specs/flywheel.md` §§2.1, 2.4.
+    // (`Swarm Auto-Fixing`) per `specs/flywheel.md`.
     let mut attention_seen: HashMap<String, usize> = HashMap::new();
     let mut attention_items: Vec<AttentionItem> = Vec::new();
     let include_local_lanes =

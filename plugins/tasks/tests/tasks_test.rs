@@ -5849,3 +5849,65 @@ fn partition_auto_handled_tasks_separates_active_automation_from_halted_stalls()
     assert_eq!(st, TaskAutomationState { dispatch_active: false, submit_active: false, promote_active: true });
     assert!(watched.contains("state:agent:lead:test.dispatch.pause"));
 }
+
+#[test]
+fn multi_user_viewer_handles_strict_isolation_and_single_user_parity() {
+    use impromptu_tasks::query::ViewerHandles;
+
+    // Solo SingleUser default preserves owner + human compatibility.
+    let solo = ViewerHandles::default();
+    assert!(!solo.is_strict());
+    assert!(solo.matches_human_id("owner"));
+    assert!(solo.matches_human_id("human:owner"));
+    assert!(solo.matches_principal("human:owner"));
+    assert!(solo.matches_principal("human"));
+    assert!(solo.matches_role("owner"));
+    assert!(solo.matches_role("human"));
+    assert!(!solo.matches_human_id("bob"));
+
+    // Strict MultiUser handle set for Alice never widens to owner, human, or Bob.
+    let mut alice = ViewerHandles::strict_for_human("human:alice");
+    assert!(alice.is_strict());
+    assert!(alice.matches_human_id("alice"));
+    assert!(alice.matches_human_id("human:Alice"));
+    assert!(alice.matches_principal("human:alice"));
+    assert!(!alice.matches_human_id("owner"));
+    assert!(!alice.matches_human_id("bob"));
+    assert!(!alice.matches_human_id("human"));
+    assert!(!alice.matches_principal("human:owner"));
+    assert!(!alice.matches_principal("human"));
+    assert!(!alice.matches_principal("role:human"));
+    assert!(!alice.matches_role("owner"));
+    assert!(!alice.matches_role("admin"));
+
+    // Bare "human" insertion is rejected in strict mode; explicit owner/admin roles match only when added.
+    alice.insert("human");
+    alice.insert_role("human");
+    assert!(!alice.matches_human_id("human"));
+    assert!(!alice.matches_role("human"));
+    alice.insert_role("admin");
+    assert!(alice.matches_role("admin"));
+    assert!(alice.matches_principal("role:admin"));
+    assert!(!alice.matches_role("owner"));
+
+    // Bare/unnamed human and nested/malformed prefixes fail closed.
+    for bad in ["human", "human:", "human:human", "human:human:alice", "human:@alice", "human: alice", "agent:alice"] {
+        let bare = ViewerHandles::strict_for_human(bad);
+        assert!(bare.handles().is_empty(), "expected empty handles for {bad:?}");
+        assert!(!bare.matches_human_id("owner"));
+        assert!(!bare.matches_human_id("human"));
+        assert!(!bare.matches_human_id("alice"));
+    }
+    assert!(!alice.matches_principal("human:human:alice"));
+    assert!(!alice.matches_principal("human:@alice"));
+    assert!(!alice.matches_principal("role:role:admin"));
+    assert!(!alice.matches_principal("agent:alice"));
+
+    // Explicit human:owner in strict mode never widens to human, role:owner, or another user.
+    let strict_owner = ViewerHandles::strict_for_human("human:owner");
+    assert!(strict_owner.matches_principal("human:owner"));
+    assert!(!strict_owner.matches_principal("human"));
+    assert!(!strict_owner.matches_principal("role:human"));
+    assert!(!strict_owner.matches_role("owner"));
+    assert!(!strict_owner.matches_principal("human:bob"));
+}

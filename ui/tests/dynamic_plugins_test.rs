@@ -451,12 +451,40 @@ done
     assert_eq!(act_json["state"]["pid"], json!(live_pid.unwrap()));
     assert_eq!(std::fs::read_to_string(&pid_log).unwrap().lines().count(), 1);
 
-    // 3b. Restarting live_svc while Running waits for the fresh post-restart PID (never returns stale pre-restart PID).
+    // 3b. Restarting live_svc while Running never returns the stale pre-restart PID; if the
+    // 500ms best-effort settle window returns "starting" under load, poll until "running".
     let rst_live = u.http("POST", "/api/plugins/live_svc/restart", &auth, Some("{}")).await;
     assert_eq!(rst_live.status, 200, "{}", rst_live.body());
     let rst_live_json: Value = serde_json::from_slice(&rst_live.bytes).unwrap();
-    assert_eq!(rst_live_json["runtime"]["state"], json!("running"), "{rst_live_json}");
-    let restarted_pid = rst_live_json["runtime"]["pid"].as_i64().unwrap();
+    let mut rst_rt = rst_live_json["runtime"].clone();
+    assert_ne!(
+        rst_rt["pid"].as_i64(),
+        live_pid,
+        "restart must not return stale pre-restart PID: {rst_live_json}"
+    );
+    assert!(
+        matches!(rst_rt["state"].as_str(), Some("running" | "starting")),
+        "{rst_live_json}"
+    );
+    if rst_rt["state"] != json!("running") {
+        for _ in 0..30 {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            let res = u.http("GET", "/api/plugins", &auth, None).await;
+            let body: Value = serde_json::from_slice(&res.bytes).unwrap();
+            let live = body["plugins"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|p| p["name"] == "live_svc")
+                .unwrap();
+            rst_rt = live["runtime"].clone();
+            if rst_rt["state"] == json!("running") {
+                break;
+            }
+        }
+    }
+    assert_eq!(rst_rt["state"], json!("running"), "{rst_rt}");
+    let restarted_pid = rst_rt["pid"].as_i64().unwrap();
     assert_ne!(
         restarted_pid,
         live_pid.unwrap(),

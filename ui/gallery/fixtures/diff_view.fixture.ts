@@ -1,4 +1,4 @@
-// Dev-only Lookbook fixture for <imp-diff-view> (ui/SPEC.md §§2.5, 7.3 #59).
+// Dev-only Lookbook fixture for <imp-diff-view> (ui/SPEC.md).
 // Never packed into production ui/dist/asset_manifest.json.
 import {
   type DiffViewBlameSpan,

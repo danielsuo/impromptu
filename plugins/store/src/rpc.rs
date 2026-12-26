@@ -824,6 +824,260 @@ pub mod export {
     pub(crate) fn count_memory_blobs<'a>(paths: impl Iterator<Item = &'a String>) -> u64 {
         paths.filter(|p| p.starts_with(EXPORT_BLOBS_PREFIX)).count() as u64
     }
+
+    /// One newline-delimited JSON record in a lossless, backend-agnostic `store/export` stream
+    /// (produced via `StoreBackend::export` + `file_action` and consumed by offline importers such
+    /// as `impromptu-store import-ndjson`).
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    #[serde(tag = "record", rename_all = "snake_case")]
+    pub enum StoreExportRecord {
+        Manifest {
+            manifest: StoreExportManifest,
+        },
+        Nodes {
+            rows: Vec<Node>,
+        },
+        NodeTagEntries {
+            rows: Vec<NodeTagEntry>,
+        },
+        Edges {
+            rows: Vec<Edge>,
+        },
+        Events {
+            rows: Vec<StoreEvent>,
+        },
+        TableRows {
+            table: String,
+            rows: Vec<RowData>,
+        },
+        Blob {
+            path: String,
+            sha256: String,
+            size_bytes: u64,
+            data_b64: String,
+        },
+        End,
+    }
+
+    /// Streams a complete, lossless [`StoreExportRecord`] NDJSON snapshot of `backend` to `writer`
+    /// using bounded `StoreBackend::export` cursor pages (and `file_action(Read)` for `blobs/` when
+    /// `include_blobs` is `true`). Re-reads the manifest before emitting `End` and fails closed if
+    /// `head_seq`, `events_floor_seq`, `after_cursor`, or counts drifted mid-export (ensuring the
+    /// source was quiesced).
+    pub fn write_store_export_ndjson(
+        backend: &dyn crate::backend::StoreBackend,
+        batch_size: usize,
+        include_blobs: bool,
+        writer: &mut impl std::io::Write,
+    ) -> Result<StoreExportManifest, String> {
+        use crate::backend::{StoreFileAction, StoreFileResult};
+        use base64::Engine as _;
+        use StoreExportRecord as Rec;
+        use StoreExportRequest as Q;
+        use StoreExportResult as R;
+
+        let limit = Some(clamp_export_limit(Some(batch_size)));
+        let write_rec = |w: &mut dyn std::io::Write, rec: &Rec| -> Result<(), String> {
+            serde_json::to_writer(&mut *w, rec)
+                .map_err(|e| format!("encode export NDJSON record: {e}"))?;
+            w.write_all(b"\n").map_err(|e| format!("write export NDJSON newline: {e}"))
+        };
+
+        let manifest = match backend.export(Q::Manifest { include_blobs })? {
+            R::Manifest(m) => m,
+            _ => return Err("unexpected store/export response for Manifest".into()),
+        };
+        write_rec(writer, &Rec::Manifest { manifest: manifest.clone() })?;
+
+        let mut after_id: Option<String> = None;
+        loop {
+            match backend.export(Q::Nodes { after_id, min_updated_at: None, limit })? {
+                R::Nodes { rows, next_cursor } => {
+                    if !rows.is_empty() {
+                        write_rec(writer, &Rec::Nodes { rows })?;
+                    }
+                    match next_cursor {
+                        Some(c) => after_id = Some(c),
+                        None => break,
+                    }
+                }
+                _ => return Err("unexpected store/export response for Nodes".into()),
+            }
+        }
+
+        let mut after_tag: Option<ExportTagCursor> = None;
+        loop {
+            match backend.export(Q::NodeTagEntries { after: after_tag, limit })? {
+                R::NodeTagEntries { rows, next_cursor } => {
+                    if !rows.is_empty() {
+                        write_rec(writer, &Rec::NodeTagEntries { rows })?;
+                    }
+                    match next_cursor {
+                        Some(c) => after_tag = Some(c),
+                        None => break,
+                    }
+                }
+                _ => return Err("unexpected store/export response for NodeTagEntries".into()),
+            }
+        }
+
+        let mut after_edge: Option<ExportEdgeCursor> = None;
+        loop {
+            match backend.export(Q::Edges { after: after_edge, limit })? {
+                R::Edges { rows, next_cursor } => {
+                    if !rows.is_empty() {
+                        write_rec(writer, &Rec::Edges { rows })?;
+                    }
+                    match next_cursor {
+                        Some(c) => after_edge = Some(c),
+                        None => break,
+                    }
+                }
+                _ => return Err("unexpected store/export response for Edges".into()),
+            }
+        }
+
+        let mut after_seq = 0u64;
+        let through_seq = Some(manifest.sync_meta.head_seq);
+        loop {
+            match backend.export(Q::Events { after_seq, through_seq, limit })? {
+                R::Events { rows, next_cursor } => {
+                    if !rows.is_empty() {
+                        write_rec(writer, &Rec::Events { rows })?;
+                    }
+                    match next_cursor {
+                        Some(c) if c > after_seq => after_seq = c,
+                        Some(c) => {
+                            return Err(format!(
+                                "non-monotonic export Events cursor: {c} <= {after_seq}"
+                            ));
+                        }
+                        None => break,
+                    }
+                }
+                _ => return Err("unexpected store/export response for Events".into()),
+            }
+        }
+
+        for tbl in &manifest.tables {
+            let mut after_pk: Option<SqlVal> = None;
+            loop {
+                match backend.export(Q::TableRows {
+                    table: tbl.spec.name.clone(),
+                    after_pk,
+                    min_updated_at: None,
+                    limit,
+                })? {
+                    R::TableRows { rows, next_cursor } => {
+                        if !rows.is_empty() {
+                            write_rec(writer, &Rec::TableRows { table: tbl.spec.name.clone(), rows })?;
+                        }
+                        match next_cursor {
+                            Some(c) => after_pk = Some(c),
+                            None => break,
+                        }
+                    }
+                    _ => {
+                        return Err(format!(
+                            "unexpected store/export response for TableRows '{}'",
+                            tbl.spec.name
+                        ));
+                    }
+                }
+            }
+        }
+
+        if include_blobs {
+            let mut after_path: Option<String> = None;
+            loop {
+                match backend.export(Q::Blobs { after_path, limit })? {
+                    R::Blobs { rows, next_cursor } => {
+                        for meta in rows {
+                            let bytes = match backend.file_action(&meta.path, StoreFileAction::Read)? {
+                                StoreFileResult::Bytes { data: Some(b) } => b,
+                                StoreFileResult::Bytes { data: None } => {
+                                    return Err(format!(
+                                        "exported blob '{}' disappeared during read",
+                                        meta.path
+                                    ));
+                                }
+                                _ => {
+                                    return Err(format!(
+                                        "unexpected file_action(Read) result for '{}'",
+                                        meta.path
+                                    ));
+                                }
+                            };
+                            if bytes.len() as u64 != meta.size_bytes {
+                                return Err(format!(
+                                    "exported blob '{}' size changed: expected {}, got {}",
+                                    meta.path,
+                                    meta.size_bytes,
+                                    bytes.len()
+                                ));
+                            }
+                            let got_sha = hex::encode(Sha256::digest(&bytes));
+                            if !got_sha.eq_ignore_ascii_case(&meta.sha256) {
+                                return Err(format!(
+                                    "exported blob '{}' sha256 changed: expected {}, got {got_sha}",
+                                    meta.path, meta.sha256
+                                ));
+                            }
+                            let data_b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                            write_rec(
+                                writer,
+                                &Rec::Blob {
+                                    path: meta.path,
+                                    sha256: meta.sha256,
+                                    size_bytes: meta.size_bytes,
+                                    data_b64,
+                                },
+                            )?;
+                        }
+                        match next_cursor {
+                            Some(c) => after_path = Some(c),
+                            None => break,
+                        }
+                    }
+                    _ => return Err("unexpected store/export response for Blobs".into()),
+                }
+            }
+        }
+
+        let after_manifest = match backend.export(Q::Manifest { include_blobs })? {
+            R::Manifest(m) => m,
+            _ => return Err("unexpected store/export response for post-export Manifest".into()),
+        };
+        if after_manifest != manifest {
+            return Err(format!(
+                "source store mutated during export (head_seq {} -> {}, after_cursor {} -> {}); quiesce writers and retry",
+                manifest.sync_meta.head_seq,
+                after_manifest.sync_meta.head_seq,
+                manifest.after_cursor,
+                after_manifest.after_cursor
+            ));
+        }
+
+        write_rec(writer, &Rec::End)?;
+        writer.flush().map_err(|e| format!("flush export NDJSON stream: {e}"))?;
+        Ok(manifest)
+    }
+
+    /// Estimates the serialized byte footprint of one exported ORM [`RowData`] for
+    /// enforcing [`MAX_EXPORT_PAGE_BYTES`] consistently across `StoreBackend::export` impls.
+    pub fn approx_row_bytes(row: &RowData) -> usize {
+        let mut n = 32usize;
+        for (k, v) in &row.columns {
+            n = n.saturating_add(k.len() + 8);
+            n = n.saturating_add(match v {
+                SqlVal::Null | SqlVal::Bool(_) | SqlVal::Int(_) | SqlVal::Real(_) => 16,
+                SqlVal::Text(s) => s.len(),
+                SqlVal::Blob(b) => b.len().saturating_mul(4),
+                SqlVal::Json(j) => j.to_string().len(),
+            });
+        }
+        n
+    }
 }
 
 #[cfg(test)]

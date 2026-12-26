@@ -15,7 +15,308 @@ use impromptu_core::plugin::{
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
+
+/// Declared credential-selection preference (`[plugins.<id>].credential_mode`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CredentialMode {
+    #[default]
+    Auto,
+    CliLogin,
+    ApiKey,
+    Subscription,
+    Enterprise,
+}
+
+impl CredentialMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::CliLogin => "cli_login",
+            Self::ApiKey => "api_key",
+            Self::Subscription => "subscription",
+            Self::Enterprise => "enterprise",
+        }
+    }
+
+    pub fn from_config_str(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "cli_login" => Ok(Self::CliLogin),
+            "api_key" => Ok(Self::ApiKey),
+            "subscription" => Ok(Self::Subscription),
+            "enterprise" => Ok(Self::Enterprise),
+            other => Err(format!(
+                "invalid credential_mode '{other}': expected one of auto, cli_login, api_key, subscription, enterprise"
+            )),
+        }
+    }
+}
+
+/// Effective runtime authentication track selected for a plugin given its configured
+/// `credential_mode` and currently available CLI/API credentials.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum EffectiveAccess {
+    CliLogin,
+    ApiKey,
+    #[default]
+    Unconfigured,
+}
+
+impl EffectiveAccess {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::CliLogin => "cli_login",
+            Self::ApiKey => "api_key",
+            Self::Unconfigured => "unconfigured",
+        }
+    }
+}
+
+/// Structured readiness projection for a plugin's CLI-login (`[setup.auth]`) track.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CliAccessStatus {
+    pub declared: bool,
+    pub authenticated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub login_cmd: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub device_login_cmd: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub logout_cmd: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_login: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_device_login: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_logout: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub device_auth_recommended: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub docs_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub help: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostic: Option<String>,
+}
+
+/// Structured readiness projection for a plugin's API-key (`[[setup.secrets]]`) track.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ApiAccessStatus {
+    pub declared: bool,
+    pub configured: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub configured_keys: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub backends: Vec<SecretBackend>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_stored_key: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_env_key: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ungranted_shareable_keys: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub shareable_from: BTreeMap<String, String>,
+}
+
+/// Combined dual-track CLI-login vs API-key readiness projection for a plugin.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct DualTrackProjection {
+    pub cli_access: CliAccessStatus,
+    pub api_access: ApiAccessStatus,
+    pub both_configured: bool,
+    pub credential_mode: CredentialMode,
+    pub effective_access: EffectiveAccess,
+    pub precedence_note: Option<String>,
+}
+
+/// Returns `true` when the current host environment looks headless or SSH-remote (so device-code
+/// login flows should be recommended/preferred over local-browser OAuth).
+pub fn is_headless_host_env() -> bool {
+    let ssh = ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"]
+        .iter()
+        .any(|k| std::env::var(k).is_ok_and(|v| !v.trim().is_empty()));
+    if ssh {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let has_display = std::env::var("DISPLAY").is_ok_and(|v| !v.trim().is_empty())
+            || std::env::var("WAYLAND_DISPLAY").is_ok_and(|v| !v.trim().is_empty());
+        !has_display
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+/// Reads `[plugins.<id>].credential_mode` from `spec.config` (falling back to group config),
+/// failing closed on non-string values or unknown mode names.
+pub fn resolve_credential_mode(spec: &PluginSpec) -> Result<CredentialMode, String> {
+    match super::lookup_config_value(spec, "credential_mode") {
+        None | Some(Value::Null) => Ok(CredentialMode::Auto),
+        Some(Value::String(raw)) => CredentialMode::from_config_str(raw)
+            .map_err(|e| format!("plugin '{}' {e}", spec.name)),
+        Some(_) => Err(format!(
+            "plugin '{}' invalid credential_mode: expected string (auto, cli_login, api_key, subscription, enterprise)",
+            spec.name
+        )),
+    }
+}
+
+pub(super) fn build_dual_track_projection(
+    setup: &ManifestSetup,
+    auth: Option<&AuthSetupStatus>,
+    secrets: &[PluginSecretStatus],
+    credential_mode: CredentialMode,
+    headless_or_remote: bool,
+) -> DualTrackProjection {
+    let cli_access = match auth {
+        Some(a) => {
+            let has_login = !a.login_cmd.is_empty();
+            let has_device_login = !a.device_login_cmd.is_empty();
+            let has_logout = !a.logout_cmd.is_empty();
+            CliAccessStatus {
+                declared: true,
+                authenticated: a.authenticated,
+                label: a.label.clone(),
+                login_cmd: a.login_cmd.clone(),
+                device_login_cmd: a.device_login_cmd.clone(),
+                logout_cmd: a.logout_cmd.clone(),
+                has_login,
+                has_device_login,
+                has_logout,
+                device_auth_recommended: has_device_login && (headless_or_remote || !has_login),
+                docs_url: a.docs_url.clone(),
+                help: a.help.clone(),
+                diagnostic: a.diagnostic.clone(),
+            }
+        }
+        None => CliAccessStatus {
+            declared: setup.auth.is_some(),
+            ..CliAccessStatus::default()
+        },
+    };
+
+    let mut configured_keys = Vec::new();
+    let mut backends = Vec::new();
+    let mut has_stored_key = false;
+    let mut has_env_key = false;
+    let mut ungranted_shareable_keys = Vec::new();
+    let mut shareable_from = BTreeMap::new();
+    for s in secrets {
+        if s.present {
+            configured_keys.push(s.key.clone());
+            if let Some(b) = s.backend {
+                match b {
+                    SecretBackend::Keychain | SecretBackend::Vault => has_stored_key = true,
+                    SecretBackend::Environment => has_env_key = true,
+                }
+                if !backends.contains(&b) {
+                    backends.push(b);
+                }
+            }
+        } else if s.grant_required || s.shareable_from.is_some() {
+            ungranted_shareable_keys.push(s.key.clone());
+            if let Some(ref owner) = s.shareable_from {
+                shareable_from.insert(s.key.clone(), owner.clone());
+            }
+        }
+    }
+    backends.sort_by_key(|b| match b {
+        SecretBackend::Keychain => 0u8,
+        SecretBackend::Vault => 1u8,
+        SecretBackend::Environment => 2u8,
+    });
+    let api_access = ApiAccessStatus {
+        declared: !setup.secrets.is_empty(),
+        configured: !configured_keys.is_empty(),
+        configured_keys,
+        backends,
+        has_stored_key,
+        has_env_key,
+        ungranted_shareable_keys,
+        shareable_from,
+    };
+
+    let cli_ok = cli_access.authenticated;
+    let api_ok = api_access.configured;
+    let both_configured = cli_ok && api_ok;
+
+    let (effective_access, precedence_note) = match credential_mode {
+        CredentialMode::CliLogin | CredentialMode::Subscription => {
+            if cli_ok {
+                let note = api_ok.then(|| {
+                    format!(
+                        "credential_mode = '{}' selects CLI login over the configured API key.",
+                        credential_mode.as_str()
+                    )
+                });
+                (EffectiveAccess::CliLogin, note)
+            } else {
+                let note = api_ok.then(|| {
+                    format!(
+                        "credential_mode = '{}' requires an active CLI login; the configured API key is bypassed until CLI sign-in succeeds or credential_mode changes.",
+                        credential_mode.as_str()
+                    )
+                });
+                (EffectiveAccess::Unconfigured, note)
+            }
+        }
+        CredentialMode::ApiKey => {
+            if api_ok {
+                let note = cli_ok.then(|| {
+                    "credential_mode = 'api_key' selects the API key over the active CLI login."
+                        .to_string()
+                });
+                (EffectiveAccess::ApiKey, note)
+            } else {
+                let note = cli_ok.then(|| {
+                    "credential_mode = 'api_key' requires a configured API key; the active CLI login is bypassed until an API key is set or credential_mode changes."
+                        .to_string()
+                });
+                (EffectiveAccess::Unconfigured, note)
+            }
+        }
+        CredentialMode::Auto | CredentialMode::Enterprise => {
+            let mode_lbl = credential_mode.as_str();
+            if has_stored_key {
+                let note = cli_ok.then(|| {
+                    format!(
+                        "Stored API key takes precedence over active CLI login in {mode_lbl} mode; set credential_mode = 'cli_login' to prefer CLI sign-in."
+                    )
+                });
+                (EffectiveAccess::ApiKey, note)
+            } else if cli_ok {
+                let note = has_env_key.then(|| {
+                    format!(
+                        "Active CLI login takes precedence over ambient environment API key in {mode_lbl} mode; note that some external CLIs still honor ambient env vars unless scrubbed or credential_mode is set explicitly."
+                    )
+                });
+                (EffectiveAccess::CliLogin, note)
+            } else if has_env_key {
+                (EffectiveAccess::ApiKey, None)
+            } else {
+                (EffectiveAccess::Unconfigured, None)
+            }
+        }
+    };
+
+    DualTrackProjection {
+        cli_access,
+        api_access,
+        both_configured,
+        credential_mode,
+        effective_access,
+        precedence_note,
+    }
+}
 
 /// `[contracts]` keys that identify a harness / runtime / model provider plugin (as opposed to
 /// L1 coordinator plugins such as `agents` or `models`, which omit these provider contracts).
@@ -400,9 +701,10 @@ fn evaluate_step(
             Some(a) if a.authenticated => {
                 (SetupStepStatus::Complete, Some("Active CLI sign-in detected".into()))
             }
-            Some(a) if a.satisfied_by_secret => {
-                (SetupStepStatus::Skipped, Some("Satisfied by configured API key".into()))
-            }
+            Some(a) if a.satisfied_by_secret => (
+                SetupStepStatus::Skipped,
+                Some("Satisfied by configured API key (CLI sign-in still available)".into()),
+            ),
             Some(_) if !inp.binaries_ready => {
                 (SetupStepStatus::Pending, Some("Install required CLI first".into()))
             }
@@ -419,9 +721,17 @@ fn evaluate_step(
             _ => (SetupStepStatus::Pending, None),
         },
     };
-    let can_override = st.kind == SetupStepKind::Secret
-        && !inp.setup.secrets.is_empty()
-        && matches!(status, SetupStepStatus::Complete | SetupStepStatus::Skipped);
+    let can_override = match st.kind {
+        SetupStepKind::Secret => {
+            !inp.setup.secrets.is_empty()
+                && matches!(status, SetupStepStatus::Complete | SetupStepStatus::Skipped)
+        }
+        SetupStepKind::Auth => {
+            inp.auth.is_some()
+                && matches!(status, SetupStepStatus::Complete | SetupStepStatus::Skipped)
+        }
+        _ => false,
+    };
     SetupStepView {
         id: st.id.clone(),
         kind: st.kind,
@@ -855,4 +1165,148 @@ pub fn audit_provider_onboarding(spec: &PluginSpec, now_ms: i64) -> Vec<String> 
         }
     }
     errs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_secret(key: &str, backend: SecretBackend) -> PluginSecretStatus {
+        PluginSecretStatus {
+            key: key.into(),
+            env_var: key.into(),
+            optional: true,
+            present: true,
+            backend: Some(backend),
+            fingerprint: None,
+            grant_required: false,
+            shareable_from: None,
+            label: None,
+            description: None,
+            help_url: None,
+            placeholder: None,
+            key_prefix: None,
+            format_hint: None,
+            find_instructions: None,
+            update_instructions: None,
+            validate: None,
+            satisfied_by_auth: false,
+            can_override: true,
+        }
+    }
+
+    fn mk_auth(authenticated: bool) -> AuthSetupStatus {
+        AuthSetupStatus {
+            label: Some("CLI OAuth".into()),
+            authenticated,
+            satisfied_by_secret: false,
+            login_cmd: vec!["demo".into(), "login".into()],
+            device_login_cmd: vec!["demo".into(), "login".into(), "--device-auth".into()],
+            logout_cmd: vec!["demo".into(), "logout".into()],
+            satisfies_secrets: vec!["DEMO_API_KEY".into()],
+            docs_url: None,
+            help: None,
+            diagnostic: None,
+        }
+    }
+
+    #[test]
+    fn credential_mode_parses_strict_canonical_values_and_rejects_aliases_or_non_strings() {
+        for (raw, expected) in [
+            ("auto", CredentialMode::Auto),
+            ("  CLI_LOGIN ", CredentialMode::CliLogin),
+            ("api_key", CredentialMode::ApiKey),
+            ("subscription", CredentialMode::Subscription),
+            ("enterprise", CredentialMode::Enterprise),
+        ] {
+            assert_eq!(CredentialMode::from_config_str(raw), Ok(expected), "raw={raw}");
+        }
+        for bad in ["cli", "oauth", "apikey", "cli-login", "bogus", ""] {
+            assert!(
+                CredentialMode::from_config_str(bad).is_err(),
+                "expected undocumented/invalid credential_mode '{bad}' to fail closed"
+            );
+        }
+
+        let mut spec = PluginSpec {
+            name: "demo".into(),
+            ..PluginSpec::default()
+        };
+        assert_eq!(resolve_credential_mode(&spec), Ok(CredentialMode::Auto));
+        spec.config = serde_json::json!({ "credential_mode": null });
+        assert_eq!(resolve_credential_mode(&spec), Ok(CredentialMode::Auto));
+        spec.config = serde_json::json!({ "credential_mode": 42 });
+        assert!(resolve_credential_mode(&spec).is_err());
+        spec.config = serde_json::json!({ "credential_mode": "cli" });
+        assert!(resolve_credential_mode(&spec).is_err());
+    }
+
+    #[test]
+    fn dual_track_projection_handles_ambient_env_precedence_and_mode_mismatches() {
+        let mut setup = ManifestSetup::default();
+        setup.secrets.push(SetupSecretDecl {
+            key: "DEMO_API_KEY".into(),
+            optional: true,
+            ..SetupSecretDecl::default()
+        });
+
+        let env_secret = vec![mk_secret("DEMO_API_KEY", SecretBackend::Environment)];
+        let stored_secret = vec![mk_secret("DEMO_API_KEY", SecretBackend::Vault)];
+
+        // auto + active CLI login + ambient env key -> CliLogin with explicit precedence note.
+        let p_env_cli = build_dual_track_projection(
+            &setup,
+            Some(&mk_auth(true)),
+            &env_secret,
+            CredentialMode::Auto,
+            false,
+        );
+        assert!(p_env_cli.both_configured);
+        assert!(p_env_cli.api_access.has_env_key && !p_env_cli.api_access.has_stored_key);
+        assert_eq!(p_env_cli.api_access.backends, vec![SecretBackend::Environment]);
+        assert_eq!(p_env_cli.effective_access, EffectiveAccess::CliLogin);
+        assert!(p_env_cli
+            .precedence_note
+            .as_deref()
+            .is_some_and(|n| n.contains("ambient environment API key") && n.contains("auto mode")));
+
+        // auto + ambient env key alone (CLI unauthenticated) -> ApiKey.
+        let p_env_only = build_dual_track_projection(
+            &setup,
+            Some(&mk_auth(false)),
+            &env_secret,
+            CredentialMode::Auto,
+            false,
+        );
+        assert!(!p_env_only.both_configured);
+        assert_eq!(p_env_only.effective_access, EffectiveAccess::ApiKey);
+        assert_eq!(p_env_only.api_access.backends, vec![SecretBackend::Environment]);
+
+        // api_key mode + CLI login only (no API key) -> Unconfigured + explicit bypass note.
+        let p_api_mode_cli_only = build_dual_track_projection(
+            &setup,
+            Some(&mk_auth(true)),
+            &[],
+            CredentialMode::ApiKey,
+            false,
+        );
+        assert_eq!(p_api_mode_cli_only.effective_access, EffectiveAccess::Unconfigured);
+        assert!(p_api_mode_cli_only
+            .precedence_note
+            .as_deref()
+            .is_some_and(|n| n.contains("credential_mode = 'api_key'") && n.contains("bypassed")));
+
+        // enterprise mode copy names `enterprise mode` instead of `auto mode`.
+        let p_ent = build_dual_track_projection(
+            &setup,
+            Some(&mk_auth(true)),
+            &stored_secret,
+            CredentialMode::Enterprise,
+            false,
+        );
+        assert!(p_ent
+            .precedence_note
+            .as_deref()
+            .is_some_and(|n| n.contains("enterprise mode") && !n.contains("auto mode")));
+    }
 }

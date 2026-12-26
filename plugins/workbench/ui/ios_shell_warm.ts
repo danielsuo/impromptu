@@ -1,5 +1,5 @@
 // iOS in-WKWebView atomic ui_version offline shell warmer & native Zone B bridge wiring
-// (specs/mobile-native.md §§3.3, 4.4, 5.4; specs/offline.md §4.1).
+// (specs/mobile-native.md; specs/offline.md).
 
 import {
   type DeepLinkRoute,

@@ -2,7 +2,7 @@
 import { type Dispatcher, mintClientOpId } from '@imp/core/dispatch';
 import { resolveSafeWorkRect } from '@imp/core/floating';
 import { announce, attachRovingFocus, isEditableElement } from '@imp/core/focus';
-import { extractMentions, isValidSourceView, parseOptionalSourceView } from '@imp/components/omnibox_search';
+import { extractMentions, isValidSourceView, parseOptionalSourceView, recoverFilterFocus } from '@imp/components/omnibox_search';
 import type { KeyEngine } from '@imp/core/key';
 import { tierDurationMs } from '@imp/core/motion';
 import { type ReadonlySignal, type Signal, batch, computed, effect, signal, untrack } from '@imp/core/reactive';
@@ -50,9 +50,9 @@ import {
   isSearchTagBody,
   normalizeApplicableSearchQuery,
   parsePageSearchQuery,
-  retainComposerFocus,
   scoreOmniboxCandidate,
   scorePageSearchCandidate,
+  settleComposerFocusAfterSend,
   splitSearchTagTokens,
   toggleSearchTagQuery,
 } from '@imp/components/omnibox_helpers';
@@ -101,6 +101,7 @@ import {
   resolveOmniboxTarget,
   targetKey,
 } from './omnibox_bar';
+import { type ActiveFilterItem, createActiveFilterBar } from './topbar';
 
 export {
   AttachmentSourceError,
@@ -2806,19 +2807,19 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
     applyChannelOverride(null, curVal, [s, e]);
   };
 
-  const loadDraftForKey = (key: string): void => {
+  const loadDraftForKey = (key: string, keepVal = false): void => {
     const d = opts.drafts.get(key);
     syncingTarget = true;
     try {
       activePrefill = '';
-      preSlashText = null;
+      preSlashText = keepVal ? d.text : null;
       attachments = [...d.attachments];
       channelOverride = d.channelOverride
         ?? (countUploadingForKey(key) > 0 || countBufferedFilesForKey(key) > 0 ? (pendingOverrideByKey.get(key) ?? null) : null);
       savedSel = [d.selectionStart, d.selectionEnd];
-      syncChannelTargetUi(target.peek(), opts.composer?.peek(), false, d.text, [d.selectionStart, d.selectionEnd]);
+      syncChannelTargetUi(target.peek(), opts.composer?.peek(), false, keepVal ? undefined : d.text, keepVal ? undefined : [d.selectionStart, d.selectionEnd]);
       const inp = box.inputElement;
-      if (inp) {
+      if (inp && !keepVal) {
         pendingDraftSel = doc.activeElement === inp ? null : [d.selectionStart, d.selectionEnd];
       }
       const failedCompose = failedComposeByKey.get(key);
@@ -2829,7 +2830,7 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
         inp?.setSelectionRange(failedCompose.length, failedCompose.length);
         wrap.dataset['commandMode'] = 'true';
       } else {
-        wrap.dataset['commandMode'] = 'false';
+        wrap.dataset['commandMode'] = keepVal ? 'true' : 'false';
       }
       setHint('');
       renderAttachments();
@@ -3196,8 +3197,8 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
     if (wasPending && !pend) queueMicrotask(() => settleDeferredComposerRef?.());
   };
 
-  // Initial synchronous 0-RTT draft restore + contextual prefill.
-  loadDraftForKey(activeKey);
+  // Initial synchronous 0-RTT draft restore + contextual prefill (preserve an already-open ? page-search session on adopt).
+  loadDraftForKey(activeKey, Boolean(adopted && box.hasAttribute('data-page-search')));
   applyTargetUi(target.peek(), desiredPrefill(), opts.composer?.peek(), true);
 
   const stopTarget = effect(() => {
@@ -3386,10 +3387,12 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
         },
       );
       if (ok && !opts.signal.aborted && activeKey === curKey && box.value === rawInput) {
+        const wasFocused = box.inputElement !== null && doc.activeElement === box.inputElement;
         preSlashText = null;
         withSync(() => { box.value = restore; });
         wrap.dataset['commandMode'] = 'false';
         setHint('');
+        if (box.mode === 'dock') settleComposerFocusAfterSend(box.inputElement, sendBtn, wasFocused);
       }
       return ok;
     } finally {
@@ -4025,8 +4028,9 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
       baseTarget,
     );
 
-    // Keep focus and caret in the docked input when already focused (never steal when unfocused).
-    if (wasFocused && box.mode === 'dock') retainComposerFocus(box.inputElement, sendBtn);
+    // Settle focus in the docked input (blur on mobile phones to dismiss the soft keyboard; keep focus/caret on desktop).
+    if (box.mode === 'dock') settleComposerFocusAfterSend(box.inputElement, sendBtn, wasFocused);
+    savedSel = [0, 0];
     if (overrideKey !== null || desiredPrefill()) {
       // Re-apply after <imp-omnibox>'s synchronous post-submit clear without stealing focus or clobbering input.
       queueMicrotask(() => {
@@ -4069,7 +4073,8 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
           syncingTarget = false;
         }
         syncSendForAttachments();
-        if (wasFocused && box.mode === 'dock') retainComposerFocus(box.inputElement, sendBtn);
+        if (box.mode === 'dock') settleComposerFocusAfterSend(box.inputElement, sendBtn, wasFocused);
+        savedSel = [0, 0];
       }
       return;
     }
@@ -8060,8 +8065,10 @@ export interface WorkbenchPageSearchRequest {
 export interface WorkbenchPageSearchOptions {
   readonly omnibox: ImpOmnibox;
   readonly shell: HTMLElement;
-  /** Optional container receiving the `0px`-when-inactive `[data-part="active-filters"]` strip before `omnibox`. */
+  /** Optional container receiving the `0px`-when-inactive `[data-part="active-filters"]` strip. */
   readonly filterBarHost?: HTMLElement | null;
+  /** Optional sibling inside `filterBarHost` to insert `[data-part="active-filters"]` before (defaults to `omnibox`). */
+  readonly filterBarBefore?: Element | null;
   readonly getViewRoot: () => HTMLElement | null;
   readonly getViewMeta: () => WorkbenchPageSearchMeta;
   /** Optional visible scopes for the active route (enables split-view scope chips and multi-scope active-filter pills). */
@@ -8309,6 +8316,47 @@ export function createWorkbenchPageSearch(opts: WorkbenchPageSearchOptions): Wor
     const meta = opts.getViewMeta();
     return [{ id: meta.view, label: meta.label, root: opts.getViewRoot(), meta }];
   };
+  const onStopClick = (el: HTMLElement, fn: (ev: MouseEvent) => void, sig: AbortSignal): void => {
+    el.addEventListener('click', (ev) => { ev.preventDefault(); ev.stopPropagation(); fn(ev); }, { signal: sig });
+  };
+  const syncKids = (parent: HTMLElement, next: readonly HTMLElement[]): void => {
+    if (next.length !== parent.children.length || next.some((e, i) => parent.children[i] !== e)) {
+      parent.replaceChildren(...next);
+    }
+  };
+  const mkChipGroup = (parent: HTMLElement, before: Element, part: string): HTMLDivElement => {
+    const g = mkOmniEl(doc, 'div', 'imp-wb-page-search-shortcuts', part);
+    g.setAttribute('role', 'group');
+    parent.insertBefore(g, before);
+    return g;
+  };
+  const syncScopeChips = (
+    map: Map<string, HTMLButtonElement>,
+    scopes: readonly WorkbenchPageSearchScope[],
+    activeId: string,
+    part: string,
+    onPick: (id: string) => void,
+    sig: AbortSignal,
+    out: HTMLButtonElement[],
+  ): void => {
+    const keep = new Set<string>();
+    for (const sc of scopes) {
+      keep.add(sc.id);
+      let btn = map.get(sc.id);
+      if (!btn) {
+        btn = mkOmniEl(doc, 'button', 'imp-wb-page-search-chip imp-wb-page-search-scope', part);
+        btn.dataset['scopeId'] = sc.id;
+        onStopClick(btn, () => onPick(sc.id), sig);
+        map.set(sc.id, btn);
+      }
+      if (btn.textContent !== sc.label) btn.textContent = sc.label;
+      const on = sc.id === activeId;
+      btn.setAttribute('aria-pressed', String(on));
+      btn.toggleAttribute('data-active', on);
+      out.push(btn);
+    }
+    for (const [id, btn] of map) if (!keep.has(id)) { btn.remove(); map.delete(id); }
+  };
 
   const ensureProviderAttached = (): void => {
     if (!box.providers.some((p) => p.id === PAGE_SEARCH_PROVIDER_ID)) {
@@ -8470,46 +8518,15 @@ export function createWorkbenchPageSearch(opts: WorkbenchPageSearchOptions): Wor
         if (shortcutsEl) shortcutsEl.hidden = true;
         return;
       }
-      if (!shortcutsEl) {
-        shortcutsEl = doc.createElement('div');
-        shortcutsEl.className = 'imp-wb-page-search-shortcuts';
-        shortcutsEl.dataset['part'] = 'page-filters';
-        shortcutsEl.setAttribute('role', 'group');
-        popup.insertBefore(shortcutsEl, list);
-      }
+      if (!shortcutsEl) shortcutsEl = mkChipGroup(popup, list, 'page-filters');
       const groupLabel = `${meta.label} filters`;
       if (shortcutsEl.getAttribute('aria-label') !== groupLabel) shortcutsEl.setAttribute('aria-label', groupLabel);
       shortcutsEl.hidden = false;
       const ordered: HTMLButtonElement[] = [];
-      const keepScopes = new Set<string>();
-      if (showScopes) {
-        for (const sc of scopes) {
-          keepScopes.add(sc.id);
-          let btn = scopeChipMap.get(sc.id);
-          if (!btn) {
-            btn = doc.createElement('button');
-            btn.type = 'button';
-            btn.className = 'imp-wb-page-search-chip imp-wb-page-search-scope';
-            btn.dataset['part'] = 'page-search-scope';
-            btn.dataset['scopeId'] = sc.id;
-            btn.addEventListener('click', (ev) => {
-              ev.preventDefault();
-              ev.stopPropagation();
-              const target = readVisibleScopes().find((s) => s.id === sc.id);
-              if (target) switchScope(target);
-            }, { signal: sessionAc.signal });
-            scopeChipMap.set(sc.id, btn);
-          }
-          if (btn.textContent !== sc.label) btn.textContent = sc.label;
-          const on = sc.id === scopeId;
-          btn.setAttribute('aria-pressed', String(on));
-          btn.toggleAttribute('data-active', on);
-          ordered.push(btn);
-        }
-      }
-      for (const [id, btn] of scopeChipMap) {
-        if (!keepScopes.has(id)) { btn.remove(); scopeChipMap.delete(id); }
-      }
+      syncScopeChips(scopeChipMap, showScopes ? scopes : [], scopeId, 'page-search-scope', (id) => {
+        const target = readVisibleScopes().find((s) => s.id === id);
+        if (target) switchScope(target);
+      }, sessionAc.signal, ordered);
       if (activeQuery && (curSource?.applyFilter || filterBox)) {
         if (!queryChip) {
           const btn = mkOmniEl(doc, 'button', 'imp-wb-page-search-chip imp-wb-page-search-query', 'page-filter-query');
@@ -8517,16 +8534,14 @@ export function createWorkbenchPageSearch(opts: WorkbenchPageSearchOptions): Wor
           btn.setAttribute('data-active', '');
           const lbl = mkOmniEl(doc, 'span', 'imp-wb-page-search-query-label');
           btn.append(lbl, createIconEl(doc, 'x', 'sm'));
-          btn.addEventListener('click', (ev) => {
-            ev.preventDefault();
-            ev.stopPropagation();
+          onStopClick(btn, () => {
             if (btn.disabled) return;
             if (curSource?.applyFilter) curSource.applyFilter('');
             else filterBox?.setQuery('');
             bumpFilterRev();
             scheduleRefresh();
             box.inputElement?.focus({ preventScroll: true });
-          }, { signal: sessionAc.signal });
+          }, sessionAc.signal);
           queryChip = { btn, label: lbl };
         }
         if (queryChip.label.textContent !== activeQuery) queryChip.label.textContent = activeQuery;
@@ -8548,9 +8563,7 @@ export function createWorkbenchPageSearch(opts: WorkbenchPageSearchOptions): Wor
           const lbl = doc.createElement('span');
           const cnt = mkOmniEl(doc, 'span', 'imp-wb-page-search-chip-count');
           btn.append(lbl, cnt);
-          btn.addEventListener('click', (ev) => {
-            ev.preventDefault();
-            ev.stopPropagation();
+          onStopClick(btn, (ev) => {
             if (btn.disabled || !filterBox) return;
             const restore = ev.detail === 0;
             batch(() => {
@@ -8558,7 +8571,7 @@ export function createWorkbenchPageSearch(opts: WorkbenchPageSearchOptions): Wor
               bumpFilterRev();
               close(restore);
             });
-          }, { signal: sessionAc.signal });
+          }, sessionAc.signal);
           entry = { btn, label: lbl, count: cnt };
           chipMap.set(s.id, entry);
         }
@@ -8577,26 +8590,17 @@ export function createWorkbenchPageSearch(opts: WorkbenchPageSearchOptions): Wor
       }
       if (isActive && (filterBox || curSource?.clearFilter || curSource?.applyFilter)) {
         if (!clearChip) {
-          clearChip = doc.createElement('button');
-          clearChip.type = 'button';
-          clearChip.className = 'imp-wb-page-search-chip imp-wb-page-search-clear';
+          clearChip = mkOmniEl(doc, 'button', 'imp-wb-page-search-chip imp-wb-page-search-clear');
           clearChip.dataset['action'] = 'clear-page-filters';
           clearChip.textContent = 'Clear';
-          clearChip.addEventListener('click', (ev) => {
-            ev.preventDefault();
-            ev.stopPropagation();
-            if (clearChip?.disabled) return;
-            clearPageFilters(ev.detail === 0);
-          }, { signal: sessionAc.signal });
+          onStopClick(clearChip, (ev) => { if (!clearChip?.disabled) clearPageFilters(ev.detail === 0); }, sessionAc.signal);
         }
         clearChip.disabled = Boolean(filterBox?.disabled);
         ordered.push(clearChip);
       } else if (clearChip?.parentNode) {
         clearChip.remove();
       }
-      const changed = ordered.length !== shortcutsEl.children.length
-        || ordered.some((b, i) => shortcutsEl!.children[i] !== b);
-      if (changed) shortcutsEl.replaceChildren(...ordered);
+      syncKids(shortcutsEl, ordered);
     };
 
     // One-tap / Mod+Enter footer action to persist the current `#` tag/text query onto the active page.
@@ -8629,24 +8633,13 @@ export function createWorkbenchPageSearch(opts: WorkbenchPageSearchOptions): Wor
         return;
       }
       if (!applyBtn || !applyLabel || !applyCount) {
-        applyBtn = doc.createElement('button');
-        applyBtn.type = 'button';
-        applyBtn.className = 'imp-wb-page-search-apply';
-        applyBtn.dataset['part'] = 'apply-filter';
+        applyBtn = mkOmniEl(doc, 'button', 'imp-wb-page-search-apply', 'apply-filter');
         applyBtn.dataset['action'] = 'apply-page-filter';
-        const ic = createIconEl(doc, 'filter', 'sm');
-        applyLabel = doc.createElement('span');
-        applyLabel.className = 'imp-wb-page-search-apply-label';
-        applyCount = doc.createElement('span');
-        applyCount.className = 'imp-wb-page-search-apply-count';
-        const kbd = Object.assign(doc.createElement('imp-kbd'), { chord: 'Mod+Enter' });
-        kbd.className = 'imp-wb-page-search-apply-kbd';
-        applyBtn.append(ic, applyLabel, applyCount, kbd);
-        applyBtn.addEventListener('click', (ev) => {
-          ev.preventDefault();
-          ev.stopPropagation();
-          applyCurrentFilter(ev.detail === 0);
-        }, { signal: sessionAc.signal });
+        applyLabel = mkOmniEl(doc, 'span', 'imp-wb-page-search-apply-label');
+        applyCount = mkOmniEl(doc, 'span', 'imp-wb-page-search-apply-count');
+        const kbd = Object.assign(doc.createElement('imp-kbd'), { chord: 'Mod+Enter', className: 'imp-wb-page-search-apply-kbd' });
+        applyBtn.append(createIconEl(doc, 'filter', 'sm'), applyLabel, applyCount, kbd);
+        onStopClick(applyBtn, (ev) => applyCurrentFilter(ev.detail === 0), sessionAc.signal);
         popup.appendChild(applyBtn);
       }
       const parsed = parsePageSearchQuery(norm, -1);
@@ -8813,9 +8806,11 @@ export function createWorkbenchPageSearch(opts: WorkbenchPageSearchOptions): Wor
       if (!t || box.contains(t)) return;
       const tEl = isElementNode(t) ? t : t.parentElement;
       if (tEl?.closest('[data-imp-preserve-overlays]')) return;
-      if (trigger && trigger.contains(t)) {
+      const pillEdit = filterBar?.getEdit(scopeId);
+      const hitTrig = trigger?.contains(t) ? trigger : (pillEdit?.contains(t) ? pillEdit : null);
+      if (hitTrig) {
         clearSuppress();
-        suppressedTrigger = trigger;
+        suppressedTrigger = hitTrig;
         suppressTimer = setTimeout(clearSuppress, 400);
         doc.addEventListener('pointercancel', clearSuppress, { once: true, signal: opts.signal });
         close(true);
@@ -8878,47 +8873,18 @@ export function createWorkbenchPageSearch(opts: WorkbenchPageSearchOptions): Wor
     const list = box.querySelector<HTMLElement>('[data-part="list"]');
     if (!popup || !list) return;
     if (!tagScopesEl) {
-      tagScopesEl = doc.createElement('div');
-      tagScopesEl.className = 'imp-wb-page-search-shortcuts';
-      tagScopesEl.dataset['part'] = 'tag-scopes';
-      tagScopesEl.setAttribute('role', 'group');
+      tagScopesEl = mkChipGroup(popup, list, 'tag-scopes');
       tagScopesEl.setAttribute('aria-label', 'Tag scope');
-      popup.insertBefore(tagScopesEl, list);
     }
     tagScopesEl.hidden = false;
-    const keep = new Set<string>();
     const ordered: HTMLButtonElement[] = [];
-    for (const sc of scopes) {
-      keep.add(sc.id);
-      let btn = tagScopeChips.get(sc.id);
-      if (!btn) {
-        btn = doc.createElement('button');
-        btn.type = 'button';
-        btn.className = 'imp-wb-page-search-chip imp-wb-page-search-scope';
-        btn.dataset['part'] = 'tag-scope';
-        btn.dataset['scopeId'] = sc.id;
-        btn.addEventListener('click', (ev) => {
-          ev.preventDefault();
-          ev.stopPropagation();
-          if (tagScopeOverride === sc.id) return;
-          tagScopeOverride = sc.id;
-          reevalProviders();
-          box.inputElement?.focus({ preventScroll: true });
-        }, { signal: opts.signal });
-        tagScopeChips.set(sc.id, btn);
-      }
-      if (btn.textContent !== sc.label) btn.textContent = sc.label;
-      const on = sc.id === activeId;
-      btn.setAttribute('aria-pressed', String(on));
-      btn.toggleAttribute('data-active', on);
-      ordered.push(btn);
-    }
-    for (const [id, btn] of tagScopeChips) {
-      if (!keep.has(id)) { btn.remove(); tagScopeChips.delete(id); }
-    }
-    const changed = ordered.length !== tagScopesEl.children.length
-      || ordered.some((el, i) => tagScopesEl!.children[i] !== el);
-    if (changed) tagScopesEl.replaceChildren(...ordered);
+    syncScopeChips(tagScopeChips, scopes, activeId, 'tag-scope', (id) => {
+      if (tagScopeOverride === id) return;
+      tagScopeOverride = id;
+      reevalProviders();
+      box.inputElement?.focus({ preventScroll: true });
+    }, opts.signal, ordered);
+    syncKids(tagScopesEl, ordered);
   };
 
   const tagProvider: OmniboxProvider = {
@@ -8974,18 +8940,42 @@ export function createWorkbenchPageSearch(opts: WorkbenchPageSearchOptions): Wor
     },
   };
 
-  // 0px-when-inactive active-filter pill strip mounted right above the docked omnibox.
+  // 0px-when-inactive active-filter pill strip mounted in filterBarHost (inline in #pane-topbar in shell).
   const filterHost = opts.filterBarHost ?? null;
-  let activeStrip: HTMLDivElement | null = null;
   let activeStripVisible = false;
   let scopeWatchObs: MutationObserver | null = null;
   let watchedKey = '';
-  const pillMap = new Map<string, {
-    readonly wrap: HTMLSpanElement;
-    readonly edit: HTMLButtonElement;
-    readonly label: HTMLSpanElement;
-    readonly clear: HTMLButtonElement;
-  }>();
+  const filterBar = filterHost
+    ? createActiveFilterBar(filterHost, opts.filterBarBefore ?? box, (id, edit) => {
+        const cur = readVisibleScopes().find((s) => s.id === id);
+        if (!cur) return;
+        toggle({
+          trigger: edit,
+          actionId: cur.actionId ?? `filter:${cur.id}`,
+          scopeId: cur.id,
+          scopeRoot: cur.root,
+          ...(cur.filterBox !== undefined ? { filterBox: cur.filterBox } : {}),
+          meta: cur.meta,
+          syncTriggerAria: true,
+        });
+      }, (id, ev) => {
+        const cur = readVisibleScopes().find((s) => s.id === id);
+        if (!cur) return;
+        const curSrc = findPageSearch(cur.root);
+        const curFb = cur.filterBox !== undefined ? cur.filterBox : findScopeFilterBox(cur.root);
+        const fromKb = ev.detail === 0;
+        const prev = doc.activeElement;
+        batch(() => {
+          clearScopeFilter(curSrc, curFb);
+          bumpFilterRev();
+          if (activeSession?.getScopeId() === cur.id) close(fromKb);
+        });
+        if (fromKb && !activeSession) {
+          if (!shouldSuppressAutoFocus(win)) box.inputElement?.focus({ preventScroll: true });
+          else recoverFilterFocus(doc, prev, cur.root);
+        }
+      }, opts.signal)
+    : null;
 
   const updateScopeWatchers = (entries: ReadonlyArray<{ readonly root: HTMLElement | null; readonly hasSrc: boolean }>): void => {
     if (typeof MutationObserver !== 'function' || !filterHost) return;
@@ -9027,126 +9017,44 @@ export function createWorkbenchPageSearch(opts: WorkbenchPageSearchOptions): Wor
   };
 
   const renderActiveFilters = (): void => {
-    if (!filterHost || opts.signal.aborted) return;
+    if (!filterBar || opts.signal.aborted) return;
     const scopes = readVisibleScopes();
     const multi = scopes.length > 1;
     const watched: Array<{ readonly root: HTMLElement | null; readonly hasSrc: boolean }> = [];
-    const ordered: HTMLSpanElement[] = [];
-    const keep = new Set<string>();
+    const items: ActiveFilterItem[] = [];
     for (const sc of scopes) {
       const src = findPageSearch(sc.root);
       const fb = sc.filterBox !== undefined ? sc.filterBox : findScopeFilterBox(sc.root);
       watched.push({ root: sc.root, hasSrc: Boolean(src) });
       const srcFlag = Boolean(src?.filterActive?.value);
       const fbActive = Boolean(fb?.active);
-      const fbVal = typeof fb?.value === 'string' ? fb.value.trim() : '';
+      const activeQuery = readScopeQuery(src, fb);
       const shortcuts: readonly FilterBoxShortcut[] = fb && Array.isArray(fb.shortcuts) ? fb.shortcuts : [];
-      const fromSrc = src?.getFilter?.();
-      const activeQuery = typeof fromSrc === 'string' ? fromSrc.trim() : fbVal;
-      const isActive = srcFlag || fbActive || activeQuery.length > 0;
-      const canClear = Boolean(fb || src?.clearFilter || src?.applyFilter);
-      if (!isActive || !canClear) continue;
-
-      const parts: string[] = [];
-      if (activeQuery) parts.push(activeQuery);
+      if (!(srcFlag || fbActive || activeQuery) || !(fb || src?.clearFilter || src?.applyFilter)) continue;
+      const parts: string[] = activeQuery ? [activeQuery] : [];
+      const activeIds: string[] = [];
       for (const s of shortcuts) {
-        if (s.active && s.label) parts.push(s.label);
+        if (!s.active) continue;
+        activeIds.push(s.id);
+        if (s.label) parts.push(s.label);
       }
-      if (parts.length === 0) {
-        const fbLabel = sc.fallbackFilterLabel?.().trim();
-        parts.push(fbLabel || 'Filtered');
-      }
+      const fbLabel = parts.length ? '' : (sc.fallbackFilterLabel?.().trim() || '');
+      if (!parts.length) parts.push(...(fbLabel ? fbLabel.split(' \u00b7 ') : ['Filtered']));
       const summary = parts.join(' \u00b7 ');
-      const display = multi ? `${sc.label}: ${summary}` : summary;
-      keep.add(sc.id);
-
-      let pill = pillMap.get(sc.id);
-      if (!pill) {
-        defineIcon();
-        const wrap = mkOmniEl(doc, 'span', 'imp-wb-active-filter', 'active-filter');
-        wrap.dataset['scopeId'] = sc.id;
-        const edit = mkOmniEl(doc, 'button', 'imp-wb-active-filter-edit');
-        edit.dataset['action'] = 'edit-active-filter';
-        edit.dataset['scopeId'] = sc.id;
-        edit.setAttribute('aria-haspopup', 'listbox');
-        edit.setAttribute('aria-expanded', 'false');
-        const label = mkOmniEl(doc, 'span', 'imp-wb-active-filter-label');
-        edit.append(createIconEl(doc, 'filter', 'sm'), label);
-        edit.addEventListener('click', (ev) => {
-          ev.preventDefault();
-          ev.stopPropagation();
-          const cur = readVisibleScopes().find((s) => s.id === sc.id);
-          if (!cur) return;
-          toggle({
-            trigger: edit,
-            actionId: cur.actionId ?? `filter:${cur.id}`,
-            scopeId: cur.id,
-            scopeRoot: cur.root,
-            ...(cur.filterBox !== undefined ? { filterBox: cur.filterBox } : {}),
-            meta: cur.meta,
-            syncTriggerAria: true,
-          });
-        }, { signal: opts.signal });
-        const clear = mkOmniEl(doc, 'button', 'imp-wb-active-filter-clear');
-        clear.dataset['action'] = 'clear-active-filter';
-        clear.dataset['scopeId'] = sc.id;
-        clear.appendChild(createIconEl(doc, 'x', 'sm'));
-        clear.addEventListener('click', (ev) => {
-          ev.preventDefault();
-          ev.stopPropagation();
-          const cur = readVisibleScopes().find((s) => s.id === sc.id);
-          if (!cur) return;
-          const curSrc = findPageSearch(cur.root);
-          const curFb = cur.filterBox !== undefined ? cur.filterBox : findScopeFilterBox(cur.root);
-          const fromKb = ev.detail === 0;
-          batch(() => {
-            clearScopeFilter(curSrc, curFb);
-            bumpFilterRev();
-            if (activeSession && activeSession.getScopeId() === cur.id) close(fromKb);
-          });
-          if (fromKb && !activeSession && !shouldSuppressAutoFocus(win)) {
-            box.inputElement?.focus({ preventScroll: true });
-          }
-        }, { signal: opts.signal });
-        wrap.append(edit, clear);
-        pill = { wrap, edit, label, clear };
-        pillMap.set(sc.id, pill);
-      }
-      if (pill.label.textContent !== display) pill.label.textContent = display;
-      const editAria = `Edit ${sc.label} filter: ${summary}`;
-      if (pill.edit.getAttribute('aria-label') !== editAria) pill.edit.setAttribute('aria-label', editAria);
-      if (pill.edit.title !== editAria) pill.edit.title = editAria;
-      const clearAria = `Clear ${sc.label} filter`;
-      if (pill.clear.getAttribute('aria-label') !== clearAria) pill.clear.setAttribute('aria-label', clearAria);
-      if (pill.clear.title !== clearAria) pill.clear.title = clearAria;
-      const expanded = Boolean(activeSession && activeSession.getScopeId() === sc.id);
-      pill.edit.setAttribute('aria-expanded', String(expanded));
-      if (expanded && box.id) pill.edit.setAttribute('aria-controls', box.id);
-      else pill.edit.removeAttribute('aria-controls');
-      ordered.push(pill.wrap);
+      const mergeIds = activeQuery ? undefined : (activeIds.length ? activeIds : (fbLabel ? fbLabel.split(',') : undefined));
+      items.push({
+        id: sc.id,
+        scopeLabel: sc.label,
+        display: multi ? `${sc.label}: ${summary}` : summary,
+        summary,
+        count: parts.length,
+        ...(mergeIds ? { mergeIds } : {}),
+        expanded: activeSession?.getScopeId() === sc.id,
+        ...(box.id ? { controls: box.id } : {}),
+      });
     }
     updateScopeWatchers(watched);
-    for (const [id, pill] of pillMap) {
-      if (!keep.has(id)) { pill.wrap.remove(); pillMap.delete(id); }
-    }
-    const wantVis = ordered.length > 0;
-    if (wantVis) {
-      if (!activeStrip) {
-        activeStrip = doc.createElement('div');
-        activeStrip.className = 'imp-wb-active-filters';
-        activeStrip.dataset['part'] = 'active-filters';
-        activeStrip.setAttribute('role', 'group');
-        activeStrip.setAttribute('aria-label', 'Active filters');
-        if (box.parentNode === filterHost) filterHost.insertBefore(activeStrip, box);
-        else filterHost.appendChild(activeStrip);
-      }
-      activeStrip.hidden = false;
-      const changed = ordered.length !== activeStrip.children.length
-        || ordered.some((el, i) => activeStrip!.children[i] !== el);
-      if (changed) activeStrip.replaceChildren(...ordered);
-    } else if (activeStrip) {
-      activeStrip.hidden = true;
-    }
+    const wantVis = filterBar.sync(items);
     if (wantVis !== activeStripVisible) {
       activeStripVisible = wantVis;
       untrack(measureShell);
@@ -9189,7 +9097,7 @@ export function createWorkbenchPageSearch(opts: WorkbenchPageSearchOptions): Wor
         void activeActionIdSig.value;
         void filterRev.value;
         renderActiveFilters();
-      })
+      }, { lane: 'P0' })
     : null;
 
   let lastRoute = opts.routeKey.peek();
@@ -9214,9 +9122,7 @@ export function createWorkbenchPageSearch(opts: WorkbenchPageSearchOptions): Wor
     tagScopesEl?.remove();
     tagScopesEl = null;
     tagScopeChips.clear();
-    activeStrip?.remove();
-    activeStrip = null;
-    pillMap.clear();
+    filterBar?.reset();
   }, { once: true });
 
   const { hasFilterController, hasActiveFilter, clearFilter } = createScopeFilterOps(

@@ -1,4 +1,4 @@
-// Real headless Chrome CDP end-to-end test for Offline M2.3-M2.5 (specs/offline.md §§3, 4.2, 5.2, 8).
+// Real headless Chrome CDP end-to-end test for Offline M2.3-M2.5 (specs/offline.md).
 // Exercises real IndexedDB, WebCrypto SHA-256, Web Locks, CacheStorage, compiled plugin dist/ bundles,
 // and a real Page.reload across Workbench, Swarm, and Tasks mutations + staged blobs.
 

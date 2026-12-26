@@ -670,7 +670,7 @@ pub fn parse_unified_diff_with_meta(
     }
 
     let stats = compute_snapshot_stats(&file_metas);
-    // Never auto-collapse generated files when `orphan_dist_only == true` (`specs/diff-mode.md` §§6.1, 10.1).
+    // Never auto-collapse generated files when `orphan_dist_only == true` (`specs/diff-mode.md`).
     if stats.orphan_dist_only {
         for fm in &mut file_metas {
             if fm.collapsed_reason.as_deref() == Some("generated") {

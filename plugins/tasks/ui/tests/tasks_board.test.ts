@@ -790,9 +790,9 @@ describe('plugins/tasks/ui M2.2 board & detail', () => {
     assert.equal(gp.done24hCount, 2);
     assert.equal(tasksMod.formatDoneRollupLabel(gp.done30mCount, gp.done24hCount, false), '1 landed (30m) \u00b7 2 (24h) \u2014 expand');
 
-    // Non-flywheel fallback pill when mergeTrain is null.
+    // Non-flywheel fallback group when mergeTrain is null (no duplicate "— expand" suffix).
     const gpNoTrain = tasksMod.projectGlobalView(tasks, { nowMs: now, mergeTrain: null });
-    assert.equal(gpNoTrain.approvedBatches[0]!.label, '2 approved \u00b7 awaiting close \u2014 expand');
+    assert.equal(gpNoTrain.approvedBatches[0]!.label, '2 approved \u00b7 awaiting close');
 
     // Explore workstreams: active-only by default, linear chain + cross-workstream & deleted stubs + facet dimming.
     const ep = tasksMod.projectExploreView(tasks, { nowMs: now, focus: 'root-live', filter: { scope: 'store', status: '', filter: '', q: '' } });
@@ -973,7 +973,7 @@ describe('plugins/tasks/ui M2.2 board & detail', () => {
 
   it('5b. task-172 regression: tasks.detail single bounded scroller, SSE preserveDom, scrollTop stability & task-switch reset', async () => {
     const css = readFileSync(resolve(TASKS_UI, 'tasks.css'), 'utf8');
-    const detailRule = /\.imp-tasks-detail\s*\{([^}]*)\}/.exec(css)?.[1] ?? '';
+    const detailRule = /^\s*\.imp-tasks-detail\s*\{([^}]*)\}/m.exec(css)?.[1] ?? '';
     assert.match(detailRule, /flex:\s*1\s+1\s+0%/);
     assert.match(detailRule, /overflow-y:\s*auto\b/);
     assert.match(detailRule, /overflow-x:\s*hidden\b/);
@@ -7532,5 +7532,309 @@ describe('plugins/tasks/ui M2.2 board & detail', () => {
     assert.equal((peelBadge as unknown as { tone: string }).tone, 'info', 'no danger peel badge on auto-rebasing task');
     det.dispose();
     detCtx.ac.abort();
+  });
+
+  it('renders a single disclosure for single-group Approved and collapsed Todo, and genuinely collapses multi-batch Approved', async () => {
+    const omniHelpers = await import('@imp/components/omnibox_helpers');
+    const viewsMod = await import('../tasks_views.ts');
+    assert.equal('formatTodoCollapsedLabel' in viewsMod, false, 'dead formatTodoCollapsedLabel removed');
+    const css = readFileSync(resolve(TASKS_UI, 'tasks.css'), 'utf8');
+    assert.equal(css.includes('.imp-tasks-todo-pill'), false, 'dead .imp-tasks-todo-pill CSS removed');
+    assert.match(css, /\.imp-tasks-chevron:dir\(rtl\)\s*\{\s*transform:\s*scaleX\(-1\);/);
+
+    const now = Date.now();
+    const tRev = mkTask({ id: 't-rev-1', title: 'Review item', status: 'in_review', priority: 1, updated_at: now - 10_000 });
+    const mkApp = (id: string, extra: Record<string, unknown> = {}) =>
+      mkTask({ id, title: `Approved ${id}`, status: 'approved', priority: 1, updated_at: now - 20_000, ...extra });
+    const mkTodo = (i: number, waiting: boolean) => mkTask({
+      id: `t-td-${i}`,
+      title: `Todo ${i}`,
+      status: 'todo',
+      priority: 2,
+      created_ms: now - (100 - i) * 1_000,
+      updated_at: now - (100 - i) * 1_000,
+      ...(waiting ? {
+        depends_on: ['t-rev-1'],
+        prerequisites: [{ id: 't-rev-1', exists: true, title: 'Review item', status: 'in_review', resolved: false }],
+      } : {}),
+    });
+    const todos = [mkTodo(1, false), mkTodo(2, false), mkTodo(3, true), mkTodo(4, true), mkTodo(5, true), mkTodo(6, true)];
+    const decAtt = {
+      attention_reason: 'decision',
+      attention: { reason: 'decision', ask: 'Confirm?', unblocks_count: 0, since_ms: now - 5_000, inline_actions: ['decide'] },
+    };
+
+    let listTasks = [tRev, mkApp('t-a1'), mkApp('t-a2'), mkApp('t-a3'), ...todos];
+    let mergeTrain: Record<string, unknown> | null = { in_train_count: 3, unbatched_count: 3, batches: [] };
+    const hostEl = currentFakeDoc.createElement('div');
+    currentFakeDoc.body.appendChild(hostEl);
+    const { ctx, ac, paramsSig } = makeCtx({ view: 'tasks', tab: 'global' });
+    const board = tasksMod.mountTasksBoard(hostEl as unknown as HTMLElement, ctx, {
+      client: {
+        fetch: async (input: RequestInfo | URL) => {
+          const url = String(input);
+          if (url.includes('/summary')) {
+            return new Response(JSON.stringify({
+              ok: true, store_id: 'default', preset: 'in_progress', count: 1, default_tab: 'global',
+              running_count: 1, done_30m_count: 0, done_24h_count: 0, merge_train: mergeTrain,
+            }), { status: 200, headers: { 'content-type': 'application/json' } });
+          }
+          return new Response(JSON.stringify({
+            ok: true, store_id: 'default', tasks: listTasks, total: listTasks.length,
+            next_cursor_ts: null, next_cursor_id: null, proposals: [], merge_train: mergeTrain, dag_epoch: 1,
+          }), { status: 200, headers: { 'content-type': 'application/json' } });
+        },
+      },
+    });
+    const sendKey = (key: string, code: string) =>
+      currentFakeDoc.dispatchEvent(new FakeEvent('keydown', { key, code, bubbles: true, cancelable: true }));
+    const appSec = () => hostEl.querySelector('[data-stage="approved"]')!;
+    const appHdr = () => appSec().querySelector('.imp-tasks-stage-toggle')!;
+    const todoSec = () => hostEl.querySelector('[data-stage="todo"]')!;
+    const todoHdr = () => todoSec().querySelector('.imp-tasks-stage-toggle')!;
+
+    try {
+      await new Promise((r) => setTimeout(r, 25));
+
+      // 1. Single fallback with active merge_train (empty batches) + collapsed Todo (> 5 with active work).
+      assert.equal(appSec().querySelectorAll('[aria-expanded]').length, 1, 'exactly one Approved disclosure');
+      assert.equal(appSec().querySelectorAll('.imp-tasks-batch-pill').length, 0, 'no duplicate fallback batch pill');
+      assert.equal(appSec().querySelectorAll('article').length, 0, 'Approved starts collapsed');
+      assert.equal(appHdr().getAttribute('aria-expanded'), 'false');
+      assert.equal(appHdr().querySelector('.imp-tasks-chevron')?.textContent, '▸');
+      assert.equal(appHdr().querySelector('.imp-tasks-section-label')?.textContent, 'Approved \u2192 Merge Train (3)');
+      assert.equal(appHdr().querySelector('.imp-tasks-stage-note')?.textContent, '· awaiting close');
+      assert.equal(appHdr().dataset['batchKey'], 'fallback');
+      assert.equal(appHdr().dataset['navKey'], 'batch:fallback');
+      assert.equal(appSec().textContent.includes('expand'), false);
+
+      assert.equal(todoSec().querySelectorAll('[aria-expanded]').length, 1, 'exactly one Todo disclosure');
+      assert.equal(todoSec().querySelectorAll('.imp-tasks-todo-pill').length, 0, 'no duplicate Todo pill');
+      assert.equal(todoSec().querySelectorAll('article').length, 0, 'Todo starts collapsed');
+      assert.equal(todoHdr().getAttribute('aria-expanded'), 'false');
+      assert.equal(todoHdr().querySelector('.imp-tasks-section-label')?.textContent, 'Todo (6)');
+      assert.equal(todoHdr().querySelector('.imp-tasks-stage-note')?.textContent, '· 2 ready, 4 waiting on deps');
+      assert.equal(todoHdr().dataset['navKey'], 'pill:todo');
+      assert.equal(todoSec().textContent.includes('expand'), false);
+
+      // Keyboard j/k + Enter keeps cursor & focus anchored on header, then j enters first row.
+      currentFakeDoc.activeElement = null;
+      sendKey('j', 'KeyJ');
+      assert.equal(currentFakeDoc.activeElement?.dataset['navKey'], 'task:t-rev-1');
+      sendKey('j', 'KeyJ');
+      assert.equal(currentFakeDoc.activeElement, appHdr());
+      sendKey('Enter', 'Enter');
+      assert.equal(appHdr().getAttribute('aria-expanded'), 'true');
+      assert.equal(appHdr().querySelector('.imp-tasks-chevron')?.textContent, '▾');
+      assert.equal(appSec().querySelectorAll('article').length, 3);
+      assert.equal(appSec().querySelectorAll('.imp-tasks-batch-pill').length, 0);
+      assert.equal(currentFakeDoc.activeElement, appHdr(), 'focus stays on Approved header');
+      sendKey('j', 'KeyJ');
+      assert.equal(currentFakeDoc.activeElement?.dataset['navKey'], 'task:t-a1', 'next j enters first approved row');
+      sendKey('k', 'KeyK');
+      sendKey('Enter', 'Enter');
+      assert.equal(appHdr().getAttribute('aria-expanded'), 'false');
+      assert.equal(appSec().querySelectorAll('article').length, 0);
+
+      sendKey('j', 'KeyJ');
+      assert.equal(currentFakeDoc.activeElement, todoHdr());
+      sendKey('Enter', 'Enter');
+      assert.equal(todoHdr().getAttribute('aria-expanded'), 'true');
+      assert.equal(todoHdr().querySelector('.imp-tasks-stage-note'), null, 'expanded Todo drops collapsed summary');
+      assert.equal(todoSec().querySelectorAll('article').length, 6);
+      assert.equal(currentFakeDoc.activeElement, todoHdr(), 'focus stays on Todo header');
+      sendKey('j', 'KeyJ');
+      assert.equal(currentFakeDoc.activeElement?.dataset['navKey'], 'task:t-td-1', 'next j enters first todo row');
+      sendKey('k', 'KeyK');
+      sendKey('Enter', 'Enter');
+      assert.equal(todoHdr().getAttribute('aria-expanded'), 'false');
+      assert.equal(todoSec().querySelectorAll('article').length, 0);
+
+      // 2. Partial and full Needs You promotion (plus disabled header clears nav/batch/cursor).
+      listTasks = [tRev, mkApp('t-a1', decAtt), mkApp('t-a2'), mkApp('t-a3'), ...todos, mkTask({ id: 't-td-ny', title: 'Todo NY', status: 'todo', ...decAtt })];
+      await board.refresh();
+      assert.equal(appHdr().querySelector('.imp-tasks-section-label')?.textContent, 'Approved \u2192 Merge Train (3)');
+      assert.equal(appHdr().querySelector('.imp-tasks-stage-note')?.textContent, '· 1 in Needs You · 2 awaiting close');
+      assert.equal(todoHdr().querySelector('.imp-tasks-stage-note')?.textContent, '· 1 in Needs You · 2 ready, 4 waiting on deps');
+
+      listTasks = [tRev, mkApp('t-a1', decAtt), mkTask({ id: 't-td-ny', title: 'Todo NY', status: 'todo', ...decAtt })];
+      await board.refresh();
+      assert.equal(appHdr().disabled, true);
+      assert.equal(appHdr().querySelector('.imp-tasks-chevron')?.textContent, '·');
+      assert.equal(appHdr().querySelector('.imp-tasks-stage-note')?.textContent, '· 1 in Needs You');
+      assert.equal(appHdr().dataset['navKey'], undefined);
+      assert.equal(appHdr().dataset['batchKey'], undefined);
+      assert.equal(todoHdr().disabled, true);
+      assert.equal(todoHdr().dataset['navKey'], undefined);
+      assert.equal(todoHdr().dataset['cursor'], undefined, 'stale data-cursor cleared when navKey removed');
+
+      // 3. Single active batch -> 1 disclosure, then 1 -> 2 multi-batch clears batchKey & cursor, 2 -> 1 restores focus.
+      listTasks = [tRev, mkApp('t-a1'), mkApp('t-a2'), mkApp('t-a3'), ...todos];
+      mergeTrain = {
+        in_train_count: 3,
+        unbatched_count: 1,
+        batches: [{ batch_id: '83', phase: 'verifying', task_ids: ['t-a1', 't-a2'], count: 2, started_at_ms: now }],
+      };
+      await board.refresh();
+      assert.equal(appSec().querySelectorAll('[aria-expanded]').length, 1);
+      assert.equal(appSec().querySelectorAll('.imp-tasks-batch-pill').length, 0);
+      assert.equal(appHdr().querySelector('.imp-tasks-stage-note')?.textContent, '· batch:83 \u00b7 2 verifying \u00b7 +1 queued');
+      assert.equal(appHdr().dataset['batchKey'], 'batch:83');
+      assert.equal(appHdr().dataset['navKey'], 'batch:batch:83');
+      // Move cursor onto single-batch Approved header (from pill:todo -> k).
+      sendKey('k', 'KeyK');
+      assert.equal(appHdr().dataset['cursor'], 'true');
+
+      // Transition 1 -> 2 batches + 1 unbatched (3 batch pills).
+      mergeTrain = {
+        in_train_count: 3,
+        unbatched_count: 1,
+        batches: [
+          { batch_id: '83', phase: 'verifying', task_ids: ['t-a1'], count: 1, started_at_ms: now },
+          { batch_id: '84', phase: 'promoting -> main', task_ids: ['t-a2'], count: 1, started_at_ms: now },
+        ],
+      };
+      await board.refresh();
+      assert.equal(appHdr().getAttribute('aria-expanded'), 'true', 'multi-batch header defaults open');
+      assert.equal(appHdr().querySelector('.imp-tasks-chevron')?.textContent, '▾');
+      assert.equal(appHdr().querySelector('.imp-tasks-stage-note'), null, 'open multi-batch omits summary note');
+      assert.equal(appHdr().dataset['batchKey'], undefined, 'stale batchKey cleared on 1 -> 2');
+      assert.equal(appHdr().dataset['navKey'], 'pill:approved');
+      assert.equal(appHdr().dataset['cursor'], undefined, 'stale cursor cleared from header on 1 -> 2');
+      const pills = appSec().querySelectorAll('.imp-tasks-batch-pill');
+      assert.equal(pills.length, 3);
+      assert.equal(pills[0]!.dataset['cursor'], 'true', 'cursor follows batch:83 pill');
+      assert.equal(pills[0]!.getAttribute('aria-expanded'), 'false');
+
+      // Expand batch:83, focus its pill, drop to 1 batch -> focus restores to single-batch header.
+      pills[0]!.focus();
+      pills[0]!.click();
+      assert.equal(appSec().querySelectorAll('article').length, 1);
+      mergeTrain = {
+        in_train_count: 2,
+        unbatched_count: 0,
+        batches: [{ batch_id: '83', phase: 'verifying', task_ids: ['t-a1', 't-a2'], count: 2, started_at_ms: now }],
+      };
+      listTasks = [tRev, mkApp('t-a1'), mkApp('t-a2'), ...todos];
+      await board.refresh();
+      assert.equal(currentFakeDoc.activeElement, appHdr(), '2 -> 1 restores focus to header via data-nav-key');
+      assert.equal(appHdr().getAttribute('aria-expanded'), 'true');
+      assert.equal(appSec().querySelectorAll('article').length, 2);
+
+      // Back to 2 batches + 1 unbatched; collapse stage header -> hides pills & stays collapsed on 2 -> 1.
+      listTasks = [tRev, mkApp('t-a1'), mkApp('t-a2'), mkApp('t-a3'), ...todos];
+      mergeTrain = {
+        in_train_count: 3,
+        unbatched_count: 1,
+        batches: [
+          { batch_id: '83', phase: 'verifying', task_ids: ['t-a1'], count: 1, started_at_ms: now },
+          { batch_id: '84', phase: 'promoting -> main', task_ids: ['t-a2'], count: 1, started_at_ms: now },
+        ],
+      };
+      await board.refresh();
+      appHdr().click();
+      assert.equal(appHdr().getAttribute('aria-expanded'), 'false');
+      assert.equal(appHdr().querySelector('.imp-tasks-chevron')?.textContent, '▸');
+      assert.equal(appHdr().querySelector('.imp-tasks-stage-note')?.textContent, '· 2 batches · +1 queued');
+      assert.equal(appSec().querySelectorAll('.imp-tasks-batch-pill').length, 0, 'collapsed multi-batch hides pills');
+      assert.equal(appSec().querySelectorAll('article').length, 0);
+
+      listTasks = [tRev, mkApp('t-a1'), ...todos];
+      mergeTrain = {
+        in_train_count: 1,
+        unbatched_count: 0,
+        batches: [{ batch_id: '83', phase: 'verifying', task_ids: ['t-a1'], count: 1, started_at_ms: now }],
+      };
+      await board.refresh();
+      assert.equal(appHdr().getAttribute('aria-expanded'), 'false', 'stays collapsed when dropping 2 -> 1');
+      assert.equal(appSec().querySelectorAll('article').length, 0);
+
+      // Clicking single-batch header reopens even after prior multi-batch collapse.
+      appHdr().click();
+      assert.equal(appHdr().getAttribute('aria-expanded'), 'true');
+      assert.equal(appSec().querySelectorAll('article').length, 1);
+
+      // 4. Auto-expand from collapsed multi-batch: filters, focus=batch, PageSearchSource, and empty-strip link.
+      listTasks = [tRev, mkApp('t-a1'), mkApp('t-a2'), ...todos];
+      mergeTrain = {
+        in_train_count: 2,
+        unbatched_count: 0,
+        batches: [
+          { batch_id: '83', phase: 'verifying', task_ids: ['t-a1'], count: 1, started_at_ms: now },
+          { batch_id: '84', phase: 'queued', task_ids: ['t-a2'], count: 1, started_at_ms: now },
+        ],
+      };
+      await board.refresh();
+      appHdr().click();
+      assert.equal(appHdr().querySelector('.imp-tasks-stage-note')?.textContent, '· 2 batches');
+      assert.equal(appSec().querySelectorAll('.imp-tasks-batch-pill').length, 0);
+
+      for (const patch of [
+        { status: 'approved' },
+        { filter: 'stage:merge_train' },
+        { focus: 'batch:84' },
+      ] as const) {
+        paramsSig.value = { view: 'tasks', tab: 'global', ...patch };
+        assert.equal(appHdr().getAttribute('aria-expanded'), 'true', `auto-expands for ${JSON.stringify(patch)}`);
+        assert.ok(appSec().querySelectorAll('article').length >= 1, `shows rows for ${JSON.stringify(patch)}`);
+      }
+      paramsSig.value = { view: 'tasks', tab: 'global', status: 'todo' };
+      assert.equal(todoHdr().getAttribute('aria-expanded'), 'true');
+      assert.equal(todoSec().querySelectorAll('article').length, 6);
+      paramsSig.value = { view: 'tasks', tab: 'global', filter: 'stage:queued' };
+      assert.equal(todoHdr().getAttribute('aria-expanded'), 'true');
+      paramsSig.value = { view: 'tasks', tab: 'global' };
+      assert.equal(appHdr().getAttribute('aria-expanded'), 'false', 'returns collapsed once explicit filter clears');
+
+      // PageSearchSource reveals already-expanded batch:83 task hidden inside collapsed multi-batch stage.
+      const shell = hostEl.querySelector('.imp-tasks-shell')!;
+      const src = omniHelpers.findPageSearch(shell as unknown as Element)!;
+      const hitA1 = src.getItems().find((it) => it.id === 'item:t-a1')!;
+      const elA1 = await hitA1.resolveTarget!() as unknown as FakeElement;
+      assert.equal(elA1.dataset['taskId'], 't-a1');
+      assert.equal(appHdr().getAttribute('aria-expanded'), 'true');
+
+      // Re-collapse and click empty-strip "2 in merge train" -> expands stage and all batches.
+      appHdr().click();
+      assert.equal(appSec().querySelectorAll('.imp-tasks-batch-pill').length, 0);
+      const stripLinks = hostEl.querySelector('[data-part="needs-you-empty"]')!.querySelectorAll('.imp-tasks-strip-link');
+      const trainLink = stripLinks.find((b) => b.textContent.includes('merge train'))!;
+      trainLink.click();
+      assert.equal(appHdr().getAttribute('aria-expanded'), 'true');
+      assert.equal(appSec().querySelectorAll('article').length, 2);
+    } finally {
+      board.dispose();
+      ac.abort();
+      hostEl.remove();
+    }
+
+    // 5. Flywheel disabled (merge_train: null): domain-neutral single Approved header.
+    const soloHost = currentFakeDoc.createElement('div');
+    currentFakeDoc.body.appendChild(soloHost);
+    const soloCtx = makeCtx({ view: 'tasks', tab: 'global' });
+    const soloBoard = tasksMod.mountTasksBoard(soloHost as unknown as HTMLElement, soloCtx.ctx, {
+      client: {
+        fetch: async () => new Response(JSON.stringify({
+          ok: true, store_id: 'default', tasks: [mkApp('t-s1'), mkApp('t-s2')], total: 2,
+          next_cursor_ts: null, next_cursor_id: null, proposals: [], merge_train: null, dag_epoch: 1,
+        }), { status: 200, headers: { 'content-type': 'application/json' } }),
+      },
+    });
+    try {
+      await new Promise((r) => setTimeout(r, 25));
+      const sec = soloHost.querySelector('[data-stage="approved"]')!;
+      const hdr = sec.querySelector('.imp-tasks-stage-toggle')!;
+      assert.equal(sec.querySelectorAll('[aria-expanded]').length, 1);
+      assert.equal(sec.querySelectorAll('.imp-tasks-batch-pill').length, 0);
+      assert.equal(hdr.querySelector('.imp-tasks-section-label')?.textContent, 'Approved (2)');
+      assert.equal(hdr.querySelector('.imp-tasks-stage-note')?.textContent, '· awaiting close');
+      hdr.click();
+      assert.equal(hdr.getAttribute('aria-expanded'), 'true');
+      assert.equal(sec.querySelectorAll('article').length, 2);
+    } finally {
+      soloBoard.dispose();
+      soloCtx.ac.abort();
+      soloHost.remove();
+    }
   });
 });

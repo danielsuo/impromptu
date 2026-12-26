@@ -672,7 +672,7 @@ fn validate_class_payload(
         );
     }
 
-    // Cross-store single-spec write prohibition (`specs/views.md` §4.2.4).
+    // Cross-store single-spec write prohibition (`specs/views.md`).
     if all_stores.len() > 1
         && (spec_meta.has_write_actions
             || capabilities
@@ -1650,7 +1650,7 @@ impl ViewsEngine {
         }
 
         // Cap stored revisions to latest `MAX_REVISIONS_PER_CLASS` plus `lkg_version`,
-        // `prev_version`, `staged_version`, and any instance-pinned versions (§5.1).
+        // `prev_version`, `staged_version`, and any instance-pinned versions (`specs/views.md`).
         let existing_revs = self.load_revisions(&class_id)?;
         if existing_revs.len() + 1 > MAX_REVISIONS_PER_CLASS {
             let mut protected_vers = pinned_versions;

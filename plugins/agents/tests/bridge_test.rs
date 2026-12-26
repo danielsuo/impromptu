@@ -17,7 +17,8 @@ use impromptu_agents::{
     send_hook_callback, send_raw_hook_callback, AgentCoordinator, AgentEventSink, AgentRuntime,
     AgentsConfigSet, CoordinatorBridgeConfig, CreateSessionRequest, CronTriggerStatus,
     ForkSessionRequest, HookDecision, HookDispatcher, HookEventKind, McpBridgeDescriptor,
-    McpToolRegistry, McpToolSpec, ResumeSessionRequest, SessionBridgeDescriptors,
+    McpToolRegistry, McpToolSpec, McpWaitingHandler, PlannedWaitOps, ResumeSessionRequest,
+    SessionBridgeDescriptors,
     EDGE_DERIVED_FROM, EDGE_RELATES_TO, FORBIDDEN_MCP_CAPABILITIES, FORBIDDEN_MCP_TOOLS,
     IMPROMPTU_MCP_MOUNT_NAME, JSONRPC_INVALID_PARAMS, JSONRPC_INVALID_REQUEST,
     JSONRPC_METHOD_NOT_FOUND, JSONRPC_PARSE_ERROR, JSONRPC_PERMISSION_DENIED,
@@ -2524,4 +2525,532 @@ fn read_loopback_mcp_bearer_token_enforces_strict_boundary() {
             "must reject token {bad_tok:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn lead_mcp_tools_reply_conversation_waiting_and_tasks_parity() {
+    let tmp = TempDir::new().unwrap();
+    let rt_root = tmp.path().join("rt");
+    let work = tmp.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+
+    let toml_cfg = r#"
+[agents.lead-profile]
+runtime = "alpha"
+mcp_capabilities = ["store", "swarm", "tasks"]
+
+[agents.lead-profile.tool_policy]
+two_way = "allow"
+"#;
+    let store = Arc::new(
+        in_memory_store()
+            .with_protected_writes(ProtectedWrites::from(host_protected_writes_rules())),
+    );
+    register_agent_schemas_on_store(&store).unwrap();
+    let rt = FakeCliRuntime::new("alpha", &["store", "swarm", "tasks"]);
+    #[derive(Default)]
+    struct RecordingWaitingHandler {
+        plans: Mutex<Vec<(String, String, Vec<String>)>>,
+        sets: Mutex<Vec<(String, Value)>>,
+    }
+    #[async_trait]
+    impl McpWaitingHandler for RecordingWaitingHandler {
+        async fn plan_initial_waits(
+            &self,
+            caller: &Caller,
+            node_id: &str,
+            targets: &[String],
+        ) -> Result<PlannedWaitOps, String> {
+            self.plans.lock().unwrap().push((
+                caller.principal.clone(),
+                node_id.to_string(),
+                targets.to_vec(),
+            ));
+            let mut tags = Vec::new();
+            let mut ops = Vec::new();
+            for t in targets {
+                if t.trim().is_empty() || !t.contains(':') {
+                    return Err(format!("invalid wait target '{t}'"));
+                }
+                tags.push(format!("stub_wait:{t}"));
+                ops.push(impromptu_store::CommitOp::EmitEvent {
+                    kind: "wait.opened".into(),
+                    target: node_id.into(),
+                    actor: caller.principal.clone(),
+                    payload: json!({ "wait_target": t }),
+                });
+            }
+            Ok(PlannedWaitOps { tags, ops })
+        }
+        async fn set_waiting_on(
+            &self,
+            _store: &Arc<Store>,
+            caller: &Caller,
+            request: Value,
+        ) -> Result<Value, String> {
+            self.sets
+                .lock()
+                .unwrap()
+                .push((caller.principal.clone(), request.clone()));
+            if request
+                .get("add")
+                .and_then(Value::as_array)
+                .is_some_and(|a| a.iter().any(|v| v.as_str().is_some_and(|s| s.trim().is_empty())))
+            {
+                return Err("invalid blank wait target".into());
+            }
+            Ok(json!({ "ok": true, "changed": true, "echo": request }))
+        }
+    }
+    let waiting = Arc::new(RecordingWaitingHandler::default());
+    let waiting_cfg: Arc<dyn McpWaitingHandler> = waiting.clone();
+    let coord = make_coordinator(store.clone(), rt.clone(), toml_cfg, &rt_root, move |b| {
+        b.waiting_handler = Some(waiting_cfg.clone());
+    });
+    let client = http_client();
+
+    // Seed a human root message on `main` (without a `thread:<id>` tag, matching Chat/Store)
+    // and a nested human reply linked solely via `replies_to`.
+    let human = Caller::human("owner").unwrap();
+    store
+        .commit_as(
+            &human,
+            &[],
+            &[
+                impromptu_store::CommitOp::PutNode {
+                    id: Some("msg-human-root".into()),
+                    tags: vec!["message".into(), "channel:main".into()],
+                    owner: human.principal.clone(),
+                    body: json!({
+                        "body": "Please ship feature X",
+                        "channel": "main",
+                        "created_at": 1_000,
+                    }),
+                },
+                impromptu_store::CommitOp::PutNode {
+                    id: Some("msg-human-nested".into()),
+                    tags: vec!["message".into(), "channel:main".into()],
+                    owner: human.principal.clone(),
+                    body: json!({
+                        "body": "And keep it minimal",
+                        "channel": "main",
+                        "created_at": 2_000,
+                    }),
+                },
+                impromptu_store::CommitOp::PutEdge {
+                    actor: human.principal.clone(),
+                    src: "msg-human-nested".into(),
+                    dst: impromptu_store::Handle::Node("msg-human-root".into()),
+                    kind: Some("replies_to".into()),
+                },
+            ],
+        )
+        .unwrap();
+
+    let sess = coord
+        .create_session(CreateSessionRequest::new(
+            "lead-profile",
+            work.to_str().unwrap(),
+        ))
+        .await
+        .unwrap();
+    let mcp = rt.last_open().bridges.mcp.unwrap();
+
+    // 1. `store_reply` with `body` (no `text`), omitted `channel` -> inherits `main` (never
+    //    `channel:general`), accepts `to` and `waiting_on`, emits `message` + `wait.opened`.
+    let reply = mcp_call_ok(
+        &client,
+        &mcp,
+        "store_reply",
+        json!({
+            "body": "Should we roll out to canary first?",
+            "thread_id": "msg-human-root",
+            "to": ["human:owner"],
+            "waiting_on": ["human:owner"],
+        }),
+    )
+    .await;
+    let reply_id = reply["message_id"].as_str().unwrap().to_string();
+    let reply_node = store.node_get(&reply_id).unwrap().unwrap();
+    assert!(reply_node.has_tag("channel:main"), "{:?}", reply_node.tags);
+    assert!(!reply_node.has_tag("channel:general"), "{:?}", reply_node.tags);
+    assert!(reply_node.has_tag("stub_wait:human:owner"), "{:?}", reply_node.tags);
+    assert_eq!(reply_node.body["channel"], "main");
+    assert_eq!(reply_node.body["body"], "Should we roll out to canary first?");
+    assert_eq!(reply_node.body["to"], json!(["human:owner"]));
+    assert_eq!(
+        *waiting.plans.lock().unwrap(),
+        vec![(
+            "agent:lead-profile".to_string(),
+            reply_id.clone(),
+            vec!["human:owner".to_string()],
+        )]
+    );
+    let evs = store.events_since(0, Some(200)).unwrap();
+    assert!(evs.iter().any(|e| e.kind == "message" && e.payload["message_id"] == reply_id));
+    assert!(evs.iter().any(|e| {
+        e.kind == "wait.opened"
+            && e.target == reply_id
+            && e.payload["wait_target"] == "human:owner"
+    }));
+
+    // Invalid or whitespace-only `waiting_on` fails closed before committing any orphan message.
+    let msg_count_before = store
+        .node_query(impromptu_store::NodeQuery {
+            tags: vec!["message".into()],
+            ..Default::default()
+        })
+        .unwrap()
+        .len();
+    for bad_target in ["bad", "  "] {
+        let bad = mcp_call_raw(
+            &client,
+            &mcp,
+            "store_reply",
+            json!({ "body": "Must not commit", "waiting_on": [bad_target] }),
+        )
+        .await;
+        assert!(bad.get("error").is_some() || bad["result"]["isError"] == true, "{bad}");
+    }
+    assert_eq!(
+        store
+            .node_query(impromptu_store::NodeQuery {
+                tags: vec!["message".into()],
+                ..Default::default()
+            })
+            .unwrap()
+            .len(),
+        msg_count_before
+    );
+
+    // Root `store_reply` omitting `channel` defaults to `main` (not `general`) and skips the
+    // waiting delegate when `waiting_on` is empty.
+    let plans_before_empty = waiting.plans.lock().unwrap().len();
+    let root_main = mcp_call_ok(
+        &client,
+        &mcp,
+        "store_reply",
+        json!({ "body": "Standalone update", "waiting_on": [] }),
+    )
+    .await;
+    assert_eq!(waiting.plans.lock().unwrap().len(), plans_before_empty);
+    let root_main_node = store
+        .node_get(root_main["message_id"].as_str().unwrap())
+        .unwrap()
+        .unwrap();
+    assert!(root_main_node.has_tag("channel:main"), "{:?}", root_main_node.tags);
+    assert!(!root_main_node.has_tag("channel:general"));
+    assert!(!root_main_node.tags.iter().any(|t| t.starts_with("stub_wait:")));
+
+    // Reply nested under `msg-human-nested` and a second thread on `imp::sandbox`.
+    let deep = mcp_call_ok(
+        &client,
+        &mcp,
+        "store_reply",
+        json!({
+            "text": "Deep reply",
+            "thread_id": "msg-human-nested",
+        }),
+    )
+    .await;
+    let deep_id = deep["message_id"].as_str().unwrap().to_string();
+
+    // 2. `store_conversation` traverses incoming `replies_to` tree from human root message.
+    let conv = mcp_call_ok(
+        &client,
+        &mcp,
+        "store_conversation",
+        json!({ "thread_id": "msg-human-root" }),
+    )
+    .await;
+    let ids: Vec<&str> = conv["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["id"].as_str())
+        .collect();
+    assert_eq!(
+        ids,
+        vec!["msg-human-root", "msg-human-nested", reply_id.as_str(), deep_id.as_str()],
+        "unexpected conversation order/set: {conv}"
+    );
+
+    // 3. `set_waiting_on` delegates to `McpWaitingHandler` (full swarm-owned CAS, tag, and
+    //    `attention_reason` semantics are tested end-to-end in `ui/tests/agents_api_test.rs`
+    //    and `plugins/swarm/tests/waiting_test.rs`).
+    let set_res = mcp_call_ok(
+        &client,
+        &mcp,
+        "set_waiting_on",
+        json!({
+            "node_id": format!("node:{reply_id}"),
+            "add": ["role:reviewer"],
+            "clear": null,
+            "set": null,
+            "attention_reason": "decision",
+            "reason": "needs rollout approval",
+            "expected_version": reply_node.version,
+        }),
+    )
+    .await;
+    assert_eq!(set_res["changed"], true);
+    assert_eq!(
+        set_res["echo"],
+        json!({
+            "node_id": reply_id,
+            "add": ["role:reviewer"],
+            "attention_reason": "decision",
+            "reason": "needs rollout approval",
+            "expected_version": reply_node.version,
+        })
+    );
+    let set_empty = mcp_call_ok(
+        &client,
+        &mcp,
+        "set_waiting_on",
+        json!({ "node_id": reply_id, "set": [] }),
+    )
+    .await;
+    assert_eq!(set_empty["echo"], json!({ "node_id": reply_id, "set": [] }));
+    let blank_add = mcp_call_raw(
+        &client,
+        &mcp,
+        "set_waiting_on",
+        json!({ "node_id": reply_id, "add": ["  "] }),
+    )
+    .await;
+    assert!(blank_add.get("error").is_some() || blank_add["result"]["isError"] == true, "{blank_add}");
+    // Reserved system nodes (`agent_session`) are rejected before invoking the delegate.
+    let sets_before_reserved = waiting.sets.lock().unwrap().len();
+    let reserved = mcp_call_raw(
+        &client,
+        &mcp,
+        "set_waiting_on",
+        json!({ "node_id": sess.session_id, "clear": true }),
+    )
+    .await;
+    assert!(reserved.get("error").is_some() || reserved["result"]["isError"] == true, "{reserved}");
+    assert_eq!(waiting.sets.lock().unwrap().len(), sets_before_reserved);
+    assert!(waiting
+        .sets
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|(caller, _)| caller == "agent:lead-profile"));
+
+    // Standalone bridge without `waiting_handler` allows empty `waiting_on: []` and fails closed
+    // on non-empty `waiting_on` (no orphan message) and `set_waiting_on`.
+    let standalone_inbox =
+        impromptu_agents::InboxBroker::new(store.clone(), Caller::agent("agents").unwrap(), 5_000);
+    let standalone_policy = AgentToolPolicy {
+        two_way: impromptu_agents::wire::PolicyAction::Allow,
+        ..AgentToolPolicy::default()
+    };
+    let standalone = impromptu_agents::McpBridge::start(impromptu_agents::McpBridgeStartConfig {
+        session_id: "asess-standalone-wait".into(),
+        agent_id: "lead-profile".into(),
+        runtime_id: "alpha".into(),
+        cwd: work.to_string_lossy().into_owned(),
+        allowed_capabilities: vec!["swarm".into()],
+        tool_policy: standalone_policy,
+        store: store.clone(),
+        caller: Caller::agent("lead-profile").unwrap(),
+        inbox: standalone_inbox,
+        registry: McpToolRegistry::with_builtin_tools(),
+        runtime_root: Some(rt_root.clone()),
+        extra_redacted_literals: Vec::new(),
+    })
+    .await
+    .unwrap();
+    let _ = mcp_call_ok(
+        &client,
+        standalone.descriptor(),
+        "store_reply",
+        json!({ "body": "No waits needed", "waiting_on": [] }),
+    )
+    .await;
+    let before_sa = store
+        .node_query(impromptu_store::NodeQuery {
+            tags: vec!["message".into()],
+            ..Default::default()
+        })
+        .unwrap()
+        .len();
+    let sa_reply = mcp_call_raw(
+        &client,
+        standalone.descriptor(),
+        "store_reply",
+        json!({ "body": "Blocked standalone", "waiting_on": ["human:owner"] }),
+    )
+    .await;
+    assert!(sa_reply.get("error").is_some() || sa_reply["result"]["isError"] == true, "{sa_reply}");
+    assert_eq!(
+        store
+            .node_query(impromptu_store::NodeQuery {
+                tags: vec!["message".into()],
+                ..Default::default()
+            })
+            .unwrap()
+            .len(),
+        before_sa
+    );
+    let sa_set = mcp_call_raw(
+        &client,
+        standalone.descriptor(),
+        "set_waiting_on",
+        json!({ "node_id": reply_id, "clear": true }),
+    )
+    .await;
+    assert!(sa_set.get("error").is_some() || sa_set["result"]["isError"] == true, "{sa_set}");
+    drop(standalone);
+
+    // 4. `task_create`/`task_get`/`task_list`/`task_update` with `origin_message_id`, `channel`,
+    //    `acceptance`, `file_scopes`, `depends_on`, `parent_id`, omitting `thread_id`.
+    let bad_tid = mcp_call_raw(
+        &client,
+        &mcp,
+        "task_create",
+        json!({ "title": "No human thread", "thread_id": "msg-human-root" }),
+    )
+    .await;
+    assert!(bad_tid.get("error").is_some() || bad_tid["result"]["isError"] == true, "{bad_tid}");
+
+    let parent = mcp_call_ok(
+        &client,
+        &mcp,
+        "task_create",
+        json!({ "title": "Parent epic", "channel": "imp::flywheel" }),
+    )
+    .await;
+    let parent_id = parent["task_id"].as_str().unwrap().to_string();
+    let prereq = mcp_call_ok(
+        &client,
+        &mcp,
+        "task_create",
+        json!({ "title": "Prereq slice", "channel": "imp::flywheel" }),
+    )
+    .await;
+    let prereq_id = prereq["task_id"].as_str().unwrap().to_string();
+    let child = mcp_call_ok(
+        &client,
+        &mcp,
+        "task_create",
+        json!({
+            "title": "Child slice",
+            "description": "Implement feature X",
+            "priority": 1,
+            "channel": "imp::flywheel",
+            "origin_message_id": "msg-human-nested",
+            "acceptance": ["passes unit tests"],
+            "file_scopes": ["plugins/agents/**"],
+            "depends_on": [prereq_id],
+            "parent_id": parent_id,
+        }),
+    )
+    .await;
+    let child_id = child["task_id"].as_str().unwrap().to_string();
+    let child_node = store.node_get(&child_id).unwrap().unwrap();
+    assert!(child_node.has_tag("channel:imp::flywheel"), "{:?}", child_node.tags);
+    assert_eq!(child_node.body["channel"], "imp::flywheel");
+    assert_eq!(child_node.body["origin_message_id"], "msg-human-nested");
+    assert_eq!(child_node.body["origin_thread_id"], "msg-human-root");
+    assert!(child_node.body.get("thread_id").is_none(), "{:?}", child_node.body);
+    assert_eq!(child_node.body["acceptance"], json!(["passes unit tests"]));
+    assert_eq!(child_node.body["file_scopes"], json!(["plugins/agents/**"]));
+    assert_eq!(
+        store.node_get("tasks:dag_epoch").unwrap().unwrap().body["epoch"],
+        1
+    );
+    let got = mcp_call_ok(&client, &mcp, "task_get", json!({ "task_id": child_id })).await;
+    assert_eq!(got["parent_id"], parent_id);
+    assert_eq!(got["depends_on"], json!([prereq_id]));
+    assert_eq!(got["derived_from"], json!(["node:msg-human-nested"]));
+
+    // `store_reply` with `node_id` inherits task channel and is visible via `store_conversation(node_id)`.
+    let note = mcp_call_ok(
+        &client,
+        &mcp,
+        "store_reply",
+        json!({ "body": "Task note", "node_id": child_id }),
+    )
+    .await;
+    let note_node = store.node_get(note["message_id"].as_str().unwrap()).unwrap().unwrap();
+    assert!(note_node.has_tag("channel:imp::flywheel"), "{:?}", note_node.tags);
+    let node_conv = mcp_call_ok(
+        &client,
+        &mcp,
+        "store_conversation",
+        json!({ "node_id": child_id, "channel": "imp::flywheel" }),
+    )
+    .await;
+    assert_eq!(node_conv["count"], 1, "{node_conv}");
+
+    let listed = mcp_call_ok(
+        &client,
+        &mcp,
+        "task_list",
+        json!({ "channel": "imp::flywheel", "parent_id": parent_id }),
+    )
+    .await;
+    assert_eq!(listed["count"], 1, "{listed}");
+    assert_eq!(listed["tasks"][0]["id"], child_id);
+
+    // `task_update` updates `acceptance`, `file_scopes`, `depends_on`, `parent_id`, bumps epoch,
+    // and rejects dependency cycles.
+    let cycle = mcp_call_raw(
+        &client,
+        &mcp,
+        "task_update",
+        json!({ "task_id": prereq_id, "depends_on": [child_id] }),
+    )
+    .await;
+    assert!(cycle.get("error").is_some() || cycle["result"]["isError"] == true, "{cycle}");
+    let _ = mcp_call_ok(
+        &client,
+        &mcp,
+        "task_update",
+        json!({
+            "task_id": child_id,
+            "acceptance": ["passes unit tests", "passes doctor"],
+            "file_scopes": ["plugins/agents/**", "specs/**"],
+            "depends_on": [],
+            "parent_id": "",
+            "channel": "main",
+        }),
+    )
+    .await;
+    let got2 = mcp_call_ok(&client, &mcp, "task_get", json!({ "task_id": child_id })).await;
+    assert!(got2["parent_id"].is_null());
+    assert_eq!(got2["depends_on"], json!([]));
+    assert_eq!(got2["task"]["body"]["channel"], "main");
+    assert_eq!(
+        store.node_get("tasks:dag_epoch").unwrap().unwrap().body["epoch"],
+        2
+    );
+
+    // 5. Reject `agent:agents` as MCP bridge caller.
+    let inbox =
+        impromptu_agents::InboxBroker::new(store.clone(), Caller::agent("agents").unwrap(), 5_000);
+    let err = match impromptu_agents::McpBridge::start(impromptu_agents::McpBridgeStartConfig {
+        session_id: "asess-bad".into(),
+        agent_id: "agents".into(),
+        runtime_id: "alpha".into(),
+        cwd: work.to_string_lossy().into_owned(),
+        allowed_capabilities: vec!["store".into()],
+        tool_policy: AgentToolPolicy::default(),
+        store: store.clone(),
+        caller: Caller::agent("agents").unwrap(),
+        inbox,
+        registry: McpToolRegistry::with_builtin_tools(),
+        runtime_root: Some(rt_root.clone()),
+        extra_redacted_literals: Vec::new(),
+    })
+    .await
+    {
+        Ok(_) => panic!("expected agent:agents MCP bridge caller to be rejected"),
+        Err(e) => e,
+    };
+    assert!(err.contains("agent:agents"), "{err}");
+
+    coord.close_session(&sess.session_id).await.unwrap();
 }

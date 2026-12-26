@@ -574,7 +574,10 @@ pub fn collect_usage_samples_incremental_with_managed<T: TraceUsageSource>(
     cursor: &UsageBackfillCursor,
     managed_sessions: &HashSet<String>,
 ) -> (Vec<BackfillSample>, UsageBackfillCursor) {
-    let store_dir = store_path.parent().unwrap_or_else(|| Path::new("."));
+    let raw_store = store_path.to_string_lossy();
+    let local_store_dir = (!impromptu_store::is_remote_store_target(&raw_store)
+        && !impromptu_store::is_memory_target(&raw_store))
+        .then(|| store_path.parent().unwrap_or_else(|| Path::new(".")));
     let mut next = cursor.clone();
     let mut out = Vec::new();
     let mut prior_budget: HashMap<(i64, String, u64, u64), usize> = HashMap::new();
@@ -642,10 +645,25 @@ pub fn collect_usage_samples_incremental_with_managed<T: TraceUsageSource>(
             token_job,
         });
     }
-    let traj_batch =
-        scan_trajectories_incremental(store_dir, store_agents, managed_sessions, cursor, &mut next);
-    let tel_batch =
-        scan_telemetry_incremental(store_dir, store_agents, managed_sessions, cursor, &mut next);
+    let (traj_batch, tel_batch) = match local_store_dir {
+        Some(store_dir) => (
+            scan_trajectories_incremental(
+                store_dir,
+                store_agents,
+                managed_sessions,
+                cursor,
+                &mut next,
+            ),
+            scan_telemetry_incremental(
+                store_dir,
+                store_agents,
+                managed_sessions,
+                cursor,
+                &mut next,
+            ),
+        ),
+        None => (Vec::new(), Vec::new()),
+    };
 
     for layer in [trace_batch, traj_batch, tel_batch] {
         let mut next_add: HashMap<(i64, String, u64, u64), usize> = HashMap::new();

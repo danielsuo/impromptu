@@ -1,4 +1,4 @@
-// Dev-only Lookbook fixture for <imp-canvas-annotator> (ui/SPEC.md §§2.5, 7.3 #94).
+// Dev-only Lookbook fixture for <imp-canvas-annotator> (ui/SPEC.md).
 // Never packed into production ui/dist/asset_manifest.json.
 
 import {

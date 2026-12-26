@@ -1,4 +1,4 @@
-// Gallery Lookbook + Motion Lab fixture for <imp-select> (ui/SPEC.md §§2.5, 7.3 #15).
+// Gallery Lookbook + Motion Lab fixture for <imp-select> (ui/SPEC.md).
 import { type ImpSelect, type SelectEntry } from '../../components/select';
 import '../../components/select';
 

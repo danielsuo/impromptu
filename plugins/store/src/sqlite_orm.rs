@@ -330,7 +330,7 @@ pub(crate) fn orm_table_query_with(
     if q.order_by.is_empty() {
         sql.push_str(&format!(" ORDER BY {} ASC", spec.primary_key));
     } else {
-        let parts: Vec<String> = q
+        let mut parts: Vec<String> = q
             .order_by
             .iter()
             .map(|o| {
@@ -341,6 +341,9 @@ pub(crate) fn orm_table_query_with(
                 )
             })
             .collect();
+        if !q.order_by.iter().any(|o| o.column == spec.primary_key) {
+            parts.push(format!("{} ASC", spec.primary_key));
+        }
         sql.push_str(&format!(" ORDER BY {}", parts.join(", ")));
     }
     args.push(Sv::Integer(q.limit.unwrap_or(500).clamp(1, 5000) as i64));
@@ -1145,20 +1148,6 @@ pub(crate) mod export {
         }
     }
 
-    fn approx_row_bytes(row: &RowData) -> usize {
-        let mut n = 32usize;
-        for (k, v) in &row.columns {
-            n = n.saturating_add(k.len() + 8);
-            n = n.saturating_add(match v {
-                SqlVal::Null | SqlVal::Bool(_) | SqlVal::Int(_) | SqlVal::Real(_) => 16,
-                SqlVal::Text(s) => s.len(),
-                SqlVal::Blob(b) => b.len().saturating_mul(4),
-                SqlVal::Json(j) => j.to_string().len(),
-            });
-        }
-        n
-    }
-
     fn export_table_rows(
         conn: &Connection,
         registered: &HashMap<String, TableSpec>,
@@ -1199,7 +1188,7 @@ pub(crate) mod export {
         let mut has_more = false;
         for item in iter {
             let row = item.map_err(sq("export table_rows row"))?;
-            let sz = approx_row_bytes(&row);
+            let sz = crate::export::approx_row_bytes(&row);
             if rows.len() == cap || (!rows.is_empty() && used.saturating_add(sz) > MAX_EXPORT_PAGE_BYTES)
             {
                 has_more = true;
@@ -1258,5 +1247,523 @@ pub(crate) mod export {
         rows.truncate(cap);
         let next_cursor = has_more.then(|| rows.last().map(|k| k.pk.clone())).flatten();
         Ok(StoreExportResult::TableKeys { rows, next_cursor })
+    }
+
+    /// Summary of a WAL-safe, read-only SQLite snapshot created by [`backup_sqlite_store`].
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct SqliteBackupReport {
+        pub source: String,
+        pub dest: String,
+        pub store_uid: String,
+        pub head_seq: u64,
+        pub events_floor_seq: u64,
+        pub after_cursor: u64,
+        pub size_bytes: u64,
+        pub sha256: String,
+    }
+
+    /// Per-table parity summary emitted by [`import_export_ndjson_to_sqlite`].
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct SqliteImportTableParity {
+        pub table: String,
+        pub source_rows: u64,
+        pub imported_rows: u64,
+        pub in_parity: bool,
+    }
+
+    /// Parity report emitted after streaming a `store/export` NDJSON dump into a fresh SQLite DB.
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct SqliteImportReport {
+        pub dest: String,
+        pub source_kind: String,
+        pub source_nodes: u64,
+        pub imported_nodes: u64,
+        pub source_deleted_nodes: u64,
+        pub imported_deleted_nodes: u64,
+        pub source_node_tag_entries: u64,
+        pub imported_node_tag_entries: u64,
+        pub source_edges: u64,
+        pub imported_edges: u64,
+        pub source_events: u64,
+        pub imported_events: u64,
+        pub source_head_seq: u64,
+        pub head_seq: u64,
+        pub source_events_floor_seq: u64,
+        pub events_floor_seq: u64,
+        pub source_after_cursor: u64,
+        pub after_cursor: u64,
+        pub source_blobs: u64,
+        pub imported_blobs: u64,
+        pub tables: Vec<SqliteImportTableParity>,
+        pub parity_ok: bool,
+    }
+
+    fn set_mode_0600(path: &Path) -> Result<(), String> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+                .map_err(|e| format!("chmod 0600 '{}': {e}", path.display()))?;
+        }
+        #[cfg(not(unix))]
+        let _ = path;
+        Ok(())
+    }
+
+    fn sha256_and_size(path: &Path) -> Result<(String, u64), String> {
+        let mut f = std::fs::File::open(path)
+            .map_err(|e| format!("open '{}' for sha256: {e}", path.display()))?;
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 64 * 1024];
+        let mut total = 0u64;
+        loop {
+            let n = f.read(&mut buf).map_err(|e| format!("read '{}': {e}", path.display()))?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+            total += n as u64;
+        }
+        Ok((hex::encode(hasher.finalize()), total))
+    }
+
+    fn verify_quick_check(conn: &Connection, label: &Path) -> Result<(), String> {
+        let res: String = conn
+            .query_row("PRAGMA quick_check(1)", [], |r| r.get(0))
+            .map_err(sq("quick_check"))?;
+        if res.trim() != "ok" {
+            return Err(format!("SQLite quick_check failed for '{}': {res}", label.display()));
+        }
+        Ok(())
+    }
+
+    fn u64_to_i64(label: &str, v: u64) -> Result<i64, String> {
+        i64::try_from(v).map_err(|_| format!("{label} value {v} exceeds SQLite i64::MAX"))
+    }
+
+    /// Creates a self-contained, WAL-consistent `0600` backup of `src_db` at `dest_db` using
+    /// `SQLITE_OPEN_READ_ONLY` + `VACUUM INTO`, verifying `PRAGMA quick_check` before atomically
+    /// renaming into place.
+    pub fn backup_sqlite_store(src_db: &Path, dest_db: &Path) -> Result<SqliteBackupReport, String> {
+        use rusqlite::OpenFlags;
+        use std::time::Duration;
+        let src_raw = src_db.to_string_lossy();
+        if crate::adapter::is_remote_store_target(&src_raw) {
+            return Err(format!(
+                "sqlite backup requires a local file path, got '{}'",
+                crate::adapter::redact_store_uri(&src_raw)
+            ));
+        }
+        if !src_db.is_file() {
+            return Err(format!("SQLite source store does not exist: {}", src_db.display()));
+        }
+        crate::sqlite_util::ensure_sqlite_parent_dir(Some(dest_db))?;
+        let parent = dest_db
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let stage_name = format!(
+            ".{}.backup.{}.{}.tmp",
+            dest_db.file_name().and_then(|n| n.to_str()).unwrap_or("store.db"),
+            std::process::id(),
+            crate::backend::epoch_now_ms()
+        );
+        let staged = parent.join(stage_name);
+        let _ = std::fs::remove_file(&staged);
+        let staged_str = staged
+            .to_str()
+            .ok_or_else(|| format!("non-UTF-8 backup path '{}'", staged.display()))?
+            .to_string();
+
+        let res = (|| -> Result<SqliteBackupReport, String> {
+            let ro_flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+            let src = Connection::open_with_flags(src_db, ro_flags).map_err(sq("backup open src"))?;
+            src.busy_timeout(Duration::from_millis(crate::sqlite_util::SQLITE_BUSY_TIMEOUT_MS))
+                .map_err(sq("backup busy_timeout"))?;
+            src.execute("VACUUM INTO ?1", params![&staged_str])
+                .map_err(sq("backup VACUUM INTO"))?;
+            drop(src);
+
+            set_mode_0600(&staged)?;
+            let chk =
+                Connection::open_with_flags(&staged, ro_flags).map_err(sq("backup open check"))?;
+            verify_quick_check(&chk, &staged)?;
+            let sync = read_sync_meta_conn(&chk)?;
+            let after_cursor = read_meta_u64_conn(&chk, "after_cursor", 0)?;
+            drop(chk);
+
+            let (sha256, size_bytes) = sha256_and_size(&staged)?;
+            std::fs::rename(&staged, dest_db).map_err(|e| {
+                format!("rename backup '{}' -> '{}': {e}", staged.display(), dest_db.display())
+            })?;
+            Ok(SqliteBackupReport {
+                source: src_db.display().to_string(),
+                dest: dest_db.display().to_string(),
+                store_uid: sync.store_uid,
+                head_seq: sync.head_seq,
+                events_floor_seq: sync.events_floor_seq,
+                after_cursor,
+                size_bytes,
+                sha256,
+            })
+        })();
+        if res.is_err() {
+            let _ = std::fs::remove_file(&staged);
+        }
+        res
+    }
+
+    fn insert_table_rows_tx(
+        tx: &rusqlite::Transaction<'_>,
+        spec: &TableSpec,
+        rows: &[RowData],
+    ) -> Result<(), String> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let mut cols: Vec<String> = spec.columns.iter().map(|c| format!("\"{}\"", c.name)).collect();
+        if spec.versioned {
+            cols.push("\"version\"".into());
+            cols.push("\"updated_at\"".into());
+        }
+        let placeholders: Vec<String> = (1..=cols.len()).map(|i| format!("?{i}")).collect();
+        let sql = format!(
+            "INSERT INTO \"{}\" ({}) VALUES ({})",
+            spec.name,
+            cols.join(", "),
+            placeholders.join(", ")
+        );
+        let mut stmt = tx.prepare_cached(&sql).map_err(sq("import table prepare"))?;
+        for row in rows {
+            let mut vals = Vec::with_capacity(cols.len());
+            for col in &spec.columns {
+                let sv = match row.columns.get(&col.name) {
+                    Some(v) => sql_val_to_sv(v)?,
+                    None => Sv::Null,
+                };
+                vals.push(sv);
+            }
+            if spec.versioned {
+                vals.push(Sv::Integer(u64_to_i64("table.version", row.version.unwrap_or(1))?));
+                vals.push(Sv::Integer(row.updated_at.unwrap_or(0)));
+            }
+            stmt.execute(params_from_iter(vals)).map_err(sq("import table insert"))?;
+        }
+        Ok(())
+    }
+
+    fn write_imported_blob(
+        base_dir: &Path,
+        rel_path: &str,
+        expected_sha: &str,
+        expected_size: u64,
+        data_b64: &str,
+    ) -> Result<(), String> {
+        use base64::Engine as _;
+        if !rel_path.starts_with(EXPORT_BLOBS_PREFIX) {
+            return Err(format!("imported blob path '{rel_path}' must start with '{EXPORT_BLOBS_PREFIX}'"));
+        }
+        let clean = validate_store_relative_path(rel_path)?;
+        if expected_size > MAX_STORE_FILE_ACTION_BYTES as u64 {
+            return Err(format!(
+                "imported blob '{rel_path}' exceeds {MAX_STORE_FILE_ACTION_BYTES} bytes ({expected_size})"
+            ));
+        }
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(data_b64.as_bytes())
+            .map_err(|e| format!("invalid base64 for blob '{rel_path}': {e}"))?;
+        if bytes.len() as u64 != expected_size {
+            return Err(format!(
+                "imported blob '{rel_path}' size mismatch: expected {expected_size}, got {}",
+                bytes.len()
+            ));
+        }
+        let got_sha = hex::encode(Sha256::digest(&bytes));
+        if !got_sha.eq_ignore_ascii_case(expected_sha) {
+            return Err(format!(
+                "imported blob '{rel_path}' sha256 mismatch: expected {expected_sha}, got {got_sha}"
+            ));
+        }
+        let full = base_dir.join(clean);
+        impromptu_core::config::write_file_atomic_mode(&full, &bytes, true)
+    }
+
+    /// Losslessly imports a streaming [`crate::export::StoreExportRecord`] NDJSON dump into a
+    /// brand-new SQLite database at `dest_db` (plus optional sibling `blobs/`), preserving deleted
+    /// node tombstones, `node_tag_index`, `edges`, exact `events.seq` + `sqlite_sequence`,
+    /// `events_floor_seq`, `after_cursor`, `store_uid`, `schema_version`, and all ORM tables.
+    pub fn import_export_ndjson_to_sqlite(
+        reader: &mut impl std::io::BufRead,
+        dest_db: &Path,
+        include_blobs: bool,
+    ) -> Result<SqliteImportReport, String> {
+        use crate::export::StoreExportRecord as Rec;
+        use rusqlite::TransactionBehavior;
+        use std::time::Duration;
+
+        crate::sqlite_util::ensure_sqlite_parent_dir(Some(dest_db))?;
+        if dest_db.exists() {
+            return Err(format!(
+                "sqlite import destination already exists (use a fresh staging path): {}",
+                dest_db.display()
+            ));
+        }
+        let base_dir = dest_db
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+
+        // Initialize canonical SQLite schema, indexes, and WAL pragmas without duplicating DDL.
+        drop(crate::sqlite::SqliteBackend::open(dest_db)?);
+        let mut conn = Connection::open(dest_db).map_err(sq("import open"))?;
+        conn.busy_timeout(Duration::from_millis(crate::sqlite_util::SQLITE_BUSY_TIMEOUT_MS))
+            .map_err(sq("import busy_timeout"))?;
+        conn.execute_batch("PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = OFF;")
+            .map_err(sq("import pragmas"))?;
+
+        let mut line = String::new();
+        let manifest = loop {
+            line.clear();
+            if reader.read_line(&mut line).map_err(|e| format!("read export stream: {e}"))? == 0 {
+                return Err("export NDJSON stream is empty (missing manifest)".into());
+            }
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            match serde_json::from_str::<Rec>(trimmed)
+                .map_err(|e| format!("decode export manifest record: {e}"))?
+            {
+                Rec::Manifest { manifest } => break manifest,
+                _ => return Err("first export NDJSON record must be 'manifest'".into()),
+            }
+        };
+
+        let mut specs: HashMap<String, TableSpec> = HashMap::with_capacity(manifest.tables.len());
+        let mut registered: HashMap<String, TableSpec> = HashMap::new();
+        for info in &manifest.tables {
+            crate::sqlite_orm::sqlite_ensure_table_tx(&mut conn, &info.spec)?;
+            if info.affinity_inferred {
+                let key = table_spec_meta_key(&info.spec.name);
+                conn.execute("DELETE FROM store_meta WHERE key = ?1", params![key])
+                    .map_err(sq("clear inferred table_spec"))?;
+            } else {
+                registered.insert(info.spec.name.clone(), info.spec.clone());
+            }
+            specs.insert(info.spec.name.clone(), info.spec.clone());
+        }
+
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sq("import begin tx"))?;
+        let mut saw_end = false;
+        let mut written_blobs = std::collections::BTreeSet::new();
+        loop {
+            line.clear();
+            if reader.read_line(&mut line).map_err(|e| format!("read export stream: {e}"))? == 0 {
+                break;
+            }
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if saw_end {
+                return Err("unexpected trailing record after export 'end' sentinel".into());
+            }
+            let rec: Rec = serde_json::from_str(trimmed)
+                .map_err(|e| format!("decode export NDJSON record: {e}"))?;
+            match rec {
+                Rec::Manifest { .. } => {
+                    return Err("duplicate 'manifest' record in export NDJSON stream".into());
+                }
+                Rec::Nodes { rows } => {
+                    let mut stmt = tx
+                        .prepare_cached(
+                            "INSERT INTO nodes (id, tags, owner, body, version, updated_at, deleted) \
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                        )
+                        .map_err(sq("import nodes prepare"))?;
+                    for n in rows {
+                        let tags = serde_json::to_string(&n.tags).map_err(|e| e.to_string())?;
+                        let body = serde_json::to_string(&n.body).map_err(|e| e.to_string())?;
+                        stmt.execute(params![
+                            n.id,
+                            tags,
+                            n.owner,
+                            body,
+                            u64_to_i64("node.version", n.version)?,
+                            n.updated_at,
+                            i64::from(n.deleted),
+                        ])
+                        .map_err(sq("import node insert"))?;
+                    }
+                }
+                Rec::NodeTagEntries { rows } => {
+                    let mut stmt = tx
+                        .prepare_cached(
+                            "INSERT INTO node_tag_index (tag, node_id, source, created_at) \
+                             VALUES (?1, ?2, ?3, ?4)",
+                        )
+                        .map_err(sq("import tags prepare"))?;
+                    for t in rows {
+                        stmt.execute(params![t.tag, t.node_id, t.source, t.created_at])
+                            .map_err(sq("import tag insert"))?;
+                    }
+                }
+                Rec::Edges { rows } => {
+                    let mut stmt = tx
+                        .prepare_cached(
+                            "INSERT INTO edges (src, dst, kind, created_at) VALUES (?1, ?2, ?3, ?4)",
+                        )
+                        .map_err(sq("import edges prepare"))?;
+                    for e in rows {
+                        stmt.execute(params![e.src, e.dst, e.kind, e.created_at])
+                            .map_err(sq("import edge insert"))?;
+                    }
+                }
+                Rec::Events { rows } => {
+                    let mut stmt = tx
+                        .prepare_cached(
+                            "INSERT INTO events (seq, kind, actor, target, payload, created_at, client_op_id) \
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                        )
+                        .map_err(sq("import events prepare"))?;
+                    for ev in rows {
+                        let payload =
+                            serde_json::to_string(&ev.payload).map_err(|e| e.to_string())?;
+                        stmt.execute(params![
+                            u64_to_i64("event.seq", ev.seq)?,
+                            ev.kind,
+                            ev.actor,
+                            ev.target,
+                            payload,
+                            ev.created_at,
+                            ev.client_op_id,
+                        ])
+                        .map_err(sq("import event insert"))?;
+                    }
+                }
+                Rec::TableRows { table, rows } => {
+                    let spec = specs.get(&table).ok_or_else(|| {
+                        format!("export stream contains undeclared table '{table}'")
+                    })?;
+                    insert_table_rows_tx(&tx, spec, &rows)?;
+                }
+                Rec::Blob { path, sha256, size_bytes, data_b64 } => {
+                    if include_blobs {
+                        write_imported_blob(base_dir, &path, &sha256, size_bytes, &data_b64)?;
+                        written_blobs.insert(path);
+                    }
+                }
+                Rec::End => saw_end = true,
+            }
+        }
+        if !saw_end {
+            return Err("export NDJSON stream truncated (missing 'end' sentinel)".into());
+        }
+
+        let put_meta = |k: &str, v: &str| -> Result<(), String> {
+            tx.execute(
+                "INSERT INTO store_meta (key, value) VALUES (?1, ?2) \
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![k, v],
+            )
+            .map(|_| ())
+            .map_err(sq("import store_meta"))
+        };
+        if !manifest.sync_meta.store_uid.trim().is_empty() {
+            put_meta("store_uid", manifest.sync_meta.store_uid.trim())?;
+        }
+        put_meta("schema_version", &manifest.sync_meta.schema_version.max(1).to_string())?;
+        put_meta("events_floor_seq", &manifest.sync_meta.events_floor_seq.to_string())?;
+        put_meta("after_cursor", &manifest.after_cursor.to_string())?;
+        let head_seq = manifest.sync_meta.head_seq;
+        tx.execute("DELETE FROM sqlite_sequence WHERE name = 'events'", [])
+            .map_err(sq("import clear sqlite_sequence"))?;
+        if head_seq > 0 {
+            tx.execute(
+                "INSERT INTO sqlite_sequence (name, seq) VALUES ('events', ?1)",
+                params![u64_to_i64("head_seq", head_seq)?],
+            )
+            .map_err(sq("import set sqlite_sequence"))?;
+        }
+        tx.commit().map_err(sq("import commit"))?;
+
+        conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA wal_checkpoint(TRUNCATE);")
+            .map_err(sq("import checkpoint"))?;
+        verify_quick_check(&conn, dest_db)?;
+
+        let got_blob_count = if include_blobs {
+            Some(sqlite_count_blobs(Some(dest_db), &HashMap::new())?)
+        } else {
+            None
+        };
+        let got = export_manifest(&conn, &registered, got_blob_count)?;
+        drop(conn);
+        set_mode_0600(dest_db)?;
+
+        let got_tables: BTreeMap<&str, &ExportTableInfo> =
+            got.tables.iter().map(|t| (t.spec.name.as_str(), t)).collect();
+        let mut tables = Vec::with_capacity(manifest.tables.len());
+        let mut tables_ok = got.tables.len() == manifest.tables.len();
+        for src_t in &manifest.tables {
+            let (imp_rows, ok) = match got_tables.get(src_t.spec.name.as_str()) {
+                Some(gt) => (
+                    gt.row_count,
+                    gt.row_count == src_t.row_count
+                        && gt.version_sum == src_t.version_sum
+                        && gt.max_updated_at == src_t.max_updated_at,
+                ),
+                None => (0, false),
+            };
+            tables_ok &= ok;
+            tables.push(SqliteImportTableParity {
+                table: src_t.spec.name.clone(),
+                source_rows: src_t.row_count,
+                imported_rows: imp_rows,
+                in_parity: ok,
+            });
+        }
+        let source_blobs = if include_blobs { manifest.blobs.unwrap_or(0) } else { 0 };
+        let imported_blobs = got_blob_count.unwrap_or(0);
+        let blobs_ok = !include_blobs
+            || (manifest.blobs.is_some()
+                && imported_blobs == source_blobs
+                && written_blobs.len() as u64 == source_blobs);
+        let parity_ok = tables_ok
+            && blobs_ok
+            && got.active_nodes == manifest.active_nodes
+            && got.deleted_nodes == manifest.deleted_nodes
+            && got.node_tag_entries == manifest.node_tag_entries
+            && got.edges == manifest.edges
+            && got.events == manifest.events
+            && got.sync_meta.head_seq == manifest.sync_meta.head_seq
+            && got.sync_meta.events_floor_seq == manifest.sync_meta.events_floor_seq
+            && got.after_cursor == manifest.after_cursor;
+
+        Ok(SqliteImportReport {
+            dest: dest_db.display().to_string(),
+            source_kind: manifest.source_kind,
+            source_nodes: manifest.active_nodes,
+            imported_nodes: got.active_nodes,
+            source_deleted_nodes: manifest.deleted_nodes,
+            imported_deleted_nodes: got.deleted_nodes,
+            source_node_tag_entries: manifest.node_tag_entries,
+            imported_node_tag_entries: got.node_tag_entries,
+            source_edges: manifest.edges,
+            imported_edges: got.edges,
+            source_events: manifest.events,
+            imported_events: got.events,
+            source_head_seq: manifest.sync_meta.head_seq,
+            head_seq: got.sync_meta.head_seq,
+            source_events_floor_seq: manifest.sync_meta.events_floor_seq,
+            events_floor_seq: got.sync_meta.events_floor_seq,
+            source_after_cursor: manifest.after_cursor,
+            after_cursor: got.after_cursor,
+            source_blobs,
+            imported_blobs,
+            tables,
+            parity_ok,
+        })
     }
 }

@@ -343,6 +343,16 @@ plugins/views/                   (proposed: Ring 1a OSS crate)
     (`GET /api/mvp/plugins` `pages[]`, `ui/src/mvp_pages.rs`) under the reserved
     `v_` slug prefix (`/?view=v_<slug>`) and deregister atomically on
     instance/class deletion.
+-   `[[ui.shortcuts]]`: owns pinned navigation view-slot shortcuts
+    `views.switch_slot_1`..`views.switch_slot_9` (`Mod+1`..`Mod+9`) and
+    default-unbound `views.switch_slot_10` (`""`, leaving sacred browser
+    `Mod+0` zoom reset intact) with `args = { slot = 1..10 }` and
+    `when = "!focus.capture && !(focus.layer in ['modal', 'confirm'])"`.
+    Commands dispatch through the generic `WorkbenchNavHandle.switchSlot(slot)`
+    (`NavHost.switchSlot`) capability (`0` sibling IDs in Workbench; lazy
+    `plugins/views/ui/index.ts` stays `<= 960 B` gz). Sparse user overrides
+    live in `[ui.shortcuts.plugins.views]` (with legacy `layout.switch_view*`
+    compatibility) and are edited in Settings → **Keyboard Shortcuts**.
 
 ### 3.2 Clean Absence, Decoupling & Budget Discipline
 
@@ -352,7 +362,10 @@ plugins/views/                   (proposed: Ring 1a OSS crate)
     `plugins/tasks/ui/*`, `plugins/models/ui/*`, or `plugins/flywheel/ui/*`.
 2.  **Clean disablement / omission:** When `plugins/views` is omitted from
     `BundleCatalog` or disabled in `config.toml`, `GET /api/mvp/plugins` omits
-    `views` blocks, `views` page, and dynamic `v_*` View pages. Workbench boots
+    `views` blocks, `views` page, `views.switch_slot_*` shortcuts
+    (`Mod+1..9`), and dynamic `v_*` View pages (preserving any custom
+    `[ui.shortcuts.plugins.views]` overrides inertly under Settings' collapsed
+    **Inactive plugin overrides** group until re-enabled). Workbench boots
     cleanly with zero orphan nav buttons, zero broken `/views` or `/?view=v_*`
     routes (stale deep links fall back deterministically to the top enabled page
     or `settings` per [`workbench.md`](workbench.md) §7.3), and zero console

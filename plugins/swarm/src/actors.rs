@@ -36,8 +36,11 @@ pub use crate::agent_types::{
 };
 pub const TAG_PREFIX_HOST: &str = "host:";
 pub const TAG_PREFIX_SPAWNED_BY: &str = "spawned_by:";
+pub const TAG_PREFIX_RUNTIME: &str = "runtime:";
 pub const META_MANUALLY_STOPPED: &str = "manually_stopped";
 pub const META_LIFECYCLE: &str = "lifecycle";
+pub const META_MANAGED_BY: &str = "managed_by";
+pub const MANAGED_BY_AGENTS: &str = "agents";
 pub const META_RETIRED: &str = "retired";
 pub const META_RETIRED_AT_MS: &str = "retired_at_ms";
 pub const META_RETIRED_REASON: &str = "retired_reason";
@@ -139,31 +142,7 @@ pub(crate) fn is_standing_lifecycle_tag(tag: &str) -> bool {
     is_lifecycle_role_name(bare)
 }
 
-/// Identifiers reserved by Store principals, routing, or HTTP endpoints (`/api/agents/bulk`).
-pub const RESERVED_AGENT_IDS: &[&str] = &[
-    "admin",
-    "agent",
-    "all",
-    "any",
-    "auto",
-    "bulk",
-    "default",
-    "editor",
-    "human",
-    "me",
-    "new",
-    "none",
-    "null",
-    "owner",
-    "role",
-    "root",
-    "self",
-    "store",
-    "supervisor",
-    "system",
-    "unknown",
-    "user",
-];
+pub use crate::agent_types::RESERVED_AGENT_IDS;
 
 const MAX_AGENT_ID_LEN: usize = 64;
 const MAX_CUSTOM_AGENT_TAGS: usize = 32;
@@ -251,6 +230,11 @@ pub fn validate_new_agent_id(raw: &str) -> Result<String, String> {
     if !bytes.iter().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')) {
         return Err(format!(
             "invalid agent id '{raw}': only ASCII letters, digits, '-' and '_' are allowed"
+        ));
+    }
+    if raw.contains(impromptu_store::policy::OWNER_HANDLE_DELIM) {
+        return Err(format!(
+            "invalid agent id '{raw}': '--' is reserved for user-owned agent handles"
         ));
     }
     let low = raw.to_ascii_lowercase();
@@ -666,6 +650,33 @@ fn has_explicit_ephemeral_marker(actor: &Actor) -> bool {
     })
 }
 
+fn is_non_native_runtime_id(raw: &str) -> bool {
+    let low = raw.trim().to_ascii_lowercase();
+    !low.is_empty() && !crate::agent_types::NATIVE_AGENT_RUNTIMES.contains(&low.as_str())
+}
+
+/// Returns `true` when `actor` is an agent supervised by the `plugins/agents` peer-runtime
+/// coordinator (`meta.managed_by == "agents"`, non-native `runtime:<id>` tag, or non-native
+/// `spec.runtime`), so native `ActorBridge`/`CapacityWatchdog` never retire, page out, or
+/// `proc://`-respawn it.
+pub fn is_peer_runtime_actor(actor: &Actor) -> bool {
+    if !actor.is_agent() || actor.is_human() {
+        return false;
+    }
+    actor
+        .meta
+        .get(META_MANAGED_BY)
+        .and_then(Value::as_str)
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case(MANAGED_BY_AGENTS))
+        || actor.spec.get("runtime").and_then(Value::as_str).is_some_and(is_non_native_runtime_id)
+        || actor.tags.iter().any(|t| {
+            t.trim()
+                .to_ascii_lowercase()
+                .strip_prefix(TAG_PREFIX_RUNTIME)
+                .is_some_and(is_non_native_runtime_id)
+        })
+}
+
 pub fn is_protected_standing_actor(actor: &Actor) -> bool {
     if actor.is_human() && !actor.tags.iter().any(|t| t == TAG_AGENT) {
         return true;
@@ -679,6 +690,15 @@ pub fn is_protected_standing_actor(actor: &Actor) -> bool {
     }
     if has_explicit_ephemeral_marker(actor) {
         return false;
+    }
+    if is_peer_runtime_actor(actor)
+        || actor
+            .meta
+            .get(META_LIFECYCLE)
+            .and_then(Value::as_str)
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case(TAG_STANDING))
+    {
+        return true;
     }
     if markers.iter().any(|t| {
         matches!(
@@ -827,6 +847,10 @@ pub fn actor_to_ui_json(actor: &Actor, stale_secs: u64, now_ms: i64) -> (bool, i
     };
     let kind = if actor.is_human() { TAG_HUMAN } else { TAG_AGENT };
     let short_id = actor.short_id().to_string();
+    let mut spec = actor.spec.clone();
+    impromptu_store::redact_json_uri_passwords_in_place(&mut spec);
+    let mut meta = actor.meta.clone();
+    impromptu_store::redact_json_uri_passwords_in_place(&mut meta);
     let val = json!({
         "id": short_id,
         "actor_id": actor.id,
@@ -840,8 +864,8 @@ pub fn actor_to_ui_json(actor: &Actor, stale_secs: u64, now_ms: i64) -> (bool, i
         "ephemeral": ephemeral,
         "retired": retired,
         "lifecycle": lifecycle,
-        "spec": actor.spec,
-        "meta": actor.meta,
+        "spec": spec,
+        "meta": meta,
         "parent_agent_id": parent_agent_id,
         "depth": depth,
         "heartbeat_ms": actor.heartbeat_ms,
@@ -1264,10 +1288,19 @@ fn actor_upsert_inner(
         });
         let mut ops = vec![CommitOp::PutNode {
             id: Some(actor_id.clone()),
-            tags,
+            tags: tags.clone(),
             owner,
             body: serde_json::to_value(&body).map_err(|e| e.to_string())?,
         }];
+        crate::edges::prepare_actor_ownership_ops(
+            store,
+            &caller_principal,
+            &actor_id,
+            existing.as_ref(),
+            &tags,
+            Some(&body.meta),
+            &mut ops,
+        )?;
         if let Some(raw_wo) = &req.working_on {
             let next_wo = opt_trimmed(Some(raw_wo));
             append_working_on_ops(
@@ -1865,12 +1898,22 @@ pub fn actor_create_agent(
         meta: json!({ "status": TAG_OFFLINE }),
         heartbeat_ms: None,
     };
-    let ops = vec![CommitOp::PutNode {
+    let mut ops = vec![CommitOp::PutNode {
         id: Some(actor_id.clone()),
-        tags,
+        tags: tags.clone(),
         owner: caller_principal.clone(),
         body: serde_json::to_value(&body).map_err(|e| AgentCrudError::Store(e.to_string()))?,
     }];
+    crate::edges::prepare_actor_ownership_ops(
+        store,
+        &caller_principal,
+        &actor_id,
+        None,
+        &tags,
+        Some(&body.meta),
+        &mut ops,
+    )
+    .map_err(AgentCrudError::Invalid)?;
     let pre = vec![Precondition::NodeVersion { id: actor_id.clone(), expected: 0 }];
     match store.commit_as(&Caller::raw(caller_principal), &pre, &ops) {
         Ok(res) => {

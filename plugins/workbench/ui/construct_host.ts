@@ -1,5 +1,5 @@
 // Live `ui_construct` progressive mount host, reload/offline hydration, and `DeclarativeCommand.call`
-// routing for Workbench (specs/blocks.md §§2.6 G2, 3.4, 4.2, 6.3, 9.2 M1(c)).
+// routing for Workbench (specs/blocks.md, G2, M1(c)).
 import type { EventSourceLike, ImpClient } from '@imp/core/host/client';
 import {
   type DispatchResult,

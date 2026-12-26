@@ -117,6 +117,8 @@ enabled = { type = "boolean", default = true, description = "Enable Access-on-De
 lead_roles = { type = "array", items = { type = "string" }, default = ["lead"], description = "Trusted role names authorized for self_serve_groups and bounded one-shot delegation." }
 self_serve = { type = ["boolean", "null"], description = "Explicit self-serve elevation and bounded one-shot delegation capability override (falls back to lead_roles when null)." }
 self_serve_groups = { type = "array", items = { type = "string" }, default = [], description = "Owner-configured power groups activating immediately for lead_roles." }
+require_two_person_elevation = { type = "boolean", default = false, description = "Forbid a human approver from approving an elevation requested by themselves or their own agent:<me>--* principal." }
+admin_approval_groups = { type = "array", items = { type = "string" }, default = [], description = "Owner-configured power groups that Store Admins may approve in multi-user mode (excludes board_config unless explicitly listed)." }
 default_ttl_ms = { type = "integer", minimum = 1, maximum = 14400000, default = 1800000, description = "Default elevation TTL in ms (hard ceiling 4h = 14400000)." }
 default_one_shot_ttl_ms = { type = "integer", minimum = 1, maximum = 1800000, default = 600000, description = "Default one-shot delegation TTL in ms (hard ceiling 30m = 1800000)." }
 

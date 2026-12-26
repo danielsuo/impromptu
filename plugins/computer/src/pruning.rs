@@ -20,6 +20,7 @@ pub const SCREENSHOT_TOOL_NAMES: &[&str] = &[
     "computer_navigate",
     "computer_snapshot",
     "computer_session",
+    "computer_host_open",
 ];
 
 /// Returns `true` when `tool_name` is a `computer_*` tool subject to rolling

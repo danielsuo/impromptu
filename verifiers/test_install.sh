@@ -651,4 +651,16 @@ PY
   pass "release.yml zero inline \${{}} in run blocks (PyYAML unavailable)"
 fi
 
+# 12. Tailscale M1 installer flags (--https-port, --pair) dry-run and non-TTY/--yes safety.
+out="$(env -i HOME="${TMP_ROOT}/ts_dry_h" PATH="${PATH}" TMPDIR="${T1}" \
+  "${POSIX_SH}" "${INSTALL_SH}" --dry-run --with-service --with-tailscale --https-port 8443 --pair --yes 2>&1)"
+assert_contains "dry-run --https-port" "--https=8443" "${out}"
+assert_contains "dry-run --pair" "imp pair" "${out}"
+[[ ! -e "${TMP_ROOT}/ts_dry_h" ]] || fail "--dry-run --pair must not create HOME"
+rc=0
+env -i HOME="${TMP_ROOT}/ts_bad_h" PATH="${PATH}" TMPDIR="${T1}" \
+  "${POSIX_SH}" "${INSTALL_SH}" --dry-run --https-port 0 >/dev/null 2>&1 || rc=$?
+[[ "${rc}" -ne 0 ]] || fail "--https-port 0 must fail"
+pass "install.sh --https-port and --pair dry-run & validation"
+
 echo "=== [test_install] ALL ${PASS_COUNT} TESTS PASSED ==="

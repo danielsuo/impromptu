@@ -1,4 +1,4 @@
-// <imp-scroll> — native 60fps scroll container, sticky pin="bottom", opt-in root PTR & progressive load-more (ui/SPEC.md §7.2.1, §7.3 #77).
+// <imp-scroll> — native 60fps scroll container, sticky pin="bottom", opt-in root PTR & progressive load-more (ui/SPEC.md).
 import { type DrivableHandle, attachDrivable } from '../core/drivable';
 import { getActiveModalRoot } from '../core/focus';
 import { isInOsEdgeGuard } from '../core/gesture';

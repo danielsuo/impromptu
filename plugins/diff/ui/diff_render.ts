@@ -27,9 +27,8 @@ import {
   normalizeWorktreeScope,
   shortChangeRef,
 } from './diff_model.js';
-import { DiffPickerDom, mkCallout, mkStateCard, renderVisualChecks } from './diff_media_render.js';
 import { DiffPanesDom } from './diff_panes_render.js';
-import { DiffReviewDom, syncReviewBar, syncRosterDetail } from './diff_review_render.js';
+import { DiffPickerDom, DiffReviewDom, mkCallout, mkStateCard, renderVisualChecks, syncReviewBar, syncRosterDetail } from './diff_review_render.js';
 import {
   type DiffCallbacks,
   type DiffTab,
@@ -55,351 +54,351 @@ function mkChev(doc: Document): SVGSVGElement {
 const BaseEl = (typeof HTMLElement !== 'undefined' ? HTMLElement : class {}) as typeof HTMLElement;
 
 export class ImpDiffPage extends BaseEl {
-  private built = false;
+  private _a = false;
   private cb: DiffCallbacks | null = null;
   readonly picker = new DiffPickerDom();
   readonly panes = new DiffPanesDom();
   readonly reviewDom = new DiffReviewDom();
 
-  private pickerHost!: HTMLElement;
-  private changeHost!: HTMLElement;
-  private stateHost!: HTMLElement;
+  private _b!: HTMLElement;
+  private _c!: HTMLElement;
+  private _d!: HTMLElement;
   private bar!: HTMLElement;
-  private barSelects!: HTMLElement;
-  private barActions!: HTMLElement;
-  private moreBtn!: HTMLElement;
-  private morePop!: ImpPopover;
-  private moreSelects!: HTMLElement;
-  private moreActions!: HTMLElement;
-  private moreSyncBtn!: HTMLElement;
-  private header!: HTMLElement;
-  private titleRow!: HTMLElement;
-  private titleHeading!: HTMLElement;
-  private titleToggle!: HTMLButtonElement;
-  private titleEl!: HTMLElement;
-  private headerDetails!: HTMLElement;
-  private metaRow!: HTMLElement;
-  private stateBadge!: ImpBadge;
-  private refEl!: HTMLElement;
-  private deltaEl!: HTMLElement;
-  private extLink!: HTMLAnchorElement;
-  private interdiffBadge!: ImpBadge;
-  private tabsEl!: ImpTabs;
-  private stackSel!: ImpSelect;
-  private baseSel!: ImpSelect;
-  private revSel!: ImpSelect;
-  private scopeSel!: ImpSelect;
-  private outlineBtn!: HTMLElement;
-  private modeBtn!: HTMLElement;
-  private wrapBtn!: HTMLElement;
-  private wsBtn!: HTMLElement;
-  private blameBtn!: HTMLElement;
-  private commentBtn!: HTMLElement;
-  private reviewBtn!: HTMLElement;
-  private reviewBar!: HTMLElement;
-  private split!: ImpSplit;
-  private outlineDock!: HTMLElement;
-  private outlineContent!: HTMLElement;
-  private mainScroll!: HTMLElement;
-  private mainInner!: HTMLElement;
-  private banners!: HTMLElement;
-  private descBox!: HTMLElement;
-  private descText!: HTMLElement;
-  private tourIntro!: HTMLElement;
-  private tourOverviewDet: HTMLDetailsElement | null = null;
-  private changeThreads!: HTMLElement;
-  private stream!: HTMLElement;
-  private tailThreads!: HTMLElement;
-  private outdatedSec!: HTMLElement;
-  private outdatedTitle!: HTMLElement;
-  private detachedSec!: HTMLElement;
-  private detachedTitle!: HTMLElement;
-  private mediaSlot!: HTMLElement;
-  private stepper!: HTMLElement;
-  private stepLabel!: HTMLElement;
-  private stepPrev!: HTMLElement;
-  private stepNext!: HTMLElement;
-  private stepReview!: HTMLElement;
-  private outlineSheet!: ImpSheet;
-  private outlineDrawer!: ImpDrawer;
-  private rosterSheet!: ImpSheet;
-  private rosterBody!: HTMLElement;
-  private reviewDrawer!: ImpDrawer;
-  private reviewSheet!: ImpSheet;
-  private reviewContent!: HTMLElement;
-  private bannerSig = '';
-  private introSig = '';
-  private mediaSig = '';
-  private headerOpen = false;
-  private overviewOpen = false;
-  private lastChangeKey = '';
+  private _e!: HTMLElement;
+  private _f!: HTMLElement;
+  private _g!: HTMLElement;
+  private _h!: ImpPopover;
+  private _i!: HTMLElement;
+  private _j!: HTMLElement;
+  private _k!: HTMLElement;
+  private _l!: HTMLElement;
+  private _m!: HTMLElement;
+  private _n!: HTMLElement;
+  private _o!: HTMLButtonElement;
+  private _p!: HTMLElement;
+  private _q!: HTMLElement;
+  private _r!: HTMLElement;
+  private _s!: ImpBadge;
+  private _t!: HTMLElement;
+  private _u!: HTMLElement;
+  private _v!: HTMLAnchorElement;
+  private _w!: ImpBadge;
+  private _x!: ImpTabs;
+  private _y!: ImpSelect;
+  private _z!: ImpSelect;
+  private _A!: ImpSelect;
+  private _B!: ImpSelect;
+  private _C!: HTMLElement;
+  private _D!: HTMLElement;
+  private _E!: HTMLElement;
+  private _F!: HTMLElement;
+  private _G!: HTMLElement;
+  private _H!: HTMLElement;
+  private _I!: HTMLElement;
+  private _J!: HTMLElement;
+  private _K!: ImpSplit;
+  private _L!: HTMLElement;
+  private _M!: HTMLElement;
+  private _N!: HTMLElement;
+  private _O!: HTMLElement;
+  private _P!: HTMLElement;
+  private _Q!: HTMLElement;
+  private _R!: HTMLElement;
+  private _S!: HTMLElement;
+  private _T: HTMLDetailsElement | null = null;
+  private _U!: HTMLElement;
+  private _V!: HTMLElement;
+  private _W!: HTMLElement;
+  private _X!: HTMLElement;
+  private _Y!: HTMLElement;
+  private _Z!: HTMLElement;
+  private _0!: HTMLElement;
+  private _1!: HTMLElement;
+  private _2!: HTMLElement;
+  private _3!: HTMLElement;
+  private _4!: HTMLElement;
+  private _5!: HTMLElement;
+  private _6!: HTMLElement;
+  private _7!: ImpSheet;
+  private _8!: ImpDrawer;
+  private _9!: ImpSheet;
+  private _aa!: HTMLElement;
+  private _ab!: ImpDrawer;
+  private _ac!: ImpSheet;
+  private _ad!: HTMLElement;
+  private _ae = '';
+  private _af = '';
+  private _ag = '';
+  private _ah = false;
+  private _ai = false;
+  private _aj = '';
 
   bind(cb: DiffCallbacks): void {
     this.cb = cb;
-    if (!this.built) this.build();
+    if (!this._a) this._al();
   }
 
-  getMainScroll(): HTMLElement | null { return this.built ? this.mainScroll : null; }
-  getStepper(): HTMLElement | null { return this.built ? this.stepper : null; }
+  getMainScroll(): HTMLElement | null { return this._a ? this._N : null; }
+  getStepper(): HTMLElement | null { return this._a ? this._2 : null; }
   getTreeScroll(): HTMLElement | null { return this.panes.getTreeScroll(); }
   getFilterInput(): HTMLElement | null { return this.panes.getFilterInput(); }
   getComposerInput(): HTMLElement | null { return this.reviewDom.getComposerInput(); }
-  getSplit(): ImpSplit | null { return this.built ? this.split : null; }
+  getSplit(): ImpSplit | null { return this._a ? this._K : null; }
   findDiffView(tab: DiffTab, path: string, hunkId: string, sliceId?: string): ImpDiffView | null {
     return this.panes.findDiffViewForHunk(tab, path, hunkId, sliceId);
   }
 
-  private setHeaderOpen(open: boolean): void {
-    this.headerOpen = open;
-    setAttr(this.header, 'data-expanded', open ? 'true' : 'false');
-    setAttr(this.titleToggle, 'aria-expanded', open ? 'true' : 'false');
-    setHidden(this.headerDetails, !open);
+  private _ak(open: boolean): void {
+    this._ah = open;
+    setAttr(this._l, 'data-expanded', open ? 'true' : 'false');
+    setAttr(this._o, 'aria-expanded', open ? 'true' : 'false');
+    setHidden(this._q, !open);
   }
 
   closeMorePop(): void {
-    if (!this.built || !this.morePop.open) return;
-    for (const s of [this.stackSel, this.baseSel, this.revSel, this.scopeSel]) {
+    if (!this._a || !this._h.open) return;
+    for (const s of [this._y, this._z, this._A, this._B]) {
       if (s.open) s.open = false;
     }
-    this.morePop.open = false;
+    this._h.open = false;
   }
 
-  private build(): void {
+  private _al(): void {
     ensureDiffComponents();
-    this.built = true;
+    this._a = true;
     const doc = this.ownerDocument;
     const cb = this.cb!;
 
-    this.pickerHost = el(doc, 'div', 'df-picker-scroll');
-    this.pickerHost.dataset['part'] = 'picker';
-    this.pickerHost.hidden = true;
+    this._b = el(doc, 'div', 'df-picker-scroll');
+    this._b.dataset['part'] = 'picker';
+    this._b.hidden = true;
 
-    this.stateHost = el(doc, 'div', 'df-state-host');
-    this.stateHost.hidden = true;
+    this._d = el(doc, 'div', 'df-state-host');
+    this._d.hidden = true;
 
-    this.changeHost = el(doc, 'div', 'df-change');
-    this.changeHost.hidden = true;
+    this._c = el(doc, 'div', 'df-change');
+    this._c.hidden = true;
 
-    this.header = el(doc, 'header', 'df-header');
-    this.header.dataset['expanded'] = 'false';
-    this.titleRow = el(doc, 'div', 'df-title-row');
-    this.titleHeading = el(doc, 'h1', 'df-title-heading');
-    this.titleToggle = el(doc, 'button', 'df-title-toggle');
-    this.titleToggle.type = 'button';
-    this.titleToggle.dataset['action'] = 'toggle-header';
-    this.titleToggle.setAttribute('aria-expanded', 'false');
+    this._l = el(doc, 'header', 'df-header');
+    this._l.dataset['expanded'] = 'false';
+    this._m = el(doc, 'div', 'df-title-row');
+    this._n = el(doc, 'h1', 'df-title-heading');
+    this._o = el(doc, 'button', 'df-title-toggle');
+    this._o.type = 'button';
+    this._o.dataset['action'] = 'toggle-header';
+    this._o.setAttribute('aria-expanded', 'false');
     const detId = `df-hdr-det-${++hdrSeq}`;
-    this.titleToggle.setAttribute('aria-controls', detId);
-    this.titleToggle.addEventListener('click', () => this.setHeaderOpen(!this.headerOpen));
-    this.titleEl = el(doc, 'span', 'df-title');
-    this.titleToggle.append(mkChev(doc), this.titleEl);
-    this.titleHeading.appendChild(this.titleToggle);
-    this.stateBadge = mkBadge(doc, '', 'neutral', 'outline');
-    this.refEl = el(doc, 'code', 'df-ref df-mono');
-    this.deltaEl = mkDelta(doc, 0, 0);
-    this.interdiffBadge = mkBadge(doc, '', 'info');
-    this.interdiffBadge.dataset['part'] = 'interdiff-badge';
-    this.interdiffBadge.hidden = true;
-    this.extLink = el(doc, 'a', 'df-ext-link', 'External');
-    this.extLink.target = '_blank';
-    this.extLink.rel = 'noopener noreferrer';
-    this.extLink.appendChild(mkIcon(doc, 'external-link', 'sm'));
-    this.extLink.hidden = true;
-    this.titleRow.append(this.titleHeading, this.stateBadge, this.deltaEl, this.interdiffBadge, this.extLink);
+    this._o.setAttribute('aria-controls', detId);
+    this._o.addEventListener('click', () => this._ak(!this._ah));
+    this._p = el(doc, 'span', 'df-title');
+    this._o.append(mkChev(doc), this._p);
+    this._n.appendChild(this._o);
+    this._s = mkBadge(doc, '', 'neutral', 'outline');
+    this._t = el(doc, 'code', 'df-ref df-mono');
+    this._u = mkDelta(doc, 0, 0);
+    this._w = mkBadge(doc, '', 'info');
+    this._w.dataset['part'] = 'interdiff-badge';
+    this._w.hidden = true;
+    this._v = el(doc, 'a', 'df-ext-link', 'External');
+    this._v.target = '_blank';
+    this._v.rel = 'noopener noreferrer';
+    this._v.appendChild(mkIcon(doc, 'external-link', 'sm'));
+    this._v.hidden = true;
+    this._m.append(this._n, this._s, this._u, this._w, this._v);
 
-    this.headerDetails = el(doc, 'div', 'df-header-details');
-    this.headerDetails.id = detId;
-    this.headerDetails.dataset['part'] = 'header-details';
-    this.headerDetails.hidden = true;
-    this.metaRow = el(doc, 'div', 'df-meta-row');
-    this.metaRow.appendChild(this.refEl);
-    this.descBox = el(doc, 'div', 'df-desc');
-    this.descText = el(doc, 'pre', 'df-desc-text');
-    this.descBox.appendChild(this.descText);
-    this.headerDetails.append(this.metaRow, this.descBox);
-    this.header.append(this.titleRow, this.headerDetails);
+    this._q = el(doc, 'div', 'df-header-details');
+    this._q.id = detId;
+    this._q.dataset['part'] = 'header-details';
+    this._q.hidden = true;
+    this._r = el(doc, 'div', 'df-meta-row');
+    this._r.appendChild(this._t);
+    this._Q = el(doc, 'div', 'df-desc');
+    this._R = el(doc, 'pre', 'df-desc-text');
+    this._Q.appendChild(this._R);
+    this._q.append(this._r, this._Q);
+    this._l.append(this._m, this._q);
 
     this.bar = el(doc, 'div', 'df-bar');
     this.bar.dataset['part'] = 'toolbar';
-    this.outlineBtn = mkButton(doc, 'Outline', {
+    this._C = mkButton(doc, 'Outline', {
       variant: 'ghost', icon: 'folder', action: 'toggle-outline', onAction: () => cb.onToggleOutline(),
     });
-    this.tabsEl = doc.createElement('imp-tabs') as ImpTabs;
-    this.tabsEl.dataset['part'] = 'lens-tabs';
-    this.tabsEl.setAttribute('variant', 'pill');
-    this.tabsEl.setAttribute('aria-label', 'Diff lens');
-    this.tabsEl.tabs = [{ id: 'tour', label: 'Tour' }, { id: 'files', label: 'Files' }];
-    this.tabsEl.addEventListener('imp-change', (ev) => {
+    this._x = doc.createElement('imp-tabs') as ImpTabs;
+    this._x.dataset['part'] = 'lens-tabs';
+    this._x.setAttribute('variant', 'pill');
+    this._x.setAttribute('aria-label', 'Diff lens');
+    this._x.tabs = [{ id: 'tour', label: 'Tour' }, { id: 'files', label: 'Files' }];
+    this._x.addEventListener('imp-change', (ev) => {
       const v = (ev as CustomEvent<TabsChangeDetail>).detail?.value;
       if (v === 'tour' || v === 'files') cb.onSelectTab(v);
     });
-    this.stackSel = mkSelect(doc, 'Change stack', 'stack-select', (v) => { if (v) cb.onSelectStack(v); });
-    this.baseSel = mkSelect(doc, 'Compare base revision', 'base-select', (v) => cb.onSelectBase(v));
-    this.revSel = mkSelect(doc, 'Target revision', 'rev-select', (v) => cb.onSelectRev(v));
-    this.scopeSel = mkSelect(doc, 'Checkout scope', 'scope-select', (v) => {
+    this._y = mkSelect(doc, 'Change stack', 'stack-select', (v) => { if (v) cb.onSelectStack(v); });
+    this._z = mkSelect(doc, 'Compare base revision', 'base-select', (v) => cb.onSelectBase(v));
+    this._A = mkSelect(doc, 'Target revision', 'rev-select', (v) => cb.onSelectRev(v));
+    this._B = mkSelect(doc, 'Checkout scope', 'scope-select', (v) => {
       if (v === 'worktree' || v === 'staged' || v === 'unstaged') cb.onSelectScope(v as DiffWorktreeScope);
     });
-    this.barSelects = el(doc, 'div', 'df-bar-selects');
-    this.barSelects.append(this.stackSel, this.baseSel, this.revSel, this.scopeSel);
+    this._e = el(doc, 'div', 'df-bar-selects');
+    this._e.append(this._y, this._z, this._A, this._B);
 
-    this.barActions = el(doc, 'div', 'df-ctrl-group');
-    this.modeBtn = mkButton(doc, 'Split', { variant: 'ghost', action: 'toggle-mode', onAction: () => cb.onToggleMode() });
-    this.wrapBtn = mkButton(doc, 'Wrap', { variant: 'ghost', action: 'toggle-wrap', onAction: () => cb.onToggleWrap() });
-    this.wsBtn = mkButton(doc, 'Ignore WS', { variant: 'ghost', action: 'toggle-ws', onAction: () => cb.onToggleIgnoreWs() });
-    this.blameBtn = mkButton(doc, 'Blame', { variant: 'ghost', action: 'toggle-blame', onAction: () => cb.onToggleBlame() });
-    this.commentBtn = mkButton(doc, 'Comment', {
+    this._f = el(doc, 'div', 'df-ctrl-group');
+    this._D = mkButton(doc, 'Split', { variant: 'ghost', action: 'toggle-mode', onAction: () => cb.onToggleMode() });
+    this._E = mkButton(doc, 'Wrap', { variant: 'ghost', action: 'toggle-wrap', onAction: () => cb.onToggleWrap() });
+    this._F = mkButton(doc, 'Ignore WS', { variant: 'ghost', action: 'toggle-ws', onAction: () => cb.onToggleIgnoreWs() });
+    this._G = mkButton(doc, 'Blame', { variant: 'ghost', action: 'toggle-blame', onAction: () => cb.onToggleBlame() });
+    this._H = mkButton(doc, 'Comment', {
       variant: 'ghost', icon: 'message-circle', action: 'comment-change',
       ariaLabel: 'Comment on change',
       onAction: () => { this.closeMorePop(); cb.onOpenChangeComment(); },
     });
-    this.moreSyncBtn = mkButton(doc, 'Sync', {
+    this._k = mkButton(doc, 'Sync', {
       variant: 'ghost', icon: 'refresh-cw', action: 'sync-review',
       ariaLabel: 'Sync review', onAction: () => cb.onSyncReview(),
     });
-    this.moreBtn = mkButton(doc, '', {
+    this._g = mkButton(doc, '', {
       variant: 'ghost', icon: 'more-horizontal', iconOnly: true, action: 'toggle-more',
       part: 'more-btn', ariaLabel: 'More diff controls', onAction: () => {},
     });
-    this.moreBtn.hidden = true;
-    this.morePop = doc.createElement('imp-popover') as ImpPopover;
-    this.morePop.className = 'df-more-pop';
-    this.morePop.dataset['part'] = 'more-popover';
-    this.morePop.setAttribute('placement', 'bottom-end');
-    this.morePop.setAttribute('aria-label', 'Diff controls');
-    this.morePop.anchor = this.moreBtn;
-    this.moreSelects = el(doc, 'div', 'df-more-selects');
-    this.moreActions = el(doc, 'div', 'df-more-actions');
-    this.morePop.append(this.moreSelects, this.moreActions);
-    this.reviewBtn = mkButton(doc, 'Review (0)', {
+    this._g.hidden = true;
+    this._h = doc.createElement('imp-popover') as ImpPopover;
+    this._h.className = 'df-more-pop';
+    this._h.dataset['part'] = 'more-popover';
+    this._h.setAttribute('placement', 'bottom-end');
+    this._h.setAttribute('aria-label', 'Diff controls');
+    this._h.anchor = this._g;
+    this._i = el(doc, 'div', 'df-more-selects');
+    this._j = el(doc, 'div', 'df-more-actions');
+    this._h.append(this._i, this._j);
+    this._I = mkButton(doc, 'Review (0)', {
       variant: 'primary', action: 'open-review', part: 'review-btn',
       onAction: () => cb.onSetReviewDrawerOpen(true),
     });
-    this.barActions.append(this.modeBtn, this.wrapBtn, this.wsBtn, this.blameBtn, this.commentBtn, this.moreBtn, this.reviewBtn);
-    this.bar.append(this.outlineBtn, this.tabsEl, this.barSelects, this.barActions, this.morePop);
+    this._f.append(this._D, this._E, this._F, this._G, this._H, this._g, this._I);
+    this.bar.append(this._C, this._x, this._e, this._f, this._h);
 
-    this.reviewBar = el(doc, 'div', 'df-review-bar');
-    this.reviewBar.dataset['part'] = 'review-bar';
-    this.reviewBar.hidden = true;
+    this._J = el(doc, 'div', 'df-review-bar');
+    this._J.dataset['part'] = 'review-bar';
+    this._J.hidden = true;
 
-    this.split = doc.createElement('imp-split') as ImpSplit;
-    this.split.className = 'df-split';
-    this.split.setAttribute('orientation', 'horizontal');
-    this.split.sizes = [0.24, 0.76];
-    this.split.minPx = [240, 560];
-    this.split.collapsible = [true, false];
+    this._K = doc.createElement('imp-split') as ImpSplit;
+    this._K.className = 'df-split';
+    this._K.setAttribute('orientation', 'horizontal');
+    this._K.sizes = [0.24, 0.76];
+    this._K.minPx = [240, 560];
+    this._K.collapsible = [true, false];
 
-    this.outlineDock = el(doc, 'aside', 'df-outline-dock');
-    this.outlineDock.setAttribute('aria-label', 'Diff outline');
-    this.outlineDock.setAttribute('label', 'outline');
-    this.outlineContent = el(doc, 'div', 'df-outline');
-    this.outlineDock.appendChild(this.outlineContent);
+    this._L = el(doc, 'aside', 'df-outline-dock');
+    this._L.setAttribute('aria-label', 'Diff outline');
+    this._L.setAttribute('label', 'outline');
+    this._M = el(doc, 'div', 'df-outline');
+    this._L.appendChild(this._M);
 
     // Direct children of <imp-split> must omit `data-part` (split.ts treats `[data-part]` as internal chrome).
     const mainPane = el(doc, 'div', 'df-main-pane');
     mainPane.setAttribute('label', 'diff');
-    this.mainScroll = el(doc, 'div', 'df-scroll');
-    this.mainScroll.dataset['part'] = 'scroll';
-    this.mainScroll.tabIndex = -1;
-    this.mainInner = el(doc, 'div', 'df-main');
-    this.banners = el(doc, 'div', 'df-banners');
-    this.tourIntro = el(doc, 'div', 'df-tour-intro');
-    this.changeThreads = el(doc, 'div', 'df-thread-stack');
-    this.changeThreads.dataset['part'] = 'change-threads';
-    this.stream = el(doc, 'div', 'df-stream');
-    this.tailThreads = el(doc, 'div', 'df-tail-threads');
-    this.outdatedSec = el(doc, 'section', 'df-tail-sec');
-    this.outdatedSec.dataset['part'] = 'outdated-threads';
-    this.outdatedTitle = el(doc, 'h2', 'df-sec-title');
-    this.detachedSec = el(doc, 'section', 'df-tail-sec');
-    this.detachedSec.dataset['part'] = 'detached-threads';
-    this.detachedTitle = el(doc, 'h2', 'df-sec-title');
-    this.mediaSlot = el(doc, 'div', 'df-media-slot');
-    this.mainInner.append(this.banners, this.tourIntro, this.changeThreads, this.stream, this.tailThreads, this.mediaSlot);
-    this.mainScroll.append(this.header, this.reviewBar, this.mainInner);
-    mainPane.appendChild(this.mainScroll);
+    this._N = el(doc, 'div', 'df-scroll');
+    this._N.dataset['part'] = 'scroll';
+    this._N.tabIndex = -1;
+    this._O = el(doc, 'div', 'df-main');
+    this._P = el(doc, 'div', 'df-banners');
+    this._S = el(doc, 'div', 'df-tour-intro');
+    this._U = el(doc, 'div', 'df-thread-stack');
+    this._U.dataset['part'] = 'change-threads';
+    this._V = el(doc, 'div', 'df-stream');
+    this._W = el(doc, 'div', 'df-tail-threads');
+    this._X = el(doc, 'section', 'df-tail-sec');
+    this._X.dataset['part'] = 'outdated-threads';
+    this._Y = el(doc, 'h2', 'df-sec-title');
+    this._Z = el(doc, 'section', 'df-tail-sec');
+    this._Z.dataset['part'] = 'detached-threads';
+    this._0 = el(doc, 'h2', 'df-sec-title');
+    this._1 = el(doc, 'div', 'df-media-slot');
+    this._O.append(this._P, this._S, this._U, this._V, this._W, this._1);
+    this._N.append(this._l, this._J, this._O);
+    mainPane.appendChild(this._N);
 
-    this.split.append(this.outlineDock, mainPane);
+    this._K.append(this._L, mainPane);
 
-    this.stepper = el(doc, 'nav', 'df-stepper');
-    this.stepper.dataset['part'] = 'mobile-stepper';
-    this.stepper.setAttribute('aria-label', 'Hunk navigation');
+    this._2 = el(doc, 'nav', 'df-stepper');
+    this._2.dataset['part'] = 'mobile-stepper';
+    this._2.setAttribute('aria-label', 'Hunk navigation');
     const stepOutline = mkButton(doc, '', {
       variant: 'ghost', icon: 'folder', iconOnly: true, action: 'stepper-outline',
       ariaLabel: 'Open outline', onAction: () => cb.onSetOutlineOpen(true),
     });
-    this.stepPrev = mkButton(doc, 'Prev', {
+    this._4 = mkButton(doc, 'Prev', {
       variant: 'ghost', action: 'step-prev', ariaLabel: 'Previous hunk', onAction: () => cb.onStepHunk(-1),
     });
-    this.stepLabel = el(doc, 'span', 'df-step-label', 'Hunk 0/0');
-    this.stepNext = mkButton(doc, 'Next', {
+    this._3 = el(doc, 'span', 'df-step-label', 'Hunk 0/0');
+    this._5 = mkButton(doc, 'Next', {
       variant: 'ghost', action: 'step-next', ariaLabel: 'Next hunk', onAction: () => cb.onStepHunk(1),
     });
-    this.stepReview = mkButton(doc, 'Review (0)', {
+    this._6 = mkButton(doc, 'Review (0)', {
       variant: 'outline', action: 'stepper-review', onAction: () => cb.onSetReviewDrawerOpen(true),
     });
-    this.stepper.append(stepOutline, this.stepPrev, this.stepLabel, this.stepNext, this.stepReview);
+    this._2.append(stepOutline, this._4, this._3, this._5, this._6);
 
-    this.changeHost.append(this.bar, this.split, this.stepper);
+    this._c.append(this.bar, this._K, this._2);
 
-    this.outlineSheet = doc.createElement('imp-sheet') as ImpSheet;
-    this.outlineSheet.dataset['part'] = 'outline-sheet';
-    this.outlineSheet.title = 'Outline';
-    this.outlineSheet.addEventListener('imp-close', (ev) => { if (ev.target === this.outlineSheet) cb.onSetOutlineOpen(false); });
+    this._7 = doc.createElement('imp-sheet') as ImpSheet;
+    this._7.dataset['part'] = 'outline-sheet';
+    this._7.title = 'Outline';
+    this._7.addEventListener('imp-close', (ev) => { if (ev.target === this._7) cb.onSetOutlineOpen(false); });
 
-    this.outlineDrawer = doc.createElement('imp-drawer') as ImpDrawer;
-    this.outlineDrawer.dataset['part'] = 'outline-drawer';
-    this.outlineDrawer.setAttribute('side', 'start');
-    this.outlineDrawer.title = 'Outline';
-    this.outlineDrawer.addEventListener('imp-close', (ev) => { if (ev.target === this.outlineDrawer) cb.onSetOutlineOpen(false); });
+    this._8 = doc.createElement('imp-drawer') as ImpDrawer;
+    this._8.dataset['part'] = 'outline-drawer';
+    this._8.setAttribute('side', 'start');
+    this._8.title = 'Outline';
+    this._8.addEventListener('imp-close', (ev) => { if (ev.target === this._8) cb.onSetOutlineOpen(false); });
 
-    this.rosterSheet = doc.createElement('imp-sheet') as ImpSheet;
-    this.rosterSheet.dataset['part'] = 'roster-sheet';
-    this.rosterSheet.title = 'Reviewers & checks';
-    this.rosterBody = el(doc, 'div', 'df-sheet-body');
-    this.rosterSheet.appendChild(this.rosterBody);
-    this.rosterSheet.addEventListener('imp-close', (ev) => { if (ev.target === this.rosterSheet) cb.onSetRosterOpen(false); });
+    this._9 = doc.createElement('imp-sheet') as ImpSheet;
+    this._9.dataset['part'] = 'roster-sheet';
+    this._9.title = 'Reviewers & checks';
+    this._aa = el(doc, 'div', 'df-sheet-body');
+    this._9.appendChild(this._aa);
+    this._9.addEventListener('imp-close', (ev) => { if (ev.target === this._9) cb.onSetRosterOpen(false); });
 
-    this.reviewContent = el(doc, 'div', 'df-drawer-body');
-    this.reviewDrawer = doc.createElement('imp-drawer') as ImpDrawer;
-    this.reviewDrawer.dataset['part'] = 'review-drawer';
-    this.reviewDrawer.setAttribute('side', 'end');
-    this.reviewDrawer.setAttribute('size', 'lg');
-    this.reviewDrawer.title = 'Review';
-    this.reviewDrawer.appendChild(this.reviewContent);
-    this.reviewDrawer.addEventListener('imp-close', (ev) => { if (ev.target === this.reviewDrawer) cb.onSetReviewDrawerOpen(false); });
+    this._ad = el(doc, 'div', 'df-drawer-body');
+    this._ab = doc.createElement('imp-drawer') as ImpDrawer;
+    this._ab.dataset['part'] = 'review-drawer';
+    this._ab.setAttribute('side', 'end');
+    this._ab.setAttribute('size', 'lg');
+    this._ab.title = 'Review';
+    this._ab.appendChild(this._ad);
+    this._ab.addEventListener('imp-close', (ev) => { if (ev.target === this._ab) cb.onSetReviewDrawerOpen(false); });
 
-    this.reviewSheet = doc.createElement('imp-sheet') as ImpSheet;
-    this.reviewSheet.dataset['part'] = 'review-sheet';
-    this.reviewSheet.title = 'Review';
-    this.reviewSheet.addEventListener('imp-close', (ev) => { if (ev.target === this.reviewSheet) cb.onSetReviewDrawerOpen(false); });
+    this._ac = doc.createElement('imp-sheet') as ImpSheet;
+    this._ac.dataset['part'] = 'review-sheet';
+    this._ac.title = 'Review';
+    this._ac.addEventListener('imp-close', (ev) => { if (ev.target === this._ac) cb.onSetReviewDrawerOpen(false); });
 
     this.append(
-      this.pickerHost, this.stateHost, this.changeHost,
-      this.outlineSheet, this.outlineDrawer, this.rosterSheet, this.reviewDrawer, this.reviewSheet,
+      this._b, this._d, this._c,
+      this._7, this._8, this._9, this._ab, this._ac,
     );
   }
 
-  private clearChangeDom(): void {
-    if (!this.titleEl.textContent && !this.stream.firstChild && !this.reviewBar.firstChild && !this.banners.firstChild) return;
-    setText(this.titleEl, '');
-    setText(this.refEl, '');
-    setText(this.descText, '');
-    for (const h of [this.stream, this.changeThreads, this.tailThreads, this.banners, this.tourIntro, this.mediaSlot, this.reviewBar, this.rosterBody]) {
+  private _am(): void {
+    if (!this._p.textContent && !this._V.firstChild && !this._J.firstChild && !this._P.firstChild) return;
+    setText(this._p, '');
+    setText(this._t, '');
+    setText(this._R, '');
+    for (const h of [this._V, this._U, this._W, this._P, this._S, this._1, this._J, this._aa]) {
       if (h.firstChild) syncChildren(h, []);
     }
-    this.tourOverviewDet = null;
-    this.reviewBar.hidden = true;
-    delete this.reviewBar.dataset['sig'];
-    this.bannerSig = '';
-    this.introSig = '';
-    this.mediaSig = '';
+    this._T = null;
+    this._J.hidden = true;
+    delete this._J.dataset['sig'];
+    this._ae = '';
+    this._af = '';
+    this._ag = '';
     this.panes.clearOutline();
     this.panes.prune(new Set(), new Set());
     this.reviewDom.prune(new Set(), new Set());
   }
 
   render(state: DiffUiState, tIdx: TourIndex, thIdx: ThreadIndex): void {
-    if (!this.built || !this.cb) return;
+    if (!this._a || !this.cb) return;
     const doc = this.ownerDocument;
     const cb = this.cb;
     const mobile = state.viewportWidth < 600;
@@ -408,105 +407,105 @@ export class ImpDiffPage extends BaseEl {
     const canSplit = state.viewportWidth >= 1024;
     setAttr(this, 'data-tier', mobile ? 'mobile' : wide ? 'wide' : 'tablet');
     setAttr(this, 'data-tab', state.activeTab);
-    if (this.morePop.open && this.closest('[hidden], [data-pane-inactive="true"]')) this.closeMorePop();
+    if (this._h.open && this.closest('[hidden], [data-pane-inactive="true"]')) this.closeMorePop();
 
     if (!state.route.change || !state.snapshot) {
       this.closeMorePop();
-      for (const ov of [this.outlineSheet, this.outlineDrawer, this.rosterSheet, this.reviewDrawer, this.reviewSheet]) {
+      for (const ov of [this._7, this._8, this._9, this._ab, this._ac]) {
         if (ov.open) ov.open = false;
       }
-      this.setHeaderOpen(false);
-      this.overviewOpen = false;
-      this.lastChangeKey = '';
-      if (this.titleToggle.title) this.titleToggle.title = '';
+      this._ak(false);
+      this._ai = false;
+      this._aj = '';
+      if (this._o.title) this._o.title = '';
     }
 
-    if (!state.snapshot) this.clearChangeDom();
+    if (!state.snapshot) this._am();
 
     if (!state.route.change) {
       setAttr(this, 'data-load-state', state.picker ? 'ready' : state.pickerError ? 'error' : state.pickerLoadingVisible ? 'skeleton' : 'quiet');
-      setHidden(this.pickerHost, false);
-      setHidden(this.stateHost, true);
-      if (this.stateHost.firstChild) syncChildren(this.stateHost, []);
-      setHidden(this.changeHost, true);
+      setHidden(this._b, false);
+      setHidden(this._d, true);
+      if (this._d.firstChild) syncChildren(this._d, []);
+      setHidden(this._c, true);
       this.panes.syncHiddenFilter(state.route.q, state.route.filter);
-      this.picker.sync(this.pickerHost, state, cb);
+      this.picker.sync(this._b, state, cb);
       return;
     }
-    setHidden(this.pickerHost, true);
-    if (!state.picker && this.pickerHost.firstChild) this.picker.sync(this.pickerHost, state, cb);
+    setHidden(this._b, true);
+    if (!state.picker && this._b.firstChild) this.picker.sync(this._b, state, cb);
 
     const snap = state.snapshot;
     if (!snap) {
       setAttr(this, 'data-load-state', state.error ? 'error' : state.loadingVisible ? 'skeleton' : 'quiet');
-      setHidden(this.changeHost, true);
-      setHidden(this.stateHost, false);
+      setHidden(this._c, true);
+      setHidden(this._d, false);
       if (state.error) {
         const actions = el(doc, 'div', 'df-link-row');
         actions.append(
           mkButton(doc, 'Retry', { variant: 'primary', onAction: () => cb.onRetry() }),
           mkButton(doc, 'All changes', { variant: 'ghost', onAction: () => cb.onOpenChange('') }),
         );
-        syncChildren(this.stateHost, [mkStateCard(doc, state.offline ? 'offline' : 'error', 'Could not open diff', state.error, actions)]);
+        syncChildren(this._d, [mkStateCard(doc, state.offline ? 'offline' : 'error', 'Could not open diff', state.error, actions)]);
       } else {
-        syncDelayedSkeleton(this.stateHost, 6, state.loadingVisible);
+        syncDelayedSkeleton(this._d, 6, state.loadingVisible);
       }
       return;
     }
     setAttr(this, 'data-load-state', 'ready');
-    const wasHidden = this.changeHost.hidden;
-    setHidden(this.stateHost, true);
-    if (this.stateHost.firstChild) syncChildren(this.stateHost, []);
-    setHidden(this.changeHost, false);
+    const wasHidden = this._c.hidden;
+    setHidden(this._d, true);
+    if (this._d.firstChild) syncChildren(this._d, []);
+    setHidden(this._c, false);
 
-    if (snap.change_key !== this.lastChangeKey) {
-      this.lastChangeKey = snap.change_key;
-      this.setHeaderOpen(false);
-      this.overviewOpen = false;
+    if (snap.change_key !== this._aj) {
+      this._aj = snap.change_key;
+      this._ak(false);
+      this._ai = false;
       this.closeMorePop();
     }
 
     const titleText = snap.title || shortChangeRef(snap.change_ref);
-    setText(this.titleEl, titleText);
-    setAttr(this.titleToggle, 'title', titleText);
-    setText(this.stateBadge, snap.state);
-    setAttr(this.stateBadge, 'tone', snap.state === 'landed' ? 'ok' : snap.state === 'pending' ? 'info' : 'neutral');
-    setText(this.refEl, shortChangeRef(snap.change_ref));
-    syncDelta(this.deltaEl, snap.stats.added, snap.stats.deleted);
+    setText(this._p, titleText);
+    setAttr(this._o, 'title', titleText);
+    setText(this._s, snap.state);
+    setAttr(this._s, 'tone', snap.state === 'landed' ? 'ok' : snap.state === 'pending' ? 'info' : 'neutral');
+    setText(this._t, shortChangeRef(snap.change_ref));
+    syncDelta(this._u, snap.stats.added, snap.stats.deleted);
     if (mobile) {
-      syncChildren(this.metaRow, [this.stateBadge, this.refEl, this.extLink]);
-      syncChildren(this.titleRow, [this.titleHeading, this.deltaEl, this.interdiffBadge]);
+      syncChildren(this._r, [this._s, this._t, this._v]);
+      syncChildren(this._m, [this._n, this._u, this._w]);
     } else {
-      syncChildren(this.titleRow, [this.titleHeading, this.stateBadge, this.deltaEl, this.interdiffBadge, this.extLink]);
-      syncChildren(this.metaRow, [this.refEl]);
+      syncChildren(this._m, [this._n, this._s, this._u, this._w, this._v]);
+      syncChildren(this._r, [this._t]);
     }
 
     if (snap.interdiff) {
       const im = INTERDIFF_META[snap.interdiff.kind];
-      setHidden(this.interdiffBadge, false);
-      setText(this.interdiffBadge, `${im.label} (${snap.interdiff.from_rev} \u2192 ${snap.interdiff.to_rev})`);
-      setAttr(this.interdiffBadge, 'tone', im.tone);
-      setAttr(this.interdiffBadge, 'data-kind', snap.interdiff.kind);
-      setAttr(this.interdiffBadge, 'title', snap.interdiff.note || im.detail);
+      setHidden(this._w, false);
+      setText(this._w, `${im.label} (${snap.interdiff.from_rev} \u2192 ${snap.interdiff.to_rev})`);
+      setAttr(this._w, 'tone', im.tone);
+      setAttr(this._w, 'data-kind', snap.interdiff.kind);
+      setAttr(this._w, 'title', snap.interdiff.note || im.detail);
     } else {
-      setHidden(this.interdiffBadge, true);
+      setHidden(this._w, true);
     }
 
     const ext = snap.external_url || state.review?.review.external_url;
     if (isSafeExternalUrl(ext)) {
-      setHidden(this.extLink, false);
-      setAttr(this.extLink, 'href', ext);
+      setHidden(this._v, false);
+      setAttr(this._v, 'href', ext);
     } else {
-      setHidden(this.extLink, true);
+      setHidden(this._v, true);
     }
 
     // Workbench topbar suppresses viewTabs at breadcrumb depth > 1 (active change), so keep lens tabs visible here.
-    setHidden(this.tabsEl, false);
-    if (this.tabsEl.value !== state.activeTab) this.tabsEl.value = state.activeTab;
+    setHidden(this._x, false);
+    if (this._x.value !== state.activeTab) this._x.value = state.activeTab;
 
     const stack = snap.stack;
     if (stack && stack.entries.length > 1) {
-      setHidden(this.stackSel, false);
+      setHidden(this._y, false);
       const opts = stack.entries.map((e, i) => ({
         value: e.change_ref,
         label: `${i + 1}/${stack.entries.length}: ${e.label || e.title}`,
@@ -515,15 +514,15 @@ export class ImpDiffPage extends BaseEl {
       const activeRef = stack.cumulative && stack.cumulative_ref
         ? stack.cumulative_ref
         : (stack.entries[stack.active_idx]?.change_ref ?? snap.change_ref);
-      syncSelect(this.stackSel, opts, activeRef);
+      syncSelect(this._y, opts, activeRef);
     } else {
-      setHidden(this.stackSel, true);
+      setHidden(this._y, true);
     }
 
     const revs = snap.revisions.length ? snap.revisions : [snap.rev];
     const revOpts = revs.map((r) => ({ value: r.rev_id, label: r.label || `rev ${r.rev_id}` }));
-    setHidden(this.revSel, revs.length <= 1);
-    if (!this.revSel.hidden) syncSelect(this.revSel, revOpts, state.route.rev || snap.rev.rev_id);
+    setHidden(this._A, revs.length <= 1);
+    if (!this._A.hidden) syncSelect(this._A, revOpts, state.route.rev || snap.rev.rev_id);
 
     const lastSeen = state.progress?.last_seen_rev ?? '';
     const hasPriorSeen = Boolean(lastSeen && lastSeen !== snap.rev.rev_id);
@@ -534,87 +533,87 @@ export class ImpDiffPage extends BaseEl {
       bOpts.push({ value: state.route.base, label: `Base: rev ${state.route.base}` });
     }
     const showBase = Boolean(snap.caps.interdiff && bOpts.length > 1);
-    setHidden(this.baseSel, !showBase);
-    if (showBase) syncSelect(this.baseSel, bOpts, state.route.base);
+    setHidden(this._z, !showBase);
+    if (showBase) syncSelect(this._z, bOpts, state.route.base);
 
-    setHidden(this.scopeSel, !snap.caps.staged_index);
-    if (snap.caps.staged_index) syncSelect(this.scopeSel, SCOPE_OPTS, normalizeWorktreeScope(state.route.scope));
+    setHidden(this._B, !snap.caps.staged_index);
+    if (snap.caps.staged_index) syncSelect(this._B, SCOPE_OPTS, normalizeWorktreeScope(state.route.scope));
 
-    setHidden(this.modeBtn, !canSplit);
-    setButtonLabel(this.modeBtn, state.mode === 'split' ? 'Unified' : 'Split');
-    setAttr(this.modeBtn, 'aria-pressed', state.mode === 'split' ? 'true' : 'false');
-    setAttr(this.wrapBtn, 'aria-pressed', state.wrap ? 'true' : 'false');
-    setHidden(this.wsBtn, false);
-    setAttr(this.wsBtn, 'aria-pressed', state.ignoreWhitespace ? 'true' : 'false');
-    setHidden(this.blameBtn, !snap.caps.blame || mobile);
-    setAttr(this.blameBtn, 'aria-pressed', state.showBlame ? 'true' : 'false');
-    setHidden(this.outlineBtn, mobile);
-    setAttr(this.outlineBtn, 'aria-expanded', (wide ? !state.outlineCollapsed : state.outlineOpen) ? 'true' : 'false');
+    setHidden(this._D, !canSplit);
+    setButtonLabel(this._D, state.mode === 'split' ? 'Unified' : 'Split');
+    setAttr(this._D, 'aria-pressed', state.mode === 'split' ? 'true' : 'false');
+    setAttr(this._E, 'aria-pressed', state.wrap ? 'true' : 'false');
+    setHidden(this._F, false);
+    setAttr(this._F, 'aria-pressed', state.ignoreWhitespace ? 'true' : 'false');
+    setHidden(this._G, !snap.caps.blame || mobile);
+    setAttr(this._G, 'aria-pressed', state.showBlame ? 'true' : 'false');
+    setHidden(this._C, mobile);
+    setAttr(this._C, 'aria-expanded', (wide ? !state.outlineCollapsed : state.outlineOpen) ? 'true' : 'false');
 
     const reviewCount = state.drafts.length + state.selectedComments.size;
     const reviewLbl = `Review (${reviewCount})`;
-    setButtonLabel(this.reviewBtn, reviewLbl);
-    setButtonLabel(this.stepReview, reviewLbl);
-    setHidden(this.reviewBtn, mobile);
+    setButtonLabel(this._I, reviewLbl);
+    setButtonLabel(this._6, reviewLbl);
+    setHidden(this._I, mobile);
 
-    const sels = [this.stackSel, this.baseSel, this.revSel, this.scopeSel];
+    const sels = [this._y, this._z, this._A, this._B];
     const hasAnySel = sels.some((s) => !s.hidden);
     if (inlineControls) {
       this.closeMorePop();
-      syncChildren(this.barSelects, sels);
-      setHidden(this.barSelects, !hasAnySel);
-      setHidden(this.moreSelects, true);
-      syncChildren(this.barActions, [this.modeBtn, this.wrapBtn, this.wsBtn, this.blameBtn, this.commentBtn, this.moreBtn, this.reviewBtn]);
-      if (this.moreSyncBtn.parentNode) this.moreSyncBtn.remove();
-      setHidden(this.moreBtn, true);
+      syncChildren(this._e, sels);
+      setHidden(this._e, !hasAnySel);
+      setHidden(this._i, true);
+      syncChildren(this._f, [this._D, this._E, this._F, this._G, this._H, this._g, this._I]);
+      if (this._k.parentNode) this._k.remove();
+      setHidden(this._g, true);
     } else {
-      syncChildren(this.moreSelects, sels);
-      setHidden(this.moreSelects, !hasAnySel);
-      setHidden(this.barSelects, true);
-      const popActs: HTMLElement[] = [this.wsBtn, this.blameBtn, this.commentBtn];
+      syncChildren(this._i, sels);
+      setHidden(this._i, !hasAnySel);
+      setHidden(this._e, true);
+      const popActs: HTMLElement[] = [this._F, this._G, this._H];
       if (mobile && state.canSyncReview) {
-        setButtonLabel(this.moreSyncBtn, state.syncingReview ? 'Syncing\u2026' : 'Sync');
-        setBoolAttr(this.moreSyncBtn, 'disabled', state.syncingReview || state.offline);
-        setBoolAttr(this.moreSyncBtn, 'loading', state.syncingReview);
-        popActs.push(this.moreSyncBtn);
+        setButtonLabel(this._k, state.syncingReview ? 'Syncing\u2026' : 'Sync');
+        setBoolAttr(this._k, 'disabled', state.syncingReview || state.offline);
+        setBoolAttr(this._k, 'loading', state.syncingReview);
+        popActs.push(this._k);
       }
-      syncChildren(this.moreActions, popActs);
-      syncChildren(this.barActions, [this.modeBtn, this.wrapBtn, this.moreBtn, this.reviewBtn]);
-      setHidden(this.moreBtn, false);
+      syncChildren(this._j, popActs);
+      syncChildren(this._f, [this._D, this._E, this._g, this._I]);
+      setHidden(this._g, false);
       const hasActiveMore = Boolean(
-        state.ignoreWhitespace || (!this.blameBtn.hidden && state.showBlame) || state.route.base ||
+        state.ignoreWhitespace || (!this._G.hidden && state.showBlame) || state.route.base ||
         (snap.caps.staged_index && normalizeWorktreeScope(state.route.scope) !== 'worktree'),
       );
-      setAttr(this.moreBtn, 'data-has-active', hasActiveMore ? 'true' : null);
+      setAttr(this._g, 'data-has-active', hasActiveMore ? 'true' : null);
     }
 
-    syncReviewBar(this.reviewBar, state, cb);
+    syncReviewBar(this._J, state, cb);
     if (mobile) {
-      if (this.reviewBar.parentElement !== this.bar) moveChild(this.bar, this.reviewBar, this.barSelects);
-    } else if (this.reviewBar.parentElement !== this.mainScroll) {
-      moveChild(this.mainScroll, this.reviewBar, this.mainInner);
+      if (this._J.parentElement !== this.bar) moveChild(this.bar, this._J, this._e);
+    } else if (this._J.parentElement !== this._N) {
+      moveChild(this._N, this._J, this._O);
     }
 
     // Place single shared outline node in desktop dock, tablet drawer, or mobile sheet.
-    const outlineTarget = wide ? this.outlineDock : mobile ? this.outlineSheet : this.outlineDrawer;
-    const tierMoved = this.outlineContent.parentElement !== outlineTarget;
-    if (tierMoved) moveChild(outlineTarget, this.outlineContent, null);
+    const outlineTarget = wide ? this._L : mobile ? this._7 : this._8;
+    const tierMoved = this._M.parentElement !== outlineTarget;
+    if (tierMoved) moveChild(outlineTarget, this._M, null);
     const hideDock = !wide || state.outlineCollapsed;
     const nextHide = hideDock ? 'true' : 'false';
     // Keep `outlineDock.hidden = false` so <imp-split> retains 2 tracks and preserves saved `sizes`.
-    const prevHide = this.split.getAttribute('data-outline-hidden');
+    const prevHide = this._K.getAttribute('data-outline-hidden');
     const instantDock = wasHidden || prevHide === null || tierMoved;
-    const applyDock = (): void => { this.split.collapsed = hideDock ? [0] : []; };
+    const applyDock = (): void => { this._K.collapsed = hideDock ? [0] : []; };
     if (hideDock) {
       if (wasHidden || prevHide !== nextHide) { if (instantDock) withHydrating(applyDock); else applyDock(); }
-      setAttr(this.split, 'data-outline-hidden', nextHide);
+      setAttr(this._K, 'data-outline-hidden', nextHide);
     } else {
-      setAttr(this.split, 'data-outline-hidden', nextHide);
+      setAttr(this._K, 'data-outline-hidden', nextHide);
       if (wasHidden || prevHide !== nextHide) { if (instantDock) withHydrating(applyDock); else applyDock(); }
     }
     const syncOutlineOv = (): void => {
-      if (this.outlineSheet.open !== (mobile && state.outlineOpen)) this.outlineSheet.open = mobile && state.outlineOpen;
-      if (this.outlineDrawer.open !== (!mobile && !wide && state.outlineOpen)) this.outlineDrawer.open = !mobile && !wide && state.outlineOpen;
+      if (this._7.open !== (mobile && state.outlineOpen)) this._7.open = mobile && state.outlineOpen;
+      if (this._8.open !== (!mobile && !wide && state.outlineOpen)) this._8.open = !mobile && !wide && state.outlineOpen;
     };
     if (wasHidden || tierMoved) withHydrating(syncOutlineOv); else syncOutlineOv();
 
@@ -622,7 +621,7 @@ export class ImpDiffPage extends BaseEl {
       filter: state.route.filter, q: state.route.q, reviewed: state.reviewedHashes,
       fileDiffs: state.fileDiffs, fileCounts: thIdx.fileCounts, hasPriorSeen,
     });
-    this.panes.syncOutline(this.outlineContent, state, filtered, tIdx, thIdx, cb);
+    this.panes.syncOutline(this._M, state, filtered, tIdx, thIdx, cb);
 
     // Banners (truncated, orphan_dist_only, since-last-seen, pending guided tour, notice, multi-hunk).
     const bSig = JSON.stringify([
@@ -630,8 +629,8 @@ export class ImpDiffPage extends BaseEl {
       hasPriorSeen && !state.route.base && Boolean(snap.caps.interdiff) ? lastSeen : '',
       state.pendingTour?.tour_id ?? '', state.notice ?? '', state.multiHunkSpans.length,
     ]);
-    if (this.bannerSig !== bSig) {
-      this.bannerSig = bSig;
+    if (this._ae !== bSig) {
+      this._ae = bSig;
       const bs: HTMLElement[] = [];
       if (snap.truncated) {
         const t = snap.truncated;
@@ -661,23 +660,23 @@ export class ImpDiffPage extends BaseEl {
         bs.push(mkCallout(doc, 'success', state.notice, '',
           mkButton(doc, 'Dismiss', { variant: 'ghost', onAction: () => cb.onDismissNotice() })));
       }
-      this.banners.hidden = bs.length === 0;
-      syncChildren(this.banners, bs);
+      this._P.hidden = bs.length === 0;
+      syncChildren(this._P, bs);
     }
 
-    setHidden(this.descBox, !snap.description.trim());
-    setText(this.descText, snap.description);
+    setHidden(this._Q, !snap.description.trim());
+    setText(this._R, snap.description);
 
     // Tour overview strip (collapsed by default; badges synthesized prose as generated guidance).
     if (state.activeTab === 'tour' && state.tour) {
-      setHidden(this.tourIntro, false);
+      setHidden(this._S, false);
       const cov = state.tour.coverage;
       const covLbl = formatCoverageLabel(cov);
       const covOk = isCoverageVerified(cov);
       const overview = state.tour.overview.trim();
       const iSig = `${state.tour.tour_id}:${state.tour.source}:${state.tour.ordering}:${overview}:${wide}:${covLbl}:${covOk}`;
-      if (this.introSig !== iSig) {
-        this.introSig = iSig;
+      if (this._af !== iSig) {
+        this._af = iSig;
         const srcLbl = state.tour.source === 'synthesized'
           ? 'Generated guidance'
           : state.tour.source === 'hybrid' ? 'Hybrid guidance' : 'Deterministic tour';
@@ -692,8 +691,8 @@ export class ImpDiffPage extends BaseEl {
         if (overview) {
           const det = el(doc, 'details', 'df-tour-details');
           det.dataset['part'] = 'tour-overview';
-          det.open = this.overviewOpen;
-          det.addEventListener('toggle', () => { if (this.tourOverviewDet === det) this.overviewOpen = det.open; });
+          det.open = this._ai;
+          det.addEventListener('toggle', () => { if (this._T === det) this._ai = det.open; });
           const sum = el(doc, 'summary', 'df-tour-sum');
           sum.append(mkChev(doc), srcBadge);
           if (cbBadge) sum.appendChild(cbBadge);
@@ -705,21 +704,21 @@ export class ImpDiffPage extends BaseEl {
           }
           body.appendChild(el(doc, 'p', 'df-rationale', overview));
           det.append(sum, body);
-          this.tourOverviewDet = det;
-          syncChildren(this.tourIntro, [det]);
+          this._T = det;
+          syncChildren(this._S, [det]);
         } else {
-          this.tourOverviewDet = null;
+          this._T = null;
           const row = el(doc, 'div', 'df-tour-intro-head');
           row.appendChild(srcBadge);
           if (cbBadge) row.appendChild(cbBadge);
           row.appendChild(orderEl);
-          syncChildren(this.tourIntro, [row]);
+          syncChildren(this._S, [row]);
         }
-      } else if (this.tourOverviewDet && this.tourOverviewDet.open !== this.overviewOpen) {
-        this.tourOverviewDet.open = this.overviewOpen;
+      } else if (this._T && this._T.open !== this._ai) {
+        this._T.open = this._ai;
       }
     } else {
-      setHidden(this.tourIntro, true);
+      setHidden(this._S, true);
     }
 
     // Change-level threads, drafts, and composer.
@@ -730,82 +729,82 @@ export class ImpDiffPage extends BaseEl {
       if (d.anchor.kind === 'change') ct.push(this.reviewDom.syncDraftCard(doc, d, cb));
     }
     if (state.composer?.anchor.kind === 'change') ct.push(this.reviewDom.syncComposer(doc, state.composer, state.submitting, cb));
-    setHidden(this.changeThreads, ct.length === 0);
-    syncChildren(this.changeThreads, ct);
+    setHidden(this._U, ct.length === 0);
+    syncChildren(this._U, ct);
 
     // Main stream: Files or Tour.
     if (state.activeTab === 'files') {
       if (!filtered.length) {
         const isFiltered = hasActiveFileFilter(state.route.filter, state.route.q);
-        syncChildren(this.stream, [mkStateCard(
+        syncChildren(this._V, [mkStateCard(
           doc, 'empty', isFiltered ? 'No matching files' : 'Empty diff',
           isFiltered ? 'Clear the active filter or query to view all changed files.' : 'This snapshot contains no changed files.',
           isFiltered ? mkButton(doc, 'Clear filters', { variant: 'outline', action: 'clear-filter', onAction: () => { cb.onAuthorFilter(''); cb.onFilterChange('all'); cb.onQueryChange(''); } }) : undefined,
         )]);
       } else {
-        syncChildren(this.stream, filtered.map((f) => this.panes.syncFileCard(doc, f, state, tIdx, thIdx, this.reviewDom, cb)));
+        syncChildren(this._V, filtered.map((f) => this.panes.syncFileCard(doc, f, state, tIdx, thIdx, this.reviewDom, cb)));
       }
     } else if (state.tour) {
-      syncChildren(this.stream, state.tour.slices.map((s, i) => this.panes.syncSliceCard(doc, s, i, state, tIdx, thIdx, this.reviewDom, cb)));
+      syncChildren(this._V, state.tour.slices.map((s, i) => this.panes.syncSliceCard(doc, s, i, state, tIdx, thIdx, this.reviewDom, cb)));
     } else if (state.tourError) {
-      syncChildren(this.stream, [mkStateCard(doc, 'error', 'Could not load tour', state.tourError,
+      syncChildren(this._V, [mkStateCard(doc, 'error', 'Could not load tour', state.tourError,
         mkButton(doc, 'Switch to Files', { variant: 'primary', onAction: () => cb.onSelectTab('files') }))]);
     } else {
-      syncDelayedSkeleton(this.stream, 5, state.loadingVisible);
+      syncDelayedSkeleton(this._V, 5, state.loadingVisible);
     }
 
     // Outdated (missing file) & detached (Prior tour) thread groups (reused to preserve mounted DOM).
     const tail: HTMLElement[] = [];
     if (thIdx.outdatedChange.length) {
-      setText(this.outdatedTitle, `Outdated comments (${thIdx.outdatedChange.length})`);
-      syncChildren(this.outdatedSec, [
-        this.outdatedTitle,
+      setText(this._Y, `Outdated comments (${thIdx.outdatedChange.length})`);
+      syncChildren(this._X, [
+        this._Y,
         ...thIdx.outdatedChange.map((th) => this.reviewDom.syncThread(doc, th, thIdx.placement.get(th.root.id)!, state, cb)),
       ]);
-      tail.push(this.outdatedSec);
+      tail.push(this._X);
     }
     if (thIdx.detached.length) {
-      setText(this.detachedTitle, `Prior tour comments (${thIdx.detached.length})`);
-      syncChildren(this.detachedSec, [
-        this.detachedTitle,
+      setText(this._0, `Prior tour comments (${thIdx.detached.length})`);
+      syncChildren(this._Z, [
+        this._0,
         ...thIdx.detached.map((th) => this.reviewDom.syncThread(doc, th, thIdx.placement.get(th.root.id)!, state, cb)),
       ]);
-      tail.push(this.detachedSec);
+      tail.push(this._Z);
     }
-    setHidden(this.tailThreads, tail.length === 0);
-    syncChildren(this.tailThreads, tail);
+    setHidden(this._W, tail.length === 0);
+    syncChildren(this._W, tail);
 
     const mSig = `${snap.rev.snapshot_hash}:${snap.media?.length ?? 0}:${state.mediaUrls.size}`;
-    if (this.mediaSig !== mSig) {
-      this.mediaSig = mSig;
+    if (this._ag !== mSig) {
+      this._ag = mSig;
       const vc = renderVisualChecks(doc, snap, state, cb);
-      setHidden(this.mediaSlot, !vc);
-      syncChildren(this.mediaSlot, vc ? [vc] : []);
+      setHidden(this._1, !vc);
+      syncChildren(this._1, vc ? [vc] : []);
     }
 
     // Mobile sticky stepper (hidden + inert when virtual keyboard is open).
     const order = state.activeTab === 'tour' ? tIdx.tourOrderHunks : tIdx.filesOrderHunks;
     const curIdx = state.activeHunkId ? order.indexOf(state.activeHunkId) : -1;
     const hideStepper = !mobile || state.keyboardOpen;
-    setHidden(this.stepper, hideStepper);
-    if (this.stepper.inert !== hideStepper) this.stepper.inert = hideStepper;
-    setText(this.stepLabel, order.length ? `Hunk ${Math.max(1, curIdx + 1)}/${order.length}` : 'Hunk 0/0');
-    setBoolAttr(this.stepPrev, 'disabled', order.length === 0 || curIdx <= 0);
-    setBoolAttr(this.stepNext, 'disabled', order.length === 0 || curIdx >= order.length - 1);
+    setHidden(this._2, hideStepper);
+    if (this._2.inert !== hideStepper) this._2.inert = hideStepper;
+    setText(this._3, order.length ? `Hunk ${Math.max(1, curIdx + 1)}/${order.length}` : 'Hunk 0/0');
+    setBoolAttr(this._4, 'disabled', order.length === 0 || curIdx <= 0);
+    setBoolAttr(this._5, 'disabled', order.length === 0 || curIdx >= order.length - 1);
 
     // Roster sheet & Review (N) drawer/sheet.
-    if (state.rosterOpen) syncRosterDetail(this.rosterBody, state, cb);
-    if (this.rosterSheet.open !== state.rosterOpen) this.rosterSheet.open = state.rosterOpen;
+    if (state.rosterOpen) syncRosterDetail(this._aa, state, cb);
+    if (this._9.open !== state.rosterOpen) this._9.open = state.rosterOpen;
 
-    const revTarget = mobile ? this.reviewSheet : this.reviewDrawer;
-    const revMoved = this.reviewContent.parentElement !== revTarget;
-    if (revMoved) moveChild(revTarget, this.reviewContent, null);
-    if (this.reviewDrawer.title !== reviewLbl) this.reviewDrawer.title = reviewLbl;
-    if (this.reviewSheet.title !== reviewLbl) this.reviewSheet.title = reviewLbl;
-    if (state.reviewDrawerOpen) this.reviewDom.syncReviewDrawer(this.reviewContent, state, thIdx, cb);
+    const revTarget = mobile ? this._ac : this._ab;
+    const revMoved = this._ad.parentElement !== revTarget;
+    if (revMoved) moveChild(revTarget, this._ad, null);
+    if (this._ab.title !== reviewLbl) this._ab.title = reviewLbl;
+    if (this._ac.title !== reviewLbl) this._ac.title = reviewLbl;
+    if (state.reviewDrawerOpen) this.reviewDom.syncReviewDrawer(this._ad, state, thIdx, cb);
     const syncRevOv = (): void => {
-      if (this.reviewDrawer.open !== (!mobile && state.reviewDrawerOpen)) this.reviewDrawer.open = !mobile && state.reviewDrawerOpen;
-      if (this.reviewSheet.open !== (mobile && state.reviewDrawerOpen)) this.reviewSheet.open = mobile && state.reviewDrawerOpen;
+      if (this._ab.open !== (!mobile && state.reviewDrawerOpen)) this._ab.open = !mobile && state.reviewDrawerOpen;
+      if (this._ac.open !== (mobile && state.reviewDrawerOpen)) this._ac.open = mobile && state.reviewDrawerOpen;
     };
     if (wasHidden || revMoved) withHydrating(syncRevOv); else syncRevOv();
 

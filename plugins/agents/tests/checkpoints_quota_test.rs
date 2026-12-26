@@ -1586,6 +1586,7 @@ async fn sync_runtimes_defers_unregistered_peer_profiles_without_dropping_health
         .call(
             METHOD_AGENTS_SYNC_RUNTIMES,
             serde_json::to_value(SyncRuntimesParams {
+                runtime_generations: None,
                 plugin_ids: Vec::new(),
                 config_root: Some(json!({
                     "plugins": {
@@ -1631,6 +1632,7 @@ async fn sync_runtimes_defers_unregistered_peer_profiles_without_dropping_health
         .call(
             METHOD_AGENTS_SYNC_RUNTIMES,
             serde_json::to_value(SyncRuntimesParams {
+                runtime_generations: None,
                 plugin_ids: vec!["claude".into()],
                 config_root: Some(json!({
                     "plugins": {

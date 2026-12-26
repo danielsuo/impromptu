@@ -1,4 +1,4 @@
-// Flagship Exemplar #12: <imp-plot> — Light-DOM 2D chart (ui/SPEC.md §1.2, §2.2, §2.5, §7.2.2).
+// Flagship Exemplar #12: <imp-plot> — Light-DOM 2D chart (ui/SPEC.md).
 
 import { attachDrivable, type DrivableHandle, type DrivableSpec, type JsonObject } from '../core/drivable';
 import * as F from '../core/format';

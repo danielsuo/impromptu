@@ -5,7 +5,8 @@ use impromptu_tape::rpc::{
     TapeLatestSeqParams, TapeLatestSeqResult, TapeSinceSeqParams, METHOD_TAPE_LATEST_SEQ,
     METHOD_TAPE_SINCE_SEQ,
 };
-use impromptu_core::config::traces_db_path_for_store;
+use impromptu_store::{redact_store_path, redact_uri_passwords_in_text};
+use impromptu_tape::traces_db_path_for_store;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -26,7 +27,10 @@ fn warn_trace_rpc_failure(method: &str, err: &str) {
             .compare_exchange(prev, now_ms, Ordering::Relaxed, Ordering::Relaxed)
             .is_ok()
     {
-        eprintln!("[ui/trace_rpc] {method} failed while traces.db exists: {err}");
+        eprintln!(
+            "[ui/trace_rpc] {method} failed while traces.db exists: {}",
+            redact_uri_passwords_in_text(err)
+        );
     }
 }
 
@@ -103,7 +107,7 @@ pub(crate) async fn rpc_latest_seq(host: &PluginHost, store_path: &Path) -> Opti
         return None;
     }
     let params = serde_json::to_value(TapeLatestSeqParams {
-        store_path: Some(store_path.display().to_string()),
+        store_path: Some(redact_store_path(store_path)),
     })
     .ok()?;
     let val = match host
@@ -139,7 +143,7 @@ pub(crate) async fn rpc_since_seq(
         return None;
     }
     let params = serde_json::to_value(TapeSinceSeqParams {
-        store_path: Some(store_path.display().to_string()),
+        store_path: Some(redact_store_path(store_path)),
         since_seq,
         agent_id: agent_id.map(str::to_string),
         limit,

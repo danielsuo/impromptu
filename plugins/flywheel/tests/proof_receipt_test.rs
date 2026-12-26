@@ -892,3 +892,621 @@ async fn proof_receipt_cli_check_run_and_prune_round_trip() {
     .await
     .is_err());
 }
+
+#[derive(Clone, Default)]
+struct FakeOkSubmitRunner {
+    next_cl: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl SubmitRunner for FakeOkSubmitRunner {
+    fn run_submit<'a>(
+        &'a self,
+        _task: &'a Node,
+        _cfg: &'a FlywheelConfig,
+    ) -> impromptu_flywheel::promote_train::BoxFuture<'a, SubmitOutcome> {
+        let cl = self
+            .next_cl
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 500;
+        Box::pin(async move {
+            SubmitOutcome::Submitted {
+                submitted_cl: cl,
+                receipt: json!({ "submitted_cl": cl }),
+            }
+        })
+    }
+}
+
+fn setup_protected_root_train_fixture(
+    tmp: &Path,
+    task_files: &[(&str, &str, &str)],
+    with_proof_cache: bool,
+) -> (FlywheelConfig, PathBuf, PathBuf) {
+    let live_ws = tmp.join("live_ws");
+    let int_ws = tmp.join("int_ws");
+    let cache_dir = tmp.join("proof_cache");
+    let state_file = tmp.join("stacked_files.txt");
+    let verify_log = tmp.join("verify.log");
+    let prep_sh = tmp.join("prep.sh");
+    let stack_sh = tmp.join("stack.sh");
+    let verify_sh = tmp.join("verify.sh");
+    fs::create_dir_all(&live_ws).unwrap();
+    fs::create_dir_all(&int_ws).unwrap();
+    write_file(&int_ws.join("README.md"), "# repo\n");
+
+    write_exec(
+        &prep_sh,
+        &format!(
+            "#!/bin/sh\nset -eu\n: > '{}'\nprintf '{{\"workspace_root\":\"%s\",\"base_rev\":1000}}\\n' '{}'\n",
+            state_file.display(),
+            int_ws.display(),
+        ),
+    );
+    // Each tuple is `(task_id, actual_files_csv, reported_changed_files_json)`.
+    let mut cases = String::new();
+    for (tid, actual_csv, reported_json) in task_files {
+        cases.push_str(&format!(
+            "  '{tid}')\n    printf '%s\\n' '{actual_csv}' | tr ',' '\\n' >> '{}'\n    printf '{{\"rev_id\":\"r-{tid}\",\"changed_files\":{reported_json}}}\\n'\n    ;;\n",
+            state_file.display(),
+        ));
+    }
+    write_exec(
+        &stack_sh,
+        &format!(
+            "#!/bin/sh\nset -eu\ncase \"${{FLYWHEEL_TASK_ID:-}}\" in\n{cases}  *) echo \"unknown task\" >&2; exit 1 ;;\nesac\n"
+        ),
+    );
+    // Mirrors doctor.sh #4 against actual files stacked in `state_file` (outside `int_ws` so
+    // clean-baseline probes see an empty file and proof-cache tests share an identical tree).
+    write_exec(
+        &verify_sh,
+        &format!(
+            "#!/bin/sh\n\
+             set -eu\n\
+             imp=\"${{IMPROMPTU_OWNER_APPROVED_IMP:-}}\"\n\
+             core=\"${{IMPROMPTU_OWNER_APPROVED_CORE:-}}\"\n\
+             printf 'tasks=%s|imp=%s|core=%s\\n' \"${{FLYWHEEL_BATCH_TASKS:-}}\" \"$imp\" \"$core\" >> '{}'\n\
+             has_core=0\n\
+             has_imp=0\n\
+             while IFS= read -r f; do\n\
+               case \"$f\" in\n\
+                 core|core/*) has_core=1 ;;\n\
+                 imp|imp/*) has_imp=1 ;;\n\
+               esac\n\
+             done < '{}'\n\
+             if [ \"$core\" = \"1\" ]; then exit 0; fi\n\
+             if [ \"$has_core\" = \"1\" ]; then echo 'unapproved core' >&2; exit 1; fi\n\
+             if [ \"$has_imp\" = \"1\" ] && [ \"$imp\" != \"1\" ]; then echo 'unapproved imp' >&2; exit 1; fi\n\
+             exit 0\n",
+            verify_log.display(),
+            state_file.display(),
+        ),
+    );
+
+    let mut cfg = FlywheelConfig {
+        scope_channels: vec!["imp::flywheel".into()],
+        scope_repos: vec!["impromptu".into()],
+        ..Default::default()
+    };
+    cfg.workspace.root = Some(live_ws.display().to_string());
+    cfg.landing.submit_cmd = Some(vec!["/bin/true".into()]);
+    cfg.landing.integration_workspace_root = Some(int_ws.display().to_string());
+    cfg.landing.integration_prepare_cmd = Some(vec!["/bin/sh".into(), prep_sh.display().to_string()]);
+    cfg.landing.integration_stack_cmd = Some(vec!["/bin/sh".into(), stack_sh.display().to_string()]);
+    cfg.landing.pre_submit_verify_cmds =
+        vec![vec!["/bin/sh".into(), verify_sh.display().to_string()]];
+    if with_proof_cache {
+        cfg.verify.receipt_cache_dir = Some(cache_dir.display().to_string());
+        cfg.verify.receipt_max_age_secs = 600;
+    }
+    cfg.validate().unwrap();
+    (cfg, verify_log, cache_dir)
+}
+
+fn seed_protected_root_store() -> Store {
+    use impromptu_store::Caller;
+    let store = Store::from_backend(Arc::new(MemoryBackend::new()));
+    let owner = Caller::new("human:alice");
+    let lead = Caller::new("agent:lead");
+    for (id, tags) in [
+        ("agent:lead", &["actor", "agent", "role:lead"][..]),
+        ("agent:worker-1", &["actor", "agent", "role:worker"][..]),
+        ("agent:reviewer-1", &["actor", "agent", "role:reviewer"][..]),
+    ] {
+        store
+            .node_put(
+                &owner,
+                NodePutReq {
+                    id: Some(id.into()),
+                    tags: tags.iter().map(|t| (*t).to_string()).collect(),
+                    body: json!({}),
+                    expected_version: None,
+                },
+            )
+            .unwrap();
+    }
+    store
+        .node_put(
+            &owner,
+            NodePutReq {
+                id: Some("msg-human".into()),
+                tags: vec!["message".into()],
+                body: json!({"body": "approved"}),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    store
+        .node_put(
+            &lead,
+            NodePutReq {
+                id: Some("msg-agent".into()),
+                tags: vec!["message".into()],
+                body: json!({"body": "not human"}),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    store
+}
+
+fn put_approved_fw_task(store: &Store, id: &str, cl: &str, origin: Option<&str>, scopes: &[&str]) {
+    let mut body = json!({
+        "title": id,
+        "status": "approved",
+        "repo": "impromptu",
+        "pending_change": cl,
+        "file_scopes": scopes,
+    });
+    if let Some(om) = origin {
+        body["origin_message_id"] = json!(om);
+    }
+    put_task(
+        store,
+        id,
+        &["task", "status:approved", "channel:imp::flywheel", "flywheel"],
+        body,
+    );
+}
+
+fn put_approvals_node(store: &Store, caller: &str, grants: Value) {
+    store
+        .node_put(
+            &impromptu_store::Caller::new(caller),
+            NodePutReq {
+                id: Some("policy:flywheel.protected_root_approvals".into()),
+                tags: vec!["kind:policy".into()],
+                body: json!({ "schema_version": 1, "grants": grants }),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+}
+
+async fn run_protected_root_submit(
+    store: &Store,
+    cfg: FlywheelConfig,
+) -> Vec<String> {
+    let train = PromoteTrain::with_runners(
+        store.clone(),
+        human_caller(),
+        Arc::new(RwLock::new(cfg)),
+        Arc::new(FakeOkSubmitRunner::default()),
+        Arc::new(CmdPromoteRunner),
+    );
+    let rep = train.run_submit_once().await.unwrap();
+    let mut ids: Vec<String> = rep.submitted.into_iter().map(|(id, _)| id).collect();
+    ids.sort();
+    ids
+}
+
+#[tokio::test]
+async fn merge_train_protected_root_grants_peel_unapproved_and_block_piggybacking() {
+    // 1. Unapproved imp/ rejected; valid lead-granted imp/ passes alongside a disjoint plugin task.
+    {
+        let tmp = TempDir::new().unwrap();
+        let (cfg, log, _) = setup_protected_root_train_fixture(
+            tmp.path(),
+            &[("t-imp", "imp/src/lib.rs", r#"["imp/src/lib.rs"]"#)],
+            false,
+        );
+        let store = seed_protected_root_store();
+        put_approved_fw_task(&store, "t-imp", "101", Some("msg-human"), &["imp/**"]);
+        assert!(run_protected_root_submit(&store, cfg).await.is_empty());
+        assert!(!fs::read_to_string(&log).unwrap().contains("imp=1"));
+    }
+    {
+        let tmp = TempDir::new().unwrap();
+        let (cfg, log, _) = setup_protected_root_train_fixture(
+            tmp.path(),
+            &[
+                ("t-imp", "imp/src/lib.rs", r#"["imp/src/lib.rs"]"#),
+                ("t-plug", "plugins/foo/src/lib.rs", r#"["plugins/foo/src/lib.rs"]"#),
+            ],
+            false,
+        );
+        let store = seed_protected_root_store();
+        put_approved_fw_task(&store, "t-imp", "101", Some("msg-human"), &["imp/**"]);
+        put_approved_fw_task(&store, "t-plug", "102", None, &["plugins/foo/**"]);
+        put_approvals_node(
+            &store,
+            "agent:lead",
+            json!([{
+                "task_id": "t-imp",
+                "origin_message_id": "msg-human",
+                "roots": ["imp"],
+                "granted_by": "agent:lead",
+            }]),
+        );
+        assert_eq!(
+            run_protected_root_submit(&store, cfg).await,
+            vec!["t-imp".to_string(), "t-plug".to_string()]
+        );
+        let text = fs::read_to_string(&log).unwrap();
+        assert!(text.contains("imp=1|core="), "got:\n{text}");
+        assert!(!text.contains("core=1"), "got:\n{text}");
+    }
+
+    // 2. Mixed batch [approved imp, unapproved imp] and [unapproved imp, approved imp] peel ONLY
+    //    the unapproved task without ever exporting IMP=1 to the combined batch.
+    for (first, second, approved) in [
+        ("t-a", "t-b", "t-a"),
+        ("t-a", "t-b", "t-b"),
+    ] {
+        let tmp = TempDir::new().unwrap();
+        let (cfg, log, _) = setup_protected_root_train_fixture(
+            tmp.path(),
+            &[
+                (first, "imp/src/a.rs", r#"["imp/src/a.rs"]"#),
+                (second, "imp/src/b.rs", r#"["imp/src/b.rs"]"#),
+            ],
+            false,
+        );
+        let store = seed_protected_root_store();
+        put_approved_fw_task(&store, first, "101", Some("msg-human"), &["imp/**"]);
+        put_approved_fw_task(&store, second, "102", Some("msg-human"), &["imp/**"]);
+        put_approvals_node(
+            &store,
+            "agent:lead",
+            json!([{
+                "task_id": approved,
+                "origin_message_id": "msg-human",
+                "roots": ["imp"],
+                "granted_by": "agent:lead",
+            }]),
+        );
+        assert_eq!(
+            run_protected_root_submit(&store, cfg).await,
+            vec![approved.to_string()],
+            "approved={approved}"
+        );
+        let text = fs::read_to_string(&log).unwrap();
+        for line in text.lines() {
+            if line.contains("t-a") && line.contains("t-b") {
+                assert!(!line.contains("imp=1"), "piggyback on combined batch: {line}");
+                assert!(!line.contains("core=1"), "unexpected core=1: {line}");
+            }
+        }
+    }
+
+    // 3. Inexact sibling (empty reported changed_files sneaking imp/ edit) cannot piggyback.
+    {
+        let tmp = TempDir::new().unwrap();
+        let (cfg, log, _) = setup_protected_root_train_fixture(
+            tmp.path(),
+            &[
+                ("t-a", "imp/src/a.rs", r#"["imp/src/a.rs"]"#),
+                ("t-sneak", "imp/src/sneak.rs", r#"[]"#),
+            ],
+            false,
+        );
+        let store = seed_protected_root_store();
+        put_approved_fw_task(&store, "t-a", "101", Some("msg-human"), &["imp/**"]);
+        put_approved_fw_task(&store, "t-sneak", "102", Some("msg-human"), &["plugins/foo/**"]);
+        put_approvals_node(
+            &store,
+            "agent:lead",
+            json!([{
+                "task_id": "t-a",
+                "origin_message_id": "msg-human",
+                "roots": ["imp"],
+                "granted_by": "agent:lead",
+            }]),
+        );
+        assert_eq!(
+            run_protected_root_submit(&store, cfg).await,
+            vec!["t-a".to_string()]
+        );
+        let text = fs::read_to_string(&log).unwrap();
+        assert!(!text.lines().any(|l| l.contains("t-sneak") && l.contains("imp=1")), "{text}");
+    }
+
+    // 4. imp-granted task touching core/ is rejected; mixed [imp-granted, core-unapproved] peels
+    //    core; and unapproved imp/ cannot piggyback on a human-owner-granted core/ task.
+    {
+        let tmp = TempDir::new().unwrap();
+        let (cfg, log, _) = setup_protected_root_train_fixture(
+            tmp.path(),
+            &[
+                ("t-imp", "imp/src/a.rs", r#"["imp/src/a.rs"]"#),
+                ("t-core", "core/src/lib.rs", r#"["core/src/lib.rs"]"#),
+            ],
+            false,
+        );
+        let store = seed_protected_root_store();
+        put_approved_fw_task(&store, "t-imp", "101", Some("msg-human"), &["imp/**"]);
+        put_approved_fw_task(&store, "t-core", "102", Some("msg-human"), &["core/**"]);
+        put_approvals_node(
+            &store,
+            "agent:lead",
+            json!([
+                {"task_id": "t-imp", "origin_message_id": "msg-human", "roots": ["imp"], "granted_by": "agent:lead"},
+                {"task_id": "t-core", "origin_message_id": "msg-human", "roots": ["imp"], "granted_by": "agent:lead"},
+            ]),
+        );
+        assert_eq!(
+            run_protected_root_submit(&store, cfg).await,
+            vec!["t-imp".to_string()]
+        );
+        assert!(!fs::read_to_string(&log).unwrap().contains("core=1"));
+    }
+    {
+        let tmp = TempDir::new().unwrap();
+        let (cfg, log, _) = setup_protected_root_train_fixture(
+            tmp.path(),
+            &[
+                ("t-core", "core/src/lib.rs", r#"["core/src/lib.rs"]"#),
+                ("t-imp-bad", "imp/src/b.rs", r#"["imp/src/b.rs"]"#),
+            ],
+            false,
+        );
+        let store = seed_protected_root_store();
+        put_approved_fw_task(&store, "t-core", "101", Some("msg-human"), &["core/**"]);
+        put_approved_fw_task(&store, "t-imp-bad", "102", Some("msg-human"), &["imp/**"]);
+        put_approvals_node(
+            &store,
+            "human:alice",
+            json!([{
+                "task_id": "t-core",
+                "origin_message_id": "msg-human",
+                "roots": ["core"],
+                "granted_by": "human:alice",
+            }]),
+        );
+        assert_eq!(
+            run_protected_root_submit(&store, cfg).await,
+            vec!["t-core".to_string()]
+        );
+        let text = fs::read_to_string(&log).unwrap();
+        assert!(!text.lines().any(|l| l.contains("t-imp-bad") && l.contains("core=1")), "{text}");
+    }
+
+    // 5. Read-side defense in depth: worker-owned, reviewer-granted, agent-origin, missing-origin,
+    //    and lead-granted core entries are all ignored fail-closed.
+    for (label, writer, granted_by, origin, root, file) in [
+        ("worker-owned", "agent:worker-1", "agent:worker-1", "msg-human", "imp", "imp/src/a.rs"),
+        ("reviewer-granted", "agent:lead", "agent:reviewer-1", "msg-human", "imp", "imp/src/a.rs"),
+        ("agent-origin", "agent:lead", "agent:lead", "msg-agent", "imp", "imp/src/a.rs"),
+        ("missing-origin", "agent:lead", "agent:lead", "msg-gone", "imp", "imp/src/a.rs"),
+        ("lead-core", "agent:lead", "agent:lead", "msg-human", "core", "core/src/a.rs"),
+    ] {
+        let tmp = TempDir::new().unwrap();
+        let reported = format!(r#"["{file}"]"#);
+        let (cfg, log, _) =
+            setup_protected_root_train_fixture(tmp.path(), &[("t-1", file, &reported)], false);
+        let store = seed_protected_root_store();
+        put_approved_fw_task(&store, "t-1", "101", Some(origin), &[file]);
+        put_approvals_node(
+            &store,
+            writer,
+            json!([{
+                "task_id": "t-1",
+                "origin_message_id": origin,
+                "roots": [root],
+                "granted_by": granted_by,
+            }]),
+        );
+        assert!(
+            run_protected_root_submit(&store, cfg).await.is_empty(),
+            "{label}: must fail closed"
+        );
+        let text = fs::read_to_string(&log).unwrap();
+        assert!(!text.contains("imp=1") && !text.contains("core=1"), "{label}: {text}");
+    }
+
+    // 6. OSS flywheel.pre_submit ProofReceipt isolates IMP=1 from a later unapproved task on the
+    //    exact same tree and touched_files.
+    {
+        let tmp = TempDir::new().unwrap();
+        let (cfg, log, cache_dir) = setup_protected_root_train_fixture(
+            tmp.path(),
+            &[
+                ("t-ok", "imp/src/a.rs", r#"["imp/src/a.rs"]"#),
+                ("t-no", "imp/src/a.rs", r#"["imp/src/a.rs"]"#),
+            ],
+            true,
+        );
+        let store = seed_protected_root_store();
+        put_approved_fw_task(&store, "t-ok", "101", Some("msg-human"), &["imp/src/a.rs"]);
+        put_approvals_node(
+            &store,
+            "agent:lead",
+            json!([{
+                "task_id": "t-ok",
+                "origin_message_id": "msg-human",
+                "roots": ["imp"],
+                "granted_by": "agent:lead",
+            }]),
+        );
+        assert_eq!(
+            run_protected_root_submit(&store, cfg.clone()).await,
+            vec!["t-ok".to_string()]
+        );
+        let mut receipts = Vec::new();
+        collect_json_files(&cache_dir, &mut receipts);
+        assert_eq!(receipts.len(), 1);
+        let rec: Value = serde_json::from_str(&fs::read_to_string(&receipts[0]).unwrap()).unwrap();
+        assert!(rec["env_keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v.as_str() == Some("IMPROMPTU_OWNER_APPROVED_IMP")));
+
+        put_approved_fw_task(&store, "t-no", "102", Some("msg-human"), &["imp/src/a.rs"]);
+        assert!(
+            run_protected_root_submit(&store, cfg).await.is_empty(),
+            "unapproved task must not reuse IMP=1 pre_submit proof receipt"
+        );
+        let log_text = fs::read_to_string(&log).unwrap();
+        assert!(log_text.lines().any(|l| l == "tasks=t-ok|imp=1|core="), "{log_text}");
+        assert!(log_text.lines().any(|l| l == "tasks=t-no|imp=|core="), "{log_text}");
+    }
+
+    // 7. Direct resolver edge cases: union-only, unclaimed union path, `..` traversal,
+    //    scope_repos-prefixed path, lead-owned node carrying an Owner-granted core entry,
+    //    combined core+imp task requiring both roots, and empty child_env neutralization.
+    {
+        use impromptu_flywheel::{
+            resolve_protected_root_overrides, ProtectedRootOverrides, ENV_OWNER_APPROVED_CORE,
+            ENV_OWNER_APPROVED_IMP,
+        };
+        use std::collections::BTreeMap;
+
+        let store = seed_protected_root_store();
+        put_approved_fw_task(&store, "t-imp", "201", Some("msg-human"), &["imp/**"]);
+        put_approved_fw_task(&store, "t-other", "202", Some("msg-human"), &["plugins/**"]);
+        put_approved_fw_task(&store, "t-core", "203", Some("msg-human"), &["core/**"]);
+        put_approved_fw_task(&store, "t-both", "204", Some("msg-human"), &["core/**", "imp/**"]);
+        // Created by standing lead, then updated by human owner (owner stays agent:lead).
+        put_approvals_node(
+            &store,
+            "agent:lead",
+            json!([
+                {"task_id": "t-imp", "origin_message_id": "msg-human", "roots": ["imp"], "granted_by": "agent:lead"},
+            ]),
+        );
+        put_approvals_node(
+            &store,
+            "human:alice",
+            json!([
+                {"task_id": "t-imp", "origin_message_id": "msg-human", "roots": ["imp"], "granted_by": "agent:lead"},
+                {"task_id": "t-core", "origin_message_id": "msg-human", "roots": ["core"], "granted_by": "human:alice"},
+                {"task_id": "t-both", "origin_message_id": "msg-human", "roots": ["core", "imp"], "granted_by": "human:alice"},
+            ]),
+        );
+        let t_imp = store.node_get("t-imp").unwrap().unwrap();
+        let t_other = store.node_get("t-other").unwrap().unwrap();
+        let t_core = store.node_get("t-core").unwrap().unwrap();
+        let t_both = store.node_get("t-both").unwrap().unwrap();
+        let repos = vec!["org/impromptu".to_string()];
+
+        // Union-only (no exact map): solo granted imp passes, mixed [t-imp, t-other] fails closed.
+        assert_eq!(
+            resolve_protected_root_overrides(
+                &store,
+                &[&t_imp],
+                &BTreeMap::new(),
+                &["imp/**".into()],
+                &repos,
+            ),
+            ProtectedRootOverrides { imp: true, core: false }
+        );
+        assert_eq!(
+            resolve_protected_root_overrides(
+                &store,
+                &[&t_imp, &t_other],
+                &BTreeMap::new(),
+                &["imp/src/a.rs".into(), "plugins/foo.rs".into()],
+                &repos,
+            ),
+            ProtectedRootOverrides::NONE
+        );
+        // Traversal, scope_repos-prefixed imp/, and unclaimed union imp/ all block piggybacking.
+        for bad_other in [
+            "plugins/../imp/src/b.rs",
+            "org/impromptu/imp/src/b.rs",
+            "/abs/imp/src/b.rs",
+            "plugins\\foo.rs",
+            "**/lib.rs",
+        ] {
+            let exact = BTreeMap::from([
+                ("t-imp".into(), vec!["imp/src/a.rs".into()]),
+                ("t-other".into(), vec![bad_other.into()]),
+            ]);
+            assert_eq!(
+                resolve_protected_root_overrides(
+                    &store,
+                    &[&t_imp, &t_other],
+                    &exact,
+                    &["imp/src/a.rs".into(), bad_other.into()],
+                    &repos,
+                ),
+                ProtectedRootOverrides::NONE,
+                "bad_other={bad_other}"
+            );
+        }
+        let exact_disjoint = BTreeMap::from([
+            ("t-imp".into(), vec!["imp/src/a.rs".into()]),
+            ("t-other".into(), vec!["plugins/foo.rs".into()]),
+        ]);
+        assert_eq!(
+            resolve_protected_root_overrides(
+                &store,
+                &[&t_imp, &t_other],
+                &exact_disjoint,
+                &["imp/src/a.rs".into(), "imp/src/unclaimed.rs".into()],
+                &repos,
+            ),
+            ProtectedRootOverrides::NONE
+        );
+        // Lead-owned policy node still honors Owner-granted core; core-only cannot unlock imp/.
+        let exact_core = BTreeMap::from([("t-core".into(), vec!["core/src/lib.rs".into()])]);
+        assert_eq!(
+            resolve_protected_root_overrides(
+                &store,
+                &[&t_core],
+                &exact_core,
+                &["core/src/lib.rs".into()],
+                &repos,
+            ),
+            ProtectedRootOverrides { imp: false, core: true }
+        );
+        let exact_core_and_imp = BTreeMap::from([(
+            "t-core".into(),
+            vec!["core/src/lib.rs".into(), "imp/src/lib.rs".into()],
+        )]);
+        assert_eq!(
+            resolve_protected_root_overrides(
+                &store,
+                &[&t_core],
+                &exact_core_and_imp,
+                &["core/src/lib.rs".into(), "imp/src/lib.rs".into()],
+                &repos,
+            ),
+            ProtectedRootOverrides::NONE
+        );
+        let exact_both = BTreeMap::from([(
+            "t-both".into(),
+            vec!["core/src/lib.rs".into(), "imp/src/lib.rs".into()],
+        )]);
+        assert_eq!(
+            resolve_protected_root_overrides(
+                &store,
+                &[&t_both],
+                &exact_both,
+                &["core/src/lib.rs".into(), "imp/src/lib.rs".into()],
+                &repos,
+            ),
+            ProtectedRootOverrides { imp: true, core: true }
+        );
+        // Ungranted child_env stamps empty strings to neutralize ambient overrides.
+        assert_eq!(
+            ProtectedRootOverrides::NONE.child_env(),
+            [
+                (ENV_OWNER_APPROVED_CORE, String::new()),
+                (ENV_OWNER_APPROVED_IMP, String::new()),
+            ]
+        );
+        assert!(ProtectedRootOverrides::NONE.active_env().is_empty());
+    }
+}

@@ -1,4 +1,4 @@
-// Dev-only Lookbook & 100k Virtualization / Craft fixture for <imp-table> (ui/SPEC.md §§2.5, 7.2.3, 7.3 #86, 8.1).
+// Dev-only Lookbook & 100k Virtualization / Craft fixture for <imp-table> (ui/SPEC.md).
 // Never packed into production ui/dist/asset_manifest.json.
 
 import {

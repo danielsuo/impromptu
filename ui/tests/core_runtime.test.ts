@@ -1,5 +1,5 @@
 // Deterministic unit, fault-injection, R1 regression, 100k GC-churn, and live headless Chrome
-// verification for ui/core/{reactive,queue,state}.ts (ui/SPEC.md §4.1-§4.4).
+// verification for ui/core/{reactive,queue,state}.ts (ui/SPEC.md).
 
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';

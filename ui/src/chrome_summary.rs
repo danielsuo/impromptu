@@ -146,12 +146,29 @@ impl ChromeExtrasState {
         }
     }
 
-    /// Refreshes only the slices marked in `self.dirty` inside one blocking call.
+    /// Refreshes only the slices marked in `self.dirty` inside one blocking call (failing closed
+    /// to an empty strict viewer on `TenancyMode::MultiUser` so callers without a request viewer
+    /// never leak another user's attention counts).
     pub(crate) fn refresh_dirty_sync(
         &mut self,
         cfg: &ServerConfig,
         store: &Store,
         store_path: &Path,
+        now_ms: i64,
+    ) {
+        let fallback = self.dirty.diff.then(|| {
+            crate::api_tasks_view::ViewerIdentity::from_request(cfg, &axum::http::HeaderMap::new())
+        });
+        self.refresh_dirty_sync_for_viewer(cfg, store, store_path, fallback.as_ref(), now_ms);
+    }
+
+    /// Viewer-aware variant of [`Self::refresh_dirty_sync`] isolating multi-user attention counts.
+    pub(crate) fn refresh_dirty_sync_for_viewer(
+        &mut self,
+        cfg: &ServerConfig,
+        store: &Store,
+        store_path: &Path,
+        viewer: Option<&crate::api_tasks_view::ViewerIdentity>,
         now_ms: i64,
     ) {
         let todo = self.dirty;
@@ -182,7 +199,7 @@ impl ChromeExtrasState {
             self.next_agents_expiry_ms = exp;
         }
         if todo.diff {
-            let (count, ids) = compute_diff_attention(store, &disabled);
+            let (count, ids) = compute_diff_attention_for(store, &disabled, viewer);
             self.value.diff_attention = count;
             self.watch.diff_review_ids = ids;
         }
@@ -844,7 +861,10 @@ fn compute_agents_counts(
     (counts, online_ids, working_ids, next_exp)
 }
 
-fn diff_review_in_attention(body: &Value) -> bool {
+fn diff_review_in_attention_for(
+    body: &Value,
+    viewer: Option<&crate::api_tasks_view::ViewerIdentity>,
+) -> bool {
     let Some(review) = body.get("review").and_then(Value::as_object) else {
         return false;
     };
@@ -854,6 +874,40 @@ fn diff_review_in_attention(body: &Value) -> bool {
     ) {
         return false;
     }
+    let strict_viewer = viewer.filter(|v| v.is_multi_user());
+    let participants = review.get("participants").and_then(Value::as_array);
+    if let Some(v) = strict_viewer {
+        let matches_part = |p: &Value| -> bool {
+            if p.get("kind").and_then(Value::as_str).is_some_and(|k| k != "human") {
+                return false;
+            }
+            p.get("principal")
+                .and_then(Value::as_str)
+                .is_some_and(|s| v.matches_principal(s))
+                || p.get("id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| v.matches_principal(s))
+        };
+        if let Some(att_arr) = review.get("attention_set").and_then(Value::as_array) {
+            if att_arr.iter().any(|entry| {
+                let Some(pid) = entry.get("participant_id").and_then(Value::as_str) else {
+                    return false;
+                };
+                match participants.and_then(|ps| {
+                    ps.iter().find(|p| p.get("id").and_then(Value::as_str) == Some(pid))
+                }) {
+                    Some(p) => matches_part(p),
+                    None => v.matches_principal(pid),
+                }
+            }) {
+                return true;
+            }
+        }
+        return participants.is_some_and(|arr| {
+            arr.iter()
+                .any(|p| p.get("in_attention").and_then(Value::as_bool) == Some(true) && matches_part(p))
+        });
+    }
     let has_set = review
         .get("attention_set")
         .and_then(Value::as_array)
@@ -861,15 +915,16 @@ fn diff_review_in_attention(body: &Value) -> bool {
     if has_set {
         return true;
     }
-    review.get("participants").and_then(Value::as_array).is_some_and(|arr| {
+    participants.is_some_and(|arr| {
         arr.iter()
             .any(|p| p.get("in_attention").and_then(Value::as_bool) == Some(true))
     })
 }
 
-fn compute_diff_attention(
+fn compute_diff_attention_for(
     store: &Store,
     disabled: &BTreeSet<String>,
+    viewer: Option<&crate::api_tasks_view::ViewerIdentity>,
 ) -> (usize, BTreeSet<String>) {
     if disabled.contains("diff") {
         return (0, BTreeSet::new());
@@ -884,7 +939,7 @@ fn compute_diff_attention(
     let mut change_keys = BTreeSet::new();
     let mut watched_ids = BTreeSet::new();
     for node in nodes {
-        if diff_review_in_attention(&node.body) {
+        if diff_review_in_attention_for(&node.body, viewer) {
             let key = node
                 .body
                 .get("change_key")

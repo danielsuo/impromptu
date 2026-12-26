@@ -688,7 +688,7 @@ pub fn patch_user_config_toml(
         )));
     }
 
-    // Full TOML round-trip verification before touching disk (§3.3.4c).
+    // Full TOML round-trip verification before touching disk.
     let round_trip_toml: toml::Value = toml::from_str(&rendered).map_err(|e| {
         SettingsPatchError::single(SettingDiagnostic::new(
             "",
@@ -704,7 +704,7 @@ pub fn patch_user_config_toml(
         ))
     })?;
 
-    // Cross-field invariant verification over schema + bundle defaults + candidate user config (§3.3.4b).
+    // Cross-field invariant verification over schema + bundle defaults + candidate user config.
     let merged = build_merged_candidate(catalog, provenance, &candidate_user);
     if let Some(root_obj) = candidate_user.as_object() {
         if let Err(e) = reject_legacy_plugin_config_keys(root_obj, None) {
@@ -1049,7 +1049,7 @@ fn apply_single_op(
                     "secret settings require a direct human request",
                 ));
             }
-            // Note: per §3.3.1, `op: "unset"` clearing a shadowed user value under an `env`/`cli`
+            // Note: `op: "unset"` clearing a shadowed user value under an `env`/`cli`
             // lock IS permitted.
             if remove_field_from_doc(doc, &field) {
                 touched.insert(
@@ -1162,7 +1162,7 @@ fn apply_single_op(
 
             validate_field_value(&field.path, &field.schema, value)?;
 
-            // Sparse default rule (§3.3.3): if `value == effective_base_default` (Layer 1 bundle
+            // Sparse default rule: if `value == effective_base_default` (Layer 1 bundle
             // default if present, else Layer 0 schema default), omit when absent and remove when present.
             let effective_base_default = provenance
                 .bundle_default_for_segments(&field.segments)

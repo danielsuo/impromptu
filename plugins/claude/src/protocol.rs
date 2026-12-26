@@ -1326,7 +1326,7 @@ impl ClaudeStreamParser {
                     }
                 }
 
-                // Anti-recursion single-gate guard (`specs/agent-runtimes.md` §4.3.1):
+                // Anti-recursion single-gate guard (`specs/agent-runtimes.md`):
                 // loopback `mcp__impromptu__*` authorizes inside the Impromptu MCP bridge.
                 if self.is_single_gate_mounted_mcp(&tool_name) {
                     if let Ok(line) = encode_control_success(

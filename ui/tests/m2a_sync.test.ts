@@ -1345,7 +1345,7 @@ describe('ui/core/sw.ts', () => {
     assert.equal(restarted.activeVersion, V2);
     assert.ok(bootAfterRestart);
 
-    // 6. Offline M1 (specs/offline.md §4.1): 0-RTT cache-first navigation when active is ready,
+    // 6. Offline M1 (specs/offline.md): 0-RTT cache-first navigation when active is ready,
     //    no fallback on 401/403 when uncached, AUTH_EXPIRED bypass, private /plugin-assets/* allowlist,
     //    hashed-asset reuse, bounded-6 precache, base_path/instanceId isolation, and Zone A / hotReload guards.
     const navCaches = makeFakeCaches();
@@ -2232,7 +2232,7 @@ describe('M2a cross-module boundary regressions', () => {
     assert.deepEqual(postPurge.localPersisted, {});
     idbRace.close();
 
-    // [P2.1a]: step-4 QuotaExceededError cascade clears unpinned records + meta while preserving outbox-pinned records (specs/offline.md §4.2).
+    // [P2.1a]: step-4 QuotaExceededError cascade clears unpinned records + meta while preserving outbox-pinned records (specs/offline.md).
     // Steps 0..3 each abort their transaction on the first quota-failing put; step 4 clears meta and writes pinned n1.
     const qFake = makeFakeIdb({ failStores: new Set(['records']), failRemaining: 4 });
     const idbQ = createIdbStorage({ principalHash: 'p-q2', storeId: 'default', indexedDB: qFake.factory });

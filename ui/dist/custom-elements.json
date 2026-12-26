@@ -9042,6 +9042,14 @@
       "exports": [
         {
           "kind": "js",
+          "name": "DISMISS_KEYBOARD_ON_SEND_MEDIA",
+          "declaration": {
+            "name": "DISMISS_KEYBOARD_ON_SEND_MEDIA",
+            "module": "ui/components/omnibox.js"
+          }
+        },
+        {
+          "kind": "js",
           "name": "ENTER_NEWLINE_MEDIA",
           "declaration": {
             "name": "ENTER_NEWLINE_MEDIA",
@@ -9109,6 +9117,14 @@
           "name": "findPageSearch",
           "declaration": {
             "name": "findPageSearch",
+            "module": "ui/components/omnibox.js"
+          }
+        },
+        {
+          "kind": "js",
+          "name": "flushTargetDrafts",
+          "declaration": {
+            "name": "flushTargetDrafts",
             "module": "ui/components/omnibox.js"
           }
         },
@@ -9269,6 +9285,14 @@
           "name": "setComboboxAria",
           "declaration": {
             "name": "setComboboxAria",
+            "module": "ui/components/omnibox.js"
+          }
+        },
+        {
+          "kind": "js",
+          "name": "shouldDismissKeyboardOnSend",
+          "declaration": {
+            "name": "shouldDismissKeyboardOnSend",
             "module": "ui/components/omnibox.js"
           }
         },

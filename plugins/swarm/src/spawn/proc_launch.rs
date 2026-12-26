@@ -83,12 +83,12 @@ impl SpawnHandle {
                 .or_insert_with(|| csd.to_string_lossy().into_owned());
         }
         let pipe_stdin = stdio_cmd.is_some();
-        let (program, args) = match stdio_cmd {
+        let (program, args, extracted_store_target) = match stdio_cmd {
             Some((prog, mut a)) => {
                 if let Some(ref extra_cmd) = spec.cmd {
                     a.extend(extra_cmd.iter().cloned());
                 }
-                (prog, a)
+                (prog, a, None)
             }
             None => build_process_command(
                 cfg,
@@ -99,6 +99,9 @@ impl SpawnHandle {
                 &trusted_plugins,
             )?,
         };
+        if let Some(target) = extracted_store_target {
+            env.entry("IMP_STORE_TARGET".into()).or_insert(target);
+        }
         let log_path = child_state_dir.as_ref().map(|csd| csd.join("agent.stderr.log"));
 
         let pspec = ProcessSpec {
@@ -291,6 +294,136 @@ fn clean_non_empty(items: Option<&[String]>) -> Vec<String> {
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .collect()
+}
+
+fn percent_decode_ascii(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let nib = |b: u8| match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    };
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (nib(bytes[i + 1]), nib(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn store_arg_has_embedded_password(raw: &str, depth: u8) -> bool {
+    let trimmed = raw.trim();
+    if let Some(idx) = trimmed.find("://") {
+        let scheme = &trimmed[..idx];
+        let valid_scheme = !scheme.is_empty()
+            && scheme.as_bytes()[0].is_ascii_alphabetic()
+            && scheme.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.' | b'_'));
+        if !valid_scheme
+            || scheme.eq_ignore_ascii_case("file")
+            || scheme.eq_ignore_ascii_case("memory")
+            || scheme.eq_ignore_ascii_case("sqlite")
+        {
+            return false;
+        }
+        let rest = &trimmed[idx + 3..];
+        let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let authority = &rest[..auth_end];
+        if let Some(at) = authority.rfind('@') {
+            if authority[..at].contains(':') {
+                return true;
+            }
+        }
+        if let Some(q_start) = rest.find('?') {
+            let after_q = &rest[q_start + 1..];
+            let query = &after_q[..after_q.find('#').unwrap_or(after_q.len())];
+            for pair in query.split('&') {
+                if let Some((k, v)) = pair.split_once('=') {
+                    if k.eq_ignore_ascii_case("password") && !v.is_empty() {
+                        return true;
+                    }
+                    if depth == 0
+                        && k.eq_ignore_ascii_case("direct_url")
+                        && store_arg_has_embedded_password(&percent_decode_ascii(v), 1)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+    trimmed.split_whitespace().any(|tok| {
+        tok.split_once('=').is_some_and(|(k, v)| {
+            k.eq_ignore_ascii_case("password")
+                && !v.trim_matches(|c| c == '\'' || c == '"').is_empty()
+        })
+    })
+}
+
+/// Removes credentialed `--store <URI>` values from child `argv` (returning the extracted target
+/// so callers pass it strictly via `IMP_STORE_TARGET` in env) and rejects credentialed `--stores`
+/// entries fail-closed without echoing secrets. Keeps `Spawn` free of `impromptu_store`.
+fn strip_credentialed_store_args(
+    args: Vec<String>,
+) -> Result<(Vec<String>, Option<String>), String> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut extracted = None;
+    let mut iter = args.into_iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--store" {
+            if let Some(val) = iter.next() {
+                if store_arg_has_embedded_password(&val, 0) {
+                    extracted = Some(val);
+                } else {
+                    out.push(arg);
+                    out.push(val);
+                }
+            } else {
+                out.push(arg);
+            }
+        } else if let Some(val) = arg.strip_prefix("--store=") {
+            if store_arg_has_embedded_password(val, 0) {
+                extracted = Some(val.to_string());
+            } else {
+                out.push(arg);
+            }
+        } else if arg == "--stores" {
+            if let Some(val) = iter.next() {
+                let rhs = val.split_once('=').map_or(val.as_str(), |(_, r)| r);
+                if store_arg_has_embedded_password(rhs, 0) {
+                    return Err(
+                        "refusing to pass --stores URI with embedded password in child argv (configure via environment instead)"
+                            .into(),
+                    );
+                }
+                out.push(arg);
+                out.push(val);
+            } else {
+                out.push(arg);
+            }
+        } else if let Some(val) = arg.strip_prefix("--stores=") {
+            let rhs = val.split_once('=').map_or(val, |(_, r)| r);
+            if store_arg_has_embedded_password(rhs, 0) {
+                return Err(
+                    "refusing to pass --stores URI with embedded password in child argv (configure via environment instead)"
+                        .into(),
+                );
+            }
+            out.push(arg);
+        } else {
+            out.push(arg);
+        }
+    }
+    Ok((out, extracted))
 }
 
 fn strip_config_args(args: &[String]) -> Result<(Option<PathBuf>, Vec<String>), String> {
@@ -692,7 +825,7 @@ fn build_process_command(
     child_state_dir: Option<&Path>,
     host_configured: bool,
     trusted_plugins: &[String],
-) -> Result<(PathBuf, Vec<String>), String> {
+) -> Result<(PathBuf, Vec<String>, Option<String>), String> {
     if let Some(ref cmd) = spec.cmd {
         let Some((prog, rest)) = cmd.split_first() else {
             return Err("custom 'cmd' must not be empty".into());
@@ -701,7 +834,7 @@ fn build_process_command(
         if prog.is_empty() {
             return Err("custom 'cmd[0]' must not be empty".into());
         }
-        return Ok((PathBuf::from(prog), rest.to_vec()));
+        return Ok((PathBuf::from(prog), rest.to_vec(), None));
     }
 
     let sys = spec.system_prompt.as_deref().filter(|s| !s.trim().is_empty());
@@ -788,5 +921,6 @@ fn build_process_command(
     if let Some(ref p) = spec.prompt {
         args.extend(["-p".into(), p.clone()]);
     }
-    Ok((cfg.imp_binary.clone(), args))
+    let (args, extracted_store_target) = strip_credentialed_store_args(args)?;
+    Ok((cfg.imp_binary.clone(), args, extracted_store_target))
 }

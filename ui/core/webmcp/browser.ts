@@ -1,4 +1,4 @@
-// Isolated W3C WebMCP browser leaf — sole module referencing modelContext/toolManager (ui/SPEC.md §5.2).
+// Isolated W3C WebMCP browser leaf — sole module referencing modelContext/toolManager (ui/SPEC.md).
 
 import { type DispatchResult, type JsonSchema, mintClientOpId } from '../dispatch';
 import { type CapabilityManifest, FIRST_PARTY_MANIFEST, clampTaintedManifest } from '../doors';

@@ -999,6 +999,124 @@ async fn cleanup_preserves_active_task_workspace_id_and_resuming_agent_state_dir
 }
 
 #[tokio::test]
+async fn cleanup_prunes_all_ephemeral_prefixes_and_guards_attempts_markers_fds_and_nested_mtime() {
+    let tmp = tempfile::tempdir().unwrap();
+    let agents_root = tmp.path().join("agents");
+    fs::create_dir_all(&agents_root).unwrap();
+
+    // Eligible dead orphan dirs across all ephemeral prefixes (including nested blobs/dev_stage_bin).
+    let eligible: Vec<_> = ["w-task-9-a1", "worker-task-9-a2", "reviewer-task-9", "pm-task-9", "lead-f-00c0c1"]
+        .into_iter()
+        .map(|name| {
+            let d = agents_root.join(name);
+            fs::create_dir_all(d.join("impromptu/blobs")).unwrap();
+            fs::write(d.join("impromptu/blobs/aa.json"), "{}").unwrap();
+            d
+        })
+        .collect();
+
+    // Active-task attempt-suffixed dirs (task-88 active) — must all survive.
+    let active_dirs: Vec<_> = ["worker-task-88-a6", "reviewer-task-88-a2", "pm-task-88", "w-task-88-a1"]
+        .into_iter()
+        .map(|name| {
+            let d = agents_root.join(name);
+            fs::create_dir_all(&d).unwrap();
+            d
+        })
+        .collect();
+
+    // Standing dirs (including worker and cos) — must survive.
+    let standing_dirs: Vec<_> = ["lead", "reviewer", "worker", "worker1", "cos"]
+        .into_iter()
+        .map(|name| {
+            let d = agents_root.join(name);
+            fs::create_dir_all(&d).unwrap();
+            d
+        })
+        .collect();
+
+    // Protected markers (store.db, .git, pause_checkpoint.json) — must survive.
+    let has_store = agents_root.join("worker-task-store");
+    fs::create_dir_all(has_store.join("impromptu")).unwrap();
+    fs::write(has_store.join("impromptu/store.db"), "db").unwrap();
+    let has_git = agents_root.join("worker-task-git");
+    fs::create_dir_all(has_git.join("impromptu/.git")).unwrap();
+    let has_ckpt = agents_root.join("reviewer-task-ckpt");
+    fs::create_dir_all(has_ckpt.join("impromptu")).unwrap();
+    fs::write(has_ckpt.join("impromptu/pause_checkpoint.json"), "{}").unwrap();
+
+    // Nested live PID file under impromptu/ — must survive.
+    let nested_pid = agents_root.join("worker-task-pid");
+    fs::create_dir_all(nested_pid.join("impromptu")).unwrap();
+    fs::write(nested_pid.join("impromptu/agent.pid"), format!("{}\n", std::process::id())).unwrap();
+
+    // Live open file descriptor (Linux /proc scan) — must survive while held.
+    let open_fd_dir = agents_root.join("lead-f-openfd");
+    fs::create_dir_all(&open_fd_dir).unwrap();
+    let open_fd_log = open_fd_dir.join("agent.stderr.log");
+    fs::write(&open_fd_log, "running\n").unwrap();
+    let _held_file = fs::File::open(&open_fd_log).unwrap();
+
+    // Nested fresh activity despite older top-level dir mtime.
+    let fresh_nested = agents_root.join("pm-task-fresh");
+    fs::create_dir_all(fresh_nested.join("impromptu")).unwrap();
+    let fresh_log = fresh_nested.join("impromptu/telemetry.jsonl");
+    fs::write(&fresh_log, "old\n").unwrap();
+
+    tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
+    fs::write(&fresh_log, "fresh\n").unwrap();
+
+    let store = impromptu_store::in_memory_store();
+    let caller = Caller::new("lead");
+    store
+        .node_put(
+            &caller,
+            NodePutReq {
+                id: Some("task-88".into()),
+                tags: vec!["task".into(), "status:in_progress".into()],
+                body: json!({ "title": "active task" }),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+
+    let mut cfg = FlywheelConfig::default();
+    cfg.cleanup.agent_state_root = Some(agents_root.to_string_lossy().into_owned());
+    cfg.cleanup.tmp_grace_secs = 1;
+    cfg.cleanup.prune_tmp_dirs = false;
+    cfg.cleanup.remove_clean_workspaces = false;
+
+    let dry = run_store_cleanup(
+        &store,
+        &caller,
+        &cfg,
+        &CleanupReq { task_id: None, dry_run: true },
+    )
+    .await
+    .unwrap();
+    for d in &eligible {
+        assert!(d.exists(), "dry_run must not delete {}: {dry:?}", d.display());
+    }
+
+    let report = run_store_cleanup(&store, &caller, &cfg, &CleanupReq::default()).await.unwrap();
+    for d in &eligible {
+        assert!(!d.exists(), "expected pruned {}: {report:?}", d.display());
+    }
+    for d in active_dirs
+        .iter()
+        .chain(standing_dirs.iter())
+        .chain([&has_store, &has_git, &has_ckpt, &nested_pid, &fresh_nested])
+    {
+        assert!(d.exists(), "expected preserved {}: {report:?}", d.display());
+    }
+    #[cfg(target_os = "linux")]
+    assert!(open_fd_dir.exists(), "open-fd agent state dir must survive: {report:?}");
+
+    let second = run_store_cleanup(&store, &caller, &cfg, &CleanupReq::default()).await.unwrap();
+    assert!(second.removed_agent_state_dirs.is_empty(), "expected idempotent: {second:?}");
+}
+
+#[tokio::test]
 async fn cleanup_protects_active_task_and_standing_actor_past_500_historical_nodes() {
     // Regression test for >500 historical done tasks & >500 retired actors: active queries use
     // `exclude_tags` so an active task and standing/busy actor are never silently truncated.
@@ -13794,7 +13912,7 @@ fn m2_1_direct_rpc_and_before_commit_guard_reject_non_human_unpark_epoch_forgery
 
     // 2. Direct `Store.node_put` from `agent:worker1` or `agent:lead` attempting to forge
     //    `unpark_epoch`, `unpark_by`, `unpark_at_ms`, or `last_unpark` is blocked by the
-    //    `store.commit.before` guard (`specs/flywheel.md` §3.3, Edge Case #8).
+    //    `store.commit.before` guard (`specs/flywheel.md`, Edge Case #8).
     for (agent, forged_field, forged_val) in [
         ("agent:worker1", "unpark_epoch", json!(1)),
         ("agent:lead", "unpark_epoch", json!(2)),

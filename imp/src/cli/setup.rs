@@ -3,26 +3,32 @@
 //! Keeps core config/state bootstrap separate from strictly opt-in local-hosting
 //! add-ons (user-scoped `systemd`/`launchd` service and Tailscale Serve HTTPS).
 
+pub use crate::cli::setup_tailscale::{
+    setup_tailscale, setup_tailscale_async, setup_tailscale_off, setup_tailscale_status,
+    TailscaleOffReport, TailscaleOpts, TailscaleReport, TailscaleStatusReport,
+    DEFAULT_CERT_READY_RETRY_DELAY, DEFAULT_CERT_READY_TIMEOUT, DEFAULT_HTTPS_PORT,
+};
+
+use crate::cli::setup_tailscale::run_tailscale_subcommand;
 use crate::cli::OutputFormat;
+use crate::widgets::UiBackend;
 use clap::Subcommand;
 use impromptu_core::config::write_file_atomic;
 use impromptu_store::{is_memory_target, is_remote_store_target};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 pub const DEFAULT_LOCAL_PORT: u16 = 7700;
 pub const SYSTEMD_UNIT_NAME: &str = "impromptu.service";
 pub const LAUNCHD_LABEL: &str = "dev.impromptu.server";
 const LAUNCHD_PLIST_NAME: &str = "dev.impromptu.server.plist";
-const LOOPBACK_BIND: &str = "127.0.0.1";
-const PLACEHOLDER_TS_URL: &str = "https://<host>.<tailnet>.ts.net";
-const LOOPBACK_TRUSTED_PROXIES: [&str; 2] = ["127.0.0.1/32", "::1/128"];
-const AUTH_TOKEN_BYTES: usize = 32;
+pub(crate) const LOOPBACK_BIND: &str = "127.0.0.1";
 
 static INIT_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -40,7 +46,7 @@ pub enum SetupCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Install or update an always-on user service (systemd --user on Linux, launchd on macOS).
+    /// Install, inspect (`--status`), update, or remove (`--uninstall`) the user service (`systemd`/`launchd`).
     Service {
         /// Local loopback TCP port for `imp ui` (defaults to [ui].port in config.toml or 7700).
         #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
@@ -48,19 +54,40 @@ pub enum SetupCommand {
         /// Path to the `imp` executable to supervise (defaults to the running binary).
         #[arg(long = "imp-bin", value_name = "PATH")]
         imp_bin: Option<PathBuf>,
-        /// Print the generated service definition and commands without modifying the host.
+        /// Read-only status check (unit/plist presence, active state, configured port/bin, Linux Linger).
+        #[arg(long, conflicts_with = "uninstall")]
+        status: bool,
+        /// Stop, disable, and remove only Impromptu's user unit/plist (preserves config.toml, store.db, devices.db).
+        #[arg(long, conflicts_with = "status")]
+        uninstall: bool,
+        /// Print planned service actions without modifying the host.
         #[arg(long)]
         dry_run: bool,
         /// Print machine-readable JSON output.
         #[arg(long)]
         json: bool,
     },
-    /// Expose loopback `imp ui` over private Tailscale HTTPS (`tailscale serve`).
+    /// Expose loopback `imp ui` over private Tailscale HTTPS (`tailscale serve`), audit (`--status`), or disable (`--off`).
     Tailscale {
         /// Local loopback TCP port forwarded by `tailscale serve` (defaults to [ui].port or 7700).
         #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
         port: Option<u16>,
-        /// Print the planned `tailscale serve` configuration without modifying Tailscale state.
+        /// Tailscale Serve HTTPS port (1..=65535; default 443).
+        #[arg(long = "https-port", default_value_t = DEFAULT_HTTPS_PORT, value_parser = clap::value_parser!(u16).range(1..))]
+        https_port: u16,
+        /// After HTTPS certificate readiness is confirmed, immediately mint and render a pairing QR/code.
+        #[arg(long, conflicts_with_all = ["status", "off"])]
+        pair: bool,
+        /// Replace an existing conflicting Tailscale Serve mapping on `--https-port` / `[ui].base_path`.
+        #[arg(long, conflicts_with = "status")]
+        force: bool,
+        /// Read-only Tailscale preflight, Serve/Funnel audit, and `[ui]` auth/public_url drift check.
+        #[arg(long, conflicts_with_all = ["off", "pair", "force"])]
+        status: bool,
+        /// Remove only Impromptu's Tailscale Serve mapping while preserving login and local state.
+        #[arg(long, conflicts_with_all = ["status", "pair"])]
+        off: bool,
+        /// Print planned actions without modifying Tailscale state or files.
         #[arg(long)]
         dry_run: bool,
         /// Print machine-readable JSON output.
@@ -109,9 +136,19 @@ pub struct SetupEnv {
     pub path: Option<OsString>,
     pub cwd: PathBuf,
     pub euid: u32,
+    /// Optional login username for Linux `loginctl show-user <user> -p Linger` checks.
+    pub user: Option<String>,
     /// True when `IMP_UI_TOKEN` or `IMP_UI_AUTH_TOKEN` is set to a non-empty value
     /// (tracks presence only so secret values are never retained in setup state).
     pub has_env_ui_token: bool,
+    /// Path checked on macOS to detect `Tailscale.app` when `tailscale` is absent from `PATH`.
+    pub macos_tailscale_app: PathBuf,
+    /// Optional override URL for the HTTPS `/.well-known/impromptu` cert-readiness probe (tests).
+    pub https_probe_url_override: Option<String>,
+    /// Bounded timeout for the HTTPS cert-readiness probe (defaults to 30 s).
+    pub https_probe_timeout: Duration,
+    /// Retry delay between HTTPS cert-readiness probe attempts (defaults to 500 ms).
+    pub https_probe_retry_delay: Duration,
 }
 
 impl SetupEnv {
@@ -125,6 +162,26 @@ impl SetupEnv {
             .map_err(|e| format!("failed to determine current directory: {e}"))?;
         let platform = ServicePlatform::detect()?;
         let euid = detect_euid(platform)?;
+        let user = std::env::var("USER")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let https_probe_timeout = std::env::var("IMP_TAILSCALE_CERT_TIMEOUT_MS")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .filter(|&ms| ms >= 10)
+            .map(|ms| Duration::from_millis(ms.min(300_000)))
+            .unwrap_or(DEFAULT_CERT_READY_TIMEOUT);
+        let https_probe_retry_delay = std::env::var("IMP_TAILSCALE_CERT_RETRY_MS")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .filter(|&ms| ms >= 5)
+            .map(|ms| Duration::from_millis(ms.min(30_000)))
+            .unwrap_or(DEFAULT_CERT_READY_RETRY_DELAY);
+        let https_probe_url_override = std::env::var("IMP_TAILSCALE_HTTPS_PROBE_URL")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| crate::cli::setup_tailscale::is_valid_https_probe_url(s));
         Ok(Self {
             platform,
             home: non_empty_path("HOME"),
@@ -133,7 +190,12 @@ impl SetupEnv {
             path: std::env::var_os("PATH"),
             cwd,
             euid,
+            user,
             has_env_ui_token,
+            macos_tailscale_app: PathBuf::from("/Applications/Tailscale.app"),
+            https_probe_url_override,
+            https_probe_timeout,
+            https_probe_retry_delay,
         })
     }
 
@@ -145,7 +207,7 @@ impl SetupEnv {
 
     /// Matches `impromptu_core::config::default_config_path()`: `XDG_CONFIG_HOME` when set,
     /// otherwise `~/Library/Application Support` on macOS and `~/.config` on Linux.
-    fn config_base_dir(&self) -> Result<PathBuf, String> {
+    pub(crate) fn config_base_dir(&self) -> Result<PathBuf, String> {
         if let Some(ref xdg) = self.xdg_config_home {
             return Ok(self.absolutize(xdg));
         }
@@ -157,14 +219,14 @@ impl SetupEnv {
         Ok(self.absolutize(&home.join(rel)))
     }
 
-    fn state_base_dir(&self) -> Result<PathBuf, String> {
+    pub(crate) fn state_base_dir(&self) -> Result<PathBuf, String> {
         if let Some(ref xdg) = self.xdg_state_home {
             return Ok(self.absolutize(xdg));
         }
         Ok(self.absolutize(&self.require_home("state directory")?.join(".local/state")))
     }
 
-    fn absolutize(&self, path: &Path) -> PathBuf {
+    pub(crate) fn absolutize(&self, path: &Path) -> PathBuf {
         if path.is_absolute() {
             path.to_path_buf()
         } else {
@@ -185,7 +247,7 @@ impl SetupEnv {
         PathBuf::from(raw)
     }
 
-    fn find_executable(&self, name: &str) -> Option<PathBuf> {
+    pub(crate) fn find_executable(&self, name: &str) -> Option<PathBuf> {
         let path_var = self.path.as_deref()?;
         std::env::split_paths(path_var)
             .filter(|dir| !dir.as_os_str().is_empty())
@@ -193,7 +255,7 @@ impl SetupEnv {
             .find(|cand| is_executable_file(cand))
     }
 
-    fn command(&self, program: &Path) -> Command {
+    pub(crate) fn command(&self, program: &Path) -> Command {
         let mut cmd = Command::new(program);
         if let Some(ref home) = self.home {
             cmd.env("HOME", home);
@@ -259,86 +321,58 @@ pub struct ServiceReport {
     pub commands: Vec<String>,
 }
 
-#[derive(Debug, Clone, Default)]
-pub struct TailscaleOpts {
-    pub config: Option<PathBuf>,
-    pub store: Option<PathBuf>,
-    pub port: Option<u16>,
-    pub dry_run: bool,
+/// Read-only status summary returned by `imp setup service --status [--json]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ServiceStatusReport {
+    pub platform: ServicePlatform,
+    pub manager: &'static str,
+    pub service_name: String,
+    pub unit_path: PathBuf,
+    pub installed: bool,
+    pub active: bool,
+    pub active_state: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub configured_port: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub configured_bin: Option<PathBuf>,
+    pub config_path: PathBuf,
+    pub store_path: PathBuf,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub linger_enabled: Option<bool>,
+    pub hints: Vec<String>,
 }
 
-/// Summary of `imp setup tailscale`. Never contains raw secret values; `updated_keys` lists
-/// dotted TOML key names only (e.g. `"ui.auth_token"`).
+/// Teardown summary returned by `imp setup service --uninstall [--dry-run] [--json]`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct TailscaleReport {
+pub struct ServiceUninstallReport {
     pub dry_run: bool,
-    pub target_url: String,
-    pub https_url: String,
-    pub command: String,
-    pub config_path: PathBuf,
-    pub config_updated: bool,
-    pub updated_keys: Vec<String>,
-    pub auth_token_generated: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub warning: Option<String>,
+    pub platform: ServicePlatform,
+    pub manager: &'static str,
+    pub service_name: String,
+    pub unit_path: PathBuf,
+    pub unit_existed: bool,
+    pub removed: bool,
+    pub already_uninstalled: bool,
+    pub commands: Vec<String>,
+    pub preserved_paths: Vec<PathBuf>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Default)]
-struct ExistingConfigHints {
-    store_path: Option<String>,
-    ui_port: Option<u16>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(rename_all = "PascalCase")]
-struct TailscaleStatus {
-    #[serde(default)]
-    backend_state: String,
-    #[serde(rename = "Self", default)]
-    self_node: Option<TailscaleSelfNode>,
-    #[serde(default)]
-    current_tailnet: Option<TailscaleTailnet>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(rename_all = "PascalCase")]
-struct TailscaleSelfNode {
-    #[serde(rename = "DNSName", default)]
-    dns_name: String,
-    #[serde(default)]
-    host_name: String,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(rename_all = "PascalCase")]
-struct TailscaleTailnet {
-    #[serde(rename = "MagicDNSSuffix", default)]
-    magic_dns_suffix: String,
-    #[serde(rename = "MagicDNSEnabled")]
-    magic_dns_enabled: Option<bool>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TailscaleBackendState<'a> {
-    Running,
-    NeedsLogin,
-    NoState,
-    NeedsMachineAuth,
-    Stopped,
-    Other(&'a str),
-}
-
-impl<'a> TailscaleBackendState<'a> {
-    fn parse(raw: &'a str) -> Self {
-        match raw.trim() {
-            "Running" => Self::Running,
-            "NeedsLogin" => Self::NeedsLogin,
-            "NoState" => Self::NoState,
-            "NeedsMachineAuth" => Self::NeedsMachineAuth,
-            "Stopped" => Self::Stopped,
-            other => Self::Other(other),
-        }
-    }
+pub(crate) struct ExistingConfigHints {
+    pub store_path: Option<String>,
+    pub ui_bind: Option<String>,
+    pub ui_port: Option<u16>,
+    pub ui_base_path: String,
+    pub ui_public_url: Option<String>,
+    pub ui_device_auth: Option<bool>,
+    pub ui_has_auth_token: bool,
+    pub ui_allow_funnel: bool,
+    pub ui_trusted_proxies: Vec<String>,
+    pub ui_auth_dir: Option<String>,
 }
 
 fn detect_euid(platform: ServicePlatform) -> Result<u32, String> {
@@ -366,7 +400,7 @@ fn validate_port(port: u16) -> Result<u16, String> {
     Ok(port)
 }
 
-fn is_executable_file(path: &Path) -> bool {
+pub(crate) fn is_executable_file(path: &Path) -> bool {
     let Ok(meta) = fs::metadata(path) else {
         return false;
     };
@@ -388,7 +422,7 @@ fn path_exists_or_symlink(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok()
 }
 
-fn read_existing_hints(cfg_path: &Path) -> Result<Option<ExistingConfigHints>, String> {
+pub(crate) fn read_existing_hints(cfg_path: &Path) -> Result<Option<ExistingConfigHints>, String> {
     let raw = match fs::read_to_string(cfg_path) {
         Ok(raw) => raw,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -406,7 +440,23 @@ fn read_existing_hints(cfg_path: &Path) -> Result<Option<ExistingConfigHints>, S
                 .to_string(),
         ),
     };
-    let ui_port = match doc.get("ui").and_then(|u| u.get("port")) {
+    let ui_tbl = match doc.get("ui") {
+        None => None,
+        Some(v) => Some(v.as_table().ok_or_else(|| {
+            format!("invalid [ui] in {}: expected table", cfg_path.display())
+        })?),
+    };
+    let ui_bind = match ui_tbl.and_then(|u| u.get("bind")) {
+        None => None,
+        Some(v) => Some(
+            v.as_str()
+                .ok_or_else(|| {
+                    format!("invalid [ui].bind in {}: expected string", cfg_path.display())
+                })?
+                .to_string(),
+        ),
+    };
+    let ui_port = match ui_tbl.and_then(|u| u.get("port")) {
         None => None,
         Some(v) => {
             let p = v
@@ -422,17 +472,100 @@ fn read_existing_hints(cfg_path: &Path) -> Result<Option<ExistingConfigHints>, S
             Some(p)
         }
     };
-    Ok(Some(ExistingConfigHints { store_path, ui_port }))
+    let ui_base_path = match ui_tbl.and_then(|u| u.get("base_path")) {
+        None => String::new(),
+        Some(v) => v
+            .as_str()
+            .ok_or_else(|| {
+                format!("invalid [ui].base_path in {}: expected string", cfg_path.display())
+            })?
+            .to_string(),
+    };
+    let ui_public_url = match ui_tbl.and_then(|u| u.get("public_url")) {
+        None => None,
+        Some(v) => {
+            let s = v.as_str().ok_or_else(|| {
+                format!("invalid [ui].public_url in {}: expected string", cfg_path.display())
+            })?;
+            let trimmed = s.trim().trim_end_matches('/');
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        }
+    };
+    let ui_device_auth = match ui_tbl.and_then(|u| u.get("device_auth")) {
+        None => None,
+        Some(v) => Some(v.as_bool().ok_or_else(|| {
+            format!("invalid [ui].device_auth in {}: expected boolean", cfg_path.display())
+        })?),
+    };
+    let ui_has_auth_token = match ui_tbl.and_then(|u| u.get("auth_token")) {
+        None => false,
+        Some(v) => {
+            let s = v.as_str().ok_or_else(|| {
+                format!("invalid [ui].auth_token in {}: expected string", cfg_path.display())
+            })?;
+            !s.trim().is_empty()
+        }
+    };
+    let ui_allow_funnel = match ui_tbl.and_then(|u| u.get("allow_funnel")) {
+        None => false,
+        Some(v) => v.as_bool().ok_or_else(|| {
+            format!("invalid [ui].allow_funnel in {}: expected boolean", cfg_path.display())
+        })?,
+    };
+    let ui_trusted_proxies = match ui_tbl.and_then(|u| u.get("trusted_proxies")) {
+        None => Vec::new(),
+        Some(v) => {
+            let arr = v.as_array().ok_or_else(|| {
+                format!(
+                    "invalid [ui].trusted_proxies in {}: expected array of strings",
+                    cfg_path.display()
+                )
+            })?;
+            let mut out = Vec::with_capacity(arr.len());
+            for (idx, item) in arr.iter().enumerate() {
+                let s = item.as_str().ok_or_else(|| {
+                    format!(
+                        "invalid [ui].trusted_proxies[{idx}] in {}: expected string",
+                        cfg_path.display()
+                    )
+                })?;
+                out.push(s.trim().to_string());
+            }
+            out
+        }
+    };
+    let ui_auth_dir = match ui_tbl.and_then(|u| u.get("auth_dir")) {
+        None => None,
+        Some(v) => {
+            let s = v.as_str().ok_or_else(|| {
+                format!("invalid [ui].auth_dir in {}: expected string", cfg_path.display())
+            })?;
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        }
+    };
+    Ok(Some(ExistingConfigHints {
+        store_path,
+        ui_bind,
+        ui_port,
+        ui_base_path,
+        ui_public_url,
+        ui_device_auth,
+        ui_has_auth_token,
+        ui_allow_funnel,
+        ui_trusted_proxies,
+        ui_auth_dir,
+    }))
 }
 
-fn resolve_config_file(env: &SetupEnv, explicit: Option<&Path>) -> Result<PathBuf, String> {
+pub(crate) fn resolve_config_file(env: &SetupEnv, explicit: Option<&Path>) -> Result<PathBuf, String> {
     if let Some(p) = explicit {
         return Ok(env.absolutize(p));
     }
     Ok(env.config_base_dir()?.join("impromptu/config.toml"))
 }
 
-fn resolve_store_file(
+pub(crate) fn resolve_store_file(
     env: &SetupEnv,
     explicit: Option<&Path>,
     hints: Option<&ExistingConfigHints>,
@@ -458,7 +591,10 @@ fn resolve_store_file(
     Ok(env.state_base_dir()?.join("impromptu/store.db"))
 }
 
-fn resolve_effective_port(explicit: Option<u16>, hints: Option<&ExistingConfigHints>) -> Result<u16, String> {
+pub(crate) fn resolve_effective_port(
+    explicit: Option<u16>,
+    hints: Option<&ExistingConfigHints>,
+) -> Result<u16, String> {
     let port = explicit
         .or_else(|| hints.and_then(|h| h.ui_port))
         .unwrap_or(DEFAULT_LOCAL_PORT);
@@ -475,7 +611,7 @@ fn path_to_utf8<'a>(path: &'a Path, label: &str) -> Result<&'a str, String> {
     Ok(s)
 }
 
-fn render_starter_config(store_path: &Path, port: u16) -> Result<String, String> {
+pub(crate) fn render_starter_config(store_path: &Path, port: u16) -> Result<String, String> {
     let store_str = path_to_utf8(store_path, "store")?;
     let store_toml = toml::Value::String(store_str.to_string()).to_string();
     Ok(format!(
@@ -493,7 +629,7 @@ fn render_starter_config(store_path: &Path, port: u16) -> Result<String, String>
     ))
 }
 
-fn ensure_private_dir(dir: &Path) -> Result<(), String> {
+pub(crate) fn ensure_private_dir(dir: &Path) -> Result<(), String> {
     let existed = dir.exists();
     fs::create_dir_all(dir)
         .map_err(|e| format!("failed to create directory {}: {e}", dir.display()))?;
@@ -821,7 +957,7 @@ fn resolve_imp_binary(env: &SetupEnv, explicit: Option<&Path>, dry_run: bool) ->
     Ok(bin)
 }
 
-fn summarize_output(stdout: &[u8], stderr: &[u8]) -> String {
+pub(crate) fn summarize_output(stdout: &[u8], stderr: &[u8]) -> String {
     let err = String::from_utf8_lossy(stderr);
     let out = String::from_utf8_lossy(stdout);
     let combined = if !err.trim().is_empty() { err.trim() } else { out.trim() };
@@ -1009,470 +1145,424 @@ pub fn setup_service(env: &SetupEnv, opts: &ServiceOpts) -> Result<ServiceReport
     })
 }
 
-fn is_valid_dns_hostname(host: &str) -> bool {
-    if host.is_empty() || host.len() > 253 || !host.contains('.') {
-        return false;
-    }
-    host.split('.').all(|label| {
-        !label.is_empty()
-            && label.len() <= 63
-            && !label.starts_with('-')
-            && !label.ends_with('-')
-            && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-    })
+fn unescape_xml(raw: &str) -> String {
+    raw.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
 }
 
-fn extract_tailscale_dns_name(status: &TailscaleStatus) -> Option<String> {
-    let self_node = status.self_node.as_ref()?;
-    let primary = self_node.dns_name.trim().trim_end_matches('.').to_ascii_lowercase();
-    if is_valid_dns_hostname(&primary) {
-        return Some(primary);
+fn resolve_service_unit_path(env: &SetupEnv) -> Result<(String, PathBuf), String> {
+    let home = env.require_home("user service directory")?;
+    match env.platform {
+        ServicePlatform::Linux => Ok((
+            SYSTEMD_UNIT_NAME.to_string(),
+            env.config_base_dir()?.join("systemd/user").join(SYSTEMD_UNIT_NAME),
+        )),
+        ServicePlatform::MacOs => Ok((
+            LAUNCHD_LABEL.to_string(),
+            env.absolutize(&home.join("Library/LaunchAgents").join(LAUNCHD_PLIST_NAME)),
+        )),
     }
-    let host = self_node.host_name.trim().trim_matches('.');
-    let suffix = status
-        .current_tailnet
-        .as_ref()
-        .map(|t| t.magic_dns_suffix.trim().trim_matches('.'))
-        .unwrap_or("");
-    if !host.is_empty() && !suffix.is_empty() {
-        let joined = format!("{host}.{suffix}").to_ascii_lowercase();
-        if is_valid_dns_hostname(&joined) {
-            return Some(joined);
+}
+
+fn parse_systemd_exec_tokens(line: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut chars = line.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if in_quotes {
+            match ch {
+                '"' => in_quotes = false,
+                '\\' => {
+                    if let Some(next) = chars.next() {
+                        cur.push(next);
+                    }
+                }
+                other => cur.push(other),
+            }
+        } else {
+            match ch {
+                '"' => in_quotes = true,
+                c if c.is_whitespace() => {
+                    if !cur.is_empty() {
+                        tokens.push(std::mem::take(&mut cur));
+                    }
+                }
+                other => cur.push(other),
+            }
+        }
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    tokens
+}
+
+fn parse_unit_bin_and_port(platform: ServicePlatform, raw: &str) -> (Option<PathBuf>, Option<u16>) {
+    match platform {
+        ServicePlatform::Linux => {
+            let Some(exec_line) = raw.lines().find_map(|l| l.trim().strip_prefix("ExecStart=")) else {
+                return (None, None);
+            };
+            let toks = parse_systemd_exec_tokens(exec_line);
+            let bin = toks.first().map(|s| PathBuf::from(s.replace("%%", "%").replace("$$", "$")));
+            let port = toks
+                .windows(2)
+                .find_map(|w| (w[0] == "--port").then(|| w[1].parse::<u16>().ok()).flatten());
+            (bin, port)
+        }
+        ServicePlatform::MacOs => {
+            let mut in_args = false;
+            let mut vals = Vec::new();
+            for line in raw.lines() {
+                let t = line.trim();
+                if t == "<key>ProgramArguments</key>" {
+                    in_args = true;
+                    continue;
+                }
+                if in_args {
+                    if t == "</array>" {
+                        break;
+                    }
+                    if let Some(inner) = t.strip_prefix("<string>").and_then(|s| s.strip_suffix("</string>")) {
+                        vals.push(unescape_xml(inner));
+                    }
+                }
+            }
+            let bin = vals.first().map(PathBuf::from);
+            let port = vals
+                .windows(2)
+                .find_map(|w| (w[0] == "--port").then(|| w[1].parse::<u16>().ok()).flatten());
+            (bin, port)
+        }
+    }
+}
+
+fn query_linux_linger(env: &SetupEnv) -> Option<bool> {
+    if env.platform != ServicePlatform::Linux {
+        return None;
+    }
+    let loginctl = env.find_executable("loginctl")?;
+    let mut args = vec!["show-user"];
+    let user_owned;
+    if let Some(ref u) = env.user {
+        user_owned = u.clone();
+        args.push(&user_owned);
+    }
+    args.push("-p");
+    args.push("Linger");
+    let out = env.command(&loginctl).args(&args).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        let t = line.trim();
+        let val = t.strip_prefix("Linger=").unwrap_or(t);
+        if val.eq_ignore_ascii_case("yes") {
+            return Some(true);
+        }
+        if val.eq_ignore_ascii_case("no") {
+            return Some(false);
         }
     }
     None
 }
 
-fn tailscale_missing_error(platform: ServicePlatform, port: u16) -> String {
-    match platform {
-        ServicePlatform::MacOs => format!(
-            "tailscale CLI was not found in PATH. Install Tailscale from https://tailscale.com/download/mac \
-             (or run 'brew install --cask tailscale' and enable the CLI in Tailscale settings), \
-             authenticate with 'tailscale up', then re-run 'imp setup tailscale --port {port}'."
-        ),
-        ServicePlatform::Linux => format!(
-            "tailscale CLI was not found in PATH. Install Tailscale from https://tailscale.com/download/linux \
-             using your distribution's package repository, start and authenticate with \
-             'sudo systemctl enable --now tailscaled && sudo tailscale up', \
-             then re-run 'imp setup tailscale --port {port}'."
-        ),
-    }
-}
-
-fn tailscale_up_cmd(platform: ServicePlatform) -> &'static str {
-    match platform {
-        ServicePlatform::MacOs => "tailscale up",
-        ServicePlatform::Linux => "sudo tailscale up",
-    }
-}
-
-fn query_tailscale_status(
+pub fn setup_service_status(
     env: &SetupEnv,
-    tailscale_bin: &Path,
-    port: u16,
-) -> Result<(String, Option<String>), String> {
-    let up_cmd = tailscale_up_cmd(env.platform);
-    let out = env
-        .command(tailscale_bin)
-        .args(["status", "--json"])
-        .output()
-        .map_err(|e| format!("failed to run 'tailscale status --json': {e}"))?;
-    if !out.status.success() {
-        let detail = summarize_output(&out.stdout, &out.stderr);
-        let daemon_hint = match env.platform {
-            ServicePlatform::MacOs => {
-                "Open Tailscale.app (or start tailscaled) and authenticate with 'tailscale up'"
-            }
-            ServicePlatform::Linux => {
-                "Start tailscaled with 'sudo systemctl enable --now tailscaled' and authenticate with 'sudo tailscale up'"
-            }
-        };
-        let suffix = if detail.is_empty() {
-            format!("exit status {}", out.status)
-        } else {
-            detail
-        };
-        return Err(format!(
-            "Tailscale is unavailable or not logged in ({suffix}). {daemon_hint}, \
-             then re-run 'imp setup tailscale --port {port}'."
-        ));
-    }
-
-    let status: TailscaleStatus = serde_json::from_slice(&out.stdout).map_err(|e| {
-        format!(
-            "failed to parse 'tailscale status --json' output ({e}). \
-             Check 'tailscale status', run '{up_cmd}' if needed, and retry."
-        )
-    })?;
-
-    match TailscaleBackendState::parse(&status.backend_state) {
-        TailscaleBackendState::Running => {}
-        TailscaleBackendState::NeedsLogin | TailscaleBackendState::NoState => {
-            return Err(format!(
-                "Tailscale is installed but not logged in (state: {}). \
-                 Run '{up_cmd}' to authenticate, then re-run 'imp setup tailscale --port {port}'.",
-                status.backend_state.trim()
-            ));
-        }
-        TailscaleBackendState::Stopped => {
-            return Err(format!(
-                "Tailscale is currently stopped. Run '{up_cmd}' to connect, \
-                 then re-run 'imp setup tailscale --port {port}'."
-            ));
-        }
-        TailscaleBackendState::NeedsMachineAuth => {
-            return Err(format!(
-                "Tailscale device requires admin approval (state: NeedsMachineAuth). \
-                 Approve this machine at https://login.tailscale.com/admin/machines, \
-                 then re-run 'imp setup tailscale --port {port}'."
-            ));
-        }
-        TailscaleBackendState::Other(state) => {
-            let label = if state.is_empty() { "unknown" } else { state };
-            return Err(format!(
-                "Tailscale is not ready (state: {label}). Run '{up_cmd}' and check 'tailscale status', \
-                 then re-run 'imp setup tailscale --port {port}'."
-            ));
-        }
-    }
-
-    let dns_name = extract_tailscale_dns_name(&status).ok_or_else(|| {
-        format!(
-            "Tailscale is connected, but no MagicDNS hostname (Self.DNSName) was reported. \
-             Enable MagicDNS and HTTPS Certificates at https://login.tailscale.com/admin/dns, \
-             then re-run 'imp setup tailscale --port {port}'."
-        )
-    })?;
-
-    let warning = (status
-        .current_tailnet
-        .as_ref()
-        .and_then(|t| t.magic_dns_enabled)
-        == Some(false))
-    .then(|| {
-        "MagicDNS appears disabled on this tailnet; enable MagicDNS and HTTPS Certificates at https://login.tailscale.com/admin/dns if HTTPS provisioning fails.".to_string()
-    });
-
-    Ok((format!("https://{dns_name}"), warning))
-}
-
-fn generate_auth_token_hex() -> Result<String, String> {
-    let mut buf = [0u8; AUTH_TOKEN_BYTES];
-    let mut rng = fs::File::open("/dev/urandom")
-        .map_err(|e| format!("failed to open /dev/urandom to generate [ui].auth_token: {e}"))?;
-    rng.read_exact(&mut buf)
-        .map_err(|e| format!("failed to read OS CSPRNG bytes for [ui].auth_token: {e}"))?;
-    if buf.iter().all(|&b| b == 0) {
-        return Err("OS CSPRNG returned all-zero bytes for [ui].auth_token".into());
-    }
-    Ok(hex::encode(buf))
-}
-
-/// Atomically writes `path` via a sibling `0600` temp file + rename so secrets in `config.toml`
-/// are never readable by group/other, even when hardening an existing file with looser mode.
-fn write_private_file_atomic(path: &Path, content: &[u8]) -> Result<(), String> {
-    if let Ok(meta) = fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() {
-            return Err(format!(
-                "refusing to overwrite symlinked config file: {}",
-                path.display()
-            ));
-        }
-    }
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .ok_or_else(|| format!("config path has no parent directory: {}", path.display()))?;
-    ensure_private_dir(parent)?;
-
-    let name = path.file_name().and_then(OsStr::to_str).unwrap_or("config.toml");
-    let seq = INIT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = parent.join(format!(".{name}.setup.{}.{seq}", std::process::id()));
-
-    let mut open = fs::OpenOptions::new();
-    open.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        open.mode(0o600);
-    }
-    let mut file = open
-        .open(&tmp)
-        .map_err(|e| format!("failed to stage {}: {e}", path.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if let Err(e) = file.set_permissions(fs::Permissions::from_mode(0o600)) {
-            drop(file);
-            let _ = fs::remove_file(&tmp);
-            return Err(format!("failed to set 0600 mode on {}: {e}", path.display()));
-        }
-    }
-    if let Err(e) = file.write_all(content).and_then(|()| file.sync_all()) {
-        drop(file);
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("failed to write {}: {e}", path.display()));
-    }
-    drop(file);
-
-    if let Err(e) = fs::rename(&tmp, path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("failed to publish {}: {e}", path.display()));
-    }
-    Ok(())
-}
-
-struct TailscaleConfigOutcome {
-    config_updated: bool,
-    updated_keys: Vec<String>,
-    auth_token_generated: bool,
-    note: Option<String>,
-}
-
-/// Ensures `config.toml` exists (`0600`) and populates any missing `[ui]` Tailscale HTTPS +
-/// authentication keys without altering existing user keys, formatting, or comments.
-fn ensure_tailscale_ui_config(
-    env: &SetupEnv,
-    config_path: &Path,
-    explicit_store: Option<&Path>,
-    hints: Option<&ExistingConfigHints>,
-    port: u16,
-    concrete_https_url: Option<&str>,
-    dry_run: bool,
-) -> Result<TailscaleConfigOutcome, String> {
-    let mut created = false;
-    let mut new_state_dir: Option<PathBuf> = None;
-    let raw = match fs::read_to_string(config_path) {
-        Ok(existing) => existing,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            created = true;
-            let store_path = match resolve_store_file(env, explicit_store, hints) {
-                Ok(p) => p,
-                Err(_) if explicit_store.is_none() => config_path
-                    .parent()
-                    .ok_or_else(|| format!("invalid config path: {}", config_path.display()))?
-                    .join("store.db"),
-                Err(e) => return Err(e),
-            };
-            new_state_dir = store_path.parent().map(Path::to_path_buf);
-            render_starter_config(&store_path, port)?
-        }
-        Err(e) => return Err(format!("failed to read config {}: {e}", config_path.display())),
-    };
-
-    let mut doc = raw
-        .parse::<toml_edit::DocumentMut>()
-        .map_err(|e| format!("failed to parse config {}: {e}", config_path.display()))?;
-    if !doc.contains_key("ui") {
-        doc.insert("ui", toml_edit::table());
-    }
-    let ui = doc
-        .get_mut("ui")
-        .and_then(toml_edit::Item::as_table_like_mut)
-        .ok_or_else(|| format!("invalid [ui] in {}: expected table", config_path.display()))?;
-
-    let mut updated_keys = Vec::new();
-    let mut auth_token_generated = false;
-    let mut note = None;
-
-    if !ui.contains_key("trusted_proxies") {
-        let mut proxies = toml_edit::Array::new();
-        for cidr in LOOPBACK_TRUSTED_PROXIES {
-            proxies.push(cidr);
-        }
-        ui.insert("trusted_proxies", toml_edit::value(proxies));
-        updated_keys.push("ui.trusted_proxies".to_string());
-    }
-
-    if !ui.contains_key("public_url") {
-        if let Some(url) = concrete_https_url {
-            ui.insert("public_url", toml_edit::value(url));
-            updated_keys.push("ui.public_url".to_string());
-        }
-    }
-
-    let allow_unauthenticated = match ui.get("allow_unauthenticated") {
-        None => false,
-        Some(item) => item.as_bool().ok_or_else(|| {
-            format!(
-                "invalid [ui].allow_unauthenticated in {}: expected boolean",
-                config_path.display()
-            )
-        })?,
-    };
-
-    if allow_unauthenticated {
-        note = Some(
-            "[ui].allow_unauthenticated is true; skipped device_auth and auth_token (any peer on your tailnet can access this server without signing in)."
-                .to_string(),
-        );
+    opts: &ServiceOpts,
+) -> Result<ServiceStatusReport, String> {
+    let config_path = resolve_config_file(env, opts.config.as_deref())?;
+    let hints_cfg = read_existing_hints(&config_path)?;
+    let store_path = resolve_store_file(env, opts.store.as_deref(), hints_cfg.as_ref())?;
+    let (service_name, unit_path) = resolve_service_unit_path(env)?;
+    let installed = unit_path.is_file();
+    let (configured_bin, configured_port) = if installed {
+        let raw = fs::read_to_string(&unit_path)
+            .map_err(|e| format!("failed to read {}: {e}", unit_path.display()))?;
+        parse_unit_bin_and_port(env.platform, &raw)
     } else {
-        if !ui.contains_key("device_auth") {
-            ui.insert("device_auth", toml_edit::value(true));
-            updated_keys.push("ui.device_auth".to_string());
-        }
-        match ui.get("auth_token") {
-            Some(item) => {
-                if item.as_str().is_none_or(|s| s.trim().is_empty()) {
-                    return Err(format!(
-                        "invalid [ui].auth_token in {}: expected non-empty string",
-                        config_path.display()
-                    ));
+        (None, None)
+    };
+
+    let mut active = false;
+    let mut active_state = if installed { "inactive".to_string() } else { "not_installed".to_string() };
+    let mut enabled = None;
+    let mut hints = Vec::new();
+    let linger_enabled = query_linux_linger(env);
+
+    match env.platform {
+        ServicePlatform::Linux => {
+            if let Some(systemctl) = env.find_executable("systemctl") {
+                if let Ok(out) = env
+                    .command(&systemctl)
+                    .args(["--user", "is-active", SYSTEMD_UNIT_NAME])
+                    .output()
+                {
+                    let st = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    if out.status.success() || st == "active" {
+                        active = true;
+                        active_state = if st.is_empty() { "active".into() } else { st };
+                    } else if !st.is_empty() {
+                        active_state = st;
+                    }
                 }
+                if let Ok(out) = env
+                    .command(&systemctl)
+                    .args(["--user", "is-enabled", SYSTEMD_UNIT_NAME])
+                    .output()
+                {
+                    let st = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    if out.status.success() || st == "enabled" {
+                        enabled = Some(true);
+                    } else if !st.is_empty() {
+                        enabled = Some(false);
+                    }
+                }
+            } else if installed {
+                active_state = "unknown".into();
+                hints.push("systemctl was not found in PATH; unable to query live service state.".into());
             }
-            None if env.has_env_ui_token => {
-                note = Some(
-                    "IMP_UI_TOKEN/IMP_UI_AUTH_TOKEN is set in the environment; left [ui].auth_token unset on disk (ensure any background service also receives that variable or set [ui].auth_token in config.toml)."
-                        .to_string(),
+            if linger_enabled == Some(false) {
+                hints.push(
+                    "Linux user lingering is disabled (Linger=no); run 'loginctl enable-linger \"$USER\"' so impromptu.service keeps running after SSH logout."
+                        .into(),
                 );
             }
-            None => {
-                if !dry_run {
-                    let token = generate_auth_token_hex()?;
-                    ui.insert("auth_token", toml_edit::value(token));
+        }
+        ServicePlatform::MacOs => {
+            let service_target = format!("gui/{}/{LAUNCHD_LABEL}", env.euid);
+            if let Some(launchctl) = env.find_executable("launchctl") {
+                if let Ok(out) = env.command(&launchctl).args(["print", &service_target]).output() {
+                    if out.status.success() {
+                        active = true;
+                        active_state = "loaded".into();
+                        enabled = Some(true);
+                    } else if installed {
+                        active_state = "unloaded".into();
+                        enabled = Some(false);
+                    }
                 }
-                auth_token_generated = true;
-                updated_keys.push("ui.auth_token".to_string());
+            } else if installed {
+                active_state = "unknown".into();
+                hints.push("launchctl was not found in PATH; unable to query live LaunchAgent state.".into());
             }
         }
     }
 
-    let config_updated = created || !updated_keys.is_empty();
-    if !dry_run {
-        if config_updated {
-            if let Some(ref state_dir) = new_state_dir {
-                ensure_private_dir(state_dir)?;
-            }
-            write_private_file_atomic(config_path, doc.to_string().as_bytes())?;
-        } else if let Ok(meta) = fs::symlink_metadata(config_path) {
-            if meta.file_type().is_symlink() {
-                return Err(format!(
-                    "refusing to chmod symlinked config file: {}",
-                    config_path.display()
-                ));
-            }
-            #[cfg(unix)]
-            if meta.is_file() {
-                use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(config_path, fs::Permissions::from_mode(0o600)).map_err(|e| {
-                    format!("failed to set 0600 mode on {}: {e}", config_path.display())
-                })?;
-            }
-        }
+    if !installed {
+        hints.push("Service is not installed; install it with 'imp setup service'.".into());
+    } else if !active {
+        hints.push("Service unit is installed but not active; run 'imp setup service' to start it.".into());
     }
 
-    Ok(TailscaleConfigOutcome {
-        config_updated,
-        updated_keys,
-        auth_token_generated,
-        note,
+    Ok(ServiceStatusReport {
+        platform: env.platform,
+        manager: env.platform.service_manager(),
+        service_name,
+        unit_path,
+        installed,
+        active,
+        active_state,
+        enabled,
+        configured_port,
+        configured_bin,
+        config_path,
+        store_path,
+        linger_enabled,
+        hints,
     })
 }
 
-fn merge_warnings(primary: Option<String>, secondary: Option<String>) -> Option<String> {
-    match (primary, secondary) {
-        (Some(a), Some(b)) => Some(format!("{a} {b}")),
-        (Some(a), None) => Some(a),
-        (None, Some(b)) => Some(b),
-        (None, None) => None,
-    }
-}
-
-pub fn setup_tailscale(env: &SetupEnv, opts: &TailscaleOpts) -> Result<TailscaleReport, String> {
+pub fn setup_service_uninstall(
+    env: &SetupEnv,
+    opts: &ServiceOpts,
+) -> Result<ServiceUninstallReport, String> {
     let config_path = resolve_config_file(env, opts.config.as_deref())?;
-    let hints = read_existing_hints(&config_path)?;
-    let port = resolve_effective_port(opts.port, hints.as_ref())?;
-    let target_url = format!("http://{LOOPBACK_BIND}:{port}");
-    let command = format!("tailscale serve --bg --https=443 {target_url}");
+    let hints_cfg = read_existing_hints(&config_path)?;
+    let store_path = resolve_store_file(env, opts.store.as_deref(), hints_cfg.as_ref())?;
+    let devices_db_path = if let Some(raw_auth_dir) = hints_cfg
+        .as_ref()
+        .and_then(|h| h.ui_auth_dir.as_deref())
+    {
+        env.absolutize(&env.expand_tilde(raw_auth_dir)).join("devices.db")
+    } else {
+        config_path
+            .parent()
+            .map(|p| p.join("auth/devices.db"))
+            .unwrap_or_else(|| PathBuf::from("devices.db"))
+    };
+    let preserved_paths = vec![config_path, store_path, devices_db_path];
+    let (service_name, unit_path) = resolve_service_unit_path(env)?;
+    let unit_existed = path_exists_or_symlink(&unit_path);
 
     if opts.dry_run {
-        let (https_url, concrete_url, ts_warn) = match env.find_executable("tailscale") {
-            Some(bin) => match query_tailscale_status(env, &bin, port) {
-                Ok((url, warn)) => (url.clone(), Some(url), warn),
-                Err(_) => (PLACEHOLDER_TS_URL.to_string(), None, None),
-            },
-            None => (PLACEHOLDER_TS_URL.to_string(), None, None),
-        };
-        let cfg_out = ensure_tailscale_ui_config(
-            env,
-            &config_path,
-            opts.store.as_deref(),
-            hints.as_ref(),
-            port,
-            concrete_url.as_deref(),
-            true,
-        )?;
-        return Ok(TailscaleReport {
+        let mut commands = Vec::new();
+        if unit_existed {
+            match env.platform {
+                ServicePlatform::Linux => {
+                    commands.push(format!("systemctl --user disable --now {SYSTEMD_UNIT_NAME}"));
+                    commands.push(format!("rm -f {}", unit_path.display()));
+                    commands.push("systemctl --user daemon-reload".to_string());
+                }
+                ServicePlatform::MacOs => {
+                    commands.push(format!(
+                        "launchctl bootout gui/{} {}",
+                        env.euid,
+                        unit_path.display()
+                    ));
+                    commands.push(format!("rm -f {}", unit_path.display()));
+                }
+            }
+        }
+        return Ok(ServiceUninstallReport {
             dry_run: true,
-            target_url,
-            https_url,
-            command,
-            config_path,
-            config_updated: cfg_out.config_updated,
-            updated_keys: cfg_out.updated_keys,
-            auth_token_generated: cfg_out.auth_token_generated,
-            warning: merge_warnings(ts_warn, cfg_out.note),
+            platform: env.platform,
+            manager: env.platform.service_manager(),
+            service_name,
+            unit_path,
+            unit_existed,
+            removed: false,
+            already_uninstalled: !unit_existed,
+            commands,
+            preserved_paths,
+            warnings: Vec::new(),
         });
     }
 
-    let tailscale_bin = env
-        .find_executable("tailscale")
-        .ok_or_else(|| tailscale_missing_error(env.platform, port))?;
-    let (https_url, ts_warn) = query_tailscale_status(env, &tailscale_bin, port)?;
-
-    // Harden `[ui]` auth + trusted-proxy settings (0600) BEFORE opening `tailscale serve`
-    // so the tailnet endpoint is never exposed unauthenticated and browser CSRF/cookies work.
-    let cfg_out = ensure_tailscale_ui_config(
-        env,
-        &config_path,
-        opts.store.as_deref(),
-        hints.as_ref(),
-        port,
-        Some(&https_url),
-        false,
-    )?;
-
-    let out = env
-        .command(&tailscale_bin)
-        .args(["serve", "--bg", "--https=443", &target_url])
-        .output()
-        .map_err(|e| format!("failed to run '{command}': {e}"))?;
-    if !out.status.success() {
-        let detail = summarize_output(&out.stdout, &out.stderr);
-        let lower = detail.to_ascii_lowercase();
-        let extra = if env.platform == ServicePlatform::Linux
-            && (lower.contains("access denied")
-                || lower.contains("permission denied")
-                || lower.contains("operator"))
-        {
-            " Grant your user Tailscale operator access with 'sudo tailscale set --operator=\"$USER\"' (or run the command with sudo) and retry."
-        } else if lower.contains("https") || lower.contains("serve is not enabled") || lower.contains("login.tailscale.com") {
-            " Enable MagicDNS and HTTPS Certificates in https://login.tailscale.com/admin/dns (or visit the Tailscale approval URL above) and retry."
-        } else {
-            ""
-        };
-        let suffix = if detail.is_empty() {
-            format!("exit status {}", out.status)
-        } else {
-            detail
-        };
-        return Err(format!("'{command}' failed ({suffix}).{extra}"));
+    let mut commands = Vec::new();
+    let mut warnings = Vec::new();
+    let mut removed = false;
+    match env.platform {
+        ServicePlatform::Linux => {
+            if let Some(systemctl) = env.find_executable("systemctl") {
+                if unit_existed {
+                    let cmd_desc = format!("systemctl --user disable --now {SYSTEMD_UNIT_NAME}");
+                    match env
+                        .command(&systemctl)
+                        .args(["--user", "disable", "--now", SYSTEMD_UNIT_NAME])
+                        .output()
+                    {
+                        Ok(out) if !out.status.success() => {
+                            let detail = summarize_output(&out.stdout, &out.stderr);
+                            warnings.push(format!(
+                                "'{cmd_desc}' returned {} ({detail}); continuing with unit removal",
+                                out.status
+                            ));
+                        }
+                        Err(e) => {
+                            warnings.push(format!(
+                                "failed to run '{cmd_desc}': {e}; continuing with unit removal"
+                            ));
+                        }
+                        Ok(_) => {}
+                    }
+                    commands.push(cmd_desc);
+                }
+            }
+            if unit_existed {
+                fs::remove_file(&unit_path)
+                    .map_err(|e| format!("failed to remove {}: {e}", unit_path.display()))?;
+                removed = true;
+                commands.push(format!("rm -f {}", unit_path.display()));
+                if let Some(systemctl) = env.find_executable("systemctl") {
+                    let cmd_desc = "systemctl --user daemon-reload".to_string();
+                    match env.command(&systemctl).args(["--user", "daemon-reload"]).output() {
+                        Ok(out) if !out.status.success() => {
+                            let detail = summarize_output(&out.stdout, &out.stderr);
+                            warnings.push(format!(
+                                "'{cmd_desc}' returned {} ({detail})",
+                                out.status
+                            ));
+                        }
+                        Err(e) => {
+                            warnings.push(format!("failed to run '{cmd_desc}': {e}"));
+                        }
+                        Ok(_) => {}
+                    }
+                    commands.push(cmd_desc);
+                }
+            }
+        }
+        ServicePlatform::MacOs => {
+            let domain = format!("gui/{}", env.euid);
+            let service_target = format!("{domain}/{LAUNCHD_LABEL}");
+            let mut booted_out = false;
+            if let Some(launchctl) = env.find_executable("launchctl") {
+                let loaded = env
+                    .command(&launchctl)
+                    .args(["print", &service_target])
+                    .output()
+                    .is_ok_and(|o| o.status.success());
+                if unit_existed {
+                    let plist_s = path_to_utf8(&unit_path, "LaunchAgent plist")?;
+                    let cmd_desc = format!("launchctl bootout {domain} {plist_s}");
+                    match env.command(&launchctl).args(["bootout", &domain, plist_s]).output() {
+                        Ok(out) if !out.status.success() && loaded => {
+                            let detail = summarize_output(&out.stdout, &out.stderr);
+                            warnings.push(format!(
+                                "'{cmd_desc}' returned {} ({detail}); continuing with plist removal",
+                                out.status
+                            ));
+                        }
+                        Err(e) => {
+                            warnings.push(format!(
+                                "failed to run '{cmd_desc}': {e}; continuing with plist removal"
+                            ));
+                        }
+                        Ok(_) => {}
+                    }
+                    commands.push(cmd_desc);
+                    booted_out = loaded;
+                } else if loaded {
+                    let cmd_desc = format!("launchctl bootout {service_target}");
+                    match env.command(&launchctl).args(["bootout", &service_target]).output() {
+                        Ok(out) if !out.status.success() => {
+                            let detail = summarize_output(&out.stdout, &out.stderr);
+                            warnings.push(format!(
+                                "'{cmd_desc}' returned {} ({detail})",
+                                out.status
+                            ));
+                        }
+                        Err(e) => {
+                            warnings.push(format!("failed to run '{cmd_desc}': {e}"));
+                        }
+                        Ok(_) => {}
+                    }
+                    commands.push(cmd_desc);
+                    booted_out = true;
+                }
+            }
+            if unit_existed {
+                fs::remove_file(&unit_path)
+                    .map_err(|e| format!("failed to remove {}: {e}", unit_path.display()))?;
+                removed = true;
+                commands.push(format!("rm -f {}", unit_path.display()));
+            }
+            let _ = booted_out;
+        }
     }
 
-    Ok(TailscaleReport {
+    Ok(ServiceUninstallReport {
         dry_run: false,
-        target_url,
-        https_url,
-        command,
-        config_path,
-        config_updated: cfg_out.config_updated,
-        updated_keys: cfg_out.updated_keys,
-        auth_token_generated: cfg_out.auth_token_generated,
-        warning: merge_warnings(ts_warn, cfg_out.note),
+        platform: env.platform,
+        manager: env.platform.service_manager(),
+        service_name,
+        unit_path,
+        unit_existed,
+        removed,
+        already_uninstalled: !unit_existed && commands.is_empty(),
+        commands,
+        preserved_paths,
+        warnings,
     })
 }
 
-fn print_json<T: Serialize>(value: &T) -> Result<(), String> {
+pub(crate) fn print_json<T: Serialize>(value: &T) -> Result<(), String> {
     println!(
         "{}",
         serde_json::to_string_pretty(value).map_err(|e| e.to_string())?
@@ -1480,15 +1570,16 @@ fn print_json<T: Serialize>(value: &T) -> Result<(), String> {
     Ok(())
 }
 
-pub fn run_setup_command(
+pub async fn run_setup_command(
     cmd: &SetupCommand,
     cfg: Option<&Path>,
     store: Option<&Path>,
+    principal: Option<&str>,
     fmt: OutputFormat,
-    ui_env_auth_token: bool,
+    ui: Option<&dyn UiBackend>,
 ) -> Result<(), String> {
     let mut env = SetupEnv::from_process()?;
-    env.has_env_ui_token |= ui_env_auth_token;
+    env.has_env_ui_token |= ui.is_some_and(UiBackend::has_env_auth_token);
     match cmd {
         SetupCommand::Init { port, dry_run, json } => {
             let report = setup_init(
@@ -1518,18 +1609,86 @@ pub fn run_setup_command(
             }
             Ok(())
         }
-        SetupCommand::Service { port, imp_bin, dry_run, json } => {
-            let report = setup_service(
-                &env,
-                &ServiceOpts {
-                    config: cfg.map(Path::to_path_buf),
-                    store: store.map(Path::to_path_buf),
-                    port: *port,
-                    imp_bin: imp_bin.clone(),
-                    dry_run: *dry_run,
-                },
-            )?;
-            if *json || fmt == OutputFormat::Json {
+        SetupCommand::Service {
+            port,
+            imp_bin,
+            status,
+            uninstall,
+            dry_run,
+            json,
+        } => {
+            let as_json = *json || fmt == OutputFormat::Json;
+            let svc_opts = ServiceOpts {
+                config: cfg.map(Path::to_path_buf),
+                store: store.map(Path::to_path_buf),
+                port: *port,
+                imp_bin: imp_bin.clone(),
+                dry_run: *dry_run,
+            };
+            if *status {
+                let rep = setup_service_status(&env, &svc_opts)?;
+                if as_json {
+                    return print_json(&rep);
+                }
+                println!(
+                    "[imp-setup] Service {} ({}): installed={} state={}",
+                    rep.service_name, rep.manager, rep.installed, rep.active_state
+                );
+                println!("[imp-setup] Unit path: {}", rep.unit_path.display());
+                if let Some(p) = rep.configured_port {
+                    println!("[imp-setup] Configured port: {p}");
+                }
+                if let Some(ref b) = rep.configured_bin {
+                    println!("[imp-setup] Configured binary: {}", b.display());
+                }
+                if let Some(linger) = rep.linger_enabled {
+                    println!(
+                        "[imp-setup] Linux user linger: {}",
+                        if linger { "yes" } else { "no" }
+                    );
+                }
+                for h in &rep.hints {
+                    println!("[imp-setup] Hint: {h}");
+                }
+                return Ok(());
+            }
+            if *uninstall {
+                let rep = setup_service_uninstall(&env, &svc_opts)?;
+                if as_json {
+                    return print_json(&rep);
+                }
+                if rep.dry_run {
+                    if rep.already_uninstalled {
+                        println!(
+                            "[imp-setup] [dry-run] Service {} is already uninstalled ({}).",
+                            rep.service_name,
+                            rep.unit_path.display()
+                        );
+                    } else {
+                        for c in &rep.commands {
+                            println!("[imp-setup] [dry-run] Would run: {c}");
+                        }
+                    }
+                } else if rep.already_uninstalled {
+                    println!(
+                        "[imp-setup] Service {} is already uninstalled; user data preserved.",
+                        rep.service_name
+                    );
+                } else {
+                    println!(
+                        "[imp-setup] Uninstalled service {} ({}). Preserved config.toml, store.db, and devices.db.",
+                        rep.service_name,
+                        rep.unit_path.display()
+                    );
+                }
+                for w in &rep.warnings {
+                    eprintln!("[imp-setup] warning: {w}");
+                }
+                return Ok(());
+            }
+
+            let report = setup_service(&env, &svc_opts)?;
+            if as_json {
                 return print_json(&report);
             }
             if report.dry_run {
@@ -1561,74 +1720,29 @@ pub fn run_setup_command(
             }
             Ok(())
         }
-        SetupCommand::Tailscale { port, dry_run, json } => {
-            let report = setup_tailscale(
-                &env,
-                &TailscaleOpts {
-                    config: cfg.map(Path::to_path_buf),
-                    store: store.map(Path::to_path_buf),
-                    port: *port,
-                    dry_run: *dry_run,
-                },
-            )?;
-            if *json || fmt == OutputFormat::Json {
-                return print_json(&report);
-            }
-            if let Some(ref warn) = report.warning {
-                eprintln!("[imp-setup] warning: {warn}");
-            }
-            if report.dry_run {
-                if !report.updated_keys.is_empty() {
-                    println!(
-                        "[imp-setup] [dry-run] Would configure {} (0600): {}",
-                        report.config_path.display(),
-                        report.updated_keys.join(", ")
-                    );
-                } else {
-                    println!(
-                        "[imp-setup] [dry-run] Config already configured: {}",
-                        report.config_path.display()
-                    );
-                }
-                println!("[imp-setup] [dry-run] Would run: {}", report.command);
-                println!(
-                    "[imp-setup] [dry-run] Tailscale HTTPS URL: {} -> {}",
-                    report.https_url, report.target_url
-                );
-            } else {
-                println!(
-                    "[imp-setup] Tailscale HTTPS enabled: {} -> {}",
-                    report.https_url, report.target_url
-                );
-                if !report.updated_keys.is_empty() {
-                    println!(
-                        "[imp-setup] Updated {} (0600): {}",
-                        report.config_path.display(),
-                        report.updated_keys.join(", ")
-                    );
-                }
-                if report.auth_token_generated {
-                    println!(
-                        "[imp-setup] Generated [ui].auth_token in {} (0600) — use it to sign in and pair mobile/PWA devices.",
-                        report.config_path.display()
-                    );
-                }
-                if report.config_updated {
-                    let restart_hint = match env.platform {
-                        ServicePlatform::Linux => {
-                            format!("systemctl --user restart {SYSTEMD_UNIT_NAME}")
-                        }
-                        ServicePlatform::MacOs => {
-                            format!("launchctl kickstart -k gui/{}/{LAUNCHD_LABEL}", env.euid)
-                        }
-                    };
-                    println!(
-                        "[imp-setup] If imp ui is already running, restart it to apply [ui] changes (e.g. '{restart_hint}')."
-                    );
-                }
-                println!("[imp-setup] Disable anytime with: tailscale serve --https=443 off");
-            }
-            Ok(())
+        SetupCommand::Tailscale {
+            port,
+            https_port,
+            pair,
+            force,
+            status,
+            off,
+            dry_run,
+            json,
+        } => {
+            let as_json = *json || fmt == OutputFormat::Json;
+            let opts = TailscaleOpts {
+                config: cfg.map(Path::to_path_buf),
+                store: store.map(Path::to_path_buf),
+                port: *port,
+                https_port: *https_port,
+                pair: *pair,
+                force: *force,
+                status: *status,
+                off: *off,
+                dry_run: *dry_run,
+            };
+            run_tailscale_subcommand(&env, &opts, cfg, store, principal, as_json, ui).await
         }
     }
 }

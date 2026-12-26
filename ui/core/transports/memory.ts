@@ -1,4 +1,4 @@
-// Deterministic fault-injectable in-memory SyncTransport with PatchNode, op_dedupe, and 2-phase boot_id probeOp (ui/SPEC.md §4.3, §4.5).
+// Deterministic fault-injectable in-memory SyncTransport with PatchNode, op_dedupe, and 2-phase boot_id probeOp (ui/SPEC.md).
 
 import type { EdgeRecord, EntityKey, Handle, JsonObject, JsonValue, NodeRecord, Precondition, TableRowRecord } from '../idb.js';
 import type {

@@ -2879,3 +2879,1156 @@ login_cmd = ["not-on-path-claude-6868", "auth", "login"]
         "configured binary_path override must satisfy both binary and auth probe: {report:?}"
     );
 }
+
+#[test]
+fn dual_track_projection_credential_mode_precedence_overrides_and_explicit_sharing() {
+    use impromptu_services::plugin_setup::{CredentialMode, EffectiveAccess, SetupStepStatus};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let secrets = SecretStore::vault_only(dir.path().join("state")).with_env_fallback(false);
+    let custom_bin = dir.path().join("bin").join("my-dual-cli");
+    fs::create_dir_all(custom_bin.parent().unwrap()).unwrap();
+    fs::write(&custom_bin, "#!/bin/sh\necho '2.5.0'\n").unwrap();
+    fs::set_permissions(&custom_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut spec = load_fixture_spec(
+        &dir.path().join("plugins"),
+        "dualrt",
+        r#"
+name = "dualrt"
+version = "0.1.0"
+default_enabled = false
+
+[contracts]
+agent_runtime = 1
+
+[setup]
+docs_url = "https://docs.example.com/dualrt"
+last_verified = "2026-12-24"
+update_instructions = "Re-run CLI login or rotate DUAL_API_KEY."
+
+[[setup.steps]]
+id = "detect"
+kind = "detect"
+title = "Detect"
+body = "Detect existing setup."
+
+[[setup.steps]]
+id = "install"
+kind = "install"
+title = "Install"
+body = "Install dual-cli."
+
+[[setup.steps]]
+id = "auth"
+kind = "auth"
+title = "Sign in"
+body = "Sign in via CLI."
+
+[[setup.steps]]
+id = "secret"
+kind = "secret"
+secret_key = "DUAL_API_KEY"
+optional = true
+title = "Add API key"
+body = "Add DUAL_API_KEY."
+
+[[setup.steps]]
+id = "verify"
+kind = "verify"
+title = "Verify"
+body = "Verify."
+
+[[setup.requires_binaries]]
+name = "Dual CLI"
+binary = "dual-cli"
+config_key = "binary_path"
+min_version = "2.0.0"
+
+[setup.auth]
+label = "Dual Account OAuth"
+probe_cmd = ["dual-cli", "auth", "status"]
+login_cmd = ["dual-cli", "auth", "login"]
+device_login_cmd = ["dual-cli", "auth", "login", "--device-auth"]
+logout_cmd = ["dual-cli", "auth", "logout"]
+satisfies_secrets = ["DUAL_API_KEY"]
+
+[[setup.secrets]]
+key = "DUAL_API_KEY"
+label = "Dual API Key"
+optional = true
+help_url = "https://console.example.com/keys"
+key_prefix = "sk-dual-"
+format_hint = "Starts with sk-dual-"
+find_instructions = "Open console."
+update_instructions = "Rotate in console."
+shared_with = ["siblingrt"]
+validate = { kind = "http_get", url = "https://api.example.com/v1/models", header = "Authorization: Bearer" }
+"#,
+    );
+    spec.config = json!({ "binary_path": custom_bin.to_string_lossy() });
+
+    let probe = FakeProbe::new("linux");
+    probe.set_bin(
+        "dual-cli",
+        BinaryProbeOutcome::Found {
+            path: custom_bin.display().to_string(),
+            version_output: "2.5.0".into(),
+        },
+    );
+    probe.set_auth(AuthProbeOutcome::Authenticated { detail: None });
+
+    // 1. CLI login only: cli_access.authenticated = true, api_access.configured = false,
+    // binary_path override substituted across login/device_login/logout commands.
+    let rep_cli = evaluate_plugin_setup(&spec, true, &secrets, &probe);
+    assert!(rep_cli.cli_access.declared && rep_cli.cli_access.authenticated);
+    assert!(rep_cli.api_access.declared && !rep_cli.api_access.configured);
+    assert!(!rep_cli.both_configured);
+    assert_eq!(rep_cli.credential_mode, CredentialMode::Auto);
+    assert_eq!(rep_cli.effective_access, EffectiveAccess::CliLogin);
+    let custom_str = custom_bin.to_string_lossy().to_string();
+    assert_eq!(rep_cli.cli_access.login_cmd[0], custom_str);
+    assert_eq!(rep_cli.cli_access.device_login_cmd[0], custom_str);
+    assert_eq!(rep_cli.cli_access.logout_cmd[0], custom_str);
+    assert_eq!(rep_cli.auth.as_ref().unwrap().login_cmd[0], custom_str);
+    assert_eq!(rep_cli.auth.as_ref().unwrap().device_login_cmd[0], custom_str);
+    assert_eq!(rep_cli.auth.as_ref().unwrap().logout_cmd[0], custom_str);
+
+    // 2. Both CLI login AND stored API key configured -> both_configured = true;
+    // both auth & secret onboarding steps stay independently actionable (`can_override = true`).
+    secrets
+        .set_secret(
+            "DUAL_API_KEY",
+            "dp-dual-stored-fixture-12345678",
+            SetSecretOptions::global(Some("dualrt".into()), BTreeSet::from(["siblingrt".into()])),
+        )
+        .unwrap();
+
+    // auto mode: stored key > active CLI login > ambient env key.
+    let rep_both_auto = evaluate_plugin_setup(&spec, true, &secrets, &probe);
+    assert!(rep_both_auto.cli_access.authenticated);
+    assert!(rep_both_auto.api_access.configured);
+    assert!(rep_both_auto.api_access.has_stored_key);
+    assert_eq!(rep_both_auto.api_access.backends, vec![SecretBackend::Vault]);
+    assert!(rep_both_auto.both_configured);
+    assert_eq!(rep_both_auto.effective_access, EffectiveAccess::ApiKey);
+    assert!(rep_both_auto.precedence_note.is_some());
+    let steps = &rep_both_auto.onboarding.as_ref().unwrap().steps;
+    assert!(steps.iter().find(|s| s.id == "auth").unwrap().can_override);
+    assert!(steps.iter().find(|s| s.id == "secret").unwrap().can_override);
+
+    // credential_mode = cli_login / subscription -> cli_login.
+    for mode in ["cli_login", "subscription"] {
+        spec.config = json!({ "binary_path": custom_bin.to_string_lossy(), "credential_mode": mode });
+        let rep = evaluate_plugin_setup(&spec, true, &secrets, &probe);
+        assert_eq!(rep.effective_access, EffectiveAccess::CliLogin, "mode={mode}");
+        assert!(rep.both_configured);
+        assert!(rep.precedence_note.is_some());
+    }
+
+    // credential_mode = api_key -> api_key.
+    spec.config = json!({ "binary_path": custom_bin.to_string_lossy(), "credential_mode": "api_key" });
+    let rep_api_mode = evaluate_plugin_setup(&spec, true, &secrets, &probe);
+    assert_eq!(rep_api_mode.credential_mode, CredentialMode::ApiKey);
+    assert_eq!(rep_api_mode.effective_access, EffectiveAccess::ApiKey);
+    assert!(rep_api_mode.precedence_note.is_some());
+
+    // API key only (CLI unauthenticated): auth step is Skipped yet still `can_override = true`
+    // so users can still add CLI sign-in after configuring an API key.
+    probe.set_auth(AuthProbeOutcome::Unauthenticated { detail: None });
+    spec.config = json!({ "binary_path": custom_bin.to_string_lossy(), "credential_mode": "auto" });
+    let rep_api_only = evaluate_plugin_setup(&spec, true, &secrets, &probe);
+    assert!(!rep_api_only.cli_access.authenticated && rep_api_only.api_access.configured);
+    assert!(!rep_api_only.both_configured);
+    let auth_step = rep_api_only
+        .onboarding
+        .as_ref()
+        .unwrap()
+        .steps
+        .iter()
+        .find(|s| s.id == "auth")
+        .unwrap();
+    assert_eq!(auth_step.status, SetupStepStatus::Skipped);
+    assert!(auth_step.can_override, "auth step must stay independently actionable");
+
+    // credential_mode = cli_login with only an API key reports unconfigured + explicit note.
+    spec.config = json!({ "binary_path": custom_bin.to_string_lossy(), "credential_mode": "cli_login" });
+    let rep_mismatch = evaluate_plugin_setup(&spec, true, &secrets, &probe);
+    assert_eq!(rep_mismatch.effective_access, EffectiveAccess::Unconfigured);
+    assert!(rep_mismatch
+        .precedence_note
+        .as_deref()
+        .is_some_and(|n| n.contains("cli_login")));
+
+    // 3. API-only plugin (gemini-style) reports cli_access.declared = false cleanly.
+    let api_only_spec = load_fixture_spec(
+        &dir.path().join("plugins"),
+        "apionly",
+        r#"
+name = "apionly"
+version = "0.1.0"
+default_enabled = false
+
+[contracts]
+model_provider = 1
+
+[setup]
+docs_url = "https://docs.example.com/apionly"
+last_verified = "2026-12-24"
+update_instructions = "Rotate API key."
+
+[[setup.secrets]]
+key = "API_ONLY_KEY"
+optional = false
+"#,
+    );
+    let rep_apionly = evaluate_plugin_setup(&api_only_spec, true, &secrets, &probe);
+    assert!(!rep_apionly.cli_access.declared && !rep_apionly.cli_access.authenticated);
+    assert!(rep_apionly.api_access.declared && !rep_apionly.api_access.configured);
+    assert!(!rep_apionly.both_configured);
+
+    // 4. Cross-plugin global key sharing stays explicit: siblingrt sees grant_required +
+    // shareable_from = "dualrt" and does NOT receive the key until OneWay grant succeeds.
+    let sibling_spec = load_fixture_spec(
+        &dir.path().join("plugins"),
+        "siblingrt",
+        r#"
+name = "siblingrt"
+version = "0.1.0"
+default_enabled = false
+
+[setup]
+[[setup.secrets]]
+key = "DUAL_API_KEY"
+optional = true
+shared_with = ["dualrt"]
+"#,
+    );
+    let rep_sib = evaluate_plugin_setup(&sibling_spec, true, &secrets, &probe);
+    assert!(!rep_sib.api_access.configured);
+    assert!(rep_sib.secrets[0].grant_required);
+    assert_eq!(rep_sib.secrets[0].shareable_from.as_deref(), Some("dualrt"));
+    assert_eq!(
+        rep_sib.api_access.ungranted_shareable_keys,
+        vec!["DUAL_API_KEY".to_string()]
+    );
+    assert_eq!(
+        rep_sib.api_access.shareable_from.get("DUAL_API_KEY").map(String::as_str),
+        Some("dualrt")
+    );
+    assert!(secrets
+        .grant_secret_to_plugin("DUAL_API_KEY", "siblingrt", &OneWayGate::unconfirmed())
+        .is_err());
+    secrets
+        .grant_secret_to_plugin("DUAL_API_KEY", "siblingrt", &OneWayGate::confirmed(Some("human:owner".into())))
+        .unwrap();
+    let rep_sib_after = evaluate_plugin_setup(&sibling_spec, true, &secrets, &probe);
+    assert!(rep_sib_after.api_access.configured);
+    assert!(rep_sib_after.api_access.ungranted_shareable_keys.is_empty());
+
+    // 5. Invalid `binary_path` override (shell wrapper / leading '-' / control char) is ignored
+    // rather than substituted into reported CLI commands or probe_cmd.
+    for bad_bin in ["/bin/sh", "-malicious", "/tmp/bad\nbin"] {
+        spec.config = json!({ "binary_path": bad_bin, "credential_mode": "auto" });
+        let rep_bad_bin = evaluate_plugin_setup(&spec, true, &secrets, &probe);
+        assert_eq!(rep_bad_bin.cli_access.login_cmd[0], "dual-cli", "bad_bin={bad_bin:?}");
+        assert_eq!(rep_bad_bin.cli_access.device_login_cmd[0], "dual-cli", "bad_bin={bad_bin:?}");
+        assert_eq!(rep_bad_bin.cli_access.logout_cmd[0], "dual-cli", "bad_bin={bad_bin:?}");
+    }
+
+    // 6. Invalid `credential_mode` fails closed loudly (PluginSetupState::Error + Unconfigured)
+    // instead of silently falling back to `auto`.
+    for bad_mode in [json!("cli"), json!("oauth"), json!("apikey"), json!("cli-login"), json!(42)] {
+        spec.config = json!({ "binary_path": custom_bin.to_string_lossy(), "credential_mode": bad_mode });
+        let rep_bad_mode = evaluate_plugin_setup(&spec, true, &secrets, &probe);
+        assert_eq!(rep_bad_mode.state, PluginSetupState::Error, "bad_mode={bad_mode}");
+        assert_eq!(rep_bad_mode.effective_access, EffectiveAccess::Unconfigured);
+        assert!(rep_bad_mode.cli_access.declared);
+        assert!(rep_bad_mode.api_access.declared);
+        assert!(rep_bad_mode.summary.contains("credential_mode"), "{}", rep_bad_mode.summary);
+    }
+
+    // 7. Ambient environment API-key precedence (`SecretStore::with_env_fallback(true)`):
+    // `auto` mode prefers active CLI login over ambient env key (with explicit precedence_note),
+    // falls back to ambient env key when CLI is unauthenticated, and `api_key` mode with CLI-only
+    // reports `Unconfigured`.
+    const AMBIENT_TEST_KEY: &str = "DUALRT_AMBIENT_PRECEDENCE_TEST_KEY";
+    struct EnvGuard(&'static str);
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            std::env::remove_var(self.0);
+        }
+    }
+    let env_spec = load_fixture_spec(
+        &dir.path().join("plugins"),
+        "envdual",
+        &format!(
+            r#"
+name = "envdual"
+version = "0.1.0"
+default_enabled = false
+
+[setup]
+[setup.auth]
+label = "Env Dual CLI"
+probe_cmd = ["envdual-cli", "status"]
+login_cmd = ["envdual-cli", "login"]
+satisfies_secrets = ["{AMBIENT_TEST_KEY}"]
+
+[[setup.secrets]]
+key = "{AMBIENT_TEST_KEY}"
+optional = true
+"#
+        ),
+    );
+    let env_secrets = SecretStore::vault_only(dir.path().join("env_state")).with_env_fallback(true);
+    std::env::set_var(AMBIENT_TEST_KEY, "dp-ambient-fixture-key-11223344");
+    let _env_guard = EnvGuard(AMBIENT_TEST_KEY);
+
+    probe.set_auth(AuthProbeOutcome::Authenticated { detail: None });
+    let rep_env_cli = evaluate_plugin_setup(&env_spec, true, &env_secrets, &probe);
+    assert!(rep_env_cli.both_configured);
+    assert!(rep_env_cli.api_access.has_env_key && !rep_env_cli.api_access.has_stored_key);
+    assert_eq!(rep_env_cli.api_access.backends, vec![SecretBackend::Environment]);
+    assert_eq!(rep_env_cli.effective_access, EffectiveAccess::CliLogin);
+    assert!(rep_env_cli
+        .precedence_note
+        .as_deref()
+        .is_some_and(|n| n.contains("ambient environment API key")));
+
+    probe.set_auth(AuthProbeOutcome::Unauthenticated { detail: None });
+    let rep_env_only = evaluate_plugin_setup(&env_spec, true, &env_secrets, &probe);
+    assert!(!rep_env_only.both_configured);
+    assert_eq!(rep_env_only.effective_access, EffectiveAccess::ApiKey);
+    assert_eq!(rep_env_only.api_access.backends, vec![SecretBackend::Environment]);
+
+    drop(_env_guard);
+    probe.set_auth(AuthProbeOutcome::Authenticated { detail: None });
+    let mut api_mode_spec = env_spec.clone();
+    api_mode_spec.config = json!({ "credential_mode": "api_key" });
+    let rep_api_only_mode = evaluate_plugin_setup(&api_mode_spec, true, &env_secrets, &probe);
+    assert_eq!(rep_api_only_mode.effective_access, EffectiveAccess::Unconfigured);
+    assert!(rep_api_only_mode
+        .precedence_note
+        .as_deref()
+        .is_some_and(|n| n.contains("api_key")));
+}
+
+fn pid_is_alive(pid: u32) -> bool {
+    std::process::Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+async fn wait_for_file_u32(path: &Path, timeout: Duration) -> u32 {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if let Ok(raw) = fs::read_to_string(path) {
+            if let Ok(pid) = raw.trim().parse::<u32>() {
+                return pid;
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for PID file {}",
+            path.display()
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+}
+
+#[tokio::test]
+async fn setup_auth_manager_scrubs_api_keys_sanitizes_challenge_and_reaps_pgid() {
+    use impromptu_services::plugin_setup::{
+        HttpSetupAuthBody, SetupAuthAction, SetupAuthExecOptions, SetupAuthExecRequest,
+        SetupAuthManager, SetupAuthSessionState,
+    };
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let secrets = SecretStore::vault_only(dir.path().join("state")).with_env_fallback(false);
+    let canary_secret = "dp-ant-canary-never-leak-auth-99887766";
+    secrets
+        .set_secret(
+            "ANTHROPIC_API_KEY",
+            canary_secret,
+            SetSecretOptions::for_plugin("fakecli"),
+        )
+        .unwrap();
+
+    let auth_flag = dir.path().join("logged_in");
+    let env_dump = dir.path().join("env_dump.txt");
+    let child_pid_file = dir.path().join("grandchild.pid");
+    let cli_bin = dir.path().join("fake-auth-cli");
+    // Set a unique ambient API-key env var declared in `[[setup.secrets]]` so deleting env
+    // scrubbing causes real subprocess contamination on `login`, `device_login`, and `logout`.
+    const AMBIENT_SCRUB_KEY: &str = "FAKECLI_AMBIENT_SCRUB_CANARY_API_KEY";
+    struct ScrubEnvGuard(&'static str);
+    impl Drop for ScrubEnvGuard {
+        fn drop(&mut self) {
+            std::env::remove_var(self.0);
+        }
+    }
+    std::env::set_var(AMBIENT_SCRUB_KEY, "dp-ambient-must-be-scrubbed-7788");
+    let _scrub_guard = ScrubEnvGuard(AMBIENT_SCRUB_KEY);
+
+    fs::write(
+        &cli_bin,
+        format!(
+            r#"#!/bin/sh
+set -eu
+case "${{1:-}}" in
+  --version)
+    echo "2.2.0"
+    ;;
+  status)
+    if [ -f "{flag}" ]; then
+      echo '{{"loggedIn":true}}'
+      exit 0
+    fi
+    echo '{{"loggedIn":false}}'
+    exit 1
+    ;;
+  login)
+    printf 'ANTHROPIC=%s\nOPENAI=%s\nGEMINI=%s\nMETA=%s\nCUSTOM=%s\n' \
+      "${{ANTHROPIC_API_KEY:-}}" "${{OPENAI_API_KEY:-}}" "${{GEMINI_API_KEY:-}}" "${{META_API_KEY:-}}" "${{FAKECLI_AMBIENT_SCRUB_CANARY_API_KEY:-}}" > "{env_dump}"
+    if [ "${{2:-}}" = "--device-auth" ]; then
+      echo "Ignore http://insecure.example.com/login"
+      echo "Ignore javascript:alert(1)"
+      echo "access_token=tok_secret_value_should_drop_12345"
+      echo "Leak check {canary}"
+      echo "Open https://auth.example.com/device?flow=abc in your browser."
+      echo "Enter one-time code: ABCD-1234"
+      sleep 30 &
+      echo $! > "{child_pid}"
+      wait
+      exit 0
+    fi
+    echo "1" > "{flag}"
+    echo "Signed in cleanly"
+    exit 0
+    ;;
+  logout)
+    printf 'ANTHROPIC=%s\nCUSTOM=%s\n' "${{ANTHROPIC_API_KEY:-}}" "${{FAKECLI_AMBIENT_SCRUB_CANARY_API_KEY:-}}" > "{env_dump}"
+    rm -f "{flag}"
+    echo "Signed out"
+    exit 0
+    ;;
+  *)
+    exit 2
+    ;;
+esac
+"#,
+            flag = auth_flag.display(),
+            env_dump = env_dump.display(),
+            child_pid = child_pid_file.display(),
+            canary = canary_secret,
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&cli_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut spec = load_fixture_spec(
+        &dir.path().join("plugins"),
+        "fakecli",
+        r#"
+name = "fakecli"
+version = "0.1.0"
+default_enabled = false
+
+[setup]
+[[setup.requires_binaries]]
+name = "Fake Auth CLI"
+binary = "not-on-path-fake-auth-cli"
+config_key = "binary_path"
+min_version = "2.0.0"
+
+[setup.auth]
+label = "Fake Account"
+probe_cmd = ["not-on-path-fake-auth-cli", "status"]
+probe_format = "json"
+ok_json_path = "loggedIn"
+login_cmd = ["not-on-path-fake-auth-cli", "login"]
+device_login_cmd = ["not-on-path-fake-auth-cli", "login", "--device-auth"]
+logout_cmd = ["not-on-path-fake-auth-cli", "logout"]
+satisfies_secrets = ["ANTHROPIC_API_KEY"]
+
+[[setup.secrets]]
+key = "ANTHROPIC_API_KEY"
+optional = true
+
+[[setup.secrets]]
+key = "FAKECLI_AMBIENT_SCRUB_CANARY_API_KEY"
+optional = true
+"#,
+    );
+    spec.config = json!({ "binary_path": cli_bin.to_string_lossy() });
+
+    let probe: Arc<dyn SetupProbe> = Arc::new(HostSetupProbe::default());
+    let mgr = SetupAuthManager::default();
+
+    // 1. Unconfirmed OneWay gate fails closed.
+    let denied = mgr
+        .execute_action(
+            SetupAuthExecRequest {
+                spec: &spec,
+                enabled: true,
+                body: &HttpSetupAuthBody {
+                    action: SetupAuthAction::Login,
+                    confirmed: false,
+                    session_id: None,
+                    headless: Some(false),
+                },
+                gate: &OneWayGate::unconfirmed(),
+                secret_store: &secrets,
+                probe: Arc::clone(&probe),
+            },
+            &SetupAuthExecOptions::default(),
+        )
+        .await;
+    assert!(matches!(denied, Err(SetupApiError::Forbidden(_))));
+
+    // 2. Confirmed login uses binary_path override, scrubs API keys, and updates setup state.
+    let gate = OneWayGate::confirmed(Some("human:owner".into()));
+    let login_res = mgr
+        .execute_action(
+            SetupAuthExecRequest {
+                spec: &spec,
+                enabled: true,
+                body: &HttpSetupAuthBody {
+                    action: SetupAuthAction::Login,
+                    confirmed: true,
+                    session_id: None,
+                    headless: Some(false),
+                },
+                gate: &gate,
+                secret_store: &secrets,
+                probe: Arc::clone(&probe),
+            },
+            &SetupAuthExecOptions::default(),
+        )
+        .await
+        .expect("confirmed login");
+    assert!(login_res.ok);
+    assert_eq!(login_res.session.as_ref().unwrap().state, SetupAuthSessionState::Completed);
+    assert!(login_res.setup.as_ref().unwrap().cli_access.authenticated);
+    assert!(login_res.setup.as_ref().unwrap().both_configured);
+    let dumped = fs::read_to_string(&env_dump).unwrap();
+    assert_eq!(dumped, "ANTHROPIC=\nOPENAI=\nGEMINI=\nMETA=\nCUSTOM=\n");
+    let _ = fs::remove_file(&env_dump);
+
+    // 3. Headless login prefers device_login_cmd, extracts https:// URL + one-time code, scrubs
+    // unsafe schemes/tokens/canary secrets, blocks concurrent duplicate spawns, and reaps PGID on cancel.
+    let dev_res = mgr
+        .execute_action(
+            SetupAuthExecRequest {
+                spec: &spec,
+                enabled: true,
+                body: &HttpSetupAuthBody {
+                    action: SetupAuthAction::Login,
+                    confirmed: true,
+                    session_id: None,
+                    headless: None,
+                },
+                gate: &gate,
+                secret_store: &secrets,
+                probe: Arc::clone(&probe),
+            },
+            &SetupAuthExecOptions { headless_or_remote: true, on_complete: None },
+        )
+        .await
+        .expect("headless device login");
+    let dev_json = serde_json::to_string(&dev_res).unwrap();
+    assert_zero_secret_leak(&dev_json, canary_secret, "device login response");
+    assert!(!dev_json.contains("tok_secret_value_should_drop"), "{dev_json}");
+    let sess = dev_res.session.as_ref().unwrap();
+    assert_eq!(sess.effective_action, SetupAuthAction::DeviceLogin);
+    assert_eq!(sess.state, SetupAuthSessionState::AwaitingUser);
+    let ch = sess.challenge.as_ref().expect("sanitized challenge");
+    assert_eq!(ch.verification_url.as_deref(), Some("https://auth.example.com/device?flow=abc"));
+    assert_eq!(ch.user_code.as_deref(), Some("ABCD-1234"));
+    assert_eq!(
+        fs::read_to_string(&env_dump).unwrap(),
+        "ANTHROPIC=\nOPENAI=\nGEMINI=\nMETA=\nCUSTOM=\n",
+        "device_login must scrub ambient & declared API keys"
+    );
+
+    // Concurrent duplicate login spawn for same plugin fails closed with Conflict.
+    let dup = mgr
+        .execute_action(
+            SetupAuthExecRequest {
+                spec: &spec,
+                enabled: true,
+                body: &HttpSetupAuthBody {
+                    action: SetupAuthAction::DeviceLogin,
+                    confirmed: true,
+                    session_id: None,
+                    headless: Some(true),
+                },
+                gate: &gate,
+                secret_store: &secrets,
+                probe: Arc::clone(&probe),
+            },
+            &SetupAuthExecOptions::default(),
+        )
+        .await;
+    assert!(matches!(dup, Err(SetupApiError::Conflict(_))), "expected conflict: {dup:?}");
+
+    let grandchild_pid = wait_for_file_u32(&child_pid_file, Duration::from_secs(2)).await;
+    assert!(pid_is_alive(grandchild_pid), "grandchild should be running before cancel");
+    let cancel_res = mgr
+        .cancel_session("fakecli", Some(&sess.session_id), &gate)
+        .await
+        .expect("cancel session");
+    assert_eq!(
+        cancel_res.session.as_ref().unwrap().state,
+        SetupAuthSessionState::Cancelled
+    );
+    assert!(
+        cancel_res.session.as_ref().unwrap().challenge.is_none(),
+        "terminal Cancelled state must clear stale challenge"
+    );
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert!(!pid_is_alive(grandchild_pid), "cancel must reap entire PGID (0 orphan grandchildren)");
+
+    // 4. Logout scrubs ambient API keys and clears CLI auth while leaving stored API key intact.
+    let _ = fs::remove_file(&env_dump);
+    let logout_res = mgr
+        .execute_action(
+            SetupAuthExecRequest {
+                spec: &spec,
+                enabled: true,
+                body: &HttpSetupAuthBody {
+                    action: SetupAuthAction::Logout,
+                    confirmed: true,
+                    session_id: None,
+                    headless: Some(false),
+                },
+                gate: &gate,
+                secret_store: &secrets,
+                probe: Arc::clone(&probe),
+            },
+            &SetupAuthExecOptions::default(),
+        )
+        .await
+        .expect("logout");
+    assert_eq!(logout_res.session.as_ref().unwrap().state, SetupAuthSessionState::Completed);
+    assert_eq!(
+        fs::read_to_string(&env_dump).unwrap(),
+        "ANTHROPIC=\nCUSTOM=\n",
+        "logout must scrub ambient & declared API keys"
+    );
+    let post_logout = logout_res.setup.as_ref().unwrap();
+    assert!(!post_logout.cli_access.authenticated);
+    assert!(post_logout.api_access.configured);
+    assert!(!post_logout.both_configured);
+
+    // 5. Short TTL expiry kills the entire PGID and transitions to TimedOut.
+    let _ = fs::remove_file(&child_pid_file);
+    let ttl_mgr = SetupAuthManager::default().with_ttl(Duration::from_millis(250));
+    let ttl_res = ttl_mgr
+        .execute_action(
+            SetupAuthExecRequest {
+                spec: &spec,
+                enabled: true,
+                body: &HttpSetupAuthBody {
+                    action: SetupAuthAction::DeviceLogin,
+                    confirmed: true,
+                    session_id: None,
+                    headless: Some(true),
+                },
+                gate: &gate,
+                secret_store: &secrets,
+                probe: Arc::clone(&probe),
+            },
+            &SetupAuthExecOptions::default(),
+        )
+        .await
+        .expect("start short-ttl session");
+    let ttl_pid = wait_for_file_u32(&child_pid_file, Duration::from_secs(2)).await;
+    if ttl_res.session.as_ref().unwrap().state.is_active() {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline {
+            if ttl_mgr.get_session("fakecli").is_some_and(|v| !v.state.is_active()) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+    assert_eq!(
+        ttl_mgr.get_session("fakecli").unwrap().state,
+        SetupAuthSessionState::TimedOut
+    );
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert!(!pid_is_alive(ttl_pid), "TTL expiry must reap entire PGID");
+
+    // 6. Interactive-only login on headless/remote + multi-preset no-login_cmd + API-only plugin
+    // fail cleanly with structured guidance instead of hanging.
+    let interactive_only = load_fixture_spec(
+        &dir.path().join("plugins"),
+        "browseronly",
+        r#"
+name = "browseronly"
+[setup]
+[setup.auth]
+label = "Browser OAuth"
+probe_cmd = ["browser-cli", "status"]
+login_cmd = ["browser-cli", "login"]
+[[setup.secrets]]
+key = "BROWSER_API_KEY"
+optional = true
+"#,
+    );
+    let headless_err = mgr
+        .execute_action(
+            SetupAuthExecRequest {
+                spec: &interactive_only,
+                enabled: true,
+                body: &HttpSetupAuthBody {
+                    action: SetupAuthAction::Login,
+                    confirmed: true,
+                    session_id: None,
+                    headless: Some(true),
+                },
+                gate: &gate,
+                secret_store: &secrets,
+                probe: Arc::clone(&probe),
+            },
+            &SetupAuthExecOptions::default(),
+        )
+        .await
+        .expect_err("interactive-only login must fail cleanly when headless");
+    assert!(matches!(headless_err, SetupApiError::Unsupported { .. }));
+    assert!(headless_err.guidance().unwrap().contains("browser-cli login"));
+
+    let acp_like = load_fixture_spec(
+        &dir.path().join("plugins"),
+        "acplike",
+        r#"
+name = "acplike"
+[setup]
+[setup.auth]
+label = "Multi-preset CLI"
+probe_rpc = "agent_runtime/auth_status"
+help = "Run your chosen preset login command."
+"#,
+    );
+    let acp_err = mgr
+        .execute_action(
+            SetupAuthExecRequest {
+                spec: &acp_like,
+                enabled: true,
+                body: &HttpSetupAuthBody {
+                    action: SetupAuthAction::Login,
+                    confirmed: true,
+                    session_id: None,
+                    headless: Some(false),
+                },
+                gate: &gate,
+                secret_store: &secrets,
+                probe: Arc::clone(&probe),
+            },
+            &SetupAuthExecOptions::default(),
+        )
+        .await
+        .expect_err("no login_cmd must fail cleanly");
+    assert!(matches!(acp_err, SetupApiError::Unsupported { .. }));
+    assert!(acp_err.guidance().unwrap().contains("preset login"));
+
+    let api_only = load_fixture_spec(
+        &dir.path().join("plugins"),
+        "geminilike",
+        r#"
+name = "geminilike"
+[setup]
+[[setup.secrets]]
+key = "GEMINI_API_KEY"
+"#,
+    );
+    let api_err = mgr
+        .execute_action(
+            SetupAuthExecRequest {
+                spec: &api_only,
+                enabled: true,
+                body: &HttpSetupAuthBody {
+                    action: SetupAuthAction::Login,
+                    confirmed: true,
+                    session_id: None,
+                    headless: Some(false),
+                },
+                gate: &gate,
+                secret_store: &secrets,
+                probe: Arc::clone(&probe),
+            },
+            &SetupAuthExecOptions::default(),
+        )
+        .await
+        .expect_err("API-only plugin must fail cleanly");
+    assert!(matches!(api_err, SetupApiError::Unsupported { .. }));
+    assert!(api_err.guidance().unwrap().contains("GEMINI_API_KEY"));
+
+    // 7. Unconfirmed OneWay gate returns Forbidden even on a plugin with no [setup].
+    let no_setup_spec = load_fixture_spec(
+        &dir.path().join("plugins"),
+        "nosetup",
+        "name = \"nosetup\"\nversion = \"0.1.0\"\n",
+    );
+    let unconf_no_setup = mgr
+        .execute_action(
+            SetupAuthExecRequest {
+                spec: &no_setup_spec,
+                enabled: true,
+                body: &HttpSetupAuthBody {
+                    action: SetupAuthAction::Login,
+                    confirmed: false,
+                    session_id: None,
+                    headless: Some(false),
+                },
+                gate: &OneWayGate::unconfirmed(),
+                secret_store: &secrets,
+                probe: Arc::clone(&probe),
+            },
+            &SetupAuthExecOptions::default(),
+        )
+        .await;
+    assert!(matches!(unconf_no_setup, Err(SetupApiError::Forbidden(_))));
+
+    // 8. `shutdown()` reaps active PGID, skips `on_complete`, and rejects subsequent spawns.
+    let _ = fs::remove_file(&child_pid_file);
+    let hook_calls = Arc::new(AtomicUsize::new(0));
+    let hc = Arc::clone(&hook_calls);
+    let shut_mgr = SetupAuthManager::default();
+    let shut_res = shut_mgr
+        .execute_action(
+            SetupAuthExecRequest {
+                spec: &spec,
+                enabled: true,
+                body: &HttpSetupAuthBody {
+                    action: SetupAuthAction::DeviceLogin,
+                    confirmed: true,
+                    session_id: None,
+                    headless: Some(true),
+                },
+                gate: &gate,
+                secret_store: &secrets,
+                probe: Arc::clone(&probe),
+            },
+            &SetupAuthExecOptions {
+                headless_or_remote: true,
+                on_complete: Some(Arc::new(move |_, _, _| {
+                    let hc = Arc::clone(&hc);
+                    Box::pin(async move {
+                        hc.fetch_add(1, Ordering::SeqCst);
+                    })
+                })),
+            },
+        )
+        .await
+        .expect("start session before shutdown");
+    assert!(shut_res.session.as_ref().unwrap().state.is_active());
+    let shut_pid = wait_for_file_u32(&child_pid_file, Duration::from_secs(2)).await;
+    assert!(pid_is_alive(shut_pid));
+    shut_mgr.shutdown().await;
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert!(!pid_is_alive(shut_pid), "shutdown must reap PGID");
+    assert_eq!(hook_calls.load(Ordering::SeqCst), 0, "shutdown must skip on_complete");
+    let post_shut = shut_mgr
+        .execute_action(
+            SetupAuthExecRequest {
+                spec: &spec,
+                enabled: true,
+                body: &HttpSetupAuthBody {
+                    action: SetupAuthAction::Login,
+                    confirmed: true,
+                    session_id: None,
+                    headless: Some(false),
+                },
+                gate: &gate,
+                secret_store: &secrets,
+                probe: Arc::clone(&probe),
+            },
+            &SetupAuthExecOptions::default(),
+        )
+        .await;
+    assert!(matches!(post_shut, Err(SetupApiError::Conflict(_))));
+}
+
+#[tokio::test]
+async fn execute_setup_verify_supports_auth_secret_and_both_targets_without_masking_failures() {
+    use impromptu_core::BoxFut;
+    use impromptu_services::plugin_setup::{
+        execute_setup_verify, SetupVerifyOptions, SetupVerifyRequest, SetupVerifyStatus,
+        SetupVerifyTarget, SetupVerifyTrack, VerifyDnsResolver, VerifyHttpError,
+        VerifyHttpRequest, VerifyHttpTransport,
+    };
+    use std::net::SocketAddr;
+
+    struct FixedDns;
+    impl VerifyDnsResolver for FixedDns {
+        fn resolve(&self, _host: &str, port: u16) -> BoxFut<Result<Vec<SocketAddr>, String>> {
+            Box::pin(async move { Ok(vec![SocketAddr::new("93.184.216.34".parse().unwrap(), port)]) })
+        }
+    }
+    struct FixedHttp(AtomicUsize);
+    impl VerifyHttpTransport for FixedHttp {
+        fn get_status(&self, _req: VerifyHttpRequest) -> BoxFut<Result<u16, VerifyHttpError>> {
+            let code = self.0.load(Ordering::SeqCst) as u16;
+            Box::pin(async move { Ok(code) })
+        }
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let secrets = SecretStore::vault_only(dir.path().join("state")).with_env_fallback(false);
+    let secret_val = "dp-dual-verify-fixture-00112233";
+    secrets
+        .set_secret("DUAL_API_KEY", secret_val, SetSecretOptions::for_plugin("dualv"))
+        .unwrap();
+
+    let spec = load_fixture_spec(
+        &dir.path().join("plugins"),
+        "dualv",
+        r#"
+name = "dualv"
+[setup]
+[setup.auth]
+label = "Dual CLI"
+probe_cmd = ["dualv-cli", "auth", "status"]
+login_cmd = ["dualv-cli", "auth", "login"]
+satisfies_secrets = ["DUAL_API_KEY"]
+
+[[setup.secrets]]
+key = "DUAL_API_KEY"
+optional = true
+validate = { kind = "http_get", url = "https://api.example.com/v1/models", header = "Authorization: Bearer" }
+"#,
+    );
+
+    let probe = Arc::new(FakeProbe::new("linux"));
+    let http = Arc::new(FixedHttp(AtomicUsize::new(401)));
+    let base_opts = SetupVerifyOptions::default()
+        .with_dns(Arc::new(FixedDns))
+        .with_http(http.clone());
+
+    // (a) Good CLI login + broken API key (401): target=both reports exact per-track pass/fail.
+    probe.set_auth(AuthProbeOutcome::Authenticated { detail: None });
+    let both_bad_api = execute_setup_verify(
+        SetupVerifyRequest {
+            spec: &spec,
+            enabled: true,
+            secret_key: None,
+            secret_store: &secrets,
+            probe: probe.clone(),
+        },
+        &base_opts.clone().with_target(SetupVerifyTarget::Both),
+    )
+    .await
+    .unwrap();
+    assert!(!both_bad_api.ok);
+    assert_eq!(both_bad_api.target, Some(SetupVerifyTarget::Both));
+    assert_eq!(both_bad_api.checks.len(), 2);
+    assert_eq!(both_bad_api.checks[0].track, Some(SetupVerifyTrack::Cli));
+    assert!(both_bad_api.checks[0].ok);
+    assert_eq!(both_bad_api.checks[1].track, Some(SetupVerifyTrack::Api));
+    assert!(!both_bad_api.checks[1].ok);
+    assert_eq!(both_bad_api.checks[1].status, SetupVerifyStatus::KeyRejected);
+    assert_zero_secret_leak(
+        &serde_json::to_string(&both_bad_api).unwrap(),
+        secret_val,
+        "target=both bad api",
+    );
+
+    // (b) target=auth verifies ONLY CLI even when API key is configured & broken.
+    let auth_only = execute_setup_verify(
+        SetupVerifyRequest {
+            spec: &spec,
+            enabled: true,
+            secret_key: None,
+            secret_store: &secrets,
+            probe: probe.clone(),
+        },
+        &base_opts.clone().with_target(SetupVerifyTarget::Auth),
+    )
+    .await
+    .unwrap();
+    assert!(auth_only.ok);
+    assert_eq!(auth_only.checks.len(), 1);
+    assert_eq!(auth_only.checks[0].track, Some(SetupVerifyTrack::Cli));
+
+    // (c) Expired CLI login + valid API key (200): target=both catches stale CLI login.
+    probe.set_auth(AuthProbeOutcome::Unauthenticated { detail: Some("token expired".into()) });
+    http.0.store(200, Ordering::SeqCst);
+    let both_bad_cli = execute_setup_verify(
+        SetupVerifyRequest {
+            spec: &spec,
+            enabled: true,
+            secret_key: None,
+            secret_store: &secrets,
+            probe: probe.clone(),
+        },
+        &base_opts.clone().with_target(SetupVerifyTarget::Both),
+    )
+    .await
+    .unwrap();
+    assert!(!both_bad_cli.ok);
+    assert_eq!(both_bad_cli.checks.len(), 2);
+    assert!(!both_bad_cli.checks[0].ok);
+    assert_eq!(both_bad_cli.checks[0].status, SetupVerifyStatus::Unauthenticated);
+    assert!(both_bad_cli.checks[1].ok);
+    assert_eq!(both_bad_cli.checks[1].status, SetupVerifyStatus::Verified);
+
+    // (d) target=secret passes even while CLI login is expired.
+    let sec_only = execute_setup_verify(
+        SetupVerifyRequest {
+            spec: &spec,
+            enabled: true,
+            secret_key: None,
+            secret_store: &secrets,
+            probe: probe.clone(),
+        },
+        &base_opts.clone().with_target(SetupVerifyTarget::Secret),
+    )
+    .await
+    .unwrap();
+    assert!(sec_only.ok);
+    assert_eq!(sec_only.checks.len(), 1);
+    assert_eq!(sec_only.checks[0].track, Some(SetupVerifyTrack::Api));
+
+    // (e) Both tracks healthy -> target=both passes.
+    probe.set_auth(AuthProbeOutcome::Authenticated { detail: None });
+    let both_ok = execute_setup_verify(
+        SetupVerifyRequest {
+            spec: &spec,
+            enabled: true,
+            secret_key: None,
+            secret_store: &secrets,
+            probe: probe.clone(),
+        },
+        &base_opts.clone().with_target(SetupVerifyTarget::Both),
+    )
+    .await
+    .unwrap();
+    assert!(both_ok.ok);
+    assert_eq!(both_ok.checks.len(), 2);
+    assert!(both_ok.checks.iter().all(|c| c.ok));
+
+    // (f) target=auth + secret_key fails closed as BadRequest.
+    let bad_combo = execute_setup_verify(
+        SetupVerifyRequest {
+            spec: &spec,
+            enabled: true,
+            secret_key: Some("DUAL_API_KEY"),
+            secret_store: &secrets,
+            probe: probe.clone(),
+        },
+        &base_opts.clone().with_target(SetupVerifyTarget::Auth),
+    )
+    .await;
+    assert!(matches!(bad_combo, Err(SetupApiError::BadRequest(_))));
+
+    // (g) `probe_rpc` CLI-track evaluation honors `cli_authenticated` so API-key-only `acp`
+    // runtimes (`authenticated: true, cli_authenticated: false`) never falsely report CLI login,
+    // while `cli_authenticated: true` with `authenticated: false` (e.g. `credential_mode = api_key`
+    // without key) still reports CLI login authenticated, and `mode: "enterprise"` is preserved.
+    assert!(matches!(
+        impromptu_services::plugin_setup::evaluate_rpc_auth_probe_value(
+            &json!({ "authenticated": true, "cli_authenticated": false, "api_key_present": true }),
+            Some("authenticated")
+        ),
+        AuthProbeOutcome::Unauthenticated { .. }
+    ));
+    assert!(matches!(
+        impromptu_services::plugin_setup::evaluate_rpc_auth_probe_value(
+            &json!({ "authenticated": false, "cli_authenticated": true }),
+            Some("authenticated")
+        ),
+        AuthProbeOutcome::Authenticated { .. }
+    ));
+    assert!(matches!(
+        impromptu_services::plugin_setup::evaluate_rpc_auth_probe_value(
+            &json!({ "authenticated": true, "cli_authenticated": false, "mode": "enterprise" }),
+            Some("authenticated")
+        ),
+        AuthProbeOutcome::Authenticated { .. }
+    ));
+
+    let rpc_spec = load_fixture_spec(
+        &dir.path().join("plugins"),
+        "acpdual",
+        r#"
+name = "acpdual"
+[setup]
+[setup.auth]
+label = "ACP Dual"
+probe_rpc = "agent_runtime/auth_status"
+probe_format = "json"
+ok_json_path = "authenticated"
+satisfies_secrets = ["META_API_KEY"]
+
+[[setup.secrets]]
+key = "META_API_KEY"
+optional = true
+validate = { kind = "auth_probe" }
+"#,
+    );
+    let rpc_secrets = SecretStore::vault_only(dir.path().join("rpc_state")).with_env_fallback(false);
+    // API key present in runtime RPC, CLI not signed in -> target=auth reports Unauthenticated.
+    let rpc_opts_api_only = SetupVerifyOptions::default().with_rpc(Arc::new(|_, _, _| {
+        Box::pin(async {
+            Ok(json!({
+                "authenticated": true,
+                "cli_authenticated": false,
+                "api_key_present": true,
+                "mode": "api_key"
+            }))
+        })
+    }));
+    let rpc_auth_res = execute_setup_verify(
+        SetupVerifyRequest {
+            spec: &rpc_spec,
+            enabled: true,
+            secret_key: None,
+            secret_store: &rpc_secrets,
+            probe: probe.clone(),
+        },
+        &rpc_opts_api_only.clone().with_target(SetupVerifyTarget::Auth),
+    )
+    .await
+    .unwrap();
+    assert!(!rpc_auth_res.ok);
+    assert_eq!(rpc_auth_res.checks[0].track, Some(SetupVerifyTrack::Cli));
+    assert_eq!(rpc_auth_res.checks[0].status, SetupVerifyStatus::Unauthenticated);
+    assert!(!rpc_auth_res.setup.unwrap().cli_access.authenticated);
+
+    // CLI signed in (`cli_authenticated: true`) while `authenticated: false` AND `META_API_KEY`
+    // is absent -> target=both reports CLI Verified and API MissingSecret (never masked by CLI).
+    let rpc_opts_cli_only = SetupVerifyOptions::default().with_rpc(Arc::new(|_, _, _| {
+        Box::pin(async {
+            Ok(json!({
+                "authenticated": false,
+                "cli_authenticated": true,
+                "api_key_present": false
+            }))
+        })
+    }));
+    let rpc_both_res = execute_setup_verify(
+        SetupVerifyRequest {
+            spec: &rpc_spec,
+            enabled: true,
+            secret_key: None,
+            secret_store: &rpc_secrets,
+            probe: probe.clone(),
+        },
+        &rpc_opts_cli_only.with_target(SetupVerifyTarget::Both),
+    )
+    .await
+    .unwrap();
+    assert!(!rpc_both_res.ok);
+    assert_eq!(rpc_both_res.checks.len(), 2);
+    assert_eq!(rpc_both_res.checks[0].track, Some(SetupVerifyTrack::Cli));
+    assert!(rpc_both_res.checks[0].ok);
+    assert_eq!(rpc_both_res.checks[1].track, Some(SetupVerifyTrack::Api));
+    assert_eq!(rpc_both_res.checks[1].status, SetupVerifyStatus::MissingSecret);
+    assert!(rpc_both_res.setup.unwrap().cli_access.authenticated);
+}

@@ -88,6 +88,8 @@ Backlog items inside roadmap specs use the following priority markers:
 |---|---|---|
 | [`blocks.md`](blocks.md) | Peer-actor blocks, negotiated UI paradigms, widgets, and UX backlog. | 2026-12-22 |
 | [`keyboard-shortcuts.md`](keyboard-shortcuts.md) | Keyboard-first Workbench, base/plugin shortcuts, and modular overrides. | 2026-12-23 |
+| [`multi-user.md`](multi-user.md) | Personal and shared Stores, multi-swarm routing, RBAC, and unified UI. | 2026-12-25 |
+| [`service-topology.md`](service-topology.md) | Single-binary imp {store, ui, agent} topology, Store API, and cutover. | 2026-12-25 |
 | [`tailscale.md`](tailscale.md) | Private Tailscale HTTPS setup, Rex UX analysis, and phone onboarding. | 2026-12-22 |
 | [`tasks.md`](tasks.md) | Unified recursive tasks plugin, provenance, nav tab, badge, and DAG. | 2026-12-23 |
 | [`views.md`](views.md) | Views plugin architecture, dashboard grammar, data modeling, and class/instance lifecycle. | 2026-12-23 |
@@ -108,6 +110,7 @@ Backlog items inside roadmap specs use the following priority markers:
 | [`agent-types.md`](agent-types.md) | Open-ended agent types, deployment bindings, and Chief of Staff RFC. | 2026-12-22 |
 | [`architecture-roadmap.md`](architecture-roadmap.md) | Approved runtime architecture queue and human-gated harness backlog. | 2026-12-22 |
 | [`brief.md`](brief.md) | Zero-token Brief projection, overlay actions, and narrative contract. | 2026-12-25 |
+| [`computer-use.md`](computer-use.md) | Unified OOP computer-use plugin, backends, policy, and takeover UI. | 2026-12-25 |
 | [`cos.md`](cos.md) | Landed Chief of Staff bundle, policy baseline, and remaining WIP. | 2026-12-22 |
 | [`flywheel-media.md`](flywheel-media.md) | Ingest external news, podcasts, talks, and launches into grounded, manually triaged GitHub issues. | 2026-12-22 |
 | [`flywheel.md`](flywheel.md) | Action-first desktop/mobile Flywheel UX, KPIs, controls, and audits. | 2026-12-24 |

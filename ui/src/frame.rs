@@ -801,7 +801,8 @@ fn escape_inline_script(src: &str) -> String {
 /// completes the single 128-bit `frame.hello` -> `MessageChannel` `port2` handshake (keeping
 /// `port2` inside its private closure), applies 44-token live theme updates via a private
 /// `CSSStyleSheet` (zero `style-src-attr` usage), forwards trusted non-IME
-/// `F6`/`Shift+F6`/`Mod+Shift+p`/`Mod+Shift+f`/`Mod+1..9`/unhandled `Escape` via `frame.escape_focus`,
+/// `F6`/`Shift+F6`/platform-gated dynamic host escape chords (default `Mod+Shift+p`, `Mod+Shift+f`,
+/// `Mod+p`, `Mod+1..9`)/unhandled `Escape` via `frame.escape_focus`,
 /// and exposes the typed `impFrame` + SEP-1865 MCP Apps JSON-RPC bridge.
 fn render_bootstrap_js(origin: &str, init_nonce: &str, protocol: FrameProtocol) -> String {
     let safe_origin: String = origin
@@ -821,6 +822,29 @@ const meData=bindGet(win.MessageEvent?.prototype,'data'),mePorts=bindGet(win.Mes
 for(const s of doc.querySelectorAll('script')){{s.nonce='';s.removeAttribute('nonce');}}
 doc.currentScript?.remove();
 let port=null,fid='',caps=Object.freeze({{capabilities:Object.freeze([]),tainted:true}}),curTheme=null,curParams=null,curAvail=null,rseq=0,mseq=0,readySent=false,manualReady=false,resReady;
+let IS_MAC=/mac|iphone|ipad|ipod/i.test((win.navigator?.platform??'')+' '+(win.navigator?.userAgent??''));
+const DEF_CHORDS='F6 Shift+F6 Escape Mod+Shift+p Mod+Shift+f Mod+p Mod+1 Mod+2 Mod+3 Mod+4 Mod+5 Mod+6 Mod+7 Mod+8 Mod+9'.split(' ');
+const SPUNCT=new Set('?!@#$%^&*()_+{{}}|:"<>~'),KEY_MAP=Object.assign(Object.create(null),{{'.':'Period',',':'Comma','/':'Slash','\\':'Backslash',';':'Semicolon',"'":'Quote','`':'Backquote','-':'Minus','=':'Equal','[':'BracketLeft',']':'BracketRight',' ':'Space',escape:'Escape',enter:'Enter',tab:'Tab',space:'Space',backspace:'Backspace',delete:'Delete',insert:'Insert',home:'Home',end:'End',pageup:'PageUp',pagedown:'PageDown',arrowup:'ArrowUp',arrowdown:'ArrowDown',arrowleft:'ArrowLeft',arrowright:'ArrowRight'}});
+const MOD_KEYS=new Set('Control Shift Alt Meta AltGraph CapsLock NumLock ScrollLock Fn Hyper Super OS Compose'.split(' '));
+let escChords=new Set(DEF_CHORDS);
+const setChords=(list)=>{{
+  if(!Array.isArray(list))return;
+  const s=new Set(['F6','Shift+F6','Escape']);
+  for(const c of list){{if(typeof c==='string'&&c.length>0&&c.length<=48&&!/\s/.test(c)&&s.size<64)s.add(c);}}
+  escChords=s;
+}};
+const matchChord=(e)=>{{
+  if(typeof e.key!=='string'||!e.key||MOD_KEYS.has(e.key)||e.getModifierState?.('AltGraph')||(!IS_MAC&&e.ctrlKey&&e.altKey&&!e.metaKey))return null;
+  let rk=e.key;
+  if(IS_MAC&&e.altKey&&!e.ctrlKey&&!e.metaKey&&typeof e.code==='string'){{rk=/^Key[A-Z]$/.test(e.code)?e.code[3].toLowerCase():/^Digit\d$/.test(e.code)?e.code[5]:rk;}}
+  const kl=rk.toLowerCase();
+  const k=rk.length===1&&((kl>='a'&&kl<='z')||(rk>='0'&&rk<='9')||SPUNCT.has(rk))?kl:(KEY_MAP[kl]||(/^f([1-9]|1\d|2[0-4])$/i.test(rk)?'F'+rk.slice(1):''));
+  if(!k)return null;
+  const sh=e.shiftKey&&!SPUNCT.has(k),mk=(pm,ct,al,sf,mt)=>[pm&&'Mod',ct&&'Ctrl',al&&'Alt',sf&&'Shift',mt&&'Meta',k].filter(Boolean).join('+');
+  const pOn=IS_MAC?e.metaKey:e.ctrlKey,modC=pOn?mk(true,IS_MAC&&e.ctrlKey,e.altKey,sh,!IS_MAC&&e.metaKey):'',rawC=mk(false,e.ctrlKey,e.altKey,sh,e.metaKey);
+  if(modC&&escChords.has(modC))return modC;
+  return escChords.has(rawC)?rawC:null;
+}};
 const readyP=new Promise((r)=>{{resReady=r;}});
 const q=[],rpcP=new Map(),mcpP=new Map(),tools=new Map(),thSubs=new Set(),sySubs=new Set(),prSubs=new Set(),avSubs=new Set(),msgSubs=new Set(),mcpSubs=new Set();
 const TOK_RE=/^--imp-[a-z0-9-]+$/,ID_RE=/^[a-z][a-z0-9-]{{0,31}}$/,BAD_CSS=/[;{{}}\r\n\\]|url\s*\(|@import|expression\s*\(/i;
@@ -875,6 +899,7 @@ const onPortMsg=(ev)=>{{
   else if(m.type==='host.sync'){{for(const fn of [...sySubs]){{try{{fn(m.event,m.subId);}}catch{{}}}}}}
   else if(m.type==='host.params'&&m.params&&typeof m.params==='object'&&!Array.isArray(m.params)){{curParams=m.params;for(const fn of [...prSubs]){{try{{fn(m.params);}}catch{{}}}}}}
   else if(m.type==='host.availability'&&m.availability&&typeof m.availability==='object'&&!Array.isArray(m.availability)){{curAvail=m.availability;for(const fn of [...avSubs]){{try{{fn(m.availability);}}catch{{}}}}}}
+  else if(m.type==='host.chords'){{setChords(m.chords);return;}}
   else if(m.type==='host.rpc_result'&&typeof m.reqId==='string'){{
     const p=rpcP.get(m.reqId);if(p){{rpcP.delete(m.reqId);m.ok?p[0](m.data):p[1](mkErr(m.error?.code,m.error?.message));}}
   }}else if(m.type==='host.tool_call'&&typeof m.callId==='string'&&typeof m.name==='string'){{
@@ -895,6 +920,8 @@ const onInit=(ev)=>{{
   port=pts[0];
   fid=typeof d.frameId==='string'?d.frameId:'';
   if(d.capabilities&&typeof d.capabilities==='object')caps=Object.freeze({{...d.capabilities}});
+  if(d.platform==='mac'||d.platform==='other')IS_MAC=d.platform==='mac';
+  if(Array.isArray(d.escapeChords))setChords(d.escapeChords);
   if(d.theme)applyTheme(d.theme);
   port.onmessage=onPortMsg;
   port.start();
@@ -938,14 +965,15 @@ const bridge=Object.freeze({{
   onMcp:(fn)=>sub(mcpSubs,fn),
 }});
 Object.defineProperty(win,'impFrame',{{value:bridge,configurable:false,enumerable:false,writable:false}});
-const IS_MAC=/mac|iphone|ipad|ipod/i.test((win.navigator?.platform??'')+' '+(win.navigator?.userAgent??''));
 const sendChord=(dir,chord)=>rawSend({{v:1,type:'frame.escape_focus',dir,chord,nonce:NONCE}});
 win.addEventListener('keydown',(e)=>{{
-  if(!e.isTrusted||e.isComposing||e.keyCode===229||e.altKey)return;
-  if(e.key==='F6'&&!e.ctrlKey&&!e.metaKey){{e.preventDefault();e.stopImmediatePropagation();sendChord(e.shiftKey?'prev':'region',e.shiftKey?'Shift+F6':'F6');return;}}
+  if(!e.isTrusted||e.isComposing||e.keyCode===229)return;
+  if(e.key==='F6'&&!e.ctrlKey&&!e.metaKey&&!e.altKey){{e.preventDefault();e.stopImmediatePropagation();sendChord(e.shiftKey?'prev':'region',e.shiftKey?'Shift+F6':'F6');return;}}
   const k=typeof e.key==='string'?e.key.toLowerCase():'';
-  if(e.ctrlKey!==e.metaKey&&e.shiftKey&&(k==='p'||k==='f')){{e.preventDefault();e.stopImmediatePropagation();sendChord('prev',k==='p'?'Mod+Shift+p':'Mod+Shift+f');return;}}
-  if((IS_MAC?e.metaKey&&!e.ctrlKey:e.ctrlKey&&!e.metaKey)&&!e.shiftKey&&!e.getModifierState?.('AltGraph')&&k.length===1&&k>='1'&&k<='9'){{e.preventDefault();e.stopImmediatePropagation();sendChord('prev','Mod+'+k);}}
+  if((IS_MAC?e.metaKey&&!e.ctrlKey:e.ctrlKey&&!e.metaKey)&&!e.altKey&&!e.shiftKey&&!e.getModifierState?.('AltGraph')&&k.length===1&&k>='1'&&k<='9'&&escChords.has('Mod+'+k)){{e.preventDefault();e.stopImmediatePropagation();sendChord('prev','Mod+'+k);return;}}
+  if(!e.ctrlKey&&!e.metaKey&&!e.altKey)return;
+  const ch=matchChord(e);
+  if(ch&&ch!=='Escape'){{e.preventDefault();e.stopImmediatePropagation();sendChord('prev',ch);}}
 }},true);
 win.addEventListener('keydown',(e)=>{{
   if(e.isTrusted&&e.key==='Escape'&&!e.defaultPrevented&&!e.isComposing&&e.keyCode!==229&&!e.ctrlKey&&!e.metaKey&&!e.altKey&&!e.shiftKey){{sendChord('prev','Escape');}}

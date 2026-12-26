@@ -60,6 +60,18 @@ const BLOCK_TAGS = new Set(['P', 'H1', 'H2', 'H3', 'BLOCKQUOTE', 'UL', 'OL', 'PR
 const MAX_UNDO = 60;
 const OL_NUM_RE = /^(0|[1-9]\d{0,8})$/;
 const OL_PREFIX_RE = /^(0|[1-9]\d{0,8})\. /;
+const INLINE_MD_CHAR_RE = /[\r\n`[*_~]/;
+const BLOCK_MD_START_RE = /^(?:#{1,3} |> |- |\* |(?:0|[1-9]\d{0,8})\. )/;
+const isSingleLinePlainText = (md: string): boolean =>
+  md.length > 0 && !INLINE_MD_CHAR_RE.test(md) && !BLOCK_MD_START_RE.test(md);
+const getSinglePlainTextNode = (root: HTMLElement): Text | null => {
+  if (root.childNodes.length !== 1) return null;
+  const first = root.firstChild;
+  if (!first || first.nodeType !== 1 || (first as HTMLElement).tagName !== 'P') return null;
+  const p = first as HTMLElement;
+  if (p.childNodes.length !== 1 || p.firstChild?.nodeType !== 3 || p.getAttributeNames().length !== 0) return null;
+  return p.firstChild as Text;
+};
 const olStart = (el: Element): number => {
   const s = el.getAttribute('start');
   return s !== null && OL_NUM_RE.test(s) ? Number(s) : 1;
@@ -365,8 +377,13 @@ function serializeInlineContainer(el: HTMLElement): string {
 }
 
 export function serializeOmniboxDom(root: HTMLElement): string {
+  const n = root.childNodes.length;
+  if (n === 0) return '';
+  if (n === 1) {
+    const tn = getSinglePlainTextNode(root);
+    if (tn) return cleanText(tn.data);
+  }
   const children = Array.from(root.childNodes);
-  if (children.length === 0) return '';
   const lines: string[] = [];
   let bareBuf = '';
   const flushBare = (): void => {
@@ -457,8 +474,21 @@ export function renderMarkdownToOmniboxDom(
   opts?: { readonly allowQuote?: boolean },
 ): void {
   if (!md) {
-    root.replaceChildren();
+    if (root.childNodes.length > 0) root.replaceChildren();
     root.setAttribute('data-empty', '');
+    return;
+  }
+  if (isSingleLinePlainText(md)) {
+    const existing = getSinglePlainTextNode(root);
+    if (existing) {
+      if (existing.data !== md) existing.data = md;
+      root.removeAttribute('data-empty');
+      return;
+    }
+    const p = doc.createElement('p');
+    p.appendChild(doc.createTextNode(md));
+    root.replaceChildren(p);
+    root.removeAttribute('data-empty');
     return;
   }
   const blocks = parseMarkdownBlocks(md, opts);
@@ -593,6 +623,8 @@ function domOffsetForClean(t: Text, cleanOff: number): number {
 }
 
 function domPointToMdOffset(root: HTMLElement, node: Node, offset: number): number {
+  const plain = getSinglePlainTextNode(root);
+  if (plain && node === plain) return cleanOffsetInText(plain, offset);
   const { spans, totalLen } = collectMarkdownMap(root);
   if (node.nodeType === 3) {
     const sp = spans.find((s) => s.node === node);
@@ -616,8 +648,10 @@ function domPointToMdOffset(root: HTMLElement, node: Node, offset: number): numb
 }
 
 function mdOffsetToDomPoint(root: HTMLElement, mdOff: number): { readonly node: Node; readonly offset: number } {
-  const { spans } = collectMarkdownMap(root);
   const target = Math.max(0, mdOff);
+  const plain = getSinglePlainTextNode(root);
+  if (plain) return { node: plain, offset: domOffsetForClean(plain, target) };
+  const { spans } = collectMarkdownMap(root);
   if (spans.length === 0) {
     const leaf = findFirstEditableLeaf(root);
     return { node: leaf, offset: 0 };
@@ -887,6 +921,7 @@ export function attachOmniboxMarkdownEditor(
   let disabled = false;
   let lastSel = { start: 0, end: 0 };
   let lastAuto: AutoformatRevert | null = null;
+  let cleanProgrammaticMd: string | null = '';
   const undoStack: UndoSnap[] = [];
   const redoStack: UndoSnap[] = [];
 
@@ -955,9 +990,21 @@ export function attachOmniboxMarkdownEditor(
   const setValue = (next: string, preserveSelection = false): void => {
     lastAuto = null;
     const prevSel = preserveSelection ? readSel() : null;
-    if (next && isPlain()) { const p = doc.createElement('p'); p.textContent = next; inp.replaceChildren(p); }
-    else renderMarkdownToOmniboxDom(doc, inp, next, { allowQuote: opts.allowQuote() });
+    if (next && isPlain()) {
+      const existing = getSinglePlainTextNode(inp);
+      if (existing) {
+        if (existing.data !== next) existing.data = next;
+      } else {
+        const p = doc.createElement('p');
+        p.appendChild(doc.createTextNode(next));
+        inp.replaceChildren(p);
+      }
+      inp.removeAttribute('data-empty');
+    } else {
+      renderMarkdownToOmniboxDom(doc, inp, next, { allowQuote: opts.allowQuote() });
+    }
     syncEmptyAttr();
+    cleanProgrammaticMd = next;
     const pos = prevSel ? Math.min(prevSel.start, next.length) : next.length;
     lastSel = { start: pos, end: prevSel ? Math.min(prevSel.end, next.length) : pos };
     if (doc.activeElement === inp) applySel(lastSel.start, lastSel.end);
@@ -1129,6 +1176,7 @@ export function attachOmniboxMarkdownEditor(
   inp.addEventListener('input', (e) => {
     if (internalDispatch) return;
     if (composing || (e as InputEvent).isComposing) {
+      cleanProgrammaticMd = null;
       inp.removeAttribute('data-empty');
       opts.onChange(currentMd());
       return;
@@ -1136,6 +1184,15 @@ export function attachOmniboxMarkdownEditor(
     const it = (e as InputEvent).inputType;
     const isIns = it === 'insertText';
     const isUser = e.isTrusted || isIns;
+    if (!isUser && cleanProgrammaticMd !== null) {
+      const tn = getSinglePlainTextNode(inp);
+      if ((cleanProgrammaticMd === '' && inp.childNodes.length === 0) || (cleanProgrammaticMd !== '' && tn && cleanText(tn.data) === cleanProgrammaticMd)) {
+        readSel();
+        opts.onChange(cleanProgrammaticMd);
+        return;
+      }
+    }
+    cleanProgrammaticMd = null;
     if (isUser) lastAuto = null;
     sanitizeDomInPlace(doc, inp);
     if (isUser) stripStaleZws(doc, inp);

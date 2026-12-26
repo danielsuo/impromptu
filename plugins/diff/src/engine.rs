@@ -2251,7 +2251,7 @@ fn group_actionable_comments(
             }
             SubmitMode::FollowUp => {
                 // Group by `(slice_id or package scope)` and merge any groups touching overlapping
-                // files so parallel follow-up tasks stay disjoint (`specs/diff-mode.md` §7.4).
+                // files so parallel follow-up tasks stay disjoint (`specs/diff-mode.md`).
                 let mut parent: Vec<usize> = (0..items.len()).collect();
                 fn find(parent: &mut [usize], x: usize) -> usize {
                     let mut r = x;

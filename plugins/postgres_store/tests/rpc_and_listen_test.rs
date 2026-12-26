@@ -663,10 +663,10 @@ poll_ms = 140
 
     // When `IMP_TEST_POSTGRES_URL` is set, also prove `run_plugin_io_with_config_and_env` opens a
     // live PostgreSQL `[store.postgres]` config with zero `IMP_POSTGRES_URL` env and isolates scopes.
-    if let Ok(live_url) = std::env::var("IMP_TEST_POSTGRES_URL")
+    if let Some(live_url) = std::env::var("IMP_TEST_POSTGRES_URL")
+        .ok()
         .map(|s| s.trim().to_string())
-        .map_err(|_| ())
-        .and_then(|s| if s.is_empty() { Err(()) } else { Ok(s) })
+        .filter(|s| impromptu_postgres_store::HAS_POSTGRES_CLIENT && !s.is_empty())
     {
         let live_cfg_path = tmp.path().join("live_config.toml");
         std::fs::write(

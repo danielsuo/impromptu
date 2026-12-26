@@ -93,7 +93,8 @@ kept synchronized with disk via `verifiers/doctor.sh` (`#10f`, `#11i`).
 -   `plugins/workbench/ui/` (`boot.ts`, `index.ts`, `pages.ts`, `frame_host.ts`,
     `shell.{ts,css}`, `topbar.{ts,css}`, `bottombar.{ts,css}`,
     `omnibox.{ts,css}`, `drafts.ts`, `feedback.{ts,css}`, `settings.{ts,css}`,
-    `layouts/default.layout.json`) — Canonical Workbench shell at `/`: owns only
+    `provider_onboarding.ts`, `layouts/default.layout.json`) — Canonical
+    Workbench shell at `/`: owns only
     shell chrome and the fallback `settings` pane in `default.layout.json`,
     mounting enabled peer-plugin `[[ui.pages]]` dynamically (Ring 1
     `mode = "module"` and Ring 2 sandboxed `mode = "frame"` via `<imp-frame>`,
@@ -114,7 +115,8 @@ kept synchronized with disk via `verifiers/doctor.sh` (`#10f`, `#11i`).
     unified omnibox `?` page-scoped search: shortcut chips, `#tag` filtering,
     apply/clear, split-scope chips, and a `0 px`-when-inactive
     `[data-part="active-filters"]` pill strip), secret-masked feedback capture,
-    and rolled-up TOML/provenance Settings.
+    and rolled-up TOML/provenance Settings (with lazy dual-track CLI-login +
+    API-key provider onboarding, `credential_mode`, and per-track verify).
 -   `plugins/diff/ui/` (`index.ts`, `diff_api.ts`, `diff_app.ts`,
     `diff_types.ts`, `diff_model.ts`, `diff_dom.ts`, `diff_render.ts`,
     `diff_media_render.ts`, `diff_panes_render.ts`, `diff_review_render.ts`,
@@ -193,11 +195,13 @@ kept synchronized with disk via `verifiers/doctor.sh` (`#10f`, `#11i`).
     agent roster, deep-linkable Agent & human profile detail side pane
     (`swarm.agent_detail`),
     companion pet status pill, and interactive SVG plugin dependency graph.
--   `plugins/agents/ui/` (`index.ts`, `agents_model.ts`, `agents_panel.ts`,
-    `agents.css`) — Peer agent runtime & model picker (`?view=runtimes`),
-    `[setup]` readiness & write-only Secret Vault panel, inline permission /
-    question / MCP elicitation cards, file-level checkpoints & revert, and
-    unified `effective_bucket_key` quota pills with `reset_at_ms` auto-resume.
+-   `plugins/agents/ui/` (thin `index.ts`, `agents_model.ts`, lazy
+    `agents_panel.ts`, `agents.css`) — Peer agent runtime & model picker
+    (`?view=runtimes`), lazy dual-track CLI-login/device-code/logout +
+    write-only Secret Vault + `credential_mode` + per-track verify drawer,
+    inline permission / question / MCP elicitation cards, file-level
+    checkpoints & revert, and unified `effective_bucket_key` quota pills with
+    `reset_at_ms` auto-resume.
 
 ## 4. Static PWA Assets & Runtime Skills (`ui/static/`, `ui/skills/`)
 

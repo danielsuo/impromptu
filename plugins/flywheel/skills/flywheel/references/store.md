@@ -32,11 +32,18 @@ bespoke `agents` table):
     `SqliteBackend` (`plugins/store/src/{sqlite,sqlite_orm}.rs`), `store_cli`
     (`plugins/store/src/bin/store.rs`), and the OOP `impromptu-store` daemon
     (`plugins/store/src/bin/impromptu_store.rs`, `plugins/store/src/daemon.rs`).
--   **Remote / alternative DB backends**: Implement the typed `store/*`
-    `MethodSpec` catalog (`open`, `close`, `ensure_table`, `read`,
-    `try_read_table`, `commit`, `watch`, `simulate_scratch` in
-    `plugins/store/src/rpc.rs`) as a separate OOP Store plugin configured via
-    `[store].backend` (`StoreTarget::{Sqlite, Memory, Uri}`).
+-   **Contract-first & reference backends**: `StoreBackend` and the typed
+    `store/*` `MethodSpec` catalog (`plugins/store/src/rpc.rs`) are the primary
+    contract; `SqliteBackend` and `MemoryBackend` are strictly zero-config
+    reference implementations. Primary/alternative DB backends (such as
+    `plugins/postgres_store/` and any `[contracts] store = 1` plugin) are
+    configured via `[store].backend` (`StoreTarget::{Sqlite, Memory, Uri}`),
+    run the shared `default = []` `impromptu_store::conformance` suite
+    (`plugins/store/src/conformance.rs`), and stay synced with
+    `plugins/store/verifiers/contract_matrix.toml` (`doctor.sh`
+    `store-contract-parity`). Follow the bidirectional worker/reviewer
+    propagation checklist in `plugins/store/skills/store/SKILL.md` whenever
+    editing `plugins/store/` or any Store backend.
 -   **Leaf purity & frozen file set**: `plugins/store/` never depends on sibling
     `plugins/*`, `imp/`, `ui/`, or `eval/`. Its `src/*.rs` list is frozen by
     `FROZEN_STORE_SRC_FILES` in `verifiers/doctor.sh` — never add domain table

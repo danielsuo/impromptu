@@ -248,6 +248,7 @@ pub struct AgentsConfigSet {
     pub plugin_enabled: BTreeMap<String, bool>,
     pub plugin_configs: BTreeMap<String, Value>,
     pub agents: BTreeMap<String, AgentProfileConfig>,
+    pub deployments: BTreeMap<String, StandingDeployConfig>,
 }
 
 impl AgentsConfigSet {
@@ -339,6 +340,9 @@ impl AgentsConfigSet {
                 }
                 out.agents.insert(s, p);
             }
+        }
+        if let Some(dv) = obj.get("deploy").filter(|v| !v.is_null()) {
+            out.deployments = parse_standing_deployments(dv, &out.agents)?;
         }
         Ok(out)
     }
@@ -586,4 +590,658 @@ pub fn compose_agent_profile(
             .unwrap_or_default(),
         runtime_config,
     })
+}
+
+pub const DEFAULT_STANDING_MIN_BACKOFF_MS: u64 = 2_000;
+pub const DEFAULT_STANDING_MAX_BACKOFF_MS: u64 = 300_000;
+pub const MAX_CHANNEL_SLUG_LEN: usize = 64;
+
+const RESERVED_TYPE_IDS: &[&str] = &["owner", "admin", "editor", "revoked"];
+const RESERVED_PRINCIPALS: &[&str] = &[
+    "admin",
+    "agent",
+    "agents",
+    "all",
+    "anonymous",
+    "any",
+    "auto",
+    "bulk",
+    "default",
+    "editor",
+    "external",
+    "human",
+    "me",
+    "new",
+    "none",
+    "null",
+    "owner",
+    "revoked",
+    "role",
+    "root",
+    "self",
+    "store",
+    "supervisor",
+    "system",
+    "unknown",
+    "user",
+];
+
+/// Restart policy kind for a standing peer-runtime `[deploy.<name>].restart`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum StandingRestartPolicyKind {
+    Never,
+    #[default]
+    OnFailure,
+    Always,
+}
+
+/// Bounded exponential restart backoff for a standing peer-runtime `[deploy.<name>]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct StandingRestartPolicy {
+    pub policy: StandingRestartPolicyKind,
+    pub min_backoff_ms: u64,
+    pub max_backoff_ms: u64,
+}
+
+impl Default for StandingRestartPolicy {
+    fn default() -> Self {
+        Self {
+            policy: StandingRestartPolicyKind::OnFailure,
+            min_backoff_ms: DEFAULT_STANDING_MIN_BACKOFF_MS,
+            max_backoff_ms: DEFAULT_STANDING_MAX_BACKOFF_MS,
+        }
+    }
+}
+
+impl StandingRestartPolicy {
+    /// Computes bounded exponential backoff for 1-based failure `attempt`.
+    pub fn backoff_for_attempt(&self, attempt: u32) -> std::time::Duration {
+        let lo = self.min_backoff_ms;
+        let hi = self.max_backoff_ms.max(lo);
+        let shift = attempt.saturating_sub(1).min(30);
+        let ms = lo.saturating_mul(1u64 << shift).min(hi);
+        std::time::Duration::from_millis(ms)
+    }
+}
+
+/// Validated standing (`lifecycle = "standing"`) peer-runtime `[deploy.<name>]` configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StandingDeployConfig {
+    pub name: String,
+    pub agent_id: String,
+    /// Bare canonical agent principal (Store actor ID is `agent:<principal>`).
+    pub principal: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub handles: Vec<String>,
+    /// Normalized `channel:<slug>` scopes bound via `leads` edges.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub leads: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub restart: StandingRestartPolicy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_grace_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_consecutive_failures: Option<u32>,
+}
+
+impl StandingDeployConfig {
+    pub fn actor_id(&self) -> String {
+        format!("agent:{}", self.principal)
+    }
+}
+
+fn validate_type_id_slug(raw: &str, allow_slash: bool) -> Result<(), String> {
+    if raw.is_empty() || raw.len() > 123 {
+        return Err(format!("invalid identifier '{raw}': must be 1..=123 bytes"));
+    }
+    if !allow_slash && raw.contains('/') {
+        return Err(format!("invalid identifier '{raw}': must not contain '/'"));
+    }
+    let mut depth = 0usize;
+    for seg in raw.split('/') {
+        depth += 1;
+        if depth > 8 || seg.is_empty() || seg.len() > 64 {
+            return Err(format!("invalid identifier '{raw}': bad segment '{seg}'"));
+        }
+        let b = seg.as_bytes();
+        if !b[0].is_ascii_lowercase()
+            || !b[1..]
+                .iter()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'_' | b'-'))
+        {
+            return Err(format!(
+                "invalid identifier '{raw}': segment '{seg}' must match [a-z][a-z0-9_-]{{0,63}}"
+            ));
+        }
+    }
+    if RESERVED_TYPE_IDS.contains(&raw) {
+        return Err(format!("identifier '{raw}' is reserved"));
+    }
+    Ok(())
+}
+
+/// Normalizes `"<id>"` or `"agent:<id>"` into a bare canonical agent principal, rejecting
+/// non-agent prefixes and reserved principals (including `store` and `agents`).
+pub fn normalize_agent_principal(raw: &str) -> Result<String, String> {
+    let t = raw.trim();
+    if t.is_empty() {
+        return Err("principal must be non-empty".into());
+    }
+    let bare = if let Some((prefix, rest)) = t.split_once(':') {
+        if prefix != "agent" {
+            return Err(format!(
+                "invalid principal '{raw}': expected bare '<id>' or 'agent:<id>' (got '{prefix}:')"
+            ));
+        }
+        rest
+    } else {
+        t
+    };
+    if bare.is_empty() || bare.len() > 64 {
+        return Err(format!(
+            "invalid principal '{raw}': identifier must be 1..=64 bytes"
+        ));
+    }
+    let b = bare.as_bytes();
+    let is_alnum = |c: u8| c.is_ascii_lowercase() || c.is_ascii_digit();
+    if !is_alnum(b[0]) || !is_alnum(b[b.len() - 1]) {
+        return Err(format!(
+            "invalid principal '{raw}': must start and end with lowercase ASCII [a-z0-9]"
+        ));
+    }
+    if !b.iter().all(|&c| is_alnum(c) || matches!(c, b'-' | b'_')) {
+        return Err(format!(
+            "invalid principal '{raw}': only lowercase ASCII [a-z0-9_-] are allowed"
+        ));
+    }
+    if RESERVED_PRINCIPALS.contains(&bare) {
+        return Err(format!("principal '{bare}' is reserved"));
+    }
+    Ok(bare.to_string())
+}
+
+/// Normalizes `"topic"`, `"#topic"`, `"channel:topic"`, or `"node:channel:topic"` to bare `<slug>`.
+pub fn normalize_channel_slug(raw: &str) -> Result<String, String> {
+    let s = raw.trim();
+    let s = s.strip_prefix("node:").unwrap_or(s).trim();
+    let has_ch = s.len() >= 8
+        && s.is_char_boundary(8)
+        && s[..8].eq_ignore_ascii_case("channel:");
+    let slug = if has_ch {
+        &s[8..]
+    } else {
+        s.strip_prefix('#').unwrap_or(s)
+    }
+    .to_ascii_lowercase();
+    let ident = slug.strip_prefix("imp::").unwrap_or(&slug);
+    let ok = !slug.is_empty()
+        && slug.len() <= MAX_CHANNEL_SLUG_LEN
+        && !ident.is_empty()
+        && !ident.starts_with('-')
+        && !ident.ends_with('-')
+        && ident
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'));
+    if !ok {
+        return Err(format!(
+            "invalid channel '{raw}': expected 1..={MAX_CHANNEL_SLUG_LEN} byte [a-z0-9_-] or imp::<name> slug"
+        ));
+    }
+    Ok(slug)
+}
+
+/// Normalizes a channel binding into `"channel:<slug>"`.
+pub fn normalize_channel_scope(raw: &str) -> Result<String, String> {
+    normalize_channel_slug(raw).map(|slug| format!("channel:{slug}"))
+}
+
+/// Validates one `[deploy.<name>].handles` entry for a standing peer-runtime deployment.
+pub fn normalize_standing_handle(raw: &str, principal: &str) -> Result<String, String> {
+    let t = raw.trim();
+    if t.is_empty() || t.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(format!(
+            "invalid handle '{raw}': must be non-empty without whitespace"
+        ));
+    }
+    if let Some((prefix, rest)) = t.split_once(':') {
+        match prefix {
+            "role" => {
+                validate_type_id_slug(rest, true)
+                    .map_err(|e| format!("invalid handle '{raw}': {e}"))?;
+                if rest.ends_with('-')
+                    || matches!(
+                        rest,
+                        "human"
+                            | "store"
+                            | "agent"
+                            | "role"
+                            | "external"
+                            | "ephemeral"
+                            | "retired"
+                            | "offline"
+                            | "paged_out"
+                    )
+                {
+                    return Err(format!("invalid handle '{raw}': role '{rest}' is not allowed"));
+                }
+                Ok(format!("role:{rest}"))
+            }
+            "type" => {
+                validate_type_id_slug(rest, true)
+                    .map_err(|e| format!("invalid handle '{raw}': {e}"))?;
+                if rest.ends_with('-')
+                    || matches!(rest, "ephemeral" | "retired" | "offline" | "paged_out")
+                {
+                    return Err(format!("invalid handle '{raw}': type '{rest}' is not allowed"));
+                }
+                Ok(format!("type:{rest}"))
+            }
+            "agent" => {
+                if rest != principal {
+                    return Err(format!(
+                        "invalid handle '{raw}': must match deployment principal 'agent:{principal}'"
+                    ));
+                }
+                Ok(format!("agent:{principal}"))
+            }
+            "leads" => Err(format!(
+                "invalid handle '{raw}': declare channel bindings in 'leads = [...]' instead"
+            )),
+            _ => Err(format!(
+                "invalid handle '{raw}': expected 'role:<id>', 'type:<id>', 'agent:{principal}', or bare alias"
+            )),
+        }
+    } else {
+        if t.ends_with('-') {
+            return Err(format!(
+                "invalid handle '{raw}': bare alias must not end with '-'"
+            ));
+        }
+        validate_type_id_slug(t, false).map_err(|e| format!("invalid handle '{raw}': {e}"))?;
+        if matches!(
+            t,
+            "ephemeral"
+                | "retired"
+                | "offline"
+                | "paged_out"
+                | "human"
+                | "actor"
+                | "agent"
+                | "agents"
+                | "store"
+        ) {
+            return Err(format!(
+                "invalid handle '{raw}': reserved or non-standing handle"
+            ));
+        }
+        Ok(t.to_string())
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RawWorkspaceSpec {
+    backend: Option<String>,
+    name: Option<String>,
+    source_cwd: Option<String>,
+    base_rev: Option<String>,
+    branch: Option<String>,
+    fork: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum RawDeployWorkspace {
+    Mode(String),
+    Spec(RawWorkspaceSpec),
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawPeerDeploy {
+    #[serde(rename = "type")]
+    agent_type: String,
+    #[serde(default)]
+    principal: Option<String>,
+    #[serde(default)]
+    handles: Vec<String>,
+    #[serde(default)]
+    leads: Option<Vec<String>>,
+    #[serde(default)]
+    cwd: Option<String>,
+    #[serde(default)]
+    target: Option<String>,
+    #[serde(default)]
+    lifecycle: Option<String>,
+    #[serde(default)]
+    scope: Option<String>,
+    #[serde(default)]
+    binding: Option<String>,
+    #[serde(default)]
+    on_status: Option<String>,
+    #[serde(default)]
+    max_concurrent: Option<usize>,
+    #[serde(default)]
+    max_forks: usize,
+    #[serde(default)]
+    supports_fork: bool,
+    #[serde(default)]
+    max_consecutive_failures: Option<u32>,
+    #[serde(default)]
+    id_prefix: Option<String>,
+    #[serde(default)]
+    model_by_tag: BTreeMap<String, String>,
+    #[serde(default)]
+    sandbox: Option<String>,
+    #[serde(default)]
+    read_only: bool,
+    #[serde(default)]
+    workspace_mode: Option<String>,
+    #[serde(default)]
+    workspace: Option<RawDeployWorkspace>,
+    #[serde(default)]
+    restart: Option<StandingRestartPolicy>,
+    #[serde(default)]
+    stop_grace_secs: Option<u64>,
+    #[serde(default)]
+    stores: Map<String, Value>,
+    #[serde(default)]
+    config: Map<String, Value>,
+}
+
+fn validate_non_empty_cwd(path: &str, raw: &str) -> Result<String, ConfigError> {
+    let t = raw.trim();
+    if t.is_empty() || t.contains('\0') {
+        return Err(ConfigError::new(
+            path,
+            "must be a non-empty path without NUL bytes",
+        ));
+    }
+    Ok(t.to_string())
+}
+
+fn parse_workspace_mode(path: &str, raw: &str) -> Result<&'static str, ConfigError> {
+    match raw {
+        "none" => Ok("none"),
+        "inherit" => Ok("inherit"),
+        "isolated" => Err(ConfigError::new(
+            path,
+            "standing peer-runtime deployments do not support workspace = 'isolated'; set cwd, workspace.source_cwd, or [agents.<id>].isolation",
+        )),
+        other => Err(ConfigError::new(
+            path,
+            format!("unknown workspace mode '{other}' (expected 'none' or 'inherit')"),
+        )),
+    }
+}
+
+fn parse_one_standing_deploy(
+    name: &str,
+    runtime: &str,
+    val: &Value,
+) -> Result<StandingDeployConfig, ConfigError> {
+    let label = format!("deploy.{name}");
+    validate_type_id_slug(name, false).map_err(|e| ConfigError::new(&label, e))?;
+    let raw: RawPeerDeploy =
+        serde_json::from_value(val.clone()).map_err(|e| ConfigError::new(&label, e.to_string()))?;
+    let agent_id = validate_identifier_slug("agent_id", &raw.agent_type)
+        .map_err(|e| ConfigError::new(format!("{label}.type"), e))?;
+    let lifecycle = raw.lifecycle.as_deref().unwrap_or("scoped");
+    if lifecycle != "standing" {
+        return Err(ConfigError::new(
+            format!("{label}.lifecycle"),
+            format!(
+                "peer-runtime agent '{agent_id}' (runtime = '{runtime}') requires lifecycle = 'standing' (got '{lifecycle}')"
+            ),
+        ));
+    }
+    let binding = raw.binding.as_deref().unwrap_or("role");
+    if binding != "role" {
+        return Err(ConfigError::new(
+            format!("{label}.binding"),
+            format!("standing peer-runtime deployments only support binding = 'role' (got '{binding}')"),
+        ));
+    }
+    let scope = raw.scope.as_deref().unwrap_or("task");
+    if scope != "task" {
+        return Err(ConfigError::new(
+            format!("{label}.scope"),
+            format!("standing peer-runtime deployments cannot set scope = '{scope}'"),
+        ));
+    }
+    if raw.on_status.is_some() {
+        return Err(ConfigError::new(
+            format!("{label}.on_status"),
+            "not supported on standing peer-runtime deployments",
+        ));
+    }
+    if let Some(ref target) = raw.target {
+        let t = target.trim();
+        if t.is_empty() {
+            return Err(ConfigError::new(
+                format!("{label}.target"),
+                "must be non-empty when set",
+            ));
+        }
+        let scheme = t.split_once("://").map_or(t, |(s, _)| s).to_ascii_lowercase();
+        if scheme == "inproc" {
+            return Err(ConfigError::new(
+                format!("{label}.target"),
+                format!("peer-runtime agent '{agent_id}' (runtime = '{runtime}') cannot use target = 'inproc://'"),
+            ));
+        }
+        if scheme != "proc" {
+            return Err(ConfigError::new(
+                format!("{label}.target"),
+                format!("only omitted target or target = 'proc://' is supported (got '{scheme}://')"),
+            ));
+        }
+    }
+    if raw.max_forks > 0 {
+        return Err(ConfigError::new(
+            format!("{label}.max_forks"),
+            format!("peer-runtime deployments do not support max_forks > 0 (got {})", raw.max_forks),
+        ));
+    }
+    if raw.supports_fork {
+        return Err(ConfigError::new(
+            format!("{label}.supports_fork"),
+            "peer-runtime deployments do not support supports_fork = true",
+        ));
+    }
+    if let Some(mc) = raw.max_concurrent {
+        if mc != 1 {
+            return Err(ConfigError::new(
+                format!("{label}.max_concurrent"),
+                format!("standing peer-runtime deployments require max_concurrent = 1 (got {mc})"),
+            ));
+        }
+    }
+    if raw.max_consecutive_failures == Some(0) {
+        return Err(ConfigError::new(
+            format!("{label}.max_consecutive_failures"),
+            "must be >= 1",
+        ));
+    }
+    if !raw.config.is_empty() {
+        return Err(ConfigError::new(
+            format!("{label}.config"),
+            "inline imp config overrides are only supported for runtime = 'imp'",
+        ));
+    }
+    if !raw.stores.is_empty() {
+        return Err(ConfigError::new(
+            format!("{label}.stores"),
+            "not supported on standing peer-runtime deployments",
+        ));
+    }
+    if !raw.model_by_tag.is_empty() {
+        return Err(ConfigError::new(
+            format!("{label}.model_by_tag"),
+            "not supported on standing peer-runtime deployments",
+        ));
+    }
+    if raw.id_prefix.is_some() {
+        return Err(ConfigError::new(
+            format!("{label}.id_prefix"),
+            "not supported on standing peer-runtime deployments",
+        ));
+    }
+    if raw.sandbox.is_some() || raw.read_only {
+        return Err(ConfigError::new(
+            &label,
+            format!("configure isolation and tool_policy on [agents.{agent_id}] instead of sandbox/read_only"),
+        ));
+    }
+    let wm = raw
+        .workspace_mode
+        .as_deref()
+        .map(|m| parse_workspace_mode(&format!("{label}.workspace_mode"), m))
+        .transpose()?;
+    let ws_cwd = match raw.workspace {
+        Some(RawDeployWorkspace::Mode(ref m)) => {
+            let parsed = parse_workspace_mode(&format!("{label}.workspace"), m)?;
+            if let Some(prev) = wm {
+                if prev != parsed {
+                    return Err(ConfigError::new(
+                        &label,
+                        format!("conflicting workspace_mode ('{prev}') and workspace ('{parsed}')"),
+                    ));
+                }
+            }
+            None
+        }
+        Some(RawDeployWorkspace::Spec(spec)) => {
+            if spec.backend.is_some()
+                || spec.name.is_some()
+                || spec.base_rev.is_some()
+                || spec.branch.is_some()
+                || spec.fork
+            {
+                return Err(ConfigError::new(
+                    format!("{label}.workspace"),
+                    "standing peer-runtime deployments only support 'source_cwd'",
+                ));
+            }
+            spec.source_cwd
+                .as_deref()
+                .map(|p| validate_non_empty_cwd(&format!("{label}.workspace.source_cwd"), p))
+                .transpose()?
+        }
+        None => None,
+    };
+    let explicit_cwd = raw
+        .cwd
+        .as_deref()
+        .map(|p| validate_non_empty_cwd(&format!("{label}.cwd"), p))
+        .transpose()?;
+    let cwd = match (explicit_cwd, ws_cwd) {
+        (Some(a), Some(b)) if a != b => {
+            return Err(ConfigError::new(
+                &label,
+                format!("conflicting cwd ('{a}') and workspace.source_cwd ('{b}')"),
+            ));
+        }
+        (Some(a), _) | (None, Some(a)) => Some(a),
+        (None, None) => None,
+    };
+    let restart = raw.restart.unwrap_or_default();
+    if restart.max_backoff_ms < restart.min_backoff_ms {
+        return Err(ConfigError::new(
+            format!("{label}.restart.max_backoff_ms"),
+            format!(
+                "({}) must be >= min_backoff_ms ({})",
+                restart.max_backoff_ms, restart.min_backoff_ms
+            ),
+        ));
+    }
+    let principal = normalize_agent_principal(raw.principal.as_deref().unwrap_or(name))
+        .map_err(|e| ConfigError::new(format!("{label}.principal"), e))?;
+    let mut handles = Vec::new();
+    let mut seen_h = BTreeSet::new();
+    for (i, h) in raw.handles.iter().enumerate() {
+        let norm = normalize_standing_handle(h, &principal)
+            .map_err(|e| ConfigError::new(format!("{label}.handles[{i}]"), e))?;
+        if seen_h.insert(norm.clone()) {
+            handles.push(norm);
+        }
+    }
+    let mut leads = Vec::new();
+    let mut seen_l = BTreeSet::new();
+    for (i, ch) in raw.leads.into_iter().flatten().enumerate() {
+        let scope = normalize_channel_scope(&ch)
+            .map_err(|e| ConfigError::new(format!("{label}.leads[{i}]"), e))?;
+        if seen_l.insert(scope.clone()) {
+            leads.push(scope);
+        }
+    }
+    Ok(StandingDeployConfig {
+        name: name.to_string(),
+        agent_id,
+        principal,
+        handles,
+        leads,
+        cwd,
+        restart,
+        stop_grace_secs: raw.stop_grace_secs,
+        max_consecutive_failures: raw.max_consecutive_failures,
+    })
+}
+
+fn parse_standing_deployments(
+    dv: &Value,
+    peer_agents: &BTreeMap<String, AgentProfileConfig>,
+) -> Result<BTreeMap<String, StandingDeployConfig>, ConfigError> {
+    let dmap = dv
+        .as_object()
+        .ok_or_else(|| ConfigError::new("deploy", "expected object"))?;
+    let mut out = BTreeMap::new();
+    let mut peer_principals: BTreeMap<String, String> = BTreeMap::new();
+    let mut native_standing: BTreeMap<String, String> = BTreeMap::new();
+    for (name, val) in dmap {
+        let map = val
+            .as_object()
+            .ok_or_else(|| ConfigError::new(format!("deploy.{name}"), "expected object"))?;
+        let ty = map.get("type").and_then(Value::as_str).map(str::trim);
+        if let Some(prof) = ty.and_then(|t| peer_agents.get(t)) {
+            let spec = parse_one_standing_deploy(name, &prof.runtime, val)?;
+            if let Some(prev) = peer_principals.insert(spec.principal.clone(), name.clone()) {
+                return Err(ConfigError::new(
+                    format!("deploy.{name}.principal"),
+                    format!(
+                        "duplicate standing principal 'agent:{}' (already claimed by [deploy.{prev}])",
+                        spec.principal
+                    ),
+                ));
+            }
+            out.insert(name.clone(), spec);
+        } else if map.get("lifecycle").and_then(Value::as_str) == Some("standing") {
+            let raw_p = map
+                .get("principal")
+                .and_then(Value::as_str)
+                .unwrap_or(name)
+                .trim();
+            let bare = raw_p
+                .strip_prefix("agent:")
+                .unwrap_or(raw_p)
+                .to_ascii_lowercase();
+            native_standing.entry(bare).or_insert_with(|| name.clone());
+        }
+    }
+    for (principal, peer_name) in &peer_principals {
+        if let Some(native_name) = native_standing.get(principal) {
+            return Err(ConfigError::new(
+                format!("deploy.{peer_name}.principal"),
+                format!(
+                    "duplicate standing principal 'agent:{principal}' (already claimed by [deploy.{native_name}])"
+                ),
+            ));
+        }
+    }
+    Ok(out)
 }

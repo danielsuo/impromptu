@@ -25,6 +25,7 @@ IMP_DEFAULT_GIT_URL="https://github.com/${IMP_REPO}.git"
 IMP_DEFAULT_BRANCH="main"
 IMP_GITHUB_API_BASE="https://api.github.com/repos/${IMP_REPO}"
 IMP_DEFAULT_PORT=7700
+IMP_DEFAULT_HTTPS_PORT=443
 IMP_MIN_GLIBC_MAJOR=2
 IMP_MIN_GLIBC_MINOR=39
 
@@ -82,8 +83,11 @@ Core install options:
 Optional local-hosting add-ons (never enabled unless passed):
   --with-service        Install & start a user service (systemd --user on Linux, launchd on macOS)
                         serving imp ui + SQLite imp store on 127.0.0.1:<port>
-  --with-tailscale      Configure private HTTPS access via 'tailscale serve --bg --https=443 http://127.0.0.1:<port>'
+  --with-tailscale      Configure private HTTPS access via 'tailscale serve --bg --https=<https-port> http://127.0.0.1:<port>'
                         (requires an installed, logged-in tailscale CLI; never downloads third-party binaries)
+  --https-port <PORT>   Tailscale Serve HTTPS port forwarded to 'imp setup tailscale' (1-65535; default: ${IMP_DEFAULT_HTTPS_PORT})
+  --pair                After install (and service startup if --with-service), run 'imp pair' on an interactive TTY
+                        to render a mobile/PWA pairing QR and 8-char code (skipped on --yes or non-TTY)
 
 Environment variables:
   IMP_VERSION           Same as --version (default: latest)
@@ -95,6 +99,8 @@ Environment variables:
   IMP_GIT_URL           Git clone URL when building remote source (default: ${IMP_DEFAULT_GIT_URL})
   IMP_SOURCE_ARCHIVE_URL  Optional .tar.gz source archive URL (https:// or file://) for --head/--from-source
   IMP_PORT              Same as --port (default: ${IMP_DEFAULT_PORT})
+  IMP_HTTPS_PORT        Same as --https-port (default: ${IMP_DEFAULT_HTTPS_PORT})
+  IMP_PAIR              Set to 1 or true to enable --pair after install on an interactive TTY
   IMP_RELEASE_BASE_URL  Override release base URL (default: ${IMP_DEFAULT_BASE_URL})
                         Supports https://, http://, and file:// using the layout:
                         <base>/download/<tag>/<asset> and <base>/latest/download/<asset>
@@ -1331,6 +1337,11 @@ supports_imp_setup() {
   "${sis_bin}" setup --help 2>/dev/null | grep -q 'tailscale'
 }
 
+supports_imp_pair() {
+  sip_bin="$1"
+  "${sip_bin}" pair --help >/dev/null 2>&1
+}
+
 toml_escape_basic() {
   printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
 }
@@ -1429,6 +1440,9 @@ print_dry_run_plan() {
   pdr_with_service="$7"
   pdr_with_tailscale="$8"
   pdr_no_modify_path="$9"
+  shift 9
+  pdr_https_port="${1:-${IMP_DEFAULT_HTTPS_PORT}}"
+  pdr_pair="${2:-0}"
 
   resolve_user_paths
   log "[dry-run] Target platform: ${IMP_TARGET}"
@@ -1479,7 +1493,14 @@ print_dry_run_plan() {
     fi
   fi
   if [ "${pdr_with_tailscale}" = "1" ]; then
-    log "[dry-run] Optional add-on (tailscale): configure 'tailscale serve --bg --https=443 http://127.0.0.1:${pdr_port}' -> https://<host>.<tailnet>.ts.net"
+    pdr_ts_url="https://<host>.<tailnet>.ts.net"
+    if [ "${pdr_https_port}" != "${IMP_DEFAULT_HTTPS_PORT}" ]; then
+      pdr_ts_url="${pdr_ts_url}:${pdr_https_port}"
+    fi
+    log "[dry-run] Optional add-on (tailscale): configure 'tailscale serve --bg --https=${pdr_https_port} http://127.0.0.1:${pdr_port}' -> ${pdr_ts_url}"
+  fi
+  if [ "${pdr_pair}" = "1" ]; then
+    log "[dry-run] Optional add-on (pair): run '${pdr_install_dir}/imp pair' after setup on an interactive TTY (skipped on --yes or non-TTY)"
   fi
   log "[dry-run] No files or host services were modified."
 }
@@ -1607,7 +1628,9 @@ main() {
   m_install_dir="${IMP_INSTALL_DIR:-}"
   m_base_url="${IMP_RELEASE_BASE_URL:-}"
   m_port="${IMP_PORT:-${IMP_DEFAULT_PORT}}"
+  m_https_port="${IMP_HTTPS_PORT:-${IMP_DEFAULT_HTTPS_PORT}}"
   m_port_set=0
+  m_https_port_set=0
   m_version_set=0
   m_prefix_set=0
   m_install_dir_set=0
@@ -1615,12 +1638,14 @@ main() {
   m_from_source=0
   m_with_service=0
   m_with_tailscale=0
+  m_pair=0
   m_dry_run=0
   m_skip_deps=0
   m_no_modify_path=0
 
   [ -n "${IMP_VERSION:-}" ] && m_version_set=1
   [ -n "${IMP_PORT:-}" ] && m_port_set=1
+  [ -n "${IMP_HTTPS_PORT:-}" ] && m_https_port_set=1
   [ -n "${m_prefix}" ] && m_prefix_set=1
   [ -n "${m_install_dir}" ] && m_install_dir_set=1
   if is_truthy "${IMP_HEAD:-}"; then
@@ -1635,6 +1660,9 @@ main() {
   fi
   if is_truthy "${IMP_WITH_TAILSCALE:-}"; then
     m_with_tailscale=1
+  fi
+  if is_truthy "${IMP_PAIR:-}"; then
+    m_pair=1
   fi
   if is_truthy "${IMP_DRY_RUN:-}"; then
     m_dry_run=1
@@ -1705,6 +1733,21 @@ main() {
         m_with_tailscale=1
         shift
         ;;
+      --https-port)
+        [ $# -ge 2 ] || die "--https-port requires a value"
+        m_https_port="$2"
+        m_https_port_set=1
+        shift 2
+        ;;
+      --https-port=*)
+        m_https_port="${1#*=}"
+        m_https_port_set=1
+        shift
+        ;;
+      --pair)
+        m_pair=1
+        shift
+        ;;
       --port)
         [ $# -ge 2 ] || die "--port requires a value"
         m_port="$2"
@@ -1751,6 +1794,7 @@ main() {
 
   m_version="$(normalize_version "${m_version}")"
   m_port="$(validate_port "${m_port}")"
+  m_https_port="$(validate_port "${m_https_port}")"
 
   if [ "${m_prefix_set}" = "1" ]; then
     m_prefix="$(strip_trailing_slashes "${m_prefix}")"
@@ -1810,7 +1854,8 @@ main() {
     print_dry_run_plan \
       "${m_install_dir}" "${m_from_source}" "${m_local_src}" \
       "${m_version}" "${m_base_url}" "${m_port}" \
-      "${m_with_service}" "${m_with_tailscale}" "${m_no_modify_path}"
+      "${m_with_service}" "${m_with_tailscale}" "${m_no_modify_path}" \
+      "${m_https_port}" "${m_pair}"
     return 0
   fi
 
@@ -1854,8 +1899,12 @@ main() {
     if ! supports_imp_setup "${m_imp_bin}"; then
       die "installed imp (${IMP_INSTALLED_VERSION}) does not include 'imp setup tailscale'; install a newer release or re-run with --head or --from-source."
     fi
-    if [ "${m_port_set}" = "1" ]; then
+    if [ "${m_port_set}" = "1" ] && { [ "${m_https_port_set}" = "1" ] || [ "${m_https_port}" != "${IMP_DEFAULT_HTTPS_PORT}" ]; }; then
+      "${m_imp_bin}" setup tailscale --port "${m_port}" --https-port "${m_https_port}"
+    elif [ "${m_port_set}" = "1" ]; then
       "${m_imp_bin}" setup tailscale --port "${m_port}"
+    elif [ "${m_https_port_set}" = "1" ] || [ "${m_https_port}" != "${IMP_DEFAULT_HTTPS_PORT}" ]; then
+      "${m_imp_bin}" setup tailscale --https-port "${m_https_port}"
     else
       "${m_imp_bin}" setup tailscale
     fi
@@ -1872,6 +1921,16 @@ main() {
     fi
   fi
 
+  if [ "${m_pair}" = "1" ]; then
+    if [ "${IMP_ASSUME_YES}" = "1" ] || [ ! -t 1 ]; then
+      log "Skipping interactive 'imp pair' (--yes or non-TTY). Pair a phone or browser anytime with: imp pair"
+    elif supports_imp_pair "${m_imp_bin}"; then
+      "${m_imp_bin}" pair
+    else
+      warn "installed imp (${IMP_INSTALLED_VERSION}) does not include 'imp pair'; run 'imp pair' after upgrading."
+    fi
+  fi
+
   if [ "${m_with_service}" = "0" ]; then
     m_banner_port="${m_port}"
     if [ "${m_port_set}" = "0" ]; then
@@ -1879,18 +1938,27 @@ main() {
       m_cfg_port="$(read_configured_ui_port "${IMP_CFG_PATH}")"
       [ -n "${m_cfg_port}" ] && m_banner_port="${m_cfg_port}"
     fi
+    m_ts_extra=""
+    if [ "${m_https_port}" != "${IMP_DEFAULT_HTTPS_PORT}" ]; then
+      m_ts_extra=" --https-port ${m_https_port}"
+    fi
     printf '\nStart the Impromptu server (embedded web UI + Store on http://127.0.0.1:%s):\n' "${m_banner_port}"
     if [ "${m_port_set}" = "1" ] && [ "${m_port}" != "${IMP_DEFAULT_PORT}" ]; then
       printf '  imp ui --port %s\n' "${m_port}"
       printf '\nOptional local-hosting add-ons (run anytime):\n'
       printf '  imp setup service --port %s\n' "${m_port}"
-      printf '  imp setup tailscale --port %s\n' "${m_port}"
+      printf '  imp setup tailscale --port %s%s\n' "${m_port}" "${m_ts_extra}"
+      printf '  imp pair\n'
     else
       printf '  imp ui\n'
       printf '\nOptional local-hosting add-ons (run anytime):\n'
       printf '  imp setup service\n'
-      printf '  imp setup tailscale\n'
+      printf '  imp setup tailscale%s\n' "${m_ts_extra}"
+      printf '  imp pair\n'
     fi
+  elif [ "${m_pair}" = "0" ]; then
+    printf '\nPair a phone or desktop browser anytime with:\n'
+    printf '  imp pair\n'
   fi
 }
 

@@ -1,4 +1,4 @@
-// Dev-only Lookbook + 0.25x Slow-Mo / Interrupt Motion Lab harness (ui/SPEC.md §§2.5, 8.2, 9).
+// Dev-only Lookbook + 0.25x Slow-Mo / Interrupt Motion Lab harness (ui/SPEC.md).
 // Strictly excluded from production ui/dist/asset_manifest.json (doctor.sh #10h).
 
 import type { ImpSelect, SelectEntry, SelectOption } from '../components/select';

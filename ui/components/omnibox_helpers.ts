@@ -632,17 +632,43 @@ export const OMNIBOX_FILTER_PILLS: readonly { readonly trig: OmniboxTrigger; rea
 ];
 
 const DRAFTS_KEY = 'imp.omnibox.drafts.v2', FRECENCY_KEY = 'imp.omnibox.frecency.v2';
-const MAX_STORED = 64, BAD_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const MAX_STORED = 64, DRAFT_DEBOUNCE_MS = 250, BAD_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const memStore = new Map<string, Record<string, JsonValue>>();
+const draftTimers = new Map<string, ReturnType<typeof setTimeout>>();
 let persistHost = { state: null as Pick<UiState, 'local'> | null, now: Date.now as () => number, persist: true };
+let pagehideFlushBound = false;
 
 export function setOmniboxPersistenceHost(next: { readonly state?: Pick<UiState, 'local'> | null; readonly now?: () => number; readonly persist?: boolean }): void {
+  if (('state' in next && (next.state ?? null) !== persistHost.state) || (next.persist === false && persistHost.persist)) flushTargetDrafts();
   if ('state' in next) persistHost.state = next.state ?? null;
   if (next.now) persistHost.now = next.now;
   if (typeof next.persist === 'boolean') persistHost.persist = next.persist;
 }
+function cancelDraftTimer(key: string): void {
+  const t = draftTimers.get(key);
+  if (t !== undefined) { clearTimeout(t); draftTimers.delete(key); }
+}
+function prunePersistedMap(next: Record<string, JsonValue>): Record<string, JsonValue> {
+  const ks = Object.keys(next).filter((k) => !BAD_KEYS.has(k)), out: Record<string, JsonValue> = {};
+  for (const k of ks.slice(Math.max(0, ks.length - MAX_STORED))) out[k] = next[k]!;
+  return out;
+}
+function commitPersistedMap(key: string, out: Record<string, JsonValue>): void {
+  if (!persistHost.persist) return;
+  if (persistHost.state) persistHost.state.local<Record<string, JsonValue>>('persisted', key, {}).value = out;
+  try {
+    const st = getWebStorage('local');
+    if (!Object.keys(out).length) st?.removeItem(key);
+    else st?.setItem(key, JSON.stringify(out));
+  } catch { /* noop */ }
+}
+function bindPagehideFlush(): void {
+  if (pagehideFlushBound || typeof globalThis.addEventListener !== 'function') return;
+  pagehideFlushBound = true;
+  globalThis.addEventListener('pagehide', () => flushTargetDrafts());
+}
 function readPersistedMap(key: string): Record<string, JsonValue> {
-  if (!persistHost.persist) return { ...(memStore.get(key) ?? {}) };
+  if (!persistHost.persist || draftTimers.has(key)) return { ...(memStore.get(key) ?? {}) };
   const sv = persistHost.state?.local<Record<string, JsonValue>>('persisted', key, {}).peek();
   if (sv && typeof sv === 'object' && !Array.isArray(sv)) return { ...sv };
   try {
@@ -652,27 +678,57 @@ function readPersistedMap(key: string): Record<string, JsonValue> {
   return { ...(memStore.get(key) ?? {}) };
 }
 function writePersistedMap(key: string, next: Record<string, JsonValue>): void {
-  const ks = Object.keys(next).filter((k) => !BAD_KEYS.has(k)), out: Record<string, JsonValue> = {};
-  for (const k of ks.slice(Math.max(0, ks.length - MAX_STORED))) out[k] = next[k]!;
+  cancelDraftTimer(key);
+  const out = prunePersistedMap(next);
   memStore.set(key, out);
-  if (!persistHost.persist) return;
-  if (persistHost.state) persistHost.state.local<Record<string, JsonValue>>('persisted', key, {}).value = out;
-  try {
-    const st = getWebStorage('local');
-    if (!Object.keys(out).length) st?.removeItem(key);
-    else st?.setItem(key, JSON.stringify(out));
-  } catch { /* noop */ }
+  commitPersistedMap(key, out);
+}
+export function flushTargetDrafts(bucket?: string): void {
+  if (bucket !== undefined) {
+    if (!draftTimers.has(bucket)) return;
+    cancelDraftTimer(bucket);
+    commitPersistedMap(bucket, memStore.get(bucket) ?? {});
+    return;
+  }
+  for (const key of Array.from(draftTimers.keys())) {
+    cancelDraftTimer(key);
+    commitPersistedMap(key, memStore.get(key) ?? {});
+  }
 }
 export const loadTargetDraft = (bucket: string, scopeId: string): string => {
   const v = readPersistedMap(bucket)[scopeId];
   return typeof v === 'string' ? v : '';
 };
-export function saveTargetDraft(bucket: string, scopeId: string, text: string): void {
+export function saveTargetDraft(
+  bucket: string,
+  scopeId: string,
+  text: string,
+  opts?: { readonly immediate?: boolean },
+): void {
   if (BAD_KEYS.has(scopeId)) return;
   const map = readPersistedMap(bucket);
+  const hadKey = Object.hasOwn(map, scopeId);
+  const prev = map[scopeId];
+  const immediate = Boolean(opts?.immediate) || !text;
+  if (!text && !hadKey && !draftTimers.has(bucket)) return;
+  if (text && prev === text && !immediate) return;
   delete map[scopeId];
   if (text) map[scopeId] = text;
-  writePersistedMap(bucket, map);
+  if (immediate || !persistHost.persist) {
+    writePersistedMap(bucket, map);
+    return;
+  }
+  const out = prunePersistedMap(map);
+  memStore.set(bucket, out);
+  cancelDraftTimer(bucket);
+  bindPagehideFlush();
+  draftTimers.set(
+    bucket,
+    setTimeout(() => {
+      draftTimers.delete(bucket);
+      commitPersistedMap(bucket, memStore.get(bucket) ?? {});
+    }, DRAFT_DEBOUNCE_MS),
+  );
 }
 export function recordOmniboxFrecency(itemId: string, atMs = persistHost.now()): void {
   if (!itemId || BAD_KEYS.has(itemId)) return;
@@ -698,6 +754,7 @@ export function getOmniboxFrecency(itemId: string, nowMs = persistHost.now()): n
   return scoreFrecencyEntry(readPersistedMap(FRECENCY_KEY)[itemId], nowMs);
 }
 export const clearOmniboxPersistence = (): void => {
+  for (const k of Array.from(draftTimers.keys())) cancelDraftTimer(k);
   for (const k of [DRAFTS_KEY, FRECENCY_KEY, 'imp.composer.drafts.v2']) writePersistedMap(k, {});
 };
 
@@ -803,11 +860,22 @@ export interface MediaQueryViewLike {
 /** Media query matching compact (<= 768px) or coarse-pointer viewports where auto-focus would pop a soft keyboard. */
 export const SUPPRESS_AUTO_FOCUS_MEDIA = `${ENTER_NEWLINE_MEDIA}, (max-width: 768px)`;
 
+/** Media query matching mobile phone (<= 768px) coarse-pointer viewports where send dismisses the soft keyboard. */
+export const DISMISS_KEYBOARD_ON_SEND_MEDIA =
+  '(max-width: 768px) and (pointer: coarse), (max-width: 768px) and (any-pointer: coarse)';
+
 /** Returns true on compact (<= 768px) or coarse-pointer viewports where navigation must not auto-focus composers. */
 export function shouldSuppressAutoFocus(view?: MediaQueryViewLike | null): boolean {
   if (!view) return false;
   if (typeof view.matchMedia === 'function' && view.matchMedia(SUPPRESS_AUTO_FOCUS_MEDIA).matches) return true;
   return typeof view.innerWidth === 'number' && view.innerWidth > 0 && view.innerWidth <= 768;
+}
+
+/** Returns true on mobile phone (<= 768px coarse-pointer) viewports where a successful send should dismiss the soft keyboard. */
+export function shouldDismissKeyboardOnSend(view?: MediaQueryViewLike | null): boolean {
+  if (!view || typeof view.matchMedia !== 'function') return false;
+  if (typeof view.innerWidth === 'number' && view.innerWidth > 768) return false;
+  return Boolean(view.matchMedia(DISMISS_KEYBOARD_ON_SEND_MEDIA).matches);
 }
 
 export const isImeComposing = (ev: ImeKeyEventLike, active = false): boolean =>
@@ -1173,6 +1241,31 @@ export function retainComposerFocus(
     const end = inp.value.length;
     inp.setSelectionRange(end, end);
   }
+}
+
+/** Blurs an active composer input or its send button so mobile soft keyboards dismiss cleanly without leaving focus rings. */
+export function dismissComposerFocus(
+  inp: HTMLElement | null,
+  sendBtn?: HTMLElement | null,
+): void {
+  const doc = inp?.ownerDocument ?? sendBtn?.ownerDocument;
+  const ae = doc?.activeElement as HTMLElement | null | undefined;
+  if (!ae || typeof ae.blur !== 'function') return;
+  if ((inp && (ae === inp || inp.contains(ae))) || (sendBtn && (ae === sendBtn || sendBtn.contains(ae)))) {
+    ae.blur();
+    if (inp && doc?.activeElement === inp && typeof inp.blur === 'function') inp.blur();
+  }
+}
+
+/** Settles composer focus after a successful send: blurs on mobile coarse viewports to dismiss the soft keyboard, retains focus/caret on desktop. */
+export function settleComposerFocusAfterSend(
+  inp: (HTMLElement & { readonly value: string; readonly disabled?: boolean; setSelectionRange(start: number, end: number): void }) | null,
+  sendBtn?: HTMLElement | null,
+  wasFocused = false,
+): void {
+  const view = (inp?.ownerDocument ?? sendBtn?.ownerDocument)?.defaultView;
+  if (shouldDismissKeyboardOnSend(view)) dismissComposerFocus(inp, sendBtn);
+  else if (wasFocused) retainComposerFocus(inp, sendBtn);
 }
 
 /** Editable text control accepted by a {@link DictationTarget} (`<input>`, `<textarea>`, or omnibox input). */

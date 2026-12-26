@@ -1,5 +1,5 @@
 // Zone A Light-DOM companion shell UI built exclusively with @imp/{theme,core,components}
-// and semantic --imp-* tokens (specs/mobile-native.md §2.4, §3.4–§3.5, §4.2, §6).
+// and semantic --imp-* tokens (specs/mobile-native.md).
 
 import '@imp/components/avatar';
 import type { AvatarSize, ImpAvatar } from '@imp/components/avatar';

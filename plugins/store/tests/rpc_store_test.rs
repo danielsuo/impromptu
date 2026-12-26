@@ -6769,3 +6769,300 @@ done
         std::panic::resume_unwind(p);
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn driverless_inproc_plugin_builtin_falls_back_to_oop_binary_without_leaking_secrets() {
+    use impromptu_store::{RpcStoreOpener, StoreOpener, StoreTarget};
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let stub_dir = tmp.path().join("bin");
+    fs::create_dir_all(&stub_dir).unwrap();
+    let stub_log = tmp.path().join("fallback_oop.log");
+    let stub_bin = stub_dir.join("impromptu-stubfallback-store");
+    let script = format!(
+        "#!/bin/sh\necho \"ARGV=$*\" > \"{}\"\necho \"CFG=$IMP_CONFIG_PATH\" >> \"{}\"\nexit 42\n",
+        stub_log.display(),
+        stub_log.display()
+    );
+    fs::write(&stub_bin, script).unwrap();
+    fs::set_permissions(&stub_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Register a driverless in-process builtin that fails during startup (matching
+    // `default_store()` failing when compiled without its live client driver feature).
+    impromptu_core::plugin::register_builtin_plugin(impromptu_core::plugin::BuiltinEntry::new(
+        "stubfallback_store",
+        "impromptu-stubfallback-store",
+        None,
+        |_launch, _r, _w| async move {
+            Err("cannot connect: compiled without the 'stubfallback-client' driver feature".into())
+        },
+    ));
+
+    let cfg_path = tmp.path().join("config.toml");
+    fs::write(&cfg_path, "[store]\nbackend = \"stubfallback\"\n").unwrap();
+    let env_key = "CARGO_BIN_EXE_impromptu-stubfallback-store";
+    let prev_bin = std::env::var_os(env_key);
+    std::env::set_var(env_key, &stub_bin);
+    let dsn = "stubfallback://alice:fb_s3cr3t@db.example.com:5432/app";
+
+    let res = std::panic::catch_unwind(|| {
+        let opener = RpcStoreOpener::from_config_path(Some(&cfg_path)).unwrap();
+        let err = opener.open(&StoreTarget::Uri(dsn.into())).unwrap_err();
+        assert!(!err.contains("fb_s3cr3t"), "secret leaked in error: {err}");
+        let rec = fs::read_to_string(&stub_log).expect("OOP fallback stub must be invoked");
+        assert!(!rec.contains("fb_s3cr3t"), "secret leaked in argv: {rec}");
+        assert!(rec.contains(&format!("CFG={}", cfg_path.display())), "{rec}");
+    });
+
+    match prev_bin {
+        Some(v) => std::env::set_var(env_key, v),
+        None => std::env::remove_var(env_key),
+    }
+    if let Err(p) = res {
+        std::panic::resume_unwind(p);
+    }
+}
+
+#[tokio::test]
+async fn load_oop_store_plugins_skips_ungranted_missing_ambient_root_but_fails_closed_when_enabled()
+{
+    use impromptu_store::rpc_server::{
+        connect_in_process_authenticated_for_test, SharedStoreOpener, StoreServerAuth,
+    };
+    use impromptu_store::{StoreOpenParams, StoreServerOpener};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let plugin_dir = tmp.path().join("ghost_policy");
+    fs::create_dir_all(&plugin_dir).unwrap();
+    fs::write(
+        plugin_dir.join("plugin.toml"),
+        "name = \"ghost_policy\"\nversion = \"0.1.0\"\nrpc_version = 1\nscope = \"store\"\n\
+         cmd = [\"impromptu-nonexistent-ghost-policy-bin\"]\n\
+         isolated_edge_kinds = [\"ghost_link\"]\n\
+         [capabilities]\nallow = [\"events.blocking\"]\n",
+    )
+    .unwrap();
+
+    // 1. Standalone OOP store backend receiving an ambient host `IMP_STORE_PLUGIN_ROOTS`
+    //    manifest with no in-process built-in, no binary on disk, and no explicit config
+    //    grant opens cleanly while still pre-isolating declared `isolated_edge_kinds`.
+    let plain_cfg = tmp.path().join("plain.toml");
+    fs::write(&plain_cfg, "[store]\nbackend = \"memory\"\n").unwrap();
+    let opener: Arc<dyn StoreServerOpener> =
+        Arc::new(SharedStoreOpener::new(MemoryStoreServerOpener));
+    let auth = StoreServerAuth::unarmed()
+        .with_config_path(Some(plain_cfg))
+        .with_plugin_roots(vec![plugin_dir.clone()]);
+    let store = Store::from_backend_unhooked(Arc::new(
+        connect_in_process_authenticated_for_test(
+            opener,
+            auth,
+            None,
+            StoreOpenParams {
+                target: ":memory:".into(),
+                ..Default::default()
+            },
+        )
+        .expect("ungranted missing ambient store plugin root must not crash standalone store"),
+    ));
+    assert_eq!(store.isolated_edge_kinds(), vec!["ghost_link".to_string()]);
+
+    // 2. Disabled ambient root skips both spawning and `isolated_edge_kinds`.
+    let disabled_cfg = tmp.path().join("disabled.toml");
+    fs::write(&disabled_cfg, "[plugins.ghost_policy]\nenabled = false\n").unwrap();
+    let disabled_opener: Arc<dyn StoreServerOpener> =
+        Arc::new(SharedStoreOpener::new(MemoryStoreServerOpener));
+    let disabled_auth = StoreServerAuth::unarmed()
+        .with_config_path(Some(disabled_cfg))
+        .with_plugin_roots(vec![plugin_dir.clone()]);
+    let disabled_store = Store::from_backend_unhooked(Arc::new(
+        connect_in_process_authenticated_for_test(
+            disabled_opener,
+            disabled_auth,
+            None,
+            StoreOpenParams {
+                target: ":memory:".into(),
+                ..Default::default()
+            },
+        )
+        .expect("disabled ambient store plugin root must open cleanly"),
+    ));
+    assert!(disabled_store.isolated_edge_kinds().is_empty());
+
+    // 3. Explicitly enabling or granting the plugin keeps missing binaries fail-closed.
+    for (name, body) in [
+        ("enabled.toml", "[plugins.ghost_policy]\nenabled = true\n"),
+        (
+            "granted.toml",
+            "[plugins.ghost_policy]\ngrant_manifest = true\n",
+        ),
+    ] {
+        let cfg = tmp.path().join(name);
+        fs::write(&cfg, body).unwrap();
+        let strict_opener: Arc<dyn StoreServerOpener> =
+            Arc::new(SharedStoreOpener::new(MemoryStoreServerOpener));
+        let strict_auth = StoreServerAuth::unarmed()
+            .with_config_path(Some(cfg))
+            .with_plugin_roots(vec![plugin_dir.clone()]);
+        let err = connect_in_process_authenticated_for_test(
+            strict_opener,
+            strict_auth,
+            None,
+            StoreOpenParams {
+                target: ":memory:".into(),
+                ..Default::default()
+            },
+        )
+        .err()
+        .unwrap_or_else(|| panic!("{name} must fail closed on missing store plugin binary"));
+        assert!(err.contains("ghost_policy"), "{name}: unexpected err: {err}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn store_socket_backend_env_isolates_sqlite_and_armed_uri_anchor_matches_redacted() {
+    use impromptu_store::rpc_server::{
+        connect_in_process_authenticated_for_test, run_unix_store_server_with_opts, OpenedStore,
+        StoreServerAuth, UnixStoreServerOpts,
+    };
+    use impromptu_store::{
+        generate_store_secret, mint_store_auth_token, Caller, MemoryBackend, RpcStoreOpener,
+        StoreOpenParams, StoreOpener, StoreRead, StoreReadResult, StoreServerOpener, StoreTarget,
+        STORE_SOCKET_BACKEND_ENV, STORE_SOCKET_ENV,
+    };
+
+    struct AnyUriMemoryOpener(Arc<MemoryBackend>);
+    impl StoreServerOpener for AnyUriMemoryOpener {
+        fn open(
+            &self,
+            params: &StoreOpenParams,
+        ) -> Result<OpenedStore, impromptu_core::rpc::RpcError> {
+            Ok(OpenedStore {
+                backend: Arc::clone(&self.0) as Arc<dyn impromptu_store::StoreBackend>,
+                backend_name: "postgres".into(),
+                path: Some(impromptu_store::redact_store_uri(&params.target)),
+                shared_hooks: None,
+            })
+        }
+    }
+
+    // Child mode verifies process-env `IMP_STORE_SOCKET` + `IMP_STORE_SOCKET_BACKEND=postgres`
+    // without racing sibling tests on process-wide environment variables.
+    if std::env::var("IMP_TEST_SOCK_BACKEND_CHILD").as_deref() == Ok("1") {
+        let sqlite_path = PathBuf::from(std::env::var("IMP_TEST_SQLITE_PATH").unwrap());
+        let opener = RpcStoreOpener::default().with_store_bin(store_bin_path());
+        let pg_uri = "postgres://imp:<redacted>@127.0.0.1:55499/app?sslmode=verify-full";
+        let pg_store = opener
+            .open(&StoreTarget::Uri(pg_uri.into()))
+            .expect("postgres URI must dial IMP_STORE_SOCKET when backend=postgres");
+        let caller = Caller::new("human:owner");
+        pg_store
+            .commit_as(
+                &caller,
+                &[],
+                &[CommitOp::PutNode {
+                    id: Some("pg-only".into()),
+                    tags: vec!["note".into()],
+                    owner: "human:owner".into(),
+                    body: serde_json::json!({"ok": true}),
+                }],
+            )
+            .unwrap();
+        // Local SQLite open MUST NOT cross-dial the postgres-scoped IMP_STORE_SOCKET.
+        let sq_store = opener
+            .open(&StoreTarget::Sqlite(sqlite_path.clone()))
+            .expect("sqlite open must bypass postgres-scoped socket");
+        assert!(matches!(
+            sq_store.read(StoreRead::Node { id: "pg-only".into() }).unwrap(),
+            StoreReadResult::Node(None)
+        ));
+        assert!(sqlite_path.is_file(), "local sqlite file must be created");
+        return;
+    }
+
+    // 1. Armed store server anchors remote URIs after password redaction so scoped workers
+    //    carrying only the redacted URI succeed while foreign URIs fail closed.
+    let secret = generate_store_secret().unwrap();
+    let tok = mint_store_auth_token(&secret, None, "agent:worker-1").unwrap();
+    let auth = StoreServerAuth::with_secret(secret, None)
+        .with_primary_target("postgres://imp:s3cr3t@127.0.0.1:55499/app?sslmode=verify-full");
+    let opener: Arc<dyn StoreServerOpener> =
+        Arc::new(AnyUriMemoryOpener(Arc::new(MemoryBackend::new())));
+    let ok = connect_in_process_authenticated_for_test(
+        Arc::clone(&opener),
+        auth.clone(),
+        Some(tok.clone()),
+        StoreOpenParams {
+            target: "postgres://imp:<redacted>@127.0.0.1:55499/app?sslmode=verify-full".into(),
+            ..Default::default()
+        },
+    );
+    assert!(ok.is_ok(), "redacted primary URI must pass anchor: {:?}", ok.err());
+    let foreign = connect_in_process_authenticated_for_test(
+        Arc::clone(&opener),
+        auth,
+        Some(tok),
+        StoreOpenParams {
+            target: "postgres://imp:<redacted>@other.example.com:55499/app?sslmode=verify-full"
+                .into(),
+            ..Default::default()
+        },
+    );
+    assert!(foreign.is_err(), "foreign URI must be rejected by armed anchor");
+
+    // 2. Spawn a short-lived Unix store server and verify IMP_STORE_SOCKET_BACKEND=postgres
+    //    in an isolated child process.
+    let tmp = tempfile::Builder::new().prefix("imp-sb-").tempdir_in("/tmp").unwrap();
+    let sock = tmp.path().join("pg.sock");
+    let sqlite_path = tmp.path().join("local.db");
+    let sock_srv = sock.clone();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let srv_handle = rt.spawn(async move {
+        let _ = run_unix_store_server_with_opts(
+            "postgres_store",
+            Some("0.0.1"),
+            opener,
+            &sock_srv,
+            UnixStoreServerOpts {
+                idle_timeout: Some(Duration::from_secs(15)),
+                ..Default::default()
+            },
+        )
+        .await;
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !sock.exists() || std::os::unix::net::UnixStream::connect(&sock).is_err() {
+        assert!(std::time::Instant::now() < deadline, "timed out waiting for pg.sock");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "store_socket_backend_env_isolates_sqlite_and_armed_uri_anchor_matches_redacted",
+            "--nocapture",
+        ])
+        .env("IMP_TEST_SOCK_BACKEND_CHILD", "1")
+        .env("IMP_TEST_SQLITE_PATH", &sqlite_path)
+        .env(STORE_SOCKET_ENV, &sock)
+        .env(STORE_SOCKET_BACKEND_ENV, "postgres")
+        .env_remove("IMP_STORE_AUTH_TOKEN")
+        .env_remove("IMP_STORE_ADMIN_TOKEN")
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_file(&sock);
+    srv_handle.abort();
+    assert!(
+        out.status.success(),
+        "child failed ({}):\nstdout={}\nstderr={}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

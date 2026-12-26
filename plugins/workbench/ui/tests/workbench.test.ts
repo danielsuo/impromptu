@@ -1,4 +1,4 @@
-// W2 (task-6135) Node unit & structural verification for plugins/workbench/ui (`specs/workbench.md` §§1-3.4, §6.2 #1-#4, #6d/e).
+// W2 (task-6135) Node unit & structural verification for plugins/workbench/ui (`specs/workbench.md`).
 // Covers: URL/deep-link parser & serializer, deterministic Omni/Thread target & per-target draft store + LRU + persistence,
 // code-fence & inline-code @mention exclusion, offline FIFO message outbox with clientOpId deduplication, strict
 // default keymap (Linux/Win Ctrl + macOS Cmd) + live [ui.shortcuts].bindings override/unbind/reset, topbar <=2 slot cap,
@@ -753,13 +753,101 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
     st2.dispose();
   });
 
-  it('5. enforces strict default keymap (Mod+1..9, Mod+Shift+f/p, Mod+p; Linux/Win + macOS) and live [ui.shortcuts].bindings override/unbind/reset', () => {
+  it('5. enforces plugin-owned default keymap (workbench + views Mod+1..9 + unbound slot 10; Linux/Win + macOS) and live [ui.shortcuts.plugins.*] + legacy override/unbind/reset', () => {
     const slotChords = ['Mod+1', 'Mod+2', 'Mod+3', 'Mod+4', 'Mod+5', 'Mod+6', 'Mod+7', 'Mod+8', 'Mod+9'];
-    const allDefaults = [...slotChords, 'Mod+Shift+f', 'Mod+Shift+p', 'Mod+p'];
+    const slotChords10 = [...slotChords, ''];
+    const emptySlots10 = slotChords10.map(() => '');
+    const wbDefaults = ['Mod+Shift+f', 'Mod+Shift+p', 'Mod+p'];
+    const allDefaults = [...slotChords, ...wbDefaults];
     const viewSlotWhen = "!focus.capture && !(focus.layer in ['modal', 'confirm'])";
+    const bareGuard = '!focus.editable && !focus.capture && !overlay.open';
+    const strictBareGuard = '!focus.editable && !focus.capture && !focus.activatable && !focus.composite && !overlay.open';
+    const viewsDecls: import('../index.ts').WorkbenchPluginShortcutDecl[] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((slot) => ({
+      plugin: 'views',
+      command: `views.switch_slot_${slot}`,
+      chord: slot <= 9 ? `Mod+${slot}` : '',
+      when: viewSlotWhen,
+      args: { slot },
+      title: `Switch to view ${slot}`,
+      door: 'two-way',
+      firstParty: true,
+    }));
+    const withViews = [...wb.DEFAULT_WORKBENCH_SHORTCUTS, ...viewsDecls];
     assert.equal(wb.DEFAULT_FOCUS_OMNI_INPUT_CHORD, 'Mod+p');
     assert.deepEqual(wb.DEFAULT_VIEW_SLOT_CHORDS, slotChords);
-    assert.deepEqual([...wb.BUILTIN_DEFAULT_CHORDS].sort(), allDefaults);
+    assert.deepEqual([...wb.BUILTIN_DEFAULT_CHORDS].sort(), wbDefaults);
+
+    // Manifest parse + offline snap:mvp_plugins cache round-trip preserves 1P & Ring 2 shortcuts and strips tainted/ring3b/cross-plugin entries.
+    const parsedMf = wb.parseWorkbenchPluginManifest({
+      enabled: [
+        {
+          name: 'views',
+          ring: 'ring1a',
+          trust: 'first-party',
+          shortcuts: [
+            ...viewsDecls.map(({ plugin: _p, firstParty: _f, ...rest }) => rest),
+            { command: 'workbench.hijack', chord: 'Alt+h' },
+          ],
+        },
+        {
+          name: 'oop_keys',
+          sha16: '0123456789abcdef',
+          ring: 'ring2',
+          trust: 'sandboxed',
+          blocks: [{
+            kind: 'oop_keys.panel',
+            title: 'OOP Keys Panel',
+            capabilities: { capabilities: ['ui.read'] },
+            representations: [{ paradigm: 'imp.frame@1', min_version: 1, max_version: 1, offline: 'online_only', entry: 'ui/dist/index.js' }],
+          }],
+          shortcuts: [
+            { command: 'oop_keys.ping', chord: 'alt+k', when: "pane.kind == 'oop_keys.panel'", title: 'Ping', door: 'read' },
+            { command: 'views.hijack', chord: 'Alt+j', when: "pane.kind == 'oop_keys.panel'" },
+          ],
+        },
+        {
+          name: 'repo_bad',
+          sha16: 'fedcba9876543210',
+          ring: 'ring3b',
+          trust: 'sandboxed',
+          tainted: true,
+          blocks: [{
+            kind: 'repo_bad.note',
+            title: 'Repo Note',
+            capabilities: { capabilities: ['ui.read'] },
+            representations: [{ paradigm: 'imp.doc@1', min_version: 1, max_version: 1, offline: 'snapshot', spec_ref: 'ui/note.json' }],
+          }],
+          shortcuts: [{ command: 'repo_bad.noop', chord: 'Alt+b' }],
+        },
+      ],
+      disabled: [],
+    });
+    assert.ok(parsedMf);
+    const cachedMf = wb.parseWorkbenchPluginManifest(wb.serializePluginManifestForCache(parsedMf));
+    assert.ok(cachedMf);
+    const collected = wb.collectPluginShortcuts(cachedMf.enabled, []);
+    assert.equal(collected.filter((d) => d.plugin === 'workbench').length, 5);
+    assert.equal(collected.filter((d) => d.plugin === 'views').length, 10);
+    assert.deepEqual(
+      collected.filter((d) => d.plugin === 'oop_keys').map((d) => [d.command, d.chord, d.firstParty]),
+      [['oop_keys.ping', 'Alt+k', false]],
+    );
+    assert.equal(collected.some((d) => d.plugin === 'repo_bad' || d.command.includes('hijack')), false);
+    assert.equal(wb.collectPluginShortcuts(cachedMf.enabled, ['views']).some((d) => d.plugin === 'views'), false);
+
+    // mergeSettingsSchemaAndValues preserves warnings & inactiveShortcutOverrides for offline/split parity.
+    const mergedSnap = settingsMod.mergeSettingsSchemaAndValues(
+      { schemaHash: 'h1', sections: [] },
+      {
+        schemaHash: 'h1',
+        file: { path: '/tmp/c.toml', exists: true, writable: true, baseHash: 'b1' },
+        values: {},
+        warnings: [{ code: 'W_USER_SHADOWED_DEFAULT', severity: 'warning', path: 'ui.shortcuts.plugins.views', message: 'shadowed' }],
+        inactiveShortcutOverrides: [{ plugin: 'views', path: 'ui.shortcuts.plugins.views', reason: 'disabled', overrides: { 'views.switch_slot_1': 'Alt+1' } }],
+      },
+    );
+    assert.equal(mergedSnap.warnings?.[0]?.code, 'W_USER_SHADOWED_DEFAULT');
+    assert.deepEqual(mergedSnap.inactiveShortcutOverrides?.[0]?.overrides, { 'views.switch_slot_1': 'Alt+1' });
 
     for (const platform of ['other', 'mac'] as const) {
       const ac = new AbortController();
@@ -776,19 +864,29 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
       });
       const applyOverrides = (
         ov?: import('../index.ts').ShortcutOverrides,
+        decls: readonly import('../index.ts').WorkbenchPluginShortcutDecl[] = withViews,
+        disabled?: readonly string[],
       ): import('../index.ts').ResolvedWorkbenchKeymap => {
         bindAc.abort();
         bindAc = new AbortController();
-        const resolved = wb.resolveWorkbenchKeymap(ov, platform);
+        const resolved = wb.resolveWorkbenchKeymap(ov, platform, decls, disabled);
         engine.setPreset(resolved.preset);
         engine.setSingleKeyPrefixesEnabled(resolved.needsSingleKeyPrefix);
         assert.deepEqual(engine.register(resolved.registrations, { signal: bindAc.signal }), []);
         return resolved;
       };
+
+      // Without `views` declarations (omitted or disabled), Workbench binds strictly its 3 own chords and unloads Mod+1..9.
+      const wbOnlyKm = applyOverrides({ bindings: {} }, wb.DEFAULT_WORKBENCH_SHORTCUTS);
+      assert.deepEqual(wbOnlyKm.builtinChords, wbDefaults);
+      assert.deepEqual(wbOnlyKm.viewSlotChords, emptySlots10);
+      assert.deepEqual(engine.chordsFor('layout.switch_view'), []);
+      assert.deepEqual(engine.chordsFor('views.switch_slot_1'), []);
+
       const baseKm = applyOverrides({ bindings: {} });
       assert.equal(baseKm.preset, 'minimal');
       assert.equal(baseKm.focusOmniInputChord, 'Mod+p');
-      assert.deepEqual(baseKm.viewSlotChords, slotChords);
+      assert.deepEqual(baseKm.viewSlotChords, slotChords10);
       assert.deepEqual(baseKm.builtinChords, allDefaults);
       assert.deepEqual(baseKm.userChords, []);
       assert.equal(baseKm.needsSingleKeyPrefix, false);
@@ -800,12 +898,15 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
 
       assert.deepEqual(engine.chordsFor('workbench.feedback.open'), ['Mod+Shift+f']);
       assert.deepEqual(engine.chordsFor('workbench.omnibox.focus'), ['Mod+Shift+p']);
-      assert.deepEqual(engine.chordsFor('omnibox.focus'), ['Mod+p']);
+      assert.deepEqual(engine.chordsFor('workbench.omnibox.input'), ['Mod+p']);
+      assert.deepEqual(engine.chordsFor('omnibox.focus'), []);
       assert.deepEqual(engine.chordsFor('layout.switch_view'), []);
       for (let slot = 1; slot <= 9; slot++) {
-        assert.deepEqual(engine.chordsFor(`layout.switch_view_${slot}`), [`Mod+${slot}`]);
+        assert.deepEqual(engine.chordsFor(`views.switch_slot_${slot}`), [`Mod+${slot}`]);
       }
+      assert.deepEqual(engine.chordsFor('views.switch_slot_10'), []);
       assert.deepEqual(engine.chordsFor('workbench.view.settings'), []);
+      assert.deepEqual(engine.chordsFor('workbench.shortcuts.help'), []);
 
       const mkKey = (
         key: string,
@@ -873,7 +974,7 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
       engine.handleKeyDown(mkKey(platform === 'mac' ? 'f' : 'F', { ...mod, shift: true }));
       assert.equal(modPEv.defaultPrevented, true, `Mod+p must preventDefault on ${platform}`);
       assert.equal(modPCapsEv.defaultPrevented, true, `CapsLock Mod+P must preventDefault on ${platform}`);
-      assert.deepEqual(fired, ['omnibox.focus', 'omnibox.focus', 'workbench.omnibox.focus', 'workbench.feedback.open']);
+      assert.deepEqual(fired, ['workbench.omnibox.input', 'workbench.omnibox.input', 'workbench.omnibox.focus', 'workbench.feedback.open']);
       fired.length = 0;
 
       engine.setContext('focus.editable', true);
@@ -883,7 +984,7 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
         assert.equal(engine.handleKeyDown(ev), true, `Mod+${slot} must fire on ${platform}`);
         assert.equal(ev.defaultPrevented, true, `Mod+${slot} must preventDefault on ${platform}`);
       }
-      assert.deepEqual(fired, [1, 2, 3, 4, 5, 6, 7, 8, 9].map((s) => `layout.switch_view_${s}`));
+      assert.deepEqual(fired, [1, 2, 3, 4, 5, 6, 7, 8, 9].map((s) => `views.switch_slot_${s}`));
       fired.length = 0;
 
       // Modal/confirm focus layers and focus.capture (shortcut-capture inputs) block Mod+1..9 without preventDefault.
@@ -965,18 +1066,18 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
       assert.equal(userKm.needsSingleKeyPrefix, true);
 
       // Rebinding `workbench.omnibox.focus` or `omnibox.focus` to a non-modifier chord enables single-key guard on `user` layer.
-      const reboundOmni = wb.resolveWorkbenchKeymap({ bindings: { 'workbench.omnibox.focus': '/' } });
+      const reboundOmni = wb.resolveWorkbenchKeymap({ bindings: { 'workbench.omnibox.focus': '/' } }, platform, withViews);
       assert.deepEqual(reboundOmni.builtinChords, [...slotChords, 'Mod+Shift+f', 'Mod+p']);
       assert.deepEqual(reboundOmni.userChords, ['Slash']);
       assert.equal(reboundOmni.needsSingleKeyPrefix, true);
       const slashReg = reboundOmni.registrations.find((r) => r.chord === 'Slash');
-      assert.equal(slashReg?.when, '!focus.editable && !focus.capture');
-      const reboundInput = wb.resolveWorkbenchKeymap({ bindings: { 'omnibox.focus': 'i' } });
+      assert.equal(slashReg?.when, bareGuard);
+      const reboundInput = wb.resolveWorkbenchKeymap({ bindings: { 'omnibox.focus': 'i' } }, platform, withViews);
       assert.equal(reboundInput.focusOmniInputChord, 'i');
       assert.deepEqual(reboundInput.builtinChords, [...slotChords, 'Mod+Shift+f', 'Mod+Shift+p']);
       assert.deepEqual(reboundInput.userChords, ['i']);
       assert.equal(reboundInput.needsSingleKeyPrefix, true);
-      assert.equal(reboundInput.registrations.find((r) => r.chord === 'i')?.when, '!focus.editable && !focus.capture');
+      assert.equal(reboundInput.registrations.find((r) => r.chord === 'i')?.when, bareGuard);
       assert.equal(wb.resolveWorkbenchKeymap({ preset: 'standard', bindings: {} }).preset, 'standard');
       assert.equal(wb.resolveWorkbenchKeymap({ preset: 'vim', bindings: {} }).needsSingleKeyPrefix, true);
 
@@ -985,13 +1086,14 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
       engine.handleKeyDown(mkKey('g'));
       engine.handleKeyDown(mkKey('c'));
       engine.handleKeyDown(mkKey('p', mod));
-      assert.deepEqual(fired, ['workbench.view.settings', 'workbench.view.chat', 'omnibox.focus']);
+      assert.deepEqual(fired, ['workbench.view.settings', 'workbench.view.chat', 'workbench.omnibox.input']);
 
       // Unbinding `omnibox.focus` via `""` leaves `Mod+p` unhandled (restoring native browser Print).
       fired.length = 0;
       const unboundInputKm = applyOverrides({ bindings: { 'omnibox.focus': '' } });
       assert.equal(unboundInputKm.focusOmniInputChord, '');
       assert.deepEqual(unboundInputKm.builtinChords, [...slotChords, 'Mod+Shift+f', 'Mod+Shift+p']);
+      assert.deepEqual(engine.chordsFor('workbench.omnibox.input'), []);
       assert.deepEqual(engine.chordsFor('omnibox.focus'), []);
       const printEv = mkKey('p', mod);
       assert.equal(engine.handleKeyDown(printEv), false);
@@ -1004,11 +1106,11 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
       });
       assert.deepEqual(swappedKm.builtinChords, [...slotChords, 'Mod+Shift+f']);
       assert.deepEqual(swappedKm.userChords, ['Mod+Shift+p', 'Mod+p']);
-      assert.deepEqual(engine.chordsFor('omnibox.focus'), ['Mod+Shift+p']);
+      assert.deepEqual(engine.chordsFor('workbench.omnibox.input'), ['Mod+Shift+p']);
       assert.deepEqual(engine.chordsFor('workbench.omnibox.focus'), ['Mod+p']);
       engine.handleKeyDown(mkKey('p', mod));
       engine.handleKeyDown(mkKey(platform === 'mac' ? 'p' : 'P', { ...mod, shift: true }));
-      assert.deepEqual(fired, ['workbench.omnibox.focus', 'omnibox.focus']);
+      assert.deepEqual(fired, ['workbench.omnibox.focus', 'workbench.omnibox.input']);
 
       // Custom command overriding Mod+1 (incl. platform-expanded alias & multi-stroke prefix), individual unbind & rebind.
       fired.length = 0;
@@ -1023,17 +1125,20 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
           'layout.switch_view_6': 'g 6',
         },
       });
-      assert.deepEqual(slotOvKm.viewSlotChords, ['', 'Alt+2', '', '', '', 'g 6', 'Mod+7', 'Mod+8', 'Mod+9']);
+      assert.deepEqual(slotOvKm.viewSlotChords, ['', 'Alt+2', '', '', '', 'g 6', 'Mod+7', 'Mod+8', 'Mod+9', '']);
       assert.deepEqual(slotOvKm.builtinChords, ['Mod+7', 'Mod+8', 'Mod+9', 'Mod+Shift+f', 'Mod+Shift+p', 'Mod+p']);
       assert.equal(slotOvKm.needsSingleKeyPrefix, true);
       assert.equal(slotOvKm.registrations.find((r) => r.chord === 'Alt+2')?.when, viewSlotWhen);
-      assert.equal(slotOvKm.registrations.find((r) => r.chord === 'g 6')?.when, `!focus.editable && ${viewSlotWhen}`);
-      assert.deepEqual(engine.chordsFor('layout.switch_view_1'), []);
-      assert.deepEqual(engine.chordsFor('layout.switch_view_2'), ['Alt+2']);
-      assert.deepEqual(engine.chordsFor('layout.switch_view_3'), []);
-      assert.deepEqual(engine.chordsFor('layout.switch_view_4'), []);
-      assert.deepEqual(engine.chordsFor('layout.switch_view_5'), []);
-      assert.deepEqual(engine.chordsFor('layout.switch_view_6'), ['g 6']);
+      assert.equal(
+        slotOvKm.registrations.find((r) => r.chord === 'g 6')?.when,
+        `${viewSlotWhen} && !focus.editable && !focus.activatable && !focus.composite && !overlay.open`,
+      );
+      assert.deepEqual(engine.chordsFor('views.switch_slot_1'), []);
+      assert.deepEqual(engine.chordsFor('views.switch_slot_2'), ['Alt+2']);
+      assert.deepEqual(engine.chordsFor('views.switch_slot_3'), []);
+      assert.deepEqual(engine.chordsFor('views.switch_slot_4'), []);
+      assert.deepEqual(engine.chordsFor('views.switch_slot_5'), []);
+      assert.deepEqual(engine.chordsFor('views.switch_slot_6'), ['g 6']);
       assert.deepEqual(engine.chordsFor('workbench.view.settings'), ['Mod+1']);
       for (const k of ['2', '3', '6']) {
         const ev = mkKey(k, mod);
@@ -1050,11 +1155,11 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
       engine.handleKeyDown(mkKey('7', mod));
       assert.deepEqual(fired, [
         'workbench.view.settings',
-        'layout.switch_view_2',
+        'views.switch_slot_2',
         'workbench.nav.back',
         'workbench.nav.customize',
-        'layout.switch_view_6',
-        'layout.switch_view_7',
+        'views.switch_slot_6',
+        'views.switch_slot_7',
       ]);
 
       // Swapping slots 1 and 2, and displacing slot 2 by rebinding slot 1 onto Mod+2, both yield 0 conflicts.
@@ -1064,20 +1169,20 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
       assert.deepEqual(swapSlotsKm.viewSlotChords.slice(0, 3), ['Mod+2', 'Mod+1', 'Mod+3']);
       const displaceSlotKm = applyOverrides({ bindings: { 'layout.switch_view_1': 'Mod+2' } });
       assert.deepEqual(displaceSlotKm.viewSlotChords.slice(0, 3), ['Mod+2', '', 'Mod+3']);
-      assert.deepEqual(engine.chordsFor('layout.switch_view_2'), []);
+      assert.deepEqual(engine.chordsFor('views.switch_slot_2'), []);
 
       // Wholesale unbind via `layout.switch_view = ""` clears all Mod+1..9 (and standard g 1..9);
       // explicit per-slot rebind wins regardless of key order.
       fired.length = 0;
       const allOffKm = applyOverrides({ preset: 'standard', bindings: { 'layout.switch_view': '' } });
-      assert.deepEqual(allOffKm.builtinChords, ['Mod+Shift+f', 'Mod+Shift+p', 'Mod+p']);
-      assert.deepEqual(allOffKm.viewSlotChords, slotChords.map(() => ''));
+      assert.deepEqual(allOffKm.builtinChords, wbDefaults);
+      assert.deepEqual(allOffKm.viewSlotChords, emptySlots10);
       assert.deepEqual(engine.chordsFor('layout.switch_view'), []);
       for (let slot = 1; slot <= 9; slot++) {
         const ev = mkKey(String(slot), mod);
         assert.equal(engine.handleKeyDown(ev), false);
         assert.equal(ev.defaultPrevented, false);
-        assert.deepEqual(engine.chordsFor(`layout.switch_view_${slot}`), []);
+        assert.deepEqual(engine.chordsFor(`views.switch_slot_${slot}`), []);
       }
       engine.handleKeyDown(mkKey('g'));
       engine.handleKeyDown(mkKey('1'));
@@ -1085,21 +1190,246 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
       const partialOffKm = applyOverrides({
         bindings: { 'layout.switch_view_1': 'Alt+1', 'layout.switch_view': '' },
       });
-      assert.deepEqual(partialOffKm.viewSlotChords, ['Alt+1', '', '', '', '', '', '', '', '']);
+      assert.deepEqual(partialOffKm.viewSlotChords, ['Alt+1', '', '', '', '', '', '', '', '', '']);
       assert.deepEqual(partialOffKm.userChords, ['Alt+1']);
+
+      // Canonical `[ui.shortcuts.plugins.<p>]` overrides beat legacy bindings, support slot 10 + wholesale `views.switch_slot = ""`
+      // + `chord_timeout_ms`, ignore cross-plugin/inactive overrides, and unload cleanly when `views` is disabled.
+      const plugSnap: import('../index.ts').SettingsSnapshot = {
+        ...makeSnapshot([
+          {
+            id: 'ui.shortcuts',
+            title: 'Keyboard Shortcuts',
+            description: '',
+            category: 'appearance',
+            order: 20,
+            fields: [
+              makeField({ path: 'ui.shortcuts.chord_timeout_ms', key: 'chord_timeout_ms', effectiveValue: 1800 }),
+              makeField({ path: 'ui.shortcuts.bindings', key: 'bindings', control: 'record_map', effectiveValue: { 'layout.switch_view_1': 'Alt+9', 'key.show_help': 'Alt+h' } }),
+            ],
+          },
+          {
+            id: 'ui.shortcuts.plugins',
+            title: 'Plugin Shortcuts',
+            description: '',
+            category: 'appearance',
+            order: 21,
+            fields: [
+              makeField({
+                path: 'ui.shortcuts.plugins.views',
+                key: 'views',
+                control: 'record_map',
+                source: 'user',
+                modified: true,
+                userValue: { 'views.switch_slot': '', 'views.switch_slot_1': 'Alt+1', 'views.switch_slot_10': 'Alt+0' },
+                effectiveValue: { 'views.switch_slot': '', 'views.switch_slot_1': 'Alt+1', 'views.switch_slot_10': 'Alt+0', 'workbench.feedback.open': 'Alt+x' },
+              }),
+              makeField({
+                path: 'ui.shortcuts.plugins.workbench',
+                key: 'workbench',
+                control: 'record_map',
+                source: 'user',
+                modified: true,
+                userValue: { 'workbench.shortcuts.help': 'Alt+h' },
+                effectiveValue: { 'workbench.shortcuts.help': 'Alt+h' },
+              }),
+              makeField({
+                path: 'ui.shortcuts.plugins.ghost',
+                key: 'ghost',
+                control: 'record_map',
+                effectiveValue: { 'ghost.run': 'Alt+g' },
+              }),
+            ],
+          },
+        ]),
+        inactiveShortcutOverrides: [{ plugin: 'ghost', path: 'ui.shortcuts.plugins.ghost', reason: 'disabled', overrides: { 'ghost.run': 'Alt+g' } }],
+      };
+      const plugOv = settingsMod.extractShortcutOverrides(plugSnap);
+      assert.equal(plugOv.chordTimeoutMs, 1800);
+      assert.equal(plugOv.plugins?.['ghost'], undefined);
+      const plugKm = applyOverrides(plugOv);
+      assert.deepEqual(plugKm.viewSlotChords, ['Alt+1', '', '', '', '', '', '', '', '', 'Alt+0']);
+      assert.equal(plugKm.openFeedbackChord, 'Mod+Shift+f', 'cross-plugin override rejected');
+      assert.deepEqual(engine.chordsFor('workbench.shortcuts.help'), ['Alt+h']);
+      assert.deepEqual(engine.chordsFor('key.show_help'), []);
+      fired.length = 0;
+      engine.handleKeyDown(mkKey('1', { alt: true }));
+      engine.handleKeyDown(mkKey('0', { alt: true }));
+      engine.handleKeyDown(mkKey('h', { alt: true }));
+      assert.deepEqual(fired, ['views.switch_slot_1', 'views.switch_slot_10', 'workbench.shortcuts.help']);
+
+      // Settings page-search indexes declared shortcuts and strips raw `ui.shortcuts.bindings` / `ui.shortcuts.plugins`.
+      const searchItems = settingsMod.buildSettingsSearchItems(plugSnap, { pluginShortcuts: withViews, platform });
+      assert.equal(searchItems.some((it) => it.id === 'setting:ui.shortcuts.bindings'), false);
+      assert.equal(searchItems.some((it) => it.id === 'setting:ui.shortcuts.plugins.views'), false);
+      assert.equal(searchItems.some((it) => it.label === 'Switch to view 10' && it.badge === keyMod.formatChord('Alt+0', platform)), true);
+
+      // Disabling `views` unloads all `views` defaults & overrides inertly; re-enabling restores them.
+      const disKm = applyOverrides(plugOv, withViews, ['views']);
+      assert.deepEqual(disKm.builtinChords, wbDefaults);
+      assert.deepEqual(disKm.viewSlotChords, emptySlots10);
+      assert.deepEqual(disKm.userChords, ['Alt+h']);
+      assert.equal(engine.handleKeyDown(mkKey('1', mod)), false);
+      assert.equal(engine.handleKeyDown(mkKey('1', { alt: true })), false);
+      assert.equal(engine.handleKeyDown(mkKey('0', { alt: true })), false);
+      const reKm = applyOverrides(plugOv, withViews, []);
+      assert.deepEqual(reKm.viewSlotChords, ['Alt+1', '', '', '', '', '', '', '', '', 'Alt+0']);
+
+      // OD-5(A) auto-safety parity with K1: strict guard for bare Space/Enter & multi-stroke bare leaders,
+      // bare guard for single-stroke bare/Shift+<char>, and no guard for modified or non-character keys (F2/F6).
+      fired.length = 0;
+      const safetyKm = applyOverrides({
+        bindings: {},
+        plugins: {
+          workbench: {
+            'workbench.view.settings': 'Space',
+            'workbench.shortcuts.help': 'Enter',
+            'workbench.nav.back': 'F2',
+            'workbench.nav.customize': { chord: 'F6', when: "view.id == 'tasks'" },
+            'workbench.view.chat': 'Shift+g',
+            'workbench.view.tasks': { chord: 'j', when: "view.id == 'a' || view.id == 'b'" },
+            'workbench.view.diff': { chord: 'k', when: `view.id == 'a' && ${bareGuard}` },
+            'workbench.view.docs': 'Shift+Enter',
+          },
+          views: { 'views.switch_slot_6': 'g 6' },
+        },
+      });
+      const regWhen = (chord: string): string | undefined =>
+        safetyKm.registrations.find((r) => r.chord === chord && r.command !== null)?.when;
+      assert.equal(regWhen('Space'), strictBareGuard);
+      assert.equal(regWhen('Enter'), strictBareGuard);
+      assert.equal(regWhen('F2'), undefined);
+      assert.equal(regWhen('F6'), "view.id == 'tasks'");
+      assert.equal(regWhen('Shift+g'), bareGuard);
+      assert.equal(regWhen('j'), `(view.id == 'a' || view.id == 'b') && ${bareGuard}`);
+      assert.equal(regWhen('k'), `view.id == 'a' && ${bareGuard}`);
+      assert.equal(regWhen('Shift+Enter'), undefined);
+      for (const ctxKey of ['focus.activatable', 'focus.composite'] as const) {
+        engine.setContext(ctxKey, true);
+        for (const k of [' ', 'Enter', 'g']) {
+          const ev = mkKey(k);
+          assert.equal(engine.handleKeyDown(ev), false, `${JSON.stringify(k)} must not fire with ${ctxKey}=true`);
+          assert.equal(ev.defaultPrevented, false, `${JSON.stringify(k)} must not preventDefault with ${ctxKey}=true`);
+        }
+        engine.setContext(ctxKey, undefined);
+      }
+      assert.deepEqual(fired, []);
+      assert.equal(engine.handleKeyDown(mkKey(' ')), true);
+      engine.setContext('focus.editable', true);
+      engine.setContext('overlay.open', true);
+      assert.equal(engine.handleKeyDown(mkKey('F2')), true, 'F2 must stay unguarded inside inputs/overlays');
+      engine.setContext('focus.editable', undefined);
+      engine.setContext('overlay.open', undefined);
+      assert.deepEqual(fired, ['workbench.view.settings', 'workbench.nav.back']);
+
+      // Scoped structured overrides (platform, when, args) match K1 `is_default_muted` without muting
+      // defaults on the other platform or globally, including in Settings `buildShortcutGroups`.
+      const otherPlat = platform === 'mac' ? 'other' : 'mac';
+      const scopedViews: Record<string, import('../index.ts').ShortcutOverrideValue> = {
+        'views.switch_slot_1': { chord: 'Alt+1', platform: otherPlat },
+        'views.switch_slot_2': { chord: '', platform: otherPlat },
+        'views.switch_slot_3': { chord: '', platform },
+        'views.switch_slot_4': { chord: '', when: "view.id == 'diff'" },
+        'views.switch_slot_5': { chord: '', when: '!focus.capture' },
+        'views.switch_slot_6': { chord: '', args: { slot: 99 } },
+        'views.switch_slot_7': { chord: '', args: { slot: 7 } },
+        'views.switch_slot_8': [{ chord: '' }, { chord: 'Alt+8', platform: otherPlat }],
+        'views.switch_slot_9': { chord: 'Alt+9', platform },
+      };
+      const scopedKm = applyOverrides({ bindings: {}, plugins: { views: scopedViews } });
+      assert.deepEqual(scopedKm.viewSlotChords, ['Mod+1', 'Mod+2', '', 'Mod+4', '', 'Mod+6', '', '', 'Alt+9', '']);
+      assert.deepEqual(
+        scopedKm.registrations.find((r) => r.chord === 'Mod+4' && r.command === null && r.layer === 'user'),
+        { chord: 'Mod+4', command: null, layer: 'user', when: "view.id == 'diff'" },
+      );
+      fired.length = 0;
+      engine.setContext('view.id', 'chat');
+      assert.deepEqual(engine.chordsFor('views.switch_slot_4'), ['Mod+4']);
+      assert.equal(engine.handleKeyDown(mkKey('1', mod)), true);
+      assert.equal(engine.handleKeyDown(mkKey('1', { alt: true })), false);
+      assert.equal(engine.handleKeyDown(mkKey('2', mod)), true);
+      assert.equal(engine.handleKeyDown(mkKey('3', mod)), false);
+      assert.equal(engine.handleKeyDown(mkKey('4', mod)), true);
+      assert.equal(engine.handleKeyDown(mkKey('5', mod)), false);
+      assert.equal(engine.handleKeyDown(mkKey('6', mod)), true);
+      assert.equal(engine.handleKeyDown(mkKey('7', mod)), false);
+      assert.equal(engine.handleKeyDown(mkKey('8', mod)), false);
+      assert.equal(engine.handleKeyDown(mkKey('9', { alt: true })), true);
+      engine.setContext('view.id', 'diff');
+      assert.deepEqual(engine.chordsFor('views.switch_slot_4'), []);
+      const diffMod4 = mkKey('4', mod);
+      assert.equal(engine.handleKeyDown(diffMod4), false);
+      assert.equal(diffMod4.defaultPrevented, false);
+      engine.setContext('view.id', undefined);
+      assert.deepEqual(fired, ['views.switch_slot_1', 'views.switch_slot_2', 'views.switch_slot_4', 'views.switch_slot_6', 'views.switch_slot_9']);
+
+      // Platform-scoped wholesale `views.switch_slot` unbind only affects its target platform;
+      // `[]` wholesale unbind keeps explicit `Mod+5` and unbinds slots whose override targets `otherPlat`.
+      assert.deepEqual(
+        applyOverrides({ bindings: {}, plugins: { views: { 'views.switch_slot': { chord: '', platform: otherPlat } } } }).viewSlotChords,
+        slotChords10,
+      );
+      assert.deepEqual(
+        applyOverrides({ bindings: {}, plugins: { views: { 'views.switch_slot': { chord: '', platform } } } }).viewSlotChords,
+        emptySlots10,
+      );
+      const arrOffViews: Record<string, import('../index.ts').ShortcutOverrideValue> = {
+        'views.switch_slot': [],
+        'views.switch_slot_1': { chord: 'Alt+1', platform: otherPlat },
+        'views.switch_slot_5': 'Mod+5',
+      };
+      assert.deepEqual(
+        applyOverrides({ bindings: {}, plugins: { views: arrOffViews } }).viewSlotChords,
+        ['', '', '', '', 'Mod+5', '', '', '', '', ''],
+      );
+
+      // Nested prototype keys inside structured `args` are rejected cleanly.
+      const protoArgs = JSON.parse('{"nested":{"__proto__":{"polluted":1}}}') as Record<string, unknown>;
+      assert.equal(
+        applyOverrides({ bindings: {}, plugins: { views: { 'views.switch_slot_1': { chord: 'Alt+1', args: protoArgs } } } }).viewSlotChords[0],
+        'Mod+1',
+      );
+
+      const mkViewsSearch = (val: Record<string, unknown>) => {
+        const s = makeSnapshot([
+          { id: 'ui.shortcuts', title: 'Keyboard Shortcuts', description: '', category: 'appearance', order: 20, fields: [] },
+          {
+            id: 'ui.shortcuts.plugins', title: 'Plugin Shortcuts', description: '', category: 'appearance', order: 21,
+            fields: [makeField({ path: 'ui.shortcuts.plugins.views', key: 'views', control: 'record_map', source: 'user', modified: true, userValue: val, effectiveValue: val })],
+          },
+        ]);
+        return settingsMod.buildSettingsSearchItems(s, { pluginShortcuts: withViews, platform });
+      };
+      const scopedSearch = mkViewsSearch(scopedViews);
+      const badgeOf = (items: typeof scopedSearch, label: string): string | undefined =>
+        items.find((it) => it.label === label)?.badge;
+      assert.equal(badgeOf(scopedSearch, 'Switch to view 1'), keyMod.formatChord('Mod+1', platform));
+      assert.equal(badgeOf(scopedSearch, 'Switch to view 2'), keyMod.formatChord('Mod+2', platform));
+      assert.equal(badgeOf(scopedSearch, 'Switch to view 3'), 'Unbound');
+      assert.equal(badgeOf(scopedSearch, 'Switch to view 4'), keyMod.formatChord('Mod+4', platform));
+      assert.equal(badgeOf(scopedSearch, 'Switch to view 5'), 'Unbound');
+      assert.equal(badgeOf(scopedSearch, 'Switch to view 6'), keyMod.formatChord('Mod+6', platform));
+      assert.equal(badgeOf(scopedSearch, 'Switch to view 7'), 'Unbound');
+      assert.equal(badgeOf(scopedSearch, 'Switch to view 8'), 'Unbound');
+      assert.equal(badgeOf(scopedSearch, 'Switch to view 9'), keyMod.formatChord('Alt+9', platform));
+      const arrOffSearch = mkViewsSearch(arrOffViews);
+      assert.equal(badgeOf(arrOffSearch, 'Switch to view 1'), 'Unbound');
+      assert.equal(badgeOf(arrOffSearch, 'Switch to view 2'), 'Unbound');
+      assert.equal(badgeOf(arrOffSearch, 'Switch to view 5'), keyMod.formatChord('Mod+5', platform));
+      assert.equal(arrOffSearch.some((it) => it.label === 'views.switch_slot'), false);
 
       // Reset removes user chords and restores all built-ins.
       fired.length = 0;
       const resetKm = applyOverrides({ bindings: {} });
       assert.deepEqual(resetKm.builtinChords, allDefaults);
-      assert.deepEqual(resetKm.viewSlotChords, slotChords);
+      assert.deepEqual(resetKm.viewSlotChords, slotChords10);
       engine.handleKeyDown(mkKey(',', mod));
       engine.handleKeyDown(mkKey('g'));
       engine.handleKeyDown(mkKey('c'));
       engine.handleKeyDown(mkKey('f', { ...mod, shift: true }));
       engine.handleKeyDown(mkKey('p', mod));
       engine.handleKeyDown(mkKey('1', mod));
-      assert.deepEqual(fired, ['workbench.feedback.open', 'omnibox.focus', 'layout.switch_view_1']);
+      assert.deepEqual(fired, ['workbench.feedback.open', 'workbench.omnibox.input', 'views.switch_slot_1']);
       bindAc.abort();
       ac.abort();
     }
@@ -2063,9 +2393,9 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
     assert.match(floatBlock, /> #pane-bottombar::after\s*\{\s*display:\s*none;\s*\}/);
     assert.match(floatBlock, /> #pane-bottombar > \.imp-wb-bottombar\s*\{[^}]*padding-block:\s*var\(--imp-space-1\)\s+var\(--imp-space-3\);/s);
 
-    // Only the capsule, fit-content active-filter pills, opaque meta strip, and open popovers capture pointer events.
+    // Only the capsule, opaque meta strip, and open popovers capture pointer events (active-filters lives in #pane-topbar).
     assert.match(floatBlock, /\.imp-wb-omnibox > imp-omnibox\s*\{\s*pointer-events:\s*auto;\s*\}/);
-    assert.match(floatBlock, /\[data-part='active-filters'\]:not\(\[hidden\]\)\s*\{[^}]*inline-size:\s*fit-content;[^}]*pointer-events:\s*auto;/s);
+    assert.doesNotMatch(floatBlock, /active-filter/, 'dead floating-bottombar active-filter rules must be removed');
     assert.match(floatBlock, /\.imp-wb-omnibox-meta:not\(\[hidden\]\)\s*\{[^}]*inline-size:\s*fit-content;[^}]*background-color:\s*var\(--imp-surface-overlay\);[^}]*box-shadow:\s*var\(--imp-shadow-2\);[^}]*pointer-events:\s*auto;/s);
     assert.match(floatBlock, /\[popover\]:not\(\[data-state='closed'\]\):not\(\[data-state='exiting'\]\)\s*\{\s*pointer-events:\s*auto;\s*\}/);
     const barRule = /imp-omnibox \[data-part='bar'\]\s*\{([^}]*)\}/.exec(floatBlock)?.[1] ?? '';
@@ -2253,6 +2583,7 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
       ariaLabel: '  3 unread, filter unread ',
       title: ' main · Unread filter on ',
       focusKey: ' badge-u ',
+      filterKey: ' unread ',
     };
     cyclicBadge['badgeAction'] = cyclicBadge;
     const withBadges = wb.parseWorkbenchViewAction({
@@ -2268,6 +2599,7 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
       ariaLabel: '3 unread, filter unread',
       title: 'main · Unread filter on',
       focusKey: 'badge-u',
+      filterKey: 'unread',
     });
     assert.equal('badgeAction' in (withBadges.badgeAction as unknown as Record<string, unknown>), false, 'badgeAction is non-recursive');
     assert.equal(withBadges.mentionBadgeAction?.onActivate, onMention);
@@ -2275,7 +2607,7 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
     const badBadges = wb.parseWorkbenchViewAction({
       onActivate: () => {},
       badgeAction: { onActivate: 'nope', pressed: true },
-      mentionBadgeAction: { onActivate: onMention, pressed: 'yes', ariaLabel: '   ', title: 7 },
+      mentionBadgeAction: { onActivate: onMention, pressed: 'yes', ariaLabel: '   ', title: 7, filterKey: '  ' },
     })!;
     assert.equal(badBadges.badgeAction, undefined, 'invalid badgeAction fails closed');
     assert.deepEqual(badBadges.mentionBadgeAction, { onActivate: onMention });
@@ -4473,6 +4805,7 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
       ariaLabel,
       title: `${ariaLabel} title`,
       focusKey: `fk-${tag.split(':')[0]}`,
+      filterKey: `k-${tag.split(':')[0]}`,
     });
     const drawerRoot = { ...rootAct, onActivate: () => { badgeCalls.push('drawer'); } };
     setCrumbs([
@@ -4499,6 +4832,7 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
     assert.equal(bMentBtn.getAttribute('aria-pressed'), 'false');
     assert.equal(bMentBtn.getAttribute('aria-label'), '2 unread mentions, filter mentions');
     assert.equal(bMentBtn.getAttribute('data-focus-key'), 'fk-m');
+    assert.equal(bMentBtn.getAttribute('data-filter-key'), 'k-m');
     assert.equal(bMentPill.tagName, 'IMP-BADGE');
     assert.equal(bMentPill.getAttribute('aria-hidden'), 'true');
     assertIconPill(bMentPill, 'at-sign', '2');
@@ -4552,6 +4886,8 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
     assert.equal(bUnBtn.children[0], bUnPill, 'hiding badge button keeps inner imp-badge');
     assert.equal(bUnPill.textContent, '');
     assert.equal(bUnBtn.getAttribute('aria-pressed'), null);
+    assert.equal(bUnBtn.getAttribute('data-filter-key'), null);
+    assert.equal(bUnBtn.getAttribute('data-filter-merged'), null);
     doc.activeElement = bMentBtn;
     bMentBtn.fireClick();
     // Clearing active @0 pill hides it and restores focus to sibling leaf breadcrumb button.
@@ -7200,7 +7536,7 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
     assert.deepEqual(deletedCaches.sort(), ['imp-sw-v1:old', 'imp-sw-v2:inst_wb:ver:v1']);
     idb.close();
 
-    // Version-coherent static-shell loader refuses mixed-version offline plugin imports (specs/offline.md §4.1).
+    // Version-coherent static-shell loader refuses mixed-version offline plugin imports (specs/offline.md).
     const sbMod = await import('../../../../ui/shell/shell_boot.ts');
     const v1Boot = '/imp/plugin-assets/workbench/1111111111111111/ui/dist/boot.js';
     const v2Boot = '/imp/plugin-assets/workbench/2222222222222222/ui/dist/boot.js';

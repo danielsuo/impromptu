@@ -144,6 +144,9 @@ class FakeEl extends FakeTarget {
   selectionEnd: number | null = 0;
   focusCalls = 0;
   blurCalls = 0;
+  scrollHeight = 0;
+  clientHeight = 0;
+  scrollTop = 0;
 
   constructor(tag: string, doc: FakeDoc) {
     super();
@@ -641,6 +644,28 @@ describe('shared dictation target hook & speech2text surface', () => {
       thread.value = 't2';
       assert.equal(fbMic.dataset['recording'], 'true');
 
+      // Thread switch while Omnibox is in its post-stop flush window aborts recognizer & blocks late results.
+      fbMic.click(); // stop Feedback
+      omMic.click(); // start Omnibox
+      const flushRec = recs.at(-1)!;
+      flushRec.emitResult([{ isFinal: false, transcript: 'thread two draft' }]);
+      assert.equal(om.inp.value, 'thread two draft');
+      omMic.click(); // enter stop_flush window
+      assert.equal(omMic.dataset['recording'], 'false');
+      assert.equal(flushRec.aborted, false);
+      thread.value = 't3';
+      assert.equal(flushRec.aborted, true, 'thread switch during flush must abort flushing recognizer');
+      om.inp.value = '';
+      flushRec.emitResult([
+        { isFinal: true, transcript: 'thread two draft' },
+        { isFinal: true, transcript: 'leaked into t3' },
+      ]);
+      assert.equal(om.inp.value, '', 'thread switch during flush must prevent cross-thread bleed');
+
+      // Re-start Feedback to verify command targeting below.
+      fbMic.click();
+      assert.equal(fbMic.dataset['recording'], 'true');
+
       // speech2text.toggle targets the active Feedback surface (stopping it) even without focusing fb.summary.
       assert.notEqual(doc.activeElement, fb.summary);
       assert.notEqual(doc.activeElement, om.inp);
@@ -793,6 +818,85 @@ describe('shared dictation target hook & speech2text surface', () => {
     recs[6]!.emitResult([{ isFinal: true, transcript: 'alpha beta' }]);
     assert.equal(om.inp.value, 'manual beta');
     assert.equal(doc.activeElement, om.inp);
+
+    handle.destroy();
+  });
+
+  it('task-449: auto-scrolls overflowing unfocused input without focusing, skips duplicate input events, and flushes on manual stop', () => {
+    const doc = new FakeDoc();
+    const om = makeOmnibox(doc);
+    om.inp.clientHeight = 168;
+    om.inp.scrollHeight = 360;
+    om.inp.scrollTop = 0;
+
+    const recs: FakeSpeechRec[] = [];
+    class Rec extends FakeSpeechRec {
+      constructor() { super(); recs.push(this); }
+    }
+    const handle = s2t.attachSpeech2TextSurface(
+      {
+        root: om.box as unknown as HTMLElement,
+        insertBefore: om.send as unknown as HTMLElement,
+        statusContainer: om.meta as unknown as HTMLElement,
+        inputs: [om.inp] as unknown as HTMLInputElement[],
+      },
+      {
+        initialConfig: s2t.DEFAULT_SPEECH2TEXT_CONFIG,
+        env: { speechRecognitionCtor: Rec, isCoarsePointer: false },
+      },
+    );
+    assert.ok(handle);
+    const mic = handle.micButton as unknown as FakeEl;
+
+    let inputCount = 0;
+    om.inp.addEventListener('input', () => { inputCount += 1; });
+
+    doc.activeElement = doc.body;
+    mic.click();
+    recs[0]!.emitResult([
+      { isFinal: true, transcript: 'line one' },
+      { isFinal: false, transcript: 'line two' },
+    ]);
+    assert.equal(om.inp.value, 'line one line two');
+    assert.equal(inputCount, 1, 'simultaneous fin + intm fires one single input event');
+    assert.equal(om.inp.scrollTop, 192, 'overflowing unfocused input scrolls live tail into view');
+    assert.equal(om.inp.focusCalls, 0, 'overflow auto-scroll never focuses input');
+
+    // Duplicate confidence-only interim fires 0 input events.
+    recs[0]!.emitResult([
+      { isFinal: true, transcript: 'line one' },
+      { isFinal: false, transcript: 'line two' },
+    ]);
+    assert.equal(inputCount, 1);
+
+    // Deliberate manual stop flushes trailing word through onend, then ignores ghost.
+    om.inp.scrollHeight = 420;
+    mic.click();
+    assert.equal(handle.controller.isActive(), false);
+    recs[0]!.emitResult([
+      { isFinal: true, transcript: 'line one' },
+      { isFinal: true, transcript: 'line two trailing' },
+    ]);
+    assert.equal(om.inp.value, 'line one line two trailing');
+    assert.equal(om.inp.scrollTop, 252);
+    assert.equal(om.inp.focusCalls, 0);
+    assert.equal(handle.controller.isFlushing(), true);
+    recs[0]!.onend?.();
+    assert.equal(handle.controller.isFlushing(), false);
+    recs[0]!.emitResult([
+      { isFinal: true, transcript: 'line one' },
+      { isFinal: true, transcript: 'line two trailing' },
+      { isFinal: true, transcript: 'ghost' },
+    ]);
+    assert.equal(om.inp.value, 'line one line two trailing');
+
+    // Escape during flush window aborts pending flush cleanly.
+    mic.click();
+    recs[1]!.emitResult([{ isFinal: false, transcript: 'more' }]);
+    mic.click(); // enters flush window
+    doc.defaultView.emit('keydown', { key: 'Escape', keyCode: 27, isComposing: false });
+    recs[1]!.emitResult([{ isFinal: true, transcript: 'more leaked' }]);
+    assert.equal(om.inp.value, 'line one line two trailing more');
 
     handle.destroy();
   });

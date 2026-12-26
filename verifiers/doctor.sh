@@ -1162,6 +1162,7 @@ if not ui_only:
     #    instead of forcing boilerplate README.md edits on every code change).
     PROTECTED_ROOTS = _PROTECTED_ROOTS
     OWNER_APPROVAL_ENV = "IMPROMPTU_OWNER_APPROVED_CORE"
+    OWNER_APPROVAL_IMP_ENV = "IMPROMPTU_OWNER_APPROVED_IMP"
 
     _resolve_pending_vcs()
     vcs_kind, changed_files, vcs_err = _pending_vcs_kind, _pending_vcs_changed, _pending_vcs_err
@@ -1177,12 +1178,25 @@ if not ui_only:
         )
         if changed_protected:
             touched = sorted({pr for rel in changed_protected for pr in PROTECTED_ROOTS if rel == pr or rel.startswith(f"{pr}/")})
+            imp_approved = os.environ.get(OWNER_APPROVAL_IMP_ENV) == "1"
             if os.environ.get(OWNER_APPROVAL_ENV) == "1":
                 print(f"  ⚠ Protected paths gate unlocked via {OWNER_APPROVAL_ENV}=1 ({', '.join(touched)})")
+            elif touched == ["imp"] and imp_approved:
+                print(f"  ⚠ Protected paths gate unlocked via {OWNER_APPROVAL_IMP_ENV}=1 (imp)")
             else:
+                unapproved_roots = [pr for pr in touched if not (pr == "imp" and imp_approved)]
+                unapproved_files = [
+                    rel for rel in changed_protected
+                    if any(rel == pr or rel.startswith(f"{pr}/") for pr in unapproved_roots)
+                ]
+                approval_hint = (
+                    f"{OWNER_APPROVAL_IMP_ENV}=1 (or {OWNER_APPROVAL_ENV}=1)"
+                    if unapproved_roots == ["imp"]
+                    else f"{OWNER_APPROVAL_ENV}=1"
+                )
                 errors.append(
-                    f"Protected paths gate: unapproved pending edits ({vcs_kind}) in {', '.join(touched)} "
-                    f"({', '.join(changed_protected[:5])}); set {OWNER_APPROVAL_ENV}=1 once approved"
+                    f"Protected paths gate: unapproved pending edits ({vcs_kind}) in {', '.join(unapproved_roots)} "
+                    f"({', '.join(unapproved_files[:5])}); set {approval_hint} once approved"
                 )
 
     if errors:
@@ -6485,7 +6499,7 @@ if not ui_only:
     # 11f: boundary-store-domain (freeze domain-free plugins/store/src/*.rs substrate; forbid domain modules or *_to_ui_json)
     FROZEN_STORE_SRC_FILES = frozenset({
         "bin/cli.rs", "bin/impromptu_store.rs", "bin/store.rs",
-        "adapter.rs", "backend.rs",
+        "adapter.rs", "backend.rs", "conformance.rs", "conformance/checks.rs",
         "daemon.rs", "hooks.rs", "lib.rs", "memory.rs", "orm.rs",
         "plugin_bridge.rs", "policy.rs", "pubsub.rs", "rpc.rs", "rpc_backend.rs",
         "rpc_server.rs", "rpc_server/auth.rs", "scratch.rs", "sqlite.rs", "sqlite_orm.rs", "sqlite_util.rs",
@@ -6500,6 +6514,564 @@ if not ui_only:
                 add_finding("boundary-store-domain", f"plugins/store/src/{rel_store}", "`*_to_ui_json` UI formatting helper forbidden in plugins/store/src/")
     if (store_dir / "assets").exists():
         add_finding("boundary-store-domain", "plugins/store/assets", "UI widget assets forbidden in plugins/store/; put in ui/")
+
+    # 11f-2: store-contract-parity (hard-fail under STRICT_ARCH=0).
+    # Keeps StoreBackend trait methods, every production OSS impl StoreBackend
+    # (and its inherent pub fns), BackendCapabilities (no Default / no
+    # #[non_exhaustive]), METHOD_STORE_* RPC/server/auth/client wiring,
+    # StoreRouter::tool_decls() vs plugin.toml [[tools]], [contracts] store = 1
+    # shared conformance coverage, and plugins/store/skills/store/ in 1:1 sync
+    # with plugins/store/verifiers/contract_matrix.toml.
+    _sc_triggers = (
+        store_dir / "src" / "backend.rs",
+        store_dir / "src" / "rpc.rs",
+        store_dir / "src" / "conformance.rs",
+        store_dir / "verifiers" / "contract_matrix.toml",
+    )
+    if any(p.is_file() for p in _sc_triggers):
+        _SC_CAT = "store-contract-parity"
+        _SC_MATRIX_REL = "plugins/store/verifiers/contract_matrix.toml"
+        _SC_REQUIRED_BACKENDS = frozenset({
+            "MemoryBackend",
+            "SqliteBackend",
+            "RpcStoreBackend",
+            "SessionScopedBackend",
+            "NoopBackend",
+            "PostgresBackend",
+        })
+        _SC_ROLES = frozenset({"reference", "primary", "proxy", "wrapper", "sink"})
+        _SC_DEFAULT_KINDS = frozenset({"delegate", "na"})
+        _SC_PUB_CATS = frozenset({"constructor", "config", "ops", "diagnostics", "backend_extension"})
+        _SC_AUTH_VARIANTS = {
+            "OpenAnchored": "open_anchored",
+            "ScopedReadHeadSeq": "scoped_read_head_seq",
+            "ScopedRead": "scoped_read",
+            "ScopedWrite": "scoped_write",
+            "AdminOnly": "admin_only",
+            "HostBridge": "host_bridge",
+        }
+        _SC_DOOR_VARIANTS = {"Read": "read", "TwoWay": "two_way", "OneWay": "one_way"}
+        _sc_cache: dict[Path, tuple[str, str]] = {}
+
+        def _sc_prod_views(path: Path) -> tuple[str, str]:
+            cached = _sc_cache.get(path)
+            if cached is not None:
+                return cached
+            raw = path.read_text(encoding="utf-8", errors="ignore")
+            nc, cl = _strip_rust_views(raw, need_no_comments=True)
+            cl_lines = cl.splitlines()
+            nc_lines = nc.splitlines()
+            tmask = cfg_test_line_mask(cl_lines)
+            out_nc = "\n".join(" " * len(ln) if (i < len(tmask) and tmask[i]) else ln for i, ln in enumerate(nc_lines))
+            out_cl = "\n".join(" " * len(ln) if tmask[i] else ln for i, ln in enumerate(cl_lines))
+            _sc_cache[path] = (out_nc, out_cl)
+            return out_nc, out_cl
+
+        def _sc_block_span(clean: str, open_idx: int, open_ch: str = "{", close_ch: str = "}") -> tuple[int, int] | None:
+            depth = 1
+            idx = open_idx + 1
+            n = len(clean)
+            while idx < n and depth > 0:
+                ch = clean[idx]
+                if ch == open_ch:
+                    depth += 1
+                elif ch == close_ch:
+                    depth -= 1
+                idx += 1
+            return (open_idx + 1, idx - 1) if depth == 0 else None
+
+        def _sc_top_flat(body: str) -> str:
+            buf: list[str] = []
+            depth = 0
+            for ch in body:
+                if ch == "{":
+                    if depth == 0:
+                        buf.append(";")
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                elif depth == 0:
+                    buf.append(ch)
+            return "".join(buf)
+
+        def _sc_top_fns(body: str, *, pub_only: bool = False) -> set[str]:
+            flat = _sc_top_flat(body)
+            pat = (
+                r"\bpub\s+(?:const\s+|async\s+|unsafe\s+)*fn\s+([A-Za-z_][A-Za-z0-9_]*)\b"
+                if pub_only
+                else r"\bfn\s+([A-Za-z_][A-Za-z0-9_]*)\b"
+            )
+            return set(re.findall(pat, flat))
+
+        def _sc_valid_reason(val: object) -> bool:
+            return isinstance(val, str) and len(val.strip()) >= 12
+
+        _sc_matrix: dict | None = None
+        _sc_matrix_path = root / _SC_MATRIX_REL
+        if not _sc_matrix_path.is_file():
+            add_finding(_SC_CAT, _SC_MATRIX_REL, "missing canonical Store contract propagation matrix")
+        elif tomllib is None:
+            add_finding(_SC_CAT, _SC_MATRIX_REL, "Python tomllib unavailable; cannot verify contract_matrix.toml")
+        else:
+            try:
+                parsed_m = tomllib.loads(_sc_matrix_path.read_text(encoding="utf-8"))
+                if not isinstance(parsed_m, dict) or parsed_m.get("schema_version") != 1:
+                    add_finding(_SC_CAT, _SC_MATRIX_REL, "contract_matrix.toml must declare `schema_version = 1`")
+                else:
+                    _sc_matrix = parsed_m
+            except Exception as exc:
+                add_finding(_SC_CAT, _SC_MATRIX_REL, f"invalid TOML: {exc}")
+
+        _sc_trait_fns: set[str] = set()
+        _sc_backend_rs = store_dir / "src" / "backend.rs"
+        if not _sc_backend_rs.is_file():
+            add_finding(_SC_CAT, "plugins/store/src/backend.rs", "missing StoreBackend trait source file")
+        else:
+            _, _b_cl = _sc_prod_views(_sc_backend_rs)
+            _tm = re.search(r"\bpub\s+trait\s+StoreBackend\b[^{]*\{", _b_cl)
+            _tspan = _sc_block_span(_b_cl, _tm.end() - 1) if _tm else None
+            if _tspan is None:
+                add_finding(_SC_CAT, "plugins/store/src/backend.rs", "could not parse `pub trait StoreBackend`")
+            else:
+                _sc_trait_fns = _sc_top_fns(_b_cl[_tspan[0]:_tspan[1]])
+                if not _sc_trait_fns:
+                    add_finding(_SC_CAT, "plugins/store/src/backend.rs", "`pub trait StoreBackend` has zero methods")
+
+        # BackendCapabilities (no Default / #[non_exhaustive]) + conformance method calls.
+        _sc_cap_fields: set[str] = set()
+        _sc_conf_rs = store_dir / "src" / "conformance.rs"
+        if not _sc_conf_rs.is_file():
+            add_finding(_SC_CAT, "plugins/store/src/conformance.rs", "missing shared multi-backend conformance harness")
+        else:
+            _, _c_cl = _sc_prod_views(_sc_conf_rs)
+            _cm = re.search(r"\bpub\s+struct\s+BackendCapabilities\s*\{", _c_cl)
+            _cspan = _sc_block_span(_c_cl, _cm.end() - 1) if _cm else None
+            if _cm is None or _cspan is None:
+                add_finding(_SC_CAT, "plugins/store/src/conformance.rs", "missing `pub struct BackendCapabilities`")
+            else:
+                _prefix = _c_cl[:_cm.start()].rstrip()
+                _attr_parts: list[str] = []
+                while _prefix.endswith("]"):
+                    _depth = 0
+                    _pos = len(_prefix) - 1
+                    while _pos >= 0:
+                        if _prefix[_pos] == "]":
+                            _depth += 1
+                        elif _prefix[_pos] == "[":
+                            _depth -= 1
+                            if _depth == 0:
+                                break
+                        _pos -= 1
+                    if _pos > 0 and _prefix[_pos - 1] == "#":
+                        _attr_parts.append(_prefix[_pos - 1:])
+                        _prefix = _prefix[:_pos - 1].rstrip()
+                    else:
+                        break
+                _attr_blob = " ".join(_attr_parts)
+                if re.search(r"#\[\s*derive\s*\([^)]*\bDefault\b", _attr_blob):
+                    add_finding(_SC_CAT, "plugins/store/src/conformance.rs", "`BackendCapabilities` must not derive `Default`")
+                if re.search(r"#\[\s*non_exhaustive\s*\]", _attr_blob):
+                    add_finding(_SC_CAT, "plugins/store/src/conformance.rs", "`BackendCapabilities` must not be `#[non_exhaustive]`")
+                _sc_cap_fields = set(re.findall(r"\bpub\s+([A-Za-z_][A-Za-z0-9_]*)\s*:", _c_cl[_cspan[0]:_cspan[1]]))
+            _conf_parts = [_c_cl]
+            _conf_sub = store_dir / "src" / "conformance"
+            if _conf_sub.is_dir():
+                for _cf in sorted(_conf_sub.rglob("*.rs")):
+                    _conf_parts.append(_sc_prod_views(_cf)[1])
+            _conf_all = "\n".join(_conf_parts)
+            for _mname in sorted(_sc_trait_fns):
+                if not re.search(rf"\.\s*{re.escape(_mname)}\s*\(", _conf_all):
+                    add_finding(_SC_CAT, "plugins/store/src/conformance.rs", f"conformance harness never calls `StoreBackend::{_mname}`")
+            for _srs in sorted((store_dir / "src").rglob("*.rs")):
+                _, _scl = _sc_prod_views(_srs)
+                if re.search(r"\bimpl\b[^{;]*\bDefault\s+for\s+BackendCapabilities\b", _scl):
+                    add_finding(_SC_CAT, _srs.relative_to(root).as_posix(), "`BackendCapabilities` must not implement `Default`")
+
+        # (a) Production OSS `impl StoreBackend` override/default matrix + inherent pub fn guard.
+        _sc_backends = _sc_matrix.get("backends") if isinstance(_sc_matrix, dict) else None
+        if _sc_matrix is not None and not isinstance(_sc_backends, dict):
+            add_finding(_SC_CAT, _SC_MATRIX_REL, "missing `[backends]` table")
+            _sc_backends = None
+        if isinstance(_sc_backends, dict):
+            for _req_b in sorted(_SC_REQUIRED_BACKENDS - set(_sc_backends)):
+                add_finding(_SC_CAT, _SC_MATRIX_REL, f"missing required backend entry `[backends.{_req_b}]`")
+            _scan_src_dirs: list[Path] = []
+            if plugins_dir.is_dir():
+                for _pd in sorted(plugins_dir.iterdir()):
+                    if _pd.is_dir() and not _pd.name.startswith(".") and (_pd / "src").is_dir():
+                        _scan_src_dirs.append(_pd / "src")
+            for _extra_src in (ui_dir / "src", imp_dir / "src", root / "eval" / "src"):
+                if _extra_src.is_dir():
+                    _scan_src_dirs.append(_extra_src)
+            _impl_re = re.compile(r"\bimpl(?:\s*<[^>]*>)?\s+(?:[A-Za-z_][A-Za-z0-9_]*::)*StoreBackend\s+for\s+([A-Za-z_][A-Za-z0-9_]*)\b[^{]*\{")
+            for _sd in _scan_src_dirs:
+                for _rs in sorted(_sd.rglob("*.rs")):
+                    if _rs.name == "tests.rs" or _rs.name.endswith("_tests.rs") or "tests" in _rs.relative_to(_sd).parts:
+                        continue
+                    _raw_txt = _rs.read_text(encoding="utf-8", errors="ignore")
+                    if "StoreBackend" not in _raw_txt:
+                        continue
+                    _, _rcl = _sc_prod_views(_rs)
+                    _rel = _rs.relative_to(root).as_posix()
+                    for _im in _impl_re.finditer(_rcl):
+                        _bname = _im.group(1)
+                        _entry = _sc_backends.get(_bname)
+                        if not isinstance(_entry, dict):
+                            add_finding(_SC_CAT, _rel, f"unregistered production `impl StoreBackend for {_bname}`; add to {_SC_MATRIX_REL}")
+                        elif _entry.get("file") != _rel:
+                            add_finding(_SC_CAT, _rel, f"`impl StoreBackend for {_bname}` file mismatch (matrix says `{_entry.get('file')}`)")
+
+            for _bname, _bcfg in sorted(_sc_backends.items()):
+                if not isinstance(_bcfg, dict):
+                    add_finding(_SC_CAT, _SC_MATRIX_REL, f"`[backends.{_bname}]` must be a table")
+                    continue
+                _bfile = _bcfg.get("file")
+                _brole = _bcfg.get("role")
+                if _brole not in _SC_ROLES:
+                    add_finding(_SC_CAT, _SC_MATRIX_REL, f"`[backends.{_bname}].role` must be one of {sorted(_SC_ROLES)}")
+                if not isinstance(_bfile, str) or not (root / _bfile).is_file():
+                    add_finding(_SC_CAT, _SC_MATRIX_REL, f"`[backends.{_bname}].file` does not exist: `{_bfile}`")
+                    continue
+                _, _bcl = _sc_prod_views(root / _bfile)
+                _bim = re.search(
+                    rf"\bimpl(?:\s*<[^>]*>)?\s+(?:[A-Za-z_][A-Za-z0-9_]*::)*StoreBackend\s+for\s+{re.escape(_bname)}\b[^{{]*\{{",
+                    _bcl,
+                )
+                _bspan = _sc_block_span(_bcl, _bim.end() - 1) if _bim else None
+                if _bspan is None:
+                    add_finding(_SC_CAT, _bfile, f"missing `impl StoreBackend for {_bname}`")
+                    continue
+                _over = _sc_top_fns(_bcl[_bspan[0]:_bspan[1]])
+                _defs = _bcfg.get("defaults")
+                if not isinstance(_defs, dict):
+                    add_finding(_SC_CAT, _SC_MATRIX_REL, f"`[backends.{_bname}.defaults]` must be a table")
+                    _defs = {}
+                for _dm, _dcfg in sorted(_defs.items()):
+                    if not isinstance(_dcfg, dict) or _dcfg.get("kind") not in _SC_DEFAULT_KINDS or not _sc_valid_reason(_dcfg.get("reason")):
+                        add_finding(_SC_CAT, _SC_MATRIX_REL, f"`[backends.{_bname}.defaults.{_dm}]` requires `kind = \"delegate\" | \"na\"` and `reason` (>= 12 chars)")
+                    elif _brole == "wrapper" and _dcfg.get("kind") == "na":
+                        add_finding(_SC_CAT, _SC_MATRIX_REL, f"wrapper `{_bname}` must explicitly forward/gate `StoreBackend::{_dm}` (no `kind = \"na\"` default)")
+                if _sc_trait_fns:
+                    for _mm in sorted(_sc_trait_fns - _over - set(_defs)):
+                        add_finding(_SC_CAT, _bfile, f"`{_bname}` neither overrides `StoreBackend::{_mm}` nor justifies it in {_SC_MATRIX_REL}")
+                    for _sm in sorted(set(_defs) & _over):
+                        add_finding(_SC_CAT, _SC_MATRIX_REL, f"stale default `{_bname}.{_sm}` (already overridden in {_bfile})")
+                    for _um in sorted(set(_defs) - _sc_trait_fns):
+                        add_finding(_SC_CAT, _SC_MATRIX_REL, f"stale default `{_bname}.{_um}` (not a `StoreBackend` method)")
+
+                _mpubs = _bcfg.get("pub_fns")
+                if not isinstance(_mpubs, dict):
+                    add_finding(_SC_CAT, _SC_MATRIX_REL, f"`[backends.{_bname}.pub_fns]` must be a table")
+                    _mpubs = {}
+                for _pf, _pcfg in sorted(_mpubs.items()):
+                    if not isinstance(_pcfg, dict) or _pcfg.get("category") not in _SC_PUB_CATS or not _sc_valid_reason(_pcfg.get("reason")):
+                        add_finding(_SC_CAT, _SC_MATRIX_REL, f"`[backends.{_bname}.pub_fns.{_pf}]` requires valid `category` and `reason` (>= 12 chars)")
+                _bpath = root / _bfile
+                _crate_src = _bpath.parent
+                while _crate_src.name != "src" and _crate_src != root:
+                    _crate_src = _crate_src.parent
+                _inh_re = re.compile(rf"\bimpl(?:\s*<[^>]*>)?\s+{re.escape(_bname)}(?:\s*<[^>]*>)?(?:\s+where\b[^{{]*)?\s*\{{")
+                _live_pubs: dict[str, str] = {}
+                for _crs in (sorted(_crate_src.rglob("*.rs")) if _crate_src.name == "src" else [_bpath]):
+                    if _crs.name == "tests.rs" or _crs.name.endswith("_tests.rs") or "tests" in _crs.relative_to(_crate_src).parts:
+                        continue
+                    if _bname not in _crs.read_text(encoding="utf-8", errors="ignore"):
+                        continue
+                    _, _ccl = _sc_prod_views(_crs)
+                    for _pm in _inh_re.finditer(_ccl):
+                        _pspan = _sc_block_span(_ccl, _pm.end() - 1)
+                        if _pspan is None:
+                            continue
+                        for _fn in _sc_top_fns(_ccl[_pspan[0]:_pspan[1]], pub_only=True):
+                            _live_pubs.setdefault(_fn, _crs.relative_to(root).as_posix())
+                for _pf in sorted(set(_live_pubs) - set(_mpubs)):
+                    add_finding(_SC_CAT, _live_pubs[_pf], f"unclassified inherent `pub fn {_bname}::{_pf}`; promote to `StoreBackend` + `store/*` RPC or classify in {_SC_MATRIX_REL}")
+                for _pf in sorted(set(_mpubs) - set(_live_pubs)):
+                    add_finding(_SC_CAT, _SC_MATRIX_REL, f"stale `[backends.{_bname}.pub_fns.{_pf}]` (no matching inherent `pub fn`)")
+
+        # (b) METHOD_STORE_* parity across rpc.rs, rpc_server.rs, rpc_backend.rs, auth.rs, matrix.
+        _sc_rpc_consts: dict[str, str] = {}
+        _sc_cat_backend: set[str] = set()
+        _sc_cat_host: set[str] = set()
+        _sc_rpc_rs = store_dir / "src" / "rpc.rs"
+        if not _sc_rpc_rs.is_file():
+            add_finding(_SC_CAT, "plugins/store/src/rpc.rs", "missing store/* RPC contract file")
+        else:
+            _r_nc, _r_cl = _sc_prod_views(_sc_rpc_rs)
+            for _cn, _wire in re.findall(r'\bpub\s+const\s+(METHOD_STORE_[A-Z0-9_]+)\s*:\s*&str\s*=\s*"([^"]+)"\s*;', _r_nc):
+                _sc_rpc_consts[_cn] = _wire
+            for _fn_name, _dst in (("store_methods", _sc_cat_backend), ("store_host_methods", _sc_cat_host)):
+                _fm = re.search(rf"\bpub\s+fn\s+{_fn_name}\s*\([^)]*\)[^{{]*\{{", _r_cl)
+                _fspan = _sc_block_span(_r_cl, _fm.end() - 1) if _fm else None
+                if _fspan is None:
+                    add_finding(_SC_CAT, "plugins/store/src/rpc.rs", f"missing `pub fn {_fn_name}()`")
+                else:
+                    _dst.update(re.findall(r"\bMETHOD_STORE_[A-Z0-9_]+\b", _r_cl[_fspan[0]:_fspan[1]]))
+            for _ov in sorted(_sc_cat_backend & _sc_cat_host):
+                add_finding(_SC_CAT, "plugins/store/src/rpc.rs", f"`{_ov}` appears in both `store_methods()` and `store_host_methods()`")
+            for _unc in sorted(set(_sc_rpc_consts) - (_sc_cat_backend | _sc_cat_host)):
+                add_finding(_SC_CAT, "plugins/store/src/rpc.rs", f"`{_unc}` is missing from `store_methods()` / `store_host_methods()`")
+
+        _sc_mrpc = _sc_matrix.get("rpc_methods") if isinstance(_sc_matrix, dict) else None
+        if _sc_matrix is not None and not isinstance(_sc_mrpc, dict):
+            add_finding(_SC_CAT, _SC_MATRIX_REL, "missing `[rpc_methods]` table")
+            _sc_mrpc = None
+        if isinstance(_sc_mrpc, dict) and _sc_rpc_consts:
+            for _cn in sorted(set(_sc_rpc_consts) - set(_sc_mrpc)):
+                add_finding(_SC_CAT, _SC_MATRIX_REL, f"`{_cn}` missing from `[rpc_methods]` API surface map")
+            for _cn in sorted(set(_sc_mrpc) - set(_sc_rpc_consts)):
+                add_finding(_SC_CAT, _SC_MATRIX_REL, f"stale `[rpc_methods.{_cn}]` (not in plugins/store/src/rpc.rs)")
+            for _cn in sorted(set(_sc_rpc_consts) & set(_sc_mrpc)):
+                _mc = _sc_mrpc[_cn]
+                if not isinstance(_mc, dict):
+                    add_finding(_SC_CAT, _SC_MATRIX_REL, f"`[rpc_methods.{_cn}]` must be a table")
+                    continue
+                if _mc.get("wire") != _sc_rpc_consts[_cn]:
+                    add_finding(_SC_CAT, _SC_MATRIX_REL, f"`[rpc_methods.{_cn}].wire` `{_mc.get('wire')}` != `{_sc_rpc_consts[_cn]}`")
+                _surf = _mc.get("surface")
+                _want_surf = "backend" if _cn in _sc_cat_backend else ("host_bridge" if _cn in _sc_cat_host else None)
+                if _surf not in ("backend", "host_bridge") or (_want_surf and _surf != _want_surf):
+                    add_finding(_SC_CAT, _SC_MATRIX_REL, f"`[rpc_methods.{_cn}].surface` `{_surf}` does not match rpc.rs catalog `{_want_surf}`")
+                _auth = _mc.get("auth")
+                if _auth not in _SC_AUTH_VARIANTS.values() or ((_auth == "host_bridge") != (_surf == "host_bridge")):
+                    add_finding(_SC_CAT, _SC_MATRIX_REL, f"`[rpc_methods.{_cn}].auth` `{_auth}` invalid for surface `{_surf}`")
+                if not isinstance(_mc.get("api"), str) or not _mc["api"].strip():
+                    add_finding(_SC_CAT, _SC_MATRIX_REL, f"`[rpc_methods.{_cn}].api` must be non-empty")
+
+        _sc_auth_rs = store_dir / "src" / "rpc_server" / "auth.rs"
+        if not _sc_auth_rs.is_file():
+            add_finding(_SC_CAT, "plugins/store/src/rpc_server/auth.rs", "missing RPC auth module")
+        else:
+            _, _a_cl = _sc_prod_views(_sc_auth_rs)
+            _am = re.search(r"\bpub\s+const\s+STORE_METHOD_AUTH_TIERS\b[^=]*=\s*&\s*\[", _a_cl)
+            _aspan = _sc_block_span(_a_cl, _am.end() - 1, "[", "]") if _am else None
+            if _aspan is None:
+                add_finding(_SC_CAT, "plugins/store/src/rpc_server/auth.rs", "missing `STORE_METHOD_AUTH_TIERS` table")
+            else:
+                _auth_map: dict[str, str] = {}
+                for _cn, _var in re.findall(
+                    r"\(\s*(METHOD_STORE_[A-Z0-9_]+)\s*,\s*StoreMethodAuthTier::([A-Za-z0-9_]+)\s*\)",
+                    _a_cl[_aspan[0]:_aspan[1]],
+                ):
+                    if _cn in _auth_map:
+                        add_finding(_SC_CAT, "plugins/store/src/rpc_server/auth.rs", f"duplicate `STORE_METHOD_AUTH_TIERS` entry `{_cn}`")
+                    _auth_map[_cn] = _SC_AUTH_VARIANTS.get(_var, _var)
+                for _cn in sorted(set(_sc_rpc_consts) - set(_auth_map)):
+                    add_finding(_SC_CAT, "plugins/store/src/rpc_server/auth.rs", f"`{_cn}` missing from `STORE_METHOD_AUTH_TIERS`")
+                for _cn in sorted(set(_auth_map) - set(_sc_rpc_consts)):
+                    add_finding(_SC_CAT, "plugins/store/src/rpc_server/auth.rs", f"unknown `{_cn}` in `STORE_METHOD_AUTH_TIERS`")
+                if isinstance(_sc_mrpc, dict):
+                    for _cn in sorted(set(_auth_map) & set(_sc_mrpc)):
+                        _mc = _sc_mrpc[_cn]
+                        if isinstance(_mc, dict) and _mc.get("auth") != _auth_map[_cn]:
+                            add_finding(_SC_CAT, "plugins/store/src/rpc_server/auth.rs", f"`{_cn}` auth tier `{_auth_map[_cn]}` != matrix `{_mc.get('auth')}`")
+
+        _sc_srv_rs = store_dir / "src" / "rpc_server.rs"
+        if not _sc_srv_rs.is_file():
+            add_finding(_SC_CAT, "plugins/store/src/rpc_server.rs", "missing RPC server module")
+        else:
+            _s_nc, _s_cl = _sc_prod_views(_sc_srv_rs)
+            _reg = set(re.findall(r"\bregister_(?:rpc|stream)\s*\(\s*(METHOD_STORE_[A-Z0-9_]+)\b", _s_cl))
+            _gated = set(re.findall(r"\brequire_method_auth\s*\(\s*(METHOD_STORE_[A-Z0-9_]+)\s*\)", _s_cl))
+            for _cn in sorted(_sc_cat_backend - _reg):
+                add_finding(_SC_CAT, "plugins/store/src/rpc_server.rs", f"`{_cn}` not registered via `register_rpc`/`register_stream`")
+            for _cn in sorted(_reg - _sc_cat_backend):
+                add_finding(_SC_CAT, "plugins/store/src/rpc_server.rs", f"registered `{_cn}` is not in `store_methods()`")
+            for _cn in sorted(_sc_cat_backend - _gated):
+                add_finding(_SC_CAT, "plugins/store/src/rpc_server.rs", f"`{_cn}` missing `require_method_auth({_cn})` gate")
+            for _raw_m in sorted(set(re.findall(r'\bregister_(?:rpc|stream)\s*\(\s*"(store/[^"]*)"', _s_nc))):
+                add_finding(_SC_CAT, "plugins/store/src/rpc_server.rs", f"raw RPC method literal `\"{_raw_m}\"`; use a `METHOD_STORE_*` constant")
+
+        _sc_cli_rs = store_dir / "src" / "rpc_backend.rs"
+        if not _sc_cli_rs.is_file():
+            add_finding(_SC_CAT, "plugins/store/src/rpc_backend.rs", "missing RpcStoreBackend client module")
+        else:
+            _, _rb_cl = _sc_prod_views(_sc_cli_rs)
+            _rb_no_use = re.sub(r"\buse\s+[^;]+;", " ", _rb_cl)
+            _rb_used = set(re.findall(r"\bMETHOD_STORE_[A-Z0-9_]+\b", _rb_no_use))
+            for _cn in sorted(_sc_cat_backend - _rb_used):
+                add_finding(_SC_CAT, "plugins/store/src/rpc_backend.rs", f"`{_cn}` is never called/forwarded in `rpc_backend.rs`")
+            for _cn in sorted(_rb_used & _sc_cat_host):
+                add_finding(_SC_CAT, "plugins/store/src/rpc_backend.rs", f"host-bridge `{_cn}` must not be called from `rpc_backend.rs`")
+
+        # (c) StoreRouter::tool_decls() (tools.rs) vs plugins/store/plugin.toml [[tools]] & store_client.
+        _sc_pt = store_dir / "plugin.toml"
+        _sc_tools_rs = store_dir / "src" / "tools.rs"
+        _sc_toml_tools: dict[str, tuple[object, object]] | None = None
+        if not _sc_pt.is_file():
+            add_finding(_SC_CAT, "plugins/store/plugin.toml", "missing plugins/store/plugin.toml")
+        else:
+            _pt_data = _parse_manifest_toml(_sc_pt)
+            if isinstance(_pt_data, dict):
+                _pt_contracts = _pt_data.get("contracts")
+                if not isinstance(_pt_contracts, dict) or _pt_contracts.get("store") != 1:
+                    add_finding(_SC_CAT, "plugins/store/plugin.toml", "must declare `[contracts] store = 1`")
+                _pt_caps = _pt_data.get("capabilities")
+                _pt_allow = set(_pt_caps.get("allow", [])) if isinstance(_pt_caps, dict) and isinstance(_pt_caps.get("allow"), list) else set()
+                for _need_cap in ("tools", "skills"):
+                    if _need_cap not in _pt_allow:
+                        add_finding(_SC_CAT, "plugins/store/plugin.toml", f"`[capabilities].allow` must include `{_need_cap}`")
+                _sc_toml_tools = {}
+                for _td in _pt_data.get("tools", []) if isinstance(_pt_data.get("tools"), list) else []:
+                    if not isinstance(_td, dict):
+                        continue
+                    _tn = str(_td.get("name", ""))
+                    if _tn in _sc_toml_tools:
+                        add_finding(_SC_CAT, "plugins/store/plugin.toml", f"duplicate `[[tools]]` entry `{_tn}`")
+                    _sc_toml_tools[_tn] = (_td.get("door"), _td.get("description"))
+                _cg = next(
+                    (g for g in (_pt_data.get("groups") or []) if isinstance(g, dict) and g.get("name") == "store_client"),
+                    None,
+                )
+                if _cg is None or not isinstance(_cg.get("tools"), list):
+                    add_finding(_SC_CAT, "plugins/store/plugin.toml", "missing `store_client` group `tools` list")
+                else:
+                    _cg_set = set(_cg["tools"])
+                    if _cg_set != set(_sc_toml_tools):
+                        add_finding(
+                            _SC_CAT,
+                            "plugins/store/plugin.toml",
+                            f"`store_client.tools` drifts from `[[tools]]` (missing={sorted(set(_sc_toml_tools) - _cg_set)}, extra={sorted(_cg_set - set(_sc_toml_tools))})",
+                        )
+        if not _sc_tools_rs.is_file():
+            add_finding(_SC_CAT, "plugins/store/src/tools.rs", "missing StoreRouter tools module")
+        elif _sc_toml_tools is not None:
+            _t_nc, _t_cl = _sc_prod_views(_sc_tools_rs)
+            if not re.search(r"\bpub\s+fn\s+tool_decls\s*\(", _t_cl):
+                add_finding(_SC_CAT, "plugins/store/src/tools.rs", "missing `pub fn tool_decls()`")
+            _reg_tools = set(re.findall(r'\bstore_tool_routed\s*\(\s*ctx\s*,\s*&self\s*,\s*"([^"]+)"', _t_nc))
+            _door_map: dict[str, str] = {}
+            _dm = re.search(r"\bpub\s+fn\s+tool_door\s*\([^)]*\)[^{]*\{", _t_cl)
+            _dspan = _sc_block_span(_t_cl, _dm.end() - 1) if _dm else None
+            if _dspan is not None:
+                for _lhs, _dv in re.findall(
+                    r'((?:"[^"]+"\s*\|\s*)*"[^"]+")\s*=>\s*Some\s*\(\s*(?:[A-Za-z_][A-Za-z0-9_]*::)*DoorClass::([A-Za-z]+)\s*\)',
+                    _t_nc[_dspan[0]:_dspan[1]],
+                ):
+                    for _tn in re.findall(r'"([^"]+)"', _lhs):
+                        _door_map[_tn] = _SC_DOOR_VARIANTS.get(_dv, _dv)
+            _desc_map: dict[str, str] = {}
+            _dsm = re.search(r"\bfn\s+store_tool_description\s*\([^)]*\)[^{]*\{", _t_cl)
+            _dsspan = _sc_block_span(_t_cl, _dsm.end() - 1) if _dsm else None
+            if _dsspan is not None:
+                for _tn, _desc in re.findall(r'"([^"]+)"\s*=>\s*"((?:\\.|[^"\\])*)"', _t_nc[_dsspan[0]:_dsspan[1]]):
+                    _desc_map[_tn] = _desc
+            _inv_tools: set[str] = set()
+            _ivm = re.search(r"\bpub\s+async\s+fn\s+invoke_tool\s*\([^)]*\)[^{]*\{", _t_cl)
+            _ivspan = _sc_block_span(_t_cl, _ivm.end() - 1) if _ivm else None
+            if _ivspan is not None:
+                _inv_tools = set(re.findall(r'"([a-z][a-z0-9_]*)"\s*=>', _t_nc[_ivspan[0]:_ivspan[1]]))
+            _toml_names = set(_sc_toml_tools)
+            for _label, _got_set in (
+                ("StoreRouter::register", _reg_tools),
+                ("StoreRouter::tool_door", set(_door_map)),
+                ("store_tool_description", set(_desc_map)),
+                ("StoreRouter::invoke_tool", _inv_tools),
+            ):
+                if _got_set != _toml_names:
+                    add_finding(
+                        _SC_CAT,
+                        "plugins/store/src/tools.rs",
+                        f"`{_label}` drifts from plugin.toml `[[tools]]` (missing_in_toml={sorted(_got_set - _toml_names)}, missing_in_code={sorted(_toml_names - _got_set)})",
+                    )
+            for _tn in sorted(_toml_names & set(_door_map)):
+                if _door_map[_tn] != _sc_toml_tools[_tn][0]:
+                    add_finding(_SC_CAT, "plugins/store/src/tools.rs", f"tool `{_tn}` door `{_door_map[_tn]}` != plugin.toml `{_sc_toml_tools[_tn][0]}`")
+            for _tn in sorted(_toml_names & set(_desc_map)):
+                if _desc_map[_tn] != _sc_toml_tools[_tn][1]:
+                    add_finding(_SC_CAT, "plugins/store/src/tools.rs", f"tool `{_tn}` description drifts from plugin.toml `[[tools]]`")
+
+        # (d) Every OSS [contracts] store = 1 plugin runs shared conformance, and store skill stays in sync.
+        for _pt in (sorted(plugins_dir.glob("*/plugin.toml")) if plugins_dir.is_dir() else []):
+            _pd = _pt.parent
+            if _pd.name.startswith(".") or not _pt.is_file():
+                continue
+            _md = _parse_manifest_toml(_pt)
+            _ct = _md.get("contracts") if isinstance(_md, dict) else None
+            if not (isinstance(_ct, dict) and _ct.get("store") == 1):
+                continue
+            _tdir = _pd / "tests"
+            _has_conf = False
+            if _tdir.is_dir():
+                for _tf in sorted(_tdir.rglob("*.rs")):
+                    _tcl = strip_rust_literals_and_comments(_tf.read_text(encoding="utf-8", errors="ignore"))
+                    if (
+                        "impromptu_store::conformance" in _tcl
+                        and re.search(r"\bBackendCapabilities\b", _tcl)
+                        and re.search(r"\brun_conformance(?:_with_clock)?\s*\(", _tcl)
+                        and re.search(r"\bassert_snapshot_parity\s*\(", _tcl)
+                    ):
+                        _has_conf = True
+                        break
+            if not _has_conf:
+                add_finding(
+                    _SC_CAT,
+                    f"plugins/{_pd.name}/plugin.toml",
+                    "`[contracts] store = 1` plugin must have a `tests/*.rs` invoking `impromptu_store::conformance` (`BackendCapabilities`, `run_conformance*`, `assert_snapshot_parity`)",
+                )
+            if isinstance(_sc_backends, dict):
+                _pref = f"plugins/{_pd.name}/src/"
+                if not any(isinstance(v, dict) and str(v.get("file", "")).startswith(_pref) for v in _sc_backends.values()):
+                    add_finding(_SC_CAT, _SC_MATRIX_REL, f"`[contracts] store = 1` plugin `plugins/{_pd.name}` has no registered backend in `[backends]`")
+
+        _sc_skill_rel = "plugins/store/skills/store/SKILL.md"
+        _sc_skill_md = root / _sc_skill_rel
+        if not _sc_skill_md.is_file():
+            add_finding(_SC_CAT, _sc_skill_rel, "missing Store contract propagation skill")
+        else:
+            _sk_txt = _sc_skill_md.read_text(encoding="utf-8", errors="ignore")
+            _sk_lines = _sk_txt.splitlines()
+            for _lno, _ln in enumerate(_sk_lines, 1):
+                if len(_ln) > 80:
+                    add_finding(_SC_CAT, f"{_sc_skill_rel}:{_lno}", f"line exceeds 80 columns ({len(_ln)})")
+            if not re.search(r"(?m)^tags:\s*\[[^\]]+\]\s*$", _sk_txt):
+                add_finding(_SC_CAT, _sc_skill_rel, "missing non-empty `tags: [...]` frontmatter for auto-triggering")
+            for _tok in (
+                "StoreBackend", "StoreRead", "CommitOp", "Precondition", "CommitError",
+                "FilterOp", "OrderBy", "SqlVal", "TableSpec", "WatchFilter",
+                "BackendCapabilities", "run_conformance", "assert_snapshot_parity",
+                "STORE_METHOD_AUTH_TIERS", "require_method_auth", "StoreRouter::tool_decls",
+                _SC_MATRIX_REL,
+                "plugins/store/src/conformance.rs",
+                "plugins/store/src/backend.rs",
+                "plugins/store/src/rpc.rs",
+                "plugins/store/src/rpc_server.rs",
+                "plugins/store/src/rpc_backend.rs",
+                "plugins/store/src/rpc_server/auth.rs",
+                "plugins/store/src/tools.rs",
+                "plugins/store/plugin.toml",
+                "specs/store.md",
+            ):
+                if _tok not in _sk_txt:
+                    add_finding(_SC_CAT, _sc_skill_rel, f"missing required contract token `{_tok}`")
+            _sk_corpus = _sk_txt
+            _sk_refs = store_dir / "skills" / "store" / "references"
+            if _sk_refs.is_dir():
+                for _rf in sorted(_sk_refs.rglob("*.md")):
+                    _rtxt = _rf.read_text(encoding="utf-8", errors="ignore")
+                    _rrel = _rf.relative_to(root).as_posix()
+                    for _lno, _ln in enumerate(_rtxt.splitlines(), 1):
+                        if len(_ln) > 80:
+                            add_finding(_SC_CAT, f"{_rrel}:{_lno}", f"line exceeds 80 columns ({len(_ln)})")
+                    _sk_corpus += "\n" + _rtxt
+            if isinstance(_sc_backends, dict):
+                for _bname, _bcfg in sorted(_sc_backends.items()):
+                    if f"`{_bname}`" not in _sk_txt:
+                        add_finding(_SC_CAT, _sc_skill_rel, f"missing registered backend `{_bname}`")
+                    if isinstance(_bcfg, dict) and isinstance(_bcfg.get("file"), str):
+                        if f"`{_bcfg['file']}`" not in _sk_corpus:
+                            add_finding(_SC_CAT, _sc_skill_rel, f"skill corpus missing backend file `{_bcfg['file']}`")
+            for _mname in sorted(_sc_trait_fns):
+                if f"`{_mname}`" not in _sk_corpus:
+                    add_finding(_SC_CAT, _sc_skill_rel, f"skill corpus missing `StoreBackend::{_mname}`")
+            for _cn in sorted(_sc_rpc_consts):
+                if f"`{_cn}`" not in _sk_corpus:
+                    add_finding(_SC_CAT, _sc_skill_rel, f"skill corpus missing RPC constant `{_cn}`")
+            for _stale_cn in sorted(set(re.findall(r"`(METHOD_STORE_[A-Z0-9_]+)`", _sk_corpus)) - set(_sc_rpc_consts)):
+                add_finding(_SC_CAT, _sc_skill_rel, f"skill corpus cites stale RPC constant `{_stale_cn}`")
+            for _cf in sorted(_sc_cap_fields):
+                if f"`{_cf}`" not in _sk_corpus:
+                    add_finding(_SC_CAT, _sc_skill_rel, f"skill corpus missing `BackendCapabilities.{_cf}`")
 
     # 11g: security-door-class (DoorClass policy enforcement + ban networked package installs in scripts/verifiers)
     if any(
@@ -6563,6 +7135,11 @@ if not ui_only:
     ]
     if (root / "ui" / "skills").is_dir():
         skill_md_targets.extend(sorted((root / "ui" / "skills").rglob("*.md")))
+    if (store_dir / "skills").is_dir():
+        skill_md_targets.extend(sorted((store_dir / "skills").rglob("*.md")))
+    _store_skill_md = store_dir / "skills" / "store" / "SKILL.md"
+    if (store_dir / "src" / "backend.rs").is_file() and _store_skill_md not in skill_md_targets:
+        skill_md_targets.append(_store_skill_md)
     if (root / "skills" / "create-plugin" / "SKILL.md").is_file():
         skill_md_targets.append(root / "skills" / "create-plugin" / "SKILL.md")
     for smd in skill_md_targets:
@@ -7323,6 +7900,7 @@ if not ui_only:
     _EXTLESS_REPO_FILES = frozenset({"BUILD", "LICENSE", "OWNERS", "METADATA"})
     _OPTIONAL_LAZY_DIRS = frozenset({"specs/adr", "mobile/dist", "mobile/www"})
     _VERIFIER_SELF_SKIP = frozenset({
+        "verifiers/_path_guards.py",
         "verifiers/doctor.sh",
         "verifiers/doctor_gates_test.py",
         "verifiers/test_oss_gates.sh",
@@ -11364,6 +11942,7 @@ else:
         sys.path.insert(0, str(_pg_dir))
     from _path_guards import (  # noqa: E402
         mask_ts,
+        scan_comment_hygiene_trees,
         scan_commit_before_hooks,
         scan_core_zone_contracts,
         scan_execution_zone_boundaries,
@@ -11441,6 +12020,43 @@ else:
         check_rust_parity=not ui_only,
     ):
         add_finding(_ax_cat, _ax_loc, _ax_msg)
+
+    # 13d (R8-3): deterministic non-doc `//` comment hygiene across OSS trees.
+    # Rejects bare TODO/FIXME/HACK/XXX without tracked refs, dead
+    # todo//docs//host/src/ paths, and volatile `§X.Y` spec-section citations
+    # while preserving `///`, `//!`, JSDoc `/** */`, string/regex literals,
+    # URLs, and `// SAFETY:` comments.
+    _comment_hyg_tops = (
+        [ui_dir, mobile_dir] + plugin_ui_dirs
+        if ui_only
+        else [
+            core_dir,
+            imp_dir,
+            plugins_dir,
+            eval_dir,
+            ui_dir,
+            mobile_dir,
+            root / "scripts",
+            root / "skills",
+            root / "verifiers",
+        ]
+    )
+    # Frozen 1-entry protected-root cap for preexisting `imp/src/cli/setup_tailscale.rs`
+    # `§3.2.3` pending owner-approved `imp/` cleanup; any new violation in `core/`
+    # or `imp/` (including a 2nd hit in `setup_tailscale.rs`) fails closed.
+    _PROTECTED_LEGACY_COMMENT_HYGIENE = {
+        "imp/src/cli/setup_tailscale.rs": 1,
+    }
+    for _ch_cat, _ch_loc, _ch_msg in scan_comment_hygiene_trees(
+        root,
+        _comment_hyg_tops,
+        include_rust=not ui_only,
+        include_ts=True,
+        include_other_comments=not ui_only,
+        skip_prefixes=("eval/tasks/", "eval/suites/"),
+        protected_legacy_caps=_PROTECTED_LEGACY_COMMENT_HYGIENE,
+    ):
+        add_finding(_ch_cat, _ch_loc, _ch_msg)
 
     # 14a: ts-predicate-mutation (shift-left guard for defect:correctness).
     # Runs in both full and --ui-only modes and hard-fails under STRICT_ARCH=0.
@@ -13638,6 +14254,790 @@ if not ui_only:
                         + " and ".join(_gaps),
                     )
 
+    # 16a: spec-protected-root-parity & 16b: spec-contract-parity
+    # (compact structural shift-left guards for defect:spec_gap; full mode,
+    # hard-fail under STRICT_ARCH=0). Every rule is anchored on its live
+    # authoritative source file and auto-retires when that file is absent or
+    # relaxes the contract.
+    def _run_spec_gap_guards() -> None:
+        cat_a = "spec-protected-root-parity"
+        cat_b = "spec-contract-parity"
+        store_transport_deps = frozenset({
+            "axum", "axum-server", "h2", "hyper", "hyper-rustls", "hyper-util",
+            "native-tls", "openssl", "postgres", "reqwest", "rustls",
+            "rustls-platform-verifier", "sqlx", "tokio-native-tls",
+            "tokio-postgres", "tokio-postgres-rustls", "tokio-rustls",
+            "tokio-tungstenite", "tonic", "tower-http", "tungstenite", "ureq",
+        })
+        legacy_caller_store_max = {"plugins/flywheel/src/lib.rs": 1}
+
+        def _read_plain(path: Path) -> str | None:
+            if not path.is_file() or path.is_symlink():
+                return None
+            return path.read_text(encoding="utf-8", errors="ignore")
+
+        def _near(text: str, needle: str, rx: re.Pattern[str], before: int, after: int) -> bool:
+            pos = text.find(needle)
+            nlen = len(needle)
+            tlen = len(text)
+            while pos != -1:
+                if rx.search(text, max(0, pos - before), min(tlen, pos + nlen + after)):
+                    return True
+                pos = text.find(needle, pos + nlen)
+            return False
+
+        def _near_sub(text: str, needle: str, targets: tuple[str, ...], span: int) -> bool:
+            pos = text.find(needle)
+            nlen = len(needle)
+            while pos != -1:
+                win = text[pos : pos + nlen + span]
+                if any(t in win for t in targets):
+                    return True
+                pos = text.find(needle, pos + nlen)
+            return False
+
+        # --- #16a (1): plugins/store/Cargo.toml zero unconditional transport deps ---
+        store_cargo_txt = _read_plain(root / "plugins/store/Cargo.toml")
+        if store_cargo_txt is not None:
+            if tomllib is None:
+                add_finding(
+                    cat_a,
+                    "plugins/store/Cargo.toml",
+                    "Python >= 3.11 (tomllib) required to verify `plugins/store` leaf purity",
+                )
+            else:
+                ws_transport_aliases: dict[str, str] = {}
+                if isinstance(_root_cargo_data, dict):
+                    ws_tbl = _root_cargo_data.get("workspace")
+                    ws_deps = ws_tbl.get("dependencies") if isinstance(ws_tbl, dict) else None
+                    if isinstance(ws_deps, dict):
+                        for wkey, wspec in ws_deps.items():
+                            if isinstance(wspec, dict):
+                                wpkg = wspec.get("package")
+                                if isinstance(wpkg, str) and wpkg in store_transport_deps:
+                                    ws_transport_aliases[wkey] = wpkg
+                try:
+                    sc_data = tomllib.loads(store_cargo_txt)
+                except tomllib.TOMLDecodeError as exc:
+                    add_finding(cat_a, "plugins/store/Cargo.toml", f"invalid TOML: {exc}")
+                    sc_data = None
+                if isinstance(sc_data, dict):
+                    feats = sc_data.get("features")
+                    default_enabled: set[str] = set()
+                    if isinstance(feats, dict) and isinstance(feats.get("default"), list):
+                        queue = [str(x) for x in feats["default"]]
+                        while queue:
+                            item = queue.pop()
+                            if item in default_enabled:
+                                continue
+                            default_enabled.add(item)
+                            if "/" in item and "?/" not in item:
+                                default_enabled.add(item.split("/", 1)[0])
+                            sub = feats.get(item)
+                            if isinstance(sub, list):
+                                queue.extend(str(x) for x in sub)
+                    dep_tables: list[tuple[str, dict]] = []
+                    if isinstance(sc_data.get("dependencies"), dict):
+                        dep_tables.append(("dependencies", sc_data["dependencies"]))
+                    targets = sc_data.get("target")
+                    if isinstance(targets, dict):
+                        for tname, tval in sorted(targets.items()):
+                            if isinstance(tval, dict) and isinstance(tval.get("dependencies"), dict):
+                                dep_tables.append((f"target.{tname}.dependencies", tval["dependencies"]))
+                    for sec_label, tbl in dep_tables:
+                        for dkey, dspec in sorted(tbl.items()):
+                            if isinstance(dspec, dict):
+                                raw_pkg = dspec.get("package")
+                                if raw_pkg is not None and not isinstance(raw_pkg, str):
+                                    add_finding(
+                                        cat_a,
+                                        "plugins/store/Cargo.toml",
+                                        f"`{sec_label}.{dkey}.package` must be a string",
+                                    )
+                                    continue
+                                if raw_pkg:
+                                    pkg = raw_pkg
+                                elif dspec.get("workspace") is True:
+                                    pkg = ws_transport_aliases.get(dkey, dkey)
+                                else:
+                                    pkg = dkey
+                            else:
+                                pkg = dkey
+                            if pkg not in store_transport_deps:
+                                continue
+                            is_opt = isinstance(dspec, dict) and dspec.get("optional") is True
+                            in_def = dkey in default_enabled or f"dep:{dkey}" in default_enabled
+                            if not is_opt or in_def:
+                                add_finding(
+                                    cat_a,
+                                    "plugins/store/Cargo.toml",
+                                    f"unconditional transport dependency `{pkg}` (via `{sec_label}.{dkey}`) "
+                                    "violates `plugins/store` leaf purity; move to a separate gateway "
+                                    "plugin or mark `optional = true` outside `default`",
+                                )
+
+        # --- #16a (2): exhaustive imp/tests/settings_schema_parity_test.rs disk parity ---
+        parity_rel = "imp/tests/settings_schema_parity_test.rs"
+        parity_raw = _read_plain(root / parity_rel)
+        if parity_raw is not None and '"plugin.toml"' in parity_raw and "assert_eq!" in parity_raw:
+            p_nc, p_cl = _strip_rust_views(parity_raw, need_no_comments=True)
+            if '"plugin.toml"' in p_nc and "assert_eq!" in p_cl:
+                p_sets = _vs_extract_rs_const_sets(p_nc, p_cl)
+                p_const = next(
+                    (
+                        k for k in sorted(p_sets)
+                        if k == "ALL_18_BUILTIN_PLUGIN_DIRS"
+                        or (k.startswith("ALL_") and k.endswith("_PLUGIN_DIRS"))
+                        or k.endswith("_BUILTIN_PLUGIN_DIRS")
+                    ),
+                    None,
+                )
+                if p_const is not None:
+                    p_dirs = p_sets[p_const]
+                    p_root = root / "plugins"
+                    if p_root.is_dir() and not p_root.is_symlink():
+                        with os.scandir(p_root) as it:
+                            disk_dirs = {
+                                ent.name
+                                for ent in it
+                                if ent.is_dir(follow_symlinks=False)
+                                and (Path(ent.path) / "plugin.toml").is_file()
+                            }
+                        for nm in sorted(disk_dirs - p_dirs):
+                            add_finding(
+                                cat_a,
+                                f"plugins/{nm}/plugin.toml",
+                                f"missing from `{p_const}` in `{parity_rel}` "
+                                "(requires owner-approved `imp/` test registration)",
+                            )
+                        for nm in sorted(p_dirs - disk_dirs):
+                            add_finding(
+                                cat_a,
+                                parity_rel,
+                                f"`{p_const}` lists stale entry `{nm}` with no "
+                                f"`plugins/{nm}/plugin.toml` on disk",
+                            )
+
+        # --- #16b: live-source anchors & structural Rust checks ---
+        tp_txt = _read_plain(root / "plugins/turn/src/plugin/runtime/tool_proxy.rs")
+        has_compact = bool(tp_txt and '"context/compact"' in tp_txt and '.get("patch")' in tp_txt)
+
+        lc_txt = _read_plain(root / "core/src/plugin/lifecycle.rs")
+        has_subagent = bool(
+            lc_txt
+            and "struct HostContext" in lc_txt
+            and "pub is_subagent" in lc_txt
+            and "pub spawn_depth" in lc_txt
+        )
+
+        auth_txt = _read_plain(root / "plugins/store/src/rpc_server/auth.rs")
+        has_reserved_store = bool(auth_txt and "fn ops_claim_reserved_store" in auth_txt)
+
+        if not (has_compact or has_subagent or has_reserved_store):
+            return
+
+        stack_dirs = _discover_stack_dirs(root)
+        eo_cand_toml: dict[str, str] = {}
+        if has_subagent:
+            for pbase in [root / "plugins", *(sd / "plugins" for sd in stack_dirs)]:
+                if not pbase.is_dir() or pbase.is_symlink():
+                    continue
+                with os.scandir(pbase) as it:
+                    for ent in sorted(it, key=lambda e: e.name):
+                        if not ent.is_dir(follow_symlinks=False):
+                            continue
+                        pt_txt = _read_plain(Path(ent.path) / "plugin.toml")
+                        if pt_txt is not None and "external-only" in pt_txt:
+                            eo_cand_toml[Path(ent.path).relative_to(root).as_posix() + "/src/"] = pt_txt
+            if eo_cand_toml and tomllib is None:
+                for eo_pfx in sorted(eo_cand_toml):
+                    add_finding(
+                        cat_b,
+                        f"{eo_pfx[:-4]}plugin.toml",
+                        "Python >= 3.11 (tomllib) required to verify external-only subagent guards",
+                    )
+                eo_cand_toml.clear()
+        ext_only_prefixes = tuple(eo_cand_toml)
+
+        if not (has_compact or has_reserved_store or ext_only_prefixes):
+            return
+
+        # Lazy map from non-test OSS rel -> (raw_lines, tmask) for on-demand _rs_nontest_pair.
+        oss_raw_by_rel: dict[str, tuple[list[str], list[bool]]] | None = None
+
+        def _oss_raw(rel: str) -> tuple[list[str], list[bool]] | None:
+            nonlocal oss_raw_by_rel
+            if oss_raw_by_rel is None:
+                oss_raw_by_rel = {
+                    r: (raw, tm)
+                    for r, raw, _cl, tm, is_t in rust_cache
+                    if not is_t and not r.endswith("/tests.rs")
+                }
+            return oss_raw_by_rel.get(rel)
+
+        mspec_re = re.compile(r"\bMethodSpec::rpc\s*::\s*<")
+        compact_arg_re = re.compile(
+            r'^(?:(?:[A-Za-z0-9_]+::)*METHOD_CONTEXT_COMPACT|"context/compact")$'
+        )
+        caller_store_re = re.compile(
+            r'\bCaller::new\s*\(\s*'
+            r'(?:'
+            r'(?:(?:std|alloc)::string::)?String::from\(\s*(?:"store"|(?:[A-Za-z0-9_]+::)*STORE_PRINCIPAL)\s*,?\s*\)'
+            r'|(?:"store"|(?:[A-Za-z0-9_]+::)*STORE_PRINCIPAL)(?:\s*\.\s*(?:to_string|to_owned|into|as_ref)\s*\(\s*\))?'
+            r')\s*,?\s*\)'
+        )
+        req_by_store_re = re.compile(
+            r'(?:\brequested_by|"requested_by")\s*(:)\s*(?:Some\(\s*)?'
+            r'(?:'
+            r'(?:(?:std|alloc)::string::)?String::from\(\s*(?:"store"|(?:[A-Za-z0-9_]+::)*STORE_PRINCIPAL\b)\s*,?\s*\)'
+            r'|(?:"store"|(?:[A-Za-z0-9_]+::)*STORE_PRINCIPAL\b)'
+            r')'
+        )
+        spawn_key_re = re.compile(
+            r'\.(?:contains_key\s*\(\s*"spawn_id"\s*\)'
+            r'|get\s*\(\s*"spawn_id"\s*\)\s*\.\s*is_(?:some|some_and|none)\b)'
+        )
+        host_is_sub_re = re.compile(r"\.is_subagent\b|\bHostContext\b")
+        host_depth_re = re.compile(r"\bspawn_depth\b")
+
+        eo_spawn_hits: dict[str, list[tuple[str, int]]] = {}
+        eo_has_sub: set[str] = set()
+        eo_has_depth: set[str] = set()
+
+        def _scan_rs(
+            rel: str, raw: str, tmask: list[bool] | None, eo_pfx: str | None, *, is_oss: bool
+        ) -> None:
+            want_c = has_compact and "MethodSpec::rpc" in raw and (
+                "METHOD_CONTEXT_COMPACT" in raw or '"context/compact"' in raw
+            )
+            want_s = has_reserved_store and (
+                ('"store"' in raw or "STORE_PRINCIPAL" in raw)
+                and (
+                    _near_sub(raw, "Caller::new", ('"store"', "STORE_PRINCIPAL"), 240)
+                    or _near_sub(raw, "requested_by", ('"store"', "STORE_PRINCIPAL"), 240)
+                )
+            )
+            want_e = eo_pfx is not None and (
+                ('"spawn_id"' in raw and _near(raw, '"spawn_id"', spawn_key_re, 24, 32))
+                or "is_subagent" in raw or "HostContext" in raw or "spawn_depth" in raw
+            )
+            if not (want_c or want_s or want_e):
+                return
+            if is_oss and _oss_is_symlink(rel):
+                return
+            nc, cl = _rs_nontest_pair(raw, tmask=tmask)
+            if want_c:
+                for m in mspec_re.finditer(cl):
+                    a_end = _find_matching_delim(cl, m.end(), "<", ">")
+                    if a_end == -1:
+                        continue
+                    p_open = _skip_ws(cl, a_end + 1)
+                    if p_open >= len(cl) or cl[p_open] != "(":
+                        continue
+                    p_end = _find_matching_delim(cl, p_open + 1, "(", ")")
+                    if p_end == -1:
+                        continue
+                    arg = nc[p_open + 1 : p_end].strip().rstrip(",").strip()
+                    if not compact_arg_re.match(arg):
+                        continue
+                    t_depth = 0
+                    t_comma = -1
+                    for tp in range(m.end(), a_end):
+                        tc = cl[tp]
+                        if tc in "([{<":
+                            t_depth += 1
+                        elif tc in ")]}>":
+                            t_depth -= 1
+                        elif tc == "," and t_depth == 0:
+                            t_comma = tp
+                            break
+                    if t_comma == -1:
+                        continue
+                    resp = cl[t_comma + 1 : a_end].strip().rstrip(",").strip()
+                    resp = resp.rsplit("::", 1)[-1].strip()
+                    if resp != "CompactResult":
+                        ln = cl.count("\n", 0, m.start()) + 1
+                        add_finding(
+                            cat_b,
+                            f"{rel}:{ln}",
+                            f"`MethodSpec::rpc` for `context/compact` returns `{resp}` "
+                            "instead of `CompactResult` (`{ patch: StatePatch }` envelope)",
+                        )
+            if want_s:
+                c_hits = [
+                    (cl.count("\n", 0, m.start()) + 1, " ".join(m.group(0).split()))
+                    for m in caller_store_re.finditer(nc)
+                    if cl[m.start() : m.start() + 6] == "Caller"
+                ]
+                cap = legacy_caller_store_max.get(rel, 0)
+                for ln, snip in c_hits[cap:]:
+                    note = f" (exceeds legacy cap {cap})" if cap else ""
+                    add_finding(
+                        cat_b,
+                        f"{rel}:{ln}",
+                        f"`{snip}` demotes reserved `\"store\"` to `\"agent:store\"` and "
+                        f"fails `ops_claim_reserved_store` over RPC{note}",
+                    )
+                for m in req_by_store_re.finditer(nc):
+                    if cl[m.start(1)] != ":":
+                        continue
+                    ln = cl.count("\n", 0, m.start()) + 1
+                    snip = " ".join(m.group(0).split())
+                    add_finding(
+                        cat_b,
+                        f"{rel}:{ln}",
+                        f"`{snip}` claims reserved `\"store\"` principal "
+                        "(rejected by `ops_claim_reserved_store` over RPC)",
+                    )
+            if want_e and eo_pfx is not None:
+                if "is_subagent" in cl and host_is_sub_re.search(cl):
+                    eo_has_sub.add(eo_pfx)
+                if host_depth_re.search(cl):
+                    eo_has_depth.add(eo_pfx)
+                for m in spawn_key_re.finditer(nc):
+                    if cl[m.start() : m.start() + 1] == ".":
+                        eo_spawn_hits.setdefault(eo_pfx, []).append(
+                            (rel, cl.count("\n", 0, m.start()) + 1)
+                        )
+
+        for rrel, _rcl, rtm, rtxt in _oss_joined:
+            if rrel.endswith("/tests.rs"):
+                continue
+            eo_pfx = next((p for p in ext_only_prefixes if rrel.startswith(p)), None)
+            maybe = (
+                (has_compact and "MethodSpec::rpc" in rtxt)
+                or (
+                    has_reserved_store
+                    and ("Caller::new" in rtxt or "requested_by" in rtxt or "json!" in rtxt)
+                )
+                or (
+                    eo_pfx is not None
+                    and (
+                        "contains_key" in rtxt or ".get" in rtxt or "is_subagent" in rtxt
+                        or "HostContext" in rtxt or "spawn_depth" in rtxt
+                    )
+                )
+            )
+            if not maybe:
+                continue
+            entry = _oss_raw(rrel)
+            if entry is not None:
+                _scan_rs(rrel, "\n".join(entry[0]), rtm, eo_pfx, is_oss=True)
+
+        for srel, sraw in _stack_rs_texts:
+            if srel.endswith("/tests.rs"):
+                continue
+            eo_pfx = next((p for p in ext_only_prefixes if srel.startswith(p)), None)
+            _scan_rs(srel, sraw, None, eo_pfx, is_oss=False)
+
+        for eo_pfx, hits in sorted(eo_spawn_hits.items()):
+            if eo_pfx in eo_has_sub and eo_pfx in eo_has_depth:
+                continue
+            try:
+                pt_data = tomllib.loads(eo_cand_toml[eo_pfx])
+            except tomllib.TOMLDecodeError as exc:
+                add_finding(cat_b, f"{eo_pfx[:-4]}plugin.toml", f"invalid TOML: {exc}")
+                continue
+            if not (isinstance(pt_data, dict) and pt_data.get("distribution") == "external-only"):
+                continue
+            for rel, ln in hits:
+                add_finding(
+                    cat_b,
+                    f"{rel}:{ln}",
+                    "external-only plugin checks `spawn_id` (in-process only) without "
+                    "also checking `HostContext.{is_subagent, spawn_depth}` in the crate",
+                )
+
+    _run_spec_gap_guards()
+
+# 14c: boundary-waiting-tag-literal & test-current-exe-parent-lookup
+# (shift-left OSS/Cargo-1.101 guards; full mode, hard-fail under STRICT_ARCH=0).
+# - boundary-waiting-tag-literal mirrors
+#   plugins/swarm/tests/waiting_test.rs::pulse_collect_waiting_hook_and_manifest_contract_cleanliness
+#   (which hermetic build sandboxes skip when sibling plugin trees are absent).
+# - test-current-exe-parent-lookup rejects 2-level current_exe() parent lookups
+#   in OSS Rust tests unless backed by a same-crate Cargo.toml [[bin]]
+#   CARGO_BIN_EXE_<bin> (Cargo 1.101 places test binaries 4 levels below the
+#   profile root under target/debug/build/<crate>/<hash>/out/).
+if not ui_only:
+    _WT_PREFIX = "waiting:"
+    _WT_BAD_PREV = frozenset("_:-/")
+
+    def _wt_is_ascii_alnum(ch: str) -> bool:
+        return ("a" <= ch <= "z") or ("A" <= ch <= "Z") or ("0" <= ch <= "9")
+
+    def _wt_is_ascii_ws(ch: str) -> bool:
+        return ch in (" ", "\t", "\n", "\x0c", "\r")
+
+    def _wt_literal_has_tag(lit: str) -> bool:
+        plen = len(_WT_PREFIX)
+        start = 0
+        while True:
+            idx = lit.find(_WT_PREFIX, start)
+            if idx == -1:
+                return False
+            start = idx + plen
+            if idx == 0:
+                valid_start = True
+            else:
+                prev = lit[idx - 1]
+                valid_start = not _wt_is_ascii_alnum(prev) and prev not in _WT_BAD_PREV
+            if start < len(lit):
+                nxt = lit[start]
+                valid_end = not _wt_is_ascii_ws(nxt) and nxt != ":"
+            else:
+                valid_end = idx == 0 or not _wt_is_ascii_ws(lit[idx - 1])
+            if valid_start and valid_end:
+                return True
+
+    def _wt_skip_char_or_tick(body: str, q: int) -> int:
+        n = len(body)
+        if q + 1 >= n:
+            return q + 1
+        if body[q + 1] == "\\":
+            if q + 2 >= n:
+                return q + 1
+            esc = body[q + 2]
+            if esc == "x":
+                after = q + 5
+            elif esc == "u" and q + 3 < n and body[q + 3] == "{":
+                end = body.find("}", q + 4)
+                if end == -1:
+                    return q + 1
+                after = end + 1
+            else:
+                after = q + 3
+            return after + 1 if after < n and body[after] == "'" else q + 1
+        ch = body[q + 1]
+        if ch not in ("'", "\n", "\r") and q + 2 < n and body[q + 2] == "'":
+            return q + 3
+        return q + 1
+
+    _WT_SIMPLE_ESC = {
+        "n": "\n",
+        "r": "\r",
+        "t": "\t",
+        "0": "\0",
+        "\\": "\\",
+        '"': '"',
+        "'": "'",
+    }
+
+    def _wt_read_cooked(body: str, start: int) -> tuple[str, int]:
+        n = len(body)
+        out: list[str] = []
+        i = start
+        while i < n:
+            ch = body[i]
+            if ch == '"':
+                return "".join(out), i + 1
+            if ch == "\\":
+                if i + 1 >= n:
+                    break
+                esc = body[i + 1]
+                mapped = _WT_SIMPLE_ESC.get(esc)
+                if mapped is not None:
+                    out.append(mapped)
+                    i += 2
+                elif esc == "x":
+                    hx = body[i + 2 : i + 4]
+                    if len(hx) == 2 and all(c in "0123456789abcdefABCDEF" for c in hx):
+                        out.append(chr(int(hx, 16)))
+                        i += 4
+                    else:
+                        out.append("\\x")
+                        i += 2
+                elif esc in ("\n", "\r"):
+                    i += 2
+                    while i < n and body[i] in (" ", "\t", "\n", "\r"):
+                        i += 1
+                else:
+                    out.append("\\")
+                    out.append(esc)
+                    i += 2
+            else:
+                out.append(ch)
+                i += 1
+        return "".join(out), n
+
+    def _wt_find_leak_lines(body: str) -> list[int]:
+        if _WT_PREFIX not in body:
+            return []
+        n = len(body)
+        i = 0
+        hits: list[int] = []
+        while i < n:
+            ch = body[i]
+            if ch == "/" and i + 1 < n and body[i + 1] == "/":
+                nl = body.find("\n", i + 2)
+                i = n if nl == -1 else nl
+            elif ch == "/" and i + 1 < n and body[i + 1] == "*":
+                i += 2
+                depth = 1
+                while i < n and depth > 0:
+                    two = body[i : i + 2]
+                    if two == "/*":
+                        depth += 1
+                        i += 2
+                    elif two == "*/":
+                        depth -= 1
+                        i += 2
+                    else:
+                        i += 1
+            elif ch == "'":
+                i = _wt_skip_char_or_tick(body, i)
+            elif ch == '"':
+                tok_start = i
+                lit, i = _wt_read_cooked(body, i + 1)
+                if _wt_literal_has_tag(lit):
+                    hits.append(body.count("\n", 0, tok_start) + 1)
+            elif ch in ("r", "b", "c"):
+                tok_start = i
+                after_r = i + 1 if ch == "r" else (i + 2 if i + 1 < n and body[i + 1] == "r" else -1)
+                if after_r != -1:
+                    j = after_r
+                    while j < n and body[j] == "#":
+                        j += 1
+                    if j < n and body[j] == '"':
+                        closer = '"' + ("#" * (j - after_r))
+                        start = j + 1
+                        end = body.find(closer, start)
+                        if end == -1:
+                            end = n
+                            i = n
+                        else:
+                            i = end + len(closer)
+                        if _wt_literal_has_tag(body[start:end]):
+                            hits.append(body.count("\n", 0, tok_start) + 1)
+                        continue
+                if ch in ("b", "c") and i + 1 < n and body[i + 1] == '"':
+                    lit, i = _wt_read_cooked(body, i + 2)
+                    if _wt_literal_has_tag(lit):
+                        hits.append(body.count("\n", 0, tok_start) + 1)
+                    continue
+                i += 1
+                while i < n and (_wt_is_ascii_alnum(body[i]) or body[i] == "_"):
+                    i += 1
+            elif ("a" <= ch <= "z") or ("A" <= ch <= "Z") or ch == "_":
+                i += 1
+                while i < n and (_wt_is_ascii_alnum(body[i]) or body[i] == "_"):
+                    i += 1
+            else:
+                i += 1
+        return sorted(set(hits))
+
+    _wt_dirs = [
+        root / "core/src",
+        root / "imp/src",
+        root / "ui/src",
+        root / "plugins/services/tests",
+    ]
+    if plugins_dir.is_dir():
+        for _ent in sorted(plugins_dir.iterdir()):
+            if _ent.name != "swarm" and (_ent / "src").is_dir():
+                _wt_dirs.append(_ent / "src")
+    for _wdir in _wt_dirs:
+        if not _wdir.is_dir():
+            continue
+        for _wp in sorted(_wdir.rglob("*.rs")):
+            if not _wp.is_file():
+                continue
+            _wraw = _wp.read_text(encoding="utf-8", errors="ignore")
+            if _WT_PREFIX not in _wraw:
+                continue
+            _wrel = _wp.relative_to(root).as_posix()
+            for _wline in _wt_find_leak_lines(_wraw):
+                add_finding(
+                    "boundary-waiting-tag-literal",
+                    f"{_wrel}:{_wline}",
+                    "raw `waiting:` tag string literal forbidden outside `plugins/swarm`; "
+                    "reuse `impromptu_swarm::waiting` (or delegate to it across L1 boundaries)",
+                )
+
+    _CE_CALL_RE = re.compile(r"\bcurrent_exe\s*\(\s*\)")
+    _CE_FN_DEF_RE = re.compile(r"\bfn\s+[A-Za-z_][A-Za-z0-9_]*\b")
+    _CE_UNWRAP_ONE = r"(?:\s*\?|\s*\.\s*(?:unwrap|ok)\s*\(\s*\)|\s*\.\s*expect\s*\([^()]*\))"
+    _CE_AND_THEN_PARENT = (
+        r"\.\s*and_then\s*\(\s*(?:(?:std\s*::\s*path\s*::\s*)?Path\s*::\s*parent"
+        r"|\|\s*[A-Za-z_][A-Za-z0-9_]*\s*\|\s*[A-Za-z_][A-Za-z0-9_]*\s*\.\s*parent\s*\(\s*\))\s*\)"
+    )
+    _CE_TWO_PARENT_CHAIN_RE = re.compile(
+        rf"(?:\.\s*parent\s*\(\s*\){_CE_UNWRAP_ONE}*\s*(?:\.\s*parent\s*\(\s*\)|{_CE_AND_THEN_PARENT})"
+        rf"|{_CE_AND_THEN_PARENT}{_CE_UNWRAP_ONE}*\s*(?:\.\s*parent\s*\(\s*\)|{_CE_AND_THEN_PARENT}))"
+    )
+    _CE_CARGO_BIN_RE = re.compile(r"\bCARGO_BIN_EXE_([A-Za-z0-9_-]+)")
+    _CE_JOIN_LIT_RE = re.compile(r'\.\s*join\s*\(\s*"([^"]+)"\s*\)')
+    _CE_TOML_BIN_RE = re.compile(r"(?ms)^\s*\[\[bin\]\]\s*$(.*?)(?=^\s*\[|\Z)")
+    _CE_TOML_NAME_RE = re.compile(r'(?m)^\s*name\s*=\s*["\']([^"\']+)["\']')
+    _ce_own_bins_cache: dict[Path, frozenset[str]] = {}
+
+    def _ce_crate_own_bins(rs_path: Path) -> frozenset[str]:
+        ct: Path | None = None
+        for anc in rs_path.parents:
+            cand = anc / "Cargo.toml"
+            if cand.is_file():
+                ct = cand
+                break
+            if anc == root:
+                break
+        if ct is None:
+            return frozenset()
+        cached = _ce_own_bins_cache.get(ct)
+        if cached is not None:
+            return cached
+        raw_ct = ct.read_text(encoding="utf-8", errors="ignore")
+        bins: set[str] = set()
+        if tomllib is not None:
+            try:
+                data = tomllib.loads(raw_ct)
+                for b in data.get("bin") or ():
+                    if isinstance(b, dict) and isinstance(b.get("name"), str):
+                        bins.add(b["name"])
+            except Exception:
+                pass
+        else:
+            for sec in _CE_TOML_BIN_RE.findall(raw_ct):
+                nm = _CE_TOML_NAME_RE.search(sec)
+                if nm:
+                    bins.add(nm.group(1))
+        res = frozenset(bins)
+        _ce_own_bins_cache[ct] = res
+        return res
+
+    def _ce_enclosing_fn_span(clean: str, pos: int) -> tuple[int, int]:
+        starts = [m.start() for m in _CE_FN_DEF_RE.finditer(clean, 0, pos)]
+        for fn_start in reversed(starts):
+            brace = clean.find("{", fn_start, pos)
+            if brace == -1:
+                continue
+            if clean.find(";", fn_start, brace) != -1:
+                continue
+            close = _find_matching_delim(clean, brace + 1, "{", "}")
+            if close != -1 and close >= pos:
+                return fn_start, close + 1
+        return 0, len(clean)
+
+    def _ce_find_two_parent_offset(clean: str, call_start: int, call_end: int, fn_end: int) -> int | None:
+        # 1. Direct chain / closure immediately attached to `current_exe()`.
+        stmt_end = call_end
+        depth = 0
+        while stmt_end < fn_end:
+            ch = clean[stmt_end]
+            if ch in "([":
+                depth += 1
+            elif ch == "{":
+                if depth == 0:
+                    break
+                depth += 1
+            elif ch in ")]}":
+                if depth == 0:
+                    break
+                depth -= 1
+            elif depth == 0 and ch in ";,":
+                break
+            stmt_end += 1
+        direct = clean[call_end:stmt_end]
+        dm = _CE_TWO_PARENT_CHAIN_RE.search(direct)
+        if dm is not None:
+            return call_end + dm.start()
+
+        # 2. Bound variable: `let [mut] exe = ... current_exe()` or
+        #    `if let Ok(exe) = ... current_exe()` (also `Some(exe)`).
+        line_start = clean.rfind("\n", 0, call_start) + 1
+        prefix = clean[line_start:call_start]
+        bm = re.search(
+            r"\blet\s+(?:mut\s+)?(?:(?:Ok|Some)\s*\(\s*(?:mut\s+)?)?"
+            r"([A-Za-z_][A-Za-z0-9_]*)\s*\)?\s*(?::[^=]+)?=\s*"
+            r"(?:(?:std\s*::\s*)?env\s*::\s*)?$",
+            prefix,
+        )
+        if bm is None:
+            return None
+        var = re.escape(bm.group(1))
+        # Scan up to 24 lines after `current_exe()`, capped at enclosing fn end.
+        win_end = call_end
+        for _ in range(24):
+            nl = clean.find("\n", win_end, fn_end)
+            if nl == -1:
+                win_end = fn_end
+                break
+            win_end = nl + 1
+        win = clean[call_end:win_end]
+        var_chain_re = re.compile(
+            rf"\b{var}\b(?:\s*\.\s*(?:as_ref|as_deref|as_path|clone)\s*\(\s*\)|{_CE_UNWRAP_ONE})*"
+            rf"\s*(?:{_CE_TWO_PARENT_CHAIN_RE.pattern}"
+            rf"|\.\s*(?:and_then|map|filter_map)\s*\(\s*\|\s*([A-Za-z_][A-Za-z0-9_]*)\s*\|"
+            rf"[^;]{{0,120}}?\b\1\b\s*{_CE_TWO_PARENT_CHAIN_RE.pattern})"
+        )
+        vm = var_chain_re.search(win)
+        if vm is not None:
+            return call_end + vm.start()
+        # Two-step `let [Some(]dir[)] = <var>.parent()...; ... dir.parent()`.
+        dir_re = re.compile(
+            rf"\blet\s+(?:mut\s+)?(?:Some\s*\(\s*)?([A-Za-z_][A-Za-z0-9_]*)\s*\)?\s*=\s*"
+            rf"{var}(?:\s*\.\s*(?:as_ref|as_deref)\s*\(\s*\))?\s*\.\s*parent\s*\(\s*\)"
+        )
+        for d_m in dir_re.finditer(win):
+            dvar = re.escape(d_m.group(1))
+            pm = re.search(rf"\b{dvar}\b\s*\.\s*parent\s*\(\s*\)", win[d_m.end() :])
+            if pm is not None:
+                return call_end + d_m.end() + pm.start()
+        return None
+
+    _ce_test_dirs = [
+        root / "core/tests",
+        root / "imp/tests",
+        root / "ui/tests",
+        root / "eval/tests",
+        root / "mobile/rust/tests",
+    ]
+    if plugins_dir.is_dir():
+        for _ent in sorted(plugins_dir.iterdir()):
+            if (_ent / "tests").is_dir():
+                _ce_test_dirs.append(_ent / "tests")
+    for _tdir in _ce_test_dirs:
+        if not _tdir.is_dir():
+            continue
+        for _tp in sorted(_tdir.rglob("*.rs")):
+            if not _tp.is_file():
+                continue
+            _traw = _tp.read_text(encoding="utf-8", errors="ignore")
+            if "current_exe" not in _traw or "parent" not in _traw:
+                continue
+            _tnc, _tclean = _strip_rust_views(_traw, need_no_comments=True)
+            _own_bins: frozenset[str] | None = None
+            _trel = _tp.relative_to(root).as_posix()
+            for _cm in _CE_CALL_RE.finditer(_tclean):
+                _pre_ln = _tclean[_tclean.rfind("\n", 0, _cm.start()) + 1 : _cm.start()]
+                if re.search(r"\bfn\s+$", _pre_ln):
+                    continue
+                _fn_s, _fn_e = _ce_enclosing_fn_span(_tclean, _cm.start())
+                _hit = _ce_find_two_parent_offset(_tclean, _cm.start(), _cm.end(), _fn_e)
+                if _hit is None:
+                    continue
+                if _own_bins is None:
+                    _own_bins = _ce_crate_own_bins(_tp)
+                if _own_bins:
+                    _own_norm = {b.replace("_", "-") for b in _own_bins}
+                    _fn_nc = _tnc[_fn_s:_fn_e]
+                    _cb_refs = _CE_CARGO_BIN_RE.findall(_fn_nc)
+                    _join_slice = _tnc[_hit : min(_fn_e, _hit + 240)]
+                    _join_lits = _CE_JOIN_LIT_RE.findall(_join_slice)
+                    if (
+                        _cb_refs
+                        and any(b in _own_bins for b in _cb_refs)
+                        and all(b.replace("_", "-") in _own_norm for b in _cb_refs)
+                        and all(j.replace("_", "-") in _own_norm for j in _join_lits)
+                    ):
+                        continue
+                _hline = _traw.count("\n", 0, _hit) + 1
+                add_finding(
+                    "test-current-exe-parent-lookup",
+                    f"{_trel}:{_hline}",
+                    "brittle 2-level `current_exe()` parent lookup breaks under Cargo 1.101 "
+                    "(`target/debug/build/<crate>/<hash>/out/`); walk `ancestors().skip(1).take(6)` instead",
+                )
+
 _resolve_pending_vcs()
 if _cem_future is not None:
     cem_res = _cem_future.result()
@@ -13692,14 +15092,20 @@ _HARD_FAIL_CATEGORIES = frozenset({
     "cursor-parse-fail-open",
     "unbounded-image-decode",
     "view-safety-parity",
+    "spec-protected-root-parity",
+    "spec-contract-parity",
     "execution-zone",
     "boundary-oss-downstream",
+    "boundary-waiting-tag-literal",
+    "test-current-exe-parent-lookup",
     "provider-onboarding",
+    "store-contract-parity",
     "ui-connection-hygiene",
     "ui-scroll-contract",
     "ui-skills-inventory-sync",
     "ui-primitive-drift",
     "ui-interaction-contract",
+    "comment-hygiene",
 })
 mode_label = "STRICT" if strict_arch else "AUDIT"
 print(f"=== [arch-audit] Impromptu architecture & boundary audit [{mode_label}] ===")

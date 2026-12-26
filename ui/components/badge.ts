@@ -1,4 +1,4 @@
-// <imp-badge> — Strictly non-interactive status/count pill with tabular-nums & non-color shape dot (ui/SPEC.md §7.3 #31).
+// <imp-badge> — Strictly non-interactive status/count pill with tabular-nums & non-color shape dot (ui/SPEC.md).
 
 export type BadgeTone = 'neutral' | 'accent' | 'ok' | 'warn' | 'danger' | 'info';
 export type BadgeVariant = 'soft' | 'solid' | 'outline' | 'dot';

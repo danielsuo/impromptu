@@ -6,7 +6,11 @@
 //! pressed during a drag or key chord are always released in reverse order on
 //! error, timeout, cancellation, pause/takeover, or session close.
 
+use crate::config::ComputerHostConfig;
+use crate::contract::HostScope;
 use crate::coords::{DisplayGeometry, LogicalPoint, NormPoint, NormRect};
+use crate::host::contention::YieldEvent;
+use crate::host::coords::HostDisplayInfo;
 use async_trait::async_trait;
 use image::RgbaImage;
 use schemars::JsonSchema;
@@ -96,6 +100,7 @@ pub struct BackendCapabilities {
     pub accessibility: bool,
     pub navigation: bool,
     pub tabs: bool,
+    pub windows: bool,
     pub attached: bool,
     pub managed_process: bool,
 }
@@ -214,6 +219,20 @@ pub struct NavigationOutcome {
     pub tabs: Vec<TabInfo>,
 }
 
+/// Summary of a top-level mapped desktop window.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WindowInfo {
+    pub window_id: String,
+    pub title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub app_id: Option<String>,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub focused: bool,
+}
+
 /// Low-level pointer/keyboard input and capture contract implemented by every
 /// computer-use backend (`browser`, `desktop`, `host`).
 #[async_trait]
@@ -302,6 +321,10 @@ pub trait DisplayBackend: Send + Sync {
         Ok(())
     }
 
+    /// Releases any backend-internal transient input state (e.g. a key or wheel
+    /// button left pressed if `insert_text` or `scroll` was dropped mid-flight).
+    async fn release_transient_inputs(&self) {}
+
     /// Optional accessibility extension (`@eN` snapshots + target sensitivity).
     fn accessibility(&self) -> Option<&dyn AccessibilityBackend> {
         None
@@ -309,6 +332,22 @@ pub trait DisplayBackend: Send + Sync {
 
     /// Optional browser navigation/tab extension.
     fn navigation(&self) -> Option<&dyn NavigationBackend> {
+        None
+    }
+
+    /// Primary modifier used for `clear_first` select-all (`Control` on
+    /// Linux/browser, `Meta` on native macOS host sessions).
+    fn select_all_modifier(&self) -> KeyModifier {
+        KeyModifier::Control
+    }
+
+    /// Optional desktop window listing and focus extension.
+    fn windows(&self) -> Option<&dyn WindowBackend> {
+        None
+    }
+
+    /// Optional native host-desktop scoping, contention, and emergency-stop facet.
+    fn host_control(&self) -> Option<&dyn HostControl> {
         None
     }
 
@@ -371,6 +410,41 @@ pub trait NavigationBackend: Send + Sync {
         tab_id: Option<&str>,
         cancel: &CancellationToken,
     ) -> Result<NavigationOutcome, String>;
+}
+
+/// Optional desktop window listing and focus contract (`desktop` / `host`).
+#[async_trait]
+pub trait WindowBackend: Send + Sync {
+    async fn list_windows(&self, cancel: &CancellationToken) -> Result<Vec<WindowInfo>, String>;
+    async fn focus_window(
+        &self,
+        window_id: &str,
+        cancel: &CancellationToken,
+    ) -> Result<TargetInfo, String>;
+}
+
+/// Optional host-desktop safety facet exposed by `computer_host` backends for
+/// physical-input yield, multi-monitor selection, hot-reload scope narrowing,
+/// and emergency stop/revoke.
+#[async_trait]
+pub trait HostControl: Send + Sync {
+    fn contention_token(&self) -> CancellationToken;
+    fn yielded(&self) -> Option<YieldEvent>;
+    fn is_revoked(&self) -> bool;
+    fn scope(&self) -> HostScope;
+    fn allowed_apps(&self) -> Vec<String>;
+    fn active_display_id(&self) -> Option<String>;
+    fn displays(&self) -> Vec<HostDisplayInfo>;
+    fn select_display(&self, display_id: &str) -> Result<HostDisplayInfo, String>;
+    /// Narrows active host scope against hot-reloaded config, returning `true`
+    /// when the effective scope policy changed (so cached frames are dropped).
+    fn apply_host_config(&self, cfg: &ComputerHostConfig) -> Result<bool, String>;
+    async fn verify_focus_for_observation(&self, cancel: &CancellationToken) -> Result<(), String>;
+    async fn emergency_stop(&self, reason: &str, revoke: bool) -> YieldEvent;
+    /// Validates the input tap and, when `allow_clear_yield` is `true` (human
+    /// callers only), clears a non-terminal yield and re-seeds the pointer anchor.
+    async fn rearm_after_resume(&self, allow_clear_yield: bool) -> Result<(), String>;
+    async fn release_all_synthetic(&self);
 }
 
 /// Tracks currently pressed mouse buttons, modifiers, and non-modifier keys so
@@ -450,6 +524,7 @@ impl HeldInputTracker {
         let mut errors = Vec::new();
         let cleanup_cancel = CancellationToken::new();
         let pt = self.last_point();
+        let _ = tokio::time::timeout(per_step_timeout, backend.release_transient_inputs()).await;
 
         while let Some(key) = self.keys.pop() {
             let mods = self.modifiers.clone();

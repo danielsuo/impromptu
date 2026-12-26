@@ -6,7 +6,6 @@ export * from './topbar.js';
 export * from './bottombar.js';
 export {formatNavBadgeCount} from './topbar.js';
 export * from './offline_cache.js';
-export * from './ios_shell_warm.js';
 export * from './approvals.js';
 export * from './frame_host.js';
 export * from './construct_host.js';

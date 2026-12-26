@@ -64,7 +64,7 @@ use impromptu_tasks::{
     TaskStatus, ACTIVE_TASK_EXCLUDE_TAGS, NODE_TAG_PAGE_LIMIT, TAG_CIRCUIT_OPEN,
     TAG_PREFIX_PRIORITY, TAG_SUPERSEDED, TAG_TASK,
 };
-use impromptu_telemetry::{telemetry_db_path_for_store, TELEMETRY_DB_FILENAME};
+use impromptu_telemetry::local_telemetry_sibling_path;
 use impromptu_turn::DoorClass;
 use serde_json::{json, Map, Value};
 use std::cmp::Reverse;

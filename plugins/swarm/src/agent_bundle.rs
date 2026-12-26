@@ -899,7 +899,7 @@ pub(crate) fn resolve_imp_agent_type(
     }
 
     // If this is a private nested sub-agent, enforce its lexical parent's effective `tool_policy`
-    // ceiling (monotonic attenuation, `specs/agent-types.md` §4.2) without widening.
+    // ceiling (monotonic attenuation, `specs/agent-types.md`) without widening.
     let mut implicit_parent_ceiling: Option<(String, Value)> = None;
     let mut effort_acc: Option<impromptu_turn::ReasoningEffort> = None;
     let mut token_job_acc: Option<impromptu_turn::TokenJob> = None;
@@ -1103,7 +1103,7 @@ pub(crate) fn resolve_imp_agent_type(
             let next_stack = resolve_stack(&stack_entries, &opts.embedded_base)?;
             active_stack = Some(next_stack);
 
-            // Sibling directory conventions (`specs/agent-types.md` §2.1).
+            // Sibling directory conventions (`specs/agent-types.md`).
             for (rel, bucket) in [
                 ("skills", &mut out.skill_paths),
                 ("ui/panes", &mut out.pane_paths),

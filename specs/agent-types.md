@@ -509,6 +509,17 @@ mode = "rw"
 primary = true
 ```
 
+A `[deploy.<name>]` whose `type` names a composed peer-runtime `[agents.<id>]`
+profile (`[contracts] agent_runtime = 1`) is validated fail-closed as a
+standing deployment supervised by `plugins/agents` (skipped by native role
+pools; see [`agent-runtimes.md`](agent-runtimes.md)). It accepts optional
+`principal`, `handles` (e.g. `role:lead`, `type:<id>`), `leads` channel
+bindings, `cwd` or `workspace = { source_cwd = "..." }`, `restart`, and
+`stop_grace_secs`, and requires `lifecycle = "standing"`, `binding = "role"`,
+`max_concurrent = 1`, `max_forks = 0`, and omitted or `proc://` `target`
+(rejecting `target = "inproc://"`, `workspace = "isolated"`, inline `config`,
+`stores`, `sandbox`/`read_only`, and duplicate standing principals).
+
 ### 5.1 Execution Targets & Trust-Domain Matrix
 
 <!-- disableFinding(LINE_OVER_80) -->

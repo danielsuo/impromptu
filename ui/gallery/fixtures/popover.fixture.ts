@@ -1,4 +1,4 @@
-// Gallery Lookbook + Motion Lab fixture for <imp-popover> + which-key HUD (ui/SPEC.md §§2.5, 3.2, 7.3 #92).
+// Gallery Lookbook + Motion Lab fixture for <imp-popover> + which-key HUD (ui/SPEC.md).
 import { type ImpPopover } from '../../components/popover';
 import '../../components/popover';
 import { createKeyEngine } from '../../core/key';

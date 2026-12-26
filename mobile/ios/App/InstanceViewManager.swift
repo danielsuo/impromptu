@@ -1603,7 +1603,7 @@ final class InstanceViewManager {
             guard !slot.isBootCancelled, !slot.isOptimisticBootActive else {
                 throw BridgeError.onlineRequired
             }
-            // Ensure top-level HTML entry is also cached in WebKit's navigation cache (§3.3).
+            // Ensure top-level HTML entry is also cached in WebKit's navigation cache (specs/mobile-native.md).
             let env = currentEnvironment()
             if activePairingId == slot.pairingId, env.isSatisfied, !env.isLowStorage {
                 slot.warmTopLevelShellHTML(uiVersion: report.uiVersion)
@@ -1744,7 +1744,7 @@ final class InstanceViewManager {
         }
         let evictedInstanceId = slot.instanceId
         // Evicting an idle WebView cancels any in-flight warm and NEVER deletes its
-        // persistent WKWebsiteDataStore partition or offline_shell record (§2.4).
+        // persistent WKWebsiteDataStore partition or offline_shell record (specs/mobile-native.md).
         slot.teardown()
         endLiveActivityIfUnowned(instanceId: evictedInstanceId, excludingPairingId: pairingId)
         Task { [coordinator] in

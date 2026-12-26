@@ -1,7 +1,7 @@
 // Phase 3 W-INT (task-6151) end-to-end live headless Chrome CDP integration suite.
 // Spawns a REAL standalone `imp ui` server (from an empty `/tmp` working directory with zero
 // source-tree fallbacks, plus a real SQLite `store.db`, sibling `telemetry.db`, and sparse
-// commented `config.toml`) and verifies ALL 7 `specs/workbench.md §6.2` oracles across `W2`
+// commented `config.toml`) and verifies ALL 7 `specs/workbench.md` oracles across `W2`
 // (`plugins/workbench`), `W3` (`plugins/models/ui`), and `W4` (`plugins/swarm/ui`) together:
 //   #1 Passive top-right (`models.quota_pill` order 10 left + 4-mood cat `swarm.agents_pet`
 //      order 20 right, icon-only, tooltips, `<imp-popover>`s, click -> Quota/Agents) + active
@@ -1724,10 +1724,12 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
       input.dispatchEvent(new Event('input', { bubbles: true }));
       return { builtinBindings: snap.builtinBindings, mentionItems, modelItems, quotaItems };
     })()`);
+    const mvpSnap = (await (await fetch(`${srv.baseUrl}/api/mvp/plugins`)).json()) as { enabled?: Array<{ name?: string }> };
+    const hasViews = Boolean(mvpSnap.enabled?.some((p) => p.name === 'views'));
     assert.deepEqual(
       [...providerAudit.builtinBindings].sort(),
       [
-        'Mod+1', 'Mod+2', 'Mod+3', 'Mod+4', 'Mod+5', 'Mod+6', 'Mod+7', 'Mod+8', 'Mod+9',
+        ...(hasViews ? ['Mod+1', 'Mod+2', 'Mod+3', 'Mod+4', 'Mod+5', 'Mod+6', 'Mod+7', 'Mod+8', 'Mod+9'] : []),
         'Mod+Shift+f', 'Mod+Shift+p', 'Mod+p',
       ],
       `strict default built-in keymap: ${JSON.stringify(providerAudit.builtinBindings)}`,

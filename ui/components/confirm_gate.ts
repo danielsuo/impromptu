@@ -1,4 +1,4 @@
-// <imp-confirm-gate> — Human-only one-way confirmation over <imp-dialog> per doors.ts contract (ui/SPEC.md §§3.5, 7.3 #67).
+// <imp-confirm-gate> — Human-only one-way confirmation over <imp-dialog> per doors.ts contract (ui/SPEC.md).
 import { type ConfirmIntent, type ConfirmSeal, type DoorClass, sealConfirmHandler } from '../core/doors';
 import { type DrivableHandle, attachDrivable } from '../core/drivable';
 import { isElementVisible, pushFocusScope } from '../core/focus';
@@ -84,7 +84,7 @@ export class ImpConfirmGate extends HTMLElement {
     if (this.hasAttribute('title')) { this._title = this.getAttribute('title') ?? ''; this.removeAttribute('title'); }
     this._ac?.abort(); const ac = (this._ac = new AbortController());
     this._buildDom(ac.signal);
-    // Security invariant (ui/SPEC.md §3.5): human-only gate exposes zero approve/confirm command.
+    // Security invariant (ui/SPEC.md): human-only gate exposes zero approve/confirm command.
     this._drv = attachDrivable(this, {
       kind: 'confirm-gate', label: () => this.title || 'Confirm action',
       state: () => ({ open: this.open, tone: this.tone, reversibility: this.reversibility, variant: this.variant, pending: this._pending, requiresMatch: this.requireMatch !== '', matchSatisfied: this.matchSatisfied }),

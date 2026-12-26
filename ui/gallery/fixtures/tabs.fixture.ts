@@ -1,4 +1,4 @@
-// Dev-only Lookbook & 0.25x Slow-Mo / Interrupt Motion Lab fixture for <imp-tabs> (ui/SPEC.md §§2.5, 7.3 #82, 8.1).
+// Dev-only Lookbook & 0.25x Slow-Mo / Interrupt Motion Lab fixture for <imp-tabs> (ui/SPEC.md).
 // Never packed into production ui/dist/asset_manifest.json.
 
 import {

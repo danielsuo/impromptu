@@ -2759,3 +2759,464 @@ async fn inbox_tool_access_net_e2e_unblocks_all_decisions_and_projects_tasks() {
     u.end().await;
 }
 
+#[tokio::test]
+async fn m03_http_controller_self_approval_and_scoped_inbox_approvals() {
+    use impromptu_services::elevations::{
+        elevation_inbox_node_id, request_elevation, ElevationRequest, PowerGroup,
+        ELEVATIONS_POLICY_NODE_ID,
+    };
+    use impromptu_services::inbox::{
+        create_decision_inbox_node, create_inbox_node_and_emit, DecisionInboxReq,
+        DecisionPromptKind, InboxCreateSpec, INBOX_KIND_TOOL_ACCESS_REQUEST,
+        TOOL_ACCESS_REQUESTED_EVENT,
+    };
+    use impromptu_services::{PrincipalRole, TenancyMode, TrustedContext};
+    use impromptu_store::Caller;
+    use impromptu_swarm::{actor_upsert, set_waiting_on, ActorUpsertReq, SetWaitingOnReq};
+    use impromptu_tasks::{review_task_in_store, ReviewVerdict, TaskReviewReq};
+    use std::collections::BTreeMap;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_path = tmp.path().join("config.toml");
+    std::fs::write(
+        &cfg_path,
+        r#"[plugins.rbac.tenancy]
+mode = "multi_user"
+owners = ["human:alice", "human:dana"]
+
+[plugins.rbac.tenancy.members]
+"human:bob" = "member"
+"human:carol" = "admin"
+"#,
+    )
+    .unwrap();
+
+    let (u, _db, store) = Ui::start_seeded(
+        "inbox_m03_scoping.db",
+        |_, _| {},
+        |mut cfg| {
+            cfg.config_path = Some(cfg_path.clone());
+            cfg
+        },
+    )
+    .await;
+
+    let alice = Caller::human("alice").unwrap();
+    let bob = Caller::human("bob").unwrap();
+    let carol = Caller::human("carol").unwrap();
+    let alice_w = Caller::agent("alice--w").unwrap();
+    let alice_rev1 = Caller::agent("alice--rev1").unwrap();
+    let alice_rev2 = Caller::agent("alice--rev2").unwrap();
+    let alice_gc = Caller::agent("alice--rev1-f-1-f-2").unwrap();
+    let bob_rev = Caller::agent("bob--rev1").unwrap();
+
+    for (c, parent) in [
+        (&alice_w, None),
+        (&alice_rev1, None),
+        (&alice_rev2, None),
+        (&alice_gc, Some("agent:alice--rev1")),
+        (&bob_rev, None),
+    ] {
+        actor_upsert(
+            &store,
+            c,
+            ActorUpsertReq {
+                id: Some(c.principal.clone()),
+                meta: parent.map(|p| json!({ "parent_agent_id": p, "fork_of": p })),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+
+    let hdrs = |p: &'static str| {
+        [
+            ("content-type", "application/json"),
+            ("x-impromptu-principal", p),
+        ]
+    };
+
+    // 1. Controller-aware self-approval 403 & 1/2 quorum cap via HTTP PATCH /api/tasks/{id}.
+    for (tid, creator, req) in [
+        ("t-m03-alice", &alice, 1),
+        ("t-m03-alice-w", &alice_w, 1),
+        ("t-m03-carol", &carol, 2),
+    ] {
+        store
+            .commit_as(
+                creator,
+                &[],
+                &[CommitOp::PutNode {
+                    id: Some(tid.into()),
+                    tags: vec!["task".into(), "status:in_review".into()],
+                    owner: creator.principal.clone(),
+                    body: json!({ "title": tid, "status": "in_review", "required_approvals": req }),
+                }],
+            )
+            .unwrap();
+    }
+    for tid in ["t-m03-alice", "t-m03-alice-w"] {
+        for who in ["agent:alice--rev1", "agent:alice--rev1-f-1-f-2", "human:alice"] {
+            let r = raw_http(
+                u.addr,
+                "PATCH",
+                &format!("/api/tasks/{tid}"),
+                &hdrs(who),
+                Some(r#"{"verdict":"approve"}"#),
+            )
+            .await;
+            assert_eq!(r.status, 403, "{who} on {tid}: {}", r.body());
+        }
+    }
+    let r_bob_rev = raw_http(
+        u.addr,
+        "PATCH",
+        "/api/tasks/t-m03-alice",
+        &hdrs("agent:bob--rev1"),
+        Some(r#"{"verdict":"approve"}"#),
+    )
+    .await;
+    assert_eq!(r_bob_rev.status, 200, "{}", r_bob_rev.body());
+    let r_bob_h = raw_http(
+        u.addr,
+        "PATCH",
+        "/api/tasks/t-m03-alice-w",
+        &hdrs("human:bob"),
+        Some(r#"{"verdict":"approve"}"#),
+    )
+    .await;
+    assert_eq!(r_bob_h.status, 200, "{}", r_bob_h.body());
+
+    // 2/2 quorum on Carol's task: alice--rev1 -> 1/2, alice--rev2 & human:alice -> 403, bob--rev1 -> 2/2.
+    assert_eq!(
+        raw_http(u.addr, "PATCH", "/api/tasks/t-m03-carol", &hdrs("agent:alice--rev1"), Some(r#"{"verdict":"approve"}"#)).await.status,
+        200
+    );
+    for dup in ["agent:alice--rev2", "human:alice"] {
+        let r = raw_http(
+            u.addr,
+            "PATCH",
+            "/api/tasks/t-m03-carol",
+            &hdrs(dup),
+            Some(r#"{"verdict":"approve"}"#),
+        )
+        .await;
+        assert_eq!(r.status, 403, "dup {dup}: {}", r.body());
+        assert!(r.body().contains("self-approval forbidden"), "{}", r.body());
+    }
+    assert!(store.node_get("t-m03-carol").unwrap().unwrap().has_tag("status:in_review"));
+    assert_eq!(
+        raw_http(u.addr, "PATCH", "/api/tasks/t-m03-carol", &hdrs("agent:bob--rev1"), Some(r#"{"verdict":"approve"}"#)).await.status,
+        200
+    );
+    assert!(store.node_get("t-m03-carol").unwrap().unwrap().has_tag("status:approved"));
+
+    // Bare "human" rejected in MultiUser review_task_in_store (and /api/inbox review_request).
+    store
+        .commit_as(
+            &alice,
+            &[],
+            &[CommitOp::PutNode {
+                id: Some("store:meta".into()),
+                tags: vec!["kind:policy".into()],
+                owner: "human:alice".into(),
+                body: json!({ "profile": "shared" }),
+            }],
+        )
+        .unwrap();
+    store
+        .commit_as(
+            &bob,
+            &[],
+            &[CommitOp::PutNode {
+                id: Some("t-m03-bare".into()),
+                tags: vec!["task".into(), "status:in_review".into()],
+                owner: "human:bob".into(),
+                body: json!({ "title": "bare", "status": "in_review", "required_approvals": 1 }),
+            }],
+        )
+        .unwrap();
+    assert!(
+        review_task_in_store(
+            &store,
+            &Caller::raw("human"),
+            TaskReviewReq {
+                store: None,
+                task_id: "t-m03-bare".into(),
+                verdict: ReviewVerdict::Approve,
+                comment: None,
+                defect_class: None,
+            },
+        )
+        .is_err(),
+        "bare 'human' must be rejected in MultiUser review_task_in_store"
+    );
+
+    // 2. Host-local `tool_access_request` visibility & approval scoping.
+    let (aod_alice, _) = create_inbox_node_and_emit(
+        &store,
+        InboxCreateSpec {
+            id_prefix: "inbox_aod",
+            node_owner: "agent:alice--w".into(),
+            event_kind: TOOL_ACCESS_REQUESTED_EVENT.into(),
+            event_actor: "agent:alice--w".into(),
+            handles: vec!["human:alice".into(), "agent:alice--w".into()],
+        },
+        |_| {
+            json!({
+                "kind": INBOX_KIND_TOOL_ACCESS_REQUEST,
+                "inbox_kind": INBOX_KIND_TOOL_ACCESS_REQUEST,
+                "status": "pending",
+                "principal": "agent:alice--w",
+                "tool": "run_shell_command",
+                "action": "net",
+                "scope": "net:alice.example.com",
+                "target": "alice.example.com",
+            })
+        },
+    )
+    .unwrap();
+    let (aod_team, _) = create_inbox_node_and_emit(
+        &store,
+        InboxCreateSpec {
+            id_prefix: "inbox_aod",
+            node_owner: "agent:worker1".into(),
+            event_kind: TOOL_ACCESS_REQUESTED_EVENT.into(),
+            event_actor: "agent:worker1".into(),
+            handles: vec!["role:human".into(), "agent:worker1".into()],
+        },
+        |_| {
+            json!({
+                "kind": INBOX_KIND_TOOL_ACCESS_REQUEST,
+                "inbox_kind": INBOX_KIND_TOOL_ACCESS_REQUEST,
+                "status": "pending",
+                "principal": "agent:worker1",
+                "tool": "run_shell_command",
+                "action": "net",
+                "scope": "net:team.example.com",
+                "target": "team.example.com",
+            })
+        },
+    )
+    .unwrap();
+
+    let list_aod_ids = |who: &'static str| async move {
+        let r = raw_http(
+            u.addr,
+            "GET",
+            "/api/inbox?status=pending&kind=tool_access_request",
+            &[("x-impromptu-principal", who)],
+            None,
+        )
+        .await;
+        assert_eq!(r.status, 200, "{who}: {}", r.body());
+        let v: Value = serde_json::from_str(r.body()).unwrap();
+        let ids: Vec<String> = v["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|it| it["id"].as_str().unwrap().to_string())
+            .collect();
+        (v["by_kind"]["tool_access_request"].as_u64().unwrap(), ids)
+    };
+    let (bob_cnt, bob_ids) = list_aod_ids("human:bob").await;
+    assert_eq!(bob_cnt, 0, "bob must see 0 tool_access_requests: {bob_ids:?}");
+    assert!(bob_ids.is_empty());
+    let (carol_cnt, carol_ids) = list_aod_ids("human:carol").await;
+    assert_eq!(carol_cnt, 1, "admin carol sees only team runner: {carol_ids:?}");
+    assert_eq!(carol_ids, vec![aod_team.clone()]);
+    let (alice_cnt, alice_ids) = list_aod_ids("human:alice").await;
+    assert_eq!(alice_cnt, 2, "alice sees own + team runner: {alice_ids:?}");
+
+    let r_body = raw_http(
+        u.addr,
+        "GET",
+        &format!("/api/nodes/{aod_alice}/body"),
+        &[("x-impromptu-principal", "human:bob")],
+        None,
+    )
+    .await;
+    assert!(matches!(r_body.status, 403 | 404), "got {}", r_body.status);
+
+    for (who, id) in [
+        ("human:bob", &aod_alice),
+        ("human:carol", &aod_alice),
+        ("human:dana", &aod_alice),
+        ("human:bob", &aod_team),
+    ] {
+        let r = raw_http(
+            u.addr,
+            "POST",
+            &format!("/api/inbox/{id}/respond"),
+            &hdrs(who),
+            Some(r#"{"decision":"allow_once"}"#),
+        )
+        .await;
+        assert!(matches!(r.status, 403 | 404), "{who} on {id}: {} {}", r.status, r.body());
+    }
+    assert_eq!(
+        raw_http(u.addr, "POST", &format!("/api/inbox/{aod_alice}/respond"), &hdrs("human:alice"), Some(r#"{"decision":"allow_once"}"#)).await.status,
+        200
+    );
+    assert_eq!(
+        raw_http(u.addr, "POST", &format!("/api/inbox/{aod_team}/respond"), &hdrs("human:carol"), Some(r#"{"decision":"allow_once"}"#)).await.status,
+        200
+    );
+
+    // 3. `decision_request` & `input_request` waiting only on `human:alice` + Owner override.
+    let (dec_id, _) = create_decision_inbox_node(
+        &store,
+        DecisionInboxReq {
+            decision_kind: DecisionPromptKind::Question,
+            question: "Pick rollout window".into(),
+            title: None,
+            context: None,
+            options: vec![],
+            requested_by: "agent:worker1".into(),
+            target_handles: vec!["human:alice".into()],
+            subject: None,
+            metadata: None,
+        },
+    )
+    .unwrap();
+    set_waiting_on(
+        &store,
+        &alice,
+        SetWaitingOnReq {
+            node_id: dec_id.clone(),
+            set: Some(vec!["human:alice".into()]),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        raw_http(u.addr, "POST", &format!("/api/inbox/{dec_id}/respond"), &hdrs("human"), Some(r#"{"answer":"now"}"#)).await.status,
+        403
+    );
+    assert_eq!(
+        raw_http(u.addr, "POST", &format!("/api/inbox/{dec_id}/respond"), &hdrs("human:bob"), Some(r#"{"answer":"now"}"#)).await.status,
+        403
+    );
+    assert_eq!(
+        raw_http(u.addr, "POST", &format!("/api/inbox/{dec_id}/respond"), &hdrs("human:bob"), Some(r#"{"answer":"now","override_target":true}"#)).await.status,
+        403
+    );
+    assert_eq!(
+        raw_http(u.addr, "POST", &format!("/api/inbox/{dec_id}/respond"), &hdrs("human:dana"), Some(r#"{"answer":"now"}"#)).await.status,
+        403
+    );
+    let r_ovr = raw_http(
+        u.addr,
+        "POST",
+        &format!("/api/inbox/{dec_id}/respond"),
+        &hdrs("human:dana"),
+        Some(r#"{"answer":"tomorrow","override_target":true}"#),
+    )
+    .await;
+    assert_eq!(r_ovr.status, 200, "{}", r_ovr.body());
+    let dec_after = store.node_get(&dec_id).unwrap().unwrap();
+    assert_eq!(dec_after.body["overridden_target"], json!("human:alice"));
+    let ovr_json: Value = serde_json::from_str(r_ovr.body()).unwrap();
+    assert_eq!(ovr_json["item"]["overridden_target"], json!("human:alice"));
+
+    store
+        .commit_as(
+            &Caller::agent("worker1").unwrap(),
+            &[],
+            &[CommitOp::PutNode {
+                id: Some("inp-alice-only".into()),
+                tags: vec![
+                    "inbox".into(),
+                    "status:pending".into(),
+                    "attention:decision".into(),
+                ],
+                owner: "agent:worker1".into(),
+                body: json!({
+                    "kind": "input_request",
+                    "inbox_kind": "input_request",
+                    "status": "pending",
+                    "prompt": "Confirm release tag?",
+                }),
+            }],
+        )
+        .unwrap();
+    set_waiting_on(
+        &store,
+        &alice,
+        SetWaitingOnReq {
+            node_id: "inp-alice-only".into(),
+            set: Some(vec!["human:alice".into()]),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        raw_http(u.addr, "POST", "/api/inbox/inp-alice-only/respond", &hdrs("human:bob"), Some(r#"{"text":"v1"}"#)).await.status,
+        403
+    );
+    assert_eq!(
+        raw_http(u.addr, "POST", "/api/inbox/inp-alice-only/respond", &hdrs("human:alice"), Some(r#"{"text":"v1"}"#)).await.status,
+        200
+    );
+
+    // 4. `elevation_request` two-person veto over HTTP.
+    store
+        .commit_as(
+            &alice,
+            &[],
+            &[CommitOp::PutNode {
+                id: Some(ELEVATIONS_POLICY_NODE_ID.into()),
+                tags: vec!["kind:policy".into()],
+                owner: "human:alice".into(),
+                body: json!({
+                    "self_serve_groups": [],
+                    "require_two_person_elevation": true,
+                    "admin_approval_groups": ["kanban_writes"],
+                }),
+            }],
+        )
+        .unwrap();
+    let tenancy = TenancyMode::multi_user(
+        ["human:alice", "human:dana"],
+        BTreeMap::from([
+            ("human:bob".into(), PrincipalRole::Member),
+            ("human:carol".into(), PrincipalRole::Admin),
+        ]),
+    );
+    let aw_ctx = TrustedContext::for_turn("agent:alice--w", "human:alice", None, false, tenancy);
+    let el = request_elevation(
+        &store,
+        &aw_ctx,
+        ElevationRequest {
+            power_group: PowerGroup::KanbanWrites,
+            scopes: vec![],
+            reason: "http two-person".into(),
+            ttl_ms: 60_000,
+        },
+        store.now_ms(),
+    )
+    .unwrap();
+    let el_path = format!("/api/inbox/{}/respond", elevation_inbox_node_id(&el.id));
+    assert_eq!(
+        raw_http(u.addr, "POST", &el_path, &hdrs("human:alice"), Some(r#"{"decision":"approve"}"#)).await.status,
+        403
+    );
+    let r_el_ok = raw_http(
+        u.addr,
+        "POST",
+        &el_path,
+        &hdrs("human:carol"),
+        Some(r#"{"decision":"approve"}"#),
+    )
+    .await;
+    assert_eq!(r_el_ok.status, 200, "{}", r_el_ok.body());
+    let el_after = store
+        .table_get::<impromptu_services::Elevation>(el.id.as_str())
+        .unwrap()
+        .unwrap();
+    assert_eq!(el_after.status, "active");
+    assert_eq!(el_after.approved_by.as_deref(), Some("human:carol"));
+
+    u.end().await;
+}
+

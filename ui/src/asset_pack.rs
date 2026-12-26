@@ -80,8 +80,11 @@ pub(crate) const LAZY_UI_JS: &[&str] =
 /// `@imp/components-extra` + `ui/components-extra.css` (`skeleton` stays in shell so slow-feed
 /// loading placeholders never pull the extra bundle).
 const EXTRA_UI_CSS: &[&str] = &[
+    "ui/components/callout.css",
+    "ui/components/checkbox.css",
     "ui/components/composer.css",
     "ui/components/error_boundary.css",
+    "ui/components/field.css",
     "ui/components/form.css",
     "ui/components/grid.css",
     "ui/components/kpi.css",
@@ -96,11 +99,15 @@ const EXTRA_UI_CSS: &[&str] = &[
     "ui/components/switch.css",
     "ui/components/table.css",
     "ui/components/tabs.css",
+    "ui/components/textarea.css",
     "ui/components/toolbar.css",
 ];
 pub(crate) const EXTRA_UI_JS: &[&str] = &[
+    "ui/components/callout.js",
+    "ui/components/checkbox.js",
     "ui/components/composer.js",
     "ui/components/error_boundary.js",
+    "ui/components/field.js",
     "ui/components/form.js",
     "ui/components/grid.js",
     "ui/components/kpi.js",
@@ -115,6 +122,7 @@ pub(crate) const EXTRA_UI_JS: &[&str] = &[
     "ui/components/switch.js",
     "ui/components/table.js",
     "ui/components/tabs.js",
+    "ui/components/textarea.js",
     "ui/components/toolbar.js",
     "ui/core/plot_math.js",
     "ui/core/transports/memory.js",
@@ -1615,7 +1623,7 @@ pub(crate) fn render_shell_html(args: ShellRenderArgs<'_>) -> Result<String, Str
         asset_manifest_hash: hash,
         shell_url: pfx("/shell.html"),
         // Keep `GET /` compact and free of lazy `canvas_annotator` references; the full
-        // `ui_assets` precache inventory is served on `GET /api/mvp/plugins` (`specs/offline.md` §4.1).
+        // `ui_assets` precache inventory is served on `GET /api/mvp/plugins` (`specs/offline.md`).
         ui_assets: None,
         auth_required,
     };
@@ -1839,7 +1847,7 @@ fn serialize_mvp_plugins_json(
             if b.provenance.tainted {
                 obj.insert("tainted".into(), serde_json::json!(true));
             }
-            // Enforce G1 (`specs/blocks.md` §6.1, `OD-5(A)`): omit main-frame `entryUrl`,
+            // Enforce G1 (`specs/blocks.md`, `OD-5(A)`): omit main-frame `entryUrl`,
             // `bootUrl`, `layoutUrl`, and `styleBundleUrl` whenever `trust !== "first-party"`.
             if first_party {
                 if let Some(eu) = entry_url {
@@ -7117,7 +7125,7 @@ fn bundle_from_resolved(
         });
     }
 
-    // Fail-closed G1 (`specs/blocks.md` §6.1, `OD-5(A)`): non-1P plugins (`ring2`, `ring3a`,
+    // Fail-closed G1 (`specs/blocks.md`, `OD-5(A)`): non-1P plugins (`ring2`, `ring3a`,
     // `ring3b`) NEVER receive `boot_url`, `entry_url`, `layout_url`, main-frame `style_urls` /
     // `style_bundle_url`, `layouts`, or `mode = "module"` pages (`ring3b` also strips `mode = "frame"`
     // pages), and are published strictly when effective `Capability::Widgets` is granted AND at
@@ -7265,12 +7273,29 @@ pub(crate) fn collect_plugin_shortcut_catalog(
         }
     };
     let no_disabled = BTreeSet::new();
+    let overlay = UiAssetOverlay::from_config(cfg);
     let verify_ctx = mvp_blocks::DiskVerifyContext {
         builtin_roots: &cfg.builtin_plugin_roots,
         cfg_path: effective_cfg_path,
         store_path: &cfg.store_path,
         disabled: &no_disabled,
         cfg_snap: &cfg_snap,
+    };
+    let resolve_meta = |name: &str, provenance, fallback| {
+        if overlay.root.is_none() {
+            return Some(fallback);
+        }
+        match overlay.overlay_plugin_dir_checked(name) {
+            OverlayDir::Absent => Some(fallback),
+            OverlayDir::Rejected => None,
+            OverlayDir::Present(pdir) => mvp_blocks::resolve_overlay_manifest_meta(
+                &pdir,
+                name,
+                provenance,
+                &no_disabled,
+                Some(fallback),
+            ),
+        }
     };
     let mut out: BTreeMap<String, crate::mvp_shortcuts::DiscoveredPluginShortcuts> =
         BTreeMap::new();
@@ -7303,7 +7328,10 @@ pub(crate) fn collect_plugin_shortcut_catalog(
         else {
             continue;
         };
-        let meta = mvp_blocks::cached_disk_manifest_meta(name, &spec.root_dir, &verified);
+        let base_meta = mvp_blocks::cached_disk_manifest_meta(name, &spec.root_dir, &verified);
+        let Some(meta) = resolve_meta(name, verified.provenance, base_meta) else {
+            continue;
+        };
         out.insert(
             name.to_string(),
             crate::mvp_shortcuts::DiscoveredPluginShortcuts {
@@ -7327,7 +7355,10 @@ pub(crate) fn collect_plugin_shortcut_catalog(
             None
         };
         let provenance = mvp_blocks::derive_embedded_provenance(pack, fb_toml, &cfg_snap);
-        let meta = mvp_blocks::cached_embedded_manifest_meta(pack, fb_toml, provenance);
+        let base_meta = mvp_blocks::cached_embedded_manifest_meta(pack, fb_toml, provenance);
+        let Some(meta) = resolve_meta(name, provenance, base_meta) else {
+            continue;
+        };
         out.insert(
             name.to_string(),
             crate::mvp_shortcuts::DiscoveredPluginShortcuts {
@@ -9020,7 +9051,7 @@ icon = "eye"
     fn mvp_pages_strict_validation_first_party_manifests_and_wire_schema() {
         use crate::mvp_pages::{is_valid_page_id, MvpPageLayout, MvpPageMode, MvpPageNav};
 
-        // First-party manifests parse strictly with zero warnings and exact §7.3 page ownership.
+        // First-party manifests parse strictly with zero warnings and exact page ownership (`specs/workbench.md`).
         let first_party: &[(&str, &str, &[&str])] = &[
             ("swarm", include_str!("../../plugins/swarm/plugin.toml"), &["chat", "agents"]),
             ("tasks", include_str!("../../plugins/tasks/plugin.toml"), &["tasks"]),
@@ -10091,6 +10122,51 @@ door = "two_way"
             LAZY_DIFF_VIEW_JS,
         ] {
             assert!(precache.contains(&format!("/imp/assets/{hash}/{kept}")));
+        }
+
+        // `ui/boot.js` is a standalone exact-namespace ESM facade: every static
+        // relative import must stay frame-safe, resolve in the manifest, map
+        // through the importmap to a precached target (or be precached itself),
+        // and be traced into fallback no-shell modulepreloads.
+        let boot_specs = collect_ui_module_imports(None, m, "ui/boot.js");
+        assert_eq!(
+            boot_specs,
+            vec![
+                "./theme/theme.js",
+                "./theme/index.js",
+                "./core/reactive.js",
+                "./core/queue.js",
+            ]
+        );
+        for spec in &boot_specs {
+            let resolved =
+                resolve_relative_posix("ui/boot.js", spec).expect("resolve boot.js import");
+            assert!(m.assets.contains_key(&resolved), "missing boot dep {resolved}");
+            assert!(
+                !crate::frame::is_frame_excluded_core_asset(&resolved),
+                "boot.js dep {resolved} must stay frame-safe"
+            );
+            let url = format!("/imp/assets/{hash}/{resolved}");
+            let mapped = imports
+                .get(&url)
+                .and_then(|v| v.as_str())
+                .unwrap_or(url.as_str());
+            assert!(
+                precache.contains(mapped),
+                "boot.js dep {resolved} -> {mapped} missing from precache"
+            );
+        }
+        let fallback_preloads =
+            collect_mvp_modulepreloads_for_route(None, m, Some(&pack), None, &[], None, None);
+        for want in [
+            "ui/boot.js",
+            pack.entry_aliases["@imp/theme"].as_str(),
+            pack.entry_aliases["@imp/core"].as_str(),
+        ] {
+            assert!(
+                fallback_preloads.contains(&format!("/assets/{hash}/{want}")),
+                "fallback modulepreloads missing {want}: {fallback_preloads:?}"
+            );
         }
 
         // Static shell CSP matches exact emitted importmap and bootstrap SHA-256 hashes.

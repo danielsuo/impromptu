@@ -1046,8 +1046,10 @@ from _js_minify import (  # noqa: E402
 THEME_CSS_BUDGET_GZ = 4 * 1024
 BOOT_CSS_BUDGET_GZ = 8 * 1024
 CRITICAL_BOOT_BUDGET_GZ = 30 * 1024
-# Zero-dep first-paint @imp/core reactive/queue kernel packed with @imp/theme into ui/dist/boot.js
-# so critical boot (index.html + theme.css + boot.css + boot.js) stays strictly <= 30 KiB gz.
+# Zero-dep first-paint @imp/core reactive/queue kernel re-exported with @imp/theme from
+# ui/dist/boot.js (an exact-namespace ESM facade over the canonical hashed modules so
+# esm_bundle.rs chunks share one instance with zero duplicate embedded/precached bytes).
+# The full transitive closure (theme.css + boot.css + boot.js + these modules) stays <= 30 KiB gz.
 # All other @imp/core modules ship as content-hashed ESM entries under /assets/<sha16>/ui/core/*.
 BOOT_CORE_MODULES = frozenset({
     "core/reactive.js",
@@ -1225,24 +1227,17 @@ def scan_module_deps(mod_id: str, src: str) -> list[str | None]:
         i += 1
     return deps
 
-def opt_semi(toks: list[tuple[str, str, bool, int, int]], idx: int) -> int:
-    if idx < len(toks) and toks[idx][0] == "punct" and toks[idx][1] == ";":
-        return toks[idx][4]
-    return toks[idx - 1][4]
-
-def transform_boot_module(
+def collect_boot_exports(
     mod_id: str,
     src: str,
-    var_by_mod: dict[str, str],
-    exports_by_mod: dict[str, dict[str, str]],
-) -> tuple[str, dict[str, str]]:
+    exports_by_mod: dict[str, list[str]],
+) -> list[str]:
     toks = tokenize_js(src)
-    edits: list[tuple[int, int, str]] = []
-    exports: dict[str, str] = {}
+    exports: set[str] = set()
     depth = 0
     i = 0
     while i < len(toks):
-        k, v, _, s, e = toks[i]
+        k, v, _, _, _ = toks[i]
         if k == "tpl_head":
             depth += 1
             i += 1
@@ -1259,46 +1254,8 @@ def transform_boot_module(
             depth = max(0, depth - 1)
             i += 1
             continue
-        if depth == 0 and k == "id" and v == "import" and i + 1 < len(toks):
-            nk, nv = toks[i + 1][0], toks[i + 1][1]
-            if nk == "punct" and nv in ("(", "."):
-                i += 1
-                continue
-            if nk == "str":
-                edits.append((s, opt_semi(toks, i + 2), ""))
-                i += 2
-                continue
-            j = i + 1
-            bindings: list[str] = []
-            def_name: str | None = None
-            ns_name: str | None = None
-            named: list[tuple[str, str]] = []
-            if toks[j][0] == "id" and toks[j][1] != "from":
-                def_name = toks[j][1]
-                j += 1
-                if j < len(toks) and toks[j][0] == "punct" and toks[j][1] == ",":
-                    j += 1
-            if j < len(toks) and toks[j][0] == "punct" and toks[j][1] == "*":
-                ns_name = toks[j + 2][1]
-                j += 3
-            elif j < len(toks) and toks[j][0] == "punct" and toks[j][1] == "{":
-                named, j = parse_brace_specs(toks, j)
-            assert toks[j][1] == "from" and toks[j + 1][0] == "str", f"malformed import in {mod_id}"
-            dep = resolve_boot_spec(mod_id, unquote_js_str(toks[j + 1][1]))
-            assert dep and dep in var_by_mod, f"unresolved boot dep {dep} in {mod_id}"
-            dvar = var_by_mod[dep]
-            if def_name:
-                bindings.append(f"const {def_name}={dvar}.default;")
-            if ns_name:
-                bindings.append(f"const {ns_name}={dvar};")
-            if named:
-                fields = ",".join(o if o == a else f"{o}:{a}" for o, a in named)
-                bindings.append(f"const {{{fields}}}={dvar};")
-            edits.append((s, opt_semi(toks, j + 2), "".join(bindings)))
-            i = j + 2
-            continue
         if depth == 0 and k == "id" and v == "export" and i + 1 < len(toks):
-            nk, nv, _, ns, ne = toks[i + 1]
+            nk, nv = toks[i + 1][0], toks[i + 1][1]
             if nk == "punct" and nv == "*":
                 j = i + 2
                 ns_alias: str | None = None
@@ -1306,48 +1263,28 @@ def transform_boot_module(
                     ns_alias = unquote_js_str(toks[j + 1][1]) if toks[j + 1][0] == "str" else toks[j + 1][1]
                     j += 2
                 dep = resolve_boot_spec(mod_id, unquote_js_str(toks[j + 1][1]))
-                assert dep and dep in var_by_mod, f"unresolved re-export {dep} in {mod_id}"
-                dvar = var_by_mod[dep]
+                assert dep and dep in exports_by_mod, f"unresolved re-export {dep} in {mod_id}"
                 if ns_alias:
-                    exports[ns_alias] = dvar
+                    exports.add(ns_alias)
                 else:
                     for ename in exports_by_mod[dep]:
                         if ename != "default":
-                            exports[ename] = f"{dvar}.{ename}"
-                edits.append((s, opt_semi(toks, j + 2), ""))
+                            exports.add(ename)
                 i = j + 2
                 continue
             if nk == "punct" and nv == "{":
                 pairs, j = parse_brace_specs(toks, i + 1)
                 if j + 1 < len(toks) and toks[j][0] == "id" and toks[j][1] == "from" and toks[j + 1][0] == "str":
                     dep = resolve_boot_spec(mod_id, unquote_js_str(toks[j + 1][1]))
-                    assert dep and dep in var_by_mod, f"unresolved re-export {dep} in {mod_id}"
-                    dvar = var_by_mod[dep]
-                    for orig, alias in pairs:
-                        exports[alias] = f"{dvar}.{orig}"
-                    edits.append((s, opt_semi(toks, j + 2), ""))
+                    assert dep and dep in exports_by_mod, f"unresolved re-export {dep} in {mod_id}"
                     i = j + 2
                 else:
-                    for orig, alias in pairs:
-                        exports[alias] = orig
-                    edits.append((s, opt_semi(toks, j), ""))
                     i = j
+                for _, alias in pairs:
+                    exports.add(alias)
                 continue
             if nk == "id" and nv == "default":
-                t2 = toks[i + 2] if i + 2 < len(toks) else ("", "", False, 0, 0)
-                if t2[0] == "id" and t2[1] in ("function", "class", "async"):
-                    name_idx = i + 3
-                    if t2[1] == "async":
-                        name_idx += 1
-                    if name_idx < len(toks) and toks[name_idx][0] == "punct" and toks[name_idx][1] == "*":
-                        name_idx += 1
-                    if name_idx < len(toks) and toks[name_idx][0] == "id":
-                        exports["default"] = toks[name_idx][1]
-                        edits.append((s, ne, ""))
-                        i += 2
-                        continue
-                exports["default"] = "__imp_default"
-                edits.append((s, ne, "const __imp_default="))
+                exports.add("default")
                 i += 2
                 continue
             if nk == "id" and nv in ("function", "class", "async"):
@@ -1356,18 +1293,14 @@ def transform_boot_module(
                     name_idx += 1
                 if name_idx < len(toks) and toks[name_idx][0] == "punct" and toks[name_idx][1] == "*":
                     name_idx += 1
-                fname = toks[name_idx][1]
-                exports[fname] = fname
-                edits.append((s, e, ""))
+                exports.add(toks[name_idx][1])
                 i += 2
                 continue
             if nk == "id" and nv in ("const", "let", "var"):
-                edits.append((s, e, ""))
                 j = i + 2
                 while j < len(toks):
                     names, j = extract_pattern_names(toks, j)
-                    for nm in names:
-                        exports[nm] = nm
+                    exports.update(names)
                     if j < len(toks) and toks[j][0] == "punct" and toks[j][1] == "=":
                         j = skip_init_expr(toks, j + 1)
                     if j < len(toks) and toks[j][0] == "punct" and toks[j][1] == ",":
@@ -1377,22 +1310,7 @@ def transform_boot_module(
                 i = j
                 continue
         i += 1
-
-    rebuilt: list[str] = []
-    pos = 0
-    for es, ee, rep in edits:
-        rebuilt.append(src[pos:es])
-        rebuilt.append(rep)
-        pos = ee
-    rebuilt.append(src[pos:])
-    body = "".join(rebuilt)
-    getters: list[str] = []
-    for ename in sorted(exports):
-        expr = exports[ename]
-        key = ename if re.fullmatch(r"[A-Za-z_$][A-Za-z0-9_$]*", ename) else json.dumps(ename)
-        getters.append(f"get {key}(){{return {expr};}}")
-    wrapped = f"(()=>{{{body}\nreturn Object.freeze({{{','.join(getters)}}});}})()"
-    return wrapped, exports
+    return sorted(exports)
 
 def collect_v2_core_modules() -> dict[str, pathlib.Path]:
     mods: dict[str, pathlib.Path] = {}
@@ -1411,14 +1329,17 @@ def collect_v2_core_modules() -> dict[str, pathlib.Path]:
                 mods.setdefault(f"core/{sub.name}/{p.name}", p)
     return mods
 
-def build_boot_js(theme_mods: dict[str, pathlib.Path], core_mods: dict[str, pathlib.Path]) -> bytes:
-    candidates: dict[str, str] = {}
+def build_boot_js(
+    theme_mods: dict[str, pathlib.Path], core_mods: dict[str, pathlib.Path]
+) -> tuple[bytes, list[pathlib.Path]]:
+    candidate_paths: dict[str, pathlib.Path] = {}
     for mid, p in sorted(theme_mods.items()):
-        candidates[mid] = p.read_text(encoding="utf-8")
+        candidate_paths[mid] = p
     for mid, p in sorted(core_mods.items()):
         if mid not in BOOT_CORE_MODULES:
             continue
-        candidates[mid] = p.read_text(encoding="utf-8")
+        candidate_paths[mid] = p
+    candidates = {mid: p.read_text(encoding="utf-8") for mid, p in candidate_paths.items()}
 
     # Fail closed if any @imp/theme or BOOT_CORE_MODULES candidate imports an unbundled dependency.
     raw_deps = {mid: scan_module_deps(mid, src) for mid, src in candidates.items()}
@@ -1455,12 +1376,30 @@ def build_boot_js(theme_mods: dict[str, pathlib.Path], core_mods: dict[str, path
         raise SystemExit(f"  ✗ Intra-boot ESM dependency cycle detected: {cycle}")
 
     var_by_mod = {mid: f"__imp_m{idx}" for idx, mid in enumerate(order)}
-    exports_by_mod: dict[str, dict[str, str]] = {}
+    exports_by_mod: dict[str, list[str]] = {}
+    import_lines: list[str] = []
     chunks: list[str] = []
-    for mid in order:
-        expr, exps = transform_boot_module(mid, candidates[mid], var_by_mod, exports_by_mod)
+    for idx, mid in enumerate(order):
+        exps = collect_boot_exports(mid, candidates[mid], exports_by_mod)
         exports_by_mod[mid] = exps
-        chunks.append(f"const {var_by_mod[mid]}={expr};")
+        # Emit one spaced static import per line so line-based ESM scanners
+        # (asset_pack.rs and perf_ratchet.sh) trace the full boot closure, and
+        # project exact sorted frozen getter namespaces so union-exported
+        # esm_bundle.rs chunks never leak sibling exports through boot.js.
+        if not exps:
+            import_lines.append(f"import './{mid}';")
+            chunks.append(f"const {var_by_mod[mid]}=Object.freeze({{}});")
+            continue
+        ns = f"__imp_n{idx}"
+        import_lines.append(f"import * as {ns} from './{mid}';")
+        getters: list[str] = []
+        for ename in exps:
+            if re.fullmatch(r"[A-Za-z_$][A-Za-z0-9_$]*", ename):
+                getters.append(f"get {ename}(){{return {ns}.{ename};}}")
+            else:
+                q = json.dumps(ename)
+                getters.append(f"get {q}(){{return {ns}[{q}];}}")
+        chunks.append(f"const {var_by_mod[mid]}=Object.freeze({{{','.join(getters)}}});")
 
     if "theme/index.js" in var_by_mod:
         chunks.append(f"export const theme={var_by_mod['theme/index.js']};")
@@ -1482,7 +1421,8 @@ def build_boot_js(theme_mods: dict[str, pathlib.Path], core_mods: dict[str, path
 
     minified = minify_js("\n".join(chunks))
     header = "// Code generated by tsc from ui/theme/index.ts (packed by build_frontend.sh). DO NOT EDIT.\n// @generated\n"
-    return (header + minified + "\n").encode("utf-8")
+    imports_block = ("\n".join(import_lines) + "\n") if import_lines else ""
+    return (header + imports_block + minified + "\n").encode("utf-8"), [candidate_paths[m] for m in order]
 
 def extract_theme_bootstrap(theme_js_path: pathlib.Path) -> str:
     src = theme_js_path.read_text(encoding="utf-8")
@@ -1563,11 +1503,15 @@ if theme_dist.is_dir():
     for p in sorted(theme_dist.glob("*.js")):
         theme_mods[f"theme/{p.name}"] = p
 core_mods = collect_v2_core_modules()
-boot_js = build_boot_js(theme_mods, core_mods)
-critical_boot_gz = theme_css_gz + boot_css_gz + gz_len(boot_js)
-if critical_boot_gz > CRITICAL_BOOT_BUDGET_GZ:
+boot_js, boot_closure_paths = build_boot_js(theme_mods, core_mods)
+boot_closure_blobs = [boot_js, *(p.read_bytes() for p in boot_closure_paths)]
+critical_boot_gz = theme_css_gz + boot_css_gz + sum(gz_len(b) for b in boot_closure_blobs)
+critical_boot_concat_gz = theme_css_gz + boot_css_gz + gz_len(b"\n".join(boot_closure_blobs))
+if critical_boot_gz > CRITICAL_BOOT_BUDGET_GZ or critical_boot_concat_gz > CRITICAL_BOOT_BUDGET_GZ:
     raise SystemExit(
-        f"  ✗ critical boot pack (theme.css + boot.css + boot.js) {critical_boot_gz}B gz exceeds {CRITICAL_BOOT_BUDGET_GZ}B (30KiB) budget"
+        f"  ✗ critical boot pack (theme.css + boot.css + boot.js closure) "
+        f"{critical_boot_gz}B per-file / {critical_boot_concat_gz}B concat gz "
+        f"exceeds {CRITICAL_BOOT_BUDGET_GZ}B (30KiB) budget"
     )
 
 theme_js_file = theme_dist / "theme.js"

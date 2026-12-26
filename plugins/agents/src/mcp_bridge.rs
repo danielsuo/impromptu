@@ -5,9 +5,10 @@
 //! [`DoorClass`] + [`InboxBroker`] enforcement, durable `cron_trigger_*` persistence, and
 //! [`impromptu_core::redact`] scrubbing on every tool result and error.
 
+use crate::config::normalize_channel_slug;
 use crate::coordinator::{
-    EDGE_ASSIGNED_TO, EDGE_RELATES_TO, EDGE_WORKING_ON, NODE_KIND_AGENT_SESSION,
-    NODE_KIND_AGENT_TAPE,
+    EDGE_ABOUT, EDGE_ASSIGNED_TO, EDGE_DEPENDS_ON, EDGE_DERIVED_FROM, EDGE_RELATES_TO,
+    EDGE_SUBTASK_OF, EDGE_WORKING_ON, NODE_KIND_AGENT_SESSION, NODE_KIND_AGENT_TAPE,
 };
 use crate::hook_bridge::{
     constant_time_token_eq, default_bridge_runtime_root, generate_session_token,
@@ -30,10 +31,11 @@ use axum::Router;
 use impromptu_core::redact::{ZeroizingSecret, REDACTED};
 use impromptu_core::rpc::validate_json_schema;
 use impromptu_core::{BoxFut, Context, Event, Func, Input};
+use impromptu_store::backend::validate_id;
 use impromptu_store::{
     epoch_now_ms, generate_store_uid, mint_delegated_tag_token, register_known_node_kinds, Caller,
     CommitError, CommitOp, Handle, Node, NodePutReq, NodeQuery, Precondition, Store,
-    STORE_PRINCIPAL,
+    DEFAULT_HUMAN_PRINCIPAL, STORE_PRINCIPAL,
 };
 use impromptu_turn::plugin::tool_decl_from_func;
 use impromptu_turn::FuncToolExt;
@@ -391,6 +393,35 @@ pub struct SwarmSpawnRequest {
     pub thread_id: Option<String>,
 }
 
+/// Canonical wait tags and paired [`CommitOp`]s returned by an injected
+/// [`McpWaitingHandler`] for atomic inclusion in a new `store_reply` commit.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlannedWaitOps {
+    pub tags: Vec<String>,
+    pub ops: Vec<CommitOp>,
+}
+
+/// Host/L2 delegate owning wait-target validation, tag semantics, and CAS
+/// `set_waiting_on` mutations so L1 `impromptu_agents` carries zero wait-tag
+/// policy or `plugins/swarm` dependency.
+#[async_trait::async_trait]
+pub trait McpWaitingHandler: Send + Sync {
+    async fn plan_initial_waits(
+        &self,
+        caller: &Caller,
+        node_id: &str,
+        targets: &[String],
+    ) -> Result<PlannedWaitOps, String>;
+
+    async fn set_waiting_on(
+        &self,
+        store: &Arc<Store>,
+        caller: &Caller,
+        request: Value,
+    ) -> Result<Value, String>;
+}
+
 /// Scoped per-call execution context supplied to registered MCP tool handlers.
 #[derive(Clone)]
 pub struct McpCallContext {
@@ -405,6 +436,7 @@ pub struct McpCallContext {
     pub max_spawn_depth: u32,
     pub delegated_tag_tokens: Arc<BTreeMap<String, String>>,
     pub swarm_spawn: Option<SwarmSpawnFn>,
+    pub waiting_handler: Option<Arc<dyn McpWaitingHandler>>,
     pub cancel: CancellationToken,
 }
 
@@ -691,6 +723,7 @@ pub(crate) struct McpBridgeParams {
     pub delegated_tags: Vec<String>,
     pub extra_redacted_literals: Vec<String>,
     pub swarm_spawn: Option<SwarmSpawnFn>,
+    pub waiting_handler: Option<Arc<dyn McpWaitingHandler>>,
     pub active_turn: Option<ActiveTurnFn>,
     pub on_inbox_wait: Option<InboxWaitHookFn>,
     pub on_audit_event: Option<McpAuditEmitFn>,
@@ -719,6 +752,7 @@ struct McpServerState {
     delegated_tag_tokens: Arc<BTreeMap<String, String>>,
     redacted_literals: Arc<RwLock<Vec<String>>>,
     swarm_spawn: Option<SwarmSpawnFn>,
+    waiting_handler: Option<Arc<dyn McpWaitingHandler>>,
     active_turn: Option<ActiveTurnFn>,
     on_inbox_wait: Option<InboxWaitHookFn>,
     on_audit_event: Option<McpAuditEmitFn>,
@@ -811,6 +845,7 @@ impl McpBridge {
             delegated_tags: Vec::new(),
             extra_redacted_literals: cfg.extra_redacted_literals,
             swarm_spawn: None,
+            waiting_handler: None,
             active_turn: None,
             on_inbox_wait: None,
             on_audit_event: None,
@@ -820,8 +855,15 @@ impl McpBridge {
     }
 
     pub(crate) async fn start_in(params: McpBridgeParams) -> Result<Self, String> {
-        if params.caller.principal.trim() == STORE_PRINCIPAL {
+        let caller_principal = params.caller.principal.trim().to_string();
+        if caller_principal == STORE_PRINCIPAL {
             return Err("MCP bridge caller must not use reserved 'store' principal".into());
+        }
+        if caller_principal == format!("agent:{}", crate::PLUGIN_NAME) {
+            return Err(
+                "MCP bridge caller must not use reserved coordinator principal 'agent:agents'"
+                    .into(),
+            );
         }
         let mut cap_set = BTreeSet::new();
         let mut ordered_caps = Vec::new();
@@ -837,7 +879,7 @@ impl McpBridge {
             }
         }
 
-        let agent_principal = format!("agent:{}", params.agent_id);
+        let agent_principal = caller_principal;
         let mut delegated_tag_tokens = BTreeMap::new();
         if let Some(secret) = params.store_auth_secret.as_ref() {
             for tag in &params.delegated_tags {
@@ -916,6 +958,7 @@ impl McpBridge {
             delegated_tag_tokens: Arc::new(delegated_tag_tokens.clone()),
             redacted_literals: redacted_literals.clone(),
             swarm_spawn: params.swarm_spawn,
+            waiting_handler: params.waiting_handler,
             active_turn: params.active_turn,
             on_inbox_wait: params.on_inbox_wait,
             on_audit_event: params.on_audit_event,
@@ -1368,6 +1411,7 @@ async fn handle_tools_call(state: &McpServerState, id: Value, params: Option<Val
         max_spawn_depth: state.max_spawn_depth,
         delegated_tag_tokens: Arc::clone(&state.delegated_tag_tokens),
         swarm_spawn: state.swarm_spawn.clone(),
+        waiting_handler: state.waiting_handler.clone(),
         cancel: state.cancel.child_token(),
     };
 

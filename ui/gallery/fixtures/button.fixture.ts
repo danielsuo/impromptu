@@ -1,4 +1,4 @@
-// Gallery Lookbook + Motion Lab fixture for Flagship Exemplar #1 <imp-button> (ui/SPEC.md §§7.1, 7.3 #1).
+// Gallery Lookbook + Motion Lab fixture for Flagship Exemplar #1 <imp-button> (ui/SPEC.md).
 import { type ButtonSize, type ButtonTone, type ButtonVariant, type ImpButton } from '../../components/button';
 import '../../components/button';
 import { svgEl } from '../../components/element';

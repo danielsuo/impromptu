@@ -22,8 +22,9 @@ use impromptu_store::rpc_server::{
     UnixStoreServerOpts,
 };
 use impromptu_store::{
-    redact_store_uri, redact_uri_passwords_in_text, ProtectedWrites, StoreBackend, StoreHooks,
-    StoreOpenParams, STORE_BACKEND_ENV_SCOPE, STORE_BACKEND_ENV_TARGET,
+    redact_store_uri, redact_uri_passwords_in_text, ProtectedWrites, RpcStoreOpener, StoreBackend,
+    StoreBackendKind, StoreHooks, StoreOpenParams, REDACTED_URI_PASSWORD, STORE_BACKEND_ENV_SCOPE,
+    STORE_BACKEND_ENV_TARGET,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -49,6 +50,11 @@ pub struct PostgresStoreOptions {
     pub listen_url: Option<String>,
     pub config_path: Option<PathBuf>,
     pub store_initializer: Option<StoreInitFn>,
+    /// When `true` and built without `postgres-client`, open a real in-process
+    /// [`PostgresBackend`] backed by a single pooled `impromptu-postgres-store driver`
+    /// subprocess so `StoreHooks`, `StoreInitFn`, `advance_after_cursor`, and
+    /// in-process store-scoped plugins remain authoritative inside this host.
+    pub oop_driver_fallback: bool,
 }
 
 impl std::fmt::Debug for PostgresStoreOptions {
@@ -108,6 +114,13 @@ impl PostgresStoreOptions {
         self
     }
 
+    /// Enables or disables delegating raw `PgDriver` I/O to an out-of-process
+    /// `impromptu-postgres-store driver` child when compiled without `postgres-client`.
+    pub fn with_oop_driver_fallback(mut self, enabled: bool) -> Self {
+        self.oop_driver_fallback = enabled;
+        self
+    }
+
     fn effective_store_initializer(&self) -> Option<StoreInitFn> {
         let init = self.store_initializer.clone()?;
         let Some(operator_cfg) = self.config_path.clone() else {
@@ -133,6 +146,7 @@ impl PostgresStoreOptions {
             listen_url: lookup(ENV_POSTGRES_DIRECT_URL),
             config_path: lookup(ENV_CONFIG_PATH).map(PathBuf::from),
             store_initializer: None,
+            oop_driver_fallback: false,
         }
     }
 
@@ -183,16 +197,37 @@ impl PostgresStoreOptions {
         };
 
         let candidate = params.target.trim();
-        let trimmed = if candidate.is_empty() || candidate == STORE_DEFAULT_ID {
-            self.default_target
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .or_else(|| sec.configured_target())
-                .ok_or_else(|| {
-                    "postgres store target must be non-empty (pass a postgres:// URL, set [store.postgres].target, or set IMP_POSTGRES_URL)"
-                        .to_string()
-                })?
+        let configured_default = self
+            .default_target
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| sec.configured_target());
+        // Rehydrate an exact redacted echo of this server's own configured default
+        // target (for example, `StoreOpenResult.path` passed back by a store-hosted
+        // plugin or a redacted `IMP_STORE_TARGET` carried by a worker over a shared
+        // Unix socket). Foreign hosts/databases/schemas/scopes never inherit creds.
+        let matches_redacted_default = !candidate.is_empty()
+            && candidate != STORE_DEFAULT_ID
+            && candidate.contains(REDACTED_URI_PASSWORD)
+            && configured_default.is_some_and(|def_raw| {
+                candidate == redact_store_uri(def_raw)
+                    || self
+                        .resolve_open_params(&StoreOpenParams {
+                            target: STORE_DEFAULT_ID.to_string(),
+                            config_path: params.config_path.clone(),
+                            ..Default::default()
+                        })
+                        .is_ok_and(|def_cfg| candidate == def_cfg.redacted_url())
+            });
+        let trimmed = if candidate.is_empty()
+            || candidate == STORE_DEFAULT_ID
+            || matches_redacted_default
+        {
+            configured_default.ok_or_else(|| {
+                "postgres store target must be non-empty (pass a postgres:// URL, set [store.postgres].target, or set IMP_POSTGRES_URL)"
+                    .to_string()
+            })?
         } else {
             candidate
         };
@@ -360,6 +395,32 @@ fn default_backend_factory() -> PostgresBackendFactory {
     Arc::new(|cfg| PostgresBackend::open(cfg).map(|b| Arc::new(b) as Arc<dyn StoreBackend>))
 }
 
+fn backend_factory_for_options(opts: &PostgresStoreOptions) -> PostgresBackendFactory {
+    if !opts.oop_driver_fallback || crate::HAS_POSTGRES_CLIENT {
+        return default_backend_factory();
+    }
+    let cfg_path = opts.config_path.clone();
+    Arc::new(move |cfg| {
+        let opener = RpcStoreOpener::from_config_path(cfg_path.as_deref())?;
+        let kind = StoreBackendKind::Plugin(PLUGIN_NAME.to_string());
+        if let Some((program, args)) = opener
+            .resolve_plugin_cmd(&kind)
+            .filter(|(p, _)| p.is_file())
+        {
+            let same_exe = std::env::current_exe()
+                .ok()
+                .and_then(|cur| std::fs::canonicalize(cur).ok())
+                .is_some_and(|cur| std::fs::canonicalize(&program).ok().as_ref() == Some(&cur));
+            if !same_exe {
+                let drv = crate::oop_driver::OopPgDriver::new(program, args, cfg.clone())?;
+                return PostgresBackend::from_driver(Arc::new(drv), cfg)
+                    .map(|b| Arc::new(b) as Arc<dyn StoreBackend>);
+            }
+        }
+        PostgresBackend::open(cfg).map(|b| Arc::new(b) as Arc<dyn StoreBackend>)
+    })
+}
+
 /// [`StoreServerOpener`] opening [`PostgresBackend`] instances on `store/open` (and seeding
 /// `"default"` when `IMP_POSTGRES_URL` / `[store.postgres]` is configured).
 ///
@@ -391,7 +452,8 @@ impl std::fmt::Debug for PostgresStoreOpener {
 
 impl PostgresStoreOpener {
     pub fn new(opts: PostgresStoreOptions) -> Self {
-        Self::with_factory(opts, default_backend_factory())
+        let factory = backend_factory_for_options(&opts);
+        Self::with_factory(opts, factory)
     }
 
     /// Constructs an opener with a custom [`PostgresBackendFactory`] (used in hermetic RPC tests to
@@ -626,6 +688,7 @@ pub async fn run_unix_postgres_store_server_with_options(
     opts: PostgresStoreOptions,
     socket_path: &Path,
 ) -> Result<(), String> {
+    let opts = opts.with_oop_driver_fallback(true);
     let init = opts.effective_store_initializer();
     let opener = Arc::new(PostgresStoreOpener::new(opts));
     run_unix_store_server_with_opts_and_init(
@@ -660,8 +723,9 @@ pub async fn run_unix_postgres_store_server_with_init(
     opts: UnixStoreServerOpts,
     store_initializer: Option<StoreInitFn>,
 ) -> Result<(), String> {
-    let mut pg_opts =
-        PostgresStoreOptions::from_process_env().with_store_initializer(store_initializer);
+    let mut pg_opts = PostgresStoreOptions::from_process_env()
+        .with_store_initializer(store_initializer)
+        .with_oop_driver_fallback(true);
     if let Some(t) = default_target.map(str::trim).filter(|s| !s.is_empty()) {
         pg_opts.default_target = Some(t.to_string());
     }

@@ -310,21 +310,19 @@ pub struct IngestQuotaStats {
 }
 
 /// Drops orphaned pre-M4 quota tables (`quota_buckets`, `quota_samples`, plus any primary-`store.db`
-/// copy of `quota_snapshots`) without reading or migrating legacy rows, leaving sibling
-/// `telemetry.db`'s `quota_profiles` and `quota_snapshots` intact.
+/// copy of `quota_profiles`/`quota_snapshots` on local file-backed stores) without reading or
+/// migrating legacy rows, leaving sibling `telemetry.db` and single-namespace remote/distributed
+/// stores' live `quota_profiles` and `quota_snapshots` intact.
 pub fn drop_legacy_quota_tables(store: &Store) -> Result<(), String> {
     let _ = store.drop_table("quota_buckets")?;
     let _ = store.drop_table("quota_samples")?;
-    if let Some(p) = store.path() {
-        let tpath = crate::telemetry_db_path_for_store(p);
-        if tpath != p {
-            let _ = store.drop_table("quota_profiles")?;
-            let _ = store.drop_table("quota_snapshots")?;
-            if tpath.exists() {
-                let target = telemetry_store(store)?;
-                let _ = target.drop_table("quota_buckets")?;
-                let _ = target.drop_table("quota_samples")?;
-            }
+    if let Some(tpath) = crate::local_telemetry_sibling_path(store) {
+        let _ = store.drop_table("quota_profiles")?;
+        let _ = store.drop_table("quota_snapshots")?;
+        if tpath.exists() {
+            let target = telemetry_store(store)?;
+            let _ = target.drop_table("quota_buckets")?;
+            let _ = target.drop_table("quota_samples")?;
         }
     }
     Ok(())
@@ -333,8 +331,10 @@ pub fn drop_legacy_quota_tables(store: &Store) -> Result<(), String> {
 pub fn ensure_usage_events_tables(store: &Store) -> Result<(), String> {
     drop_legacy_quota_tables(store)?;
     let target = telemetry_store(store)?;
-    let _ = target.drop_table("quota_buckets")?;
-    let _ = target.drop_table("quota_samples")?;
+    if !std::sync::Arc::ptr_eq(store.backend(), target.backend()) {
+        let _ = target.drop_table("quota_buckets")?;
+        let _ = target.drop_table("quota_samples")?;
+    }
     target.ensure_record_table::<UsageEventRecord>()?;
     target.ensure_record_table::<QuotaProfileRecord>()?;
     target.ensure_record_table::<QuotaSnapshotRecord>()?;
@@ -2133,7 +2133,7 @@ fn migrate_legacy_usage_table_on(
 /// rows and dropping empty legacy `usage` tables. Zero DDL is executed when no legacy `usage`
 /// table exists.
 pub fn migrate_legacy_usage_to_events(store: &Store, caller: &Caller) -> Result<usize, String> {
-    let tel_path = store.path().map(crate::telemetry_db_path_for_store);
+    let tel_path = crate::local_telemetry_sibling_path(store);
     let has_primary_legacy =
         !store.raw_table_query("usage", TableQuery::new().limit(1))?.is_empty();
     let has_tel_file = tel_path.as_ref().is_some_and(|p| p.exists());

@@ -587,7 +587,12 @@ pub fn register_agent_spec(
                 ));
             }
         }
-        let mut spec = json!({ "args": s.args });
+        let redacted_args: Vec<String> = s
+            .args
+            .iter()
+            .map(|a| impromptu_store::redact_uri_passwords_in_text(a))
+            .collect();
+        let mut spec = json!({ "args": redacted_args });
         if let Some(cmd) = s.command.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
             spec["command"] = json!(cmd);
         }

@@ -1,5 +1,6 @@
-// Headless CDP regression tests for omnibox/composer submit focus retention and
-// mobile touch-scroll keyboard dismissal across 1440x900, 443x862, and 375x812 (task-394).
+// Headless CDP regression tests for desktop omnibox/composer submit focus retention,
+// mobile post-send virtual keyboard dismissal (task-488), and mobile touch-scroll
+// keyboard dismissal across 1440x900, 1024x768, 443x862, and 375x812 (task-394).
 
 import assert from 'node:assert/strict';
 import { type ChildProcess, spawn } from 'node:child_process';
@@ -109,8 +110,8 @@ async function evalJs<T>(cdp: CdpClient, expression: string): Promise<T> {
   return (out['result'] as { value: T } | undefined)?.value as T;
 }
 
-describe('Omnibox focus retention & mobile scroll-to-dismiss CDP (task-394)', { skip: !CHROME && !REQUIRE_CDP ? 'Chrome unavailable' : false }, () => {
-  it('retains focus/caret across sends, dismisses mobile keyboard smoothly on touch scroll, guards PTR, and preserves Escape/unfocused invariants', async () => {
+describe('Omnibox desktop focus retention & mobile post-send / scroll keyboard dismissal CDP (task-394, task-488)', { skip: !CHROME && !REQUIRE_CDP ? 'Chrome unavailable' : false }, () => {
+  it('retains desktop focus/caret across sends, blurs on mobile send (incl. markdown, attachments, thread, RTL & lazy replay), dismisses smoothly on touch scroll, and preserves Escape/unfocused invariants', async () => {
     assert.ok(CHROME, 'headless Chromium required (IMP_REQUIRE_CDP=1)');
 
     const port = await allocPort();
@@ -692,29 +693,170 @@ new PerformanceObserver((l) => {
         })()`);
         assert.deepEqual(kbOpenState, { kbOpen: true, inset: '300px', navHidden: true, botBottom: vp.h - 300, overflow: 0 }, `${tag}: keyboard open state`);
 
-        // Bare Enter inserts newline; real touch tap on Send submits with 0 blurs; Ctrl+Enter & attachment-only tap keep focus.
-        await c.send('Input.insertText', { text: 'line1' });
+        // 2a. Bare Enter inserts newline & keeps focus; autocomplete pick keeps focus; rejected submit keeps draft & focus.
+        await c.send('Input.insertText', { text: '**bold** line1' });
         await pressKey('Enter', 'Enter', 13);
         await c.send('Input.insertText', { text: 'line2' });
-        assert.equal((await readFocus()).val, 'line1\nline2', `${tag}: bare Enter inserts newline`);
+        const afterNl = await readFocus();
+        assert.equal(afterNl.val, '**bold** line1\nline2', `${tag}: bare Enter inserts newline in markdown editor`);
+        assert.equal(afterNl.focused, true, `${tag}: bare Enter keeps focus`);
+        assert.equal(afterNl.blurs, 0, `${tag}: bare Enter causes 0 blurs`);
+
+        // Rejected/blocked submit (ok === false) preserves draft and focus with 0 blurs.
+        await evalJs(c, `(() => {
+          const om = window.__impWorkbench.omnibox.element;
+          window.__blockOnce = (e) => { if (e.detail?.id === 'submit') { e.preventDefault(); e.stopImmediatePropagation(); } };
+          om.addEventListener('imp-action', window.__blockOnce, { capture: true });
+        })()`);
+        await touchTap('#workbench-omnibox [data-part="send"]');
+        await raf2();
+        await evalJs(c, `window.__impWorkbench.omnibox.element.removeEventListener('imp-action', window.__blockOnce, { capture: true });`);
+        const afterBlocked = await readFocus();
+        assert.equal(await evalJs<number>(c, `window.__sent.length`), 0, `${tag}: blocked submit sends 0 messages`);
+        assert.equal(afterBlocked.val, '**bold** line1\nline2', `${tag}: blocked submit preserves draft`);
+        assert.equal(afterBlocked.focused, true, `${tag}: blocked submit preserves focus`);
+        assert.equal(afterBlocked.blurs, 0, `${tag}: blocked submit causes 0 blurs`);
+
+        // 2b. Real touch tap on Send with rich markdown submits, clears draft, blurs input once (never focusing Send),
+        // restores #pane-bottombar (data-kb-hidden="false"), updates --imp-reserve-bottom, and keeps feed pinned cleanly.
         await touchTap('#workbench-omnibox [data-part="send"]');
         await waitUntil(() => evalJs<boolean>(c, `window.__sent.length === 1`), `${tag}: touch Send submitted`);
-        await evalJs(c, `window.__appendStreamRow('mobile-sse');`);
+        const afterMobSend = await evalJs<{
+          focused: boolean; activeIsSend: boolean; activeTag: string; val: string; blurs: number; draft: string;
+        }>(c, `(() => {
+          const wb = window.__impWorkbench;
+          const om = wb.omnibox.element;
+          const inp = om.inputElement;
+          const send = om.querySelector('[data-part="send"]');
+          const ae = document.activeElement;
+          return {
+            focused: ae === inp,
+            activeIsSend: Boolean(send && ae && (ae === send || send.contains(ae))),
+            activeTag: ae?.tagName ?? 'NONE',
+            val: inp.value,
+            blurs: window.__omniBlurs,
+            draft: wb.drafts.get(wb.omnibox.getActiveDraftKey()).text,
+          };
+        })()`);
+        assert.deepEqual(afterMobSend, {
+          focused: false, activeIsSend: false, activeTag: 'BODY', val: '', blurs: 1, draft: '',
+        }, `${tag}: mobile Send tap blurs markdown input cleanly without focusing Send button`);
+
+        // Simulate OS keyboard dismissal following blur -> bottombar & feed settle cleanly above omnibox.
+        const settledSend = await evalJs<{
+          kbOpen: boolean; navHidden: boolean; reserveBottom: string;
+          pinnedDist: number; clippedPx: number; overflow: number;
+        }>(c, `(async () => {
+          window.__setVvKb(0);
+          document.getElementById('shell').measure();
+          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+          const sh = document.getElementById('shell');
+          const bb = document.getElementById('pane-bottombar');
+          const nav = document.querySelector('[data-widget="workbench.nav"]');
+          const sc = document.getElementById('stream-scroll');
+          const lastRow = sc.lastElementChild;
+          const bbR = bb.getBoundingClientRect();
+          const lastR = lastRow ? lastRow.getBoundingClientRect() : null;
+          return {
+            kbOpen: window.__impWorkbench.keyboardOpen.peek(),
+            navHidden: nav?.dataset.kbHidden === 'true',
+            reserveBottom: sh.style.getPropertyValue('--imp-reserve-bottom'),
+            pinnedDist: Math.max(0, Math.round(sc.scrollHeight - sc.clientHeight - sc.scrollTop)),
+            clippedPx: lastR ? Math.max(0, Math.round(lastR.bottom - bbR.top)) : 0,
+            overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+          };
+        })()`);
+        assert.equal(settledSend.kbOpen, false, `${tag}: mobile send dismiss clears keyboardOpen`);
+        assert.equal(settledSend.navHidden, false, `${tag}: mobile send dismiss clears data-kb-hidden`);
+        assert.ok(parseFloat(settledSend.reserveBottom) > 0, `${tag}: --imp-reserve-bottom updated (${settledSend.reserveBottom})`);
+        assert.ok(settledSend.pinnedDist <= 2, `${tag}: feed stays pinned to newly sent message (dist=${settledSend.pinnedDist})`);
+        assert.ok(settledSend.clippedPx <= 2, `${tag}: newly sent message not clipped behind bottombar (clipped=${settledSend.clippedPx})`);
+        assert.equal(settledSend.overflow, 0, `${tag}: 0px horizontal overflow after mobile send dismiss`);
+
+        // 2c. Immediate 1-tap re-focus right after mobile send raises focus on first tap (0 swallowed taps),
+        // SSE append keeps focus, and Ctrl+Enter submit blurs cleanly.
+        await touchTap('#workbench-omnibox [data-part="input"]');
+        await waitUntil(() => evalJs<boolean>(c, `document.activeElement === window.__impWorkbench.omnibox.element.inputElement`), `${tag}: 1-tap re-focus right after mobile send`);
+        await evalJs(c, `(() => { window.__setVvKb(300); document.getElementById('shell').measure(); window.__omniBlurs = 0; window.__appendStreamRow('mobile-sse'); })()`);
         await raf2();
+        assert.equal((await readFocus()).blurs, 0, `${tag}: SSE auto-scroll keeps focus on mobile`);
         await c.send('Input.insertText', { text: 'mod-send' });
         await pressKey('Enter', 'Enter', 13, 2); // Ctrl+Enter
         await waitUntil(() => evalJs<boolean>(c, `window.__sent.length === 2`), `${tag}: Ctrl+Enter submitted`);
+        const afterModSend = await readFocus();
+        assert.equal(afterModSend.focused, false, `${tag}: mobile Ctrl+Enter blurs input`);
+        assert.equal(afterModSend.blurs, 1, `${tag}: mobile Ctrl+Enter blurs strictly once`);
+        assert.equal(afterModSend.val, '', `${tag}: mobile Ctrl+Enter clears input`);
+
+        // 2d. Mobile thread/detail reply blurs cleanly on Send tap.
+        await evalJs(c, `window.__impWorkbench.setParams({ view: 'stream', thread: 't-mob-1' });`);
+        await waitUntil(() => evalJs<boolean>(c, `Boolean(document.getElementById('stream-thread'))`), `${tag}: thread open`);
+        await touchTap('#workbench-omnibox [data-part="input"]');
+        await waitUntil(() => evalJs<boolean>(c, `document.activeElement === window.__impWorkbench.omnibox.element.inputElement`), `${tag}: 1-tap focus in thread`);
+        await evalJs(c, `window.__omniBlurs = 0;`);
+        await c.send('Input.insertText', { text: 'thread-reply' });
+        await touchTap('#workbench-omnibox [data-part="send"]');
+        await waitUntil(() => evalJs<boolean>(c, `window.__sent.length === 3`), `${tag}: mobile thread reply submitted`);
+        const afterThreadSend = await evalJs<{ focused: boolean; blurs: number; replyTo: string; activeIsSend: boolean }>(c, `(() => {
+          const om = window.__impWorkbench.omnibox.element;
+          const send = om.querySelector('[data-part="send"]');
+          return {
+            focused: document.activeElement === om.inputElement,
+            blurs: window.__omniBlurs,
+            replyTo: window.__sent[window.__sent.length - 1]?.replyTo ?? '',
+            activeIsSend: document.activeElement === send,
+          };
+        })()`);
+        assert.deepEqual(afterThreadSend, { focused: false, blurs: 1, replyTo: 't-mob-1', activeIsSend: false }, `${tag}: mobile thread reply blurs cleanly`);
+        await evalJs(c, `window.__impWorkbench.setParams({ view: 'stream', thread: '' });`);
+        await raf2();
+
+        // 2e. Mobile attachment-only send: drag inside attachment tray preserves focus (0 blurs), then Send tap blurs once.
+        await touchTap('#workbench-omnibox [data-part="input"]');
+        await waitUntil(() => evalJs<boolean>(c, `document.activeElement === window.__impWorkbench.omnibox.element.inputElement`), `${tag}: 1-tap focus before attachment`);
+        await evalJs(c, `window.__omniBlurs = 0;`);
         await pasteFile(`mob-${vp.w}.txt`);
         await waitUntil(() => evalJs<boolean>(c, `document.querySelectorAll('[data-part="attachment-chip"]').length === 1 && !document.querySelector('#workbench-omnibox [data-part="send"]').disabled`), `${tag}: mob att ready`);
-        // Drag inside attachment tray preserves focus before tapping Send.
         const attPt = await centerOf('[data-part="attachments"]');
         await touchDrag(attPt.x, attPt.y, attPt.x, attPt.y + 40, 4);
         assert.equal((await readFocus()).blurs, 0, `${tag}: attachment tray drag keeps focus`);
         await touchTap('#workbench-omnibox [data-part="send"]');
-        await waitUntil(() => evalJs<boolean>(c, `window.__sent.length === 3`), `${tag}: att-only touch Send submitted`);
-        assert.deepEqual(await readFocus(), {
-          focused: true, caretInside: true, collapsed: true, s: 0, e: 0, val: '', blurs: 0, draft: '',
-        }, `${tag}: mobile Send tap, SSE auto-scroll, Mod+Enter & att-only Send keep focus with 0 blurs`);
+        await waitUntil(() => evalJs<boolean>(c, `window.__sent.length === 4`), `${tag}: att-only touch Send submitted`);
+        const afterAttSend = await readFocus();
+        assert.equal(afterAttSend.focused, false, `${tag}: mobile attachment-only Send blurs input`);
+        assert.equal(afterAttSend.blurs, 1, `${tag}: mobile attachment-only Send blurs strictly once`);
+        assert.equal(afterAttSend.val, '', `${tag}: mobile attachment-only Send clears input`);
+
+        // 2f. Unfocused mobile send (voice dictation parity): stays unfocused with 0 focus flash.
+        await evalJs(c, `(() => {
+          const inp = window.__impWorkbench.omnibox.element.inputElement;
+          window.__omniFocuses = 0;
+          const onF = () => { window.__omniFocuses++; };
+          window.__onOmniF = onF;
+          inp.addEventListener('focus', onF);
+          inp.value = 'dictated-mobile';
+          inp.dispatchEvent(new Event('input', { bubbles: true }));
+        })()`);
+        await raf2();
+        await touchTap('#workbench-omnibox [data-part="send"]');
+        await waitUntil(() => evalJs<boolean>(c, `window.__sent.length === 5`), `${tag}: unfocused mobile send submitted`);
+        const afterDict = await evalJs<{ focused: boolean; focuses: number; activeIsSend: boolean; val: string }>(c, `(() => {
+          const om = window.__impWorkbench.omnibox.element;
+          om.inputElement.removeEventListener('focus', window.__onOmniF);
+          return {
+            focused: document.activeElement === om.inputElement,
+            focuses: window.__omniFocuses,
+            activeIsSend: document.activeElement === om.querySelector('[data-part="send"]'),
+            val: om.inputElement.value,
+          };
+        })()`);
+        assert.deepEqual(afterDict, { focused: false, focuses: 0, activeIsSend: false, val: '' }, `${tag}: unfocused mobile send stays unfocused with 0 focus flash`);
+
+        // Re-focus input and open keyboard (300px) to verify non-dismissing gestures & scroll-to-dismiss.
+        await touchTap('#workbench-omnibox [data-part="input"]');
+        await waitUntil(() => evalJs<boolean>(c, `document.activeElement === window.__impWorkbench.omnibox.element.inputElement`), `${tag}: re-focus before gesture checks`);
+        await evalJs(c, `(() => { window.__setVvKb(300); document.getElementById('shell').measure(); window.__omniBlurs = 0; })()`);
+        await raf2();
 
         // Non-dismissing gestures: sub-slop touchmove jitter (touchCancel avoids Chromium synthesizing a native tap click),
         // horizontal swipe, OS edges, multi-line omnibox scroll, popup scroll, dialog scroll.
@@ -927,28 +1069,142 @@ new PerformanceObserver((l) => {
       assert.deepEqual(await checkMotion('none'), { durs: ['0s', '0s', '0s', '0s'], openBot: 812 - 260, closeBot: 812 });
       await evalJs(c, `document.documentElement.removeAttribute('data-motion');`);
 
-      // <imp-composer> touch tap keeps focus (0 blurs) and content drag dismisses it.
+      // RTL (dir="rtl") on mobile 375x812: Send tap blurs cleanly with 0px overflow and 1-tap re-focus works.
+      await evalJs(c, `(() => {
+        document.documentElement.setAttribute('dir', 'rtl');
+        window.__impWorkbench.navigateView('stream');
+        window.__sent.length = 0;
+      })()`);
+      await raf2();
+      await touchTap('#workbench-omnibox [data-part="input"]');
+      await waitUntil(() => evalJs<boolean>(c, `document.activeElement === window.__impWorkbench.omnibox.element.inputElement`), 'rtl mobile tap focuses');
+      await evalJs(c, `(() => { window.__setVvKb(280); document.getElementById('shell').measure(); window.__omniBlurs = 0; })()`);
+      await raf2();
+      await c.send('Input.insertText', { text: 'rtl-msg' });
+      await touchTap('#workbench-omnibox [data-part="send"]');
+      await waitUntil(() => evalJs<boolean>(c, `window.__sent.length === 1`), 'rtl mobile Send submitted');
+      const rtlAfter = await evalJs<{ focused: boolean; blurs: number; activeIsSend: boolean; overflow: number }>(c, `(() => {
+        window.__setVvKb(0);
+        document.getElementById('shell').measure();
+        const om = window.__impWorkbench.omnibox.element;
+        return {
+          focused: document.activeElement === om.inputElement,
+          blurs: window.__omniBlurs,
+          activeIsSend: document.activeElement === om.querySelector('[data-part="send"]'),
+          overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+        };
+      })()`);
+      assert.deepEqual(rtlAfter, { focused: false, blurs: 1, activeIsSend: false, overflow: 0 }, 'RTL mobile send blurs cleanly with 0px overflow');
+      await touchTap('#workbench-omnibox [data-part="input"]');
+      await waitUntil(() => evalJs<boolean>(c, `document.activeElement === window.__impWorkbench.omnibox.element.inputElement`), 'rtl 1-tap re-focus after send');
+      await evalJs(c, `(() => { window.__impWorkbench.omnibox.element.inputElement.blur(); document.documentElement.removeAttribute('dir'); })()`);
+      await raf2();
+
+      // <imp-composer> on mobile 375x812: rejected submit keeps draft & focus; touch tap & Ctrl+Enter blur cleanly; 1-tap re-focus & content drag dismiss work.
       await evalJs(c, `(() => {
         const comp = document.createElement('imp-composer');
         comp.id = 'mob-comp';
         comp.className = 'kb-test-overlay';
         window.__mobCompBlurs = 0;
         window.__mobCompSent = 0;
-        comp.addEventListener('imp-action', (e) => { if (e.detail.id === 'submit') window.__mobCompSent++; });
+        window.__mobCompBlock = true;
+        comp.addEventListener('imp-action', (e) => {
+          if (e.detail.id !== 'submit') return;
+          if (window.__mobCompBlock) { e.preventDefault(); return; }
+          window.__mobCompSent++;
+        });
         document.getElementById('shell').appendChild(comp);
         comp.inputElement.addEventListener('blur', () => { window.__mobCompBlurs++; });
         comp.inputElement.focus();
       })()`);
       await c.send('Input.insertText', { text: 'tap reply' });
       await touchTap('#mob-comp [data-part="submit"]');
+      await raf2();
+      assert.deepEqual(
+        await evalJs(c, `({ focused: document.activeElement === document.getElementById('mob-comp').inputElement, blurs: window.__mobCompBlurs, val: document.getElementById('mob-comp').value, sent: window.__mobCompSent })`),
+        { focused: true, blurs: 0, val: 'tap reply', sent: 0 },
+        'mobile <imp-composer> rejected submit preserves draft and focus',
+      );
+      await evalJs(c, `window.__mobCompBlock = false;`);
+      await touchTap('#mob-comp [data-part="submit"]');
       await waitUntil(() => evalJs<boolean>(c, `window.__mobCompSent === 1`), 'mob composer sent');
       assert.deepEqual(
-        await evalJs(c, `({ focused: document.activeElement === document.getElementById('mob-comp').inputElement, blurs: window.__mobCompBlurs })`),
-        { focused: true, blurs: 0 },
+        await evalJs(c, `({ focused: document.activeElement === document.getElementById('mob-comp').inputElement, blurs: window.__mobCompBlurs, activeIsSend: document.activeElement === document.querySelector('#mob-comp [data-part="submit"]') })`),
+        { focused: false, blurs: 1, activeIsSend: false },
+        'mobile <imp-composer> Send tap blurs input once without focusing Send button',
       );
+      await touchTap('#mob-comp [data-part="input"]');
+      await waitUntil(() => evalJs<boolean>(c, `document.activeElement === document.getElementById('mob-comp').inputElement`), 'mob composer 1-tap re-focus');
+      await evalJs(c, `window.__mobCompBlurs = 0;`);
+      await c.send('Input.insertText', { text: 'ctrl reply' });
+      await pressKey('Enter', 'Enter', 13, 2); // Ctrl+Enter
+      await waitUntil(() => evalJs<boolean>(c, `window.__mobCompSent === 2`), 'mob composer Ctrl+Enter sent');
+      assert.deepEqual(
+        await evalJs(c, `({ focused: document.activeElement === document.getElementById('mob-comp').inputElement, blurs: window.__mobCompBlurs })`),
+        { focused: false, blurs: 1 },
+        'mobile <imp-composer> Ctrl+Enter blurs input once',
+      );
+      await evalJs(c, `document.getElementById('mob-comp').inputElement.focus();`);
       await touchDrag(180, 320, 180, 400, 5);
       assert.equal(await evalJs<boolean>(c, `document.activeElement === document.getElementById('mob-comp').inputElement`), false, 'content drag blurs <imp-composer>');
       await evalJs(c, `document.getElementById('mob-comp').remove();`);
+
+      // Tablet / hardware-keyboard width (1024x768 coarse): submitting via Send tap and Ctrl+Enter retains focus & caret with 0 blurs.
+      await setVp(1024, 768, true);
+      await sleep(250);
+      await evalJs(c, `(() => {
+        window.__setVvKb(0);
+        document.getElementById('shell').measure();
+        window.__sent.length = 0;
+        const inp = window.__impWorkbench.omnibox.element.inputElement;
+        window.__omniBlurs = 0;
+        inp.focus();
+      })()`);
+      await raf2();
+      await c.send('Input.insertText', { text: 'tablet-send' });
+      await waitUntil(() => evalJs<boolean>(c, `!document.querySelector('#workbench-omnibox [data-part="send"]').disabled`), 'tablet send enabled');
+      await raf2();
+      await touchTap('#workbench-omnibox [data-part="send"]');
+      await waitUntil(() => evalJs<boolean>(c, `window.__sent.length === 1`), 'tablet Send tap submitted');
+      assert.deepEqual(await readFocus(), {
+        focused: true, caretInside: true, collapsed: true, s: 0, e: 0, val: '', blurs: 0, draft: '',
+      }, 'tablet 1024x768 coarse Send tap retains focus & caret with 0 blur frames');
+      await c.send('Input.insertText', { text: 'tablet-enter' });
+      await pressKey('Enter', 'Enter', 13, 2); // Ctrl+Enter
+      await waitUntil(() => evalJs<boolean>(c, `window.__sent.length === 2`), 'tablet Ctrl+Enter submitted');
+      assert.deepEqual(await readFocus(), {
+        focused: true, caretInside: true, collapsed: true, s: 0, e: 0, val: '', blurs: 0, draft: '',
+      }, 'tablet 1024x768 coarse Ctrl+Enter retains focus & caret with 0 blur frames');
+
+      // Mobile pre-upgrade omnibox_bar pending-submit replay (375x812 coarse) blurs input cleanly on replay.
+      holdOmniboxJs = true;
+      await setVp(375, 812, true);
+      await c.send('Page.navigate', { url: `${origin}/` });
+      await waitUntil(() => evalJs<boolean>(c, `Boolean(window.__impWorkbench && document.querySelector('#workbench-omnibox [data-part="send"]'))`), 'mobile lazy workbench mounted');
+      await raf2();
+      await evalJs(c, `(() => {
+        const inp = window.__impWorkbench.omnibox.element.inputElement;
+        window.__omniBlurs = 0;
+        inp.addEventListener('blur', () => { window.__omniBlurs++; });
+      })()`);
+      await touchTap('#workbench-omnibox [data-part="input"]');
+      await waitUntil(() => evalJs<boolean>(c, `document.activeElement === window.__impWorkbench.omnibox.element.inputElement`), 'mobile lazy input focused');
+      await c.send('Input.insertText', { text: 'lazy-mobile' });
+      await touchTap('#workbench-omnibox [data-part="send"]');
+      await waitUntil(() => heldOmniboxJs.length >= 1, 'mobile omnibox.js lazy fetch queued');
+      holdOmniboxJs = false;
+      while (heldOmniboxJs.length) heldOmniboxJs.shift()!();
+      await waitUntil(() => evalJs<boolean>(c, `window.__sent.length === 1 && window.__impWorkbench.omnibox.element.inputElement.value === ''`), 'mobile lazy pendingSubmit replayed');
+      const lazyMob = await evalJs<{ focused: boolean; activeIsSend: boolean; blurs: number; val: string }>(c, `(() => {
+        const om = window.__impWorkbench.omnibox.element;
+        return {
+          focused: document.activeElement === om.inputElement,
+          activeIsSend: document.activeElement === om.querySelector('[data-part="send"]'),
+          blurs: window.__omniBlurs,
+          val: om.inputElement.value,
+        };
+      })()`);
+      assert.deepEqual(lazyMob, { focused: false, activeIsSend: false, blurs: 1, val: '' }, 'mobile lazy omnibox_bar pendingSubmit replay blurs input cleanly');
 
       assert.deepEqual(errors, [], `unexpected runtime errors: ${errors.join('\n')}`);
       assert.deepEqual(cspErrors, [], `unexpected CSP errors: ${cspErrors.join('\n')}`);

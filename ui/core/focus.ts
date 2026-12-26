@@ -1,4 +1,4 @@
-// Seven-layer focus stack, CloseWatcher, RTL roving nav, F6 ring, announce & WCAG 2.4.11 (ui/SPEC.md §3.3).
+// Seven-layer focus stack, CloseWatcher, RTL roving nav, F6 ring, announce & WCAG 2.4.11 (ui/SPEC.md).
 
 export type FocusLayer = 'base' | 'pane' | 'float' | 'popover' | 'drawer' | 'modal' | 'confirm';
 export const FOCUS_LAYERS: readonly FocusLayer[] = Object.freeze([

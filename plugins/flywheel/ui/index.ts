@@ -1,116 +1,835 @@
-// plugins/flywheel/ui/index.ts — Async controller, fetch/SSE/rAF coordinator, M2.1–M2.3
-// control/triage mutation dispatcher (`<imp-confirm-gate>`, `client_op_id`, `ProofReceipt` undo
-// toasts), lazy right-drawer detail hydration, keyboard ergonomics, and Workbench registration for
-// the Flywheel page (`specs/flywheel.md`): triage, sources/executors, auto-fixing, and health.
-// Pure synchronous keyed DOM updates live in `./flywheel_render.ts` & `./flywheel_health_render.ts`.
+import { MISSING_VALUE } from '@imp/core/format';
+import { signal, computed, effect } from '@imp/core/reactive';
+import type { ReadonlySignal } from '@imp/core/reactive';
+import { requestPageSearch } from '@imp/components/omnibox_search';
+import type { ImpClient } from '@imp/core/host/client';
+import { createPlatformAdapter } from '@imp/core/host/platform';
+import type { PlatformAdapter } from '@imp/core/host/platform';
+import { getTopFocusLayer, hasOpenOverlay, isEditableElement, registerEscapePreemptor } from '@imp/core/focus';
+import { IDB_PREFIX, onCrossTabPurge } from '@imp/core/idb';
+import type { CachedPageRecord, IdbStorage, JsonObject, JsonValue, OutboxEntry, PurgeTarget } from '@imp/core/idb';
+import type { PluginSyncStatus } from '@imp/core/mount';
+import { StateError } from '@imp/core/state';
+import type { CancelQueuedOptions, CancelQueuedResult, ConflictChoice, MutateInput, NodeQuerySpec, OutboxActionExecutor, TransportCommitResult } from '@imp/core/state';
+import type { ChromeSummarySnapshot, ScopedDeltaFilter, WidgetContext, WidgetManifest, WidgetRegistry } from '@imp/core/widgets';
+import { CONFIRM_GUARD_MS, confirmGate } from '@imp/components/confirm_gate';
+import type { ConfirmGateOptions } from '@imp/components/confirm_gate';
+import { createWorkingToasts } from '@imp/components/toast';
+import type { ImpToast } from '@imp/components/toast';
+import { FLYWHEEL_MOBILE_BREAKPOINT_PX, FLYWHEEL_MOBILE_SNOOZE_MS, FLYWHEEL_PIPELINE_MOVED_MSG, FLYWHEEL_UNPARK_ALL_CONFIRM_THRESHOLD, IMP_FLYWHEEL_VIEW_TAG, ImpFlywheelView, computeFlywheelBadgeIndicator, computeProseMissingDeps, defineFlywheelGlance, defineFlywheelView, isFlywheelExternalExecutor, isFlywheelExternalExecutorInData, isTasksViewAvailable, normalizeFlywheelFacet, parseFlywheelDrawerTarget, projectFlywheelGlanceSummary, resolveFlywheelVerdict, sameFlywheelDrawerTarget, serializeFlywheelDrawerTarget } from './flywheel_render.js';
+import type { FlywheelQueueableTriageAction,  FlywheelAttentionItem, FlywheelAttentionKind, FlywheelBadgeIndicator, FlywheelConnectionState, FlywheelControlRequest, FlywheelDagPreview, FlywheelDashboardData, FlywheelDashboardSummary, FlywheelDrawerTarget, FlywheelHealthData, FlywheelHealthFindingAction, FlywheelQueuedTriageEntry, FlywheelResolvedTriageItem, FlywheelSectionId, FlywheelTaskDetail, FlywheelTaskEdgeEntry, FlywheelTriageCounts, FlywheelTriageDetail, FlywheelTriageMutation, FlywheelViewStatePatch, FlywheelWindowId } from './flywheel_render.js';
+export * from './flywheel_render.js';
+
+// plugins/flywheel/ui/index.ts — Async controller, offline IDB/outbox, fetch/SSE/rAF coordinator,
+// control/triage mutation dispatcher, lazy drawer hydration, keyboard ergonomics, and Workbench registration.
 // Zero cross-plugin imports: depends only on `@imp/core/*` and `@imp/components/*`.
 
-import type { ImpClient } from '@imp/core/host/client';
-import { type PlatformAdapter, createPlatformAdapter } from '@imp/core/host/platform';
-import {
-  getTopFocusLayer,
-  hasOpenOverlay,
-  isEditableElement,
-  registerEscapePreemptor,
-} from '@imp/core/focus';
-import {
-  type IdbStorage,
-  type JsonValue,
-  type OutboxEntry,
-  onCrossTabPurge,
-} from '@imp/core/idb';
-import { type ReadonlySignal, computed, effect, signal } from '@imp/core/reactive';
-import { type NodeQuerySpec, type OutboxActionExecutor, StateError } from '@imp/core/state';
-import type {
-  ChromeSummarySnapshot,
-  ScopedDeltaFilter,
-  WidgetContext,
-  WidgetManifest,
-  WidgetRegistry,
-} from '@imp/core/widgets';
-import {
-  CONFIRM_GUARD_MS,
-  type ConfirmGateOptions,
-  confirmGate,
-} from '@imp/components/confirm_gate';
-import { requestPageSearch } from '@imp/components/omnibox_search';
-import { type ImpToast, createWorkingToasts } from '@imp/components/toast';
-import {
-  FLYWHEEL_MOBILE_BREAKPOINT_PX,
-  FLYWHEEL_MOBILE_SNOOZE_MS,
-  FLYWHEEL_PIPELINE_MOVED_MSG,
-  FLYWHEEL_UNPARK_ALL_CONFIRM_THRESHOLD,
-  IMP_FLYWHEEL_VIEW_TAG,
-  computeFlywheelBadgeIndicator,
-  computeProseMissingDeps,
-  defineFlywheelView,
-  isFlywheelExternalExecutor,
-  isFlywheelExternalExecutorInData,
-  isTasksViewAvailable,
-  normalizeFlywheelFacet,
-  parseFlywheelDrawerTarget,
-  resolveFlywheelVerdict,
-  sameFlywheelDrawerTarget,
-  serializeFlywheelDrawerTarget,
-  type FlywheelAttentionItem,
-  type FlywheelAttentionKind,
-  type FlywheelBadgeIndicator,
-  type FlywheelControlRequest,
-  type FlywheelDagPreview,
-  type FlywheelDashboardData,
-  type FlywheelDashboardSummary,
-  type FlywheelDrawerTarget,
-  type FlywheelHealthData,
-  type FlywheelHealthFindingAction,
-  type FlywheelResolvedTriageItem,
-  type FlywheelSectionId,
-  type FlywheelTaskDetail,
-  type FlywheelTaskEdgeEntry,
-  type FlywheelTriageCounts,
-  type FlywheelTriageDetail,
-  type FlywheelTriageMutation,
-  type FlywheelViewStatePatch,
-  type FlywheelWindowId,
-  type ImpFlywheelView,
-} from './flywheel_render.js';
 
-export * from './flywheel_render.js';
-export * from './flywheel_health_render.js';
-import {
+export const FLYWHEEL_TRIAGE_OUTBOX_KIND = 'flywheel.triage' as const;
+export const FLYWHEEL_OFFLINE_SCOPE_KEY = 'snap' as const;
+export const FLYWHEEL_DASHBOARD_SNAP_KEY = 'snap:flywheel_dashboard' as const;
+export const FLYWHEEL_HEALTH_SNAP_KEY = 'snap:flywheel_health' as const;
+export const FLYWHEEL_HEALTH_FULL_SNAP_KEY = 'snap:flywheel_health_full' as const;
+export const FLYWHEEL_RESOLVED_SNAP_KEY = 'snap:flywheel_triage_resolved' as const;
+export const FLYWHEEL_TRIAGE_SNAP_KEY = 'snap:flywheel_triage' as const;
+export const FLYWHEEL_SNAP_KEYS: readonly [string, string, string, string, string] = Object.freeze([
   FLYWHEEL_DASHBOARD_SNAP_KEY,
-  FLYWHEEL_HEALTH_FULL_SNAP_KEY,
   FLYWHEEL_HEALTH_SNAP_KEY,
-  FLYWHEEL_OFFLINE_ERROR_CODE,
-  FLYWHEEL_OFFLINE_SCOPE_KEY,
+  FLYWHEEL_HEALTH_FULL_SNAP_KEY,
   FLYWHEEL_RESOLVED_SNAP_KEY,
   FLYWHEEL_TRIAGE_SNAP_KEY,
-  type FlywheelCachedPage,
-  type FlywheelConnectionState,
-  type FlywheelOfflineCacheLike,
-  type FlywheelOutboxConflictInfo,
-  type FlywheelOutboxState,
-  type FlywheelPeekPageOptions,
-  type FlywheelQueuedTriageEntry,
-  asFlywheelOutboxState,
-  assertFlywheelActionAllowed,
-  createFlywheelIdbSnapshotCache,
-  enqueueFlywheelTriage,
-  formatFlywheelOfflineError,
-  isFlywheelOfflineError,
-  isFlywheelOfflineQueueableTriage,
-  projectFlywheelQueuedTriage,
-  purgeFlywheelOfflineState,
-  purgeFlywheelSnapshots,
-  purgeTargetMatchesFlywheel,
-  registerFlywheelOutboxExecutor,
-  resolveFlywheelConnectionState,
-  undoQueuedFlywheelTriage,
-} from './flywheel_offline.js';
-import { MISSING_VALUE } from '@imp/core/format';
-import { defineFlywheelGlance, projectFlywheelGlanceSummary } from './flywheel_glance_render.js';
+]);
+export const FLYWHEEL_SNAP_SCHEMA_VERSION = 1;
+export const FLYWHEEL_MAX_SNAP_BYTES = 1024 * 1024;
+export const FLYWHEEL_STALE_AFTER_MS = 5 * 60 * 1_000;
+export const FLYWHEEL_OFFLINE_ERROR_CODE = 'E_OFFLINE_ONE_WAY' as const;
+export const FLYWHEEL_NEEDS_CONNECTION_LABEL = 'Needs connection' as const;
 
-export * from './flywheel_offline.js';
-export * from './flywheel_glance_render.js';
+
+export const FLYWHEEL_OFFLINE_QUEUEABLE_TRIAGE_ACTIONS: readonly FlywheelQueueableTriageAction[] =
+  Object.freeze(['defer', 'reject', 'reopen']);
+
+export const FLYWHEEL_ONLINE_ONLY_CONTROL_ACTIONS: readonly FlywheelControlRequest['action'][] =
+  Object.freeze([
+    'unpark_task',
+    'repark_task',
+    'unpark_all',
+    'pause_dispatch',
+    'resume_dispatch',
+    'reset_breaker',
+    'pause_train',
+    'resume_train',
+    'kick_train',
+    'sync_dag_edges',
+    'archive_retired_suite',
+  ]);
+
+
+export type FlywheelActionGateSpec =
+  | { readonly kind: 'control'; readonly action: FlywheelControlRequest['action'] }
+  | {
+      readonly kind: 'triage';
+      readonly action: FlywheelTriageMutation['action'];
+      readonly external?: boolean;
+    }
+  | { readonly kind: 'health_run' }
+  | { readonly kind: 'health_finding_unbound' }
+  | { readonly kind: 'sync_dag_edges' }
+  | { readonly kind: 'undo_online' };
+
+export interface FlywheelOfflineCachePartition {
+  readonly instanceId: string;
+  readonly principalHash: string;
+  readonly storeId: string;
+  readonly dbName: string;
+}
+
+export interface FlywheelPeekPageOptions {
+  readonly instanceId?: string;
+  readonly principalHash?: string;
+  readonly storeId?: string;
+  readonly allowStale?: boolean;
+  readonly maxAgeMs?: number;
+}
+
+export interface FlywheelOfflineCachePutInput {
+  readonly key: string;
+  readonly scopeKey: string;
+  readonly kind: 'snap';
+  readonly payload: JsonValue;
+  readonly asOfSeq?: number;
+  readonly pinned?: 0 | 1;
+  readonly stale?: boolean;
+}
+
+export interface FlywheelCachedPage<T = JsonValue> {
+  readonly payload: T;
+  readonly stale?: boolean;
+  readonly fetchedAt?: number;
+}
+
+/** Minimal structural contract for the host-published partitioned `imp-ui-v2` page cache. */
+export interface FlywheelOfflineCacheLike {
+  readonly partition?: FlywheelOfflineCachePartition;
+  peekPage?<T = JsonValue>(
+    key: string,
+    opts?: FlywheelPeekPageOptions,
+  ): FlywheelCachedPage<T> | null;
+  getPage<T = JsonValue>(key: string): Promise<FlywheelCachedPage<T> | null>;
+  putPage(input: FlywheelOfflineCachePutInput): Promise<boolean>;
+  deletePage?(key: string): Promise<void>;
+  handleAuthRequired?(): Promise<void>;
+}
+
+/** Minimal structural contract for the unified `@imp/core/state` causal outbox. */
+export interface FlywheelOutboxState {
+  readonly sync: ReadonlySignal<
+    Pick<PluginSyncStatus, 'phase'> & {
+      readonly storeId?: string;
+      readonly storeEpoch?: number;
+      readonly authRequired?: boolean;
+      readonly lastSyncedAt?: number | null;
+    }
+  >;
+  readonly outbox: ReadonlySignal<readonly OutboxEntry[]>;
+  enqueue(tx: MutateInput): Promise<OutboxEntry>;
+  cancelQueued?(clientOpId: string, opts?: CancelQueuedOptions): Promise<CancelQueuedResult>;
+  resolveConflict?(clientOpId: string, choice: ConflictChoice): Promise<void>;
+  dismissOp?(clientOpId: string): void;
+  retryNow?(): void;
+  registerActionExecutor?(kind: string, fn: OutboxActionExecutor, signal?: AbortSignal): () => void;
+  purgeAll?(): Promise<void>;
+}
+
+
+export interface FlywheelOutboxConflictInfo {
+  readonly bindingId: string;
+  readonly action: FlywheelQueueableTriageAction;
+  readonly expectedRevision: string;
+  readonly currentRevision: string | null;
+  readonly message: string;
+  readonly body: Record<string, unknown>;
+}
+
+const TRIAGE_BASE_PATH: string = ['', 'api', 'flywheel', 'triage'].join('/');
+const PAGES_STORE = 'pages';
+const CONFLICT_REV_TAG_RE = /\s*\[current_revision=([A-Za-z0-9._:/+-]{1,128})\]\s*$/;
+const SAFE_REV_RE = /^[A-Za-z0-9._:/+-]{1,128}$/;
+const TEXT_ENCODER = new TextEncoder();
+
+function isRecord(raw: unknown): raw is Record<string, unknown> {
+  return raw !== null && typeof raw === 'object' && !Array.isArray(raw);
+}
+
+/** Resolves explicit connection state (`live` | `reconnecting` | `offline`) from sync + network. */
+export function resolveFlywheelConnectionState(
+  status: { readonly phase?: string } | undefined,
+  networkOnline = true,
+): FlywheelConnectionState {
+  if (!networkOnline) return 'offline';
+  if (!status) return 'live';
+  const rec = status as Record<string, unknown>;
+  if (rec['online'] === false || rec['offline'] === true || rec['authRequired'] === true) {
+    return 'offline';
+  }
+  const st =
+    typeof status.phase === 'string'
+      ? status.phase
+      : typeof rec['state'] === 'string'
+        ? rec['state']
+        : '';
+  if (st === 'offline' || st === 'disconnected' || st === 'paused_auth' || st === 'auth_required') {
+    return 'offline';
+  }
+  if (st === 'reconnecting') return 'reconnecting';
+  // Keep `hydrating` mapped to `live` to avoid a boot `Reconnecting` flash (`!networkOnline` is caught above).
+  return 'live';
+}
+
+/** True iff `action` is a pure-Store `two-way` triage action eligible for offline queueing. */
+export function isFlywheelOfflineQueueableTriage(
+  action: string,
+): action is FlywheelQueueableTriageAction {
+  return action === 'defer' || action === 'reject' || action === 'reopen';
+}
+
+/** True iff the action is `one-way` or `online_only` and must fail closed offline. */
+export function isFlywheelOnlineOnlyAction(spec: FlywheelActionGateSpec): boolean {
+  if (spec.kind === 'triage') {
+    if (!isFlywheelOfflineQueueableTriage(spec.action)) return true;
+    return spec.action === 'reject' && spec.external === true;
+  }
+  return true;
+}
+
+/** Throws `StateError('E_OFFLINE_ONE_WAY')` when an `online_only`/`one-way` action runs offline. */
+export function assertFlywheelActionAllowed(
+  spec: FlywheelActionGateSpec,
+  offline: boolean,
+): void {
+  if (offline && isFlywheelOnlineOnlyAction(spec)) {
+    throw new StateError(FLYWHEEL_OFFLINE_ERROR_CODE);
+  }
+}
+
+/** True iff `err` carries the canonical `E_OFFLINE_ONE_WAY` error code. */
+export function isFlywheelOfflineError(err: unknown): boolean {
+  return isRecord(err) && err['code'] === FLYWHEEL_OFFLINE_ERROR_CODE;
+}
+
+/** Human-readable offline rejection notice preserving the `E_OFFLINE_ONE_WAY` code. */
+export function formatFlywheelOfflineError(detail?: string): string {
+  return detail
+    ? `${detail} — ${FLYWHEEL_NEEDS_CONNECTION_LABEL} (${FLYWHEEL_OFFLINE_ERROR_CODE})`
+    : `${FLYWHEEL_NEEDS_CONNECTION_LABEL} (${FLYWHEEL_OFFLINE_ERROR_CODE})`;
+}
+
+/** Canonical causal-outbox coalesce key (`specs/flywheel.md`). */
+export function flywheelTriageCoalesceKey(bindingId: string): string {
+  return `${FLYWHEEL_TRIAGE_OUTBOX_KIND}:${bindingId.trim()}`;
+}
+
+/** Parses `imp-ui-v2:<instanceId>:<principalHash>:<storeId>` into a typed partition, or `null`. */
+export function parseFlywheelIdbPartition(dbName: string): FlywheelOfflineCachePartition | null {
+  const prefix = `${IDB_PREFIX}:`;
+  if (!dbName.startsWith(prefix)) return null;
+  const parts = dbName.slice(prefix.length).split(':');
+  if (parts.length !== 3 || !parts[0] || !parts[1] || !parts[2]) return null;
+  try {
+    return Object.freeze({
+      instanceId: decodeURIComponent(parts[0]),
+      principalHash: decodeURIComponent(parts[1]),
+      storeId: decodeURIComponent(parts[2]),
+      dbName,
+    });
+  } catch {
+    return null;
+  }
+}
+
+/** True iff a cross-tab `imp-ui-v2` purge target covers `partition` (or all partitions). */
+export function purgeTargetMatchesFlywheel(
+  target: PurgeTarget,
+  partition?: Pick<FlywheelOfflineCachePartition, 'instanceId' | 'dbName'> | null,
+): boolean {
+  if (target === null) return true;
+  if (typeof target === 'string') {
+    return !partition?.dbName || target === partition.dbName;
+  }
+  if (isRecord(target) && typeof target['instanceId'] === 'string') {
+    return !partition?.instanceId || target['instanceId'] === partition.instanceId;
+  }
+  return false;
+}
+
+function idbReq<T>(req: IDBRequest<T>): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error ?? new Error('IDB request failed'));
+  });
+}
+
+function idbTxDone(tx: IDBTransaction): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    tx.oncomplete = () => resolve();
+    tx.onabort = () => reject(tx.error ?? new Error('IDB transaction aborted'));
+    tx.onerror = () => reject(tx.error ?? new Error('IDB transaction failed'));
+  });
+}
+
+/**
+ * Adapts a partitioned `@imp/core/idb` `IdbStorage` (`imp-ui-v2` `pages` store) to
+ * `FlywheelOfflineCacheLike` for standalone mounts without a host-supplied `offlineCache`.
+ * Because records live inside the partitioned `imp-ui-v2` database, `storage.purge()`,
+ * `purgeInstance()`, and `purgeAll()` wipe them atomically on sign-out.
+ */
+export function createFlywheelIdbSnapshotCache(
+  storage: IdbStorage,
+  opts?: {
+    readonly partition?: FlywheelOfflineCachePartition;
+    readonly schemaVersion?: number;
+    readonly storeUid?: string | null;
+    readonly now?: () => number;
+    readonly signal?: AbortSignal;
+  },
+): FlywheelOfflineCacheLike & { dispose(): void } {
+  const partition = opts?.partition ?? parseFlywheelIdbPartition(storage.dbName) ?? undefined;
+  const schemaVersion = opts?.schemaVersion ?? FLYWHEEL_SNAP_SCHEMA_VERSION;
+  const storeUid = opts?.storeUid ?? null;
+  const now = opts?.now ?? Date.now;
+  const mem = new Map<string, CachedPageRecord>();
+  const keyEpochs = new Map<string, number>();
+  let epoch = 0;
+  let purged = false;
+  const keyEpochOf = (key: string): number => keyEpochs.get(key) ?? 0;
+  const isFresh = (key: string, myEpoch: number, myKeyEpoch: number): boolean =>
+    !purged && myEpoch === epoch && myKeyEpoch === keyEpochOf(key);
+
+  const stopPurge = onCrossTabPurge((target) => {
+    if (purgeTargetMatchesFlywheel(target, partition)) {
+      epoch += 1;
+      purged = true;
+      mem.clear();
+      keyEpochs.clear();
+    }
+  }, opts?.signal);
+
+  return {
+    ...(partition ? { partition } : {}),
+    peekPage<T = JsonValue>(
+      key: string,
+      peekOpts?: FlywheelPeekPageOptions,
+    ): FlywheelCachedPage<T> | null {
+      if (purged) return null;
+      if (peekOpts) {
+        if (peekOpts.instanceId !== undefined && peekOpts.instanceId !== partition?.instanceId) {
+          return null;
+        }
+        if (
+          peekOpts.principalHash !== undefined &&
+          peekOpts.principalHash !== partition?.principalHash
+        ) {
+          return null;
+        }
+        if (peekOpts.storeId !== undefined && peekOpts.storeId !== partition?.storeId) {
+          return null;
+        }
+      }
+      const rec = mem.get(key);
+      if (!rec) return null;
+      if (peekOpts?.allowStale === false && rec.stale) return null;
+      if (
+        typeof peekOpts?.maxAgeMs === 'number' &&
+        Number.isFinite(peekOpts.maxAgeMs) &&
+        now() - rec.fetchedAt > peekOpts.maxAgeMs
+      ) {
+        return null;
+      }
+      return {
+        payload: rec.payload as T,
+        fetchedAt: rec.fetchedAt,
+        ...(rec.stale !== undefined ? { stale: rec.stale } : {}),
+      };
+    },
+    async getPage<T = JsonValue>(key: string): Promise<FlywheelCachedPage<T> | null> {
+      if (purged || opts?.signal?.aborted) return null;
+      const myEpoch = epoch;
+      const myKeyEpoch = keyEpochOf(key);
+      const hit = mem.get(key);
+      if (hit) {
+        return {
+          payload: hit.payload as T,
+          fetchedAt: hit.fetchedAt,
+          ...(hit.stale !== undefined ? { stale: hit.stale } : {}),
+        };
+      }
+      try {
+        const db = await storage.open();
+        if (!db || !isFresh(key, myEpoch, myKeyEpoch) || !db.objectStoreNames.contains(PAGES_STORE)) {
+          return null;
+        }
+        const tx = db.transaction([PAGES_STORE], 'readonly');
+        const raw = await idbReq<unknown>(tx.objectStore(PAGES_STORE).get(key));
+        if (!isFresh(key, myEpoch, myKeyEpoch) || !isRecord(raw)) return null;
+        if (raw['kind'] !== 'snap' || !('payload' in raw)) return null;
+        if (raw['schemaVersion'] !== schemaVersion) return null;
+        if ((raw['storeUid'] ?? null) !== storeUid) return null;
+        const rec = raw as unknown as CachedPageRecord;
+        mem.set(key, rec);
+        return {
+          payload: rec.payload as T,
+          fetchedAt: typeof rec.fetchedAt === 'number' ? rec.fetchedAt : 0,
+          ...(typeof rec.stale === 'boolean' ? { stale: rec.stale } : {}),
+        };
+      } catch {
+        return null;
+      }
+    },
+    async putPage(input: FlywheelOfflineCachePutInput): Promise<boolean> {
+      if (purged || opts?.signal?.aborted) return false;
+      const myEpoch = epoch;
+      const myKeyEpoch = keyEpochOf(input.key);
+      let bytes = 0;
+      try {
+        bytes = TEXT_ENCODER.encode(JSON.stringify(input.payload)).byteLength;
+      } catch {
+        return false;
+      }
+      if (bytes > FLYWHEEL_MAX_SNAP_BYTES) return false;
+      const ts = now();
+      const rec: CachedPageRecord = {
+        key: input.key,
+        scopeKey: input.scopeKey,
+        kind: input.kind,
+        storeUid,
+        schemaVersion,
+        asOfSeq: typeof input.asOfSeq === 'number' ? input.asOfSeq : 0,
+        fetchedAt: ts,
+        touchedAt: ts,
+        bytes,
+        ...(input.pinned !== undefined ? { pinned: input.pinned } : {}),
+        ...(input.stale !== undefined ? { stale: input.stale } : {}),
+        payload: input.payload,
+      };
+      try {
+        await storage.runWrite(async (db) => {
+          if (
+            !isFresh(input.key, myEpoch, myKeyEpoch) ||
+            !db.objectStoreNames.contains(PAGES_STORE)
+          ) {
+            return;
+          }
+          const tx = db.transaction([PAGES_STORE], 'readwrite');
+          tx.objectStore(PAGES_STORE).put(rec);
+          await idbTxDone(tx);
+        });
+        if (!isFresh(input.key, myEpoch, myKeyEpoch)) return false;
+        mem.set(input.key, rec);
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    async deletePage(key: string): Promise<void> {
+      keyEpochs.set(key, keyEpochOf(key) + 1);
+      mem.delete(key);
+      if (purged) return;
+      try {
+        await storage.runWrite(async (db) => {
+          if (!db.objectStoreNames.contains(PAGES_STORE)) return;
+          const tx = db.transaction([PAGES_STORE], 'readwrite');
+          tx.objectStore(PAGES_STORE).delete(key);
+          await idbTxDone(tx);
+        });
+      } catch {
+        // Ignore IDB delete failures on closed/purged storage.
+      }
+    },
+    async handleAuthRequired(): Promise<void> {
+      epoch += 1;
+      mem.clear();
+      if (purged) return;
+      try {
+        await storage.runWrite(async (db) => {
+          if (!db.objectStoreNames.contains(PAGES_STORE)) return;
+          const tx = db.transaction([PAGES_STORE], 'readwrite');
+          const store = tx.objectStore(PAGES_STORE);
+          for (const key of FLYWHEEL_SNAP_KEYS) store.delete(key);
+          await idbTxDone(tx);
+        });
+      } catch {
+        // Ignore IDB delete failures on closed/purged storage.
+      }
+    },
+    dispose(): void {
+      mem.clear();
+      stopPurge();
+    },
+  };
+}
+
+/** Deletes all bounded `snap:flywheel_*` snapshot entries from `cache`. */
+export async function purgeFlywheelSnapshots(
+  cache: FlywheelOfflineCacheLike | null | undefined,
+): Promise<void> {
+  if (!cache || typeof cache.deletePage !== 'function') return;
+  await Promise.all(
+    FLYWHEEL_SNAP_KEYS.map((key) => cache.deletePage!(key).catch(() => undefined)),
+  );
+}
+
+/**
+ * Purges Flywheel offline snapshots and queued `flywheel.triage` outbox entries on explicit
+ * sign-out or principal change (recoverable `401` / `auth_required` preserves the outbox per
+ * `specs/offline.md`). Pass `storage` (or `wipeState: true`) to wipe the entire partitioned
+ * `imp-ui-v2` database atomically; note `wipeState: true` calls `state.purgeAll()` (which also
+ * clears `sessionStorage`), whereas host-managed sign-out uses `purgeInstance`.
+ */
+export async function purgeFlywheelOfflineState(opts: {
+  readonly cache?: FlywheelOfflineCacheLike | null;
+  readonly state?: FlywheelOutboxState | null;
+  readonly storage?: Pick<IdbStorage, 'purge'> | null;
+  readonly wipeState?: boolean;
+  readonly onClearMemory?: () => void;
+}): Promise<void> {
+  opts.onClearMemory?.();
+  await purgeFlywheelSnapshots(opts.cache);
+  if (opts.state) {
+    if (opts.wipeState && typeof opts.state.purgeAll === 'function') {
+      await opts.state.purgeAll();
+    } else {
+      const entries = opts.state.outbox.peek();
+      for (const entry of entries) {
+        if (entry.action?.kind !== FLYWHEEL_TRIAGE_OUTBOX_KIND) continue;
+        if (entry.status === 'queued' && typeof opts.state.cancelQueued === 'function') {
+          await opts.state.cancelQueued(entry.clientOpId, { cascade: true, force: true }).catch(
+            () => undefined,
+          );
+        } else if (
+          entry.status === 'conflict' &&
+          typeof opts.state.resolveConflict === 'function'
+        ) {
+          await opts.state.resolveConflict(entry.clientOpId, 'take-server').catch(() => undefined);
+        } else if (typeof opts.state.dismissOp === 'function') {
+          opts.state.dismissOp(entry.clientOpId);
+        }
+      }
+    }
+  }
+  if (opts.storage) {
+    await opts.storage.purge();
+  }
+}
+
+/** Narrows an arbitrary widget/host `state` object to `FlywheelOutboxState` when supported. */
+export function asFlywheelOutboxState(raw: unknown): FlywheelOutboxState | null {
+  if (!isRecord(raw)) return null;
+  if (typeof raw['enqueue'] !== 'function') return null;
+  const sync = raw['sync'];
+  const outbox = raw['outbox'];
+  if (!isRecord(sync) || typeof sync['peek'] !== 'function') return null;
+  if (!isRecord(outbox) || typeof outbox['peek'] !== 'function') return null;
+  return raw as unknown as FlywheelOutboxState;
+}
+
+/**
+ * Enqueues a local `two-way` triage action (`defer`/`reject`/`reopen`) into the causal outbox.
+ * Rejects external `reject` (`one-way`) with `E_OFFLINE_ONE_WAY`. Omits `clientOpId` unless
+ * explicitly provided so `@imp/core/state` mints a fresh UUIDv7 per new intent while
+ * `coalesceKey` collapses unsent repeats onto one slot and preserves its ID across retries.
+ */
+export async function enqueueFlywheelTriage(opts: {
+  readonly state: FlywheelOutboxState;
+  readonly req: FlywheelTriageMutation & {
+    readonly action: FlywheelQueueableTriageAction;
+    readonly expectedRevision: string;
+  };
+  readonly external?: boolean;
+  readonly clientOpId?: string;
+  readonly label?: string;
+}): Promise<OutboxEntry> {
+  const { req } = opts;
+  const external = opts.external === true || isFlywheelExternalExecutor(req.executor);
+  if (
+    !isFlywheelOfflineQueueableTriage(req.action) ||
+    (req.action === 'reject' && external)
+  ) {
+    throw new StateError(FLYWHEEL_OFFLINE_ERROR_CODE);
+  }
+  const bindingId = req.bindingId.trim();
+  const expectedRevision = req.expectedRevision.trim();
+  if (!bindingId || !expectedRevision) {
+    throw new StateError('E_INVALID_OP');
+  }
+  const reason = typeof req.reason === 'string' && req.reason.trim() ? req.reason.trim() : undefined;
+  const untilMs =
+    typeof req.untilMs === 'number' && Number.isFinite(req.untilMs)
+      ? Math.trunc(req.untilMs)
+      : undefined;
+  const payload: JsonObject = {
+    binding_id: bindingId,
+    action: req.action,
+    expected_revision: expectedRevision,
+    ...(reason !== undefined ? { reason } : {}),
+    ...(untilMs !== undefined ? { until_ms: untilMs } : {}),
+  };
+  const verb = req.action === 'defer' ? 'Snooze' : req.action === 'reject' ? 'Dismiss' : 'Reopen';
+  return opts.state.enqueue({
+    ...(opts.clientOpId !== undefined ? { clientOpId: opts.clientOpId } : {}),
+    door: 'two-way',
+    ops: [],
+    action: { kind: FLYWHEEL_TRIAGE_OUTBOX_KIND, payload },
+    mergePolicy: 'cas',
+    coalesceKey: flywheelTriageCoalesceKey(bindingId),
+    label: opts.label ?? `${verb} ${bindingId}`,
+  });
+}
+
+/** Cancels a still-queued offline `flywheel.triage` outbox entry (`Undo`). */
+export async function undoQueuedFlywheelTriage(
+  state: FlywheelOutboxState | null | undefined,
+  clientOpId: string,
+): Promise<boolean> {
+  if (!state || typeof state.cancelQueued !== 'function' || !clientOpId) return false;
+  const res = await state.cancelQueued(clientOpId);
+  return res.ok;
+}
+
+function encodeConflictReason(message: string, currentRevision: string | null): string {
+  const clean = message.replace(CONFLICT_REV_TAG_RE, '').trim() || 'Revision changed on server';
+  if (currentRevision && SAFE_REV_RE.test(currentRevision)) {
+    return `${clean} [current_revision=${currentRevision}]`;
+  }
+  return clean;
+}
+
+function decodeConflictReason(raw: string | undefined): {
+  readonly reason: string;
+  readonly currentRevision: string | null;
+} {
+  if (!raw) return { reason: 'Revision changed on server', currentRevision: null };
+  const m = CONFLICT_REV_TAG_RE.exec(raw);
+  const currentRevision = m?.[1] ?? null;
+  const reason = raw.replace(CONFLICT_REV_TAG_RE, '').trim() || 'Revision changed on server';
+  return { reason, currentRevision };
+}
+
+function parseTriagePayload(raw: unknown): {
+  readonly bindingId: string;
+  readonly action: FlywheelQueueableTriageAction;
+  readonly expectedRevision: string;
+  readonly reason?: string;
+  readonly untilMs?: number;
+} | null {
+  if (!isRecord(raw)) return null;
+  const bindingId = typeof raw['binding_id'] === 'string' ? raw['binding_id'].trim() : '';
+  const action = typeof raw['action'] === 'string' ? raw['action'].trim() : '';
+  const expectedRevision =
+    typeof raw['expected_revision'] === 'string' ? raw['expected_revision'].trim() : '';
+  if (!bindingId || !expectedRevision || !isFlywheelOfflineQueueableTriage(action)) return null;
+  const reason =
+    typeof raw['reason'] === 'string' && raw['reason'].trim() ? raw['reason'].trim() : undefined;
+  const untilMs =
+    typeof raw['until_ms'] === 'number' && Number.isFinite(raw['until_ms'])
+      ? Math.trunc(raw['until_ms'])
+      : undefined;
+  return {
+    bindingId,
+    action,
+    expectedRevision,
+    ...(reason !== undefined ? { reason } : {}),
+    ...(untilMs !== undefined ? { untilMs } : {}),
+  };
+}
+
+/** Projects all non-acked `flywheel.triage` entries from the unified causal outbox. */
+export function projectFlywheelQueuedTriage(
+  outbox: readonly OutboxEntry[],
+  conflictRevisions?: ReadonlyMap<string, string>,
+): readonly FlywheelQueuedTriageEntry[] {
+  const out: FlywheelQueuedTriageEntry[] = [];
+  for (const entry of outbox) {
+    if (entry.action?.kind !== FLYWHEEL_TRIAGE_OUTBOX_KIND || entry.status === 'acked') continue;
+    const parsed = parseTriagePayload(entry.action.payload);
+    if (!parsed) continue;
+    const decoded =
+      entry.status === 'conflict' ? decodeConflictReason(entry.conflict?.reason) : null;
+    const currentRevision =
+      entry.status === 'conflict'
+        ? (conflictRevisions?.get(entry.clientOpId) ?? decoded?.currentRevision ?? null)
+        : undefined;
+    out.push({
+      clientOpId: entry.clientOpId,
+      bindingId: parsed.bindingId,
+      action: parsed.action,
+      expectedRevision: parsed.expectedRevision,
+      status: entry.status,
+      ...(parsed.reason !== undefined ? { reason: parsed.reason } : {}),
+      ...(parsed.untilMs !== undefined ? { untilMs: parsed.untilMs } : {}),
+      createdAt: entry.createdAt,
+      ...(decoded ? { conflictReason: decoded.reason } : {}),
+      ...(currentRevision !== undefined ? { currentRevision } : {}),
+      ...(entry.error?.message ? { errorMessage: entry.error.message } : {}),
+    });
+  }
+  return out;
+}
+
+async function readResponseJson(resp: Response): Promise<Record<string, unknown>> {
+  try {
+    const parsed: unknown = await resp.json();
+    return isRecord(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+/** Registers the `flywheel.triage` executor on the unified `@imp/core/state` causal outbox. */
+export function registerFlywheelOutboxExecutor(opts: {
+  readonly state?: Pick<FlywheelOutboxState, 'sync' | 'registerActionExecutor'> | null;
+  readonly client: Pick<ImpClient, 'fetch'>;
+  readonly registerActionExecutor?: (
+    kind: string,
+    fn: OutboxActionExecutor,
+    signal?: AbortSignal,
+  ) => () => void;
+  readonly isOffline?: () => boolean;
+  readonly onCommitted?: (entry: OutboxEntry, body: Record<string, unknown>) => void;
+  readonly onConflict?: (entry: OutboxEntry, info: FlywheelOutboxConflictInfo) => void;
+  readonly signal?: AbortSignal;
+}): () => void {
+  const reg = opts.registerActionExecutor ?? opts.state?.registerActionExecutor?.bind(opts.state);
+  if (!reg) return () => {};
+
+  const executor: OutboxActionExecutor = async (entry, ctx): Promise<TransportCommitResult> => {
+    if (opts.isOffline?.()) {
+      return {
+        ok: false,
+        kind: 'network',
+        message: 'Offline — deferred until reconnect',
+        sent: false,
+      };
+    }
+    const parsed = parseTriagePayload(entry.action?.payload);
+    if (!parsed) {
+      return {
+        ok: false,
+        kind: 'validation',
+        message: 'Invalid flywheel.triage outbox payload',
+        sent: false,
+      };
+    }
+    const baseUrl = `${TRIAGE_BASE_PATH}/${encodeURIComponent(parsed.bindingId)}`;
+    const url =
+      ctx.storeId && ctx.storeId !== 'default'
+        ? `${baseUrl}?store_id=${encodeURIComponent(ctx.storeId)}`
+        : baseUrl;
+    const reqBody: Record<string, unknown> = {
+      action: parsed.action,
+      expected_revision: parsed.expectedRevision,
+      client_op_id: entry.clientOpId,
+      ...(parsed.reason !== undefined ? { reason: parsed.reason } : {}),
+      ...(parsed.untilMs !== undefined ? { until_ms: parsed.untilMs } : {}),
+    };
+
+    let resp: Response;
+    try {
+      resp = await opts.client.fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(reqBody),
+        signal: ctx.signal,
+      });
+    } catch (err: unknown) {
+      return {
+        ok: false,
+        kind: 'network',
+        message: err instanceof Error ? err.message : String(err),
+        sent: true,
+      };
+    }
+
+    const body = await readResponseJson(resp);
+    if (resp.status === 202) {
+      return {
+        ok: false,
+        kind: 'network',
+        message:
+          typeof body['error'] === 'string' && body['error'].trim()
+            ? body['error'].trim()
+            : 'Triage operation is still pending on server',
+        sent: true,
+      };
+    }
+    if (resp.ok) {
+      opts.onCommitted?.(entry, body);
+      const receipt = isRecord(body['receipt']) ? body['receipt'] : null;
+      const rawSeq = receipt?.['store_seq'] ?? body['seq'] ?? body['head_seq'];
+      const headSeq =
+        typeof rawSeq === 'number' && Number.isSafeInteger(rawSeq) ? rawSeq : 0;
+      const rawDeduped = body['deduped'] ?? body['deduplicated'];
+      const deduped = typeof rawDeduped === 'boolean' ? rawDeduped : undefined;
+      return {
+        ok: true,
+        headSeq,
+        clientOpId: entry.clientOpId,
+        ...(deduped !== undefined ? { deduped } : {}),
+      };
+    }
+
+    const message =
+      typeof body['error'] === 'string' && body['error'].trim()
+        ? body['error'].trim()
+        : `Triage HTTP ${resp.status}`;
+    const code = typeof body['code'] === 'string' ? body['code'] : undefined;
+
+    if (resp.status === 401) {
+      return { ok: false, kind: 'auth_required', ...(code ? { code } : {}), message, sent: true };
+    }
+    if (code === 'E_OP_UNKNOWN') {
+      return { ok: false, kind: 'unknown', code: 'E_OP_UNKNOWN', message, sent: true };
+    }
+    if (resp.status === 409) {
+      if (code === 'E_IDEMPOTENCY_MISMATCH') {
+        return { ok: false, kind: 'idempotency', code, message, sent: true };
+      }
+      const rawRev = body['current_revision'] ?? body['revision_fingerprint'];
+      const currentRevision =
+        typeof rawRev === 'string' && rawRev.trim() ? rawRev.trim() : null;
+      const rawVer = body['server_version'] ?? body['current_version'];
+      const serverVersion =
+        typeof rawVer === 'number' && Number.isSafeInteger(rawVer) && rawVer >= 0 ? rawVer : 0;
+      opts.onConflict?.(entry, {
+        bindingId: parsed.bindingId,
+        action: parsed.action,
+        expectedRevision: parsed.expectedRevision,
+        currentRevision,
+        message,
+        body,
+      });
+      return {
+        ok: false,
+        kind: 'precondition',
+        code: 'E_CAS_CONFLICT',
+        message: encodeConflictReason(message, currentRevision),
+        sent: true,
+        serverVersion,
+      };
+    }
+    if (resp.status === 403) {
+      return { ok: false, kind: 'permission', ...(code ? { code } : {}), message, sent: true };
+    }
+    if (resp.status === 400 || resp.status === 404 || resp.status === 422) {
+      return { ok: false, kind: 'validation', ...(code ? { code } : {}), message, sent: true };
+    }
+    if (resp.status === 429 || resp.status === 502 || resp.status === 503 || resp.status === 504) {
+      return { ok: false, kind: 'network', ...(code ? { code } : {}), message, sent: true };
+    }
+    return { ok: false, kind: 'backend', ...(code ? { code } : {}), message, sent: true };
+  };
+
+  return reg(FLYWHEEL_TRIAGE_OUTBOX_KIND, executor, opts.signal);
+}
 
 export const FLYWHEEL_NAV_SLOT_ID = 'flywheel' as const;
 export const FLYWHEEL_NAV_ORDER = 35;
@@ -534,7 +1253,7 @@ function isExternalTriageRecord(rec: Record<string, unknown>): boolean {
 
 const ONE_WAY_GATE = { cancelLabel: 'Cancel', reversibility: 'one-way', requireTrusted: true, guardMs: CONFIRM_GUARD_MS } as const;
 const sampleList = (xs: readonly string[]): string => `${xs.slice(0, 4).join(', ')}${xs.length > 4 ? ` (+${xs.length - 4} more)` : ''}`;
-const plural = (n: number): string => (n === 1 ? '' : 's');
+const pluralIdx = (n: number): string => (n === 1 ? '' : 's');
 const asStr = (v: unknown): string | null => (typeof v === 'string' ? v : null);
 const asNum = (v: unknown): number | null => (typeof v === 'number' ? v : null);
 const asRec = (v: unknown): Record<string, unknown> | null => (v && typeof v === 'object' ? (v as Record<string, unknown>) : null);
@@ -554,7 +1273,7 @@ export function describeFlywheelControlConfirm(
     const d: string[] = [];
     if (cb?.label) d.push(cb.label);
     const parked = cb?.parked_count ?? cb?.parked_items?.length ?? 0;
-    if (parked > 0) d.push(`${parked} parked task${plural(parked)}`);
+    if (parked > 0) d.push(`${parked} parked task${pluralIdx(parked)}`);
     if (typeof cb?.stopped_count === 'number' && cb.stopped_count > 0) d.push(`${cb.stopped_count} stopped`);
     const ids = (cb?.parked_items ?? []).slice(0, 4).map((p) => p.task_id).join(', ');
     if (ids) d.push(`affecting ${ids}`);
@@ -580,9 +1299,9 @@ export function describeFlywheelControlConfirm(
   if (req.action === 'sync_dag_edges' && req.dry_run === false) {
     const targets = req.task_ids ?? [], ready = dagPreview && !dagPreview.loading ? dagPreview : null;
     const edges = ready?.proposedEdges ?? [], autoIds = ready?.autoUnblockTaskIds ?? [];
-    const edgeSummary = edges.length ? ` Adds ${edges.length} typed depends_on edge${plural(edges.length)}: ${sampleList(edges.map((e) => `${e.src} → ${e.dst}`))}.` : '';
+    const edgeSummary = edges.length ? ` Adds ${edges.length} typed depends_on edge${pluralIdx(edges.length)}: ${sampleList(edges.map((e) => `${e.src} → ${e.dst}`))}.` : '';
     const unblockSummary = autoIds.length ? ` Immediately auto-unblocks: ${sampleList(autoIds)}.` : '';
-    const cycleNote = ready ? (ready.cycleEdges.length ? ` Skips ${ready.cycleEdges.length} cycle edge${plural(ready.cycleEdges.length)}.` : ' Cycle check: clean.') : '';
+    const cycleNote = ready ? (ready.cycleEdges.length ? ` Skips ${ready.cycleEdges.length} cycle edge${pluralIdx(ready.cycleEdges.length)}.` : ' Cycle check: clean.') : '';
     return {
       ...ONE_WAY_GATE, tone: 'warn', confirmLabel: 'Apply DAG edges',
       title: targets.length === 1 ? `Apply typed DAG edges for ${targets[0]}?` : `Apply typed DAG edges (${targets.length} tasks)?`,
@@ -828,9 +1547,6 @@ interface InFlightGet {
 let clientCaches = new WeakMap<object, ClientCache>();
 const clientInFlight = new WeakMap<object, Map<string, InFlightGet>>();
 
-function isRecord(v: unknown): v is Record<string, unknown> {
-  return v !== null && typeof v === 'object' && !Array.isArray(v);
-}
 
 function isSafeMapKey(k: string): boolean {
   return k.length > 0 && k !== '__proto__' && k !== 'constructor' && k !== 'prototype';
@@ -2030,51 +2746,33 @@ export function registerWidgets(registry: WidgetRegistry, host?: FlywheelWidgetH
         }
       };
 
-      const cancelDashLoadingTimer = (): void => {
-        if (dashLoadingTimer !== null) {
-          globalThis.clearTimeout(dashLoadingTimer);
-          dashLoadingTimer = null;
-        }
+      const clearT = (t: ReturnType<typeof setTimeout> | null): null => {
+        if (t !== null) globalThis.clearTimeout(t);
+        return null;
       };
+      const cancelDashLoadingTimer = (): void => { dashLoadingTimer = clearT(dashLoadingTimer); };
       const armDashLoadingTimer = (myEpoch: number, reval = false): void => {
         if ((!reval && hasData) || ctx.signal.aborted || dashLoadingTimer !== null) return;
         dashLoadingTimer = globalThis.setTimeout(() => {
           dashLoadingTimer = null;
-          if (!ctx.signal.aborted && myEpoch === scopeEpoch && dashInFlight && (reval || !hasData)) {
+          if (liveEpoch(myEpoch) && dashInFlight && (reval || !hasData)) {
             scheduleState(reval ? { revalidatingVisible: true } : { loadingVisible: true });
           }
         }, reval ? 300 : loadingDelayMs);
       };
-      const cancelHealthLoadingTimer = (): void => {
-        if (healthLoadingTimer !== null) {
-          globalThis.clearTimeout(healthLoadingTimer);
-          healthLoadingTimer = null;
-        }
-      };
+      const cancelHealthLoadingTimer = (): void => { healthLoadingTimer = clearT(healthLoadingTimer); };
       const armHealthLoadingTimer = (myEpoch: number): void => {
         if (hasHealth || ctx.signal.aborted || healthLoadingTimer !== null) return;
         healthLoadingTimer = globalThis.setTimeout(() => {
           healthLoadingTimer = null;
-          if (!ctx.signal.aborted && myEpoch === scopeEpoch && !hasHealth && healthInFlight) {
-            scheduleState({ healthLoadingVisible: true });
-          }
+          if (liveEpoch(myEpoch) && !hasHealth && healthInFlight) scheduleState({ healthLoadingVisible: true });
         }, loadingDelayMs);
       };
-
-      const cancelWarming = (): void => {
-        if (warmingTimer !== null) {
-          globalThis.clearTimeout(warmingTimer);
-          warmingTimer = null;
-        }
-      };
+      const cancelWarming = (): void => { warmingTimer = clearT(warmingTimer); };
       const scheduleWarming = (): void => {
         cancelWarming();
         if (ctx.signal.aborted || warmingAttempts >= FLYWHEEL_WARMING_MAX_ATTEMPTS) return;
-        const delay = Math.min(
-          FLYWHEEL_WARMING_MAX_RETRY_MS,
-          FLYWHEEL_WARMING_RETRY_MS * Math.pow(1.5, warmingAttempts),
-        );
-        warmingAttempts += 1;
+        const delay = Math.min(FLYWHEEL_WARMING_MAX_RETRY_MS, FLYWHEEL_WARMING_RETRY_MS * Math.pow(1.5, warmingAttempts++));
         warmingTimer = globalThis.setTimeout(() => {
           warmingTimer = null;
           if (isHidden()) deferredWhileHidden = true;
@@ -2082,83 +2780,37 @@ export function registerWidgets(registry: WidgetRegistry, host?: FlywheelWidgetH
         }, Math.round(delay));
       };
 
+      const activeCache = (): ClientCache | null => (lastAuthRequired ? null : getCache());
       const readCachedDash = (url: string): EtagEntry<FlywheelDashboardData> | null => {
-        const cache = getCache();
-        if (!cache || lastAuthRequired) return null;
-        return readBundleCached(
-          getOc(),
-          FLYWHEEL_DASHBOARD_SNAP_KEY,
-          url,
-          cache.dashboard,
-          activeScope,
-          isDashboardPayload,
-        );
+        const c = activeCache();
+        return c && readBundleCached(getOc(), FLYWHEEL_DASHBOARD_SNAP_KEY, url, c.dashboard, activeScope, isDashboardPayload);
       };
-
       const readCachedHealth = (wantFull: boolean): EtagEntry<FlywheelHealthData> | null => {
-        const cache = getCache();
-        if (!cache || lastAuthRequired) return null;
-        return readSingleCached(
-          getOc(),
-          buildFlywheelHealthSnapKey(wantFull),
-          wantFull ? cache.healthFull : cache.health,
-          (next) => {
-            if (wantFull) cache.healthFull = next;
-            else cache.health = next;
-          },
-          activeScope,
-          isHealthPayload,
-        );
+        const c = activeCache();
+        return c && readSingleCached(getOc(), buildFlywheelHealthSnapKey(wantFull), wantFull ? c.healthFull : c.health,
+          (n) => { if (wantFull) c.healthFull = n; else c.health = n; }, activeScope, isHealthPayload);
       };
-
-      const readCachedResolved = (
-        src: string,
-      ): EtagEntry<readonly FlywheelResolvedTriageItem[]> | null => {
-        const cache = getCache();
-        if (!cache || lastAuthRequired) return null;
-        return readBundleCached(
-          getOc(),
-          FLYWHEEL_RESOLVED_SNAP_KEY,
-          src,
-          cache.resolved,
-          activeScope,
-          isResolvedPayload,
-        );
+      const readCachedResolved = (src: string): EtagEntry<readonly FlywheelResolvedTriageItem[]> | null => {
+        const c = activeCache();
+        return c && readBundleCached(getOc(), FLYWHEEL_RESOLVED_SNAP_KEY, src, c.resolved, activeScope, isResolvedPayload);
       };
-
       const readCachedTriageList = (): EtagEntry<readonly Record<string, unknown>[]> | null => {
-        const cache = getCache();
-        if (!cache || lastAuthRequired) return null;
-        return readSingleCached(
-          getOc(),
-          FLYWHEEL_TRIAGE_SNAP_KEY,
-          cache.triage,
-          (next) => {
-            cache.triage = next;
-          },
-          activeScope,
-          isTriageListPayload,
-        );
+        const c = activeCache();
+        return c && readSingleCached(getOc(), FLYWHEEL_TRIAGE_SNAP_KEY, c.triage, (n) => { c.triage = n; }, activeScope, isTriageListPayload);
       };
-
+      const ocForScope = (sc: FlywheelCacheScope): FlywheelOfflineCacheLike | null => {
+        const oc = getOc();
+        return oc && ocMatchesScope(oc, sc) ? oc : null;
+      };
       const loadCachedTriageList = async (): Promise<readonly Record<string, unknown>[] | null> => {
         const syncHit = readCachedTriageList();
         if (syncHit) return syncHit.data;
-        const cache = getCache();
-        const oc = getOc();
-        const myScope = activeScope;
-        const myEpoch = scopeEpoch;
-        if (!cache || !oc || lastAuthRequired || !ocMatchesScope(oc, myScope)) return null;
-        try {
-          const page = await oc.getPage<unknown>(FLYWHEEL_TRIAGE_SNAP_KEY);
-          if (ctx.signal.aborted || lastAuthRequired || myEpoch !== scopeEpoch) return null;
-          const hit = decodeSinglePage(page, myScope, isTriageListPayload);
-          if (!hit) return null;
-          cache.triage = hit;
-          return hit.data;
-        } catch {
-          return null;
-        }
+        const c = activeCache(), sc = activeScope, ep = scopeEpoch, oc = ocForScope(sc);
+        if (!c || !oc) return null;
+        const hit = decodeSinglePage(await oc.getPage<unknown>(FLYWHEEL_TRIAGE_SNAP_KEY).catch(() => null), sc, isTriageListPayload);
+        if (!hit || !liveEpoch(ep) || lastAuthRequired) return null;
+        c.triage = hit;
+        return hit.data;
       };
 
       const persistTriageList = (
@@ -2725,185 +3377,74 @@ export function registerWidgets(registry: WidgetRegistry, host?: FlywheelWidgetH
 
       const loadTaskDetail = async (taskId: string, forceFresh = false): Promise<void> => {
         if (ctx.signal.aborted || !client || !taskId || lastAuthRequired) return;
-        const prevAc = taskDetailAc;
-        const ac = new AbortController();
-        taskDetailAc = ac;
-        const seq = ++taskDetailReqSeq;
-        const myEpoch = scopeEpoch;
-        const isCurrent = (): boolean =>
-          !ctx.signal.aborted &&
-          !lastAuthRequired &&
-          myEpoch === scopeEpoch &&
-          seq === taskDetailReqSeq &&
-          activeDrawer?.kind === 'task' &&
-          activeDrawer.id === taskId;
-        if (isOfflineNow()) {
-          prevAc?.abort();
-          scheduleState({
-            taskDetail: emptyTaskDetail(taskId, false, 'Offline — task detail needs connection.'),
-          });
-          return;
-        }
-        scheduleState({ taskDetail: emptyTaskDetail(taskId, true) });
-        const reqPromise = singleFlightGet(
-          client,
-          activeScope.key,
-          buildFlywheelTaskDetailUrl(taskId),
-          ac.signal,
-          { safeJson: true, ...(forceFresh ? { bypassInFlight: true } : {}) },
-        );
+        const prevAc = taskDetailAc, ac = (taskDetailAc = new AbortController()), seq = ++taskDetailReqSeq, ep = scopeEpoch;
+        const cur = (): boolean => liveEpoch(ep) && !lastAuthRequired && seq === taskDetailReqSeq && activeDrawer?.kind === 'task' && activeDrawer.id === taskId;
+        const setD = (d: FlywheelTaskDetail): void => scheduleState({ taskDetail: d });
+        if (isOfflineNow()) { prevAc?.abort(); setD(emptyTaskDetail(taskId, false, 'Offline — task detail needs connection.')); return; }
+        setD(emptyTaskDetail(taskId, true));
+        const reqP = singleFlightGet(client, activeScope.key, buildFlywheelTaskDetailUrl(taskId), ac.signal, { safeJson: true, ...(forceFresh ? { bypassInFlight: true } : {}) });
         prevAc?.abort();
         try {
-          const resp = await reqPromise;
-          if (!isCurrent()) return;
+          const resp = await reqP;
+          if (!cur()) return;
           if (resp.status === 401) { reset401(resp.body); return; }
           const body = isRecord(resp.body) ? resp.body : {};
-          if (!resp.ok) {
-            const msg = readErrorMessage(
-              body,
-              resp.status === 404 ? `Task ${taskId} was not found.` : `Task HTTP ${resp.status}`,
-            );
-            scheduleState({ taskDetail: emptyTaskDetail(taskId, false, msg) });
-            return;
-          }
-          scheduleState({ taskDetail: projectFlywheelTaskDetail(taskId, body) });
+          setD(resp.ok ? projectFlywheelTaskDetail(taskId, body)
+            : emptyTaskDetail(taskId, false, readErrorMessage(body, resp.status === 404 ? `Task ${taskId} was not found.` : `Task HTTP ${resp.status}`)));
         } catch (err: unknown) {
-          if (!isCurrent() || isAbortError(err)) return;
-          scheduleState({
-            taskDetail: emptyTaskDetail(
-              taskId,
-              false,
-              errText(err),
-            ),
-          });
+          if (cur() && !isAbortError(err)) setD(emptyTaskDetail(taskId, false, errText(err)));
         }
       };
 
       const loadTriageDetail = async (bindingId: string, forceFresh = false): Promise<void> => {
         if (ctx.signal.aborted || !client || !bindingId || lastAuthRequired) return;
-        const prevAc = triageDetailAc;
-        const ac = new AbortController();
-        triageDetailAc = ac;
-        const seq = ++triageDetailReqSeq;
-        const myEpoch = scopeEpoch;
-        const myScope = activeScope;
-        const isCurrent = (): boolean =>
-          !ctx.signal.aborted &&
-          !lastAuthRequired &&
-          myEpoch === scopeEpoch &&
-          seq === triageDetailReqSeq &&
-          activeDrawer?.kind === 'triage' &&
-          activeDrawer.id === bindingId;
-        const isScopeValid = (): boolean => scopeOk(myEpoch, myScope);
-        const findCached = (
-          items: readonly Record<string, unknown>[] | null,
-        ): Record<string, unknown> | null =>
+        const prevAc = triageDetailAc, ac = (triageDetailAc = new AbortController()), seq = ++triageDetailReqSeq, ep = scopeEpoch, sc = activeScope;
+        const cur = (): boolean => liveEpoch(ep) && !lastAuthRequired && seq === triageDetailReqSeq && activeDrawer?.kind === 'triage' && activeDrawer.id === bindingId;
+        const find = (items: readonly Record<string, unknown>[] | null): Record<string, unknown> | null =>
           items?.find((r) => r['binding_id'] === bindingId) ?? null;
+        const setD = (next: FlywheelTriageDetail): void => { activeTriageDetail = next; scheduleState({ triageDetail: next }); };
         if (isOfflineNow()) {
           prevAc?.abort();
-          const cachedItems = await loadCachedTriageList();
-          if (!isCurrent()) return;
-          const hit = findCached(cachedItems);
-          const next = hit
-            ? projectFlywheelTriageDetail(bindingId, hit)
-            : emptyTriageDetail(bindingId, false, 'Offline — triage detail not cached.');
-          activeTriageDetail = next;
-          scheduleState({ triageDetail: next });
+          const hit = find(await loadCachedTriageList());
+          if (!cur()) return;
+          setD(hit ? projectFlywheelTriageDetail(bindingId, hit) : emptyTriageDetail(bindingId, false, 'Offline — triage detail not cached.'));
           flushState();
           return;
         }
-        const syncHit = forceFresh ? null : findCached(readCachedTriageList()?.data ?? null);
-        const initial = syncHit
-          ? projectFlywheelTriageDetail(bindingId, syncHit)
-          : emptyTriageDetail(bindingId, true);
-        activeTriageDetail = initial;
-        scheduleState({ triageDetail: initial });
-        const reqPromise = singleFlightGet(
-          client,
-          activeScope.key,
-          `${FLYWHEEL_TRIAGE_PATH}?status=all`,
-          ac.signal,
-          { safeJson: true, ...(forceFresh ? { bypassInFlight: true } : {}) },
-        );
+        const syncHit = forceFresh ? null : find(readCachedTriageList()?.data ?? null);
+        setD(syncHit ? projectFlywheelTriageDetail(bindingId, syncHit) : emptyTriageDetail(bindingId, true));
+        const reqP = singleFlightGet(client, sc.key, `${FLYWHEEL_TRIAGE_PATH}?status=all`, ac.signal, { safeJson: true, ...(forceFresh ? { bypassInFlight: true } : {}) });
         prevAc?.abort();
         try {
-          const resp = await reqPromise;
-          if (!isCurrent()) return;
+          const resp = await reqP;
+          if (!cur()) return;
           if (resp.status === 401) { reset401(resp.body); return; }
           const body = isRecord(resp.body) ? resp.body : {};
-          if (!resp.ok) {
-            const msg = readErrorMessage(body, `Triage detail HTTP ${resp.status}`);
-            const failed = emptyTriageDetail(bindingId, false, msg);
-            activeTriageDetail = failed;
-            scheduleState({ triageDetail: failed });
-            return;
-          }
-          const list = triageRows(body);
-          const records: Record<string, unknown>[] = [];
-          let found: Record<string, unknown> | null = null;
-          for (const raw of list) {
-            if (!isRecord(raw)) continue;
-            records.push(raw);
-            if (!found && raw['binding_id'] === bindingId) found = raw;
-          }
-          persistTriageList(records, true, resp.etag, myScope, isScopeValid);
-          const next = found
-            ? projectFlywheelTriageDetail(bindingId, found)
-            : emptyTriageDetail(bindingId, false, `Triage item ${bindingId} not found.`);
-          activeTriageDetail = next;
-          scheduleState({ triageDetail: next });
+          if (!resp.ok) { setD(emptyTriageDetail(bindingId, false, readErrorMessage(body, `Triage detail HTTP ${resp.status}`))); return; }
+          const records = triageRows(body).filter(isRecord);
+          persistTriageList(records, true, resp.etag, sc, () => scopeOk(ep, sc));
+          const found = find(records);
+          setD(found ? projectFlywheelTriageDetail(bindingId, found) : emptyTriageDetail(bindingId, false, `Triage item ${bindingId} not found.`));
         } catch (err: unknown) {
-          if (!isCurrent() || isAbortError(err)) return;
-          const failed = emptyTriageDetail(
-            bindingId,
-            false,
-            errText(err),
-          );
-          activeTriageDetail = failed;
-          scheduleState({ triageDetail: failed });
+          if (cur() && !isAbortError(err)) setD(emptyTriageDetail(bindingId, false, errText(err)));
         }
       };
 
       function cancelDrawerDetailLoads(keepKind?: FlywheelDrawerTarget['kind']): void {
-        if (keepKind !== 'task') {
-          taskDetailAc?.abort();
-          taskDetailAc = null;
-          taskDetailReqSeq += 1;
-        }
-        if (keepKind !== 'triage') {
-          triageDetailAc?.abort();
-          triageDetailAc = null;
-          triageDetailReqSeq += 1;
-          activeTriageDetail = null;
-        }
-        dagPreviewAc?.abort();
-        dagPreviewAc = null;
-        dagPreviewReqSeq += 1;
+        if (keepKind !== 'task') { taskDetailAc?.abort(); taskDetailAc = null; taskDetailReqSeq += 1; }
+        if (keepKind !== 'triage') { triageDetailAc?.abort(); triageDetailAc = null; triageDetailReqSeq += 1; activeTriageDetail = null; }
+        dagPreviewAc?.abort(); dagPreviewAc = null; dagPreviewReqSeq += 1;
       }
 
-      const hydrateDrawerTarget = (
-        target: FlywheelDrawerTarget | null,
-        opts?: { readonly skipSuiteIfFull?: boolean },
-      ): void => {
+      const hydrateDrawerTarget = (target: FlywheelDrawerTarget | null, opts?: { readonly skipSuiteIfFull?: boolean }): void => {
         cancelDrawerDetailLoads(target?.kind);
-        if (!target || !client || ctx.signal.aborted || lastAuthRequired) {
-          scheduleState({ taskDetail: null, triageDetail: null, dagPreview: null });
-          return;
-        }
-        if (target.kind === 'task') {
-          scheduleState({ triageDetail: null, dagPreview: null });
-          void loadTaskDetail(target.id);
-        } else if (target.kind === 'triage') {
-          scheduleState({ taskDetail: null, dagPreview: null });
-          void loadTriageDetail(target.id);
-        } else if (target.kind === 'suite') {
-          scheduleState({ taskDetail: null, triageDetail: null, dagPreview: null });
-          const cachedFull = opts?.skipSuiteIfFull ? readCachedHealth(true) : null;
-          if (!(cachedFull && healthWantFull)) {
-            void loadHealth('user', true);
-          }
-        } else {
-          scheduleState({ taskDetail: null, triageDetail: null, dagPreview: null });
+        const clear = { taskDetail: null, triageDetail: null, dagPreview: null };
+        if (!target || !client || ctx.signal.aborted || lastAuthRequired) { scheduleState(clear); return; }
+        if (target.kind === 'task') { scheduleState({ triageDetail: null, dagPreview: null }); void loadTaskDetail(target.id); }
+        else if (target.kind === 'triage') { scheduleState({ taskDetail: null, dagPreview: null }); void loadTriageDetail(target.id); }
+        else {
+          scheduleState(clear);
+          if (target.kind === 'suite' && !(opts?.skipSuiteIfFull && readCachedHealth(true) && healthWantFull)) void loadHealth('user', true);
         }
       };
 
@@ -3640,145 +4181,65 @@ export function registerWidgets(registry: WidgetRegistry, host?: FlywheelWidgetH
           if (!lastAuthRequired && viewActive) void load({ reason: 'init', includeHealth: true });
           return;
         }
-        if (lastAuthRequired) return;
-        const cache = getCache();
+        const cache = activeCache();
         if (!cache) return;
         resolvedOpen = true;
-        const prevAc = resolvedAc;
-        const ac = new AbortController();
-        resolvedAc = ac;
-        const seq = ++resolvedReqSeq;
-        const myEpoch = scopeEpoch;
-        const myScope = activeScope;
-        const srcKey = source;
-        const oc = getOc();
-        const isCurrent = (): boolean =>
-          !ctx.signal.aborted &&
-          !lastAuthRequired &&
-          seq === resolvedReqSeq &&
-          myEpoch === scopeEpoch;
-        const isScopeValid = (): boolean => scopeOk(myEpoch, myScope);
-
+        const prevAc = resolvedAc, ac = (resolvedAc = new AbortController()), seq = ++resolvedReqSeq;
+        const ep = scopeEpoch, sc = activeScope, srcKey = source, oc = ocForScope(sc);
+        const cur = (): boolean => liveEpoch(ep) && !lastAuthRequired && seq === resolvedReqSeq;
+        const setR = (resolvedTriage?: readonly FlywheelResolvedTriageItem[]): void =>
+          scheduleState({ ...(resolvedTriage ? { resolvedTriage } : {}), resolvedTriageLoading: false });
         const cached = forceFresh ? null : readCachedResolved(srcKey);
-        if (cached) {
-          scheduleState({ resolvedTriage: cached.data, resolvedTriageLoading: false });
-          flushState();
-        } else {
-          scheduleState({ resolvedTriageLoading: true });
-        }
-
+        if (cached) { setR(cached.data); flushState(); } else scheduleState({ resolvedTriageLoading: true });
+        const readIdb = (): Promise<EtagEntry<readonly FlywheelResolvedTriageItem[]> | null> =>
+          oc!.getPage<unknown>(FLYWHEEL_RESOLVED_SNAP_KEY).then((p) => decodeBundleMap(p, sc, isResolvedPayload)?.get(srcKey) ?? null, () => null);
         if (isOfflineNow()) {
           prevAc?.abort();
-          if (!cached && !forceFresh && oc && ocMatchesScope(oc, myScope)) {
-            const page = await oc.getPage<unknown>(FLYWHEEL_RESOLVED_SNAP_KEY).catch(() => null);
-            if (!isCurrent()) return;
-            const hit = decodeBundleMap(page, myScope, isResolvedPayload)?.get(srcKey) ?? null;
-            if (hit) {
-              putBounded(cache.resolved, srcKey, hit);
-              scheduleState({ resolvedTriage: hit.data, resolvedTriageLoading: false });
-              flushState();
-              return;
-            }
-          }
-          if (!isCurrent()) return;
-          scheduleState({ resolvedTriageLoading: false });
+          const hit = !cached && !forceFresh && oc ? await readIdb() : null;
+          if (!cur()) return;
+          if (hit) putBounded(cache.resolved, srcKey, hit);
+          setR(hit?.data);
           flushState();
           return;
         }
-
-        let networkSettled = false;
-        if (!cached && !forceFresh && oc && ocMatchesScope(oc, myScope)) {
-          void oc
-            .getPage<unknown>(FLYWHEEL_RESOLVED_SNAP_KEY)
-            .then((page) => {
-              if (networkSettled || !isCurrent()) return;
-              const hit = decodeBundleMap(page, myScope, isResolvedPayload)?.get(srcKey) ?? null;
-              if (!hit) return;
-              putBounded(cache.resolved, srcKey, hit);
-              scheduleState({ resolvedTriage: hit.data, resolvedTriageLoading: false });
-            })
-            .catch(() => undefined);
+        let settled = false;
+        if (!cached && !forceFresh && oc) {
+          void readIdb().then((hit) => {
+            if (hit && !settled && cur()) { putBounded(cache.resolved, srcKey, hit); setR(hit.data); }
+          });
         }
-
-        const srcSuffix = srcKey !== 'all' ? `&source=${encodeURIComponent(srcKey)}` : '';
-        const getOpts = { safeJson: true, ...(forceFresh ? { bypassInFlight: true } : {}) };
-        const reqPromise = Promise.all([
-          singleFlightGet(
-            client,
-            myScope.key,
-            `${FLYWHEEL_TRIAGE_PATH}?status=deferred${srcSuffix}`,
-            ac.signal,
-            getOpts,
-          ),
-          singleFlightGet(
-            client,
-            myScope.key,
-            `${FLYWHEEL_TRIAGE_PATH}?status=rejected${srcSuffix}`,
-            ac.signal,
-            getOpts,
-          ),
-        ]);
+        const suf = srcKey !== 'all' ? `&source=${encodeURIComponent(srcKey)}` : '';
+        const go = { safeJson: true, ...(forceFresh ? { bypassInFlight: true } : {}) };
+        const reqP = Promise.all(['deferred', 'rejected'].map((st) =>
+          singleFlightGet(client, sc.key, `${FLYWHEEL_TRIAGE_PATH}?status=${st}${suf}`, ac.signal, go)));
         prevAc?.abort();
-
         try {
-          const [defResp, rejResp] = await reqPromise;
-          if (defResp.ok || rejResp.ok || defResp.status === 401 || rejResp.status === 401) {
-            networkSettled = true;
-          }
-          if (!isCurrent()) return;
-          if (defResp.status === 401 || rejResp.status === 401) { reset401(); return; }
+          const [defR, rejR] = (await reqP) as [ParsedGetResult, ParsedGetResult];
+          if (defR.ok || rejR.ok || defR.status === 401 || rejR.status === 401) settled = true;
+          if (!cur()) return;
+          if (defR.status === 401 || rejR.status === 401) { reset401(); return; }
           const items: FlywheelResolvedTriageItem[] = [];
-          for (const [resp, fallbackStatus] of [
-            [defResp, 'deferred'],
-            [rejResp, 'rejected'],
-          ] as const) {
+          for (const [resp, fb] of [[defR, 'deferred'], [rejR, 'rejected']] as const) {
             if (!resp.ok) continue;
-            const body = isRecord(resp.body) ? resp.body : {};
-            const rawList = triageRows(body);
-            for (const raw of rawList) {
-              if (!isRecord(raw)) continue;
-              if (typeof raw['binding_id'] !== 'string') continue;
+            for (const raw of triageRows(isRecord(resp.body) ? resp.body : {})) {
+              if (!isRecord(raw) || typeof raw['binding_id'] !== 'string') continue;
               items.push({
                 binding_id: raw['binding_id'],
-                title: typeof raw['title'] === 'string' ? raw['title'] : raw['binding_id'],
-                triage_status: raw['triage_status'] === 'rejected' ? 'rejected' : fallbackStatus,
-                revision_fingerprint:
-                  typeof raw['revision_fingerprint'] === 'string'
-                    ? raw['revision_fingerprint']
-                    : null,
+                title: asStr(raw['title']) ?? raw['binding_id'],
+                triage_status: raw['triage_status'] === 'rejected' ? 'rejected' : fb,
+                revision_fingerprint: asStr(raw['revision_fingerprint']),
               });
             }
           }
-          if (defResp.ok && rejResp.ok) {
-            const entry: EtagEntry<readonly FlywheelResolvedTriageItem[]> = {
-              etag: null,
-              fetchedAtMs: Date.now(),
-              data: items,
-            };
+          if (defR.ok && rejR.ok) {
+            const entry: EtagEntry<readonly FlywheelResolvedTriageItem[]> = { etag: null, fetchedAtMs: Date.now(), data: items };
             putBounded(cache.resolved, srcKey, entry);
-            persistBundleEntry(
-              oc,
-              FLYWHEEL_RESOLVED_SNAP_KEY,
-              srcKey,
-              entry,
-              cache.resolved,
-              myScope,
-              isResolvedPayload,
-              currentSeq(),
-              isScopeValid,
-            );
+            persistBundleEntry(getOc(), FLYWHEEL_RESOLVED_SNAP_KEY, srcKey, entry, cache.resolved, sc, isResolvedPayload, currentSeq(), () => scopeOk(ep, sc));
           }
-          if (defResp.ok || rejResp.ok) {
-            scheduleState({ resolvedTriage: items, resolvedTriageLoading: false });
-          } else {
-            scheduleState({ resolvedTriageLoading: false });
-          }
+          setR(defR.ok || rejR.ok ? items : undefined);
         } catch (err: unknown) {
-          if (!isCurrent() || isAbortError(err)) {
-            networkSettled = true;
-            return;
-          }
-          scheduleState({ resolvedTriageLoading: false });
+          if (!cur() || isAbortError(err)) { settled = true; return; }
+          setR();
         }
       };
 

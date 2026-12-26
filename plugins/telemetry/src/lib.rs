@@ -102,9 +102,33 @@ pub use usage_events_store::{
 };
 pub const TELEMETRY_DB_FILENAME: &str = "telemetry.db";
 
-/// Resolves the sibling `telemetry.db` path adjacent to a Store file path.
+/// Resolves the sibling `telemetry.db` path adjacent to a local Store file path,
+/// or a credential-free hashed sidecar path under the state directory for remote
+/// store URIs.
 pub fn telemetry_db_path_for_store(store_path: &Path) -> PathBuf {
-    impromptu_core::config::sibling_db_path_for_store(store_path, TELEMETRY_DB_FILENAME)
+    impromptu_store::resolve_store_sidecar_path(store_path, TELEMETRY_DB_FILENAME)
+}
+
+/// Returns the distinct on-disk sibling `telemetry.db` path when `store` is a
+/// local file-backed primary store (returning `None` for remote URIs, in-memory
+/// targets, distributed single-namespace backends, and `telemetry.db` itself).
+pub fn local_telemetry_sibling_path(store: &impromptu_store::Store) -> Option<PathBuf> {
+    if store.backend().is_distributed() {
+        return None;
+    }
+    let p = store.path()?;
+    let raw = p.to_string_lossy();
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || impromptu_store::is_remote_store_target(trimmed)
+        || impromptu_store::is_memory_target(trimmed)
+        || (trimmed.starts_with("file:") && trimmed.contains("mode=memory"))
+        || p.file_name().and_then(|n| n.to_str()) == Some(TELEMETRY_DB_FILENAME)
+    {
+        return None;
+    }
+    let tpath = telemetry_db_path_for_store(p);
+    (tpath != p).then_some(tpath)
 }
 
 pub use query::{ModelMetaLookup, UsageGroupBy};

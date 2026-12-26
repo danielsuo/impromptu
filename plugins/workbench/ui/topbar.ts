@@ -662,6 +662,8 @@ export interface BreadcrumbBadgeAction {
   readonly ariaLabel?: string;
   readonly title?: string;
   readonly focusKey?: string;
+  /** Optional filter-shortcut ID; folds a matching shortcut-only active filter into this pressed badge. */
+  readonly filterKey?: string;
 }
 
 /** Generic plugin-supplied action bound to the active view's root or leaf breadcrumb control. */
@@ -743,6 +745,9 @@ export interface WorkbenchTopbarActionLayoutOptions {
 
 /** Imperative handle returned by `mountWorkbenchTopbar`. */
 export interface MountedWorkbenchTopbar {
+  readonly filterBarHost: HTMLElement;
+  readonly filterBarBefore: HTMLElement;
+  readonly filterBadgeKey: ReadonlySignal<string>;
   openActionMenu(actionId?: string): boolean;
 }
 
@@ -2269,6 +2274,141 @@ export function attachSlotAuxPopover(opts: {
   };
 }
 
+const syncAttr = (el: HTMLElement, name: string, value: string | undefined): void => {
+  if (value !== undefined && value !== '') {
+    if (el.getAttribute(name) !== value) el.setAttribute(name, value);
+  } else if (el.hasAttribute(name)) {
+    el.removeAttribute(name);
+  }
+};
+
+const mkTbEl = <K extends keyof HTMLElementTagNameMap>(
+  doc: Document,
+  tag: K,
+  cls: string,
+  part?: string,
+): HTMLElementTagNameMap[K] => {
+  const el = doc.createElement(tag);
+  if (tag === 'button') (el as HTMLButtonElement).type = 'button';
+  el.className = cls;
+  if (part) el.dataset['part'] = part;
+  return el;
+};
+
+/** Single active-filter scope entry reconciled by {@link createActiveFilterBar}. */
+export interface ActiveFilterItem {
+  readonly id: string;
+  readonly scopeLabel: string;
+  readonly display: string;
+  readonly summary: string;
+  readonly count: number;
+  readonly mergeIds?: readonly string[];
+  readonly expanded?: boolean;
+  readonly controls?: string;
+}
+
+/** Shared `0px`-when-inactive `[data-part="active-filters"]` strip & pressed `[data-filter-key]` badge merger. */
+export interface ActiveFilterBar {
+  sync(items: readonly ActiveFilterItem[]): boolean;
+  reset(): void;
+  getEdit(id: string): HTMLButtonElement | undefined;
+}
+
+/** Creates a lazy `[data-part="active-filters"]` strip mounted inside `host` before `before`. */
+export function createActiveFilterBar(
+  host: HTMLElement,
+  before: Element | null | undefined,
+  onEdit: (id: string, edit: HTMLButtonElement) => void,
+  onClear: (id: string, ev: MouseEvent) => void,
+  sig: AbortSignal,
+): ActiveFilterBar {
+  const doc = host.ownerDocument;
+  let strip: HTMLDivElement | null = null;
+  const pills = new Map<string, { w: HTMLSpanElement; e: HTMLButtonElement; l: HTMLSpanElement; c: HTMLButtonElement }>();
+  const ic = (n: string): ImpIcon => Object.assign(doc.createElement('imp-icon') as ImpIcon, { name: n, size: 'sm' as const });
+  const sync = (items: readonly ActiveFilterItem[]): boolean => {
+    const all = typeof host.querySelectorAll === 'function'
+      ? Array.from(host.querySelectorAll<HTMLElement>('[data-filter-key]'))
+      : [];
+    const pressed = new Map<string, HTMLElement>();
+    for (const b of all) {
+      const k = b.getAttribute('data-filter-key');
+      if (k && !b.hidden && b.hasAttribute('aria-pressed') && !b.closest?.('[hidden]')) pressed.set(k, b);
+    }
+    const merged = new Set<HTMLElement>();
+    const keep = new Set<string>();
+    const ordered: HTMLSpanElement[] = [];
+    for (const it of items) {
+      const m = it.mergeIds;
+      if (m?.length && m.every((k) => pressed.has(k))) {
+        for (const k of m) merged.add(pressed.get(k)!);
+        continue;
+      }
+      const id = it.id;
+      keep.add(id);
+      let p = pills.get(id);
+      if (!p) {
+        defineIcon();
+        const w = mkTbEl(doc, 'span', 'imp-wb-active-filter', 'active-filter');
+        w.dataset['scopeId'] = id;
+        const mkB = (act: 'edit' | 'clear', fn: (b: HTMLButtonElement, ev: MouseEvent) => void): HTMLButtonElement => {
+          const b = mkTbEl(doc, 'button', `imp-wb-active-filter-${act}`);
+          b.dataset['action'] = `${act}-active-filter`;
+          b.dataset['scopeId'] = id;
+          b.addEventListener('click', (ev) => { ev.preventDefault(); ev.stopPropagation(); fn(b, ev); }, { signal: sig });
+          return b;
+        };
+        const e = mkB('edit', (b) => onEdit(id, b));
+        e.setAttribute('aria-haspopup', 'listbox');
+        const l = mkTbEl(doc, 'span', 'imp-wb-active-filter-label');
+        e.append(ic('filter'), l);
+        const c = mkB('clear', (_b, ev) => onClear(id, ev));
+        c.appendChild(ic('x'));
+        w.append(e, c);
+        pills.set(id, (p = { w, e, l, c }));
+      }
+      if (p.l.textContent !== it.display) p.l.textContent = it.display;
+      syncAttr(p.e, 'data-count', it.count > 1 ? String(it.count) : undefined);
+      const ea = `Edit ${it.scopeLabel} filter: ${it.summary}`;
+      syncAttr(p.e, 'aria-label', ea);
+      if (p.e.title !== ea) p.e.title = ea;
+      const ca = `Clear ${it.scopeLabel} filter`;
+      syncAttr(p.c, 'aria-label', ca);
+      if (p.c.title !== ca) p.c.title = ca;
+      const exp = Boolean(it.expanded);
+      p.e.setAttribute('aria-expanded', String(exp));
+      syncAttr(p.e, 'aria-controls', exp ? it.controls : undefined);
+      ordered.push(p.w);
+    }
+    for (const b of all) syncAttr(b, 'data-filter-merged', merged.has(b) ? 'true' : undefined);
+    for (const [id, p] of pills) if (!keep.has(id)) { p.w.remove(); pills.delete(id); }
+    const vis = ordered.length > 0;
+    if (vis) {
+      if (!strip) {
+        strip = mkTbEl(doc, 'div', 'imp-wb-active-filters', 'active-filters');
+        strip.setAttribute('role', 'group');
+        strip.setAttribute('aria-label', 'Active filters');
+        if (before?.parentNode === host) host.insertBefore(strip, before);
+        else host.appendChild(strip);
+      }
+      strip.hidden = false;
+      if (ordered.length !== strip.children.length || ordered.some((el, i) => strip!.children[i] !== el)) {
+        strip.replaceChildren(...ordered);
+      }
+      host.dataset['hasFilters'] = 'true';
+    } else {
+      if (strip) strip.hidden = true;
+      delete host.dataset['hasFilters'];
+    }
+    return vis;
+  };
+  return {
+    sync,
+    reset: () => { sync([]); strip?.remove(); strip = null; },
+    getEdit: (id) => pills.get(id)?.e,
+  };
+}
+
 export function mountWorkbenchTopbar(root: HTMLElement, opts: WorkbenchTopbarOptions): MountedWorkbenchTopbar {
   defineIcon();
 
@@ -2487,8 +2627,15 @@ export function mountWorkbenchTopbar(root: HTMLElement, opts: WorkbenchTopbarOpt
   bar.append(backBtn, titleEl, rightEl, backTip);
   root.replaceChildren(bar);
 
+  const beforeFilters = (): HTMLElement =>
+    Array.from(bar.children).find((c) => (c as HTMLElement).dataset?.['part'] === 'active-filters') as HTMLElement | undefined ?? rightEl;
+  const filterBadgeSig = signal('');
+  let badgeGen = 0;
+  let crumbFilterKeys = '';
+
   const findBackFocusFallback = (): HTMLButtonElement | null => {
-    for (const group of [titleEl, createSlotEl, tabsEl, rightEl]) {
+    const fs = beforeFilters();
+    for (const group of [titleEl, createSlotEl, tabsEl, ...(fs === rightEl ? [] : [fs]), rightEl]) {
       if (group.parentNode !== bar || typeof group.querySelectorAll !== 'function') continue;
       for (const btn of group.querySelectorAll<HTMLButtonElement>('button')) {
         if (btn === backBtn || btn.disabled || btn.hidden || btn.inert) continue;
@@ -2692,14 +2839,6 @@ export function mountWorkbenchTopbar(root: HTMLElement, opts: WorkbenchTopbarOpt
   let lastTriggerCb: ((trigger: HTMLButtonElement | null) => void) | undefined;
   let lastTriggerEl: HTMLButtonElement | null = null;
 
-  const syncAttr = (el: HTMLElement, name: string, value: string | undefined): void => {
-    if (value !== undefined && value !== '') {
-      if (el.getAttribute(name) !== value) el.setAttribute(name, value);
-    } else if (el.hasAttribute(name)) {
-      el.removeAttribute(name);
-    }
-  };
-
   const notifyRootTrigger = (
     cb: ((trigger: HTMLButtonElement | null) => void) | undefined,
     el: HTMLButtonElement | null,
@@ -2874,8 +3013,7 @@ export function mountWorkbenchTopbar(root: HTMLElement, opts: WorkbenchTopbarOpt
           badgeActionByBtn.delete(existing as HTMLButtonElement);
           if (doc.activeElement === existing) focusCrumbFallback(li);
           setCrumbPillText(existing.children[0] as ImpBadge | undefined, '', iconName);
-          syncAttr(existing, 'aria-pressed', undefined);
-          syncAttr(existing, 'data-focus-key', undefined);
+          for (const a of ['aria-pressed', 'data-focus-key', 'data-filter-key', 'data-filter-merged']) syncAttr(existing, a, undefined);
           if (existing.title) existing.title = '';
         } else {
           setCrumbPillText(existing, '', iconName);
@@ -2927,6 +3065,7 @@ export function mountWorkbenchTopbar(root: HTMLElement, opts: WorkbenchTopbarOpt
         else focusCrumbFallback(li);
       }
       prev?.remove();
+      if (action?.filterKey) badgeGen++;
     }
     const pill = (wantBtn ? host.children[0] : host) as ImpBadge;
     if (pill.tone !== tone) pill.tone = tone;
@@ -2938,10 +3077,16 @@ export function mountWorkbenchTopbar(root: HTMLElement, opts: WorkbenchTopbarOpt
       badgeActionByBtn.set(host as HTMLButtonElement, action);
       syncAttr(host, 'aria-pressed', typeof action.pressed === 'boolean' ? String(action.pressed) : undefined);
       syncAttr(host, 'data-focus-key', action.focusKey);
+      syncAttr(host, 'data-filter-key', action.filterKey);
+      if (!action.filterKey) syncAttr(host, 'data-filter-merged', undefined);
+      else crumbFilterKeys += `,${part}:${action.filterKey}:${action.pressed ? 1 : 0}`;
       const wantTitle = (action.title || wantAria).trim();
       if (host.title !== wantTitle) host.title = wantTitle;
     }
-    if (host.hidden) host.hidden = false;
+    if (host.hidden) {
+      host.hidden = false;
+      if (action?.filterKey) badgeGen++;
+    }
     return host;
   };
 
@@ -3303,7 +3448,7 @@ export function mountWorkbenchTopbar(root: HTMLElement, opts: WorkbenchTopbarOpt
     if (nextSlot.length > 0 && wantSlot !== 'none') {
       if (wantSlot === 'start') {
         if (createSlotEl.parentNode !== bar || createSlotMode !== 'start') {
-          bar.insertBefore(createSlotEl, tabsEl.parentNode === bar ? tabsEl : rightEl);
+          bar.insertBefore(createSlotEl, tabsEl.parentNode === bar ? tabsEl : beforeFilters());
           createSlotMode = 'start';
         }
       } else if (createSlotEl.parentNode !== rightEl || createSlotMode !== 'after-refresh') {
@@ -3565,9 +3710,13 @@ export function mountWorkbenchTopbar(root: HTMLElement, opts: WorkbenchTopbarOpt
     if (!entry || (fromPointer && !entry.btn.matches?.(':focus-visible'))) return;
     revealTab(entry.btn);
   }, { signal: opts.signal });
+  let lastTabsW = 0;
   const tabsRo = typeof ResizeObserver === 'function'
     ? new ResizeObserver(() => {
-        if (pendingTabReveal && currentViewTabs) {
+        const w = tabsEl.clientWidth ?? 0;
+        const shrunk = lastTabsW > 0 && w > 0 && w < lastTabsW;
+        lastTabsW = w;
+        if ((pendingTabReveal || (shrunk && !tabsPointerActive)) && currentViewTabs) {
           const sel = mountedTabs.find((t) => t.id === currentViewTabs?.value)?.btn ?? null;
           revealTab(sel);
         } else {
@@ -3669,7 +3818,7 @@ export function mountWorkbenchTopbar(root: HTMLElement, opts: WorkbenchTopbarOpt
       tabsEl.replaceChildren(...nextEntries.map((e) => e.btn));
     }
     if (tabsEl.parentNode !== bar) {
-      bar.insertBefore(tabsEl, rightEl);
+      bar.insertBefore(tabsEl, beforeFilters());
     }
     if (bar.dataset['hasTabs'] !== 'true') bar.dataset['hasTabs'] = 'true';
     const focusInside = nextEntries.some((e) => e.btn === doc.activeElement);
@@ -3717,8 +3866,11 @@ export function mountWorkbenchTopbar(root: HTMLElement, opts: WorkbenchTopbarOpt
     const v = opts.view.value;
     const fallback = opts.getViewTitle?.(v) ?? VIEW_TITLES[v] ?? 'Impromptu';
     const rawSegments = opts.breadcrumbs?.value ?? [];
+    crumbFilterKeys = '';
     renderBreadcrumbs(rawSegments, fallback);
-  });
+    const nextFk = crumbFilterKeys ? `${titleEl.dataset['depth']}:${badgeGen}${crumbFilterKeys}` : '';
+    if (filterBadgeSig.peek() !== nextFk) filterBadgeSig.value = nextFk;
+  }, { lane: 'P0' });
 
   let lastActionsViewId = '';
   const stopViewActions = opts.viewActions
@@ -4011,6 +4163,9 @@ export function mountWorkbenchTopbar(root: HTMLElement, opts: WorkbenchTopbarOpt
   }, { once: true });
 
   return {
+    filterBarHost: bar,
+    filterBarBefore: rightEl,
+    filterBadgeKey: filterBadgeSig,
     openActionMenu(actionId?: string): boolean {
       const target = actionId
         ? mountedActions.find((e) => e.spec.id === actionId)

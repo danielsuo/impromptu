@@ -1,0 +1,1224 @@
+// Real-server headless Chrome CDP suite for unified Settings Keyboard Shortcuts (task-422, K2).
+// Verifies: plugin-owned grouping (Workbench, Views, OOP [[ui.shortcuts]]), zero raw record_map
+// editing, plugin-card jump links, search/filter + Escape unwind, press-to-record capture &
+// symmetric open/close (0 residue), validateOnly diagnostics (E_SACRED_SHORTCUT, E_BARE_ONE_WAY,
+// E_PREFIX_SHADOW, E_DUPLICATE_CHORD, W_USER_SHADOWED_DEFAULT), 1-click atomic Swap, views-owned
+// Mod+1..9 + slot 10 bind, live rebind/unbind/reset + 0 ms morphing toast + Undo, Omnibox /
+// unbound hint hiding + lastFocusedTarget responder context, cross-tab SSE reload, views
+// disable/re-enable preserving overrides in collapsed Inactive plugin overrides, offline
+// disablement, and 1440x900 / 443x862 / 375x812 LTR & RTL density, coarse touch, and 0px overflow.
+
+import assert from 'node:assert/strict';
+import { type ChildProcess, spawn } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:net';
+import { dirname, join, resolve } from 'node:path';
+import { after, before, describe, it } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { findChromeBin, resolveTmpParent } from '../../../../ui/tests/craft_tier_a.ts';
+import {
+  auditDisclosureRoundtrip,
+  captureResidue,
+  diffResidue,
+  dispatchKey,
+  dispatchPointerTap,
+  formatRoundtripReport,
+} from '../../../../ui/tests/interaction_roundtrip.ts';
+
+const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../../..');
+const CHROME = findChromeBin();
+const REQUIRE_CDP = process.env['IMP_REQUIRE_CDP'] === '1';
+const SHOTS_DIR = process.env['IMP_SHOTS_DIR']?.trim() || '';
+const SERVER_BIN = [
+  process.env['IMP_VIEWS_BIN'],
+  process.env['IMP_BIN'],
+  resolve(REPO_ROOT, 'target/debug/imp'),
+  resolve(REPO_ROOT, 'target/release/imp'),
+].find((p): p is string => Boolean(p && existsSync(p))) ?? null;
+
+const SKIP = !CHROME && !REQUIRE_CDP
+  ? 'Chrome unavailable (set IMP_REQUIRE_CDP=1 to fail closed)'
+  : !SERVER_BIN && !REQUIRE_CDP
+    ? 'IMP_BIN unavailable (set IMP_VIEWS_BIN or IMP_BIN; set IMP_REQUIRE_CDP=1 to fail closed)'
+    : false;
+
+const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
+
+async function allocPort(): Promise<number> {
+  return await new Promise<number>((res, rej) => {
+    const s = createServer();
+    s.once('error', rej);
+    s.listen(0, '127.0.0.1', () => {
+      const a = s.address();
+      const port = typeof a === 'object' && a ? a.port : 0;
+      s.close((err) => (err ? rej(err) : res(port)));
+    });
+  });
+}
+
+interface CdpConn {
+  send(method: string, params?: Record<string, unknown>): Promise<Record<string, unknown>>;
+  on(method: string, fn: (params: Record<string, unknown>) => void): () => void;
+  close(): void;
+}
+
+async function openCdp(wsUrl: string): Promise<CdpConn> {
+  const ws = new WebSocket(wsUrl);
+  await new Promise<void>((res, rej) => {
+    ws.addEventListener('open', () => res(), { once: true });
+    ws.addEventListener('error', (e) => rej(new Error(`CDP ws error: ${String(e)}`)), { once: true });
+  });
+  let seq = 0;
+  const pending = new Map<number, { res: (v: Record<string, unknown>) => void; rej: (e: Error) => void }>();
+  const listeners = new Map<string, Set<(p: Record<string, unknown>) => void>>();
+  ws.addEventListener('message', (ev) => {
+    const msg = JSON.parse(String(ev.data)) as {
+      id?: number;
+      method?: string;
+      params?: Record<string, unknown>;
+      result?: Record<string, unknown>;
+      error?: { message?: string };
+    };
+    if (typeof msg.id === 'number') {
+      const h = pending.get(msg.id);
+      if (!h) return;
+      pending.delete(msg.id);
+      if (msg.error) h.rej(new Error(msg.error.message || 'CDP error'));
+      else h.res(msg.result ?? {});
+    } else if (msg.method) {
+      for (const fn of listeners.get(msg.method) ?? []) fn(msg.params ?? {});
+    }
+  });
+  return {
+    send(method, params) {
+      const id = ++seq;
+      return new Promise((res, rej) => {
+        pending.set(id, { res, rej });
+        ws.send(JSON.stringify({ id, method, ...(params ? { params } : {}) }));
+      });
+    },
+    on(method, fn) {
+      let s = listeners.get(method);
+      if (!s) { s = new Set(); listeners.set(method, s); }
+      s.add(fn);
+      return () => { s!.delete(fn); };
+    },
+    close: () => ws.close(),
+  };
+}
+
+describe('Unified Settings Keyboard Shortcuts & views-owned Mod+1..9 CDP (task-422)', { skip: SKIP }, () => {
+  let srvTmp = '';
+  let chrTmp = '';
+  let cfgPath = '';
+  let initialToml = '';
+  let baseUrl = '';
+  let cPort = 0;
+  let srv: ChildProcess | null = null;
+  let chr: ChildProcess | null = null;
+  let cdp: CdpConn;
+  let allowSettings4xx = false;
+  let allowSettings500 = false;
+  const pageErrors: string[] = [];
+  const consoleErrors: string[] = [];
+  const badHttp: Array<{ url: string; status: number }> = [];
+  const netUrls: string[] = [];
+
+  const evOn = async <T>(conn: CdpConn, body: string): Promise<T> => {
+    const out = await conn.send('Runtime.evaluate', {
+      expression: `(async()=>{${body}})()`,
+      awaitPromise: true,
+      returnByValue: true,
+    });
+    const exc = out['exceptionDetails'] as { text?: string; exception?: { description?: string } } | undefined;
+    if (exc) throw new Error(exc.exception?.description ?? exc.text ?? 'eval error');
+    return (out['result'] as { value?: T } | undefined)?.value as T;
+  };
+  const ev = <T>(body: string): Promise<T> => evOn<T>(cdp, body);
+
+  const waitForOn = async (conn: CdpConn, expr: string, label: string, ms = 12_000): Promise<void> => {
+    const ok = await evOn<boolean>(conn, `
+      const end = Date.now() + ${ms};
+      while (Date.now() < end) {
+        if (${expr}) return true;
+        await new Promise((r) => setTimeout(r, 30));
+      }
+      return false;
+    `);
+    assert.equal(ok, true, `timed out waiting for: ${label}`);
+  };
+  const waitFor = (expr: string, label: string, ms = 12_000): Promise<void> => waitForOn(cdp, expr, label, ms);
+
+  const setVp = async (width: number, height: number, mobile: boolean): Promise<void> => {
+    await cdp.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile });
+    await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: mobile, ...(mobile ? { maxTouchPoints: 5 } : {}) });
+    await ev('await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));');
+  };
+
+  const tapSel = async (sel: string, modality: 'mouse' | 'touch' = 'mouse'): Promise<void> => {
+    const pt = await ev<{ x: number; y: number }>(`
+      const el = document.querySelector(${JSON.stringify(sel)});
+      if (!el) throw new Error('missing ' + ${JSON.stringify(sel)});
+      el.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });
+      await new Promise((r) => requestAnimationFrame(r));
+      const r = el.getBoundingClientRect();
+      return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+    `);
+    await dispatchPointerTap(cdp, pt, modality);
+  };
+
+  const sendKey = async (key: string, code: string, vk: number, modifiers = 0, text?: string): Promise<void> => {
+    await cdp.send('Input.dispatchKeyEvent', {
+      type: text !== undefined ? 'keyDown' : 'rawKeyDown',
+      key,
+      code,
+      windowsVirtualKeyCode: vk,
+      ...(modifiers ? { modifiers } : {}),
+      ...(text !== undefined ? { text } : {}),
+    });
+    await cdp.send('Input.dispatchKeyEvent', {
+      type: 'keyUp',
+      key,
+      code,
+      windowsVirtualKeyCode: vk,
+      ...(modifiers ? { modifiers } : {}),
+    });
+  };
+
+  const shot = async (name: string): Promise<void> => {
+    if (!SHOTS_DIR) return;
+    mkdirSync(SHOTS_DIR, { recursive: true });
+    const res = await cdp.send('Page.captureScreenshot', { format: 'png' });
+    if (typeof res['data'] === 'string') {
+      writeFileSync(join(SHOTS_DIR, `${name}.png`), Buffer.from(res['data'], 'base64'));
+    }
+  };
+
+  const openShortcutsPanel = async (conn: CdpConn = cdp): Promise<void> => {
+    await evOn(conn, `
+      window.__impWorkbench.navigateView('settings');
+      const end = Date.now() + 10000;
+      while (Date.now() < end) {
+        for (const k of ['cat:appearance', 'sec:ui', 'sec:ui.shortcuts']) {
+          document.querySelector('[data-disc-key="' + k + '"][aria-expanded="false"]')?.click();
+        }
+        if (document.querySelector('[data-part="keyboard-shortcuts"] [data-shortcut-group="workbench"]')) return;
+        document.querySelector('[data-section-id="ui.shortcuts"]')?.scrollIntoView({ block: 'start', behavior: 'instant' });
+        await new Promise((r) => setTimeout(r, 40));
+      }
+      throw new Error('Keyboard Shortcuts panel did not mount');
+    `);
+  };
+
+  const apiPatch = async (ops: readonly Record<string, unknown>[]): Promise<Record<string, unknown>> => {
+    const snap = (await (await fetch(`${baseUrl}/api/settings`)).json()) as { file: { baseHash: string } };
+    const res = await fetch(`${baseUrl}/api/settings`, {
+      method: 'PATCH',
+      headers: { Origin: baseUrl, 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({ baseHash: snap.file.baseHash, ops }),
+    });
+    const txt = await res.text();
+    assert.equal(res.status, 200, `PATCH /api/settings failed (${res.status}): ${txt}`);
+    return JSON.parse(txt) as Record<string, unknown>;
+  };
+
+  const waitSettledRow = (cmd: string, modified: boolean): Promise<void> =>
+    waitFor(
+      `(() => { const r = document.querySelector('[data-shortcut-cmd="${cmd}"]'); return Boolean(r && r.dataset.modified === '${modified}' && !r.dataset.pending); })()`,
+      `${cmd} settled modified=${modified}`,
+    );
+
+  before(async () => {
+    assert.ok(CHROME, 'IMP_REQUIRE_CDP=1: Chrome binary missing');
+    assert.ok(SERVER_BIN, 'IMP_REQUIRE_CDP=1: IMP_VIEWS_BIN / IMP_BIN missing');
+    srvTmp = mkdtempSync(join(resolveTmpParent(), 'imp-k2-srv-'));
+    for (const d of ['home', 'xdg', 'state', 'data', 'ext/oop_keys/ui/dist']) {
+      mkdirSync(join(srvTmp, d), { recursive: true });
+    }
+    const oopDir = join(srvTmp, 'ext', 'oop_keys');
+    writeFileSync(join(oopDir, 'plugin.toml'), [
+      'name = "oop_keys"',
+      'version = "0.1.0"',
+      '',
+      '[ui]',
+      '',
+      '[[ui.blocks]]',
+      'kind = "oop_keys.panel"',
+      'title = "OOP Keys Panel"',
+      '',
+      '[ui.blocks.capabilities]',
+      'capabilities = ["ui.read"]',
+      '',
+      '[[ui.blocks.representations]]',
+      'paradigm = "imp.frame@1"',
+      'min_version = 1',
+      'max_version = 1',
+      'offline = "online_only"',
+      'entry = "ui/dist/index.js"',
+      '',
+      '[[ui.shortcuts]]',
+      'command = "oop_keys.ping"',
+      'chord = "Alt+k"',
+      'when = "pane.kind == \'oop_keys.panel\'"',
+      'title = "Ping panel"',
+      'description = "Ping the OOP demo panel."',
+      'door = "read"',
+      '',
+      '[[ui.shortcuts]]',
+      'command = "oop_keys.purge"',
+      'chord = ""',
+      'when = "pane.kind == \'oop_keys.panel\'"',
+      'title = "Purge panel"',
+      'description = "Destructively purge the OOP demo panel."',
+      'door = "one-way"',
+      '',
+    ].join('\n'));
+    writeFileSync(join(oopDir, 'ui/dist/index.js'), 'window.impFrame?.notifyReady?.();\n');
+
+    const uiDir = join(srvTmp, 'xdg', 'impromptu', 'ui');
+    mkdirSync(uiDir, { recursive: true });
+    initialToml = [
+      '# Preserved comment for K2 sparse shortcut round-trip',
+      '',
+      '[ui]',
+      'developer_mode = true',
+      'user_name = "tester"',
+      '',
+      '[plugins]',
+      `paths = [${JSON.stringify(oopDir)}]`,
+      '',
+      '[plugins.views]',
+      `ui_dir = ${JSON.stringify(uiDir)}`,
+      '',
+      '[plugins.oop_keys]',
+      'enabled = true',
+      'allow = ["widgets"]',
+      '',
+    ].join('\n');
+    cfgPath = join(srvTmp, 'xdg', 'config.toml');
+    writeFileSync(cfgPath, initialToml, { mode: 0o600 });
+
+    const env: NodeJS.ProcessEnv = { ...process.env };
+    for (const k of Object.keys(env)) {
+      if (k.startsWith('IMP_STORE_') || k.startsWith('IMP_UI_')) delete env[k];
+    }
+    Object.assign(env, {
+      HOME: join(srvTmp, 'home'),
+      XDG_CONFIG_HOME: join(srvTmp, 'xdg'),
+      XDG_STATE_HOME: join(srvTmp, 'state'),
+      IMP_REPO_ROOT: REPO_ROOT,
+      IMP_UI_ASSETS_ROOT: REPO_ROOT,
+      IMP_STORE_NO_DAEMON: '1',
+      IMP_NO_DISCOVER_SYNC: '1',
+    });
+
+    const port = await allocPort();
+    baseUrl = `http://127.0.0.1:${port}`;
+    let log = '';
+    srv = spawn(
+      SERVER_BIN,
+      ['ui', '--config', cfgPath, '--store', join(srvTmp, 'data', 'store.db'), '--bind', '127.0.0.1', '--port', String(port), '--no-auth', '--no-hot-reload'],
+      { cwd: REPO_ROOT, env, stdio: ['ignore', 'pipe', 'pipe'] },
+    );
+    srv.stdout?.on('data', (c: Buffer) => { log += c.toString('utf8'); });
+    srv.stderr?.on('data', (c: Buffer) => { log += c.toString('utf8'); });
+    let ready = false;
+    for (let i = 0; i < 150 && !ready; i++) {
+      if (srv.exitCode !== null) throw new Error(`server exited ${srv.exitCode}: ${log}`);
+      try { ready = (await fetch(`${baseUrl}/readyz`)).ok; } catch { /* retry */ }
+      if (!ready) await sleep(80);
+    }
+    assert.equal(ready, true, `server did not become ready: ${log}`);
+
+    const mvp = (await (await fetch(`${baseUrl}/api/mvp/plugins`)).json()) as {
+      enabled: Array<{ name: string; ring?: string; shortcuts?: Array<{ command: string; chord: string }> }>;
+    };
+    const viewsEntry = mvp.enabled.find((p) => p.name === 'views');
+    assert.ok(viewsEntry && viewsEntry.shortcuts?.length === 10, 'K2 CDP requires a host binary bundling first-party views (set IMP_VIEWS_BIN)');
+    assert.equal(mvp.enabled.find((p) => p.name === 'workbench')?.shortcuts?.length, 5);
+    assert.equal(mvp.enabled.find((p) => p.name === 'oop_keys')?.shortcuts?.length, 2);
+
+    cPort = await allocPort();
+    chrTmp = mkdtempSync(join(resolveTmpParent(), 'imp-k2-chr-'));
+    chr = spawn(
+      CHROME,
+      ['--headless=new', '--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage', `--remote-debugging-port=${cPort}`, `--user-data-dir=${chrTmp}`, 'about:blank'],
+      { stdio: 'ignore' },
+    );
+    let wsUrl = '';
+    for (let i = 0; i < 100 && !wsUrl; i++) {
+      try {
+        const list = (await (await fetch(`http://127.0.0.1:${cPort}/json/list`)).json()) as Array<{ type: string; webSocketDebuggerUrl?: string }>;
+        wsUrl = list.find((t) => t.type === 'page' && t.webSocketDebuggerUrl)?.webSocketDebuggerUrl ?? '';
+      } catch { /* retry */ }
+      if (!wsUrl) await sleep(80);
+    }
+    assert.ok(wsUrl, 'Chrome CDP websocket unavailable');
+    cdp = await openCdp(wsUrl);
+    await cdp.send('Page.enable');
+    await cdp.send('Runtime.enable');
+    await cdp.send('Network.enable');
+    cdp.on('Runtime.exceptionThrown', (p) => {
+      const d = p['exceptionDetails'] as { text?: string; exception?: { description?: string } } | undefined;
+      pageErrors.push(d?.exception?.description ?? d?.text ?? 'exception');
+    });
+    cdp.on('Runtime.consoleAPICalled', (p) => {
+      if (p['type'] !== 'error') return;
+      const args = (p['args'] as Array<{ value?: unknown; description?: string }> | undefined) ?? [];
+      consoleErrors.push(args.map((a) => String(a.description ?? a.value ?? '')).join(' '));
+    });
+    cdp.on('Network.requestWillBeSent', (p) => {
+      const req = p['request'] as { url?: string } | undefined;
+      if (req?.url) netUrls.push(req.url);
+    });
+    cdp.on('Network.responseReceived', (p) => {
+      const r = p['response'] as { url?: string; status?: number } | undefined;
+      if (!r?.url || typeof r.status !== 'number' || r.status < 400) return;
+      if (allowSettings4xx && r.url.endsWith('/api/settings') && r.status < 500) return;
+      if (allowSettings500 && r.url.endsWith('/api/settings') && r.status === 500) return;
+      badHttp.push({ url: r.url, status: r.status });
+    });
+  });
+
+  after(async () => {
+    try { cdp?.close(); } catch { /* ignore */ }
+    if (chr && chr.exitCode === null) chr.kill('SIGKILL');
+    if (srv && srv.exitCode === null) srv.kill('SIGTERM');
+    await sleep(150);
+    if (srv && srv.exitCode === null) srv.kill('SIGKILL');
+    if (chrTmp) rmSync(chrTmp, { recursive: true, force: true });
+    if (srvTmp) rmSync(srvTmp, { recursive: true, force: true });
+  });
+
+  it('1. boots cold / with 0 eager views/settings JS, groups shortcuts by owning plugin (incl. OOP), filters, and jumps from plugin cards', async () => {
+    await setVp(1440, 900, false);
+    netUrls.length = 0;
+    await cdp.send('Page.navigate', { url: `${baseUrl}/` });
+    await waitFor(`Boolean(window.__impWorkbench?.pluginsSettled.peek())`, 'workbench settled');
+    assert.deepEqual(
+      netUrls.filter((u) => u.includes('/plugin-assets/views/') || u.endsWith('/settings.js')),
+      [],
+      'cold / must not eagerly load views or lazy settings.js',
+    );
+
+    // `views`-owned Mod+1..9 switches synchronously on cold boot; sacred Mod+0 stays unhandled.
+    const coldNav = await ev<{ pinned: string[]; after2: string; after1: string; mod0Prevented: boolean; badges: number }>(`
+      const wb = window.__impWorkbench;
+      const pinned = [...wb.nav.pinned.peek()];
+      const fire = (k) => {
+        const e = new KeyboardEvent('keydown', { key: k, ctrlKey: true, bubbles: true, cancelable: true });
+        document.dispatchEvent(e);
+        return e;
+      };
+      fire('2');
+      const after2 = wb.view.peek();
+      fire('1');
+      const after1 = wb.view.peek();
+      const mod0Prevented = fire('0').defaultPrevented;
+      const badges = document.querySelectorAll('#imp-wb-nav button[data-slot-id] kbd, #imp-wb-nav button[data-slot-id] imp-kbd').length;
+      return { pinned, after2, after1, mod0Prevented, badges };
+    `);
+    assert.equal(coldNav.after2, coldNav.pinned[1]);
+    assert.equal(coldNav.after1, coldNav.pinned[0]);
+    assert.equal(coldNav.mod0Prevented, false);
+    assert.equal(coldNav.badges, 0);
+
+    await openShortcutsPanel();
+    const panel = await ev<{
+      groups: Array<{ plugin: string; count: number; heading: string }>;
+      rawControls: number;
+      slot10Unbound: boolean;
+      slot10Title: string;
+      oopCmds: string[];
+    }>(`
+      const groups = [...document.querySelectorAll('[data-shortcut-group]')].map((g) => ({
+        plugin: g.dataset.shortcutGroup,
+        count: g.querySelectorAll('[data-shortcut-cmd]').length,
+        heading: g.querySelector('.imp-wb-sc-gt')?.textContent?.trim() || '',
+      }));
+      const rawControls = document.querySelectorAll(
+        '[data-setting-path="ui.shortcuts.bindings"], [data-setting-path="ui.shortcuts.custom"], [data-setting-path="ui.shortcuts.toggle_omni"], [data-section-id="ui.shortcuts.plugins"], [data-setting-map-key^="ui.shortcuts."]',
+      ).length;
+      const s10 = document.querySelector('[data-shortcut-cmd="views.switch_slot_10"]');
+      const oopCmds = [...document.querySelectorAll('[data-shortcut-group="oop_keys"] [data-shortcut-cmd]')].map((r) => r.dataset.shortcutCmd);
+      return {
+        groups,
+        rawControls,
+        slot10Unbound: s10?.dataset.unbound === 'true',
+        slot10Title: s10?.querySelector('.imp-wb-sc-title')?.getAttribute('title') || '',
+        oopCmds,
+      };
+    `);
+    assert.deepEqual(panel.groups.map((g) => [g.plugin, g.count]), [
+      ['workbench', 5],
+      ['views', 10],
+      ['oop_keys', 2],
+    ]);
+    assert.equal(panel.rawControls, 0, 'raw record_map/legacy chord editors must be removed');
+    assert.equal(panel.slot10Unbound, true);
+    assert.match(panel.slot10Title, /Still available via Omnibox \//);
+    assert.deepEqual(panel.oopCmds, ['oop_keys.ping', 'oop_keys.purge']);
+
+    // Filter by command/title/chord, empty state, and Escape unwind preserving Settings view.
+    await ev(`
+      const inp = document.querySelector('[data-part="shortcuts-filter"] input');
+      inp.focus();
+      inp.value = 'oop_keys';
+      inp.dispatchEvent(new Event('input', { bubbles: true }));
+    `);
+    assert.equal(await ev<number>(`return document.querySelectorAll('[data-shortcut-cmd]').length;`), 2);
+    await ev(`
+      const inp = document.querySelector('[data-part="shortcuts-filter"] input');
+      inp.value = 'zzz-no-such-chord';
+      inp.dispatchEvent(new Event('input', { bubbles: true }));
+    `);
+    assert.equal(await ev<boolean>(`return Boolean(document.querySelector('[data-part="shortcuts-empty"]'));`), true);
+    await dispatchKey(cdp, 'Escape');
+    assert.deepEqual(
+      await ev<{ view: string; count: number; val: string }>(`
+        return {
+          view: window.__impWorkbench.view.peek(),
+          count: document.querySelectorAll('[data-shortcut-cmd]').length,
+          val: document.querySelector('[data-part="shortcuts-filter"]')?.value || '',
+        };
+      `),
+      { view: 'settings', count: 17, val: '' },
+    );
+
+    // Plugin Settings cards expose a jump link (0 duplicated shortcut editors) and focus the owning group.
+    for (const [cat, plugin, expectedCount] of [
+      ['cat:appearance', 'workbench', 5],
+      ['cat:plugins', 'views', 10],
+      ['cat:plugins', 'oop_keys', 2],
+    ] as const) {
+      const jumped = await ev<{ text: string; dupEditors: number; focusedGroup: string | null }>(`
+        const end = Date.now() + 6000;
+        while (Date.now() < end) {
+          for (const k of ['${cat}', 'sec:plugins', 'sec:plugins.${plugin}']) {
+            document.querySelector('[data-disc-key="' + k + '"][aria-expanded="false"]')?.click();
+          }
+          const sec = document.querySelector('[data-section-id="plugins.${plugin}"]');
+          sec?.scrollIntoView({ block: 'start', behavior: 'instant' });
+          if (document.querySelector('[data-shortcut-jump="${plugin}"]')) break;
+          await new Promise((r) => setTimeout(r, 40));
+        }
+        const btn = document.querySelector('[data-shortcut-jump="${plugin}"]');
+        if (!btn) throw new Error('missing jump link for ${plugin}');
+        const sec = document.querySelector('[data-section-id="plugins.${plugin}"]');
+        const dupEditors = sec ? sec.querySelectorAll('[data-shortcut-record], [data-setting-map-key^="ui.shortcuts."]').length : 0;
+        const text = btn.textContent?.trim() || '';
+        btn.click();
+        return { text, dupEditors, focusedGroup: document.activeElement?.getAttribute('data-shortcut-group') ?? null };
+      `);
+      assert.equal(jumped.text, `Keyboard shortcuts (${expectedCount})`);
+      assert.equal(jumped.dupEditors, 0);
+      assert.equal(jumped.focusedGroup, plugin);
+    }
+
+    // `workbench.shortcuts.help` navigates straight to Settings Keyboard Shortcuts section.
+    await ev(`
+      window.__impWorkbench.navigateView('chat');
+      await window.__impWorkbench.dispatcher.dispatch('workbench.shortcuts.help', {}, { source: 'omnibox' });
+    `);
+    await waitFor(`window.__impWorkbench.params.peek().view === 'settings' && window.__impWorkbench.params.peek().section === 'ui.shortcuts'`, 'shortcuts.help route');
+  });
+
+  it('2. captures chords safely (Mod+1/p/Shift+p/Shift+f/F6/1..4 strokes), handles symmetric open/close, and rejects sacred/one-way/prefix conflicts without writing', async () => {
+    await setVp(1440, 900, false);
+    await ev(`window.__impWorkbench.setParams({ view: 'settings', section: 'ui.shortcuts' }, { history: 'replace' });`);
+    await waitFor(`Boolean(document.querySelector('[data-shortcut-record="workbench.omnibox.focus"]'))`, 'shortcuts section ready');
+    const beforeResidue = await captureResidue(cdp);
+
+    // 1st click on inner <imp-kbd> opens -> 2nd click closes + restores focus -> 3rd click reopens.
+    await tapSel('[data-shortcut-record="workbench.omnibox.focus"] imp-kbd');
+    assert.equal(await ev<string | null>(`return document.querySelector('[data-shortcut-record="workbench.omnibox.focus"]')?.getAttribute('aria-expanded');`), 'true');
+    assert.equal(await ev<string | null>(`return document.activeElement?.getAttribute('data-part');`), 'shortcut-recorder');
+    assert.equal(await ev<string | null>(`return document.activeElement?.getAttribute('data-focus-capture');`), 'true');
+
+    await tapSel('[data-shortcut-record="workbench.omnibox.focus"] imp-kbd');
+    assert.deepEqual(
+      await ev<{ exp: string | null; open: boolean; focused: string | null }>(`
+        return {
+          exp: document.querySelector('[data-shortcut-record="workbench.omnibox.focus"]')?.getAttribute('aria-expanded'),
+          open: Boolean(document.querySelector('[data-part="shortcut-recorder"]')),
+          focused: document.activeElement?.getAttribute('data-shortcut-record'),
+        };
+      `),
+      { exp: 'false', open: false, focused: 'workbench.omnibox.focus' },
+    );
+
+    await tapSel('[data-shortcut-record="workbench.omnibox.focus"]');
+    assert.equal(await ev<boolean>(`return Boolean(document.querySelector('[data-part="shortcut-recorder"]'));`), true);
+
+    // Sibling trigger below opens in 1 tap (no layout-shift miss).
+    await tapSel('[data-shortcut-record="workbench.omnibox.input"]');
+    assert.deepEqual(
+      await ev<{ prev: string | null; next: string | null; activeCmd: string | null }>(`
+        return {
+          prev: document.querySelector('[data-shortcut-record="workbench.omnibox.focus"]')?.getAttribute('aria-expanded'),
+          next: document.querySelector('[data-shortcut-record="workbench.omnibox.input"]')?.getAttribute('aria-expanded'),
+          activeCmd: document.querySelector('[data-part="shortcut-recorder"]')?.closest('[data-shortcut-cmd]')?.getAttribute('data-shortcut-cmd') ?? null,
+        };
+      `),
+      { prev: 'false', next: 'true', activeCmd: 'workbench.omnibox.input' },
+    );
+
+    // Cancel button closes & restores focus; outside tap closes; Tab out closes.
+    await tapSel('[data-shortcut-cancel="workbench.omnibox.input"]');
+    assert.equal(await ev<string | null>(`return document.activeElement?.getAttribute('data-shortcut-record');`), 'workbench.omnibox.input');
+    assert.equal(await ev<boolean>(`return Boolean(document.querySelector('[data-part="shortcut-recorder"]'));`), false);
+
+    await tapSel('[data-shortcut-record="workbench.view.settings"]');
+    await tapSel('[data-shortcut-group="workbench"] .imp-wb-sc-gt');
+    assert.equal(await ev<boolean>(`return Boolean(document.querySelector('[data-part="shortcut-recorder"]'));`), false);
+
+    await tapSel('[data-shortcut-record="workbench.view.settings"]');
+    await dispatchKey(cdp, 'Tab'); // -> Cancel (Save is disabled)
+    await dispatchKey(cdp, 'Tab'); // -> next row
+    assert.equal(await ev<boolean>(`return Boolean(document.querySelector('[data-part="shortcut-recorder"]'));`), false);
+
+    // Capture Mod+1, Mod+p, Mod+Shift+p, Mod+Shift+f, F6, and single key `g` without firing them.
+    allowSettings4xx = true;
+    try {
+      await tapSel('[data-shortcut-record="workbench.view.settings"]');
+      for (const [key, code, vk, mods, want] of [
+        ['1', 'Digit1', 49, 2, 'Mod+1'],
+        ['p', 'KeyP', 80, 2, 'Mod+p'],
+        ['P', 'KeyP', 80, 10, 'Mod+Shift+p'],
+        ['F', 'KeyF', 70, 10, 'Mod+Shift+f'],
+        ['F6', 'F6', 117, 0, 'F6'],
+        ['g', 'KeyG', 71, 0, 'g'],
+      ] as const) {
+        await sendKey('Backspace', 'Backspace', 8);
+        await sendKey(key, code, vk, mods);
+        const st = await ev<{ chord: string; view: string; section: string; focused: string | null; omniOpen: boolean; fbOpen: boolean }>(`
+          const om = document.querySelector('[data-widget="workbench.omnibox"] imp-omnibox');
+          const fb = document.querySelector('imp-dialog[open]');
+          return {
+            chord: document.querySelector('[data-part="shortcut-recorder"]')?.dataset.chord || '',
+            view: window.__impWorkbench.params.peek().view,
+            section: window.__impWorkbench.params.peek().section,
+            focused: document.activeElement?.getAttribute('data-part'),
+            omniOpen: Boolean(om?.popupOpen),
+            fbOpen: Boolean(fb),
+          };
+        `);
+        assert.deepEqual(st, { chord: want, view: 'settings', section: 'ui.shortcuts', focused: 'shortcut-recorder', omniOpen: false, fbOpen: false });
+      }
+
+      // 1..=4 multi-stroke recording (already has 'g') + 5th stroke starts fresh.
+      await sendKey('a', 'KeyA', 65);
+      await sendKey('b', 'KeyB', 66);
+      await sendKey('c', 'KeyC', 67);
+      assert.equal(await ev<string>(`return document.querySelector('[data-part="shortcut-recorder"]')?.dataset.chord || '';`), 'g a b c');
+      await sendKey('d', 'KeyD', 68);
+      assert.equal(await ev<string>(`return document.querySelector('[data-part="shortcut-recorder"]')?.dataset.chord || '';`), 'd');
+
+      // Sacred chords (Mod+w, Mod+0, Mod+t) show E_SACRED_SHORTCUT, disable Save, and never write on Enter.
+      for (const k of ['w', '0', 't']) {
+        await ev(`
+          const b = document.querySelector('[data-part="shortcut-recorder"]');
+          b.dispatchEvent(new KeyboardEvent('keydown', { key: 'Backspace', bubbles: true, cancelable: true }));
+          const b2 = document.querySelector('[data-part="shortcut-recorder"]');
+          b2.dispatchEvent(new KeyboardEvent('keydown', { key: '${k}', ctrlKey: true, bubbles: true, cancelable: true }));
+        `);
+        await waitFor(`document.querySelector('[data-part="shortcut-diagnostic"]')?.dataset.diagCode === 'E_SACRED_SHORTCUT'`, `sacred Mod+${k}`);
+        assert.equal(await ev<boolean>(`return Boolean(document.querySelector('[data-shortcut-save="workbench.view.settings"]')?.disabled);`), true);
+        await dispatchKey(cdp, 'Enter');
+        await sleep(80);
+        assert.equal(await ev<boolean>(`return Boolean(document.querySelector('[data-part="shortcut-recorder"]'));`), true);
+        assert.equal(readFileSync(cfgPath, 'utf8'), initialToml, `Mod+${k} must not write config.toml`);
+      }
+
+      // Prefix shadow (`Mod+5 a`) shows E_PREFIX_SHADOW and disables Save.
+      await sendKey('Backspace', 'Backspace', 8);
+      await sendKey('5', 'Digit5', 53, 2);
+      await sendKey('a', 'KeyA', 65);
+      await waitFor(`document.querySelector('[data-part="shortcut-diagnostic"]')?.dataset.diagCode === 'E_PREFIX_SHADOW'`, 'E_PREFIX_SHADOW');
+      assert.equal(await ev<boolean>(`return Boolean(document.querySelector('[data-shortcut-save="workbench.view.settings"]')?.disabled);`), true);
+      await dispatchKey(cdp, 'Enter');
+      await sleep(80);
+      assert.equal(readFileSync(cfgPath, 'utf8'), initialToml);
+
+      // Escape cancels recording without unwinding `?section=ui.shortcuts` and restores focus.
+      await dispatchKey(cdp, 'Escape');
+      assert.deepEqual(
+        await ev<{ view: string; section: string; focused: string | null; open: boolean }>(`
+          return {
+            view: window.__impWorkbench.params.peek().view,
+            section: window.__impWorkbench.params.peek().section,
+            focused: document.activeElement?.getAttribute('data-shortcut-record'),
+            open: Boolean(document.querySelector('[data-part="shortcut-recorder"]')),
+          };
+        `),
+        { view: 'settings', section: 'ui.shortcuts', focused: 'workbench.view.settings', open: false },
+      );
+
+      // Bare one-way chord on OOP `oop_keys.purge` shows E_BARE_ONE_WAY; adding a 2nd stroke clears it.
+      await tapSel('[data-shortcut-record="oop_keys.purge"]');
+      await sendKey('x', 'KeyX', 88);
+      await waitFor(`document.querySelector('[data-part="shortcut-diagnostic"]')?.dataset.diagCode === 'E_BARE_ONE_WAY'`, 'E_BARE_ONE_WAY');
+      assert.equal(await ev<boolean>(`return Boolean(document.querySelector('[data-shortcut-save="oop_keys.purge"]')?.disabled);`), true);
+      await dispatchKey(cdp, 'Enter');
+      await sleep(80);
+      assert.equal(readFileSync(cfgPath, 'utf8'), initialToml);
+      await sendKey('x', 'KeyX', 88);
+      await waitFor(`!document.querySelector('[data-part="shortcut-diagnostic"]') && !document.querySelector('[data-shortcut-save="oop_keys.purge"]')?.disabled`, 'two-stroke one-way valid');
+      await dispatchKey(cdp, 'Escape');
+    } finally {
+      allowSettings4xx = false;
+    }
+
+    const afterResidue = await captureResidue(cdp);
+    assert.deepEqual(diffResidue(beforeResidue, afterResidue), [], '0 stuck inert/pointer-events/scroll-lock residue');
+    assert.equal(await ev<number>(`return document.querySelectorAll('[data-part="keyboard-shortcuts"] [data-focus-capture]').length;`), 0);
+  });
+
+  it('3. supports live rebind (0 ms morphing toast + Undo), slot 10 bind, unbind (Omnibox / + lastFocusedTarget), atomic Swap, cross-tab SSE, views disable/re-enable, offline, and sparse Reset', async () => {
+    await setVp(1440, 900, false);
+    await ev(`window.__impWorkbench.setParams({ view: 'settings', section: '' }, { history: 'replace' });`);
+    await openShortcutsPanel();
+
+    // 3a. Verify 500 & 409 E_CONFIG_CHANGED rollback on the leaf overlay, then rebind views.switch_slot_1 -> Alt+1
+    //     with paused PATCH to prove 0 ms optimistic row + working toast morphing in place.
+    let pausedId = '';
+    const offPause = cdp.on('Fetch.requestPaused', (p) => {
+      const req = p['request'] as { method?: string; postData?: string } | undefined;
+      const rid = String(p['requestId']);
+      if (req?.method === 'PATCH' && !req.postData?.includes('"validateOnly":true') && !pausedId) {
+        pausedId = rid;
+      } else {
+        void cdp.send('Fetch.continueRequest', { requestId: rid });
+      }
+    });
+    const waitPaused = async (): Promise<string> => {
+      for (let i = 0; i < 60 && !pausedId; i++) await sleep(20);
+      assert.ok(pausedId, 'commit PATCH intercepted');
+      const id = pausedId;
+      pausedId = '';
+      return id;
+    };
+    const fulfillJson = (requestId: string, responseCode: number, payload: Record<string, unknown>): Promise<unknown> =>
+      cdp.send('Fetch.fulfillRequest', {
+        requestId,
+        responseCode,
+        responseHeaders: [{ name: 'content-type', value: 'application/json' }],
+        body: Buffer.from(JSON.stringify(payload)).toString('base64'),
+      });
+    await cdp.send('Fetch.enable', { patterns: [{ urlPattern: '*/api/settings', requestStage: 'Request' }] });
+    try {
+      allowSettings4xx = true;
+      allowSettings500 = true;
+      // 500 rollback restores Mod+1 and renders inline leaf fieldErrors diagnostic.
+      assert.equal(
+        await ev<string | undefined>(`
+          document.querySelector('[data-shortcut-unbind="views.switch_slot_1"]').click();
+          return document.querySelector('[data-shortcut-cmd="views.switch_slot_1"]')?.dataset.unbound;
+        `),
+        'true',
+        '0 ms optimistic unbind before 500',
+      );
+      await fulfillJson(await waitPaused(), 500, { ok: false, code: 'E_INTERNAL', error: 'Simulated save failure' });
+      await waitSettledRow('views.switch_slot_1', false);
+      const after500 = await ev<{ kbd: string; diag: string; toast: string }>(`
+        const r = document.querySelector('[data-shortcut-cmd="views.switch_slot_1"]');
+        return {
+          kbd: r?.querySelector('imp-kbd')?.getAttribute('chord') || '',
+          diag: r?.querySelector('[data-part="shortcut-diagnostic"][data-severity="error"]')?.textContent || '',
+          toast: document.querySelector('[data-imp-toast-region]')?.textContent || '',
+        };
+      `);
+      assert.equal(after500.kbd, 'Mod+1', '500 rolls back leaf overlay');
+      assert.equal(after500.diag, 'Simulated save failure', '500 surfaces inline leaf error');
+      assert.match(after500.toast, /Simulated save failure/);
+
+      // 409 E_CONFIG_CHANGED rollback restores Mod+1 and surfaces conflict banner + toast.
+      assert.equal(
+        await ev<string | undefined>(`
+          document.querySelector('[data-shortcut-unbind="views.switch_slot_1"]').click();
+          return document.querySelector('[data-shortcut-cmd="views.switch_slot_1"]')?.dataset.unbound;
+        `),
+        'true',
+        '0 ms optimistic unbind before 409',
+      );
+      await fulfillJson(await waitPaused(), 409, { ok: false, code: 'E_CONFIG_CHANGED', error: 'External edit detected' });
+      await waitSettledRow('views.switch_slot_1', false);
+      const after409 = await ev<{ kbd: string; conflict: boolean; toast: string }>(`
+        const r = document.querySelector('[data-shortcut-cmd="views.switch_slot_1"]');
+        const cb = document.querySelector('[data-part="conflict-banner"]');
+        return {
+          kbd: r?.querySelector('imp-kbd')?.getAttribute('chord') || '',
+          conflict: Boolean(cb && !cb.hidden),
+          toast: document.querySelector('[data-imp-toast-region]')?.textContent || '',
+        };
+      `);
+      assert.equal(after409.kbd, 'Mod+1', '409 rolls back leaf overlay');
+      assert.equal(after409.conflict, true, '409 shows conflict banner');
+      assert.match(after409.toast, /Settings changed externally/);
+      allowSettings4xx = false;
+      allowSettings500 = false;
+
+      // Succeeding Alt+1 save proves 0 ms optimistic row + morphing toast and clears inline error & conflict banner.
+      await tapSel('[data-shortcut-record="views.switch_slot_1"]');
+      await sendKey('1', 'Digit1', 49, 1);
+      await waitFor(`document.querySelector('[data-part="shortcut-recorder"]')?.dataset.chord === 'Alt+1' && !document.querySelector('[data-shortcut-save="views.switch_slot_1"]')?.disabled`, 'Alt+1 recorded');
+      await sleep(120); // let validateOnly settle before pausing commit PATCH
+      const optimistic = await ev<{ mod: string | undefined; pending: string | undefined; kbd: string; toastText: string; toastCount: number }>(`
+        document.querySelector('[data-shortcut-save="views.switch_slot_1"]').click();
+        const r = document.querySelector('[data-shortcut-cmd="views.switch_slot_1"]');
+        const toasts = [...document.querySelectorAll('[data-imp-toast-region] [data-part="toast"], [data-imp-toast-region] imp-toast, imp-toast')];
+        return {
+          mod: r?.dataset.modified,
+          pending: r?.dataset.pending,
+          kbd: r?.querySelector('imp-kbd')?.getAttribute('chord') || '',
+          toastText: document.querySelector('[data-imp-toast-region]')?.textContent || '',
+          toastCount: toasts.length,
+        };
+      `);
+      assert.equal(optimistic.mod, 'true', '0 ms optimistic modified');
+      assert.equal(optimistic.pending, 'true', '0 ms optimistic pending');
+      assert.equal(optimistic.kbd, 'Alt+1', '0 ms optimistic chord');
+      assert.match(optimistic.toastText, /Saving setting/);
+      await cdp.send('Fetch.continueRequest', { requestId: await waitPaused() });
+      await waitSettledRow('views.switch_slot_1', true);
+      const settled = await ev<{ toast: string; hasDiag: boolean; conflict: boolean }>(`
+        const cb = document.querySelector('[data-part="conflict-banner"]');
+        return {
+          toast: document.querySelector('[data-imp-toast-region]')?.textContent || '',
+          hasDiag: Boolean(document.querySelector('[data-shortcut-cmd="views.switch_slot_1"] [data-part="shortcut-diagnostic"]')),
+          conflict: Boolean(cb && !cb.hidden),
+        };
+      `);
+      assert.match(settled.toast, /Updated Switch to view 1/);
+      assert.match(settled.toast, /Undo/);
+      assert.equal(settled.hasDiag, false, 'successful save clears inline leaf error');
+      assert.equal(settled.conflict, false, 'successful save clears conflict banner');
+    } finally {
+      allowSettings4xx = false;
+      allowSettings500 = false;
+      offPause();
+      await cdp.send('Fetch.disable');
+    }
+
+    // 3b. Bind slot 10 (`views.switch_slot_10`) -> Alt+0, pin 2 extra pages to reach 10, and switch live without reload.
+    await tapSel('[data-shortcut-record="views.switch_slot_10"]');
+    await sendKey('0', 'Digit0', 48, 1);
+    await dispatchKey(cdp, 'Enter');
+    await waitSettledRow('views.switch_slot_10', true);
+
+    const slot10Check = await ev<{ slot10Id: string; aria: string | null; afterAlt0: string; afterAlt1: string; mod0Prevented: boolean; mod1Prevented: boolean }>(`
+      const wb = window.__impWorkbench;
+      const unregs = [];
+      let idx = 1;
+      while (wb.nav.pinned.peek().length < 10 && idx <= 10) {
+        const id = 'v_k2_' + idx++;
+        unregs.push(wb.registerPage({ id, plugin: 'ext_custom', title: 'Slot ' + id, icon: 'file', nav: 'none', navOrder: 90, mode: 'module', layout: 'pane', widget: 'ext_custom.' + id }));
+        wb.nav.setPinned(id, true, { silent: true });
+      }
+      if (wb.nav.pinned.peek().length < 10) throw new Error('failed to pin 10 slots: ' + wb.nav.pinned.peek().length);
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const pinned = [...wb.nav.pinned.peek()];
+      const slot10Id = pinned[9];
+      const aria = document.querySelector('#imp-wb-nav button[data-slot-id="' + slot10Id + '"]')?.getAttribute('aria-keyshortcuts') ?? null;
+      const fire = (key, mods) => {
+        const e = new KeyboardEvent('keydown', { key, ...mods, bubbles: true, cancelable: true });
+        document.dispatchEvent(e);
+        return e;
+      };
+      const mod0Prevented = fire('0', { ctrlKey: true }).defaultPrevented;
+      fire('0', { altKey: true });
+      const afterAlt0 = wb.view.peek();
+      const mod1Prevented = fire('1', { ctrlKey: true }).defaultPrevented;
+      fire('1', { altKey: true });
+      const afterAlt1 = wb.view.peek();
+      for (const u of unregs) u();
+      wb.nav.reset({ silent: true });
+      return { slot10Id, aria, afterAlt0, afterAlt1, mod0Prevented, mod1Prevented };
+    `);
+    assert.equal(slot10Check.aria, 'Alt+0');
+    assert.equal(slot10Check.afterAlt0, slot10Check.slot10Id);
+    assert.equal(slot10Check.afterAlt1, 'chat');
+    assert.equal(slot10Check.mod0Prevented, false);
+    assert.equal(slot10Check.mod1Prevented, false);
+
+    // 3c. Unbind views.switch_slot_2 -> clears nav tooltip/aria, hides Omnibox / <imp-kbd>, keeps command runnable;
+    //     also verify Omnibox lastFocusedTarget responder context & unbound static-chords suppression.
+    await openShortcutsPanel();
+    await tapSel('[data-shortcut-unbind="views.switch_slot_2"]');
+    await waitSettledRow('views.switch_slot_2', true);
+    const unbindCheck = await ev<{
+      rowUnbound: boolean;
+      slot2Id: string;
+      slot2Aria: string | null;
+      slot2Chord: string | null;
+      mod2Prevented: boolean;
+      omniFound: boolean;
+      omniKbdCount: number;
+      staticKbdCount: number;
+      scopedFound: boolean;
+      scopedTargetMatch: boolean;
+      viewAfterOmniRun: string;
+    }>(`
+      const wb = window.__impWorkbench;
+      const slot2Id = wb.nav.pinned.peek()[1];
+      const btn = document.querySelector('#imp-wb-nav button[data-slot-id="' + slot2Id + '"]');
+      const tip = btn ? document.querySelector('#imp-wb-nav imp-tooltip[anchor="' + btn.id + '"]') : null;
+      const rowUnbound = document.querySelector('[data-shortcut-cmd="views.switch_slot_2"]')?.dataset.unbound === 'true';
+      const e2 = new KeyboardEvent('keydown', { key: '2', ctrlKey: true, bubbles: true, cancelable: true });
+      document.dispatchEvent(e2);
+
+      // Register a scoped command on a focused element + a provider item with stale static chords on unbound commandId.
+      const ac = new AbortController();
+      const scopeEl = document.createElement('button');
+      scopeEl.type = 'button';
+      scopeEl.textContent = 'scope';
+      document.getElementById('views').append(scopeEl);
+      let seenTarget = null;
+      wb.dispatcher.registerCommand(scopeEl, {
+        id: 'k2.scoped.ping',
+        title: 'K2 Scoped Ping',
+        description: 'Scoped responder test.',
+        door: 'read',
+        capabilities: [],
+        run: (_a, ctx) => { seenTarget = ctx.target; return true; },
+      }, ac.signal);
+      const om = document.querySelector('[data-widget="workbench.omnibox"] imp-omnibox');
+      scopeEl.focus();
+      om.openBrowse('/', 'K2 Scoped Ping');
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const scopedOpt = om.querySelector('[data-item-id="cmd:k2.scoped.ping"]');
+      const scopedFound = Boolean(scopedOpt);
+      scopedOpt?.click();
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+
+      const prevProvs = om.providers;
+      om.providers = [{
+        id: 'k2-static',
+        triggers: ['/'],
+        query: () => [{ id: 'k2-stale', label: 'K2 Stale Slot2', commandId: 'views.switch_slot_2', chords: ['Mod+2'] }],
+      }, ...prevProvs];
+      om.openBrowse('/', 'K2 Stale Slot2');
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const staleOpt = om.querySelector('[data-item-id="k2-stale"]');
+      const staticKbdCount = staleOpt ? staleOpt.querySelectorAll('imp-kbd').length : -1;
+      om.providers = prevProvs;
+
+      om.openBrowse('/', 'Switch to view 2');
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const slotOpt = om.querySelector('[data-item-id="cmd:views.switch_slot_2"]');
+      const omniFound = Boolean(slotOpt);
+      const omniKbdCount = slotOpt ? slotOpt.querySelectorAll('imp-kbd').length : -1;
+      slotOpt?.click();
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const viewAfterOmniRun = wb.view.peek();
+      ac.abort();
+      scopeEl.remove();
+      return {
+        rowUnbound,
+        slot2Id,
+        slot2Aria: btn?.getAttribute('aria-keyshortcuts') ?? null,
+        slot2Chord: tip?.getAttribute('chord') ?? null,
+        mod2Prevented: e2.defaultPrevented,
+        omniFound,
+        omniKbdCount,
+        staticKbdCount,
+        scopedFound,
+        scopedTargetMatch: seenTarget === scopeEl,
+        viewAfterOmniRun,
+      };
+    `);
+    assert.equal(unbindCheck.rowUnbound, true);
+    assert.equal(unbindCheck.slot2Aria, null);
+    assert.equal(unbindCheck.slot2Chord, null);
+    assert.equal(unbindCheck.mod2Prevented, false);
+    assert.equal(unbindCheck.omniFound, true, 'unbound command must stay in Omnibox /');
+    assert.equal(unbindCheck.omniKbdCount, 0, 'unbound command must hide <imp-kbd>');
+    assert.equal(unbindCheck.staticKbdCount, 0, 'unbound command must not fall back to static it.chords');
+    assert.equal(unbindCheck.scopedFound, true, 'Omnibox must list commands from lastFocusedTarget');
+    assert.equal(unbindCheck.scopedTargetMatch, true, 'Omnibox must dispatch with lastFocusedTarget');
+    assert.equal(unbindCheck.viewAfterOmniRun, unbindCheck.slot2Id);
+
+    // 3d. 1-click atomic Swap: (i) vs plugin default (W_USER_SHADOWED_DEFAULT), (ii) vs user binding (E_DUPLICATE_CHORD).
+    await openShortcutsPanel();
+    await tapSel('[data-shortcut-record="views.switch_slot_3"]');
+    await sendKey('4', 'Digit4', 52, 2);
+    await waitFor(`document.querySelector('[data-part="shortcut-diagnostic"]')?.dataset.diagCode === 'W_USER_SHADOWED_DEFAULT' && document.querySelector('[data-shortcut-swap="views.switch_slot_4"]')`, 'default-shadow Swap');
+    await tapSel('[data-shortcut-swap="views.switch_slot_4"]');
+    await waitSettledRow('views.switch_slot_3', true);
+    await waitSettledRow('views.switch_slot_4', true);
+    assert.deepEqual(
+      await ev<[string[], string[]]>(`return [window.__impWorkbench.keyEngine.chordsFor('views.switch_slot_3'), window.__impWorkbench.keyEngine.chordsFor('views.switch_slot_4')];`),
+      [['Mod+4'], ['Mod+3']],
+    );
+
+    allowSettings4xx = true;
+    try {
+      await tapSel('[data-shortcut-record="workbench.view.settings"]');
+      await sendKey('1', 'Digit1', 49, 1); // collides with user override views.switch_slot_1 = Alt+1
+      await waitFor(`document.querySelector('[data-part="shortcut-diagnostic"]')?.dataset.diagCode === 'E_DUPLICATE_CHORD' && document.querySelector('[data-shortcut-swap="views.switch_slot_1"]')`, 'E_DUPLICATE_CHORD Swap');
+      assert.equal(await ev<boolean>(`return Boolean(document.querySelector('[data-shortcut-save="workbench.view.settings"]')?.disabled);`), true);
+      await tapSel('[data-shortcut-swap="views.switch_slot_1"]');
+      await waitSettledRow('workbench.view.settings', true);
+      await waitSettledRow('views.switch_slot_1', true);
+    } finally {
+      allowSettings4xx = false;
+    }
+    assert.deepEqual(
+      await ev<[string[], string[]]>(`return [window.__impWorkbench.keyEngine.chordsFor('workbench.view.settings'), window.__impWorkbench.keyEngine.chordsFor('views.switch_slot_1')];`),
+      [['Alt+1'], []],
+    );
+
+    // 3e. Unbound Mod+p / Mod+Shift+p stay unprevented & unfocused immediately after Page.reload
+    //     (before lazy omnibox.js upgrades); reload preserves committed state; cross-tab SSE updates live.
+    await tapSel('[data-shortcut-unbind="workbench.omnibox.input"]');
+    await waitSettledRow('workbench.omnibox.input', true);
+    await tapSel('[data-shortcut-unbind="workbench.omnibox.focus"]');
+    await waitSettledRow('workbench.omnibox.focus', true);
+    netUrls.length = 0;
+    const reloaded = new Promise<void>((res) => {
+      const off = cdp.on('Page.loadEventFired', () => { off(); res(); });
+    });
+    await cdp.send('Page.reload');
+    await reloaded;
+    await waitFor(
+      `Boolean(window.__impWorkbench?.pluginsSettled.peek()) && window.__impWorkbench.keyEngine.chordsFor('workbench.omnibox.input').length === 0 && window.__impWorkbench.keyEngine.chordsFor('workbench.omnibox.focus').length === 0`,
+      'reloaded with unbound omnibox chords',
+    );
+    const coldOmni = await ev<{
+      lazyLoaded: boolean;
+      modP: boolean;
+      modShiftP: boolean;
+      modK: boolean;
+      focused: boolean;
+      popupOpen: boolean;
+    }>(`
+      const lazyLoaded = performance.getEntriesByType('resource')
+        .some((e) => /\\/plugin-assets\\/workbench\\/[^/]+\\/ui\\/dist\\/omnibox\\.js/.test(e.name));
+      const om = document.querySelector('[data-widget="workbench.omnibox"] imp-omnibox');
+      const fire = (key, mods) => {
+        const e = new KeyboardEvent('keydown', { key, ...mods, bubbles: true, cancelable: true });
+        document.body.dispatchEvent(e);
+        return e.defaultPrevented;
+      };
+      const modP = fire('p', { ctrlKey: true });
+      const modShiftP = fire('P', { ctrlKey: true, shiftKey: true });
+      const modK = fire('k', { ctrlKey: true });
+      return {
+        lazyLoaded,
+        modP,
+        modShiftP,
+        modK,
+        focused: Boolean(om && om.contains(document.activeElement)),
+        popupOpen: Boolean(om?.popupOpen),
+      };
+    `);
+    assert.deepEqual(
+      coldOmni,
+      { lazyLoaded: false, modP: false, modShiftP: false, modK: false, focused: false, popupOpen: false },
+      'unbound Mod+p / Mod+Shift+p / Mod+k must not fire before lazy omnibox.js upgrades',
+    );
+    await openShortcutsPanel();
+    await waitFor(
+      `window.__impWorkbench.keyEngine.chordsFor('workbench.view.settings')[0] === 'Alt+1' && document.querySelector('[data-shortcut-cmd="workbench.view.settings"]')?.dataset.modified === 'true'`,
+      'reloaded committed shortcut',
+    );
+    await apiPatch([{ op: 'set', path: 'ui.shortcuts.plugins.workbench."workbench.shortcuts.help"', value: 'Alt+h' }]);
+    await waitFor(
+      `document.querySelector('[data-shortcut-cmd="workbench.shortcuts.help"] imp-kbd')?.getAttribute('chord') === 'Alt+h' && window.__impWorkbench.keyEngine.chordsFor('workbench.shortcuts.help')[0] === 'Alt+h'`,
+      'cross-tab SSE shortcut reload',
+    );
+
+    // 3f. Multi-viewport (1440x900, 443x862, 375x812) x (LTR, RTL) density, coarse touch & 0px overflow audit (with modified rows present!).
+    for (const [w, h, mobile] of [
+      [1440, 900, false],
+      [443, 862, true],
+      [375, 812, true],
+    ] as const) {
+      await setVp(w, h, mobile);
+      for (const dir of ['ltr', 'rtl'] as const) {
+        await ev(`
+          document.documentElement.dir = '${dir}';
+          document.querySelector('[data-part="keyboard-shortcuts"]')?.scrollIntoView({ block: 'start', behavior: 'instant' });
+          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        `);
+        const audit = await ev<{
+          docOv: number;
+          panelOv: number;
+          maxLineOv: number;
+          maxRowH: number;
+          visibleKbd: number;
+          visibleTxt: number;
+          smallBtns: Array<{ label: string; w: number; h: number }>;
+          coarse: boolean;
+        }>(`
+          const panel = document.querySelector('[data-part="keyboard-shortcuts"]');
+          const lines = [...panel.querySelectorAll('.imp-wb-sc-line')];
+          const maxRowH = Math.max(...lines.map((l) => l.getBoundingClientRect().height));
+          const maxLineOv = Math.max(...lines.map((l) => l.scrollWidth - l.clientWidth));
+          const kbds = [...panel.querySelectorAll('imp-kbd')];
+          const txts = [...panel.querySelectorAll('.imp-wb-sc-txt')];
+          const isVis = (el) => getComputedStyle(el).display !== 'none';
+          const smallBtns = [...panel.querySelectorAll('.imp-wb-sc-b')].flatMap((b) => {
+            const r = b.getBoundingClientRect();
+            return r.width < 43.5 || r.height < 43.5 ? [{ label: b.getAttribute('aria-label') || b.textContent || '', w: Math.round(r.width * 10) / 10, h: Math.round(r.height * 10) / 10 }] : [];
+          });
+          return {
+            docOv: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+            panelOv: panel.scrollWidth - panel.clientWidth,
+            maxLineOv,
+            maxRowH,
+            visibleKbd: kbds.filter(isVis).length,
+            visibleTxt: txts.filter(isVis).length,
+            smallBtns,
+            coarse: matchMedia('(any-pointer: coarse)').matches,
+          };
+        `);
+        const tag = `${w}x${h} ${dir}`;
+        assert.ok(audit.docOv <= 0, `${tag}: doc overflow ${audit.docOv}px`);
+        assert.ok(audit.panelOv <= 0, `${tag}: panel overflow ${audit.panelOv}px`);
+        assert.ok(audit.maxLineOv <= 0, `${tag}: row overflow ${audit.maxLineOv}px`);
+        assert.ok(audit.maxRowH <= (mobile ? 56 : 40), `${tag}: maxRowH=${audit.maxRowH}px`);
+        if (mobile) {
+          assert.equal(audit.coarse, true, `${tag}: expected coarse pointer`);
+          assert.equal(audit.visibleKbd, 0, `${tag}: <imp-kbd> must be hidden on coarse touch`);
+          assert.ok(audit.visibleTxt > 0, `${tag}: plain chord text must be visible on coarse touch`);
+          assert.deepEqual(audit.smallBtns, [], `${tag}: all buttons must be >= 44x44px`);
+        } else {
+          assert.ok(audit.visibleKbd > 0, `${tag}: <imp-kbd> must be visible on desktop`);
+          assert.equal(audit.visibleTxt, 0, `${tag}: coarse fallback text hidden on desktop`);
+        }
+        if (dir === 'ltr' || w === 375) await shot(`shortcuts_${w}x${h}_${dir}`);
+      }
+    }
+    // Coarse-touch symmetric tap open/close on 375x812 LTR.
+    await ev(`document.documentElement.dir = 'ltr';`);
+    await tapSel('[data-shortcut-record="workbench.omnibox.focus"]', 'touch');
+    assert.equal(await ev<boolean>(`return Boolean(document.querySelector('[data-part="shortcut-recorder"]'));`), true, 'touch tap opens recorder');
+    await tapSel('[data-shortcut-record="workbench.omnibox.focus"]', 'touch');
+    assert.equal(await ev<boolean>(`return Boolean(document.querySelector('[data-part="shortcut-recorder"]'));`), false, '2nd touch tap closes recorder');
+    await setVp(1440, 900, false);
+
+    // 3g. Disable `views` -> unloads Mod+1..9 + custom overrides, shows collapsed Inactive plugin overrides; re-enable restores.
+    await apiPatch([{ op: 'set', path: 'plugins.views.enabled', value: false }]);
+    await waitFor(
+      `!document.querySelector('[data-shortcut-group="views"]') && Boolean(document.querySelector('[data-part="inactive-shortcuts"] [data-disc-key="sc:inactive"]')) && window.__impWorkbench.keyEngine.chordsFor('views.switch_slot_3').length === 0 && window.__impWorkbench.keyEngine.chordsFor('views.switch_slot_5').length === 0`,
+      'views disabled & moved to inactive overrides',
+    );
+    const disState = await ev<{ expanded: string | null; hints: number; mod5Prevented: boolean; alt0Prevented: boolean }>(`
+      const fire = (k, m) => { const e = new KeyboardEvent('keydown', { key: k, ...m, bubbles: true, cancelable: true }); document.dispatchEvent(e); return e.defaultPrevented; };
+      return {
+        expanded: document.querySelector('[data-disc-key="sc:inactive"]')?.getAttribute('aria-expanded') ?? null,
+        hints: document.querySelectorAll('#imp-wb-nav button[data-slot-id][aria-keyshortcuts]').length,
+        mod5Prevented: fire('5', { ctrlKey: true }),
+        alt0Prevented: fire('0', { altKey: true }),
+      };
+    `);
+    assert.deepEqual(disState, { expanded: 'false', hints: 0, mod5Prevented: false, alt0Prevented: false });
+    assert.match(readFileSync(cfgPath, 'utf8'), /\[ui\.shortcuts\.plugins\.views\]/);
+    const discRep = await auditDisclosureRoundtrip(cdp, {
+      label: 'inactive-shortcuts',
+      triggerSelector: '[data-disc-key="sc:inactive"]',
+      modality: 'mouse',
+    });
+    assert.equal(discRep.ok, true, formatRoundtripReport(discRep));
+
+    // Re-enable `views` -> overrides restore immediately.
+    await apiPatch([{ op: 'set', path: 'plugins.views.enabled', value: true }]);
+    await waitFor(
+      `Boolean(document.querySelector('[data-shortcut-group="views"]')) && !document.querySelector('[data-part="inactive-shortcuts"]') && window.__impWorkbench.keyEngine.chordsFor('views.switch_slot_3')[0] === 'Mod+4' && window.__impWorkbench.keyEngine.chordsFor('views.switch_slot_10')[0] === 'Alt+0'`,
+      'views re-enabled & overrides restored',
+    );
+
+    // 3h. Offline disablement closes active recorder and disables all edit/unbind/reset buttons; online restores.
+    await tapSel('[data-shortcut-record="workbench.view.settings"]');
+    assert.equal(await ev<boolean>(`return Boolean(document.querySelector('[data-part="shortcut-recorder"]'));`), true);
+    await cdp.send('Network.emulateNetworkConditions', { offline: true, latency: 0, downloadThroughput: 0, uploadThroughput: 0 });
+    await ev(`window.dispatchEvent(new Event('offline'));`);
+    await waitFor(`!document.querySelector('[data-part="shortcut-recorder"]') && [...document.querySelectorAll('[data-part="keyboard-shortcuts"] .imp-wb-sc-b')].every((b) => b.disabled)`, 'offline disables shortcut controls');
+    await cdp.send('Network.emulateNetworkConditions', { offline: false, latency: 0, downloadThroughput: -1, uploadThroughput: -1 });
+    await ev(`window.dispatchEvent(new Event('online'));`);
+    await waitFor(`[...document.querySelectorAll('[data-part="keyboard-shortcuts"] [data-shortcut-record]')].every((b) => !b.disabled)`, 'online re-enables shortcut controls');
+
+    // 3i. Wholesale `views.switch_slot = ""`, per-row Reset (incl. wholesale-unbound slot & legacy-bound
+    //     default-unbound slot) + Undo, and per-plugin Reset -> byte-identical config.toml.
+    await apiPatch([{ op: 'set', path: 'ui.shortcuts.plugins.views."views.switch_slot"', value: '' }]);
+    await waitFor(
+      `window.__impWorkbench.keyEngine.chordsFor('views.switch_slot_5').length === 0 && document.querySelector('[data-shortcut-cmd="views.switch_slot_5"]')?.dataset.unbound === 'true' && window.__impWorkbench.keyEngine.chordsFor('views.switch_slot_10')[0] === 'Alt+0'`,
+      'wholesale views.switch_slot unbind',
+    );
+    await tapSel('[data-shortcut-reset="views.switch_slot_5"]');
+    await waitFor(
+      `(() => { const r = document.querySelector('[data-shortcut-cmd="views.switch_slot_5"]'); return Boolean(r && !r.dataset.pending && r.dataset.unbound === 'false' && r.querySelector('imp-kbd')?.getAttribute('chord') === 'Mod+5' && window.__impWorkbench.keyEngine.chordsFor('views.switch_slot_5')[0] === 'Mod+5'); })()`,
+      'per-row Reset restores views.switch_slot_5 under wholesale unbind',
+      4_000,
+    );
+    assert.match(readFileSync(cfgPath, 'utf8'), /"views\.switch_slot_5"\s*=\s*"Mod\+5"/);
+    assert.deepEqual(
+      await ev<string[]>(`return window.__impWorkbench.keyEngine.chordsFor('views.switch_slot_6');`),
+      [],
+      'sibling slot 6 stays unbound under wholesale unbind',
+    );
+
+    await tapSel('[data-shortcut-reset="workbench.shortcuts.help"]');
+    await waitSettledRow('workbench.shortcuts.help', false);
+    const clickedUndo = await ev<boolean>(`
+      const t = [...document.querySelectorAll('[data-imp-toast-region] imp-toast')].find((el) => el.textContent?.includes('Reset Keyboard shortcuts'));
+      const btn = t ? [...t.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'Undo' && !b.hidden) : null;
+      if (!btn) return false;
+      btn.click();
+      return true;
+    `);
+    assert.equal(clickedUndo, true, 'Reset toast must expose Undo button');
+    await waitSettledRow('workbench.shortcuts.help', true);
+    await tapSel('[data-shortcut-reset-plugin="workbench"]');
+    await waitSettledRow('workbench.view.settings', false);
+    await waitSettledRow('workbench.shortcuts.help', false);
+    await tapSel('[data-shortcut-reset-plugin="views"]');
+    await waitSettledRow('views.switch_slot_1', false);
+    await waitSettledRow('views.switch_slot_10', false);
+    assert.deepEqual(
+      await ev<string[]>(`return [1,2,3,4,5,6,7,8,9].map((i) => window.__impWorkbench.keyEngine.chordsFor('views.switch_slot_' + i)[0] || '');`),
+      ['Mod+1', 'Mod+2', 'Mod+3', 'Mod+4', 'Mod+5', 'Mod+6', 'Mod+7', 'Mod+8', 'Mod+9'],
+    );
+    // Legacy-bound default-unbound row: per-row Reset writes explicit `""` to shadow the legacy entry.
+    await apiPatch([{ op: 'set', path: 'ui.shortcuts.bindings."layout.switch_view_10"', value: 'Alt+0' }]);
+    await waitFor(
+      `document.querySelector('[data-shortcut-cmd="views.switch_slot_10"] imp-kbd')?.getAttribute('chord') === 'Alt+0' && document.querySelector('[data-shortcut-cmd="views.switch_slot_10"]')?.dataset.modified === 'true'`,
+      'legacy-projected slot 10 binding visible',
+    );
+    await tapSel('[data-shortcut-reset="views.switch_slot_10"]');
+    await waitFor(
+      `(() => { const r = document.querySelector('[data-shortcut-cmd="views.switch_slot_10"]'); return Boolean(r && !r.dataset.pending && r.dataset.unbound === 'true' && window.__impWorkbench.keyEngine.chordsFor('views.switch_slot_10').length === 0); })()`,
+      'per-row Reset unbinds legacy-projected default-unbound slot 10',
+      4_000,
+    );
+    assert.match(readFileSync(cfgPath, 'utf8'), /"views\.switch_slot_10"\s*=\s*""/);
+    await apiPatch([
+      { op: 'unset', path: 'ui.shortcuts.bindings."layout.switch_view_10"' },
+      { op: 'unset', path: 'ui.shortcuts.plugins.views' },
+    ]);
+    await waitSettledRow('views.switch_slot_10', false);
+    // Verify immediate Mod+, rebind via Enter, live navigation from chat -> settings, and per-row Reset.
+    await tapSel('[data-shortcut-record="workbench.view.settings"]');
+    await sendKey(',', 'Comma', 188, 2);
+    await dispatchKey(cdp, 'Enter');
+    await waitSettledRow('workbench.view.settings', true);
+    assert.equal(
+      await ev<string>(`
+        window.__impWorkbench.navigateView('chat');
+        document.activeElement?.blur?.();
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: ',', ctrlKey: true, bubbles: true, cancelable: true }));
+        return window.__impWorkbench.view.peek();
+      `),
+      'settings',
+    );
+    await openShortcutsPanel();
+    await tapSel('[data-shortcut-reset="workbench.view.settings"]');
+    await waitSettledRow('workbench.view.settings', false);
+    assert.equal(readFileSync(cfgPath, 'utf8'), initialToml, 'config.toml must return byte-for-byte identical after Reset');
+
+    assert.deepEqual(pageErrors, [], `pageErrors: ${pageErrors.join(' | ')}`);
+    assert.deepEqual(consoleErrors, [], `consoleErrors: ${consoleErrors.join(' | ')}`);
+    assert.deepEqual(badHttp, [], `badHttp: ${JSON.stringify(badHttp)}`);
+  });
+});

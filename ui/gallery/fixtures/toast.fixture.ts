@@ -1,4 +1,4 @@
-// Gallery Lookbook + Motion Lab fixture for <imp-toast> + toast() (ui/SPEC.md §§2.5, 7.3 #38).
+// Gallery Lookbook + Motion Lab fixture for <imp-toast> + toast() (ui/SPEC.md).
 import { type ImpToast, clearToasts, toast } from '../../components/toast';
 
 export const toastFixture = {

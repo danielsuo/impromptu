@@ -1,5 +1,5 @@
 // Deterministic unit tests for ui/core/host/platform.ts (web defaults & imp-host-v1 bridge)
-// and ui/shell/shell_boot.ts native failure reporting (specs/mobile-native.md §4.4).
+// and ui/shell/shell_boot.ts native failure reporting (specs/mobile-native.md).
 
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';

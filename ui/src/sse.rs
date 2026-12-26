@@ -110,10 +110,14 @@ pub(crate) async fn compute_chrome_summary_cached(
                             false
                         };
                         let appr_ok = if let Ok(nodes) = load_pending_tool_access_nodes(&st) {
+                            let mut open = 0usize;
                             for n in &nodes {
                                 record_watched_if_prefixed(&mut c.watched_node_ids, &n.id);
+                                if viewer.matches_approval_node(n) {
+                                    open += 1;
+                                }
                             }
-                            c.envelope.pending_tool_access_count = nodes.len();
+                            c.envelope.pending_tool_access_count = open;
                             true
                         } else {
                             false
@@ -834,6 +838,7 @@ fn serialize_sse_store_event(ev: &impromptu_store::StoreEvent, store_id: &str) -
             payload.entry("updated_at").or_insert_with(|| json!(ev.created_at));
         }
     }
+    impromptu_store::redact_json_uri_passwords_in_place(&mut val);
     Some(tag_value_store_id(val, store_id))
 }
 
@@ -874,8 +879,9 @@ async fn flush_chrome_summary(
         let cfg = c.cfg.clone();
         let st = cur.store.clone();
         let sp = cur.store_path.clone();
+        let viewer_c = c.chrome_viewer.clone();
         if let Ok(updated) = blocking(move || {
-            extras.refresh_dirty_sync(&cfg, &st, &sp, now_ms);
+            extras.refresh_dirty_sync_for_viewer(&cfg, &st, &sp, Some(&viewer_c), now_ms);
             Ok(extras)
         })
         .await

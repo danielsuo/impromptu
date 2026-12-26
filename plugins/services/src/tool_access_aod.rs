@@ -8,8 +8,11 @@ use super::{
     TIER3_OWNER_ONLY_TAG, TOOL_GRANTS_TABLE,
 };
 use crate::elevations::{
-    eval_rbac_runtime_allow_at, RuntimeAllowEval, DEFAULT_ELEVATION_TTL_MS, MAX_ELEVATION_TTL_MS,
+    eval_rbac_runtime_allow_at, sql_text, tenancy_has_human_admin,
+    tenancy_has_human_owner_or_admin, RuntimeAllowEval, DEFAULT_ELEVATION_TTL_MS,
+    MAX_ELEVATION_TTL_MS,
 };
+use crate::rbac::TenancyMode;
 use crate::inbox::{
     create_inbox_node_and_emit, event_targets_inbox, wait_for_inbox_resolution_with_policy,
     InboxCreateSpec, InboxItemKind, InboxItemStatus, InboxNode, InboxTimeoutPolicy, InboxWaitOpts,
@@ -27,10 +30,13 @@ use crate::policy::{
 };
 use impromptu_core::{annotate_contract, lock_or_recover, Context, Func, Output};
 use impromptu_shell::path_guard::{extract_shell_clauses, tokenize_clause, unquote_word};
+use impromptu_store::policy::{
+    effective_controller_in_store, effective_controller_state, is_multi_user_store,
+};
 use impromptu_store::{
-    canonical_caller_principal, human_caller, is_human_principal, validate_id, validate_non_empty,
-    Caller, CommitError, CommitOp, Node, NodeQuery, Precondition, SqlVal, Store, StoreEvent,
-    VersionedRow,
+    canonical_caller_principal, human_caller, is_agent_principal, is_human_principal, validate_id,
+    validate_non_empty, Caller, CommitError, CommitOp, Node, NodeQuery, Precondition, SqlVal,
+    Store, StoreEvent, VersionedRow,
 };
 use impromptu_turn::{ContextToolExt, ContextTurnExt, DoorClass, FuncToolExt};
 use serde::{Deserialize, Serialize};
@@ -839,12 +845,19 @@ fn record_aod_grant(
         ttl_secs,
         reason,
     } = p;
+    let grant_caller = match canonical_caller_principal(principal) {
+        Ok(c) => match effective_controller_in_store(store, &c)? {
+            Some(ctrl) => Caller::raw(ctrl),
+            None => human_caller(),
+        },
+        Err(_) => human_caller(),
+    };
     match decision {
         AoDDecision::Deny => Err(anti_circumvention_hard_denial(HUMAN_DENIED_REASON)),
         AoDDecision::AllowOnce if is_net => {
             let row = grant_tool_access(
                 store,
-                &human_caller(),
+                &grant_caller,
                 GrantToolAccessReq {
                     id: None,
                     principal: principal.to_string(),
@@ -892,7 +905,7 @@ fn record_aod_grant(
             };
             let row = grant_tool_access(
                 store,
-                &human_caller(),
+                &grant_caller,
                 GrantToolAccessReq {
                     id: None,
                     principal: principal.to_string(),
@@ -941,6 +954,15 @@ fn persist_aod_inbox_node(
     req: &NormalizedAodRequest,
 ) -> Result<(String, u64), String> {
     let actor_handle = canonical_caller_principal(principal)?;
+    let controller = effective_controller_in_store(store, &actor_handle)?;
+    let handles = if let Some(ref ctrl) = controller {
+        vec![ctrl.clone(), actor_handle]
+    } else if is_multi_user_store(store)? {
+        vec!["role:owner".into(), actor_handle]
+    } else {
+        vec!["role:human".into(), actor_handle]
+    };
+    let body_handles = handles.clone();
     create_inbox_node_and_emit(
         store,
         InboxCreateSpec {
@@ -948,7 +970,7 @@ fn persist_aod_inbox_node(
             node_owner: principal.to_string(),
             event_kind: TOOL_ACCESS_REQUESTED_EVENT.to_string(),
             event_actor: principal.to_string(),
-            handles: vec!["role:human".into(), actor_handle],
+            handles,
         },
         |_id| {
             let mut body = json!({
@@ -965,6 +987,9 @@ fn persist_aod_inbox_node(
                 "ttl_secs": req.ttl_secs,
                 "choices": AOD_CHOICES,
             });
+            if controller.is_some() {
+                body["handles"] = json!(body_handles);
+            }
             if req.is_net() {
                 if let Some(domain) = req.target.as_deref() {
                     body["domain"] = json!(domain);
@@ -1080,6 +1105,277 @@ fn stamp_aod_resolution_payload(inbox: &mut InboxNode, meta: AodResolutionMeta<'
     inbox.payload.insert("inbox_node_id".into(), json!(meta.inbox_node_id));
 }
 
+/// Resolves the `O(1)` human controller of a `tool_access_request` runner (`None` for team runners).
+pub fn tool_access_runner_controller(store: &Store, node: &Node) -> Result<Option<String>, String> {
+    let raw_p = node
+        .body
+        .get("principal")
+        .or_else(|| node.body.get("agent"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let owner = node.owner.trim();
+    let owner_ctrl = if is_agent_principal(owner) {
+        effective_controller_in_store(store, owner)?
+    } else {
+        None
+    };
+    let body_ctrl = match raw_p.and_then(|p| canonical_caller_principal(p).ok()) {
+        Some(canon) => effective_controller_in_store(store, &canon)?,
+        None => None,
+    };
+    if is_agent_principal(owner) && raw_p.is_some() {
+        let same = match (&owner_ctrl, &body_ctrl) {
+            (Some(oc), Some(bc)) => oc.eq_ignore_ascii_case(bc),
+            (None, None) => true,
+            _ => false,
+        };
+        if !same {
+            return Err(format!(
+                "permission denied: tool_access_request '{}' owner controller {:?} mismatches principal controller {:?}",
+                node.id, owner_ctrl, body_ctrl
+            ));
+        }
+        return Ok(owner_ctrl);
+    }
+    if let (Some(oc), Some(bc)) = (&owner_ctrl, &body_ctrl) {
+        if !oc.eq_ignore_ascii_case(bc) {
+            return Err(format!(
+                "permission denied: tool_access_request '{}' owner controller '{oc}' mismatches principal controller '{bc}'",
+                node.id
+            ));
+        }
+    }
+    if let Some(ctrl) = owner_ctrl.or(body_ctrl) {
+        return Ok(Some(ctrl));
+    }
+    if raw_p.is_none() {
+        return effective_controller_in_store(store, owner);
+    }
+    Ok(None)
+}
+
+/// Enforces host-local `tool_access_request` visibility and approval scoping: strictly the runner's
+/// controller for user-owned agents, or Store `Owner`/`Admin` for team runners in `MultiUser`.
+pub fn check_tool_access_approver(
+    store: &Store,
+    node: &Node,
+    viewer: &str,
+    tenancy: Option<&TenancyMode>,
+) -> Result<(), String> {
+    let v = viewer.trim();
+    if !is_human_principal(v) {
+        return Err(format!(
+            "permission denied: caller '{v}' cannot access tool_access_request '{}'",
+            node.id
+        ));
+    }
+    if let Some(ctrl) = tool_access_runner_controller(store, node)? {
+        if !v.eq_ignore_ascii_case(&ctrl) {
+            return Err(format!(
+                "permission denied: caller '{v}' cannot access host-local tool_access_request '{}' controlled by '{ctrl}'",
+                node.id
+            ));
+        }
+        return Ok(());
+    }
+    if let Some(t @ TenancyMode::MultiUser { .. }) = tenancy {
+        if !tenancy_has_human_owner_or_admin(t, v) {
+            return Err(format!(
+                "permission denied: caller '{v}' cannot access team tool_access_request '{}' (requires Store Owner or Admin)",
+                node.id
+            ));
+        }
+        return Ok(());
+    }
+    if is_multi_user_store(store)? {
+        let is_priv = store
+            .node_get(v)?
+            .filter(|n| !n.deleted)
+            .is_some_and(|n| {
+                (n.has_tag("role:owner") || n.has_tag("role:admin"))
+                    && !crate::elevations::REVOKED_PRINCIPAL_TAGS
+                        .iter()
+                        .any(|rev| n.has_tag(rev))
+            });
+        if !is_priv {
+            return Err(format!(
+                "permission denied: caller '{v}' cannot access team tool_access_request '{}' (requires Store Owner or Admin)",
+                node.id
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Returns `true` iff `viewer` may inspect (and approve) `tool_access_request` `node`.
+pub fn is_tool_access_visible(
+    store: &Store,
+    node: &Node,
+    viewer: &str,
+    tenancy: Option<&TenancyMode>,
+) -> bool {
+    check_tool_access_approver(store, node, viewer, tenancy).is_ok()
+}
+
+pub(crate) struct ToolGrantCheckCtx<'a> {
+    pub tenancy: &'a Option<TenancyMode>,
+    pub caller: &'a str,
+    pub is_owner: bool,
+    pub state: &'a Option<impromptu_core::StateFn>,
+    pub prior_ops: &'a [CommitOp],
+    pub ops: &'a [CommitOp],
+}
+
+async fn authorize_tool_grant_principal_async(
+    ctx: &ToolGrantCheckCtx<'_>,
+    raw_p: &str,
+    granted_by: Option<&str>,
+) -> Result<(), String> {
+    let ToolGrantCheckCtx { tenancy, caller, is_owner, state, ops, .. } = *ctx;
+    let is_multi_user = matches!(tenancy, Some(TenancyMode::MultiUser { .. }))
+        || impromptu_store::policy::is_multi_user_state(state).await?;
+    let ctrl = match canonical_caller_principal(raw_p) {
+        Ok(canon) if is_agent_principal(&canon) => {
+            effective_controller_state(state, &canon, ops).await?
+        }
+        Ok(canon) if is_human_principal(&canon) && is_multi_user => {
+            Some(canon.to_ascii_lowercase())
+        }
+        _ => None,
+    };
+    if let Some(ctrl) = ctrl {
+        if !is_human_principal(caller) || !caller.eq_ignore_ascii_case(&ctrl) {
+            return Err(format!(
+                "caller '{caller}' cannot write tool_grants for '{raw_p}' (controlled by '{ctrl}')"
+            ));
+        }
+        if !is_owner {
+            let member_ok = matches!(tenancy, Some(TenancyMode::MultiUser { .. }))
+                && tenancy.as_ref().is_some_and(|t| {
+                    crate::elevations::tenancy_has_human_member_or_above(t, caller)
+                });
+            if !member_ok {
+                return Err(format!(
+                    "caller '{caller}' cannot modify tool_grants table (owner-only)"
+                ));
+            }
+        }
+        if granted_by.is_some_and(|g| !g.eq_ignore_ascii_case(caller)) {
+            return Err(format!(
+                "caller '{caller}' must record itself as granted_by on tool_grants"
+            ));
+        }
+        return Ok(());
+    }
+    if is_owner {
+        return Ok(());
+    }
+    if let Some(t @ TenancyMode::MultiUser { .. }) = tenancy.as_ref() {
+        if !raw_p.trim().is_empty()
+            && is_human_principal(caller)
+            && tenancy_has_human_admin(t, caller)
+            && granted_by.is_none_or(|g| g.eq_ignore_ascii_case(caller))
+        {
+            return Ok(());
+        }
+    }
+    Err(format!("caller '{caller}' cannot modify tool_grants table (owner-only)"))
+}
+
+fn tool_grant_pk_str(pk: &SqlVal) -> Result<&str, String> {
+    match pk {
+        SqlVal::Text(s) if !s.trim().is_empty() => Ok(s.trim()),
+        _ => Err("tool_grants primary key must be a non-empty text id".into()),
+    }
+}
+
+pub(crate) async fn check_rbac_tool_grant_put_async(
+    ctx: &ToolGrantCheckCtx<'_>,
+    pk: &SqlVal,
+    values: &BTreeMap<String, SqlVal>,
+) -> Result<(), String> {
+    let id = tool_grant_pk_str(pk)?;
+    if sql_text(values, "id").is_some_and(|r| r != id) {
+        return Err(format!(
+            "caller '{}' tool_grants row id must match primary key '{id}'",
+            ctx.caller
+        ));
+    }
+    let need_prev = !ctx.is_owner
+        || ctx.state.is_some()
+        || matches!(ctx.tenancy, Some(TenancyMode::MultiUser { .. }));
+    if need_prev {
+        if let Some(prev) = crate::elevations::effective_table_row_before_op_async(
+            ctx.state,
+            TOOL_GRANTS_TABLE,
+            id,
+            ctx.prior_ops,
+        )
+        .await?
+        {
+            authorize_tool_grant_principal_async(
+                ctx,
+                sql_text(&prev, "principal").unwrap_or(""),
+                None,
+            )
+            .await?;
+        }
+    }
+    authorize_tool_grant_principal_async(
+        ctx,
+        sql_text(values, "principal").unwrap_or(""),
+        sql_text(values, "granted_by"),
+    )
+    .await
+}
+
+pub(crate) async fn check_rbac_tool_grant_patch_async(
+    ctx: &ToolGrantCheckCtx<'_>,
+    pk: &SqlVal,
+    fields: &BTreeMap<String, SqlVal>,
+) -> Result<(), String> {
+    let id = tool_grant_pk_str(pk)?;
+    let prev = crate::elevations::effective_table_row_before_op_async(
+        ctx.state,
+        TOOL_GRANTS_TABLE,
+        id,
+        ctx.prior_ops,
+    )
+    .await?
+    .ok_or_else(|| format!("cannot verify existing tool_grants row '{id}' for patch"))?;
+    let gb = sql_text(fields, "granted_by");
+    authorize_tool_grant_principal_async(ctx, sql_text(&prev, "principal").unwrap_or(""), gb)
+        .await?;
+    if let Some(next_p) = sql_text(fields, "principal") {
+        authorize_tool_grant_principal_async(ctx, next_p, gb).await?;
+    }
+    Ok(())
+}
+
+pub(crate) async fn check_rbac_tool_grant_delete_async(
+    ctx: &ToolGrantCheckCtx<'_>,
+    pk: &SqlVal,
+) -> Result<(), String> {
+    let id = tool_grant_pk_str(pk)?;
+    if let Some(prev) = crate::elevations::effective_table_row_before_op_async(
+        ctx.state,
+        TOOL_GRANTS_TABLE,
+        id,
+        ctx.prior_ops,
+    )
+    .await?
+    {
+        authorize_tool_grant_principal_async(
+            ctx,
+            sql_text(&prev, "principal").unwrap_or(""),
+            None,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 /// Resolves a pending `kind = "inbox"` tool-access approval node atomically into a persisted [`ToolGrant`].
 pub fn resolve_tool_access_inbox_node(
     store: &Store,
@@ -1088,6 +1384,28 @@ pub fn resolve_tool_access_inbox_node(
     decision: AoDDecision,
     amended_target: Option<&str>,
     ttl_secs: Option<u64>,
+) -> Result<Value, String> {
+    resolve_tool_access_inbox_node_scoped(
+        store,
+        caller,
+        inbox_node_id,
+        decision,
+        amended_target,
+        ttl_secs,
+        None,
+    )
+}
+
+/// Like [`resolve_tool_access_inbox_node`], enforcing `MultiUser` team-runner `Owner`/`Admin`
+/// scoping from `tenancy` in addition to strict user-owned controller confinement.
+pub fn resolve_tool_access_inbox_node_scoped(
+    store: &Store,
+    caller: &Caller,
+    inbox_node_id: &str,
+    decision: AoDDecision,
+    amended_target: Option<&str>,
+    ttl_secs: Option<u64>,
+    tenancy: Option<&TenancyMode>,
 ) -> Result<Value, String> {
     if !caller.is_human() {
         return Err(format!(
@@ -1106,6 +1424,7 @@ pub fn resolve_tool_access_inbox_node(
     if inbox.inbox_kind != InboxItemKind::ToolAccessRequest {
         return Err(format!("inbox node '{inbox_node_id}' is not a tool_access_request"));
     }
+    check_tool_access_approver(store, &node, &caller.principal, tenancy)?;
     if !inbox.status.is_pending() {
         return Err(format!("inbox node '{inbox_node_id}' is already resolved"));
     }
@@ -1498,6 +1817,14 @@ fn verify_approved_aod_grant(
             "approved ToolGrant '{}' was not granted by a human principal",
             grant.id
         ));
+    }
+    if let Some(ctrl) = tool_access_runner_controller(store, &node)? {
+        if !grant.granted_by.trim().eq_ignore_ascii_case(&ctrl) {
+            return Err(format!(
+                "permission denied: approved ToolGrant '{}' for '{inbox_id}' was granted by '{}', expected controller '{ctrl}'",
+                grant.id, grant.granted_by
+            ));
+        }
     }
     if !same_grant_principal(&grant.principal, principal, false) {
         return Err(format!(

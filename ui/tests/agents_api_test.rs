@@ -90,6 +90,9 @@ description = "Synthetic agent runtime."
 struct SynthSession {
     session_id: String,
     cwd: PathBuf,
+    mcp_mounts: Vec<impromptu_agents::wire::McpMountSpec>,
+    bridges: Option<impromptu_agents::wire::SessionBridgeRefs>,
+    peer: PluginPeerSlot,
     seq: u64,
     steers: Vec<String>,
     cancels: Vec<CancelReason>,
@@ -185,19 +188,31 @@ fn build_synth_plugin(state: Arc<SynthRuntimeState>) -> PluginBuilder {
     });
 
     let st_open = Arc::clone(&state);
+    let peer_open = peer.clone();
     b = b.rpc_method(METHOD_RUNTIME_SESSION_OPEN, move |p: Value| {
         let st = Arc::clone(&st_open);
+        let peer = peer_open.clone();
         async move {
             let spec_val = p.get("spec").cloned().unwrap_or(p);
             let spec: AgentSessionSpec =
                 serde_json::from_value(spec_val).map_err(|e| rpc_err(format!("bad spec: {e}")))?;
-            let n = st.next_id.fetch_add(1, Ordering::Relaxed) + 1;
-            let rsid = format!("synth-rs-{n}");
+            let rsid = match &spec.open_mode {
+                impromptu_agents::wire::SessionOpenMode::Resume { runtime_session_id } => {
+                    runtime_session_id.clone()
+                }
+                _ => {
+                    let n = st.next_id.fetch_add(1, Ordering::Relaxed) + 1;
+                    format!("synth-rs-{n}")
+                }
+            };
             st.sessions.lock().unwrap().insert(
                 rsid.clone(),
                 SynthSession {
                     session_id: spec.session_id,
                     cwd: PathBuf::from(spec.cwd),
+                    mcp_mounts: spec.mcp_mounts,
+                    bridges: spec.bridges,
+                    peer,
                     seq: 0,
                     steers: Vec::new(),
                     cancels: Vec::new(),
@@ -275,7 +290,10 @@ fn build_synth_plugin(state: Arc<SynthRuntimeState>) -> PluginBuilder {
                         },
                     )
                     .await;
-                } else if let Some(kind) = prompt.strip_prefix("interact:") {
+                } else if let Some(kind) = prompt
+                    .strip_prefix("interact:")
+                    .or_else(|| prompt.contains("SYNTH_INTERACT_ALLOW").then_some("allow_case"))
+                {
                     let iid = format!("ix-{tid}");
                     let payload = match kind {
                         "question" => InteractionPayload::Question {
@@ -462,6 +480,23 @@ fn build_synth_plugin(state: Arc<SynthRuntimeState>) -> PluginBuilder {
                             stop_reason: Some("rate_limited".into()),
                             error: Some(failure),
                             usage: Some(Box::new(report)),
+                            checkpoint: None,
+                        },
+                    )
+                    .await;
+                } else {
+                    emit_synth_event(
+                        &peer,
+                        &st,
+                        &rsid,
+                        Some(tid.clone()),
+                        AgentEvent::TurnCompleted {
+                            turn_id: tid,
+                            status: TurnCompletionStatus::Completed,
+                            message: Some("ok".into()),
+                            stop_reason: Some("end_turn".into()),
+                            error: None,
+                            usage: None,
                             checkpoint: None,
                         },
                     )
@@ -1442,4 +1477,397 @@ async fn agents_rpc_opt_in_posture_auth_403_lifecycle_interactions_checkpoints_q
     }
 
     srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn standing_peer_runtime_lead_auto_starts_at_boot_handles_interaction_and_resumes() {
+    let tmp = TempDir::new().expect("tempdir");
+    let db = tmp.path().join("store.db");
+    let work = tmp.path().join("work");
+    fs::create_dir_all(&work).unwrap();
+    let store = open_store_path(&db).expect("open store");
+    let secret_store =
+        Arc::new(SecretStore::vault_only(tmp.path().join("secrets")).with_env_fallback(false));
+    let plugin_dirs = write_plugin_manifests(&tmp.path().join("plugins"));
+    let paths_toml: String = plugin_dirs
+        .iter()
+        .map(|d| format!("\"{}\"", d.display()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let cfg_path = tmp.path().join("config.toml");
+    fs::write(
+        &cfg_path,
+        format!(
+            r#"
+[plugins]
+paths = [{paths_toml}]
+
+[plugins.agents]
+enabled = true
+file_checkpoints_enabled = false
+
+[plugins.synthrt]
+enabled = true
+
+[agents.synth-lead-profile]
+runtime = "synthrt"
+display_name = "Synth Lead"
+mcp_capabilities = ["store", "swarm", "tasks"]
+
+[agents.synth-lead-profile.tool_policy]
+two_way = "allow"
+
+[deploy.synth-lead]
+type = "synth-lead-profile"
+principal = "synth-lead"
+handles = ["role:lead", "type:synth-lead-profile"]
+leads = ["imp::sandbox"]
+cwd = "{}"
+lifecycle = "standing"
+restart = {{ policy = "on_failure", min_backoff_ms = 50, max_backoff_ms = 500 }}
+"#,
+            work.display()
+        ),
+    )
+    .unwrap();
+
+    let make_cfg = || {
+        let setup_rt = PluginHostSetup {
+            secret_store: Arc::clone(&secret_store),
+            probe: Arc::new(HostSetupProbe::default()),
+            executor: Arc::new(HostRecipeExecutor),
+            inbox_store: Some(Arc::new(store.clone())),
+        };
+        let mut cfg = ServerConfig::new(&db)
+            .with_config_path(&cfg_path)
+            .with_builtin_plugin_roots(plugin_dirs.clone())
+            .with_plugin_setup(setup_rt);
+        cfg.port = 0;
+        cfg.hot_reload = false;
+        cfg
+    };
+
+    let srv = start_server(make_cfg()).await.expect("start server");
+    let addr = srv.addr();
+
+    // Wait for boot auto-start directly via Store WITHOUT visiting /?view=runtimes or
+    // /api/agents/runtimes.
+    let mut actor = None;
+    for _ in 0..160 {
+        if let Ok(Some(n)) = store.node_get("agent:synth-lead") {
+            if n.body["meta"]["session_id"].is_string()
+                && n.body["meta"]["runtime_session_id"].is_string()
+                && !n.has_tag("offline")
+            {
+                actor = Some(n);
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let actor = actor.expect("standing peer lead must auto-start at boot without UI visit");
+    for tag in ["actor", "agent", "standing", "role:lead", "runtime:synthrt"] {
+        assert!(actor.has_tag(tag), "missing {tag} in {:?}", actor.tags);
+    }
+    assert!(!actor.tags.iter().any(|t| t == "ephemeral" || t.starts_with("ephemeral_for:")));
+    assert_eq!(actor.body["spec"]["keep_alive"], true);
+    assert_eq!(actor.body["meta"]["lifecycle"], "standing");
+    let sid = actor.body["meta"]["session_id"].as_str().unwrap().to_string();
+    let rsid = actor.body["meta"]["runtime_session_id"].as_str().unwrap().to_string();
+
+    // Accidental UI close on an active standing session fails closed with 409.
+    let (st_cl, cl_body, cl_hdrs) = http_call(
+        addr,
+        "POST",
+        &format!("/api/agents/sessions/{sid}/close"),
+        &[],
+        Some("{}"),
+    )
+    .await;
+    assert_eq!(st_cl, 409, "expected 409 closing active standing session: {cl_body}");
+    assert_no_store(&cl_hdrs, "POST standing close");
+
+    // Exercise live MCP `store_reply(waiting_on)` + `set_waiting_on` end-to-end through the
+    // `host/agent_waiting` relay into `plugins/swarm::waiting` (zero waiting policy in L1).
+    let (mcp_mount, mcp_bridges, synth_peer_slot) = {
+        let st = synth_state();
+        let g = st.sessions.lock().unwrap();
+        let s = g.get(&rsid).expect("synth session recorded");
+        let mount = s
+            .mcp_mounts
+            .iter()
+            .find(|m| m.name == impromptu_agents::IMPROMPTU_MCP_MOUNT_NAME)
+            .cloned()
+            .expect("impromptu MCP mount attached");
+        (mount, s.bridges.clone(), s.peer.clone())
+    };
+    let mcp_url = match &mcp_mount.transport {
+        impromptu_agents::wire::McpMountTransport::StreamableHttp { url } => url.clone(),
+        other => panic!("expected StreamableHttp MCP mount, got {other:?}"),
+    };
+    let mcp_rest = mcp_url.strip_prefix("http://").expect("http:// loopback MCP URL");
+    let (mcp_host, mcp_path_tail) = mcp_rest.split_once('/').expect("MCP URL path");
+    let mcp_addr: SocketAddr = mcp_host.parse().expect("MCP SocketAddr");
+    let mcp_path = format!("/{mcp_path_tail}");
+    let mcp_token = impromptu_agents::read_loopback_mcp_bearer_token(&mcp_mount, mcp_bridges.as_ref())
+        .expect("read MCP bearer token")
+        .expect("MCP bearer token present");
+    let mcp_auth = format!("Bearer {}", mcp_token.as_str());
+    let mcp_call = |tool: &str, arguments: Value| {
+        let path = mcp_path.clone();
+        let auth = mcp_auth.clone();
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": tool, "arguments": arguments },
+        })
+        .to_string();
+        async move {
+            let (st, body, _) = http_call(
+                mcp_addr,
+                "POST",
+                &path,
+                &[("x-omit-origin", "1"), ("Authorization", auth.as_str())],
+                Some(&payload),
+            )
+            .await;
+            assert_eq!(st, 200, "MCP tools/call HTTP {st}: {body}");
+            serde_json::from_str::<Value>(&body).expect("MCP JSON response")
+        }
+    };
+    let mcp_ok = |resp: Value, label: &str| -> Value {
+        assert!(resp.get("error").is_none(), "{label} error: {resp}");
+        assert_ne!(resp["result"]["isError"], json!(true), "{label} isError: {resp}");
+        resp["result"]["structuredContent"].clone()
+    };
+
+    // Non-`agents` plugin cannot invoke `host/agent_waiting`.
+    let synth_peer = synth_peer_slot.wait().await.expect("synthrt RPC peer");
+    let unauth_err = synth_peer
+        .call(
+            impromptu_agents::METHOD_HOST_AGENT_WAITING,
+            json!({
+                "op": "plan_initial",
+                "caller": "agent:synth-lead",
+                "node_id": "msg-unauth",
+                "targets": ["human:owner"],
+            }),
+            Some(Duration::from_secs(5)),
+            None,
+        )
+        .await
+        .expect_err("non-agents plugin must be denied host/agent_waiting");
+    assert!(
+        unauth_err.to_string().contains("not authorized"),
+        "unexpected error: {unauth_err}"
+    );
+
+    let reply = mcp_ok(
+        mcp_call(
+            "store_reply",
+            json!({
+                "body": "Should we roll out to canary first?",
+                "to": ["human:owner"],
+                "waiting_on": ["human:owner"],
+            }),
+        )
+        .await,
+        "store_reply waiting_on",
+    );
+    let reply_id = reply["message_id"].as_str().unwrap().to_string();
+    let reply_node = store.node_get(&reply_id).unwrap().unwrap();
+    assert_eq!(reply_node.owner, "agent:synth-lead");
+    assert_eq!(reply_node.body["author"], "agent:synth-lead");
+    assert!(reply_node.has_tag("channel:main"), "{:?}", reply_node.tags);
+    assert!(reply_node.has_tag("waiting:human:owner"), "{:?}", reply_node.tags);
+    let evs = store.events_since(0, Some(200)).unwrap();
+    assert!(evs.iter().any(|e| e.kind == "message" && e.payload["message_id"] == reply_id));
+    assert!(evs.iter().any(|e| {
+        e.kind == "wait.opened"
+            && e.target == reply_id
+            && e.payload["wait_target"] == "human:owner"
+    }));
+
+    // Invalid `waiting_on` fails closed without committing an orphan message.
+    let msgs_before = store
+        .node_query(NodeQuery { tags: vec!["message".into()], ..Default::default() })
+        .unwrap()
+        .len();
+    let bad_reply = mcp_call(
+        "store_reply",
+        json!({ "body": "Must not persist", "waiting_on": ["bad"] }),
+    )
+    .await;
+    assert!(bad_reply.get("error").is_some() || bad_reply["result"]["isError"] == true, "{bad_reply}");
+    assert_eq!(
+        store
+            .node_query(NodeQuery { tags: vec!["message".into()], ..Default::default() })
+            .unwrap()
+            .len(),
+        msgs_before
+    );
+
+    // Empty `waiting_on: []` emits no `waiting:*` tags.
+    let empty_reply = mcp_ok(
+        mcp_call("store_reply", json!({ "body": "Standalone update", "waiting_on": [] })).await,
+        "store_reply empty waiting_on",
+    );
+    let empty_node = store.node_get(empty_reply["message_id"].as_str().unwrap()).unwrap().unwrap();
+    assert!(!empty_node.tags.iter().any(|t| t.starts_with("waiting:")));
+
+    // `set_waiting_on`: add, stale CAS, attention_reason gating, remove, clear.
+    let set_res = mcp_ok(
+        mcp_call(
+            "set_waiting_on",
+            json!({
+                "node_id": reply_id,
+                "add": ["role:reviewer"],
+                "attention_reason": "decision",
+                "reason": "needs rollout approval",
+                "expected_version": reply_node.version,
+            }),
+        )
+        .await,
+        "set_waiting_on add",
+    );
+    assert_eq!(set_res["changed"], true);
+    let after_add = store.node_get(&reply_id).unwrap().unwrap();
+    assert!(after_add.has_tag("waiting:human:owner"));
+    assert!(after_add.has_tag("waiting:role:reviewer"));
+    assert!(after_add.has_tag("attention:decision"));
+
+    let stale = mcp_call(
+        "set_waiting_on",
+        json!({ "node_id": reply_id, "clear": true, "expected_version": reply_node.version }),
+    )
+    .await;
+    assert!(stale.get("error").is_some() || stale["result"]["isError"] == true, "{stale}");
+
+    let bad_attn = mcp_call(
+        "set_waiting_on",
+        json!({
+            "node_id": reply_id,
+            "set": ["role:reviewer"],
+            "attention_reason": "review",
+        }),
+    )
+    .await;
+    assert!(bad_attn.get("error").is_some() || bad_attn["result"]["isError"] == true, "{bad_attn}");
+
+    let _ = mcp_ok(
+        mcp_call(
+            "set_waiting_on",
+            json!({ "node_id": reply_id, "remove": ["human:owner"], "reason": "answered" }),
+        )
+        .await,
+        "set_waiting_on remove",
+    );
+    let after_rm = store.node_get(&reply_id).unwrap().unwrap();
+    assert!(!after_rm.has_tag("waiting:human:owner"));
+    assert!(!after_rm.has_tag("attention:decision"));
+    assert!(after_rm.has_tag("waiting:role:reviewer"));
+
+    let _ = mcp_ok(
+        mcp_call("set_waiting_on", json!({ "node_id": reply_id, "clear": true })).await,
+        "set_waiting_on clear",
+    );
+    let after_clear = store.node_get(&reply_id).unwrap().unwrap();
+    assert!(!after_clear.tags.iter().any(|t| t.starts_with("waiting:")));
+    let evs2 = store.events_since(0, Some(500)).unwrap();
+    assert!(evs2.iter().any(|e| {
+        e.kind == "wait.resolved"
+            && e.target == reply_id
+            && e.payload["wait_target"] == "human:owner"
+    }));
+
+    // Emit wake triggering a mid-turn Inbox interaction, queue a second wake, and reply over HTTP.
+    let human = impromptu_store::Caller::human("owner").unwrap();
+    let _w1 = store
+        .emit_event(
+            &human,
+            "wake.deliver",
+            "agent:synth-lead",
+            Some(json!({ "actor": "human:owner", "reason": "human_post", "summary": "SYNTH_INTERACT_ALLOW" })),
+        )
+        .unwrap();
+    let ix_list = wait_for_json(
+        addr,
+        &format!("/api/agents/interactions?session_id={sid}"),
+        "standing mid-turn interaction",
+        |v| v["interactions"].as_array().is_some_and(|a| !a.is_empty()),
+    )
+    .await;
+    let iid = ix_list["interactions"][0]["request"]["interaction_id"]
+        .as_str()
+        .or_else(|| ix_list["interactions"][0]["interaction_id"].as_str())
+        .unwrap()
+        .to_string();
+    let w2 = store
+        .emit_event(
+            &human,
+            "wake.deliver",
+            "agent:synth-lead",
+            Some(json!({ "actor": "human:owner", "reason": "mention", "summary": "follow-up" })),
+        )
+        .unwrap();
+    let (st_rep, rep_body, _) = http_call(
+        addr,
+        "POST",
+        &format!("/api/agents/interactions/{iid}/reply"),
+        &[],
+        Some(&json!({ "verdict": "allow_once" }).to_string()),
+    )
+    .await;
+    assert_eq!(st_rep, 200, "interaction reply failed: {rep_body}");
+
+    let mut consumed = false;
+    for _ in 0..160 {
+        if let Ok(Some(n)) = store.node_get("agent:synth-lead") {
+            if n.body["meta"]["consumed_wake_seq"] == json!(w2.seq)
+                && n.body["meta"].get("active_turn").is_none()
+            {
+                assert_eq!(n.body["meta"]["session_id"], sid);
+                assert_eq!(n.body["meta"]["runtime_session_id"], rsid);
+                consumed = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(consumed, "both wakes must drain on the same standing session: {:?}", store.node_get("agent:synth-lead"));
+
+    srv.shutdown().await;
+    let mut went_offline = false;
+    for _ in 0..60 {
+        if store
+            .node_get("agent:synth-lead")
+            .ok()
+            .flatten()
+            .is_some_and(|n| n.has_tag("offline"))
+        {
+            went_offline = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(went_offline, "standing actor must be marked offline on shutdown: {:?}", store.node_get("agent:synth-lead"));
+
+    // Restart server -> auto-resumes same session_id and runtime_session_id.
+    let srv2 = start_server(make_cfg()).await.expect("restart server");
+    let mut resumed = false;
+    for _ in 0..160 {
+        if let Ok(Some(n)) = store.node_get("agent:synth-lead") {
+            if !n.has_tag("offline")
+                && n.body["meta"]["session_id"] == sid
+                && n.body["meta"]["runtime_session_id"] == rsid
+            {
+                resumed = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(resumed, "standing actor must auto-resume same session on restart: {:?}", store.node_get("agent:synth-lead"));
+    srv2.shutdown().await;
 }

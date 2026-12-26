@@ -568,7 +568,7 @@ fn find_workspace_oop_bin() -> std::path::PathBuf {
         return bin;
     }
     if let Ok(exe) = std::env::current_exe() {
-        if let Some(target_dir) = exe.parent().and_then(Path::parent) {
+        for target_dir in exe.ancestors().skip(1).take(6) {
             let cand = target_dir.join("impromptu-workspace");
             if cand.is_file() {
                 return cand;
@@ -3453,4 +3453,145 @@ effort = "high"
     pt_handle.shutdown_all().await;
 
     handle.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn proc_spawn_strips_credentialed_store_uri_from_argv_into_env() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_path_buf();
+    let cfg_path = dir.join("config.toml");
+    std::fs::write(&cfg_path, "[store]\nbackend = \"postgres\"\n").unwrap();
+    let dump_path = dir.join("child_dump.txt");
+    let fake_imp = dir.join("fake_imp.sh");
+    write_exec_script(
+        &fake_imp,
+        &format!(
+            "#!/bin/sh\n\
+             {{\n\
+               printf 'ARGV:'; for a in \"$@\"; do printf ' [%s]' \"$a\"; done; printf '\\n'\n\
+               printf 'TARGET=%s\\n' \"${{IMP_STORE_TARGET:-}}\"\n\
+             }} > '{}.tmp'\n\
+             mv '{}.tmp' '{}'\n",
+            dump_path.display(),
+            dump_path.display(),
+            dump_path.display(),
+        ),
+    );
+
+    let secret = "s3cr3t_pg_argv_pw_452";
+    let pg_url = format!("postgres://imp:{secret}@127.0.0.1:55439/app?sslmode=verify-full");
+    let spawn = Spawn::new(SpawnConfig {
+        self_principal: "lead".into(),
+        is_lead: true,
+        cwd: dir.clone(),
+        config_path: Some(cfg_path.clone()),
+        state_dir: Some(dir.join("state")),
+        imp_binary: fake_imp.clone(),
+        default_process_args: vec![
+            "--store".into(),
+            pg_url.clone(),
+            "--timeout".into(),
+            "60".into(),
+        ],
+        ..SpawnConfig::default()
+    });
+    let handle = spawn.handle();
+    let _ = handle
+        .tool_spawn(AgentSpawnArgs {
+            target: Some("proc://w_pg_secret".into()),
+            role: Some("worker".into()),
+            cwd: Some(dir.to_string_lossy().into_owned()),
+            keep_alive: Some(false),
+            ..Default::default()
+        })
+        .await
+        .expect("spawn proc://w_pg_secret");
+    assert!(
+        wait_until(Duration::from_secs(5), || dump_path.is_file()).await,
+        "timed out waiting for child_dump.txt"
+    );
+    let dumped = std::fs::read_to_string(&dump_path).unwrap();
+    let argv_line = dumped.lines().find(|l| l.starts_with("ARGV:")).unwrap();
+    let target_line = dumped.lines().find(|l| l.starts_with("TARGET=")).unwrap();
+    assert!(
+        !argv_line.contains(secret) && !argv_line.contains("[--store]"),
+        "credentialed --store leaked into child argv: {argv_line}"
+    );
+    assert!(argv_line.contains("[--timeout] [60]"), "{argv_line}");
+    assert!(argv_line.contains(&format!("[--config] [{}]", cfg_path.display())), "{argv_line}");
+    assert_eq!(target_line, format!("TARGET={pg_url}"));
+
+    // Overlay child config path also strips credentialed --store.
+    std::fs::remove_file(&dump_path).unwrap();
+    let _ = handle
+        .tool_spawn(AgentSpawnArgs {
+            target: Some("proc://w_pg_overlay".into()),
+            role: Some("worker".into()),
+            cwd: Some(dir.to_string_lossy().into_owned()),
+            system_prompt: Some("overlay worker".into()),
+            keep_alive: Some(false),
+            ..Default::default()
+        })
+        .await
+        .expect("spawn proc://w_pg_overlay");
+    assert!(wait_until(Duration::from_secs(5), || dump_path.is_file()).await);
+    let ov_dump = std::fs::read_to_string(&dump_path).unwrap();
+    let ov_argv = ov_dump.lines().find(|l| l.starts_with("ARGV:")).unwrap();
+    assert!(!ov_argv.contains(secret) && !ov_argv.contains("[--store]"), "{ov_argv}");
+    handle.shutdown_all().await;
+
+    // SQLite --store remains intact in argv.
+    std::fs::remove_file(&dump_path).unwrap();
+    let sqlite_path = dir.join("store.db");
+    let sq_spawn = Spawn::new(SpawnConfig {
+        self_principal: "lead".into(),
+        is_lead: true,
+        cwd: dir.clone(),
+        config_path: Some(cfg_path.clone()),
+        state_dir: Some(dir.join("state_sq")),
+        imp_binary: fake_imp.clone(),
+        default_process_args: vec!["--store".into(), sqlite_path.to_string_lossy().into_owned()],
+        ..SpawnConfig::default()
+    });
+    let sq_handle = sq_spawn.handle();
+    let _ = sq_handle
+        .tool_spawn(AgentSpawnArgs {
+            target: Some("proc://w_sq".into()),
+            cwd: Some(dir.to_string_lossy().into_owned()),
+            keep_alive: Some(false),
+            ..Default::default()
+        })
+        .await
+        .expect("spawn proc://w_sq");
+    assert!(wait_until(Duration::from_secs(5), || dump_path.is_file()).await);
+    let sq_dump = std::fs::read_to_string(&dump_path).unwrap();
+    assert!(
+        sq_dump.contains(&format!("[--store] [{}]", sqlite_path.display())),
+        "SQLite --store must remain in argv: {sq_dump}"
+    );
+    sq_handle.shutdown_all().await;
+
+    // Credentialed --stores fails closed without leaking the secret.
+    let bad_stores_spawn = Spawn::new(SpawnConfig {
+        self_principal: "lead".into(),
+        is_lead: true,
+        cwd: dir.clone(),
+        config_path: Some(cfg_path),
+        state_dir: Some(dir.join("state_bad")),
+        imp_binary: fake_imp,
+        default_process_args: vec!["--stores".into(), format!("alt={pg_url}")],
+        ..SpawnConfig::default()
+    });
+    let bad_handle = bad_stores_spawn.handle();
+    let err = bad_handle
+        .tool_spawn(AgentSpawnArgs {
+            target: Some("proc://w_bad".into()),
+            cwd: Some(dir.to_string_lossy().into_owned()),
+            keep_alive: Some(false),
+            ..Default::default()
+        })
+        .await
+        .expect_err("credentialed --stores must fail closed");
+    assert!(!err.contains(secret), "error leaked secret: {err}");
+    bad_handle.shutdown_all().await;
 }

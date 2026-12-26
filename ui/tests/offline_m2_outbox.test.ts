@@ -1,5 +1,5 @@
 // Offline M2.3-M2.5 deterministic unit tests across Workbench, Swarm, and Tasks
-// over real createState + createIdbStorage + createOfflineCache (specs/offline.md §§3, 4.2, 5.2, 8).
+// over real createState + createIdbStorage + createOfflineCache (specs/offline.md).
 
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';

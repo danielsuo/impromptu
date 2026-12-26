@@ -1,0 +1,2219 @@
+//! Tailscale Serve HTTPS preflight, zero-clobber `[ui]` convergence, cert-readiness gate,
+//! `--status`, `--off`, and optional `--pair` orchestration (`specs/tailscale.md` M1).
+
+use crate::cli::pair::{create_and_render_pairing, PairArgs, PairRenderOpts};
+use crate::cli::setup::{
+    ensure_private_dir, read_existing_hints, render_starter_config, resolve_config_file,
+    resolve_effective_port, resolve_store_file, summarize_output, ExistingConfigHints,
+    ServicePlatform, SetupEnv, LAUNCHD_LABEL, LOOPBACK_BIND, SYSTEMD_UNIT_NAME,
+};
+use crate::widgets::UiBackend;
+use chrono::{DateTime, Datelike};
+use impromptu_core::child::{run_command_pgid, scrub_std_child_env, CommandRunOutcome};
+use impromptu_core::config::{is_loopback_host, strip_brackets, write_file_atomic_mode};
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::error::Error as StdError;
+use std::fs;
+use std::io::{ErrorKind, Read};
+use std::net::{Ipv4Addr, Ipv6Addr};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+pub const DEFAULT_HTTPS_PORT: u16 = 443;
+pub const DEFAULT_CERT_READY_TIMEOUT: Duration = Duration::from_secs(30);
+pub const DEFAULT_CERT_READY_RETRY_DELAY: Duration = Duration::from_millis(500);
+const MAX_BASE_PATH_BYTES: usize = 128;
+const LOCAL_PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(2);
+const CERT_PROBE_REQ_TIMEOUT: Duration = Duration::from_secs(5);
+const TAILSCALE_QUERY_TIMEOUT: Duration = Duration::from_secs(5);
+const TAILSCALE_MUTATE_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_WELL_KNOWN_BYTES: usize = 64 * 1024;
+const PLACEHOLDER_TS_HOST: &str = "<host>.<tailnet>.ts.net";
+const LOOPBACK_TRUSTED_PROXIES: [&str; 2] = ["127.0.0.1/32", "::1/128"];
+const AUTH_TOKEN_BYTES: usize = 32;
+
+#[derive(Debug, Clone)]
+pub struct TailscaleOpts {
+    pub config: Option<PathBuf>,
+    pub store: Option<PathBuf>,
+    pub port: Option<u16>,
+    pub https_port: u16,
+    pub pair: bool,
+    pub force: bool,
+    pub status: bool,
+    pub off: bool,
+    pub dry_run: bool,
+}
+
+impl Default for TailscaleOpts {
+    fn default() -> Self {
+        Self {
+            config: None,
+            store: None,
+            port: None,
+            https_port: DEFAULT_HTTPS_PORT,
+            pair: false,
+            force: false,
+            status: false,
+            off: false,
+            dry_run: false,
+        }
+    }
+}
+
+/// Summary of `imp setup tailscale`. Never contains raw secret values; `updated_keys` lists
+/// dotted TOML key names only (e.g. `"ui.auth_token"`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TailscaleReport {
+    pub dry_run: bool,
+    pub target_url: String,
+    pub https_url: String,
+    pub https_port: u16,
+    pub base_path: String,
+    pub command: String,
+    pub config_path: PathBuf,
+    pub config_updated: bool,
+    pub updated_keys: Vec<String>,
+    pub auth_token_generated: bool,
+    pub already_configured: bool,
+    pub local_ui_running: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tailnet_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cert_ready: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ct_notice: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pair_withheld_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+}
+
+/// Read-only audit summary returned by `imp setup tailscale --status [--json]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TailscaleStatusReport {
+    pub state: String,
+    pub tailscale_installed: bool,
+    pub macos_app_present: bool,
+    pub backend_state: Option<String>,
+    pub dns_name: Option<String>,
+    pub tailnet_name: Option<String>,
+    pub key_expired: bool,
+    pub tailnet_lock_unsigned: bool,
+    pub magic_dns_enabled: Option<bool>,
+    pub cert_domains_enabled: Option<bool>,
+    pub serve_active: bool,
+    pub serve_conflict: Option<String>,
+    pub funnel_active: bool,
+    pub funnel_ports: Vec<u16>,
+    pub https_port: u16,
+    pub https_url: Option<String>,
+    pub target_url: String,
+    pub base_path: String,
+    pub config_path: PathBuf,
+    pub public_url: Option<String>,
+    pub public_url_drift: bool,
+    pub device_auth: bool,
+    pub auth_configured: bool,
+    pub trusted_proxies_configured: bool,
+    pub allow_funnel: bool,
+    pub local_ui_running: bool,
+    pub foreign_port_conflict: bool,
+    pub hints: Vec<String>,
+}
+
+/// Teardown summary returned by `imp setup tailscale --off [--https-port <PORT>] [--json]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TailscaleOffReport {
+    pub dry_run: bool,
+    pub https_port: u16,
+    pub base_path: String,
+    pub command: String,
+    pub removed: bool,
+    pub already_off: bool,
+    pub config_path: PathBuf,
+}
+
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+/// Distinguishes an omitted `CertDomains` field (`None`, preserving M0/Headscale payloads)
+/// from an explicit JSON `null` (`Some(vec![])`, which fails closed as HTTPS certs disabled).
+fn deserialize_present_nullable_vec<'de, D>(
+    deserializer: D,
+) -> Result<Option<Vec<String>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Some(
+        Option::<Vec<String>>::deserialize(deserializer)?.unwrap_or_default(),
+    ))
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct TailscaleStatus {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    backend_state: String,
+    #[serde(rename = "AuthURL", default, deserialize_with = "deserialize_null_default")]
+    auth_url: String,
+    #[serde(rename = "Self", default)]
+    self_node: Option<TailscaleSelfNode>,
+    #[serde(default)]
+    current_tailnet: Option<TailscaleTailnet>,
+    #[serde(default, deserialize_with = "deserialize_present_nullable_vec")]
+    cert_domains: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    health: Vec<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct TailscaleSelfNode {
+    #[serde(rename = "DNSName", default, deserialize_with = "deserialize_null_default")]
+    dns_name: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    host_name: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    public_key: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    key_expiry: String,
+    #[serde(default)]
+    node_key_signed: Option<bool>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct TailscaleTailnet {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    name: String,
+    #[serde(rename = "MagicDNSSuffix", default, deserialize_with = "deserialize_null_default")]
+    magic_dns_suffix: String,
+    #[serde(rename = "MagicDNSEnabled")]
+    magic_dns_enabled: Option<bool>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct TailscaleLockStatus {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    enabled: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    node_key: String,
+    #[serde(default)]
+    node_key_signed: Option<bool>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct TsServeJson {
+    #[serde(rename = "TCP", default, deserialize_with = "deserialize_null_default")]
+    tcp: BTreeMap<String, TsServeTcp>,
+    #[serde(rename = "Web", default, deserialize_with = "deserialize_null_default")]
+    web: BTreeMap<String, TsServeWeb>,
+    #[serde(rename = "AllowFunnel", default, deserialize_with = "deserialize_null_default")]
+    allow_funnel: BTreeMap<String, bool>,
+    #[serde(rename = "Foreground", default, deserialize_with = "deserialize_null_default")]
+    foreground: BTreeMap<String, TsServeJson>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct TsServeTcp {
+    #[serde(rename = "HTTPS")]
+    https: Option<bool>,
+    #[serde(rename = "TCPForward")]
+    tcp_forward: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct TsServeWeb {
+    #[serde(rename = "Handlers", default, deserialize_with = "deserialize_null_default")]
+    handlers: BTreeMap<String, TsServeHandler>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct TsServeHandler {
+    #[serde(rename = "Proxy")]
+    proxy: Option<String>,
+    #[serde(rename = "Path")]
+    path: Option<String>,
+    #[serde(rename = "Text")]
+    text: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ServeInspection {
+    /// True if any background or foreground Serve entry maps `https_port`/`base_path` to our local target.
+    same_target_mapped: bool,
+    /// True only when a persistent background Serve entry matches `expected_dns_name` on `https_port`/`base_path`.
+    bg_same_target_for_host: bool,
+    mapped_host: Option<String>,
+    /// True when the background Serve config has `TCP[<https_port>].HTTPS == true`.
+    bg_tcp_https: bool,
+    conflict_target: Option<String>,
+    funnel_ports: Vec<u16>,
+}
+
+#[derive(Debug, Clone)]
+struct LocalUiProbe {
+    running: bool,
+    foreign: bool,
+    foreign_detail: Option<String>,
+    instance_id: Option<String>,
+    auth_modes: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+struct VerifiedTailscaleInfo {
+    dns_name: String,
+    tailnet_name: Option<String>,
+    https_url: String,
+    self_public_key: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TailscaleBackendState<'a> {
+    Running,
+    NeedsLogin,
+    NoState,
+    NeedsMachineAuth,
+    Stopped,
+    Starting,
+    Other(&'a str),
+}
+
+impl<'a> TailscaleBackendState<'a> {
+    fn parse(raw: &'a str) -> Self {
+        match raw.trim() {
+            "Running" => Self::Running,
+            "NeedsLogin" => Self::NeedsLogin,
+            "NoState" => Self::NoState,
+            "NeedsMachineAuth" => Self::NeedsMachineAuth,
+            "Stopped" => Self::Stopped,
+            "Starting" => Self::Starting,
+            other => Self::Other(other),
+        }
+    }
+}
+
+pub(crate) fn is_valid_https_probe_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 2048 || trimmed.chars().any(char::is_control) {
+        return false;
+    }
+    let Ok(url) = reqwest::Url::parse(trimmed) else {
+        return false;
+    };
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    match url.scheme() {
+        "https" => true,
+        "http" => is_loopback_host(strip_brackets(host)),
+        _ => false,
+    }
+}
+
+pub(crate) fn validate_https_port(port: u16) -> Result<u16, String> {
+    if port == 0 {
+        return Err("--https-port must be between 1 and 65535".into());
+    }
+    Ok(port)
+}
+
+pub(crate) fn normalize_ui_base_path(raw: &str) -> Result<String, String> {
+    if raw.chars().any(char::is_control) {
+        return Err("ui.base_path must not contain control characters".into());
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "/" {
+        return Ok(String::new());
+    }
+    if !trimmed.starts_with('/') {
+        return Err(format!("ui.base_path '{trimmed}' must start with '/'"));
+    }
+    if trimmed.contains('?') || trimmed.contains('#') || trimmed.contains("//") {
+        return Err(format!(
+            "ui.base_path '{trimmed}' must not contain '//', query strings, or fragments"
+        ));
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~'))
+    {
+        return Err(format!(
+            "ui.base_path '{trimmed}' contains unsupported characters"
+        ));
+    }
+    let stripped = trimmed.strip_suffix('/').unwrap_or(trimmed);
+    if stripped.len() > MAX_BASE_PATH_BYTES {
+        return Err(format!(
+            "ui.base_path exceeds {MAX_BASE_PATH_BYTES} bytes"
+        ));
+    }
+    for (idx, seg) in stripped[1..].split('/').enumerate() {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err(format!(
+                "ui.base_path '{trimmed}' must not contain empty, '.', or '..' segments"
+            ));
+        }
+        if idx == 0 && seg.eq_ignore_ascii_case(".well-known") {
+            return Err("ui.base_path must not start with '/.well-known'".into());
+        }
+    }
+    Ok(stripped.to_string())
+}
+
+fn validate_loopback_bind(hints: Option<&ExistingConfigHints>) -> Result<String, String> {
+    let Some(raw) = hints.and_then(|h| h.ui_bind.as_deref()).map(str::trim).filter(|s| !s.is_empty())
+    else {
+        return Ok(LOOPBACK_BIND.to_string());
+    };
+    let unbracketed = strip_brackets(raw);
+    if !is_loopback_host(unbracketed) {
+        return Err(format!(
+            "[ui].bind is set to non-loopback address '{raw}'. Tailscale Serve requires loopback-only binding (set [ui].bind = \"127.0.0.1\" or \"::1\") so imp ui is never exposed directly on LAN."
+        ));
+    }
+    if unbracketed.parse::<Ipv6Addr>().is_ok_and(|ip| ip.is_loopback()) {
+        Ok("[::1]".to_string())
+    } else if let Ok(v4) = unbracketed.parse::<Ipv4Addr>() {
+        Ok(v4.to_string())
+    } else {
+        Ok(LOOPBACK_BIND.to_string())
+    }
+}
+
+fn build_target_url(bind_host: &str, port: u16, base_path: &str) -> String {
+    format!("http://{bind_host}:{port}{base_path}")
+}
+
+fn build_https_url(dns_name: &str, https_port: u16, base_path: &str) -> String {
+    if https_port == DEFAULT_HTTPS_PORT {
+        format!("https://{dns_name}{base_path}")
+    } else {
+        format!("https://{dns_name}:{https_port}{base_path}")
+    }
+}
+
+fn build_serve_args(https_port: u16, base_path: &str, target_url: &str) -> Vec<String> {
+    let mut args = vec![
+        "serve".to_string(),
+        "--bg".to_string(),
+        format!("--https={https_port}"),
+    ];
+    if !base_path.is_empty() {
+        args.push(format!("--set-path={base_path}"));
+    }
+    args.push(target_url.to_string());
+    args
+}
+
+fn build_serve_off_args(https_port: u16, base_path: &str) -> Vec<String> {
+    let mut args = vec!["serve".to_string(), format!("--https={https_port}")];
+    if !base_path.is_empty() {
+        args.push(format!("--set-path={base_path}"));
+    }
+    args.push("off".to_string());
+    args
+}
+
+fn format_tailscale_cmd(args: &[String]) -> String {
+    format!("tailscale {}", args.join(" "))
+}
+
+fn is_valid_dns_hostname(host: &str) -> bool {
+    if host.is_empty() || host.len() > 253 || !host.contains('.') {
+        return false;
+    }
+    host.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })
+}
+
+fn extract_tailscale_dns_name(status: &TailscaleStatus) -> Option<String> {
+    let self_node = status.self_node.as_ref()?;
+    let primary = self_node.dns_name.trim().trim_end_matches('.').to_ascii_lowercase();
+    if is_valid_dns_hostname(&primary) {
+        return Some(primary);
+    }
+    let host = self_node.host_name.trim().trim_matches('.');
+    let suffix = status
+        .current_tailnet
+        .as_ref()
+        .map(|t| t.magic_dns_suffix.trim().trim_matches('.'))
+        .unwrap_or("");
+    if !host.is_empty() && !suffix.is_empty() {
+        let joined = format!("{host}.{suffix}").to_ascii_lowercase();
+        if is_valid_dns_hostname(&joined) {
+            return Some(joined);
+        }
+    }
+    None
+}
+
+fn clean_tailnet_name(status: &TailscaleStatus) -> Option<String> {
+    let raw = status.current_tailnet.as_ref()?.name.trim();
+    (!raw.is_empty() && raw.len() <= 128 && !raw.chars().any(char::is_control))
+        .then(|| raw.to_string())
+}
+
+fn clean_auth_url(raw: &str) -> Option<String> {
+    let t = raw.trim();
+    if t.is_empty() || t.len() > 2048 || t.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return None;
+    }
+    let parsed = reqwest::Url::parse(t).ok()?;
+    (parsed.scheme() == "https" && parsed.host_str().is_some()).then(|| t.to_string())
+}
+
+/// Parses an RFC 3339 timestamp into Unix epoch seconds (returns `None` for Go zero `0001-01-01`).
+pub(crate) fn parse_rfc3339_epoch_secs(raw: &str) -> Option<i64> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let dt = DateTime::parse_from_rfc3339(s).ok()?;
+    (dt.year() > 1).then(|| dt.timestamp())
+}
+
+fn now_epoch_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn is_key_expired_now(status: &TailscaleStatus) -> bool {
+    let Some(raw) = status.self_node.as_ref().map(|s| s.key_expiry.as_str()) else {
+        return false;
+    };
+    parse_rfc3339_epoch_secs(raw).is_some_and(|exp| exp <= now_epoch_secs())
+}
+
+struct TsCmdResult {
+    code: i32,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+/// Executes a `tailscale` subprocess in its own process group with scrubbed secret env vars and a
+/// bounded wall-clock timeout so a wedged `tailscaled` cannot hang setup or `install.sh --yes`.
+async fn run_tailscale_cmd(
+    env: &SetupEnv,
+    tailscale_bin: &Path,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<TsCmdResult, String> {
+    let mut cmd = std::process::Command::new(tailscale_bin);
+    scrub_std_child_env(&mut cmd, &[]);
+    if let Some(ref home) = env.home {
+        cmd.env("HOME", home);
+    }
+    if let Some(ref xdg) = env.xdg_config_home {
+        cmd.env("XDG_CONFIG_HOME", xdg);
+    }
+    if let Some(ref xdg) = env.xdg_state_home {
+        cmd.env("XDG_STATE_HOME", xdg);
+    }
+    if let Some(ref path) = env.path {
+        cmd.env("PATH", path);
+    } else {
+        cmd.env_remove("PATH");
+    }
+    cmd.args(args);
+    match run_command_pgid(cmd, None, timeout, None).await {
+        Ok(CommandRunOutcome::Exited { code, stdout, stderr }) => Ok(TsCmdResult { code, stdout, stderr }),
+        Ok(CommandRunOutcome::TimedOut) => Err(format!(
+            "timed out after {}s waiting for 'tailscale {}'",
+            timeout.as_secs().max(1),
+            args.join(" ")
+        )),
+        Ok(CommandRunOutcome::Cancelled) => {
+            Err(format!("cancelled 'tailscale {}'", args.join(" ")))
+        }
+        Err(e) => Err(format!("failed to run 'tailscale {}': {e}", args.join(" "))),
+    }
+}
+
+fn check_status_tailnet_lock_unsigned(status: &TailscaleStatus) -> Option<String> {
+    let self_key = status
+        .self_node
+        .as_ref()
+        .map(|s| s.public_key.trim())
+        .filter(|s| !s.is_empty());
+    let explicit_unsigned = status
+        .self_node
+        .as_ref()
+        .and_then(|s| s.node_key_signed)
+        == Some(false);
+    let health_unsigned = status.health.iter().any(|h| {
+        let lc = h.to_ascii_lowercase();
+        lc.contains("tailnet lock")
+            && (lc.contains("not signed") || lc.contains("unsigned") || lc.contains("locked"))
+    });
+    (explicit_unsigned || health_unsigned)
+        .then(|| self_key.unwrap_or("<nodekey>").to_string())
+}
+
+async fn check_cli_tailnet_lock_unsigned(
+    env: &SetupEnv,
+    tailscale_bin: &Path,
+    fallback_key: Option<&str>,
+) -> Option<String> {
+    let out = run_tailscale_cmd(
+        env,
+        tailscale_bin,
+        &["lock", "status", "--json"],
+        TAILSCALE_QUERY_TIMEOUT,
+    )
+    .await
+    .ok()?;
+    if out.code != 0 {
+        return None;
+    }
+    let lock_st = serde_json::from_slice::<TailscaleLockStatus>(&out.stdout).ok()?;
+    if lock_st.enabled && lock_st.node_key_signed == Some(false) {
+        let key = if !lock_st.node_key.trim().is_empty() {
+            lock_st.node_key.trim().to_string()
+        } else {
+            fallback_key.unwrap_or("<nodekey>").to_string()
+        };
+        return Some(key);
+    }
+    None
+}
+
+async fn check_tailnet_lock_unsigned(
+    env: &SetupEnv,
+    tailscale_bin: &Path,
+    status: &TailscaleStatus,
+) -> Option<String> {
+    if let Some(key) = check_status_tailnet_lock_unsigned(status) {
+        return Some(key);
+    }
+    let self_key = status
+        .self_node
+        .as_ref()
+        .map(|s| s.public_key.trim())
+        .filter(|s| !s.is_empty());
+    check_cli_tailnet_lock_unsigned(env, tailscale_bin, self_key).await
+}
+
+fn macos_tailscale_app_present(env: &SetupEnv) -> bool {
+    env.platform == ServicePlatform::MacOs && env.macos_tailscale_app.is_dir()
+}
+
+fn tailscale_missing_error(env: &SetupEnv, port: u16) -> String {
+    match env.platform {
+        ServicePlatform::MacOs => {
+            if macos_tailscale_app_present(env) {
+                let app = env.macos_tailscale_app.display();
+                format!(
+                    "tailscale CLI was not found in PATH, but {app} is installed. \
+                     Enable CLI integration in Tailscale.app settings (or symlink {app}/Contents/MacOS/Tailscale into /usr/local/bin/tailscale), \
+                     authenticate with 'tailscale up', then re-run 'imp setup tailscale --port {port}'."
+                )
+            } else {
+                format!(
+                    "tailscale CLI was not found in PATH. Install Tailscale from https://tailscale.com/download/mac \
+                     (or run 'brew install --cask tailscale' and enable the CLI in Tailscale settings), \
+                     authenticate with 'tailscale up', then re-run 'imp setup tailscale --port {port}'."
+                )
+            }
+        }
+        ServicePlatform::Linux => format!(
+            "tailscale CLI was not found in PATH. Install Tailscale from https://tailscale.com/download/linux \
+             using your distribution's package repository, start and authenticate with \
+             'sudo systemctl enable --now tailscaled && sudo tailscale up', \
+             then re-run 'imp setup tailscale --port {port}'."
+        ),
+    }
+}
+
+fn tailscale_up_cmd(platform: ServicePlatform) -> &'static str {
+    match platform {
+        ServicePlatform::MacOs => "tailscale up",
+        ServicePlatform::Linux => "sudo tailscale up",
+    }
+}
+
+fn is_connection_refused(err: &reqwest::Error) -> bool {
+    let mut cur: Option<&(dyn StdError + 'static)> = Some(err);
+    while let Some(e) = cur {
+        if let Some(io_err) = e.downcast_ref::<std::io::Error>() {
+            if io_err.kind() == ErrorKind::ConnectionRefused {
+                return true;
+            }
+        }
+        cur = e.source();
+    }
+    false
+}
+
+async fn read_bounded_json(mut resp: reqwest::Response) -> Result<Value, String> {
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| format!("read response: {e}"))? {
+        if buf.len().saturating_add(chunk.len()) > MAX_WELL_KNOWN_BYTES {
+            return Err("response exceeded 64 KiB cap".into());
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&buf).map_err(|e| format!("invalid JSON: {e}"))
+}
+
+fn parse_auth_modes(body: &Value) -> Vec<String> {
+    body.get("auth_modes")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+async fn probe_local_ui_port(bind_host: &str, port: u16, base_path: &str) -> LocalUiProbe {
+    let url = format!("http://{bind_host}:{port}{base_path}/.well-known/impromptu");
+    let client = match reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(LOCAL_PREFLIGHT_TIMEOUT)
+        .build()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            return LocalUiProbe {
+                running: false,
+                foreign: true,
+                foreign_detail: Some(format!("failed to build loopback preflight HTTP client: {e}")),
+                instance_id: None,
+                auth_modes: Vec::new(),
+            };
+        }
+    };
+
+    match client.get(&url).send().await {
+        Err(e) if is_connection_refused(&e) => LocalUiProbe {
+            running: false,
+            foreign: false,
+            foreign_detail: None,
+            instance_id: None,
+            auth_modes: Vec::new(),
+        },
+        Err(e) => LocalUiProbe {
+            running: false,
+            foreign: true,
+            foreign_detail: Some(format!("non-HTTP or unresponsive service on {bind_host}:{port} ({e})")),
+            instance_id: None,
+            auth_modes: Vec::new(),
+        },
+        Ok(resp) => {
+            let status = resp.status();
+            if !status.is_success() {
+                return LocalUiProbe {
+                    running: false,
+                    foreign: true,
+                    foreign_detail: Some(format!(
+                        "{url} returned HTTP {} (expected 200 with service=\"impromptu\")",
+                        status.as_u16()
+                    )),
+                    instance_id: None,
+                    auth_modes: Vec::new(),
+                };
+            }
+            match read_bounded_json(resp).await {
+                Ok(body) if body.get("service").and_then(Value::as_str) == Some("impromptu") => {
+                    let instance_id = body
+                        .get("instance_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned);
+                    let auth_modes = parse_auth_modes(&body);
+                    LocalUiProbe {
+                        running: true,
+                        foreign: false,
+                        foreign_detail: None,
+                        instance_id,
+                        auth_modes,
+                    }
+                }
+                Ok(body) => {
+                    let svc = body
+                        .get("service")
+                        .and_then(Value::as_str)
+                        .unwrap_or("<missing>");
+                    LocalUiProbe {
+                        running: false,
+                        foreign: true,
+                        foreign_detail: Some(format!(
+                            "{url} reported service={svc:?} instead of \"impromptu\""
+                        )),
+                        instance_id: None,
+                        auth_modes: Vec::new(),
+                    }
+                }
+                Err(e) => LocalUiProbe {
+                    running: false,
+                    foreign: true,
+                    foreign_detail: Some(format!("{url} returned non-Impromptu body ({e})")),
+                    instance_id: None,
+                    auth_modes: Vec::new(),
+                },
+            }
+        }
+    }
+}
+
+fn has_device_or_token_auth_mode(modes: &[String]) -> bool {
+    modes.iter().any(|m| {
+        matches!(
+            m.as_str(),
+            "device_pair" | "device" | "bearer_token" | "token"
+        )
+    })
+}
+
+async fn wait_for_https_cert_ready(
+    env: &SetupEnv,
+    https_url: &str,
+    expected_instance_id: Option<&str>,
+    allow_unauthenticated: bool,
+) -> Result<(), String> {
+    let probe_url = match env.https_probe_url_override.as_deref() {
+        Some(raw) => {
+            if !is_valid_https_probe_url(raw) {
+                return Err(format!(
+                    "invalid https_probe_url_override '{raw}': expected https:// or loopback http:// URL"
+                ));
+            }
+            raw.to_string()
+        }
+        None => format!("{}/.well-known/impromptu", https_url.trim_end_matches('/')),
+    };
+    let clamped_timeout = env
+        .https_probe_timeout
+        .clamp(Duration::from_millis(10), Duration::from_secs(300));
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(CERT_PROBE_REQ_TIMEOUT.min(clamped_timeout.max(Duration::from_millis(100))))
+        .build()
+        .map_err(|e| format!("failed to build HTTPS probe client: {e}"))?;
+
+    let now = tokio::time::Instant::now();
+    let deadline = now
+        .checked_add(clamped_timeout)
+        .unwrap_or(now + DEFAULT_CERT_READY_TIMEOUT);
+    let mut last_err: Option<String> = None;
+    loop {
+        let attempt = tokio::time::timeout_at(deadline, async {
+            match client.get(&probe_url).send().await {
+                Ok(resp) if resp.status().is_success() => match read_bounded_json(resp).await {
+                    Ok(body) => {
+                        if body.get("service").and_then(Value::as_str) != Some("impromptu") {
+                            Err(format!("{probe_url} did not return service=\"impromptu\""))
+                        } else if let Some(want_id) = expected_instance_id.filter(|want| {
+                            body.get("instance_id").and_then(Value::as_str).unwrap_or("") != *want
+                        }) {
+                            let got_id =
+                                body.get("instance_id").and_then(Value::as_str).unwrap_or("");
+                            Err(format!(
+                                "{probe_url} returned instance_id '{got_id}' (expected '{want_id}')"
+                            ))
+                        } else {
+                            let modes = parse_auth_modes(&body);
+                            if allow_unauthenticated || has_device_or_token_auth_mode(&modes) {
+                                Ok(())
+                            } else {
+                                Err(format!(
+                                    "{probe_url} has no device/token auth enabled yet (auth_modes={modes:?}); restart imp ui to apply [ui] auth settings"
+                                ))
+                            }
+                        }
+                    }
+                    Err(e) => Err(format!("{probe_url}: {e}")),
+                },
+                Ok(resp) => Err(format!("{probe_url} returned HTTP {}", resp.status().as_u16())),
+                Err(e) => Err(format!("{probe_url} failed: {e}")),
+            }
+        })
+        .await;
+
+        match attempt {
+            Ok(Ok(())) => return Ok(()),
+            Ok(Err(err)) => last_err = Some(err),
+            Err(_) => {
+                if last_err.is_none() {
+                    last_err = Some(format!("{probe_url} timed out"));
+                }
+                break;
+            }
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let sleep_for = env.https_probe_retry_delay.min(deadline - now);
+        if sleep_for.is_zero() {
+            break;
+        }
+        tokio::time::sleep(sleep_for).await;
+    }
+    Err(last_err.unwrap_or_else(|| format!("{probe_url} timed out")))
+}
+
+fn proxy_matches_local(raw: &str, local_port: u16, base_path: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(raw.trim()) else {
+        return false;
+    };
+    if url.scheme() != "http" {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    if !is_loopback_host(strip_brackets(host)) {
+        return false;
+    }
+    if url.port_or_known_default() != Some(local_port) {
+        return false;
+    }
+    let norm_path = url.path().trim_end_matches('/');
+    norm_path == base_path
+}
+
+fn parse_serve_host_port(key: &str) -> Option<(String, u16)> {
+    let (host_raw, port_raw) = key.rsplit_once(':')?;
+    let host = host_raw.trim().trim_end_matches('.').to_ascii_lowercase();
+    if !is_valid_dns_hostname(&host) {
+        return None;
+    }
+    let port = port_raw.parse::<u16>().ok().filter(|&p| p >= 1)?;
+    Some((host, port))
+}
+
+fn describe_serve_handler(h: &TsServeHandler) -> String {
+    if let Some(ref p) = h.proxy {
+        return p.clone();
+    }
+    if let Some(ref p) = h.path {
+        return format!("file:{p}");
+    }
+    if h.text.is_some() {
+        return "static-text".into();
+    }
+    "unknown-handler".into()
+}
+
+fn inspect_serve_config(
+    cfg: &TsServeJson,
+    https_port: u16,
+    local_port: u16,
+    base_path: &str,
+    expected_dns_name: Option<&str>,
+) -> ServeInspection {
+    let mut same_target_mapped = false;
+    let mut bg_same_target_for_host = false;
+    let mut mapped_host = None;
+    let mut bg_tcp_https = false;
+    let mut conflict_target = None;
+    let mut funnel_ports = Vec::new();
+    let want_mount = if base_path.is_empty() { "/" } else { base_path };
+    let port_key = https_port.to_string();
+
+    for (is_bg, entry) in std::iter::once((true, cfg))
+        .chain(cfg.foreground.values().map(|fg| (false, fg)))
+    {
+        for (hp, &enabled) in &entry.allow_funnel {
+            if enabled {
+                let p = hp
+                    .rsplit_once(':')
+                    .and_then(|(_, raw)| raw.parse::<u16>().ok())
+                    .unwrap_or(DEFAULT_HTTPS_PORT);
+                if !funnel_ports.contains(&p) {
+                    funnel_ports.push(p);
+                }
+            }
+        }
+        if let Some(tcp) = entry.tcp.get(&port_key) {
+            if is_bg && tcp.https == Some(true) {
+                bg_tcp_https = true;
+            }
+            if let Some(ref fwd) = tcp.tcp_forward {
+                if !fwd.trim().is_empty() && conflict_target.is_none() {
+                    conflict_target = Some(format!("tcp:{fwd}"));
+                }
+            }
+        }
+        for (hp, web) in &entry.web {
+            let Some((host, port)) = parse_serve_host_port(hp) else {
+                continue;
+            };
+            if port != https_port {
+                continue;
+            }
+            for (mount, handler) in &web.handlers {
+                let norm_mount = if mount.len() > 1 {
+                    mount.trim_end_matches('/')
+                } else {
+                    mount.as_str()
+                };
+                if norm_mount != want_mount {
+                    continue;
+                }
+                if handler
+                    .proxy
+                    .as_deref()
+                    .is_some_and(|p| proxy_matches_local(p, local_port, base_path))
+                {
+                    same_target_mapped = true;
+                    let host_matches = expected_dns_name
+                        .is_some_and(|want| host.eq_ignore_ascii_case(want));
+                    if is_bg && host_matches {
+                        bg_same_target_for_host = true;
+                        mapped_host = Some(host.clone());
+                    } else if mapped_host.is_none() {
+                        mapped_host = Some(host.clone());
+                    }
+                } else if conflict_target.is_none() {
+                    conflict_target = Some(describe_serve_handler(handler));
+                }
+            }
+        }
+    }
+    funnel_ports.sort_unstable();
+    ServeInspection {
+        same_target_mapped,
+        bg_same_target_for_host,
+        mapped_host,
+        bg_tcp_https,
+        conflict_target,
+        funnel_ports,
+    }
+}
+
+async fn query_tailscale_serve_status(
+    env: &SetupEnv,
+    tailscale_bin: &Path,
+) -> Result<TsServeJson, String> {
+    let out = run_tailscale_cmd(
+        env,
+        tailscale_bin,
+        &["serve", "status", "--json"],
+        TAILSCALE_QUERY_TIMEOUT,
+    )
+    .await?;
+    if out.code != 0 {
+        let detail = summarize_output(&out.stdout, &out.stderr);
+        let lower = detail.to_ascii_lowercase();
+        if env.platform == ServicePlatform::Linux
+            && (lower.contains("access denied")
+                || lower.contains("permission denied")
+                || lower.contains("operator"))
+        {
+            return Err(format!(
+                "'tailscale serve status --json' failed ({detail}). Grant your user Tailscale operator access with 'sudo tailscale set --operator=\"$USER\"' and retry."
+            ));
+        }
+        let suffix = if detail.is_empty() {
+            format!("exit code {}", out.code)
+        } else {
+            detail
+        };
+        return Err(format!("'tailscale serve status --json' failed ({suffix})."));
+    }
+    let trimmed = std::str::from_utf8(&out.stdout)
+        .map_err(|e| format!("invalid UTF-8 from 'tailscale serve status --json': {e}"))?
+        .trim();
+    if trimmed.is_empty() || trimmed == "null" {
+        return Ok(TsServeJson::default());
+    }
+    serde_json::from_str(trimmed)
+        .map_err(|e| format!("failed to parse 'tailscale serve status --json': {e}"))
+}
+
+async fn query_tailscale_status(
+    env: &SetupEnv,
+    tailscale_bin: &Path,
+    port: u16,
+    https_port: u16,
+    base_path: &str,
+) -> Result<VerifiedTailscaleInfo, String> {
+    let up_cmd = tailscale_up_cmd(env.platform);
+    let out = run_tailscale_cmd(
+        env,
+        tailscale_bin,
+        &["status", "--json"],
+        TAILSCALE_QUERY_TIMEOUT,
+    )
+    .await?;
+    if out.code != 0 {
+        let detail = summarize_output(&out.stdout, &out.stderr);
+        let daemon_hint = match env.platform {
+            ServicePlatform::MacOs => {
+                "Open Tailscale.app (or start tailscaled) and authenticate with 'tailscale up'"
+            }
+            ServicePlatform::Linux => {
+                "Check 'systemctl status tailscaled', start tailscaled with 'sudo systemctl enable --now tailscaled', and authenticate with 'sudo tailscale up'"
+            }
+        };
+        let suffix = if detail.is_empty() {
+            format!("exit code {}", out.code)
+        } else {
+            detail
+        };
+        return Err(format!(
+            "Tailscale is unavailable or daemon stopped ({suffix}). {daemon_hint}, \
+             then re-run 'imp setup tailscale --port {port}'."
+        ));
+    }
+
+    let status: TailscaleStatus = serde_json::from_slice(&out.stdout).map_err(|e| {
+        format!(
+            "failed to parse 'tailscale status --json' output ({e}). \
+             Check 'tailscale status', run '{up_cmd}' if needed, and retry."
+        )
+    })?;
+    let auth_suffix = clean_auth_url(&status.auth_url)
+        .map(|u| format!(" (AuthURL: {u})"))
+        .unwrap_or_default();
+
+    match TailscaleBackendState::parse(&status.backend_state) {
+        TailscaleBackendState::Running => {}
+        TailscaleBackendState::NeedsLogin | TailscaleBackendState::NoState => {
+            return Err(format!(
+                "Tailscale is installed but not logged in (state: {}). \
+                 Run '{up_cmd}' to authenticate{auth_suffix}, then re-run 'imp setup tailscale --port {port}'.",
+                status.backend_state.trim()
+            ));
+        }
+        TailscaleBackendState::Stopped => {
+            return Err(format!(
+                "Tailscale is currently stopped. Run '{up_cmd}' to connect{auth_suffix}, \
+                 then re-run 'imp setup tailscale --port {port}'."
+            ));
+        }
+        TailscaleBackendState::NeedsMachineAuth => {
+            return Err(format!(
+                "Tailscale device requires admin approval (state: NeedsMachineAuth). \
+                 Approve this machine at https://login.tailscale.com/admin/machines, \
+                 then re-run 'imp setup tailscale --port {port}'."
+            ));
+        }
+        TailscaleBackendState::Starting => {
+            return Err(format!(
+                "Tailscale daemon is still starting. Wait a moment, check 'tailscale status', \
+                 and re-run 'imp setup tailscale --port {port}'."
+            ));
+        }
+        TailscaleBackendState::Other(state) => {
+            let label = if state.is_empty() { "unknown" } else { state };
+            return Err(format!(
+                "Tailscale is not ready (state: {label}). Run '{up_cmd}' and check 'tailscale status'{auth_suffix}, \
+                 then re-run 'imp setup tailscale --port {port}'."
+            ));
+        }
+    }
+
+    if is_key_expired_now(&status) {
+        return Err(format!(
+            "Tailscale node key has expired. Run '{up_cmd}' to re-authenticate{auth_suffix}, \
+             then re-run 'imp setup tailscale --port {port}'."
+        ));
+    }
+
+    if let Some(node_key) = check_status_tailnet_lock_unsigned(&status) {
+        return Err(format!(
+            "Tailnet Lock is enabled and this host's node key is unsigned ({node_key}). \
+             On a signing device, run 'tailscale lock sign {node_key}', \
+             then re-run 'imp setup tailscale --port {port}'."
+        ));
+    }
+
+    if status
+        .current_tailnet
+        .as_ref()
+        .and_then(|t| t.magic_dns_enabled)
+        == Some(false)
+    {
+        return Err(format!(
+            "MagicDNS is disabled on this tailnet. Enable MagicDNS and HTTPS Certificates at \
+             https://login.tailscale.com/admin/dns, then re-run 'imp setup tailscale --port {port}'."
+        ));
+    }
+
+    let dns_name = extract_tailscale_dns_name(&status).ok_or_else(|| {
+        format!(
+            "Tailscale is connected, but no MagicDNS hostname (Self.DNSName) was reported. \
+             Enable MagicDNS and HTTPS Certificates at https://login.tailscale.com/admin/dns, \
+             then re-run 'imp setup tailscale --port {port}'."
+        )
+    })?;
+
+    if let Some(ref domains) = status.cert_domains {
+        let matched = domains
+            .iter()
+            .any(|d| d.trim().trim_end_matches('.').eq_ignore_ascii_case(&dns_name));
+        if !matched {
+            return Err(format!(
+                "Tailscale HTTPS Certificates are disabled on this tailnet (CertDomains does not include '{dns_name}'). \
+                 Enable HTTPS Certificates at https://login.tailscale.com/admin/dns, \
+                 then re-run 'imp setup tailscale --port {port}'."
+            ));
+        }
+    }
+
+    let https_url = build_https_url(&dns_name, https_port, base_path);
+    let self_public_key = status
+        .self_node
+        .as_ref()
+        .map(|s| s.public_key.trim())
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    Ok(VerifiedTailscaleInfo {
+        dns_name,
+        tailnet_name: clean_tailnet_name(&status),
+        https_url,
+        self_public_key,
+    })
+}
+
+fn generate_auth_token_hex() -> Result<String, String> {
+    let mut buf = [0u8; AUTH_TOKEN_BYTES];
+    let mut rng = fs::File::open("/dev/urandom")
+        .map_err(|e| format!("failed to open /dev/urandom to generate [ui].auth_token: {e}"))?;
+    rng.read_exact(&mut buf)
+        .map_err(|e| format!("failed to read OS CSPRNG bytes for [ui].auth_token: {e}"))?;
+    if buf.iter().all(|&b| b == 0) {
+        return Err("OS CSPRNG returned all-zero bytes for [ui].auth_token".into());
+    }
+    Ok(hex::encode(buf))
+}
+
+/// Atomically writes `path` via a sibling `0600` temp file + rename so secrets in `config.toml`
+/// are never readable by group/other, even when hardening an existing file with looser mode.
+fn write_private_file_atomic(path: &Path, content: &[u8]) -> Result<(), String> {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "refusing to overwrite symlinked config file: {}",
+                path.display()
+            ));
+        }
+    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| format!("config path has no parent directory: {}", path.display()))?;
+    ensure_private_dir(parent)?;
+    write_file_atomic_mode(path, content, true)
+}
+
+struct TailscaleConfigOutcome {
+    config_updated: bool,
+    updated_keys: Vec<String>,
+    auth_token_generated: bool,
+    allow_unauthenticated: bool,
+    note: Option<String>,
+}
+
+/// Ensures `config.toml` exists (`0600`) and converges `[ui]` Tailscale HTTPS + auth keys
+/// (`trusted_proxies`, `public_url` incl. MagicDNS rename, `device_auth`, `auth_token`) without
+/// altering unrelated user keys, custom proxy CIDRs, formatting, or comments.
+fn ensure_tailscale_ui_config(
+    env: &SetupEnv,
+    config_path: &Path,
+    explicit_store: Option<&Path>,
+    hints: Option<&ExistingConfigHints>,
+    port: u16,
+    concrete_https_url: Option<&str>,
+    dry_run: bool,
+) -> Result<TailscaleConfigOutcome, String> {
+    let mut created = false;
+    let mut new_state_dir: Option<PathBuf> = None;
+    let raw = match fs::read_to_string(config_path) {
+        Ok(existing) => existing,
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            created = true;
+            let store_path = match resolve_store_file(env, explicit_store, hints) {
+                Ok(p) => p,
+                Err(_) if explicit_store.is_none() => config_path
+                    .parent()
+                    .ok_or_else(|| format!("invalid config path: {}", config_path.display()))?
+                    .join("store.db"),
+                Err(e) => return Err(e),
+            };
+            new_state_dir = store_path.parent().map(Path::to_path_buf);
+            render_starter_config(&store_path, port)?
+        }
+        Err(e) => return Err(format!("failed to read config {}: {e}", config_path.display())),
+    };
+
+    let mut doc = raw
+        .parse::<toml_edit::DocumentMut>()
+        .map_err(|e| format!("failed to parse config {}: {e}", config_path.display()))?;
+    if !doc.contains_key("ui") {
+        doc.insert("ui", toml_edit::table());
+    }
+    let ui = doc
+        .get_mut("ui")
+        .and_then(toml_edit::Item::as_table_like_mut)
+        .ok_or_else(|| format!("invalid [ui] in {}: expected table", config_path.display()))?;
+
+    let mut updated_keys = Vec::new();
+    let mut auth_token_generated = false;
+    let mut note = None;
+
+    // 1. Converge `ui.trusted_proxies`: preserve all existing operator CIDRs and append missing loopback CIDRs.
+    match ui.get_mut("trusted_proxies") {
+        None => {
+            let mut proxies = toml_edit::Array::new();
+            for cidr in LOOPBACK_TRUSTED_PROXIES {
+                proxies.push(cidr);
+            }
+            ui.insert("trusted_proxies", toml_edit::value(proxies));
+            updated_keys.push("ui.trusted_proxies".to_string());
+        }
+        Some(item) => {
+            let arr = item.as_array_mut().ok_or_else(|| {
+                format!(
+                    "invalid [ui].trusted_proxies in {}: expected array of CIDR strings",
+                    config_path.display()
+                )
+            })?;
+            let existing: Vec<String> = arr
+                .iter()
+                .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+                .collect();
+            let mut appended = false;
+            for cidr in LOOPBACK_TRUSTED_PROXIES {
+                let bare = cidr.split('/').next().unwrap_or(cidr);
+                if !existing.iter().any(|e| e == cidr || e == bare) {
+                    arr.push(cidr);
+                    appended = true;
+                }
+            }
+            if appended {
+                updated_keys.push("ui.trusted_proxies".to_string());
+            }
+        }
+    }
+
+    // 2. Converge `ui.public_url` (including MagicDNS rename / --https-port / base_path drift).
+    if let Some(url) = concrete_https_url {
+        let cur = ui.get("public_url").and_then(toml_edit::Item::as_str);
+        if cur != Some(url) {
+            ui.insert("public_url", toml_edit::value(url));
+            updated_keys.push("ui.public_url".to_string());
+        }
+    }
+
+    let allow_unauthenticated = match ui.get("allow_unauthenticated") {
+        None => false,
+        Some(item) => item.as_bool().ok_or_else(|| {
+            format!(
+                "invalid [ui].allow_unauthenticated in {}: expected boolean",
+                config_path.display()
+            )
+        })?,
+    };
+
+    if allow_unauthenticated {
+        note = Some(
+            "[ui].allow_unauthenticated is true; skipped device_auth and auth_token (any peer on your tailnet can access this server without signing in)."
+                .to_string(),
+        );
+    } else {
+        let has_config_token = match ui.get("auth_token") {
+            Some(item) => {
+                if item.as_str().is_none_or(|s| s.trim().is_empty()) {
+                    return Err(format!(
+                        "invalid [ui].auth_token in {}: expected non-empty string",
+                        config_path.display()
+                    ));
+                }
+                true
+            }
+            None => false,
+        };
+        let has_any_token = has_config_token || env.has_env_ui_token;
+        match ui.get("device_auth") {
+            None => {
+                ui.insert("device_auth", toml_edit::value(true));
+                updated_keys.push("ui.device_auth".to_string());
+            }
+            Some(item) => {
+                let enabled = item.as_bool().ok_or_else(|| {
+                    format!(
+                        "invalid [ui].device_auth in {}: expected boolean",
+                        config_path.display()
+                    )
+                })?;
+                if !enabled && !has_any_token {
+                    ui.insert("device_auth", toml_edit::value(true));
+                    updated_keys.push("ui.device_auth".to_string());
+                }
+            }
+        }
+        if !has_config_token {
+            if env.has_env_ui_token {
+                note = Some(
+                    "IMP_UI_TOKEN/IMP_UI_AUTH_TOKEN is set in the environment; left [ui].auth_token unset on disk (ensure any background service also receives that variable or set [ui].auth_token in config.toml)."
+                        .to_string(),
+                );
+            } else {
+                if !dry_run {
+                    let token = generate_auth_token_hex()?;
+                    ui.insert("auth_token", toml_edit::value(token));
+                }
+                auth_token_generated = true;
+                updated_keys.push("ui.auth_token".to_string());
+            }
+        }
+    }
+
+    let config_updated = created || !updated_keys.is_empty();
+    if !dry_run {
+        if config_updated {
+            if let Some(ref state_dir) = new_state_dir {
+                ensure_private_dir(state_dir)?;
+            }
+            write_private_file_atomic(config_path, doc.to_string().as_bytes())?;
+        } else if let Ok(meta) = fs::symlink_metadata(config_path) {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "refusing to chmod symlinked config file: {}",
+                    config_path.display()
+                ));
+            }
+            #[cfg(unix)]
+            if meta.is_file() {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(config_path, fs::Permissions::from_mode(0o600)).map_err(|e| {
+                    format!("failed to set 0600 mode on {}: {e}", config_path.display())
+                })?;
+            }
+        }
+    }
+
+    Ok(TailscaleConfigOutcome {
+        config_updated,
+        updated_keys,
+        auth_token_generated,
+        allow_unauthenticated,
+        note,
+    })
+}
+
+fn merge_warnings(primary: Option<String>, secondary: Option<String>) -> Option<String> {
+    match (primary, secondary) {
+        (Some(a), Some(b)) => Some(format!("{a} {b}")),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+pub async fn setup_tailscale_status(
+    env: &SetupEnv,
+    opts: &TailscaleOpts,
+) -> Result<TailscaleStatusReport, String> {
+    let https_port = validate_https_port(opts.https_port)?;
+    let config_path = resolve_config_file(env, opts.config.as_deref())?;
+    let hints_cfg = read_existing_hints(&config_path)?;
+    let port = resolve_effective_port(opts.port, hints_cfg.as_ref())?;
+    let base_path = normalize_ui_base_path(
+        hints_cfg
+            .as_ref()
+            .map(|h| h.ui_base_path.as_str())
+            .unwrap_or(""),
+    )?;
+    let bind_host = validate_loopback_bind(hints_cfg.as_ref())
+        .unwrap_or_else(|_| LOOPBACK_BIND.to_string());
+    let target_url = build_target_url(&bind_host, port, &base_path);
+    let public_url = hints_cfg.as_ref().and_then(|h| h.ui_public_url.clone());
+    let device_auth = hints_cfg.as_ref().and_then(|h| h.ui_device_auth).unwrap_or(false);
+    let has_token = hints_cfg.as_ref().is_some_and(|h| h.ui_has_auth_token) || env.has_env_ui_token;
+    let auth_configured = device_auth || has_token;
+    let allow_funnel = hints_cfg.as_ref().is_some_and(|h| h.ui_allow_funnel);
+    let trusted_proxies_configured = hints_cfg.as_ref().is_some_and(|h| {
+        h.ui_trusted_proxies
+            .iter()
+            .any(|p| p == "127.0.0.1/32" || p == "127.0.0.1" || p == "::1/128" || p == "::1")
+    });
+    let local_probe = probe_local_ui_port(&bind_host, port, &base_path).await;
+    let app_present = macos_tailscale_app_present(env);
+
+    let mut report = TailscaleStatusReport {
+        state: "off".into(),
+        tailscale_installed: false,
+        macos_app_present: app_present,
+        backend_state: None,
+        dns_name: None,
+        tailnet_name: None,
+        key_expired: false,
+        tailnet_lock_unsigned: false,
+        magic_dns_enabled: None,
+        cert_domains_enabled: None,
+        serve_active: false,
+        serve_conflict: None,
+        funnel_active: false,
+        funnel_ports: Vec::new(),
+        https_port,
+        https_url: None,
+        target_url,
+        base_path: base_path.clone(),
+        config_path,
+        public_url: public_url.clone(),
+        public_url_drift: false,
+        device_auth,
+        auth_configured,
+        trusted_proxies_configured,
+        allow_funnel,
+        local_ui_running: local_probe.running,
+        foreign_port_conflict: local_probe.foreign,
+        hints: Vec::new(),
+    };
+
+    if let Err(bind_err) = validate_loopback_bind(hints_cfg.as_ref()) {
+        report.hints.push(bind_err);
+    }
+    if local_probe.foreign {
+        report.hints.push(format!(
+            "Foreign non-Impromptu service detected on {bind_host}:{port} ({}). Choose a free --port.",
+            local_probe.foreign_detail.as_deref().unwrap_or("unexpected response")
+        ));
+    }
+
+    let Some(tailscale_bin) = env.find_executable("tailscale") else {
+        report.state = "not_installed".into();
+        report.hints.push(tailscale_missing_error(env, port));
+        return Ok(report);
+    };
+    report.tailscale_installed = true;
+
+    let out = match run_tailscale_cmd(
+        env,
+        &tailscale_bin,
+        &["status", "--json"],
+        TAILSCALE_QUERY_TIMEOUT,
+    )
+    .await
+    {
+        Ok(o) if o.code == 0 => o,
+        Ok(o) => {
+            report.state = "daemon_stopped".into();
+            let detail = summarize_output(&o.stdout, &o.stderr);
+            report.hints.push(format!(
+                "Tailscale daemon unavailable ({detail}). {}",
+                match env.platform {
+                    ServicePlatform::MacOs => "Open Tailscale.app and run 'tailscale up'.",
+                    ServicePlatform::Linux => "Run 'sudo systemctl enable --now tailscaled' and 'sudo tailscale up'.",
+                }
+            ));
+            return Ok(report);
+        }
+        Err(e) => {
+            report.state = "daemon_stopped".into();
+            report.hints.push(e);
+            return Ok(report);
+        }
+    };
+
+    let Ok(ts_status) = serde_json::from_slice::<TailscaleStatus>(&out.stdout) else {
+        report.state = "daemon_stopped".into();
+        report.hints.push("Could not parse 'tailscale status --json'.".into());
+        return Ok(report);
+    };
+    report.backend_state = Some(ts_status.backend_state.trim().to_string());
+    report.dns_name = extract_tailscale_dns_name(&ts_status);
+    report.tailnet_name = clean_tailnet_name(&ts_status);
+    report.magic_dns_enabled = ts_status.current_tailnet.as_ref().and_then(|t| t.magic_dns_enabled);
+    report.key_expired = is_key_expired_now(&ts_status);
+
+    match TailscaleBackendState::parse(&ts_status.backend_state) {
+        TailscaleBackendState::Running => {}
+        TailscaleBackendState::NeedsMachineAuth => {
+            report.state = "needs_machine_auth".into();
+            report.hints.push("Approve this machine at https://login.tailscale.com/admin/machines.".into());
+            return Ok(report);
+        }
+        TailscaleBackendState::Starting => {
+            report.state = "daemon_stopped".into();
+            report.hints.push("Tailscale daemon is still starting; retry shortly.".into());
+            return Ok(report);
+        }
+        _ => {
+            report.state = "needs_login".into();
+            let auth_suffix = clean_auth_url(&ts_status.auth_url)
+                .map(|u| format!(" (AuthURL: {u})"))
+                .unwrap_or_default();
+            report.hints.push(format!(
+                "Run '{}' to sign in{auth_suffix}.",
+                tailscale_up_cmd(env.platform)
+            ));
+            return Ok(report);
+        }
+    }
+
+    if report.key_expired {
+        report.state = "needs_login".into();
+        report.hints.push(format!(
+            "Tailscale node key expired; run '{}' to re-authenticate.",
+            tailscale_up_cmd(env.platform)
+        ));
+        return Ok(report);
+    }
+
+    if let Some(node_key) = check_tailnet_lock_unsigned(env, &tailscale_bin, &ts_status).await {
+        report.tailnet_lock_unsigned = true;
+        report.state = "tailnet_lock_unsigned".into();
+        report.hints.push(format!(
+            "Sign this host's node key from a signing device: tailscale lock sign {node_key}"
+        ));
+        return Ok(report);
+    }
+
+    if report.magic_dns_enabled == Some(false) || report.dns_name.is_none() {
+        report.state = "magic_dns_disabled".into();
+        report.hints.push("Enable MagicDNS and HTTPS Certificates at https://login.tailscale.com/admin/dns.".into());
+        return Ok(report);
+    }
+
+    let dns_name = report.dns_name.clone().unwrap_or_default();
+    if let Some(ref domains) = ts_status.cert_domains {
+        let ok = domains
+            .iter()
+            .any(|d| d.trim().trim_end_matches('.').eq_ignore_ascii_case(&dns_name));
+        report.cert_domains_enabled = Some(ok);
+    }
+    let expected_https_url = build_https_url(&dns_name, https_port, &base_path);
+    report.public_url_drift = public_url
+        .as_deref()
+        .is_some_and(|cfg_url| cfg_url != expected_https_url);
+    if report.public_url_drift {
+        report.hints.push(format!(
+            "[ui].public_url differs from '{expected_https_url}'; re-run 'imp setup tailscale' to converge."
+        ));
+    }
+
+    let serve_cfg = match query_tailscale_serve_status(env, &tailscale_bin).await {
+        Ok(s) => s,
+        Err(e) => {
+            report.state = "daemon_stopped".into();
+            report.hints.push(e);
+            return Ok(report);
+        }
+    };
+    let insp = inspect_serve_config(&serve_cfg, https_port, port, &base_path, Some(&dns_name));
+    report.funnel_ports = insp.funnel_ports.clone();
+    report.funnel_active = !insp.funnel_ports.is_empty();
+    report.serve_active = insp.same_target_mapped;
+    report.serve_conflict = insp.conflict_target.clone();
+    if insp.same_target_mapped {
+        let live_host = insp.mapped_host.as_deref().unwrap_or(&dns_name);
+        report.https_url = Some(build_https_url(live_host, https_port, &base_path));
+    }
+
+    if insp.funnel_ports.contains(&https_port) || report.funnel_active {
+        let fp = insp.funnel_ports.first().copied().unwrap_or(https_port);
+        report.state = "funnel_warning".into();
+        report.hints.push(format!(
+            "Tailscale Funnel is enabled; disable public exposure with 'tailscale funnel --https={fp} off'."
+        ));
+    } else if let Some(ref conflict) = insp.conflict_target {
+        report.state = "conflict".into();
+        report.hints.push(format!(
+            "Port {https_port} is already mapped to {conflict}; run 'imp setup tailscale --https-port 8443' or '--force'."
+        ));
+    } else if report.cert_domains_enabled == Some(false) {
+        report.state = "certs_disabled".into();
+        report.hints.push("Enable HTTPS Certificates at https://login.tailscale.com/admin/dns.".into());
+    } else if insp.same_target_mapped {
+        report.state = "active".into();
+        if !auth_configured {
+            report.hints.push("Enable [ui].device_auth = true (or run 'imp setup tailscale') before sharing on a tailnet.".into());
+        }
+        if !trusted_proxies_configured {
+            report.hints.push("Add 127.0.0.1/32 and ::1/128 to [ui].trusted_proxies (or re-run 'imp setup tailscale').".into());
+        }
+        if !local_probe.running {
+            report.hints.push("imp ui is not listening on loopback; start it with 'imp setup service' or 'imp ui'.".into());
+        }
+    } else {
+        report.state = "off".into();
+        report.hints.push(format!(
+            "Run 'imp setup tailscale --port {port}' to publish over private Tailscale HTTPS."
+        ));
+    }
+    Ok(report)
+}
+
+pub async fn setup_tailscale_off_async(
+    env: &SetupEnv,
+    opts: &TailscaleOpts,
+) -> Result<TailscaleOffReport, String> {
+    let https_port = validate_https_port(opts.https_port)?;
+    let config_path = resolve_config_file(env, opts.config.as_deref())?;
+    let hints = read_existing_hints(&config_path)?;
+    let port = resolve_effective_port(opts.port, hints.as_ref())?;
+    let base_path = normalize_ui_base_path(
+        hints
+            .as_ref()
+            .map(|h| h.ui_base_path.as_str())
+            .unwrap_or(""),
+    )?;
+    let args = build_serve_off_args(https_port, &base_path);
+    let command = format_tailscale_cmd(&args);
+
+    if opts.dry_run {
+        return Ok(TailscaleOffReport {
+            dry_run: true,
+            https_port,
+            base_path,
+            command,
+            removed: false,
+            already_off: false,
+            config_path,
+        });
+    }
+
+    let tailscale_bin = env
+        .find_executable("tailscale")
+        .ok_or_else(|| tailscale_missing_error(env, port))?;
+    let serve_cfg = query_tailscale_serve_status(env, &tailscale_bin).await?;
+    let insp = inspect_serve_config(&serve_cfg, https_port, port, &base_path, None);
+
+    if !insp.same_target_mapped {
+        if let Some(ref conflict) = insp.conflict_target {
+            if !opts.force {
+                let mount = if base_path.is_empty() { "/" } else { &base_path };
+                return Err(format!(
+                    "Tailscale Serve https:{https_port}{mount} is mapped to a different upstream ({conflict}), not Impromptu; refusing to remove another service's handler."
+                ));
+            }
+        } else {
+            return Ok(TailscaleOffReport {
+                dry_run: false,
+                https_port,
+                base_path,
+                command,
+                removed: false,
+                already_off: true,
+                config_path,
+            });
+        }
+    }
+
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let out = run_tailscale_cmd(env, &tailscale_bin, &arg_refs, TAILSCALE_MUTATE_TIMEOUT).await?;
+    if out.code != 0 {
+        let detail = summarize_output(&out.stdout, &out.stderr);
+        let lower = detail.to_ascii_lowercase();
+        let extra = if env.platform == ServicePlatform::Linux
+            && (lower.contains("access denied")
+                || lower.contains("permission denied")
+                || lower.contains("operator"))
+        {
+            " Grant your user Tailscale operator access with 'sudo tailscale set --operator=\"$USER\"' (or run the command with sudo) and retry."
+        } else {
+            ""
+        };
+        let suffix = if detail.is_empty() {
+            format!("exit code {}", out.code)
+        } else {
+            detail
+        };
+        return Err(format!("'{command}' failed ({suffix}).{extra}"));
+    }
+
+    Ok(TailscaleOffReport {
+        dry_run: false,
+        https_port,
+        base_path,
+        command,
+        removed: true,
+        already_off: false,
+        config_path,
+    })
+}
+
+pub fn setup_tailscale_off(
+    env: &SetupEnv,
+    opts: &TailscaleOpts,
+) -> Result<TailscaleOffReport, String> {
+    block_on_setup_future(setup_tailscale_off_async(env, opts))
+}
+
+fn service_restart_hint(env: &SetupEnv) -> String {
+    match env.platform {
+        ServicePlatform::Linux => format!("systemctl --user restart {SYSTEMD_UNIT_NAME}"),
+        ServicePlatform::MacOs => {
+            format!("launchctl kickstart -k gui/{}/{LAUNCHD_LABEL}", env.euid)
+        }
+    }
+}
+
+pub async fn setup_tailscale_async(
+    env: &SetupEnv,
+    opts: &TailscaleOpts,
+) -> Result<TailscaleReport, String> {
+    let https_port = validate_https_port(opts.https_port)?;
+    let config_path = resolve_config_file(env, opts.config.as_deref())?;
+    let hints = read_existing_hints(&config_path)?;
+    let port = resolve_effective_port(opts.port, hints.as_ref())?;
+    let base_path = normalize_ui_base_path(
+        hints
+            .as_ref()
+            .map(|h| h.ui_base_path.as_str())
+            .unwrap_or(""),
+    )?;
+    let bind_host = validate_loopback_bind(hints.as_ref())?;
+    let target_url = build_target_url(&bind_host, port, &base_path);
+    let serve_args = build_serve_args(https_port, &base_path, &target_url);
+    let command = format_tailscale_cmd(&serve_args);
+
+    if opts.dry_run {
+        let placeholder_url = build_https_url(PLACEHOLDER_TS_HOST, https_port, &base_path);
+        let (https_url, concrete_url, tailnet_name) = match env.find_executable("tailscale") {
+            Some(bin) => match query_tailscale_status(env, &bin, port, https_port, &base_path).await
+            {
+                Ok(info) => (info.https_url.clone(), Some(info.https_url), info.tailnet_name),
+                Err(_) => (placeholder_url, None, None),
+            },
+            None => (placeholder_url, None, None),
+        };
+        let cfg_out = ensure_tailscale_ui_config(
+            env,
+            &config_path,
+            opts.store.as_deref(),
+            hints.as_ref(),
+            port,
+            concrete_url.as_deref(),
+            true,
+        )?;
+        return Ok(TailscaleReport {
+            dry_run: true,
+            target_url,
+            https_url,
+            https_port,
+            base_path,
+            command,
+            config_path,
+            config_updated: cfg_out.config_updated,
+            updated_keys: cfg_out.updated_keys,
+            auth_token_generated: cfg_out.auth_token_generated,
+            already_configured: false,
+            local_ui_running: false,
+            tailnet_name,
+            cert_ready: None,
+            ct_notice: None,
+            pair_withheld_reason: None,
+            warning: cfg_out.note,
+        });
+    }
+
+    // 1. Foreign-port preflight: NEVER expose a non-Impromptu local service over Tailscale Serve.
+    let local_probe = probe_local_ui_port(&bind_host, port, &base_path).await;
+    if local_probe.foreign {
+        return Err(format!(
+            "refusing to run 'tailscale serve': a non-Impromptu service is listening on {bind_host}:{port} ({}). Stop that service or pass '--port <free>' to use a different loopback port.",
+            local_probe.foreign_detail.as_deref().unwrap_or("unexpected response")
+        ));
+    }
+
+    // 2. Tailscale binary + daemon + auth + Tailnet Lock + MagicDNS + HTTPS certs preflight.
+    let tailscale_bin = env
+        .find_executable("tailscale")
+        .ok_or_else(|| tailscale_missing_error(env, port))?;
+    let info = query_tailscale_status(env, &tailscale_bin, port, https_port, &base_path).await?;
+
+    // 3. Tailscale Serve / Funnel & Tailnet Lock fail-closed preflight.
+    let serve_cfg = query_tailscale_serve_status(env, &tailscale_bin).await?;
+    if let Some(node_key) =
+        check_cli_tailnet_lock_unsigned(env, &tailscale_bin, info.self_public_key.as_deref()).await
+    {
+        return Err(format!(
+            "Tailnet Lock is enabled and this host's node key is unsigned ({node_key}). \
+             On a signing device, run 'tailscale lock sign {node_key}', \
+             then re-run 'imp setup tailscale --port {port}'."
+        ));
+    }
+    let insp = inspect_serve_config(
+        &serve_cfg,
+        https_port,
+        port,
+        &base_path,
+        Some(&info.dns_name),
+    );
+    let allow_funnel_cfg = hints.as_ref().is_some_and(|h| h.ui_allow_funnel);
+    if insp.funnel_ports.contains(&https_port) && !allow_funnel_cfg {
+        return Err(format!(
+            "Tailscale Funnel is active on HTTPS port {https_port} (public internet exposure). \
+             Disable it first with 'tailscale funnel --https={https_port} off' (or explicitly opt in via [ui].allow_funnel = true), \
+             then re-run 'imp setup tailscale'."
+        ));
+    }
+    if let Some(ref conflict) = insp.conflict_target {
+        if !opts.force {
+            let mount = if base_path.is_empty() { "/" } else { &base_path };
+            return Err(format!(
+                "Tailscale Serve https:{https_port}{mount} is already mapped to '{conflict}'. \
+                 Refusing to overwrite an existing service: use 'imp setup tailscale --https-port 8443' \
+                 (or configure a distinct [ui].base_path, or pass --force to replace it)."
+            ));
+        }
+    }
+
+    // 4. Harden `[ui]` auth + trusted_proxies + public_url (0600) BEFORE opening `tailscale serve`.
+    let cfg_out = ensure_tailscale_ui_config(
+        env,
+        &config_path,
+        opts.store.as_deref(),
+        hints.as_ref(),
+        port,
+        Some(&info.https_url),
+        false,
+    )?;
+
+    // 4b. Fail-closed auth gate (`specs/tailscale.md` §3.2.3): never open `tailscale serve --bg`
+    //     against an already-running unauthenticated `imp ui` (`ui.device_auth` and `ui.auth_token`
+    //     are restart-required keys, so the live process will not enforce them until restarted).
+    if local_probe.running
+        && !cfg_out.allow_unauthenticated
+        && !has_device_or_token_auth_mode(&local_probe.auth_modes)
+    {
+        let updated_note = if cfg_out.updated_keys.is_empty() {
+            format!(
+                "Config {} is hardened (0600), but the running imp ui process has not loaded it yet.",
+                config_path.display()
+            )
+        } else {
+            format!(
+                "Updated {} (0600): {}.",
+                config_path.display(),
+                cfg_out.updated_keys.join(", ")
+            )
+        };
+        let restart_cmd = service_restart_hint(env);
+        return Err(format!(
+            "refusing to run 'tailscale serve': imp ui on {bind_host}:{port} is currently running without device or token authentication (auth_modes={:?}). \
+             {updated_note} Restart imp ui (e.g. '{restart_cmd}') to apply [ui] authentication, then re-run 'imp setup tailscale --port {port}' (or explicitly set [ui].allow_unauthenticated = true).",
+            local_probe.auth_modes
+        ));
+    }
+
+    // 5. Configure `tailscale serve` (skipping redundant mutation only when a persistent
+    //    background entry already maps our current MagicDNS hostname on this port/path).
+    let already_configured = insp.bg_same_target_for_host && insp.bg_tcp_https && !opts.force;
+    if !already_configured {
+        let arg_refs: Vec<&str> = serve_args.iter().map(String::as_str).collect();
+        let out = run_tailscale_cmd(env, &tailscale_bin, &arg_refs, TAILSCALE_MUTATE_TIMEOUT).await?;
+        if out.code != 0 {
+            let detail = summarize_output(&out.stdout, &out.stderr);
+            let lower = detail.to_ascii_lowercase();
+            let extra = if env.platform == ServicePlatform::Linux
+                && (lower.contains("access denied")
+                    || lower.contains("permission denied")
+                    || lower.contains("operator"))
+            {
+                " Grant your user Tailscale operator access with 'sudo tailscale set --operator=\"$USER\"' (or run the command with sudo) and retry."
+            } else if lower.contains("https")
+                || lower.contains("serve is not enabled")
+                || lower.contains("login.tailscale.com")
+            {
+                " Enable MagicDNS and HTTPS Certificates in https://login.tailscale.com/admin/dns (or visit the Tailscale approval URL above) and retry."
+            } else {
+                ""
+            };
+            let suffix = if detail.is_empty() {
+                format!("exit code {}", out.code)
+            } else {
+                detail
+            };
+            return Err(format!("'{command}' failed ({suffix}).{extra}"));
+        }
+    }
+
+    // 6. Bounded HTTPS `/.well-known/impromptu` cert-readiness gate when `imp ui` is running.
+    let mut cert_ready = None;
+    let mut pair_withheld_reason = None;
+    let mut extra_warning = None;
+    if local_probe.running {
+        match wait_for_https_cert_ready(
+            env,
+            &info.https_url,
+            local_probe.instance_id.as_deref(),
+            cfg_out.allow_unauthenticated,
+        )
+        .await
+        {
+            Ok(()) => {
+                cert_ready = Some(true);
+            }
+            Err(err) => {
+                cert_ready = Some(false);
+                let msg = format!(
+                    "Tailscale HTTPS certificate / handshake check did not succeed within {}s ({err}). Check 'tailscale cert {}' and verify imp ui is running with [ui].device_auth = true, then retry.",
+                    env.https_probe_timeout.as_secs().max(1),
+                    info.dns_name
+                );
+                if opts.pair {
+                    return Err(format!(
+                        "{msg} Pairing QR withheld until HTTPS is ready."
+                    ));
+                }
+                extra_warning = Some(msg);
+            }
+        }
+    } else if opts.pair {
+        pair_withheld_reason = Some(format!(
+            "imp ui is not listening on {bind_host}:{port}; pairing QR withheld until HTTPS is reachable. Start the server with 'imp setup service --port {port}' or 'imp ui --port {port}', then run 'imp pair'."
+        ));
+    }
+
+    let ct_notice = (!already_configured).then(|| {
+        format!(
+            "Note: Let's Encrypt publishes issued TLS hostnames ({}) in public Certificate Transparency logs; your traffic and endpoints remain reachable only inside your tailnet.",
+            info.dns_name
+        )
+    });
+
+    Ok(TailscaleReport {
+        dry_run: false,
+        target_url,
+        https_url: info.https_url,
+        https_port,
+        base_path,
+        command,
+        config_path,
+        config_updated: cfg_out.config_updated,
+        updated_keys: cfg_out.updated_keys,
+        auth_token_generated: cfg_out.auth_token_generated,
+        already_configured,
+        local_ui_running: local_probe.running,
+        tailnet_name: info.tailnet_name,
+        cert_ready,
+        ct_notice,
+        pair_withheld_reason,
+        warning: merge_warnings(cfg_out.note, extra_warning),
+    })
+}
+
+fn block_on_setup_future<F, T>(fut: F) -> Result<T, String>
+where
+    F: std::future::Future<Output = Result<T, String>> + Send,
+    T: Send,
+{
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(|| handle.block_on(fut))
+        }
+        Ok(_) => std::thread::scope(|scope| {
+            scope
+                .spawn(move || {
+                    let rt = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .map_err(|e| format!("failed to create tokio runtime: {e}"))?;
+                    rt.block_on(fut)
+                })
+                .join()
+                .unwrap_or_else(|_| Err("setup worker thread panicked".into()))
+        }),
+        Err(_) => {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| format!("failed to create tokio runtime: {e}"))?;
+            rt.block_on(fut)
+        }
+    }
+}
+
+/// Synchronous wrapper preserving the M0 library API for unit tests and sync callers.
+pub fn setup_tailscale(env: &SetupEnv, opts: &TailscaleOpts) -> Result<TailscaleReport, String> {
+    block_on_setup_future(setup_tailscale_async(env, opts))
+}
+
+pub(crate) async fn run_tailscale_subcommand(
+    env: &SetupEnv,
+    opts: &TailscaleOpts,
+    cfg: Option<&Path>,
+    store: Option<&Path>,
+    principal: Option<&str>,
+    as_json: bool,
+    ui: Option<&dyn UiBackend>,
+) -> Result<(), String> {
+    if opts.status {
+        let rep = setup_tailscale_status(env, opts).await?;
+        if as_json {
+            return crate::cli::setup::print_json(&rep);
+        }
+        println!("[imp-setup] Tailscale status: {}", rep.state);
+        if let Some(ref url) = rep.https_url {
+            println!("[imp-setup] Active HTTPS URL: {} -> {}", url, rep.target_url);
+        } else {
+            println!("[imp-setup] Target loopback URL: {}", rep.target_url);
+        }
+        println!(
+            "[imp-setup] Auth: device_auth={} auth_configured={} trusted_proxies={} funnel_active={}",
+            rep.device_auth, rep.auth_configured, rep.trusted_proxies_configured, rep.funnel_active
+        );
+        for hint in &rep.hints {
+            println!("[imp-setup] Hint: {hint}");
+        }
+        return Ok(());
+    }
+
+    if opts.off {
+        let rep = setup_tailscale_off_async(env, opts).await?;
+        if as_json {
+            return crate::cli::setup::print_json(&rep);
+        }
+        if rep.dry_run {
+            println!("[imp-setup] [dry-run] Would run: {}", rep.command);
+        } else if rep.already_off {
+            println!(
+                "[imp-setup] Tailscale Serve mapping on https:{}{} is already off.",
+                rep.https_port,
+                if rep.base_path.is_empty() { "" } else { &rep.base_path }
+            );
+        } else {
+            println!(
+                "[imp-setup] Disabled Tailscale Serve mapping ({}). Tailscale sign-in, config.toml, store.db, and devices.db were preserved.",
+                rep.command
+            );
+        }
+        return Ok(());
+    }
+
+    let report = setup_tailscale_async(env, opts).await?;
+    if as_json {
+        if opts.pair && report.cert_ready == Some(true) {
+            let ui_backend = ui.ok_or_else(|| {
+                "UI backend is not attached; --pair requires a UiBackend".to_string()
+            })?;
+            let store_paths = crate::cli::pair::collect_store_paths(cfg, store);
+            let effective_principal = principal
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| impromptu_store::human_caller().principal);
+            let pair_out = ui_backend.pair_create(crate::widgets::PairCreateRequest {
+                config_path: impromptu_core::config::resolve_config_path(cfg),
+                store_paths,
+                principal: effective_principal,
+                scope: crate::widgets::PairScope::Owner,
+                ttl_secs: crate::cli::pair::DEFAULT_PAIR_TTL_SECS,
+                label: None,
+                base_url_override: Some(report.https_url.clone()),
+            })?;
+            let mut merged = serde_json::to_value(&report).map_err(|e| e.to_string())?;
+            if let Some(obj) = merged.as_object_mut() {
+                obj.insert(
+                    "pairing".into(),
+                    serde_json::to_value(&pair_out).map_err(|e| e.to_string())?,
+                );
+            }
+            return crate::cli::setup::print_json(&merged);
+        }
+        return crate::cli::setup::print_json(&report);
+    }
+
+    if let Some(ref warn) = report.warning {
+        eprintln!("[imp-setup] warning: {warn}");
+    }
+    if report.dry_run {
+        if !report.updated_keys.is_empty() {
+            println!(
+                "[imp-setup] [dry-run] Would configure {} (0600): {}",
+                report.config_path.display(),
+                report.updated_keys.join(", ")
+            );
+        } else {
+            println!(
+                "[imp-setup] [dry-run] Config already configured: {}",
+                report.config_path.display()
+            );
+        }
+        println!("[imp-setup] [dry-run] Would run: {}", report.command);
+        println!(
+            "[imp-setup] [dry-run] Tailscale HTTPS URL: {} -> {}",
+            report.https_url, report.target_url
+        );
+        return Ok(());
+    }
+
+    println!(
+        "[imp-setup] Tailscale HTTPS enabled: {} -> {}",
+        report.https_url, report.target_url
+    );
+    if !report.updated_keys.is_empty() {
+        println!(
+            "[imp-setup] Updated {} (0600): {}",
+            report.config_path.display(),
+            report.updated_keys.join(", ")
+        );
+    }
+    if report.auth_token_generated {
+        println!(
+            "[imp-setup] Generated [ui].auth_token in {} (0600) — use it to sign in and pair mobile/PWA devices.",
+            report.config_path.display()
+        );
+    }
+    if let Some(ref notice) = report.ct_notice {
+        println!("[imp-setup] {notice}");
+    }
+    if report.config_updated {
+        let restart_hint = service_restart_hint(env);
+        println!(
+            "[imp-setup] If imp ui is already running, restart it to apply [ui] changes (e.g. '{restart_hint}')."
+        );
+    }
+    let off_flag = if report.https_port == DEFAULT_HTTPS_PORT {
+        String::new()
+    } else {
+        format!(" --https-port {}", report.https_port)
+    };
+    println!("[imp-setup] Disable anytime with: imp setup tailscale --off{off_flag}");
+
+    if opts.pair {
+        if let Some(ref reason) = report.pair_withheld_reason {
+            println!("[imp-setup] {reason}");
+        } else if report.cert_ready == Some(true) {
+            let ui_backend = ui.ok_or_else(|| {
+                "UI backend is not attached; --pair requires a UiBackend".to_string()
+            })?;
+            println!();
+            create_and_render_pairing(
+                ui_backend,
+                PairRenderOpts {
+                    cfg,
+                    store,
+                    principal,
+                    args: &PairArgs::default(),
+                    base_url_override: Some(report.https_url.clone()),
+                    tailnet_name: report.tailnet_name.as_deref(),
+                    as_json: false,
+                },
+            )?;
+        }
+    } else {
+        println!("[imp-setup] Pair a phone or browser anytime with: imp pair");
+    }
+    Ok(())
+}

@@ -20,6 +20,11 @@ assert m.get("name") == expected and m.get("rpc_version") == 1 and m.get("handsh
 assert m.get("distribution") == "external-only" and m.get("default_enabled") is False
 assert isinstance(m.get("capabilities"), dict) and "*" not in m["capabilities"].get("emit_allow", [])
 assert all(t.get("door") in {"read", "two_way", "one_way"} for t in m.get("tools", []))
+groups = {g["name"]: g for g in m.get("groups", [])}
+assert groups["computer_host"].get("default_enabled") is False
+assert groups["computer_host"].get("requires") == ["computer", "computer_policy"]
+tools = {t["name"]: t for t in m.get("tools", [])}
+assert tools["computer_host_open"].get("door") == "one_way"
 assert not any(c.get("include_state") is True or (m.get("scope") != "store" and c.get("state") == "full") for k in ("callbacks", "events") for c in m.get(k, []))
 PY
 if [[ -n "${IMP_BIN:-}" ]]; then if [[ "${IMP_BIN}" == */* && "${IMP_BIN}" != /* ]]; then IMP_BIN="${PWD}/${IMP_BIN}"; fi; IMP_CMD=("${IMP_BIN}")
@@ -30,6 +35,8 @@ else IMP_CMD=(cargo run -q "${CARGO_FLAGS[@]}" -p impromptu --bin imp --); fi
 TMP_CFG="$(mktemp "${TMPDIR:-/tmp}/imp-computer-check.XXXXXX.toml")"
 trap 'rm -f -- "${TMP_CFG}"' EXIT
 printf '[plugins.computer]\nenabled = true\n[plugins.computer_policy]\nenabled = true\n' > "${TMP_CFG}"
+(cd -- "${REPO_ROOT}"; "${IMP_CMD[@]}" --config "${TMP_CFG}" plugin check --all --strict)
+printf '[plugins.computer]\nenabled = true\n[plugins.computer_policy]\nenabled = true\n[plugins.computer_host]\nenabled = true\n' > "${TMP_CFG}"
 (cd -- "${REPO_ROOT}"; "${IMP_CMD[@]}" --config "${TMP_CFG}" plugin check --all --strict)
 "${IMP_CMD[@]}" --config /dev/null plugin compat "${PLUGIN_DIR}"
 cargo clippy "${CARGO_FLAGS[@]}" --no-deps -p impromptu_computer --all-targets -- -D warnings

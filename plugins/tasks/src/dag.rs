@@ -1511,7 +1511,7 @@ async fn build_batched_rollup_commit(
         let next_status: TaskStatus;
 
         if live_children.is_empty() {
-            // Last-child removal (`specs/tasks.md` §3.5): clear task:container & rollup,
+            // Last-child removal (`specs/tasks.md`): clear task:container & rollup,
             // tag `manual`, preserve `done` else `needs_decision` (if own decision) else `todo`.
             next_status = if prev_status == TaskStatus::Done {
                 TaskStatus::Done

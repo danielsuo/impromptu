@@ -1,9 +1,10 @@
-// <imp-frame> — blob-free HTTP-CSP opaque sandbox, private MessageChannel & SEP-1865 MCP Apps host (ui/SPEC.md §7.2.6, §7.3 #100).
+// <imp-frame> — blob-free HTTP-CSP opaque sandbox, private MessageChannel & SEP-1865 MCP Apps host (ui/SPEC.md).
 import { type ImpClient, createImpClient, getDefaultImpClient } from '../core/host/client';
 import { type DispatchResult, type Dispatcher, type JsonSchema, MAX_SCHEMA_DEPTH, defaultDispatcher, mintClientOpId, validateJsonSchema } from '../core/dispatch';
 import { type Capability, type CapabilityManifest, type ConfirmIntent, type DoorClass, can, canRead, canWrite, isReadOnlyCapability, requestConfirm } from '../core/doors';
 import { type DrivableHandle, type JsonObject, type JsonValue, MAX_STATE_BYTES, attachDrivable } from '../core/drivable';
 import { cycleFocusRegion, ensureFocusVisible, isElementInert, isElementVisible, resolvePaneId } from '../core/focus';
+import { type KeyPlatform, detectPlatform, eventToStroke, expandChord } from '../core/key';
 import { checkCapabilities, freezeManifest, isPlainObject as isO, isProtoKey as isPK, isValidCapability as isVC, utf8 } from '../core/mount';
 import { attachPress } from '../core/press';
 import { ESCAPE_FOCUS_DIRS, FRAME_CHORDS, FRAME_READ_KINDS, type EscapeFocusDir, type FrameAvailability, type FrameBridgeMsg as CoreFrameBridgeMsg, type FrameChord, type FrameEndpoint, type FrameSelectionRef, type FrameStateMethod, bindFramePort, createFrameChannel } from '../core/transports/frame';
@@ -54,6 +55,8 @@ export interface FrameHostBridge {
   readonly filterEvent?: (ev: InboundSyncEvent, cursor: SyncCursor) => InboundSyncEvent | null;
   readonly onOpen?: (intent: JsonObject, signal: AbortSignal) => Promise<unknown> | unknown;
   readonly onSelection?: (selection: readonly FrameSelectionRef[]) => Promise<void> | void;
+  readonly platform?: KeyPlatform; readonly getEscapeChords?: () => readonly string[];
+  readonly onEscapeChords?: (fn: (chords: readonly string[]) => void, signal: AbortSignal) => void;
 }
 
 let Host: typeof HTMLElement = globalThis.HTMLElement ?? (class {} as unknown as typeof HTMLElement),
@@ -274,6 +277,8 @@ export class ImpFrame extends Host {
   }
   private _ss(k: '_sh' | '_sm' | '_su', v: string | undefined): void { if (this[k] !== v) { this[k] = v; if (this._ac) this._boot(); } }
   private _lbl(): string { return this._ti.trim() || this.getAttribute('aria-label')?.trim() || 'Sandboxed frame'; }
+  private _pl(): KeyPlatform { return this._br?.platform ?? detectPlatform(); }
+  private _ch(): ReadonlySet<string> { let g = this._br?.getEscapeChords; return g ? new Set(['F6', 'Shift+F6', 'Escape', ...g().filter((c) => isNE(c) && c.length <= 48 && !/\s/.test(c)).slice(0, 61)]) : FRAME_CHORDS; }
   private _th(): ThemeBridgePayload { return buildThemeBridgePayload(resolveTheme(this), this); }
   private _sa(k: string, v: string | null): void { this._rf = true; v === null ? this.removeAttribute(k) : this.setAttribute(k, v); this._rf = false; }
   private _sy(n: string, v: string | null, live: boolean): void {
@@ -307,11 +312,12 @@ export class ImpFrame extends Host {
     doc.addEventListener('focusin', (e) => { if (e.target instanceof Node && !s.contains(e.target)) s._si(false); }, o);
     doc.defaultView?.addEventListener('blur', () => { if (s._if && doc.activeElement === s._if) s._si(true); }, o);
     s.addEventListener('keydown', (e) => {
-      if (!s._if || doc.activeElement !== s._if || e.isComposing || e.keyCode === 229 || e.defaultPrevented || e.altKey) return;
-      let k = e.key, kl = k.toLowerCase(), go = (d: EscapeFocusDir, c?: FrameChord): void => { e.preventDefault(); if (c) e.stopPropagation(); s._esc(d, c); };
-      if (e.ctrlKey !== e.metaKey && e.shiftKey && (kl === 'p' || kl === 'f')) go('prev', `Mod+Shift+${kl}`);
-      else if (e.ctrlKey || e.metaKey) return;
-      else if (k === 'F6') go(e.shiftKey ? 'prev' : 'region', e.shiftKey ? 'Shift+F6' : 'F6');
+      if (!s._if || doc.activeElement !== s._if || e.isComposing || e.keyCode === 229 || e.defaultPrevented) return;
+      let k = e.key, go = (d: EscapeFocusDir, c?: FrameChord): void => { e.preventDefault(); if (c) e.stopPropagation(); s._esc(d, c); };
+      if (e.ctrlKey || e.metaKey || e.altKey) {
+        let p = s._pl(), st = eventToStroke(e, p); if (!st) return;
+        for (let c of s._ch()) if (c !== 'Escape' && expandChord(c, p) === st) return go('prev', c);
+      } else if (k === 'F6') go(e.shiftKey ? 'prev' : 'region', e.shiftKey ? 'Shift+F6' : 'F6');
       else if (k === 'Escape' && !e.shiftKey) go('prev', 'Escape');
       else if (k === 'Tab') go(e.shiftKey ? 'prev' : 'next');
     }, o);
@@ -373,7 +379,8 @@ export class ImpFrame extends Host {
           if (!sig.aborted && s._ep === ep) void (m.jsonrpc === '2.0' ? s._onMcp(m, sig) : s._onMsg(m, sig));
         }));
         try {
-          fr.contentWindow.postMessage({ v: 1, type: 'host.init', initNonce: mt.initNonce, frameId: s._id, protocol, theme, capabilities: s._cp }, '*', [ch.port2]);
+          fr.contentWindow.postMessage({ v: 1, type: 'host.init', initNonce: mt.initNonce, frameId: s._id, protocol, theme, capabilities: s._cp, platform: s._pl(), escapeChords: [...s._ch()] }, '*', [ch.port2]);
+          s._br?.onEscapeChords?.(() => { if (!sig.aborted && s._ep === ep) s._post({ type: 'host.chords', chords: [...s._ch()] }); }, sig);
           s._setSt('connected');
         } catch { try { ch.port2.close(); } catch { /* ignore */ } s._q('handshake_failed'); }
       }, { signal: hac.signal });
@@ -423,7 +430,7 @@ export class ImpFrame extends Host {
     else if (t === 'frame.cancel' && isS(id)) dropAc(s._inf, id);
     else if (t === 'frame.escape_focus' && isS(m.dir) && ESCAPE_FOCUS_DIRS.has(m.dir)) {
       let ch = m.chord;
-      if ((ch === U || (isS(ch) && FRAME_CHORDS.has(ch) && isS(m.nonce) && s._nc && ctEq(m.nonce, s._nc))) && s._foc()) s._esc(m.dir as EscapeFocusDir, ch as FrameChord | undefined);
+      if ((ch === U || (isS(ch) && s._ch().has(ch) && isS(m.nonce) && s._nc && ctEq(m.nonce, s._nc))) && s._foc()) s._esc(m.dir as EscapeFocusDir, ch as FrameChord | undefined);
     } else if (t === 'frame.error' && isS(m.detail)) this._emit('imp-error', { frameId: s._id, code: 'E_GUEST_ERROR', detail: clean(m.detail) });
     else if (t === 'frame.tool_result' && isS(m.callId) && isB(m.ok)) {
       let h = s._pc.get(m.callId);

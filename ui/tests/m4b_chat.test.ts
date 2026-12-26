@@ -59,7 +59,7 @@ function definedThemeTokens(): Set<string> {
     const src = readFileSync(join(UI_DIR, rel), 'utf8');
     for (const m of src.matchAll(/(--imp-[a-z0-9-]+)\s*:/g)) out.add(m[1]!);
   }
-  // Runtime layout reserved insets defined by ui/SPEC.md §5.1 / ui/core/floating.ts.
+  // Runtime layout reserved insets defined by ui/SPEC.md and ui/core/floating.ts.
   for (const rt of ['--imp-reserve-bottom', '--imp-reserve-top', '--imp-reserve-start', '--imp-reserve-end', '--imp-vk-inset', '--imp-transform-origin']) {
     out.add(rt);
   }
@@ -1716,5 +1716,210 @@ describe('Phase 2 M4-B — pure ranking, trigger, frecency, draft, IME & timesta
     syncPh!(ph as unknown as HTMLElement, 'Type / for commands or ? to jump\u2026');
     assert.equal(ph.textContent, 'Type / for commands or ? to jump\u2026');
     assert.equal(ph.childNodes.length, 1);
+  });
+
+  it('task-449: debounces saveTargetDraft localStorage writes while keeping memory coherent and flushing on switch/clear/pagehide/sign-out', async () => {
+    const helpers = await import('../components/omnibox_helpers.ts') as Record<string, unknown>;
+    const flushTargetDrafts = helpers['flushTargetDrafts'] as ((bucket?: string) => void) | undefined;
+    assert.equal(typeof flushTargetDrafts, 'function', 'flushTargetDrafts must be exported from omnibox_helpers.ts');
+
+    const prevStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+    const store = new Map<string, string>();
+    let getCalls = 0;
+    let setCalls = 0;
+    let removeCalls = 0;
+    Object.defineProperty(globalThis, 'localStorage', {
+      configurable: true,
+      value: {
+        getItem: (k: string) => { getCalls += 1; return store.get(k) ?? null; },
+        setItem: (k: string, v: string) => { setCalls += 1; store.set(k, v); },
+        removeItem: (k: string) => { removeCalls += 1; store.delete(k); },
+      },
+    });
+    try {
+      clearOmniboxPersistence();
+      getCalls = 0; setCalls = 0; removeCalls = 0;
+
+      // Rapid interim dictation burst -> 0 synchronous localStorage.setItem calls, coherent in-memory reads.
+      saveTargetDraft('imp.omnibox.drafts.v2', 'default:t1', 'one');
+      saveTargetDraft('imp.omnibox.drafts.v2', 'default:t1', 'one two');
+      saveTargetDraft('imp.omnibox.drafts.v2', 'default:t1', 'one two three');
+      assert.equal(loadTargetDraft('imp.omnibox.drafts.v2', 'default:t1'), 'one two three');
+      assert.equal(setCalls, 0, 'rapid saveTargetDraft writes must be debounced off the hot path');
+      assert.ok(getCalls <= 1, `expected <= 1 localStorage.getItem during burst, got ${getCalls}`);
+
+      // Immediate flush (target switch) persists synchronously in 1 write.
+      (saveTargetDraft as (b: string, s: string, t: string, o?: { immediate?: boolean }) => void)(
+        'imp.omnibox.drafts.v2',
+        'default:t1',
+        'one two three',
+        { immediate: true },
+      );
+      assert.equal(setCalls, 1);
+      assert.deepEqual(JSON.parse(store.get('imp.omnibox.drafts.v2') ?? '{}'), { 'default:t1': 'one two three' });
+
+      // Debounced write settles to localStorage after timer window.
+      saveTargetDraft('imp.omnibox.drafts.v2', 'default:t2', 'draft two');
+      assert.equal(setCalls, 1);
+      await new Promise((r) => setTimeout(r, 350));
+      assert.equal(setCalls, 2);
+      assert.equal(JSON.parse(store.get('imp.omnibox.drafts.v2') ?? '{}')['default:t2'], 'draft two');
+
+      // Explicit flushTargetDrafts() (used on pagehide / unmount) flushes immediately.
+      saveTargetDraft('imp.omnibox.drafts.v2', 'default:t2', 'draft two updated');
+      assert.equal(setCalls, 2);
+      flushTargetDrafts!();
+      assert.equal(setCalls, 3);
+      assert.equal(JSON.parse(store.get('imp.omnibox.drafts.v2') ?? '{}')['default:t2'], 'draft two updated');
+
+      // Flipping persistence host persist true -> false flushes any pending debounced draft first.
+      saveTargetDraft('imp.omnibox.drafts.v2', 'default:t2', 'draft before disable');
+      assert.equal(setCalls, 3);
+      setOmniboxPersistenceHost({ persist: false });
+      assert.equal(setCalls, 4);
+      assert.equal(JSON.parse(store.get('imp.omnibox.drafts.v2') ?? '{}')['default:t2'], 'draft before disable');
+      setOmniboxPersistenceHost({ persist: true });
+
+      // Clear/submit (empty string) flushes immediately without leaving stale text.
+      saveTargetDraft('imp.omnibox.drafts.v2', 'default:t1', '');
+      assert.equal(setCalls, 5);
+      assert.equal(JSON.parse(store.get('imp.omnibox.drafts.v2') ?? '{}')['default:t1'], undefined);
+
+      // Sign-out (clearOmniboxPersistence) cancels pending timers so 0 stale data resurrects later.
+      saveTargetDraft('imp.omnibox.drafts.v2', 'default:t3', 'should vanish');
+      clearOmniboxPersistence();
+      assert.equal(store.get('imp.omnibox.drafts.v2'), undefined);
+      assert.ok(removeCalls >= 1);
+      const setsAfterClear = setCalls;
+      await new Promise((r) => setTimeout(r, 350));
+      assert.equal(setCalls, setsAfterClear, 'cancelled debounce timer must never write after clearOmniboxPersistence');
+      assert.equal(store.get('imp.omnibox.drafts.v2'), undefined);
+      assert.equal(loadTargetDraft('imp.omnibox.drafts.v2', 'default:t3'), '');
+    } finally {
+      clearOmniboxPersistence();
+      if (prevStorage) Object.defineProperty(globalThis, 'localStorage', prevStorage);
+      else delete (globalThis as Record<string, unknown>)['localStorage'];
+    }
+  });
+
+  it('task-449: fast-paths single-paragraph plain-text updates in omnibox_markdown.ts and matches full rendering across all Markdown transitions', async () => {
+    const md = await import('../components/omnibox_markdown.ts');
+    class StubNode {
+      nodeType: number;
+      parentNode: StubEl | null = null;
+      constructor(nodeType: number) { this.nodeType = nodeType; }
+      get nextSibling(): StubNode | null {
+        if (!this.parentNode) return null;
+        const i = this.parentNode.childNodes.indexOf(this);
+        return i >= 0 ? (this.parentNode.childNodes[i + 1] ?? null) : null;
+      }
+    }
+    class StubText extends StubNode {
+      data: string;
+      constructor(data: string) { super(3); this.data = data; }
+    }
+    class StubFrag extends StubNode {
+      childNodes: StubNode[] = [];
+      constructor() { super(11); }
+      appendChild<T extends StubNode>(n: T): T { this.childNodes.push(n); return n; }
+    }
+    class StubEl extends StubNode {
+      tagName: string;
+      attrs = new Map<string, string>();
+      childNodes: StubNode[] = [];
+      replaceChildrenCalls = 0;
+      constructor(tag: string) { super(1); this.tagName = tag.toUpperCase(); }
+      get firstChild(): StubNode | null { return this.childNodes[0] ?? null; }
+      get children(): StubEl[] { return this.childNodes.filter((c): c is StubEl => c instanceof StubEl); }
+      get textContent(): string {
+        return this.childNodes.map((c) => (c instanceof StubText ? c.data : (c as StubEl).textContent)).join('');
+      }
+      setAttribute(k: string, v: string): void { this.attrs.set(k, v); }
+      getAttribute(k: string): string | null { return this.attrs.get(k) ?? null; }
+      hasAttribute(k: string): boolean { return this.attrs.has(k); }
+      removeAttribute(k: string): void { this.attrs.delete(k); }
+      getAttributeNames(): string[] { return [...this.attrs.keys()]; }
+      appendChild<T extends StubNode>(n: T): T {
+        if (n instanceof StubFrag) {
+          for (const c of n.childNodes) this.appendChild(c);
+          n.childNodes = [];
+          return n;
+        }
+        n.parentNode = this;
+        this.childNodes.push(n);
+        return n;
+      }
+      replaceChildren(...nodes: StubNode[]): void {
+        this.replaceChildrenCalls += 1;
+        for (const c of this.childNodes) c.parentNode = null;
+        this.childNodes = [];
+        for (const n of nodes) this.appendChild(n);
+      }
+      querySelector(sel: string): StubEl | null {
+        const tag = sel.toUpperCase();
+        for (const c of this.children) {
+          if (c.tagName === tag) return c;
+          const hit = c.querySelector(sel);
+          if (hit) return hit;
+        }
+        return null;
+      }
+    }
+    const stubDoc = {
+      createElement: (tag: string) => new StubEl(tag),
+      createTextNode: (data: string) => new StubText(data),
+      createDocumentFragment: () => new StubFrag(),
+    } as unknown as Document;
+
+    const root = new StubEl('div');
+    md.renderMarkdownToOmniboxDom(stubDoc, root as unknown as HTMLElement, 'hello');
+    assert.equal(root.replaceChildrenCalls, 1);
+    const pNode = root.firstChild as StubEl;
+    const textNode = pNode.firstChild as StubText;
+    assert.equal(pNode.tagName, 'P');
+    assert.equal(textNode.data, 'hello');
+
+    // Subsequent plain-text updates mutate the single Text node in place (0 replaceChildren).
+    md.renderMarkdownToOmniboxDom(stubDoc, root as unknown as HTMLElement, 'hello world');
+    md.renderMarkdownToOmniboxDom(stubDoc, root as unknown as HTMLElement, 'hello world live');
+    assert.equal(root.replaceChildrenCalls, 1, 'single-paragraph plain-text updates must reuse existing <p> and Text node');
+    assert.strictEqual(root.firstChild, pNode);
+    assert.strictEqual(pNode.firstChild, textNode);
+    assert.equal(textNode.data, 'hello world live');
+    assert.equal(md.serializeOmniboxDom(root as unknown as HTMLElement), 'hello world live');
+
+    // Every Markdown token, newline, and empty transition must render real DOM tags (not raw <p> text) and round-trip cleanly.
+    const transitions: readonly {
+      readonly sample: string;
+      readonly expected: string;
+      readonly assertDom: (r: StubEl) => void;
+    }[] = [
+      { sample: 'hello **bold**', expected: 'hello **bold**', assertDom: (r) => assert.equal(r.querySelector('strong')?.textContent, 'bold') },
+      { sample: 'plain again', expected: 'plain again', assertDom: (r) => { assert.equal(r.children.length, 1); assert.equal(r.children[0]?.tagName, 'P'); assert.equal(r.querySelector('strong'), null); } },
+      { sample: 'hello *italic*', expected: 'hello *italic*', assertDom: (r) => assert.equal(r.querySelector('em')?.textContent, 'italic') },
+      { sample: 'hello _under_', expected: 'hello *under*', assertDom: (r) => assert.equal(r.querySelector('em')?.textContent, 'under') },
+      { sample: 'hello snake_case_name', expected: 'hello snake_case_name', assertDom: (r) => { assert.equal(r.children.length, 1); assert.equal(r.querySelector('em'), null); } },
+      { sample: 'hello `code`', expected: 'hello `code`', assertDom: (r) => assert.equal(r.querySelector('code')?.textContent, 'code') },
+      { sample: 'hello ~~strike~~', expected: 'hello ~~strike~~', assertDom: (r) => assert.equal(r.querySelector('s')?.textContent, 'strike') },
+      { sample: 'see [docs](https://example.com)', expected: 'see [docs](https://example.com)', assertDom: (r) => { const a = r.querySelector('a'); assert.equal(a?.textContent, 'docs'); assert.equal(a?.getAttribute('data-href'), 'https://example.com'); } },
+      { sample: '# Heading one', expected: '# Heading one', assertDom: (r) => assert.equal(r.querySelector('h1')?.textContent, 'Heading one') },
+      { sample: '- bullet item', expected: '- bullet item', assertDom: (r) => { assert.ok(r.querySelector('ul')); assert.equal(r.querySelector('li')?.textContent, 'bullet item'); } },
+      { sample: '1. numbered item', expected: '1. numbered item', assertDom: (r) => { assert.ok(r.querySelector('ol')); assert.equal(r.querySelector('li')?.textContent, 'numbered item'); } },
+      { sample: 'line one\n> quoted line', expected: 'line one\n> quoted line', assertDom: (r) => assert.equal(r.querySelector('blockquote')?.textContent, 'quoted line') },
+      { sample: '```ts\nconst x = 1;\n```', expected: '```ts\nconst x = 1;\n```', assertDom: (r) => { const pre = r.querySelector('pre'); assert.equal(pre?.getAttribute('data-lang'), 'ts'); assert.equal(pre?.querySelector('code')?.textContent, 'const x = 1;'); } },
+      { sample: 'line1\nline2', expected: 'line1\nline2', assertDom: (r) => { assert.deepEqual(r.children.map((c) => c.tagName), ['P', 'P']); assert.equal(r.children[0]?.textContent, 'line1'); assert.equal(r.children[1]?.textContent, 'line2'); } },
+      { sample: '', expected: '', assertDom: (r) => assert.equal(r.childNodes.length, 0) },
+      { sample: 'back to plain', expected: 'back to plain', assertDom: (r) => { assert.equal(r.children.length, 1); assert.equal(r.children[0]?.tagName, 'P'); assert.equal(r.children[0]?.childNodes.length, 1); assert.equal(r.children[0]?.firstChild?.nodeType, 3); } },
+    ];
+    for (const { sample, expected, assertDom } of transitions) {
+      md.renderMarkdownToOmniboxDom(stubDoc, root as unknown as HTMLElement, sample, { allowQuote: true });
+      assertDom(root);
+      assert.equal(
+        md.serializeOmniboxDom(root as unknown as HTMLElement),
+        expected,
+        `round-trip mismatch for ${JSON.stringify(sample)}`,
+      );
+      assert.equal(root.hasAttribute('data-empty'), sample.length === 0);
+    }
   });
 });

@@ -18,7 +18,7 @@ import type { ImpSelect } from '@imp/components/select';
 import {
   el, handleListNavKey, mkBadge, mkButton, mkDelta, mkIcon, mkSelect, mkSkeleton, setAttr, setButtonLabel, setHidden, setText, syncChildren, syncDelayedSkeleton, syncDelta, syncSelect,
 } from './diff_dom.js';
-import { mkCallout, renderBinaryOrImage, syncCoverageMeter } from './diff_media_render.js';
+import { type DiffReviewDom, mkCallout, renderBinaryOrImage, syncCoverageMeter } from './diff_review_render.js';
 import {
   CALLOUT_META,
   FILTER_FACETS,
@@ -40,7 +40,6 @@ import {
   isSvgPath,
   sliceReviewedHashes,
 } from './diff_model.js';
-import type { DiffReviewDom } from './diff_review_render.js';
 import {
   type DiffCallbacks,
   type DiffHunk,
@@ -111,44 +110,44 @@ interface SliceCardRefs {
 }
 
 export class DiffPanesDom {
-  private outlineBuilt = false;
-  private covWrap: HTMLElement | null = null;
-  private covMeter: ImpMeter | null = null;
-  private covLabel: HTMLElement | null = null;
-  private filterBox: ImpFilterBox | null = null;
-  private authorSel: ImpSelect | null = null;
-  private flatBtn: HTMLElement | null = null;
-  private treeScroll: HTMLElement | null = null;
-  private treeEl: HTMLElement | null = null;
-  private tourList: HTMLElement | null = null;
-  private readonly treeRows = new Map<string, HTMLElement>();
-  private readonly sliceOutlineRows = new Map<string, HTMLElement>();
-  private treeFocusKey = '';
+  private _a = false;
+  private _b: HTMLElement | null = null;
+  private _c: ImpMeter | null = null;
+  private _d: HTMLElement | null = null;
+  private _e: ImpFilterBox | null = null;
+  private _f: ImpSelect | null = null;
+  private _g: HTMLElement | null = null;
+  private _h: HTMLElement | null = null;
+  private _i: HTMLElement | null = null;
+  private _j: HTMLElement | null = null;
+  private readonly _k = new Map<string, HTMLElement>();
+  private readonly _l = new Map<string, HTMLElement>();
+  private _m = '';
 
-  private readonly dvSlots = new Map<string, DiffViewSlot>();
-  private readonly fileCards = new Map<string, FileCardRefs>();
-  private readonly sliceCards = new Map<string, SliceCardRefs>();
-  private readonly sliceGroups = new Map<string, { root: HTMLElement; head: HTMLElement; body: HTMLElement; bodySig: string }>();
+  private readonly _n = new Map<string, DiffViewSlot>();
+  private readonly _o = new Map<string, FileCardRefs>();
+  private readonly _p = new Map<string, SliceCardRefs>();
+  private readonly _q = new Map<string, { root: HTMLElement; head: HTMLElement; body: HTMLElement; bodySig: string }>();
 
   getFilterInput(): HTMLElement | null {
-    return this.filterBox?.inputElement ?? this.filterBox;
+    return this._e?.inputElement ?? this._e;
   }
 
   getTreeScroll(): HTMLElement | null {
-    return this.treeScroll;
+    return this._h;
   }
 
   getDiffView(key: string): ImpDiffView | null {
-    return this.dvSlots.get(key)?.dv ?? null;
+    return this._n.get(key)?.dv ?? null;
   }
 
   findDiffViewForHunk(tab: 'files' | 'tour', path: string, hunkId: string, sliceId?: string): ImpDiffView | null {
-    if (tab === 'files') return this.dvSlots.get(`file:${path}`)?.dv ?? null;
+    if (tab === 'files') return this._n.get(`file:${path}`)?.dv ?? null;
     if (sliceId) {
-      const exact = this.dvSlots.get(`tour:${sliceId}:${path}`)?.dv;
+      const exact = this._n.get(`tour:${sliceId}:${path}`)?.dv;
       if (exact) return exact;
     }
-    for (const [k, slot] of this.dvSlots) {
+    for (const [k, slot] of this._n) {
       if (k.startsWith('tour:') && slot.dv.hunks.some((h) => h.hunk_id === hunkId)) return slot.dv;
     }
     return null;
@@ -163,13 +162,13 @@ export class DiffPanesDom {
     cb: DiffCallbacks,
   ): void {
     const doc = host.ownerDocument;
-    if (!this.outlineBuilt) {
-      this.outlineBuilt = true;
-      this.covWrap = el(doc, 'div', 'df-cov-box');
-      this.covMeter = doc.createElement('imp-meter') as ImpMeter;
-      this.covMeter.dataset['part'] = 'coverage-meter';
-      this.covLabel = el(doc, 'div', 'df-cov-sub');
-      this.covWrap.append(this.covMeter, this.covLabel);
+    if (!this._a) {
+      this._a = true;
+      this._b = el(doc, 'div', 'df-cov-box');
+      this._c = doc.createElement('imp-meter') as ImpMeter;
+      this._c.dataset['part'] = 'coverage-meter';
+      this._d = el(doc, 'div', 'df-cov-sub');
+      this._b.append(this._c, this._d);
 
       const fb = doc.createElement('imp-filter-box') as ImpFilterBox;
       fb.dataset['part'] = 'outline-filter';
@@ -184,38 +183,38 @@ export class DiffPanesDom {
         if (found) cb.onFilterChange(d.active ? found.id : 'all');
       });
       fb.addEventListener('imp-clear', () => { cb.onAuthorFilter(''); cb.onQueryChange(''); cb.onFilterChange('all'); });
-      fb.addEventListener('imp-close', (ev) => { if (this.authorSel?.value) ev.preventDefault(); });
-      this.filterBox = fb;
+      fb.addEventListener('imp-close', (ev) => { if (this._f?.value) ev.preventDefault(); });
+      this._e = fb;
 
       const tools = el(doc, 'div', 'df-outline-tools');
-      this.authorSel = mkSelect(doc, 'Filter by comment author', 'author-filter', (v) => cb.onAuthorFilter(v));
-      this.flatBtn = mkButton(doc, 'Flat', {
+      this._f = mkSelect(doc, 'Filter by comment author', 'author-filter', (v) => cb.onAuthorFilter(v));
+      this._g = mkButton(doc, 'Flat', {
         variant: 'ghost', action: 'toggle-flat-tree', onAction: () => cb.onToggleFlatTree(),
       });
-      tools.append(this.authorSel, this.flatBtn);
+      tools.append(this._f, this._g);
 
-      this.treeScroll = el(doc, 'div', 'df-outline-scroll');
-      this.treeEl = el(doc, 'div', 'df-tree');
-      this.treeEl.setAttribute('role', 'tree');
-      this.treeEl.setAttribute('aria-label', 'Changed files');
-      this.treeEl.addEventListener('keydown', (ev) => this.onTreeKey(ev, cb));
-      this.tourList = el(doc, 'nav', 'df-tour-outline');
-      this.tourList.setAttribute('aria-label', 'Tour slices');
-      this.tourList.addEventListener('keydown', (ev) => { handleListNavKey(ev, this.tourList!, '.df-slice-nav-btn'); });
-      this.treeScroll.append(this.treeEl, this.tourList);
-      host.append(this.covWrap, fb, tools, this.treeScroll);
+      this._h = el(doc, 'div', 'df-outline-scroll');
+      this._i = el(doc, 'div', 'df-tree');
+      this._i.setAttribute('role', 'tree');
+      this._i.setAttribute('aria-label', 'Changed files');
+      this._i.addEventListener('keydown', (ev) => this._r(ev, cb));
+      this._j = el(doc, 'nav', 'df-tour-outline');
+      this._j.setAttribute('aria-label', 'Tour slices');
+      this._j.addEventListener('keydown', (ev) => { handleListNavKey(ev, this._j!, '.df-slice-nav-btn'); });
+      this._h.append(this._i, this._j);
+      host.append(this._b, fb, tools, this._h);
     }
 
     const isTour = state.activeTab === 'tour';
     const allFiles = state.snapshot?.files ?? [];
-    setHidden(this.covWrap!, !state.tour);
-    syncCoverageMeter(this.covMeter!, this.covLabel!, state);
-    setHidden(this.filterBox!, isTour);
+    setHidden(this._b!, !state.tour);
+    syncCoverageMeter(this._c!, this._d!, state);
+    setHidden(this._e!, isTour);
     if (isTour) {
       this.syncHiddenFilter(state.route.q, state.route.filter);
     } else {
-      if (!this.filterBox!.open) this.filterBox!.open = true;
-      if (this.filterBox!.value !== state.route.q) this.filterBox!.value = state.route.q;
+      if (!this._e!.open) this._e!.open = true;
+      if (this._e!.value !== state.route.q) this._e!.value = state.route.q;
       const lastSeen = state.progress?.last_seen_rev;
       const hasPrior = Boolean(lastSeen && lastSeen !== state.snapshot?.rev.rev_id);
       let hasRev = false, hasUnrev = false, hasUnr = false, hasCmt = false, hasAna = false, hasChg = false, hasGen = false;
@@ -241,39 +240,39 @@ export class DiffPanesDom {
       // Omit default `all` (no spurious omnibox filter pill) and inactive zero-effect facets.
       const facets = FILTER_FACETS.filter((f) => f.id !== 'all' && avail(f.id));
       const fSig = `${state.route.filter}:${facets.map((f) => f.id).join(',')}`;
-      if (this.filterBox!.dataset['filterSig'] !== fSig) {
-        this.filterBox!.dataset['filterSig'] = fSig;
-        this.filterBox!.shortcuts = facets.map((f) => ({ id: f.id, label: f.label, active: state.route.filter === f.id }));
+      if (this._e!.dataset['filterSig'] !== fSig) {
+        this._e!.dataset['filterSig'] = fSig;
+        this._e!.shortcuts = facets.map((f) => ({ id: f.id, label: f.label, active: state.route.filter === f.id }));
       }
     }
 
     const showAuthor = thIdx.authors.length > 1 || Boolean(state.authorFilter);
-    setHidden(this.authorSel!, !showAuthor);
+    setHidden(this._f!, !showAuthor);
     if (showAuthor) {
       const aOpts = [{ value: '', label: 'All authors' }, ...thIdx.authors.map((a) => ({ value: a.id, label: a.label }))];
       if (state.authorFilter && !aOpts.some((o) => o.value === state.authorFilter)) {
         aOpts.push({ value: state.authorFilter, label: state.authorFilter });
       }
-      syncSelect(this.authorSel!, aOpts, state.authorFilter);
+      syncSelect(this._f!, aOpts, state.authorFilter);
     }
     const showFlat = !isTour && (state.flatTree || (allFiles.length > 1 && allFiles.some((f) => f.path.includes('/'))));
-    setHidden(this.flatBtn!, !showFlat);
-    if (this.authorSel!.parentElement) setHidden(this.authorSel!.parentElement, !showAuthor && !showFlat);
-    setButtonLabel(this.flatBtn!, state.flatTree ? 'Tree' : 'Flat');
-    setAttr(this.flatBtn!, 'aria-pressed', state.flatTree ? 'true' : 'false');
+    setHidden(this._g!, !showFlat);
+    if (this._f!.parentElement) setHidden(this._f!.parentElement, !showAuthor && !showFlat);
+    setButtonLabel(this._g!, state.flatTree ? 'Tree' : 'Flat');
+    setAttr(this._g!, 'aria-pressed', state.flatTree ? 'true' : 'false');
 
-    setHidden(this.treeEl!, isTour);
-    setHidden(this.tourList!, !isTour);
+    setHidden(this._i!, isTour);
+    setHidden(this._j!, !isTour);
     if (isTour) {
-      setAttr(this.treeScroll!, 'data-virtual', null);
-      this.syncTourOutline(doc, state, tIdx, thIdx, cb);
+      setAttr(this._h!, 'data-virtual', null);
+      this._u(doc, state, tIdx, thIdx, cb);
     } else {
-      this.syncFileTree(doc, state, filteredFiles, thIdx, cb);
+      this._s(doc, state, filteredFiles, thIdx, cb);
     }
   }
 
-  private onTreeKey(ev: KeyboardEvent, cb: DiffCallbacks): void {
-    const items = Array.from(this.treeEl!.querySelectorAll<HTMLElement>('[role="treeitem"]'));
+  private _r(ev: KeyboardEvent, cb: DiffCallbacks): void {
+    const items = Array.from(this._i!.querySelectorAll<HTMLElement>('[role="treeitem"]'));
     if (!items.length) return;
     const idx = items.indexOf(ev.target as HTMLElement);
     if (idx < 0) return;
@@ -283,7 +282,7 @@ export class DiffPanesDom {
       if (!target) return;
       ev.preventDefault();
       for (const it of items) it.tabIndex = it === target ? 0 : -1;
-      this.treeFocusKey = target.dataset['treeKey'] ?? '';
+      this._m = target.dataset['treeKey'] ?? '';
       target.focus();
     };
     if (ev.key === 'ArrowDown') move(idx + 1);
@@ -299,22 +298,22 @@ export class DiffPanesDom {
     }
   }
 
-  private syncFileTree(doc: Document, state: DiffUiState, files: readonly FileDiffMeta[], thIdx: ThreadIndex, cb: DiffCallbacks): void {
+  private _s(doc: Document, state: DiffUiState, files: readonly FileDiffMeta[], thIdx: ThreadIndex, cb: DiffCallbacks): void {
     const rows = buildFileTreeRows(files, state.collapsedDirs, state.flatTree, Boolean(state.route.q.trim()));
     if (!rows.length) {
-      setAttr(this.treeScroll!, 'data-virtual', null);
+      setAttr(this._h!, 'data-virtual', null);
       const msg = hasActiveFileFilter(state.route.filter, state.route.q) ? 'No files match the current filter.' : 'No changed files.';
-      const cur = this.treeEl!.firstElementChild;
-      if (cur?.tagName === 'P' && this.treeEl!.childNodes.length === 1) setText(cur, msg);
-      else syncChildren(this.treeEl!, [el(doc, 'p', 'df-muted df-pad', msg)]);
+      const cur = this._i!.firstElementChild;
+      if (cur?.tagName === 'P' && this._i!.childNodes.length === 1) setText(cur, msg);
+      else syncChildren(this._i!, [el(doc, 'p', 'df-muted df-pad', msg)]);
       return;
     }
     const virtual = rows.length > TREE_VIRTUALIZE_THRESHOLD;
-    setAttr(this.treeScroll!, 'data-virtual', virtual ? 'true' : null);
+    setAttr(this._h!, 'data-virtual', virtual ? 'true' : null);
     const start = virtual ? Math.max(0, Math.floor(state.treeScrollTop / TREE_ROW_PX) - 8) : 0;
     const end = virtual ? Math.min(rows.length, start + TREE_WINDOW_ROWS) : rows.length;
-    const focusKey = rows.some((r) => r.key === this.treeFocusKey)
-      ? this.treeFocusKey
+    const focusKey = rows.some((r) => r.key === this._m)
+      ? this._m
       : (rows.find((r) => r.file?.path === state.activePath)?.key ?? rows[0]!.key);
 
     const nodes: HTMLElement[] = [];
@@ -327,21 +326,21 @@ export class DiffPanesDom {
     for (let i = start; i < end; i++) {
       const r = rows[i]!;
       keep.add(r.key);
-      nodes.push(this.syncTreeRow(doc, r, r.key === focusKey, state, thIdx, cb));
+      nodes.push(this._t(doc, r, r.key === focusKey, state, thIdx, cb));
     }
     if (virtual && end < rows.length) {
       const pad = el(doc, 'div', 'df-tree-spacer');
       pad.style.blockSize = `${(rows.length - end) * TREE_ROW_PX}px`;
       nodes.push(pad);
     }
-    for (const k of this.treeRows.keys()) if (!keep.has(k)) this.treeRows.delete(k);
-    syncChildren(this.treeEl!, nodes);
+    for (const k of this._k.keys()) if (!keep.has(k)) this._k.delete(k);
+    syncChildren(this._i!, nodes);
   }
 
-  private syncTreeRow(doc: Document, r: FileTreeRow, tabbable: boolean, state: DiffUiState, thIdx: ThreadIndex, cb: DiffCallbacks): HTMLElement {
+  private _t(doc: Document, r: FileTreeRow, tabbable: boolean, state: DiffUiState, thIdx: ThreadIndex, cb: DiffCallbacks): HTMLElement {
     const depth = String(Math.min(8, r.depth));
     if (r.kind === 'dir') {
-      let btn = this.treeRows.get(r.key) as HTMLButtonElement | undefined;
+      let btn = this._k.get(r.key) as HTMLButtonElement | undefined;
       if (!btn) {
         btn = el(doc, 'button', 'df-tree-dir');
         btn.type = 'button';
@@ -349,7 +348,7 @@ export class DiffPanesDom {
         btn.dataset['treeKey'] = r.key;
         btn.dataset['dirKey'] = r.key;
         btn.addEventListener('click', () => cb.onToggleDir(r.key));
-        this.treeRows.set(r.key, btn);
+        this._k.set(r.key, btn);
       }
       setAttr(btn, 'data-depth', depth);
       setAttr(btn, 'aria-level', String(r.depth + 1));
@@ -370,7 +369,7 @@ export class DiffPanesDom {
     }
 
     const f = r.file!;
-    let wrap = this.treeRows.get(r.key);
+    let wrap = this._k.get(r.key);
     if (!wrap) {
       wrap = el(doc, 'div', 'df-tree-file');
       wrap.setAttribute('role', 'none');
@@ -383,9 +382,9 @@ export class DiffPanesDom {
       btn.setAttribute('role', 'treeitem');
       btn.dataset['treeKey'] = r.key;
       btn.dataset['path'] = f.path;
-      btn.addEventListener('click', () => { this.treeFocusKey = r.key; cb.onSelectFile(f.path); });
+      btn.addEventListener('click', () => { this._m = r.key; cb.onSelectFile(f.path); });
       wrap.append(chk, btn);
-      this.treeRows.set(r.key, wrap);
+      this._k.set(r.key, wrap);
     }
     setAttr(wrap, 'data-depth', depth);
     const rs = fileRevState(f, state.fileDiffs.get(f.path), state.reviewedHashes);
@@ -421,17 +420,17 @@ export class DiffPanesDom {
     return wrap;
   }
 
-  private syncTourOutline(doc: Document, state: DiffUiState, tIdx: TourIndex, thIdx: ThreadIndex, cb: DiffCallbacks): void {
+  private _u(doc: Document, state: DiffUiState, tIdx: TourIndex, thIdx: ThreadIndex, cb: DiffCallbacks): void {
     const slices = state.tour?.slices ?? [];
     if (!slices.length) {
       const msg = state.tourError || (state.tour ? 'No tour slices.' : state.loadingVisible ? 'Building tour\u2026' : '');
-      syncChildren(this.tourList!, msg ? [el(doc, 'p', 'df-muted df-pad', msg)] : []);
+      syncChildren(this._j!, msg ? [el(doc, 'p', 'df-muted df-pad', msg)] : []);
       return;
     }
     const keep = new Set<string>();
     const nodes = slices.map((s, idx) => {
       keep.add(s.slice_id);
-      let wrap = this.sliceOutlineRows.get(s.slice_id);
+      let wrap = this._l.get(s.slice_id);
       if (!wrap) {
         wrap = el(doc, 'div', 'df-slice-nav');
         const chk = doc.createElement('imp-checkbox') as ImpCheckbox;
@@ -443,7 +442,7 @@ export class DiffPanesDom {
         btn.dataset['sliceId'] = s.slice_id;
         btn.addEventListener('click', () => cb.onSelectSlice(s.slice_id));
         wrap.append(chk, btn);
-        this.sliceOutlineRows.set(s.slice_id, wrap);
+        this._l.set(s.slice_id, wrap);
       }
       const rs = computeReviewedState(sliceReviewedHashes(s, tIdx, state.fileDiffs), state.reviewedHashes);
       const chk = wrap.firstElementChild as ImpCheckbox;
@@ -466,11 +465,11 @@ export class DiffPanesDom {
       }
       return wrap;
     });
-    for (const k of this.sliceOutlineRows.keys()) if (!keep.has(k)) this.sliceOutlineRows.delete(k);
-    syncChildren(this.tourList!, nodes);
+    for (const k of this._l.keys()) if (!keep.has(k)) this._l.delete(k);
+    syncChildren(this._j!, nodes);
   }
 
-  private buildAnnotations(
+  private _v(
     doc: Document,
     path: string,
     hunks: readonly DiffHunk[],
@@ -529,7 +528,7 @@ export class DiffPanesDom {
     return { anns, sig: sigParts.join('|') };
   }
 
-  private syncDiffView(
+  private _w(
     doc: Document,
     key: string,
     file: FileDiffMeta,
@@ -545,7 +544,7 @@ export class DiffPanesDom {
     if (!state.diffViewReady) {
       return state.loadingVisible ? mkSkeleton(doc, 5) : null;
     }
-    let slot = this.dvSlots.get(key);
+    let slot = this._n.get(key);
     if (!slot) {
       const dv = doc.createElement('imp-diff-view') as ImpDiffView;
       dv.dataset['path'] = file.path;
@@ -568,7 +567,7 @@ export class DiffPanesDom {
         if (d) cb.onOpenInlineComment(file.path, d, created.sliceId);
       });
       slot = created;
-      this.dvSlots.set(key, slot);
+      this._n.set(key, slot);
     }
     slot.sliceId = sliceId;
     const dv = slot.dv;
@@ -598,7 +597,7 @@ export class DiffPanesDom {
     }
     const blame = state.fileBlame.get(file.path) ?? EMPTY_BLAME;
     if (slot.blameRef !== blame) { slot.blameRef = blame; dv.blame = blame; }
-    const { anns, sig } = this.buildAnnotations(doc, file.path, hunks, hunkSet, state, thIdx, revDom, cb);
+    const { anns, sig } = this._v(doc, file.path, hunks, hunkSet, state, thIdx, revDom, cb);
     const needsReattach = anns.some((a) => a.node && !dv.contains(a.node));
     if (slot.annSig !== sig || needsReattach) {
       slot.annSig = sig;
@@ -634,7 +633,7 @@ export class DiffPanesDom {
     revDom: DiffReviewDom,
     cb: DiffCallbacks,
   ): HTMLElement {
-    let ref = this.fileCards.get(file.path);
+    let ref = this._o.get(file.path);
     if (!ref) {
       const root = el(doc, 'section', 'df-file-card');
       root.dataset['filePath'] = file.path;
@@ -686,7 +685,7 @@ export class DiffPanesDom {
       const body = el(doc, 'div', 'df-file-body');
       root.append(head, headerThreads, body);
       ref = { root, toggleBtn, statusEl, pathEl, metaEl, deltaEl, sliceBtn, symBtn, symPop, symList, commentBtn, moreBtn, revCb, headerThreads, body, pathSig: '', metaSig: '', bodySig: '', symSig: '' };
-      this.fileCards.set(file.path, ref);
+      this._o.set(file.path, ref);
     }
 
     const orphan = Boolean(state.snapshot?.stats.orphan_dist_only);
@@ -812,7 +811,7 @@ export class DiffPanesDom {
 
     const svg = isSvgPath(file.path, fd?.binary?.mime_type);
     if (fd && fd.hunks.length > 0) {
-      const dv = this.syncDiffView(doc, `file:${file.path}`, file, fd, fd.hunks, null, owning?.slice_id, state, thIdx, revDom, cb);
+      const dv = this._w(doc, `file:${file.path}`, file, fd, fd.hunks, null, owning?.slice_id, state, thIdx, revDom, cb);
       const bSig = `dv:${fd.snapshot_hash}:${fd.has_more ? 1 : 0}:${state.diffViewReady ? 1 : (state.loadingVisible ? 2 : 0)}:${svg ? mediaBodySig(file, fd, state) : ''}`;
       if (ref.bodySig !== bSig) {
         ref.bodySig = bSig;
@@ -852,7 +851,7 @@ export class DiffPanesDom {
     revDom: DiffReviewDom,
     cb: DiffCallbacks,
   ): HTMLElement {
-    let ref = this.sliceCards.get(slice.slice_id);
+    let ref = this._p.get(slice.slice_id);
     if (!ref) {
       const root = el(doc, 'section', 'df-slice-card');
       root.dataset['sliceId'] = slice.slice_id;
@@ -887,7 +886,7 @@ export class DiffPanesDom {
       body.append(rationale, callouts, links, threads, hunks);
       root.append(head, body);
       ref = { root, toggleBtn, titleEl, badgesEl, revCb, body, rationale, callouts, links, threads, hunks, metaSig: '' };
-      this.sliceCards.set(slice.slice_id, ref);
+      this._p.set(slice.slice_id, ref);
     }
 
     const orphan = Boolean(state.snapshot?.stats.orphan_dist_only);
@@ -987,7 +986,7 @@ export class DiffPanesDom {
     for (const [path, hids] of groups) {
       const file = tIdx.fileByPath.get(path)!;
       const gKey = `${slice.slice_id}:${path}`;
-      let grp = this.sliceGroups.get(gKey);
+      let grp = this._q.get(gKey);
       if (!grp) {
         const root = el(doc, 'div', 'df-slice-file');
         root.dataset['filePath'] = path;
@@ -995,7 +994,7 @@ export class DiffPanesDom {
         const body = el(doc, 'div', 'df-file-body');
         root.append(head, body);
         grp = { root, head, body, bodySig: '' };
-        this.sliceGroups.set(gKey, grp);
+        this._q.set(gKey, grp);
       }
       const firstHid = hids[0]!;
       const hSig = `${path}:${file.status}:${hids.join(',')}`;
@@ -1028,7 +1027,7 @@ export class DiffPanesDom {
         const hSet = new Set(hids);
         const sub = fd.hunks.filter((h) => hSet.has(h.hunk_id));
         const svg = isSvgPath(path, fd.binary?.mime_type);
-        const dv = sub.length > 0 ? this.syncDiffView(doc, `tour:${gKey}`, file, fd, sub, hSet, slice.slice_id, state, thIdx, revDom, cb) : null;
+        const dv = sub.length > 0 ? this._w(doc, `tour:${gKey}`, file, fd, sub, hSet, slice.slice_id, state, thIdx, revDom, cb) : null;
         const more = sub.length < hids.length && Boolean(fd.has_more);
         const bSig = `dv:${fd.snapshot_hash}:${sub.length > 0 ? 1 : 0}:${more ? 1 : 0}:${state.diffViewReady ? 1 : (state.loadingVisible ? 2 : 0)}:${svg ? mediaBodySig(file, fd, state) : ''}`;
         if (grp.bodySig !== bSig) {
@@ -1047,14 +1046,14 @@ export class DiffPanesDom {
       const f = tIdx.fileByPath.get(p);
       if (!f) continue;
       const gKey = `${slice.slice_id}:fo:${p}`;
-      let grp = this.sliceGroups.get(gKey);
+      let grp = this._q.get(gKey);
       if (!grp) {
         const root = el(doc, 'div', 'df-slice-file');
         const head = el(doc, 'div', 'df-slice-file-head');
         const body = el(doc, 'div', 'df-file-body');
         root.append(head, body);
         grp = { root, head, body, bodySig: '' };
-        this.sliceGroups.set(gKey, grp);
+        this._q.set(gKey, grp);
       }
       const hSig = `${p}:${f.status}`;
       if (grp.head.dataset['sig'] !== hSig) {
@@ -1079,7 +1078,7 @@ export class DiffPanesDom {
   }
 
   syncHiddenFilter(q: string, filter: string): void {
-    const fb = this.filterBox;
+    const fb = this._e;
     if (!fb) return;
     if (fb.value !== q) fb.value = q;
     if (filter === 'all' && fb.shortcuts.some((s) => s.active)) {
@@ -1089,28 +1088,28 @@ export class DiffPanesDom {
   }
 
   clearOutline(): void {
-    this.treeRows.clear();
-    this.sliceOutlineRows.clear();
-    this.treeFocusKey = '';
-    if (this.treeEl?.firstChild) syncChildren(this.treeEl, []);
-    if (this.tourList?.firstChild) syncChildren(this.tourList, []);
-    if (this.covWrap) setHidden(this.covWrap, true);
+    this._k.clear();
+    this._l.clear();
+    this._m = '';
+    if (this._i?.firstChild) syncChildren(this._i, []);
+    if (this._j?.firstChild) syncChildren(this._j, []);
+    if (this._b) setHidden(this._b, true);
     this.syncHiddenFilter('', 'all');
   }
 
   prune(liveFiles: ReadonlySet<string>, liveSlices: ReadonlySet<string>): void {
-    for (const k of this.fileCards.keys()) if (!liveFiles.has(k)) this.fileCards.delete(k);
-    for (const k of this.sliceCards.keys()) if (!liveSlices.has(k)) this.sliceCards.delete(k);
-    for (const k of this.sliceGroups.keys()) {
+    for (const k of this._o.keys()) if (!liveFiles.has(k)) this._o.delete(k);
+    for (const k of this._p.keys()) if (!liveSlices.has(k)) this._p.delete(k);
+    for (const k of this._q.keys()) {
       const sid = k.slice(0, k.indexOf(':'));
-      if (!liveSlices.has(sid)) this.sliceGroups.delete(k);
+      if (!liveSlices.has(sid)) this._q.delete(k);
     }
-    for (const k of this.dvSlots.keys()) {
-      if (k.startsWith('file:') && !liveFiles.has(k.slice(5))) this.dvSlots.delete(k);
+    for (const k of this._n.keys()) {
+      if (k.startsWith('file:') && !liveFiles.has(k.slice(5))) this._n.delete(k);
       else if (k.startsWith('tour:')) {
         const rest = k.slice(5);
         const sid = rest.slice(0, rest.indexOf(':'));
-        if (!liveSlices.has(sid)) this.dvSlots.delete(k);
+        if (!liveSlices.has(sid)) this._n.delete(k);
       }
     }
   }

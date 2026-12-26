@@ -1922,6 +1922,7 @@ fn run_doctor_cmd(
         .env_remove("GIT_WORK_TREE")
         .env_remove("IMP_CHANGED_FILES")
         .env_remove("IMPROMPTU_OWNER_APPROVED_CORE")
+        .env_remove("IMPROMPTU_OWNER_APPROVED_IMP")
         .env_remove("IMPROMPTU_UI_INVARIANT_CHANGE")
         .env_remove("IMPROMPTU_UI_INVARIANT_REASON")
         .env_remove("NODE_BIN")

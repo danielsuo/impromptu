@@ -1,8 +1,8 @@
-// Three-stratum (remote | pending | local) domain-free local-first state & causal-DAG outbox (ui/SPEC.md §4.3-§4.4).
+// Three-stratum (remote | pending | local) domain-free local-first state & causal-DAG outbox (ui/SPEC.md).
 
 import { type ReadonlySignal, type Signal, batch, isTracking, signal, untrack } from './reactive.js';
 import { type Queue, createQueue } from './queue.js';
-import { type OpBag, stateOps as SO } from './state_ops.js';
+import { MAX_L1_CACHE_BYTES, type OpBag, stateOps as SO } from './state_ops.js';
 import {
   CANONICAL_WRITE_EDGE_KINDS, type CachedBlobRecord, type CanonicalWriteEdgeKind,
   type CommitErrorKind, type CommitOp, type EdgeRecord, type EntityKey, type Handle,
@@ -12,7 +12,7 @@ import {
   isCanonicalWriteEdgeKind, putEdge, putRepliesToEdge,
 } from './idb.js';
 
-export { CANONICAL_WRITE_EDGE_KINDS, isCanonicalWriteEdgeKind, putEdge, putRepliesToEdge };
+export { CANONICAL_WRITE_EDGE_KINDS, MAX_L1_CACHE_BYTES, isCanonicalWriteEdgeKind, putEdge, putRepliesToEdge };
 export type {
   CachedBlobRecord, CanonicalWriteEdgeKind, CommitErrorKind, CommitOp, EdgeRecord, EntityKey,
   Handle, JsonObject, JsonValue, MergePolicy, NodeRecord, OutboxAction, OutboxEntry, OutboxEntryExt,
@@ -162,6 +162,7 @@ export interface UiState {
 }
 export interface StateController extends UiState {
   readonly ready: Promise<void>;
+  readonly cacheBytes?: number;
   enqueue(tx: MutateInput): Promise<OutboxEntry>;
   editQueued(clientOpId: string, patch: EditQueuedPatch): Promise<EditQueuedResult>;
   cancelQueued(clientOpId: string, opts?: CancelQueuedOptions): Promise<CancelQueuedResult>;
@@ -179,7 +180,7 @@ export interface StateOptions {
   readonly transport: SyncTransport; readonly storeId?: string; readonly instanceId?: string; readonly principalHash?: string;
   readonly schemaVersion?: number; readonly currentUiVersion?: string; readonly queue?: Queue; readonly storage?: StateStorage | null;
   readonly locks?: LockProvider; readonly channelFactory?: ((name: string) => TabChannel | null) | null;
-  readonly url?: UrlAdapter | null; readonly maxRecords?: number; readonly retryBaseMs?: number;
+  readonly url?: UrlAdapter | null; readonly maxRecords?: number; readonly maxBytes?: number; readonly retryBaseMs?: number;
   readonly reconnectMaskMs?: number; readonly gapHoldMs?: number; readonly checkpointDebounceMs?: number;
   readonly actionExecutors?: Readonly<Record<string, OutboxActionExecutor>>; readonly actionsSettled?: boolean;
   readonly onPurge?: () => void | Promise<void>; readonly now?: () => number; readonly random?: () => number;
@@ -357,7 +358,8 @@ export function createState(cfg: StateOptions): StateController {
       mK(n, s && (!('body' in r) || ((e as NodeRecord).owner === (t as NodeRecord).owner && eq((e as NodeRecord).tags, (t as NodeRecord).tags)))
         ? o ? K(a).filter((e) => !eq(s[e], a[e])) : eq(e, t) ? [] : [''] : U, o, e, t);
     },
-    evict = () => { if (SO.evict(cfg.maxRecords ?? 1e4, e, en, em, er, m.values(), a)) w = -1, l.clear(); },
+    mb = cfg.maxBytes ?? MAX_L1_CACHE_BYTES,
+    evict = () => { if (SO.evict(cfg.maxRecords ?? 1e4, e, en, em, er, m.values(), a, mb)) w = -1, l.clear(); },
     fCp = async () => {
       eu = clr(eu); if ((!ed && !o?.dirty) || !o || !b || q || t) return;
       let c = n, e = ed = !1, a: NodeRecord[] = [], i: TableRowRecord[] = [];
@@ -378,6 +380,7 @@ export function createState(cfg: StateOptions): StateController {
         if (t) { t.ld = !0; t.hm = e.hasMore; t.cur = e.nextCursor; if (!n || e.totalExact != N) t.tot = e.totalExact; if (!n && !t.sp.cursor) l[e.hasMore ? 'delete' : 'add'](t.qk); }
       } else if ('node' in e) e.node && pEnt(e.node, !1, e.asOfSeq);
       else if ('edges' in e) for (let t of e.edges) pE(t);
+      if (en.bytes > mb) evict();
     },
     runH = (e: string, s: number, a: () => Promise<unknown>) => { let r = el.get(e); el.set(e, r ? 2 : 1); r || a().finally(() => { let r = el.get(e)! > 1; el.delete(e); if (r && okN(s)) runH(e, s, a); }); },
     pushD = (e: DeltaEv) => ei.push({ ...e, payload: e }),
@@ -403,7 +406,7 @@ export function createState(cfg: StateOptions): StateController {
           }
         }
         r = mx(r, b.lastSeq); ea = d(); retire(b.echoedOpIds) ? kick() : pub();
-        ep.schedule('P2', evict, { key: 'ev:' + s }); armCp();
+        en.bytes > mb ? evict() : ep.schedule('P2', evict, { key: 'ev:' + s }); armCp();
       }, !0),
     }),
     apP = (n: Slot, e: OpProbeResult) => { if (e.committed || e.status === 'committed') return aSl(n, e.seq ?? e.headSeq); if (e.status !== 'rejected') return; let [r, t] = SO.rej(e); return xSl(n, t ? 'precondition' : 'backend', r, t); },
@@ -612,7 +615,7 @@ export function createState(cfg: StateOptions): StateController {
       peek: r,
     }),
     selE = <T>(e: EntityKey, t?: string): ReadonlySignal<T | undefined> =>
-      lC(t === U ? e : `${e}\0${t}`, e, () => (t === U ? eAt(e) : fOf(eAt(e))?.[t]) as T),
+      lC(t === U ? e : `${e}\0${t}`, e, () => (en.touch(e), (t === U ? eAt(e) : fOf(eAt(e))?.[t]) as T)),
     onUrl = () => batch(() => { for (let [e, [t, n]] of eb) if (e[0] === 'u') t.value = rUrl(e.slice(1), n); }),
     fin = async (n: Slot, r: OutboxEntry | null, c: OutboxEntry | null, l: number, o: boolean, s: OutboxEntry, a: string | undefined, d: boolean, u?: boolean) => {
       if (a && a !== n.e.clientOpId) h.set(a, n.e.clientOpId);
@@ -743,7 +746,7 @@ export function createState(cfg: StateOptions): StateController {
       okN(0) && conn();
     }),
     tc: StateController = {
-      ready: ez, sync: to, outbox: ta,
+      ready: ez, sync: to, outbox: ta, get cacheBytes() { return en.bytes; },
       node: (e) => selE(`node:${e}`), nodeField: (e, t) => selE(`node:${e}`, t),
       row: (e, t) => selE(kOf({ table: e, pk: t })!), rowField: (e, t, n) => selE(kOf({ table: e, pk: t })!, n),
       edges: (e, n = 'out', t) => lC(`e:${e}\0${n}\0${t == N ? '*' : '=' + t}`, 'e:' + e, () => SO.edges(e, n, t, x, ovl)),

@@ -1,4 +1,4 @@
-// <imp-meter> — threshold/quota gauge with ARIA role="meter" & tabular-nums (ui/SPEC.md §7.1, §7.3 #40).
+// <imp-meter> — threshold/quota gauge with ARIA role="meter" & tabular-nums (ui/SPEC.md).
 import { type FormatKind, formatNumber, formatValue } from '../core/format';
 
 export type MeterTone = 'neutral' | 'accent' | 'ok' | 'warn' | 'danger' | 'info';

@@ -574,7 +574,7 @@ describe('ui/core/key.ts — presets, validator, WhenExpr, IME/intl, chords, hyd
     userAc.abort();
     assert.deepEqual(eng.chordsFor('ui.report_issue'), ['Mod+Shift+f']);
 
-    // Chord dispatch p95 << 16 ms (SPEC §8.4).
+    // Chord dispatch p95 << 16 ms (ui/SPEC.md).
     const samples: number[] = [];
     for (let i = 0; i < 200; i++) {
       const t0 = performance.now();

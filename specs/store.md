@@ -14,7 +14,12 @@ plugins define their concrete Rust node/edge types and register their schemas on
 `StoreHooks` / `ProtectedWrites`.
 
 For crate dependency boundaries, see `ARCHITECTURE.md`. For package structure,
-see `plugins/store/README.md`.
+see `plugins/store/README.md`. `StoreBackend` and the typed `store/*` RPC
+catalog are the primary Store contract; `SqliteBackend` and `MemoryBackend` are
+strictly zero-config reference implementations. For the bidirectional worker
+and reviewer propagation checklist across `StoreBackend`, `store/*` RPC/auth,
+tools, CLI, shared conformance, and every `[contracts] store = 1` backend, see
+`plugins/store/skills/store/SKILL.md`.
 
 --------------------------------------------------------------------------------
 
@@ -230,10 +235,12 @@ the opt-in `sqlite` feature (`plugins/store/src/{sqlite,sqlite_util}.rs`):
     `[store].path` and `[[stores]]` defaults, and rejects unresolved
     `<redacted>` placeholders.
 -   **Bounded read-only `store/export` RPC**
-    (`plugins/store/src/{rpc,sqlite_orm,rpc_server}.rs`):
+    (`plugins/store/src/{rpc,memory,sqlite_orm,rpc_server}.rs`,
+    `plugins/postgres_store/src/export.rs`):
     Admin/unarmed-gated `METHOD_STORE_EXPORT` (`store/export`, rejecting scoped
     or unauthenticated sessions with `Forbidden`) returns cursor-paginated pages
-    (`limit` clamped to `1..=5000`, `<= 8 MiB` soft byte cap per SQLite page)
+    (`limit` clamped to `1..=5000`, `<= 8 MiB` soft byte cap per SQLite and
+    PostgreSQL page via `export::approx_row_bytes`)
     for `Manifest`, `Nodes` (active and deleted tombstones, optional
     `min_updated_at`), `NodeTagEntries`, `Edges`, `Events` (`after_seq`,
     optional `through_seq`), `TableRows`, `TableKeys`, and `Blobs` (regular
@@ -266,3 +273,61 @@ the opt-in `sqlite` feature (`plugins/store/src/{sqlite,sqlite_util}.rs`):
     progress, non-zero exit on `!parity_ok`), `\u0000 -> U+FFFD` sanitization
     counts, zero passwords in `argv`, and compacted `events_floor_seq` /
     `head_seq` / `after_cursor` continuity (next commit `head_seq + 1`).
+    `PostgresBackend::export` implements the same `store/export` contract
+    (including `RepeatableRead` manifests, `COLLATE "C"` binary keyset cursors,
+    deleted tombstones, `affinity_inferred` tracking, and `blobs/` metadata) for
+    streaming backups and reverse mirrors when PostgreSQL is primary. When an
+    in-process store backend built-in is compiled without its live client driver
+    feature (`DRIVERLESS_BACKEND_ERR_MARKER`), `RpcStoreOpener` automatically
+    falls back to an available out-of-process binary
+    (`IMP_<BACKEND>_STORE_BIN`, `[plugins.<backend>_store].cmd`, `PATH`, or
+    `~/.cargo/bin`) before surfacing the driverless error.
+    `redact_json_uri_passwords_in_place` also scrubs embedded URI passwords in
+    actor `spec`/`meta`, UI `/api/state` snapshots, and SSE `store_event`
+    frames. `resolve_store_sidecar_path` maps local sidecars (such as
+    `traces.db`) for remote URIs into
+    `<state_dir>/remote-stores/<hash>/<filename>` (hashed after password
+    redaction), `ensure_sqlite_parent_dir` rejects remote URIs fail-closed, and
+    telemetry legacy-table cleanup (`drop_legacy_quota_tables` /
+    `migrate_legacy_usage_cursors_from_primary`) leaves single-namespace remote
+    and distributed stores' live `quota_profiles`, `quota_snapshots`, and
+    `usage_source_cursors` tables intact.
+    `plugins/postgres_store/scripts/postgres_store_ctl.sh` provides an
+    idempotent, credential-hygienic bootstrap, read-only mirror, isolated
+    launch, 1-line `IMP_POSTGRES_URL` endpoint-switching, and cutover/rollback
+    helper for both arbitrary remote/TLS/pooled endpoints and optional rootless
+    local clusters (writing `0600` systemd-compatible `KEY='value'` env files).
+    For shared-daemon primary hosting, `IMP_STORE_SOCKET_BACKEND` scopes
+    `IMP_STORE_SOCKET` to the named backend (for example `postgres`) so local
+    SQLite stores never cross-dial a remote-backend socket; driverless hosts
+    serving `run_unix_postgres_store_server*` (or `with_oop_driver_fallback`)
+    delegate raw `PgDriver` I/O to a single pooled, parent-bound
+    `impromptu-postgres-store driver` subprocess while keeping `StoreHooks`,
+    `StoreInitFn`, and store-scoped plugins authoritative in-process.
+    `PostgresStoreOptions::resolve_open_params` rehydrates a redacted URI only
+    when it matches the server's own configured default target (and armed
+    `StoreTable` anchors remote URIs after `redact_store_uri`), so clients and
+    spawned children need only the redacted URI and `IMP_STORE_AUTH_TOKEN`.
+    `write_store_export_ndjson` (`StoreExportRecord`), `impromptu-store
+    backup` / `import-ndjson` (SQLite-only offline helpers, zero `StoreBackend`
+    or `METHOD_STORE_*` change), and `impromptu-postgres-store export-ndjson` /
+    `cutover` / `rollback` (`--mode reverse|snapshot`) provide atomic,
+    fail-closed SQLite -> PostgreSQL cutover (quiesce, WAL-safe backup, final
+    `--include-blobs` mirror with `parity_ok` and exact `head_seq`, config
+    switch, `0400` SQLite freeze, smoke gate, auto-rollback) and 1-command
+    lossless rollback.
+-   **Multi-backend conformance & parity gates**
+    (`plugins/store/src/conformance.rs`,
+    `plugins/store/verifiers/contract_matrix.toml`):
+    `impromptu_store::conformance` (`default = []`, zero `rusqlite`) exposes
+    `run_conformance`, `run_conformance_with_clock`,
+    `run_op_dedupe_limits_conformance`, `assert_snapshot_parity`, and a
+    non-defaulted `BackendCapabilities` struct (asserting deterministic
+    non-support and zero partial mutation whenever a flag is `false`).
+    `STORE_METHOD_AUTH_TIERS` (`plugins/store/src/rpc_server/auth.rs`) and
+    `verifiers/doctor.sh` (`store-contract-parity`, hard-fail) enforce 1:1
+    parity across `StoreBackend` overrides/defaults, classified inherent
+    `pub fn`s, `METHOD_STORE_*` RPC/auth/client wiring,
+    `StoreRouter::tool_decls()` vs `plugins/store/plugin.toml`,
+    `[contracts] store = 1` conformance coverage, and
+    `plugins/store/skills/store/SKILL.md`.

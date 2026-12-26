@@ -13665,6 +13665,18 @@ describe('Distinct unread/new vs direct @mention rendering & rollups (task-197)'
     assert.equal(offAct.pressed, false);
     assert.equal(offAct.ariaLabel, 'main, filter unread');
     assert.equal(offAct.title, 'main · Filter unread');
+    assert.equal(offAct.badgeAction?.filterKey, 'unread');
+    const allBadgesAct = ment.buildChannelUnreadAction('main', {
+      ...toggle,
+      isMentionsActive: () => false,
+      onToggleMentions: () => {},
+      isWaitingActive: () => true,
+      onToggleWaiting: () => {},
+    }, 3, 1, 2)!;
+    assert.deepEqual(
+      [allBadgesAct.badgeAction?.filterKey, allBadgesAct.mentionBadgeAction?.filterKey, allBadgesAct.waitingBadgeAction?.filterKey],
+      ['unread', 'mentions', 'waiting'],
+    );
     assert.deepEqual(ch.buildChatBreadcrumbSegments('main', 1, null, 'main', 0, 0, offAct), []);
     assert.equal(ch.buildChatBreadcrumbSegments('main', 2, null, 'main', 3, 1, offAct)[0]!.action, offAct);
     assert.deepEqual(ch.buildChatBreadcrumbSegments('main', 2, { label: 'T1' }, 'main', 3, 1, offAct), [

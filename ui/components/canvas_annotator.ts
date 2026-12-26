@@ -1,4 +1,4 @@
-// <imp-canvas-annotator> — Domain-free DPR 2D <canvas> screenshot/image markup with irreversible redact & non-destructive crop (ui/SPEC.md §7.3 #94).
+// <imp-canvas-annotator> — Domain-free DPR 2D <canvas> screenshot/image markup with irreversible redact & non-destructive crop (ui/SPEC.md).
 import { type DrivableHandle, type JsonObject, attachDrivable } from '../core/drivable';
 import { isElementInert, registerEscapePreemptor } from '../core/focus';
 import { isSafeUrl } from '../core/format';

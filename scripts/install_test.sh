@@ -187,7 +187,7 @@ pass "executable bits, sh/bash syntax, and truncated-pipe guard"
 
 # 2. --help documents all required flags; invalid flags/ports and conflicting --prefix/--install-dir fail.
 help_out="$("${SCRIPTS_INSTALL}" --help)"
-for flag in --dry-run --prefix --from-source --with-service --with-tailscale --port --yes; do
+for flag in --dry-run --prefix --from-source --with-service --with-tailscale --https-port --pair --port --yes; do
   assert_contains "help lists ${flag}" "${flag}" "${help_out}"
 done
 for bad_args in \
@@ -195,6 +195,10 @@ for bad_args in \
   "--port 07700" \
   "--port 65536" \
   "--port nope" \
+  "--https-port 0" \
+  "--https-port 0443" \
+  "--https-port 65536" \
+  "--https-port nope" \
   "--prefix ${TMP_ROOT}/p --install-dir ${TMP_ROOT}/d" \
   "--unknown-flag"; do
   rc=0
@@ -215,11 +219,13 @@ LINUX_SHIM="${TMP_ROOT}/shim_linux_arm64"
 make_uname_shim "${LINUX_SHIM}" "Linux" "aarch64"
 out="$(env -i HOME="${DRY_HOME}" PATH="${LINUX_SHIM}:${DRY_POISON}:${PATH}" TMPDIR="${TMP_ROOT}" \
   "${SCRIPTS_INSTALL}" --dry-run --prefix "${DRY_HOME}/custom" --port 8123 \
-  --with-service --with-tailscale --yes 2>&1)"
+  --with-service --with-tailscale --https-port 8443 --pair --yes 2>&1)"
 assert_contains "linux dry-run target" "aarch64-unknown-linux-gnu" "${out}"
 assert_contains "linux dry-run prefix bin" "${DRY_HOME}/custom/bin/imp" "${out}"
 assert_contains "linux dry-run systemd" "systemd/user/impromptu.service" "${out}"
-assert_contains "linux dry-run tailscale" "tailscale serve --bg --https=443 http://127.0.0.1:8123" "${out}"
+assert_contains "linux dry-run tailscale" "tailscale serve --bg --https=8443 http://127.0.0.1:8123" "${out}"
+assert_contains "linux dry-run tailscale https-port url" "https://<host>.<tailnet>.ts.net:8443" "${out}"
+assert_contains "linux dry-run pair plan" "imp pair" "${out}"
 [[ ! -e "${DRY_HOME}" ]] || fail "--dry-run must not create HOME or any files"
 [[ ! -e "${DRY_MARK}" ]] || fail "--dry-run must not invoke systemctl/launchctl/tailscale"
 
@@ -607,11 +613,17 @@ if [[ -n "${REAL_IMP}" && -x "${REAL_IMP}" ]]; then
     [[ -n "${tp}" ]] && ln -sf "${tp}" "${MIN_BIN}/${t}"
   done
 
+  # Pick an unused ephemeral loopback port so `imp setup tailscale` never collides with any host service.
+  ADDON_PORT="8787"
+  if command -v python3 >/dev/null 2>&1; then
+    ADDON_PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
+  fi
+
   # 7a. --with-tailscale with tailscale missing fails with actionable download + tailscale up hint.
   rc=0
   out="$(env -i HOME="${ADDON_HOME}" PATH="${MIN_BIN}" TMPDIR="${CORE_TMP}" \
     IMP_RELEASE_BASE_URL="file://${REL}" IMP_SKIP_DEPS=1 IMP_NO_MODIFY_PATH=1 \
-    "${SCRIPTS_INSTALL}" --with-tailscale --port 8787 --yes 2>&1)" || rc=$?
+    "${SCRIPTS_INSTALL}" --with-tailscale --port "${ADDON_PORT}" --yes 2>&1)" || rc=$?
   [[ "${rc}" -ne 0 ]] || fail "--with-tailscale must fail when tailscale is missing"
   assert_contains "missing tailscale url" "https://tailscale.com/download/" "${out}"
   assert_contains "missing tailscale up" "tailscale up" "${out}"
@@ -622,6 +634,14 @@ if [[ -n "${REAL_IMP}" && -x "${REAL_IMP}" ]]; then
 #!/bin/sh
 if [ "\$1" = "status" ] && [ "\$2" = "--json" ]; then
   cat '${TS_STATE}'
+  exit 0
+fi
+if [ "\$1" = "serve" ] && [ "\$2" = "status" ]; then
+  printf '{}\n'
+  exit 0
+fi
+if [ "\$1" = "lock" ] && [ "\$2" = "status" ]; then
+  printf '{"Enabled":false}\n'
   exit 0
 fi
 printf 'tailscale:%s\n' "\$*" >> '${ORDER_LOG}'
@@ -640,20 +660,20 @@ EOF
   rc=0
   out="$(env -i HOME="${ADDON_HOME}" PATH="${ADDON_BIN}:${MIN_BIN}" TMPDIR="${CORE_TMP}" \
     IMP_RELEASE_BASE_URL="file://${REL}" IMP_SKIP_DEPS=1 IMP_NO_MODIFY_PATH=1 \
-    "${SCRIPTS_INSTALL}" --with-tailscale --port 8787 --yes 2>&1)" || rc=$?
+    "${SCRIPTS_INSTALL}" --with-tailscale --port "${ADDON_PORT}" --yes 2>&1)" || rc=$?
   [[ "${rc}" -ne 0 ]] || fail "--with-tailscale must fail when logged out"
   assert_contains "logged out hint" "tailscale up" "${out}"
   [[ ! -e "${TS_LOG}" ]] || fail "must not call tailscale serve when logged out"
 
-  # 7c. Combined --with-service --with-tailscale --port 8787 --yes hardens config.toml (0600,
+  # 7c. Combined --with-service --with-tailscale --port <free> --yes hardens config.toml (0600,
   #     auth_token, device_auth, public_url, trusted_proxies) BEFORE starting the daemon, never
   #     prints auth_token, and is idempotent without rotating auth_token on re-run.
   printf '{"BackendState":"Running","Self":{"DNSName":"homebox.tail42.ts.net."}}\n' > "${TS_STATE}"
   out="$(env -i HOME="${ADDON_HOME}" PATH="${ADDON_BIN}:${MIN_BIN}" TMPDIR="${CORE_TMP}" \
     IMP_RELEASE_BASE_URL="file://${REL}" IMP_SKIP_DEPS=1 IMP_NO_MODIFY_PATH=1 \
-    "${SCRIPTS_INSTALL}" --with-service --with-tailscale --port 8787 --yes 2>&1)"
+    "${SCRIPTS_INSTALL}" --with-service --with-tailscale --port "${ADDON_PORT}" --yes 2>&1)"
   assert_contains "prints tailscale https url" "https://homebox.tail42.ts.net" "${out}"
-  assert_contains "tailscale serve invoked" "serve --bg --https=443 http://127.0.0.1:8787" "$(cat "${TS_LOG}")"
+  assert_contains "tailscale serve invoked" "serve --bg --https=443 http://127.0.0.1:${ADDON_PORT}" "$(cat "${TS_LOG}")"
   ADDON_CFG="${ADDON_HOME}/.config/impromptu/config.toml"
   addon_cfg_body="$(cat "${ADDON_CFG}")"
   addon_mode="$(stat -c '%a' "${ADDON_CFG}" 2>/dev/null || stat -f '%Lp' "${ADDON_CFG}")"
@@ -667,23 +687,109 @@ EOF
   if [[ "$(uname -s)" == "Linux" ]]; then
     UNIT="${ADDON_HOME}/.config/systemd/user/impromptu.service"
     [[ -f "${UNIT}" ]] || fail "expected systemd unit at ${UNIT}"
-    assert_contains "unit binds loopback 8787" "--bind 127.0.0.1 --port 8787" "$(cat "${UNIT}")"
+    assert_contains "unit binds loopback port" "--bind 127.0.0.1 --port ${ADDON_PORT}" "$(cat "${UNIT}")"
     assert_contains "systemctl enable --now" "--user enable --now impromptu.service" "$(cat "${SYS_LOG}")"
     first_call="$(head -n 1 "${ORDER_LOG}")"
     assert_contains "tailscale hardening runs before systemctl enable" "tailscale:serve" "${first_call}"
   fi
 
-  # Re-run WITHOUT --port preserves existing config.toml [ui].port (8787) and auth_token.
+  # Re-run WITHOUT --port preserves existing config.toml [ui].port and auth_token.
   : > "${TS_LOG}"
   out2="$(env -i HOME="${ADDON_HOME}" PATH="${ADDON_BIN}:${MIN_BIN}" TMPDIR="${CORE_TMP}" \
     IMP_RELEASE_BASE_URL="file://${REL}" IMP_SKIP_DEPS=1 IMP_NO_MODIFY_PATH=1 \
     "${SCRIPTS_INSTALL}" --with-service --with-tailscale --yes 2>&1)"
   assert_contains "idempotent service re-run" "already up-to-date" "${out2}"
   assert_contains "idempotent tailscale url" "https://homebox.tail42.ts.net" "${out2}"
-  assert_contains "inherits configured 8787 port" "serve --bg --https=443 http://127.0.0.1:8787" "$(cat "${TS_LOG}")"
+  assert_contains "inherits configured port" "serve --bg --https=443 http://127.0.0.1:${ADDON_PORT}" "$(cat "${TS_LOG}")"
   assert_eq "auth_token preserved on re-run" "${addon_tok}" "$(sed -n 's/^auth_token = "\([0-9a-f]\{64\}\)"$/\1/p' "${ADDON_CFG}")"
   assert_not_contains "re-run output never leaks auth_token" "${addon_tok}" "${out2}"
-  pass "opt-in --with-service + --with-tailscale E2E (missing, logged-out, active, idempotent re-run)"
+
+  # 7d. --https-port 8443 + --pair --yes forwards --https-port 8443 and never blocks non-TTY/--yes.
+  : > "${TS_LOG}"
+  out3="$(env -i HOME="${ADDON_HOME}" PATH="${ADDON_BIN}:${MIN_BIN}" TMPDIR="${CORE_TMP}" \
+    IMP_RELEASE_BASE_URL="file://${REL}" IMP_SKIP_DEPS=1 IMP_NO_MODIFY_PATH=1 \
+    "${SCRIPTS_INSTALL}" --with-service --with-tailscale --https-port 8443 --pair --yes 2>&1)"
+  assert_contains "forwards --https-port 8443" "serve --bg --https=8443 http://127.0.0.1:${ADDON_PORT}" "$(cat "${TS_LOG}")"
+  assert_contains "prints :8443 url" "https://homebox.tail42.ts.net:8443" "${out3}"
+  assert_contains "skips interactive pair on --yes" "Skipping interactive 'imp pair'" "${out3}"
+  assert_contains "converges public_url to :8443" 'public_url = "https://homebox.tail42.ts.net:8443"' "$(cat "${ADDON_CFG}")"
+
+  # 7e. Interactive TTY --with-service --pair starts the service BEFORE invoking `imp pair`.
+  if command -v python3 >/dev/null 2>&1; then
+    TTY_REL="${TMP_ROOT}/tty_rel"
+    TTY_HOME="${TMP_ROOT}/tty_home"
+    TTY_ORDER="${TMP_ROOT}/tty_order.log"
+    TTY_STUB="${TMP_ROOT}/tty_imp_stub"
+    mkdir -p "${TTY_HOME}"
+    cat > "${TTY_STUB}" <<EOF
+#!/bin/sh
+if [ "\$1" = "--version" ]; then
+  printf 'imp 0.6.0 (test)\n'
+  exit 0
+fi
+if [ "\$1" = "setup" ] && [ "\$2" = "--help" ]; then
+  printf 'init service tailscale\n'
+  exit 0
+fi
+if [ "\$1" = "pair" ] && [ "\$2" = "--help" ]; then
+  printf 'pair help\n'
+  exit 0
+fi
+printf '%s\n' "\$*" >> '${TTY_ORDER}'
+exit 0
+EOF
+    chmod 0755 "${TTY_STUB}"
+    make_release_fixture "${TTY_REL}" "v0.6.0" "${TTY_STUB}"
+    python3 - "${SCRIPTS_INSTALL}" "${TTY_HOME}" "${MIN_BIN}" "${CORE_TMP}" "${TTY_REL}" <<'PY'
+import os, pty, select, subprocess, sys, time
+script, home, path_val, tmpdir, rel = sys.argv[1:6]
+master, slave = pty.openpty()
+env = {
+    "HOME": home,
+    "PATH": path_val,
+    "TMPDIR": tmpdir,
+    "IMP_RELEASE_BASE_URL": f"file://{rel}",
+    "IMP_SKIP_DEPS": "1",
+    "IMP_NO_MODIFY_PATH": "1",
+}
+proc = subprocess.Popen(
+    [script, "--with-service", "--pair"],
+    stdin=slave, stdout=slave, stderr=slave, env=env, close_fds=True,
+)
+os.close(slave)
+chunks = []
+deadline = time.monotonic() + 30.0
+while True:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        proc.kill()
+        os.close(master)
+        sys.stderr.write("PTY install test exceeded 30s deadline\n")
+        sys.exit(124)
+    r, _, _ = select.select([master], [], [], min(5.0, remaining))
+    if r:
+        try:
+            data = os.read(master, 4096)
+            if not data:
+                break
+            chunks.append(data)
+        except OSError:
+            break
+    elif proc.poll() is not None:
+        break
+os.close(master)
+rc = proc.wait(timeout=10)
+if rc != 0:
+    sys.stderr.write(b"".join(chunks).decode("utf-8", "replace"))
+    sys.exit(rc)
+PY
+    tty_calls="$(cat "${TTY_ORDER}")"
+    svc_line="$(grep -n '^setup service ' "${TTY_ORDER}" | head -n 1 | cut -d: -f1)"
+    pair_line="$(grep -n '^pair$' "${TTY_ORDER}" | head -n 1 | cut -d: -f1)"
+    [[ -n "${svc_line}" && -n "${pair_line}" && "${svc_line}" -lt "${pair_line}" ]] \
+      || fail "expected setup service before pair on TTY; got:\n${tty_calls}"
+  fi
+  pass "opt-in --with-service + --with-tailscale + --https-port + --pair E2E (missing, logged-out, active, idempotent, TTY ordering)"
 elif [[ -n "${TEST_SRCDIR:-}" ]]; then
   fail "expected compiled imp binary at ${ROOT}/imp/imp inside hermetic test runfiles"
 fi

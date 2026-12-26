@@ -747,3 +747,150 @@ model = "sonnet"
         );
     }
 }
+
+#[test]
+fn standing_peer_runtime_deploy_validates_and_skips_native_role_pools() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = tmp.path().join("config.toml");
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(
+        &cfg,
+        format!(
+            r##"
+[agents.worker]
+description = "native imp worker"
+
+[agents.peer-lead]
+runtime = "acp"
+display_name = "Peer Lead"
+mcp_capabilities = ["store", "swarm", "tasks"]
+
+[deploy.worker]
+type = "worker"
+lifecycle = "scoped"
+scope = "task"
+binding = "task_claim"
+
+[deploy.peer-side]
+type = "peer-lead"
+principal = "peer-side"
+handles = ["type:peer-lead", "role:lead"]
+leads = ["imp::sandbox", "#lab"]
+cwd = "{}"
+lifecycle = "standing"
+max_concurrent = 1
+restart = {{ policy = "on_failure", min_backoff_ms = 500, max_backoff_ms = 30000 }}
+
+[deploy.lead]
+type = "peer-lead"
+principal = "agent:lead"
+handles = ["type:lead", "role:lead"]
+workspace = {{ source_cwd = "{}" }}
+lifecycle = "standing"
+target = "proc://"
+"##,
+            ws.display(),
+            ws.display()
+        ),
+    )
+    .unwrap();
+    let root = load_config_json(&cfg).unwrap();
+    let cat = AgentCatalog::from_config_root(&root, &cfg).expect("valid standing peer deploys");
+    assert!(!cat.agents.contains_key(&AgentTypeId::parse("peer-lead").unwrap()));
+    assert!(cat.deployments.contains_key("peer-side"));
+    assert!(cat.deployments.contains_key("lead"));
+    let pools = impromptu_swarm::role_pool::parse_role_pools_from_root(&root, &cfg)
+        .expect("parse role pools skipping peer deployments");
+    assert!(pools.contains_key("worker"));
+    assert!(!pools.contains_key("peer-side"));
+    assert!(!pools.contains_key("lead"));
+    assert!(
+        cat.resolve_deployment("peer-side", &BundleResolveOptions::default())
+            .is_err(),
+        "native resolve_deployment must reject peer-managed deployment"
+    );
+
+    let invalid_cases = [
+        (
+            "omitted lifecycle defaults to scoped",
+            "[agents.pl]\nruntime = \"acp\"\n[deploy.pl]\ntype = \"pl\"\n",
+        ),
+        (
+            "oneshot lifecycle",
+            "[agents.pl]\nruntime = \"acp\"\n[deploy.pl]\ntype = \"pl\"\nlifecycle = \"oneshot\"\n",
+        ),
+        (
+            "inproc target",
+            "[agents.pl]\nruntime = \"acp\"\n[deploy.pl]\ntype = \"pl\"\nlifecycle = \"standing\"\ntarget = \"inproc://\"\n",
+        ),
+        (
+            "task_claim binding",
+            "[agents.pl]\nruntime = \"acp\"\n[deploy.pl]\ntype = \"pl\"\nlifecycle = \"scoped\"\nscope = \"task\"\nbinding = \"task_claim\"\n",
+        ),
+        (
+            "task_review binding",
+            "[agents.pl]\nruntime = \"acp\"\n[deploy.pl]\ntype = \"pl\"\nlifecycle = \"standing\"\nscope = \"task\"\nbinding = \"task_review\"\n",
+        ),
+        (
+            "max_forks > 0",
+            "[agents.pl]\nruntime = \"acp\"\n[deploy.pl]\ntype = \"pl\"\nlifecycle = \"standing\"\nmax_forks = 1\n",
+        ),
+        (
+            "max_concurrent > 1",
+            "[agents.pl]\nruntime = \"acp\"\n[deploy.pl]\ntype = \"pl\"\nlifecycle = \"standing\"\nmax_concurrent = 2\n",
+        ),
+        (
+            "reserved principal agents",
+            "[agents.pl]\nruntime = \"acp\"\n[deploy.pl]\ntype = \"pl\"\nlifecycle = \"standing\"\nprincipal = \"agents\"\n",
+        ),
+        (
+            "human principal",
+            "[agents.pl]\nruntime = \"acp\"\n[deploy.pl]\ntype = \"pl\"\nlifecycle = \"standing\"\nprincipal = \"human:alice\"\n",
+        ),
+        (
+            "ephemeral handle",
+            "[agents.pl]\nruntime = \"acp\"\n[deploy.pl]\ntype = \"pl\"\nlifecycle = \"standing\"\nhandles = [\"ephemeral\"]\n",
+        ),
+        (
+            "privileged role handle",
+            "[agents.pl]\nruntime = \"acp\"\n[deploy.pl]\ntype = \"pl\"\nlifecycle = \"standing\"\nhandles = [\"role:admin\"]\n",
+        ),
+        (
+            "mismatched agent handle",
+            "[agents.pl]\nruntime = \"acp\"\n[deploy.pl]\ntype = \"pl\"\nlifecycle = \"standing\"\nhandles = [\"agent:other\"]\n",
+        ),
+        (
+            "invalid leads channel",
+            "[agents.pl]\nruntime = \"acp\"\n[deploy.pl]\ntype = \"pl\"\nlifecycle = \"standing\"\nleads = [\"bad channel!\"]\n",
+        ),
+        (
+            "isolated workspace",
+            "[agents.pl]\nruntime = \"acp\"\n[deploy.pl]\ntype = \"pl\"\nlifecycle = \"standing\"\nworkspace = \"isolated\"\n",
+        ),
+        (
+            "inline imp config",
+            "[agents.pl]\nruntime = \"acp\"\n[deploy.pl]\ntype = \"pl\"\nlifecycle = \"standing\"\n[deploy.pl.config]\nmodel = \"x\"\n",
+        ),
+        (
+            "duplicate principal",
+            "[agents.pl]\nruntime = \"acp\"\n[deploy.a]\ntype = \"pl\"\nlifecycle = \"standing\"\nprincipal = \"same\"\n[deploy.b]\ntype = \"pl\"\nlifecycle = \"standing\"\nprincipal = \"agent:same\"\n",
+        ),
+        (
+            "builtin-named peer profile still enforces standing",
+            "[agents.lead]\nruntime = \"acp\"\n[deploy.lead]\ntype = \"lead\"\nlifecycle = \"scoped\"\n",
+        ),
+        (
+            "unknown agent type still rejected",
+            "[deploy.ghost]\ntype = \"does-not-exist\"\nlifecycle = \"standing\"\n",
+        ),
+    ];
+    for (label, body) in invalid_cases {
+        std::fs::write(&cfg, body).unwrap();
+        let bad_root = load_config_json(&cfg).unwrap();
+        assert!(
+            AgentCatalog::from_config_root(&bad_root, &cfg).is_err(),
+            "must reject {label}: {body}"
+        );
+    }
+}

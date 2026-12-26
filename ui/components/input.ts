@@ -1,4 +1,4 @@
-// Flagship Exemplar #2: <imp-input> — IME-safe, zero-shift Light-DOM input w/ clear & password reveal (ui/SPEC.md §§2.5, 7.1, 7.3 #6).
+// Flagship Exemplar #2: <imp-input> — IME-safe, zero-shift Light-DOM input w/ clear & password reveal (ui/SPEC.md).
 
 import type { DrivableSpec, JsonObject } from '../core/drivable';
 import { announce } from '../core/focus';

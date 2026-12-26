@@ -11,6 +11,8 @@ use crate::orm::{
     drop_table_tx, ensure_table_tx, load_table_spec_tx, reject_nul_json, reject_nul_text,
     table_get_projected_tx, table_query_projected_tx, TableScope,
 };
+#[path = "export.rs"]
+mod export;
 #[path = "queries.rs"]
 pub(crate) mod queries;
 
@@ -35,11 +37,11 @@ use impromptu_store::scratch::{
 use impromptu_store::{
     apply_json_merge_patch, cas_conflict, compute_commit_request_hash, edge_event_payload,
     epoch_now_ms, has_create_if_absent_node_pre, next_node_id, node_deleted_payload,
-    node_put_event_payload, node_tags_delta_payload, normalize_filter_tags, normalize_tag,
-    normalize_tags, opt_trimmed, opt_trimmed_str, resolve_op_status, resolve_put_node_owner,
-    validate_boot_id, validate_client_op_id, validate_commit_inputs, validate_edge_kind,
-    validate_id, validate_request_hash, validate_snapshot_reads, validate_store_relative_path,
-    ClockFn, CommitError, CommitMeta, CommitOp, CommitResult, Edge, Handle, Node, NodeTagEntry,
+    node_put_event_payload, node_tags_delta_payload, normalize_filter_tags, normalize_tags,
+    opt_trimmed, opt_trimmed_str, resolve_op_status, resolve_put_node_owner, validate_boot_id,
+    validate_client_op_id, validate_commit_inputs, validate_edge_kind, validate_id,
+    validate_request_hash, validate_snapshot_reads, validate_store_relative_path, ClockFn,
+    CommitError, CommitMeta, CommitOp, CommitResult, Edge, Handle, Node, NodeTagEntry,
     OpCompletion, OpDedupeLimits, OpReserveResult, OpStatusKind, OpStatusRecord, Precondition,
     Store, StoreBackend, StoreEvent, StoreEventKind, StoreFileAction, StoreFileResult, StoreRead,
     StoreReadResult, StoreSnapshot, StoreSubscription, StoreSyncMeta, TableRowResult, TableSchema,
@@ -237,8 +239,9 @@ impl PostgresBackend {
         validate_pg_schema(&config.pg_schema)?;
         let _ = validate_scope(&config.scope)?;
         Err(format!(
-            "cannot connect to '{}': impromptu_postgres_store was compiled without the 'postgres-client' driver feature (build with Cargo default features, or point IMP_POSTGRES_STORE_BIN / [plugins.postgres_store].cmd at a Cargo-built impromptu-postgres-store binary)",
-            config.redacted_url()
+            "cannot connect to '{}': impromptu_postgres_store was {}postgres-client' driver feature (build with Cargo default features, or point IMP_POSTGRES_STORE_BIN / [plugins.postgres_store].cmd at a Cargo-built impromptu-postgres-store binary)",
+            config.redacted_url(),
+            impromptu_store::DRIVERLESS_BACKEND_ERR_MARKER,
         ))
     }
 
@@ -1227,6 +1230,17 @@ impl StoreBackend for PostgresBackend {
             })
             .await
         })
+    }
+
+    fn export(
+        &self,
+        req: impromptu_store::StoreExportRequest,
+    ) -> Result<impromptu_store::StoreExportResult, String> {
+        let drv = Arc::clone(&self.inner.driver);
+        let sch = self.inner.cfg.pg_schema.clone();
+        let scp = self.inner.cfg.scope.clone();
+        self.inner
+            .block_on(async move { export::execute_export(drv.as_ref(), &sch, &scp, req).await })
     }
 
     fn cancel_reconnect(&self) {

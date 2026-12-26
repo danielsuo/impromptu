@@ -1,4 +1,4 @@
-// <imp-sparkline> — inline axis-free micro-chart (ui/SPEC.md §7.1, §7.3 #51).
+// <imp-sparkline> — inline axis-free micro-chart (ui/SPEC.md).
 import { formatNumber } from '../core/format';
 
 export type SparklineValues = readonly (number | null)[] | Float32Array | Float64Array;

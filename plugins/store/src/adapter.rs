@@ -948,6 +948,11 @@ pub fn format_store_uri(scheme: &str, target: &str) -> Result<String, String> {
 
 pub const REDACTED_URI_PASSWORD: &str = "<redacted>";
 
+/// Shared error substring emitted by an in-process store backend builtin compiled
+/// without its live network client driver feature so [`crate::RpcStoreOpener`]
+/// can fall back cleanly to an out-of-process binary.
+pub const DRIVERLESS_BACKEND_ERR_MARKER: &str = "compiled without the '";
+
 fn is_uri_scheme_str(scheme: &str) -> bool {
     let bytes = scheme.as_bytes();
     !bytes.is_empty()
@@ -1142,6 +1147,32 @@ pub fn redact_uri_passwords_in_text(raw: &str) -> String {
     }
     out.push_str(&raw[cursor..]);
     out
+}
+
+/// Recursively redacts embedded URI passwords inside JSON string values in place,
+/// skipping allocations for strings that cannot contain a credentialed URI.
+pub fn redact_json_uri_passwords_in_place(val: &mut Value) {
+    match val {
+        Value::String(s) => {
+            if s.contains("://") && (s.contains('@') || s.contains('?')) {
+                let scrubbed = redact_uri_passwords_in_text(s);
+                if scrubbed != *s {
+                    *s = scrubbed;
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                redact_json_uri_passwords_in_place(item);
+            }
+        }
+        Value::Object(map) => {
+            for v in map.values_mut() {
+                redact_json_uri_passwords_in_place(v);
+            }
+        }
+        _ => {}
+    }
 }
 
 pub(crate) fn uri_has_query_key(raw: &str, wanted: &str) -> bool {

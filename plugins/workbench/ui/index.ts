@@ -91,11 +91,16 @@ export type {
   SettingsDefaultViewOption,
   SettingsFileView,
   SettingsPatchOp,
+  SettingsPatchOptions,
   SettingsPatchOutcome,
   SettingsSectionView,
   SettingsSnapshot,
   SettingsSyncPhase,
+  ShortcutDiagnostic,
+  ShortcutOverrideValue,
   ShortcutOverrides,
+  StructuredShortcutOverride,
+  InactivePluginShortcuts,
   WorkbenchDeviceAuthApi,
   WorkbenchOfflineShellOptions,
   WorkbenchOfflineStorageOptions,
@@ -106,7 +111,7 @@ export type {
 } from './settings';
 
 export * from './offline_cache';
-export * from './ios_shell_warm';
+export type * from './ios_shell_warm';
 export * from './approvals';
 export * from './frame_host';
 export * from './construct_host';

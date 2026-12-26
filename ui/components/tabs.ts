@@ -1,4 +1,4 @@
-// Flagship Exemplar #9: <imp-tabs> — Light-DOM roving tabs w/ glide(), 0-reparent keepAlive & WebMCP (ui/SPEC.md §7.3 #82).
+// Flagship Exemplar #9: <imp-tabs> — Light-DOM roving tabs w/ glide(), 0-reparent keepAlive & WebMCP (ui/SPEC.md).
 
 import { type DrivableHandle, attachDrivable } from '../core/drivable';
 import { attachRovingFocus, ensureFocusVisible } from '../core/focus';

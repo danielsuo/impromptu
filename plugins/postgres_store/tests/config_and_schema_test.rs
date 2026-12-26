@@ -985,3 +985,351 @@ fn arbitrary_endpoint_hardening_redaction_and_scope_column_ddl() {
     assert!(ddl.contains("\"__imp_col_scope\" TEXT NOT NULL"));
     assert!(ddl.contains("(\"scope\", \"__imp_col_scope\")"));
 }
+
+#[cfg(unix)]
+#[test]
+fn postgres_store_ctl_remote_init_switch_mirror_and_isolation_keep_secrets_out_of_argv() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+
+    let resolve_runfile = |raw: &std::ffi::OsStr| -> std::path::PathBuf {
+        let p = std::path::PathBuf::from(raw);
+        if p.is_file() {
+            return if p.is_relative() {
+                std::env::current_dir().unwrap().join(p)
+            } else {
+                p
+            };
+        }
+        if let Some(srcdir) = std::env::var_os("TEST_SRCDIR") {
+            let ws = std::env::var("TEST_WORKSPACE").unwrap_or_else(|_| "_main".into());
+            let cand = std::path::PathBuf::from(srcdir).join(ws).join(&p);
+            if cand.is_file() {
+                return cand;
+            }
+        }
+        p
+    };
+    let script = std::env::var_os("IMP_POSTGRES_STORE_CTL")
+        .filter(|v| !v.is_empty())
+        .map(|v| resolve_runfile(&v))
+        .unwrap_or_else(|| {
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("scripts/postgres_store_ctl.sh")
+        });
+    assert!(script.is_file(), "missing {}", script.display());
+
+    let tmp = tempfile::tempdir().unwrap();
+    let state_dir = tmp.path().join("pg-state");
+    let bin_dir = tmp.path().join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+
+    // Wrap python3 to prove `redact_uri` / `extract_env_url_password` never put
+    // credentials on `python3` argv.
+    let real_py = std::env::var_os("PYTHON3_BIN")
+        .filter(|v| !v.is_empty())
+        .map(|v| resolve_runfile(&v))
+        .or_else(|| {
+            std::env::var_os("PATH").and_then(|paths| {
+                std::env::split_paths(&paths)
+                    .map(|d| d.join("python3"))
+                    .find(|p| p.is_file())
+            })
+        })
+        .expect("python3 on PATH or PYTHON3_BIN");
+    let py_argv_log = tmp.path().join("py_argv.log");
+    let py_wrap = bin_dir.join("python3");
+    std::fs::write(
+        &py_wrap,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexec '{}' \"$@\"\n",
+            py_argv_log.display(),
+            real_py.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&py_wrap, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mirror_log = tmp.path().join("mirror.log");
+    let fake_pg_store = bin_dir.join("impromptu-postgres-store");
+    std::fs::write(
+        &fake_pg_store,
+        format!(
+            "#!/bin/sh\nprintf 'ARGV=%s\\n' \"$*\" > '{}'\n",
+            mirror_log.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_pg_store, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let host_log = tmp.path().join("host.log");
+    let fake_host = bin_dir.join("fake-imp");
+    std::fs::write(
+        &fake_host,
+        format!(
+            "#!/bin/sh\nprintf 'ARGV=%s\\nXDG=%s\\nSTATE=%s\\nCFG=%s\\nSOCK=%s\\nTOK=%s\\nURL_SET=%s\\nDIRECT=%s\\n' \
+             \"$*\" \"${{XDG_STATE_HOME:-}}\" \"${{IMP_STATE_DIR:-}}\" \"${{IMP_CONFIG_PATH:-}}\" \
+             \"${{IMP_STORE_SOCKET:-}}\" \"${{IMP_STORE_AUTH_TOKEN:-}}\" \
+             \"${{IMP_POSTGRES_URL:+yes}}\" \"${{IMP_POSTGRES_DIRECT_URL:-}}\" > '{}'\n",
+            host_log.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_host, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let orig_path = std::env::var("PATH").unwrap_or_default();
+    let wrapped_path = format!("{}:{orig_path}", bin_dir.display());
+    let pw1 = "ctl_s3cr3t_one_991";
+    let dpw1 = "ctl_direct_pw_882";
+    let pw2 = "ctl_s3cr3t_two_773";
+    let url1 = format!(
+        "postgres://app:{pw1}@pooler.example.com:6543/appdb?sslmode=require&direct_url=postgres%3A%2F%2Fapp%3A{dpw1}%40direct.example.com%3A5432%2Fappdb"
+    );
+    let direct1 = format!("postgres://app:{dpw1}@direct.example.com:5432/appdb?sslmode=require");
+    let url2 =
+        format!("postgres://app:{pw2}@other.example.com:5433/altdb?sslmode=require&schema=alt");
+
+    let run_ctl = |args: &[&str], url: Option<&str>, direct: Option<&str>| {
+        let mut cmd = Command::new("bash");
+        cmd.arg(&script)
+            .args(args)
+            .env("PATH", &wrapped_path)
+            .env("IMP_POSTGRES_STORE_BIN", &fake_pg_store)
+            .env("IMP_STORE_SOCKET", "/tmp/parent-7700.sock")
+            .env("IMP_STORE_AUTH_TOKEN", "parent-token-must-clear")
+            .env_remove("IMP_POSTGRES_URL")
+            .env_remove("IMP_POSTGRES_DIRECT_URL");
+        if let Some(u) = url {
+            cmd.env("IMP_POSTGRES_URL", u);
+        }
+        if let Some(d) = direct {
+            cmd.env("IMP_POSTGRES_DIRECT_URL", d);
+        }
+        let out = cmd.output().expect("run postgres_store_ctl.sh");
+        assert!(
+            out.status.success(),
+            "ctl {:?} failed: stdout={} stderr={}",
+            args,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+
+    let sd = state_dir.to_string_lossy().into_owned();
+    // 1. Idempotent remote/pooled init.
+    for _ in 0..2 {
+        let out = run_ctl(
+            &[
+                "init",
+                "--state-dir",
+                &sd,
+                "--schema",
+                "custom_sch",
+                "--scope",
+                "tenant_a",
+                "--stmt-cache",
+                "0",
+                "--ui-port",
+                "17703",
+            ],
+            Some(&url1),
+            Some(&direct1),
+        );
+        assert!(
+            out.contains("app:<redacted>@pooler.example.com:6543"),
+            "{out}"
+        );
+        assert!(!out.contains(pw1) && !out.contains(dpw1), "{out}");
+    }
+    let env_file = state_dir.join("postgres.env");
+    let cfg_file = state_dir.join("config.toml");
+    assert_eq!(
+        std::fs::metadata(&state_dir).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(
+        std::fs::metadata(state_dir.join("auth"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+    assert_eq!(
+        std::fs::metadata(&env_file).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(
+        std::fs::metadata(&cfg_file).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let cfg_txt = std::fs::read_to_string(&cfg_file).unwrap();
+    assert!(
+        !cfg_txt.contains(pw1) && !cfg_txt.contains(dpw1),
+        "{cfg_txt}"
+    );
+    assert!(
+        cfg_txt.contains("statement_cache_capacity = 0"),
+        "{cfg_txt}"
+    );
+    assert!(cfg_txt.contains("auth_dir = "), "{cfg_txt}");
+    assert!(
+        cfg_txt.contains("[swarm.task_dispatch]\nenabled = false"),
+        "{cfg_txt}"
+    );
+    for group in [
+        "flywheel",
+        "landing_gate",
+        "cleanup",
+        "flywheel_channel",
+        "shift_left",
+        "cron",
+        "feedback",
+        "spare_quota",
+        "task_organize",
+    ] {
+        assert!(
+            cfg_txt.contains(&format!("[plugins.{group}]\nenabled = false")),
+            "missing disabled fence for {group}: {cfg_txt}"
+        );
+    }
+    assert!(cfg_txt.contains("can_spawn = false"), "{cfg_txt}");
+
+    // 2. `mirror` without --schema/--scope preserves config.toml/URI instead of forcing `public`.
+    let src_db = tmp.path().join("src.db");
+    std::fs::write(&src_db, b"").unwrap();
+    let src_s = src_db.to_string_lossy().into_owned();
+    run_ctl(
+        &[
+            "mirror",
+            "--state-dir",
+            &sd,
+            "--source-store",
+            &src_s,
+            "--json",
+        ],
+        None,
+        None,
+    );
+    let mlog = std::fs::read_to_string(&mirror_log).unwrap();
+    assert!(
+        mlog.contains("--config") && mlog.contains("--json"),
+        "{mlog}"
+    );
+    assert!(
+        !mlog.contains("--schema") && !mlog.contains("--scope"),
+        "{mlog}"
+    );
+    assert!(!mlog.contains(pw1) && !mlog.contains(dpw1), "{mlog}");
+
+    // 3. `switch-endpoint` leaves config.toml untouched and drops stale IMP_POSTGRES_DIRECT_URL.
+    let sw_out = run_ctl(&["switch-endpoint", "--state-dir", &sd], Some(&url2), None);
+    assert!(
+        sw_out.contains("app:<redacted>@other.example.com:5433/altdb"),
+        "{sw_out}"
+    );
+    assert!(!sw_out.contains(pw2) && !sw_out.contains(pw1), "{sw_out}");
+    assert_eq!(std::fs::read_to_string(&cfg_file).unwrap(), cfg_txt);
+    let env_after = std::fs::read_to_string(&env_file).unwrap();
+    assert!(
+        !env_after.contains("IMP_POSTGRES_DIRECT_URL"),
+        "{env_after}"
+    );
+    assert!(!env_after.contains(pw1) && !env_after.contains(dpw1));
+
+    // 4. `status` and `start --foreground` isolate XDG_STATE_HOME/IMP_STATE_DIR/IMP_CONFIG_PATH
+    //    and scrub inherited parent store socket & auth token.
+    let st_out = run_ctl(&["status", "--state-dir", &sd], None, None);
+    assert!(
+        st_out.contains("local_pg=external") && !st_out.contains(pw2),
+        "{st_out}"
+    );
+    let fh = fake_host.to_string_lossy().into_owned();
+    run_ctl(
+        &[
+            "start",
+            "--state-dir",
+            &sd,
+            "--bin",
+            &fh,
+            "--ui-port",
+            "17703",
+            "--foreground",
+        ],
+        None,
+        None,
+    );
+    let hlog = std::fs::read_to_string(&host_log).unwrap();
+    assert!(hlog.contains(&format!("XDG={}/xdg_state\n", sd)), "{hlog}");
+    assert!(
+        hlog.contains(&format!("STATE={}/xdg_state/impromptu\n", sd)),
+        "{hlog}"
+    );
+    assert!(
+        hlog.contains(&format!("CFG={}\n", cfg_file.display())),
+        "{hlog}"
+    );
+    assert!(
+        hlog.contains("SOCK=\nTOK=\nURL_SET=yes\nDIRECT=\n"),
+        "{hlog}"
+    );
+    assert!(!hlog.contains(pw2) && !hlog.contains(pw1), "{hlog}");
+
+    // 5. Zero secrets ever appeared in python3 argv, and postgres.env is systemd
+    // EnvironmentFile=-compatible (no leading `export ` prefix).
+    let env_text = std::fs::read_to_string(&env_file).unwrap();
+    for line in env_text.lines() {
+        assert!(
+            !line.trim_start().starts_with("export "),
+            "postgres.env must omit `export ` for systemd EnvironmentFile= compatibility"
+        );
+    }
+    let py_log = std::fs::read_to_string(&py_argv_log).unwrap();
+    for secret in [pw1, dpw1, pw2] {
+        assert!(
+            !py_log.contains(secret),
+            "secret leaked into python3 argv: {py_log}"
+        );
+    }
+}
+
+#[test]
+fn resolve_open_params_rehydrates_matching_redacted_default_target_only() {
+    use impromptu_postgres_store::PostgresStoreOptions;
+    use impromptu_store::StoreOpenParams;
+
+    let opts = PostgresStoreOptions {
+        default_target: Some(
+            "postgres://imp:real_pw_452@127.0.0.1:55440/app?sslmode=verify-full&sslrootcert=/etc/ssl/ca.crt&schema=impromptu&scope=default&statement_cache_capacity=0"
+                .into(),
+        ),
+        ..Default::default()
+    };
+    let def = opts
+        .resolve_open_params(&StoreOpenParams {
+            target: "default".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    let redacted = def.redacted_url();
+    assert!(redacted.contains("<redacted>") && !redacted.contains("real_pw_452"));
+
+    let rehydrated = opts
+        .resolve_open_params(&StoreOpenParams {
+            target: redacted,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(rehydrated, def);
+    assert_eq!(rehydrated.password(), Some("real_pw_452"));
+
+    // A redacted URI pointing at a different host or database must NEVER inherit default creds.
+    let foreign = opts
+        .resolve_open_params(&StoreOpenParams {
+            target: "postgres://imp:<redacted>@other.example.com:55440/app?sslmode=verify-full&schema=impromptu&scope=default".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_ne!(foreign.password(), Some("real_pw_452"));
+}

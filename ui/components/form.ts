@@ -1,4 +1,4 @@
-// V0 Component #25: <imp-form> — native + JsonSchema-driven form, sync/async validation, dirty guard & reset (ui/SPEC.md §7.3 #25).
+// V0 Component #25: <imp-form> — native + JsonSchema-driven form, sync/async validation, dirty guard & reset (ui/SPEC.md).
 
 import type { DrivableSpec, JsonObject, JsonValue } from '../core/drivable';
 import { announce } from '../core/focus';

@@ -1912,6 +1912,7 @@ pub(crate) fn collect_ui_state_json_with_context(
         obj.insert("viewer".into(), viewer_json(&user_name));
         obj.insert("disabled_plugins".into(), json!(disabled));
     }
+    impromptu_store::redact_json_uri_passwords_in_place(&mut val);
     Ok(CollectedUiState { store_path: sp, value: val, catalog: cat, observatory: obs })
 }
 

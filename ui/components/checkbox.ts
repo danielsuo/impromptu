@@ -1,4 +1,4 @@
-// V0 Component #11: <imp-checkbox> — Light-DOM native checkbox w/ indeterminate & custom vector glyph (ui/SPEC.md §§2.5, 7.3 #11).
+// V0 Component #11: <imp-checkbox> — Light-DOM native checkbox w/ indeterminate & custom vector glyph (ui/SPEC.md).
 
 import type { DrivableSpec, JsonObject } from '../core/drivable';
 import { ImpElement, type PropSpec, controlLabel, defineComponent, svgEl, syncControlName } from './element';

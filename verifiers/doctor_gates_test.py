@@ -14,8 +14,11 @@ Covers:
   generated-doc / skill / budget / SameSite parity.
 """
 
+from collections.abc import Mapping
+import contextlib
 import datetime
 import importlib.util
+import io
 import json
 import os
 import pathlib
@@ -25,6 +28,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import types
 from typing import Any
 import unittest
 
@@ -324,6 +328,7 @@ class DoctorGatesTest(unittest.TestCase):
     env = dict(os.environ)
     for key in (
         "IMPROMPTU_OWNER_APPROVED_CORE",
+        "IMPROMPTU_OWNER_APPROVED_IMP",
         "IMPROMPTU_UI_INVARIANT_CHANGE",
         "IMPROMPTU_UI_INVARIANT_REASON",
         "IMP_CHANGED_FILES",
@@ -644,6 +649,7 @@ class DoctorGatesTest(unittest.TestCase):
         env = dict(os.environ)
         for key in (
             "IMPROMPTU_OWNER_APPROVED_CORE",
+            "IMPROMPTU_OWNER_APPROVED_IMP",
             "IMPROMPTU_UI_INVARIANT_CHANGE",
             "IMPROMPTU_UI_INVARIANT_REASON",
             "IMP_CHANGED_FILES",
@@ -696,6 +702,20 @@ class DoctorGatesTest(unittest.TestCase):
     no_jj_path = self._minimal_path_without("jj", "git")
     self._assert_fail(
         self._run_doctor(root=nested, path_override=no_jj_path),
+        "Protected paths gate (fail-closed)",
+    )
+    # IMPROMPTU_OWNER_APPROVED_IMP=1 never skips a VCS-check error (core/
+    # edits cannot be ruled out when VCS inspection fails).
+    self._assert_fail(
+        self._run_doctor(
+            root=nested,
+            path_override=no_jj_path,
+            extra_env={
+                "IMPROMPTU_OWNER_APPROVED_IMP": "1",
+                "IMPROMPTU_UI_INVARIANT_CHANGE": "1",
+                "IMPROMPTU_UI_INVARIANT_REASON": "hermetic no-jj test",
+            },
+        ),
         "Protected paths gate (fail-closed)",
     )
     self._assert_fail(
@@ -754,6 +774,62 @@ class DoctorGatesTest(unittest.TestCase):
         ),
         "Protected paths gate: unapproved pending edits (jj) in imp",
     )
+    # IMPROMPTU_OWNER_APPROVED_IMP=1 unlocks strictly imp/ (never core/,
+    # mixed core/+imp/, non-"1" values, or failing jj exits).
+    for imp_out in (
+        "M imp/src/lib.rs\\n",
+        "R sub/repo/{imp/src/old.rs => plugins/store/src/new.rs}\\n",
+    ):
+      imp_ok = self._run_doctor(
+          root=nested,
+          path_override=jj_path,
+          extra_env={
+              "FAKE_JJ_OUT": imp_out,
+              "IMPROMPTU_OWNER_APPROVED_IMP": "1",
+          },
+      )
+      self._assert_pass(imp_ok)
+      self.assertIn(
+          "unlocked via IMPROMPTU_OWNER_APPROVED_IMP=1 (imp)", imp_ok.stdout
+      )
+    for bad_val in ("0", "", "true"):
+      self._assert_fail(
+          self._run_doctor(
+              root=nested,
+              path_override=jj_path,
+              extra_env={
+                  "FAKE_JJ_OUT": "M imp/src/lib.rs\\n",
+                  "IMPROMPTU_OWNER_APPROVED_IMP": bad_val,
+              },
+          ),
+          "Protected paths gate: unapproved pending edits (jj) in imp",
+      )
+    for core_out in (
+        "M core/src/lib.rs\\n",
+        "M core/src/lib.rs\\nM imp/src/lib.rs\\n",
+        "R sub/repo/{imp/src/old.rs => core/src/new.rs}\\n",
+    ):
+      self._assert_fail(
+          self._run_doctor(
+              root=nested,
+              path_override=jj_path,
+              extra_env={
+                  "FAKE_JJ_OUT": core_out,
+                  "IMPROMPTU_OWNER_APPROVED_IMP": "1",
+              },
+          ),
+          "Protected paths gate: unapproved pending edits (jj) in core",
+      )
+    self._assert_pass(
+        self._run_doctor(
+            root=nested,
+            path_override=jj_path,
+            extra_env={
+                "FAKE_JJ_OUT": "M core/src/lib.rs\\nM imp/src/lib.rs\\n",
+                "IMPROMPTU_OWNER_APPROVED_CORE": "1",
+            },
+        )
+    )
     self._assert_pass(
         self._run_doctor(
             root=nested,
@@ -769,6 +845,19 @@ class DoctorGatesTest(unittest.TestCase):
             root=nested,
             path_override=jj_path,
             extra_env={"FAKE_JJ_RC": "1"},
+        ),
+        "simulated jj failure",
+    )
+    self._assert_fail(
+        self._run_doctor(
+            root=nested,
+            path_override=jj_path,
+            extra_env={
+                "FAKE_JJ_RC": "1",
+                "IMPROMPTU_OWNER_APPROVED_IMP": "1",
+                "IMPROMPTU_UI_INVARIANT_CHANGE": "1",
+                "IMPROMPTU_UI_INVARIANT_REASON": "hermetic jj-err test",
+            },
         ),
         "simulated jj failure",
     )
@@ -823,10 +912,25 @@ class DoctorGatesTest(unittest.TestCase):
     )
     self._assert_pass(self._run_doctor())
 
-    # Unapproved core/ edit fails closed; owner approval unlocks it.
+    # Unapproved imp/ edit fails closed; IMPROMPTU_OWNER_APPROVED_IMP=1 unlocks
+    # it, but stops unlocking as soon as core/ is also edited.
+    _write(self.ws / "imp/src/lib.rs", "pub fn run() -> u8 { 2 }\n")
+    self._assert_fail(
+        self._run_doctor(),
+        "Protected paths gate: unapproved pending edits (jj) in imp",
+    )
+    self._assert_pass(
+        self._run_doctor(extra_env={"IMPROMPTU_OWNER_APPROVED_IMP": "1"})
+    )
+
+    # Unapproved core/ edit fails closed (even with IMP=1); CORE=1 unlocks it.
     _write(self.ws / "core/src/lib.rs", "pub fn ok() -> u8 { 2 }\n")
     self._assert_fail(
         self._run_doctor(),
+        "Protected paths gate: unapproved pending edits (jj) in core",
+    )
+    self._assert_fail(
+        self._run_doctor(extra_env={"IMPROMPTU_OWNER_APPROVED_IMP": "1"}),
         "Protected paths gate: unapproved pending edits (jj) in core",
     )
     self._assert_pass(
@@ -898,6 +1002,17 @@ class DoctorGatesTest(unittest.TestCase):
     self._assert_fail(
         self._run_doctor(),
         "Protected paths gate: unapproved pending edits (git) in imp",
+    )
+    self._assert_pass(
+        self._run_doctor(extra_env={"IMPROMPTU_OWNER_APPROVED_IMP": "1"})
+    )
+    self._assert_pass(
+        self._run_doctor(extra_env={"IMPROMPTU_OWNER_APPROVED_CORE": "1"})
+    )
+    _write(self.ws / "core/src/lib.rs", "pub fn ok() -> u8 { 2 }\n")
+    self._assert_fail(
+        self._run_doctor(extra_env={"IMPROMPTU_OWNER_APPROVED_IMP": "1"}),
+        "Protected paths gate: unapproved pending edits (git) in core",
     )
     self._assert_pass(
         self._run_doctor(extra_env={"IMPROMPTU_OWNER_APPROVED_CORE": "1"})
@@ -3896,6 +4011,1219 @@ class DoctorGatesTest(unittest.TestCase):
     audit_out = f"{audit_res.stdout}\n{audit_res.stderr}"
     self.assertNotIn("[execution-zone]", audit_out)
 
+  def _seed_store_contract_fixture(self) -> None:
+    ws = self.ws
+    _write(
+        ws / "specs/store.md",
+        (
+            "---\ntitle: Store\nstatus: landed\n"
+            "summary: Fixture store spec.\nupdated: 2026-12-22\n---\n\n"
+            "# Store\n"
+        ),
+    )
+    sreadme = ws / "specs/README.md"
+    _write(
+        sreadme,
+        sreadme.read_text(encoding="utf-8").replace(
+            "### `landed`\n\n*None.*\n",
+            "### `landed`\n\n| Spec | Summary | Updated |\n|---|---|---|\n"
+            "| [`store.md`](store.md) | Fixture store spec. | 2026-12-22 |\n",
+        ),
+    )
+    _write(
+        ws / "plugins/store/src/backend.rs",
+        (
+            "pub trait StoreBackend: Send + Sync {\n"
+            "    fn read(&self);\n"
+            "    fn open_sibling(&self) {}\n"
+            "}\n"
+        ),
+    )
+    _write(
+        ws / "plugins/store/src/conformance.rs",
+        (
+            "#[derive(Debug, Clone, Copy, PartialEq, Eq)]\n"
+            "pub struct BackendCapabilities {\n"
+            "    pub open_sibling: bool,\n"
+            "}\n"
+            "pub fn run_conformance(b: &dyn super::backend::StoreBackend) {\n"
+            "    b.read();\n"
+            "    b.open_sibling();\n"
+            "}\n"
+            "pub fn assert_snapshot_parity() {}\n"
+        ),
+    )
+    _write(
+        ws / "plugins/store/src/memory.rs",
+        (
+            "pub struct MemoryBackend;\n"
+            "impl MemoryBackend { pub fn new() -> Self { Self } }\n"
+            "impl StoreBackend for MemoryBackend {\n"
+            "    fn read(&self) {}\n"
+            "    fn open_sibling(&self) {}\n"
+            "}\n"
+            "#[cfg(test)]\n"
+            "mod tests {\n"
+            "    struct TestOnlyBackend;\n"
+            "    impl StoreBackend for TestOnlyBackend { fn read(&self) {} }\n"
+            "}\n"
+        ),
+    )
+    _write(
+        ws / "plugins/store/src/sqlite.rs",
+        (
+            "pub struct SqliteBackend;\n"
+            "impl StoreBackend for SqliteBackend {\n"
+            "    fn read(&self) {}\n"
+            "    fn open_sibling(&self) {}\n"
+            "}\n"
+        ),
+    )
+    _write(
+        ws / "plugins/store/src/store.rs",
+        (
+            "pub struct NoopBackend;\n"
+            "impl StoreBackend for NoopBackend {\n"
+            "    fn read(&self) {}\n"
+            "}\n"
+        ),
+    )
+    _write(
+        ws / "plugins/store/src/rpc.rs",
+        (
+            'pub const METHOD_STORE_READ: &str = "store/read";\n'
+            'pub const METHOD_STORE_TABLE_GET: &str = "store/table_get";\n'
+            "pub fn store_methods() -> &'static [&'static str] {\n"
+            "    &[METHOD_STORE_READ]\n"
+            "}\n"
+            "pub fn store_host_methods() -> &'static [&'static str] {\n"
+            "    &[METHOD_STORE_TABLE_GET]\n"
+            "}\n"
+        ),
+    )
+    _write(
+        ws / "plugins/store/src/rpc_server.rs",
+        (
+            "pub fn register() {\n"
+            "    reg.register_rpc(METHOD_STORE_READ, || {\n"
+            "        s.require_method_auth(METHOD_STORE_READ)?;\n"
+            "    });\n"
+            "}\n"
+        ),
+    )
+    _write(
+        ws / "plugins/store/src/rpc_backend.rs",
+        (
+            "use crate::rpc::METHOD_STORE_READ;\n"
+            "pub struct RpcStoreBackend;\n"
+            "impl StoreBackend for RpcStoreBackend {\n"
+            "    fn read(&self) { call(METHOD_STORE_READ); }\n"
+            "    fn open_sibling(&self) {}\n"
+            "}\n"
+        ),
+    )
+    _write(
+        ws / "plugins/store/src/rpc_server/auth.rs",
+        (
+            "pub const STORE_METHOD_AUTH_TIERS: &[(&str, StoreMethodAuthTier)]"
+            " = &[\n"
+            "    (METHOD_STORE_READ, StoreMethodAuthTier::ScopedRead),\n"
+            "    (METHOD_STORE_TABLE_GET, StoreMethodAuthTier::HostBridge),\n"
+            "];\n"
+            "pub(super) struct SessionScopedBackend;\n"
+            "impl StoreBackend for SessionScopedBackend {\n"
+            "    fn read(&self) {}\n"
+            "    fn open_sibling(&self) {}\n"
+            "}\n"
+        ),
+    )
+    _write(
+        ws / "plugins/store/src/tools.rs",
+        (
+            "fn store_tool_description(name: &'static str) -> &'static str {\n"
+            "    match name {\n"
+            '        "node_get" => "Fetch a node",\n'
+            "        _ => name,\n"
+            "    }\n"
+            "}\n"
+            "pub struct StoreRouter;\n"
+            "impl StoreRouter {\n"
+            "    pub fn register(&self, ctx: &mut ()) {\n"
+            '        store_tool_routed(ctx, &self, "node_get");\n'
+            "    }\n"
+            "    pub fn tool_door(name: &str) -> Option<DoorClass> {\n"
+            "        match name {\n"
+            '            "node_get" => Some(DoorClass::Read),\n'
+            "            _ => None,\n"
+            "        }\n"
+            "    }\n"
+            "    pub fn tool_decls() {}\n"
+            "    pub async fn invoke_tool(self, name: &str) {\n"
+            '        match name { "node_get" => {} _ => {} }\n'
+            "    }\n"
+            "}\n"
+        ),
+    )
+    _write(
+        ws / "plugins/store/plugin.toml",
+        (
+            'name = "store"\nversion = "0.1.0"\nrpc_version = 1\n'
+            'cmd = ["impromptu-store"]\nhandshake = true\n'
+            "[contracts]\nstore = 1\n"
+            '[capabilities]\nallow = ["tools", "skills"]\n'
+            '[[groups]]\nname = "store_client"\nscope = "agent"\n'
+            'kind = "adapter"\ntools = ["node_get"]\n'
+            '[[tools]]\nname = "node_get"\ndescription = "Fetch a node"\n'
+            'door = "read"\n'
+        ),
+    )
+    conf_test = (
+        "use impromptu_store::conformance::{\n"
+        "    assert_snapshot_parity, run_conformance, BackendCapabilities,\n"
+        "};\n"
+        "#[test]\nfn ok() {\n"
+        "    let _ = BackendCapabilities { open_sibling: true };\n"
+        "    run_conformance();\n"
+        "    assert_snapshot_parity();\n"
+        "}\n"
+    )
+    _write(
+        ws / "plugins/store/tests/conformance_test.rs",
+        conf_test.replace("fn ok()", "fn store_conf_ok()"),
+    )
+    _write(
+        ws / "plugins/postgres_store/Cargo.toml",
+        (
+            '[package]\nname = "impromptu_postgres_store"\nversion = "0.1.0"\n'
+            'edition = "2021"\n'
+        ),
+    )
+    _write(ws / "plugins/postgres_store/README.md", "# postgres_store\n")
+    preadme = ws / "plugins/README.md"
+    _write(
+        preadme,
+        preadme.read_text(encoding="utf-8")
+        + "-   **`postgres_store`** (`plugins/postgres_store/`): Fixture PG.\n",
+    )
+    arch = ws / "ARCHITECTURE.md"
+    _write(
+        arch,
+        arch.read_text(encoding="utf-8")
+        + "-   `plugins/postgres_store/` (`impromptu_postgres_store`): PG.\n",
+    )
+    _write(
+        ws / "plugins/postgres_store/plugin.toml",
+        (
+            'name = "postgres_store"\nversion = "0.1.0"\nrpc_version = 1\n'
+            'cmd = ["impromptu-postgres-store"]\nhandshake = true\n'
+            "[contracts]\nstore = 1\n[capabilities]\nallow = []\n"
+        ),
+    )
+    _write(
+        ws / "plugins/postgres_store/src/backend.rs",
+        (
+            "pub struct PostgresBackend;\n"
+            "impl StoreBackend for PostgresBackend {\n"
+            "    fn read(&self) {}\n"
+            "}\n"
+        ),
+    )
+    _write(
+        ws / "plugins/postgres_store/tests/conformance_test.rs",
+        conf_test.replace("fn ok()", "fn pg_conf_ok()"),
+    )
+    _write(
+        ws / "plugins/store/verifiers/contract_matrix.toml",
+        (
+            "schema_version = 1\n\n"
+            "[rpc_methods]\n"
+            'METHOD_STORE_READ = { wire = "store/read", surface = "backend",'
+            ' auth = "scoped_read", api = "StoreBackend::read" }\n'
+            'METHOD_STORE_TABLE_GET = { wire = "store/table_get",'
+            ' surface = "host_bridge", auth = "host_bridge",'
+            ' api = "plugin_bridge::exec_store_table_rpc" }\n\n'
+            "[backends.MemoryBackend]\n"
+            'file = "plugins/store/src/memory.rs"\nrole = "reference"\n'
+            "[backends.MemoryBackend.defaults]\n"
+            "[backends.MemoryBackend.pub_fns]\n"
+            'new = { category = "constructor",'
+            ' reason = "Constructs empty in-memory reference backend." }\n\n'
+            "[backends.SqliteBackend]\n"
+            'file = "plugins/store/src/sqlite.rs"\nrole = "reference"\n'
+            "[backends.SqliteBackend.defaults]\n"
+            "[backends.SqliteBackend.pub_fns]\n\n"
+            "[backends.RpcStoreBackend]\n"
+            'file = "plugins/store/src/rpc_backend.rs"\nrole = "proxy"\n'
+            "[backends.RpcStoreBackend.defaults]\n"
+            "[backends.RpcStoreBackend.pub_fns]\n\n"
+            "[backends.SessionScopedBackend]\n"
+            'file = "plugins/store/src/rpc_server/auth.rs"\nrole = "wrapper"\n'
+            "[backends.SessionScopedBackend.defaults]\n"
+            "[backends.SessionScopedBackend.pub_fns]\n\n"
+            "[backends.NoopBackend]\n"
+            'file = "plugins/store/src/store.rs"\nrole = "sink"\n'
+            "[backends.NoopBackend.defaults]\n"
+            'open_sibling = { kind = "na",'
+            ' reason = "Stateless sink has no sibling stores." }\n'
+            "[backends.NoopBackend.pub_fns]\n\n"
+            "[backends.PostgresBackend]\n"
+            'file = "plugins/postgres_store/src/backend.rs"\nrole = "primary"\n'
+            "[backends.PostgresBackend.defaults]\n"
+            'open_sibling = { kind = "na",'
+            ' reason = "Single-namespace SQL store returns Ok(None)." }\n'
+            "[backends.PostgresBackend.pub_fns]\n"
+        ),
+    )
+    _write(
+        ws / "plugins/store/skills/store/SKILL.md",
+        (
+            "---\nname: store\ndescription: Fixture store skill.\n"
+            "tags: [store, sqlite, postgres]\n---\n\n"
+            "# Store\n\n"
+            "StoreBackend StoreRead CommitOp Precondition CommitError\n"
+            "FilterOp OrderBy SqlVal TableSpec WatchFilter\n"
+            "BackendCapabilities run_conformance assert_snapshot_parity\n"
+            "STORE_METHOD_AUTH_TIERS require_method_auth\n"
+            "StoreRouter::tool_decls\n"
+            "`MemoryBackend` `SqliteBackend` `RpcStoreBackend`\n"
+            "`SessionScopedBackend` `NoopBackend` `PostgresBackend`\n"
+            "`plugins/store/verifiers/contract_matrix.toml`\n"
+            "`plugins/store/src/conformance.rs`\n"
+            "`plugins/store/src/backend.rs` `plugins/store/src/rpc.rs`\n"
+            "`plugins/store/src/rpc_server.rs`\n"
+            "`plugins/store/src/rpc_backend.rs`\n"
+            "`plugins/store/src/rpc_server/auth.rs`\n"
+            "`plugins/store/src/tools.rs` `plugins/store/plugin.toml`\n"
+            "`specs/store.md`\n"
+        ),
+    )
+    _write(
+        ws / "plugins/store/skills/store/references/contract-surface.md",
+        (
+            "# Surface\n\n"
+            "`plugins/store/src/memory.rs` `plugins/store/src/sqlite.rs`\n"
+            "`plugins/store/src/store.rs`\n"
+            "`plugins/postgres_store/src/backend.rs`\n"
+            "`read` `open_sibling`\n"
+            "`METHOD_STORE_READ` `METHOD_STORE_TABLE_GET`\n"
+        ),
+    )
+
+  def test_store_contract_parity_gate(self) -> None:
+    self._seed_store_contract_fixture()
+    self._assert_pass(self._run_doctor(extra_args=("--verbose",)))
+
+    def _expect_batch(
+        mutations: list[tuple[str, Any]],
+        expected_substrings: tuple[str, ...],
+    ) -> None:
+      saved = {
+          rel: (self.ws / rel).read_text(encoding="utf-8")
+          for rel, _ in mutations
+      }
+      try:
+        for rel, transform in mutations:
+          _write(self.ws / rel, transform(saved[rel]))
+        res = self._run_doctor(extra_args=("--verbose",))
+        self._assert_fail(res, "[store-contract-parity]")
+        out = f"{res.stdout}\n{res.stderr}"
+        for needle in expected_substrings:
+          self.assertIn(needle, out, f"missing {needle!r}:\n{out}")
+      finally:
+        for rel, orig in saved.items():
+          _write(self.ws / rel, orig)
+
+    # Batch (a): defaulted StoreBackend method, short rationale, wrapper `na`,
+    # stale default, unclassified pub fn, rogue impl, and BackendCapabilities
+    # Default (derive + impl) / #[non_exhaustive].
+    _expect_batch(
+        [
+            (
+                "plugins/store/src/backend.rs",
+                lambda s: s.replace(
+                    "}\n", "    fn snapshot_meta(&self) {}\n}\n"
+                ),
+            ),
+            (
+                "plugins/store/verifiers/contract_matrix.toml",
+                lambda s: s.replace(
+                    "Stateless sink has no sibling stores.", "short"
+                ).replace(
+                    "[backends.SessionScopedBackend.defaults]\n",
+                    "[backends.SessionScopedBackend.defaults]\n"
+                    'open_sibling = { kind = "na",'
+                    ' reason = "Should never be allowed on wrapper." }\n',
+                ),
+            ),
+            (
+                "plugins/postgres_store/src/backend.rs",
+                lambda s: s
+                + "impl PostgresBackend { pub fn sneaky_scan(&self) {} }\n"
+                + "pub struct Rogue;\n"
+                + "impl StoreBackend for Rogue { fn read(&self) {} }\n",
+            ),
+            (
+                "plugins/store/src/conformance.rs",
+                lambda s: s.replace(
+                    "#[derive(Debug, Clone, Copy, PartialEq, Eq)]",
+                    "#[derive(\n    Debug,\n    Default,\n)]\n"
+                    "#[non_exhaustive]",
+                )
+                + "impl Default for BackendCapabilities { fn default() -> Self"
+                " { Self { open_sibling: false } } }\n",
+            ),
+        ],
+        (
+            "conformance harness never calls `StoreBackend::snapshot_meta`",
+            "`MemoryBackend` neither overrides `StoreBackend::snapshot_meta`",
+            "`SqliteBackend` neither overrides `StoreBackend::snapshot_meta`",
+            "`RpcStoreBackend` neither overrides `StoreBackend::snapshot_meta`",
+            (
+                "`SessionScopedBackend` neither overrides"
+                + " `StoreBackend::snapshot_meta`"
+            ),
+            "`NoopBackend` neither overrides `StoreBackend::snapshot_meta`",
+            "`PostgresBackend` neither overrides `StoreBackend::snapshot_meta`",
+            "skill corpus missing `StoreBackend::snapshot_meta`",
+            "`[backends.NoopBackend.defaults.open_sibling]` requires",
+            "wrapper `SessionScopedBackend` must explicitly forward/gate",
+            "stale default `SessionScopedBackend.open_sibling`",
+            "unclassified inherent `pub fn PostgresBackend::sneaky_scan`",
+            "unregistered production `impl StoreBackend for Rogue`",
+            "`BackendCapabilities` must not derive `Default`",
+            "`BackendCapabilities` must not be `#[non_exhaustive]`",
+            "`BackendCapabilities` must not implement `Default`",
+        ),
+    )
+
+    # Batch (b)+(c)+(d): missing required backend, METHOD_STORE_* drift across
+    # rpc/server/auth/client/matrix/skill, auth tier mismatch, import-only
+    # rpc_backend.rs, StoreRouter tool/door/group/capability drift, missing
+    # [contracts] store = 1 conformance + matrix entry, and skill drift.
+    extra_dir = self.ws / "plugins/custom_store"
+    _write(
+        extra_dir / "plugin.toml",
+        'name = "custom_store"\nversion = "0.1.0"\n[contracts]\nstore = 1\n',
+    )
+    try:
+      _expect_batch(
+          [
+              (
+                  "plugins/store/verifiers/contract_matrix.toml",
+                  lambda s: s.replace(
+                      "[backends.SqliteBackend]\n"
+                      'file = "plugins/store/src/sqlite.rs"\n'
+                      'role = "reference"\n'
+                      "[backends.SqliteBackend.defaults]\n"
+                      "[backends.SqliteBackend.pub_fns]\n\n",
+                      "",
+                  ),
+              ),
+              (
+                  "plugins/store/src/rpc.rs",
+                  lambda s: (
+                      'pub const METHOD_STORE_PING: &str = "store/ping";\n'
+                      + s.replace(
+                          "&[METHOD_STORE_READ]",
+                          "&[METHOD_STORE_READ, METHOD_STORE_PING]",
+                      )
+                  ),
+              ),
+              (
+                  "plugins/store/src/rpc_server/auth.rs",
+                  lambda s: s.replace("ScopedRead", "AdminOnly"),
+              ),
+              (
+                  "plugins/store/src/rpc_backend.rs",
+                  lambda s: s.replace("call(METHOD_STORE_READ);", ""),
+              ),
+              (
+                  "plugins/store/src/tools.rs",
+                  lambda s: s.replace(
+                      'store_tool_routed(ctx, &self, "node_get");',
+                      'store_tool_routed(ctx, &self, "node_get");\n'
+                      '        store_tool_routed(ctx, &self, "node_extra");',
+                  ).replace("DoorClass::Read", "DoorClass::TwoWay"),
+              ),
+              (
+                  "plugins/store/plugin.toml",
+                  lambda s: s.replace(
+                      'allow = ["tools", "skills"]', 'allow = ["tools"]'
+                  ).replace('tools = ["node_get"]', "tools = []"),
+              ),
+              (
+                  "plugins/postgres_store/tests/conformance_test.rs",
+                  lambda _: "#[test]\nfn smoke_only() {}\n",
+              ),
+              (
+                  "plugins/store/skills/store/SKILL.md",
+                  lambda s: s.replace(
+                      "`PostgresBackend`", "`METHOD_STORE_GONE`"
+                  )
+                  + ("x" * 81)
+                  + "\n`plugins/store/src/does_not_exist.rs`\n",
+              ),
+          ],
+          (
+              "missing required backend entry `[backends.SqliteBackend]`",
+              "`METHOD_STORE_PING` missing from `[rpc_methods]`",
+              "`METHOD_STORE_PING` missing from `STORE_METHOD_AUTH_TIERS`",
+              "`METHOD_STORE_PING` not registered via",
+              (
+                  "`METHOD_STORE_PING` missing"
+                  + " `require_method_auth(METHOD_STORE_PING)`"
+              ),
+              (
+                  "`METHOD_STORE_PING` is never called/forwarded in"
+                  + " `rpc_backend.rs`"
+              ),
+              "skill corpus missing RPC constant `METHOD_STORE_PING`",
+              (
+                  "`METHOD_STORE_READ` auth tier `admin_only` != matrix"
+                  + " `scoped_read`"
+              ),
+              (
+                  "`METHOD_STORE_READ` is never called/forwarded in"
+                  + " `rpc_backend.rs`"
+              ),
+              "`StoreRouter::register` drifts from plugin.toml `[[tools]]`",
+              "tool `node_get` door `two_way` != plugin.toml `read`",
+              "`[capabilities].allow` must include `skills`",
+              "`store_client.tools` drifts from `[[tools]]`",
+              "plugins/postgres_store/plugin.toml: `[contracts] store = 1`",
+              "plugins/custom_store/plugin.toml: `[contracts] store = 1`",
+              "plugins/custom_store` has no registered backend",
+              "missing registered backend `PostgresBackend`",
+              "skill corpus cites stale RPC constant `METHOD_STORE_GONE`",
+              "line exceeds 80 columns (81)",
+              "[docs-skill-paths]",
+          ),
+      )
+    finally:
+      shutil.rmtree(extra_dir)
+
+    # Hard-fails even under STRICT_ARCH=0 (AUDIT mode).
+    _write(
+        self.ws / "plugins/store/src/sqlite.rs",
+        (self.ws / "plugins/store/src/sqlite.rs").read_text(encoding="utf-8")
+        + "impl SqliteBackend { pub fn bypass_api(&self) {} }\n",
+    )
+    env = dict(os.environ)
+    env["PYTHON3_BIN"] = self.python_bin
+    env["PATH"] = f"{self.stub_bin}:{env.get('PATH', '')}"
+    env["STRICT_ARCH"] = "0"
+    audit_res = subprocess.run(
+        [
+            "bash",
+            str(self.vdir / "doctor.sh"),
+            "--root",
+            str(self.ws),
+            "--skip-build-fe",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    self._assert_fail(audit_res, "SqliteBackend::bypass_api")
+
+  def test_waiting_tag_literal_and_current_exe_parent_gates(self) -> None:
+    # Register minimal fixture plugins so full-mode structural checks pass and
+    # doctor.sh reaches the [arch-audit] phase (including under STRICT_ARCH=0).
+    for pname in ("demo", "services", "swarm"):
+      extra_toml = ""
+      if pname == "swarm":
+        extra_toml = (
+            'store = ["dep:impromptu_store"]\n\n[dependencies]\n'
+            'impromptu_store = { path = "../store", optional = true }\n'
+        )
+      _write(
+          self.ws / f"plugins/{pname}/Cargo.toml",
+          (
+              f'[package]\nname = "impromptu_{pname}"\nversion = "0.1.0"\n'
+              f'edition = "2021"\n\n[features]\ndefault = []\n{extra_toml}'
+          ),
+      )
+      _write(self.ws / f"plugins/{pname}/src/lib.rs", "pub fn ok() {}\n")
+      _write(
+          self.ws / f"plugins/{pname}/tests/smoke_test.rs",
+          f"#[test]\nfn {pname}_ok() {{}}\n",
+      )
+      _write(self.ws / f"plugins/{pname}/README.md", f"# {pname}\n")
+    prm = self.ws / "plugins/README.md"
+    _write(
+        prm,
+        prm.read_text(encoding="utf-8")
+        + "".join(
+            f"-   **`{p}`** (`plugins/{p}/`): Fixture {p} plugin.\n"
+            for p in ("demo", "services", "swarm")
+        ),
+    )
+    arch = self.ws / "ARCHITECTURE.md"
+    _write(
+        arch,
+        arch.read_text(encoding="utf-8")
+        + "".join(
+            f"-   `plugins/{p}/` (`impromptu_{p}`): Fixture {p}.\n"
+            for p in ("demo", "services", "swarm")
+        ),
+    )
+    # Negative (clean) cases for both shift-left gates in a single pass.
+    _write(
+        self.ws / "plugins/swarm/src/waiting.rs",
+        'pub const WAITING_TAG_PREFIX: &str = "waiting:";\n',
+    )
+    _write(
+        self.ws / "plugins/demo/src/clean_wait.rs",
+        (
+            "pub struct WaitSet { pub waiting: Vec<String> }\n"
+            "pub struct TaskEnrich { pub descendant_waiting: u32 }\n"
+            "use impromptu_swarm::waiting::WAITING_TAG_PREFIX;\n"
+            "fn f() {\n"
+            "    'waiting: loop { break 'waiting; }\n"
+            "    // waiting:owner\n"
+            "    /* waiting:role:reviewer /* nested */ waiting:human:alice */\n"
+            "    let q = '\"'; let b = b'\"';\n"
+            '    let _ = ("descendant_waiting: 0", "awaiting:owner");\n'
+            '    let _ = ("GET /api/waiting: failed",'
+            ' "crate::waiting::WaitTarget");\n'
+            '    let _ = ("timed out waiting: retrying", "still waiting:");\n'
+            "}\n"
+        ),
+    )
+    _write(
+        self.ws / "plugins/demo/tests/clean_exe_test.rs",
+        (
+            "fn find_ok(name: &str) {\n"
+            "    // std::env::current_exe().unwrap().parent()"
+            ".unwrap().parent()\n"
+            '    let _s = "current_exe().parent().parent()";\n'
+            "    let exe = std::env::current_exe().ok();\n"
+            "    let _ = exe.as_ref().and_then(|e|"
+            " e.ancestors().skip(1).take(6).map(|d| d.join(name)).next());\n"
+            '    let md = option_env!("CARGO_MANIFEST_DIR")'
+            ".map(PathBuf::from);\n"
+            "    let _ = md.as_deref().and_then(|p| p.parent()?.parent());\n"
+            "    let _ = \"waiting:human:owner\";\n"
+            "}\n"
+            "fn current_exe() {}\n"
+        ),
+    )
+    # Same-crate [[bin]] fallback backed by CARGO_BIN_EXE_<own-bin> is allowed.
+    _write(
+        self.ws / "plugins/demo/Cargo.toml",
+        (
+            '[package]\nname = "impromptu_demo"\nversion = "0.1.0"\n'
+            'edition = "2021"\n\n'
+            '[[bin]]\nname = "impromptu-demo"\npath = "src/main.rs"\n'
+        ),
+    )
+    _write(
+        self.ws / "plugins/demo/tests/own_bin_test.rs",
+        (
+            "fn demo_bin() {\n"
+            '    let _ = option_env!("CARGO_BIN_EXE_impromptu-demo");\n'
+            "    let exe = std::env::current_exe().ok();\n"
+            "    let _ = exe.as_deref().and_then(Path::parent)"
+            '.and_then(Path::parent).map(|d| d.join("impromptu-demo"));\n'
+            "}\n"
+        ),
+    )
+    clean_res = self._run_doctor(extra_args=("-v",))
+    self._assert_pass(clean_res)
+    clean_out = f"{clean_res.stdout}\n{clean_res.stderr}"
+    self.assertNotIn("[boundary-waiting-tag-literal]", clean_out)
+    self.assertNotIn("[test-current-exe-parent-lookup]", clean_out)
+
+    # Positive (violation) cases for both gates, verified to hard-fail even
+    # under STRICT_ARCH=0 (AUDIT mode).
+    _write(
+        self.ws / "plugins/demo/src/bad_wait.rs",
+        (
+            'const P: &str = "waiting:";\n'
+            'const T: &str = "waiting:human:";\n'
+            'const R: &str = r#"waiting:owner"#;\n'
+            'const B: &[u8] = br"waiting:role:reviewer";\n'
+            'const C: &str = "line1\\nwaiting:owner";\n'
+            'const A: &str = "^waiting:";\n'
+            'fn g() { let _ = \'"\'; let _ = "waiting:owner"; }\n'
+        ),
+    )
+    _write(
+        self.ws / "plugins/services/tests/bad_svc_wait_test.rs",
+        'const S: &str = "waiting:owner";\n',
+    )
+    _write(
+        self.ws / "plugins/demo/tests/bad_exe_test.rs",
+        (
+            "fn cross_crate_helper(name: &str) {\n"
+            "    let exe = std::env::current_exe().ok();\n"
+            "    let _ = exe.as_ref().and_then(|e|"
+            " Some(e.parent()?.parent()?.join(name)));\n"
+            "}\n"
+            "fn cross_crate_env() {\n"
+            '    let _ = option_env!("CARGO_BIN_EXE_impromptu-other");\n'
+            "    let _ = std::env::current_exe().ok().and_then(|p|"
+            " p.parent().and_then(|d| d.parent()));\n"
+            "}\n"
+            "fn cross_crate_path_parent() {\n"
+            "    if let Ok(exe) = std::env::current_exe() {\n"
+            "        let _ = exe.parent().and_then(Path::parent)"
+            '.map(|d| d.join("impromptu-other"));\n'
+            "    }\n"
+            "}\n"
+            "fn two_step_dir() {\n"
+            "    let exe = std::env::current_exe().unwrap();\n"
+            "    let dir = exe.parent().unwrap();\n"
+            '    let _ = dir.parent().map(|p| p.join("impromptu-other"));\n'
+            "}\n"
+            "fn own_env_wrong_join() {\n"
+            '    let _ = option_env!("CARGO_BIN_EXE_impromptu-demo");\n'
+            "    let _ = std::env::current_exe().unwrap().parent().unwrap()"
+            '.parent().unwrap().join("impromptu-other");\n'
+            "}\n"
+        ),
+    )
+    env = dict(os.environ)
+    env["PYTHON3_BIN"] = self.python_bin
+    env["PATH"] = f"{self.stub_bin}:{env.get('PATH', '')}"
+    env["STRICT_ARCH"] = "0"
+    bad_res = subprocess.run(
+        [
+            "bash",
+            str(self.vdir / "doctor.sh"),
+            "--root",
+            str(self.ws),
+            "--skip-build-fe",
+            "-v",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    bad_out = f"{bad_res.stdout}\n{bad_res.stderr}"
+    self._assert_fail(bad_res, "[boundary-waiting-tag-literal] 8 finding(s):")
+    for ln in range(1, 8):
+      self.assertIn(f"plugins/demo/src/bad_wait.rs:{ln}:", bad_out)
+    self.assertIn("plugins/services/tests/bad_svc_wait_test.rs:1:", bad_out)
+    self.assertIn("[test-current-exe-parent-lookup] 5 finding(s):", bad_out)
+    for ln in (3, 7, 11, 17, 21):
+      self.assertIn(f"plugins/demo/tests/bad_exe_test.rs:{ln}:", bad_out)
+    self.assertIn("ancestors().skip(1).take(6)", bad_out)
+    self.assertNotIn("clean_wait.rs:", bad_out)
+    self.assertNotIn("clean_exe_test.rs:", bad_out)
+    self.assertNotIn("own_bin_test.rs:", bad_out)
+
+  def test_comment_hygiene_gate_positive_and_negative(self) -> None:
+    pg = _load_path_guards_module(self.vdir / "_path_guards.py")
+
+    # Positive cases: ///, //!, /** */, // SAFETY:, tracked TODO/FIXME/HACK/XXX,
+    # URLs, external-repo prefixed paths, single-number §N, strings, raw
+    # strings, and regex literals must produce zero findings.
+    clean_rs = (
+        "//! Module doc citing §2.1, docs/note.md, and host/src/old.rs.\n"
+        "/// Item doc citing §3.4 and TODO is preserved.\n"
+        "/** Block/doc comment with §4.2, // TODO, and todo/x.md. */\n"
+        "// SAFETY: pointer is non-null and uniquely owned.\n"
+        "// TODO(task-123): follow up after migration.\n"
+        "// FIXME(https://example.com/issues/42): upstream bug.\n"
+        "// HACK(#99): temporary parser guard.\n"
+        "// XXX: task-fw-0123abcd tracked item.\n"
+        "// TODO(ENG-42): tracked external ticket.\n"
+        "// See https://example.com/docs/guide and external_repo/docs/OLD.md.\n"
+        "// See specs/sample.md and JSON-RPC 2.0 §5.\n"
+        'pub const LIT: &str = "// TODO §1.2 host/src/foo.rs docs/bar.md";\n'
+        'pub const RAW: &str = r#"// FIXME todo/x.md §3.4"#;\n'
+        'pub const URL: &str = "https://example.com/docs/v1";\n'
+    )
+    self.assertEqual(
+        pg.scan_comment_hygiene("plugins/store/src/ok.rs", clean_rs), []
+    )
+
+    clean_ts = (
+        "/** JSDoc §1.2 with TODO and docs/a.md */\n"
+        "// SAFETY: DOM node verified non-null.\n"
+        "// TODO(task-486): tracked follow-up.\n"
+        "export const s1 = '// TODO §1.2 docs/a.md';\n"
+        'export const s2 = "// FIXME host/src/a.rs todo/b.md";\n'
+        "export const tpl = `// HACK §3.4`;\n"
+        "export const rx = /[//] TODO §1.2 docs\\//;\n"
+        "export const url = 'https://example.com/docs/api'; // Clean note.\n"
+    )
+    self.assertEqual(pg.scan_comment_hygiene("ui/core/ok.ts", clean_ts), [])
+
+    clean_swift = (
+        'let s = """\n// TODO §1.2 docs/a.md\n"""\n'
+        'let r = #"// FIXME host/src/x.rs §2.3"#\n'
+        "/// Swift doc §2.3 TODO\n"
+        "// See specs/sample.md.\n"
+    )
+    self.assertEqual(
+        pg.scan_comment_hygiene("mobile/ios/App/Ok.swift", clean_swift), []
+    )
+
+    clean_cpp = (
+        "/** Block doc §1.2 TODO */\n"
+        'const char* raw = R"delim(// TODO §2.1 docs/a.md)delim";\n'
+        'const char* url = "https://example.com/docs/c";\n'
+        "// SAFETY: mutex held by caller.\n"
+    )
+    self.assertEqual(
+        pg.scan_comment_hygiene("mobile/rust/include/ok.h", clean_cpp), []
+    )
+
+    # Negative cases: bare/untracked markers, trailing // outside strings,
+    # dead paths, volatile §X.Y, and downstream-only b/<id> in OSS mode.
+    for label, rel, snippet, needle in (
+        ("bare_todo", "plugins/store/src/a.rs", "// TODO: clean up\n", "TODO"),
+        (
+            "spaceless_todo",
+            "plugins/store/src/a.rs",
+            "//TODO: clean up\n",
+            "TODO",
+        ),
+        (
+            "untracked_owner_todo",
+            "plugins/store/src/a.rs",
+            "// TODO(alice): clean up\n",
+            "TODO",
+        ),
+        (
+            "oss_rejects_unconfigured_prefix_ref",
+            "plugins/store/src/a.rs",
+            "// TODO(ext/123456): non-default ref prefix rejected in OSS\n",
+            "TODO",
+        ),
+        (
+            "trailing_after_url_string",
+            "plugins/store/src/a.rs",
+            'let u = "https://example.com"; // TODO fix\n',
+            "TODO",
+        ),
+        (
+            "bare_fixme",
+            "ui/core/a.ts",
+            "const x = 1; // FIXME later\n",
+            "FIXME",
+        ),
+        ("bare_hack", "ui/core/a.ts", "// HACK workaround\n", "HACK"),
+        ("bare_xxx", "mobile/ios/App/A.swift", "// XXX revisit\n", "XXX"),
+        ("four_slash", "plugins/store/src/a.rs", "//// TODO banner\n", "TODO"),
+        (
+            "dead_todo_dir",
+            "plugins/store/src/a.rs",
+            "// See todo/OLD.md\n",
+            "todo/",
+        ),
+        ("dead_docs_dir", "ui/core/a.ts", "// See docs/OLD.md\n", "docs/"),
+        (
+            "dead_host_src",
+            "plugins/store/src/a.rs",
+            "// Moved from host/src/mod.rs\n",
+            "host/src/",
+        ),
+        ("sec_xy", "ui/core/a.ts", "// Per specs/sample.md §3.2.\n", "§3.2"),
+        (
+            "sec_range",
+            "ui/core/a.ts",
+            "// Per specs/sample.md §§1–3.4.\n",
+            "§§1–3.4",
+        ),
+        (
+            "sec_list",
+            "plugins/store/src/a.rs",
+            "// Per specs/sample.md §§3, 7.2.\n",
+            "§§3, 7.2",
+        ),
+        (
+            "sec_swift",
+            "mobile/ios/App/A.swift",
+            "// Cache entry (§2.4).\n",
+            "§2.4",
+        ),
+        (
+            "sec_cpp",
+            "mobile/rust/include/a.h",
+            "// Header contract (specs/sample.md §2.1).\n",
+            "§2.1",
+        ),
+    ):
+      with self.subTest(comment=label):
+        hits = pg.scan_comment_hygiene(rel, snippet)
+        self.assertTrue(
+            any(
+                cat == "comment-hygiene" and needle in msg
+                for cat, _, msg in hits
+            ),
+            (label, hits),
+        )
+
+    # End-to-end through doctor.sh: clean comments pass, violations hard-fail
+    # even under STRICT_ARCH=0 and --ui-only, and the 1-entry frozen cap for
+    # imp/src/cli/setup_tailscale.rs allows 1 preexisting hit but rejects any
+    # additional violation in core/ or imp/.
+    orig_store_lib = (self.ws / "plugins/store/src/lib.rs").read_text(
+        encoding="utf-8"
+    )
+    _write(
+        self.ws / "plugins/store/src/lib.rs",
+        "//! Module doc §1.2\n"
+        "/// Item doc §2.3 and TODO\n"
+        "// SAFETY: invariant holds.\n"
+        "// TODO(task-7): tracked note.\n"
+        "// See https://example.com/docs/guide.\n"
+        'pub const S: &str = "// TODO §1.2 https://example.com/docs/v1";\n'
+        + orig_store_lib,
+    )
+    _write(
+        self.ws / "imp/src/cli/setup_tailscale.rs",
+        "// Preexisting protected-root citation (specs/sample.md §3.2.3)\n"
+        "pub fn ok() {}\n",
+    )
+    self._assert_pass(self._run_doctor())
+
+    # Violations hard-fail even in AUDIT mode (STRICT_ARCH=0) and --ui-only.
+    _write(
+        self.ws / "plugins/store/src/lib.rs",
+        "pub fn bad() {} // TODO fix\n// See specs/sample.md §4.2\n",
+    )
+    _write(
+        self.ws / "mobile/src/bad_comment.ts",
+        "export const v = 1; // FIXME later\n// See docs/OLD.md\n",
+    )
+    env = dict(os.environ)
+    env["PYTHON3_BIN"] = self.python_bin
+    env["PATH"] = f"{self.stub_bin}:{env.get('PATH', '')}"
+    env["STRICT_ARCH"] = "0"
+    res_audit = subprocess.run(
+        [
+            "bash",
+            str(self.vdir / "doctor.sh"),
+            "--root",
+            str(self.ws),
+            "--skip-build-fe",
+            "-v",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    self._assert_fail(res_audit, "[comment-hygiene]")
+    self._assert_fail(res_audit, "plugins/store/src/lib.rs:1:")
+    self._assert_fail(res_audit, "plugins/store/src/lib.rs:2:")
+    self._assert_fail(res_audit, "mobile/src/bad_comment.ts:1:")
+    self._assert_fail(res_audit, "mobile/src/bad_comment.ts:2:")
+
+    res_ui = self._run_doctor(extra_args=("--ui-only", "-v"))
+    self._assert_fail(res_ui, "[comment-hygiene]")
+    self._assert_fail(res_ui, "mobile/src/bad_comment.ts:1:")
+
+    _write(self.ws / "plugins/store/src/lib.rs", orig_store_lib)
+    (self.ws / "mobile/src/bad_comment.ts").unlink()
+
+    # Protected roots: a 2nd hit in setup_tailscale.rs or any core/ hit fails.
+    orig_core_lib = (self.ws / "core/src/lib.rs").read_text(encoding="utf-8")
+    _write(
+        self.ws / "core/src/lib.rs",
+        "pub fn ok() {} // TODO bare in core\n",
+    )
+    _write(
+        self.ws / "imp/src/cli/setup_tailscale.rs",
+        "// Preexisting (specs/sample.md §3.2.3)\n"
+        "// Second hit (specs/sample.md §4.1)\n"
+        "pub fn ok() {}\n",
+    )
+    res_prot = self._run_doctor(extra_args=("-v",))
+    self._assert_fail(res_prot, "[comment-hygiene]")
+    self._assert_fail(res_prot, "core/src/lib.rs:1:")
+    self._assert_fail(res_prot, "imp/src/cli/setup_tailscale.rs:2:")
+    _write(self.ws / "core/src/lib.rs", orig_core_lib)
+    (self.ws / "imp/src/cli/setup_tailscale.rs").unlink()
+
+
+def _parse_shard_env(
+    env: Mapping[str, str],
+) -> tuple[int, int] | None:
+  """Parses and validates TEST_TOTAL_SHARDS / TEST_SHARD_INDEX fail-closed."""
+  raw_total = env.get("TEST_TOTAL_SHARDS")
+  raw_index = env.get("TEST_SHARD_INDEX")
+  if raw_total is None and raw_index is None:
+    return None
+  if raw_total is None or raw_index is None:
+    raise ValueError(
+        "TEST_TOTAL_SHARDS and TEST_SHARD_INDEX must both be set together "
+        f"(got TEST_TOTAL_SHARDS={raw_total!r}, TEST_SHARD_INDEX={raw_index!r})"
+    )
+  try:
+    total_shards = int(raw_total)
+    shard_index = int(raw_index)
+  except ValueError as exc:
+    raise ValueError(
+        "TEST_TOTAL_SHARDS and TEST_SHARD_INDEX must be integers "
+        f"(got TEST_TOTAL_SHARDS={raw_total!r}, TEST_SHARD_INDEX={raw_index!r})"
+    ) from exc
+  if total_shards < 1 or not (0 <= shard_index < total_shards):
+    raise ValueError(
+        "invalid sharding bounds: require total_shards >= 1 and "
+        f"0 <= shard_index < total_shards (got index={shard_index}, "
+        f"total={total_shards})"
+    )
+  return shard_index, total_shards
+
+
+def _touch_shard_status_file(
+    env: Mapping[str, str],
+) -> None:
+  """Creates the TEST_SHARD_STATUS_FILE marker when requested by the runner."""
+  status_file = env.get("TEST_SHARD_STATUS_FILE")
+  if status_file:
+    pathlib.Path(status_file).write_text("", encoding="utf-8")
+
+
+class _ShardedTestLoader(unittest.TestLoader):
+  """Deterministic round-robin TestLoader for the test sharding protocol."""
+
+  def __init__(self, shard_index: int, total_shards: int) -> None:
+    super().__init__()
+    if total_shards < 1 or not (0 <= shard_index < total_shards):
+      raise ValueError(f"invalid shard ({shard_index}/{total_shards})")
+    self.shard_index = shard_index
+    self.total_shards = total_shards
+    self.total_discovered = 0
+
+  def getTestCaseNames(
+      self, testCaseClass: type[unittest.TestCase]
+  ) -> list[str]:
+    names = list(super().getTestCaseNames(testCaseClass))
+    selected: list[str] = []
+    for name in names:
+      if self.total_discovered % self.total_shards == self.shard_index:
+        selected.append(name)
+      self.total_discovered += 1
+    return selected
+
+
+def _collect_test_ids(suite: unittest.TestSuite) -> list[str]:
+  ids: list[str] = []
+  for item in suite:
+    if isinstance(item, unittest.TestSuite):
+      ids.extend(_collect_test_ids(item))
+    else:
+      ids.append(item.id())
+  return ids
+
+
+class DoctorGatesShardingTest(unittest.TestCase):
+  """Verifies 1:1 disjoint/complete test sharding protocol compliance."""
+
+  def test_sharding_partitions_all_module_tests_exactly_once(self) -> None:
+    mod = sys.modules[__name__]
+    baseline = _collect_test_ids(
+        unittest.TestLoader().loadTestsFromModule(mod)
+    )
+    self.assertGreaterEqual(len(baseline), 29)
+    self.assertEqual(len(baseline), len(set(baseline)))
+
+    for total_shards in (1, 4, 6, len(baseline) + 2):
+      combined: list[str] = []
+      shard_sizes: list[int] = []
+      for shard_index in range(total_shards):
+        loader = _ShardedTestLoader(shard_index, total_shards)
+        ids = _collect_test_ids(loader.loadTestsFromModule(mod))
+        self.assertEqual(loader.total_discovered, len(baseline))
+        shard_sizes.append(len(ids))
+        combined.extend(ids)
+      self.assertEqual(
+          len(combined),
+          len(baseline),
+          f"shard_count={total_shards} changed executed test count",
+      )
+      self.assertEqual(
+          len(combined),
+          len(set(combined)),
+          f"shard_count={total_shards} produced duplicate test runs",
+      )
+      self.assertEqual(set(combined), set(baseline))
+      if total_shards == 6:
+        self.assertTrue(all(0 < n < len(baseline) for n in shard_sizes))
+
+  def test_parse_shard_env_validates_bounds_and_pairs(self) -> None:
+    self.assertIsNone(_parse_shard_env({}))
+    self.assertEqual(
+        _parse_shard_env({"TEST_TOTAL_SHARDS": "6", "TEST_SHARD_INDEX": "0"}),
+        (0, 6),
+    )
+    self.assertEqual(
+        _parse_shard_env({"TEST_TOTAL_SHARDS": "6", "TEST_SHARD_INDEX": "5"}),
+        (5, 6),
+    )
+    for bad_env in (
+        {"TEST_TOTAL_SHARDS": "6"},
+        {"TEST_SHARD_INDEX": "0"},
+        {"TEST_TOTAL_SHARDS": "", "TEST_SHARD_INDEX": "0"},
+        {"TEST_TOTAL_SHARDS": "abc", "TEST_SHARD_INDEX": "0"},
+        {"TEST_TOTAL_SHARDS": "0", "TEST_SHARD_INDEX": "0"},
+        {"TEST_TOTAL_SHARDS": "-2", "TEST_SHARD_INDEX": "0"},
+        {"TEST_TOTAL_SHARDS": "6", "TEST_SHARD_INDEX": "-1"},
+        {"TEST_TOTAL_SHARDS": "6", "TEST_SHARD_INDEX": "6"},
+    ):
+      with self.assertRaises(ValueError):
+        _parse_shard_env(bad_env)
+
+  def test_touch_shard_status_file_creates_marker(self) -> None:
+    with tempfile.TemporaryDirectory(
+        prefix="doctor_gates_shard_", dir=_tmp_base()
+    ) as tmpdir:
+      marker = pathlib.Path(tmpdir) / "shard_status"
+      _touch_shard_status_file({"TEST_SHARD_STATUS_FILE": str(marker)})
+      self.assertTrue(marker.is_file())
+      self.assertEqual(marker.read_text(encoding="utf-8"), "")
+
+  def test_main_fails_closed_on_setup_class_error_and_handles_empty_shards(
+      self,
+  ) -> None:
+    broken_mod = types.ModuleType("synthetic_broken_setup_mod")
+
+    class BrokenSetupTest(unittest.TestCase):
+
+      @classmethod
+      def setUpClass(cls) -> None:
+        super().setUpClass()
+        raise RuntimeError("missing data dep")
+
+      def test_a(self) -> None:
+        pass
+
+      def test_b(self) -> None:
+        pass
+
+    broken_mod.BrokenSetupTest = BrokenSetupTest  # type: ignore[attr-defined]
+
+    # Shard > 0 with only BrokenSetupTest must exit 1 (never 0).
+    self.assertEqual(
+        _main(
+            argv=["doctor_gates_test.py"],
+            env={"TEST_TOTAL_SHARDS": "2", "TEST_SHARD_INDEX": "1"},
+            module=broken_mod,
+            test_runner=unittest.TextTestRunner(stream=io.StringIO()),
+        ),
+        1,
+    )
+    # Unsharded setUpClass error must exit 1 (never 5).
+    self.assertEqual(
+        _main(
+            argv=["doctor_gates_test.py"],
+            env={},
+            module=broken_mod,
+            test_runner=unittest.TextTestRunner(stream=io.StringIO()),
+        ),
+        1,
+    )
+
+    tiny_mod = types.ModuleType("synthetic_tiny_mod")
+
+    class TinyPassingTest(unittest.TestCase):
+
+      def test_only(self) -> None:
+        pass
+
+    tiny_mod.TinyPassingTest = TinyPassingTest  # type: ignore[attr-defined]
+
+    with tempfile.TemporaryDirectory(
+        prefix="doctor_gates_main_", dir=_tmp_base()
+    ) as tmpdir:
+      marker = pathlib.Path(tmpdir) / "overflow_status"
+      self.assertEqual(
+          _main(
+              argv=["doctor_gates_test.py"],
+              env={
+                  "TEST_TOTAL_SHARDS": "3",
+                  "TEST_SHARD_INDEX": "2",
+                  "TEST_SHARD_STATUS_FILE": str(marker),
+              },
+              module=tiny_mod,
+              test_runner=unittest.TextTestRunner(stream=io.StringIO()),
+          ),
+          0,
+      )
+      self.assertTrue(marker.is_file())
+
+      bad_marker = pathlib.Path(tmpdir) / "bad_env_status"
+      err_buf = io.StringIO()
+      with contextlib.redirect_stderr(err_buf):
+        self.assertEqual(
+            _main(
+                argv=["doctor_gates_test.py"],
+                env={
+                    "TEST_TOTAL_SHARDS": "3",
+                    "TEST_SHARD_INDEX": "9",
+                    "TEST_SHARD_STATUS_FILE": str(bad_marker),
+                },
+                module=tiny_mod,
+                test_runner=unittest.TextTestRunner(stream=io.StringIO()),
+            ),
+            1,
+        )
+      self.assertFalse(bad_marker.exists())
+      self.assertIn("invalid sharding bounds", err_buf.getvalue())
+
+    empty_mod = types.ModuleType("synthetic_empty_mod")
+    self.assertEqual(
+        _main(
+            argv=["doctor_gates_test.py"],
+            env={"TEST_TOTAL_SHARDS": "2", "TEST_SHARD_INDEX": "1"},
+            module=empty_mod,
+            test_runner=unittest.TextTestRunner(stream=io.StringIO()),
+        ),
+        5,
+    )
+
+
+def _main(
+    argv: list[str] | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+    module: Any = "__main__",
+    test_runner: Any = None,
+) -> int:
+  effective_env = os.environ if env is None else env
+  try:
+    shard_spec = _parse_shard_env(effective_env)
+    _touch_shard_status_file(effective_env)
+  except (OSError, ValueError) as exc:
+    sys.stderr.write(f"ERROR: {exc}\n")
+    return 1
+
+  if shard_spec is None:
+    loader: unittest.TestLoader = unittest.TestLoader()
+    shard_index: int | None = None
+  else:
+    shard_index, total_shards = shard_spec
+    loader = _ShardedTestLoader(shard_index, total_shards)
+
+  program = unittest.main(
+      module=module,
+      argv=argv if argv is not None else sys.argv,
+      testLoader=loader,
+      testRunner=test_runner,
+      exit=False,
+  )
+  result = program.result
+  if not result.wasSuccessful():
+    return 1
+  if result.testsRun == 0 and not result.skipped:
+    if (
+        isinstance(loader, _ShardedTestLoader)
+        and shard_index is not None
+        and shard_index > 0
+        and loader.total_discovered > 0
+    ):
+      return 0
+    return 5
+  return 0
+
 
 if __name__ == "__main__":
-  unittest.main()
+  sys.exit(_main())

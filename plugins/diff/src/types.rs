@@ -14,7 +14,7 @@ pub const DIFF_SCHEMA_VERSION: u32 = 1;
 pub const DIFF_BIN_NAME: &str = "impromptu-diff";
 pub const DIFF_PLUGIN_TOML: &str = include_str!("../plugin.toml");
 
-// Large-diff & boundary limits (`specs/diff-mode.md` §§4.4, 6.1, 7.2, 7.4).
+// Large-diff & boundary limits (`specs/diff-mode.md`).
 pub const MAX_LOCATOR_LEN: usize = 256;
 pub const MAX_CHANGE_REF_LEN: usize = 320;
 pub const MAX_DIFF_LINE_BYTES: usize = 4096;
@@ -41,7 +41,7 @@ pub const MAX_TASK_DESCRIPTION_CHARS: usize = 65_536;
 pub const SMART_AMEND_GROUP_CAP: usize = 8;
 pub const DEFAULT_COMMAND_TIMEOUT_MS: u64 = 15_000;
 
-// Store node kinds, ID prefixes, and tag prefixes (`specs/diff-mode.md` §4.5).
+// Store node kinds, ID prefixes, and tag prefixes (`specs/diff-mode.md`).
 pub const TAG_DIFF_SNAPSHOT: &str = "diff_snapshot";
 pub const TAG_DIFF_REVIEW: &str = "diff_review";
 pub const TAG_DIFF_COMMENT: &str = "diff_comment";
@@ -74,7 +74,7 @@ pub const ID_PREFIX_PROGRESS: &str = "dprog:";
 pub const ID_PREFIX_BLOB: &str = "blob:";
 pub const TASKS_SEQ_NODE_ID: &str = "tasks:seq";
 
-// Reused canonical edge kinds (`specs/diff-mode.md` §§3, 7.2).
+// Reused canonical edge kinds (`specs/diff-mode.md`).
 pub const EDGE_KIND_DERIVED_FROM: &str = "derived_from";
 pub const EDGE_KIND_REPLIES_TO: &str = "replies_to";
 pub const EDGE_KIND_RELATES_TO: &str = "relates_to";
@@ -82,7 +82,7 @@ pub const EDGE_KIND_DEPENDS_ON: &str = "depends_on";
 pub const EDGE_KIND_SUBTASK_OF: &str = "subtask_of";
 pub const EDGE_KIND_SUPERSEDED_BY: &str = "superseded_by";
 
-// Lifecycle events (`specs/diff-mode.md` §7.3).
+// Lifecycle events (`specs/diff-mode.md`).
 pub const EVENT_DIFF_REVIEW_SYNCED: &str = "diff.review.synced";
 pub const EVENT_DIFF_COMMENT_PUBLISHED: &str = "diff.comment.published";
 pub const EVENT_DIFF_COMMENT_REPLIED: &str = "diff.comment.replied";
@@ -109,7 +109,7 @@ pub const METHOD_DIFF_REPLY: &str = "diff/reply";
 pub const METHOD_DIFF_ADDRESSED: &str = "diff/addressed";
 pub const METHOD_DIFF_RESOLVE: &str = "diff/resolve";
 
-// `DiffProvider` and `ReviewProvider` contract method names (`specs/diff-mode.md` §4.4).
+// `DiffProvider` and `ReviewProvider` contract method names (`specs/diff-mode.md`).
 pub const METHOD_DIFF_PROVIDER_DESCRIBE: &str = "diff_provider/describe";
 pub const METHOD_DIFF_PROVIDER_RESOLVE: &str = "diff_provider/resolve";
 pub const METHOD_DIFF_PROVIDER_INTERDIFF: &str = "diff_provider/interdiff";
@@ -640,7 +640,7 @@ pub struct BlobRef {
 }
 
 // ---------------------------------------------------------------------------
-// `DiffProvider` and `ReviewProvider` contract wire types (§4.3–§4.4)
+// `DiffProvider` and `ReviewProvider` contract wire types (`specs/diff-mode.md`)
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -1208,7 +1208,7 @@ pub struct RosterReceipt {
 }
 
 // ---------------------------------------------------------------------------
-// Conceptual `ChangeTour` & 1:1 coverage schemas (§6.2–§6.4)
+// Conceptual `ChangeTour` & 1:1 coverage schemas (`specs/diff-mode.md`)
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema)]

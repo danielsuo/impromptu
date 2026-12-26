@@ -16,7 +16,7 @@ pub use crate::agent_types::{PoolBinding, PoolScope, RoleLifecycle, WorkspaceMod
 use crate::edges::TAG_PREFIX_WL_MODEL;
 use crate::process::{ENV_STORE_ADMIN_TOKEN, ENV_STORE_AUTH_TOKEN};
 use crate::spare_quota::{
-    load_quota_scale_state, QuotaAdmissionClass, QuotaScalePhase, QuotaScaleQuery,
+    QuotaAdmissionClass, QuotaScalePhase, QuotaScaleQuery, QuotaScaleState,
 };
 use crate::spawn::{
     ChildSpec, InprocForkMode, InprocOptions, SpawnWorkspace, INPROC_SCHEME, PROC_SCHEME,
@@ -682,6 +682,9 @@ pub fn parse_role_pools_from_root(
             continue;
         }
 
+        if catalog.is_peer_deployment(name) {
+            continue;
+        }
         let resolved = catalog.resolve_deployment(name, &BundleResolveOptions::default())?;
         let (ws_mode, ws_spec) = dep.resolved_workspace()?;
         let target_scheme = dep.target_scheme()?;
@@ -3235,7 +3238,11 @@ pub fn read_role_pools_snapshot(
         opt_trimmed_str(Some(&cfg.default_worker_role)).unwrap_or("worker").to_ascii_lowercase();
     let resolved = resolve_role_pools(&cfg);
     let ctrl = load_role_pool_control_state(store)?;
-    let quota_scale = if cfg.quota_scale_disabled { None } else { load_quota_scale_state(store)? };
+    let quota_scale = QuotaScaleState::load_filtered(
+        store,
+        !cfg.quota_scale_disabled,
+        &cfg.disabled_quota_overlays,
+    )?;
     let mut pools = BTreeMap::new();
     for (role, pool) in resolved {
         if !pool.lifecycle.is_ephemeral() || ctrl.is_suppressed(&pool) {

@@ -1,4 +1,4 @@
-// <imp-select> — Top-Layer single/grouped select w/ typeahead, roving/activedescendant, form value & 0px jitter (ui/SPEC.md §7.3 #15).
+// <imp-select> — Top-Layer single/grouped select w/ typeahead, roving/activedescendant, form value & 0px jitter (ui/SPEC.md).
 import { type DrivableHandle, attachDrivable } from '../core/drivable';
 import { type Placement, attachFloating, resolveSafeWorkRect } from '../core/floating';
 import { attachRovingFocus, getResponderChain, isElementInert, pushFocusScope } from '../core/focus';

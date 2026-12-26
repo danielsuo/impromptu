@@ -24,7 +24,10 @@ use crate::promote_train::{
 use crate::ui_assets::RepoChangedFile;
 
 mod shell;
-pub use shell::ShellIntegrationWorkspaceOps;
+pub use shell::{
+    resolve_protected_root_overrides, ProtectedRootOverrides, ShellIntegrationWorkspaceOps,
+    ENV_OWNER_APPROVED_CORE, ENV_OWNER_APPROVED_IMP, PROTECTED_ROOT_APPROVALS_NODE_ID,
+};
 
 fn trim_non_empty(s: &str) -> Option<&str> {
     let trimmed = s.trim();
@@ -508,6 +511,7 @@ struct BatchRunCtx<'a> {
     report: SubmitRunReport,
     peeled_conflicts: usize,
     isolated_commit_err: Option<String>,
+    exact_stack_files: std::sync::Mutex<BTreeMap<String, Vec<String>>>,
     cfg: &'a FlywheelConfig,
 }
 
@@ -538,6 +542,7 @@ impl<'a> BatchRunCtx<'a> {
             report: SubmitRunReport::default(),
             peeled_conflicts: 0,
             isolated_commit_err: None,
+            exact_stack_files: std::sync::Mutex::new(BTreeMap::new()),
             cfg,
         }
     }
@@ -914,8 +919,28 @@ impl<'a> MergeTrainCoordinator<'a> {
                 error: bctx.verify_budget_exhausted_msg(),
             });
         };
-        match run_with_op_deadline(budget, self.ops.try_stack_candidate(task, prep, bctx.cfg)).await
+        let (res, exact) = shell::capture_stack_files_exact(run_with_op_deadline(
+            budget,
+            self.ops.try_stack_candidate(task, prep, bctx.cfg),
+        ))
+        .await;
         {
+            let mut map = bctx
+                .exact_stack_files
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            match &res {
+                Ok(Ok(StackCandidateOutcome::Merged { changed_files, .. }))
+                    if exact && !changed_files.is_empty() =>
+                {
+                    map.insert(task.id.clone(), changed_files.clone());
+                }
+                _ => {
+                    map.remove(&task.id);
+                }
+            }
+        }
+        match res {
             Ok(res) => res.map_err(PipelineError::Fatal),
             Err(()) => Ok(StackCandidateOutcome::TempFail {
                 error: format!(
@@ -942,7 +967,21 @@ impl<'a> MergeTrainCoordinator<'a> {
                 timed_out: true,
             });
         };
-        let fut = async {
+        let overrides = {
+            let exact_files = bctx
+                .exact_stack_files
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            resolve_protected_root_overrides(
+                self.store(),
+                stacked,
+                &exact_files,
+                touched_files,
+                &bctx.cfg.scope_repos,
+            )
+        };
+        let fut = shell::with_protected_root_overrides(overrides, async {
             match only_check {
                 Some(check) => {
                     self.ops
@@ -955,7 +994,7 @@ impl<'a> MergeTrainCoordinator<'a> {
                         .await
                 }
             }
-        };
+        });
         match run_with_op_deadline(budget, fut).await {
             Ok(res) => res.map_err(PipelineError::Fatal),
             Err(()) => {

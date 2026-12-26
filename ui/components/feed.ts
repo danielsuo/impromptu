@@ -1,4 +1,4 @@
-// <imp-feed> — 10k+ variable-height Fenwick-virtualized stream over <imp-scroll> (ui/SPEC.md §7.3 #85).
+// <imp-feed> — 10k+ variable-height Fenwick-virtualized stream over <imp-scroll> (ui/SPEC.md).
 import { type DrivableHandle, attachDrivable } from '../core/drivable';
 import { ensureFocusVisible, isEditableElement } from '../core/focus';
 import { formatCount } from '../core/format';

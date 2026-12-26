@@ -4,7 +4,7 @@
 use crate::adapter::{
     is_memory_target, is_remote_store_target, redact_store_uri, StoreBackendKind,
 };
-use crate::rpc_backend::{RpcStoreOpener, STORE_SOCKET_ENV};
+use crate::rpc_backend::{RpcStoreOpener, STORE_SOCKET_BACKEND_ENV, STORE_SOCKET_ENV};
 use crate::store::{Store, StoreOpener, StoreTarget};
 use impromptu_core::config::{opt_trimmed, resolve_path};
 use impromptu_core::child::ChildProcessGroup;
@@ -13,6 +13,12 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
+
+/// Environment variable carrying path-separated store-scoped plugin manifest roots
+/// forwarded to a shared `store` daemon.
+pub const STORE_PLUGIN_ROOTS_ENV: &str = "IMP_STORE_PLUGIN_ROOTS";
+/// Legacy config-path environment variable forwarded to shared `store` daemons.
+pub const STORE_LEGACY_CONFIG_ENV: &str = "IMP_CONFIG";
 
 pub(crate) fn active_shared_sockets() -> &'static Mutex<HashSet<PathBuf>> {
     static SOCKETS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
@@ -90,6 +96,29 @@ pub fn resolve_ui_discovery_path(store_path: &Path) -> PathBuf {
     }
     let hash = fnv1a_64(abs.as_bytes());
     abs_path.parent().unwrap_or_else(|| Path::new(".")).join(format!("imp-ui-{hash:016x}.json"))
+}
+
+/// Resolves a local sidecar file path (for example `traces.db`) adjacent to a
+/// file-backed Store path. Remote store URIs are never treated as relative
+/// filesystem paths; instead they map to
+/// `<state_dir>/remote-stores/<fnv1a64(redacted_uri)>/<filename>` (honoring
+/// `IMP_STATE_DIR` before [`impromptu_core::config::state_dir`]) so embedded
+/// credentials never appear on disk and paths stay stable across password
+/// rotation.
+pub fn resolve_store_sidecar_path(store_path: &Path, filename: &str) -> PathBuf {
+    let raw = store_path.to_string_lossy();
+    let trimmed = raw.trim();
+    if is_remote_store_target(trimmed) {
+        let redacted = redact_store_uri(trimmed);
+        let hash = fnv1a_64(redacted.as_bytes());
+        let base = std::env::var("IMP_STATE_DIR")
+            .ok()
+            .and_then(|v| opt_trimmed(Some(&v)))
+            .map(PathBuf::from)
+            .unwrap_or_else(impromptu_core::config::state_dir);
+        return base.join("remote-stores").join(format!("{hash:016x}")).join(filename);
+    }
+    impromptu_core::config::sibling_db_path_for_store(store_path, filename)
 }
 
 /// Computes the PID sidecar path for a shared store Unix socket.
@@ -249,12 +278,16 @@ pub fn ensure_store_daemon_for_target(
     cmd.args(&args)
         .env("IMP_DIE_WITH_PARENT", "1")
         .env_remove(STORE_SOCKET_ENV)
+        .env_remove(STORE_SOCKET_BACKEND_ENV)
         .env_remove(crate::policy::STORE_AUTH_TOKEN_ENV)
         .stdin(Stdio::null());
     if let Some(cp) = cfg_path.filter(|p| p.is_file()) {
         cmd.env("IMP_CONFIG_PATH", cp);
     }
-    if std::env::var_os("IMP_STORE_TARGET").is_none()
+    let inherited_target_is_remote = std::env::var("IMP_STORE_TARGET")
+        .ok()
+        .is_some_and(|v| is_remote_store_target(&v) && !v.trim().starts_with("sqlite://"));
+    if (std::env::var_os("IMP_STORE_TARGET").is_none() || inherited_target_is_remote)
         && std::env::var_os("IMP_STORE_PATH").is_none()
     {
         let implied = store_target
@@ -390,12 +423,17 @@ impl SharedStoreServer {
         let mut cmd = Command::new(&program);
         cmd.args(&args)
             .env("IMP_DIE_WITH_PARENT", "1")
+            .env_remove(STORE_SOCKET_ENV)
+            .env_remove(STORE_SOCKET_BACKEND_ENV)
             .env_remove(crate::policy::STORE_AUTH_TOKEN_ENV)
             .stdin(Stdio::null());
         if let Some(cp) = cfg_path.filter(|p| p.is_file()) {
             cmd.env("IMP_CONFIG_PATH", cp);
         }
-        if std::env::var_os("IMP_STORE_TARGET").is_none()
+        let inherited_target_is_remote = std::env::var("IMP_STORE_TARGET")
+            .ok()
+            .is_some_and(|v| is_remote_store_target(&v) && !v.trim().starts_with("sqlite://"));
+        if (std::env::var_os("IMP_STORE_TARGET").is_none() || inherited_target_is_remote)
             && std::env::var_os("IMP_STORE_PATH").is_none()
         {
             if let Some(t) = socket_path

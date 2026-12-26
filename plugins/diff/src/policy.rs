@@ -20,11 +20,12 @@ use crate::types::{
     TAG_DIFF_REVIEW, TAG_DIFF_SNAPSHOT, TAG_DIFF_TOUR, TAG_PREFIX_AUTHOR, TAG_PREFIX_CHANGE,
     TAG_PREFIX_KIND, TAG_PREFIX_PUBLISH, TAG_PREFIX_STATUS, TAG_TASK,
 };
+use impromptu_store::policy::{effective_controller_in_store, owned_agent_namespace_owner};
 use impromptu_store::{
-    apply_json_merge_patch, is_human_principal, is_store_principal, normalize_tag,
-    register_known_node_kinds, validate_non_empty_edge_kind, Caller, CommitError, CommitOp,
-    CommitResult, EdgeKind, EdgeSchema, FieldType, GraphSchemaProvider, GraphSchemaRegistry, Node,
-    NodeKind, NodeSchema, Precondition, Store,
+    apply_json_merge_patch, canonical_human_principal, is_human_principal, is_store_principal,
+    normalize_tag, register_known_node_kinds, validate_non_empty_edge_kind, Caller, CommitError,
+    CommitOp, CommitResult, EdgeKind, EdgeSchema, FieldType, GraphSchemaProvider,
+    GraphSchemaRegistry, Node, NodeKind, NodeSchema, Precondition, Store,
 };
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -416,17 +417,31 @@ pub fn validate_diff_edge_kind(kind: Option<&str>) -> Result<&str, String> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DiffPolicy {
     pub enabled: bool,
+    pub require_author_or_reviewer_resolve: bool,
 }
 
 impl Default for DiffPolicy {
     fn default() -> Self {
-        Self { enabled: true }
+        Self { enabled: true, require_author_or_reviewer_resolve: false }
     }
+}
+
+#[derive(Clone, Copy)]
+struct DiffCallerCtx<'a> {
+    caller: &'a str,
+    caller_ctrl: Option<&'a str>,
+    require_author_or_reviewer_resolve: bool,
+    caller_is_owner_or_admin: bool,
 }
 
 impl DiffPolicy {
     pub const fn new(enabled: bool) -> Self {
-        Self { enabled }
+        Self { enabled, require_author_or_reviewer_resolve: false }
+    }
+
+    pub const fn with_require_author_or_reviewer_resolve(mut self, required: bool) -> Self {
+        self.require_author_or_reviewer_resolve = required;
+        self
     }
 
     /// Validates `ops` by `caller` against live `store` state using [`DiffGraphSchemas`], typed
@@ -437,13 +452,71 @@ impl DiffPolicy {
         caller: &str,
         ops: &[CommitOp],
     ) -> Result<(), String> {
-        self.validate_ops_with(caller, ops, |id| store.node_get(id))
+        self.validate_ops_on_store_with_role(store, caller, ops, false)
+    }
+
+    /// Like [`Self::validate_ops_on_store`], accepting an explicit Store `Owner`/`Admin` bit from
+    /// caller tenancy for `require_author_or_reviewer_resolve` (in addition to `role:owner`/`role:admin`
+    /// tags on the caller's actor node).
+    pub fn validate_ops_on_store_with_role(
+        &self,
+        store: &Store,
+        caller: &str,
+        ops: &[CommitOp],
+        caller_is_owner_or_admin: bool,
+    ) -> Result<(), String> {
+        let trimmed = caller.trim();
+        let caller_ctrl = if self.enabled
+            && !is_human_principal(trimmed)
+            && !is_store_principal(trimmed)
+        {
+            effective_controller_in_store(store, trimmed)?
+        } else {
+            None
+        };
+        let is_priv = caller_is_owner_or_admin
+            || (self.enabled
+                && self.require_author_or_reviewer_resolve
+                && is_human_principal(trimmed)
+                && store.node_get(trimmed)?.filter(|n| !n.deleted).is_some_and(|n| {
+                    (n.has_tag("role:owner") || n.has_tag("role:admin"))
+                        && !["status:suspended", "role:revoked", "rbac:denied"]
+                            .iter()
+                            .any(|rev| n.has_tag(rev))
+                }));
+        let ctx = DiffCallerCtx {
+            caller: trimmed,
+            caller_ctrl: caller_ctrl.as_deref(),
+            require_author_or_reviewer_resolve: self.require_author_or_reviewer_resolve,
+            caller_is_owner_or_admin: is_priv,
+        };
+        self.validate_ops_inner(ctx, ops, |id| store.node_get(id))
     }
 
     /// Pure fail-closed validation of `ops` by `caller` against an arbitrary node-lookup closure.
     pub fn validate_ops_with<F>(
         &self,
         caller: &str,
+        ops: &[CommitOp],
+        load_node: F,
+    ) -> Result<(), String>
+    where
+        F: FnMut(&str) -> Result<Option<Node>, String>,
+    {
+        let trimmed = caller.trim();
+        let caller_ctrl = owned_agent_namespace_owner(trimmed);
+        let ctx = DiffCallerCtx {
+            caller: trimmed,
+            caller_ctrl: caller_ctrl.as_deref(),
+            require_author_or_reviewer_resolve: self.require_author_or_reviewer_resolve,
+            caller_is_owner_or_admin: false,
+        };
+        self.validate_ops_inner(ctx, ops, load_node)
+    }
+
+    fn validate_ops_inner<F>(
+        &self,
+        caller_ctx: DiffCallerCtx<'_>,
         ops: &[CommitOp],
         mut load_node: F,
     ) -> Result<(), String>
@@ -453,7 +526,6 @@ impl DiffPolicy {
         if !self.enabled {
             return Ok(());
         }
-        let caller = caller.trim();
         let schema_reg = cached_diff_schema_registry();
         let mut projected: BTreeMap<String, ProjectedNode> = BTreeMap::new();
         let mut synthetic_seq = 0usize;
@@ -549,7 +621,7 @@ impl DiffPolicy {
             }
 
             if !node.deleted && has_tag(&node.tags, TAG_DIFF_COMMENT) {
-                validate_comment_projection(caller, node)?;
+                validate_comment_projection(caller_ctx, node)?;
             }
         }
 
@@ -585,6 +657,7 @@ struct ProjectedNode {
     id: String,
     existed: bool,
     deleted: bool,
+    prev_owner: String,
     prev_tags: Vec<String>,
     tags: Vec<String>,
     prev_body: Value,
@@ -598,6 +671,7 @@ impl ProjectedNode {
             id: id.to_string(),
             existed: false,
             deleted: false,
+            prev_owner: String::new(),
             prev_tags: Vec::new(),
             tags: Vec::new(),
             prev_body: Value::Null,
@@ -624,6 +698,7 @@ where
                     id: id.to_string(),
                     existed: true,
                     deleted: false,
+                    prev_owner: n.owner,
                     prev_tags: tags.clone(),
                     tags,
                     prev_body: n.body.clone(),
@@ -705,7 +780,23 @@ fn opt_prefixed_tag<'a>(tags: &'a [String], prefix: &str) -> Option<&'a str> {
     tags.iter().find_map(|t| t.strip_prefix(prefix))
 }
 
-fn validate_comment_projection(caller: &str, node: &ProjectedNode) -> Result<(), String> {
+fn human_author_principal(body: &Value, fallback_owner: &str) -> Option<String> {
+    if let Some(p) = body.pointer("/author/principal").and_then(Value::as_str).map(str::trim) {
+        if is_human_principal(p) {
+            return Some(p.to_ascii_lowercase());
+        }
+    }
+    if let Some(id) = body.pointer("/author/id").and_then(Value::as_str).map(str::trim) {
+        if let Ok(canon) = canonical_human_principal(id) {
+            return Some(canon.to_ascii_lowercase());
+        }
+    }
+    let owner = fallback_owner.trim();
+    is_human_principal(owner).then(|| owner.to_ascii_lowercase())
+}
+
+fn validate_comment_projection(ctx: DiffCallerCtx<'_>, node: &ProjectedNode) -> Result<(), String> {
+    let caller = ctx.caller;
     let change_suffix = single_prefixed_tag(&node.id, &node.tags, TAG_PREFIX_CHANGE)?;
     if change_suffix.is_empty() {
         return Err(format!("diff_policy: empty change tag on '{}'", node.id));
@@ -811,7 +902,7 @@ fn validate_comment_projection(caller: &str, node: &ProjectedNode) -> Result<(),
         }
 
         // 3. Preserve human provenance and forbid non-human self-resolution (or `remote_resolved`
-        //    spoofing) of human-authored `action` or `question` threads (`specs/diff-mode.md` §7.6).
+        //    spoofing) of human-authored `action` or `question` threads (`specs/diff-mode.md`).
         let prev_author_is_human = opt_prefixed_tag(&node.prev_tags, TAG_PREFIX_AUTHOR)
             == Some("human")
             || node
@@ -832,6 +923,16 @@ fn validate_comment_projection(caller: &str, node: &ProjectedNode) -> Result<(),
                     node.id
                 ));
             }
+            if node.body_touched
+                && (node.prev_body.pointer("/author/principal")
+                    != node.body.pointer("/author/principal")
+                    || node.prev_body.pointer("/author/id") != node.body.pointer("/author/id"))
+            {
+                return Err(format!(
+                    "permission denied: diff_policy: non-human caller '{caller}' cannot alter human author identity on '{}'",
+                    node.id
+                ));
+            }
             if matches!(prev_kind, CommentKind::Action | CommentKind::Question) && kind != prev_kind
             {
                 return Err(format!(
@@ -842,35 +943,68 @@ fn validate_comment_projection(caller: &str, node: &ProjectedNode) -> Result<(),
             }
         }
 
-        let requires_human_resolve = prev_author_is_human
-            && matches!(prev_kind, CommentKind::Action | CommentKind::Question);
-        if requires_human_resolve
-            && status == CommentStatus::Resolved
-            && prev_status != Some(CommentStatus::Resolved)
-        {
+        let resolving =
+            status == CommentStatus::Resolved && prev_status != Some(CommentStatus::Resolved);
+        if prev_author_is_human && resolving {
             let trusted_remote_sync = is_store
                 && node.body.pointer("/external/remote_resolved").and_then(Value::as_bool)
                     == Some(true);
-            if !is_human && !trusted_remote_sync {
+            let requires_human_resolve =
+                matches!(prev_kind, CommentKind::Action | CommentKind::Question);
+            if requires_human_resolve && !is_human && !trusted_remote_sync {
                 return Err(format!(
                     "permission denied: diff_policy: non-human caller '{caller}' cannot resolve human-authored '{}' comment '{}'",
                     prev_kind.as_str(),
                     node.id
                 ));
             }
+            let prev_author = human_author_principal(&node.prev_body, &node.prev_owner);
+            if !is_human && !is_store {
+                if let Some(ctrl) = ctx.caller_ctrl {
+                    if prev_author.as_deref() != Some(ctrl) {
+                        return Err(format!(
+                            "permission denied: diff_policy: user-owned agent '{caller}' (controller '{ctrl}') cannot resolve diff_comment '{}' authored by '{}'",
+                            node.id,
+                            prev_author.as_deref().unwrap_or("another human")
+                        ));
+                    }
+                }
+            }
+            if ctx.require_author_or_reviewer_resolve && !trusted_remote_sync {
+                let is_author = is_human
+                    && prev_author
+                        .as_deref()
+                        .is_some_and(|a| a.eq_ignore_ascii_case(caller));
+                let is_priv = is_human && ctx.caller_is_owner_or_admin;
+                if !is_author && !is_priv {
+                    return Err(format!(
+                        "permission denied: diff_policy: caller '{caller}' cannot resolve diff_comment '{}' (requires comment author or Store Owner/Admin)",
+                        node.id
+                    ));
+                }
+            }
         }
     } else if !is_human && !is_store {
         // On creation, forbid a non-human caller from pre-resolving a human-authored
-        // action/question comment.
-        if author.kind == AuthorKind::Human
-            && matches!(kind, CommentKind::Action | CommentKind::Question)
-            && status == CommentStatus::Resolved
-        {
-            return Err(format!(
-                "permission denied: diff_policy: non-human caller '{caller}' cannot create pre-resolved human '{}' comment '{}'",
-                kind.as_str(),
-                node.id
-            ));
+        // action/question comment (or another human's comment via a user-owned agent).
+        if author.kind == AuthorKind::Human && status == CommentStatus::Resolved {
+            if matches!(kind, CommentKind::Action | CommentKind::Question) {
+                return Err(format!(
+                    "permission denied: diff_policy: non-human caller '{caller}' cannot create pre-resolved human '{}' comment '{}'",
+                    kind.as_str(),
+                    node.id
+                ));
+            }
+            if let Some(ctrl) = ctx.caller_ctrl {
+                let created_author = human_author_principal(&node.body, "");
+                if created_author.as_deref() != Some(ctrl) {
+                    return Err(format!(
+                        "permission denied: diff_policy: user-owned agent '{caller}' (controller '{ctrl}') cannot create pre-resolved diff_comment '{}' authored by '{}'",
+                        node.id,
+                        created_author.as_deref().unwrap_or("another human")
+                    ));
+                }
+            }
         }
     }
 

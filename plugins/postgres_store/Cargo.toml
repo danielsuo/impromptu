@@ -36,6 +36,14 @@ path = "tests/rpc_and_listen_test.rs"
 name = "mirror_test"
 path = "tests/mirror_test.rs"
 
+[[test]]
+name = "conformance_test"
+path = "tests/conformance_test.rs"
+
+[[test]]
+name = "cutover_test"
+path = "tests/cutover_test.rs"
+
 [dependencies]
 async-trait.workspace = true
 clap.workspace = true
@@ -52,6 +60,7 @@ tokio.workspace = true
 tokio-postgres = { workspace = true, optional = true }
 tokio-postgres-rustls = { workspace = true, optional = true }
 tokio-util.workspace = true
+toml_edit.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

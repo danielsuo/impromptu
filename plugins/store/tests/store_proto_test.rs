@@ -70,6 +70,27 @@ fn daemon_and_discovery_path_helpers_respect_sun_path_and_uri_targets() {
         canonical_store_path_str(Path::new("custom://proj/inst/db")),
         "custom://proj/inst/db"
     );
+    assert_eq!(
+        impromptu_store::resolve_store_sidecar_path(Path::new("/tmp/store.db"), "traces.db"),
+        Path::new("/tmp/traces.db")
+    );
+    let side_a = impromptu_store::resolve_store_sidecar_path(
+        Path::new("postgres://alice:pw_a@db.example.com:5432/app?sslmode=verify-full&sslrootcert=/etc/ca.crt"),
+        "traces.db",
+    );
+    let side_b = impromptu_store::resolve_store_sidecar_path(
+        Path::new("postgres://alice:pw_b@db.example.com:5432/app?sslmode=verify-full&sslrootcert=/etc/ca.crt"),
+        "traces.db",
+    );
+    let side_other = impromptu_store::resolve_store_sidecar_path(
+        Path::new("postgres://alice:pw_a@db.example.com:5433/other?sslmode=require"),
+        "traces.db",
+    );
+    assert_eq!(side_a, side_b);
+    assert_ne!(side_a, side_other);
+    let side_s = side_a.to_string_lossy();
+    assert!(!side_s.contains("pw_a") && !side_s.contains("postgres:"), "{side_s}");
+    assert!(side_s.contains("remote-stores") && side_a.ends_with("traces.db"), "{side_s}");
     assert_eq!(StoreTarget::parse("memory").unwrap(), StoreTarget::Memory);
     assert!(matches!(
         StoreTarget::parse("custom://proj/inst/db").unwrap(),
@@ -1165,6 +1186,22 @@ fn sqlite_util_tuned_pragmas_and_pool_sizing_work_without_sqlite_feature() {
     ensure_sqlite_parent_dir(Some(Path::new(&ro_uri))).unwrap();
     ensure_sqlite_parent_dir(Some(Path::new(":memory:"))).unwrap();
     assert!(!dir.path().join("should_not_exist").exists());
+
+    // Remote store URIs (including derived `parent().join("traces.db")` paths) must
+    // fail closed without creating a relative `<scheme>:` directory or leaking passwords.
+    let remote_sidecar = Path::new(
+        "pgstoreleak://alice:proto_pw_secret@127.0.0.1:5432/app?sslrootcert=/tmp/certs/traces.db",
+    );
+    let remote_res = ensure_sqlite_parent_dir(Some(remote_sidecar));
+    let stray = Path::new("pgstoreleak:");
+    let created_stray = stray.exists();
+    if created_stray {
+        let _ = std::fs::remove_dir_all(stray);
+    }
+    let err = remote_res.expect_err("ensure_sqlite_parent_dir must reject remote store URIs");
+    assert!(!created_stray, "ensure_sqlite_parent_dir created relative pgstoreleak: directory");
+    assert!(!err.contains("proto_pw_secret"), "password leaked in error: {err}");
+    assert!(err.contains("alice:<redacted>@"), "expected redacted URI in error: {err}");
 }
 
 #[test]

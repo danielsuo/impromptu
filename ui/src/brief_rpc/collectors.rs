@@ -1101,9 +1101,8 @@ pub(super) fn collect_quota(
     next_expiry_ms: &mut Option<i64>,
     cacheable: &mut bool,
 ) -> Option<BriefQuotaSummary> {
-    if let Some(sp) = store.path() {
-        let is_tel = sp.file_name().and_then(|n| n.to_str()) == Some(TELEMETRY_DB_FILENAME);
-        if !is_tel && !telemetry_db_path_for_store(sp).is_file() {
+    if let Some(tpath) = local_telemetry_sibling_path(store) {
+        if !tpath.is_file() {
             return None;
         }
     }

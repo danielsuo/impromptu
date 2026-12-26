@@ -1031,13 +1031,15 @@ pub fn wait_tag_to_actor_handle(tag: &str) -> Option<Handle> {
     }
 }
 
-/// Returns `true` when `tag` is a human-directed wait (`waiting:human:<id>` or `waiting:role:human`).
+/// Returns `true` when `tag` is a human-directed wait (`waiting:human:<id>`,
+/// `waiting:role:human`, `waiting:role:owner`, or `waiting:role:admin`).
 pub fn is_human_wait_tag(tag: &str) -> bool {
     let Ok(wt) = WaitTarget::from_tag(tag) else {
         return false;
     };
     matches!(wt.kind(), WaitTargetKind::Human)
-        || (matches!(wt.kind(), WaitTargetKind::Role) && wt.id() == "human")
+        || (matches!(wt.kind(), WaitTargetKind::Role)
+            && matches!(wt.id(), "human" | "owner" | "admin"))
 }
 
 /// Returns `true` when `tag` addresses `human_principal` (or any human if `human_principal` is `None`).
@@ -1047,10 +1049,13 @@ pub fn is_human_wait_tag_for(tag: &str, human_principal: Option<&str>) -> bool {
     };
     match wt.kind() {
         WaitTargetKind::Human => match human_principal {
-            Some(hp) => wt.as_target_string() == hp.trim(),
+            Some(hp) => wt.as_target_string().eq_ignore_ascii_case(hp.trim()),
             None => true,
         },
-        WaitTargetKind::Role => wt.id() == "human",
+        WaitTargetKind::Role => match human_principal {
+            Some(_) => wt.id() == "human",
+            None => matches!(wt.id(), "human" | "owner" | "admin"),
+        },
         WaitTargetKind::Agent | WaitTargetKind::External => false,
     }
 }
@@ -1345,24 +1350,272 @@ pub fn project_wait_targets(targets: &[WaitTarget]) -> Vec<WaitTargetView> {
     targets.iter().map(WaitTargetView::from).collect()
 }
 
-/// Derives canonical `waiting:human:<id>` tags from event/inbox `handles` via [`WaitTarget`],
-/// defaulting to [`DEFAULT_HUMAN_PRINCIPAL`] when no valid `human:<id>` handle is supplied.
-pub fn waiting_human_tags_for_handles(handles: &[String]) -> BTreeSet<String> {
-    let mut tags = BTreeSet::new();
-    for h in handles {
-        let low = h.trim().to_ascii_lowercase();
-        if let Ok(target) = WaitTarget::parse(&low) {
-            if target.kind() == WaitTargetKind::Human {
-                tags.insert(target.to_tag());
+/// Canonical store-wide human escalation target on `TenancyMode::MultiUser` stores when no
+/// specific initiating/assigned `human:<id>` exists.
+pub const MULTI_USER_FALLBACK_WAIT_TARGET: &str = "role:owner";
+/// Canonical tag form of [`MULTI_USER_FALLBACK_WAIT_TARGET`].
+pub const MULTI_USER_FALLBACK_WAIT_TAG: &str = "waiting:role:owner";
+/// Canonical tag form of `role:admin` waits on `TenancyMode::MultiUser` stores.
+pub const MULTI_USER_ADMIN_WAIT_TAG: &str = "waiting:role:admin";
+
+/// Returns `true` when `w` is a human-directed wait (`human:<id>`, `role:human`, `role:owner`,
+/// or `role:admin`).
+pub fn is_human_wait_view(w: &WaitTargetView) -> bool {
+    w.kind == WaitTargetKind::Human
+        || (w.kind == WaitTargetKind::Role && matches!(w.id.as_str(), "human" | "owner" | "admin"))
+}
+
+pub(crate) fn is_human_or_privileged_role_target(t: &WaitTarget) -> bool {
+    t.kind() == WaitTargetKind::Human
+        || (t.kind() == WaitTargetKind::Role && matches!(t.id(), "owner" | "admin"))
+}
+
+/// Parses an explicitly qualified `human:<id>`, `role:owner`, or `role:admin` wait target
+/// (never coercing bare agent IDs such as `"lead"` or `"worker1"` into `human:*`).
+pub(crate) fn parse_explicit_human_or_role_target(raw: &str) -> Option<WaitTarget> {
+    let low = raw.trim().to_ascii_lowercase();
+    WaitTarget::parse(&low).ok().filter(is_human_or_privileged_role_target)
+}
+
+/// Extracts the first explicitly qualified `human:<id>`, `role:owner`, or `role:admin` target
+/// from `val`'s `decider` (or `decision.decider`), `initiating_principal`, `initiator`, `to`, or
+/// `assigned_to` fields (accepting either a string or an array of strings). Skips
+/// [`DEFAULT_HUMAN_PRINCIPAL`] when `multi_user` is `true`.
+pub(crate) fn extract_explicit_human_target_from_body(
+    val: &Value,
+    multi_user: bool,
+) -> Option<WaitTarget> {
+    let parse = |raw: &str| {
+        parse_explicit_human_or_role_target(raw)
+            .filter(|t| !multi_user || t.as_target_string() != DEFAULT_HUMAN_PRINCIPAL)
+    };
+    if let Some(raw) = val.pointer("/decision/decider").and_then(Value::as_str) {
+        if let Some(t) = parse(raw) {
+            return Some(t);
+        }
+    }
+    for key in ["decider", "initiating_principal", "initiator", "to", "assigned_to"] {
+        if let Some(raw) = non_empty_str(val, key) {
+            if let Some(t) = parse(raw) {
+                return Some(t);
+            }
+        }
+        if let Some(arr) = val.get(key).and_then(Value::as_array) {
+            for raw in arr.iter().filter_map(Value::as_str) {
+                if let Some(t) = parse(raw) {
+                    return Some(t);
+                }
             }
         }
     }
+    None
+}
+
+/// Returns `true` when `cfg_path` declares `[plugins.rbac.tenancy]` with `mode = "multi_user"`
+/// (enforced regardless of `[plugins.rbac].enabled`). Fails closed to `true` when an existing
+/// config file cannot be parsed so callers never silently fall back to `human:owner`.
+pub fn is_multi_user_config_path(cfg_path: Option<&std::path::Path>) -> bool {
+    let Some(p) = cfg_path.filter(|p| p.exists()) else {
+        return false;
+    };
+    let root = match impromptu_core::config::load_config_json(p) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("[swarm] failed to parse config {} for tenancy check: {e}", p.display());
+            return true;
+        }
+    };
+    let entry = match impromptu_core::plugin::resolve_named_plugin_group(
+        root.as_object(),
+        "store",
+        "rbac",
+        true,
+        None,
+        None,
+    ) {
+        Ok(e) => e,
+        Err(e) => {
+            eprintln!("[swarm] failed to resolve [plugins.rbac] in {}: {e}", p.display());
+            return true;
+        }
+    };
+    entry
+        .config
+        .pointer("/tenancy/mode")
+        .and_then(Value::as_str)
+        .is_some_and(|m| m.trim().eq_ignore_ascii_case("multi_user"))
+}
+
+fn policy_rbac_multi_user(body: &Value) -> Option<bool> {
+    let mode = body
+        .pointer("/tenancy/mode")
+        .or_else(|| body.get("mode"))
+        .and_then(Value::as_str)?
+        .trim();
+    if mode.eq_ignore_ascii_case("multi_user") {
+        Some(true)
+    } else if mode.eq_ignore_ascii_case("single_user") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn human_actor_nodes_indicate_multi_user(humans: &[Node]) -> bool {
+    let mut non_default = BTreeSet::new();
+    for n in humans {
+        if n.deleted {
+            continue;
+        }
+        if n.id.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL) {
+            return false;
+        }
+        if is_human_principal(&n.id) {
+            non_default.insert(n.id.trim().to_ascii_lowercase());
+        }
+    }
+    non_default.len() >= 2
+}
+
+/// Returns `true` when `store` exhibits multi-user tenancy (a persisted `policy:rbac` node
+/// declaring `multi_user`, or multiple distinct concrete `human:<id>` actors without a solo
+/// `human:owner` actor when `policy:rbac` does not declare `single_user`).
+pub fn is_multi_user_store(store: &Store) -> bool {
+    if let Some(mu) = store
+        .node_get("policy:rbac")
+        .ok()
+        .flatten()
+        .filter(|n| !n.deleted)
+        .and_then(|n| policy_rbac_multi_user(&n.body))
+    {
+        return mu;
+    }
+    store
+        .node_query(impromptu_store::NodeQuery {
+            tags: vec![TAG_ACTOR.into(), TAG_HUMAN.into()],
+            limit: Some(64),
+            ..Default::default()
+        })
+        .ok()
+        .is_some_and(|rows| human_actor_nodes_indicate_multi_user(&rows))
+}
+
+pub(crate) async fn is_multi_user_state(sf: &StateFn) -> bool {
+    if let Ok(Some(n)) = read_node(sf, "policy:rbac").await {
+        if !n.deleted {
+            if let Some(mu) = policy_rbac_multi_user(&n.body) {
+                return mu;
+            }
+        }
+    }
+    crate::store_util::read_nodes(sf, "nodes?tags=actor,human&limit=64")
+        .await
+        .ok()
+        .is_some_and(|rows| human_actor_nodes_indicate_multi_user(&rows))
+}
+
+/// Resolves the default human wait target for `node_id` when no explicit decider is supplied:
+/// preserves [`DEFAULT_HUMAN_PRINCIPAL`] on `SingleUser` stores, and on `MultiUser` stores
+/// resolves the node's explicit/initiating/origin human (or `role:owner`).
+pub fn resolve_default_decision_wait_target(
+    store: &Store,
+    node_id: &str,
+) -> Result<WaitTarget, String> {
+    if !is_multi_user_store(store) {
+        return WaitTarget::parse(DEFAULT_HUMAN_PRINCIPAL);
+    }
+    let Some(node) = store.node_get(node_id).ok().flatten().filter(|n| !n.deleted) else {
+        return WaitTarget::parse(MULTI_USER_FALLBACK_WAIT_TARGET);
+    };
+    let not_default = |t: &WaitTarget| t.as_target_string() != DEFAULT_HUMAN_PRINCIPAL;
+    if let Some(t) = extract_explicit_human_target_from_body(&node.body, true) {
+        return Ok(t);
+    }
+    for e in store.edge_list_kind(Some(&node.id), None, Some(EDGE_KIND_ASSIGNED_TO)).unwrap_or_default() {
+        if let Some(t) = parse_explicit_human_or_role_target(&e.dst).filter(not_default) {
+            return Ok(t);
+        }
+    }
+    let orig_human = |orig: &Node| {
+        parse_explicit_human_or_role_target(&orig.owner)
+            .filter(not_default)
+            .or_else(|| {
+                non_empty_str(&orig.body, "author")
+                    .and_then(parse_explicit_human_or_role_target)
+                    .filter(not_default)
+            })
+    };
+    for key in ["origin_message_id", "origin_thread_id", "thread_id"] {
+        if let Some(id) = non_empty_str(&node.body, key).and_then(strip_node_handle) {
+            if id != node.id {
+                if let Some(t) = store
+                    .node_get(&id)
+                    .ok()
+                    .flatten()
+                    .filter(|n| !n.deleted)
+                    .and_then(|n| orig_human(&n))
+                {
+                    return Ok(t);
+                }
+            }
+        }
+    }
+    for e in store.edge_list_kind(Some(&node.id), None, Some(EDGE_KIND_DERIVED_FROM)).unwrap_or_default() {
+        if let Some(id) = strip_node_handle(&e.dst) {
+            if let Some(t) = store
+                .node_get(&id)
+                .ok()
+                .flatten()
+                .filter(|n| !n.deleted)
+                .and_then(|n| orig_human(&n))
+            {
+                return Ok(t);
+            }
+        }
+    }
+    match parse_explicit_human_or_role_target(&node.owner).filter(not_default) {
+        Some(t) => Ok(t),
+        None => WaitTarget::parse(MULTI_USER_FALLBACK_WAIT_TARGET),
+    }
+}
+
+/// Derives canonical human/owner wait tags from event/inbox `handles` via [`WaitTarget`],
+/// falling back to `fallback_target` (when valid), or `waiting:role:owner` when `multi_user` is
+/// `true`, or [`DEFAULT_HUMAN_PRINCIPAL`] in `SingleUser` mode.
+pub fn waiting_human_tags_for_handles_with_fallback(
+    handles: &[String],
+    fallback_target: Option<&str>,
+    multi_user: bool,
+) -> BTreeSet<String> {
+    let mut tags: BTreeSet<String> = handles
+        .iter()
+        .filter_map(|h| parse_explicit_human_or_role_target(h).map(|t| t.to_tag()))
+        .collect();
     if tags.is_empty() {
-        if let Ok(default_target) = WaitTarget::parse(DEFAULT_HUMAN_PRINCIPAL) {
+        if let Some(target) = fallback_target
+            .and_then(parse_explicit_human_or_role_target)
+            .filter(|t| !multi_user || t.as_target_string() != DEFAULT_HUMAN_PRINCIPAL)
+        {
+            tags.insert(target.to_tag());
+        }
+    }
+    if tags.is_empty() {
+        let default_raw = if multi_user {
+            MULTI_USER_FALLBACK_WAIT_TARGET
+        } else {
+            DEFAULT_HUMAN_PRINCIPAL
+        };
+        if let Ok(default_target) = WaitTarget::parse(default_raw) {
             tags.insert(default_target.to_tag());
         }
     }
     tags
+}
+
+/// Derives canonical `waiting:human:<id>` tags from event/inbox `handles` via [`WaitTarget`],
+/// defaulting to [`DEFAULT_HUMAN_PRINCIPAL`] when no valid `human:<id>` handle is supplied.
+pub fn waiting_human_tags_for_handles(handles: &[String]) -> BTreeSet<String> {
+    waiting_human_tags_for_handles_with_fallback(handles, None, false)
 }
 
 /// Converts a canonical `waiting:<target>` tag to its `<target>` string.
@@ -2328,13 +2581,28 @@ async fn build_clear_waits_commit(
             .cloned()
             .collect(),
         WaitClearScope::DecisionBy(actor) => {
-            let trimmed = actor.trim();
-            let specific = is_human_principal(trimmed)
-                .then(|| format!("{WAITING_TAG_PREFIX}{trimmed}"))
+            let low = actor.trim().to_ascii_lowercase();
+            let specific = is_human_principal(&low)
+                .then(|| format!("{WAITING_TAG_PREFIX}{low}"))
                 .filter(|t| cur.contains(t));
             if let Some(actor_tag) = specific {
+                let drop_generic = !is_multi_user_state(sf).await;
                 cur.iter()
-                    .filter(|t| *t != &actor_tag && t.as_str() != "waiting:role:human")
+                    .filter(|t| {
+                        *t != &actor_tag && !(drop_generic && t.as_str() == "waiting:role:human")
+                    })
+                    .cloned()
+                    .collect()
+            } else if is_human_principal(&low) && is_multi_user_state(sf).await {
+                let actor_node = read_node(sf, &low).await.ok().flatten().filter(|n| !n.deleted);
+                let is_owner = actor_node.as_ref().is_some_and(|n| n.has_tag("role:owner"));
+                let is_admin = actor_node.as_ref().is_some_and(|n| n.has_tag("role:admin"));
+                cur.iter()
+                    .filter(|t| match t.as_str() {
+                        MULTI_USER_FALLBACK_WAIT_TAG => !is_owner,
+                        MULTI_USER_ADMIN_WAIT_TAG => !is_admin,
+                        _ => true,
+                    })
                     .cloned()
                     .collect()
             } else {
@@ -2415,6 +2683,75 @@ async fn build_clear_waits_commit(
     ))
 }
 
+async fn resolve_fallback_human_target_async(
+    sf: &StateFn,
+    node: &Node,
+    ev: &StoreEvent,
+    multi_user: bool,
+) -> Option<String> {
+    // Capability elevations and host-local tool-access requests must never fall back to their
+    // own requester/initiating principal when no explicit approver handle is provided; route
+    // them to Store `role:owner` (MultiUser) or `human:owner` (SingleUser) instead.
+    let inbox_kind = non_empty_str(&node.body, "inbox_kind")
+        .or_else(|| non_empty_str(&node.body, "kind"))
+        .unwrap_or("");
+    if ev.kind == "elevation.requested"
+        || inbox_kind.eq_ignore_ascii_case("elevation_request")
+        || ev.kind == EVENT_TOOL_ACCESS_REQUESTED
+        || is_tool_access_request_node(node)
+    {
+        return None;
+    }
+    let accept = |t: WaitTarget| -> Option<String> {
+        let s = t.as_target_string();
+        (!multi_user || s != DEFAULT_HUMAN_PRINCIPAL).then_some(s)
+    };
+    let parse_target = |raw: &str| parse_explicit_human_or_role_target(raw).and_then(accept);
+    for val in [&ev.payload, &node.body] {
+        if let Some(t) = extract_explicit_human_target_from_body(val, multi_user) {
+            return Some(t.as_target_string());
+        }
+    }
+    if let Ok(edges) = read_edges(sf, &format!("edges?src={}&kind={EDGE_KIND_ASSIGNED_TO}", node.id)).await {
+        for e in edges {
+            if let Some(t) = parse_target(&e.dst) {
+                return Some(t);
+            }
+        }
+    }
+    for key in ["origin_message_id", "origin_thread_id", "thread_id", "subject_id", "node_id"] {
+        if let Some(id) = non_empty_str(&node.body, key).and_then(strip_node_handle) {
+            if id != node.id {
+                if let Ok(Some(orig)) = read_node(sf, &id).await {
+                    if !orig.deleted {
+                        if let Some(t) = parse_target(&orig.owner)
+                            .or_else(|| non_empty_str(&orig.body, "author").and_then(parse_target))
+                        {
+                            return Some(t);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(edges) = read_edges(sf, &format!("edges?src={}&kind={EDGE_KIND_DERIVED_FROM}", node.id)).await {
+        for e in edges {
+            if let Some(id) = strip_node_handle(&e.dst) {
+                if let Ok(Some(orig)) = read_node(sf, &id).await {
+                    if !orig.deleted {
+                        if let Some(t) = parse_target(&orig.owner)
+                            .or_else(|| non_empty_str(&orig.body, "author").and_then(parse_target))
+                        {
+                            return Some(t);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    parse_target(&node.owner)
+}
+
 async fn build_open_human_waits_commit(
     node: Node,
     sf: &StateFn,
@@ -2422,7 +2759,16 @@ async fn build_open_human_waits_commit(
     handles: &[String],
     attn: AttentionReason,
 ) -> Result<Option<Event>, String> {
-    let human_tags = waiting_human_tags_for_handles(handles);
+    let has_explicit = handles.iter().any(|h| parse_explicit_human_or_role_target(h).is_some());
+    let (fallback, multi_user) = if has_explicit {
+        (None, false)
+    } else {
+        let mu = is_multi_user_state(sf).await;
+        let fb = resolve_fallback_human_target_async(sf, &node, ev, mu).await;
+        (fb, mu)
+    };
+    let human_tags =
+        waiting_human_tags_for_handles_with_fallback(handles, fallback.as_deref(), multi_user);
     let cur = collect_waiting_tags(&node.tags);
     let mut desired = cur.clone();
     desired.extend(human_tags);
@@ -3847,4 +4193,101 @@ pub fn list_active_waits(store: &Store) -> Result<ActiveWaitsSnapshot, String> {
         });
     }
     Ok(ActiveWaitsSnapshot { as_of_seq, items })
+}
+
+/// Reverse host-RPC method used by the L1 `agents` coordinator to delegate
+/// `waiting:*` planning and `set_waiting_on` mutations to `plugins/swarm`
+/// without taking an L1 -> L2 crate dependency.
+pub const METHOD_HOST_AGENT_WAITING: &str = "host/agent_waiting";
+
+/// Canonical `waiting:*` tags and paired [`CommitOp`]s (edges + `wait.opened`
+/// events) planned for atomic inclusion in a brand-new message node commit.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PlannedInitialWaits {
+    pub tags: Vec<String>,
+    pub ops: Vec<CommitOp>,
+}
+
+/// Validates `targets` and plans canonical `waiting:*` tags plus paired
+/// `wait.opened` / [`AwaitsEdge`] ops for a new node `node_id` authored by `actor`.
+pub fn plan_initial_waiting_ops(
+    node_id: &str,
+    actor: &str,
+    targets: &[String],
+) -> Result<PlannedInitialWaits, String> {
+    let node_id = validate_id("node_id", node_id)?;
+    let actor = impromptu_store::canonical_caller_principal(actor)?;
+    let desired = parse_waiting_tags(targets)?;
+    let delta = WaitTagDelta::from_sets(&BTreeSet::new(), &desired)?;
+    if delta.is_empty() {
+        return Ok(PlannedInitialWaits::default());
+    }
+    let ops = delta.event_ops(&WaitEventCtx {
+        node_id,
+        actor: &actor,
+        resolved_by: None,
+        open_reason: None,
+        resolve_reason: None,
+        tag_sources: None,
+        fallback_requester: Some(&actor),
+        wake_via_lifecycle: false,
+    });
+    Ok(PlannedInitialWaits { tags: delta.remaining, ops })
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+enum AgentWaitingRpcReq {
+    PlanInitial {
+        caller: String,
+        node_id: String,
+        targets: Vec<String>,
+    },
+    Set {
+        caller: String,
+        request: SetWaitingOnReq,
+    },
+}
+
+fn parse_delegated_agent_caller(raw: &str) -> Result<Caller, String> {
+    let bare = raw.strip_prefix("agent:").ok_or_else(|| {
+        format!("delegated waiting caller '{raw}' must be an agent:<id> principal")
+    })?;
+    if bare.is_empty() || bare == STORE_PRINCIPAL || bare == "agents" {
+        return Err(format!("delegated waiting caller '{raw}' is not permitted"));
+    }
+    let caller = Caller::agent(bare)?;
+    if caller.principal != raw
+        || is_human_principal(&caller.principal)
+        || is_store_principal(&caller.principal)
+    {
+        return Err(format!(
+            "delegated waiting caller '{raw}' must be a canonical agent:<id> principal"
+        ));
+    }
+    Ok(caller)
+}
+
+/// Handles a delegated [`METHOD_HOST_AGENT_WAITING`] RPC payload from the L1
+/// `agents` coordinator, strictly restricting `caller` to a canonical
+/// non-coordinator `agent:<id>` principal and rejecting `store` overrides.
+pub fn handle_agent_waiting_rpc(store: &Store, params: Value) -> Result<Value, String> {
+    let req: AgentWaitingRpcReq = serde_json::from_value(params)
+        .map_err(|e| format!("invalid {METHOD_HOST_AGENT_WAITING} params: {e}"))?;
+    match req {
+        AgentWaitingRpcReq::PlanInitial { caller, node_id, targets } => {
+            let caller = parse_delegated_agent_caller(&caller)?;
+            let planned = plan_initial_waiting_ops(&node_id, &caller.principal, &targets)?;
+            serde_json::to_value(planned).map_err(|e| e.to_string())
+        }
+        AgentWaitingRpcReq::Set { caller, request } => {
+            let caller = parse_delegated_agent_caller(&caller)?;
+            if request.store.is_some() {
+                return Err("store override is not allowed on delegated waiting mutation".into());
+            }
+            let res = set_waiting_on(store, &caller, request)?;
+            serde_json::to_value(res).map_err(|e| e.to_string())
+        }
+    }
 }

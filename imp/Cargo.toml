@@ -37,6 +37,10 @@ name = "cli_setup_test"
 path = "tests/cli_setup_test.rs"
 
 [[test]]
+name = "cli_pair_test"
+path = "tests/cli_pair_test.rs"
+
+[[test]]
 name = "headless_io_test"
 path = "tests/headless_test.rs"
 
@@ -82,6 +86,7 @@ path = "tests/settings_schema_parity_test.rs"
 
 [dependencies]
 async-trait.workspace = true
+chrono.workspace = true
 clap.workspace = true
 dirs.workspace = true
 flate2.workspace = true

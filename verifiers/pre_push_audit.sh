@@ -1084,8 +1084,9 @@ elif [[ "${MONOREPO_MODE}" == "1" && -n "${HOME:-}" && -x "${OSS_CHECK}" ]]; the
         OSS_CARGO_TARGET_DIR="${XDG_CACHE_HOME:-${HOME}/.cache}/impromptu_oss_cargo_target/ws-${WS_HASH}"
       fi
     fi
+    OSS_ENV=(env "CARGO_INCREMENTAL=${CARGO_INCREMENTAL:-0}")
     if [[ -n "${OSS_CARGO_TARGET_DIR}" ]]; then
-      OSS_ENV=(env "CARGO_TARGET_DIR=${OSS_CARGO_TARGET_DIR}")
+      OSS_ENV+=("CARGO_TARGET_DIR=${OSS_CARGO_TARGET_DIR}")
     fi
   fi
   if [[ ! -f "${ROOT}/${COPYBARA_CFG}" ]]; then

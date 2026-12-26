@@ -1,4 +1,4 @@
-// Unified 5-trigger command dispatcher, JsonSchema gate, UUIDv7 clientOpId & E_HUMAN_ACTIVE (ui/SPEC.md §3.5, §5.1).
+// Unified 5-trigger command dispatcher, JsonSchema gate, UUIDv7 clientOpId & E_HUMAN_ACTIVE (ui/SPEC.md).
 
 import {
   type Capability, type CapabilityManifest, type CommandSource, type ConfirmIntent, type ConfirmSeal,

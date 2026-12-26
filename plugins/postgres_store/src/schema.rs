@@ -58,7 +58,8 @@ pub fn validate_dynamic_table_name(raw: &str) -> Result<&str, String> {
 }
 
 pub fn is_core_table(name: &str) -> bool {
-    CORE_TABLES.iter().any(|t| t.eq_ignore_ascii_case(name))
+    impromptu_store::is_builtin_store_table(name)
+        || CORE_TABLES.iter().any(|t| t.eq_ignore_ascii_case(name))
 }
 
 /// Quotes a pre-validated SQL identifier (`[a-z_][a-z0-9_]*`) for PostgreSQL.

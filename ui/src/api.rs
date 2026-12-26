@@ -206,17 +206,8 @@ fn empty_table_read_result(req: &StoreRead) -> StoreReadResult {
 }
 
 fn open_existing_telemetry_sibling(store: &impromptu_store::Store) -> Option<impromptu_store::Store> {
-    let store_path = store.path()?;
-    if store_path.file_name().and_then(|n| n.to_str())
-        == Some(impromptu_telemetry::TELEMETRY_DB_FILENAME)
-    {
-        return None;
-    }
-    let tel_path = store_path.with_file_name(impromptu_telemetry::TELEMETRY_DB_FILENAME);
-    if !tel_path.is_file() {
-        return None;
-    }
-    impromptu_telemetry::telemetry_store(store).ok()
+    let tel_path = impromptu_telemetry::local_telemetry_sibling_path(store)?;
+    tel_path.is_file().then(|| impromptu_telemetry::telemetry_store(store).ok())?
 }
 
 fn is_empty_table_result(body: &StoreReadResult) -> bool {
@@ -489,6 +480,13 @@ pub(crate) fn routes(state: &AppState) -> Router<AppState> {
         .route("/api/plugins/{name}/setup/install", post(ps::handle_post_plugin_setup_install))
         .route("/api/plugins/{name}/setup/uninstall", post(ps::handle_post_plugin_setup_uninstall))
         .route("/api/plugins/{name}/setup/verify", post(ps::handle_post_plugin_setup_verify))
+        .route(
+            "/api/plugins/{name}/setup/auth",
+            get(ps::handle_get_plugin_setup_auth)
+                .post(ps::handle_post_plugin_setup_auth)
+                .delete(ps::handle_delete_plugin_setup_auth),
+        )
+        .route("/api/plugins/{name}/setup/auth/cancel", post(ps::handle_post_plugin_setup_auth_cancel))
         .route("/api/plugins/{name}/secrets", put(ps::handle_put_plugin_secret).delete(ps::handle_delete_plugin_secret))
         .route("/api/plugins/groups/{group}/toggle", post(handle_post_plugin_group_toggle))
         .route("/api/plugins/groups/{group}/config", axum::routing::patch(handle_patch_plugin_group_config))

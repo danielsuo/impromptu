@@ -1,7 +1,7 @@
 // workbench.omnibox_bar — Tiny (< 12 KiB) boot-time omnibox dock stub & lazy `./omnibox` loader.
 import { computed, effect, untrack } from '@imp/core/reactive';
 import { type ImpIcon, defineIcon, hasIcon } from '@imp/components/icon';
-import { type ImpOmnibox, type OmniboxProvider, type OmniboxTrigger, defineOmnibox } from '@imp/components/omnibox';
+import { type ImpOmnibox, type OmniboxProvider, type OmniboxTrigger, bindOmniboxHost, defineOmnibox } from '@imp/components/omnibox';
 import { snapPageKey } from './offline_cache';
 import type {
   MountedWorkbenchOmnibox,
@@ -206,7 +206,11 @@ export function mountLazyWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOm
   hostEl.replaceChildren(wrap);
 
   const stubAc = new AbortController(), sig = stubAc.signal;
-  opts.signal.addEventListener('abort', () => stubAc.abort(), { once: true, signal: sig });
+  if (opts.signal.aborted) stubAc.abort();
+  else {
+    opts.signal.addEventListener('abort', () => stubAc.abort(), { once: true, signal: sig });
+    bindOmniboxHost({ dispatcher: opts.dispatcher, keyEngine: opts.keyEngine, state: opts.state, signal: sig });
+  }
   let real: MountedWorkbenchOmnibox | null = null;
   let upgrading: Promise<MountedWorkbenchOmnibox | null> | null = null;
   let wantPrefetch = false, wantAttachClick = false;

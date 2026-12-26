@@ -22,15 +22,24 @@
 //!   (direct `StatePatch::replace_messages` in-process, or `state = "meta"` ->
 //!   `compact: true` -> `context/compact` over OOP `core::rpc`).
 
-use crate::backend::TargetSensitivity;
-use crate::config::{ComputerPolicyConfig, GROUP_COMPUTER_POLICY};
+use crate::backend::{BackendKind, KeyModifier, MouseButton, TargetSensitivity};
+use crate::browser::keys::parse_key_chord;
+use crate::config::{ComputerHostConfig, ComputerPolicyConfig, GROUP_COMPUTER_POLICY};
 use crate::contract::{
-    ActKind, CompactParams, CompactResult, NavigateAction, SessionAction, SessionMode,
-    EVENT_STEP_START, EVENT_TOOL_CALL, EVENT_TOOL_DONE, NETWORK_BLOCKED_PREFIX,
-    POLICY_BLOCKED_PREFIX, TOOL_COMPUTER_ACT, TOOL_COMPUTER_NAVIGATE, TOOL_COMPUTER_SCREENSHOT,
+    ActKind, CompactParams, CompactResult, DesktopDriver, HostOpenArgs, NavigateAction,
+    SessionAction, SessionMode, ERR_APPROVAL_REQUIRED, ERR_BACKEND_UNAVAILABLE,
+    ERR_POLICY_DISABLED, ERR_SUBAGENT_FORBIDDEN, EVENT_STEP_START, EVENT_TOOL_CALL,
+    EVENT_TOOL_DONE, NETWORK_BLOCKED_PREFIX, POLICY_BLOCKED_PREFIX, TOOL_COMPUTER_ACT,
+    TOOL_COMPUTER_HOST_OPEN, TOOL_COMPUTER_NAVIGATE, TOOL_COMPUTER_SCREENSHOT,
     TOOL_COMPUTER_SESSION, TOOL_COMPUTER_SNAPSHOT, TOOL_COMPUTER_ZOOM,
 };
+use crate::desktop::container::{
+    parse_container_endpoint, validate_attach_xauthority, validate_confined_attach_path,
+    AmbientHostDisplay, CheckedDesktopEndpoint, ContainerEndpoint,
+};
 use crate::framing::scrub_url_for_display;
+use crate::host::approval::HostApprovalVerifier;
+use crate::host::scope::{HostScopePolicy, HostScopeSpec};
 use crate::net_grants::{NetGrantResolver, NetGrantVerdict};
 use crate::pruning::{
     count_inline_parts_in_tool_done, is_computer_screenshot_tool, prune_computer_screenshots,
@@ -38,6 +47,7 @@ use crate::pruning::{
 use async_trait::async_trait;
 use impromptu_core::config::is_loopback_host;
 use impromptu_core::contracts::{ContextContractExt, PluginGroupKind};
+use impromptu_core::plugin::is_shell_wrapper_cmd;
 use impromptu_core::{
     annotate_contract, lock_or_recover, Context, EntityScope, Func, Output, Plugin,
     PluginContractMeta,
@@ -49,7 +59,8 @@ use impromptu_turn::{
 use reqwest::Url;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -108,6 +119,10 @@ pub struct PolicyHandle {
 struct PolicyInner {
     enabled: AtomicBool,
     config: RwLock<ComputerPolicyConfig>,
+    host_enabled: AtomicBool,
+    host_config: RwLock<ComputerHostConfig>,
+    host_is_subagent: AtomicBool,
+    host_approvals: HostApprovalVerifier,
     grants: RwLock<NetGrantResolver>,
     dns: RwLock<Arc<dyn DnsResolver>>,
     /// Monotonic count of inline `computer_*` screenshot parts emitted since
@@ -151,6 +166,10 @@ impl PolicyHandle {
             inner: Arc::new(PolicyInner {
                 enabled: AtomicBool::new(true),
                 config: RwLock::new(config),
+                host_enabled: AtomicBool::new(false),
+                host_config: RwLock::new(ComputerHostConfig::default()),
+                host_is_subagent: AtomicBool::new(false),
+                host_approvals: HostApprovalVerifier::default(),
                 grants: RwLock::new(NetGrantResolver::default()),
                 dns: RwLock::new(Arc::new(SystemDnsResolver)),
                 inline_frames_estimate: AtomicUsize::new(0),
@@ -185,6 +204,9 @@ impl PolicyHandle {
     pub fn update(&self, enabled: bool, config: ComputerPolicyConfig) {
         *self.inner.config.write().unwrap_or_else(|e| e.into_inner()) = config;
         self.inner.enabled.store(enabled, Ordering::Release);
+        if !enabled {
+            self.inner.host_approvals.clear_pending();
+        }
     }
 
     pub fn is_enabled(&self) -> bool {
@@ -197,6 +219,144 @@ impl PolicyHandle {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    /// Updates `computer_host` enablement and config, clearing pending approval
+    /// challenges whenever `computer_host` is disabled.
+    pub fn update_host(&self, enabled: bool, config: ComputerHostConfig) {
+        *self
+            .inner
+            .host_config
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = config;
+        self.inner.host_enabled.store(enabled, Ordering::Release);
+        if !enabled {
+            self.inner.host_approvals.clear_pending();
+        }
+    }
+
+    pub fn is_host_enabled(&self) -> bool {
+        self.inner.host_enabled.load(Ordering::Acquire)
+    }
+
+    pub fn host_config(&self) -> ComputerHostConfig {
+        self.inner
+            .host_config
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Records `proc://` subagent provenance from `HelloParams.host`
+    /// (`is_subagent || spawn_depth > 0`).
+    pub fn set_host_subagent(&self, is_subagent: bool) {
+        self.inner
+            .host_is_subagent
+            .store(is_subagent, Ordering::Release);
+    }
+
+    pub fn is_host_subagent(&self) -> bool {
+        self.inner.host_is_subagent.load(Ordering::Acquire)
+    }
+
+    pub fn set_approval_state_dir(&self, state_dir: Option<PathBuf>) {
+        self.inner.host_approvals.set_state_dir(state_dir);
+    }
+
+    pub fn host_approvals(&self) -> &HostApprovalVerifier {
+        &self.inner.host_approvals
+    }
+
+    /// Rejects `proc://` and `inproc://` subagents from any `computer_host`
+    /// operation, even if an operator sets `allow_in_subagent = true`.
+    pub fn check_host_not_subagent(&self, call_is_subagent: bool, op: &str) -> Result<(), String> {
+        if self.is_host_subagent() || call_is_subagent {
+            return Err(format!(
+                "{POLICY_BLOCKED_PREFIX} {ERR_SUBAGENT_FORBIDDEN}: '{op}' is forbidden in \
+                 subagents (computer_host is restricted to top-level sessions)"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Verifies that the caller is not a subagent, `computer_host` is
+    /// explicitly enabled, and `computer_policy` is enabled (never bypassed by
+    /// `allow_without_policy`).
+    pub fn check_host_caller(&self, call_is_subagent: bool, op: &str) -> Result<(), String> {
+        self.check_host_not_subagent(call_is_subagent, op)?;
+        if !self.is_host_enabled() {
+            return Err(format!(
+                "{POLICY_BLOCKED_PREFIX} {ERR_BACKEND_UNAVAILABLE}: '{op}' refused because the \
+                 default-off computer_host plugin group is disabled \
+                 (set plugins.computer_host.enabled = true)"
+            ));
+        }
+        if !self.is_enabled() {
+            return Err(format!(
+                "{POLICY_BLOCKED_PREFIX} {ERR_POLICY_DISABLED}: '{op}' refused because \
+                 computer_host requires plugins.computer_policy.enabled = true \
+                 (allow_without_policy does not apply to host sessions)"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Always rejects opening `backend="host"` through the `two_way`
+    /// `computer_session` tool, directing enabled callers to the `one_way`
+    /// `computer_host_open` tool.
+    pub fn reject_host_via_session(&self, call_is_subagent: bool) -> String {
+        if let Err(err) = self.check_host_caller(call_is_subagent, "computer_session(backend=host)")
+        {
+            return format!(
+                "{err}; open host sessions only via the one_way {TOOL_COMPUTER_HOST_OPEN} tool"
+            );
+        }
+        format!(
+            "{POLICY_BLOCKED_PREFIX} {ERR_APPROVAL_REQUIRED}: backend=\"host\" cannot be opened \
+             through two_way {TOOL_COMPUTER_SESSION}; call the one_way {TOOL_COMPUTER_HOST_OPEN} \
+             tool with explicit human approval"
+        )
+    }
+
+    /// Validates `computer_host_open` enablement, subagent isolation, app/window
+    /// scope against `plugins.computer_host`, and single-use human approval.
+    pub async fn check_host_open(
+        &self,
+        args: &HostOpenArgs,
+        principal: Option<&str>,
+        call_is_subagent: bool,
+        consume_approval: bool,
+    ) -> Result<HostScopePolicy, String> {
+        self.check_host_caller(call_is_subagent, TOOL_COMPUTER_HOST_OPEN)?;
+        let hcfg = self.host_config();
+        let scope = args.scope.unwrap_or(hcfg.default_scope);
+        let scope_policy = HostScopePolicy::from_spec(HostScopeSpec {
+            scope,
+            config_allow_apps: hcfg.allow_apps,
+            config_deny_apps: hcfg.deny_apps,
+            config_allow_window_titles: hcfg.allow_window_titles,
+            config_deny_window_titles: hcfg.deny_window_titles,
+            requested_allowed_apps: args.allowed_apps.clone(),
+            pinned_window_id: args.window_id.clone(),
+            pinned_display_id: args.display_id.clone(),
+        })?;
+        let mut effective_args = args.clone();
+        effective_args.scope = Some(scope);
+        effective_args.driver = args.driver.or(hcfg.driver);
+        let grants = self.grants();
+        let caller = impromptu_core::config::opt_trimmed(principal)
+            .or_else(|| grants.host_principal().map(str::to_string));
+        self.inner
+            .host_approvals
+            .require_host_open_approval(
+                &effective_args,
+                scope_policy.allowed_apps(),
+                caller.as_deref(),
+                &grants,
+                consume_approval,
+            )
+            .await?;
+        Ok(scope_policy)
     }
 
     /// Records that a `computer_*` tool emitted `count` inline screenshot frames.
@@ -264,42 +424,265 @@ impl PolicyHandle {
             .ok_or_else(|| format!("{POLICY_BLOCKED_PREFIX} CDP endpoint is missing a host"))?;
         let host = normalize_host(raw_host);
         let port = parsed.port_or_known_default().unwrap_or(80);
+        let _ = self
+            .check_attach_host_port(&cfg, &host, port, "CDP attach")
+            .await?;
+        Ok(parsed)
+    }
 
-        if cfg.deny_metadata && is_metadata_host(&host) {
+    async fn check_attach_host_port(
+        &self,
+        cfg: &ComputerPolicyConfig,
+        host: &str,
+        port: u16,
+        label: &str,
+    ) -> Result<Vec<SocketAddr>, String> {
+        if cfg.deny_metadata && is_metadata_host(host) {
             return Err(format!(
-                "{POLICY_BLOCKED_PREFIX} CDP attach blocked for cloud metadata host '{host}'"
+                "{POLICY_BLOCKED_PREFIX} {label} blocked for cloud metadata host '{host}'"
             ));
         }
-        if let Some(pat) = find_matching_pattern(&cfg.deny_hosts, &host, port) {
+        if let Some(pat) = find_matching_pattern(&cfg.deny_hosts, host, port) {
             return Err(format!(
-                "{POLICY_BLOCKED_PREFIX} CDP attach blocked for '{host}' (matched deny_hosts '{pat}')"
+                "{POLICY_BLOCKED_PREFIX} {label} blocked for '{host}' (matched deny_hosts '{pat}')"
             ));
         }
-        if find_matching_pattern(&cfg.allow_attach_hosts, &host, port).is_none() {
+        if find_matching_pattern(&cfg.allow_attach_hosts, host, port).is_none() {
             return Err(format!(
-                "{POLICY_BLOCKED_PREFIX} CDP attach host '{host}:{port}' is not in \
+                "{POLICY_BLOCKED_PREFIX} {label} host '{host}:{port}' is not in \
                  plugins.computer_policy.allow_attach_hosts"
             ));
         }
+        if let Some(ip) = canonical_ip(host) {
+            if cfg.deny_metadata && is_metadata_ip(ip) {
+                return Err(format!(
+                    "{POLICY_BLOCKED_PREFIX} {label} blocked for cloud metadata IP '{ip}'"
+                ));
+            }
+            return Ok(vec![SocketAddr::new(ip, port)]);
+        }
         // Phase-2 DNS check for non-IP attach hosts so `allow_attach_hosts`
-        // cannot be spoofed to a metadata IP.
-        if canonical_ip(&host).is_none() {
-            let ips = self.resolve_dns(&host, port, cfg.dns_timeout_ms).await?;
-            for ip in ips {
-                let canon = canonical_ip_addr(ip);
-                if cfg.deny_metadata && is_metadata_ip(canon) {
-                    return Err(format!(
-                        "{POLICY_BLOCKED_PREFIX} CDP attach host '{host}' resolved to metadata IP '{canon}'"
-                    ));
+        // cannot be spoofed to a metadata, denied, or non-loopback IP.
+        let ips = self.resolve_dns(host, port, cfg.dns_timeout_ms).await?;
+        if ips.is_empty() {
+            return Err(format!(
+                "{POLICY_BLOCKED_PREFIX} {label} host '{host}' resolved to zero addresses"
+            ));
+        }
+        let mut addrs = Vec::with_capacity(ips.len());
+        for ip in ips {
+            let canon = canonical_ip_addr(ip);
+            let canon_str = canon.to_string();
+            if cfg.deny_metadata && is_metadata_ip(canon) {
+                return Err(format!(
+                    "{POLICY_BLOCKED_PREFIX} {label} host '{host}' resolved to metadata IP '{canon}'"
+                ));
+            }
+            if let Some(pat) = find_matching_pattern(&cfg.deny_hosts, &canon_str, port) {
+                return Err(format!(
+                    "{POLICY_BLOCKED_PREFIX} {label} host '{host}' resolved to denied IP '{canon}' (matched '{pat}')"
+                ));
+            }
+            if is_loopback_host(host) && !canon.is_loopback() {
+                return Err(format!(
+                    "{POLICY_BLOCKED_PREFIX} {label} loopback host '{host}' resolved to non-loopback IP '{canon}'"
+                ));
+            }
+            addrs.push(SocketAddr::new(canon, port));
+        }
+        Ok(addrs)
+    }
+
+    /// Checks whether attaching `backend = "desktop"` to a pre-isolated
+    /// container/VM display endpoint (and optional explicit `Xauthority` file)
+    /// is permitted. Always rejects the operator's ambient host display and
+    /// `~/.Xauthority` / `XAUTHORITY`, even when `computer_policy` is disabled.
+    pub async fn check_desktop_attach_endpoint(
+        &self,
+        endpoint: &str,
+        xauthority_path: Option<&str>,
+    ) -> Result<CheckedDesktopEndpoint, String> {
+        let ambient = AmbientHostDisplay::from_env();
+        self.check_desktop_attach_endpoint_with_ambient(endpoint, xauthority_path, &ambient)
+            .await
+    }
+
+    /// Deterministic counterpart to [`Self::check_desktop_attach_endpoint`]
+    /// accepting an explicit [`AmbientHostDisplay`] denylist snapshot.
+    pub async fn check_desktop_attach_endpoint_with_ambient(
+        &self,
+        endpoint: &str,
+        xauthority_path: Option<&str>,
+        ambient: &AmbientHostDisplay,
+    ) -> Result<CheckedDesktopEndpoint, String> {
+        let parsed = parse_container_endpoint(endpoint)?;
+        ambient.reject_if_host_endpoint(&parsed)?;
+        if parsed.is_wayland() && xauthority_path.is_some() {
+            return Err(format!(
+                "{POLICY_BLOCKED_PREFIX} xauthority_path is only valid for X11 desktop endpoints"
+            ));
+        }
+        let enabled = self.is_enabled();
+        let cfg = self.config();
+        if enabled && !cfg.allow_attach {
+            return Err(format!(
+                "{POLICY_BLOCKED_PREFIX} attaching to an external desktop display is disabled by default \
+                 (requires explicit operator approval: set plugins.computer_policy.allow_attach = true)"
+            ));
+        }
+        let allowed_dirs = enabled.then_some(cfg.allow_attach_socket_dirs.as_slice());
+
+        let (checked_ep, pinned_addrs) = match parsed {
+            ContainerEndpoint::X11Unix { socket_path } => {
+                let canon =
+                    validate_confined_attach_path(&socket_path, allowed_dirs, "container_endpoint")?;
+                let ep = ContainerEndpoint::X11Unix { socket_path: canon };
+                ambient.reject_if_host_endpoint(&ep)?;
+                (ep, Vec::new())
+            }
+            ContainerEndpoint::WaylandUnix { socket_path } => {
+                let canon =
+                    validate_confined_attach_path(&socket_path, allowed_dirs, "container_endpoint")?;
+                let ep = ContainerEndpoint::WaylandUnix { socket_path: canon };
+                ambient.reject_if_host_endpoint(&ep)?;
+                (ep, Vec::new())
+            }
+            ContainerEndpoint::X11Tcp { host, port } => {
+                let norm = normalize_host(&host);
+                let addrs = if enabled {
+                    self.check_attach_host_port(&cfg, &norm, port, "desktop attach")
+                        .await?
+                } else if let Some(ip) = canonical_ip(&norm) {
+                    vec![SocketAddr::new(ip, port)]
+                } else {
+                    let ips = self.resolve_dns(&norm, port, cfg.dns_timeout_ms).await?;
+                    if ips.is_empty() {
+                        return Err(format!(
+                            "{POLICY_BLOCKED_PREFIX} desktop attach host '{norm}' resolved to zero addresses"
+                        ));
+                    }
+                    ips.into_iter()
+                        .map(|ip| SocketAddr::new(canonical_ip_addr(ip), port))
+                        .collect()
+                };
+                for addr in &addrs {
+                    ambient.reject_if_host_endpoint(&ContainerEndpoint::X11Tcp {
+                        host: addr.ip().to_string(),
+                        port,
+                    })?;
                 }
-                if is_loopback_host(&host) && !canon.is_loopback() {
-                    return Err(format!(
-                        "{POLICY_BLOCKED_PREFIX} CDP attach loopback host '{host}' resolved to non-loopback IP '{canon}'"
-                    ));
-                }
+                (ContainerEndpoint::X11Tcp { host: norm, port }, addrs)
+            }
+        };
+
+        let checked_xauth = match xauthority_path {
+            Some(raw) => Some(validate_attach_xauthority(raw, allowed_dirs, ambient)?),
+            None => None,
+        };
+
+        Ok(CheckedDesktopEndpoint {
+            endpoint: checked_ep,
+            pinned_addrs,
+            xauthority_path: checked_xauth,
+        })
+    }
+
+    /// Checks whether a keyboard chord accesses the clipboard (denied by
+    /// default unless `plugins.computer_policy.allow_clipboard = true`).
+    pub fn check_clipboard_chord(
+        &self,
+        modifiers: &[KeyModifier],
+        key: &str,
+    ) -> Result<(), String> {
+        if self.is_enabled() && !self.config().allow_clipboard && is_clipboard_chord(modifiers, key)
+        {
+            return Err(format!(
+                "{POLICY_BLOCKED_PREFIX} E_APPROVAL_REQUIRED: clipboard copy/cut/paste shortcut \
+                 is disabled by default; ask for human approval or set \
+                 plugins.computer_policy.allow_clipboard = true"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Checks whether a pointer click triggers X11/desktop middle-click
+    /// primary-selection paste (denied by default unless `allow_clipboard`).
+    pub fn check_clipboard_button(
+        &self,
+        backend: BackendKind,
+        action: ActKind,
+        button: MouseButton,
+    ) -> Result<(), String> {
+        if self.is_enabled()
+            && !self.config().allow_clipboard
+            && matches!(backend, BackendKind::Desktop | BackendKind::Host)
+            && button == MouseButton::Middle
+            && matches!(
+                action,
+                ActKind::Click | ActKind::DoubleClick | ActKind::TripleClick | ActKind::Drag
+            )
+        {
+            return Err(format!(
+                "{POLICY_BLOCKED_PREFIX} E_APPROVAL_REQUIRED: middle-click primary-selection \
+                 paste is disabled by default on '{}' sessions; ask for human approval or set \
+                 plugins.computer_policy.allow_clipboard = true",
+                backend.as_str()
+            ));
+        }
+        Ok(())
+    }
+
+    /// Validates an application argv launched inside a managed isolated
+    /// `desktop` session (rejects shell wrappers and requires an exact match in
+    /// `plugins.computer_policy.allow_desktop_apps` when policy is enabled).
+    pub fn check_desktop_app(&self, argv: &[String]) -> Result<(), String> {
+        const MAX_APP_ARGS: usize = 64;
+        const MAX_APP_ARG_BYTES: usize = 4096;
+        let Some(prog) = argv.first() else {
+            return Err(format!("{POLICY_BLOCKED_PREFIX} app_cmd must not be empty"));
+        };
+        if argv.len() > MAX_APP_ARGS {
+            return Err(format!(
+                "{POLICY_BLOCKED_PREFIX} app_cmd exceeds max {MAX_APP_ARGS} arguments"
+            ));
+        }
+        if prog.is_empty()
+            || prog.trim() != prog
+            || prog.starts_with('-')
+            || prog.chars().any(char::is_control)
+        {
+            return Err(format!(
+                "{POLICY_BLOCKED_PREFIX} invalid app_cmd executable name"
+            ));
+        }
+        let path = Path::new(prog);
+        if crate::config::has_dot_segment(prog)
+            || ((path.components().count() > 1 || prog.contains(['/', '\\']))
+                && !path.is_absolute())
+        {
+            return Err(format!(
+                "{POLICY_BLOCKED_PREFIX} app_cmd executable must be a bare name or clean absolute path"
+            ));
+        }
+        for arg in argv {
+            if arg.len() > MAX_APP_ARG_BYTES || arg.contains('\0') {
+                return Err(format!(
+                    "{POLICY_BLOCKED_PREFIX} app_cmd argument contains NUL or exceeds {MAX_APP_ARG_BYTES} bytes"
+                ));
             }
         }
-        Ok(parsed)
+        if is_shell_wrapper_cmd(argv) {
+            return Err(format!(
+                "{POLICY_BLOCKED_PREFIX} app_cmd may not invoke a shell wrapper; pass a direct GUI executable"
+            ));
+        }
+        if self.is_enabled() && !self.config().allow_desktop_apps.iter().any(|a| a == prog) {
+            return Err(format!(
+                "{POLICY_BLOCKED_PREFIX} desktop app '{prog}' is not in \
+                 plugins.computer_policy.allow_desktop_apps"
+            ));
+        }
+        Ok(())
     }
 
     /// Checks whether named persistent browser profiles are permitted.
@@ -558,9 +941,11 @@ impl PolicyHandle {
             return Ok(EventHandleResult::default());
         }
         let principal = trusted.get("principal").and_then(Value::as_str);
+        let call_is_subagent = trusted.contains_key("spawn_id");
         match ev.kind.as_str() {
             EVENT_TOOL_CALL => {
-                self.check_tool_call_payload(&ev.payload, principal).await?;
+                self.check_tool_call_payload_with_subagent(&ev.payload, principal, call_is_subagent)
+                    .await?;
                 Ok(EventHandleResult::default())
             }
             EVENT_TOOL_DONE => Ok(self.handle_tool_done(ev.turn, &ev.payload)),
@@ -667,10 +1052,31 @@ impl PolicyHandle {
         payload: &Value,
         principal: Option<&str>,
     ) -> Result<(), String> {
+        self.check_tool_call_payload_with_subagent(payload, principal, false)
+            .await
+    }
+
+    /// Validates an inbound `tool.call` payload with explicit `inproc://`
+    /// subagent provenance (`trusted.contains_key("spawn_id")`).
+    pub async fn check_tool_call_payload_with_subagent(
+        &self,
+        payload: &Value,
+        principal: Option<&str>,
+        call_is_subagent: bool,
+    ) -> Result<(), String> {
         let Ok(tc) = serde_json::from_value::<ToolCall>(payload.clone()) else {
             return Ok(());
         };
         match tc.name.as_str() {
+            TOOL_COMPUTER_HOST_OPEN => {
+                let args: HostOpenArgs = serde_json::from_value(tc.args).map_err(|e| {
+                    format!("{POLICY_BLOCKED_PREFIX} invalid {TOOL_COMPUTER_HOST_OPEN} args: {e}")
+                })?;
+                let _ = self
+                    .check_host_open(&args, principal, call_is_subagent, false)
+                    .await?;
+                Ok(())
+            }
             TOOL_COMPUTER_SESSION => {
                 let action = tc
                     .args
@@ -679,20 +1085,84 @@ impl PolicyHandle {
                 if action != Some(SessionAction::Open) {
                     return Ok(());
                 }
+                let backend = match tc.args.get("backend").filter(|v| !v.is_null()) {
+                    Some(v) => serde_json::from_value::<BackendKind>(v.clone()).map_err(|e| {
+                        format!("{POLICY_BLOCKED_PREFIX} invalid computer_session backend: {e}")
+                    })?,
+                    None => BackendKind::Browser,
+                };
+                if backend == BackendKind::Host {
+                    return Err(self.reject_host_via_session(call_is_subagent));
+                }
                 let mode = match tc.args.get("mode").filter(|v| !v.is_null()) {
                     Some(v) => serde_json::from_value::<SessionMode>(v.clone()).map_err(|e| {
                         format!("{POLICY_BLOCKED_PREFIX} invalid computer_session mode: {e}")
                     })?,
                     None => SessionMode::Isolated,
                 };
-                let cdp_url = tc.args.get("cdp_url").and_then(Value::as_str);
-                if mode == SessionMode::Attach || cdp_url.is_some() {
-                    let ep = cdp_url.ok_or_else(|| {
-                        format!(
-                            "{POLICY_BLOCKED_PREFIX} mode=\"attach\" requires a cdp_url endpoint"
-                        )
-                    })?;
-                    self.check_attach_endpoint(ep).await?;
+                let driver = match tc.args.get("driver").filter(|v| !v.is_null()) {
+                    Some(v) => Some(serde_json::from_value::<DesktopDriver>(v.clone()).map_err(
+                        |e| format!("{POLICY_BLOCKED_PREFIX} invalid computer_session driver: {e}"),
+                    )?),
+                    None => None,
+                };
+                let cdp_url = opt_strict_str(&tc.args, "cdp_url")?;
+                let container_ep = opt_strict_str(&tc.args, "container_endpoint")?;
+                let xauth_path = opt_strict_str(&tc.args, "xauthority_path")?;
+                let app_cmd: Vec<String> = match tc.args.get("app_cmd").filter(|v| !v.is_null()) {
+                    Some(v) => serde_json::from_value(v.clone()).map_err(|e| {
+                        format!("{POLICY_BLOCKED_PREFIX} invalid computer_session app_cmd: {e}")
+                    })?,
+                    None => Vec::new(),
+                };
+                if backend == BackendKind::Desktop {
+                    if cdp_url.is_some() {
+                        return Err(format!(
+                            "{POLICY_BLOCKED_PREFIX} cdp_url is only valid for backend=\"browser\""
+                        ));
+                    }
+                    if mode == SessionMode::Persistent
+                        || tc.args.get("profile").and_then(Value::as_str).is_some()
+                    {
+                        return Err(format!(
+                            "{POLICY_BLOCKED_PREFIX} backend=\"desktop\" does not support persistent profiles"
+                        ));
+                    }
+                    if tc.args.get("url").and_then(Value::as_str).is_some() {
+                        return Err(format!(
+                            "{POLICY_BLOCKED_PREFIX} url is only valid for backend=\"browser\""
+                        ));
+                    }
+                    if mode == SessionMode::Attach
+                        || driver == Some(DesktopDriver::Container)
+                        || container_ep.is_some()
+                        || xauth_path.is_some()
+                    {
+                        let ep = container_ep.ok_or_else(|| {
+                            format!(
+                                "{POLICY_BLOCKED_PREFIX} desktop mode=\"attach\" requires a container_endpoint"
+                            )
+                        })?;
+                        self.check_desktop_attach_endpoint(ep, xauth_path).await?;
+                    }
+                    if !app_cmd.is_empty() {
+                        self.check_desktop_app(&app_cmd)?;
+                    }
+                } else {
+                    if container_ep.is_some() || xauth_path.is_some() || !app_cmd.is_empty() {
+                        return Err(format!(
+                            "{POLICY_BLOCKED_PREFIX} container_endpoint, xauthority_path, and app_cmd \
+                             are only valid for backend=\"desktop\""
+                        ));
+                    }
+                    if mode == SessionMode::Attach || cdp_url.is_some() {
+                        let ep = cdp_url.ok_or_else(|| {
+                            format!(
+                                "{POLICY_BLOCKED_PREFIX} mode=\"attach\" requires a cdp_url endpoint"
+                            )
+                        })?;
+                        self.check_attach_endpoint(ep).await?;
+                    }
                 }
                 if mode == SessionMode::Persistent
                     || tc.args.get("profile").and_then(Value::as_str).is_some()
@@ -711,6 +1181,29 @@ impl PolicyHandle {
                         },
                     )
                     .await?;
+                }
+                Ok(())
+            }
+            TOOL_COMPUTER_ACT => {
+                let action = tc
+                    .args
+                    .get("action")
+                    .and_then(|v| serde_json::from_value::<ActKind>(v.clone()).ok());
+                if action == Some(ActKind::Key) {
+                    if let Some(raw_key) = opt_strict_str(&tc.args, "key")? {
+                        let mods: Vec<KeyModifier> =
+                            match tc.args.get("modifiers").filter(|v| !v.is_null()) {
+                                Some(v) => serde_json::from_value(v.clone()).map_err(|e| {
+                                    format!(
+                                        "{POLICY_BLOCKED_PREFIX} invalid computer_act modifiers: {e}"
+                                    )
+                                })?,
+                                None => Vec::new(),
+                            };
+                        if let Ok(chord) = parse_key_chord(raw_key, &mods) {
+                            self.check_clipboard_chord(&chord.modifiers, &chord.key)?;
+                        }
+                    }
                 }
                 Ok(())
             }
@@ -833,12 +1326,16 @@ impl Plugin for ComputerPolicy {
                                 .and_then(Value::as_str)
                                 .map(str::to_string)
                         });
+                        let call_is_subagent = inp
+                            .ctx()
+                            .is_some_and(|c| c.trusted().contains_key("spawn_id"));
                         match inp.event.kind.as_str() {
                             EVENT_TOOL_CALL => {
                                 handle
-                                    .check_tool_call_payload(
+                                    .check_tool_call_payload_with_subagent(
                                         &inp.event.payload,
                                         principal.as_deref(),
+                                        call_is_subagent,
                                     )
                                     .await?;
                                 Ok(Output::default())
@@ -886,6 +1383,28 @@ impl Plugin for ComputerPolicy {
     }
 }
 
+/// Returns `true` when `(modifiers, key)` is a standard clipboard copy, cut,
+/// or paste shortcut (`Ctrl/Meta+{C,X,V}` with or without `Shift`/`Alt`,
+/// `Ctrl+Insert`, or `Shift+Insert`).
+pub fn is_clipboard_chord(modifiers: &[KeyModifier], key: &str) -> bool {
+    let has_ctrl = modifiers.contains(&KeyModifier::Control);
+    let has_meta = modifiers.contains(&KeyModifier::Meta);
+    let has_shift = modifiers.contains(&KeyModifier::Shift);
+    let lower = key.trim().to_ascii_lowercase();
+    ((has_ctrl || has_meta) && matches!(lower.as_str(), "c" | "x" | "v"))
+        || ((has_ctrl || has_shift) && lower == "insert")
+}
+
+fn opt_strict_str<'a>(args: &'a Value, field: &str) -> Result<Option<&'a str>, String> {
+    match args.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.as_str())),
+        Some(_) => Err(format!(
+            "{POLICY_BLOCKED_PREFIX} argument '{field}' must be a string"
+        )),
+    }
+}
+
 fn state_has_taint_pending(state: Option<&Value>) -> bool {
     state
         .and_then(|s| s.get("plugin_state"))
@@ -912,6 +1431,9 @@ pub fn tool_done_observed_untrusted(tool_name: &str, payload: &Value) -> bool {
     if !ok {
         return false;
     }
+    if tool_name == TOOL_COMPUTER_HOST_OPEN {
+        return true;
+    }
     let output_text = payload
         .get("result")
         .and_then(|r| r.get("output"))
@@ -933,6 +1455,7 @@ pub fn tool_done_observed_untrusted(tool_name: &str, payload: &Value) -> bool {
             | TOOL_COMPUTER_ZOOM
             | TOOL_COMPUTER_ACT
             | TOOL_COMPUTER_NAVIGATE
+            | TOOL_COMPUTER_HOST_OPEN
     )
 }
 

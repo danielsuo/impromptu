@@ -1,4 +1,4 @@
-// <imp-callout> — Quiet tinted notice banner with matching <imp-icon>, status/alert ARIA & actions slot (ui/SPEC.md §7.3 #37).
+// <imp-callout> — Quiet tinted notice banner with matching <imp-icon>, status/alert ARIA & actions slot (ui/SPEC.md).
 import { type DrivableHandle, attachDrivable } from '../core/drivable';
 import { presence } from '../core/motion';
 import { attachPress } from '../core/press';

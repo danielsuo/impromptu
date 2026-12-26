@@ -1389,7 +1389,7 @@ impl Model for PromoteTrainModel {
 
     fn init_states(&self) -> Vec<Self::State> {
         // Explore representative 4-rev worlds covering all-green, monotonic failure,
-        // red-then-forward-fix, and mixed docs/binary interleavings.
+        // red-then-forward-fix, and mixed docs and binary interleavings.
         let mut out = Vec::new();
         for &binary_mask in &[0b0000u8, 0b0001, 0b0011, 0b0101, 0b1010, 0b1111] {
             for &green_mask in &[0b1111u8, 0b0011, 0b0001, 0b1001, 0b1011, 0b0101] {

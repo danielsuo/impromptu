@@ -1,4 +1,4 @@
-// <imp-avatar> — Lazy/async image with deterministic OKLCH initials fallback & shaped presence dot (ui/SPEC.md §7.3 #30).
+// <imp-avatar> — Lazy/async image with deterministic OKLCH initials fallback & shaped presence dot (ui/SPEC.md).
 import { isSafeUrl } from '../core/format';
 
 export type AvatarSize = 'sm' | 'md' | 'lg';

@@ -779,7 +779,7 @@ fn reanchor_slice(
             };
         }
 
-        // Fall back to `>= 50%` overlap of `member_hunk_ids` (`specs/diff-mode.md` §7.2 #5).
+        // Fall back to `>= 50%` overlap of `member_hunk_ids` (`specs/diff-mode.md`).
         if !member_hunk_ids.is_empty() {
             let mut best: Option<(&str, usize)> = None;
             for s in &tour.slices {

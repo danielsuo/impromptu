@@ -1,4 +1,4 @@
-// Featherweight Light-DOM custom element base, reactive prop<->attr sync, 0-reparent slots & drivable hook (ui/SPEC.md §§1.2, 7.1).
+// Featherweight Light-DOM custom element base, reactive prop<->attr sync, 0-reparent slots & drivable hook (ui/SPEC.md).
 
 import { type DrivableHandle, type DrivableSpec, type JsonObject, attachDrivable } from '../core/drivable';
 import { type EffectScope, type Signal, createScope, effect as coreEffect, signal } from '../core/reactive';

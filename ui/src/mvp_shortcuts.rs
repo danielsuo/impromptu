@@ -526,9 +526,77 @@ fn plugin_shortcut_segments(path: &str) -> Option<Vec<String>> {
         .then_some(segs)
 }
 
+fn wholesale_slot_prefix(cmd: &str) -> Option<&str> {
+    let (prefix, slot) = cmd.rsplit_once('_')?;
+    let valid_slot = matches!(
+        slot,
+        "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "10"
+    );
+    (valid_slot && prefix.ends_with(".switch_slot")).then_some(prefix)
+}
+
+fn is_wholesale_unbind(ov: &ShortcutOverride) -> bool {
+    let is_unscoped_empty = |e: &impromptu_services::shortcuts::StructuredShortcutOverride| {
+        e.chord.is_empty() && e.when.as_deref().is_none_or(str::is_empty) && e.args.is_none()
+    };
+    match ov {
+        ShortcutOverride::Single(s) => s.is_empty(),
+        ShortcutOverride::Chords(cs) => cs.is_empty(),
+        ShortcutOverride::Structured(e) => is_unscoped_empty(e),
+        ShortcutOverride::StructuredList(es) => es.is_empty() || es.iter().any(is_unscoped_empty),
+    }
+}
+
+fn apply_shortcut_op_preview(root: &mut Value, op: &SettingsPatchOp) {
+    let Ok(segs) = split_setting_path(op.path()) else {
+        return;
+    };
+    if segs.len() < 2 || segs[0] != "ui" || segs[1] != "shortcuts" {
+        return;
+    }
+    let Some((last, parents)) = segs.split_last() else {
+        return;
+    };
+    match op {
+        SettingsPatchOp::Set { value, .. } => {
+            let mut cur = root;
+            for seg in parents {
+                if !cur.is_object() {
+                    *cur = Value::Object(Map::new());
+                }
+                let Some(map) = cur.as_object_mut() else {
+                    return;
+                };
+                cur = map
+                    .entry(seg.clone())
+                    .or_insert_with(|| Value::Object(Map::new()));
+            }
+            if !cur.is_object() {
+                *cur = Value::Object(Map::new());
+            }
+            if let Some(map) = cur.as_object_mut() {
+                map.insert(last.clone(), value.clone());
+            }
+        }
+        SettingsPatchOp::Unset { .. } => {
+            let mut cur = root;
+            for seg in parents {
+                let Some(next) = cur.as_object_mut().and_then(|m| m.get_mut(seg)) else {
+                    return;
+                };
+                cur = next;
+            }
+            if let Some(map) = cur.as_object_mut() {
+                map.remove(last);
+            }
+        }
+    }
+}
+
 /// Returns the set of plugin names whose `[ui.shortcuts.plugins.<p>]` table is written (`op: set`)
 /// by `ops`, and canonicalizes valid overrides (pruning overrides that equal an enabled plugin's
-/// effective lower-layer default when unlocked, un-bundled, and not shadowing a legacy entry).
+/// effective lower-layer default when unlocked, un-bundled, and not shadowing a legacy entry or an
+/// active wholesale `<plugin>.switch_slot` unbind).
 pub(crate) fn prepare_shortcut_patch_ops(
     ops: &mut [SettingsPatchOp],
     sc_ctx: &ShortcutSettingsContext,
@@ -541,30 +609,57 @@ pub(crate) fn prepare_shortcut_patch_ops(
     let preset = target_preset_for_ops(provenance, &raw_cfg, ops);
     let disabled = sc_ctx.disabled_plugins(&raw_cfg);
     let defaults = sc_ctx.active_defaults(&disabled);
-    let mut legacy_cmds: BTreeSet<(String, String)> = BTreeSet::new();
-    if let Some(sc_map) = shortcuts_map(&raw_cfg) {
-        let mig = migrate_legacy_shortcuts(sc_map, &sc_ctx.installed);
-        for (p, cmds) in mig.plugins {
-            for cmd in cmds.into_keys() {
-                legacy_cmds.insert((p.clone(), cmd));
-            }
-        }
-    }
+    let mut preview_user = user_config.clone();
     for op in ops.iter() {
-        if let SettingsPatchOp::Set { path, .. } = op {
-            if let Ok(segs) = split_setting_path(path) {
-                if segs.len() == 4
-                    && segs[0] == "ui"
-                    && segs[1] == "shortcuts"
-                    && matches!(segs[2].as_str(), "bindings" | "custom")
-                {
-                    if let Some(mapped) = map_legacy_command(&segs[3], &sc_ctx.installed) {
-                        legacy_cmds.insert(mapped);
+        apply_shortcut_op_preview(&mut preview_user, op);
+    }
+    let preview_cfg = effective_raw_config(provenance, &preview_user);
+    let mut legacy_cmds: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut wholesale_unbinds: BTreeSet<(String, String)> = BTreeSet::new();
+    if let Some(sc_map) = shortcuts_map(&preview_cfg) {
+        let mut explicit_wholesale: BTreeSet<(String, String)> = BTreeSet::new();
+        if let Some(plugin_tables) = sc_map.get("plugins").and_then(Value::as_object) {
+            for (p, raw_tbl) in plugin_tables {
+                let Some(tbl) = raw_tbl.as_object() else {
+                    continue;
+                };
+                for (cmd, val) in tbl {
+                    if !cmd.ends_with(".switch_slot") {
+                        continue;
+                    }
+                    if let Ok(ov) = parse_shortcut_override(p, val) {
+                        let key = (p.clone(), cmd.clone());
+                        explicit_wholesale.insert(key.clone());
+                        if is_wholesale_unbind(&ov) {
+                            wholesale_unbinds.insert(key);
+                        }
                     }
                 }
             }
         }
+        let mig = migrate_legacy_shortcuts(sc_map, &sc_ctx.installed);
+        for (p, cmds) in mig.plugins {
+            for (cmd, (chord, _)) in cmds {
+                let key = (p.clone(), cmd);
+                if key.1.ends_with(".switch_slot")
+                    && chord.is_empty()
+                    && !explicit_wholesale.contains(&key)
+                {
+                    wholesale_unbinds.insert(key.clone());
+                }
+                legacy_cmds.insert(key);
+            }
+        }
     }
+    let is_shadowed = |plugin: &str, cmd: &str, ov: &ShortcutOverride| {
+        if legacy_cmds.contains(&(plugin.to_string(), cmd.to_string())) {
+            return true;
+        }
+        let is_empty = matches!(ov, ShortcutOverride::Single(s) if s.is_empty());
+        !is_empty
+            && wholesale_slot_prefix(cmd)
+                .is_some_and(|pfx| wholesale_unbinds.contains(&(plugin.to_string(), pfx.to_string())))
+    };
 
     for op in ops.iter_mut() {
         let SettingsPatchOp::Set { path, value } = op else {
@@ -595,7 +690,7 @@ pub(crate) fn prepare_shortcut_patch_ops(
             };
             let can_prune = !disabled.contains(&plugin)
                 && provenance.bundle_default_for_segments(&segs).is_none()
-                && !legacy_cmds.contains(&(plugin.clone(), cmd.clone()))
+                && !is_shadowed(&plugin, cmd, &ov)
                 && override_matches_default(&ov, cmd, preset, plugin_defaults);
             if can_prune {
                 *op = SettingsPatchOp::Unset { path: path.clone() };
@@ -615,7 +710,7 @@ pub(crate) fn prepare_shortcut_patch_ops(
                 entry_segs.push(cmd.clone());
                 let can_prune = !disabled.contains(&plugin)
                     && provenance.bundle_default_for_segments(&entry_segs).is_none()
-                    && !legacy_cmds.contains(&(plugin.clone(), cmd.clone()))
+                    && !is_shadowed(&plugin, cmd, &ov)
                     && override_matches_default(&ov, cmd, preset, plugin_defaults);
                 if can_prune {
                     to_remove.push(cmd.clone());

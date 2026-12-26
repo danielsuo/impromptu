@@ -1,4 +1,4 @@
-// <imp-menu> — Top-Layer dropdown & context menu w/ roving focus, typeahead, check/radio, submenus & chords (ui/SPEC.md §7.3 #95).
+// <imp-menu> — Top-Layer dropdown & context menu w/ roving focus, typeahead, check/radio, submenus & chords (ui/SPEC.md).
 import { type DrivableHandle, attachDrivable } from '../core/drivable';
 import { type Placement, attachFloating, computeFloatingPosition, resolveSafeWorkRect } from '../core/floating';
 import { attachRovingFocus, getResponderChain, isEditableElement, isElementInert, isElementVisible, pushFocusScope, setAnchorOwner } from '../core/focus';

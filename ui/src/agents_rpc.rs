@@ -29,7 +29,8 @@ use impromptu_services::plugin_setup::{
 use impromptu_services::settings::{
     CONTRACT_AGENT_RUNTIME, SETTINGS_GROUP_AGENT_RUNTIMES, SETTINGS_GROUP_AGENT_RUNTIMES_TITLE,
 };
-use impromptu_store::epoch_now_ms;
+use impromptu_store::{epoch_now_ms, Store};
+use impromptu_swarm::waiting::{handle_agent_waiting_rpc, METHOD_HOST_AGENT_WAITING};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::{json, Map, Value};
@@ -76,19 +77,24 @@ struct AgentsSyncKey {
     started_at_ms: Option<i64>,
     spec_hash: u64,
     plugin_ids: Vec<String>,
+    runtime_generations: BTreeMap<String, String>,
+    runtime_spec_hashes: BTreeMap<String, u64>,
+    config_hash: u64,
 }
 
 pub(crate) struct AgentsHostState {
     events: broadcast::Sender<Value>,
     last_synced: Mutex<Option<AgentsSyncKey>>,
+    sync_lock: tokio::sync::Mutex<()>,
 }
 
 impl AgentsHostState {
-    pub(crate) fn attach(host: &Arc<PluginHost>) -> Arc<Self> {
+    pub(crate) fn attach(host: &Arc<PluginHost>, store: Arc<Store>) -> Arc<Self> {
         let (events, _) = broadcast::channel(512);
         let state = Arc::new(Self {
             events,
             last_synced: Mutex::new(None),
+            sync_lock: tokio::sync::Mutex::new(()),
         });
         // Capability-attenuated plugin-to-host RPC relay: strictly `agents` -> enabled
         // `[contracts] agent_runtime = 1` plugins and `agent_runtime/*` methods only.
@@ -131,6 +137,25 @@ impl AgentsHostState {
                     let inner = params.get("params").cloned().unwrap_or_else(|| json!({}));
                     h.call_rpc(plugin_id, method, inner, Some(AGENTS_RPC_TIMEOUT))
                         .await
+                })
+            }),
+        );
+        // Capability-attenuated relay: strictly `agents` -> `plugins/swarm` waiting
+        // owner (works identically for in-process and OOP `impromptu-agents`).
+        let wait_store = store;
+        host.register_host_rpc_handler(
+            METHOD_HOST_AGENT_WAITING,
+            Arc::new(move |caller_plugin, params| {
+                let st = Arc::clone(&wait_store);
+                Box::pin(async move {
+                    if caller_plugin != AGENTS_PLUGIN {
+                        return Err(format!(
+                            "plugin '{caller_plugin}' is not authorized to invoke {METHOD_HOST_AGENT_WAITING}"
+                        ));
+                    }
+                    tokio::task::spawn_blocking(move || handle_agent_waiting_rpc(&st, params))
+                        .await
+                        .map_err(|e| format!("{METHOD_HOST_AGENT_WAITING} task failed: {e}"))?
                 })
             }),
         );
@@ -363,7 +388,29 @@ fn enabled_runtime_plugin_ids(state: &AppState) -> Vec<String> {
         .collect()
 }
 
+fn hash_config_root(root: Option<&Value>) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    if let Some(obj) = root.and_then(Value::as_object) {
+        for key in ["plugins", "agents", "deploy"] {
+            key.hash(&mut h);
+            if let Some(v) = obj.get(key) {
+                if let Ok(s) = serde_json::to_string(v) {
+                    s.hash(&mut h);
+                }
+            }
+        }
+    }
+    h.finish()
+}
+
+fn file_stamp(path: Option<&std::path::Path>) -> Option<(u64, Option<std::time::SystemTime>)> {
+    let meta = std::fs::metadata(path?).ok()?;
+    Some((meta.len(), meta.modified().ok()))
+}
+
 async fn sync_runtimes(state: &AppState, force: bool) -> Option<Value> {
+    let _guard = state.agents.sync_lock.lock().await;
     let Some(agents_status) = state
         .plugin_host
         .status(AGENTS_PLUGIN)
@@ -372,15 +419,22 @@ async fn sync_runtimes(state: &AppState, force: bool) -> Option<Value> {
         *lock_or_recover(&state.agents.last_synced) = None;
         return None;
     };
-    let ids = enabled_runtime_plugin_ids(state);
-    let sync_key = AgentsSyncKey {
-        restarts: agents_status.restarts,
-        started_at_ms: agents_status.started_at_ms,
-        spec_hash: agents_status.spec_hash,
-        plugin_ids: ids.clone(),
-    };
-    if !force && lock_or_recover(&state.agents.last_synced).as_ref() == Some(&sync_key) {
-        return None;
+    let mut ids = enabled_runtime_plugin_ids(state);
+    ids.sort();
+    let mut runtime_generations = BTreeMap::new();
+    let mut runtime_spec_hashes = BTreeMap::new();
+    for id in &ids {
+        if let Some(st) = state
+            .plugin_host
+            .status(id)
+            .filter(|st| st.state == PluginRunState::Running)
+        {
+            runtime_generations.insert(
+                id.clone(),
+                format!("{}:{}", st.restarts, st.started_at_ms.unwrap_or(0)),
+            );
+            runtime_spec_hashes.insert(id.clone(), st.spec_hash);
+        }
     }
     let cfg_path = state.cfg.config_path.as_deref().filter(|p| p.is_file());
     let user_overlay = crate::plugins::bundle_default_user_overlay(cfg_path);
@@ -388,10 +442,26 @@ async fn sync_runtimes(state: &AppState, force: bool) -> Option<Value> {
         .ok()
         .flatten()
         .map(Value::Object);
+    let sync_key = AgentsSyncKey {
+        restarts: agents_status.restarts,
+        started_at_ms: agents_status.started_at_ms,
+        spec_hash: agents_status.spec_hash,
+        plugin_ids: ids.clone(),
+        runtime_generations: runtime_generations.clone(),
+        runtime_spec_hashes,
+        config_hash: hash_config_root(config_root.as_ref()),
+    };
+    if !force && lock_or_recover(&state.agents.last_synced).as_ref() == Some(&sync_key) {
+        return None;
+    }
     let res = call_agents(
         state,
         METHOD_SYNC_RUNTIMES,
-        json!({ "plugin_ids": ids, "config_root": config_root }),
+        json!({
+            "plugin_ids": ids,
+            "config_root": config_root,
+            "runtime_generations": runtime_generations,
+        }),
     )
     .await
     .ok()?;
@@ -401,8 +471,70 @@ async fn sync_runtimes(state: &AppState, force: bool) -> Option<Value> {
         .is_none_or(Vec::is_empty);
     if clean {
         *lock_or_recover(&state.agents.last_synced) = Some(sync_key);
+    } else {
+        *lock_or_recover(&state.agents.last_synced) = None;
     }
     Some(res)
+}
+
+/// Automatically runs `agents/sync_runtimes` on `PluginHost` startup, reconcile, runtime
+/// restart, active-store switch, and config reload so standing deployments boot without
+/// waiting for a `/?view=runtimes` HTTP request.
+pub(crate) fn spawn_auto_sync(
+    state: AppState,
+    stop: tokio_util::sync::CancellationToken,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut status_rx = state.plugin_host.subscribe_status();
+        let mut active_rx = state.active.subscribe();
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        tick.tick().await;
+        let read_stamps = |s: &AppState| {
+            let cp = s.cfg.config_path.as_deref();
+            let uo = crate::plugins::bundle_default_user_overlay(cp.filter(|p| p.is_file()));
+            (file_stamp(cp), file_stamp(uo.as_deref()))
+        };
+        let mut last_stamps = read_stamps(&state);
+        let mut pending = true;
+        loop {
+            if pending {
+                pending = false;
+                tokio::select! {
+                    biased;
+                    _ = stop.cancelled() => break,
+                    _ = sync_runtimes(&state, false) => {}
+                }
+            }
+            tokio::select! {
+                biased;
+                _ = stop.cancelled() => break,
+                res = status_rx.changed() => {
+                    if res.is_err() {
+                        break;
+                    }
+                    last_stamps = read_stamps(&state);
+                    pending = true;
+                }
+                res = active_rx.changed() => {
+                    if res.is_err() {
+                        break;
+                    }
+                    *lock_or_recover(&state.agents.last_synced) = None;
+                    pending = true;
+                }
+                _ = tick.tick() => {
+                    let stamps = read_stamps(&state);
+                    let unsynced = is_agents_running(&state)
+                        && lock_or_recover(&state.agents.last_synced).is_none();
+                    if stamps != last_stamps || unsynced {
+                        last_stamps = stamps;
+                        pending = true;
+                    }
+                }
+            }
+        }
+    })
 }
 
 fn schema_enum_strings(schema: Option<&Value>, keys: &[&str]) -> Vec<String> {

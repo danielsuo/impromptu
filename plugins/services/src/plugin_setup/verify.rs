@@ -14,9 +14,9 @@
 
 use super::onboarding::{validate_setup_onboarding, MAX_PROBE_EXTRA_HEADERS};
 use super::{
-    evaluate_plugin_setup, find_plugin_entry, json_path_is_truthy, require_trusted_http,
-    sync_plugin_setup_inbox, AuthProbeOutcome, BinaryProbeOutcome, PluginSetupReport, SetupApiEnv,
-    SetupApiError, SetupProbe,
+    evaluate_plugin_setup, evaluate_rpc_probe_value, find_plugin_entry, require_trusted_http,
+    resolve_auth_decl, sync_plugin_setup_inbox, AuthProbeOutcome, BinaryProbeOutcome,
+    PluginSetupReport, SetupApiEnv, SetupApiError, SetupProbe,
 };
 use crate::secrets::{validate_secret_key, SecretBackend, SecretStore};
 use impromptu_core::config::{is_loopback_host, load_config_json};
@@ -97,6 +97,42 @@ impl SetupVerifyStatus {
     }
 }
 
+/// Target track selector for `POST /api/plugins/{name}/setup/verify`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SetupVerifyTarget {
+    Auth,
+    Secret,
+    Both,
+}
+
+impl SetupVerifyTarget {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auth => "auth",
+            Self::Secret => "secret",
+            Self::Both => "both",
+        }
+    }
+}
+
+/// Access track label attached to each individual [`SetupVerifyCheck`] receipt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SetupVerifyTrack {
+    Cli,
+    Api,
+}
+
+impl SetupVerifyTrack {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Cli => "cli",
+            Self::Api => "api",
+        }
+    }
+}
+
 /// Optional JSON body for `POST /api/plugins/{name}/setup/verify`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -105,6 +141,10 @@ pub struct HttpSetupVerifyBody {
     /// secrets carrying a `validate` spec, or falls back to `[setup.auth]`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secret_key: Option<String>,
+    /// Optional track selector (`"auth" | "secret" | "both"`). When omitted, preserves legacy
+    /// single-call behavior (configured secrets with `validate`, else `[setup.auth]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<SetupVerifyTarget>,
 }
 
 /// Inputs for [`execute_setup_verify`].
@@ -121,6 +161,8 @@ pub struct SetupVerifyRequest<'a> {
 pub struct SetupVerifyCheck {
     pub ok: bool,
     pub status: SetupVerifyStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub track: Option<SetupVerifyTrack>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<SetupValidateKind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -143,6 +185,8 @@ pub struct SetupVerifyResponse {
     pub ok: bool,
     pub plugin: String,
     pub status: SetupVerifyStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<SetupVerifyTarget>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<SetupValidateKind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -293,12 +337,13 @@ impl DnsResolve for PinnedOnlyResolver {
 pub type VerifyRpcFn =
     Arc<dyn Fn(String, String, Duration) -> BoxFut<Result<Value, String>> + Send + Sync>;
 
-/// Transport and timeout configuration for [`execute_setup_verify`].
+/// Transport, track-target, and timeout configuration for [`execute_setup_verify`].
 #[derive(Clone)]
 pub struct SetupVerifyOptions {
     pub dns: Arc<dyn VerifyDnsResolver>,
     pub http: Arc<dyn VerifyHttpTransport>,
     pub rpc: Option<VerifyRpcFn>,
+    pub target: Option<SetupVerifyTarget>,
     timeout: Duration,
 }
 
@@ -308,6 +353,7 @@ impl Default for SetupVerifyOptions {
             dns: Arc::new(SystemDnsResolver),
             http: Arc::new(ReqwestVerifyTransport),
             rpc: None,
+            target: None,
             timeout: DEFAULT_VERIFY_TIMEOUT,
         }
     }
@@ -332,6 +378,11 @@ impl SetupVerifyOptions {
 
     pub fn with_http(mut self, http: Arc<dyn VerifyHttpTransport>) -> Self {
         self.http = http;
+        self
+    }
+
+    pub fn with_target(mut self, target: SetupVerifyTarget) -> Self {
+        self.target = Some(target);
         self
     }
 
@@ -498,6 +549,7 @@ fn format_timeout_label(timeout: Duration) -> String {
 }
 
 struct CheckMeta {
+    track: Option<SetupVerifyTrack>,
     kind: Option<SetupValidateKind>,
     secret_key: Option<String>,
     backend: Option<SecretBackend>,
@@ -517,6 +569,7 @@ impl CheckMeta {
         SetupVerifyCheck {
             ok: status == SetupVerifyStatus::Verified,
             status,
+            track: self.track,
             kind: self.kind,
             secret_key: self.secret_key,
             backend: self.backend,
@@ -603,6 +656,7 @@ fn map_http_status(code: u16, key: &str) -> (SetupVerifyStatus, String, Option<&
 
 struct VerifyCtx<'a> {
     plugin: &'a str,
+    spec: &'a PluginSpec,
     setup: &'a ManifestSetup,
     secret_store: &'a SecretStore,
     probe: Arc<dyn SetupProbe>,
@@ -629,6 +683,9 @@ impl SetupProbe for CachedAuthProbe {
     }
     fn probe_auth(&self, _plugin: &str, _decl: &SetupAuthDecl) -> AuthProbeOutcome {
         self.auth.clone()
+    }
+    fn has_rpc_auth_probe(&self) -> bool {
+        self.inner.has_rpc_auth_probe()
     }
 }
 
@@ -701,6 +758,7 @@ async fn run_http_get_probe(
 ) -> SetupVerifyCheck {
     let help_url = decl.help_url.clone().or_else(|| ctx.setup.docs_url.clone());
     let mut meta = CheckMeta {
+        track: Some(SetupVerifyTrack::Api),
         kind: Some(SetupValidateKind::HttpGet),
         secret_key: Some(decl.key.clone()),
         backend: None,
@@ -858,56 +916,42 @@ async fn run_rpc_probe(
         );
     };
     let call = rpc_fn(ctx.plugin.to_string(), method.to_string(), rem);
+    let cli_track = meta.track == Some(SetupVerifyTrack::Cli);
     match tokio::time::timeout(rem, call).await {
-        Ok(Ok(val)) => {
-            if let Some(path) = ok_json_path.map(str::trim).filter(|s| !s.is_empty()) {
-                return if json_path_is_truthy(&val, path) {
-                    meta.finish(
-                        SetupVerifyStatus::Verified,
-                        None,
-                        format!("Connection verified via '{method}'."),
-                        None,
-                        secrets,
-                    )
-                } else {
-                    meta.finish(
-                        SetupVerifyStatus::Unauthenticated,
-                        None,
-                        format!("Provider is not authenticated (checked via '{method}')."),
-                        Some("Sign in with the provider CLI or save a valid API key, then retry."),
-                        secrets,
-                    )
+        Ok(Ok(val)) => match evaluate_rpc_probe_value(&val, ok_json_path, cli_track) {
+            AuthProbeOutcome::Authenticated { .. } => meta.finish(
+                SetupVerifyStatus::Verified,
+                None,
+                format!("Connection verified via '{method}'."),
+                None,
+                secrets,
+            ),
+            AuthProbeOutcome::Unauthenticated { detail } => {
+                let msg = match detail.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(d) => format!("Provider is not authenticated via '{method}' ({d})."),
+                    None => format!("Provider is not authenticated (checked via '{method}')."),
                 };
+                let rec = if cli_track {
+                    "Sign in with the provider CLI, then retry."
+                } else {
+                    "Sign in with the provider CLI or save a valid API key, then retry."
+                };
+                meta.finish(
+                    SetupVerifyStatus::Unauthenticated,
+                    None,
+                    msg,
+                    Some(rec),
+                    secrets,
+                )
             }
-            for field in ["authenticated", "ok", "valid", "loggedIn"] {
-                if let Some(flag) = val.get(field).and_then(Value::as_bool) {
-                    return if flag {
-                        meta.finish(
-                            SetupVerifyStatus::Verified,
-                            None,
-                            format!("Connection verified via '{method}'."),
-                            None,
-                            secrets,
-                        )
-                    } else {
-                        meta.finish(
-                            SetupVerifyStatus::Unauthenticated,
-                            None,
-                            format!("Provider reported unauthenticated via '{method}'."),
-                            Some("Sign in with the provider CLI or update your API key, then retry."),
-                            secrets,
-                        )
-                    };
-                }
-            }
-            meta.finish(
+            AuthProbeOutcome::Error(_) => meta.finish(
                 SetupVerifyStatus::UpstreamError,
                 None,
                 format!("RPC probe '{method}' returned an unexpected response shape."),
                 Some("Check the plugin logs or documentation and retry."),
                 secrets,
-            )
-        }
+            ),
+        },
         Ok(Err(err)) => {
             let status = if err.contains("not running") {
                 SetupVerifyStatus::Unavailable
@@ -943,23 +987,44 @@ async fn run_rpc_probe(
 async fn run_auth_probe(
     ctx: &VerifyCtx<'_>,
     auth: &SetupAuthDecl,
+    track: SetupVerifyTrack,
     secret_key: Option<String>,
     backend: Option<SecretBackend>,
     help_url: Option<String>,
     secrets: &[&str],
 ) -> SetupVerifyCheck {
+    let resolved_auth = resolve_auth_decl(auth, ctx.spec, &ctx.setup.requires_binaries);
     let meta = CheckMeta {
+        track: Some(track),
         kind: Some(SetupValidateKind::AuthProbe),
         secret_key,
         backend,
         help_url: help_url
-            .or_else(|| auth.docs_url.clone())
+            .or_else(|| resolved_auth.docs_url.clone())
             .or_else(|| ctx.setup.docs_url.clone()),
         started: Instant::now(),
     };
-    if let Some(ref method) = auth.probe_rpc {
+    if let Some(ref method) = resolved_auth.probe_rpc {
         if ctx.opts.rpc.is_some() {
-            return run_rpc_probe(ctx, method, auth.ok_json_path.as_deref(), meta, secrets).await;
+            let check = run_rpc_probe(
+                ctx,
+                method,
+                resolved_auth.ok_json_path.as_deref(),
+                meta,
+                secrets,
+            )
+            .await;
+            if check.secret_key.is_none() {
+                let cached = match check.status {
+                    SetupVerifyStatus::Verified => AuthProbeOutcome::Authenticated { detail: None },
+                    SetupVerifyStatus::Unauthenticated | SetupVerifyStatus::Unavailable => {
+                        AuthProbeOutcome::Unauthenticated { detail: Some(check.message.clone()) }
+                    }
+                    _ => AuthProbeOutcome::Error(check.message.clone()),
+                };
+                *ctx.cached_auth.lock().unwrap_or_else(|e| e.into_inner()) = Some(cached);
+            }
+            return check;
         }
     }
     let Some(rem) = remaining_budget(ctx.deadline) else {
@@ -976,17 +1041,20 @@ async fn run_auth_probe(
     };
     let probe = Arc::clone(&ctx.probe);
     let plugin = ctx.plugin.to_string();
-    let auth_clone = auth.clone();
+    let auth_clone = resolved_auth.into_owned();
+    let login_hint = if !auth_clone.login_cmd.is_empty() {
+        Some(format!(
+            "Run `{}` or save a valid API key, then retry.",
+            auth_clone.login_cmd.join(" ")
+        ))
+    } else {
+        auth_clone.help.clone()
+    };
     let joined = tokio::time::timeout(
         rem,
         tokio::task::spawn_blocking(move || probe.probe_auth(&plugin, &auth_clone)),
     )
     .await;
-    let login_hint = if !auth.login_cmd.is_empty() {
-        Some(format!("Run `{}` or save a valid API key, then retry.", auth.login_cmd.join(" ")))
-    } else {
-        auth.help.clone()
-    };
     if let Ok(Ok(ref outcome)) = joined {
         *ctx.cached_auth.lock().unwrap_or_else(|e| e.into_inner()) = Some(outcome.clone());
     }
@@ -1042,6 +1110,7 @@ async fn run_secret_probe(ctx: &VerifyCtx<'_>, decl: &SetupSecretDecl) -> SetupV
     let help_url = decl.help_url.clone().or_else(|| ctx.setup.docs_url.clone());
     let Some(ref vspec) = decl.validate else {
         return CheckMeta {
+            track: Some(SetupVerifyTrack::Api),
             kind: None,
             secret_key: Some(decl.key.clone()),
             backend: None,
@@ -1060,10 +1129,33 @@ async fn run_secret_probe(ctx: &VerifyCtx<'_>, decl: &SetupSecretDecl) -> SetupV
         SetupValidateKind::HttpGet => run_http_get_probe(ctx, decl, vspec).await,
         SetupValidateKind::AuthProbe => {
             let resolved = resolve_secret_blocking(ctx, decl).await.ok().flatten();
+            if resolved.is_none()
+                && matches!(
+                    ctx.opts.target,
+                    Some(SetupVerifyTarget::Secret | SetupVerifyTarget::Both)
+                )
+            {
+                return CheckMeta {
+                    track: Some(SetupVerifyTrack::Api),
+                    kind: Some(SetupValidateKind::AuthProbe),
+                    secret_key: Some(decl.key.clone()),
+                    backend: None,
+                    help_url,
+                    started: Instant::now(),
+                }
+                .finish(
+                    SetupVerifyStatus::MissingSecret,
+                    None,
+                    format!("No {} is saved yet.", decl.key),
+                    Some("Save an API key above (or grant an existing shared key), then verify again."),
+                    &[],
+                );
+            }
             let backend = resolved.as_ref().map(|(_, b)| *b);
             let lits: Vec<&str> = resolved.iter().map(|(v, _)| v.as_str()).collect();
             let Some(ref auth) = ctx.setup.auth else {
                 return CheckMeta {
+                    track: Some(SetupVerifyTrack::Api),
                     kind: Some(SetupValidateKind::AuthProbe),
                     secret_key: Some(decl.key.clone()),
                     backend,
@@ -1078,7 +1170,16 @@ async fn run_secret_probe(ctx: &VerifyCtx<'_>, decl: &SetupSecretDecl) -> SetupV
                     &lits,
                 );
             };
-            run_auth_probe(ctx, auth, Some(decl.key.clone()), backend, help_url, &lits).await
+            run_auth_probe(
+                ctx,
+                auth,
+                SetupVerifyTrack::Api,
+                Some(decl.key.clone()),
+                backend,
+                help_url,
+                &lits,
+            )
+            .await
         }
         SetupValidateKind::Rpc => {
             let resolved = resolve_secret_blocking(ctx, decl).await.ok().flatten();
@@ -1092,6 +1193,7 @@ async fn run_secret_probe(ctx: &VerifyCtx<'_>, decl: &SetupSecretDecl) -> SetupV
                 .filter(|a| a.probe_rpc.as_deref() == Some(method))
                 .and_then(|a| a.ok_json_path.as_deref());
             let meta = CheckMeta {
+                track: Some(SetupVerifyTrack::Api),
                 kind: Some(SetupValidateKind::Rpc),
                 secret_key: Some(decl.key.clone()),
                 backend,
@@ -1101,6 +1203,52 @@ async fn run_secret_probe(ctx: &VerifyCtx<'_>, decl: &SetupSecretDecl) -> SetupV
             run_rpc_probe(ctx, method, ok_path, meta, &lits).await
         }
     }
+}
+
+async fn inspect_present_secret_decls<'a>(
+    ctx: &VerifyCtx<'a>,
+) -> Result<Vec<&'a SetupSecretDecl>, SetupApiError> {
+    let inspect_store = ctx.secret_store.clone();
+    let inspect_plugin = ctx.plugin.to_string();
+    let inspect_setup = ctx.setup.clone();
+    let statuses = tokio::task::spawn_blocking(move || {
+        inspect_store.inspect_plugin_secrets(&inspect_plugin, &inspect_setup)
+    })
+    .await
+    .map_err(|_| SetupApiError::Internal("secret inspection worker terminated".into()))?
+    .map_err(SetupApiError::classify)?;
+    let present_keys: BTreeSet<&str> = statuses
+        .iter()
+        .filter(|s| s.present)
+        .map(|s| s.key.as_str())
+        .collect();
+    Ok(ctx
+        .setup
+        .secrets
+        .iter()
+        .filter(|d| d.validate.is_some() && present_keys.contains(d.key.as_str()))
+        .collect())
+}
+
+fn find_declared_secret<'a>(
+    plugin: &str,
+    setup: &'a ManifestSetup,
+    raw_key: &str,
+) -> Result<&'a SetupSecretDecl, SetupApiError> {
+    let key = validate_secret_key(raw_key).map_err(SetupApiError::BadRequest)?;
+    setup.secrets.iter().find(|d| d.key == key).ok_or_else(|| {
+        SetupApiError::BadRequest(format!(
+            "plugin '{plugin}' does not declare setup secret '{key}'"
+        ))
+    })
+}
+
+fn first_validatable_secret(setup: &ManifestSetup) -> Option<&SetupSecretDecl> {
+    setup
+        .secrets
+        .iter()
+        .find(|d| !d.optional && d.validate.is_some())
+        .or_else(|| setup.secrets.iter().find(|d| d.validate.is_some()))
 }
 
 /// Executes a plugin's declarative `[setup]` live verification probe(s) and returns a
@@ -1123,10 +1271,17 @@ pub async fn execute_setup_verify(
     validate_setup_onboarding(plugin, setup)
         .map_err(|e| SetupApiError::BadRequest(redact_secrets(&e)))?;
 
+    if opts.target == Some(SetupVerifyTarget::Auth) && req.secret_key.is_some() {
+        return Err(SetupApiError::BadRequest(
+            "target='auth' cannot be combined with secret_key".into(),
+        ));
+    }
+
     let total_timeout = opts.timeout();
     let started = Instant::now();
     let ctx = VerifyCtx {
         plugin,
+        spec: req.spec,
         setup,
         secret_store: req.secret_store,
         probe: Arc::clone(&req.probe),
@@ -1137,65 +1292,147 @@ pub async fn execute_setup_verify(
     };
 
     let mut checks = Vec::new();
-    if let Some(raw_key) = req.secret_key {
-        let key = validate_secret_key(raw_key).map_err(SetupApiError::BadRequest)?;
-        let decl = setup
-            .secrets
-            .iter()
-            .find(|d| d.key == key)
-            .ok_or_else(|| {
-                SetupApiError::BadRequest(format!(
-                    "plugin '{plugin}' does not declare setup secret '{key}'"
-                ))
-            })?;
-        checks.push(run_secret_probe(&ctx, decl).await);
-    } else {
-        let inspect_store = req.secret_store.clone();
-        let inspect_plugin = plugin.to_string();
-        let inspect_setup = setup.clone();
-        let statuses = tokio::task::spawn_blocking(move || {
-            inspect_store.inspect_plugin_secrets(&inspect_plugin, &inspect_setup)
-        })
-        .await
-        .map_err(|_| SetupApiError::Internal("secret inspection worker terminated".into()))?
-        .map_err(SetupApiError::classify)?;
-        let present_keys: BTreeSet<&str> =
-            statuses.iter().filter(|s| s.present).map(|s| s.key.as_str()).collect();
-        let present_decls: Vec<&SetupSecretDecl> = setup
-            .secrets
-            .iter()
-            .filter(|d| d.validate.is_some() && present_keys.contains(d.key.as_str()))
-            .collect();
-        if !present_decls.is_empty() {
-            for decl in present_decls {
-                checks.push(run_secret_probe(&ctx, decl).await);
+    match opts.target {
+        Some(SetupVerifyTarget::Auth) => {
+            if let Some(ref auth) = setup.auth {
+                checks.push(
+                    run_auth_probe(&ctx, auth, SetupVerifyTrack::Cli, None, None, None, &[]).await,
+                );
+            } else {
+                checks.push(
+                    CheckMeta {
+                        track: Some(SetupVerifyTrack::Cli),
+                        kind: None,
+                        secret_key: None,
+                        backend: None,
+                        help_url: setup.docs_url.clone(),
+                        started: Instant::now(),
+                    }
+                    .finish(
+                        SetupVerifyStatus::Unsupported,
+                        None,
+                        format!(
+                            "Plugin '{plugin}' is API-key only and does not declare CLI [setup.auth]."
+                        ),
+                        Some("Use target='secret' to verify the configured API key."),
+                        &[],
+                    ),
+                );
             }
-        } else if let Some(ref auth) = setup.auth {
-            checks.push(run_auth_probe(&ctx, auth, None, None, None, &[]).await);
-        } else if let Some(first) = setup
-            .secrets
-            .iter()
-            .find(|d| !d.optional && d.validate.is_some())
-            .or_else(|| setup.secrets.iter().find(|d| d.validate.is_some()))
-        {
-            checks.push(run_secret_probe(&ctx, first).await);
-        } else {
-            checks.push(
-                CheckMeta {
-                    kind: None,
-                    secret_key: None,
-                    backend: None,
-                    help_url: setup.docs_url.clone(),
-                    started: Instant::now(),
+        }
+        Some(SetupVerifyTarget::Secret) => {
+            if let Some(raw_key) = req.secret_key {
+                let decl = find_declared_secret(plugin, setup, raw_key)?;
+                checks.push(run_secret_probe(&ctx, decl).await);
+            } else {
+                let present_decls = inspect_present_secret_decls(&ctx).await?;
+                if !present_decls.is_empty() {
+                    for decl in present_decls {
+                        checks.push(run_secret_probe(&ctx, decl).await);
+                    }
+                } else if let Some(first) = first_validatable_secret(setup) {
+                    checks.push(run_secret_probe(&ctx, first).await);
+                } else {
+                    checks.push(
+                        CheckMeta {
+                            track: Some(SetupVerifyTrack::Api),
+                            kind: None,
+                            secret_key: None,
+                            backend: None,
+                            help_url: setup.docs_url.clone(),
+                            started: Instant::now(),
+                        }
+                        .finish(
+                            SetupVerifyStatus::Unsupported,
+                            None,
+                            format!(
+                                "Plugin '{plugin}' does not declare live API-key verification probes."
+                            ),
+                            None,
+                            &[],
+                        ),
+                    );
                 }
-                .finish(
-                    SetupVerifyStatus::Unsupported,
-                    None,
-                    format!("Plugin '{plugin}' does not declare a live verification probe."),
-                    None,
-                    &[],
-                ),
-            );
+            }
+        }
+        Some(SetupVerifyTarget::Both) => {
+            if let Some(ref auth) = setup.auth {
+                checks.push(
+                    run_auth_probe(&ctx, auth, SetupVerifyTrack::Cli, None, None, None, &[]).await,
+                );
+            }
+            if let Some(raw_key) = req.secret_key {
+                let decl = find_declared_secret(plugin, setup, raw_key)?;
+                checks.push(run_secret_probe(&ctx, decl).await);
+            } else {
+                let present_decls = inspect_present_secret_decls(&ctx).await?;
+                if !present_decls.is_empty() {
+                    for decl in present_decls {
+                        checks.push(run_secret_probe(&ctx, decl).await);
+                    }
+                } else if let Some(first) = first_validatable_secret(setup) {
+                    checks.push(run_secret_probe(&ctx, first).await);
+                }
+            }
+            if checks.is_empty() {
+                checks.push(
+                    CheckMeta {
+                        track: None,
+                        kind: None,
+                        secret_key: None,
+                        backend: None,
+                        help_url: setup.docs_url.clone(),
+                        started: Instant::now(),
+                    }
+                    .finish(
+                        SetupVerifyStatus::Unsupported,
+                        None,
+                        format!("Plugin '{plugin}' does not declare a live verification probe."),
+                        None,
+                        &[],
+                    ),
+                );
+            }
+        }
+        None => {
+            if let Some(raw_key) = req.secret_key {
+                let decl = find_declared_secret(plugin, setup, raw_key)?;
+                checks.push(run_secret_probe(&ctx, decl).await);
+            } else {
+                let present_decls = inspect_present_secret_decls(&ctx).await?;
+                if !present_decls.is_empty() {
+                    for decl in present_decls {
+                        checks.push(run_secret_probe(&ctx, decl).await);
+                    }
+                } else if let Some(ref auth) = setup.auth {
+                    checks.push(
+                        run_auth_probe(&ctx, auth, SetupVerifyTrack::Cli, None, None, None, &[])
+                            .await,
+                    );
+                } else if let Some(first) = first_validatable_secret(setup) {
+                    checks.push(run_secret_probe(&ctx, first).await);
+                } else {
+                    checks.push(
+                        CheckMeta {
+                            track: None,
+                            kind: None,
+                            secret_key: None,
+                            backend: None,
+                            help_url: setup.docs_url.clone(),
+                            started: Instant::now(),
+                        }
+                        .finish(
+                            SetupVerifyStatus::Unsupported,
+                            None,
+                            format!(
+                                "Plugin '{plugin}' does not declare a live verification probe."
+                            ),
+                            None,
+                            &[],
+                        ),
+                    );
+                }
+            }
         }
     }
 
@@ -1227,6 +1464,7 @@ pub async fn execute_setup_verify(
         ok,
         plugin: plugin.to_string(),
         status: primary.status,
+        target: opts.target,
         kind: primary.kind,
         secret_key: primary.secret_key,
         http_status: primary.http_status,
@@ -1250,6 +1488,10 @@ pub async fn api_verify_plugin_setup(
 ) -> Result<SetupVerifyResponse, SetupApiError> {
     require_trusted_http(env.is_untrusted, "POST /api/plugins/:id/setup/verify")?;
     let (spec, enabled) = find_plugin_entry(env.plugins, plugin_id)?;
+    let mut eff_opts = opts.clone();
+    if let Some(target) = body.target {
+        eff_opts = eff_opts.with_target(target);
+    }
     let res = execute_setup_verify(
         SetupVerifyRequest {
             spec,
@@ -1258,7 +1500,7 @@ pub async fn api_verify_plugin_setup(
             secret_store: env.secret_store,
             probe,
         },
-        opts,
+        &eff_opts,
     )
     .await?;
     if let (Some((st, caller)), Some(ref report)) = (env.store, &res.setup) {

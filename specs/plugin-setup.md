@@ -633,37 +633,84 @@ re-check. Precedence is strictly deterministic:
 |---|---|---|
 | `GET /api/plugins/setup` | `Read` | Returns `{ plugins: Vec<PluginSetupReport> }` across discovered plugins (plus `vault_backend` health). Metadata only — zero secret bytes. |
 | `GET /api/plugins/{id}/setup` | `Read` | Single-plugin `PluginSetupReport`; optional `?refresh=1` bypasses probe TTL cache. |
-| `POST /api/plugins/{id}/setup/install` | `OneWay` | Body `{ binary, recipe_id, confirmed_one_way: true }`. Validates `recipe_id` against declared `install.<os>`, executes recipe inside `ChildProcessGroup`, writes `setup_receipts.json`, returns redacted output + refreshed `PluginSetupReport`. |
-| `POST /api/plugins/{id}/setup/uninstall` | `OneWay` | Body `{ binary, recipe_id?, force?: bool, confirmed_one_way: true }`. Requires matching receipt unless `force = true`; executes `uninstall.<os>`, clears receipt, returns refreshed `PluginSetupReport`. |
-| `POST /api/plugins/{id}/setup/auth` | `OneWay` | Body `{ action: "login" \| "device_login" \| "logout", confirmed_one_way: true }`. Runs declared `[setup.auth]` command or `agent_runtime/auth_login` and returns challenge/status + refreshed report. |
-| `PUT /api/plugins/{id}/secrets/{key}` | `OneWay` | Write-only body `{ value, scope?: "global" \| "plugin", verify?: bool }`. Validates `key` is declared in `[[setup.secrets]]`, stores in `SecretStore`, grants `{id}`, optionally runs `validate`, restarts affected plugin, returns metadata only. |
-| `DELETE /api/plugins/{id}/secrets/{key}` | `OneWay` | Revokes `{id}`'s grant (or deletes stored secret when `?purge=true` or `scope=plugin`), restarts affected plugins, and returns refreshed metadata + `PluginSetupReport`. |
-| `POST /api/plugins/{id}/secrets/{key}/test` | `Read` | Runs declared `validate` (or `[setup.auth]`) probe (`<= 5s`) without returning secret bytes; updates `last_verified_ok`. |
-| `POST /api/plugins/{id}/secrets/{key}/grant` | `OneWay` | Body `{ confirmed_one_way: true }`. Records explicit `DoorClass::OneWay` grant allowing plugin `{id}` to receive an existing `shared = true` global secret. |
+| `POST /api/plugins/{id}/setup/install` | `OneWay` | Body `{ binary, recipe_id?, confirmed: true, dry_run?: bool }`. Validates `recipe_id` against declared `install.<os>`, executes recipe inside `ChildProcessGroup`, writes `setup_receipts.json`, returns redacted output + refreshed `PluginSetupReport`. |
+| `POST /api/plugins/{id}/setup/uninstall` | `OneWay` | Body `{ binary, recipe_id?, force?: bool, confirmed: true, dry_run?: bool }`. Requires matching receipt unless `force = true`; executes `uninstall.<os>`, clears receipt, returns refreshed `PluginSetupReport`. |
+| `POST /api/plugins/{id}/setup/auth` | `OneWay` | Body `{ action: "login" \| "device_login" \| "logout" \| "cancel", confirmed: true, session_id?, headless? }` (`deny_unknown_fields`). Runs only manifest-declared `[setup.auth]` commands (`config_key` binary overrides substituted) inside a scrubbed `ChildProcessGroup` PGID (zero API-key env leakage), prefers `device_login_cmd` on headless/remote sessions (or returns `422` with structured `guidance`), streams sanitized `https://` challenge URL + one-time `user_code`, prevents concurrent per-plugin spawns (`409`), reaps the full PGID on cancel/TTL/shutdown, invalidates setup cache, syncs `INBOX_KIND_SETUP_REQUIRED`, and notifies `PluginHost`. |
+| `GET /api/plugins/{id}/setup/auth` | `Read` | Direct-human owner-only status poll for the latest CLI auth session (`session`, sanitized `challenge`, `output_lines`), plus a refreshed `PluginSetupReport` once terminal (or on `?refresh=1`) (`Cache-Control: no-store`). |
+| `DELETE /api/plugins/{id}/setup/auth` *(also `POST .../auth/cancel`)* | `OneWay` | Requires `confirmed=true` (or JSON `{ confirmed: true, session_id? }`); cancels the active CLI auth session, terminates its entire PGID (`SIGTERM` -> `SIGKILL`), invalidates setup cache, syncs `Inbox`, and returns refreshed `PluginSetupReport`. |
+| `POST /api/plugins/{id}/setup/verify` | `Read` | Body `{ target?: "auth" \| "secret" \| "both", secret_key? }`. Probes CLI login (`[setup.auth]`, including bounded live `probe_rpc`), a specific/configured API key (`[[setup.secrets]].validate`), or both tracks together with per-track `checks[]` (`track: "cli" \| "api"`) so a failing API key never hides behind a valid CLI login and an expired CLI login never hides behind a valid API key. |
+| `PUT /api/plugins/{id}/secrets` | `OneWay` | Write-only body `{ key, value?, global?: bool, grant_existing?: bool, confirmed?: bool }`. Validates `key` is declared in `[[setup.secrets]]`, stores in `SecretStore` (or records explicit `OneWay` cross-plugin grant), restarts affected plugin, returns metadata + zero-echo `format_warning` + refreshed `PluginSetupReport`. |
+| `DELETE /api/plugins/{id}/secrets?key=<KEY>[&global=true]` | `OneWay` | Removes plugin-scoped key or revokes `{id}`'s global grant (or deletes global entry when `global=true`), restarts affected plugins, and returns refreshed `PluginSetupReport`. |
 | `GET /api/secrets` | `Read` | Global metadata inventory `{ secrets: [{ key, scope, present, backend, granted_plugins, updated_ms, last_verified_ok }] }` — **no plaintext secret read endpoint exists anywhere in the API**. |
 
 <!-- mdformat on -->
 <!-- enableFinding(LINE_OVER_80) -->
 
+### 5.1.1 Dual-Track CLI-Login vs. API-Key Readiness Projection
+
+`PluginSetupReport` exposes additive dual-track fields alongside legacy `auth`
+and `secrets` so callers can inspect and configure CLI sign-in, API keys, or
+both independently:
+
+- `cli_access`: `{ declared, authenticated, label, login_cmd, device_login_cmd,
+  logout_cmd, has_login, has_device_login, has_logout, device_auth_recommended,
+  docs_url, help, diagnostic }`. `[[setup.requires_binaries]].config_key` path
+  overrides are substituted across `probe_cmd`, `login_cmd`,
+  `device_login_cmd`, and `logout_cmd`; API-only plugins report
+  `declared: false`.
+- `api_access`: `{ declared, configured, configured_keys, backends,
+  has_stored_key, has_env_key, ungranted_shareable_keys, shareable_from }`.
+  Shared global keys continue to surface `grant_required` + `shareable_from`
+  until explicitly granted under `DoorClass::OneWay`.
+- `both_configured`: `true` iff `cli_access.authenticated` AND
+  `api_access.configured`.
+- `credential_mode`: read from `[plugins.<id>].credential_mode` (`auto` default,
+  `cli_login`, `api_key`, `subscription`, `enterprise`).
+- `effective_access` (`cli_login | api_key | unconfigured`) and optional
+  `precedence_note`: reflects `credential_mode` (`cli_login` / `subscription`
+  -> `cli_login`; `api_key` -> `api_key`; `auto` -> stored key > active CLI
+  login > ambient env key, honestly flagging ambient-env-vs-CLI precedence).
+- Both `auth` and `secret` entries in `onboarding.steps` retain
+  `can_override: true` once either track is configured so users can still add
+  or switch the second track.
+- **Settings & Runtimes dual-track UI:**
+  `plugins/workbench/ui/provider_onboarding.ts` (lazy chunk) and
+  `plugins/agents/ui/` (thin `index.ts`, `agents_model.ts`, lazy
+  `agents_panel.ts`, `agents.css`)
+  render independent **CLI Sign-In (Subscription)** and **API Key (Metered)**
+  tracks without cross-track masking, surface a compact `credential_mode`
+  selector (`Auto | CLI login | API key`) backed by `PATCH /api/settings`, gate
+  `Sign in`, `Device code`, `Sign out`, `Delete key`, and `Share from <plugin>`
+  behind `<imp-confirm-gate>` (disabled offline with `E_OFFLINE_ONE_WAY`),
+  render `https://`-only ephemeral login challenges (never cached in SWR or
+  `localStorage`, wiped on completion/cancel/collapse/sign-out), and expose
+  independent `Verify CLI`, `Verify API key`, and `Verify both` per-track
+  receipts.
+
 ### 5.2 Mandatory HTTP Security Gates
 
-1. **Untrusted/tainted request rejection:** Every mutating setup and secret
-   route (`POST .../install`, `POST .../uninstall`, `POST .../auth`,
-   `PUT/DELETE .../secrets/{key}`, `POST .../grant`) MUST return
-   `403 Forbidden` whenever `is_http_untrusted` (`ui/src/auth.rs:1254`) is
-   `true` (untrusted provenance or tainted agent context).
-2. **Owner auth, same-origin & encrypted/loopback transport:** Mutating routes
-   require an authenticated owner session, pass same-origin CSRF checks, and
-   reject plaintext non-loopback HTTP with `403 Forbidden` (permitted strictly
-   over loopback or TLS / Tailscale HTTPS).
+1. **Untrusted/tainted & scope rejection:** Every setup and secret route
+   (`GET /api/plugins/setup`, `POST .../install`, `POST .../uninstall`,
+   `GET|POST|DELETE .../auth`, `POST .../auth/cancel`, `POST .../verify`,
+   `PUT|DELETE .../secrets`) MUST return `403 Forbidden` for untrusted/tainted
+   provenance (`is_http_untrusted`) or non-human/agent callers (and
+   `401 Unauthorized` when unauthenticated). All mutating routes and every
+   `GET|POST|DELETE .../auth` + `POST .../auth/cancel` route also reject
+   `read_only` paired devices with `403 Forbidden`.
+2. **Owner auth, same-origin CSRF & transport:** Mutating routes require an
+   authenticated direct-human owner session, pass same-origin CSRF checks, and
+   reject cross-site origins/referers with `403 Forbidden` (remote access
+   permitted strictly over TLS / Tailscale HTTPS or loopback).
 3. **Zero echo & no-store headers:** All `/api/plugins/*/secrets*`,
-   `/api/plugins/*/setup*`, and `/api/secrets` responses set
+   `/api/plugins/*/setup/*`, and `/api/secrets` responses set
    `Cache-Control: no-store`, never echo request bodies on validation errors,
-   and pass all error strings through the exact-literal scrubber.
-4. **Explicit `OneWay` confirmation & offline safety:** `install`, `uninstall`,
-   `auth`, and `grant` reject missing `confirmed_one_way: true` with
-   `400 Bad Request` and honor `E_OFFLINE_ONE_WAY` (`specs/offline.md`) instead
-   of silently queueing unconfirmed destructive actions.
+   and pass all output/error strings through the exact-literal scrubber.
+4. **Explicit `OneWay` confirmation, offline safety & CLI env scrubbing:**
+   `install`, `uninstall`, `auth` (including `cancel`), and `grant_existing`
+   reject missing `confirmed: true` with `403 Forbidden`, honor
+   `E_OFFLINE_ONE_WAY` (`specs/offline.md`) instead of silently queueing
+   unconfirmed destructive actions, reject undeclared commands, and scrub all
+   ambient/stored API-key env vars before spawning CLI auth subprocesses.
 
 Example `GET /api/plugins/setup` payload (metadata-only, zero secrets):
 

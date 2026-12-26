@@ -9,10 +9,11 @@ use common::FakeBackendFactory;
 use impromptu_computer::{
     computer_host_methods, computer_plugin_methods, count_computer_inline_frames,
     find_forbidden_schema_keywords, methods, plugin_builder, run_plugin_io_with_factory,
-    ComputerConfig, ComputerPolicyConfig, ALL_TOOL_NAMES, COMPUTER_PLUGIN_TOML, GROUP_COMPUTER,
-    GROUP_COMPUTER_POLICY, METHOD_COMPUTER_CONTROL, METHOD_COMPUTER_SESSIONS,
+    ComputerConfig, ComputerHostConfig, ComputerPolicyConfig, ALL_TOOL_NAMES, COMPUTER_PLUGIN_TOML,
+    GROUP_COMPUTER, GROUP_COMPUTER_HOST, GROUP_COMPUTER_POLICY, METHOD_COMPUTER_CONTROL,
+    METHOD_COMPUTER_HOST_STOP, METHOD_COMPUTER_SESSIONS, METHOD_COMPUTER_SETUP_PROBE,
     METHOD_CONTEXT_COMPACT, NETWORK_BLOCKED_PREFIX, PLUGIN_NAME, POLICY_BLOCKED_PREFIX,
-    RPC_VERSION,
+    RPC_VERSION, TOOL_COMPUTER_HOST_OPEN,
 };
 use impromptu_core::config::parse_toml_str;
 use impromptu_core::plugin::{
@@ -113,6 +114,8 @@ fn manifest_methods_config_parity_and_gemini_safe_schemas() {
         METHOD_CONTEXT_COMPACT,
         METHOD_COMPUTER_SESSIONS,
         METHOD_COMPUTER_CONTROL,
+        METHOD_COMPUTER_HOST_STOP,
+        METHOD_COMPUTER_SETUP_PROBE,
     ] {
         assert!(by_name.contains_key(m), "missing method {m}");
     }
@@ -135,15 +138,37 @@ fn manifest_methods_config_parity_and_gemini_safe_schemas() {
     assert_eq!(spec.default_enabled, Some(false));
     assert_eq!(spec.cmd, vec!["impromptu-computer"]);
     assert_eq!(spec.contracts.get("computer_use"), Some(&1));
-    assert_eq!(spec.groups.len(), 2);
+    assert_eq!(spec.groups.len(), 3);
     assert_eq!(spec.groups[0].name, GROUP_COMPUTER);
     assert_eq!(spec.groups[0].default_enabled, Some(false));
     assert_eq!(spec.groups[1].name, GROUP_COMPUTER_POLICY);
     assert_eq!(spec.groups[1].default_enabled, Some(false));
     assert_eq!(spec.groups[1].requires, vec![GROUP_COMPUTER.to_string()]);
+    assert_eq!(spec.groups[2].name, GROUP_COMPUTER_HOST);
+    assert_eq!(spec.groups[2].default_enabled, Some(false));
+    assert_eq!(
+        spec.groups[2].requires,
+        vec![GROUP_COMPUTER.to_string(), GROUP_COMPUTER_POLICY.to_string()]
+    );
+    assert_eq!(
+        spec.groups[2].tools,
+        vec![TOOL_COMPUTER_HOST_OPEN.to_string()]
+    );
     assert!(!impromptu_core::plugin::manifest::is_spec_enabled_in_config(
         &spec, None, None, None
     ));
+    let setup = spec.setup.as_ref().expect("computer [setup] declared");
+    assert!(!setup.require_any_binary);
+    assert!(setup
+        .requires_binaries
+        .iter()
+        .all(|b| b.optional && b.any_of.is_none()));
+    let setup_auth = setup.auth.as_ref().expect("computer [setup.auth] declared");
+    assert_eq!(
+        setup_auth.probe_rpc.as_deref(),
+        Some(METHOD_COMPUTER_SETUP_PROBE)
+    );
+    assert_eq!(setup_auth.ok_json_path.as_deref(), Some("ready"));
 
     let raw_toml: Value = parse_toml_str(COMPUTER_PLUGIN_TOML).unwrap();
     assert_eq!(raw_toml["distribution"], json!("external-only"));
@@ -158,6 +183,10 @@ fn manifest_methods_config_parity_and_gemini_safe_schemas() {
         serde_json::from_str::<ComputerPolicyConfig>("{}").unwrap(),
         ComputerPolicyConfig::default()
     );
+    assert_eq!(
+        serde_json::from_str::<ComputerHostConfig>("{}").unwrap(),
+        ComputerHostConfig::default()
+    );
     assert_config_schema_matches(
         spec.groups[0].config_schema.as_ref().unwrap(),
         &serde_json::to_value(ComputerConfig::default()).unwrap(),
@@ -168,8 +197,14 @@ fn manifest_methods_config_parity_and_gemini_safe_schemas() {
         &serde_json::to_value(ComputerPolicyConfig::default()).unwrap(),
         "plugins.computer_policy",
     );
+    assert_config_schema_matches(
+        spec.groups[2].config_schema.as_ref().unwrap(),
+        &serde_json::to_value(ComputerHostConfig::default()).unwrap(),
+        "plugins.computer_host",
+    );
     let _ = schemars::schema_for!(ComputerConfig);
     let _ = schemars::schema_for!(ComputerPolicyConfig);
+    let _ = schemars::schema_for!(ComputerHostConfig);
 
     // Every runtime and manifest tool schema matches and is Gemini/OpenAPI 3.0 safe.
     let runtime_tools = builder.tool_decls();
@@ -178,6 +213,11 @@ fn manifest_methods_config_parity_and_gemini_safe_schemas() {
     let manifest_names: BTreeSet<&str> = spec.tools.iter().map(|t| t.name.as_str()).collect();
     assert_eq!(rt_names, expected_names);
     assert_eq!(manifest_names, expected_names);
+    let host_open = runtime_tools
+        .iter()
+        .find(|t| t.name == TOOL_COMPUTER_HOST_OPEN)
+        .unwrap();
+    assert_eq!(host_open.door.as_deref(), Some("one_way"));
 
     for rt in &runtime_tools {
         let hits = find_forbidden_schema_keywords(&rt.parameters);

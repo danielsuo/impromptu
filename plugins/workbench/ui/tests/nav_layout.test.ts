@@ -673,4 +673,303 @@ describe('shared Workbench nav layout model, persistence & overflow (task-385)',
     assert.deepEqual(resolveSlot(rtl, 60, true, 0), { slot: 2, index: 1 });
     assert.deepEqual(resolveSlot(rtl, 60, true, 2), { slot: 1, index: 1 });
   });
+
+  it('6. opens pinned & unpinned views directly from Customize and More without pinning (task-fw-0cb71cb5f26550bf)', async () => {
+    await Promise.all([import('@imp/components/row'), import('@imp/components/sheet')]);
+    const { signal } = reactiveMod;
+    const setPinned = wbApi['setWorkbenchNavPinned'] as (items: readonly NavItem[], layout: NavLayout | null, id: string, pinned: boolean) => NavMutation;
+    const step = wbApi['stepWorkbenchNavItem'] as (items: readonly NavItem[], layout: NavLayout | null, id: string, delta: -1 | 1) => NavMutation;
+    type Listener = (ev: Record<string, unknown>) => void;
+    const g = globalThis as Record<string, unknown>;
+    const prevHtmlEl = g['HTMLElement'];
+    const prevHtmlBtn = g['HTMLButtonElement'];
+    class FakeEl {
+      readonly tagName: string;
+      readonly ownerDocument: FakeDoc;
+      readonly dataset: Record<string, string> = {};
+      readonly attrs = new Map<string, string>();
+      readonly listeners = new Map<string, Set<Listener>>();
+      children: FakeEl[] = [];
+      parentNode: FakeEl | null = null;
+      id = '';
+      type = '';
+      className = '';
+      name = '';
+      size = '';
+      variant = '';
+      tone = '';
+      title = '';
+      textContent = '';
+      hidden = false;
+      disabled = false;
+      inert = false;
+      interactive = false;
+      selected = false;
+      open = false;
+      _tabIndex = 0;
+      get tabIndex(): number { return this._tabIndex; }
+      set tabIndex(v: number) { this._tabIndex = v; this.attrs.set('tabindex', String(v)); }
+      get isConnected(): boolean { return this.parentNode !== null; }
+      get firstChild(): FakeEl | null { return this.children[0] ?? null; }
+      get nextSibling(): FakeEl | null {
+        if (!this.parentNode) return null;
+        const i = this.parentNode.children.indexOf(this);
+        return i >= 0 ? (this.parentNode.children[i + 1] ?? null) : null;
+      }
+      constructor(tag: string, doc: FakeDoc) { this.tagName = tag.toUpperCase(); this.ownerDocument = doc; }
+      setAttribute(k: string, v: string): void { this.attrs.set(k, String(v)); }
+      getAttribute(k: string): string | null { return this.attrs.get(k) ?? null; }
+      removeAttribute(k: string): void { this.attrs.delete(k); }
+      contains(other: unknown): boolean { return other === this || this.children.some((c) => c.contains(other)); }
+      focus(): void { this.ownerDocument.activeElement = this; }
+      show(): void { this.open = true; }
+      hide(): void { this.open = false; }
+      close(): void { this.open = false; }
+      updatePosition(): void {}
+      append(...nodes: FakeEl[]): void {
+        for (const n of nodes) { if (n.parentNode) n.remove(); n.parentNode = this; this.children.push(n); }
+      }
+      insertBefore(node: FakeEl, ref: FakeEl | null): FakeEl {
+        if (node.parentNode) node.remove();
+        node.parentNode = this;
+        const idx = ref ? this.children.indexOf(ref) : -1;
+        if (idx >= 0) this.children.splice(idx, 0, node);
+        else this.children.push(node);
+        return node;
+      }
+      replaceChildren(...nodes: FakeEl[]): void {
+        for (const c of this.children) c.parentNode = null;
+        this.children = [];
+        this.append(...nodes);
+      }
+      remove(): void {
+        if (!this.parentNode) return;
+        this.parentNode.children = this.parentNode.children.filter((c) => c !== this);
+        this.parentNode = null;
+      }
+      closest(sel: string): FakeEl | null {
+        if (sel !== '[data-page-id]') return null;
+        for (let cur: FakeEl | null = this; cur; cur = cur.parentNode) {
+          if (cur.dataset['pageId'] !== undefined) return cur;
+        }
+        return null;
+      }
+      findAll(pred: (el: FakeEl) => boolean, out: FakeEl[] = []): FakeEl[] {
+        for (const c of this.children) {
+          if (pred(c)) out.push(c);
+          c.findAll(pred, out);
+        }
+        return out;
+      }
+      find(pred: (el: FakeEl) => boolean): FakeEl | null {
+        return this.findAll(pred)[0] ?? null;
+      }
+      querySelector(sel: string): FakeEl | null {
+        const pid = /^\[data-page-id="([^"]+)"\]$/.exec(sel);
+        if (pid) return this.find((e) => e.dataset['pageId'] === pid[1]);
+        const act = /^(button)?\[data-action="([^"]+)"\](?::not\((?::disabled|\[disabled\])\))?$/.exec(sel);
+        if (act) {
+          const needEnabled = sel.includes(':not(');
+          return this.find((e) => (!act[1] || e.tagName === 'BUTTON') && e.dataset['action'] === act[2] && (!needEnabled || !e.disabled));
+        }
+        if (sel === 'button:not([disabled])' || sel === 'button:not(:disabled)') {
+          return this.find((e) => e.tagName === 'BUTTON' && !e.disabled);
+        }
+        return null;
+      }
+      addEventListener(type: string, fn: Listener, opts?: { signal?: AbortSignal }): void {
+        if (opts?.signal?.aborted) return;
+        let set = this.listeners.get(type);
+        if (!set) { set = new Set(); this.listeners.set(type, set); }
+        set.add(fn);
+        opts?.signal?.addEventListener('abort', () => set?.delete(fn), { once: true });
+      }
+      emit(type: string, ev: Record<string, unknown> = {}): void {
+        const payload = { target: this, preventDefault() {}, stopPropagation() {}, ...ev };
+        for (const fn of [...(this.listeners.get(type) ?? [])]) fn(payload);
+      }
+    }
+    class FakeDoc {
+      readonly documentElement = { dir: 'ltr' };
+      readonly defaultView = {
+        innerWidth: 443,
+        listeners: new Map<string, Set<Listener>>(),
+        addEventListener(type: string, fn: Listener): void {
+          let set = this.listeners.get(type);
+          if (!set) { set = new Set(); this.listeners.set(type, set); }
+          set.add(fn);
+        },
+      };
+      readonly body: FakeEl;
+      activeElement: FakeEl | null = null;
+      constructor() { this.body = new FakeEl('body', this); }
+      createElement(tag: string): FakeEl { return new FakeEl(tag, this); }
+    }
+
+    g['HTMLElement'] = FakeEl;
+    g['HTMLButtonElement'] = FakeEl;
+    try {
+      const doc = new FakeDoc();
+      const root = doc.createElement('div');
+      const rail = doc.createElement('div');
+      const pages = [
+        mkPage('p1', 'primary', 10),
+        mkPage('p2', 'primary', 20),
+        mkPage('p3', 'primary', 30),
+        mkPage('p4', 'primary', 40),
+        mkPage('p5', 'primary', 50),
+        mkPage('p6', 'primary', 60),
+        wb.SETTINGS_PAGE_DESCRIPTOR,
+        mkPage('extra', 'none', 70),
+      ];
+      // Unpin p4 (default primary) so 6 stay pinned (no overflow at 443px) and [p4, extra] are Available.
+      const layout = signal<NavLayout | null>({ pinned: [], unpinned: ['p4'] });
+      const view = signal('p2');
+      const unread = signal(new Map<string, { count: number }>());
+      const chords = signal(new Map([['p2', { chord: 'Mod+2', label: 'Ctrl+2', aria: 'Control+2' }]]));
+      const navigated: string[] = [];
+      const pinCalls: Array<[string, boolean]> = [];
+      const ac = new AbortController();
+      const mounted = wb.mountWorkbenchBottombar(root as unknown as HTMLElement, {
+        view,
+        pages: signal(pages),
+        pageUnread: unread,
+        pageChords: chords,
+        pendingRestartCount: signal(0),
+        keyboardOpen: signal(false),
+        railRoot: rail as unknown as HTMLElement,
+        navigateView: (id: string) => { navigated.push(id); view.value = id; },
+        dispatcher: { dispatch: async () => ({ ok: true, value: undefined }) } as never,
+        signal: ac.signal,
+        navLayout: {
+          layout,
+          onSetPinned: (id: string, pinned: boolean) => {
+            pinCalls.push([id, pinned]);
+            const m = setPinned(pages, layout.peek(), id, pinned);
+            if (m.changed) layout.value = m.layout;
+            return m.changed;
+          },
+          onStep: (id: string, delta: -1 | 1) => {
+            const m = step(pages, layout.peek(), id, delta);
+            if (m.changed) layout.value = m.layout;
+            return m.changed;
+          },
+          onReorder: () => true,
+          onReset: () => { layout.value = null; return true; },
+        },
+      } as never);
+      const nav = mounted.navElement as unknown as FakeEl;
+      const custBtn = mounted.customizeButton as unknown as FakeEl;
+
+      // Open Customize sheet: sibling interactive <imp-row> + trailing buttons (zero nested buttons).
+      assert.equal(await mounted.openCustomize(), true);
+      const ov = doc.body.find((e) => e.dataset['part'] === 'nav-customize-overlay')!;
+      assert.ok(ov && ov.open);
+      const pinnedList = ov.find((e) => e.dataset['part'] === 'nav-customize-pinned')!;
+      const availList = ov.find((e) => e.dataset['part'] === 'nav-customize-available')!;
+      const p2Item = pinnedList.find((e) => e.dataset['pageId'] === 'p2')!;
+      const p2Open = p2Item.find((e) => e.dataset['action'] === 'nav-open')!;
+      assert.equal(p2Item.getAttribute('role'), 'listitem');
+      assert.ok(p2Open && p2Open.tagName === 'IMP-ROW' && p2Open.interactive, 'pinned row has interactive <imp-row>');
+      assert.equal(p2Open.selected, true);
+      assert.equal(p2Open.getAttribute('aria-current'), 'page');
+      assert.equal(p2Open.getAttribute('aria-keyshortcuts'), 'Control+2');
+      assert.equal(p2Open.findAll((e) => e.tagName === 'BUTTON').length, 0, 'zero buttons nested inside pinned <imp-row>');
+      assert.equal(p2Item.findAll((e) => e.tagName === 'BUTTON').length, 3, '3 sibling trailing action buttons');
+
+      const p4Item = availList.find((e) => e.dataset['pageId'] === 'p4')!;
+      const p4Open = p4Item.find((e) => e.dataset['action'] === 'nav-open')!;
+      const p4Pin = p4Item.find((e) => e.dataset['action'] === 'nav-pin')!;
+      assert.ok(p4Open && p4Open.tagName === 'IMP-ROW' && p4Open.interactive, 'available row has interactive <imp-row>');
+      assert.equal(p4Open.selected, false);
+      assert.equal(p4Open.findAll((e) => e.tagName === 'BUTTON').length, 0, 'zero buttons nested inside available <imp-row>');
+      assert.equal(p4Pin.children[0]?.name, 'pin', 'pin button uses pin icon matching pin-off');
+
+      // Alt+ArrowDown on focused nav-open reorders and keeps focus on the moved row's nav-open.
+      p2Open.focus();
+      pinnedList.emit('keydown', { key: 'ArrowDown', altKey: true, target: p2Open });
+      assert.equal(doc.activeElement?.dataset['action'], 'nav-open');
+      assert.equal(doc.activeElement?.closest('[data-page-id]')?.dataset['pageId'], 'p2');
+      assert.equal(ov.open, true);
+      assert.deepEqual(navigated, []);
+
+      // Mid-drag and non-self bubbled imp-action do not navigate.
+      const p4Open2 = availList.find((e) => e.dataset['pageId'] === 'p4')!.find((e) => e.dataset['action'] === 'nav-open')!;
+      p4Open2.emit('imp-action', { target: doc.createElement('span') });
+      nav.dataset['dragging'] = 'true';
+      p4Open2.emit('imp-action');
+      delete nav.dataset['dragging'];
+      assert.deepEqual(navigated, []);
+      assert.equal(ov.open, true);
+
+      // Activating unpinned p4 closes Customize and navigates without pinning.
+      const layoutBefore = layout.peek();
+      p4Open2.emit('imp-action');
+      assert.deepEqual(navigated, ['p4']);
+      assert.deepEqual(pinCalls, []);
+      assert.equal(layout.peek(), layoutBefore);
+      assert.equal(ov.open, false);
+      assert.equal(ov.isConnected, false);
+      assert.equal(custBtn.getAttribute('aria-expanded'), 'false');
+
+      // Reopen: unpinned p4 is selected/aria-current; pinning extra keeps overlay open without navigating;
+      // activating pinned p1 navigates and closes.
+      assert.equal(await mounted.openCustomize(), true);
+      const ov2 = doc.body.find((e) => e.dataset['part'] === 'nav-customize-overlay')!;
+      const p4Active = ov2.find((e) => e.dataset['pageId'] === 'p4')!.find((e) => e.dataset['action'] === 'nav-open')!;
+      assert.equal(p4Active.selected, true);
+      assert.equal(p4Active.getAttribute('aria-current'), 'page');
+      ov2.find((e) => e.dataset['pageId'] === 'extra')!.find((e) => e.dataset['action'] === 'nav-pin')!.emit('click');
+      assert.deepEqual(pinCalls, [['extra', true]]);
+      assert.equal(ov2.open, true);
+      assert.deepEqual(navigated, ['p4']);
+      ov2.find((e) => e.dataset['pageId'] === 'p1')!.find((e) => e.dataset['action'] === 'nav-open')!.emit('click');
+      ov2.find((e) => e.dataset['pageId'] === 'p1')!.find((e) => e.dataset['action'] === 'nav-open')!.emit('imp-action');
+      assert.deepEqual(navigated, ['p4', 'p1']);
+      assert.equal(ov2.isConnected, false);
+
+      // Resize to 320px (7 pinned -> 5 visible + 2 overflow, p4 unpinned): More exposes Available (1)
+      // without polluting overflowCount or data-nav-overflow-id, and keeps DOM stable across unread ticks.
+      doc.defaultView.innerWidth = 320;
+      for (const fn of doc.defaultView.listeners.get('resize') ?? []) fn({});
+      assert.equal(custBtn.dataset['overflow'], 'true');
+      assert.equal(custBtn.dataset['overflowCount'], '2');
+      custBtn.emit('click');
+      await new Promise((r) => setTimeout(r, 0));
+      const more = doc.body.find((e) => e.dataset['part'] === 'nav-more-overlay')!;
+      assert.ok(more && more.open);
+      assert.equal(more.findAll((e) => e.dataset['navOverflowId'] !== undefined).length, 2);
+      const moreAvail = more.find((e) => e.dataset['part'] === 'nav-more-available')!;
+      assert.ok(moreAvail, 'More sheet renders nav-more-available section');
+      assert.equal(moreAvail.parentNode?.hidden, false);
+      const moreP4 = moreAvail.find((e) => e.dataset['pageId'] === 'p4')!.find((e) => e.dataset['action'] === 'nav-open')!;
+      assert.equal(moreP4.dataset['navOverflowId'], undefined);
+      assert.equal(moreP4.interactive, true);
+      unread.value = new Map([['settings', { count: 3 }]]);
+      assert.equal(
+        moreAvail.find((e) => e.dataset['pageId'] === 'p4')!.find((e) => e.dataset['action'] === 'nav-open'),
+        moreP4,
+        'overflow unread tick preserves Available row DOM identity',
+      );
+      moreP4.emit('imp-action');
+      assert.deepEqual(navigated, ['p4', 'p1', 'p4']);
+      assert.deepEqual(pinCalls, [['extra', true]], 'opening from More does not pin');
+      assert.equal(more.isConnected, false);
+      assert.equal(custBtn.getAttribute('aria-expanded'), 'false');
+
+      // When all pages are pinned, nav-more-available section hides cleanly.
+      layout.value = setPinned(pages, layout.peek(), 'p4', true).layout;
+      custBtn.emit('click');
+      await new Promise((r) => setTimeout(r, 0));
+      const more2 = doc.body.find((e) => e.dataset['part'] === 'nav-more-overlay')!;
+      const moreAvail2 = more2.find((e) => e.dataset['part'] === 'nav-more-available')!;
+      assert.equal(moreAvail2.parentNode?.hidden, true);
+      assert.equal(moreAvail2.children.length, 0);
+      mounted.closeOverlays();
+      ac.abort();
+    } finally {
+      if (prevHtmlEl === undefined) delete g['HTMLElement']; else g['HTMLElement'] = prevHtmlEl;
+      if (prevHtmlBtn === undefined) delete g['HTMLButtonElement']; else g['HTMLButtonElement'] = prevHtmlBtn;
+    }
+  });
 });

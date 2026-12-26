@@ -7,6 +7,11 @@
 #   3. unit & integration tests (`tests/*`; also exercises live PostgreSQL when
 #      `IMP_TEST_POSTGRES_URL` is exported)
 set -euo pipefail
+unset IMP_STORE_SOCKET IMP_STORE_SOCKET_BACKEND IMP_STORE_AUTH_TOKEN \
+  IMP_STORE_ADMIN_TOKEN IMP_STORE_AUTH_SCOPE IMP_STORE_PLUGIN_ROOTS \
+  IMP_STORE_PATH IMP_STORE_TARGET IMP_STORE_SCOPE IMP_STORE_BIN \
+  IMP_CONFIG IMP_CONFIG_PATH IMP_SWARM_CONFIG IMP_PARENT_AGENT_ID \
+  IMP_SPAWN_DEPTH IMP_DIE_WITH_PARENT || true
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PLUGIN_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -36,9 +41,11 @@ for required in \
   "${PLUGIN_DIR}/BUILD" \
   "${PLUGIN_DIR}/plugin.toml" \
   "${PLUGIN_DIR}/src/lib.rs" \
+  "${PLUGIN_DIR}/src/export.rs" \
   "${PLUGIN_DIR}/src/bin/postgres_store.rs" \
   "${PLUGIN_DIR}/tests/config_and_schema_test.rs" \
   "${PLUGIN_DIR}/tests/backend_parity_test.rs" \
+  "${PLUGIN_DIR}/tests/conformance_test.rs" \
   "${PLUGIN_DIR}/tests/rpc_and_listen_test.rs" \
   "${PLUGIN_DIR}/tests/mirror_test.rs" \
   "${PLUGIN_DIR}/verifiers/verify.sh"; do
@@ -58,6 +65,14 @@ assert manifest.get("rpc_version") == 1, f"unexpected rpc_version: {manifest.get
 assert manifest.get("cmd") == ["impromptu-postgres-store"], f"unexpected cmd: {manifest.get('cmd')}"
 assert manifest.get("contracts", {}).get("store") == 1, "missing [contracts] store = 1"
 assert manifest.get("handshake") is True, "handshake must be true"
+conf_txt = (plugin_dir / "tests/conformance_test.rs").read_text(encoding="utf-8")
+for tok in ("impromptu_store::conformance", "BackendCapabilities", "run_conformance", "assert_snapshot_parity"):
+    assert tok in conf_txt, f"tests/conformance_test.rs missing {tok}"
+matrix_path = plugin_dir.parent / "store" / "verifiers" / "contract_matrix.toml"
+if matrix_path.is_file():
+    matrix = tomllib.loads(matrix_path.read_text(encoding="utf-8"))
+    pg_entry = matrix.get("backends", {}).get("PostgresBackend", {})
+    assert pg_entry.get("file") == "plugins/postgres_store/src/backend.rs", "PostgresBackend missing from contract_matrix.toml"
 
 forbidden_hygiene = [
     (re.compile(r"#\s*\[\s*allow\s*\(\s*dead_code\s*\)\s*\]"), "#[allow(dead_code)]"),
@@ -107,6 +122,14 @@ if grep -Eq '\b(rusqlite|libsqlite3-sys|openssl-sys|openssl|pq-sys) v' <<<"${dep
   fail "forbidden C/SQLite/libpq/OpenSSL dependency pulled into ${PKG} normal tree"
 fi
 printf 'dependency audit OK (pure-Rust, 0 rusqlite/libsqlite3-sys/openssl)\n'
+
+if [[ -x "${REPO_ROOT}/verifiers/doctor.sh" ]]; then
+  if ! doctor_out="$(bash "${REPO_ROOT}/verifiers/doctor.sh" --root "${REPO_ROOT}" --strict --skip-build-fe 2>&1)"; then
+    printf '%s\n' "${doctor_out}" >&2
+    fail "verifiers/doctor.sh --strict failed"
+  fi
+  printf 'repository doctor (incl. store-contract-parity) OK\n'
+fi
 
 if [[ -x "${REPO_ROOT}/verifiers/pre_push_audit.sh" ]]; then
   "${REPO_ROOT}/verifiers/pre_push_audit.sh" --fast >/dev/null

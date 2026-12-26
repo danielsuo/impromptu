@@ -84,7 +84,16 @@ pub(crate) async fn read_single_tx(
                 params.push(PgValue::text_array(excl_tags));
                 sql.push_str(&format!(" AND NOT (tags && ${})", params.len()));
             }
-            let ord = order_by.unwrap_or_default().sql_order_clause();
+            let ord = match order_by.unwrap_or_default() {
+                impromptu_store::NodeOrderBy::UpdatedAtDesc => {
+                    "updated_at DESC, id COLLATE \"C\" ASC"
+                }
+                impromptu_store::NodeOrderBy::UpdatedAtAsc => {
+                    "updated_at ASC, id COLLATE \"C\" ASC"
+                }
+                impromptu_store::NodeOrderBy::IdAsc => "id COLLATE \"C\" ASC",
+                impromptu_store::NodeOrderBy::IdDesc => "id COLLATE \"C\" DESC",
+            };
             params.push(PgValue::int64(lim));
             sql.push_str(&format!(" ORDER BY {ord} LIMIT ${}", params.len()));
             let rows = tx.query(&sql, &params).await?;
@@ -128,9 +137,7 @@ pub(crate) async fn read_single_tx(
             limit,
         } => {
             let id_f = opt_trimmed_str(id.as_deref());
-            let tag_f = opt_trimmed_str(tag.as_deref())
-                .map(normalize_tag)
-                .transpose()?;
+            let tag_f = opt_trimmed_str(tag.as_deref()).map(str::to_ascii_lowercase);
             let bid_f = opt_trimmed_str(before_id.as_deref());
             let lim = i64::try_from(limit.unwrap_or(200).clamp(1, 5000)).unwrap_or(200);
             let idx_tbl = qualify_table(pg_schema, "node_tag_index")?;
@@ -148,6 +155,7 @@ pub(crate) async fn read_single_tx(
                 sql.push_str(&format!(" AND i.node_id = ${}", params.len()));
             }
             if let Some(t) = tag_f {
+                reject_nul_text(&t)?;
                 params.push(PgValue::text(t));
                 sql.push_str(&format!(" AND i.tag = ${}", params.len()));
             }

@@ -17,8 +17,6 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 const LAUNCH_TIMEOUT: Duration = Duration::from_secs(15);
-const TERM_GRACE: Duration = Duration::from_millis(1_500);
-const KILL_WAIT: Duration = Duration::from_millis(2_000);
 const POLL_INTERVAL: Duration = Duration::from_millis(25);
 const MAX_STDERR_TAIL_LINES: usize = 20;
 
@@ -228,31 +226,8 @@ impl ManagedChromium {
     }
 
     async fn shutdown_with_tail(&mut self) -> Vec<String> {
-        if let Some(mut child) = self.child.take() {
-            let already_exited = child.try_wait().ok().flatten().is_some();
-            if !already_exited {
-                child.signal_term();
-                let deadline = Instant::now() + TERM_GRACE;
-                while Instant::now() < deadline {
-                    if !child.is_group_alive() {
-                        break;
-                    }
-                    tokio::time::sleep(POLL_INTERVAL).await;
-                }
-            }
-            if child.is_group_alive() {
-                child.kill_group();
-                let deadline = Instant::now() + KILL_WAIT;
-                while Instant::now() < deadline {
-                    if !child.is_group_alive() {
-                        break;
-                    }
-                    tokio::time::sleep(POLL_INTERVAL).await;
-                }
-            } else {
-                child.disarm();
-            }
-            let _ = child.try_wait();
+        if let Some(child) = self.child.take() {
+            crate::desktop::isolation::shutdown_child_group(child).await;
         }
 
         let tail = if let Some(task) = self.stderr_task.take() {
@@ -278,13 +253,6 @@ impl ManagedChromium {
 /// Discovers a Chromium/Chrome executable from an explicit override, `PATH`,
 /// or standard Linux/macOS install locations.
 pub fn find_chromium_bin(explicit: Option<&str>) -> Option<PathBuf> {
-    if let Some(raw) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
-        let p = PathBuf::from(raw);
-        if p.components().count() > 1 || p.is_absolute() {
-            return p.is_file().then_some(p);
-        }
-        return find_on_path(&[raw]);
-    }
     const NAMES: &[&str] = &[
         "chromium",
         "chromium-browser",
@@ -292,9 +260,6 @@ pub fn find_chromium_bin(explicit: Option<&str>) -> Option<PathBuf> {
         "google-chrome-stable",
         "chrome",
     ];
-    if let Some(found) = find_on_path(NAMES) {
-        return Some(found);
-    }
     const FIXED: &[&str] = &[
         "/usr/bin/chromium",
         "/usr/bin/chromium-browser",
@@ -303,23 +268,7 @@ pub fn find_chromium_bin(explicit: Option<&str>) -> Option<PathBuf> {
         "/Applications/Chromium.app/Contents/MacOS/Chromium",
         "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
     ];
-    FIXED
-        .iter()
-        .map(PathBuf::from)
-        .find(|p| p.is_file())
-}
-
-fn find_on_path(names: &[&str]) -> Option<PathBuf> {
-    let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
-        for name in names {
-            let cand = dir.join(name);
-            if cand.is_file() {
-                return Some(cand);
-            }
-        }
-    }
-    None
+    crate::desktop::isolation::find_executable(explicit, NAMES, FIXED)
 }
 
 fn build_chromium_command(bin: &Path, profile_dir: &Path, opts: &LaunchOptions) -> Command {

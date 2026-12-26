@@ -1607,12 +1607,7 @@ pub fn is_fork_process_env() -> bool {
 }
 
 pub fn next_fork_principal(trunk: &str, counter: u64) -> String {
-    let suffix = format!("-f-{counter:x}");
-    let base: String = strip_agent_prefix(trunk).trim().chars()
-        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') { c } else { '-' })
-        .take(MAX_FORK_PRINCIPAL_LEN.saturating_sub(suffix.len()).max(1))
-        .collect();
-    format!("{}{suffix}", if base.is_empty() { "trunk" } else { &base })
+    crate::edges::format_fork_principal(strip_agent_prefix(trunk), counter, MAX_FORK_PRINCIPAL_LEN)
 }
 
 pub fn retire_fork_actor(

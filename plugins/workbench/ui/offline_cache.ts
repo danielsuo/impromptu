@@ -1,7 +1,8 @@
 // Workbench-owned offline cache orchestration over @imp/core/idb.js (specs/offline.md 3, 4.2, 6.3).
 // Lives in plugins/workbench/ui/ so @imp/core stays strictly within its gzip budgets.
 
-import type { ImpClient } from '@imp/core/host/client';
+import { createImpClient, type ImpClient } from '@imp/core/host/client';
+import type { ConnectionState, WireDomainRevDelta } from '@imp/core/host/store';
 import { createPlatformAdapter } from '@imp/core/host/platform';
 import type {
   BootSnapshot,
@@ -11,7 +12,6 @@ import type {
   EdgeRecord,
   IdbStorage,
   IdbStorageStats,
-  IdbStoreStat,
   JsonObject,
   JsonValue,
   NodeRecord,
@@ -24,13 +24,19 @@ import type {
 import {
   IDB_PREFIX,
   MAX_BOOT_SNAPSHOT_BYTES,
+  MAX_IDB_DATA_BYTES,
+  MAX_IDB_THUMB_BLOBS_BYTES,
+  MAX_P2_CHECKPOINT_SLICE_MS,
+  type ParsedDomainRevEtag,
   formatIdbName,
   onCrossTabPurge,
+  parseDomainRevEtag,
   purgeInstance,
   putEdge,
+  utf8ByteLength,
 } from '@imp/core/idb';
-import type { StateStorage } from '@imp/core/state';
-import { purgeServiceWorkerCaches } from '@imp/core/host/sw';
+import { MAX_L1_CACHE_BYTES, type StateStorage } from '@imp/core/state';
+import { SW_MAX_CACHE_BYTES, purgeServiceWorkerCaches } from '@imp/core/host/sw';
 import type { WorkbenchPageOfflineHint } from './pages';
 
 export const INSTANCE_ID_RE = /^[A-Za-z0-9._-]{1,64}$/;
@@ -61,14 +67,16 @@ export const SAFE_INLINE_IMAGE_MIMES = new Set([
 ]);
 
 export const MAX_CACHED_PAGES = 256;
-export const MAX_CACHED_PAGES_BYTES = 16 * 1024 * 1024;
+export const MAX_L1_PAGES_BYTES = MAX_L1_CACHE_BYTES;
+export const MAX_CACHED_PAGES_BYTES = MAX_IDB_DATA_BYTES;
 export const MAX_PAGE_ENTRY_BYTES = 1024 * 1024;
 export const MAX_PAGES_PER_SCOPE = 16;
 export const MAX_SNAP_PAGES = 24;
 
 export const MAX_CACHED_BLOBS = 256;
 export const MAX_CACHED_BLOBS_BYTES = 64 * 1024 * 1024;
-export const MAX_MOBILE_CACHED_BLOBS_BYTES = 32 * 1024 * 1024;
+export const MAX_MOBILE_CACHED_BLOBS_BYTES = MAX_IDB_THUMB_BLOBS_BYTES;
+export const MAX_THUMB_BLOBS_BYTES = MAX_IDB_THUMB_BLOBS_BYTES;
 export const MAX_BLOB_ENTRY_BYTES = 8 * 1024 * 1024;
 export const MAX_STAGED_BLOBS = 64;
 export const MAX_STAGED_BLOBS_BYTES = 32 * 1024 * 1024;
@@ -97,27 +105,10 @@ const ENC = new TextEncoder();
 const isObj = (v: unknown): v is Record<string, unknown> =>
   !!v && typeof v === 'object' && !Array.isArray(v);
 const isStr = (v: unknown): v is string => typeof v === 'string';
-const utf8StrLen = (s: string): number => {
-  let bytes = 0;
-  for (let i = 0; i < s.length; i++) {
-    const c = s.charCodeAt(i);
-    if (c < 0x80) bytes += 1;
-    else if (c < 0x800) bytes += 2;
-    else if (c >= 0xd800 && c <= 0xdbff && i + 1 < s.length) {
-      const lo = s.charCodeAt(i + 1);
-      if (lo >= 0xdc00 && lo <= 0xdfff) { bytes += 4; i++; }
-      else bytes += 3;
-    } else bytes += 3;
-  }
-  return bytes;
-};
+const utf8StrLen = utf8ByteLength;
 const byteLen = (v: unknown): number => {
-  try {
-    const s = JSON.stringify(v);
-    return typeof s === 'string' ? utf8StrLen(s) : Number.MAX_SAFE_INTEGER;
-  } catch {
-    return Number.MAX_SAFE_INTEGER;
-  }
+  try { const s = JSON.stringify(v); return isStr(s) ? utf8ByteLength(s) : Number.MAX_SAFE_INTEGER; }
+  catch { return Number.MAX_SAFE_INTEGER; }
 };
 interface CachedRankByteLen {
   readonly b: number;
@@ -256,42 +247,17 @@ export interface OfflineCacheScope {
   readonly storeId?: string;
 }
 
-export function parseOfflineCachePartition(
-  dbName: string,
-  expected?: OfflineCacheScope,
-): OfflineCachePartition {
-  const prefix = `${IDB_PREFIX}:`;
-  if (!dbName.startsWith(prefix)) {
-    throw new Error(`Invalid partitioned IDB name: ${dbName}`);
+export function parseOfflineCachePartition(dbName: string, expected?: OfflineCacheScope): OfflineCachePartition {
+  const parts = dbName.startsWith(`${IDB_PREFIX}:`) ? dbName.slice(IDB_PREFIX.length + 1).split(':') : [];
+  if (parts.length !== 3 || parts.some((p) => !p)) throw new Error(`Invalid partitioned IDB: ${dbName}`);
+  let instanceId = '', principalHash = '', storeId = '';
+  try { [instanceId, principalHash, storeId] = parts.map(decodeURIComponent) as [string, string, string]; }
+  catch { throw new Error(`Invalid partitioned IDB: ${dbName}`); }
+  if (!INSTANCE_ID_RE.test(instanceId) || !principalHash.trim() || !storeId.trim() || formatIdbName(principalHash, storeId, instanceId) !== dbName) {
+    throw new Error(`Invalid partitioned IDB: ${dbName}`);
   }
-  const parts = dbName.slice(prefix.length).split(':');
-  if (parts.length !== 3 || !parts[0] || !parts[1] || !parts[2]) {
-    throw new Error(`Invalid partitioned IDB scope: ${dbName}`);
-  }
-  let instanceId: string;
-  let principalHash: string;
-  let storeId: string;
-  try {
-    instanceId = decodeURIComponent(parts[0]);
-    principalHash = decodeURIComponent(parts[1]);
-    storeId = decodeURIComponent(parts[2]);
-  } catch {
-    throw new Error(`Malformed partitioned IDB encoding: ${dbName}`);
-  }
-  if (
-    !INSTANCE_ID_RE.test(instanceId) ||
-    !principalHash.trim() ||
-    !storeId.trim() ||
-    formatIdbName(principalHash, storeId, instanceId) !== dbName
-  ) {
-    throw new Error(`Invalid partitioned IDB tuple: ${dbName}`);
-  }
-  if (
-    (expected?.instanceId !== undefined && expected.instanceId.trim() !== instanceId) ||
-    (expected?.principalHash !== undefined && expected.principalHash.trim() !== principalHash) ||
-    (expected?.storeId !== undefined && expected.storeId.trim() !== storeId)
-  ) {
-    throw new Error('OfflineCache (instanceId, principalHash, storeId) partition mismatch');
+  if ((expected?.instanceId !== undefined && expected.instanceId.trim() !== instanceId) || (expected?.principalHash !== undefined && expected.principalHash.trim() !== principalHash) || (expected?.storeId !== undefined && expected.storeId.trim() !== storeId)) {
+    throw new Error('OfflineCache partition mismatch');
   }
   return Object.freeze({ instanceId, principalHash, storeId, dbName });
 }
@@ -299,584 +265,180 @@ export function parseOfflineCachePartition(
 type CachePurgeMsg = { readonly dbName: string; readonly instanceId: string };
 const cachePurgeListeners = new Set<(msg: CachePurgeMsg) => void>();
 let cachePurgeBc: BroadcastChannel | null = null;
-
-function openBroadcastChannel(name: string): BroadcastChannel | null {
-  try {
-    if (typeof BroadcastChannel !== 'function') return null;
-    const bc = new BroadcastChannel(name);
-    (bc as { unref?(): void }).unref?.();
-    return bc;
-  } catch {
-    return null;
-  }
-}
-
+const openBc = (n: string): BroadcastChannel | null => {
+  try { if (typeof BroadcastChannel !== 'function') return null; const bc = new BroadcastChannel(n); (bc as { unref?(): void }).unref?.(); return bc; } catch { return null; }
+};
+const firePurge = (m: CachePurgeMsg) => [...cachePurgeListeners].forEach((cb) => { try { cb(m); } catch {} });
 function subscribeCachePurge(fn: (msg: CachePurgeMsg) => void): () => void {
-  if (!cachePurgeBc) {
-    cachePurgeBc = openBroadcastChannel(CACHE_PURGE_CHANNEL);
-    if (cachePurgeBc) {
-      cachePurgeBc.onmessage = (ev: MessageEvent) => {
-        const d: unknown = ev.data;
-        if (!isObj(d) || !isStr(d['dbName']) || !isStr(d['instanceId'])) return;
-        const msg: CachePurgeMsg = { dbName: d['dbName'], instanceId: d['instanceId'] };
-        for (const cb of [...cachePurgeListeners]) {
-          try { cb(msg); } catch { /* isolate listener failure */ }
-        }
-      };
-    }
+  if (!cachePurgeBc && (cachePurgeBc = openBc(CACHE_PURGE_CHANNEL))) {
+    cachePurgeBc.onmessage = ({ data: d }: MessageEvent) => { isObj(d) && isStr(d.dbName) && isStr(d.instanceId) && firePurge({ dbName: d.dbName, instanceId: d.instanceId }); };
   }
   cachePurgeListeners.add(fn);
-  return () => {
-    cachePurgeListeners.delete(fn);
-    if (cachePurgeListeners.size === 0 && cachePurgeBc) {
-      try { cachePurgeBc.close(); } catch { /* ignore */ }
-      cachePurgeBc = null;
-    }
-  };
+  return () => { cachePurgeListeners.delete(fn); if (!cachePurgeListeners.size && cachePurgeBc) { try { cachePurgeBc.close(); } catch {} cachePurgeBc = null; } };
 }
-
 function emitCachePurge(msg: CachePurgeMsg): void {
-  for (const cb of [...cachePurgeListeners]) {
-    try { cb(msg); } catch { /* isolate listener failure */ }
-  }
-  const bc = cachePurgeBc ?? openBroadcastChannel(CACHE_PURGE_CHANNEL);
-  if (!bc) return;
-  try { bc.postMessage(msg); } catch { /* ignore */ }
-  if (bc !== cachePurgeBc) {
-    try { bc.close(); } catch { /* ignore */ }
-  }
+  firePurge(msg); const bc = cachePurgeBc ?? openBc(CACHE_PURGE_CHANNEL);
+  if (bc) { try { bc.postMessage(msg); } catch {} if (bc !== cachePurgeBc) try { bc.close(); } catch {} }
 }
-
-function matchesPurgeTarget(target: PurgeTarget, partition: OfflineCachePartition): boolean {
-  return (
-    target === null ||
-    target === partition.dbName ||
-    (isObj(target) && target['instanceId'] === partition.instanceId)
-  );
-}
-
-function raceTimeout(task: Promise<void>, timeoutMs: number): Promise<void> {
-  return new Promise((resolve) => {
-    let done = false;
-    const finish = (): void => {
-      if (done) return;
-      done = true;
-      clearTimeout(timer);
-      resolve();
-    };
-    const timer = setTimeout(finish, timeoutMs);
-    (timer as { unref?(): void }).unref?.();
-    task.then(finish, finish);
-  });
-}
+const matchesPurgeTarget = (t: PurgeTarget, p: OfflineCachePartition) => t === null || t === p.dbName || (isObj(t) && t.instanceId === p.instanceId);
+const raceTimeout = (task: Promise<void>, ms: number) => new Promise<void>((res) => {
+  const t = setTimeout(res, ms); (t as { unref?(): void }).unref?.(); task.then(() => { clearTimeout(t); res(); }, () => { clearTimeout(t); res(); });
+});
 
 // Compact pure-TS SHA-256 (FIPS 180-4) fallback for non-secure HTTP origins lacking crypto.subtle.
-const SHA_K = new Uint32Array([
-  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
-]);
-const rotr = (x: number, n: number): number => (x >>> n) | (x << (32 - n));
-
+const SHA_K = new Uint32Array(64), SHA_H = new Uint32Array(8), rotr = (x: number, n: number) => (x >>> n) | (x << (32 - n));
+for (let p = 2, n = 0, d: number; n < 64; p++) {
+  for (d = 2; d * d <= p && p % d; d++);
+  if (d * d > p) { if (n < 8) SHA_H[n] = ((p ** 0.5 % 1) * 4294967296) >>> 0; SHA_K[n++] = ((Math.cbrt(p) % 1) * 4294967296) >>> 0; }
+}
 export function sha256HexSync(input: Uint8Array | string): string {
-  const data = typeof input === 'string' ? ENC.encode(input) : input;
-  const bitLen = data.length * 8;
-  const padLen = ((data.length + 9 + 63) >> 6) << 6;
-  const buf = new Uint8Array(padLen);
-  buf.set(data);
-  buf[data.length] = 0x80;
-  const dv = new DataView(buf.buffer);
-  dv.setUint32(padLen - 8, Math.floor(bitLen / 0x100000000), false);
-  dv.setUint32(padLen - 4, bitLen >>> 0, false);
-  const h = new Uint32Array([
-    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
-    0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
-  ]);
-  const w = new Uint32Array(64);
-  for (let off = 0; off < padLen; off += 64) {
-    for (let i = 0; i < 16; i++) w[i] = dv.getUint32(off + i * 4, false);
-    for (let i = 16; i < 64; i++) {
-      const w15 = w[i - 15]!;
-      const w2 = w[i - 2]!;
-      const s0 = rotr(w15, 7) ^ rotr(w15, 18) ^ (w15 >>> 3);
-      const s1 = rotr(w2, 17) ^ rotr(w2, 19) ^ (w2 >>> 10);
-      w[i] = (w[i - 16]! + s0 + w[i - 7]! + s1) >>> 0;
+  const data = isStr(input) ? ENC.encode(input) : input, bits = data.length * 8, pad = ((data.length + 72) >> 6) << 6,
+    buf = new Uint8Array(pad), dv = new DataView(buf.buffer), h = new Uint32Array(SHA_H), w = new Uint32Array(64);
+  buf.set(data); buf[data.length] = 128; dv.setUint32(pad - 8, Math.floor(bits / 4294967296)); dv.setUint32(pad - 4, bits >>> 0);
+  for (let o = 0, i: number; o < pad; o += 64) {
+    for (i = 0; i < 64; i++) { const x = w[i - 15]!, y = w[i - 2]!; w[i] = i < 16 ? dv.getUint32(o + i * 4) : (w[i - 16]! + (rotr(x, 7) ^ rotr(x, 18) ^ (x >>> 3)) + w[i - 7]! + (rotr(y, 17) ^ rotr(y, 19) ^ (y >>> 10))) >>> 0; }
+    let [a, b, c, d, e, f, g, z] = h as unknown as [number, number, number, number, number, number, number, number];
+    for (i = 0; i < 64; i++) {
+      const t1 = (z + (rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25)) + ((e & f) ^ (~e & g)) + SHA_K[i]! + w[i]!) >>> 0;
+      z = g; g = f; f = e; e = (d + t1) >>> 0; d = c; c = b; b = a; a = (t1 + (((rotr(b, 2) ^ rotr(b, 13) ^ rotr(b, 22)) + ((b & d) ^ (c & (b ^ d)))) >>> 0)) >>> 0;
     }
-    let a = h[0]!, b = h[1]!, c = h[2]!, d = h[3]!, e = h[4]!, f = h[5]!, g = h[6]!, hh = h[7]!;
-    for (let i = 0; i < 64; i++) {
-      const s1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
-      const ch = (e & f) ^ (~e & g);
-      const t1 = (hh + s1 + ch + SHA_K[i]! + w[i]!) >>> 0;
-      const s0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
-      const maj = (a & b) ^ (a & c) ^ (b & c);
-      const t2 = (s0 + maj) >>> 0;
-      hh = g; g = f; f = e; e = (d + t1) >>> 0;
-      d = c; c = b; b = a; a = (t1 + t2) >>> 0;
-    }
-    h[0] = (h[0]! + a) >>> 0; h[1] = (h[1]! + b) >>> 0; h[2] = (h[2]! + c) >>> 0; h[3] = (h[3]! + d) >>> 0;
-    h[4] = (h[4]! + e) >>> 0; h[5] = (h[5]! + f) >>> 0; h[6] = (h[6]! + g) >>> 0; h[7] = (h[7]! + hh) >>> 0;
+    [a, b, c, d, e, f, g, z].forEach((v, j) => { h[j] = (h[j]! + v) >>> 0; });
   }
-  let out = '';
-  for (let i = 0; i < 8; i++) out += h[i]!.toString(16).padStart(8, '0');
-  return out;
+  return [...h].map((v) => v.toString(16).padStart(8, '0')).join('');
 }
-
 export async function sha256Hex(input: Uint8Array | ArrayBuffer | Blob | string): Promise<string> {
-  const bytes = typeof input === 'string'
-    ? ENC.encode(input)
-    : input instanceof Uint8Array
-      ? input
-      : input instanceof ArrayBuffer
-        ? new Uint8Array(input)
-        : new Uint8Array(await input.arrayBuffer());
-  const subtle = globalThis.crypto?.subtle;
-  if (subtle && typeof subtle.digest === 'function') {
-    try {
-      const digest = new Uint8Array(await subtle.digest('SHA-256', bytes as BufferSource));
-      let out = '';
-      for (let i = 0; i < digest.length; i++) out += digest[i]!.toString(16).padStart(2, '0');
-      return out;
-    } catch {
-      /* fall back to pure-TS SHA-256 on restricted/non-secure contexts */
-    }
-  }
-  return sha256HexSync(bytes);
+  const b = isStr(input) ? ENC.encode(input) : input instanceof Uint8Array ? input : new Uint8Array(input instanceof ArrayBuffer ? input : await input.arrayBuffer());
+  try { if (globalThis.crypto?.subtle?.digest) return [...new Uint8Array(await globalThis.crypto.subtle.digest('SHA-256', b as BufferSource))].map((x) => x.toString(16).padStart(2, '0')).join(''); } catch {}
+  return sha256HexSync(b);
 }
-
 export function parseRetryAfterMs(raw: string | null | undefined, nowMs = Date.now()): number | undefined {
-  const s = (raw ?? '').trim();
-  if (!s) return undefined;
-  let ms: number;
-  if (/^\d+(?:\.\d+)?$/.test(s)) {
-    ms = Number(s) * 1_000;
-  } else {
-    const parsed = Date.parse(s);
-    if (!Number.isFinite(parsed)) return undefined;
-    ms = parsed - nowMs;
-  }
-  if (!Number.isFinite(ms)) return undefined;
-  return Math.max(250, Math.min(300_000, Math.round(ms)));
+  const s = (raw ?? '').trim(), ms = !s ? NaN : /^\d+(?:\.\d+)?$/.test(s) ? +s * 1e3 : Date.parse(s) - nowMs;
+  return Number.isFinite(ms) ? Math.max(250, Math.min(3e5, Math.round(ms))) : undefined;
 }
-
 export function dataUrlToBlob(dataUrl: string): Blob {
   const m = /^data:([^;,]+)?;base64,([\s\S]*)$/i.exec(dataUrl.trim());
-  if (!m) throw new Error('Invalid base64 image data URL');
-  const mime = (m[1] ?? 'application/octet-stream').trim().toLowerCase() || 'application/octet-stream';
-  const bin = atob((m[2] ?? '').replace(/\s+/g, ''));
-  const bytes = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-  return new Blob([bytes], { type: mime });
+  if (!m) throw new Error('Invalid data URL');
+  return new Blob([Uint8Array.from(atob((m[2] ?? '').replace(/\s+/g, '')), (c) => c.charCodeAt(0))], { type: (m[1] ?? '').trim().toLowerCase() || 'application/octet-stream' });
 }
-
 export async function blobToBase64DataUrl(blob: Blob, mimeOverride?: string): Promise<string> {
-  const mime = (mimeOverride || blob.type || 'application/octet-stream').split(';')[0]!.trim().toLowerCase()
-    || 'application/octet-stream';
-  const bytes = new Uint8Array(await blob.arrayBuffer());
-  const chunk = 0x8000;
-  let bin = '';
-  for (let i = 0; i < bytes.length; i += chunk) {
-    bin += String.fromCharCode(...bytes.subarray(i, i + chunk));
-  }
-  return `data:${mime};base64,${btoa(bin)}`;
+  const b = new Uint8Array(await blob.arrayBuffer()); let s = '';
+  for (let i = 0; i < b.length; i += 0x8000) s += String.fromCharCode(...b.subarray(i, i + 0x8000));
+  return `data:${(mimeOverride || blob.type || '').split(';')[0]!.trim().toLowerCase() || 'application/octet-stream'};base64,${btoa(s)}`;
 }
-
-export function normalizeInstanceId(raw: string | null | undefined): string {
-  const s = (raw ?? '').trim();
-  return INSTANCE_ID_RE.test(s) ? s : 'default';
-}
-
-export function draftsChannelName(instanceId?: string, principalHash?: string, storeId = 'default'): string {
-  const iid = encodeURIComponent(normalizeInstanceId(instanceId));
-  const ph = encodeURIComponent((principalHash ?? '').trim() || 'anon');
-  const sid = encodeURIComponent(storeId.trim() || 'default');
-  return `imp-wb-v2:${iid}:${ph}:${sid}:drafts`;
-}
-
-export function computePrincipalHash(userName: string | null | undefined, authRequired = false): string {
-  const clean = (userName ?? '').trim().replace(/^human:/, '');
-  const canonical = clean ? `human:${clean}` : authRequired ? 'human:owner' : 'anon';
-  return sha256HexSync(canonical).slice(0, 32);
-}
-
-export function wbStorageKey(instanceId: string, suffix: string): string {
-  return `imp.wb.v2:${normalizeInstanceId(instanceId)}:${suffix}`;
-}
+export const normalizeInstanceId = (raw?: string | null): string => INSTANCE_ID_RE.test((raw ?? '').trim()) ? raw!.trim() : 'default';
+export const draftsChannelName = (iid?: string, ph?: string, sid = 'default'): string =>
+  `imp-wb-v2:${encodeURIComponent(normalizeInstanceId(iid))}:${encodeURIComponent((ph ?? '').trim() || 'anon')}:${encodeURIComponent(sid.trim() || 'default')}:drafts`;
+export const computePrincipalHash = (userName?: string | null, authRequired = false): string => {
+  const c = (userName ?? '').trim().replace(/^human:/, '');
+  return sha256HexSync(c ? `human:${c}` : authRequired ? 'human:owner' : 'anon').slice(0, 32);
+};
+export const wbStorageKey = (iid: string, suffix: string): string => `imp.wb.v2:${normalizeInstanceId(iid)}:${suffix}`;
 
 export interface BootSessionPointer {
-  readonly principalHash: string;
-  readonly userName: string;
-  readonly storeId: string;
-  readonly schemaVersion: number;
-  readonly uiVersion: string;
-  readonly authRequired: boolean;
-  readonly bootUrl: string;
+  readonly principalHash: string; readonly userName: string; readonly storeId: string;
+  readonly schemaVersion: number; readonly uiVersion: string; readonly authRequired: boolean; readonly bootUrl: string;
 }
-
-export function readBootSession(
-  storage: Storage | null | undefined,
-  instanceId: string,
-): BootSessionPointer | null {
-  if (!storage) return null;
+export function readBootSession(storage: Storage | null | undefined, iid: string): BootSessionPointer | null {
   try {
-    const raw = storage.getItem(wbStorageKey(instanceId, 'session'));
-    if (!raw) return null;
-    const o: unknown = JSON.parse(raw);
-    if (!isObj(o) || !isStr(o['principalHash']) || !/^[0-9a-f]{32}$/.test(o['principalHash'])) {
-      return null;
-    }
-    const sv = o['schemaVersion'];
-    return {
-      principalHash: o['principalHash'],
-      userName: isStr(o['userName']) ? o['userName'] : '',
-      storeId: isStr(o['storeId']) && o['storeId'] ? o['storeId'] : 'default',
-      schemaVersion: typeof sv === 'number' && Number.isSafeInteger(sv) && sv > 0 ? sv : 1,
-      uiVersion: isStr(o['uiVersion']) ? o['uiVersion'] : '',
-      authRequired: o['authRequired'] === true,
-      bootUrl: isStr(o['bootUrl']) ? o['bootUrl'] : '',
-    };
-  } catch {
-    return null;
-  }
+    const o: unknown = storage ? JSON.parse(storage.getItem(wbStorageKey(iid, 'session')) ?? '') : null;
+    if (!isObj(o) || !isStr(o.principalHash) || !/^[0-9a-f]{32}$/.test(o.principalHash)) return null;
+    return { principalHash: o.principalHash, userName: isStr(o.userName) ? o.userName : '', storeId: isStr(o.storeId) && o.storeId || 'default', schemaVersion: typeof o.schemaVersion === 'number' && Number.isSafeInteger(o.schemaVersion) && o.schemaVersion > 0 ? o.schemaVersion : 1, uiVersion: isStr(o.uiVersion) ? o.uiVersion : '', authRequired: o.authRequired === true, bootUrl: isStr(o.bootUrl) ? o.bootUrl : '' };
+  } catch { return null; }
 }
-
-export function writeBootSession(
-  storage: Storage | null | undefined,
-  instanceId: string,
-  session: BootSessionPointer,
-): void {
-  if (!storage) return;
-  try {
-    storage.setItem(wbStorageKey(instanceId, 'session'), JSON.stringify(session));
-  } catch {
-    /* ignore quota/private-mode errors */
-  }
+export function writeBootSession(storage: Storage | null | undefined, iid: string, s: BootSessionPointer): void {
+  try { storage?.setItem(wbStorageKey(iid, 'session'), JSON.stringify(s)); } catch {}
 }
-
-export function isFirstInstanceDb(
-  storage: Storage | null | undefined,
-  instanceId: string,
-  dbName: string,
-): boolean {
+export function isFirstInstanceDb(storage: Storage | null | undefined, iid: string, dbName: string): boolean {
   if (!storage) return true;
   try {
-    const raw = storage.getItem(wbStorageKey(instanceId, 'dbs'));
-    if (!raw) return true;
-    const parsed: unknown = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return true;
-    const list = parsed.filter(isStr);
-    return list.length === 0 || (list.length === 1 && list[0] === dbName);
-  } catch {
-    return false;
-  }
+    const raw = storage.getItem(wbStorageKey(iid, 'dbs')), p: unknown = raw ? JSON.parse(raw) : null, a = Array.isArray(p) ? p.filter(isStr) : [];
+    return !a.length || (a.length === 1 && a[0] === dbName);
+  } catch { return false; }
 }
-
-export function registerInstanceDb(
-  storage: Storage | null | undefined,
-  instanceId: string,
-  dbName: string,
-): void {
+export function registerInstanceDb(storage: Storage | null | undefined, iid: string, dbName: string): void {
   if (!storage || !dbName) return;
-  const key = wbStorageKey(instanceId, 'dbs');
   try {
-    const raw = storage.getItem(key);
-    const parsed: unknown = raw ? JSON.parse(raw) : [];
-    const list = Array.isArray(parsed) ? parsed.filter(isStr) : [];
-    if (!list.includes(dbName)) {
-      list.push(dbName);
-      storage.setItem(key, JSON.stringify(list.slice(-32)));
-    }
-  } catch {
-    /* ignore */
-  }
+    const k = wbStorageKey(iid, 'dbs'), raw = storage.getItem(k), p: unknown = raw ? JSON.parse(raw) : [], a = Array.isArray(p) ? p.filter(isStr) : [];
+    if (!a.includes(dbName)) storage.setItem(k, JSON.stringify([...a, dbName].slice(-32)));
+  } catch {}
 }
 
-export interface PageCursor {
-  readonly beforeTs: number;
-  readonly beforeId: string;
-}
-
-const clampLimit = (limit: number): number =>
-  Math.max(1, Math.min(100, Number.isFinite(limit) ? Math.trunc(limit) : 75));
-const fmtCursor = (cursor?: PageCursor | null): string =>
-  cursor && cursor.beforeId ? `${cursor.beforeTs}:${encodeURIComponent(cursor.beforeId)}` : 'head';
-
-export const feedChannelScopeKey = (channel: string): string =>
-  `feed:ch:${encodeURIComponent(channel)}`;
-export const feedChannelPageKey = (channel: string, limit: number, cursor?: PageCursor | null): string =>
-  `${feedChannelScopeKey(channel)}:l${clampLimit(limit)}:c${fmtCursor(cursor)}`;
-export const feedThreadScopeKey = (rootId: string): string =>
-  `feed:th:${encodeURIComponent(rootId)}`;
-export const feedThreadPageKey = (rootId: string, limit: number, cursor?: PageCursor | null): string =>
-  `${feedThreadScopeKey(rootId)}:l${clampLimit(limit)}:c${fmtCursor(cursor)}`;
-export const threadAliasKey = (requestedId: string): string =>
-  `alias:th:${encodeURIComponent(requestedId)}`;
-export const threadLineageKey = (id: string): string =>
-  `thread:lineage:${encodeURIComponent(id)}`;
+export interface PageCursor { readonly beforeTs: number; readonly beforeId: string; }
+const fmtPage = (pfx: string, limit: number, c?: PageCursor | null) =>
+  `${pfx}:l${Math.max(1, Math.min(100, Number.isFinite(limit) ? Math.trunc(limit) : 75))}:c${c?.beforeId ? `${c.beforeTs}:${encodeURIComponent(c.beforeId)}` : 'head'}`;
+export const feedChannelScopeKey = (ch: string) => `feed:ch:${encodeURIComponent(ch)}`;
+export const feedChannelPageKey = (ch: string, l: number, c?: PageCursor | null) => fmtPage(feedChannelScopeKey(ch), l, c);
+export const feedThreadScopeKey = (id: string) => `feed:th:${encodeURIComponent(id)}`;
+export const feedThreadPageKey = (id: string, l: number, c?: PageCursor | null) => fmtPage(feedThreadScopeKey(id), l, c);
+export const threadAliasKey = (id: string) => `alias:th:${encodeURIComponent(id)}`;
+export const threadLineageKey = (id: string) => `thread:lineage:${encodeURIComponent(id)}`;
 export const THREAD_BRANCHES_KEY = 'thread:branches';
-export const tasksListPageKey = (filterKey: string, limit: number, cursor?: PageCursor | null): string =>
-  `tasks:list:${encodeURIComponent(filterKey)}:l${clampLimit(limit)}:c${fmtCursor(cursor)}`;
-export const tasksDetailKey = (id: string): string =>
-  `tasks:detail:${encodeURIComponent(id)}`;
-export const snapPageKey = (name: string): string => `snap:${name}`;
+export const tasksListPageKey = (fk: string, l: number, c?: PageCursor | null) => fmtPage(`tasks:list:${encodeURIComponent(fk)}`, l, c);
+export const tasksDetailKey = (id: string) => `tasks:detail:${encodeURIComponent(id)}`;
+export const snapPageKey = (n: string) => `snap:${n}`;
 
 export function redactSettingsForCache<T>(snapshot: T): T {
   if (!isObj(snapshot)) return snapshot;
-  const clone = structuredClone(snapshot) as Record<string, unknown>;
-  const scrubField = (f: unknown): void => {
-    if (!isObj(f)) return;
-    const ctrl = f['control'];
-    const isSecret =
-      ctrl === 'secret' ||
-      (isObj(ctrl) && ctrl['kind'] === 'secret') ||
-      f['secret'] === true ||
-      f['kind'] === 'secret';
-    if (!isSecret) return;
-    for (const prop of ['value', 'effectiveValue', 'effective_value', 'userValue', 'user_value', 'rawValue', 'raw_value', 'defaultValue', 'default_value']) {
-      if (prop in f && f[prop] != null && f[prop] !== '') f[prop] = '[REDACTED]';
-    }
-  };
-  const sections = clone['sections'];
-  if (Array.isArray(sections)) {
-    for (const sec of sections) {
-      if (isObj(sec) && Array.isArray(sec['fields'])) {
-        for (const f of sec['fields']) scrubField(f);
+  const clone = structuredClone(snapshot) as Record<string, unknown>,
+    keys = ['value', 'effectiveValue', 'effective_value', 'userValue', 'user_value', 'rawValue', 'raw_value', 'defaultValue', 'default_value'],
+    scrub = (arr: unknown) => Array.isArray(arr) && arr.forEach((f) => {
+      if (isObj(f) && (f.control === 'secret' || (isObj(f.control) && f.control.kind === 'secret') || f.secret === true || f.kind === 'secret')) {
+        keys.forEach((p) => { if (f[p] != null && f[p] !== '') f[p] = '[REDACTED]'; });
       }
-      if (isObj(sec) && Array.isArray(sec['groups'])) {
-        for (const g of sec['groups']) {
-          if (isObj(g) && Array.isArray(g['fields'])) {
-            for (const f of g['fields']) scrubField(f);
-          }
-        }
-      }
-    }
-  }
-  if (Array.isArray(clone['fields'])) {
-    for (const f of clone['fields']) scrubField(f);
-  }
+    });
+  Array.isArray(clone.sections) && clone.sections.forEach((s) => isObj(s) && (scrub(s.fields), Array.isArray(s.groups) && s.groups.forEach((g) => isObj(g) && scrub(g.fields))));
+  scrub(clone.fields);
   return clone as T;
 }
 
 export interface RankBootSnapshotOptions extends Partial<WorkbenchPageOfflineHint> {
-  readonly activeChannel?: string | null;
-  readonly activeThreadId?: string | null;
-  readonly maxBytes?: number;
+  readonly activeChannel?: string | null; readonly activeThreadId?: string | null; readonly maxBytes?: number;
 }
+const cleanCh = (r?: string | null) => (r ?? '').trim().toLowerCase().replace(/^(?:channel:|[>#])/, '').trim(),
+  normalizeBootChannel = (r?: string | null) => cleanCh(r) || 'main',
+  isNodeInChannel = (n: NodeRecord, ch: string): boolean => {
+    let any = false;
+    for (const t of n.tags) if (t.toLowerCase().startsWith('channel:')) { const c = t.slice(8).trim().toLowerCase(); if (c && (any = true, c === ch)) return true; }
+    const bc = isStr(n.body.channel) ? cleanCh(n.body.channel) : '';
+    return bc ? bc === ch : ch === 'main' && !any;
+  },
+  isNodeInThread = (n: NodeRecord, th: string) => !!th && (n.id === th || n.body.thread_id === th || n.body.reply_to === th),
+  tierIdx = (ts: readonly (readonly string[])[] | undefined, hit: (t: readonly string[]) => boolean) => {
+    if (!ts?.length) return 0;
+    const i = ts.findIndex(hit); return i < 0 ? ts.length : i;
+  },
+  pct = (r: number | undefined, fb: number, mx: number) => typeof r === 'number' && Number.isFinite(r) ? Math.max(0, Math.min(mx, Math.floor(r))) : fb;
 
-const normalizeBootChannel = (raw: string | null | undefined): string =>
-  (raw ?? '').trim().toLowerCase().replace(/^(?:channel:|[>#])/, '').trim() || 'main';
-
-const isNodeInChannel = (n: NodeRecord, targetChannel: string): boolean => {
-  let hasAnyChannel = false;
-  for (const raw of n.tags) {
-    if (!raw.toLowerCase().startsWith('channel:')) continue;
-    const name = raw.slice('channel:'.length).trim().toLowerCase();
-    if (!name) continue;
-    hasAnyChannel = true;
-    if (name === targetChannel) return true;
+export function rankBootSnapshot(viewId: string, cp: CheckpointInput, opts?: RankBootSnapshotOptions): BootSnapshot {
+  const v = viewId.trim() || 'settings', nt = opts?.nodeTagTiers, rt = opts?.rowTableTiers,
+    hasCh = isStr(opts?.activeChannel) && !!opts.activeChannel.trim(), ch = normalizeBootChannel(opts?.activeChannel), th = (opts?.activeThreadId ?? '').trim(),
+    cap = Math.max(512, Math.min(MAX_BOOT_SNAPSHOT_BYTES, opts?.maxBytes !== undefined && Number.isFinite(opts.maxBytes) ? Math.trunc(opts.maxBytes) : MAX_BOOT_SNAPSHOT_BYTES)),
+    live: NodeRecord[] = [], tm = new Map<NodeRecord, number>(), act = new Set<string>();
+  for (const n of cp.nodes) if (!n.deleted) {
+    live.push(n);
+    const b = tierIdx(nt, (t) => t.some((x) => n.tags.includes(x))), inT = isNodeInThread(n, th), inC = hasCh && isNodeInChannel(n, ch),
+      def = hasCh && (n.tags.includes('channel') || n.tags.includes('plugin_channel')) && (n.id.toLowerCase() === `channel:${ch}` || (isStr(n.body.name) && normalizeBootChannel(n.body.name) === ch));
+    tm.set(n, hasCh || th ? b * 4 + (def ? 0 : inT ? 1 : inC ? 2 : 3) : b);
+    if (inT || inC) act.add(n.id);
   }
-  const bodyChannel = n.body['channel'];
-  if (isStr(bodyChannel)) {
-    const clean = bodyChannel.trim().toLowerCase().replace(/^(?:channel:|[>#])/, '').trim();
-    if (clean) {
-      hasAnyChannel = true;
-      if (clean === targetChannel) return true;
-    }
-  }
-  return targetChannel === 'main' && !hasAnyChannel;
-};
-
-const isActiveChannelDef = (n: NodeRecord, targetChannel: string): boolean => {
-  if (n.id.toLowerCase() === `channel:${targetChannel}`) return true;
-  const name = n.body['name'];
-  return isStr(name) && normalizeBootChannel(name) === targetChannel;
-};
-
-const isNodeInThread = (n: NodeRecord, threadId: string): boolean =>
-  !!threadId && (n.id === threadId || n.body['thread_id'] === threadId || n.body['reply_to'] === threadId);
-
-const nodeTier = (
-  tiers: readonly (readonly string[])[] | undefined,
-  n: NodeRecord,
-  activeChannel: string,
-  hasExplicitChannel: boolean,
-  activeThreadId: string,
-): number => {
-  const tags = n.tags;
-  let base = 0;
-  if (tiers && tiers.length > 0) {
-    base = tiers.length;
-    for (let i = 0; i < tiers.length; i++) {
-      const tier = tiers[i]!;
-      let matched = false;
-      for (let j = 0; j < tier.length; j++) {
-        if (tags.includes(tier[j]!)) {
-          matched = true;
-          break;
-        }
-      }
-      if (matched) {
-        base = i;
-        break;
-      }
-    }
-  }
-  if (!hasExplicitChannel && !activeThreadId) return base;
-  let sub = 3;
-  if (
-    hasExplicitChannel &&
-    (tags.includes('channel') || tags.includes('plugin_channel')) &&
-    isActiveChannelDef(n, activeChannel)
-  ) {
-    sub = 0;
-  } else if (activeThreadId && isNodeInThread(n, activeThreadId)) {
-    sub = 1;
-  } else if (hasExplicitChannel && isNodeInChannel(n, activeChannel)) {
-    sub = 2;
-  }
-  return base * 4 + sub;
-};
-
-const rowTargetNodeId = (r: TableRowRecord): string | null => {
-  const mid = r.fields['message_id'] ?? r.fields['node_id'];
-  return isStr(mid) && mid ? mid : null;
-};
-
-const rowTier = (
-  tiers: readonly (readonly string[])[] | undefined,
-  r: TableRowRecord,
-  activeNodeIds: ReadonlySet<string>,
-): number => {
-  const tb = r.table;
-  let base = 0;
-  if (tiers && tiers.length > 0) {
-    base = tiers.length;
-    for (let i = 0; i < tiers.length; i++) {
-      if (tiers[i]!.includes(tb)) {
-        base = i;
-        break;
-      }
-    }
-  }
-  if (activeNodeIds.size === 0) return base;
-  const target = rowTargetNodeId(r);
-  return base * 2 + (target && activeNodeIds.has(target) ? 0 : 1);
-};
-
-const clampBudgetPct = (raw: number | undefined, fallback: number, max: number): number =>
-  typeof raw === 'number' && Number.isFinite(raw) ? Math.max(0, Math.min(max, Math.floor(raw))) : fallback;
-
-/**
- * Ranks and pre-budgets a coherent active-page + active-channel BootSnapshot strictly from the
- * page's declarative `[[ui.pages.offline]]` hint (falling back to pure `updated_at` recency and a
- * 25% row / 15% edge / 60% node split when omitted) within `MAX_BOOT_SNAPSHOT_BYTES` (`512 KiB`)
- * so `encodeBootSnapshot` packs in one pass while keeping active-channel/thread records, required
- * rows, and incident edges ahead of inactive channels (`specs/workbench.md` §7.4).
- */
-export function rankBootSnapshot(
-  viewId: string,
-  cp: CheckpointInput,
-  opts?: RankBootSnapshotOptions,
-): BootSnapshot {
-  const v = viewId.trim() || 'settings';
-  const nodeTiers = opts?.nodeTagTiers;
-  const rowTiers = opts?.rowTableTiers;
-  const rawChannel = opts?.activeChannel;
-  const hasExplicitChannel = isStr(rawChannel) && rawChannel.trim().length > 0;
-  const activeChannel = normalizeBootChannel(rawChannel);
-  const activeThreadId = (opts?.activeThreadId ?? '').trim();
-  const hardCap = Math.max(
-    512,
-    Math.min(
-      MAX_BOOT_SNAPSHOT_BYTES,
-      opts?.maxBytes !== undefined && Number.isFinite(opts.maxBytes)
-        ? Math.trunc(opts.maxBytes)
-        : MAX_BOOT_SNAPSHOT_BYTES,
-    ),
-  );
-
-  const liveNodes: NodeRecord[] = [];
-  const tierMap = new Map<NodeRecord, number>();
-  const activeMsgIds = new Set<string>();
-  for (const n of cp.nodes) {
-    if (n.deleted) continue;
-    liveNodes.push(n);
-    const tier = nodeTier(nodeTiers, n, activeChannel, hasExplicitChannel, activeThreadId);
-    tierMap.set(n, tier);
-    if (
-      (activeThreadId && isNodeInThread(n, activeThreadId)) ||
-      (hasExplicitChannel && isNodeInChannel(n, activeChannel))
-    ) {
-      activeMsgIds.add(n.id);
-    }
-  }
-  liveNodes.sort((a, b) => (tierMap.get(a)! - tierMap.get(b)!) || (b.updated_at - a.updated_at));
-  const sortedRows =
-    (rowTiers && rowTiers.length > 0) || activeMsgIds.size > 0
-      ? [...cp.rows].sort((a, b) => rowTier(rowTiers, a, activeMsgIds) - rowTier(rowTiers, b, activeMsgIds))
-      : [...cp.rows];
-
-  // Exact binary envelope overhead: 8-byte (magic + CRC32) + JSON `[1,viewId,meta,true,[],[],[]]`.
-  const envelopeOverhead = 8 + byteLen([1, v, cp.meta, true, [], [], []]);
-  const budget = Math.max(0, hardCap - envelopeOverhead);
-  const rowPct = clampBudgetPct(opts?.rowBudgetPct, 25, 90);
-  const rawEdgePct = clampBudgetPct(opts?.edgeBudgetPct, 15, 50);
-  const edgePct = rowPct + rawEdgePct <= 95 ? rawEdgePct : Math.max(0, 95 - rowPct);
-  const rowReserve = Math.floor((budget * rowPct) / 100);
-  const edgeReserve = Math.floor((budget * edgePct) / 100);
-  const nodeCap = Math.max(0, budget - rowReserve - edgeReserve);
-
-  const rows: TableRowRecord[] = [];
-  let rowUsed = 0;
-  for (const r of sortedRows) {
-    const cost = cachedRankByteLen(r, r.version, undefined, r.fields, r.pk) + (rows.length > 0 ? 1 : 0);
-    if (rowUsed + cost > rowReserve) continue;
-    rows.push(r);
-    rowUsed += cost;
-  }
-
-  const effectiveNodeCap = nodeCap + Math.max(0, rowReserve - rowUsed);
-  const nodes: NodeRecord[] = [];
-  const keptIds = new Set<string>();
-  const activeKeptIds = new Set<string>();
-  let nodeUsed = 0;
-  for (const n of liveNodes) {
-    const cost = cachedRankByteLen(n, n.version, n.updated_at, n.body, n.tags) + (nodes.length > 0 ? 1 : 0);
-    if (nodeUsed + cost > effectiveNodeCap) continue;
-    nodes.push(n);
-    keptIds.add(n.id);
-    if (activeMsgIds.has(n.id) || (hasExplicitChannel && isNodeInChannel(n, activeChannel))) activeKeptIds.add(n.id);
-    nodeUsed += cost;
-  }
-
-  const effectiveEdgeCap = edgeReserve + Math.max(0, effectiveNodeCap - nodeUsed);
-  const edgeRank = (e: EdgeRecord): number => {
-    const dst = e.dst.startsWith('node:') ? e.dst.slice(5) : e.dst;
-    if (activeKeptIds.has(e.src) || activeKeptIds.has(dst)) return 0;
-    if (keptIds.has(e.src) || keptIds.has(dst)) return 1;
-    return 2;
-  };
-  const sortedEdges = [...cp.edges].sort(
-    (a, b) => edgeRank(a) - edgeRank(b) || b.created_at - a.created_at,
-  );
-  const edges: EdgeRecord[] = [];
-  let edgeUsed = 0;
-  for (const e of sortedEdges) {
-    const cost = cachedRankByteLen(e, e.created_at, undefined, e.dst, e.kind) + (edges.length > 0 ? 1 : 0);
-    if (edgeUsed + cost > effectiveEdgeCap) continue;
-    edges.push(e);
-    edgeUsed += cost;
-  }
-
-  const truncated =
-    nodes.length < liveNodes.length ||
-    rows.length < sortedRows.length ||
-    edges.length < sortedEdges.length;
-  return { viewId: v, meta: cp.meta, nodes, rows, edges, truncated };
+  live.sort((a, b) => (tm.get(a)! - tm.get(b)!) || (b.updated_at - a.updated_at));
+  const rTier = (r: TableRowRecord) => { const b = tierIdx(rt, (t) => t.includes(r.table)), m = r.fields.message_id ?? r.fields.node_id; return act.size ? b * 2 + +( !(isStr(m) && m && act.has(m)) ) : b; },
+    sRows = rt?.length || act.size ? [...cp.rows].sort((a, b) => rTier(a) - rTier(b)) : [...cp.rows],
+    bud = Math.max(0, cap - 8 - byteLen([1, v, cp.meta, true, [], [], []])),
+    rp = pct(opts?.rowBudgetPct, 25, 90), ep0 = pct(opts?.edgeBudgetPct, 15, 50), ep = rp + ep0 <= 95 ? ep0 : Math.max(0, 95 - rp),
+    rRes = Math.floor(bud * rp / 100), eRes = Math.floor(bud * ep / 100),
+    pack = <T>(src: T[], lim: number, sz: (x: T) => number, on?: (x: T) => void): [T[], number] => {
+      const out: T[] = []; let u = 0;
+      for (const x of src) { const c = sz(x) + +(out.length > 0); if (u + c <= lim) { out.push(x); u += c; on?.(x); } }
+      return [out, lim - u];
+    },
+    [rows, rRem] = pack(sRows, rRes, (r) => cachedRankByteLen(r, r.version, undefined, r.fields, r.pk)),
+    kept = new Set<string>(), aKept = new Set<string>(),
+    [nodes, nRem] = pack(live, Math.max(0, bud - rRes - eRes) + Math.max(0, rRem), (n) => cachedRankByteLen(n, n.version, n.updated_at, n.body, n.tags), (n) => { kept.add(n.id); if (act.has(n.id)) aKept.add(n.id); }),
+    er = (e: EdgeRecord) => { const d = e.dst.startsWith('node:') ? e.dst.slice(5) : e.dst; return aKept.has(e.src) || aKept.has(d) ? 0 : kept.has(e.src) || kept.has(d) ? 1 : 2; },
+    sEdges = [...cp.edges].sort((a, b) => er(a) - er(b) || b.created_at - a.created_at),
+    [edges] = pack(sEdges, eRes + Math.max(0, nRem), (e) => cachedRankByteLen(e, e.created_at, undefined, e.dst, e.kind));
+  return { viewId: v, meta: cp.meta, nodes, rows, edges, truncated: nodes.length < live.length || rows.length < sRows.length || edges.length < sEdges.length };
 }
 
 export type OfflineCacheStats = IdbStorageStats;
@@ -1025,7 +587,11 @@ export interface StoreFenceInput {
 
 export interface OfflineCache {
   readonly partition: OfflineCachePartition;
+  readonly l1Bytes: number;
+  readonly maxL1PagesBytes: number;
+  readonly maxPagesBytes: number;
   readonly maxBlobsBytes: number;
+  readonly maxThumbBlobsBytes: number;
   readonly storageDegraded: boolean;
   peekPage<T = JsonValue>(
     key: string,
@@ -1091,6 +657,8 @@ export interface OfflineCacheOptions extends OfflineCacheScope {
   readonly isMobile?: boolean;
   readonly maxBlobs?: number;
   readonly maxBlobsBytes?: number;
+  readonly maxThumbBlobsBytes?: number;
+  readonly thumbOnlyBlobs?: boolean;
   readonly maxBlobEntryBytes?: number;
   readonly maxStagedBlobs?: number;
   readonly maxStagedBlobsBytes?: number;
@@ -1163,212 +731,65 @@ function reinsertTail<K, V>(map: Map<K, V>, key: K, value: V): void {
  * partition. Maintains exact entry/byte totals and per-scope / snap / manifest LRU queues using
  * insertion-ordered `Map`s so `putPage`, `peekPage`, `getPage`, and eviction never scan `pages`.
  */
-class PageLruIndex {
-  readonly entries = new Map<string, PageIndexEntry>();
-  private readonly scopes = new Map<string, Map<string, PageIndexEntry>>();
-  private readonly nonSnaps = new Map<string, PageIndexEntry>();
-  private readonly snaps = new Map<string, PageIndexEntry>();
-  private readonly manifests = new Map<string, PageIndexEntry>();
-  readonly staleTargets = new Set<string>();
-  readonly nodeBearing = new Set<string>();
-  totalCount = 0;
-  totalBytes = 0;
-  pinnedCount = 0;
-  private pinnedSnapCount = 0;
-
-  has(key: string): boolean {
-    return this.entries.has(key);
-  }
-
-  get(key: string): PageIndexEntry | undefined {
-    return this.entries.get(key);
-  }
-
-  unpinnedCount(): number {
-    return this.nonSnaps.size + this.snaps.size;
-  }
-
-  upsert(rec: CachedPageRecord): PageIndexEntry {
-    this.remove(rec.key);
-    const entry: PageIndexEntry = {
-      key: rec.key,
-      scopeKey: rec.scopeKey,
-      kind: rec.kind,
-      storeUid: rec.storeUid,
-      schemaVersion: rec.schemaVersion,
-      fetchedAt: rec.fetchedAt,
-      touchedAt: rec.touchedAt,
-      bytes: rec.bytes,
-      pinned: rec.pinned === 1 ? 1 : 0,
-      stale: rec.stale === true,
-    };
-    this.entries.set(entry.key, entry);
-    this.totalCount++;
-    this.totalBytes += entry.bytes;
-    if (entry.pinned === 1) {
-      this.pinnedCount++;
-      if (entry.kind === 'snap') this.pinnedSnapCount++;
-    } else {
-      let scope = this.scopes.get(entry.scopeKey);
-      if (!scope) {
-        scope = new Map();
-        this.scopes.set(entry.scopeKey, scope);
-      }
-      scope.set(entry.key, entry);
-      if (entry.kind === 'snap') this.snaps.set(entry.key, entry);
-      else this.nonSnaps.set(entry.key, entry);
-    }
-    if (isVersionedManifestKey(entry.key)) this.manifests.set(entry.key, entry);
-    if (!entry.stale && isStaleMarkTarget(entry.kind, entry.key)) this.staleTargets.add(entry.key);
-    if (isNodeBearingKind(entry.kind)) this.nodeBearing.add(entry.key);
-    return entry;
-  }
-
-  touch(key: string, touchedAt: number): PageIndexEntry | undefined {
-    const entry = this.entries.get(key);
-    if (!entry) return undefined;
-    if (touchedAt > entry.touchedAt) entry.touchedAt = touchedAt;
-    reinsertTail(this.entries, key, entry);
-    if (entry.pinned === 0) {
-      const scope = this.scopes.get(entry.scopeKey);
-      if (scope) reinsertTail(scope, key, entry);
-      reinsertTail(entry.kind === 'snap' ? this.snaps : this.nonSnaps, key, entry);
-    }
-    if (isVersionedManifestKey(key)) reinsertTail(this.manifests, key, entry);
-    return entry;
-  }
-
-  updateBytes(key: string, nextBytes: number): void {
-    const entry = this.entries.get(key);
-    if (!entry) return;
-    this.totalBytes += nextBytes - entry.bytes;
-    entry.bytes = nextBytes;
-  }
-
-  markStale(key: string): boolean {
-    const entry = this.entries.get(key);
-    if (!entry || entry.stale) {
-      this.staleTargets.delete(key);
-      return false;
-    }
-    entry.stale = true;
-    this.staleTargets.delete(key);
-    return true;
-  }
-
-  remove(key: string): PageIndexEntry | undefined {
-    const entry = this.entries.get(key);
-    if (!entry) return undefined;
-    this.entries.delete(key);
-    this.totalCount--;
-    this.totalBytes -= entry.bytes;
-    if (entry.pinned === 1) {
-      this.pinnedCount--;
-      if (entry.kind === 'snap') this.pinnedSnapCount--;
-    } else {
-      const scope = this.scopes.get(entry.scopeKey);
-      if (scope) {
-        scope.delete(key);
-        if (scope.size === 0) this.scopes.delete(entry.scopeKey);
-      }
-      if (entry.kind === 'snap') this.snaps.delete(key);
-      else this.nonSnaps.delete(key);
-    }
-    if (isVersionedManifestKey(key)) this.manifests.delete(key);
-    this.staleTargets.delete(key);
-    this.nodeBearing.delete(key);
-    return entry;
-  }
-
-  private evictScope(scopeKey: string, maxPerScope: number, out: string[]): void {
-    const scope = this.scopes.get(scopeKey);
-    if (!scope || scope.size <= maxPerScope) return;
-    while (scope.size > maxPerScope) {
-      const oldest = scope.keys().next().value;
-      if (oldest === undefined) break;
-      this.remove(oldest);
-      out.push(oldest);
-    }
-  }
-
-  evict(limits: PageEvictLimits, touchedScopeKey?: string): string[] {
-    const out: string[] = [];
-    // 1. Per-scope cap (16 pages; `snap` uses `maxSnaps`) in O(1) for the touched scope (or all scopes after cold seed).
-    const capFor = (sk: string): number => (sk === 'snap' ? limits.maxSnaps : limits.maxPerScope);
-    if (touchedScopeKey !== undefined) {
-      this.evictScope(touchedScopeKey, capFor(touchedScopeKey), out);
-    } else {
-      for (const sk of [...this.scopes.keys()]) this.evictScope(sk, capFor(sk), out);
-    }
-
-    // 2. Retain at most 2 versioned `snap:mvp_plugins:<uiVersion>` manifests (respecting preserveKeys)
-    //    and at most `maxSnaps` total snap entries.
-    if (this.manifests.size > 2) {
-      let over = this.manifests.size - 2;
-      const preserve = limits.preserveKeys;
-      for (const key of [...this.manifests.keys()]) {
-        if (over <= 0) break;
-        if (preserve?.has(key)) continue;
-        this.remove(key);
-        out.push(key);
-        over--;
-      }
-    }
-    while (this.snaps.size > 0 && this.snaps.size + this.pinnedSnapCount > limits.maxSnaps) {
-      const oldest = this.snaps.keys().next().value;
-      if (oldest === undefined) break;
-      this.remove(oldest);
-      out.push(oldest);
-    }
-
-    // 3. Global entry and byte caps (non-snap evicted before snap; pinned never evicted).
-    while (this.totalCount > limits.maxPages || this.totalBytes > limits.maxBytes) {
-      const next = this.nonSnaps.size > 0
-        ? this.nonSnaps.keys().next().value
-        : this.snaps.keys().next().value;
-      if (next === undefined) break;
-      this.remove(next);
-      out.push(next);
-    }
-    return out;
-  }
-
-  peekEvictFraction(fraction: number): string[] {
-    const total = this.unpinnedCount();
-    if (total === 0) return [];
-    const target = fraction >= 1 ? total : Math.max(1, Math.ceil(total * fraction));
-    const keys: string[] = [];
-    for (const k of this.nonSnaps.keys()) {
-      if (keys.length >= target) return keys;
-      keys.push(k);
-    }
-    for (const k of this.snaps.keys()) {
-      if (keys.length >= target) return keys;
-      keys.push(k);
-    }
-    return keys;
-  }
-
-  removeUnpinned(): string[] {
-    const dropped = [...this.nonSnaps.keys(), ...this.snaps.keys()];
-    for (const k of dropped) this.remove(k);
-    return dropped;
-  }
-
-  clear(): void {
-    this.entries.clear();
-    this.scopes.clear();
-    this.nonSnaps.clear();
-    this.snaps.clear();
-    this.manifests.clear();
-    this.staleTargets.clear();
-    this.nodeBearing.clear();
-    this.totalCount = 0;
-    this.totalBytes = 0;
-    this.pinnedCount = 0;
-    this.pinnedSnapCount = 0;
-  }
-}
+const createPageLru = () => {
+  const entries = new Map<string, PageIndexEntry>(), scopes = new Map<string, Map<string, PageIndexEntry>>(),
+    nonSnaps = new Map<string, PageIndexEntry>(), snaps = new Map<string, PageIndexEntry>(), manifests = new Map<string, PageIndexEntry>(),
+    staleTargets = new Set<string>(), nodeBearing = new Set<string>();
+  let totalCount = 0, totalBytes = 0, pinnedCount = 0, pSnaps = 0;
+  const remove = (k: string): PageIndexEntry | undefined => {
+    const e = entries.get(k); if (!e) return;
+    entries.delete(k); totalCount--; totalBytes -= e.bytes;
+    if (e.pinned) { pinnedCount--; if (e.kind === 'snap') pSnaps--; }
+    else { const sc = scopes.get(e.scopeKey); sc && (sc.delete(k), sc.size || scopes.delete(e.scopeKey)); (e.kind === 'snap' ? snaps : nonSnaps).delete(k); }
+    manifests.delete(k); staleTargets.delete(k); nodeBearing.delete(k); return e;
+  };
+  const evSc = (sk: string, lim: PageEvictLimits, out: string[]) => {
+    const sc = scopes.get(sk), cap = sk === 'snap' ? lim.maxSnaps : lim.maxPerScope;
+    if (sc) while (sc.size > cap) { const k = sc.keys().next().value!; remove(k); out.push(k); }
+  };
+  return {
+    entries, staleTargets, nodeBearing,
+    get totalCount() { return totalCount; }, get totalBytes() { return totalBytes; }, get pinnedCount() { return pinnedCount; },
+    has: (k: string) => entries.has(k), get: (k: string) => entries.get(k), unpinnedCount: () => nonSnaps.size + snaps.size, remove,
+    upsert(r: CachedPageRecord): PageIndexEntry {
+      remove(r.key);
+      const e: PageIndexEntry = { key: r.key, scopeKey: r.scopeKey, kind: r.kind, storeUid: r.storeUid, schemaVersion: r.schemaVersion, fetchedAt: r.fetchedAt, touchedAt: r.touchedAt, bytes: r.bytes, pinned: r.pinned === 1 ? 1 : 0, stale: r.stale === true };
+      entries.set(e.key, e); totalCount++; totalBytes += e.bytes;
+      if (e.pinned) { pinnedCount++; if (e.kind === 'snap') pSnaps++; }
+      else { let sc = scopes.get(e.scopeKey); sc || scopes.set(e.scopeKey, sc = new Map()); sc.set(e.key, e); (e.kind === 'snap' ? snaps : nonSnaps).set(e.key, e); }
+      isVersionedManifestKey(e.key) && manifests.set(e.key, e);
+      !e.stale && isStaleMarkTarget(e.kind, e.key) && staleTargets.add(e.key);
+      isNodeBearingKind(e.kind) && nodeBearing.add(e.key);
+      return e;
+    },
+    touch(k: string, t: number): PageIndexEntry | undefined {
+      const e = entries.get(k); if (!e) return;
+      if (t > e.touchedAt) e.touchedAt = t;
+      reinsertTail(entries, k, e);
+      if (!e.pinned) { const sc = scopes.get(e.scopeKey); sc && reinsertTail(sc, k, e); reinsertTail(e.kind === 'snap' ? snaps : nonSnaps, k, e); }
+      isVersionedManifestKey(k) && reinsertTail(manifests, k, e); return e;
+    },
+    updateBytes(k: string, nb: number) { const e = entries.get(k); if (e) { totalBytes += nb - e.bytes; e.bytes = nb; } },
+    markStale(k: string) { const e = entries.get(k); staleTargets.delete(k); return !!e && !e.stale && (e.stale = true); },
+    evict(lim: PageEvictLimits, sk?: string): string[] {
+      const out: string[] = [];
+      sk !== undefined ? evSc(sk, lim, out) : [...scopes.keys()].forEach((s) => evSc(s, lim, out));
+      let over = manifests.size - 2;
+      if (over > 0) for (const k of [...manifests.keys()]) if (over > 0 && !lim.preserveKeys?.has(k)) { remove(k); out.push(k); over--; }
+      while (snaps.size && snaps.size + pSnaps > lim.maxSnaps) { const k = snaps.keys().next().value!; remove(k); out.push(k); }
+      while (totalCount > lim.maxPages || totalBytes > lim.maxBytes) { const k = (nonSnaps.size ? nonSnaps : snaps).keys().next().value; if (k === undefined) break; remove(k); out.push(k); }
+      return out;
+    },
+    peekEvictFraction(f: number): string[] {
+      const tot = nonSnaps.size + snaps.size; if (!tot) return [];
+      const n = f >= 1 ? tot : Math.max(1, Math.ceil(tot * f)), ks: string[] = [];
+      for (const m of [nonSnaps, snaps]) for (const k of m.keys()) { if (ks.length >= n) return ks; ks.push(k); }
+      return ks;
+    },
+    removeUnpinned() { const ks = [...nonSnaps.keys(), ...snaps.keys()]; ks.forEach(remove); return ks; },
+    clear() { [entries, scopes, nonSnaps, snaps, manifests, staleTargets, nodeBearing].forEach((c) => c.clear()); totalCount = totalBytes = pinnedCount = pSnaps = 0; },
+  };
+};
 
 interface BlobIndexEntry {
   readonly id: string;
@@ -1492,98 +913,42 @@ function collectElementBlobUrls(el: BlobUrlElementLike): string[] {
  * partition. Retains only scalar metadata (never `Blob` payloads) and strictly separates
  * evictable remote blobs (`pinned === 0 && state !== 'staged'`) from exempt staged/pinned blobs.
  */
-class BlobLruIndex {
-  readonly entries = new Map<string, BlobIndexEntry>();
-  readonly unpinned = new Map<string, BlobIndexEntry>();
-  readonly pinnedEntries = new Map<string, BlobIndexEntry>();
-  unpinnedCount = 0;
-  unpinnedBytes = 0;
-  stagedCount = 0;
-  stagedBytes = 0;
-
-  get(id: string): BlobIndexEntry | undefined {
-    return this.entries.get(id);
-  }
-
-  upsert(meta: BlobIndexEntry): void {
-    this.remove(meta.id);
-    const entry: BlobIndexEntry = { ...meta };
-    this.entries.set(entry.id, entry);
-    if (isProtectedBlob(entry)) {
-      this.pinnedEntries.set(entry.id, entry);
-      this.stagedCount++;
-      this.stagedBytes += entry.size;
-    } else {
-      this.unpinned.set(entry.id, entry);
-      this.unpinnedCount++;
-      this.unpinnedBytes += entry.size;
-    }
-  }
-
-  touch(id: string, touchedAt: number): void {
-    const entry = this.entries.get(id);
-    if (!entry) return;
-    if (touchedAt > entry.touchedAt) entry.touchedAt = touchedAt;
-    reinsertTail(this.entries, id, entry);
-    if (!isProtectedBlob(entry)) reinsertTail(this.unpinned, id, entry);
-    else reinsertTail(this.pinnedEntries, id, entry);
-  }
-
-  remove(id: string): BlobIndexEntry | undefined {
-    const entry = this.entries.get(id);
-    if (!entry) return undefined;
-    this.entries.delete(id);
-    if (isProtectedBlob(entry)) {
-      this.pinnedEntries.delete(id);
-      this.stagedCount--;
-      this.stagedBytes -= entry.size;
-    } else {
-      this.unpinned.delete(id);
-      this.unpinnedCount--;
-      this.unpinnedBytes -= entry.size;
-    }
-    return entry;
-  }
-
-  evict(maxBlobs: number, maxBytes: number): string[] {
-    const out: string[] = [];
-    while (this.unpinnedCount > maxBlobs || this.unpinnedBytes > maxBytes) {
-      const oldest = this.unpinned.keys().next().value;
-      if (oldest === undefined) break;
-      this.remove(oldest);
-      out.push(oldest);
-    }
-    return out;
-  }
-
-  peekEvictFraction(fraction: number): string[] {
-    const total = this.unpinnedCount;
-    if (total === 0) return [];
-    const target = fraction >= 1 ? total : Math.max(1, Math.ceil(total * fraction));
-    const ids: string[] = [];
-    for (const id of this.unpinned.keys()) {
-      if (ids.length >= target) break;
-      ids.push(id);
-    }
-    return ids;
-  }
-
-  removeUnpinned(): string[] {
-    const ids = [...this.unpinned.keys()];
-    for (const id of ids) this.remove(id);
-    return ids;
-  }
-
-  clear(): void {
-    this.entries.clear();
-    this.unpinned.clear();
-    this.pinnedEntries.clear();
-    this.unpinnedCount = 0;
-    this.unpinnedBytes = 0;
-    this.stagedCount = 0;
-    this.stagedBytes = 0;
-  }
-}
+const createBlobLru = () => {
+  const entries = new Map<string, BlobIndexEntry>(), unpinned = new Map<string, BlobIndexEntry>(), pinnedEntries = new Map<string, BlobIndexEntry>();
+  let unpinnedCount = 0, unpinnedBytes = 0, thumbBytes = 0, stagedCount = 0, stagedBytes = 0;
+  const remove = (id: string): BlobIndexEntry | undefined => {
+    const e = entries.get(id); if (!e) return;
+    entries.delete(id);
+    if (isProtectedBlob(e)) { pinnedEntries.delete(id); stagedCount--; stagedBytes -= e.size; }
+    else { unpinned.delete(id); unpinnedCount--; unpinnedBytes -= e.size; if (BLOB_THUMB_KEY_RE.test(id)) thumbBytes -= e.size; }
+    return e;
+  };
+  return {
+    entries, unpinned, pinnedEntries, remove, get: (id: string) => entries.get(id),
+    get unpinnedCount() { return unpinnedCount; }, get unpinnedBytes() { return unpinnedBytes; },
+    get thumbBytes() { return thumbBytes; }, get stagedCount() { return stagedCount; }, get stagedBytes() { return stagedBytes; },
+    upsert(m: BlobIndexEntry) {
+      remove(m.id); const e = { ...m }; entries.set(e.id, e);
+      if (isProtectedBlob(e)) { pinnedEntries.set(e.id, e); stagedCount++; stagedBytes += e.size; }
+      else { unpinned.set(e.id, e); unpinnedCount++; unpinnedBytes += e.size; if (BLOB_THUMB_KEY_RE.test(e.id)) thumbBytes += e.size; }
+    },
+    touch(id: string, t: number) { const e = entries.get(id); if (e) { if (t > e.touchedAt) e.touchedAt = t; reinsertTail(entries, id, e); reinsertTail(isProtectedBlob(e) ? pinnedEntries : unpinned, id, e); } },
+    evict(maxN: number, maxB: number, maxT = MAX_THUMB_BLOBS_BYTES): string[] {
+      const out: string[] = [];
+      while (unpinnedCount > maxN || unpinnedBytes > maxB) { const id = unpinned.keys().next().value; if (id === undefined) break; remove(id); out.push(id); }
+      if (thumbBytes > maxT) for (const id of [...unpinned.keys()]) { if (thumbBytes <= maxT) break; if (BLOB_THUMB_KEY_RE.test(id)) { remove(id); out.push(id); } }
+      return out;
+    },
+    peekEvictFraction(f: number): string[] {
+      if (!unpinnedCount) return [];
+      const n = f >= 1 ? unpinnedCount : Math.max(1, Math.ceil(unpinnedCount * f)), ids: string[] = [];
+      for (const id of unpinned.keys()) { if (ids.length >= n) break; ids.push(id); }
+      return ids;
+    },
+    removeUnpinned() { const ids = [...unpinned.keys()]; ids.forEach(remove); return ids; },
+    clear() { entries.clear(); unpinned.clear(); pinnedEntries.clear(); unpinnedCount = unpinnedBytes = thumbBytes = stagedCount = stagedBytes = 0; },
+  };
+};
 
 type CursorCapable = { openCursor?: () => IDBRequest<IDBCursorWithValue | null> };
 
@@ -1676,2797 +1041,1002 @@ function stripNodeFromPayload(payload: JsonValue, nodeId: string): { changed: bo
 }
 
 export function createOfflineCache(opts: OfflineCacheOptions): OfflineCache {
-  const { idb } = opts;
-  const partition = parseOfflineCachePartition(idb.dbName, opts);
-  const now = opts.now ?? Date.now;
-  const isOnline = opts.isOnline ?? (() => globalThis.navigator?.onLine !== false);
-  const maxPages = Math.max(0, opts.maxPages ?? MAX_CACHED_PAGES);
-  const maxPagesBytes = Math.max(0, opts.maxPagesBytes ?? MAX_CACHED_PAGES_BYTES);
-  const maxL1Pages = Math.max(0, Math.min(maxPages, opts.maxL1Pages ?? maxPages));
-  const maxL1PagesBytes = Math.max(0, Math.min(maxPagesBytes, opts.maxL1PagesBytes ?? maxPagesBytes));
-  const maxPageEntryBytes = Math.max(0, opts.maxPageEntryBytes ?? MAX_PAGE_ENTRY_BYTES);
-  const maxPagesPerScope = Math.max(0, opts.maxPagesPerScope ?? MAX_PAGES_PER_SCOPE);
-  const maxSnapPages = Math.max(0, opts.maxSnapPages ?? MAX_SNAP_PAGES);
-  const maxBlobs = Math.max(0, opts.maxBlobs ?? MAX_CACHED_BLOBS);
-  const defaultMaxBlobsBytes = opts.isMobile !== undefined
-    ? (opts.isMobile ? MAX_MOBILE_CACHED_BLOBS_BYTES : MAX_CACHED_BLOBS_BYTES)
-    : resolveDefaultMaxBlobsBytes();
-  const maxBlobsBytes = Math.max(0, opts.maxBlobsBytes ?? defaultMaxBlobsBytes);
-  const maxBlobEntryBytes = Math.max(0, opts.maxBlobEntryBytes ?? MAX_BLOB_ENTRY_BYTES);
-  const maxStagedBlobs = Math.max(0, opts.maxStagedBlobs ?? MAX_STAGED_BLOBS);
-  const maxStagedBlobsBytes = Math.max(0, opts.maxStagedBlobsBytes ?? MAX_STAGED_BLOBS_BYTES);
-  const mkUrl = opts.createObjectUrl ?? ((b: Blob) => URL.createObjectURL(b));
-  const rmUrl = opts.revokeObjectUrl ?? ((u: string) => URL.revokeObjectURL(u));
-
-  // Strictly isolated per-(instanceId, principalHash, storeId) L1 mirror + O(1) LRU metadata indexes.
-  const l1Pages = new Map<string, CachedPageRecord>();
-  let l1Bytes = 0;
-  let l1UnpinnedCount = 0;
-  const pageIndex = new PageLruIndex();
-  const blobIndex = new BlobLruIndex();
-  let pageIndexDb: IDBDatabase | null = null;
-  let pageIndexSeed: Promise<void> | null = null;
-  let pageIndexMemReady = false;
-  let blobIndexDb: IDBDatabase | null = null;
-  let blobIndexSeed: Promise<void> | null = null;
-  let blobKeySet: Set<string> | null = null;
-  let blobKeySetDb: IDBDatabase | null = null;
-  let blobKeySetSeed: Promise<Set<string> | null> | null = null;
-  const observedDbs = new WeakSet<IDBDatabase>();
-
-  const memBlobs = new Map<string, CachedBlobRecord>();
-  const memDrafts = new Map<string, JsonValue>();
-  const activeUrls = new Map<string, ActiveBlobUrlEntry>();
-  const pendingRestore = new Map<BlobUrlElementLike, PendingBlobRestore>();
-  let restoreObserver: BlobUrlObserverLike | null = null;
-  let restoreObserverCtor: BlobUrlObserverCtor | null = null;
-  const inflightBlobs = new Map<string, Promise<CachedBlobRecord>>();
-  const pendingBlobWrites = new Map<string, { readonly rec: CachedBlobRecord; done: Promise<boolean> }>();
-  const lastBlobTouch = new Map<string, number>();
-  const lastPageTouch = new Map<string, number>();
-  const pageKeyGen = new Map<string, number>();
-
-  let epoch = 0;
-  let blobEpoch = 0;
-  let disposed = false;
-  let localDegraded = false;
-  let activeStoreUid: string | null = opts.storeUid ?? null;
-  let activeSchemaVersion: number | null =
-    opts.schemaVersion !== undefined && Number.isSafeInteger(opts.schemaVersion) && opts.schemaVersion > 0
-      ? opts.schemaVersion
-      : null;
-  const unboundPageKeys = new Set<string>();
-
-  const hasStore = (d: IDBDatabase | null, name: string): d is IDBDatabase =>
-    !!d && d.objectStoreNames.contains(name);
-
-  const markDegraded = (reason: string): void => {
-    if (localDegraded) return;
-    localDegraded = true;
-    try { opts.onDegraded?.(reason); } catch { /* isolate callback failure */ }
-  };
-
-  const bumpKeyGen = (key: string): number => {
-    const next = (pageKeyGen.get(key) ?? 0) + 1;
-    pageKeyGen.set(key, next);
-    return next;
-  };
-
-  const deleteL1Page = (key: string): void => {
-    const prev = l1Pages.get(key);
-    if (!prev) return;
-    l1Pages.delete(key);
-    l1Bytes -= prev.bytes;
-    if (prev.pinned !== 1) l1UnpinnedCount--;
-    lastPageTouch.delete(key);
-  };
-
-  const trimL1Pages = (): void => {
-    if (l1Pages.size <= maxL1Pages && l1Bytes <= maxL1PagesBytes) return;
-    if (l1UnpinnedCount === 0) return;
-    for (const [k, r] of l1Pages) {
-      if (l1Pages.size <= maxL1Pages && l1Bytes <= maxL1PagesBytes) break;
-      if (r.pinned === 1) continue;
-      deleteL1Page(k);
-    }
-  };
-
-  const setL1Page = (rec: CachedPageRecord): void => {
-    if (maxL1Pages === 0 || (rec.pinned !== 1 && rec.bytes > maxL1PagesBytes)) {
-      deleteL1Page(rec.key);
-      return;
-    }
-    deleteL1Page(rec.key);
-    l1Pages.set(rec.key, rec);
-    l1Bytes += rec.bytes;
-    if (rec.pinned !== 1) l1UnpinnedCount++;
-    trimL1Pages();
-  };
-
-  const clearL1Pages = (includePinned: boolean): void => {
-    if (includePinned) {
-      l1Pages.clear();
-      l1Bytes = 0;
-      l1UnpinnedCount = 0;
-      lastPageTouch.clear();
-      pageKeyGen.clear();
-      return;
-    }
-    for (const [k, r] of [...l1Pages.entries()]) {
-      if (r.pinned !== 1) {
-        deleteL1Page(k);
-        bumpKeyGen(k);
-      }
-    }
-  };
-
-  const untrackRestore = (el: BlobUrlElementLike): void => {
-    const info = pendingRestore.get(el);
-    if (!info) return;
-    pendingRestore.delete(el);
-    if (info.signal && info.onAbort) info.signal.removeEventListener('abort', info.onAbort);
-    try { restoreObserver?.unobserve(el); } catch { /* ignore */ }
-    if (pendingRestore.size === 0 && restoreObserver) {
-      try { restoreObserver.disconnect(); } catch { /* ignore */ }
-      restoreObserver = null;
-      restoreObserverCtor = null;
-    }
-  };
-
-  const clearPendingBlobRestores = (): void => {
-    for (const info of pendingRestore.values()) {
-      if (info.signal && info.onAbort) info.signal.removeEventListener('abort', info.onAbort);
-    }
-    pendingRestore.clear();
-    if (restoreObserver) {
-      try { restoreObserver.disconnect(); } catch { /* ignore */ }
-      restoreObserver = null;
-      restoreObserverCtor = null;
-    }
-  };
-
-  const isActiveBlobProtected = (blobId: string, entry: ActiveBlobUrlEntry): boolean => {
-    const mem = memBlobs.get(blobId);
-    if (mem) return isProtectedBlob(mem);
-    const idx = blobIndex.get(blobId);
-    if (idx) return isProtectedBlob(idx);
-    return entry.protectedRecord;
-  };
-
-  const revokeEntry = (blobId: string, entry: ActiveBlobUrlEntry): boolean => {
-    if (activeUrls.get(blobId) !== entry) return false;
-    activeUrls.delete(blobId);
-    entry.revoked = true;
-    const handles = [...entry.leases];
-    entry.leases.clear();
-    entry.refs = 0;
-    entry.visibleLeases = 0;
-    entry.pinnedLeases = 0;
-    for (const h of handles) {
-      h.signal?.removeEventListener('abort', h.onAbort);
-    }
-    try { rmUrl(entry.url); } catch { /* ignore */ }
-    for (const h of handles) {
-      if (!h.released && h.onRevoke) {
-        try { h.onRevoke(); } catch { /* isolate callback failure */ }
-      }
-    }
-    return true;
-  };
-
-  const revokeBlobUrl = (blobId: string): void => {
-    const leased = activeUrls.get(blobId);
-    if (!leased) return;
-    revokeEntry(blobId, leased);
-  };
-
-  const revokeAllBlobUrls = (): void => {
-    clearPendingBlobRestores();
-    for (const [id, entry] of [...activeUrls.entries()]) {
-      revokeEntry(id, entry);
-    }
-  };
-
-  const revokeUnpinnedBlobUrls = (): void => {
-    clearPendingBlobRestores();
-    for (const [id, entry] of [...activeUrls.entries()]) {
-      if (isActiveBlobProtected(id, entry)) continue;
-      revokeEntry(id, entry);
-    }
-  };
-
-  const dropBlobKeySet = (): void => {
-    blobKeySet = null;
-    blobKeySetDb = null;
-    blobKeySetSeed = null;
-  };
-
-  const toBlobMeta = (e: Pick<CachedBlobMeta, 'id' | 'size' | 'pinned' | 'state' | 'createdAt' | 'touchedAt'>): CachedBlobMeta =>
-    Object.freeze({
-      id: e.id,
-      size: e.size,
-      pinned: e.pinned,
-      state: e.state,
-      createdAt: e.createdAt,
-      touchedAt: e.touchedAt,
-    });
-
-  const notifyRemoteClear = (includePinnedPages: boolean, includeBlobs: boolean): void => {
-    if (!opts.onRemoteClear) return;
-    try { opts.onRemoteClear({ includePinnedPages, includeBlobs }); } catch { /* isolate callback failure */ }
-  };
-
-  const clearRemoteMemorySync = (includePinnedPages: boolean, includeBlobs: boolean): void => {
-    epoch++;
-    unboundPageKeys.clear();
-    clearL1Pages(includePinnedPages);
-    if (includePinnedPages) {
-      pageIndex.clear();
-    } else {
-      pageIndex.removeUnpinned();
-    }
-    if (includeBlobs) {
-      blobEpoch++;
-      inflightBlobs.clear();
-      pendingBlobWrites.clear();
-      dropBlobKeySet();
-      revokeUnpinnedBlobUrls();
-      blobIndex.removeUnpinned();
-      for (const [id, b] of [...memBlobs.entries()]) {
-        if (!isProtectedBlob(b)) {
-          memBlobs.delete(id);
-          lastBlobTouch.delete(id);
-        }
-      }
-    }
-    notifyRemoteClear(includePinnedPages, includeBlobs);
-  };
-
-  const clearMemory = (): void => {
-    epoch++;
-    blobEpoch++;
-    unboundPageKeys.clear();
-    clearL1Pages(true);
-    pageIndex.clear();
-    pageIndexDb = null;
-    pageIndexSeed = null;
-    pageIndexMemReady = false;
-    blobIndex.clear();
-    blobIndexDb = null;
-    blobIndexSeed = null;
-    dropBlobKeySet();
-    memBlobs.clear();
-    memDrafts.clear();
-    inflightBlobs.clear();
-    pendingBlobWrites.clear();
-    lastBlobTouch.clear();
-    revokeAllBlobUrls();
-    notifyRemoteClear(true, true);
-  };
-
-  const recordMatchesFence = (rec: CachedPageRecord): boolean => {
-    if (activeStoreUid !== null && rec.storeUid !== null && rec.storeUid !== activeStoreUid) {
-      return false;
-    }
-    if (
-      rec.pinned !== 1 &&
-      activeSchemaVersion !== null &&
-      rec.schemaVersion !== activeSchemaVersion
-    ) {
-      return false;
-    }
-    return true;
-  };
-
-  const observeDbLifecycle = (d: IDBDatabase): void => {
-    if (observedDbs.has(d)) return;
-    observedDbs.add(d);
-    const onDrop = (): void => {
-      if (pageIndexDb === d) { pageIndexDb = null; pageIndexSeed = null; }
-      if (blobIndexDb === d) { blobIndexDb = null; blobIndexSeed = null; }
-      if (blobKeySetDb === d) dropBlobKeySet();
+  const { idb } = opts, partition = parseOfflineCachePartition(idb.dbName, opts),
+    now = opts.now ?? Date.now, isOnline = opts.isOnline ?? (() => globalThis.navigator?.onLine !== false),
+    nn = (v: number) => Math.max(0, v),
+    maxPages = nn(opts.maxPages ?? MAX_CACHED_PAGES), maxPagesBytes = nn(opts.maxPagesBytes ?? MAX_CACHED_PAGES_BYTES),
+    maxL1Pages = nn(Math.min(maxPages, opts.maxL1Pages ?? maxPages)),
+    maxL1PagesBytes = nn(Math.min(maxPagesBytes, opts.maxL1PagesBytes ?? MAX_L1_PAGES_BYTES)),
+    maxPageEntryBytes = nn(opts.maxPageEntryBytes ?? MAX_PAGE_ENTRY_BYTES),
+    maxPagesPerScope = nn(opts.maxPagesPerScope ?? MAX_PAGES_PER_SCOPE), maxSnapPages = nn(opts.maxSnapPages ?? MAX_SNAP_PAGES),
+    maxBlobs = nn(opts.maxBlobs ?? MAX_CACHED_BLOBS),
+    maxBlobsBytes = nn(opts.maxBlobsBytes ?? (opts.isMobile !== undefined ? (opts.isMobile ? MAX_MOBILE_CACHED_BLOBS_BYTES : MAX_CACHED_BLOBS_BYTES) : resolveDefaultMaxBlobsBytes())),
+    maxThumbBlobsBytes = nn(Math.min(maxBlobsBytes, opts.maxThumbBlobsBytes ?? MAX_THUMB_BLOBS_BYTES)),
+    thumbOnlyBlobs = opts.thumbOnlyBlobs === true, maxBlobEntryBytes = nn(opts.maxBlobEntryBytes ?? MAX_BLOB_ENTRY_BYTES),
+    maxStagedBlobs = nn(opts.maxStagedBlobs ?? MAX_STAGED_BLOBS), maxStagedBlobsBytes = nn(opts.maxStagedBlobsBytes ?? MAX_STAGED_BLOBS_BYTES),
+    mkUrl = opts.createObjectUrl ?? ((b: Blob) => URL.createObjectURL(b)), rmUrl = opts.revokeObjectUrl ?? ((u: string) => URL.revokeObjectURL(u)),
+    pageIndex = createPageLru(), blobIndex = createBlobLru(), observedDbs = new WeakSet<IDBDatabase>(),
+    l1Pages = new Map<string, CachedPageRecord>(), memBlobs = new Map<string, CachedBlobRecord>(), memDrafts = new Map<string, JsonValue>(),
+    activeUrls = new Map<string, ActiveBlobUrlEntry>(), pendingRestore = new Map<BlobUrlElementLike, PendingBlobRestore>(),
+    inflightBlobs = new Map<string, Promise<CachedBlobRecord>>(), pendingBlobWrites = new Map<string, { readonly rec: CachedBlobRecord; done: Promise<boolean> }>(),
+    lastBlobTouch = new Map<string, number>(), lastPageTouch = new Map<string, number>(), pageKeyGen = new Map<string, number>(),
+    unboundPageKeys = new Set<string>(), OCTET = 'application/octet-stream',
+    posInt = (v: unknown): number | null => typeof v === 'number' && Number.isSafeInteger(v) && v > 0 ? v : null,
+    isFin = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v),
+    validKey = (k: string): boolean => !!k && !PROTO_KEYS.has(k),
+    safeRun = (fn?: () => void): void => { try { fn?.(); } catch {} },
+    blobEntry = (b: Pick<BlobIndexEntry, 'id' | 'size' | 'pinned' | 'state' | 'pinRefs' | 'createdAt' | 'touchedAt'>): BlobIndexEntry =>
+      ({ id: b.id, size: b.size, pinned: b.pinned, state: b.state, pinRefs: b.pinRefs, createdAt: b.createdAt, touchedAt: b.touchedAt }),
+    rawBlobEntry = (id: string, cur: Record<string, unknown>, pinRefs: readonly string[], pinned: 0 | 1, state: 'cached' | 'staged', fb = 0, touch?: number): BlobIndexEntry => {
+      const createdAt = isFin(cur.createdAt) ? cur.createdAt : fb;
+      return { id, size: isFin(cur.size) ? nn(cur.size) : cur.data instanceof Blob ? cur.data.size : 0, pinned, state, pinRefs, createdAt, touchedAt: touch ?? (isFin(cur.touchedAt) ? cur.touchedAt : createdAt) };
+    },
+    hasStore = (d: IDBDatabase | null, name: string): d is IDBDatabase => !!d && d.objectStoreNames.contains(name),
+    roScan = (d: IDBDatabase, name: string, idx?: string): Promise<unknown[]> => scanStoreRecords(d.transaction(name, 'readonly').objectStore(name), idx),
+    rwRun = (d: IDBDatabase, names: string | string[], fn: (tx: IDBTransaction, st: IDBObjectStore) => void): Promise<void> => {
+      const tx = d.transaction(names, 'readwrite');
+      fn(tx, tx.objectStore(Array.isArray(names) ? names[0]! : names));
+      return txP(tx);
     };
-    const target = d as unknown as { addEventListener?: (type: string, fn: () => void, opts?: { once?: boolean }) => void };
-    if (typeof target.addEventListener === 'function') {
-      try {
-        target.addEventListener('close', onDrop, { once: true });
-        target.addEventListener('versionchange', onDrop, { once: true });
-      } catch {
-        /* minimal IDB mocks may omit EventTarget */
+
+  let l1Bytes = 0, l1UnpinnedCount = 0, epoch = 0, blobEpoch = 0, disposed = false, localDegraded = false,
+    pageIndexDb: IDBDatabase | null = null, pageIndexSeed: Promise<void> | null = null, pageIndexMemReady = false,
+    blobIndexDb: IDBDatabase | null = null, blobIndexSeed: Promise<void> | null = null,
+    blobKeySet: Set<string> | null = null, blobKeySetDb: IDBDatabase | null = null, blobKeySetSeed: Promise<Set<string> | null> | null = null,
+    restoreObserver: BlobUrlObserverLike | null = null, restoreObserverCtor: BlobUrlObserverCtor | null = null,
+    activeStoreUid: string | null = opts.storeUid ?? null, activeSchemaVersion: number | null = posInt(opts.schemaVersion);
+
+  const live = (ep = epoch): boolean => !disposed && ep === epoch,
+    writeIf = (ep: number, name: string, fn: (st: IDBObjectStore) => void, ok?: () => boolean): Promise<void> =>
+      idb.runWrite(async (wd) => { if (live(ep) && (!ok || ok()) && hasStore(wd, name)) await rwRun(wd, name, (_, st) => fn(st)); }),
+    touchIdb = (ep: number, name: string, key: string, t: number, ok: (v: unknown) => boolean, guard?: () => boolean): void => {
+      void writeIf(ep, name, (st) => { const q = st.get(key); q.onsuccess = () => { ok(q.result) && st.put({ ...(q.result as object), touchedAt: t }); }; }, guard).catch(() => {});
+    },
+    markDegraded = (r: string): void => { if (!localDegraded) { localDegraded = true; safeRun(() => opts.onDegraded?.(r)); } },
+    bumpKeyGen = (key: string): number => { const n = (pageKeyGen.get(key) ?? 0) + 1; pageKeyGen.set(key, n); return n; },
+    deleteL1Page = (key: string): void => {
+      const prev = l1Pages.get(key);
+      if (prev) { l1Pages.delete(key); l1Bytes -= prev.bytes; if (prev.pinned !== 1) l1UnpinnedCount--; lastPageTouch.delete(key); }
+    },
+    dropPageKey = (key: string, fromIdx = true): void => { deleteL1Page(key); if (fromIdx) pageIndex.remove(key); bumpKeyGen(key); },
+    setL1Page = (rec: CachedPageRecord): void => {
+      deleteL1Page(rec.key);
+      if (!maxL1Pages || (rec.pinned !== 1 && rec.bytes > maxL1PagesBytes)) return;
+      l1Pages.set(rec.key, rec); l1Bytes += rec.bytes; if (rec.pinned !== 1) l1UnpinnedCount++;
+      if (l1UnpinnedCount) for (const [k, r] of l1Pages) { if (l1Pages.size <= maxL1Pages && l1Bytes <= maxL1PagesBytes) break; if (r.pinned !== 1) deleteL1Page(k); }
+    },
+    clearL1Pages = (all: boolean): void => {
+      if (all) { l1Pages.clear(); l1Bytes = l1UnpinnedCount = 0; lastPageTouch.clear(); pageKeyGen.clear(); }
+      else for (const [k, r] of [...l1Pages]) if (r.pinned !== 1) dropPageKey(k, false);
+    },
+    dropObserver = (): void => { if (restoreObserver) { safeRun(() => restoreObserver!.disconnect()); restoreObserver = restoreObserverCtor = null; } },
+    untrackRestore = (el: BlobUrlElementLike): void => {
+      const info = pendingRestore.get(el); if (!info) return;
+      pendingRestore.delete(el); if (info.onAbort) info.signal?.removeEventListener('abort', info.onAbort);
+      safeRun(() => restoreObserver?.unobserve(el)); if (!pendingRestore.size) dropObserver();
+    },
+    clearPendingBlobRestores = (): void => {
+      for (const i of pendingRestore.values()) if (i.onAbort) i.signal?.removeEventListener('abort', i.onAbort);
+      pendingRestore.clear(); dropObserver();
+    },
+    isActiveBlobProtected = (id: string, e: ActiveBlobUrlEntry): boolean => {
+      const cur = memBlobs.get(id) ?? blobIndex.get(id);
+      return cur ? isProtectedBlob(cur) : e.protectedRecord;
+    },
+    revokeEntry = (id: string, e: ActiveBlobUrlEntry): boolean => {
+      if (activeUrls.get(id) !== e) return false;
+      activeUrls.delete(id); e.revoked = true;
+      const hs = [...e.leases]; e.leases.clear(); e.refs = e.visibleLeases = e.pinnedLeases = 0;
+      hs.forEach((h) => h.signal?.removeEventListener('abort', h.onAbort));
+      safeRun(() => rmUrl(e.url));
+      hs.forEach((h) => !h.released && safeRun(h.onRevoke));
+      return true;
+    },
+    revokeBlobUrl = (id: string): void => { const e = activeUrls.get(id); if (e) revokeEntry(id, e); },
+    revokeAllBlobUrls = (skipProtected = false): void => {
+      clearPendingBlobRestores();
+      for (const [id, e] of [...activeUrls]) if (!skipProtected || !isActiveBlobProtected(id, e)) revokeEntry(id, e);
+    },
+    dropBlobKeySet = (): void => { blobKeySet = blobKeySetDb = blobKeySetSeed = null; },
+    toBlobMeta = (e: Pick<CachedBlobMeta, 'id' | 'size' | 'pinned' | 'state' | 'createdAt' | 'touchedAt'>): CachedBlobMeta =>
+      Object.freeze({ id: e.id, size: e.size, pinned: e.pinned, state: e.state, createdAt: e.createdAt, touchedAt: e.touchedAt }),
+    notifyClear = (includePinnedPages: boolean, includeBlobs: boolean): void => safeRun(() => opts.onRemoteClear?.({ includePinnedPages, includeBlobs })),
+    clearRemoteMemorySync = (includePinnedPages: boolean, includeBlobs: boolean): void => {
+      epoch++; unboundPageKeys.clear(); clearL1Pages(includePinnedPages);
+      includePinnedPages ? pageIndex.clear() : pageIndex.removeUnpinned();
+      if (includeBlobs) {
+        blobEpoch++; inflightBlobs.clear(); pendingBlobWrites.clear(); dropBlobKeySet(); revokeAllBlobUrls(true); blobIndex.removeUnpinned();
+        for (const [id, b] of [...memBlobs]) if (!isProtectedBlob(b)) { memBlobs.delete(id); lastBlobTouch.delete(id); }
       }
-    }
-  };
-
-  const openPartitionDb = async (myEpoch: number): Promise<IDBDatabase | null> => {
-    if (disposed || myEpoch !== epoch) return null;
-    const d = await idb.open();
-    if (disposed || myEpoch !== epoch) return null;
-    if (d) {
-      observeDbLifecycle(d);
-      return d;
-    }
-    // If IDB was previously open and then became unavailable (e.g. private-mode or external drop),
-    // drop invalidated DB index pointers while keeping L1 fallback functional.
-    if (pageIndexDb !== null) {
-      pageIndexDb = null;
-      pageIndexSeed = null;
-      pageIndex.clear();
-      for (const r of l1Pages.values()) pageIndex.upsert(r);
-      pageIndexMemReady = true;
-    }
-    if (blobKeySetDb !== null) dropBlobKeySet();
-    if (blobIndexDb !== null) {
-      blobIndexDb = null;
-      blobIndexSeed = null;
-      blobIndex.clear();
-      for (const b of memBlobs.values()) {
-        blobIndex.upsert({
-          id: b.id,
-          size: b.size,
-          pinned: b.pinned,
-          state: b.state,
-          pinRefs: b.pinRefs,
-          createdAt: b.createdAt,
-          touchedAt: b.touchedAt,
-        });
-      }
-    }
-    return null;
-  };
-
-  const isValidPageRecord = (raw: unknown): raw is CachedPageRecord =>
-    isObj(raw) &&
-    isStr(raw['key']) &&
-    !PROTO_KEYS.has(raw['key']) &&
-    isStr(raw['scopeKey']) &&
-    (raw['kind'] === 'feed' || raw['kind'] === 'thread' || raw['kind'] === 'tasks' || raw['kind'] === 'snap') &&
-    typeof raw['bytes'] === 'number' &&
-    Number.isFinite(raw['bytes']) &&
-    typeof raw['touchedAt'] === 'number' &&
-    typeof raw['fetchedAt'] === 'number' &&
-    typeof raw['schemaVersion'] === 'number' &&
-    'payload' in raw;
-
-  const ensurePageIndex = async (d: IDBDatabase, myEpoch: number): Promise<boolean> => {
-    if (!hasStore(d, 'pages')) return false;
-    if (pageIndexDb === d) return true;
-    if (!pageIndexSeed) {
-      const hadPriorDb = pageIndexDb !== null || pageIndexMemReady;
-      const seedEpoch = myEpoch;
-      pageIndexSeed = (async () => {
+      notifyClear(includePinnedPages, includeBlobs);
+    },
+    resetIdxPtrs = (): void => { pageIndexDb = pageIndexSeed = blobIndexDb = blobIndexSeed = null; pageIndexMemReady = false; dropBlobKeySet(); },
+    clearMemory = (): void => {
+      epoch++; blobEpoch++; unboundPageKeys.clear(); clearL1Pages(true); pageIndex.clear(); blobIndex.clear(); resetIdxPtrs();
+      [memBlobs, memDrafts, inflightBlobs, pendingBlobWrites, lastBlobTouch].forEach((m) => m.clear());
+      revokeAllBlobUrls(); notifyClear(true, true);
+    },
+    recordMatchesFence = (r: CachedPageRecord): boolean =>
+      (activeStoreUid === null || r.storeUid === null || r.storeUid === activeStoreUid) &&
+      (r.pinned === 1 || activeSchemaVersion === null || r.schemaVersion === activeSchemaVersion),
+    observeDb = (d: IDBDatabase): void => {
+      if (observedDbs.has(d)) return;
+      observedDbs.add(d);
+      const drop = (): void => {
+        if (pageIndexDb === d) pageIndexDb = pageIndexSeed = null;
+        if (blobIndexDb === d) blobIndexDb = blobIndexSeed = null;
+        if (blobKeySetDb === d) dropBlobKeySet();
+      };
+      const t = d as unknown as { addEventListener?(k: string, f: () => void, o?: { once?: boolean }): void };
+      safeRun(() => { t.addEventListener?.('close', drop, { once: true }); t.addEventListener?.('versionchange', drop, { once: true }); });
+    },
+    openPartitionDb = async (ep: number): Promise<IDBDatabase | null> => {
+      if (!live(ep)) return null;
+      const d = await idb.open();
+      if (!live(ep)) return null;
+      if (d) return observeDb(d), d;
+      if (pageIndexDb) { pageIndexDb = pageIndexSeed = null; pageIndex.clear(); l1Pages.forEach((r) => pageIndex.upsert(r)); pageIndexMemReady = true; }
+      if (blobKeySetDb) dropBlobKeySet();
+      if (blobIndexDb) { blobIndexDb = blobIndexSeed = null; blobIndex.clear(); memBlobs.forEach((b) => blobIndex.upsert(blobEntry(b))); }
+      return null;
+    },
+    PAGE_KINDS = new Set(['feed', 'thread', 'tasks', 'snap', 'read_cache', 'boot_snapshot']),
+    isValidPageRecord = (r: unknown): r is CachedPageRecord =>
+      isObj(r) && isStr(r.key) && validKey(r.key) && isStr(r.scopeKey) && PAGE_KINDS.has(r.kind as string) &&
+      isFin(r.bytes) && typeof r.touchedAt === 'number' && typeof r.fetchedAt === 'number' && typeof r.schemaVersion === 'number' && 'payload' in r,
+    ensurePageIndex = async (d: IDBDatabase, ep: number): Promise<boolean> => {
+      if (!hasStore(d, 'pages')) return false;
+      if (pageIndexDb === d) return true;
+      pageIndexSeed ??= (async () => {
+        const had = !!pageIndexDb || pageIndexMemReady;
         try {
-          const rows = await scanStoreRecords(d.transaction('pages', 'readonly').objectStore('pages'), 't');
-          if (disposed || seedEpoch !== epoch) return;
-          const valid: CachedPageRecord[] = [];
-          const staleKeys: string[] = [];
-          for (const raw of rows) {
-            if (!isValidPageRecord(raw)) continue;
-            if (!recordMatchesFence(raw)) {
-              staleKeys.push(raw.key);
-              continue;
-            }
-            valid.push(raw);
-          }
+          const rows = await roScan(d, 'pages', 't'); if (!live(ep)) return;
+          const valid: CachedPageRecord[] = [], stale: string[] = [], liveKeys = new Set<string>();
+          for (const raw of rows) if (isValidPageRecord(raw)) (recordMatchesFence(raw) ? valid : (stale.push(raw.key), null))?.push(raw);
           valid.sort((a, b) => a.touchedAt - b.touchedAt || a.fetchedAt - b.fetchedAt);
-          pageIndex.clear();
-          const liveKeys = new Set<string>();
-          for (const rec of valid) {
-            pageIndex.upsert(rec);
-            liveKeys.add(rec.key);
-          }
-          // Reconcile L1 if the underlying IDB was wiped/reopened (e.g. Safari ITP eviction).
-          if (hadPriorDb || l1Pages.size > 0) {
-            for (const key of [...l1Pages.keys()]) {
-              if (!liveKeys.has(key)) deleteL1Page(key);
-            }
-          }
-          pageIndexDb = d;
-          pageIndexMemReady = false;
-          if (staleKeys.length > 0) {
-            void idb.runWrite(async (wd) => {
-              if (disposed || seedEpoch !== epoch || !hasStore(wd, 'pages')) return;
-              const tx = wd.transaction('pages', 'readwrite');
-              const st = tx.objectStore('pages');
-              for (const k of staleKeys) st.delete(k);
-              await txP(tx);
-            });
-          }
-        } catch {
-          markDegraded('pages_index');
-        } finally {
-          pageIndexSeed = null;
-        }
+          pageIndex.clear(); for (const rec of valid) { pageIndex.upsert(rec); liveKeys.add(rec.key); }
+          if (had || l1Pages.size) for (const k of [...l1Pages.keys()]) if (!liveKeys.has(k)) deleteL1Page(k);
+          pageIndexDb = d; pageIndexMemReady = false;
+          if (stale.length) void writeIf(ep, 'pages', (st) => stale.forEach((k) => st.delete(k)));
+        } catch { markDegraded('pages_index'); } finally { pageIndexSeed = null; }
       })();
-    }
-    await pageIndexSeed;
-    return !disposed && myEpoch === epoch && pageIndexDb === d;
-  };
-
-  const ensureBlobIndex = async (d: IDBDatabase, myEpoch: number): Promise<boolean> => {
-    if (!hasStore(d, 'blobs')) return false;
-    if (blobIndexDb === d) return true;
-    if (!blobIndexSeed) {
-      const seedEpoch = myEpoch;
-      blobIndexSeed = (async () => {
+      await pageIndexSeed;
+      return live(ep) && pageIndexDb === d;
+    },
+    ensureBlobIndex = async (d: IDBDatabase, ep: number): Promise<boolean> => {
+      if (!hasStore(d, 'blobs')) return false;
+      if (blobIndexDb === d) return true;
+      blobIndexSeed ??= (async () => {
         try {
-          const rows = await scanStoreRecords(d.transaction('blobs', 'readonly').objectStore('blobs'), 't');
-          if (disposed || seedEpoch !== epoch) return;
+          const rows = await roScan(d, 'blobs', 't'); if (!live(ep)) return;
           const valid: BlobIndexEntry[] = [];
-          for (const raw of rows) {
-            if (!isObj(raw) || !isStr(raw['id'])) continue;
-            const size = typeof raw['size'] === 'number' && Number.isFinite(raw['size'])
-              ? Math.max(0, raw['size'])
-              : raw['data'] instanceof Blob
-                ? raw['data'].size
-                : 0;
-            const pinned: 0 | 1 = raw['pinned'] === 1 ? 1 : 0;
-            const state: 'cached' | 'staged' = raw['state'] === 'staged' ? 'staged' : 'cached';
-            const pinRefs = Array.isArray(raw['pinRefs']) ? raw['pinRefs'].filter(isStr) : [];
-            const createdAt = typeof raw['createdAt'] === 'number' && Number.isFinite(raw['createdAt']) ? raw['createdAt'] : 0;
-            const touchedAt = typeof raw['touchedAt'] === 'number' && Number.isFinite(raw['touchedAt']) ? raw['touchedAt'] : createdAt;
-            valid.push({ id: raw['id'], size, pinned, state, pinRefs, createdAt, touchedAt });
+          for (const r of rows) if (isObj(r) && isStr(r.id)) {
+            valid.push(rawBlobEntry(r.id, r, Array.isArray(r.pinRefs) ? r.pinRefs.filter(isStr) : [], r.pinned === 1 ? 1 : 0, r.state === 'staged' ? 'staged' : 'cached'));
           }
           valid.sort((a, b) => a.touchedAt - b.touchedAt || a.createdAt - b.createdAt);
-          blobIndex.clear();
-          for (const meta of valid) blobIndex.upsert(meta);
-          blobIndexDb = d;
-          dropBlobKeySet();
-        } catch {
-          markDegraded('blobs_index');
-        } finally {
-          blobIndexSeed = null;
-        }
+          blobIndex.clear(); valid.forEach((m) => blobIndex.upsert(m)); blobIndexDb = d; dropBlobKeySet();
+        } catch { markDegraded('blobs_index'); } finally { blobIndexSeed = null; }
       })();
-    }
-    await blobIndexSeed;
-    return !disposed && myEpoch === epoch && blobIndexDb === d;
-  };
-
-  /** Seeds a key-only presence set for cold `hasBlob`/`getBlobMeta` checks without reading `Blob` payloads. */
-  const ensureBlobKeys = async (d: IDBDatabase, myEpoch: number): Promise<Set<string> | null> => {
-    if (!hasStore(d, 'blobs')) return null;
-    if (blobKeySetDb === d && blobKeySet !== null) return blobKeySet;
-    if (!blobKeySetSeed) {
-      const seedEpoch = myEpoch;
-      blobKeySetSeed = (async () => {
+      await blobIndexSeed;
+      return live(ep) && blobIndexDb === d;
+    },
+    ensureBlobKeys = async (d: IDBDatabase, ep: number): Promise<Set<string> | null> => {
+      if (!hasStore(d, 'blobs')) return null;
+      if (blobKeySetDb === d && blobKeySet) return blobKeySet;
+      blobKeySetSeed ??= (async () => {
         try {
           const st = d.transaction('blobs', 'readonly').objectStore('blobs');
           if (typeof st.getAllKeys !== 'function') return null;
-          const rawKeys = await reqP(st.getAllKeys());
-          if (disposed || seedEpoch !== epoch || blobIndexDb === d) return null;
-          const next = new Set<string>();
-          for (const k of rawKeys) {
-            if (isStr(k)) next.add(k);
-          }
-          blobKeySet = next;
-          blobKeySetDb = d;
-          return next;
-        } catch {
-          return null;
-        } finally {
-          blobKeySetSeed = null;
-        }
+          const ks = await reqP(st.getAllKeys());
+          if (!live(ep) || blobIndexDb === d) return null;
+          blobKeySetDb = d; return (blobKeySet = new Set(ks.filter(isStr)));
+        } catch { return null; } finally { blobKeySetSeed = null; }
       })();
-    }
-    const keys = await blobKeySetSeed;
-    if (disposed || myEpoch !== epoch) return null;
-    return blobKeySetDb === d ? (blobKeySet ?? keys) : null;
-  };
-
-  /**
-   * Executes one step (`1..4`) of the `specs/offline.md` §4.2 quota-pressure eviction cascade using
-   * the O(1) `blobIndex` and `pageIndex` metadata indexes (never touching `outbox`, `drafts`,
-   * `local`, or `staged`/`pinned === 1` blobs) and keeps L1 + LRU totals exact on commit.
-   */
-  const evictRemoteForQuotaStep = async (wd: IDBDatabase, step: number, myEpoch: number): Promise<void> => {
-    if (disposed || myEpoch !== epoch) return;
-    if (step <= 2 && hasStore(wd, 'blobs')) await ensureBlobIndex(wd, myEpoch);
-    if ((step === 2 || step === 3) && hasStore(wd, 'pages')) await ensurePageIndex(wd, myEpoch);
-    if (disposed || myEpoch !== epoch) return;
-
-    const blobDrop = step === 1
-      ? blobIndex.peekEvictFraction(0.5)
-      : step === 2
-        ? blobIndex.peekEvictFraction(1)
-        : [];
-    const pageDrop = step === 2
-      ? pageIndex.peekEvictFraction(0.5)
-      : step === 3
-        ? pageIndex.peekEvictFraction(1)
-        : [];
-    let recordDrop: string[] = [];
-    if (step >= 3 && hasStore(wd, 'records')) {
-      const [outboxRows, recRows] = await Promise.all([
-        hasStore(wd, 'outbox')
-          ? scanStoreRecords(wd.transaction('outbox', 'readonly').objectStore('outbox')).catch(() => [])
-          : Promise.resolve([]),
-        scanStoreRecords(wd.transaction('records', 'readonly').objectStore('records'), 't').catch(() => []),
-      ]);
-      if (disposed || myEpoch !== epoch) return;
-      const pinnedRecords = collectOutboxPinnedRecordKeys(outboxRows);
-      const evictable: { key: string; touchedAt: number }[] = [];
-      for (const x of recRows) {
-        if (isObj(x) && isStr(x['key']) && !pinnedRecords.has(x['key'])) {
-          evictable.push({ key: x['key'], touchedAt: typeof x['touchedAt'] === 'number' ? x['touchedAt'] : 0 });
-        }
+      const ks = await blobKeySetSeed;
+      return live(ep) && blobKeySetDb === d ? (blobKeySet ?? ks) : null;
+    },
+    evictRemoteForQuotaStep = async (wd: IDBDatabase, step: number, ep: number): Promise<void> => {
+      if (!live(ep)) return;
+      if (step <= 2 && hasStore(wd, 'blobs')) await ensureBlobIndex(wd, ep);
+      if ((step === 2 || step === 3) && hasStore(wd, 'pages')) await ensurePageIndex(wd, ep);
+      if (!live(ep)) return;
+      const blobDrop = step <= 2 ? blobIndex.peekEvictFraction(step === 1 ? 0.5 : 1) : [],
+        pageDrop = step === 2 || step === 3 ? pageIndex.peekEvictFraction(step === 2 ? 0.5 : 1) : [];
+      let recDrop: string[] = [];
+      if (step >= 3 && hasStore(wd, 'records')) {
+        const [ob, rs] = await Promise.all([hasStore(wd, 'outbox') ? roScan(wd, 'outbox').catch(() => []) : [], roScan(wd, 'records', 't').catch(() => [])]);
+        if (!live(ep)) return;
+        const pins = collectOutboxPinnedRecordKeys(ob);
+        const ev = (rs.filter((x) => isObj(x) && isStr(x.key) && !pins.has(x.key)) as Record<string, unknown>[])
+          .sort((a, b) => (typeof a.touchedAt === 'number' ? a.touchedAt : 0) - (typeof b.touchedAt === 'number' ? b.touchedAt : 0));
+        recDrop = ev.slice(0, step === 3 ? Math.ceil(ev.length / 2) : ev.length).map((r) => r.key as string);
       }
-      evictable.sort((a, b) => a.touchedAt - b.touchedAt);
-      const take = step === 3 ? Math.ceil(evictable.length / 2) : evictable.length;
-      recordDrop = evictable.slice(0, take).map((r) => r.key);
-    }
-
-    const stores: string[] = [];
-    if (blobDrop.length > 0 && hasStore(wd, 'blobs')) stores.push('blobs');
-    if (pageDrop.length > 0 && hasStore(wd, 'pages')) stores.push('pages');
-    if (step >= 3 && hasStore(wd, 'boot_snapshot')) stores.push('boot_snapshot');
-    if (recordDrop.length > 0 && hasStore(wd, 'records')) stores.push('records');
-    if (step >= 4 && hasStore(wd, 'meta')) stores.push('meta');
-    if (stores.length === 0) return;
-
-    const tx = wd.transaction(stores, 'readwrite');
-    if (stores.includes('blobs')) {
-      const bs = tx.objectStore('blobs');
-      for (const id of blobDrop) bs.delete(id);
-    }
-    if (stores.includes('pages')) {
-      const ps = tx.objectStore('pages');
-      for (const key of pageDrop) ps.delete(key);
-    }
-    if (stores.includes('boot_snapshot')) tx.objectStore('boot_snapshot').clear();
-    if (stores.includes('records')) {
-      const rs = tx.objectStore('records');
-      for (const key of recordDrop) rs.delete(key);
-    }
-    if (stores.includes('meta')) tx.objectStore('meta').clear();
-    await txP(tx);
-    if (disposed || myEpoch !== epoch) return;
-
-    for (const id of blobDrop) {
-      blobIndex.remove(id);
-      lastBlobTouch.delete(id);
-      revokeBlobUrl(id);
-    }
-    for (const key of pageDrop) {
-      pageIndex.remove(key);
-      deleteL1Page(key);
-      bumpKeyGen(key);
-    }
-  };
-
-  /**
-   * Serialized quota-resilient write runner. Intercepts `QuotaExceededError` to run the O(1)
-   * indexed remote-cache eviction cascade (steps 1..4), sets `storageDegraded`, never touches
-   * `outbox`/`drafts`/`local`/`staged` blobs, and keeps the IDB handle alive for reads and
-   * future re-hydration once quota pressure subsides.
-   */
-  const runQuotaSafeWrite = async (
-    myEpoch: number,
-    label: string,
-    fn: (wd: IDBDatabase) => Promise<void>,
-  ): Promise<{ readonly ok: boolean; readonly quotaExceeded: boolean; readonly error?: unknown }> => {
-    let ok = false;
-    let quotaExceeded = false;
-    let lastError: unknown;
-    await idb.runWrite(async (wd) => {
-      if (disposed || myEpoch !== epoch) return;
-      observeDbLifecycle(wd);
-      for (let step = 0; step < 5; step++) {
-        if (disposed || myEpoch !== epoch) return;
-        if (step > 0) {
-          try {
-            await evictRemoteForQuotaStep(wd, step, myEpoch);
-          } catch {
-            /* continue cascade even if an eviction tx fails */
-          }
-          if (disposed || myEpoch !== epoch) return;
-        }
-        try {
-          await fn(wd);
-          ok = true;
-          return;
-        } catch (err) {
-          lastError = err;
-          if (!isQuotaError(err)) {
-            markDegraded(label);
-            return;
-          }
-          quotaExceeded = true;
-          markDegraded('QuotaExceededError');
-        }
-      }
-    });
-    return lastError !== undefined ? { ok, quotaExceeded, error: lastError } : { ok, quotaExceeded };
-  };
-
-  const peekPage: OfflineCache['peekPage'] = <T = JsonValue>(key: string, pOpts?: PeekPageOptions) => {
-    if (disposed || !key || PROTO_KEYS.has(key)) return null;
-    if (
-      (pOpts?.instanceId !== undefined && pOpts.instanceId.trim() !== partition.instanceId) ||
-      (pOpts?.principalHash !== undefined && pOpts.principalHash.trim() !== partition.principalHash) ||
-      (pOpts?.storeId !== undefined && pOpts.storeId.trim() !== partition.storeId)
-    ) {
-      return null;
-    }
-    const hit = l1Pages.get(key);
-    if (!hit) return null;
-    if (!recordMatchesFence(hit)) {
-      deleteL1Page(key);
-      return null;
-    }
-    if (
-      pOpts?.storeUid !== undefined &&
-      pOpts.storeUid !== null &&
-      hit.storeUid !== null &&
-      hit.storeUid !== pOpts.storeUid
-    ) {
-      return null;
-    }
-    if (pOpts?.schemaVersion !== undefined && hit.schemaVersion !== pOpts.schemaVersion) {
-      return null;
-    }
-    if (hit.stale === true && pOpts?.allowStale === false) return null;
-    const t = now();
-    if (pOpts?.maxAgeMs !== undefined) {
-      if (!Number.isFinite(pOpts.maxAgeMs) || pOpts.maxAgeMs < 0 || t - hit.fetchedAt > pOpts.maxAgeMs) {
-        return null;
-      }
-    }
-    const nextTouch = t > hit.touchedAt ? t : hit.touchedAt;
-    const touched: CachedPageRecord = nextTouch !== hit.touchedAt ? { ...hit, touchedAt: nextTouch } : hit;
-    reinsertTail(l1Pages, key, touched);
-    pageIndex.touch(key, nextTouch);
-    const prevPersist = lastPageTouch.get(key) ?? hit.touchedAt;
-    if (pageIndexDb !== null && nextTouch - prevPersist >= PAGE_TOUCH_THROTTLE_MS) {
-      lastPageTouch.set(key, nextTouch);
-      const touchEpoch = epoch;
-      const touchGen = pageKeyGen.get(key) ?? 0;
-      void idb.runWrite(async (wd) => {
-        if (disposed || touchEpoch !== epoch || (pageKeyGen.get(key) ?? 0) !== touchGen || !hasStore(wd, 'pages')) {
-          return;
-        }
-        try {
-          const tx = wd.transaction('pages', 'readwrite');
-          const st = tx.objectStore('pages');
-          const q = st.get(key);
-          q.onsuccess = () => {
-            if (isValidPageRecord(q.result) && nextTouch > q.result.touchedAt) {
-              st.put({ ...q.result, touchedAt: nextTouch });
-            }
-          };
-          await txP(tx);
-        } catch {
-          /* touch updates are best-effort; never fail reads */
-        }
-      });
-    }
-    return touched as CachedPageRecord & { readonly payload: T };
-  };
-
-  const getPage: OfflineCache['getPage'] = async <T = JsonValue>(key: string) => {
-    if (disposed || !key || PROTO_KEYS.has(key)) return null;
-    const myEpoch = epoch;
-    const startGen = pageKeyGen.get(key) ?? 0;
-    const t = now();
-    const d = await openPartitionDb(myEpoch);
-    if (disposed || myEpoch !== epoch) return null;
-    if (!hasStore(d, 'pages')) {
-      const hit = l1Pages.get(key);
-      if (!hit) return null;
-      if (!recordMatchesFence(hit)) {
-        deleteL1Page(key);
-        pageIndex.remove(key);
-        return null;
-      }
-      const nextTouch = t > hit.touchedAt ? t : hit.touchedAt;
-      const updated: CachedPageRecord = nextTouch !== hit.touchedAt ? { ...hit, touchedAt: nextTouch } : hit;
-      reinsertTail(l1Pages, key, updated);
-      pageIndex.touch(key, nextTouch);
-      return updated as CachedPageRecord & { readonly payload: T };
-    }
-    try {
-      const raw = await reqP(d.transaction('pages', 'readonly').objectStore('pages').get(key));
-      if (disposed || myEpoch !== epoch) return null;
-      const mutated = (pageKeyGen.get(key) ?? 0) !== startGen;
-      if (!isValidPageRecord(raw)) {
-        if (!mutated) {
-          deleteL1Page(key);
-          pageIndex.remove(key);
-        }
-        return mutated ? (l1Pages.get(key) as (CachedPageRecord & { readonly payload: T }) | undefined) ?? null : null;
-      }
-      if (!recordMatchesFence(raw)) {
-        if (!mutated) {
-          deleteL1Page(key);
-          pageIndex.remove(key);
-          void idb.runWrite(async (wd) => {
-            if (disposed || myEpoch !== epoch || (pageKeyGen.get(key) ?? 0) !== startGen || !hasStore(wd, 'pages')) {
-              return;
-            }
-            const tx = wd.transaction('pages', 'readwrite');
-            tx.objectStore('pages').delete(key);
-            await txP(tx).catch(() => undefined);
-          });
-        }
-        return null;
-      }
-      if (mutated) {
-        return (l1Pages.get(key) as (CachedPageRecord & { readonly payload: T }) | undefined) ?? null;
-      }
-      const l1Hit = l1Pages.get(key);
-      const effectiveTouch = Math.max(raw.touchedAt, l1Hit?.touchedAt ?? 0);
-      const needPersist = t - raw.touchedAt >= PAGE_TOUCH_THROTTLE_MS;
-      const nextTouch = needPersist ? Math.max(t, effectiveTouch) : effectiveTouch;
-      const out: CachedPageRecord = nextTouch !== raw.touchedAt ? { ...raw, touchedAt: nextTouch } : raw;
-      setL1Page(out);
-      if (pageIndexDb === d) {
-        if (pageIndex.has(key)) pageIndex.touch(key, nextTouch);
-        else pageIndex.upsert(out);
-      }
-      if (needPersist) {
-        lastPageTouch.set(key, nextTouch);
-        void idb.runWrite(async (wd) => {
-          if (disposed || myEpoch !== epoch || (pageKeyGen.get(key) ?? 0) !== startGen || !hasStore(wd, 'pages')) {
-            return;
-          }
-          try {
-            const tx = wd.transaction('pages', 'readwrite');
-            const st = tx.objectStore('pages');
-            const q = st.get(key);
-            q.onsuccess = () => {
-              if (isValidPageRecord(q.result)) st.put({ ...q.result, touchedAt: nextTouch });
-            };
-            await txP(tx);
-          } catch {
-            /* best-effort touch persistence */
-          }
-        });
-      }
-      return out as CachedPageRecord & { readonly payload: T };
-    } catch {
-      return null;
-    }
-  };
-
-  const putPage: OfflineCache['putPage'] = async (input) => {
-    if (disposed || !input.key || PROTO_KEYS.has(input.key)) return false;
-    const bytes = byteLen(input.payload);
-    if (bytes > maxPageEntryBytes) return false;
-    const pinned: 0 | 1 = input.pinned === 1 ? 1 : 0;
-    if (pinned === 0 && (maxPages === 0 || maxPagesPerScope === 0 || bytes > maxPagesBytes)) {
-      return false;
-    }
-    if (pinned === 0 && input.kind === 'snap' && maxSnapPages === 0) return false;
-    const storeUid = input.storeUid !== undefined ? input.storeUid : activeStoreUid;
-    const unboundWrite = pinned === 0 && activeSchemaVersion === null && (input.schemaVersion === undefined || input.schemaVersion === 1);
-    const schemaVersion = input.schemaVersion ?? activeSchemaVersion ?? 1;
-    if (activeStoreUid !== null && storeUid !== null && storeUid !== activeStoreUid) return false;
-    if (pinned === 0 && activeSchemaVersion !== null && schemaVersion !== activeSchemaVersion) return false;
-
-    const myEpoch = epoch;
-    const t = now();
-    const resolveRec = (): CachedPageRecord => ({
-      key: input.key,
-      scopeKey: input.scopeKey,
-      kind: input.kind,
-      storeUid: input.storeUid !== undefined ? input.storeUid : (storeUid ?? activeStoreUid),
-      schemaVersion: unboundWrite && activeSchemaVersion !== null ? activeSchemaVersion : schemaVersion,
-      asOfSeq: input.asOfSeq ?? 0,
-      fetchedAt: t,
-      touchedAt: t,
-      bytes,
-      ...(pinned === 1 ? { pinned: 1 as const } : {}),
-      ...(input.stale ? { stale: true } : {}),
-      payload: input.payload,
-    });
-    let rec: CachedPageRecord = resolveRec();
-    const noteCommittedUnbound = (r: CachedPageRecord): void => {
-      if (unboundWrite && activeSchemaVersion === null) unboundPageKeys.add(r.key);
-    };
-    const limits: PageEvictLimits = {
-      maxPages,
-      maxBytes: maxPagesBytes,
-      maxPerScope: maxPagesPerScope,
-      maxSnaps: maxSnapPages,
-      ...(input.preserveKeys?.length ? { preserveKeys: new Set(input.preserveKeys) } : {}),
-    };
-
-    const d = await openPartitionDb(myEpoch);
-    if (disposed || myEpoch !== epoch) return false;
-    if (!hasStore(d, 'pages')) {
-      rec = resolveRec();
-      pageIndexMemReady = true;
-      bumpKeyGen(rec.key);
-      pageIndex.upsert(rec);
-      const evicted = pageIndex.evict(limits, rec.scopeKey);
-      const selfEvicted = evicted.includes(rec.key);
-      for (const k of evicted) {
-        unboundPageKeys.delete(k);
-        deleteL1Page(k);
-        bumpKeyGen(k);
-      }
-      if (!selfEvicted) {
-        setL1Page(rec);
-        lastPageTouch.set(rec.key, t);
-        noteCommittedUnbound(rec);
-      }
-      return true;
-    }
-
-    let committed = false;
-    const res = await runQuotaSafeWrite(myEpoch, 'putPage', async (wd) => {
-      if (!hasStore(wd, 'pages')) return;
-      const seeded = await ensurePageIndex(wd, myEpoch);
-      if (!seeded || disposed || myEpoch !== epoch) return;
-      rec = resolveRec();
-      if (activeStoreUid !== null && rec.storeUid !== null && rec.storeUid !== activeStoreUid) return;
-      if (pinned === 0 && activeSchemaVersion !== null && rec.schemaVersion !== activeSchemaVersion) return;
-
-      // Snapshot affected entries for exact O(1) rollback if the IDB transaction aborts.
-      const prevSelf = pageIndex.get(rec.key);
-      const prevSelfCopy = prevSelf ? { ...prevSelf } : null;
-      const existedInIdb = prevSelfCopy !== null;
-      pageIndex.upsert(rec);
-      const evicted = pageIndex.evict(limits, rec.scopeKey);
-      const selfEvicted = evicted.includes(rec.key);
-
-      // Recompute evicted entries only on failure via re-seed on next write; record keys to delete.
-      const deleteKeys = selfEvicted
-        ? evicted.filter((k) => k !== rec.key || existedInIdb)
-        : evicted;
-      const trackUnbound = unboundWrite && activeSchemaVersion === null && !selfEvicted;
-      const hadUnbound = trackUnbound && unboundPageKeys.has(rec.key);
-      if (trackUnbound) unboundPageKeys.add(rec.key);
-      try {
-        const tx = wd.transaction('pages', 'readwrite');
-        const st = tx.objectStore('pages');
-        if (!selfEvicted) st.put(rec);
-        for (const k of deleteKeys) st.delete(k);
-        await txP(tx);
-      } catch (err) {
-        if (trackUnbound && !hadUnbound) unboundPageKeys.delete(rec.key);
-        // Transaction rolled back atomically in IDB; restore exact pre-tx index state.
-        if (deleteKeys.length === 0 && !selfEvicted) {
-          pageIndex.remove(rec.key);
-          if (prevSelfCopy) {
-            pageIndex.upsert({ ...prevSelfCopy, asOfSeq: 0, payload: null });
-          }
-        } else {
-          pageIndexDb = null;
-        }
-        throw err;
-      }
-
-      if (disposed || myEpoch !== epoch) return;
-      bumpKeyGen(rec.key);
-      for (const k of evicted) {
-        unboundPageKeys.delete(k);
-        deleteL1Page(k);
-        bumpKeyGen(k);
-      }
-      if (!selfEvicted) {
-        if (unboundWrite && activeSchemaVersion !== null && rec.schemaVersion !== activeSchemaVersion) {
-          rec = { ...rec, schemaVersion: activeSchemaVersion, storeUid: rec.storeUid ?? activeStoreUid };
-        }
-        setL1Page(rec);
-        lastPageTouch.set(rec.key, t);
-        noteCommittedUnbound(rec);
-      }
-      committed = true;
-    });
-    return res.ok && committed;
-  };
-
-  const deletePage = async (key: string): Promise<void> => {
-    if (!key || PROTO_KEYS.has(key)) return;
-    unboundPageKeys.delete(key);
-    deleteL1Page(key);
-    pageIndex.remove(key);
-    bumpKeyGen(key);
-    if (disposed) return;
-    const myEpoch = epoch;
-    await idb.runWrite(async (wd) => {
-      if (disposed || myEpoch !== epoch || !hasStore(wd, 'pages')) return;
-      const tx = wd.transaction('pages', 'readwrite');
-      tx.objectStore('pages').delete(key);
-      await txP(tx);
-    });
-  };
-
-  const prunePluginManifests = async (keepVersions: readonly string[]): Promise<number> => {
-    if (disposed) return 0;
-    const unique: string[] = [];
-    for (const v of keepVersions) {
-      const trimmed = v.trim();
-      if (!trimmed) continue;
-      const idx = unique.indexOf(trimmed);
-      if (idx >= 0) unique.splice(idx, 1);
-      unique.push(trimmed);
-    }
-    const keep = new Set(unique.slice(-2).map((v) => `snap:mvp_plugins:${v}`));
-    const shouldDrop = (k: string): boolean => isVersionedManifestKey(k) && !keep.has(k);
-    const myEpoch = epoch;
-    let removed = 0;
-    for (const k of [...l1Pages.keys()]) {
-      if (shouldDrop(k)) {
-        deleteL1Page(k);
-        pageIndex.remove(k);
-        bumpKeyGen(k);
-        removed++;
-      }
-    }
-    const d = await openPartitionDb(myEpoch);
-    if (disposed || myEpoch !== epoch || !hasStore(d, 'pages')) return removed;
-    await idb.runWrite(async (wd) => {
-      if (disposed || myEpoch !== epoch || !hasStore(wd, 'pages')) return;
-      const tx = wd.transaction('pages', 'readwrite');
-      const st = tx.objectStore('pages');
-      const q = st.getAllKeys();
-      q.onsuccess = () => {
-        for (const raw of q.result) {
-          if (isStr(raw) && shouldDrop(raw)) {
-            st.delete(raw);
-            if (pageIndex.remove(raw)) removed++;
-            else if (!pageKeyGen.has(raw)) removed++;
-            deleteL1Page(raw);
-            bumpKeyGen(raw);
-          }
-        }
-      };
-      await txP(tx);
-    });
-    return removed;
-  };
-
-  const markPagesStale = async (): Promise<number> => {
-    if (disposed) return 0;
-    const myEpoch = epoch;
-    // Mark live L1 entries synchronously so `peekPage` immediately observes `stale: true`
-    // (and returns `null` when `allowStale: false`).
-    const syncMarked = new Set<string>();
-    for (const [k, r] of [...l1Pages.entries()]) {
-      if (!r.stale && isStaleMarkTarget(r.kind, k)) {
-        l1Pages.set(k, { ...r, stale: true });
-        bumpKeyGen(k);
-        syncMarked.add(k);
-      }
-    }
-    const d = await openPartitionDb(myEpoch);
-    if (disposed || myEpoch !== epoch) return 0;
-    if (!hasStore(d, 'pages')) {
-      for (const k of syncMarked) pageIndex.markStale(k);
-      return syncMarked.size;
-    }
-    await ensurePageIndex(d, myEpoch);
-    if (disposed || myEpoch !== epoch) return 0;
-    const targets = new Set<string>([...syncMarked, ...pageIndex.staleTargets]);
-    if (targets.size === 0) return 0;
-    let marked = 0;
-    const persistedKeys: string[] = [];
-    await idb.runWrite(async (wd) => {
-      if (disposed || myEpoch !== epoch || !hasStore(wd, 'pages')) return;
-      marked = 0;
-      persistedKeys.length = 0;
-      const tx = wd.transaction('pages', 'readwrite');
-      const st = tx.objectStore('pages');
-      for (const key of targets) {
-        const q = st.get(key);
-        q.onsuccess = () => {
-          const raw = q.result;
-          if (!isValidPageRecord(raw)) return;
-          if (!raw.stale && isStaleMarkTarget(raw.kind, raw.key)) {
-            st.put({ ...raw, stale: true });
-            persistedKeys.push(raw.key);
-            marked++;
-          }
-        };
-      }
-      await txP(tx);
-    });
-    if (disposed || myEpoch !== epoch) return 0;
-    for (const key of persistedKeys) {
-      pageIndex.markStale(key);
-      const l1 = l1Pages.get(key);
-      if (l1 && !l1.stale) {
-        l1Pages.set(key, { ...l1, stale: true });
-        bumpKeyGen(key);
-      }
-    }
-    return Math.max(marked, syncMarked.size);
-  };
-
-  const stripDeletedNode = async (nodeId: string): Promise<number> => {
-    if (disposed || !nodeId) return 0;
-    const myEpoch = epoch;
-    const taskDetailKey = tasksDetailKey(nodeId);
-    // Synchronously strip from L1 so `peekPage` never resurrects a deleted message or task.
-    const l1Touched = new Set<string>();
-    if (l1Pages.has(taskDetailKey)) {
-      deleteL1Page(taskDetailKey);
-      bumpKeyGen(taskDetailKey);
-      l1Touched.add(taskDetailKey);
-    }
-    for (const [k, r] of [...l1Pages.entries()]) {
-      if (!isNodeBearingKind(r.kind)) continue;
-      const res = stripNodeFromPayload(r.payload, nodeId);
-      if (res.changed) {
-        const nextBytes = byteLen(res.next);
-        l1Bytes += nextBytes - r.bytes;
-        l1Pages.set(k, { ...r, payload: res.next, bytes: nextBytes });
-        bumpKeyGen(k);
-        l1Touched.add(k);
-      }
-    }
-    const d = await openPartitionDb(myEpoch);
-    if (disposed || myEpoch !== epoch) return 0;
-    if (!hasStore(d, 'pages')) {
-      pageIndex.remove(taskDetailKey);
-      for (const k of l1Touched) {
-        const r = l1Pages.get(k);
-        if (r) pageIndex.updateBytes(k, r.bytes);
-      }
-      return l1Touched.size;
-    }
-    await ensurePageIndex(d, myEpoch);
-    if (disposed || myEpoch !== epoch) return 0;
-    const hasDetail = pageIndex.has(taskDetailKey) || l1Touched.has(taskDetailKey);
-    const candidates = [...pageIndex.nodeBearing].filter((k) => k !== taskDetailKey);
-    if (!hasDetail && candidates.length === 0) return l1Touched.size;
-
-    const updatedBytes = new Map<string, CachedPageRecord>();
-    let removedDetail = false;
-    await idb.runWrite(async (wd) => {
-      if (disposed || myEpoch !== epoch || !hasStore(wd, 'pages')) return;
-      updatedBytes.clear();
-      removedDetail = false;
-      const tx = wd.transaction('pages', 'readwrite');
-      const st = tx.objectStore('pages');
-      if (hasDetail) {
-        if (pageIndex.has(taskDetailKey)) removedDetail = true;
-        st.delete(taskDetailKey);
-      }
-      for (const key of candidates) {
-        const q = st.get(key);
-        q.onsuccess = () => {
-          const raw = q.result;
-          if (!isValidPageRecord(raw) || !isNodeBearingKind(raw.kind)) return;
-          const res = stripNodeFromPayload(raw.payload, nodeId);
-          if (res.changed) {
-            const nextRec: CachedPageRecord = { ...raw, payload: res.next, bytes: byteLen(res.next) };
-            st.put(nextRec);
-            updatedBytes.set(key, nextRec);
-          }
-        };
-      }
-      await txP(tx);
-    });
-    if (disposed || myEpoch !== epoch) return 0;
-    if (hasDetail) {
-      pageIndex.remove(taskDetailKey);
-      deleteL1Page(taskDetailKey);
-      bumpKeyGen(taskDetailKey);
-    }
-    for (const [key, nextRec] of updatedBytes) {
-      pageIndex.updateBytes(key, nextRec.bytes);
-      if (l1Pages.has(key)) {
-        setL1Page(nextRec);
-        bumpKeyGen(key);
-      }
-    }
-    const allChanged = new Set<string>(l1Touched);
-    if (removedDetail) allChanged.add(taskDetailKey);
-    for (const key of updatedBytes.keys()) allChanged.add(key);
-    return allChanged.size;
-  };
-
-  const peekBlobMeta: OfflineCache['peekBlobMeta'] = (blobId) => {
-    if (disposed || !BLOB_ID_RE.test(blobId)) return null;
-    if (blobIndexDb !== null) {
-      const idx = blobIndex.get(blobId);
-      if (idx) return toBlobMeta(idx);
-    } else {
-      const mem = memBlobs.get(blobId);
-      if (mem) return toBlobMeta(mem);
-    }
-    const pending = pendingBlobWrites.get(blobId);
-    return pending ? toBlobMeta(pending.rec) : null;
-  };
-
-  const hasBlob: OfflineCache['hasBlob'] = async (blobId) => {
-    if (disposed || !BLOB_ID_RE.test(blobId)) return false;
-    if (pendingBlobWrites.has(blobId)) return true;
-    const myEpoch = epoch;
-    const d = await openPartitionDb(myEpoch);
-    if (disposed || myEpoch !== epoch) return false;
-    if (!hasStore(d, 'blobs')) return memBlobs.has(blobId);
-    if (blobIndexDb === d) return blobIndex.get(blobId) !== undefined;
-    const keys = await ensureBlobKeys(d, myEpoch);
-    if (disposed || myEpoch !== epoch) return false;
-    if (blobIndexDb === d) return blobIndex.get(blobId) !== undefined;
-    if (keys) return keys.has(blobId);
-    const seeded = await ensureBlobIndex(d, myEpoch);
-    return seeded && blobIndex.get(blobId) !== undefined;
-  };
-
-  const getBlobMeta: OfflineCache['getBlobMeta'] = async (blobId) => {
-    if (disposed || !BLOB_ID_RE.test(blobId)) return null;
-    const myEpoch = epoch;
-    const d = await openPartitionDb(myEpoch);
-    if (disposed || myEpoch !== epoch) return null;
-    const pending = pendingBlobWrites.get(blobId);
-    if (!hasStore(d, 'blobs')) {
-      const hit = memBlobs.get(blobId);
-      if (hit) return toBlobMeta(hit);
-      return pending ? toBlobMeta(pending.rec) : null;
-    }
-    if (blobIndexDb === d) {
-      const hit = blobIndex.get(blobId);
-      if (hit) return toBlobMeta(hit);
-      return pending ? toBlobMeta(pending.rec) : null;
-    }
-    if (pending) return toBlobMeta(pending.rec);
-    const keys = await ensureBlobKeys(d, myEpoch);
-    if (disposed || myEpoch !== epoch) return null;
-    if (blobIndexDb === d) {
-      const hit = blobIndex.get(blobId);
-      return hit ? toBlobMeta(hit) : null;
-    }
-    if (keys && !keys.has(blobId)) return null;
-    const seeded = await ensureBlobIndex(d, myEpoch);
-    if (!seeded || disposed || myEpoch !== epoch) return null;
-    const hit = blobIndex.get(blobId);
-    return hit ? toBlobMeta(hit) : null;
-  };
-
-  const getBlobInternal = async (blobId: string): Promise<CachedBlobRecord | null> => {
-    if (disposed || !isBlobStorageKey(blobId)) return null;
-    const pending = pendingBlobWrites.get(blobId);
-    if (pending) return pending.rec;
-    const myEpoch = epoch;
-    const t = now();
-    const d = await openPartitionDb(myEpoch);
-    if (disposed || myEpoch !== epoch) return null;
-    if (!hasStore(d, 'blobs')) {
-      const hit = memBlobs.get(blobId);
-      if (!hit) return null;
-      if (t - hit.touchedAt >= BLOB_TOUCH_THROTTLE_MS) {
-        const next: CachedBlobRecord = { ...hit, touchedAt: t };
-        memBlobs.set(blobId, next);
-        blobIndex.touch(blobId, t);
-        return next;
-      }
-      blobIndex.touch(blobId, Math.max(t, hit.touchedAt));
-      return hit;
-    }
-    if (blobIndexDb === d && BLOB_THUMB_KEY_RE.test(blobId) && !blobIndex.get(blobId)) {
-      return null;
-    }
-    try {
-      const raw = await reqP(d.transaction('blobs', 'readonly').objectStore('blobs').get(blobId));
-      if (disposed || myEpoch !== epoch) return null;
-      if (!isObj(raw) || !(raw['data'] instanceof Blob)) {
-        blobIndex.remove(blobId);
-        blobKeySet?.delete(blobId);
-        return null;
-      }
-      const rec = raw as unknown as CachedBlobRecord;
-      if (blobIndexDb === d) blobIndex.touch(blobId, Math.max(t, rec.touchedAt));
-      const prevTouch = lastBlobTouch.get(blobId) ?? rec.touchedAt;
-      if (t - prevTouch >= BLOB_TOUCH_THROTTLE_MS) {
-        lastBlobTouch.set(blobId, t);
-        void idb.runWrite(async (wd) => {
-          if (disposed || myEpoch !== epoch || !hasStore(wd, 'blobs')) return;
-          try {
-            const tx = wd.transaction('blobs', 'readwrite');
-            const st = tx.objectStore('blobs');
-            const q = st.get(blobId);
-            q.onsuccess = () => {
-              if (isObj(q.result)) st.put({ ...q.result, touchedAt: t });
-            };
-            await txP(tx);
-          } catch {
-            /* best-effort touch persistence */
-          }
-        });
-      }
-      return rec;
-    } catch {
-      return null;
-    }
-  };
-
-  const getBlob = async (blobId: string): Promise<CachedBlobRecord | null> => {
-    if (!BLOB_ID_RE.test(blobId)) return null;
-    return getBlobInternal(blobId);
-  };
-
-  const putBlobInternal: OfflineCache['putBlob'] = async (blobId, data, meta) => {
-    if (disposed || !isBlobStorageKey(blobId)) return false;
-    const pinned: 0 | 1 = meta?.pinned === 1 ? 1 : 0;
-    const state: 'cached' | 'staged' = meta?.state ?? 'cached';
-    const incomingProtected = isProtectedBlob({ pinned, state });
-    if (!incomingProtected && (data.size > maxBlobEntryBytes || maxBlobs === 0 || data.size > maxBlobsBytes)) {
-      return false;
-    }
-    const myEpoch = epoch;
-    const t = now();
-    const mime = normalizeMime(meta?.mime || data.type) || 'application/octet-stream';
-    const rec: CachedBlobRecord = {
-      id: blobId,
-      mime,
-      filename: meta?.filename ?? blobId,
-      size: data.size,
-      data,
-      state,
-      pinned,
-      pinRefs: meta?.pinRefs ? [...meta.pinRefs] : [],
-      createdAt: t,
-      touchedAt: t,
-    };
-    const metaEntry: BlobIndexEntry = {
-      id: blobId,
-      size: rec.size,
-      pinned: rec.pinned,
-      state: rec.state,
-      pinRefs: rec.pinRefs,
-      createdAt: t,
-      touchedAt: t,
-    };
-    const d = await openPartitionDb(myEpoch);
-    if (disposed || myEpoch !== epoch) return false;
-    if (!hasStore(d, 'blobs')) {
-      const existing = memBlobs.get(blobId);
-      if (existing && isProtectedBlob(existing) && !incomingProtected) {
-        memBlobs.set(blobId, { ...existing, touchedAt: t });
-        blobIndex.touch(blobId, t);
-        return true;
-      }
-      memBlobs.set(blobId, rec);
-      blobIndex.upsert(metaEntry);
-      for (const id of blobIndex.evict(maxBlobs, maxBlobsBytes)) {
-        memBlobs.delete(id);
-        pendingBlobWrites.delete(id);
-        lastBlobTouch.delete(id);
-      }
-      return true;
-    }
-
-    let committed = false;
-    const res = await runQuotaSafeWrite(myEpoch, 'putBlob', async (wd) => {
-      if (!hasStore(wd, 'blobs')) return;
-      const seeded = await ensureBlobIndex(wd, myEpoch);
-      if (!seeded || disposed || myEpoch !== epoch) return;
-
-      const cur = blobIndex.get(blobId);
-      if (cur && isProtectedBlob(cur) && !incomingProtected) {
-        const tx = wd.transaction('blobs', 'readwrite');
-        const st = tx.objectStore('blobs');
-        const q = st.get(blobId);
-        q.onsuccess = () => {
-          if (isObj(q.result)) st.put({ ...q.result, touchedAt: t });
-        };
-        await txP(tx);
-        if (!disposed && myEpoch === epoch) {
-          blobIndex.touch(blobId, t);
-          lastBlobTouch.set(blobId, t);
-          committed = true;
-        }
-        return;
-      }
-
-      const prevCopy = cur ? { ...cur } : null;
-      blobIndex.upsert(metaEntry);
-      const evicted = blobIndex.evict(maxBlobs, maxBlobsBytes);
-      const selfEvicted = evicted.includes(blobId);
-      const deleteIds = selfEvicted
-        ? evicted.filter((id) => id !== blobId || prevCopy !== null)
-        : evicted;
-      try {
-        const tx = wd.transaction('blobs', 'readwrite');
-        const st = tx.objectStore('blobs');
-        if (!selfEvicted) st.put(rec);
-        for (const id of deleteIds) st.delete(id);
-        await txP(tx);
-      } catch (err) {
-        if (deleteIds.length === 0 && !selfEvicted) {
-          blobIndex.remove(blobId);
-          if (prevCopy) blobIndex.upsert(prevCopy);
-        } else {
-          blobIndexDb = null;
-          dropBlobKeySet();
-        }
-        throw err;
-      }
-
-      if (disposed || myEpoch !== epoch) return;
-      for (const id of evicted) {
-        pendingBlobWrites.delete(id);
-        lastBlobTouch.delete(id);
-      }
-      if (!selfEvicted) lastBlobTouch.set(blobId, t);
-      committed = true;
-    });
-    return res.ok && committed;
-  };
-
-  const putBlob: OfflineCache['putBlob'] = async (blobId, data, meta) => {
-    if (!BLOB_ID_RE.test(blobId)) return false;
-    return putBlobInternal(blobId, data, meta);
-  };
-
-  const checkStagedCap = (existing: BlobIndexEntry | undefined, size: number): void => {
-    if (existing && isProtectedBlob(existing)) return;
-    if (blobIndex.stagedCount + 1 > maxStagedBlobs || blobIndex.stagedBytes + size > maxStagedBlobsBytes) {
-      throw Object.assign(
-        new Error('Offline staged attachment limit reached (64 files / 32 MiB).'),
-        { code: 'E_STAGED_QUOTA' },
-      );
-    }
-  };
-
-  const stageBlob: OfflineCache['stageBlob'] = async (data, sOpts) => {
-    const pinRef = sOpts.pinRef.trim();
-    if (!pinRef) throw new Error('stageBlob requires a non-empty pinRef');
-    const cap = sOpts.maxBytes ?? maxBlobEntryBytes;
-    if (data.size > cap) {
-      throw Object.assign(new Error(`Attachment exceeds ${cap} byte limit.`), { code: 'E_BLOB_TOO_LARGE' });
-    }
-    const myEpoch = epoch;
-    const blobId = await sha256Hex(data);
-    const t = now();
-    const d = await openPartitionDb(myEpoch);
-    if (disposed || myEpoch !== epoch) {
-      throw Object.assign(new Error('Offline cache was cleared.'), { code: 'E_STORAGE_FAILED' });
-    }
-    if (!hasStore(d, 'blobs')) {
-      const existing = memBlobs.get(blobId);
-      checkStagedCap(blobIndex.get(blobId), data.size);
-      const pinRefs = [...new Set([...(existing?.pinRefs ?? []), pinRef])];
-      const mime = normalizeMime(sOpts.mime || data.type || existing?.mime) || 'application/octet-stream';
-      const rec: CachedBlobRecord = {
-        id: blobId,
-        mime,
-        filename: sOpts.filename || existing?.filename || blobId,
-        size: data.size,
-        data,
-        state: existing?.state === 'cached' ? 'cached' : 'staged',
-        pinned: 1,
-        pinRefs,
-        createdAt: existing?.createdAt ?? t,
-        touchedAt: t,
-      };
-      memBlobs.set(blobId, rec);
-      blobIndex.upsert({
-        id: blobId,
-        size: rec.size,
-        pinned: 1,
-        state: rec.state,
-        pinRefs,
-        createdAt: rec.createdAt,
-        touchedAt: t,
-      });
-      return rec;
-    }
-
-    let saved: CachedBlobRecord | null = null;
-    let capErr: Error | null = null;
-    const res = await runQuotaSafeWrite(myEpoch, 'stageBlob', async (wd) => {
-      if (!hasStore(wd, 'blobs')) return;
-      const seeded = await ensureBlobIndex(wd, myEpoch);
-      if (!seeded || disposed || myEpoch !== epoch) return;
-      capErr = null;
-      saved = null;
-      try {
-        checkStagedCap(blobIndex.get(blobId), data.size);
-      } catch (err) {
-        capErr = err instanceof Error ? err : new Error(String(err));
-        return;
-      }
-      let candidate: CachedBlobRecord | null = null;
-      const tx = wd.transaction('blobs', 'readwrite');
-      const st = tx.objectStore('blobs');
-      const q = st.get(blobId);
-      q.onsuccess = () => {
-        const cur = isObj(q.result) && isStr(q.result['id']) ? q.result : null;
-        const prevRefs = cur && Array.isArray(cur['pinRefs']) ? cur['pinRefs'].filter(isStr) : [];
-        const pinRefs = [...new Set([...prevRefs, pinRef])];
-        const prevMime = cur && isStr(cur['mime']) ? cur['mime'] : undefined;
-        const prevName = cur && isStr(cur['filename']) ? cur['filename'] : undefined;
-        const prevCreated = cur && typeof cur['createdAt'] === 'number' ? cur['createdAt'] : t;
-        const mime = normalizeMime(sOpts.mime || data.type || prevMime) || 'application/octet-stream';
-        candidate = {
-          id: blobId,
-          mime,
-          filename: sOpts.filename || prevName || blobId,
-          size: data.size,
-          data,
-          state: cur?.['state'] === 'cached' ? 'cached' : 'staged',
-          pinned: 1,
-          pinRefs,
-          createdAt: prevCreated,
-          touchedAt: t,
-        };
-        st.put(candidate);
-      };
-      await txP(tx);
-      if (!disposed && myEpoch === epoch && candidate) {
-        const finalRec: CachedBlobRecord = candidate;
-        saved = finalRec;
-        blobIndex.upsert({
-          id: blobId,
-          size: finalRec.size,
-          pinned: 1,
-          state: finalRec.state,
-          pinRefs: finalRec.pinRefs,
-          createdAt: finalRec.createdAt,
-          touchedAt: t,
-        });
-      }
-    });
-    if (capErr) throw capErr;
-    if (!res.ok || !saved) {
-      throw Object.assign(new Error('Could not save attachment for offline use (storage full).'), {
-        code: 'E_STORAGE_FAILED',
-      });
-    }
-    lastBlobTouch.set(blobId, t);
-    return saved;
-  };
-
-  const addBlobPin: OfflineCache['addBlobPin'] = async (blobId, pinRef) => {
-    const ref = pinRef.trim();
-    if (disposed || !BLOB_ID_RE.test(blobId) || !ref) return false;
-    const myEpoch = epoch;
-    const t = now();
-    const d = await openPartitionDb(myEpoch);
-    if (disposed || myEpoch !== epoch) return false;
-    if (!hasStore(d, 'blobs')) {
-      const cur = memBlobs.get(blobId);
-      if (!cur) return false;
-      const pinRefs = [...new Set([...cur.pinRefs, ref])];
-      memBlobs.set(blobId, { ...cur, pinned: 1, pinRefs, touchedAt: t });
-      blobIndex.upsert({
-        id: blobId,
-        size: cur.size,
-        pinned: 1,
-        state: cur.state,
-        pinRefs,
-        createdAt: cur.createdAt,
-        touchedAt: t,
-      });
-      return true;
-    }
-    let committedMeta: BlobIndexEntry | null = null;
-    await runQuotaSafeWrite(myEpoch, 'addBlobPin', async (wd) => {
-      if (!hasStore(wd, 'blobs')) return;
-      committedMeta = null;
-      let nextMeta: BlobIndexEntry | null = null;
-      const tx = wd.transaction('blobs', 'readwrite');
-      const st = tx.objectStore('blobs');
-      const q = st.get(blobId);
-      q.onsuccess = () => {
-        const cur = q.result;
-        if (!isObj(cur) || !isStr(cur['id'])) return;
-        const prev = Array.isArray(cur['pinRefs']) ? cur['pinRefs'].filter(isStr) : [];
-        const pinRefs = [...new Set([...prev, ref])];
-        st.put({ ...cur, pinned: 1, pinRefs, touchedAt: t });
-        nextMeta = {
-          id: blobId,
-          size: typeof cur['size'] === 'number' ? cur['size'] : 0,
-          pinned: 1,
-          state: cur['state'] === 'staged' ? 'staged' : 'cached',
-          pinRefs,
-          createdAt: typeof cur['createdAt'] === 'number' ? cur['createdAt'] : t,
-          touchedAt: t,
-        };
-      };
-      await txP(tx);
-      committedMeta = nextMeta;
-    });
-    if (committedMeta && !disposed && myEpoch === epoch) {
-      if (blobIndexDb !== null) blobIndex.upsert(committedMeta);
-      const leased = activeUrls.get(blobId);
-      if (leased) leased.protectedRecord = true;
-    }
-    return committedMeta !== null;
-  };
-
-  const releaseBlobPin: OfflineCache['releaseBlobPin'] = async (blobId, pinRef) => {
-    const ref = pinRef.trim();
-    if (disposed || !BLOB_ID_RE.test(blobId) || !ref) return;
-    const myEpoch = epoch;
-    const d = await openPartitionDb(myEpoch);
-    if (disposed || myEpoch !== epoch) return;
-    if (!hasStore(d, 'blobs')) {
-      const cur = memBlobs.get(blobId);
-      if (!cur) return;
-      const next = cur.pinRefs.filter((p) => p !== ref);
-      if (next.length === 0 && cur.state === 'staged') {
-        memBlobs.delete(blobId);
-        blobIndex.remove(blobId);
-        const leased = activeUrls.get(blobId);
-        if (leased) leased.protectedRecord = false;
-      } else {
-        const pinned: 0 | 1 = next.length > 0 ? 1 : 0;
-        memBlobs.set(blobId, { ...cur, pinRefs: next, pinned });
-        blobIndex.upsert({
-          id: blobId,
-          size: cur.size,
-          pinned,
-          state: cur.state,
-          pinRefs: next,
-          createdAt: cur.createdAt,
-          touchedAt: cur.touchedAt,
-        });
-      }
-      return;
-    }
-    let deleted = false;
-    let updatedMeta: BlobIndexEntry | null = null;
-    await idb.runWrite(async (wd) => {
-      if (disposed || myEpoch !== epoch || !hasStore(wd, 'blobs')) return;
-      deleted = false;
-      updatedMeta = null;
-      const tx = wd.transaction('blobs', 'readwrite');
-      const st = tx.objectStore('blobs');
-      const q = st.get(blobId);
-      q.onsuccess = () => {
-        const cur = q.result;
-        if (!isObj(cur) || !isStr(cur['id'])) return;
-        const prev = Array.isArray(cur['pinRefs']) ? cur['pinRefs'].filter(isStr) : [];
-        const next = prev.filter((p) => p !== ref);
-        const state: 'cached' | 'staged' = cur['state'] === 'staged' ? 'staged' : 'cached';
-        if (next.length === 0 && state === 'staged') {
-          st.delete(blobId);
-          deleted = true;
-        } else {
-          const pinned: 0 | 1 = next.length > 0 ? 1 : 0;
-          st.put({ ...cur, pinRefs: next, pinned });
-          updatedMeta = {
-            id: blobId,
-            size: typeof cur['size'] === 'number' ? cur['size'] : 0,
-            pinned,
-            state,
-            pinRefs: next,
-            createdAt: typeof cur['createdAt'] === 'number' ? cur['createdAt'] : 0,
-            touchedAt: typeof cur['touchedAt'] === 'number' ? cur['touchedAt'] : 0,
-          };
-        }
-      };
-      await txP(tx);
-    });
-    if (disposed || myEpoch !== epoch) return;
-    if (deleted) {
-      blobIndex.remove(blobId);
-      blobKeySet?.delete(blobId);
-      lastBlobTouch.delete(blobId);
-      const leased = activeUrls.get(blobId);
-      if (leased) leased.protectedRecord = false;
-    } else if (updatedMeta) {
-      if (blobIndexDb !== null) blobIndex.upsert(updatedMeta);
-      const leased = activeUrls.get(blobId);
-      if (leased) leased.protectedRecord = isProtectedBlob(updatedMeta);
-    }
-  };
-
-  const reconcileOutboxBlobPins: OfflineCache['reconcileOutboxBlobPins'] = (entries, saveOpts) => {
-    if (blobIndexDb === null && blobKeySetDb !== null) dropBlobKeySet();
-    if (memBlobs.size === 0 && blobIndex.entries.size === 0) return;
-    const wanted = new Map<string, string[]>();
-    const promote = new Set(saveOpts?.promoteBlobs ?? []);
-    for (const e of entries) {
-      if (e.status === 'acked') continue;
-      for (const b of e.blobRefs ?? []) {
-        const arr = wanted.get(b);
-        const ref = `op:${e.clientOpId}`;
-        if (arr) arr.push(ref);
-        else wanted.set(b, [ref]);
-      }
-    }
-    for (const [id, cur] of [...memBlobs.entries()]) {
-      const nonOp = cur.pinRefs.filter((p) => !p.startsWith('op:'));
-      const next = [...new Set([...nonOp, ...(wanted.get(id) ?? [])])];
-      const state: 'cached' | 'staged' = promote.has(id) ? 'cached' : cur.state;
-      if (next.length === 0 && state === 'staged') {
-        memBlobs.delete(id);
-      } else if (state !== cur.state || next.length !== cur.pinRefs.length || next.some((p, i) => p !== cur.pinRefs[i])) {
-        memBlobs.set(id, { ...cur, pinRefs: next, pinned: next.length > 0 ? 1 : 0, state });
-      }
-    }
-    const candidateIds = new Set<string>([...blobIndex.pinnedEntries.keys(), ...wanted.keys(), ...promote]);
-    for (const id of candidateIds) {
-      const cur = blobIndex.get(id);
-      if (!cur) continue;
-      const nonOp = cur.pinRefs.filter((p) => !p.startsWith('op:'));
-      const next = [...new Set([...nonOp, ...(wanted.get(id) ?? [])])];
-      const state: 'cached' | 'staged' = promote.has(id) ? 'cached' : cur.state;
-      const pinned: 0 | 1 = next.length > 0 ? 1 : 0;
-      if (next.length === 0 && state === 'staged') {
-        blobIndex.remove(id);
-      } else if (
-        pinned !== cur.pinned ||
-        state !== cur.state ||
-        next.length !== cur.pinRefs.length ||
-        next.some((p, i) => p !== cur.pinRefs[i])
-      ) {
-        blobIndex.upsert({ ...cur, pinRefs: next, pinned, state });
-      }
-    }
-  };
-
-  const getDraft: OfflineCache['getDraft'] = async <T = JsonValue>(key: string) => {
-    if (disposed || !key || PROTO_KEYS.has(key)) return null;
-    const myEpoch = epoch;
-    const d = await openPartitionDb(myEpoch);
-    if (disposed || myEpoch !== epoch) return null;
-    if (!hasStore(d, 'drafts')) return (memDrafts.get(key) as T | undefined) ?? null;
-    try {
-      const raw = await reqP(d.transaction('drafts', 'readonly').objectStore('drafts').get(key));
-      if (isObj(raw) && 'value' in raw) return raw['value'] as T;
-      return (memDrafts.get(key) as T | undefined) ?? null;
-    } catch {
-      return (memDrafts.get(key) as T | undefined) ?? null;
-    }
-  };
-
-  const putDraft: OfflineCache['putDraft'] = async (key, value) => {
-    if (disposed || !key || PROTO_KEYS.has(key)) return;
-    const myEpoch = epoch;
-    const d = await openPartitionDb(myEpoch);
-    if (disposed || myEpoch !== epoch) return;
-    if (!hasStore(d, 'drafts')) {
-      memDrafts.set(key, value);
-      return;
-    }
-    const t = now();
-    const res = await runQuotaSafeWrite(myEpoch, 'putDraft', async (wd) => {
-      if (!hasStore(wd, 'drafts')) return;
-      const tx = wd.transaction('drafts', 'readwrite');
-      tx.objectStore('drafts').put({ key, value, updatedAt: t });
-      await txP(tx);
-    });
-    if (disposed || myEpoch !== epoch) return;
-    if (res.ok) {
-      memDrafts.delete(key);
-      opts.onDurableWrite?.();
-    } else {
-      memDrafts.set(key, value);
-    }
-  };
-
-  const deleteDraft: OfflineCache['deleteDraft'] = async (key) => {
-    if (!key || PROTO_KEYS.has(key)) return;
-    memDrafts.delete(key);
-    if (disposed) return;
-    const myEpoch = epoch;
-    await idb.runWrite(async (wd) => {
-      if (disposed || myEpoch !== epoch || !hasStore(wd, 'drafts')) return;
-      const tx = wd.transaction('drafts', 'readwrite');
-      tx.objectStore('drafts').delete(key);
-      await txP(tx);
-    });
-  };
-
-  const listDrafts: OfflineCache['listDrafts'] = async () => {
-    const out: Record<string, JsonValue> = Object.create(null) as Record<string, JsonValue>;
-    if (disposed) return out;
-    const myEpoch = epoch;
-    const d = await openPartitionDb(myEpoch);
-    if (disposed || myEpoch !== epoch) return out;
-    if (!hasStore(d, 'drafts')) {
-      for (const [k, v] of memDrafts) out[k] = v;
-      return out;
-    }
-    try {
-      const rows = await scanStoreRecords(d.transaction('drafts', 'readonly').objectStore('drafts'));
-      for (const row of rows) {
-        if (isObj(row) && isStr(row['key']) && !PROTO_KEYS.has(row['key']) && 'value' in row) {
-          out[row['key']] = row['value'] as JsonValue;
-        }
-      }
-    } catch {
-      /* fall back to any in-memory overflow drafts */
-    }
-    for (const [k, v] of memDrafts) out[k] = v;
-    return out;
-  };
-
-  const replaceDrafts: OfflineCache['replaceDrafts'] = async (entries, rOpts) => {
-    if (disposed) return;
-    const keep = new Set(rOpts?.preserveKeys ?? []);
-    const myEpoch = epoch;
-    const d = await openPartitionDb(myEpoch);
-    if (disposed || myEpoch !== epoch) return;
-    const applyMem = (): void => {
-      for (const k of [...memDrafts.keys()]) {
-        if (!keep.has(k)) memDrafts.delete(k);
-      }
-      for (const [k, v] of Object.entries(entries)) {
-        if (!k || PROTO_KEYS.has(k) || keep.has(k)) continue;
-        memDrafts.set(k, v);
-      }
-    };
-    if (!hasStore(d, 'drafts')) {
-      applyMem();
-      return;
-    }
-    const t = now();
-    const res = await runQuotaSafeWrite(myEpoch, 'replaceDrafts', async (wd) => {
-      if (!hasStore(wd, 'drafts')) return;
-      const tx = wd.transaction('drafts', 'readwrite');
-      const st = tx.objectStore('drafts');
-      const q = st.getAllKeys();
-      q.onsuccess = () => {
-        for (const raw of q.result) {
-          if (isStr(raw) && !keep.has(raw) && !Object.hasOwn(entries, raw)) st.delete(raw);
-        }
-        for (const [k, v] of Object.entries(entries)) {
-          if (!k || PROTO_KEYS.has(k) || keep.has(k)) continue;
-          st.put({ key: k, value: v, updatedAt: t });
-        }
-      };
-      await txP(tx);
-    });
-    if (disposed || myEpoch !== epoch) return;
-    if (res.ok) {
-      for (const k of [...memDrafts.keys()]) {
-        if (!keep.has(k)) memDrafts.delete(k);
-      }
-      if (Object.keys(entries).length > 0) opts.onDurableWrite?.();
-    } else {
-      applyMem();
-    }
-  };
-
-  const attachLease = (cacheKey: string, held: ActiveBlobUrlEntry, aOpts?: AcquireBlobUrlOptions): BlobUrlLease => {
-    const signal = aOpts?.signal;
-    const release = (): void => {
-      if (handle.released) return;
-      handle.released = true;
-      signal?.removeEventListener('abort', release);
-      if (held.revoked) return;
-      held.leases.delete(handle);
-      held.refs--;
-      if (handle.visible) {
-        handle.visible = false;
-        held.visibleLeases--;
-      }
-      if (handle.pinned) held.pinnedLeases--;
-      if (held.refs <= 0 && activeUrls.get(cacheKey) === held) {
-        revokeEntry(cacheKey, held);
-      }
-    };
-    const handle: ActiveBlobLeaseHandle = {
-      visible: aOpts?.visible === true,
-      pinned: aOpts?.pinned === true,
-      element: aOpts?.element ?? aOpts?.target ?? null,
-      signal,
-      onRevoke: aOpts?.onRevoke,
-      onAbort: release,
-      released: false,
-    };
-    held.leases.add(handle);
-    held.refs++;
-    if (handle.visible) held.visibleLeases++;
-    if (handle.pinned) held.pinnedLeases++;
-    const setVisible = (visible: boolean): void => {
-      if (handle.released || held.revoked) return;
-      const next = Boolean(visible);
-      if (next === handle.visible) return;
-      handle.visible = next;
-      held.visibleLeases += next ? 1 : -1;
-    };
-    if (signal?.aborted) release();
-    else signal?.addEventListener('abort', release, { once: true });
-    return {
-      url: held.url,
-      mime: held.mime,
-      safeInline: held.safeInline,
-      size: held.size,
-      filename: held.filename,
-      get revoked() { return held.revoked; },
-      setVisible,
-      release,
-    };
-  };
-
-  const makeLease = (cacheKey: string, rec: CachedBlobRecord, aOpts?: AcquireBlobUrlOptions): BlobUrlLease => {
-    let entry = activeUrls.get(cacheKey);
-    if (!entry) {
-      const parsed = parseBlobStorageKey(cacheKey);
-      const mime = normalizeMime(rec.mime || rec.data.type) || 'application/octet-stream';
-      const safeInline = SAFE_INLINE_IMAGE_MIMES.has(mime);
-      const safeBlob = safeInline
-        ? (rec.data.type === mime ? rec.data : new Blob([rec.data], { type: mime }))
-        : new Blob([rec.data], { type: 'application/octet-stream' });
-      entry = {
-        blobId: parsed.blobId,
-        ...(parsed.thumbWidth !== undefined ? { thumbWidth: parsed.thumbWidth } : {}),
-        url: mkUrl(safeBlob),
-        mime: safeInline ? mime : 'application/octet-stream',
-        safeInline,
-        size: rec.size,
-        filename: rec.filename,
-        protectedRecord: parsed.thumbWidth === undefined && isProtectedBlob(rec),
-        refs: 0,
-        visibleLeases: 0,
-        pinnedLeases: 0,
-        revoked: false,
-        leases: new Set(),
-      };
-      activeUrls.set(cacheKey, entry);
-    } else {
-      entry.protectedRecord = entry.thumbWidth === undefined && isProtectedBlob(rec);
-    }
-    return attachLease(cacheKey, entry, aOpts);
-  };
-
-  const wipeRemoteStoresBounded = async (
-    includePinnedPages: boolean,
-    includeBlobs: boolean,
-    pagesAndBlobsOnly = false,
-  ): Promise<void> => {
-    const task = (async () => {
-      if (!pagesAndBlobsOnly) {
-        await idb.clearRemoteCache(false);
-      }
+      const ops: [string, string[] | null][] = (
+        [['blobs', blobDrop], ['pages', pageDrop], ['boot_snapshot', step >= 3 ? null : []], ['records', recDrop], ['meta', step >= 4 ? null : []]] as [string, string[] | null][]
+      ).filter(([n, ks]) => hasStore(wd, n) && (ks === null || ks.length > 0));
+      if (!ops.length) return;
+      await rwRun(wd, ops.map(([n]) => n), (tx) => ops.forEach(([n, ks]) => { const st = tx.objectStore(n); ks ? ks.forEach((k) => st.delete(k)) : st.clear(); }));
+      if (!live(ep)) return;
+      blobDrop.forEach((id) => { blobIndex.remove(id); lastBlobTouch.delete(id); revokeBlobUrl(id); });
+      pageDrop.forEach((k) => dropPageKey(k));
+    },
+    runQuotaSafeWrite = async (ep: number, label: string, fn: (wd: IDBDatabase) => Promise<void>): Promise<boolean> => {
+      let ok = false;
       await idb.runWrite(async (wd) => {
-        const wantPages = hasStore(wd, 'pages') && (includePinnedPages || pagesAndBlobsOnly);
-        const wantBlobs = includeBlobs && hasStore(wd, 'blobs');
-        if (!wantPages && !wantBlobs) return;
-        let unpinnedPages: string[] = [];
-        let unpinnedBlobs: string[] = [];
-        if (wantPages && !includePinnedPages) {
-          const rows = await scanStoreRecords(wd.transaction('pages', 'readonly').objectStore('pages')).catch(() => []);
-          for (const x of rows) {
-            if (isObj(x) && isStr(x['key']) && x['pinned'] !== 1) unpinnedPages.push(x['key']);
-          }
+        if (!live(ep)) return;
+        observeDb(wd);
+        for (let step = 0; step < 5 && live(ep); step++) {
+          if (step) { try { await evictRemoteForQuotaStep(wd, step, ep); } catch {} if (!live(ep)) return; }
+          try { await fn(wd); ok = true; return; }
+          catch (err) { if (!isQuotaError(err)) { markDegraded(label); return; } markDegraded('QuotaExceededError'); }
         }
-        if (wantBlobs) {
-          const rows = await scanStoreRecords(wd.transaction('blobs', 'readonly').objectStore('blobs')).catch(() => []);
-          for (const x of rows) {
-            if (isObj(x) && isStr(x['id']) && x['pinned'] !== 1 && x['state'] !== 'staged') {
-              unpinnedBlobs.push(x['id']);
-            }
-          }
-        }
-        const names: string[] = [];
-        if (wantPages && (includePinnedPages || unpinnedPages.length > 0)) names.push('pages');
-        if (wantBlobs && unpinnedBlobs.length > 0) names.push('blobs');
-        if (names.length === 0) return;
-        const tx = wd.transaction(names, 'readwrite');
-        if (names.includes('pages')) {
-          const ps = tx.objectStore('pages');
-          if (includePinnedPages) ps.clear();
-          else for (const k of unpinnedPages) ps.delete(k);
-        }
-        if (names.includes('blobs')) {
-          const bs = tx.objectStore('blobs');
-          for (const id of unpinnedBlobs) bs.delete(id);
-        }
-        await txP(tx);
       });
-    })();
-    await raceTimeout(task, REMOTE_WIPE_TIMEOUT_MS);
-  };
-
-  const clearRemoteCache: OfflineCache['clearRemoteCache'] = async (cOpts) => {
-    const includePinnedPages = cOpts?.includePinnedPages === true;
-    const includeBlobs = cOpts?.includeBlobs !== false;
-    clearRemoteMemorySync(includePinnedPages, includeBlobs);
-    if (disposed) return;
-    await wipeRemoteStoresBounded(includePinnedPages, includeBlobs);
-  };
-
-  const handleAuthRequired: OfflineCache['handleAuthRequired'] = async () => {
-    // Synchronously wipe L1 + unpinned blobs across same-partition handles (preserving outbox,
-    // drafts, and staged blobs) and broadcast to sibling tabs before clearing remote IDB stores.
-    clearRemoteMemorySync(true, true);
-    emitCachePurge({ dbName: partition.dbName, instanceId: partition.instanceId });
-    if (disposed) return;
-    await wipeRemoteStoresBounded(true, true);
-  };
-
-  const adoptUnboundSchemaPages = async (
-    nextSchema: number,
-    nextUid: string | null,
-    adoptKeys: ReadonlySet<string>,
-    pagesAndBlobsOnly: boolean,
-  ): Promise<boolean> => {
-    let wipedStale = false;
-    for (const [k, r] of [...l1Pages.entries()]) {
-      if (r.pinned === 1) continue;
-      if (r.schemaVersion === nextSchema) {
-        if (nextUid !== null && r.storeUid === null) {
-          l1Pages.set(k, { ...r, storeUid: nextUid });
+      return ok;
+    },
+    touchL1Hit = <T>(key: string, hit: CachedPageRecord, t: number): CachedPageRecord & { readonly payload: T } => {
+      const nt = t > hit.touchedAt ? t : hit.touchedAt, out = nt !== hit.touchedAt ? { ...hit, touchedAt: nt } : hit;
+      reinsertTail(l1Pages, key, out); pageIndex.touch(key, nt);
+      return out as CachedPageRecord & { readonly payload: T };
+    },
+    peekPage: OfflineCache['peekPage'] = <T = JsonValue>(key: string, po?: PeekPageOptions) => {
+      if (disposed || !validKey(key)) return null;
+      if ((po?.instanceId !== undefined && po.instanceId.trim() !== partition.instanceId) ||
+          (po?.principalHash !== undefined && po.principalHash.trim() !== partition.principalHash) ||
+          (po?.storeId !== undefined && po.storeId.trim() !== partition.storeId)) return null;
+      const hit = l1Pages.get(key); if (!hit) return null;
+      if (!recordMatchesFence(hit)) return deleteL1Page(key), null;
+      if ((po?.storeUid != null && hit.storeUid !== null && hit.storeUid !== po.storeUid) ||
+          (po?.schemaVersion !== undefined && hit.schemaVersion !== po.schemaVersion) ||
+          (hit.stale === true && po?.allowStale === false)) return null;
+      const t = now();
+      if (po?.maxAgeMs !== undefined && (!Number.isFinite(po.maxAgeMs) || po.maxAgeMs < 0 || t - hit.fetchedAt > po.maxAgeMs)) return null;
+      const out = touchL1Hit<T>(key, hit, t);
+      if (pageIndexDb && out.touchedAt - (lastPageTouch.get(key) ?? hit.touchedAt) >= PAGE_TOUCH_THROTTLE_MS) {
+        lastPageTouch.set(key, out.touchedAt);
+        const g = pageKeyGen.get(key) ?? 0;
+        touchIdb(epoch, 'pages', key, out.touchedAt, (v) => isValidPageRecord(v) && out.touchedAt > v.touchedAt, () => (pageKeyGen.get(key) ?? 0) === g);
+      }
+      return out;
+    },
+    getPage: OfflineCache['getPage'] = async <T = JsonValue>(key: string) => {
+      if (disposed || !validKey(key)) return null;
+      const ep = epoch, g = pageKeyGen.get(key) ?? 0, sameGen = () => (pageKeyGen.get(key) ?? 0) === g, t = now(), d = await openPartitionDb(ep);
+      if (!live(ep)) return null;
+      if (!hasStore(d, 'pages')) {
+        const hit = l1Pages.get(key);
+        return !hit ? null : !recordMatchesFence(hit) ? (deleteL1Page(key), pageIndex.remove(key), null) : touchL1Hit<T>(key, hit, t);
+      }
+      try {
+        const raw = await reqP(d.transaction('pages', 'readonly').objectStore('pages').get(key));
+        if (!live(ep)) return null;
+        const mut = !sameGen();
+        if (!isValidPageRecord(raw)) return !mut ? (deleteL1Page(key), pageIndex.remove(key), null) : (l1Pages.get(key) as (CachedPageRecord & { readonly payload: T }) | undefined) ?? null;
+        if (!recordMatchesFence(raw)) {
+          if (!mut) { deleteL1Page(key); pageIndex.remove(key); void writeIf(ep, 'pages', (st) => st.delete(key), sameGen).catch(() => {}); }
+          return null;
         }
-        continue;
-      }
-      if (adoptKeys.has(k)) {
-        l1Pages.set(k, {
-          ...r,
-          schemaVersion: nextSchema,
-          storeUid: r.storeUid ?? nextUid,
-        });
-        bumpKeyGen(k);
-      } else {
-        deleteL1Page(k);
-        pageIndex.remove(k);
-        bumpKeyGen(k);
-        wipedStale = true;
-      }
-    }
-    for (const [k, entry] of [...pageIndex.entries.entries()]) {
-      if (entry.pinned === 1) continue;
-      if (entry.schemaVersion === nextSchema) {
-        if (nextUid !== null && entry.storeUid === null) {
-          pageIndex.entries.set(k, { ...entry, storeUid: nextUid });
-        }
-        continue;
-      }
-      if (adoptKeys.has(k)) {
-        pageIndex.entries.set(k, {
-          ...entry,
-          schemaVersion: nextSchema,
-          storeUid: entry.storeUid ?? nextUid,
-        });
-      } else {
-        pageIndex.remove(k);
-        bumpKeyGen(k);
-        wipedStale = true;
-      }
-    }
-    if (disposed) return wipedStale;
-    const myEpoch = epoch;
-    const task = idb.runWrite(async (wd) => {
-      if (disposed || myEpoch !== epoch) return;
-      if (!pagesAndBlobsOnly) {
-        const clearNames = (['meta', 'records', 'boot_snapshot'] as const).filter((n) => hasStore(wd, n));
-        if (clearNames.length > 0) {
-          const ctx = wd.transaction([...clearNames], 'readwrite');
-          for (const n of clearNames) ctx.objectStore(n).clear();
-          await txP(ctx);
-        }
-      }
-      if (disposed || myEpoch !== epoch || !hasStore(wd, 'pages')) return;
-      const rows = await scanStoreRecords(wd.transaction('pages', 'readonly').objectStore('pages')).catch(() => []);
-      if (disposed || myEpoch !== epoch) return;
-      const restamp: CachedPageRecord[] = [];
-      const dropKeys: string[] = [];
-      for (const raw of rows) {
-        if (!isValidPageRecord(raw) || raw.pinned === 1) continue;
-        if (nextUid !== null && raw.storeUid !== null && raw.storeUid !== nextUid) {
-          dropKeys.push(raw.key);
-          continue;
-        }
-        if (raw.schemaVersion === nextSchema) {
-          if (nextUid !== null && raw.storeUid === null) {
-            restamp.push({ ...raw, storeUid: nextUid });
+        if (mut) return (l1Pages.get(key) as (CachedPageRecord & { readonly payload: T }) | undefined) ?? null;
+        const eff = Math.max(raw.touchedAt, l1Pages.get(key)?.touchedAt ?? 0), persist = t - raw.touchedAt >= PAGE_TOUCH_THROTTLE_MS,
+          nt = persist ? Math.max(t, eff) : eff, out: CachedPageRecord = nt !== raw.touchedAt ? { ...raw, touchedAt: nt } : raw;
+        setL1Page(out);
+        if (pageIndexDb === d) pageIndex.has(key) ? pageIndex.touch(key, nt) : pageIndex.upsert(out);
+        if (persist) { lastPageTouch.set(key, nt); touchIdb(ep, 'pages', key, nt, isValidPageRecord, sameGen); }
+        return out as CachedPageRecord & { readonly payload: T };
+      } catch { return null; }
+    },
+    putPage: OfflineCache['putPage'] = async (input) => {
+      if (disposed || !validKey(input.key)) return false;
+      const bytes = byteLen(input.payload), pinned: 0 | 1 = input.pinned === 1 ? 1 : 0;
+      if (bytes > maxPageEntryBytes || (!pinned && (!maxPages || !maxPagesPerScope || bytes > maxPagesBytes || (input.kind === 'snap' && !maxSnapPages)))) return false;
+      const storeUid = input.storeUid !== undefined ? input.storeUid : activeStoreUid,
+        unbound = !pinned && activeSchemaVersion === null && (input.schemaVersion === undefined || input.schemaVersion === 1),
+        schemaVersion = input.schemaVersion ?? activeSchemaVersion ?? 1;
+      if ((activeStoreUid !== null && storeUid !== null && storeUid !== activeStoreUid) || (!pinned && activeSchemaVersion !== null && schemaVersion !== activeSchemaVersion)) return false;
+      const ep = epoch, t = now(),
+        mkRec = (): CachedPageRecord => ({
+          key: input.key, scopeKey: input.scopeKey, kind: input.kind,
+          storeUid: input.storeUid !== undefined ? input.storeUid : (storeUid ?? activeStoreUid),
+          schemaVersion: unbound && activeSchemaVersion !== null ? activeSchemaVersion : schemaVersion,
+          asOfSeq: input.asOfSeq ?? 0, fetchedAt: t, touchedAt: t, bytes,
+          ...(pinned ? { pinned: 1 as const } : {}), ...(input.stale ? { stale: true } : {}), payload: input.payload,
+        }),
+        commitL1 = (r: CachedPageRecord, evicted: readonly string[]): void => {
+          bumpKeyGen(r.key);
+          for (const k of evicted) { unboundPageKeys.delete(k); dropPageKey(k, false); }
+          if (!evicted.includes(r.key)) {
+            const fin = unbound && activeSchemaVersion !== null && r.schemaVersion !== activeSchemaVersion ? { ...r, schemaVersion: activeSchemaVersion, storeUid: r.storeUid ?? activeStoreUid } : r;
+            setL1Page(fin); lastPageTouch.set(fin.key, t); if (unbound && activeSchemaVersion === null) unboundPageKeys.add(fin.key);
           }
-          continue;
-        }
-        if (adoptKeys.has(raw.key)) {
-          restamp.push({
-            ...raw,
-            schemaVersion: nextSchema,
-            storeUid: raw.storeUid ?? nextUid,
-          });
-        } else {
-          dropKeys.push(raw.key);
-        }
+        },
+        limits: PageEvictLimits = {
+          maxPages, maxBytes: opts.maxPagesBytes === undefined ? nn(maxPagesBytes - (idb.dataBytes ?? 0)) : maxPagesBytes,
+          maxPerScope: input.kind === 'read_cache' ? Math.max(maxPagesPerScope, 64) : maxPagesPerScope, maxSnaps: maxSnapPages,
+          ...(input.preserveKeys?.length ? { preserveKeys: new Set(input.preserveKeys) } : {}),
+        },
+        d = await openPartitionDb(ep);
+      if (!live(ep)) return false;
+      if (!hasStore(d, 'pages')) {
+        const rec = mkRec(); pageIndexMemReady = true; pageIndex.upsert(rec); commitL1(rec, pageIndex.evict(limits, rec.scopeKey)); return true;
       }
-      if (restamp.length === 0 && dropKeys.length === 0) return;
-      const tx = wd.transaction('pages', 'readwrite');
-      const ps = tx.objectStore('pages');
-      for (const r of restamp) ps.put(r);
-      for (const k of dropKeys) ps.delete(k);
-      await txP(tx);
-      if (dropKeys.length > 0) {
-        wipedStale = true;
-        if (!disposed && myEpoch === epoch) {
-          for (const k of dropKeys) {
-            deleteL1Page(k);
-            pageIndex.remove(k);
-            bumpKeyGen(k);
-          }
-        }
-      }
-    });
-    await raceTimeout(task, REMOTE_WIPE_TIMEOUT_MS);
-    return wipedStale;
-  };
-
-  const syncStoreFence: OfflineCache['syncStoreFence'] = async (fence) => {
-    let storeChanged = false;
-    let schemaChanged = false;
-    const prevSchema = activeSchemaVersion;
-    if (fence.storeUid !== undefined && fence.storeUid !== null) {
-      if (activeStoreUid !== null && activeStoreUid !== fence.storeUid) {
-        storeChanged = true;
-      } else if (activeStoreUid === null) {
-        for (const r of l1Pages.values()) {
-          if (r.storeUid !== null && r.storeUid !== fence.storeUid) { storeChanged = true; break; }
-        }
-        if (!storeChanged) {
-          for (const r of pageIndex.entries.values()) {
-            if (r.storeUid !== null && r.storeUid !== fence.storeUid) { storeChanged = true; break; }
-          }
-        }
-      }
-      activeStoreUid = fence.storeUid;
-    }
-    const nextSchema =
-      fence.schemaVersion !== undefined &&
-      Number.isSafeInteger(fence.schemaVersion) &&
-      fence.schemaVersion > 0
-        ? fence.schemaVersion
-        : null;
-    const adoptKeys =
-      !storeChanged
-      && fence.adoptUnboundPages === true
-      && nextSchema !== null
-      && (prevSchema === null || prevSchema === nextSchema)
-        ? new Set(prevSchema === null ? unboundPageKeys : [])
-        : null;
-    if (nextSchema !== null) {
-      unboundPageKeys.clear();
-      if (prevSchema !== null && prevSchema !== nextSchema) {
-        schemaChanged = true;
-      } else if (prevSchema === null && !adoptKeys) {
-        for (const r of l1Pages.values()) {
-          if (r.pinned !== 1 && r.schemaVersion !== nextSchema) { schemaChanged = true; break; }
-        }
-        if (!schemaChanged) {
-          for (const r of pageIndex.entries.values()) {
-            if (r.pinned !== 1 && r.schemaVersion !== nextSchema) { schemaChanged = true; break; }
-          }
-        }
-      }
-      activeSchemaVersion = nextSchema;
-    }
-    if (adoptKeys && nextSchema !== null) {
-      return adoptUnboundSchemaPages(
-        nextSchema,
-        activeStoreUid,
-        adoptKeys,
-        fence.pagesAndBlobsOnly === true,
-      );
-    }
-    if (!storeChanged && !schemaChanged) return false;
-    clearRemoteMemorySync(false, storeChanged);
-    if (!disposed) {
-      await wipeRemoteStoresBounded(false, storeChanged, fence.pagesAndBlobsOnly === true);
-    }
-    return true;
-  };
-
-  const leaseCachedFullBlob = async (
-    blobId: string,
-    startEpoch: number,
-    aOpts?: AcquireBlobUrlOptions,
-  ): Promise<BlobUrlLease | null> => {
-    const liveFull = activeUrls.get(blobId);
-    if (liveFull && !liveFull.revoked) {
-      blobIndex.touch(blobId, now());
-      return attachLease(blobId, liveFull, aOpts);
-    }
-    const full = await getBlobInternal(blobId);
-    if (disposed || startEpoch !== blobEpoch || aOpts?.signal?.aborted) {
-      throw new DOMException('Aborted', 'AbortError');
-    }
-    return full ? makeLease(blobId, full, aOpts) : null;
-  };
-
-  const acquireBlobUrl: OfflineCache['acquireBlobUrl'] = async (blobId, aOpts) => {
-    if (!BLOB_ID_RE.test(blobId)) throw new Error('Invalid blob id');
-    const thumbWidth = normalizeBlobThumbWidth(aOpts?.thumbWidth);
-    if (aOpts?.storeId !== undefined) {
-      const reqStore = aOpts.storeId.trim();
-      if (!reqStore || reqStore !== partition.storeId) {
-        throw new Error('OfflineCache storeId partition mismatch');
-      }
-    }
-    if (disposed || aOpts?.signal?.aborted) throw new DOMException('Aborted', 'AbortError');
-    const startEpoch = blobEpoch;
-    const cacheKey = thumbWidth !== undefined ? blobThumbKey(blobId, thumbWidth) : blobId;
-    const live = activeUrls.get(cacheKey);
-    if (live && !live.revoked) {
-      blobIndex.touch(cacheKey, now());
-      return attachLease(cacheKey, live, aOpts);
-    }
-    const cached = await getBlobInternal(cacheKey);
-    if (disposed || startEpoch !== blobEpoch || aOpts?.signal?.aborted) {
-      throw new DOMException('Aborted', 'AbortError');
-    }
-    if (cached) return makeLease(cacheKey, cached, aOpts);
-    const offlineOnly = aOpts?.cacheOnly === true || !isOnline() || !opts.client;
-    let hasCachedFull = false;
-    if (thumbWidth !== undefined) {
-      const fullMeta = await getBlobMeta(blobId);
-      if (disposed || startEpoch !== blobEpoch || aOpts?.signal?.aborted) {
-        throw new DOMException('Aborted', 'AbortError');
-      }
-      hasCachedFull = fullMeta !== null;
-      // Staged blobs are not uploaded yet; never hit the server for a thumbnail and risk a 404 prune.
-      if (fullMeta?.state === 'staged' || (offlineOnly && hasCachedFull)) {
-        const fallback = await leaseCachedFullBlob(blobId, startEpoch, aOpts);
-        if (fallback) return fallback;
-      }
-    }
-    if (offlineOnly) throw makeOfflineUncachedError();
-    let pending = inflightBlobs.get(cacheKey);
-    if (!pending) {
-      const qs = new URLSearchParams();
-      if (thumbWidth !== undefined) qs.set('w', String(thumbWidth));
-      if (partition.storeId !== 'default') qs.set('store_id', partition.storeId);
-      const qStr = qs.toString();
-      const reqPath = qStr ? `/api/blobs/${blobId}?${qStr}` : `/api/blobs/${blobId}`;
-      const fetchInit: RequestInit = {
-        method: 'GET',
-        ...(thumbWidth !== undefined ? { cache: 'no-cache' as const } : {}),
-        ...(aOpts?.priority ? { priority: aOpts.priority } : {}),
-      };
-      pending = (async () => {
-        let res: Response;
-        try {
-          res = await opts.client!.fetch(reqPath, fetchInit);
-        } catch (err) {
-          if (!isOnline() || err instanceof TypeError) throw makeOfflineUncachedError();
+      let committed = false;
+      return (await runQuotaSafeWrite(ep, 'putPage', async (wd) => {
+        if (!hasStore(wd, 'pages') || !(await ensurePageIndex(wd, ep)) || !live(ep)) return;
+        const rec = mkRec();
+        if (!recordMatchesFence(rec)) return;
+        const prev = pageIndex.get(rec.key), prevCopy = prev ? { ...prev } : null;
+        pageIndex.upsert(rec);
+        const evicted = pageIndex.evict(limits, rec.scopeKey), selfEv = evicted.includes(rec.key),
+          delKeys = selfEv ? evicted.filter((k) => k !== rec.key || !!prevCopy) : evicted,
+          track = unbound && activeSchemaVersion === null && !selfEv, had = track && unboundPageKeys.has(rec.key);
+        if (track) unboundPageKeys.add(rec.key);
+        try { await rwRun(wd, 'pages', (_, st) => { if (!selfEv) st.put(rec); delKeys.forEach((k) => st.delete(k)); }); }
+        catch (err) {
+          if (track && !had) unboundPageKeys.delete(rec.key);
+          if (!delKeys.length && !selfEv) { pageIndex.remove(rec.key); if (prevCopy) pageIndex.upsert({ ...prevCopy, asOfSeq: 0, payload: null }); }
+          else pageIndexDb = null;
           throw err;
         }
-        if (!res.ok) {
-          if (res.status === 401) await handleAuthRequired();
-          throw Object.assign(new Error(`Blob fetch failed (${res.status})`), { status: res.status });
-        }
-        const mime = normalizeMime(res.headers.get('content-type')) || 'application/octet-stream';
-        const data = await res.blob();
-        const t = now();
-        const rec: CachedBlobRecord = {
-          id: cacheKey,
-          mime,
-          filename: aOpts?.filename ?? blobId,
-          size: data.size,
-          data,
-          state: 'cached',
-          pinned: 0,
-          pinRefs: [],
-          createdAt: t,
-          touchedAt: t,
-        };
-        const shouldPersist = !disposed
-          && startEpoch === blobEpoch
-          && maxBlobs > 0
-          && data.size <= maxBlobEntryBytes
-          && data.size <= maxBlobsBytes
-          && (thumbWidth === undefined || SAFE_INLINE_IMAGE_MIMES.has(mime));
-        if (shouldPersist) {
-          // Persist asynchronously so preview paint never waits on an IDB write transaction.
-          const slot: { readonly rec: CachedBlobRecord; done: Promise<boolean> } = {
-            rec,
-            done: Promise.resolve(false),
-          };
-          pendingBlobWrites.set(cacheKey, slot);
-          slot.done = putBlobInternal(cacheKey, data, {
-            mime,
-            filename: rec.filename,
-            state: 'cached',
-            pinned: 0,
-          })
-            .catch(() => false)
-            .finally(() => {
-              if (pendingBlobWrites.get(cacheKey) === slot) pendingBlobWrites.delete(cacheKey);
-            });
-        }
-        return rec;
-      })().finally(() => {
-        if (inflightBlobs.get(cacheKey) === pending) inflightBlobs.delete(cacheKey);
+        if (live(ep)) { commitL1(rec, evicted); committed = true; }
+      })) && committed;
+    },
+    deletePage = async (key: string): Promise<void> => {
+      if (!validKey(key)) return;
+      unboundPageKeys.delete(key); dropPageKey(key);
+      if (!disposed) await writeIf(epoch, 'pages', (st) => st.delete(key));
+    },
+    prunePluginManifests = async (keepVersions: readonly string[]): Promise<number> => {
+      if (disposed) return 0;
+      const uniq: string[] = [];
+      for (const v of keepVersions) { const t = v.trim(); if (t) { const i = uniq.indexOf(t); if (i >= 0) uniq.splice(i, 1); uniq.push(t); } }
+      const keep = new Set(uniq.slice(-2).map((v) => `snap:mvp_plugins:${v}`)), drop = (k: string) => isVersionedManifestKey(k) && !keep.has(k), ep = epoch;
+      let removed = 0;
+      for (const k of [...l1Pages.keys()]) if (drop(k)) { dropPageKey(k); removed++; }
+      const d = await openPartitionDb(ep);
+      if (!live(ep) || !hasStore(d, 'pages')) return removed;
+      await writeIf(ep, 'pages', (st) => {
+        const q = st.getAllKeys();
+        q.onsuccess = () => { for (const k of q.result) if (isStr(k) && drop(k)) { st.delete(k); if (pageIndex.remove(k) || !pageKeyGen.has(k)) removed++; dropPageKey(k, false); } };
       });
-      inflightBlobs.set(cacheKey, pending);
-    }
-    let rec: CachedBlobRecord;
-    try {
-      rec = await pending;
-    } catch (err) {
-      if (
-        thumbWidth !== undefined
-        && !disposed
-        && startEpoch === blobEpoch
-        && !aOpts?.signal?.aborted
-      ) {
-        const errBag = err as { readonly code?: unknown; readonly status?: unknown } | null;
-        const st = typeof errBag?.status === 'number' ? errBag.status : 0;
-        const isThumbFallbackStatus = st === 400 || st === 415 || st === 422
-          || st === 500 || st === 501 || st === 502 || st === 503;
-        const isOfflineErr = errBag?.code === 'E_OFFLINE_UNCACHED';
-        if (isThumbFallbackStatus || isOfflineErr) {
-          const fallback = await leaseCachedFullBlob(blobId, startEpoch, aOpts);
-          if (fallback) return fallback;
-          if (isThumbFallbackStatus) {
-            const { thumbWidth: _omitThumb, ...fullOpts } = aOpts ?? {};
-            void _omitThumb;
-            return acquireBlobUrl(blobId, fullOpts);
-          }
-        }
-      }
-      throw err;
-    }
-    if (disposed || startEpoch !== blobEpoch || aOpts?.signal?.aborted) {
-      throw new DOMException('Aborted', 'AbortError');
-    }
-    return makeLease(cacheKey, rec, aOpts);
-  };
-
-  const ensureRestoreObserver = (doc: BlobUrlDocumentLike | null): BlobUrlObserverLike | null => {
-    const rawCtor = doc?.defaultView?.IntersectionObserver
-      ?? (globalThis as { readonly IntersectionObserver?: unknown }).IntersectionObserver;
-    if (typeof rawCtor !== 'function') return null;
-    const ctor = rawCtor as BlobUrlObserverCtor;
-    if (restoreObserver && restoreObserverCtor === ctor) return restoreObserver;
-    if (restoreObserver) clearPendingBlobRestores();
-    try {
-      restoreObserver = new ctor((entries) => {
-        for (const item of entries) {
-          if (!item.isIntersecting) continue;
-          const el = item.target;
-          const info = pendingRestore.get(el);
-          if (!info) continue;
-          untrackRestore(el);
-          if (
-            disposed ||
-            info.epoch !== epoch ||
-            info.signal?.aborted ||
-            el.isConnected === false ||
-            readElementSrc(el) !== ''
-          ) {
-            continue;
-          }
-          void acquireBlobUrl(info.blobId, {
-            ...(info.signal ? { signal: info.signal } : {}),
-            ...(info.thumbWidth !== undefined ? { thumbWidth: info.thumbWidth } : {}),
-            element: el,
-          }).then((lease) => {
-            if (
-              disposed ||
-              info.epoch !== epoch ||
-              info.signal?.aborted ||
-              el.isConnected === false ||
-              readElementSrc(el) !== '' ||
-              !lease.safeInline
-            ) {
-              lease.release();
-              return;
-            }
-            el.src = lease.url;
-            if (typeof el.setAttribute === 'function' && readElementSrc(el) !== lease.url) {
-              el.setAttribute('src', lease.url);
-            }
-          }, () => { /* leave unloaded if offline/evicted */ });
-        }
+      return removed;
+    },
+    markPagesStale = async (): Promise<number> => {
+      if (disposed) return 0;
+      const ep = epoch, sync = new Set<string>(), stampL1 = (k: string) => { const r = l1Pages.get(k); if (r && !r.stale) { l1Pages.set(k, { ...r, stale: true }); bumpKeyGen(k); return true; } return false; };
+      for (const [k, r] of [...l1Pages]) if (!r.stale && isStaleMarkTarget(r.kind, k) && stampL1(k)) sync.add(k);
+      const d = await openPartitionDb(ep); if (!live(ep)) return 0;
+      if (!hasStore(d, 'pages')) { sync.forEach((k) => pageIndex.markStale(k)); return sync.size; }
+      await ensurePageIndex(d, ep); if (!live(ep)) return 0;
+      const targets = new Set([...sync, ...pageIndex.staleTargets]); if (!targets.size) return 0;
+      const done: string[] = [];
+      await writeIf(ep, 'pages', (st) => {
+        done.length = 0;
+        for (const k of targets) { const q = st.get(k); q.onsuccess = () => { const r = q.result; if (isValidPageRecord(r) && !r.stale && isStaleMarkTarget(r.kind, r.key)) { st.put({ ...r, stale: true }); done.push(r.key); } }; }
       });
-      restoreObserverCtor = ctor;
-      return restoreObserver;
-    } catch {
-      restoreObserver = null;
-      restoreObserverCtor = null;
-      return null;
-    }
-  };
-
-  const revokeOffscreenBlobUrls: OfflineCache['revokeOffscreenBlobUrls'] = (rOpts) => {
-    for (const el of [...pendingRestore.keys()]) {
-      if (el.isConnected === false) untrackRestore(el);
-    }
-    if (disposed || activeUrls.size === 0) return 0;
-
-    const doc = rOpts && 'document' in rOpts
-      ? (rOpts.document ?? null)
-      : ('document' in opts ? (opts.document ?? null) : defaultBlobDocument());
-    const viewport = resolveBlobViewport(doc, rOpts?.viewport);
-    const activeByUrl = new Map<string, string>();
-    for (const [id, entry] of activeUrls) activeByUrl.set(entry.url, id);
-
-    const domVisibleUrls = new Set<string>();
-    const domElementsByUrl = new Map<string, BlobUrlElementLike[]>();
-    if (doc) {
-      try {
-        for (const el of doc.querySelectorAll(BLOB_URL_DOM_SELECTOR)) {
-          const urls = collectElementBlobUrls(el);
-          let checkedVis = false;
-          let elVisible = false;
-          for (const u of urls) {
-            if (!activeByUrl.has(u)) continue;
-            let list = domElementsByUrl.get(u);
-            if (!list) {
-              list = [];
-              domElementsByUrl.set(u, list);
-            }
-            list.push(el);
-            if (!domVisibleUrls.has(u)) {
-              if (!checkedVis) {
-                checkedVis = true;
-                elVisible = isBlobElementVisible(el, viewport);
-              }
-              if (elVisible) domVisibleUrls.add(u);
-            }
-          }
-        }
-      } catch {
-        /* ignore restricted DOM queries */
+      if (!live(ep)) return 0;
+      done.forEach((k) => { pageIndex.markStale(k); stampL1(k); });
+      return Math.max(done.length, sync.size);
+    },
+    stripDeletedNode = async (nodeId: string): Promise<number> => {
+      if (disposed || !nodeId) return 0;
+      const ep = epoch, dKey = tasksDetailKey(nodeId), touched = new Set<string>();
+      if (l1Pages.has(dKey)) { dropPageKey(dKey, false); touched.add(dKey); }
+      for (const [k, r] of [...l1Pages]) if (isNodeBearingKind(r.kind)) {
+        const s = stripNodeFromPayload(r.payload, nodeId);
+        if (s.changed) { const nb = byteLen(s.next); l1Bytes += nb - r.bytes; l1Pages.set(k, { ...r, payload: s.next, bytes: nb }); bumpKeyGen(k); touched.add(k); }
       }
-    }
-
-    let revoked = 0;
-    const myEpoch = epoch;
-    for (const [cacheKey, entry] of [...activeUrls.entries()]) {
-      if (isActiveBlobProtected(cacheKey, entry) || entry.pinnedLeases > 0) continue;
-      if (entry.refs > 0) {
-        let visible = entry.visibleLeases > 0
-          || rOpts?.visibleBlobIds?.has(entry.blobId) === true
-          || rOpts?.visibleUrls?.has(entry.url) === true
-          || domVisibleUrls.has(entry.url);
-        if (!visible) {
-          for (const h of entry.leases) {
-            if (h.element && isBlobElementVisible(h.element, viewport)) {
-              visible = true;
-              break;
-            }
-          }
-        }
-        if (!visible && rOpts?.isVisible?.(entry.blobId, entry.url) === true) visible = true;
-        if (!visible && opts.isBlobUrlVisible?.(entry.blobId, entry.url) === true) visible = true;
-        if (visible) continue;
-      }
-
-      const handles = [...entry.leases];
-      const restoreImgs = new Set<BlobUrlElementLike>();
-      if (entry.safeInline) {
-        const addImg = (el: BlobUrlElementLike | null): void => {
-          if (!el || el.isConnected === false || el.tagName?.toUpperCase() !== 'IMG') return;
-          if (readElementSrc(el) === entry.url || el.src === entry.url) restoreImgs.add(el);
-        };
-        for (const el of domElementsByUrl.get(entry.url) ?? []) addImg(el);
-        for (const h of handles) addImg(h.element);
-      }
-
-      if (!revokeEntry(cacheKey, entry)) continue;
-      revoked++;
-
-      if (restoreImgs.size > 0 && !disposed && myEpoch === epoch) {
-        const observer = ensureRestoreObserver(doc);
-        if (observer) {
-          const fallbackSignal = handles.find((h) => h.signal && !h.signal.aborted)?.signal;
-          for (const el of restoreImgs) {
-            if (el.isConnected === false) continue;
-            if (readElementSrc(el) !== entry.url && el.src !== entry.url) continue;
-            const matchedSignal = handles.find((h) => h.element === el && h.signal && !h.signal.aborted)?.signal
-              ?? fallbackSignal;
-            if (typeof el.removeAttribute === 'function') el.removeAttribute('src');
-            else el.src = '';
-            untrackRestore(el);
-            const onAbort = matchedSignal ? () => untrackRestore(el) : undefined;
-            if (matchedSignal && onAbort) matchedSignal.addEventListener('abort', onAbort, { once: true });
-            pendingRestore.set(el, {
-              blobId: entry.blobId,
-              ...(entry.thumbWidth !== undefined ? { thumbWidth: entry.thumbWidth } : {}),
-              epoch: myEpoch,
-              signal: matchedSignal,
-              onAbort,
-            });
-            try {
-              observer.observe(el);
-            } catch {
-              untrackRestore(el);
-            }
-          }
-        }
-      }
-    }
-    return revoked;
-  };
-
-  const handleMemoryWarning: OfflineCache['handleMemoryWarning'] = (rOpts) => {
-    if (disposed) return 0;
-    const revoked = revokeOffscreenBlobUrls(rOpts);
-    if (opts.onMemoryWarning) {
-      try { opts.onMemoryWarning(); } catch { /* isolate callback failure */ }
-    }
-    return revoked;
-  };
-
-  const clearDraftsAndStagedBlobs: OfflineCache['clearDraftsAndStagedBlobs'] = async (cOpts) => {
-    const keep = cOpts?.keepBlobIds;
-    memDrafts.clear();
-    for (const [id, b] of [...memBlobs.entries()]) {
-      if (keep?.has(id)) continue;
-      if (b.pinned === 1 || b.state === 'staged') {
-        if (b.state === 'staged') {
-          memBlobs.delete(id);
-          blobIndex.remove(id);
-          lastBlobTouch.delete(id);
-          revokeBlobUrl(id);
-        } else {
-          memBlobs.set(id, { ...b, pinned: 0, pinRefs: [] });
-          blobIndex.upsert({
-            id,
-            size: b.size,
-            pinned: 0,
-            state: 'cached',
-            pinRefs: [],
-            createdAt: b.createdAt,
-            touchedAt: b.touchedAt,
-          });
-        }
-      }
-    }
-    if (disposed) return;
-    const myEpoch = epoch;
-    await idb.runWrite(async (wd) => {
-      if (disposed || myEpoch !== epoch) return;
-      const hasDrafts = hasStore(wd, 'drafts');
-      const hasBlobs = hasStore(wd, 'blobs');
-      if (!hasDrafts && !hasBlobs) return;
-      let targetBlobIds: string[] = [];
-      if (hasBlobs) {
-        await ensureBlobIndex(wd, myEpoch);
-        if (disposed || myEpoch !== epoch) return;
-        targetBlobIds = [...blobIndex.entries.values()]
-          .filter((b) => !keep?.has(b.id) && (b.pinned === 1 || b.state === 'staged'))
-          .map((b) => b.id);
-      }
-      const names: string[] = [];
-      if (hasDrafts) names.push('drafts');
-      if (hasBlobs && targetBlobIds.length > 0) names.push('blobs');
-      if (names.length === 0) return;
-      const deletedIds: string[] = [];
-      const demotedIds: string[] = [];
-      const tx = wd.transaction(names, 'readwrite');
-      if (names.includes('drafts')) tx.objectStore('drafts').clear();
-      if (names.includes('blobs')) {
-        const bs = tx.objectStore('blobs');
-        for (const id of targetBlobIds) {
-          const q = bs.get(id);
+      const d = await openPartitionDb(ep); if (!live(ep)) return 0;
+      if (!hasStore(d, 'pages')) { pageIndex.remove(dKey); touched.forEach((k) => { const r = l1Pages.get(k); if (r) pageIndex.updateBytes(k, r.bytes); }); return touched.size; }
+      await ensurePageIndex(d, ep); if (!live(ep)) return 0;
+      const hasDet = pageIndex.has(dKey) || touched.has(dKey), cands = [...pageIndex.nodeBearing].filter((k) => k !== dKey);
+      if (!hasDet && !cands.length) return touched.size;
+      const upd = new Map<string, CachedPageRecord>(); let rmDet = false;
+      await writeIf(ep, 'pages', (st) => {
+        upd.clear(); rmDet = hasDet && pageIndex.has(dKey); if (hasDet) st.delete(dKey);
+        for (const k of cands) {
+          const q = st.get(k);
           q.onsuccess = () => {
-            const raw = q.result;
-            if (!isObj(raw) || !isStr(raw['id']) || keep?.has(raw['id'])) return;
-            if (raw['state'] === 'staged') {
-              bs.delete(id);
-              deletedIds.push(id);
-            } else if (raw['pinned'] === 1) {
-              bs.put({ ...raw, pinned: 0, pinRefs: [] });
-              demotedIds.push(id);
-            }
+            const r = q.result; if (!isValidPageRecord(r) || !isNodeBearingKind(r.kind)) return;
+            const s = stripNodeFromPayload(r.payload, nodeId);
+            if (s.changed) { const nr = { ...r, payload: s.next, bytes: byteLen(s.next) }; st.put(nr); upd.set(k, nr); }
           };
         }
+      });
+      if (!live(ep)) return 0;
+      if (hasDet) dropPageKey(dKey);
+      if (rmDet) touched.add(dKey);
+      upd.forEach((nr, k) => { pageIndex.updateBytes(k, nr.bytes); if (l1Pages.has(k)) { setL1Page(nr); bumpKeyGen(k); } touched.add(k); });
+      return touched.size;
+    },
+    peekBlobMeta: OfflineCache['peekBlobMeta'] = (id) => {
+      if (disposed || !BLOB_ID_RE.test(id)) return null;
+      const hit = (blobIndexDb ? blobIndex.get(id) : memBlobs.get(id)) ?? pendingBlobWrites.get(id)?.rec;
+      return hit ? toBlobMeta(hit) : null;
+    },
+    hasBlob: OfflineCache['hasBlob'] = async (id) => {
+      if (disposed || !BLOB_ID_RE.test(id)) return false;
+      if (pendingBlobWrites.has(id)) return true;
+      const ep = epoch, d = await openPartitionDb(ep); if (!live(ep)) return false;
+      if (!hasStore(d, 'blobs')) return memBlobs.has(id);
+      if (blobIndexDb === d) return !!blobIndex.get(id);
+      const ks = await ensureBlobKeys(d, ep); if (!live(ep)) return false;
+      return blobIndexDb === d ? !!blobIndex.get(id) : ks ? ks.has(id) : (await ensureBlobIndex(d, ep)) && !!blobIndex.get(id);
+    },
+    getBlobMeta: OfflineCache['getBlobMeta'] = async (id) => {
+      if (disposed || !BLOB_ID_RE.test(id)) return null;
+      const ep = epoch, d = await openPartitionDb(ep); if (!live(ep)) return null;
+      const pend = pendingBlobWrites.get(id)?.rec, wrap = (x?: Pick<CachedBlobMeta, 'id' | 'size' | 'pinned' | 'state' | 'createdAt' | 'touchedAt'>) => x ? toBlobMeta(x) : null;
+      if (!hasStore(d, 'blobs')) return wrap(memBlobs.get(id) ?? pend);
+      if (blobIndexDb === d) return wrap(blobIndex.get(id) ?? pend);
+      if (pend) return wrap(pend);
+      const ks = await ensureBlobKeys(d, ep); if (!live(ep)) return null;
+      if (blobIndexDb === d) return wrap(blobIndex.get(id));
+      return (ks && !ks.has(id)) || !(await ensureBlobIndex(d, ep)) || !live(ep) ? null : wrap(blobIndex.get(id));
+    },
+    getBlobInternal = async (id: string): Promise<CachedBlobRecord | null> => {
+      if (disposed || !isBlobStorageKey(id)) return null;
+      const pend = pendingBlobWrites.get(id); if (pend) return pend.rec;
+      const ep = epoch, t = now(), d = await openPartitionDb(ep); if (!live(ep)) return null;
+      if (!hasStore(d, 'blobs')) {
+        const h = memBlobs.get(id); if (!h) return null;
+        const out = t - h.touchedAt >= BLOB_TOUCH_THROTTLE_MS ? (memBlobs.set(id, { ...h, touchedAt: t }), memBlobs.get(id)!) : h;
+        blobIndex.touch(id, Math.max(t, out.touchedAt)); return out;
       }
-      await txP(tx);
-      if (disposed || myEpoch !== epoch) return;
-      for (const id of deletedIds) {
-        blobIndex.remove(id);
-        lastBlobTouch.delete(id);
-        revokeBlobUrl(id);
+      if (blobIndexDb === d && BLOB_THUMB_KEY_RE.test(id) && !blobIndex.get(id)) return null;
+      try {
+        const raw = await reqP(d.transaction('blobs', 'readonly').objectStore('blobs').get(id));
+        if (!live(ep)) return null;
+        if (!isObj(raw) || !(raw.data instanceof Blob)) return blobIndex.remove(id), blobKeySet?.delete(id), null;
+        const rec = raw as unknown as CachedBlobRecord;
+        if (blobIndexDb === d) blobIndex.touch(id, Math.max(t, rec.touchedAt));
+        if (t - (lastBlobTouch.get(id) ?? rec.touchedAt) >= BLOB_TOUCH_THROTTLE_MS) { lastBlobTouch.set(id, t); touchIdb(ep, 'blobs', id, t, isObj); }
+        return rec;
+      } catch { return null; }
+    },
+    putBlobInternal: OfflineCache['putBlob'] = async (id, data, meta) => {
+      if (disposed || !isBlobStorageKey(id)) return false;
+      const pinned: 0 | 1 = meta?.pinned === 1 ? 1 : 0, state = meta?.state ?? 'cached', prot = isProtectedBlob({ pinned, state }), isTh = BLOB_THUMB_KEY_RE.test(id);
+      if (!prot && ((thumbOnlyBlobs && !isTh) || data.size > maxBlobEntryBytes || !maxBlobs || data.size > (isTh ? maxThumbBlobsBytes : maxBlobsBytes))) return false;
+      const ep = epoch, t = now(),
+        rec: CachedBlobRecord = { id, mime: normalizeMime(meta?.mime || data.type) || OCTET, filename: meta?.filename ?? id, size: data.size, data, state, pinned, pinRefs: meta?.pinRefs ? [...meta.pinRefs] : [], createdAt: t, touchedAt: t },
+        me = blobEntry(rec), d = await openPartitionDb(ep);
+      if (!live(ep)) return false;
+      if (!hasStore(d, 'blobs')) {
+        const ex = memBlobs.get(id);
+        if (ex && isProtectedBlob(ex) && !prot) { memBlobs.set(id, { ...ex, touchedAt: t }); blobIndex.touch(id, t); return true; }
+        memBlobs.set(id, rec); blobIndex.upsert(me);
+        blobIndex.evict(maxBlobs, maxBlobsBytes, maxThumbBlobsBytes).forEach((k) => { memBlobs.delete(k); pendingBlobWrites.delete(k); lastBlobTouch.delete(k); });
+        return true;
       }
-      for (const id of demotedIds) {
+      let committed = false;
+      return (await runQuotaSafeWrite(ep, 'putBlob', async (wd) => {
+        if (!hasStore(wd, 'blobs') || !(await ensureBlobIndex(wd, ep)) || !live(ep)) return;
         const cur = blobIndex.get(id);
-        if (cur) blobIndex.upsert({ ...cur, pinned: 0, pinRefs: [] });
+        if (cur && isProtectedBlob(cur) && !prot) {
+          await rwRun(wd, 'blobs', (_, st) => { const q = st.get(id); q.onsuccess = () => { isObj(q.result) && st.put({ ...q.result, touchedAt: t }); }; });
+          if (live(ep)) { blobIndex.touch(id, t); lastBlobTouch.set(id, t); committed = true; }
+          return;
+        }
+        const prev = cur ? { ...cur } : null;
+        blobIndex.upsert(me);
+        const ev = blobIndex.evict(maxBlobs, maxBlobsBytes, maxThumbBlobsBytes), selfEv = ev.includes(id), del = selfEv ? ev.filter((k) => k !== id || !!prev) : ev;
+        try { await rwRun(wd, 'blobs', (_, st) => { if (!selfEv) st.put(rec); del.forEach((k) => st.delete(k)); }); }
+        catch (err) { if (!del.length && !selfEv) { blobIndex.remove(id); if (prev) blobIndex.upsert(prev); } else { blobIndexDb = null; dropBlobKeySet(); } throw err; }
+        if (live(ep)) { ev.forEach((k) => { pendingBlobWrites.delete(k); lastBlobTouch.delete(k); }); if (!selfEv) lastBlobTouch.set(id, t); committed = true; }
+      })) && committed;
+    },
+    checkStagedCap = (ex: BlobIndexEntry | undefined, size: number): void => {
+      if ((!ex || !isProtectedBlob(ex)) && (blobIndex.stagedCount + 1 > maxStagedBlobs || blobIndex.stagedBytes + size > maxStagedBlobsBytes)) {
+        throw Object.assign(new Error('Offline staged attachment limit reached (64 files / 32 MiB).'), { code: 'E_STAGED_QUOTA' });
       }
-    });
-  };
-
-  const stats = async (): Promise<OfflineCacheStats> => {
-    const myEpoch = epoch;
-    const base = await idb.stats();
-    const d = await openPartitionDb(myEpoch);
-    if (d) {
-      // Use O(1) indexed counters when warm while adding any overflow in-memory drafts.
-      const pages: IdbStoreStat = pageIndexDb === d
-        ? { count: pageIndex.totalCount, bytes: pageIndex.totalBytes }
-        : base.pages;
-      const cachedBlobs: IdbStoreStat = blobIndexDb === d
-        ? { count: blobIndex.unpinnedCount, bytes: blobIndex.unpinnedBytes }
-        : base.cachedBlobs;
-      const stagedBlobs: IdbStoreStat = blobIndexDb === d
-        ? { count: blobIndex.stagedCount, bytes: blobIndex.stagedBytes }
-        : base.stagedBlobs;
-      if (memDrafts.size === 0) return { ...base, pages, cachedBlobs, stagedBlobs };
-      let extraBytes = 0;
-      for (const dr of memDrafts.values()) extraBytes += byteLen(dr);
+    },
+    mkStaged = (id: string, data: Blob, so: StageBlobOptions, t: number, cur?: Record<string, unknown> | CachedBlobRecord | null): CachedBlobRecord => {
+      const c = cur as Record<string, unknown> | null | undefined, prev = Array.isArray(c?.pinRefs) ? c.pinRefs.filter(isStr) : [];
+      return {
+        id, mime: normalizeMime(so.mime || data.type || (isStr(c?.mime) ? c.mime : '')) || OCTET,
+        filename: so.filename || (isStr(c?.filename) ? c.filename : '') || id, size: data.size, data,
+        state: c?.state === 'cached' ? 'cached' : 'staged', pinned: 1, pinRefs: [...new Set([...prev, so.pinRef.trim()])],
+        createdAt: typeof c?.createdAt === 'number' ? c.createdAt : t, touchedAt: t,
+      };
+    },
+    stageBlob: OfflineCache['stageBlob'] = async (data, so) => {
+      if (!so.pinRef.trim()) throw new Error('stageBlob requires a non-empty pinRef');
+      const cap = so.maxBytes ?? maxBlobEntryBytes;
+      if (data.size > cap) throw Object.assign(new Error(`Attachment exceeds ${cap} byte limit.`), { code: 'E_BLOB_TOO_LARGE' });
+      const ep = epoch, id = await sha256Hex(data), t = now(), d = await openPartitionDb(ep);
+      if (!live(ep)) throw Object.assign(new Error('Offline cache was cleared.'), { code: 'E_STORAGE_FAILED' });
+      if (!hasStore(d, 'blobs')) {
+        checkStagedCap(blobIndex.get(id), data.size);
+        const rec = mkStaged(id, data, so, t, memBlobs.get(id));
+        memBlobs.set(id, rec); blobIndex.upsert(blobEntry(rec)); return rec;
+      }
+      let saved: CachedBlobRecord | null = null, capErr: unknown = null;
+      const ok = await runQuotaSafeWrite(ep, 'stageBlob', async (wd) => {
+        if (!hasStore(wd, 'blobs') || !(await ensureBlobIndex(wd, ep)) || !live(ep)) return;
+        capErr = saved = null;
+        try { checkStagedCap(blobIndex.get(id), data.size); } catch (e) { capErr = e; return; }
+        let cand: CachedBlobRecord | null = null;
+        await rwRun(wd, 'blobs', (_, st) => { const q = st.get(id); q.onsuccess = () => st.put(cand = mkStaged(id, data, so, t, isObj(q.result) && isStr(q.result.id) ? q.result : null)); });
+        if (live(ep) && cand) blobIndex.upsert(blobEntry(saved = cand));
+      });
+      if (capErr) throw capErr;
+      if (!ok || !saved) throw Object.assign(new Error('Could not save attachment for offline use (storage full).'), { code: 'E_STORAGE_FAILED' });
+      lastBlobTouch.set(id, t); return saved;
+    },
+    addBlobPin: OfflineCache['addBlobPin'] = async (id, pinRef) => {
+      const ref = pinRef.trim(); if (disposed || !BLOB_ID_RE.test(id) || !ref) return false;
+      const ep = epoch, t = now(), d = await openPartitionDb(ep); if (!live(ep)) return false;
+      if (!hasStore(d, 'blobs')) {
+        const c = memBlobs.get(id); if (!c) return false;
+        const next = { ...c, pinned: 1 as const, pinRefs: [...new Set([...c.pinRefs, ref])], touchedAt: t };
+        memBlobs.set(id, next); blobIndex.upsert(blobEntry(next)); return true;
+      }
+      let meta: BlobIndexEntry | null = null;
+      await runQuotaSafeWrite(ep, 'addBlobPin', async (wd) => {
+        if (!hasStore(wd, 'blobs')) return;
+        meta = null; let m: BlobIndexEntry | null = null;
+        await rwRun(wd, 'blobs', (_, st) => {
+          const q = st.get(id);
+          q.onsuccess = () => {
+            const c = q.result; if (!isObj(c) || !isStr(c.id)) return;
+            const pinRefs = [...new Set([...(Array.isArray(c.pinRefs) ? c.pinRefs.filter(isStr) : []), ref])];
+            st.put({ ...c, pinned: 1, pinRefs, touchedAt: t });
+            m = rawBlobEntry(id, c, pinRefs, 1, c.state === 'staged' ? 'staged' : 'cached', t, t);
+          };
+        });
+        meta = m;
+      });
+      if (meta && live(ep)) { if (blobIndexDb) blobIndex.upsert(meta); const l = activeUrls.get(id); if (l) l.protectedRecord = true; }
+      return !!meta;
+    },
+    releaseBlobPin: OfflineCache['releaseBlobPin'] = async (id, pinRef) => {
+      const ref = pinRef.trim(); if (disposed || !BLOB_ID_RE.test(id) || !ref) return;
+      const ep = epoch, d = await openPartitionDb(ep); if (!live(ep)) return;
+      const setProt = (v: boolean) => { const l = activeUrls.get(id); if (l) l.protectedRecord = v; };
+      if (!hasStore(d, 'blobs')) {
+        const c = memBlobs.get(id); if (!c) return;
+        const pinRefs = c.pinRefs.filter((p) => p !== ref), pinned: 0 | 1 = pinRefs.length ? 1 : 0;
+        if (!pinned && c.state === 'staged') { memBlobs.delete(id); blobIndex.remove(id); setProt(false); }
+        else { const nx = { ...c, pinRefs, pinned }; memBlobs.set(id, nx); blobIndex.upsert(blobEntry(nx)); }
+        return;
+      }
+      let del = false, meta: BlobIndexEntry | null = null;
+      await writeIf(ep, 'blobs', (st) => {
+        del = false; meta = null;
+        const q = st.get(id);
+        q.onsuccess = () => {
+          const c = q.result; if (!isObj(c) || !isStr(c.id)) return;
+          const pinRefs = (Array.isArray(c.pinRefs) ? c.pinRefs.filter(isStr) : []).filter((p) => p !== ref),
+            state = c.state === 'staged' ? 'staged' : 'cached', pinned: 0 | 1 = pinRefs.length ? 1 : 0;
+          if (!pinned && state === 'staged') { st.delete(id); del = true; }
+          else { st.put({ ...c, pinRefs, pinned }); meta = rawBlobEntry(id, c, pinRefs, pinned, state); }
+        };
+      });
+      if (!live(ep)) return;
+      if (del) { blobIndex.remove(id); blobKeySet?.delete(id); lastBlobTouch.delete(id); setProt(false); }
+      else if (meta) { if (blobIndexDb) blobIndex.upsert(meta); setProt(isProtectedBlob(meta)); }
+    },
+    reconcileOutboxBlobPins: OfflineCache['reconcileOutboxBlobPins'] = (entries, saveOpts) => {
+      if (!blobIndexDb && blobKeySetDb) dropBlobKeySet();
+      if (!memBlobs.size && !blobIndex.entries.size) return;
+      const wanted = new Map<string, string[]>(), promote = new Set(saveOpts?.promoteBlobs ?? []);
+      for (const e of entries) if (e.status !== 'acked') for (const b of e.blobRefs ?? []) { const a = wanted.get(b); a ? a.push(`op:${e.clientOpId}`) : wanted.set(b, [`op:${e.clientOpId}`]); }
+      const step = <T extends { pinRefs: readonly string[]; state: 'cached' | 'staged'; pinned: 0 | 1 }>(id: string, cur: T, rm: () => void, put: (v: T) => void) => {
+        const pinRefs = [...new Set([...cur.pinRefs.filter((p) => !p.startsWith('op:')), ...(wanted.get(id) ?? [])])],
+          state: 'cached' | 'staged' = promote.has(id) ? 'cached' : cur.state, pinned: 0 | 1 = pinRefs.length ? 1 : 0;
+        if (!pinned && state === 'staged') rm();
+        else if (pinned !== cur.pinned || state !== cur.state || pinRefs.length !== cur.pinRefs.length || pinRefs.some((p, i) => p !== cur.pinRefs[i])) put({ ...cur, pinRefs, pinned, state });
+      };
+      for (const [id, c] of [...memBlobs]) step(id, c, () => memBlobs.delete(id), (v) => memBlobs.set(id, v));
+      for (const id of new Set([...blobIndex.pinnedEntries.keys(), ...wanted.keys(), ...promote])) {
+        const c = blobIndex.get(id); if (c) step(id, c, () => blobIndex.remove(id), (v) => blobIndex.upsert(v));
+      }
+    },
+    getDraft: OfflineCache['getDraft'] = async <T = JsonValue>(key: string) => {
+      if (disposed || !validKey(key)) return null;
+      const ep = epoch, d = await openPartitionDb(ep); if (!live(ep)) return null;
+      if (hasStore(d, 'drafts')) try { const r = await reqP(d.transaction('drafts', 'readonly').objectStore('drafts').get(key)); if (isObj(r) && 'value' in r) return r.value as T; } catch {}
+      return (memDrafts.get(key) as T | undefined) ?? null;
+    },
+    putDraft: OfflineCache['putDraft'] = async (key, value) => {
+      if (disposed || !validKey(key)) return;
+      const ep = epoch, d = await openPartitionDb(ep); if (!live(ep)) return;
+      if (!hasStore(d, 'drafts')) { memDrafts.set(key, value); return; }
+      const t = now(), ok = await runQuotaSafeWrite(ep, 'putDraft', async (wd) => { if (hasStore(wd, 'drafts')) await rwRun(wd, 'drafts', (_, st) => st.put({ key, value, updatedAt: t })); });
+      if (live(ep)) ok ? (memDrafts.delete(key), opts.onDurableWrite?.()) : memDrafts.set(key, value);
+    },
+    deleteDraft: OfflineCache['deleteDraft'] = async (key) => {
+      if (!validKey(key)) return;
+      memDrafts.delete(key); if (!disposed) await writeIf(epoch, 'drafts', (st) => st.delete(key));
+    },
+    listDrafts: OfflineCache['listDrafts'] = async () => {
+      const out = Object.create(null) as Record<string, JsonValue>; if (disposed) return out;
+      const ep = epoch, d = await openPartitionDb(ep); if (!live(ep)) return out;
+      if (hasStore(d, 'drafts')) try { for (const r of await roScan(d, 'drafts')) if (isObj(r) && isStr(r.key) && validKey(r.key) && 'value' in r) out[r.key] = r.value as JsonValue; } catch {}
+      memDrafts.forEach((v, k) => { out[k] = v; }); return out;
+    },
+    replaceDrafts: OfflineCache['replaceDrafts'] = async (entries, ro) => {
+      if (disposed) return;
+      const keep = new Set(ro?.preserveKeys ?? []), ep = epoch, d = await openPartitionDb(ep); if (!live(ep)) return;
+      const trimMem = () => { for (const k of [...memDrafts.keys()]) if (!keep.has(k)) memDrafts.delete(k); },
+        applyMem = () => { trimMem(); for (const [k, v] of Object.entries(entries)) if (validKey(k) && !keep.has(k)) memDrafts.set(k, v); };
+      if (!hasStore(d, 'drafts')) return applyMem();
+      const t = now(), ok = await runQuotaSafeWrite(ep, 'replaceDrafts', async (wd) => {
+        if (!hasStore(wd, 'drafts')) return;
+        await rwRun(wd, 'drafts', (_, st) => {
+          const q = st.getAllKeys();
+          q.onsuccess = () => {
+            for (const k of q.result) if (isStr(k) && !keep.has(k) && !Object.hasOwn(entries, k)) st.delete(k);
+            for (const [k, v] of Object.entries(entries)) if (validKey(k) && !keep.has(k)) st.put({ key: k, value: v, updatedAt: t });
+          };
+        });
+      });
+      if (live(ep)) ok ? (trimMem(), Object.keys(entries).length && opts.onDurableWrite?.()) : applyMem();
+    },
+    attachLease = (key: string, held: ActiveBlobUrlEntry, ao?: AcquireBlobUrlOptions): BlobUrlLease => {
+      const sig = ao?.signal,
+        release = (): void => {
+          if (h.released) return;
+          h.released = true; sig?.removeEventListener('abort', release); if (held.revoked) return;
+          held.leases.delete(h); held.refs--;
+          if (h.visible) { h.visible = false; held.visibleLeases--; }
+          if (h.pinned) held.pinnedLeases--;
+          if (held.refs <= 0) revokeEntry(key, held);
+        },
+        h: ActiveBlobLeaseHandle = { visible: ao?.visible === true, pinned: ao?.pinned === true, element: ao?.element ?? ao?.target ?? null, signal: sig, onRevoke: ao?.onRevoke, onAbort: release, released: false };
+      held.leases.add(h); held.refs++; if (h.visible) held.visibleLeases++; if (h.pinned) held.pinnedLeases++;
+      sig?.aborted ? release() : sig?.addEventListener('abort', release, { once: true });
+      return {
+        url: held.url, mime: held.mime, safeInline: held.safeInline, size: held.size, filename: held.filename,
+        get revoked() { return held.revoked; },
+        setVisible(v) { const n = !!v; if (!h.released && !held.revoked && n !== h.visible) { h.visible = n; held.visibleLeases += n ? 1 : -1; } },
+        release,
+      };
+    },
+    makeLease = (key: string, rec: CachedBlobRecord, ao?: AcquireBlobUrlOptions): BlobUrlLease => {
+      let e = activeUrls.get(key);
+      if (!e) {
+        const p = parseBlobStorageKey(key), mime = normalizeMime(rec.mime || rec.data.type) || OCTET, safeInline = SAFE_INLINE_IMAGE_MIMES.has(mime), outMime = safeInline ? mime : OCTET;
+        e = {
+          blobId: p.blobId, ...(p.thumbWidth !== undefined ? { thumbWidth: p.thumbWidth } : {}),
+          url: mkUrl(safeInline && rec.data.type === mime ? rec.data : new Blob([rec.data], { type: outMime })),
+          mime: outMime, safeInline, size: rec.size, filename: rec.filename,
+          protectedRecord: p.thumbWidth === undefined && isProtectedBlob(rec), refs: 0, visibleLeases: 0, pinnedLeases: 0, revoked: false, leases: new Set(),
+        };
+        activeUrls.set(key, e);
+      } else e.protectedRecord = e.thumbWidth === undefined && isProtectedBlob(rec);
+      return attachLease(key, e, ao);
+    },
+    wipeRemoteStoresBounded = (incPinned: boolean, incBlobs: boolean, pbOnly = false): Promise<void> =>
+      raceTimeout((async () => {
+        if (!pbOnly) await idb.clearRemoteCache(false);
+        await idb.runWrite(async (wd) => {
+          const wp = hasStore(wd, 'pages') && (incPinned || pbOnly), wb = incBlobs && hasStore(wd, 'blobs');
+          if (!wp && !wb) return;
+          const up = wp && !incPinned ? (await roScan(wd, 'pages').catch(() => [])).flatMap((x) => isObj(x) && isStr(x.key) && x.pinned !== 1 ? [x.key] : []) : [],
+            ub = wb ? (await roScan(wd, 'blobs').catch(() => [])).flatMap((x) => isObj(x) && isStr(x.id) && x.pinned !== 1 && x.state !== 'staged' ? [x.id] : []) : [],
+            ns = [...(wp && (incPinned || up.length) ? ['pages'] : []), ...(wb && ub.length ? ['blobs'] : [])];
+          if (!ns.length) return;
+          await rwRun(wd, ns, (tx) => {
+            if (ns.includes('pages')) { const ps = tx.objectStore('pages'); incPinned ? ps.clear() : up.forEach((k) => ps.delete(k)); }
+            if (ns.includes('blobs')) { const bs = tx.objectStore('blobs'); ub.forEach((k) => bs.delete(k)); }
+          });
+        });
+      })(), REMOTE_WIPE_TIMEOUT_MS),
+    clearRemoteCache: OfflineCache['clearRemoteCache'] = async (co) => {
+      const ip = co?.includePinnedPages === true, ib = co?.includeBlobs !== false;
+      clearRemoteMemorySync(ip, ib); if (!disposed) await wipeRemoteStoresBounded(ip, ib);
+    },
+    handleAuthRequired: OfflineCache['handleAuthRequired'] = async () => {
+      clearRemoteMemorySync(true, true); emitCachePurge({ dbName: partition.dbName, instanceId: partition.instanceId });
+      if (!disposed) await wipeRemoteStoresBounded(true, true);
+    },
+    syncStoreFence: OfflineCache['syncStoreFence'] = async (fence) => {
+      let storeChg = false, schemaChg = false;
+      const prevSchema = activeSchemaVersion, pbOnly = fence.pagesAndBlobsOnly === true,
+        anyPage = (fn: (r: { pinned?: 0 | 1; storeUid: string | null; schemaVersion: number }) => boolean) =>
+          [...l1Pages.values()].some(fn) || [...pageIndex.entries.values()].some(fn);
+      if (fence.storeUid != null) {
+        storeChg = activeStoreUid !== null ? activeStoreUid !== fence.storeUid : anyPage((r) => r.storeUid !== null && r.storeUid !== fence.storeUid);
+        activeStoreUid = fence.storeUid;
+      }
+      const nextSchema = posInt(fence.schemaVersion),
+        adopt = !storeChg && fence.adoptUnboundPages === true && nextSchema !== null && (prevSchema === null || prevSchema === nextSchema)
+          ? new Set(prevSchema === null ? unboundPageKeys : []) : null;
+      if (nextSchema !== null) {
+        unboundPageKeys.clear();
+        schemaChg = prevSchema !== null ? prevSchema !== nextSchema : !adopt && anyPage((r) => r.pinned !== 1 && r.schemaVersion !== nextSchema);
+        activeSchemaVersion = nextSchema;
+      }
+      if (adopt && nextSchema !== null) {
+        const uid = activeStoreUid; let wiped = false;
+        const step = <T extends { pinned?: 0 | 1; schemaVersion: number; storeUid: string | null }>(k: string, r: T): T | null | false =>
+          r.pinned === 1 ? false : r.schemaVersion === nextSchema ? (uid !== null && r.storeUid === null ? { ...r, storeUid: uid } : false)
+            : adopt.has(k) ? { ...r, schemaVersion: nextSchema, storeUid: r.storeUid ?? uid } : null;
+        for (const [k, r] of [...l1Pages]) { const nx = step(k, r); if (nx === null) { dropPageKey(k); wiped = true; } else if (nx) { l1Pages.set(k, nx); if (r.schemaVersion !== nextSchema) bumpKeyGen(k); } }
+        for (const [k, r] of [...pageIndex.entries]) { const nx = step(k, r); if (nx === null) { pageIndex.remove(k); bumpKeyGen(k); wiped = true; } else if (nx) pageIndex.entries.set(k, nx); }
+        if (disposed) return wiped;
+        const ep = epoch;
+        await raceTimeout(idb.runWrite(async (wd) => {
+          if (!live(ep)) return;
+          if (!pbOnly) { const cs = ['meta', 'records', 'boot_snapshot'].filter((n) => hasStore(wd, n)); if (cs.length) await rwRun(wd, cs, (tx) => cs.forEach((n) => tx.objectStore(n).clear())); }
+          if (!live(ep) || !hasStore(wd, 'pages')) return;
+          const rows = await roScan(wd, 'pages').catch(() => []); if (!live(ep)) return;
+          const put: CachedPageRecord[] = [], drop: string[] = [];
+          for (const r of rows) if (isValidPageRecord(r) && r.pinned !== 1) {
+            if (uid !== null && r.storeUid !== null && r.storeUid !== uid) { drop.push(r.key); continue; }
+            const nx = step(r.key, r); if (nx === null) drop.push(r.key); else if (nx) put.push(nx);
+          }
+          if (!put.length && !drop.length) return;
+          await rwRun(wd, 'pages', (_, ps) => { put.forEach((r) => ps.put(r)); drop.forEach((k) => ps.delete(k)); });
+          if (drop.length) { wiped = true; if (live(ep)) drop.forEach((k) => dropPageKey(k)); }
+        }), REMOTE_WIPE_TIMEOUT_MS);
+        return wiped;
+      }
+      if (!storeChg && !schemaChg) return false;
+      clearRemoteMemorySync(false, storeChg);
+      if (!disposed) await wipeRemoteStoresBounded(false, storeChg, pbOnly);
+      return true;
+    },
+    checkBlobEp = (se: number, ao?: AcquireBlobUrlOptions): void => {
+      if (disposed || se !== blobEpoch || ao?.signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+    },
+    leaseCached = async (key: string, se: number, ao?: AcquireBlobUrlOptions): Promise<BlobUrlLease | null> => {
+      const l = activeUrls.get(key);
+      if (l && !l.revoked) { blobIndex.touch(key, now()); return attachLease(key, l, ao); }
+      const c = await getBlobInternal(key); checkBlobEp(se, ao);
+      return c ? makeLease(key, c, ao) : null;
+    },
+    acquireBlobUrl: OfflineCache['acquireBlobUrl'] = async (blobId, ao) => {
+      if (!BLOB_ID_RE.test(blobId)) throw new Error('Invalid blob id');
+      const tw = normalizeBlobThumbWidth(ao?.thumbWidth);
+      if (ao?.storeId !== undefined && ao.storeId.trim() !== partition.storeId) throw new Error('OfflineCache storeId partition mismatch');
+      const se = blobEpoch; checkBlobEp(se, ao);
+      const key = tw !== undefined ? blobThumbKey(blobId, tw) : blobId, hit = await leaseCached(key, se, ao);
+      if (hit) return hit;
+      const off = ao?.cacheOnly === true || !isOnline() || !opts.client;
+      if (tw !== undefined) {
+        const fm = await getBlobMeta(blobId); checkBlobEp(se, ao);
+        if (fm?.state === 'staged' || (off && fm)) { const fb = await leaseCached(blobId, se, ao); if (fb) return fb; }
+      }
+      if (off) throw makeOfflineUncachedError();
+      let pending = inflightBlobs.get(key);
+      if (!pending) {
+        const qs = new URLSearchParams({ ...(tw !== undefined ? { w: String(tw) } : {}), ...(partition.storeId !== 'default' ? { store_id: partition.storeId } : {}) }).toString();
+        const p = (async (): Promise<CachedBlobRecord> => {
+          let res: Response;
+          try { res = await opts.client!.fetch(qs ? `/api/blobs/${blobId}?${qs}` : `/api/blobs/${blobId}`, { method: 'GET', ...(tw !== undefined ? { cache: 'no-cache' } : {}), ...(ao?.priority ? { priority: ao.priority } : {}) }); }
+          catch (e) { if (!isOnline() || e instanceof TypeError) throw makeOfflineUncachedError(); throw e; }
+          if (!res.ok) { if (res.status === 401) await handleAuthRequired(); throw Object.assign(new Error(`Blob fetch failed (${res.status})`), { status: res.status }); }
+          const mime = normalizeMime(res.headers.get('content-type')) || OCTET, data = await res.blob(), t = now(),
+            rec: CachedBlobRecord = { id: key, mime, filename: ao?.filename ?? blobId, size: data.size, data, state: 'cached', pinned: 0, pinRefs: [], createdAt: t, touchedAt: t };
+          if (!disposed && se === blobEpoch && maxBlobs > 0 && data.size <= maxBlobEntryBytes && data.size <= (tw !== undefined ? maxThumbBlobsBytes : maxBlobsBytes) && (!thumbOnlyBlobs || tw !== undefined) && (tw === undefined || SAFE_INLINE_IMAGE_MIMES.has(mime))) {
+            const slot = { rec, done: Promise.resolve(false) }; pendingBlobWrites.set(key, slot);
+            slot.done = putBlobInternal(key, data, { mime, filename: rec.filename, state: 'cached', pinned: 0 }).catch(() => false).finally(() => { if (pendingBlobWrites.get(key) === slot) pendingBlobWrites.delete(key); });
+          }
+          return rec;
+        })().finally(() => { if (inflightBlobs.get(key) === p) inflightBlobs.delete(key); });
+        inflightBlobs.set(key, pending = p);
+      }
+      try { const rec = await pending; checkBlobEp(se, ao); return makeLease(key, rec, ao); }
+      catch (err) {
+        if (tw !== undefined && !disposed && se === blobEpoch && !ao?.signal?.aborted) {
+          const b = err as { code?: unknown; status?: unknown } | null, st = typeof b?.status === 'number' ? b.status : 0,
+            fbSt = [400, 415, 422, 500, 501, 502, 503].includes(st);
+          if (fbSt || b?.code === 'E_OFFLINE_UNCACHED') {
+            const fb = await leaseCached(blobId, se, ao); if (fb) return fb;
+            if (fbSt) { const { thumbWidth: _, ...rest } = ao ?? {}; void _; return acquireBlobUrl(blobId, rest); }
+          }
+        }
+        throw err;
+      }
+    },
+    ensureRestoreObserver = (doc: BlobUrlDocumentLike | null): BlobUrlObserverLike | null => {
+      const raw = doc?.defaultView?.IntersectionObserver ?? (globalThis as { IntersectionObserver?: unknown }).IntersectionObserver;
+      if (typeof raw !== 'function') return null;
+      if (restoreObserver && restoreObserverCtor === raw) return restoreObserver;
+      if (restoreObserver) clearPendingBlobRestores();
+      try {
+        const okEl = (el: BlobUrlElementLike, i: PendingBlobRestore) => live(i.epoch) && !i.signal?.aborted && el.isConnected !== false && readElementSrc(el) === '';
+        restoreObserver = new (raw as BlobUrlObserverCtor)((es) => {
+          for (const it of es) if (it.isIntersecting) {
+            const el = it.target, info = pendingRestore.get(el); if (!info) continue;
+            untrackRestore(el); if (!okEl(el, info)) continue;
+            void acquireBlobUrl(info.blobId, { ...(info.signal ? { signal: info.signal } : {}), ...(info.thumbWidth !== undefined ? { thumbWidth: info.thumbWidth } : {}), element: el }).then((lease) => {
+              if (!okEl(el, info) || !lease.safeInline) return lease.release();
+              el.src = lease.url; if (readElementSrc(el) !== lease.url) el.setAttribute?.('src', lease.url);
+            }, () => {});
+          }
+        });
+        restoreObserverCtor = raw as BlobUrlObserverCtor; return restoreObserver;
+      } catch { return restoreObserver = restoreObserverCtor = null; }
+    },
+    revokeOffscreenBlobUrls: OfflineCache['revokeOffscreenBlobUrls'] = (ro) => {
+      for (const el of [...pendingRestore.keys()]) if (el.isConnected === false) untrackRestore(el);
+      if (disposed || !activeUrls.size) return 0;
+      const doc = ro && 'document' in ro ? (ro.document ?? null) : ('document' in opts ? (opts.document ?? null) : defaultBlobDocument()),
+        vp = resolveBlobViewport(doc, ro?.viewport), urls = new Set([...activeUrls.values()].map((e) => e.url)),
+        domVis = new Set<string>(), domEls = new Map<string, BlobUrlElementLike[]>();
+      if (doc) safeRun(() => {
+        for (const el of doc.querySelectorAll(BLOB_URL_DOM_SELECTOR)) {
+          let vis: boolean | undefined;
+          for (const u of collectElementBlobUrls(el)) if (urls.has(u)) {
+            const a = domEls.get(u); a ? a.push(el) : domEls.set(u, [el]);
+            if (!domVis.has(u) && (vis ??= isBlobElementVisible(el, vp))) domVis.add(u);
+          }
+        }
+      });
+      let revoked = 0; const ep = epoch;
+      for (const [key, e] of [...activeUrls]) {
+        if (isActiveBlobProtected(key, e) || e.pinnedLeases > 0) continue;
+        if (e.refs > 0 && (e.visibleLeases > 0 || ro?.visibleBlobIds?.has(e.blobId) || ro?.visibleUrls?.has(e.url) || domVis.has(e.url) ||
+            [...e.leases].some((h) => h.element && isBlobElementVisible(h.element, vp)) ||
+            ro?.isVisible?.(e.blobId, e.url) === true || opts.isBlobUrlVisible?.(e.blobId, e.url) === true)) continue;
+        const hs = [...e.leases], imgs = new Set<BlobUrlElementLike>();
+        if (e.safeInline) for (const el of [...(domEls.get(e.url) ?? []), ...hs.map((h) => h.element)]) {
+          if (el && el.isConnected !== false && el.tagName?.toUpperCase() === 'IMG' && (readElementSrc(el) === e.url || el.src === e.url)) imgs.add(el);
+        }
+        if (!revokeEntry(key, e)) continue;
+        revoked++;
+        const obs = imgs.size && live(ep) ? ensureRestoreObserver(doc) : null;
+        if (obs) {
+          const fbSig = hs.find((h) => h.signal && !h.signal.aborted)?.signal;
+          for (const el of imgs) if (el.isConnected !== false && (readElementSrc(el) === e.url || el.src === e.url)) {
+            const signal = hs.find((h) => h.element === el && h.signal && !h.signal.aborted)?.signal ?? fbSig;
+            typeof el.removeAttribute === 'function' ? el.removeAttribute('src') : (el.src = '');
+            untrackRestore(el);
+            const onAbort = signal ? () => untrackRestore(el) : undefined;
+            if (onAbort) signal!.addEventListener('abort', onAbort, { once: true });
+            pendingRestore.set(el, { blobId: e.blobId, ...(e.thumbWidth !== undefined ? { thumbWidth: e.thumbWidth } : {}), epoch: ep, signal, onAbort });
+            try { obs.observe(el); } catch { untrackRestore(el); }
+          }
+        }
+      }
+      return revoked;
+    },
+    clearDraftsAndStagedBlobs: OfflineCache['clearDraftsAndStagedBlobs'] = async (co) => {
+      const keep = co?.keepBlobIds, dropB = (id: string) => { blobIndex.remove(id); lastBlobTouch.delete(id); revokeBlobUrl(id); };
+      memDrafts.clear();
+      for (const [id, b] of [...memBlobs]) if (!keep?.has(id) && isProtectedBlob(b)) {
+        if (b.state === 'staged') { memBlobs.delete(id); dropB(id); }
+        else { const nx = { ...b, pinned: 0 as const, pinRefs: [] }; memBlobs.set(id, nx); blobIndex.upsert(blobEntry(nx)); }
+      }
+      if (disposed) return;
+      const ep = epoch;
+      await idb.runWrite(async (wd) => {
+        if (!live(ep)) return;
+        const hd = hasStore(wd, 'drafts'), hb = hasStore(wd, 'blobs'); if (!hd && !hb) return;
+        let ids: string[] = [];
+        if (hb) { await ensureBlobIndex(wd, ep); if (!live(ep)) return; ids = [...blobIndex.entries.values()].filter((b) => !keep?.has(b.id) && isProtectedBlob(b)).map((b) => b.id); }
+        const ns = [...(hd ? ['drafts'] : []), ...(ids.length ? ['blobs'] : [])]; if (!ns.length) return;
+        const del: string[] = [], dem: string[] = [];
+        await rwRun(wd, ns, (tx) => {
+          if (hd) tx.objectStore('drafts').clear();
+          if (ids.length) {
+            const bs = tx.objectStore('blobs');
+            for (const id of ids) { const q = bs.get(id); q.onsuccess = () => { const r = q.result; if (!isObj(r) || !isStr(r.id) || keep?.has(r.id)) return; r.state === 'staged' ? (bs.delete(id), del.push(id)) : r.pinned === 1 && (bs.put({ ...r, pinned: 0, pinRefs: [] }), dem.push(id)); }; }
+          }
+        });
+        if (!live(ep)) return;
+        del.forEach(dropB); dem.forEach((id) => { const c = blobIndex.get(id); if (c) blobIndex.upsert({ ...c, pinned: 0, pinRefs: [] }); });
+      });
+    },
+    stats = async (): Promise<OfflineCacheStats> => {
+      const ep = epoch, [base, d] = [await idb.stats(), await openPartitionDb(ep)];
+      let db = 0; memDrafts.forEach((v) => { db += byteLen(v); });
+      const idxP = !d || pageIndexDb === d, idxB = !d || blobIndexDb === d;
       return {
         ...base,
-        pages,
-        cachedBlobs,
-        stagedBlobs,
-        drafts: { count: base.drafts.count + memDrafts.size, bytes: base.drafts.bytes + extraBytes },
+        pages: idxP ? { count: pageIndex.totalCount, bytes: pageIndex.totalBytes } : base.pages,
+        cachedBlobs: idxB ? { count: blobIndex.unpinnedCount, bytes: blobIndex.unpinnedBytes } : base.cachedBlobs,
+        stagedBlobs: idxB ? { count: blobIndex.stagedCount, bytes: blobIndex.stagedBytes } : base.stagedBlobs,
+        drafts: d ? (memDrafts.size ? { count: base.drafts.count + memDrafts.size, bytes: base.drafts.bytes + db } : base.drafts) : { count: memDrafts.size, bytes: db },
       };
-    }
-    const pages = { count: pageIndex.totalCount, bytes: pageIndex.totalBytes };
-    const cachedBlobs = { count: blobIndex.unpinnedCount, bytes: blobIndex.unpinnedBytes };
-    const stagedBlobs = { count: blobIndex.stagedCount, bytes: blobIndex.stagedBytes };
-    const drafts = { count: 0, bytes: 0 };
-    for (const dr of memDrafts.values()) { drafts.count++; drafts.bytes += byteLen(dr); }
-    return { ...base, pages, cachedBlobs, stagedBlobs, drafts };
-  };
+    },
+    unsubPurge = onCrossTabPurge((t) => { if (matchesPurgeTarget(t, partition)) { clearRemoteMemorySync(true, true); resetIdxPtrs(); inflightBlobs.clear(); revokeAllBlobUrls(); } }),
+    unsubCache = subscribeCachePurge((m) => { if (m.dbName === partition.dbName) clearRemoteMemorySync(true, true); });
 
-  const unsubPurge = onCrossTabPurge((target) => {
-    if (matchesPurgeTarget(target, partition)) {
-      clearRemoteMemorySync(true, true);
-      pageIndexDb = null;
-      pageIndexSeed = null;
-      pageIndexMemReady = false;
-      blobIndexDb = null;
-      blobIndexSeed = null;
-      inflightBlobs.clear();
-      revokeAllBlobUrls();
-    }
-  });
-  const unsubCachePurge = subscribeCachePurge((msg) => {
-    if (msg.dbName === partition.dbName) {
-      clearRemoteMemorySync(true, true);
-    }
-  });
-
-  let memoryWarningRef: WeakRef<MemoryWarningTarget> | null = null;
-
+  let warnRef: WeakRef<MemoryWarningTarget> | null = null;
   const dispose = (): void => {
     if (disposed) return;
-    disposed = true;
-    if (memoryWarningRef) {
-      memoryWarningTargets.delete(memoryWarningRef);
-      memoryWarningRef = null;
-    }
-    unsubPurge();
-    unsubCachePurge();
-    opts.signal?.removeEventListener('abort', dispose);
-    clearMemory();
+    disposed = true; if (warnRef) { memoryWarningTargets.delete(warnRef); warnRef = null; }
+    unsubPurge(); unsubCache(); opts.signal?.removeEventListener('abort', dispose); clearMemory();
   };
-  if (opts.signal?.aborted) dispose();
-  else opts.signal?.addEventListener('abort', dispose, { once: true });
-
+  opts.signal?.aborted ? dispose() : opts.signal?.addEventListener('abort', dispose, { once: true });
   const cache: OfflineCache = {
-    partition,
-    maxBlobsBytes,
+    partition, get l1Bytes() { return l1Bytes; }, maxL1PagesBytes, maxPagesBytes, maxBlobsBytes, maxThumbBlobsBytes,
     get storageDegraded() { return localDegraded || idb.degraded; },
-    peekPage,
-    getPage,
-    putPage,
-    deletePage,
-    prunePluginManifests,
-    markPagesStale,
-    stripDeletedNode,
-    peekBlobMeta,
-    hasBlob,
-    getBlobMeta,
-    getBlob,
-    putBlob,
-    stageBlob,
-    addBlobPin,
-    releaseBlobPin,
-    reconcileOutboxBlobPins,
-    getDraft,
-    putDraft,
-    deleteDraft,
-    listDrafts,
-    replaceDrafts,
-    acquireBlobUrl,
-    revokeOffscreenBlobUrls,
-    handleMemoryWarning,
-    revokeAllBlobUrls,
-    clearMemory,
-    clearRemoteCache,
-    handleAuthRequired,
-    syncStoreFence,
-    clearDraftsAndStagedBlobs,
-    stats,
-    dispose,
+    peekPage, getPage, putPage, deletePage, prunePluginManifests, markPagesStale, stripDeletedNode,
+    peekBlobMeta, hasBlob, getBlobMeta,
+    getBlob: async (id) => BLOB_ID_RE.test(id) ? getBlobInternal(id) : null,
+    putBlob: async (id, data, m) => BLOB_ID_RE.test(id) ? putBlobInternal(id, data, m) : false,
+    stageBlob, addBlobPin, releaseBlobPin, reconcileOutboxBlobPins,
+    getDraft, putDraft, deleteDraft, listDrafts, replaceDrafts,
+    acquireBlobUrl, revokeOffscreenBlobUrls,
+    handleMemoryWarning: (ro) => disposed ? 0 : ((n) => (safeRun(opts.onMemoryWarning), n))(revokeOffscreenBlobUrls(ro)),
+    revokeAllBlobUrls: () => revokeAllBlobUrls(), clearMemory, clearRemoteCache, handleAuthRequired, syncStoreFence,
+    clearDraftsAndStagedBlobs, stats, dispose,
   };
-  if (!disposed) {
-    memoryWarningRef = new WeakRef<MemoryWarningTarget>(cache);
-    memoryWarningTargets.add(memoryWarningRef);
-  }
+  if (!disposed) memoryWarningTargets.add(warnRef = new WeakRef(cache));
   return cache;
 }
 
-function deleteIdbBounded(factory: IDBFactory, name: string): Promise<void> {
-  return new Promise((resolve) => {
-    const timer = setTimeout(resolve, 150);
-    const done = (): void => { clearTimeout(timer); resolve(); };
-    try {
-      const req = factory.deleteDatabase(name);
-      req.onsuccess = done;
-      req.onerror = done;
-      req.onblocked = () => setTimeout(done, 30);
-    } catch {
-      done();
-    }
-  });
-}
+const deleteIdbBounded = (f: IDBFactory, name: string) => new Promise<void>((res) => {
+  const t = setTimeout(res, 150), done = () => { clearTimeout(t); res(); };
+  try { const q = f.deleteDatabase(name); q.onsuccess = q.onerror = done; q.onblocked = () => setTimeout(done, 30); } catch { done(); }
+});
 
 function convertLegacyOutboxRecord(raw: unknown, storeId: string): OutboxEntry | null {
-  if (!isObj(raw)) return null;
-  const clientOpId = isStr(raw['clientOpId']) ? raw['clientOpId'].trim() : '';
-  if (!CLIENT_OP_ID_RE.test(clientOpId) || !isStr(raw['body'])) return null;
-  const rawTarget = raw['target'];
-  if (!isObj(rawTarget)) return null;
-  let target: JsonObject;
-  if (rawTarget['kind'] === 'omni') {
-    target = { kind: 'omni' };
-  } else if (rawTarget['kind'] === 'thread' && isStr(rawTarget['threadId']) && rawTarget['threadId'].trim()) {
-    const threadId = rawTarget['threadId'].trim();
-    const shortId = isStr(rawTarget['shortId']) && rawTarget['shortId'] ? rawTarget['shortId'] : threadId.slice(0, 8);
-    target = { kind: 'thread', threadId, shortId };
-  } else {
-    return null;
-  }
-  const mentions = Array.isArray(raw['mentions']) ? raw['mentions'].filter(isStr) : [];
-  const attachments: JsonObject[] = [];
-  if (Array.isArray(raw['attachments'])) {
-    for (const a of raw['attachments']) {
-      if (!isObj(a) || !isStr(a['blobId']) || !a['blobId'] || !isStr(a['name'])) continue;
-      attachments.push({
-        blobId: a['blobId'],
-        name: a['name'],
-        mime: isStr(a['mime']) ? a['mime'] : 'application/octet-stream',
-        size: typeof a['size'] === 'number' && Number.isFinite(a['size']) ? Math.max(0, a['size']) : 0,
-      });
-    }
-  }
-  const createdAt = typeof raw['createdMs'] === 'number' && Number.isFinite(raw['createdMs'])
-    ? Math.max(0, Math.trunc(raw['createdMs']))
-    : Date.now();
-  const isFailed = raw['status'] === 'failed';
-  const wasSending = raw['status'] === 'sending';
-  const errMsg = isStr(raw['error']) ? raw['error'] : undefined;
-  const body = raw['body'];
+  if (!isObj(raw) || !isStr(raw.body) || !isObj(raw.target)) return null;
+  const clientOpId = isStr(raw.clientOpId) ? raw.clientOpId.trim() : '', rt = raw.target, tid = isStr(rt.threadId) ? rt.threadId.trim() : '';
+  if (!CLIENT_OP_ID_RE.test(clientOpId)) return null;
+  const target: JsonObject | null = rt.kind === 'omni' ? { kind: 'omni' } : rt.kind === 'thread' && tid ? { kind: 'thread', threadId: tid, shortId: isStr(rt.shortId) && rt.shortId || tid.slice(0, 8) } : null;
+  if (!target) return null;
+  const attachments: JsonObject[] = Array.isArray(raw.attachments) ? raw.attachments.flatMap((a) => isObj(a) && isStr(a.blobId) && a.blobId && isStr(a.name) ? [{ blobId: a.blobId, name: a.name, mime: isStr(a.mime) ? a.mime : 'application/octet-stream', size: typeof a.size === 'number' && Number.isFinite(a.size) ? Math.max(0, a.size) : 0 }] : []) : [],
+    createdAt = typeof raw.createdMs === 'number' && Number.isFinite(raw.createdMs) ? Math.max(0, Math.trunc(raw.createdMs)) : Date.now(),
+    bad = raw.status === 'failed', snd = raw.status === 'sending';
   return {
-    clientOpId,
-    storeId,
-    door: 'two-way',
-    dependsOn: [],
-    preconditions: [],
-    ops: [],
-    baseSnapshot: {},
-    status: isFailed ? 'failed' : 'queued',
-    attempts: wasSending || isFailed ? 1 : 0,
-    createdAt,
-    ...(wasSending ? { needsProbe: true, lastAttemptAt: createdAt } : {}),
-    ...(isFailed ? { error: { kind: 'validation' as const, message: errMsg ?? 'rejected' } } : {}),
-    mergePolicy: 'additive',
-    action: {
-      kind: ACTION_REPLY_SEND,
-      payload: { target, body, mentions, attachments },
-    },
-    label: body.trim().slice(0, 60) || 'Message',
+    clientOpId, storeId, door: 'two-way', dependsOn: [], preconditions: [], ops: [], baseSnapshot: {},
+    status: bad ? 'failed' : 'queued', attempts: +(snd || bad), createdAt,
+    ...(snd ? { needsProbe: true, lastAttemptAt: createdAt } : {}),
+    ...(bad ? { error: { kind: 'validation' as const, message: isStr(raw.error) ? raw.error : 'rejected' } } : {}),
+    mergePolicy: 'additive', action: { kind: ACTION_REPLY_SEND, payload: { target, body: raw.body, mentions: Array.isArray(raw.mentions) ? raw.mentions.filter(isStr) : [], attachments } },
+    label: raw.body.trim().slice(0, 60) || 'Message',
   };
 }
 
-/**
- * One-time migration of legacy unpartitioned `impromptu-workbench-v1` (`workbench.drafts` /
- * `workbench.outbox`) into the partitioned `imp-ui-v2` `drafts` and `outbox` stores, followed by
- * deleting `impromptu-workbench-v1`, `imp-ui-v1:*` DBs, and `imp-sw-v1:*` caches (specs/offline.md §3).
- */
 export async function migrateLegacyWorkbenchDb(opts: {
-  readonly idb: IdbStorage;
-  readonly indexedDB: IDBFactory | null | undefined;
-  readonly caches?: CacheStorage | null;
-  readonly storeId?: string;
-  readonly allowCopy: boolean;
-  readonly existingOutbox: readonly OutboxEntry[];
+  readonly idb: IdbStorage; readonly indexedDB: IDBFactory | null | undefined; readonly caches?: CacheStorage | null;
+  readonly storeId?: string; readonly allowCopy: boolean; readonly existingOutbox: readonly OutboxEntry[];
 }): Promise<readonly OutboxEntry[]> {
-  const { idb, indexedDB: factory, existingOutbox } = opts;
-  if (opts.caches && typeof opts.caches.keys === 'function') {
+  const { idb, indexedDB: f, existingOutbox: ex } = opts;
+  try { if (opts.caches?.keys) await Promise.all((await opts.caches.keys()).filter((k) => k.startsWith('imp-sw-v1:')).map((k) => opts.caches!.delete(k).catch(() => false))); } catch {}
+  if (!f) return ex;
+  if (typeof f.databases === 'function') try {
+    const ns = (await f.databases()).map((d) => d.name).filter(isStr);
+    await Promise.all(ns.filter((n) => n.startsWith('imp-ui-v1:')).map((n) => deleteIdbBounded(f, n)));
+    if (!ns.includes(LEGACY_WB_IDB_NAME)) return ex;
+  } catch {}
+  let fresh = false;
+  const db = await new Promise<IDBDatabase | null>((res) => {
+    const t = setTimeout(() => res(null), 500), done = (d: IDBDatabase | null) => { clearTimeout(t); res(d); };
     try {
-      const keys = await opts.caches.keys();
-      await Promise.all(keys.filter((k) => k.startsWith('imp-sw-v1:')).map((k) => opts.caches!.delete(k).catch(() => false)));
-    } catch {
-      /* ignore */
-    }
-  }
-  if (!factory) return existingOutbox;
-
-  let legacyExists: boolean | null = null;
-  if (typeof factory.databases === 'function') {
-    try {
-      const dbs = await factory.databases();
-      const names = dbs.map((d) => d.name).filter(isStr);
-      legacyExists = names.includes(LEGACY_WB_IDB_NAME);
-      const oldV1 = names.filter((n) => n.startsWith('imp-ui-v1:'));
-      if (oldV1.length > 0) await Promise.all(oldV1.map((n) => deleteIdbBounded(factory, n)));
-    } catch {
-      legacyExists = null;
-    }
-  }
-  if (legacyExists === false) return existingOutbox;
-
-  let createdFresh = false;
-  const legacyDb = await new Promise<IDBDatabase | null>((resolve) => {
-    const timer = setTimeout(() => resolve(null), 500);
-    const done = (db: IDBDatabase | null): void => { clearTimeout(timer); resolve(db); };
-    try {
-      const req = factory.open(LEGACY_WB_IDB_NAME, 1);
-      req.onupgradeneeded = () => {
-        createdFresh = true;
-        try { req.transaction?.abort(); } catch { /* ignore */ }
-      };
-      req.onsuccess = () => done(req.result);
-      req.onerror = () => done(null);
-      req.onblocked = () => done(null);
-    } catch {
-      done(null);
-    }
+      const q = f.open(LEGACY_WB_IDB_NAME, 1);
+      q.onupgradeneeded = () => { fresh = true; try { q.transaction?.abort(); } catch {} };
+      q.onsuccess = () => done(q.result); q.onerror = q.onblocked = () => done(null);
+    } catch { done(null); }
   });
-  if (!legacyDb) return existingOutbox;
-  if (createdFresh) {
-    try { legacyDb.close(); } catch { /* ignore */ }
-    await deleteIdbBounded(factory, LEGACY_WB_IDB_NAME);
-    return existingOutbox;
-  }
-
-  let rawDrafts: unknown = null;
-  let rawOutbox: unknown = null;
+  if (!db) return ex;
+  if (fresh) { try { db.close(); } catch {} await deleteIdbBounded(f, LEGACY_WB_IDB_NAME); return ex; }
+  let rawD: unknown = null, rawO: unknown = null, out = ex, ok = true;
   try {
-    if (opts.allowCopy && !idb.degraded && legacyDb.objectStoreNames.contains(LEGACY_WB_IDB_STORE)) {
-      const tx = legacyDb.transaction(LEGACY_WB_IDB_STORE, 'readonly');
-      const st = tx.objectStore(LEGACY_WB_IDB_STORE);
-      [rawDrafts, rawOutbox] = await Promise.all([
-        reqP(st.get(LEGACY_WB_DRAFTS_KEY)).catch(() => null),
-        reqP(st.get(LEGACY_WB_OUTBOX_KEY)).catch(() => null),
-      ]);
+    if (opts.allowCopy && !idb.degraded && db.objectStoreNames.contains(LEGACY_WB_IDB_STORE)) {
+      const st = db.transaction(LEGACY_WB_IDB_STORE, 'readonly').objectStore(LEGACY_WB_IDB_STORE);
+      [rawD, rawO] = await Promise.all([LEGACY_WB_DRAFTS_KEY, LEGACY_WB_OUTBOX_KEY].map((k) => reqP(st.get(k)).catch(() => null)));
     }
-  } catch {
-    /* ignore corrupt legacy DB */
-  } finally {
-    try { legacyDb.close(); } catch { /* ignore */ }
-  }
-
-  let nextOutbox = existingOutbox;
-  let copiedOk = true;
+  } catch {} finally { try { db.close(); } catch {} }
   if (opts.allowCopy && !idb.degraded) {
-    if (isObj(rawDrafts)) {
+    if (isObj(rawD)) {
       const d = await idb.open();
-      if (d && d.objectStoreNames.contains('drafts')) {
-        const existingKeys = await reqP(d.transaction('drafts', 'readonly').objectStore('drafts').getAllKeys()).catch(() => []);
-        if (existingKeys.length === 0) {
-          const t = Date.now();
-          let wrote = false;
-          await idb.runWrite(async (wd) => {
-            if (!wd.objectStoreNames.contains('drafts')) return;
-            const tx = wd.transaction('drafts', 'readwrite');
-            const st = tx.objectStore('drafts');
-            for (const [k, v] of Object.entries(rawDrafts as Record<string, unknown>)) {
-              if (!k || PROTO_KEYS.has(k) || !isObj(v) || !isStr(v['text'])) continue;
-              st.put({ key: k, value: v, updatedAt: t });
-            }
-            await txP(tx);
-            wrote = true;
-          });
-          if (!wrote) copiedOk = false;
-        }
+      if (d?.objectStoreNames.contains('drafts') && !(await reqP(d.transaction('drafts', 'readonly').objectStore('drafts').getAllKeys()).catch(() => [])).length) {
+        let w = false; const t = Date.now();
+        await idb.runWrite(async (wd) => {
+          if (!wd.objectStoreNames.contains('drafts')) return;
+          const tx = wd.transaction('drafts', 'readwrite'), st = tx.objectStore('drafts');
+          for (const [k, v] of Object.entries(rawD as Record<string, unknown>)) if (k && !PROTO_KEYS.has(k) && isObj(v) && isStr(v.text)) st.put({ key: k, value: v, updatedAt: t });
+          await txP(tx); w = true;
+        });
+        ok &&= w;
       }
     }
-    if (existingOutbox.length === 0 && Array.isArray(rawOutbox)) {
-      const sid = opts.storeId?.trim() || 'default';
-      const seen = new Set<string>();
-      const converted: OutboxEntry[] = [];
-      for (const item of rawOutbox) {
-        const entry = convertLegacyOutboxRecord(item, sid);
-        if (entry && !seen.has(entry.clientOpId)) {
-          seen.add(entry.clientOpId);
-          converted.push(entry);
-        }
-      }
-      converted.sort((a, b) => a.createdAt - b.createdAt);
-      if (converted.length > 0) {
-        try {
-          await idb.saveOutbox(converted);
-          nextOutbox = converted;
-        } catch {
-          copiedOk = false;
-        }
-      }
+    if (!ex.length && Array.isArray(rawO)) {
+      const sid = opts.storeId?.trim() || 'default', seen = new Set<string>(), conv: OutboxEntry[] = [];
+      for (const it of rawO) { const e = convertLegacyOutboxRecord(it, sid); if (e && !seen.has(e.clientOpId)) { seen.add(e.clientOpId); conv.push(e); } }
+      conv.sort((a, b) => a.createdAt - b.createdAt);
+      if (conv.length) try { await idb.saveOutbox(conv); out = conv; } catch { ok = false; }
     }
   }
-  if (copiedOk && (!opts.allowCopy || !idb.degraded)) {
-    await deleteIdbBounded(factory, LEGACY_WB_IDB_NAME);
-  }
-  return nextOutbox;
+  if (ok && (!opts.allowCopy || !idb.degraded)) await deleteIdbBounded(f, LEGACY_WB_IDB_NAME);
+  return out;
 }
 
 export type PagehideEventTarget = Pick<EventTarget, 'addEventListener' | 'removeEventListener'>;
@@ -4571,419 +2141,128 @@ function defaultVisibilityTarget(): VisibilityEventTarget | null {
  *   (Phase-2 checkpoint fencing is owned by `createState` so `resync` clears it cleanly).
  */
 export function createWorkbenchIdbStateStorage(opts: WorkbenchIdbAdapterOptions): WorkbenchStateStorage {
-  const { idb } = opts;
-  let migrated = false;
-  let migratedIdb = false;
-  let disposed = false;
-  let persistedActiveChannel = '';
-  let latestCheckpoint: CheckpointInput | null = null;
-  let checkpointRev = 0;
-  let lastFlushedSig = '';
-  let lastBootSnapAt = -1;
-  let lastBootSnapScope = '';
-  let bootSnapTimer: ReturnType<typeof setTimeout> | null = null;
-  let inflightFlush: { readonly sig: string; readonly promise: Promise<boolean> } | null = null;
-  const bootSnapThrottleMs =
-    typeof opts.bootSnapshotThrottleMs === 'number' && Number.isFinite(opts.bootSnapshotThrottleMs)
-      ? Math.max(0, Math.trunc(opts.bootSnapshotThrottleMs))
-      : BOOT_SNAPSHOT_THROTTLE_MS;
-
-  const clearBootSnapTimer = (): void => {
-    if (bootSnapTimer === null) return;
-    clearTimeout(bootSnapTimer);
-    bootSnapTimer = null;
-  };
-
-  const sameRefArray = <T>(a: readonly T[], b: readonly T[]): boolean => {
-    if (a === b) return true;
-    if (a.length !== b.length) return false;
-    for (let i = 0; i < a.length; i += 1) {
-      if (a[i] !== b[i]) return false;
-    }
-    return true;
-  };
-
-  const sameCheckpointContent = (a: CheckpointInput | null, b: CheckpointInput): boolean =>
-    a !== null &&
-    a.meta.lastSeq === b.meta.lastSeq &&
-    a.meta.lastTxSeq === b.meta.lastTxSeq &&
-    a.meta.schemaVersion === b.meta.schemaVersion &&
-    (a.meta.storeUid ?? null) === (b.meta.storeUid ?? null) &&
-    sameRefArray(a.nodes, b.nodes) &&
-    sameRefArray(a.rows, b.rows) &&
-    sameRefArray(a.edges, b.edges);
-
-  const normalizeCheckpoint = (cp: CheckpointInput): CheckpointInput => {
-    const lastTxSeq = opts.normalizeLastTxSeq
-      ? opts.normalizeLastTxSeq(cp.meta.lastSeq, cp.meta.lastTxSeq)
-      : cp.meta.lastSeq;
-    return lastTxSeq === cp.meta.lastTxSeq
-      ? cp
-      : { ...cp, meta: { ...cp.meta, lastTxSeq } };
-  };
-
-  const resolveRankContext = (): {
-    readonly viewId: string;
-    readonly rankOpts: RankBootSnapshotOptions;
-    readonly contextSig: string;
-  } => {
-    const viewId = (opts.getActiveViewId() || 'settings').trim() || 'settings';
-    const hint = opts.getOfflineHint?.(viewId);
-    const rawCh = opts.getActiveChannel
-      ? opts.getActiveChannel()
-      : (readLocationParam('channel') || persistedActiveChannel);
-    const activeChannel = isStr(rawCh) ? normalizeBootChannel(rawCh) : '';
-    const hasExplicitChannel = isStr(rawCh) && rawCh.trim().length > 0;
-    const rawTh = opts.getActiveThreadId ? opts.getActiveThreadId() : readLocationParam('thread');
-    const activeThreadId = isStr(rawTh) ? rawTh.trim().replace(/^node:/, '') : '';
-    const rankOpts: RankBootSnapshotOptions = {
-      ...(hint ?? {}),
-      ...(hasExplicitChannel ? { activeChannel } : {}),
-      ...(activeThreadId ? { activeThreadId } : {}),
-    };
-    const contextSig = `${viewId}\0${hasExplicitChannel ? activeChannel : ''}\0${activeThreadId}`;
-    return { viewId, rankOpts, contextSig };
-  };
-
-  const computeBootSnapScope = (cp: CheckpointInput, contextSig: string): string =>
-    `${contextSig}\0${cp.meta.storeUid ?? ''}\0${cp.meta.schemaVersion}`;
-
-  const computeFlushSig = (cp: CheckpointInput, rev: number, contextSig: string): string =>
-    `${computeBootSnapScope(cp, contextSig)}\0${cp.meta.lastSeq}\0${cp.meta.lastTxSeq}\0${cp.nodes.length}:${cp.rows.length}:${cp.edges.length}\0${rev}`;
-
-  const writeRankedBootSnapshot = (
-    cp: CheckpointInput,
-    rev: number,
-  ): Promise<boolean> => {
-    if (disposed) return Promise.resolve(false);
-    const { viewId, rankOpts, contextSig } = resolveRankContext();
-    const sig = computeFlushSig(cp, rev, contextSig);
-    if (sig === lastFlushedSig) return Promise.resolve(false);
-    if (inflightFlush && inflightFlush.sig === sig) return inflightFlush.promise;
-    const scope = computeBootSnapScope(cp, contextSig);
-    const startedAt = Date.now();
-    lastBootSnapAt = startedAt;
-    lastBootSnapScope = scope;
-    const snap = rankBootSnapshot(viewId, cp, rankOpts);
-    let task: Promise<boolean>;
-    task = idb
-      .saveBootSnapshot(snap)
-      .then(() => {
-        if (!disposed) lastFlushedSig = sig;
-        return true;
-      })
-      .catch(() => {
-        if (lastBootSnapAt === startedAt) lastBootSnapAt = -1;
-        return false;
-      })
-      .finally(() => {
-        if (inflightFlush?.promise === task) inflightFlush = null;
+  const { idb } = opts, nnInt = (v: unknown, fb: number) => typeof v === 'number' && Number.isFinite(v) ? Math.max(0, Math.trunc(v)) : fb,
+    throttle = nnInt(opts.bootSnapshotThrottleMs, BOOT_SNAPSHOT_THROTTLE_MS), sweepMs = nnInt(opts.legacySweepDelayMs, LEGACY_IDB_SWEEP_DELAY_MS),
+    phT = opts.pagehideTarget !== undefined ? opts.pagehideTarget : defaultPagehideTarget(),
+    visT = opts.visibilityTarget !== undefined ? opts.visibilityTarget : defaultVisibilityTarget(),
+    idleT: IdleCallbackTarget | null = opts.idleTarget !== undefined ? opts.idleTarget : (globalThis as unknown as IdleCallbackTarget);
+  let mig = false, migIdb = false, dead = false, on = false, pCh = '', cp0: CheckpointInput | null = null, rev = 0, lastSig = '', lastAt = -1, lastScope = '',
+    bsT: ReturnType<typeof setTimeout> | null = null, swT: ReturnType<typeof setTimeout> | null = null, swI: number | null = null,
+    swP: Promise<readonly OutboxEntry[]> | null = null, inf: { sig: string; p: Promise<boolean> } | null = null;
+  const clrBs = () => { if (bsT !== null) { clearTimeout(bsT); bsT = null; } },
+    clrSw = () => { if (swT !== null) { clearTimeout(swT); swT = null; } if (swI !== null) { const i = swI; swI = null; try { idleT?.cancelIdleCallback?.(i); } catch {} } },
+    sameArr = <T>(a: readonly T[], b: readonly T[]) => a === b || (a.length === b.length && a.every((v, i) => v === b[i])),
+    sameCp = (a: CheckpointInput | null, b: CheckpointInput) => !!a && a.meta.lastSeq === b.meta.lastSeq && a.meta.lastTxSeq === b.meta.lastTxSeq && a.meta.schemaVersion === b.meta.schemaVersion && (a.meta.storeUid ?? null) === (b.meta.storeUid ?? null) && sameArr(a.nodes, b.nodes) && sameArr(a.rows, b.rows) && sameArr(a.edges, b.edges),
+    normCp = (cp: CheckpointInput): CheckpointInput => { const lastTxSeq = opts.normalizeLastTxSeq ? opts.normalizeLastTxSeq(cp.meta.lastSeq, cp.meta.lastTxSeq) : cp.meta.lastSeq; return lastTxSeq === cp.meta.lastTxSeq ? cp : { ...cp, meta: { ...cp.meta, lastTxSeq } }; },
+    rankCtx = () => {
+      const viewId = (opts.getActiveViewId() || '').trim() || 'settings', rawCh = opts.getActiveChannel ? opts.getActiveChannel() : (readLocationParam('channel') || pCh),
+        hasCh = isStr(rawCh) && !!rawCh.trim(), activeChannel = hasCh ? normalizeBootChannel(rawCh) : '',
+        rawTh = opts.getActiveThreadId ? opts.getActiveThreadId() : readLocationParam('thread'), activeThreadId = isStr(rawTh) ? rawTh.trim().replace(/^node:/, '') : '';
+      return { viewId, ro: { ...(opts.getOfflineHint?.(viewId) ?? {}), ...(hasCh ? { activeChannel } : {}), ...(activeThreadId ? { activeThreadId } : {}) } as RankBootSnapshotOptions, cs: `${viewId}\0${activeChannel}\0${activeThreadId}` };
+    },
+    scOf = (cp: CheckpointInput, cs: string) => `${cs}\0${cp.meta.storeUid ?? ''}\0${cp.meta.schemaVersion}`,
+    sigOf = (cp: CheckpointInput, r: number, cs: string) => `${scOf(cp, cs)}\0${cp.meta.lastSeq}\0${cp.meta.lastTxSeq}\0${cp.nodes.length}:${cp.rows.length}:${cp.edges.length}\0${r}`,
+    writeBs = (cp: CheckpointInput, r: number): Promise<boolean> => {
+      if (dead) return Promise.resolve(false);
+      const { viewId, ro, cs } = rankCtx(), sig = sigOf(cp, r, cs);
+      if (sig === lastSig) return Promise.resolve(false);
+      if (inf?.sig === sig) return inf.p;
+      const t0 = lastAt = Date.now(); lastScope = scOf(cp, cs);
+      const p: Promise<boolean> = idb.saveBootSnapshot(rankBootSnapshot(viewId, cp, ro)).then(() => (!dead && (lastSig = sig), true), () => (lastAt === t0 && (lastAt = -1), false)).finally(() => { if (inf?.p === p) inf = null; });
+      return (inf = { sig, p }).p;
+    },
+    schedBs = (cp: CheckpointInput, r: number): Promise<boolean> => {
+      if (dead || r < rev) return Promise.resolve(false);
+      const { cs } = rankCtx(), sig = sigOf(cp, r, cs);
+      if (sig === lastSig) return Promise.resolve(false);
+      if (inf?.sig === sig) return inf.p;
+      const el = lastAt < 0 ? throttle : Date.now() - lastAt;
+      if (!throttle || scOf(cp, cs) !== lastScope || el >= throttle) return clrBs(), writeBs(cp, r);
+      if (bsT === null) { bsT = setTimeout(() => { bsT = null; if (!dead && cp0) void writeBs(cp0, rev); }, Math.max(1, throttle - el)); (bsT as { unref?(): void }).unref?.(); }
+      return Promise.resolve(false);
+    },
+    flushBootSnapshot = (): Promise<boolean> => {
+      if (dead) return Promise.resolve(false);
+      clrBs(); const q = opts.getCheckpoint?.();
+      if (q) { const n = normCp(q); if (n !== cp0 && q !== cp0 && !sameCp(cp0, n)) { cp0 = n; rev++; } }
+      return cp0 ? writeBs(cp0, rev) : Promise.resolve(false);
+    },
+    onHide = () => { void flushBootSnapshot(); }, onVis = () => { if (visT?.visibilityState === 'hidden') onHide(); },
+    runSweep = (ex?: readonly OutboxEntry[]): Promise<readonly OutboxEntry[]> => {
+      clrSw(); if (swP) return swP;
+      if (dead || migIdb || (!opts.indexedDB && !opts.caches)) return Promise.resolve(ex ?? []);
+      migIdb = true;
+      const p = (async () => {
+        let base = ex; if (!base) try { base = await idb.loadOutbox(); } catch { migIdb = false; return []; }
+        return dead ? base : migrateLegacyWorkbenchDb({ idb, indexedDB: opts.indexedDB, ...(opts.caches !== undefined ? { caches: opts.caches } : {}), ...(opts.storeId ? { storeId: opts.storeId } : {}), allowCopy: opts.allowLegacyMigration ?? !opts.authRequired, existingOutbox: base });
+      })().finally(() => { if (swP === p) swP = null; });
+      return swP = p;
+    },
+    schedSweep = () => {
+      if (dead || migIdb || swT !== null || swI !== null || (!opts.indexedDB && !opts.caches)) return;
+      const fire = () => { swI = swT = null; if (!dead && !migIdb) void runSweep().catch(() => {}); };
+      swT = setTimeout(() => {
+        swT = null; if (dead || migIdb) return;
+        if (typeof idleT?.requestIdleCallback === 'function') try { swI = idleT.requestIdleCallback(fire, { timeout: LEGACY_IDB_SWEEP_IDLE_TIMEOUT_MS }); return; } catch {}
+        fire();
+      }, sweepMs);
+      (swT as { unref?(): void })?.unref?.();
+    },
+    dispose = () => {
+      if (dead) return;
+      dead = true; clrBs(); clrSw(); cp0 = inf = null; lastAt = -1; lastScope = '';
+      if (on) { on = false; try { phT?.removeEventListener('pagehide', onHide); } catch {} try { visT?.removeEventListener('visibilitychange', onVis); } catch {} opts.signal?.removeEventListener('abort', dispose); }
+    },
+    canonOb = (es: readonly OutboxEntry[]): readonly OutboxEntry[] => {
+      let chg = false;
+      const nx = es.map((e): OutboxEntry => {
+        if (e.status === 'acked' || !e.ops.length) return e;
+        let oc = false;
+        const ops = e.ops.map((op) => 'PutEdge' in op && isStr((op.PutEdge as { kind?: unknown }).kind) && op.PutEdge.kind.trim().toLowerCase() === 'reply_to' ? (oc = true, putEdge(op.PutEdge.src, op.PutEdge.dst, 'replies_to')) : op);
+        return oc ? (chg = true, e.status === 'queued' && e.attempts > 0 && !e.needsProbe ? { ...e, ops, needsProbe: true } : { ...e, ops }) : e;
       });
-    inflightFlush = { sig, promise: task };
-    return task;
-  };
-
-  const scheduleRankedBootSnapshot = (
-    cp: CheckpointInput,
-    rev: number,
-  ): Promise<boolean> => {
-    if (disposed || rev < checkpointRev) return Promise.resolve(false);
-    const { contextSig } = resolveRankContext();
-    const sig = computeFlushSig(cp, rev, contextSig);
-    if (sig === lastFlushedSig) return Promise.resolve(false);
-    if (inflightFlush && inflightFlush.sig === sig) return inflightFlush.promise;
-    const scope = computeBootSnapScope(cp, contextSig);
-    const elapsed = lastBootSnapAt < 0 ? bootSnapThrottleMs : Date.now() - lastBootSnapAt;
-    if (bootSnapThrottleMs <= 0 || scope !== lastBootSnapScope || elapsed >= bootSnapThrottleMs) {
-      clearBootSnapTimer();
-      return writeRankedBootSnapshot(cp, rev);
-    }
-    if (bootSnapTimer === null) {
-      const delay = Math.max(1, bootSnapThrottleMs - elapsed);
-      const timer = setTimeout(() => {
-        bootSnapTimer = null;
-        if (!disposed && latestCheckpoint) {
-          void writeRankedBootSnapshot(latestCheckpoint, checkpointRev);
-        }
-      }, delay);
-      (timer as unknown as { unref?: () => void }).unref?.();
-      bootSnapTimer = timer;
-    }
-    return Promise.resolve(false);
-  };
-
-  const flushBootSnapshot = (): Promise<boolean> => {
-    if (disposed) return Promise.resolve(false);
-    clearBootSnapTimer();
-    const pulled = opts.getCheckpoint?.() ?? null;
-    if (pulled) {
-      const normalized = normalizeCheckpoint(pulled);
-      if (normalized !== latestCheckpoint && pulled !== latestCheckpoint) {
-        if (!sameCheckpointContent(latestCheckpoint, normalized)) {
-          latestCheckpoint = normalized;
-          checkpointRev++;
-        }
-      }
-    }
-    if (!latestCheckpoint) return Promise.resolve(false);
-    return writeRankedBootSnapshot(latestCheckpoint, checkpointRev);
-  };
-
-  const phTarget = opts.pagehideTarget !== undefined ? opts.pagehideTarget : defaultPagehideTarget();
-  const visTarget = opts.visibilityTarget !== undefined ? opts.visibilityTarget : defaultVisibilityTarget();
-  const onPageHide = (): void => { void flushBootSnapshot(); };
-  const onVisibilityChange = (): void => {
-    if (visTarget?.visibilityState === 'hidden') void flushBootSnapshot();
-  };
-  let listenersAttached = false;
-  const detachListeners = (): void => {
-    if (!listenersAttached) return;
-    listenersAttached = false;
-    try { phTarget?.removeEventListener('pagehide', onPageHide); } catch { /* ignore */ }
-    try { visTarget?.removeEventListener('visibilitychange', onVisibilityChange); } catch { /* ignore */ }
-    opts.signal?.removeEventListener('abort', dispose);
-  };
-  const legacySweepDelayMs =
-    typeof opts.legacySweepDelayMs === 'number' && Number.isFinite(opts.legacySweepDelayMs)
-      ? Math.max(0, Math.trunc(opts.legacySweepDelayMs))
-      : LEGACY_IDB_SWEEP_DELAY_MS;
-  const idleTarget: IdleCallbackTarget | null = opts.idleTarget !== undefined
-    ? opts.idleTarget
-    : (globalThis as unknown as IdleCallbackTarget);
-  let legacySweepTimer: ReturnType<typeof setTimeout> | null = null;
-  let legacySweepIdleId: number | null = null;
-  let legacySweepPromise: Promise<readonly OutboxEntry[]> | null = null;
-  const clearLegacySweepSchedule = (): void => {
-    if (legacySweepTimer !== null) {
-      clearTimeout(legacySweepTimer);
-      legacySweepTimer = null;
-    }
-    if (legacySweepIdleId !== null) {
-      const id = legacySweepIdleId;
-      legacySweepIdleId = null;
-      try { idleTarget?.cancelIdleCallback?.(id); } catch { /* ignore */ }
-    }
-  };
-  const runLegacySweep = (existing?: readonly OutboxEntry[]): Promise<readonly OutboxEntry[]> => {
-    clearLegacySweepSchedule();
-    if (legacySweepPromise) return legacySweepPromise;
-    if (disposed || migratedIdb || (!opts.indexedDB && !opts.caches)) {
-      return Promise.resolve(existing ?? []);
-    }
-    migratedIdb = true;
-    const p = (async (): Promise<readonly OutboxEntry[]> => {
-      let base: readonly OutboxEntry[];
-      if (existing !== undefined) {
-        base = existing;
-      } else {
-        try {
-          base = await idb.loadOutbox();
-        } catch {
-          migratedIdb = false;
-          return [];
-        }
-      }
-      if (disposed) return base;
-      return migrateLegacyWorkbenchDb({
-        idb,
-        indexedDB: opts.indexedDB,
-        ...(opts.caches !== undefined ? { caches: opts.caches } : {}),
-        ...(opts.storeId ? { storeId: opts.storeId } : {}),
-        allowCopy: opts.allowLegacyMigration ?? !opts.authRequired,
-        existingOutbox: base,
-      });
-    })().finally(() => {
-      if (legacySweepPromise === p) legacySweepPromise = null;
-    });
-    legacySweepPromise = p;
-    return p;
-  };
-  const scheduleLegacySweep = (): void => {
-    if (
-      disposed
-      || migratedIdb
-      || legacySweepTimer !== null
-      || legacySweepIdleId !== null
-      || (!opts.indexedDB && !opts.caches)
-    ) {
-      return;
-    }
-    const fire = (): void => {
-      legacySweepIdleId = null;
-      legacySweepTimer = null;
-      if (disposed || migratedIdb) return;
-      void runLegacySweep().catch(() => undefined);
-    };
-    const timer = setTimeout(() => {
-      legacySweepTimer = null;
-      if (disposed || migratedIdb) return;
-      if (idleTarget && typeof idleTarget.requestIdleCallback === 'function') {
-        try {
-          legacySweepIdleId = idleTarget.requestIdleCallback(fire, {
-            timeout: LEGACY_IDB_SWEEP_IDLE_TIMEOUT_MS,
-          });
-          return;
-        } catch {
-          /* fall through to immediate post-delay execution */
-        }
-      }
-      fire();
-    }, legacySweepDelayMs);
-    (timer as unknown as { unref?: () => void })?.unref?.();
-    legacySweepTimer = timer;
-  };
-
-  const dispose = (): void => {
-    if (disposed) return;
-    disposed = true;
-    clearBootSnapTimer();
-    clearLegacySweepSchedule();
-    detachListeners();
-    latestCheckpoint = null;
-    lastBootSnapAt = -1;
-    lastBootSnapScope = '';
-    inflightFlush = null;
-  };
-  if (opts.signal?.aborted) {
-    disposed = true;
-  } else {
-    if (phTarget || visTarget || opts.signal) {
-      listenersAttached = true;
-      try { phTarget?.addEventListener('pagehide', onPageHide); } catch { /* ignore */ }
-      try { visTarget?.addEventListener('visibilitychange', onVisibilityChange); } catch { /* ignore */ }
-      opts.signal?.addEventListener('abort', dispose, { once: true });
-    }
-  }
-
-  const captureLocalChannel = (key: string, value: JsonValue | undefined): void => {
-    if (!(ACTIVE_CHANNEL_LOCAL_KEYS as readonly string[]).includes(key)) return;
-    persistedActiveChannel = isStr(value) ? value.trim() : '';
-  };
-
-  const migrateLegacyLocal = async (dump: PersistedCacheDump): Promise<PersistedCacheDump> => {
-    if (migrated || !opts.localStorage) return dump;
-    migrated = true;
-    if (Object.keys(dump.localPersisted).length > 0) return dump;
-    let raw: string | null = null;
-    try { raw = opts.localStorage.getItem(LEGACY_WB_LOCAL_KEY); } catch { return dump; }
-    if (!raw) return dump;
-    let parsed: unknown;
-    try { parsed = JSON.parse(raw); } catch { return dump; }
-    if (!isObj(parsed)) return dump;
-    const next: Record<string, JsonValue> = { ...dump.localPersisted };
-    for (const [k, v] of Object.entries(parsed)) {
-      if (PROTO_KEYS.has(k) || v === undefined) continue;
-      next[k] = v as JsonValue;
-      await idb.saveLocal(k, v as JsonValue);
-    }
-    const legacySeq = parsed['swarm.feed.lastReadSeq'];
-    if (typeof legacySeq === 'number' && Number.isFinite(legacySeq) && legacySeq > 0 && !isObj(next[READ_MARKERS_LOCAL_KEY])) {
-      const markers: Record<string, JsonValue> = { main: Math.trunc(legacySeq) };
-      next[READ_MARKERS_LOCAL_KEY] = markers;
-      await idb.saveLocal(READ_MARKERS_LOCAL_KEY, markers);
-    }
-    try { opts.localStorage.removeItem(LEGACY_WB_LOCAL_KEY); } catch { /* ignore */ }
-    return { ...dump, localPersisted: next };
-  };
-
-  const canonicalizeOutbox = (entries: readonly OutboxEntry[]): readonly OutboxEntry[] => {
-    let anyChanged = false;
-    const next = entries.map((entry): OutboxEntry => {
-      if (entry.status === 'acked' || !entry.ops.length) return entry;
-      let opChanged = false;
-      const ops = entry.ops.map((op) => {
-        if (!('PutEdge' in op)) return op;
-        const rawKind = (op.PutEdge as { readonly kind?: unknown }).kind;
-        if (typeof rawKind !== 'string' || rawKind.trim().toLowerCase() !== 'reply_to') return op;
-        opChanged = true;
-        return putEdge(op.PutEdge.src, op.PutEdge.dst, 'replies_to');
-      });
-      if (!opChanged) return entry;
-      anyChanged = true;
-      const probe = entry.status === 'queued' && entry.attempts > 0 && !entry.needsProbe;
-      return probe ? { ...entry, ops, needsProbe: true } : { ...entry, ops };
-    });
-    return anyChanged ? next : entries;
-  };
-
+      return chg ? nx : es;
+    },
+    fenceL2 = (m: { storeUid?: string | null; schemaVersion: number }) => opts.offlineCache?.syncStoreFence?.({ storeUid: m.storeUid ?? null, schemaVersion: m.schemaVersion, pagesAndBlobsOnly: true });
+  if (opts.signal?.aborted) dead = true;
+  else if (phT || visT || opts.signal) { on = true; try { phT?.addEventListener('pagehide', onHide); } catch {} try { visT?.addEventListener('visibilitychange', onVis); } catch {} opts.signal?.addEventListener('abort', dispose, { once: true }); }
   return {
     get degraded() { return idb.degraded || opts.offlineCache?.storageDegraded === true; },
     async load(viewId?: string): Promise<PersistedCacheDump> {
-      const dump = await migrateLegacyLocal(await idb.load(viewId));
-      for (const k of ACTIVE_CHANNEL_LOCAL_KEYS) {
-        const v = dump.localPersisted[k];
-        if (isStr(v) && v.trim()) { persistedActiveChannel = v.trim(); break; }
-      }
-      if (dump.meta && opts.offlineCache?.syncStoreFence) {
-        await opts.offlineCache.syncStoreFence({
-          storeUid: dump.meta.storeUid ?? null,
-          schemaVersion: dump.meta.schemaVersion,
-          pagesAndBlobsOnly: true,
-        });
-      }
-      let outbox = dump.outbox;
-      if (!migratedIdb && (opts.indexedDB || opts.caches)) {
-        if (legacySweepDelayMs === 0) {
-          outbox = await runLegacySweep(dump.outbox);
-        } else {
-          scheduleLegacySweep();
+      let d = await idb.load(viewId);
+      if (!mig && opts.localStorage && (mig = true, !Object.keys(d.localPersisted).length)) {
+        let p: unknown = null; try { const r = opts.localStorage.getItem(LEGACY_WB_LOCAL_KEY); p = r ? JSON.parse(r) : null; } catch {}
+        if (isObj(p)) {
+          const lp: Record<string, JsonValue> = { ...d.localPersisted };
+          for (const [k, v] of Object.entries(p)) if (!PROTO_KEYS.has(k) && v !== undefined) { lp[k] = v as JsonValue; await idb.saveLocal(k, v as JsonValue); }
+          const lq = p['swarm.feed.lastReadSeq'];
+          if (typeof lq === 'number' && Number.isFinite(lq) && lq > 0 && !isObj(lp[READ_MARKERS_LOCAL_KEY])) await idb.saveLocal(READ_MARKERS_LOCAL_KEY, lp[READ_MARKERS_LOCAL_KEY] = { main: Math.trunc(lq) });
+          try { opts.localStorage.removeItem(LEGACY_WB_LOCAL_KEY); } catch {}
+          d = { ...d, localPersisted: lp };
         }
       }
-      outbox = canonicalizeOutbox(outbox);
-      return outbox === dump.outbox ? dump : { ...dump, outbox };
+      for (const k of ACTIVE_CHANNEL_LOCAL_KEYS) { const v = d.localPersisted[k]; if (isStr(v) && v.trim()) { pCh = v.trim(); break; } }
+      if (d.meta) await fenceL2(d.meta);
+      let ob = d.outbox;
+      if (!migIdb && (opts.indexedDB || opts.caches)) sweepMs === 0 ? ob = await runSweep(ob) : schedSweep();
+      ob = canonOb(ob);
+      return ob === d.outbox ? d : { ...d, outbox: ob };
     },
-    loadOutbox: async () => canonicalizeOutbox(await idb.loadOutbox()),
+    loadOutbox: async () => canonOb(await idb.loadOutbox()),
     getBlob: async (id) => (await idb.getBlob(id)) ?? (await opts.offlineCache?.getBlob(id)) ?? null,
-    async saveCheckpoint(cp): Promise<void> {
-      const normalized = normalizeCheckpoint(cp);
-      if (!sameCheckpointContent(latestCheckpoint, normalized)) {
-        checkpointRev++;
-      }
-      latestCheckpoint = normalized;
-      const rev = checkpointRev;
-      if (opts.offlineCache?.syncStoreFence) {
-        await opts.offlineCache.syncStoreFence({
-          storeUid: normalized.meta.storeUid ?? null,
-          schemaVersion: normalized.meta.schemaVersion,
-          pagesAndBlobsOnly: true,
-        });
-      }
-      await idb.saveCheckpoint(normalized);
-      await scheduleRankedBootSnapshot(normalized, rev);
+    async saveCheckpoint(cp) {
+      const n = normCp(cp); if (!sameCp(cp0, n)) rev++; cp0 = n; const r = rev;
+      await fenceL2(n.meta); await idb.saveCheckpoint(n); await schedBs(n, r);
     },
-    async saveOutbox(entries, saveOpts): Promise<void> {
-      await idb.saveOutbox(entries, saveOpts);
-      opts.offlineCache?.reconcileOutboxBlobPins(entries, saveOpts);
-      if (entries.length > 0 && !idb.degraded) opts.onDurableWrite?.();
+    async saveOutbox(es, so) { await idb.saveOutbox(es, so); opts.offlineCache?.reconcileOutboxBlobPins(es, so); if (es.length && !idb.degraded) opts.onDurableWrite?.(); },
+    saveLocal(k, v) { if ((ACTIVE_CHANNEL_LOCAL_KEYS as readonly string[]).includes(k)) pCh = isStr(v) ? v.trim() : ''; return idb.saveLocal(k, v); },
+    async clearRemoteCache(ib?: boolean) {
+      clrBs(); cp0 = null; lastSig = lastScope = ''; lastAt = -1;
+      await (opts.offlineCache?.clearRemoteCache ? opts.offlineCache.clearRemoteCache({ includeBlobs: ib !== false }) : idb.clearRemoteCache(ib));
     },
-    saveLocal(key, value) {
-      captureLocalChannel(key, value);
-      return idb.saveLocal(key, value);
-    },
-    async clearRemoteCache(includeBlobs?: boolean): Promise<void> {
-      clearBootSnapTimer();
-      latestCheckpoint = null;
-      lastFlushedSig = '';
-      lastBootSnapAt = -1;
-      lastBootSnapScope = '';
-      if (opts.offlineCache?.clearRemoteCache) {
-        await opts.offlineCache.clearRemoteCache({ includeBlobs: includeBlobs !== false });
-        return;
-      }
-      await idb.clearRemoteCache(includeBlobs);
-    },
-    purge() {
-      dispose();
-      opts.offlineCache?.clearMemory?.();
-      return idb.purge();
-    },
-    close() {
-      dispose();
-      idb.close();
-    },
-    flushBootSnapshot,
-    flushLegacySweep: async () => canonicalizeOutbox(await runLegacySweep()),
-    dispose,
+    purge() { dispose(); opts.offlineCache?.clearMemory?.(); return idb.purge(); },
+    close() { dispose(); idb.close(); },
+    flushBootSnapshot, flushLegacySweep: async () => canonOb(await runSweep()), dispose,
   };
 }
 
@@ -5052,4 +2331,558 @@ export async function performInstanceSignOut(opts: SignOutWipeOptions): Promise<
   if (opts.platformSignOut) {
     await Promise.resolve().then(() => opts.platformSignOut!()).catch(() => undefined);
   }
+}
+
+// --- M1.2 Unified 3-Tier Read-Model Cache (L1 <=16 MiB -> L2 imp-ui-v2 <=24 MiB + <=32 MiB thumbs -> L3 SW <=12 MiB) ---
+
+export { parseDomainRevEtag, type ParsedDomainRevEtag };
+export const FORCE_REVALIDATE_HEADER = 'x-imp-force-revalidate';
+const RC_MAX_ENTRY = 4 * 1024 * 1024, RC_MAX_ITEMS = 4096, RC_PFX = 'rc:v1:', RC_BOOT_PFX = 'rc:boot:v1:';
+
+export interface RouteRevDescriptor {
+  readonly canonicalUrl: string; readonly pathname: string; readonly storeId: string;
+  readonly domain: string; readonly extraDomains: readonly string[]; readonly viewerDomains: readonly string[];
+  readonly persistL2: boolean; readonly scopeKey: string; readonly feedChannel?: string;
+}
+export interface BootResponsePayload {
+  readonly as_of_seq: number; readonly store_uid: string; readonly schema_version: number;
+  readonly domain_revs: Readonly<Record<string, number>>; readonly viewer_revs: Readonly<Record<string, number>>;
+  readonly chrome_summary: JsonValue; readonly active_seed: JsonValue;
+}
+export interface FetchBootOptions { readonly view?: string; readonly channel?: string; readonly storeId?: string; readonly signal?: AbortSignal; }
+export interface FetchBootResult { readonly ok: boolean; readonly status: number; readonly notModified: boolean; readonly etag: string; readonly payload: BootResponsePayload | null; }
+export interface ReadCachePeekResult<T = JsonValue> {
+  readonly data: T; readonly etag: string; readonly fresh: boolean;
+  readonly storeUid: string; readonly schemaVersion: number; readonly viewerScope: string;
+  readonly domain: string; readonly domainRev: number; readonly viewerRev: number; readonly bytes: number;
+}
+export interface SwrReadOptions<T = JsonValue> { readonly signal?: AbortSignal; readonly forceRevalidate?: boolean; readonly onUpdate?: (next: ReadCachePeekResult<T>) => void; }
+export interface SwrReadResult<T = JsonValue> extends ReadCachePeekResult<T> { readonly source: 'l1' | 'l2' | '304' | 'network'; readonly revalidating: Promise<ReadCachePeekResult<T> | null> | null; }
+export interface DomainInvalidationEvent { readonly storeId: string; readonly storeUid: string; readonly asOfSeq: number; readonly domains: readonly string[]; readonly viewerDomains: readonly string[]; readonly resync: boolean; }
+export interface FenceResetEvent { readonly storeId: string; readonly reason: 'store_uid' | 'schema_version'; readonly prevStoreUid: string | null; readonly nextStoreUid: string | null; readonly prevSchemaVersion: number | null; readonly nextSchemaVersion: number | null; }
+export interface ReadCacheStats {
+  readonly l1Hits: number; readonly l1Conditional304: number; readonly l2Hits: number;
+  readonly conditional304: number; readonly network200: number; readonly coalescedJoins: number;
+  readonly bootRequests: number; readonly boot304: number; readonly bootSeeds: number;
+  readonly p0InFlight: number; readonly p2Writes: number; readonly p2Yields: number;
+  readonly p2DeferredForP0: number; readonly p2MaxSliceMs: number;
+  readonly l1Entries: number; readonly l1Bytes: number; readonly maxL1Bytes: number;
+  readonly maxL2Bytes: number; readonly maxThumbBytes: number; readonly maxL3SwBytes: number;
+  readonly l1Evictions: number; readonly fenceResets: number; readonly authPurges: number;
+  readonly sseConnected: boolean; readonly revConfirmed: boolean; readonly degraded: boolean;
+}
+export type ReadCacheTransport = (url: string, init?: RequestInit) => Promise<Response>;
+export interface ReadCacheOptions {
+  readonly client?: Pick<ImpClient, 'fetch'> & { readonly baseUrl?: string }; readonly transport?: ReadCacheTransport;
+  readonly baseUrl?: string; readonly baseOrigin?: string; readonly defaultStoreId?: string;
+  readonly l2?: OfflineCache | null; readonly maxL1Bytes?: number; readonly maxL1Entries?: number;
+  readonly maxEntryBytes?: number; readonly p2SliceBudgetMs?: number; readonly bootGraceMs?: number;
+  readonly isOnline?: () => boolean; readonly isInputPending?: () => boolean; readonly now?: () => number;
+  readonly scheduleIdle?: (cb: () => void) => () => void;
+  readonly onBootPayload?: (payload: BootResponsePayload, storeId: string) => void;
+  readonly onDomainInvalidated?: (ev: DomainInvalidationEvent) => void;
+  readonly onFenceReset?: (ev: FenceResetEvent) => void;
+  readonly onAuthPurged?: () => void; readonly onDegraded?: (reason: string) => void;
+  readonly signal?: AbortSignal;
+}
+export interface ReadCache {
+  readonly maxL1Bytes: number; readonly l1Bytes: number; readonly degraded: boolean;
+  attachL2(cache: OfflineCache | null, storeId?: string): void;
+  setDefaultStoreId(storeId: string): void;
+  setViewerScope(viewerScope: string, storeId?: string): void;
+  request(url: string, init?: RequestInit): Promise<Response>;
+  fetchBoot(opts?: FetchBootOptions): Promise<FetchBootResult>;
+  applyBootPayload(payload: BootResponsePayload, opts?: { readonly storeId?: string; readonly etag?: string; readonly viewerScope?: string; readonly bootKey?: string }): void;
+  applyDomainRevEvent(raw: WireDomainRevDelta | string | unknown): DomainInvalidationEvent | null;
+  syncFence(fence: { readonly storeId?: string; readonly storeUid?: string | null; readonly schemaVersion?: number | null; readonly skipL2?: boolean }): boolean;
+  noteSseConnected(storeId?: string, meta?: { readonly headSeq?: number | null; readonly bootId?: string | null }): boolean;
+  noteSseDisconnect(storeId?: string): void;
+  noteSseResync(storeId?: string, headSeq?: number | null): void;
+  noteSseConnectionState(state: ConnectionState, storeId?: string): void;
+  handleSseReconnect(opts?: FetchBootOptions): Promise<FetchBootResult>;
+  peek<T = JsonValue>(url: string): ReadCachePeekResult<T> | null;
+  isUrlFresh(url: string): boolean;
+  read<T = JsonValue>(url: string, opts?: SwrReadOptions<T>): Promise<SwrReadResult<T>>;
+  scheduleIdleWrite(task: () => void | Promise<void>, key?: string): () => void;
+  flushIdle(): Promise<void>;
+  domainRev(domain: string, storeId?: string): number | undefined;
+  viewerRev(domain: string, storeId?: string): number | undefined;
+  clearStore(storeId: string): void;
+  purgeAuth(): Promise<void>;
+  stats(storeId?: string): ReadCacheStats;
+  dispose(): void;
+}
+
+interface RcEntry {
+  k: string; u: string; sk: string; p2: boolean; d: string;
+  x: readonly string[]; vd: readonly string[]; uid: string; sv: number; vs: string; et: string;
+  dr: number; vr: number; drs: Record<string, number>; vrs: Record<string, number>;
+  vb: boolean; sq: number; rs: number; bid: string; rg: number; cg: number; bt: boolean; t: string; j?: JsonValue; n: number;
+}
+interface RcSnap {
+  readonly drs: Record<string, number>; readonly vrs: Record<string, number>; readonly dc: Record<string, number>;
+  readonly vb: boolean; readonly sq: number; readonly rs: number; readonly bid: string; readonly rg: number; readonly cg: number;
+}
+interface RcBucket {
+  id: string; ep: number; uid: string | null; sv: number | null; vs: string | null; vh: string | null;
+  bid: string; lbid: string; rg: number; hsq: number;
+  sq: number; rs: number; sse: boolean; drp: boolean; ok: boolean; vb: boolean; rst: boolean; ut: boolean; gr: number;
+  mf: number; mg: number; dt: Map<string, number>;
+  dr: Map<string, number>; vr: Map<string, number>; dc: Map<string, number>; unc: Set<string>;
+  be: Map<string, string>; bd: Map<string, BootResponsePayload>; bk: Set<string>;
+  bf: { k: string; v: string; ch: string; p: Promise<FetchBootResult> } | null;
+  cu: Promise<FetchBootResult> | null;
+}
+
+const rCV = 'c' + 'hat', rPL = 'plugins', rL = (s = '') => s ? s.split(',') : [],
+  rBP = (s?: string | null) => { const t = (s ?? '').trim().replace(/\/+$/, ''); return !t ? '' : /^https?:\/\//i.test(t) ? new URL(t).pathname.replace(/\/+$/, '') : t[0] === '/' ? t : `/${t}`; },
+  rUT = (u: string) => u.replace(/[^A-Za-z0-9_-]/g, '').slice(0, 12) || '0',
+  rUM = (a: string, c: string) => a === c || (a.length === 12 && c.length > 12 && rUT(c) === a),
+  rDR: Record<string, string> = { waiting: 'waiting', agents: 'agents', flywheel: 'flywheel/health', quota: 'quota/summary', models: 'models/catalog', settings: 'settings?view=values', plugins: rPL },
+  rRT: Record<string, string> = { views: 'shell,settings', diff: 'tasks,waiting,settings', docs: 'views', knowledge: 'views', goals: 'tasks', attachments: '', tags: '', threads: '' },
+  rEX: Record<string, string> = { channels: '', inbox: '', waiting: '', 'flywheel/health': 'flywheel:settings', 'models/catalog': 'models:settings', 'roles/pools': 'agents:settings', 'agents/quota': 'quota:models,agents,settings', 'quota/summary': 'quota:models,agents,settings', plugins: rPL + ':', [`${rPL}/setup`]: rPL + ':', [`mvp/${rPL}`]: rPL + ':' },
+  rMD: Record<string, string> = { settings: 'settings,models,quota', models: 'models,quota,settings', agents: 'agents,flywheel,tasks,quota,settings', roles: 'agents,flywheel,tasks,quota,settings', workers: 'agents,flywheel,tasks', flywheel: 'flywheel,tasks,inbox,waiting,agents', friction: 'flywheel,tasks,inbox,waiting', config: 'settings,models,quota,plugins,shell,agents', onboarding: 'settings,models,quota', views: 'views,shell,docs,knowledge', diff: 'diff,tasks,waiting,inbox,channels,thread:,feed:', attachments: 'attachments', plugins: 'plugins,settings,shell,models,quota,agents,views', tasks: 'tasks,goals,channels,inbox,waiting,flywheel,diff,threads,thread:,feed:', channels: 'channels,inbox,waiting,threads,thread:,feed:', inbox: 'inbox,waiting,tasks,channels,diff,threads,thread:,feed:' },
+  rRO = new Set(rL('presence,frame,transcribe,inspect,update')),
+  rTx = (v: unknown) => isStr(v) ? v : isObj(v) && isStr(v.Text) ? v.Text : '',
+  rTOp = (op: unknown): Record<string, unknown> | null => {
+    if (!isObj(op)) return null;
+    for (const k of rL('TablePut,TableUpdate,TablePatch,TableDelete')) if (isObj(op[k])) return op[k] as Record<string, unknown>;
+    return op;
+  },
+  rRmD = (op: Record<string, unknown>): string[] => {
+    let s = ''; const pk = rTx(op.pk), m = /^rm:(\d+):([\s\S]+)$/.exec(pk);
+    if (m) {
+      const w = +m[1]!, r = m[2]!; let n = 0, i = 0;
+      while (i < r.length && n < w) { const c = r.codePointAt(i)!; n += c < 128 ? 1 : c < 2048 ? 2 : c < 65536 ? 3 : 4; i += c > 65535 ? 2 : 1; }
+      if (n === w && r[i] === ':' && i + 1 < r.length) s = r.slice(i + 1).trim();
+    }
+    if (!s) { const v = isObj(op.values) ? op.values : isObj(op.value) ? op.value : isObj(op.fields) ? op.fields : null; s = (rTx(v?.channel) || rTx(v?.scope_key) || rTx(v?.scope)).trim(); }
+    if (!s) return ['channels'];
+    if (s.startsWith('thread:')) { const t = s.slice(7).trim().replace(/^node:/, ''); return ['channels', ...(t ? [`thread:${t}`] : [])]; }
+    return s.startsWith('channel:') ? ['channels', `feed:${rId(s.slice(8), 'main')}`] : /^(inbox|waiting|tasks)(:|$)/.test(s) ? [s.split(':')[0]!] : /^(settings|prefs)(:|$)/.test(s) ? ['settings'] : ['channels', `feed:${s}`];
+  },
+  rU = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0,
+  rId = (v?: string | null, fb = 'default') => v?.trim() || fb,
+  rAb = () => new DOMException('Aborted', 'AbortError'),
+  rTry = (f?: () => void) => { try { f?.(); } catch {} },
+  rSum = (m: ReadonlyMap<string, number>) => { let n = 0; m.forEach((v) => { n += v; }); return n; },
+  rRev = (s: unknown) => { const o: Record<string, number> = Object.create(null); if (isObj(s)) for (const k in s) if (!PROTO_KEYS.has(k) && rU(s[k])) o[k] = s[k]; return o; },
+  rHdr = (s?: string, e?: string) => ({ 'cache-control': 'private, no-cache', 'content-type': 'application/json; charset=utf-8', ...(s && { 'x-imp-read-cache': s }), ...(e && { etag: e }) }),
+  rPB = (r: unknown): BootResponsePayload | null => isObj(r) && isStr(r.store_uid) && r.store_uid.trim() && rU(r.as_of_seq) && rU(r.schema_version) && isObj(r.domain_revs)
+    ? { as_of_seq: r.as_of_seq, store_uid: r.store_uid.trim(), schema_version: r.schema_version, domain_revs: rRev(r.domain_revs), viewer_revs: rRev(r.viewer_revs), chrome_summary: (r.chrome_summary ?? null) as JsonValue, active_seed: (r.active_seed ?? null) as JsonValue } : null,
+  rStrip = (p: string, bp: string) => (bp && p.startsWith(`${bp}/`) && (p.startsWith(`${bp}/api/`) || !p.startsWith('/api/')) ? p.slice(bp.length) : p).replace(/(?<=.)\/+$/, ''),
+  etagHit = (inm: string | null | undefined, et: string) => {
+    const w = (s: string) => s.trim().replace(/^W\//i, ''), t = w(et);
+    return !!inm && t[0] === '"' && (inm.trim() === '*' || (inm.match(/(?:[^",]|"(?:\\.|[^"\\])*")+/g) ?? []).some((s) => w(s) === t));
+  };
+
+export const resolveBootViewName = (v?: string | null): string => {
+  const n = (v ?? '').trim().toLowerCase();
+  return !n || /^(feed|swarm|messages)$/.test(n) ? rCV : n === 'goals' ? 'tasks' : rDR[n] || /^(chat|tasks|inbox|diff|views|none)$/.test(n) ? n : 'none';
+};
+
+export function classifyReadRoute(rawUrl: string, o?: { readonly baseOrigin?: string; readonly basePath?: string; readonly defaultStoreId?: string }): RouteRevDescriptor | null {
+  const org = o?.baseOrigin || globalThis.location?.origin || 'http://imp.local', bp = rBP(o?.basePath), abs = /^https?:\/\//i.test(rawUrl);
+  let u: URL; try { if (!rawUrl) return null; u = new URL(rawUrl, org); } catch { return null; }
+  if (u.origin !== org || (bp && !u.pathname.startsWith(`${bp}/`) && (abs || !u.pathname.startsWith('/api/')))) return null;
+  const p = rStrip(u.pathname, bp), sp = u.searchParams, rel = p.startsWith('/api/') ? p.slice(5) : '', [s0 = '', s1 = ''] = rel.split('/');
+  if (!s0 || /(^|\/)(events|trajectory)$/.test(rel) || rL('refresh,force,nocache,bust').some((k) => /^(1|true)$/i.test(sp.get(k)?.trim() ?? ''))) return null;
+  const def = rId(o?.defaultStoreId), storeId = rId(sp.get('store_id'), def),
+    qs = new URLSearchParams([...sp].filter(([k, v]) => k !== 'store_id' || v.trim() !== def).sort(([a, c], [b, d]) => (a > b ? 1 : a < b ? -1 : +(c > d) - +(c < d)))).toString(),
+    canonicalUrl = qs ? `${p}?${qs}` : p,
+    mk = (domain: string, x = '', vd = domain, persistL2 = true, feedChannel?: string): RouteRevDescriptor =>
+      ({ canonicalUrl, pathname: p, storeId, domain, extraDomains: [...rL(x), ...rL(domain === rPL ? 'settings,shell' : rPL)], viewerDomains: rL(vd), persistL2, scopeKey: `rc:${domain.split(':')[0]}`, ...(feedChannel && { feedChannel }) });
+  if (rel === 'feed') {
+    const tr = (sp.get('thread_root_id') ?? '').trim().replace(/^node:/, ''), c = rL('before_ts,before_id,after_ts,after_id').some((k) => sp.get(k)), q = !!sp.get('q')?.trim(), ch = rId(sp.get('channel'), 'main'), d = tr ? `thread:${tr}` : `feed:${ch}`;
+    return mk(d, 'channels', tr || c ? d : `${d},channels`, !q && (!!tr || !c), !tr && !c && !q && !sp.get('source_view') && !sp.get('id') ? ch : undefined);
+  }
+  if (Object.hasOwn(rEX, rel)) { const [d, x = ''] = rEX[rel]!.includes(':') ? rEX[rel]!.split(':') : [rel, rEX[rel]!]; return mk(d!, x); }
+  if (s0 === 'tasks') return mk(s0, `${s1 === 'summary' ? 'inbox,waiting,flywheel,' : s1 === 'pipeline' ? 'flywheel,' : ''}settings`);
+  if (s0 === 'agents') return mk(s0, 'settings');
+  if (rel === 'settings' || rel === 'settings/raw') return mk(rel === 'settings' && sp.get('view')?.trim().toLowerCase() === 'schema' ? 'settings:schema' : s0);
+  return Object.hasOwn(rRT, s0) ? mk(s0, rRT[s0]) : null;
+}
+
+export function createReadCache(o: ReadCacheOptions = {}): ReadCache {
+  const rb = (o.baseUrl ?? o.client?.baseUrl ?? '').trim().replace(/\/+$/, ''), u0 = /^https?:\/\//i.test(rb) ? new URL(rb) : null,
+    org = o.baseOrigin || u0?.origin || globalThis.location?.origin || 'http://imp.local', bp = rBP(rb),
+    cHasBp = !!bp && !o.transport && rBP(o.client?.baseUrl) === bp,
+    apiU = (ca: string, abs = false) => abs ? `${org}${bp}${ca}` : `${cHasBp ? '' : bp}${ca}`,
+    passU = (raw: string) => /^https?:\/\//i.test(raw) || !bp ? raw : cHasBp ? (raw === bp ? '/' : raw.startsWith(`${bp}/`) && (raw.startsWith(`${bp}/api/`) || !raw.startsWith('/api/')) ? raw.slice(bp.length) : raw) : (raw.startsWith('/api/') && !raw.startsWith(`${bp}/api/`) ? `${bp}${raw}` : raw),
+    maxL1Bytes = Math.max(0, Math.min(MAX_L1_CACHE_BYTES, o.maxL1Bytes ?? MAX_L1_CACHE_BYTES)),
+    maxE = Math.max(0, o.maxL1Entries ?? RC_MAX_ITEMS), max1 = Math.max(0, Math.min(maxL1Bytes || RC_MAX_ENTRY, o.maxEntryBytes ?? RC_MAX_ENTRY)),
+    slMs = Math.max(0.5, Math.min(MAX_P2_CHECKPOINT_SLICE_MS, o.p2SliceBudgetMs ?? MAX_P2_CHECKPOINT_SLICE_MS)), grMs = Math.max(0, o.bootGraceMs ?? 1500),
+    onl = o.isOnline ?? (() => globalThis.navigator?.onLine !== false), now = o.now ?? (() => globalThis.performance?.now?.() ?? Date.now()),
+    inp = o.isInputPending ?? (() => !!(globalThis.navigator as { scheduling?: { isInputPending?(): boolean } })?.scheduling?.isInputPending?.()),
+    idle = o.scheduleIdle ?? ((cb: () => void) => {
+      const g = globalThis as { requestIdleCallback?(f: () => void, x?: { timeout: number }): number; cancelIdleCallback?(i: number): void };
+      if (g.requestIdleCallback) { const i = g.requestIdleCallback(cb, { timeout: 250 }); return () => g.cancelIdleCallback?.(i); }
+      const i = setTimeout(cb, 16); return () => clearTimeout(i);
+    }),
+    fbC = o.transport || o.client ? null : createImpClient(),
+    send: ReadCacheTransport = (u, i) => o.transport ? o.transport(u, i) : (o.client ?? fbC)!.fetch(u, i),
+    resB = (ok: boolean, status = 0, etag = '', payload: BootResponsePayload | null = null): FetchBootResult => ({ ok, status, notModified: status === 304, etag, payload });
+  let def = rId(o.defaultStoreId), dead = false, gep = 1, deg = false, l1B = 0, p0 = 0, busy = false, cP2: (() => void) | null = null,
+    h1 = 0, c1 = 0, h2 = 0, n3 = 0, n2 = 0, jn = 0, bq = 0, b3 = 0, bs = 0, pw = 0, py = 0, pd = 0, pm = 0, ev = 0, fr = 0, ap = 0;
+  const l1 = new Map<string, RcEntry>(), l2s = new Map<string, OfflineCache>(), bks = new Map<string, RcBucket>(),
+    fly = new Map<string, { p: Promise<readonly [number, string, HeadersInit, string | ArrayBuffer | null, string, boolean]>; ac: AbortController; w: number }>(),
+    pq: { k: string | null; f: () => void | Promise<void>; x?: 1 }[] = [], pk = new Map<string, (typeof pq)[0]>(), ws: (() => void)[] = [];
+  if (o.l2) l2s.set(def, o.l2);
+
+  const mDeg = (r: string) => { if (!deg) { deg = true; rTry(() => o.onDegraded?.(r)); } },
+    cls = (u: string) => classifyReadRoute(u, { baseOrigin: org, basePath: bp, defaultStoreId: def }),
+    l2Of = (s: string) => { const c = l2s.get(s); return c && (!c.partition.storeId || c.partition.storeId === s) ? c : null; },
+    bkt = (s?: string | null): RcBucket => {
+      const id = rId(s, def); let b = bks.get(id);
+      if (!b) bks.set(id, b = { id, ep: 1, uid: null, sv: null, vs: null, vh: null, bid: '', lbid: '', rg: 0, hsq: 0, sq: 0, rs: 0, sse: false, drp: false, ok: false, vb: false, rst: false, ut: false, gr: -1, mf: 0, mg: 0, dt: new Map(), dr: new Map(), vr: new Map(), dc: new Map(), unc: new Set(), be: new Map(), bd: new Map(), bk: new Set(), bf: null, cu: null });
+      return b;
+    },
+    del = (k: string) => { const e = l1.get(k); if (e) { l1.delete(k); l1B -= e.n; } },
+    wL1 = (s: string, fn?: (e: RcEntry) => boolean) => l1.forEach((e, k) => { if (k.startsWith(`${s}\0`) && (!fn || fn(e))) del(k); }),
+    put = (e: RcEntry) => {
+      del(e.k); if (dead || !maxE || e.n > max1 || e.n > maxL1Bytes) return false;
+      while (l1.size && (l1B + e.n > maxL1Bytes || l1.size >= maxE)) { del(l1.keys().next().value!); ev++; }
+      return l1.set(e.k, e), l1B += e.n, true;
+    },
+    hasQ = () => pq.some((i) => !i.x),
+    wake = () => { if (!busy && !hasQ()) ws.splice(0).forEach((r) => r()); },
+    pump = (): void => {
+      while (pq[0]?.x) pq.shift();
+      if (dead || busy || cP2) return;
+      if (!pq.length) return wake();
+      if (p0) { pd++; return; }
+      cP2 = idle(() => {
+        cP2 = null; if (dead || p0 || inp()) { if (!dead) { pd++; if (!p0) pump(); } return; }
+        busy = true;
+        (async () => {
+          for (let t0 = now(), n = 0, it: (typeof pq)[0] | undefined; !dead && (it = pq[0]);) {
+            if (it.x) { pq.shift(); continue; }
+            if (p0 || (n++ && (now() - t0 >= slMs || inp()))) { p0 ? pd++ : py++; break; }
+            pq.shift(); if (it.k && pk.get(it.k) === it) pk.delete(it.k);
+            const s = now(); try { await it.f(); } catch {} pm = Math.max(pm, now() - s);
+          }
+        })().finally(() => { busy = false; !dead && hasQ() ? pump() : wake(); });
+      });
+    },
+    enq = (k: string | null, f: () => void | Promise<void>) => {
+      if (dead) return () => {};
+      const x = k ? pk.get(k) : undefined, r = x && !x.x ? (x.f = f, x) : (pq.push({ k, f }), pq.at(-1)!);
+      if (k) pk.set(k, r); pump();
+      return () => { r.x = 1; if (k && pk.get(k) === r) pk.delete(k); wake(); };
+    },
+    p0d = (d: number) => { p0 = Math.max(0, p0 + d); d > 0 && cP2 ? (cP2(), cP2 = null, pd++) : !p0 && pump(); },
+    jOf = (e: RcEntry) => (e.j === undefined ? (e.j = JSON.parse(e.t) as JsonValue) : e.j),
+    okF = (b: RcBucket, e: { uid: string; sv: number; vs: string }) => (!b.uid || (!!e.uid && (rUM(e.uid, b.uid) || (!!b.ut && rUM(b.uid, e.uid))))) && (!b.sv || !e.sv || e.sv === b.sv) && (!b.vs || !e.vs || e.vs === b.vs),
+    putP2 = (b: RcBucket, qk: string, key: string, scopeKey: string, kind: 'read_cache' | 'boot_snapshot', uid: string, sv: number, mk: () => JsonValue | undefined) => {
+      const { ep, sq } = b, gp = gep;
+      if (!dead && l2Of(b.id)) enq(qk, async () => {
+        const c = l2Of(b.id), payload = !dead && gep === gp && b.ep === ep && c ? mk() : undefined;
+        if (c && payload !== undefined) try { (await c.putPage({ key, scopeKey, kind, payload, storeUid: b.ut ? null : (uid || b.uid), ...(sv > 0 && { schemaVersion: sv }), asOfSeq: sq })) ? pw++ : c.storageDegraded && mDeg(kind); } catch { mDeg(kind); }
+      });
+    },
+    syncFence = (f: Parameters<ReadCache['syncFence']>[0], etTok = false): boolean => {
+      if (dead) return false;
+      const b = bkt(f.storeId), u = f.storeUid?.trim() || null, sv = rU(f.schemaVersion) && f.schemaVersion > 0 ? f.schemaVersion : null,
+        tok = etTok && u?.length === 12,
+        sf = (adoptUnboundPages?: boolean) => { if (!f.skipL2 && !b.ut) void l2Of(b.id)?.syncStoreFence({ ...(b.uid && { storeUid: b.uid }), ...(b.sv && { schemaVersion: b.sv }), ...(adoptUnboundPages && { adoptUnboundPages }), pagesAndBlobsOnly: true }).catch(() => mDeg('fence')); },
+        sameU = !u || !b.uid || (etTok ? rUM(u, b.uid) : b.ut ? rUM(b.uid, u) : u === b.uid),
+        reason = !sameU ? 'store_uid' : sv && b.sv && sv !== b.sv ? 'schema_version' : null;
+      if (reason) {
+        const [pu, ps] = [b.uid, b.sv];
+        fr++; b.ep++; b.uid = u ?? b.uid; b.ut = u ? tok : b.ut; b.sv = sv; b.bid = b.lbid = ''; b.rg = b.hsq = b.sq = b.rs = 0; b.ok = b.vb = b.rst = false; b.gr = -1;
+        [b.dr, b.vr, b.dc, b.unc, b.dt, b.be, b.bd, b.bk].forEach((m) => m.clear()); wL1(b.id);
+        if (!f.skipL2) void (b.ut ? l2Of(b.id)?.clearRemoteCache() : l2Of(b.id)?.syncStoreFence({ ...(b.uid && { storeUid: b.uid }), ...(b.sv && { schemaVersion: b.sv }), pagesAndBlobsOnly: true }))?.catch(() => mDeg('fence'));
+        return rTry(() => o.onFenceReset?.({ storeId: b.id, reason, prevStoreUid: pu, nextStoreUid: b.uid, prevSchemaVersion: ps, nextSchemaVersion: sv })), true;
+      }
+      const upg = !!u && !!b.ut && !etTok, bind = (!!u && !b.uid) || upg || (!!sv && !b.sv);
+      if (u && (!b.uid || upg)) { b.uid = u; b.ut = tok; }
+      if (sv) b.sv = sv;
+      if (bind) { wL1(b.id, (e) => !okF(b, e)); sf(true); }
+      return false;
+    },
+    bindV = (b: RcBucket, vs: string) => {
+      if (vs && b.vs && b.vs !== vs) {
+        b.ep++; b.vh = null; b.vb = false; b.gr = -1; [b.vr, b.be, b.bd].forEach((m) => m.clear()); wL1(b.id);
+        void l2Of(b.id)?.clearRemoteCache({ includeBlobs: false }).catch(() => mDeg('viewer'));
+      }
+      if (vs) b.vs = vs;
+    },
+    markUnc = (b: RcBucket, sn: Set<string>) => {
+      b.dr.forEach((_, k) => !sn.has(k) && b.unc.add(k));
+      wL1(b.id, (e) => (!sn.has(e.d) && b.unc.add(e.d), false));
+    },
+    clrDt = (b: RcBucket, k: string, g = 1e18) => { if ((b.dt.get(k) ?? 1e18) <= g) b.dt.delete(k); },
+    dtHit = (b: RcBucket, d: string, cg: number) => (b.dt.get(d) ?? 0) > cg || (b.dt.get(d.replace(/:.*/, ':')) ?? 0) > cg,
+    onRst = (b: RcBucket, nb?: string) => {
+      b.rg++; b.rst = true; b.lbid = ''; if (nb !== undefined) b.bid = nb;
+      b.rs = 0; b.vb = false; [b.dr, b.vr, b.be, b.bd].forEach((m) => m.clear());
+      wL1(b.id, (e) => { e.et = ''; return false; });
+      b.bk.forEach((k) => void l2Of(b.id)?.deletePage(RC_BOOT_PFX + k).catch(() => {}));
+    },
+    preRst = (b: RcBucket, e: RcEntry, f2: boolean) =>
+      e.rg < b.rg || !!(b.bid && e.bid && e.bid !== b.bid) ||
+      (f2 && (b.rst || !!(b.bid && !e.bid) || (b.ok && ((!b.bid && !b.rs && b.sq !== e.sq) || e.rs > b.rs)))) ||
+      Object.entries(e.drs).some(([dk, dv]) => b.dr.has(dk) && b.dr.get(dk)! < dv) ||
+      (e.vb && b.vb && Object.entries(e.vrs).some(([vk, vv]) => (b.vr.get(vk) ?? 0) < vv)),
+    ok = (b: RcBucket, e: RcEntry, f2: boolean) =>
+      okF(b, e) && b.ok && !b.mf && (b.dt.get('*') ?? 0) <= e.cg && (b.sse || (e.bt && !f2 && !b.drp && now() <= b.gr)) &&
+      !preRst(b, e, f2) &&
+      ![e.d, ...e.x, ...e.vd].some((d) => dtHit(b, d, e.cg)) &&
+      !['*', e.d, ...e.x].some((d) => b.unc.has(d)) &&
+      b.dr.get(e.d) === e.dr && e.x.every((x) => (b.dr.get(x) ?? 0) === (e.drs[x] ?? 0)) &&
+      e.vd.every((v) => !(e.vb || !b.vb) || (b.vr.get(v) ?? 0) === (e.vrs[v] ?? 0)) &&
+      (!e.vd.length || !b.vb || e.vb || e.vr === e.vd.reduce((a, v) => a + (b.vr.get(v) ?? 0), 0)),
+    mkE = (d: RouteRevDescriptor, b: RcBucket, dom: string, uid: string, sv: number, vs: string, et: string, dr: number, vr: number, t: string, j: JsonValue | undefined, bt: boolean, sn?: RcSnap): RcEntry => {
+      const drs: Record<string, number> = Object.create(null), vrs: Record<string, number> = Object.create(null), vd = d.viewerDomains;
+      drs[dom] = dr; d.extraDomains.forEach((x) => { drs[x] = sn ? (sn.drs[x]! >= 0 ? sn.drs[x]! : (b.dc.get(x) ?? 0) === sn.dc[x] ? (b.dr.get(x) ?? 0) : -1) : (b.dr.get(x) ?? 0); });
+      vd.forEach((v) => { vrs[v] = vd.length === 1 ? vr : (sn ? (sn.vrs[v] ?? 0) : (b.vr.get(v) ?? 0)); });
+      return { k: `${d.storeId}\0${d.canonicalUrl}`, u: d.canonicalUrl, sk: d.scopeKey, p2: d.persistL2, d: dom, x: d.extraDomains, vd, uid, sv, vs, et, dr, vr, drs, vrs, vb: bt || (sn ? sn.vb : b.vb) || vd.length <= 1, sq: sn ? sn.sq : b.sq, rs: sn ? sn.rs : b.rs, bid: sn ? sn.bid : b.bid, rg: sn ? sn.rg : b.rg, cg: sn ? sn.cg : b.mg, bt, t, ...(j !== undefined && { j }), n: utf8ByteLength(t) };
+    },
+    saveE = (b: RcBucket, e: RcEntry) => put(e) && (e.p2 && putP2(b, `${e.k}:p`, RC_PFX + e.u, e.sk, 'read_cache', e.uid, e.sv, () => {
+      try { return okF(b, e) && e.rg === b.rg ? [e.d, e.vs, e.et, e.vr, e.drs, e.vrs, e.vb, e.rs, jOf(e), e.bid || b.bid] as unknown as JsonValue : undefined; } catch { return undefined; }
+    }), true),
+    saveB = (b: RcBucket, bk: string, et: string, vs: string, p: BootResponsePayload) => {
+      if (byteLen([et, vs, p, b.bid] as unknown as JsonValue) <= MAX_BOOT_SNAPSHOT_BYTES) putP2(b, `${b.id}\0bt:${bk}`, RC_BOOT_PFX + bk, 'rc:boot', 'boot_snapshot', p.store_uid, p.schema_version, () => b.be.get(bk) === et ? [et, vs, p, b.bid] as unknown as JsonValue : undefined);
+    },
+    loadL2 = async (d: RouteRevDescriptor, b: RcBucket): Promise<RcEntry | null> => {
+      if (!d.persistL2 || !l2Of(d.storeId)) return null;
+      try {
+        const rec = await l2Of(d.storeId)!.getPage<unknown>(RC_PFX + d.canonicalUrl), a = rec?.payload, drs = Array.isArray(a) ? rRev(a[4]) : null, dom = Array.isArray(a) && isStr(a[0]) ? a[0] : '';
+        if (!rec || !Array.isArray(a) || !dom || !isStr(a[1]) || !isStr(a[2]) || !rU(a[3]) || !drs || !rU(drs[dom])) return null;
+        const j = (a[8] ?? null) as JsonValue, e = Object.assign(mkE(d, b, dom, rec.storeUid || parseDomainRevEtag(a[2])?.storeUid || '', rec.schemaVersion, a[1], a[2], drs[dom]!, a[3], JSON.stringify(j), j, false), { drs, vrs: rRev(a[5]), vb: a[6] === true, sq: rec.asOfSeq, rs: rU(a[7]) ? a[7] : 0, bid: isStr(a[9]) ? a[9] : '', rg: b.rg, cg: 0 });
+        return okF(b, e) ? e : null;
+      } catch { return mDeg('l2'), null; }
+    },
+    commitBoot = (sid: string, p: BootResponsePayload, et: string, vs0: string, bk: string, is304: boolean, lbid = '') => {
+      const b = bkt(sid), vs = vs0 || parseDomainRevEtag(et)?.viewerScope || b.vs || '', ent = Object.entries(p.domain_revs);
+      syncFence({ storeId: sid, storeUid: p.store_uid, schemaVersion: p.schema_version }); bindV(b, vs); b.bk.add(bk);
+      if (is304 && lbid && !b.bid) b.lbid = lbid;
+      const rol = !is304 && ((b.rs > 0 && ent.reduce((a, [, v]) => a + v, 0) < b.rs) || [...b.dr].some(([k, v]) => (p.domain_revs[k] ?? 0) < v) || (b.vb && [...b.vr].some(([k, v]) => (p.viewer_revs[k] ?? 0) < v)));
+      if (rol) onRst(b);
+      if (b.unc.delete('*')) markUnc(b, new Set(ent.map(([k]) => k)));
+      const keep = is304 || (!rol && b.sq > p.as_of_seq), gap = !is304 && b.hsq > Math.max(b.sq, p.as_of_seq);
+      b.sq = is304 ? Math.max(b.sq, p.as_of_seq, b.hsq) : keep ? b.sq : p.as_of_seq;
+      if (!gap) b.hsq = 0;
+      ent.forEach(([k, v]) => { b.dr.set(k, keep ? Math.max(b.dr.get(k) ?? 0, v) : v); b.unc.delete(k); });
+      b.rs = rSum(b.dr); b.vr.clear(); Object.entries(p.viewer_revs).forEach(([k, v]) => b.vr.set(k, v));
+      b.vb = true; gap ? (b.ok = false, b.unc.add('*')) : (b.ok = true);
+      if (!b.mf) b.dt.clear(); if (!b.drp && !gap) b.gr = now() + grMs; b.bd.set(bk, p);
+      if (et) { b.be.set(bk, et); if (!is304) saveB(b, bk, et, vs, p); }
+      const sd = !is304 && !gap && isObj(p.active_seed) && p.active_seed.seed_truncated !== true && isStr(p.active_seed.view) ? p.active_seed : null, vw = sd ? sd.view as string : '',
+        putS = (rel: string, v: JsonValue) => {
+          if (isObj(v) && v.truncated === true) return;
+          const d = cls(`/api/${rel}${sid === def ? '' : `${rel.includes('?') ? '&' : '?'}store_id=${encodeURIComponent(sid)}`}`), t = d ? JSON.stringify(v) : '';
+          if (!d || utf8ByteLength(t) > max1) return;
+          const dr = b.dr.get(d.domain) ?? 0, vr = d.viewerDomains.reduce((a, i) => a + (b.vr.get(i) ?? 0), 0), pr = l1.get(`${d.storeId}\0${d.canonicalUrl}`);
+          if (saveE(b, mkE(d, b, d.domain, p.store_uid, p.schema_version, vs, pr?.et && okF(b, pr) && pr.rg === b.rg && pr.dr === dr && pr.vr === vr && pr.t === t ? pr.et : '', dr, vr, t, v, true))) bs++;
+        };
+      if (vw === rCV && sd) {
+        const ch = rId(isStr(sd.channel) ? sd.channel : '', 'main'), chs = Array.isArray(sd.channels) ? sd.channels as JsonValue[] : null;
+        if (chs) putS('channels', { channels: chs });
+        if (isObj(sd.feed) && sd.feed.truncated !== true) {
+          const fd: Record<string, JsonValue> = { ...(sd.feed as Record<string, JsonValue>), ...(chs && sd.feed.channels === undefined ? { channels: chs } : {}) }, m = fd.has_more === true;
+          for (const s of [...(m && (Array.isArray(fd.posts) ? fd.posts.length : 0) < 25 ? [] : ['&limit=25']), ...(!m ? ['', '&limit=50', '&limit=75'] : [])]) putS(`feed?channel=${encodeURIComponent(ch)}${s}`, fd);
+        }
+      } else if (sd && (vw === 'tasks' || vw === 'inbox') && isObj(sd[vw])) {
+        const sub = sd[vw] as Record<string, JsonValue>, rows = sub[vw === 'tasks' ? 'tasks' : 'items'];
+        putS(`${vw}?limit=40`, sub); if (sub.has_more !== true && (!Array.isArray(rows) || rows.length < 40)) putS(vw, sub);
+      } else if (sd && rDR[vw] && isObj(sd[vw])) putS(rDR[vw]!, sd[vw] as JsonValue);
+      rTry(() => o.onBootPayload?.(p, sid));
+    },
+    fetchBoot: ReadCache['fetchBoot'] = async (bo) => {
+      if (dead) return resB(false);
+      if (bo?.signal?.aborted) throw rAb();
+      const sid = rId(bo?.storeId, def), v = resolveBootViewName(bo?.view), ch = v === rCV ? rId(bo?.channel, 'main') : v === 'none' ? bo?.channel?.trim() ?? '' : '', bk = `${v}:${ch}`, b = bkt(sid);
+      if (b.bf?.k === bk) return jn++, b.bf.p;
+      const sl = b.bf = { k: bk, v, ch, p: (async (): Promise<FetchBootResult> => {
+        const [gp, bep, brg] = [gep, b.ep, b.rg]; let pe = b.be.get(bk) ?? '', pvs = '', pp: BootResponsePayload | null = null, pbid = '';
+        b.bk.add(bk);
+        if (!pe && !b.rst && l2Of(sid)) try {
+          const a = (await l2Of(sid)!.getPage<unknown>(RC_BOOT_PFX + bk))?.payload, q = Array.isArray(a) && isStr(a[0]) && isStr(a[1]) ? rPB(a[2]) : null, ab = Array.isArray(a) && isStr(a[3]) ? a[3] : '';
+          if (q && (!b.bid || ab === b.bid) && okF(b, { uid: q.store_uid, sv: q.schema_version, vs: (a as string[])[1]! })) [pe, pvs, pp, pbid] = [(a as string[])[0]!, (a as string[])[1]!, q, ab];
+        } catch { mDeg('boot'); }
+        bq++; p0d(1);
+        const r = await send(apiU(`/api/boot?${new URLSearchParams({ view: v, ...(ch && { channel: ch }), ...(sid !== def && { store_id: sid }) })}`), { credentials: 'same-origin', cache: 'no-cache', headers: { accept: 'application/json', ...(pe && { 'if-none-match': pe }) }, signal: bo?.signal ?? null }).finally(() => p0d(-1));
+        if (dead || gep !== gp) return resB(false, r.status);
+        if (r.status === 401) return await purgeAuth(), resB(false, 401);
+        const et = r.headers.get('etag')?.trim() ?? '', h = b.rg === brg ? (b.bd.get(bk) ?? pp) : null;
+        if (r.status === 304) return b3++, h && b.ep === bep && (!b.bid || !pbid || pbid === b.bid) && commitBoot(sid, h, et || pe, pvs, bk, true, pbid), resB(true, 304, et || pe, h);
+        const q = r.ok ? rPB(await r.json().catch(() => null)) : null;
+        return q && !dead && gep === gp ? (commitBoot(sid, q, et, '', bk, false), resB(true, 200, et, q)) : resB(false, r.status, et);
+      })().finally(() => { if (b.bf === sl) b.bf = null; }) };
+      return sl.p;
+    },
+    request: ReadCache['request'] = async (input, init) => {
+      const sig = init?.signal, m = (init?.method ?? 'GET').toUpperCase(), abs = /^https?:\/\//i.test(input);
+      if (sig?.aborted) throw rAb();
+      if (dead || m === 'HEAD') return send(passU(input), init);
+      if (m !== 'GET') {
+        let u: URL | null = null; try { u = new URL(input, org); } catch {}
+        if (u && (u.origin !== org || (bp && !u.pathname.startsWith(`${bp}/`) && (abs || !u.pathname.startsWith('/api/'))))) return send(input, init);
+        const p = u ? rStrip(u.pathname, bp) : '', rel = p.startsWith('/api/') ? p.slice(5) : '', sp = u?.searchParams, s0 = rel.split('/')[0] ?? '', tu = passU(input);
+        if ((rel === 'read' && !sp?.has('channel')) || rel === 'views/triggers/presence' || rRO.has(s0) || (s0 === 'ui' && rel !== 'ui/construct')) return send(tu, init);
+        let cm: string[] | null = null;
+        if (rel === 'commit' && isStr(init?.body)) try { const raw = (JSON.parse(init.body) as { ops?: unknown[] })?.ops, ops = Array.isArray(raw) ? raw.map(rTOp) : []; if (ops.length && ops.every((op) => op?.table === 'ui_read_markers')) cm = [...new Set(ops.flatMap((op) => rRmD(op!)))]; } catch {}
+        const b = bkt(sp?.get('store_id')),
+          tg = cm ?? (rel === 'read' ? [`feed:${rId(sp!.get('channel'), 'main')}`, ...rL('channels,inbox,waiting,threads,thread:')] : rel === 'ui/construct' ? rL('views,shell') : /^(plugins\/widgets\/[^/]+\/(action|store)|views\/action|agents\/sessions)(\/|$)/.test(rel) ? ['*'] : Object.hasOwn(rMD, s0) ? rL(rMD[s0]) : ['*']),
+          tag = (g: number) => tg.forEach((x) => b.dt.set(x, g));
+        tag(++b.mg); b.mf++; let st = 0;
+        try { const r = await send(tu, init); st = r.status; return r; }
+        finally { b.mf--; const g = ++b.mg; st === 401 || (rel === 'auth/logout' && st > 0 && st < 400) ? void purgeAuth() : !st || st < 400 || st === 409 || st >= 500 ? tag(g) : !b.mf && tg.forEach((x) => (b.dt.get(x) ?? g) < g && b.dt.delete(x)); }
+      }
+      const hdrs = new Headers(init?.headers), fc = hdrs.get(FORCE_REVALIDATE_HEADER) === '1', inm = hdrs.get('if-none-match'), d = cls(input);
+      if (fc) hdrs.delete(FORCE_REVALIDATE_HEADER);
+      if (!d) return send(passU(input), fc ? { ...init, headers: hdrs } : init);
+      const b = bkt(d.storeId), k = `${d.storeId}\0${d.canonicalUrl}`, rel = d.canonicalUrl.slice(5), bf = b.bf,
+        cRes = (e: RcEntry, src: 'l1' | 'l2') => {
+          const hit = etagHit(inm, e.et);
+          src === 'l1' ? (reinsertTail(l1, e.k, e), hit ? c1++ : h1++) : (put(e), h2++);
+          return new Response(hit ? null : e.t, { status: hit ? 304 : 200, headers: rHdr(src, e.et) });
+        };
+      let h = l1.get(k) ?? null, hf2 = false; if (h && !okF(b, h)) { del(k); h = null; }
+      if (h && !fc && ok(b, h, false)) return cRes(h, 'l1');
+      if (!h && !fc && bf && ((bf.v === rCV && (rel === 'channels' || d.feedChannel === bf.ch)) || ((bf.v === 'tasks' || bf.v === 'inbox') && (rel === bf.v || rel === `${bf.v}?limit=40`)) || rel === rDR[bf.v])) {
+        await bf.p.catch(() => null); if (sig?.aborted) throw rAb();
+        const s = l1.get(k); if (s && ok(b, s, false)) return cRes(s, 'l1');
+      }
+      if (!h) { const e2 = await loadL2(d, b); if (sig?.aborted) throw rAb(); if (e2 && (h = e2, hf2 = true, !fc && ok(b, e2, true))) return cRes(e2, 'l2'); }
+      const fk = `${gep}\0${b.ep}\0${b.rg}\0${b.mg}\0${b.vs ?? ''}\0${k}`; let sl = fly.get(fk);
+      if (sl) { jn++; sl.w++; } else {
+        const ac = new AbortController(), [gp, bep, mg] = [gep, b.ep, b.mg], rstH = !!h && preRst(b, h, hf2),
+          sn: RcSnap = { drs: Object.create(null), vrs: Object.create(null), dc: Object.create(null), vb: b.vb, sq: b.sq, rs: b.rs, bid: b.bid, rg: b.rg, cg: mg };
+        d.extraDomains.forEach((x) => { sn.drs[x] = b.dr.has(x) ? b.dr.get(x)! : (b.ok || !b.bf) ? 0 : -1; sn.dc[x] = b.dc.get(x) ?? 0; });
+        d.viewerDomains.forEach((v) => { sn.vrs[v] = b.vr.get(v) ?? 0; });
+        if (!hdrs.has('accept')) hdrs.set('accept', 'application/json');
+        if (rstH) hdrs.delete('if-none-match'); else if (h?.et && okF(b, h)) hdrs.set('if-none-match', h.et);
+        const cur = sl = { ac, w: 1, p: (async (): Promise<readonly [number, string, HeadersInit, string | ArrayBuffer | null, string, boolean]> => {
+          p0d(1); let r: Response;
+          try { r = await send(apiU(d.canonicalUrl, abs), { ...init, cache: 'no-cache', method: 'GET', headers: hdrs, signal: ac.signal }); }
+          catch (e) { if ((e as Error)?.name !== 'AbortError' && h && okF(b, h) && !onl()) return [200, 'OK', rHdr('offline', h.et), h.t, h.et, true]; throw e; }
+          finally { p0d(-1); }
+          const rh: [string, string][] = [...r.headers], et = r.headers.get('etag')?.trim() ?? '', can = () => !dead && gep === gp && b.ep === bep && b.rg === sn.rg && !b.mf && b.mg === mg,
+            commit = (pe: ParsedDomainRevEtag | null, dom: string, t: string, j?: JsonValue, fb?: RcEntry) => {
+              if (pe) {
+                syncFence({ storeId: d.storeId, storeUid: pe.storeUid }, true); bindV(b, pe.viewerScope);
+                b.dr.set(dom, Math.max(b.dr.get(dom) ?? -1, pe.domainRev)); b.unc.delete(dom);
+                if (d.viewerDomains.length === 1) b.vr.set(d.viewerDomains[0]!, Math.max(b.vr.get(d.viewerDomains[0]!) ?? -1, pe.viewerRev));
+                b.rs = rSum(b.dr); if ((b.dt.get(dom) ?? 1e18) <= mg) b.dt.delete(dom);
+              }
+              const e = mkE(d, b, dom, (pe ? b.uid || pe.storeUid : fb!.uid), b.sv ?? fb?.sv ?? 0, pe?.viewerScope ?? fb!.vs, pe?.raw ?? fb!.et, pe?.domainRev ?? fb!.dr, pe?.viewerRev ?? fb!.vr, t, j, false, { ...sn, rs: Math.max(sn.rs, b.rs), bid: b.bid || sn.bid || (fb?.bid ?? '') });
+              return saveE(b, e), e;
+            };
+          if (r.status === 401) return await purgeAuth(), [401, r.statusText, rh, await r.text().catch(() => ''), '', false];
+          if (r.status === 304 && h && !rstH && okF(b, h)) { n3++; const e = can() ? commit(parseDomainRevEtag(et || h.et), h.d, h.t, h.j, h) : h; return [200, 'OK', rHdr('304', e.et), e.t, e.et, true]; }
+          if (r.status === 404 && can()) { del(k); void l2Of(d.storeId)?.deletePage(RC_PFX + d.canonicalUrl).catch(() => {}); }
+          if (r.status === 200 && /json/i.test(r.headers.get('content-type') ?? '')) { n2++; const t = await r.text(), pe = can() ? parseDomainRevEtag(et) : null; if (pe) commit(pe, pe.domain, t); return [200, r.statusText, rh, t, et, false]; }
+          return [r.status, r.statusText, rh, r.status === 204 || r.status === 304 ? null : await r.arrayBuffer(), et, false];
+        })().finally(() => { if (fly.get(fk) === cur) fly.delete(fk); }) };
+        fly.set(fk, cur);
+      }
+      const ref = sl, [s, st, rh, body, et, m3] = await (!sig ? ref.p : new Promise<Awaited<typeof ref.p>>((res, rej) => {
+        const ab = () => { if (--ref.w <= 0) ref.ac.abort(); rej(rAb()); };
+        sig.addEventListener('abort', ab, { once: true });
+        ref.p.then(res, rej).finally(() => sig.removeEventListener('abort', ab));
+      }));
+      return s === 200 && etagHit(inm, et) ? new Response(null, { status: 304, headers: rHdr(m3 ? '304' : undefined, et) }) : new Response(body instanceof ArrayBuffer ? body.slice(0) : body, { status: s, statusText: st, headers: rh });
+    },
+    toP = <T>(e: RcEntry, fresh: boolean): ReadCachePeekResult<T> => ({ data: jOf(e) as T, etag: e.et, fresh, storeUid: e.uid, schemaVersion: e.sv, viewerScope: e.vs, domain: e.d, domainRev: e.dr, viewerRev: e.vr, bytes: e.n }),
+    fbP = <T>(data: T, r: Response, domain = '', bytes = 0): ReadCachePeekResult<T> => ({ data, etag: r.headers.get('etag')?.trim() ?? '', fresh: true, storeUid: '', schemaVersion: 0, viewerScope: '', domain, domainRev: 0, viewerRev: 0, bytes }),
+    peek: ReadCache['peek'] = <T = JsonValue>(u: string): ReadCachePeekResult<T> | null => {
+      const d = dead ? null : cls(u), b = d && bkt(d.storeId), e = d && l1.get(`${d.storeId}\0${d.canonicalUrl}`);
+      return !e || !b ? null : !okF(b, e) ? (del(e.k), null) : (reinsertTail(l1, e.k, e), toP<T>(e, ok(b, e, false)));
+    },
+    disc = (s?: string, drop = true) => { if (!dead) { const b = bkt(s); if (drop) { b.sse = false; b.drp = true; } b.ok = false; b.gr = -1; b.unc.add('*'); } },
+    wipe = () => { gep++; cP2?.(); cP2 = null; pq.forEach((i) => { i.x = 1; }); pq.length = l1B = 0; pk.clear(); fly.forEach((s) => rTry(() => s.ac.abort())); fly.clear(); l1.clear(); bks.clear(); },
+    purgeAuth = async () => { ap++; wipe(); const w = [...new Set(l2s.values())].map((c) => c.handleAuthRequired().catch(() => {})); wake(); rTry(() => o.onAuthPurged?.()); await Promise.all(w); },
+    dispose = () => { if (!dead) { dead = true; wipe(); l2s.clear(); wake(); } },
+    isDeg = () => deg || [...l2s.values()].some((c) => c.storageDegraded);
+
+  o.signal?.aborted ? dispose() : o.signal?.addEventListener('abort', dispose, { once: true });
+  return Object.freeze<ReadCache>({
+    maxL1Bytes, get l1Bytes() { return l1B; }, get degraded() { return isDeg(); },
+    attachL2(c, s) { if (!dead) { const id = rId(s ?? c?.partition.storeId, def); c ? l2s.set(id, c) : l2s.delete(id); } },
+    setDefaultStoreId(s) { def = rId(s); }, setViewerScope(v, s) { if (!dead) bindV(bkt(s), v.trim()); },
+    request, fetchBoot, applyBootPayload: (p, bo) => { if (!dead) commitBoot(rId(bo?.storeId, def), p, bo?.etag ?? '', bo?.viewerScope?.trim() ?? '', bo?.bootKey ?? 'default', false); },
+    applyDomainRevEvent(raw) {
+      let d: unknown = dead ? null : raw; if (isStr(d)) try { d = JSON.parse(d); } catch { d = null; }
+      if (!isObj(d)) return null;
+      const gS = (a: string, c: string) => rId(isStr(d[a]) ? d[a] : isStr(d[c]) ? d[c] : '', ''), storeId = gS('storeId', 'store_id'), storeUid = gS('storeUid', 'store_uid');
+      if (!storeId || !storeUid) return null;
+      const b = bkt(storeId), sv = d.schemaVersion ?? d.schema_version, sq = d.asOfSeq ?? d.as_of_seq, rs = d.resync === true,
+        wr = syncFence({ storeId, storeUid, ...(rU(sv) && sv > 0 && { schemaVersion: sv }) }), doms: string[] = [], vds: string[] = [], vw = gS('viewer', 'viewer');
+      if (vw) {
+        if (!/^[0-9a-f]{8,64}$/.test(vw) || (b.vh && b.vh !== vw)) return null;
+        const vrm = rRev(d.viewerRevs ?? d.viewer_revs); b.vh = vw;
+        if (rs) b.vr.forEach((_, k) => { if (!(k in vrm)) { b.vr.delete(k); vds.push(k); } });
+        for (const k in vrm) { const v = vrm[k]!, c = b.vr.get(k) ?? 0; if (rs ? v !== c : v > c) { b.vr.set(k, v); vds.push(k); } }
+      }
+      const rv = rRev(d.revs), rk = Object.keys(rv), rol = rs && !vw && rk.length > 0 && ([...b.dr].some(([k, v]) => (rv[k] ?? 0) < v) || (b.rs > 0 && rk.reduce((a, k) => a + rv[k]!, 0) < b.rs));
+      if (rol) { onRst(b); disc(storeId, false); } else if (rs && !vw) rk.length ? markUnc(b, new Set(rk)) : disc(storeId, false);
+      for (const k of rk) { const v = rv[k]!, c = b.dr.get(k); if (rs ? c !== v : v > (c ?? 0)) { doms.push(k); b.dc.set(k, (b.dc.get(k) ?? 0) + 1); } if (rs || v > (c ?? 0)) { b.dr.set(k, v); b.unc.delete(k); } }
+      if (rU(sq) && sq > b.sq) b.sq = sq;
+      b.rs = rSum(b.dr);
+      if (!b.mf) { if (rs) b.dt.clear(); else if (doms.length || vds.length) [...doms, ...vds].forEach((k) => clrDt(b, k)); }
+      if (!wr && !rs && !doms.length && !vds.length) return null;
+      const out: DomainInvalidationEvent = { storeId, storeUid, asOfSeq: b.sq, domains: doms, viewerDomains: vds, resync: rs || wr };
+      return rTry(() => o.onDomainInvalidated?.(out)), out;
+    },
+    syncFence: (f) => syncFence(f),
+    noteSseConnected(s, meta) {
+      if (dead) return false;
+      const sid = rId(s, def), b = bkt(sid), bid = meta?.bootId?.trim() || '', hsq = meta?.headSeq, pb = b.bid || b.lbid;
+      let need = false; b.sse = true;
+      if (bid) {
+        if (pb && pb !== bid) { onRst(b, bid); disc(sid, false); need = true; }
+        else if (!b.bid) {
+          b.bid = bid; b.lbid = '';
+          wL1(sid, (e) => { if (e.bid && e.bid !== bid) { e.et = ''; e.rg = -1; } else if (e.rg === b.rg && !e.bid) { e.bid = bid; saveE(b, e); } return false; });
+          b.bd.forEach((p, bk) => { const et = b.be.get(bk); if (et) saveB(b, bk, et, b.vs ?? '', p); });
+        }
+      }
+      if (rU(hsq)) { if (b.ok && hsq > b.sq) { b.hsq = Math.max(b.hsq, hsq); disc(sid, false); need = true; } else if (!b.ok && hsq > b.hsq) b.hsq = hsq; }
+      return need;
+    },
+    noteSseDisconnect: (s) => disc(s), noteSseResync(s, hsq) { if (!dead) { if (rU(hsq)) { const b = bkt(s); b.hsq = Math.max(b.hsq, hsq); } disc(s, false); } },
+    noteSseConnectionState(st, s) { if (!dead) st === 'auth_required' ? void purgeAuth() : st === 'live' ? (bkt(s).sse = true) : (st === 'reconnecting' || st === 'offline') && disc(s); },
+    async handleSseReconnect(bo) {
+      if (dead) return resB(false);
+      const sid = rId(bo?.storeId, def), b = bkt(sid); b.sse = true;
+      return b.ok && !b.unc.has('*') ? resB(true, 304) : b.cu ? (jn++, b.cu) : (b.cu = fetchBoot({ ...bo, view: bo?.view ?? 'none', storeId: sid }).finally(() => { b.cu = null; }));
+    },
+    peek, isUrlFresh: (u) => !!peek(u)?.fresh,
+    async read<T = JsonValue>(u: string, ro?: SwrReadOptions<T>): Promise<SwrReadResult<T>> {
+      const sig = ro?.signal; if (sig?.aborted) throw rAb();
+      const fc = !!ro?.forceRevalidate, d = dead ? null : cls(u), b = d && bkt(d.storeId),
+        mh = (et?: string) => ({ headers: { accept: 'application/json', ...(fc && { [FORCE_REVALIDATE_HEADER]: '1' }), ...(et && { 'if-none-match': et }) }, ...(sig && { signal: sig }) });
+      let e = d && b ? l1.get(`${d.storeId}\0${d.canonicalUrl}`) ?? null : null, src: 'l1' | 'l2' = 'l1';
+      if (e && !okF(b!, e)) e = null;
+      if (!e && d && b) { e = await loadL2(d, b); if (sig?.aborted) throw rAb(); if (e) { if (preRst(b, e, true)) { e.rg = -1; e.et = ''; } put(e); src = 'l2'; } } else if (e) reinsertTail(l1, e.k, e);
+      if (e && b) {
+        if (!fc && ok(b, e, src === 'l2')) return src === 'l1' ? h1++ : h2++, { ...toP<T>(e, true), source: src, revalidating: null };
+        const { t: pt, et: pe } = e, useEt = pe && !preRst(b, e, src === 'l2') ? pe : undefined;
+        return { ...toP<T>(e, false), source: src, revalidating: request(u, mh(useEt)).then(async (r) => {
+          const t = !sig?.aborted && !dead && r.status !== 304 && r.ok ? await r.text() : pt;
+          if (t === pt) return null;
+          const nx = peek<T>(u) ?? fbP(JSON.parse(t) as T, r, d!.domain, utf8ByteLength(t));
+          return rTry(() => ro?.onUpdate?.(nx)), nx;
+        }).catch(() => null) };
+      }
+      const r = await request(u, mh()); if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      const c = r.headers.get('x-imp-read-cache'), data = await r.json() as T;
+      return { ...(peek<T>(u) ?? fbP(data, r, d?.domain)), source: c === 'l1' || c === 'l2' || c === '304' ? c : 'network', revalidating: null };
+    },
+    scheduleIdleWrite: (f, k) => enq(k ?? null, f),
+    async flushIdle() { while (!dead && (busy || hasQ())) p0 ? await new Promise((r) => setTimeout(r, 4)) : (pump(), await new Promise<void>((r) => { ws.push(r); wake(); })); },
+    domainRev: (d, s) => bks.get(rId(s, def))?.dr.get(d), viewerRev: (d, s) => bks.get(rId(s, def))?.vr.get(d),
+    clearStore(s) { const id = rId(s, def); wL1(id); bks.delete(id); }, purgeAuth, dispose,
+    stats(s) {
+      const b = bks.get(rId(s, def));
+      return { l1Hits: h1, l1Conditional304: c1, l2Hits: h2, conditional304: n3, network200: n2, coalescedJoins: jn, bootRequests: bq, boot304: b3, bootSeeds: bs, p0InFlight: p0, p2Writes: pw, p2Yields: py, p2DeferredForP0: pd, p2MaxSliceMs: pm, l1Entries: l1.size, l1Bytes: l1B, maxL1Bytes, maxL2Bytes: MAX_IDB_DATA_BYTES, maxThumbBytes: MAX_IDB_THUMB_BLOBS_BYTES, maxL3SwBytes: SW_MAX_CACHE_BYTES, l1Evictions: ev, fenceResets: fr, authPurges: ap, sseConnected: !!b?.sse, revConfirmed: !!b?.ok, degraded: isDeg() };
+    },
+  });
+}
+
+export function wrapImpClientWithReadCache(base: ImpClient, rc: ReadCache): ImpClient {
+  const { json } = createImpClient({ fetch: ((u, i) => rc.request(u instanceof Request ? u.url : String(u), i)) as typeof fetch, readCoalescer: false });
+  return Object.freeze<ImpClient>({ ...base, ...(base.readMode !== undefined && { get readMode() { return base.readMode; } }), fetch: rc.request, json });
 }

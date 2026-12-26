@@ -1,4 +1,4 @@
-// <imp-markdown> — Sanitized zero-dep GFM renderer w/ @scope donut, isSafeUrl & prefix-stable streaming (ui/SPEC.md §7.3 #27).
+// <imp-markdown> — Sanitized zero-dep GFM renderer w/ @scope donut, isSafeUrl & prefix-stable streaming (ui/SPEC.md).
 import { isSafeUrl } from '../core/format';
 import { type ImpCodeBlock, defineCodeBlock } from './code_block';
 import { type IconName, renderIconSvg } from './icon';

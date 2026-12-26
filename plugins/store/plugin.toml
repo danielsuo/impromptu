@@ -10,8 +10,10 @@ handshake_timeout_ms = 5000
 [contracts]
 store = 1
 
+# Colocated skills under `skills/*/SKILL.md` are auto-discovered by the plugin manifest loader.
+
 [capabilities]
-allow = ["tools"]
+allow = ["tools", "skills"]
 allow_in_subagent = true
 
 [config_schema]

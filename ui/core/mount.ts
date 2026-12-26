@@ -1,4 +1,4 @@
-// Capability-checked contribution host, UiDocument/UiPatch & depth-3 BindingExpr (ui/SPEC.md §6.1).
+// Capability-checked contribution host, UiDocument/UiPatch & depth-3 BindingExpr (ui/SPEC.md).
 
 import { type CommandSpec, type DispatchResult, type Dispatcher, type JsonSchema, defaultDispatcher, validateJsonSchema } from './dispatch';
 import { type Capability, type CapabilityManifest, type ConfirmIntent, type DoorClass, FIRST_PARTY_MANIFEST, can, canRead, canWrite, clampTaintedManifest, isReadOnlyCapability, projectPluginSync } from './doors';
@@ -73,7 +73,7 @@ export interface NavPinOptions { readonly silent?: boolean; readonly index?: num
 export interface NavPinResult { readonly changed: boolean; readonly pinned: boolean; readonly reason?: 'unchanged' | 'last_pinned' | 'unknown'; readonly settled?: Promise<boolean>; }
 export interface NavDropTarget { readonly index: number; readonly slot: number; readonly overflow: boolean; readonly mode: 'rail' | 'bottom'; }
 export interface NavDropSession { move(clientX: number, clientY: number): NavDropTarget | null; drop(clientX: number, clientY: number): NavDropTarget | null; cancel(): void; }
-export interface NavHost { readonly pinned: ReadonlySignal<readonly string[]>; readonly unpinned?: ReadonlySignal<readonly string[]>; readonly canUnpin: ReadonlySignal<boolean>; setPinned(pageId: string, pinned: boolean, opts?: NavPinOptions): NavPinResult; beginDrop?(pageId: string, signal?: AbortSignal): NavDropSession | null; onPin?(fn: NavPinHandler, signal?: AbortSignal): () => void; }
+export interface NavHost { readonly pinned: ReadonlySignal<readonly string[]>; readonly unpinned?: ReadonlySignal<readonly string[]>; readonly canUnpin: ReadonlySignal<boolean>; setPinned(pageId: string, pinned: boolean, opts?: NavPinOptions): NavPinResult; switchSlot?(slot: number, target?: Element | null): { readonly switched: boolean; readonly view: string }; beginDrop?(pageId: string, signal?: AbortSignal): NavDropSession | null; onPin?(fn: NavPinHandler, signal?: AbortSignal): () => void; }
 
 export const utf8 = new TextEncoder();
 export const unref = (t: ReturnType<typeof setTimeout>): void => { (t as unknown as { unref?: () => void }).unref?.(); };

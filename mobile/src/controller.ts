@@ -1,4 +1,4 @@
-// Headless Zone A companion shell controller (specs/mobile-native.md §2.4, §3.3–§3.5, §4.2).
+// Headless Zone A companion shell controller (specs/mobile-native.md).
 // Owns cold-boot routing, mandatory origin confirmation, spoofed-ID fail-closed guards,
 // single-attempt loop-free offline fallback, native Zone B Demo Mode launch, and UI bundle updates.
 
@@ -1214,7 +1214,7 @@ export class ZoneAController {
     const inst = this.#registry.instances.find((i) => i.pairing_id === pairingId);
     if (!inst) return;
 
-    // Missing Tier 1 credentials: never boot InstanceView (§3.5).
+    // Missing Tier 1 credentials: never boot InstanceView (specs/mobile-native.md).
     if (!this.#credentialIds.has(pairingId)) {
       const { changed } = this.#applyRegistry(this.#registry);
       if (changed) await this.#bridge.saveRegistry(this.#registry);
@@ -1352,7 +1352,7 @@ export class ZoneAController {
       return;
     }
 
-    // Unreachable: never boot cached offline shell on TLS failure or flagged status (§3.3).
+    // Unreachable: never boot cached offline shell on TLS failure or flagged status (specs/mobile-native.md).
     if (probe.tlsFailed === true) {
       this.#openingPairingId = null;
       this.#statuses.set(pairingId, 'Offline');

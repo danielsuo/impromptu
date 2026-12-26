@@ -57,7 +57,7 @@ fn has_affinity_candidate(stored: &TableSpec, requested: &TableSpec) -> bool {
     })
 }
 
-async fn load_inferred_cols_tx(
+pub(crate) async fn load_inferred_cols_tx(
     tx: &mut dyn PgTx,
     pg_schema: &str,
     scope: &str,
@@ -200,7 +200,12 @@ pub fn reject_nul_json(v: &Value) -> Result<(), String> {
     }
 }
 
-fn pg_decode_col(row: &PgRow, idx: usize, ty: ColType, nullable: bool) -> Result<SqlVal, String> {
+pub(crate) fn pg_decode_col(
+    row: &PgRow,
+    idx: usize,
+    ty: ColType,
+    nullable: bool,
+) -> Result<SqlVal, String> {
     if row.is_null(idx)? {
         if nullable {
             return Ok(SqlVal::Null);

@@ -1,4 +1,4 @@
-// Decoupled Stage 1 contiguous txSeq ingestor + Stage 2 P0/P1/P2 frame/idle scheduler (ui/SPEC.md §4.1).
+// Decoupled Stage 1 contiguous txSeq ingestor + Stage 2 P0/P1/P2 frame/idle scheduler (ui/SPEC.md).
 
 import { type EffectScheduler, type RunnableEffect, batch, runInFlushEpoch, setEffectScheduler } from './reactive.js';
 

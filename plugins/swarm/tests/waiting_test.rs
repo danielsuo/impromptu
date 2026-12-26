@@ -4211,3 +4211,578 @@ fn typed_tags_only_attention_ignores_freeform_stalled_escalated_and_needs_decisi
         assert_eq!(classify_human_attention(&n), Some(AttentionReason::Decision), "case {id}");
     }
 }
+
+#[test]
+fn multi_user_m01_partial_wait_clearing_and_initiator_scoped_fallbacks() {
+    use impromptu_store::CommitOp;
+    use impromptu_swarm::waiting::{
+        waiting_human_tags_for_handles_with_fallback, MULTI_USER_FALLBACK_WAIT_TAG,
+    };
+    use impromptu_swarm::{
+        collect_waiting_tags, reply_in_store, transition_legacy_goal_status, LegacyGoalStatus,
+        ReplyReq,
+    };
+    use std::collections::BTreeSet;
+
+    // 1. Parameterized `waiting_human_tags_for_handles_with_fallback`:
+    //    explicit human -> initiator fallback -> MultiUser `waiting:role:owner` / SingleUser `waiting:human:owner`.
+    assert_eq!(
+        waiting_human_tags_for_handles_with_fallback(&["role:human".into()], Some("human:bob"), true),
+        BTreeSet::from(["waiting:human:bob".to_string()])
+    );
+    assert_eq!(
+        waiting_human_tags_for_handles_with_fallback(&["role:human".into()], None, true),
+        BTreeSet::from([MULTI_USER_FALLBACK_WAIT_TAG.to_string()])
+    );
+    assert_eq!(
+        waiting_human_tags_for_handles_with_fallback(&["role:human".into()], Some("human:owner"), true),
+        BTreeSet::from([MULTI_USER_FALLBACK_WAIT_TAG.to_string()])
+    );
+    assert_eq!(
+        waiting_human_tags_for_handles_with_fallback(&["role:human".into()], None, false),
+        BTreeSet::from(["waiting:human:owner".to_string()])
+    );
+
+    // 2. Multi-user Store (alice + bob, no human:owner):
+    //    - partial wait clearing: Alice replying clears ONLY `waiting:human:alice` on both thread
+    //      and synced task, leaving `waiting:human:bob` open until Bob replies.
+    //    - task.needs_decision without explicit handles resolves initiating human or `role:owner`,
+    //      never `waiting:human:owner`.
+    let st = setup_store(in_memory_store());
+    st.install_hook_plugin(&Swarm::default()).unwrap();
+    register_human(&st, "alice");
+    register_human(&st, "bob");
+    register_agent(&st, "lead", &["lead"]);
+
+    let root = st
+        .node_put(
+            &human("bob"),
+            NodePutReq {
+                id: Some("msg-mu-root".into()),
+                tags: vec!["message".into(), "channel:main".into()],
+                body: json!({ "body": "Review rollout?", "author": "human:bob", "channel": "main" }),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    st.node_put(
+        &agent("lead"),
+        NodePutReq {
+            id: Some("task-mu-shared".into()),
+            tags: vec!["task".into(), "status:in_progress".into()],
+            body: json!({
+                "title": "Shared multi-human decision",
+                "status": "in_progress",
+                "origin_thread_id": root.id,
+            }),
+            expected_version: None,
+        },
+    )
+    .unwrap();
+
+    let ask = reply_in_store(
+        &st,
+        &agent("lead"),
+        ReplyReq {
+            body: "Need sign-off from both Alice and Bob.".into(),
+            thread_id: Some(root.id.clone()),
+            node_id: Some(root.id.clone()),
+            waiting_on: vec!["human:alice".into(), "human:bob".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        collect_waiting_tags(&st.node_get(&ask.message.id).unwrap().unwrap().tags),
+        BTreeSet::from(["waiting:human:alice".into(), "waiting:human:bob".into()])
+    );
+    assert_eq!(
+        collect_waiting_tags(&st.node_get("task-mu-shared").unwrap().unwrap().tags),
+        BTreeSet::from(["waiting:human:alice".into(), "waiting:human:bob".into()])
+    );
+
+    // Alice replies: strictly `waiting:human:alice` clears; `waiting:human:bob` remains on both.
+    let before_alice = st.head_seq().unwrap();
+    reply_in_store(
+        &st,
+        &human("alice"),
+        ReplyReq {
+            body: "Approved from my side.".into(),
+            thread_id: Some(root.id.clone()),
+            node_id: Some(root.id.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        collect_waiting_tags(&st.node_get(&ask.message.id).unwrap().unwrap().tags),
+        BTreeSet::from(["waiting:human:bob".into()])
+    );
+    assert_eq!(
+        collect_waiting_tags(&st.node_get("task-mu-shared").unwrap().unwrap().tags),
+        BTreeSet::from(["waiting:human:bob".into()])
+    );
+    let alice_evs = st.events_since(before_alice, None).unwrap();
+    let alice_resolved = events_of(&alice_evs, EVENT_WAIT_RESOLVED);
+    assert_eq!(alice_resolved.len(), 2, "expected message + task wait.resolved: {alice_resolved:?}");
+    assert!(
+        alice_resolved.iter().all(|e| e.payload["wait_target"] == json!("human:alice")),
+        "unexpected wait.resolved events: {alice_resolved:?}"
+    );
+
+    // Bob replies: now `waiting:human:bob` clears on both thread and synced task.
+    reply_in_store(
+        &st,
+        &human("bob"),
+        ReplyReq {
+            body: "LGTM as well.".into(),
+            thread_id: Some(root.id.clone()),
+            node_id: Some(root.id.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(collect_waiting_tags(&st.node_get(&ask.message.id).unwrap().unwrap().tags).is_empty());
+    assert!(collect_waiting_tags(&st.node_get("task-mu-shared").unwrap().unwrap().tags).is_empty());
+
+    // Store-wide decision with no initiating human on MultiUser store opens `waiting:role:owner`,
+    // never `waiting:human:owner`.
+    st.commit_as(
+        &agent("lead"),
+        &[],
+        &[
+            CommitOp::PutNode {
+                id: Some("task-mu-storewide".into()),
+                tags: vec!["task".into(), "status:needs_decision".into()],
+                owner: "agent:lead".into(),
+                body: json!({
+                    "title": "Store-wide policy decision",
+                    "status": "needs_decision",
+                    "decision": { "id": "dec-sw", "question": "Rotate keys?" }
+                }),
+            },
+            CommitOp::EmitEvent {
+                kind: "task.needs_decision".into(),
+                actor: "agent:lead".into(),
+                target: "task-mu-storewide".into(),
+                payload: json!({ "task_id": "task-mu-storewide", "decision_id": "dec-sw" }),
+            },
+        ],
+    )
+    .unwrap();
+    let sw = st.node_get("task-mu-storewide").unwrap().unwrap();
+    assert!(sw.has_tag(MULTI_USER_FALLBACK_WAIT_TAG), "tags={:?}", sw.tags);
+    assert!(!sw.has_tag("waiting:human:owner"), "tags={:?}", sw.tags);
+
+    // Goal transition without origin on MultiUser store also opens `waiting:role:owner`.
+    st.node_put(
+        &agent("lead"),
+        NodePutReq {
+            id: Some("goal-mu-none".into()),
+            tags: vec!["goal".into(), "status:active".into()],
+            body: json!({ "title": "Orphan goal", "status": "active" }),
+            expected_version: None,
+        },
+    )
+    .unwrap();
+    let g = transition_legacy_goal_status(&st, &agent("lead"), "goal-mu-none", LegacyGoalStatus::WaitingOnHuman, None).unwrap();
+    assert!(g.has_tag(MULTI_USER_FALLBACK_WAIT_TAG), "tags={:?}", g.tags);
+    assert!(!g.has_tag("waiting:human:owner"), "tags={:?}", g.tags);
+
+    // Bare agent IDs in `assigned_to`/`to` are never coerced to `waiting:human:*`; explicit
+    // `human:bob` is chosen, and bare-only falls back to `waiting:role:owner`.
+    st.node_put(
+        &agent("lead"),
+        NodePutReq {
+            id: Some("goal-mu-bare".into()),
+            tags: vec!["goal".into(), "status:active".into()],
+            body: json!({
+                "title": "Bare agent goal",
+                "status": "active",
+                "assigned_to": "worker1",
+                "to": ["lead"],
+            }),
+            expected_version: None,
+        },
+    )
+    .unwrap();
+    let gb = transition_legacy_goal_status(&st, &agent("lead"), "goal-mu-bare", LegacyGoalStatus::WaitingOnHuman, None).unwrap();
+    assert!(gb.has_tag(MULTI_USER_FALLBACK_WAIT_TAG), "tags={:?}", gb.tags);
+    assert!(!gb.has_tag("waiting:human:lead") && !gb.has_tag("waiting:human:worker1"), "tags={:?}", gb.tags);
+
+    st.node_put(
+        &agent("lead"),
+        NodePutReq {
+            id: Some("goal-mu-bob".into()),
+            tags: vec!["goal".into(), "status:active".into()],
+            body: json!({
+                "title": "Bob goal",
+                "status": "active",
+                "to": ["lead", "human:owner", "human:bob"],
+            }),
+            expected_version: None,
+        },
+    )
+    .unwrap();
+    let gbob = transition_legacy_goal_status(&st, &agent("lead"), "goal-mu-bob", LegacyGoalStatus::WaitingOnHuman, None).unwrap();
+    assert!(gbob.has_tag("waiting:human:bob"), "tags={:?}", gbob.tags);
+    assert!(!gbob.has_tag("waiting:human:owner"), "tags={:?}", gbob.tags);
+
+    // Initiator-scoped `task.needs_decision` without explicit handles resolves Bob from origin thread,
+    // and Alice's unrelated `task.decided` never wipes Bob's `waiting:human:bob` in MultiUser.
+    st.commit_as(
+        &agent("lead"),
+        &[],
+        &[
+            CommitOp::PutNode {
+                id: Some("task-mu-bob-dec".into()),
+                tags: vec!["task".into(), "status:needs_decision".into()],
+                owner: "agent:lead".into(),
+                body: json!({
+                    "title": "Bob decision",
+                    "status": "needs_decision",
+                    "origin_thread_id": root.id,
+                    "decision": { "id": "dec-bob", "question": "Proceed?" }
+                }),
+            },
+            CommitOp::EmitEvent {
+                kind: "task.needs_decision".into(),
+                actor: "agent:lead".into(),
+                target: "task-mu-bob-dec".into(),
+                payload: json!({ "task_id": "task-mu-bob-dec", "decision_id": "dec-bob" }),
+            },
+        ],
+    )
+    .unwrap();
+    let bd = st.node_get("task-mu-bob-dec").unwrap().unwrap();
+    assert!(bd.has_tag("waiting:human:bob"), "tags={:?}", bd.tags);
+    assert!(!bd.has_tag("waiting:human:owner"), "tags={:?}", bd.tags);
+    st.emit_event(&human("alice"), "task.decided", "task-mu-bob-dec", Some(json!({ "task_id": "task-mu-bob-dec" }))).unwrap();
+    assert!(
+        st.node_get("task-mu-bob-dec").unwrap().unwrap().has_tag("waiting:human:bob"),
+        "Alice must not clear Bob's decision wait in MultiUser"
+    );
+
+    // `elevation.requested` without explicit handles never routes to its own `initiating_principal`.
+    st.commit_as(
+        &agent("lead"),
+        &[],
+        &[
+            CommitOp::PutNode {
+                id: Some("inbox-mu-elev".into()),
+                tags: vec!["inbox".into(), "status:pending".into()],
+                owner: "agent:lead".into(),
+                body: json!({
+                    "inbox_kind": "elevation_request",
+                    "status": "pending",
+                    "initiating_principal": "human:bob",
+                }),
+            },
+            CommitOp::EmitEvent {
+                kind: "elevation.requested".into(),
+                actor: "agent:lead".into(),
+                target: "inbox-mu-elev".into(),
+                payload: json!({
+                    "inbox_node_id": "inbox-mu-elev",
+                    "status": "pending",
+                    "initiating_principal": "human:bob",
+                }),
+            },
+        ],
+    )
+    .unwrap();
+    let elev = st.node_get("inbox-mu-elev").unwrap().unwrap();
+    assert!(elev.has_tag(MULTI_USER_FALLBACK_WAIT_TAG), "tags={:?}", elev.tags);
+    assert!(!elev.has_tag("waiting:human:bob") && !elev.has_tag("waiting:human:owner"), "tags={:?}", elev.tags);
+
+    // `role:owner` / `role:admin` waits clear on reply only for a human holding that role.
+    actor_upsert(
+        &st,
+        &human("alice"),
+        ActorUpsertReq {
+            id: Some("human:alice".into()),
+            handles: vec!["human:alice".into(), "role:owner".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let role_ask = reply_in_store(
+        &st,
+        &agent("lead"),
+        ReplyReq {
+            body: "Owner or admin approval needed.".into(),
+            thread_id: Some(root.id.clone()),
+            node_id: Some(root.id.clone()),
+            waiting_on: vec!["role:owner".into(), "role:admin".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    reply_in_store(
+        &st,
+        &human("bob"),
+        ReplyReq {
+            body: "Commenting as member.".into(),
+            thread_id: Some(root.id.clone()),
+            node_id: Some(root.id.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        collect_waiting_tags(&st.node_get(&role_ask.message.id).unwrap().unwrap().tags),
+        BTreeSet::from(["waiting:role:owner".into(), "waiting:role:admin".into()])
+    );
+    reply_in_store(
+        &st,
+        &human("alice"),
+        ReplyReq {
+            body: "Owner signed off.".into(),
+            thread_id: Some(root.id.clone()),
+            node_id: Some(root.id.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        collect_waiting_tags(&st.node_get(&role_ask.message.id).unwrap().unwrap().tags),
+        BTreeSet::from(["waiting:role:admin".into()])
+    );
+
+    // Legacy goal projection hides `waiting:role:owner` goals from non-owner Bob.
+    let snap = impromptu_swarm::list_active_waits(&st).unwrap();
+    let bob_goals = impromptu_swarm::load_waiting_legacy_goals_as_tasks(&st, &snap, false, |w| {
+        w.kind == impromptu_swarm::WaitTargetKind::Human && w.id == "bob"
+    })
+    .unwrap();
+    assert_eq!(bob_goals.iter().map(|n| n.id.as_str()).collect::<Vec<_>>(), vec!["goal-mu-bob"]);
+
+    // Persisted `policy:rbac` overrides actor-count heuristic even with a single human actor.
+    let pol_st = in_memory_store();
+    register_human(&pol_st, "alice");
+    assert!(!impromptu_swarm::waiting::is_multi_user_store(&pol_st));
+    pol_st
+        .node_put(
+            &human("alice"),
+            NodePutReq {
+                id: Some("policy:rbac".into()),
+                tags: vec!["kind:policy".into()],
+                body: json!({ "tenancy": { "mode": "multi_user" } }),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    assert!(impromptu_swarm::waiting::is_multi_user_store(&pol_st));
+}
+
+#[test]
+fn delegated_agent_waiting_rpc_enforces_caller_boundary_and_parity() {
+    use impromptu_store::{CommitOp, Precondition};
+    use impromptu_swarm::waiting::{handle_agent_waiting_rpc, PlannedInitialWaits};
+
+    let st = setup_store(in_memory_store());
+    register_agent(&st, "peer-lead", &["lead"]);
+
+    // Reject non-agent, privileged, coordinator, and non-canonical callers fail-closed.
+    for bad_caller in [
+        "",
+        "store",
+        "human:owner",
+        "peer-lead",
+        "agent:",
+        "agent:store",
+        "agent:agents",
+        " agent:peer-lead",
+        "agent:peer-lead ",
+    ] {
+        let err = handle_agent_waiting_rpc(
+            &st,
+            json!({
+                "op": "plan_initial",
+                "caller": bad_caller,
+                "node_id": "msg-1",
+                "targets": ["human:owner"],
+            }),
+        )
+        .unwrap_err();
+        assert!(!err.is_empty(), "expected rejection for caller {bad_caller:?}");
+        let set_err = handle_agent_waiting_rpc(
+            &st,
+            json!({
+                "op": "set",
+                "caller": bad_caller,
+                "request": { "node_id": "msg-1", "clear": true },
+            }),
+        )
+        .unwrap_err();
+        assert!(!set_err.is_empty(), "expected set rejection for caller {bad_caller:?}");
+    }
+
+    // Reject unknown fields, invalid/blank targets, and `store` overrides.
+    assert!(handle_agent_waiting_rpc(
+        &st,
+        json!({
+            "op": "plan_initial",
+            "caller": "agent:peer-lead",
+            "node_id": "msg-1",
+            "targets": ["human:owner"],
+            "extra": true,
+        }),
+    )
+    .is_err());
+    for bad_target in ["bad", "  ", "human:all", "agent:owner"] {
+        assert!(
+            handle_agent_waiting_rpc(
+                &st,
+                json!({
+                    "op": "plan_initial",
+                    "caller": "agent:peer-lead",
+                    "node_id": "msg-1",
+                    "targets": [bad_target],
+                }),
+            )
+            .is_err(),
+            "expected invalid target rejection for {bad_target:?}"
+        );
+    }
+
+    // Empty targets produce an empty plan.
+    let empty: PlannedInitialWaits = serde_json::from_value(
+        handle_agent_waiting_rpc(
+            &st,
+            json!({
+                "op": "plan_initial",
+                "caller": "agent:peer-lead",
+                "node_id": "msg-1",
+                "targets": [],
+            }),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(empty.tags.is_empty() && empty.ops.is_empty());
+
+    // Plan initial waits and commit atomically with a new message node.
+    let planned: PlannedInitialWaits = serde_json::from_value(
+        handle_agent_waiting_rpc(
+            &st,
+            json!({
+                "op": "plan_initial",
+                "caller": "agent:peer-lead",
+                "node_id": "msg-1",
+                "targets": ["human:owner"],
+            }),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(planned.tags, vec!["waiting:human:owner"]);
+    let mut tags = vec!["message".to_string(), "channel:main".to_string()];
+    tags.extend(planned.tags);
+    let mut ops = vec![CommitOp::PutNode {
+        id: Some("msg-1".into()),
+        tags,
+        owner: "agent:peer-lead".into(),
+        body: json!({ "body": "Confirm?", "author": "agent:peer-lead" }),
+    }];
+    ops.extend(planned.ops);
+    let caller = Caller::agent("peer-lead").unwrap();
+    st.commit_as(&caller, &[Precondition::NodeVersion { id: "msg-1".into(), expected: 0 }], &ops)
+        .unwrap();
+    let msg = st.node_get("msg-1").unwrap().unwrap();
+    assert!(msg.has_tag("waiting:human:owner"));
+
+    // Reject `store` override on delegated `set`.
+    let override_err = handle_agent_waiting_rpc(
+        &st,
+        json!({
+            "op": "set",
+            "caller": "agent:peer-lead",
+            "request": { "node_id": "msg-1", "clear": true, "store": "other" },
+        }),
+    )
+    .unwrap_err();
+    assert!(override_err.contains("store override"), "{override_err}");
+
+    // Full add / CAS / attention_reason gating / remove / clear parity.
+    let added = handle_agent_waiting_rpc(
+        &st,
+        json!({
+            "op": "set",
+            "caller": "agent:peer-lead",
+            "request": {
+                "node_id": "msg-1",
+                "add": ["role:reviewer"],
+                "attention_reason": "decision",
+                "reason": "needs rollout approval",
+                "expected_version": msg.version,
+            },
+        }),
+    )
+    .unwrap();
+    assert_eq!(added["changed"], true);
+    let after_add = st.node_get("msg-1").unwrap().unwrap();
+    assert!(after_add.has_tag("waiting:human:owner"));
+    assert!(after_add.has_tag("waiting:role:reviewer"));
+    assert!(after_add.has_tag("attention:decision"));
+
+    assert!(handle_agent_waiting_rpc(
+        &st,
+        json!({
+            "op": "set",
+            "caller": "agent:peer-lead",
+            "request": { "node_id": "msg-1", "clear": true, "expected_version": msg.version },
+        }),
+    )
+    .is_err());
+    assert!(handle_agent_waiting_rpc(
+        &st,
+        json!({
+            "op": "set",
+            "caller": "agent:peer-lead",
+            "request": {
+                "node_id": "msg-1",
+                "set": ["role:reviewer"],
+                "attention_reason": "review",
+            },
+        }),
+    )
+    .is_err());
+
+    handle_agent_waiting_rpc(
+        &st,
+        json!({
+            "op": "set",
+            "caller": "agent:peer-lead",
+            "request": { "node_id": "msg-1", "remove": ["human:owner"], "reason": "answered" },
+        }),
+    )
+    .unwrap();
+    let after_rm = st.node_get("msg-1").unwrap().unwrap();
+    assert!(!after_rm.has_tag("waiting:human:owner"));
+    assert!(!after_rm.has_tag("attention:decision"));
+    assert!(after_rm.has_tag("waiting:role:reviewer"));
+
+    handle_agent_waiting_rpc(
+        &st,
+        json!({
+            "op": "set",
+            "caller": "agent:peer-lead",
+            "request": { "node_id": "msg-1", "clear": true },
+        }),
+    )
+    .unwrap();
+    let after_clear = st.node_get("msg-1").unwrap().unwrap();
+    assert!(!after_clear.tags.iter().any(|t| t.starts_with(WAITING_TAG_PREFIX)));
+    let evs = st.events_since(0, Some(200)).unwrap();
+    assert!(evs.iter().any(|e| {
+        e.kind == EVENT_WAIT_OPENED
+            && e.target == "msg-1"
+            && e.payload["wait_target"] == "human:owner"
+    }));
+    assert!(evs.iter().any(|e| {
+        e.kind == EVENT_WAIT_RESOLVED
+            && e.target == "msg-1"
+            && e.payload["wait_target"] == "human:owner"
+    }));
+}

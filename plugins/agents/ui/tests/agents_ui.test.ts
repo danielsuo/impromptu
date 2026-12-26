@@ -298,6 +298,78 @@ describe('plugins/agents/ui behavioral model & transport', () => {
     );
   });
 
+  it('supports dual-track CLI login/device-code/cancel/logout, per-track verify, and credential_mode PATCH transport', async () => {
+    const calls: Array<{ method: string; url: string; body: string | null }> = [];
+    const client = createImpClient({
+      baseUrl: 'http://127.0.0.1:7700',
+      fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        const body = typeof init?.body === 'string' ? init.body : null;
+        calls.push({ method, url, body });
+        if (url.includes('/api/settings') && method === 'GET') {
+          return new Response(JSON.stringify({ file: { baseHash: 'bh-9' }, values: {} }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        return new Response(
+          JSON.stringify({ ok: true, plugin: 'codex', status: 'verified', latency_ms: 12, message: 'ok', checks: [] }),
+          { status: 200, headers: { 'content-type': 'application/json', 'cache-control': 'no-store' } },
+        );
+      }) as typeof fetch,
+    });
+    const transport = mod.createHttpAgentsTransport(client);
+    await transport.startAuth!('codex', { action: 'device_login', confirmed: true });
+    await transport.getAuthStatus!('codex');
+    await transport.cancelAuth!('codex', 'auth-7');
+    await transport.verifySetup!('codex', { target: 'both' });
+    await transport.setCredentialMode!('codex', 'api_key');
+
+    assert.equal(calls.length, 6);
+    assert.equal(calls[0]?.method, 'POST');
+    assert.ok(calls[0]?.url.endsWith('/api/plugins/codex/setup/auth'));
+    assert.equal(calls[0]?.body, '{"action":"device_login","confirmed":true}');
+    assert.equal(calls[1]?.method, 'GET');
+    assert.ok(calls[1]?.url.endsWith('/api/plugins/codex/setup/auth'));
+    assert.equal(calls[2]?.method, 'POST');
+    assert.ok(calls[2]?.url.endsWith('/api/plugins/codex/setup/auth/cancel'));
+    assert.equal(calls[2]?.body, '{"confirmed":true,"session_id":"auth-7"}');
+    assert.equal(calls[3]?.method, 'POST');
+    assert.ok(calls[3]?.url.endsWith('/api/plugins/codex/setup/verify'));
+    assert.equal(calls[3]?.body, '{"target":"both"}');
+    assert.equal(calls[4]?.method, 'GET');
+    assert.ok(calls[4]?.url.endsWith('/api/settings?view=values'));
+    assert.equal(calls[5]?.method, 'PATCH');
+    assert.ok(calls[5]?.url.endsWith('/api/settings'));
+    const patchBody = JSON.parse(calls[5]!.body!) as { baseHash: string; ops: unknown[] };
+    assert.equal(patchBody.baseHash, 'bh-9');
+    assert.deepEqual(patchBody.ops, [{ op: 'set', path: 'plugins.codex.credential_mode', value: 'api_key' }]);
+
+    assert.equal(mod.safeHttpsUrl('https://auth.example.com/device'), 'https://auth.example.com/device');
+    assert.equal(mod.safeHttpsUrl('http://auth.example.com/device'), null);
+    assert.equal(mod.safeHttpsUrl('javascript:alert(1)'), null);
+    assert.equal(mod.safeHttpsUrl('https://u:p@auth.example.com/device'), null);
+
+    const dual = mod.resolveDualTrack({
+      plugin: 'codex',
+      enabled: true,
+      has_setup: true,
+      state: 'ready',
+      badge: 'Ready',
+      summary: 'Ready',
+      cli_access: { declared: true, authenticated: true, has_login: true, has_device_login: true, has_logout: true },
+      api_access: { declared: true, configured: true, configured_keys: ['OPENAI_API_KEY'], backends: ['keychain'], has_stored_key: true },
+      both_configured: true,
+      credential_mode: 'cli_login',
+      effective_access: 'cli_login',
+      checked_at_ms: 1,
+    });
+    assert.equal(dual.both_configured, true);
+    assert.equal(dual.effective_access, 'cli_login');
+    assert.equal(mod.dualTrackBadgeMeta(dual, 'ready', true).label, 'CLI + API ready');
+  });
+
   it('deduplicates monotonic SSE tape envelopes and surfaces structured revert errors', async () => {
     const merged = mod.mergeTapeEnvelopes(
       [

@@ -1,4 +1,4 @@
-// Cohort-S Component #50: <imp-kpi> — editorial stat card w/ honest nulls, CVD polarity & 0-reparent sparkline slot (ui/SPEC.md §7.3 #50).
+// Cohort-S Component #50: <imp-kpi> — editorial stat card w/ honest nulls, CVD polarity & 0-reparent sparkline slot (ui/SPEC.md).
 import { type DrivableHandle, type JsonObject, type JsonValue, attachDrivable } from '../core/drivable';
 import { type FormatKind, MISSING_VALUE, formatBytes, formatCount, formatDuration, formatNumber, formatPercent, formatRate, formatSI, formatValue } from '../core/format';
 

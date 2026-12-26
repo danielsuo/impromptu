@@ -738,4 +738,340 @@ describe('desktop & mobile nav bar customization CDP (task-385)', { skip: SKIP }
 
     assert.deepEqual(errors, [], `unexpected runtime/HTTP errors: ${errors.join(' | ')}`);
   });
+
+  it('5. tap/click/keyboard opens pinned & unpinned views from Customize and More without pinning (443/375/320/1440, LTR & RTL)', async () => {
+    const touchTap = async (sel: string, id: number): Promise<void> => {
+      await ev(`document.querySelector(${JSON.stringify(sel)})?.scrollIntoView({ block: 'center', behavior: 'instant' });`);
+      await ev('await new Promise((r) => requestAnimationFrame(r));');
+      const pt = await centerOf(sel);
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: pt.x, y: pt.y, id }] });
+      await sleep(35);
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+    };
+    const assertOverlayClean = async (label: string): Promise<void> => {
+      const st = await ev<{ overlays: number; scrims: number; inert: number; overflow: string; expanded: string | null }>(`
+        return {
+          overlays: document.querySelectorAll('[data-part="nav-customize-overlay"], [data-part="nav-more-overlay"]').length,
+          scrims: document.querySelectorAll('.imp-sheet-scrim').length,
+          inert: [...document.querySelectorAll('[inert]')].filter((e) => !e.hidden && !e.closest('[hidden]') && getComputedStyle(e).display !== 'none' && !e.matches('imp-toast[data-state="exiting"]')).length,
+          overflow: document.documentElement.style.overflow,
+          expanded: document.getElementById('imp-wb-nav-customize')?.getAttribute('aria-expanded') ?? null,
+        };
+      `);
+      assert.deepEqual(st, { overlays: 0, scrims: 0, inert: 0, overflow: '', expanded: 'false' }, `${label}: clean overlay teardown`);
+    };
+    const auditCustomizeRows = (rtl: boolean) => ev<{
+      nestedBtns: number; badListItems: number; badOpenRoles: number; pinIcons: string[];
+      minOpenW: number; minOpenH: number; maxItemH: number; minBtnW: number; minBtnH: number;
+      overlaps: number; clipped: number; docOv: number; hostOv: number;
+    }>(`
+      const host = document.querySelector('[data-part="nav-customize-overlay"]');
+      const hr = host.getBoundingClientRect();
+      const items = [...host.querySelectorAll('[data-page-id]')];
+      const opens = [...host.querySelectorAll('[data-action="nav-open"]')];
+      const btns = [...host.querySelectorAll('.imp-wb-nav-row-actions button')];
+      let overlaps = 0, clipped = 0;
+      for (const it of items) {
+        const op = it.querySelector('[data-action="nav-open"]');
+        const act = it.querySelector('.imp-wb-nav-row-actions');
+        if (!op || !act) continue;
+        const or = op.getBoundingClientRect();
+        const ar = act.getBoundingClientRect();
+        if (${rtl ? 'ar.right > or.left + 0.5' : 'or.right > ar.left + 0.5'}) overlaps++;
+        for (const b of act.querySelectorAll('button')) {
+          const br = b.getBoundingClientRect();
+          if (br.left < hr.left - 0.5 || br.right > hr.right + 0.5 || br.left < ar.left - 0.5 || br.right > ar.right + 0.5) clipped++;
+        }
+      }
+      const listKids = [...host.querySelectorAll('[role="list"] > [data-page-id]')];
+      return {
+        nestedBtns: host.querySelectorAll('imp-row button, [role="button"] button').length,
+        badListItems: listKids.filter((e) => e.getAttribute('role') !== 'listitem').length,
+        badOpenRoles: opens.length === 0 ? 1 : opens.filter((e) => e.getAttribute('role') !== 'button' || e.getAttribute('tabindex') !== '0').length,
+        pinIcons: [...new Set([...host.querySelectorAll('[data-action="nav-pin"] imp-icon')].map((i) => i.name || i.getAttribute('name') || ''))],
+        minOpenW: opens.length ? Math.min(...opens.map((e) => e.getBoundingClientRect().width)) : 0,
+        minOpenH: opens.length ? Math.min(...opens.map((e) => e.getBoundingClientRect().height)) : 0,
+        maxItemH: items.length ? Math.max(...items.map((e) => e.getBoundingClientRect().height)) : 0,
+        minBtnW: btns.length ? Math.min(...btns.map((e) => e.getBoundingClientRect().width)) : 0,
+        minBtnH: btns.length ? Math.min(...btns.map((e) => e.getBoundingClientRect().height)) : 0,
+        overlaps,
+        clipped,
+        docOv: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+        hostOv: host.scrollWidth - host.clientWidth,
+      };
+    `);
+
+    const onApp = await ev<boolean>(`return location.href.startsWith(${JSON.stringify(baseUrl)});`);
+    if (!onApp) {
+      await setVp(443, 862, true);
+      await cdp.send('Page.navigate', { url: `${baseUrl}/?view=tasks&tab=global` });
+      await waitReady();
+    } else {
+      await setVp(443, 862, true);
+    }
+
+    // 1. Mobile 443x862: 6 pinned (drafts & views unpinned), open Customize from Tasks.
+    await clearToasts();
+    await ev(`
+      window.__impWorkbench.nav.reset({ silent: true });
+      window.__impWorkbench.nav.setPinned('drafts', false, { silent: true });
+      window.__impWorkbench.nav.setPinned('views', false, { silent: true });
+      window.__impWorkbench.navigateView('tasks', { tab: 'global' });
+    `);
+    await waitFor(`window.__impWorkbench.view.peek() === 'tasks'`, 'on tasks');
+    const sixPinned = ['chat', 'tasks', 'flywheel', 'agents', 'quota', 'settings'];
+    assert.deepEqual(await getSlots(), sixPinned);
+    assert.equal(await ev<string>(`return document.getElementById('imp-wb-nav-customize').dataset.overflow;`), 'false');
+
+    await touchTap('#imp-wb-nav-customize', 10);
+    await waitFor(`Boolean(document.querySelector('imp-sheet[data-part="nav-customize-overlay"][open][data-state="open"]'))`, '443 Customize sheet open');
+    const a443 = await auditCustomizeRows(false);
+    assert.equal(a443.nestedBtns, 0, 'zero nested buttons inside interactive row');
+    assert.equal(a443.badListItems, 0, 'every page item is role=listitem');
+    assert.equal(a443.badOpenRoles, 0, 'every nav-open row is role=button tabindex=0');
+    assert.deepEqual(a443.pinIcons, ['pin'], 'Available pin button uses pin icon matching pin-off');
+    assert.ok(a443.minOpenW >= 44 && a443.minOpenH >= 44, `443 open target ${a443.minOpenW}x${a443.minOpenH}`);
+    assert.ok(a443.minBtnW >= 44 && a443.minBtnH >= 44, `443 action target ${a443.minBtnW}x${a443.minBtnH}`);
+    assert.ok(a443.maxItemH <= 56, `443 row height ${a443.maxItemH}px <= 56px`);
+    assert.equal(a443.overlaps, 0, '443 zero overlap between open row and trailing actions');
+    assert.equal(a443.clipped, 0, '443 zero clipped trailing buttons');
+    assert.ok(a443.docOv <= 0 && a443.hostOv <= 0, `443 overflow doc=${a443.docOv} host=${a443.hostOv}`);
+    assert.equal(
+      await ev<string | null>(`return document.querySelector('[data-part="nav-customize-pinned"] [data-page-id="tasks"] [data-action="nav-open"][selected]')?.getAttribute('aria-current') ?? null;`),
+      'page',
+      'active pinned Tasks row marked selected + aria-current=page',
+    );
+    await shot('nav_443_customize_sheet.png');
+
+    // Disabled trailing button tap must NOT navigate or close the sheet.
+    await touchTap('[data-part="nav-customize-pinned"] [data-page-id="chat"] [data-action="nav-move-up"]', 11);
+    await sleep(100);
+    assert.equal(await ev<boolean>(`return Boolean(document.querySelector('[data-part="nav-customize-overlay"][open]'));`), true, 'disabled move-up keeps sheet open');
+    assert.equal(await ev<string>(`return window.__impWorkbench.view.peek();`), 'tasks');
+
+    // Enabled trailing move button reorders without navigating or closing.
+    await touchTap('[data-part="nav-customize-pinned"] [data-page-id="flywheel"] [data-action="nav-move-down"]', 12);
+    await waitFor(`window.__impWorkbench.nav.pinned.peek()[3] === 'flywheel'`, 'flywheel moved down');
+    assert.equal(await ev<boolean>(`return Boolean(document.querySelector('[data-part="nav-customize-overlay"][open]'));`), true);
+    assert.equal(await ev<string>(`return window.__impWorkbench.view.peek();`), 'tasks');
+    await touchTap('[data-part="nav-customize-pinned"] [data-page-id="flywheel"] [data-action="nav-move-up"]', 13);
+    await waitFor(`window.__impWorkbench.nav.pinned.peek()[2] === 'flywheel'`, 'flywheel moved back');
+
+    // Touch scroll/drag across unpinned Views row must NOT navigate.
+    const viewsOpenSel = '[data-part="nav-customize-available"] [data-page-id="views"] [data-action="nav-open"]';
+    await ev(`document.querySelector(${JSON.stringify(viewsOpenSel)})?.scrollIntoView({ block: 'center', behavior: 'instant' });`);
+    await ev('await new Promise((r) => requestAnimationFrame(r));');
+    const vPt = await centerOf(viewsOpenSel);
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: vPt.x, y: vPt.y, id: 14 }] });
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: vPt.x, y: vPt.y - 36, id: 14 }] });
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+    await sleep(120);
+    assert.equal(await ev<boolean>(`return Boolean(document.querySelector('[data-part="nav-customize-overlay"][open]'));`), true, 'touch drag keeps sheet open');
+    assert.equal(await ev<string>(`return window.__impWorkbench.view.peek();`), 'tasks', 'touch drag does not navigate');
+
+    // Touch-tap unpinned Views row -> opens Views, closes sheet, keeps Views unpinned.
+    const layoutBefore = await ev<string>(`return JSON.stringify(window.__impWorkbench.nav.layout.peek());`);
+    await touchTap(viewsOpenSel, 15);
+    await waitFor(`window.__impWorkbench.view.peek() === 'views' && !document.querySelector('[data-part="nav-customize-overlay"]')`, 'navigated to unpinned views');
+    await waitFor(`Boolean(document.querySelector('.vw-catalog [data-class-id]'))`, 'unpinned Views catalog rendered');
+    await assertOverlayClean('443 tap unpinned views');
+    assert.equal(await ev<boolean>(`return new URLSearchParams(location.search).get('view') === 'views';`), true);
+    assert.deepEqual(await getSlots(), sixPinned, 'Views stayed unpinned');
+    assert.equal(await ev<string>(`return JSON.stringify(window.__impWorkbench.nav.layout.peek());`), layoutBefore);
+
+    // Reopen: Views stays in Available with selected + aria-current; pin/unpin Drafts stays open; tap pinned Tasks opens Tasks.
+    await touchTap('#imp-wb-nav-customize', 16);
+    await waitFor(`Boolean(document.querySelector('imp-sheet[data-part="nav-customize-overlay"][open][data-state="open"]'))`, '443 Customize reopened');
+    assert.equal(
+      await ev<string | null>(`return document.querySelector(${JSON.stringify(`${viewsOpenSel}[selected]`)})?.getAttribute('aria-current') ?? null;`),
+      'page',
+      'active unpinned Views row marked selected + aria-current=page',
+    );
+    await shot('nav_443_customize_views_active.png');
+    await touchTap('[data-part="nav-customize-available"] [data-page-id="drafts"] [data-action="nav-pin"]', 17);
+    await waitFor(`window.__impWorkbench.nav.pinned.peek().includes('drafts')`, 'drafts pinned');
+    assert.equal(await ev<string>(`return window.__impWorkbench.view.peek();`), 'views', 'pin button does not navigate');
+    assert.equal(await ev<boolean>(`return Boolean(document.querySelector('[data-part="nav-customize-overlay"][open]'));`), true);
+    await touchTap('[data-part="nav-customize-pinned"] [data-page-id="drafts"] [data-action="nav-unpin"]', 18);
+    await waitFor(`!window.__impWorkbench.nav.pinned.peek().includes('drafts')`, 'drafts unpinned');
+    assert.equal(await ev<string>(`return window.__impWorkbench.view.peek();`), 'views', 'unpin button does not navigate');
+    await touchTap('[data-part="nav-customize-pinned"] [data-page-id="tasks"] [data-action="nav-open"]', 19);
+    await waitFor(`window.__impWorkbench.view.peek() === 'tasks' && !document.querySelector('[data-part="nav-customize-overlay"]')`, 'tapped pinned tasks');
+    await assertOverlayClean('443 tap pinned tasks');
+
+    // Back returns to unpinned Views, and reload keeps Views rendered & unpinned.
+    await touchTap('#imp-wb-btn-back', 20);
+    await waitFor(`window.__impWorkbench.view.peek() === 'views'`, 'Back returns to unpinned views');
+    await cdp.send('Page.reload');
+    await waitReady();
+    assert.equal(await ev<string>(`return window.__impWorkbench.view.peek();`), 'views', 'reload preserves unpinned views');
+    assert.deepEqual(await getSlots(), sixPinned, 'reload keeps Views unpinned');
+
+    // Opening a view from Customize launched inside mobile edit mode exits edit mode cleanly.
+    const fwPt = await centerOf('#imp-wb-nav button[data-slot-id="flywheel"]');
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: fwPt.x, y: fwPt.y, id: 21 }] });
+    await waitFor(`document.getElementById('imp-wb-nav').getAttribute('data-editing') === 'true'`, 'entered edit mode');
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+    await touchTap('[data-part="nav-edit-bar"] [data-action="nav-edit-customize"]', 22);
+    await waitFor(`Boolean(document.querySelector('imp-sheet[data-part="nav-customize-overlay"][open][data-state="open"]'))`, 'Customize from edit mode');
+    await touchTap('[data-part="nav-customize-available"] [data-page-id="drafts"] [data-action="nav-open"]', 23);
+    await waitFor(`window.__impWorkbench.view.peek() === 'drafts' && !document.querySelector('[data-part="nav-customize-overlay"]')`, 'opened drafts from edit mode');
+    assert.equal(await ev<string | null>(`return document.getElementById('imp-wb-nav').getAttribute('data-editing');`), null, 'edit mode exited');
+    assert.deepEqual(await getSlots(), sixPinned, 'drafts stayed unpinned');
+    await assertOverlayClean('443 edit-mode open');
+
+    // 2. 320x568 unclipped trailing actions + 375x812 RTL geometry.
+    await setVp(320, 568, true);
+    await ev(`await window.__impWorkbench.nav.openCustomize();`);
+    await waitFor(`Boolean(document.querySelector('imp-sheet[data-part="nav-customize-overlay"][open][data-state="open"]'))`, '320 Customize open');
+    const a320 = await auditCustomizeRows(false);
+    assert.ok(a320.minOpenW >= 44 && a320.minOpenH >= 44 && a320.minBtnW >= 44 && a320.minBtnH >= 44, `320 targets ${JSON.stringify(a320)}`);
+    assert.equal(a320.overlaps, 0, '320 zero overlap');
+    assert.equal(a320.clipped, 0, '320 zero clipped trailing buttons');
+    assert.ok(a320.docOv <= 0 && a320.hostOv <= 0, `320 overflow doc=${a320.docOv} host=${a320.hostOv}`);
+    await pressKey('Escape', 'Escape', 27);
+    await assertOverlayClean('320 Escape');
+
+    await setVp(375, 812, true);
+    await ev(`document.documentElement.dir = 'rtl';`);
+    await touchTap('#imp-wb-nav-customize', 24);
+    await waitFor(`Boolean(document.querySelector('imp-sheet[data-part="nav-customize-overlay"][open][data-state="open"]'))`, '375 RTL Customize open');
+    const a375Rtl = await auditCustomizeRows(true);
+    assert.equal(a375Rtl.overlaps, 0, '375 RTL actions inline-end (left) with zero overlap');
+    assert.equal(a375Rtl.clipped, 0, '375 RTL zero clipped');
+    assert.ok(a375Rtl.docOv <= 0 && a375Rtl.hostOv <= 0, `375 RTL overflow doc=${a375Rtl.docOv} host=${a375Rtl.hostOv}`);
+    await touchTap(viewsOpenSel, 25);
+    await waitFor(`window.__impWorkbench.view.peek() === 'views' && !document.querySelector('[data-part="nav-customize-overlay"]')`, '375 RTL opened views');
+    await ev(`document.documentElement.removeAttribute('dir');`);
+
+    // 3. Mobile 375x812 More overflow sheet exposes unpinned views (incl. Views) for 1-tap open without pinning.
+    await clearToasts();
+    await ev(`
+      window.__impWorkbench.nav.reset({ silent: true });
+      window.__impWorkbench.nav.setPinned('views', false, { silent: true });
+      window.__impWorkbench.nav.setPinned('diff', true, { silent: true });
+      window.__impWorkbench.navigateView('tasks');
+    `);
+    await waitFor(`window.__impWorkbench.view.peek() === 'tasks' && document.getElementById('imp-wb-nav-customize').dataset.overflowCount === '1'`, '1 overflowed pinned view');
+    await touchTap('#imp-wb-nav-customize', 26);
+    await waitFor(`Boolean(document.querySelector('imp-sheet[data-part="nav-more-overlay"][open][data-state="open"]'))`, '375 More sheet open');
+    const moreAudit = await ev<{ ovIds: string[]; availIds: string[]; display: string; minH: number; maxH: number; hostOv: number }>(`
+      const host = document.querySelector('[data-part="nav-more-overlay"]');
+      const avail = host.querySelector('[data-part="nav-more-available"]');
+      const sec = avail?.closest('section');
+      const rows = avail ? [...avail.querySelectorAll('[data-action="nav-open"]')] : [];
+      return {
+        ovIds: [...host.querySelectorAll('[data-nav-overflow-id]')].map((e) => e.dataset.navOverflowId || ''),
+        availIds: avail ? [...avail.querySelectorAll('[data-page-id]')].map((e) => e.dataset.pageId || '') : [],
+        display: sec ? getComputedStyle(sec).display : 'missing',
+        minH: rows.length ? Math.min(...rows.map((e) => e.getBoundingClientRect().height)) : 0,
+        maxH: rows.length ? Math.max(...rows.map((e) => e.getBoundingClientRect().height)) : 0,
+        hostOv: host.scrollWidth - host.clientWidth,
+      };
+    `);
+    assert.deepEqual(moreAudit.ovIds, ['settings'], 'data-nav-overflow-id stays strictly overflowed pinned views');
+    assert.equal(moreAudit.display, 'flex');
+    assert.ok(moreAudit.availIds.includes('views') && moreAudit.availIds.includes('runtimes'), `More Available: ${JSON.stringify(moreAudit.availIds)}`);
+    assert.ok(moreAudit.minH >= 44 && moreAudit.maxH <= 56, `More Available row height ${moreAudit.minH}..${moreAudit.maxH}`);
+    assert.ok(moreAudit.hostOv <= 0, `More overflow ${moreAudit.hostOv}`);
+    await shot('nav_375_more_available.png');
+
+    await touchTap('[data-part="nav-more-available"] [data-page-id="views"] [data-action="nav-open"]', 27);
+    await waitFor(`window.__impWorkbench.view.peek() === 'views' && !document.querySelector('[data-part="nav-more-overlay"]')`, 'opened views from More');
+    await assertOverlayClean('375 More tap unpinned views');
+    assert.equal(await ev<boolean>(`return window.__impWorkbench.nav.pinned.peek().includes('views');`), false, 'Views stayed unpinned after More open');
+
+    // Reopen More: Views marked selected + aria-current; pinning all hides Available section (computed display: none).
+    await touchTap('#imp-wb-nav-customize', 28);
+    await waitFor(`Boolean(document.querySelector('imp-sheet[data-part="nav-more-overlay"][open][data-state="open"]'))`, '375 More reopened');
+    assert.equal(
+      await ev<string | null>(`return document.querySelector('[data-part="nav-more-available"] [data-page-id="views"] [data-action="nav-open"][selected]')?.getAttribute('aria-current') ?? null;`),
+      'page',
+    );
+    await ev(`
+      for (const id of [...window.__impWorkbench.nav.unpinned.peek()]) {
+        if (id.startsWith('v_')) continue;
+        window.__impWorkbench.nav.setPinned(id, true, { silent: true });
+      }
+    `);
+    const hadPromoted = await ev<boolean>(`return window.__impWorkbench.nav.unpinned.peek().includes('v_nav-ops');`);
+    if (hadPromoted) {
+      await ev(`const r = window.__impWorkbench.nav.setPinned('v_nav-ops', true, { silent: true }); if (r.settled) await r.settled;`);
+    }
+    await waitFor(`window.__impWorkbench.nav.unpinned.peek().length === 0`, 'all views pinned');
+    assert.equal(
+      await ev<string>(`return getComputedStyle(document.querySelector('[data-part="nav-more-available"]').closest('section')).display;`),
+      'none',
+      'empty More Available section computes display: none',
+    );
+    await pressKey('Escape', 'Escape', 27);
+    await assertOverlayClean('375 More Escape');
+    if (hadPromoted) {
+      await ev(`const r = window.__impWorkbench.nav.setPinned('v_nav-ops', false, { silent: true }); if (r.settled) await r.settled;`);
+    }
+
+    // 4. Desktop 1440x900: <= 40px rows, symmetric 2nd-click close/3rd reopen, Alt+Arrow focus retention, Enter/Space & v_nav-ops.
+    await setVp(1440, 900, false);
+    await ev(`
+      window.__impWorkbench.nav.reset({ silent: true });
+      window.__impWorkbench.nav.setPinned('views', false, { silent: true });
+      window.__impWorkbench.nav.setPinned('settings', false, { silent: true });
+      window.__impWorkbench.navigateView('chat');
+    `);
+    await waitFor(`window.__impWorkbench.view.peek() === 'chat'`, 'on chat');
+    await clickSel('#imp-wb-nav-customize');
+    await waitFor(`Boolean(document.querySelector('imp-popover[data-part="nav-customize-overlay"][open]'))`, '1440 popover open');
+    const a1440 = await auditCustomizeRows(false);
+    assert.ok(a1440.maxItemH <= 40, `1440 desktop row height ${a1440.maxItemH}px <= 40px`);
+    assert.equal(a1440.overlaps, 0);
+    assert.equal(a1440.clipped, 0);
+    await clickSel('#imp-wb-nav-customize');
+    await waitFor(`!document.querySelector('[data-part="nav-customize-overlay"]')`, '2nd click closes popover');
+    await assertOverlayClean('1440 2nd click close');
+    await clickSel('#imp-wb-nav-customize');
+    await waitFor(`Boolean(document.querySelector('imp-popover[data-part="nav-customize-overlay"][open]'))`, '3rd click reopens popover');
+
+    await ev(`document.querySelector('[data-part="nav-customize-pinned"] [data-page-id="tasks"] [data-action="nav-open"]').focus();`);
+    await pressKey('ArrowDown', 'ArrowDown', 40, 1);
+    assert.deepEqual(
+      await ev<{ idx: number; act: string; pid: string }>(`
+        const ae = document.activeElement;
+        return {
+          idx: window.__impWorkbench.nav.pinned.peek().indexOf('tasks'),
+          act: ae?.dataset?.action || '',
+          pid: ae?.closest?.('[data-page-id]')?.dataset?.pageId || '',
+        };
+      `),
+      { idx: 3, act: 'nav-open', pid: 'tasks' },
+      'Alt+ArrowDown keeps focus on moved nav-open row',
+    );
+    await pressKey('ArrowUp', 'ArrowUp', 38, 1);
+
+    await ev(`document.querySelector(${JSON.stringify(viewsOpenSel)}).focus();`);
+    await pressKey('Enter', 'Enter', 13);
+    await waitFor(`window.__impWorkbench.view.peek() === 'views' && !document.querySelector('[data-part="nav-customize-overlay"]')`, 'Enter opens unpinned views');
+    await assertOverlayClean('1440 Enter open');
+    assert.equal(await ev<boolean>(`return document.activeElement !== document.body && Boolean(document.activeElement?.isConnected);`), true, 'focus restored after Enter');
+    assert.equal(await ev<boolean>(`return window.__impWorkbench.nav.pinned.peek().includes('views');`), false);
+
+    await clickSel('#imp-wb-nav-customize');
+    await waitFor(`Boolean(document.querySelector('imp-popover[data-part="nav-customize-overlay"][open]'))`, '1440 popover for Space');
+    await ev(`document.querySelector('[data-part="nav-customize-available"] [data-page-id="settings"] [data-action="nav-open"]').focus();`);
+    await pressKey(' ', 'Space', 32);
+    await waitFor(`window.__impWorkbench.view.peek() === 'settings' && !document.querySelector('[data-part="nav-customize-overlay"]')`, 'Space opens unpinned settings');
+    assert.equal(await ev<boolean>(`return window.__impWorkbench.nav.pinned.peek().includes('settings');`), false);
+
+    if (hadPromoted) {
+      await clickSel('#imp-wb-nav-customize');
+      await waitFor(`Boolean(document.querySelector('imp-popover[data-part="nav-customize-overlay"][open]'))`, '1440 popover for v_nav-ops');
+      await clickSel('[data-part="nav-customize-available"] [data-page-id="v_nav-ops"] [data-action="nav-open"]');
+      await waitFor(`window.__impWorkbench.view.peek() === 'v_nav-ops' && !document.querySelector('[data-part="nav-customize-overlay"]')`, 'click opens unpinned v_nav-ops');
+      assert.equal(await ev<boolean>(`return window.__impWorkbench.nav.pinned.peek().includes('v_nav-ops');`), false);
+      const insts = (await apiJson('GET', '/api/views/instances?limit=200'))['instances'] as Array<{ instance: { placement: { page_slug?: string; page_nav?: string } } }>;
+      assert.equal(insts.find((x) => x.instance.placement.page_slug === 'v_nav-ops')?.instance.placement.page_nav, 'none', 'opening v_nav-ops keeps page_nav=none');
+    }
+
+    await ev(`window.__impWorkbench.nav.reset({ silent: true });`);
+    assert.deepEqual(errors, [], `unexpected runtime/HTTP errors: ${errors.join(' | ')}`);
+  });
 });

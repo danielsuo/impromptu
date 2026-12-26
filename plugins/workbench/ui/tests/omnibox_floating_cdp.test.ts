@@ -616,16 +616,17 @@ describe('desktop floating omnibox CDP (task-323)', { skip: SKIP }, () => {
     assert.equal(picker.hit, true, 'attach picker clickable');
     assert.ok(picker.bottom <= picker.barT + 0.5, 'attach picker anchored above capsule');
 
-    // Active-filter strip (`/?q=message`) grows --imp-reserve-bottom, stays clickable, and passes clicks past its trailing edge.
+    // Active-filter strip (`/?q=message`) mounts inline in #pane-topbar with 0px bottombar reserve growth and stays clickable.
     await cdp.send('Page.navigate', { url: `${baseUrl}/?q=message` });
     await waitFor(`Boolean(document.querySelector('[data-part="active-filters"]:not([hidden]) [data-part="active-filter"]') && document.querySelector('#pane-chat [data-key="fl-msg-40"]'))`, 'active-filters ready');
     await waitFrames(5);
-    const af = await ev<{ reserve: number; pillHit: boolean; rightInViews: boolean; lastClear: number }>(`
+    const af = await ev<{ reserve: number; inTopbar: boolean; inBottombar: boolean; pillHit: boolean; aboveBarInViews: boolean; lastClear: number; topH: number }>(`
       const strip = document.querySelector('[data-part="active-filters"]');
       const pill = strip.querySelector('[data-part="active-filter"]');
-      const bar = document.querySelector('#workbench-omnibox [data-part="bar"]').getBoundingClientRect();
-      const bb = document.getElementById('pane-bottombar').getBoundingClientRect();
-      const sr = strip.getBoundingClientRect(), pr = pill.getBoundingClientRect();
+      const tb = document.querySelector('#pane-topbar .imp-wb-topbar');
+      const bbEl = document.getElementById('pane-bottombar');
+      const bb = bbEl.getBoundingClientRect();
+      const pr = pill.getBoundingClientRect();
       const sc = document.querySelector('#pane-chat imp-feed imp-scroll');
       sc.scrollTop = sc.scrollHeight;
       await new Promise((r) => requestAnimationFrame(r));
@@ -634,17 +635,22 @@ describe('desktop floating omnibox CDP (task-323)', { skip: SKIP }, () => {
       const views = document.getElementById('views');
       return {
         reserve: parseFloat(getComputedStyle(views).getPropertyValue('--imp-reserve-bottom')) || 0,
+        inTopbar: Boolean(tb?.contains(strip)),
+        inBottombar: Boolean(bbEl?.contains(strip)),
         pillHit: Boolean(strip.contains(document.elementFromPoint(pr.left + pr.width / 2, pr.top + pr.height / 2))),
-        rightInViews: sr.right + 16 < bar.right ? Boolean(views.contains(document.elementFromPoint(sr.right + 20, pr.top + pr.height / 2))) : true,
+        aboveBarInViews: Boolean(views.contains(document.elementFromPoint(bb.left + bb.width / 2, bb.top - 8))),
         lastClear: Math.round(bb.top - last.bottom),
+        topH: tb ? tb.getBoundingClientRect().height : 0,
       };
     `);
-    assert.ok(af.reserve >= base.reserve + 24, `active-filters expanded reserve (${base.reserve} -> ${af.reserve})`);
+    assert.equal(af.inTopbar, true, 'active-filters mounted inline in #pane-topbar');
+    assert.equal(af.inBottombar, false, 'active-filters absent from #pane-bottombar');
+    assert.ok(Math.abs(af.reserve - base.reserve) <= 2, `active-filters kept bottombar reserve flat (${base.reserve} -> ${af.reserve})`);
     assert.equal(af.pillHit, true, 'active-filter pill clickable');
-    assert.equal(af.rightInViews, true, 'space beside active-filter pill passes through');
-    assert.ok(af.lastClear >= 4, `last filtered message clears active-filters strip (${af.lastClear}px)`);
+    assert.equal(af.aboveBarInViews, true, 'space directly above floating omnibox stays in #views');
+    assert.ok(af.lastClear >= 4, `last filtered message clears floating omnibox (${af.lastClear}px)`);
     await shot('active_filters_1440x900_dark.png');
-    // Clear the floating active-filter pill via real pointer click so reserve shrinks back and Chat stays unfiltered.
+    // Clear the topbar active-filter pill via real pointer click so Chat stays unfiltered with unchanged chrome height.
     const clrPt = await ev<{ x: number; y: number }>(`
       const r = document.querySelector('[data-part="active-filters"] .imp-wb-active-filter-clear').getBoundingClientRect();
       return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
@@ -652,8 +658,12 @@ describe('desktop floating omnibox CDP (task-323)', { skip: SKIP }, () => {
     await clickAt(clrPt.x, clrPt.y);
     await waitFor(`Boolean(document.querySelector('[data-part="active-filters"]')?.hidden && document.querySelector('#pane-chat [data-key="fl-msg-41"]'))`, 'active-filter cleared');
     await waitFrames(5);
-    const clearedReserve = await ev<number>(`return parseFloat(getComputedStyle(document.getElementById('views')).getPropertyValue('--imp-reserve-bottom')) || 0;`);
-    assert.ok(Math.abs(clearedReserve - base.reserve) <= 2, `reserve restored after clearing active filter (${clearedReserve} vs ${base.reserve})`);
+    const cleared = await ev<{ reserve: number; topH: number }>(`return {
+      reserve: parseFloat(getComputedStyle(document.getElementById('views')).getPropertyValue('--imp-reserve-bottom')) || 0,
+      topH: document.querySelector('#pane-topbar .imp-wb-topbar')?.getBoundingClientRect().height ?? 0,
+    };`);
+    assert.ok(Math.abs(cleared.reserve - base.reserve) <= 2, `reserve unchanged after clearing active filter (${cleared.reserve} vs ${base.reserve})`);
+    assert.ok(Math.abs(cleared.topH - af.topH) <= 1, `topbar height unchanged after clearing active filter (${af.topH} vs ${cleared.topH})`);
 
     // Every remaining scrollable view & split detail pane clears the floating omnibox at max scroll (1440x900).
     const panes = [

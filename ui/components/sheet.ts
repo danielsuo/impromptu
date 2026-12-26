@@ -1,4 +1,4 @@
-// <imp-sheet> — Bottom/side detent sheet w/ velocity projectSnap, rubber-band, spring().retarget() & safe-area/VK clamp (ui/SPEC.md §7.3 #99).
+// <imp-sheet> — Bottom/side detent sheet w/ velocity projectSnap, rubber-band, spring().retarget() & safe-area/VK clamp (ui/SPEC.md).
 import { type DrivableHandle, attachDrivable } from '../core/drivable';
 import { resolveSafeWorkRect } from '../core/floating';
 import { isElementInert, pushFocusScope } from '../core/focus';

@@ -928,34 +928,103 @@ pub fn flatten_single_line_bytes(raw: &str, max_bytes: usize) -> Option<String> 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ViewerHandles {
     handles: BTreeSet<String>,
+    roles: BTreeSet<String>,
+    strict: bool,
 }
 
 impl Default for ViewerHandles {
     fn default() -> Self {
-        Self { handles: BTreeSet::from(["owner".to_string(), "human".to_string()]) }
+        Self {
+            handles: BTreeSet::from(["owner".to_string(), "human".to_string()]),
+            roles: BTreeSet::from(["owner".to_string(), "human".to_string()]),
+            strict: false,
+        }
     }
 }
 
 impl ViewerHandles {
-    pub fn insert(&mut self, handle: &str) {
-        let clean = handle.trim().to_ascii_lowercase();
-        if !clean.is_empty() {
-            self.handles.insert(clean);
+    /// Constructs an empty strict handle set for `TenancyMode::MultiUser` (never seeded with
+    /// `"owner"` or `"human"` defaults).
+    pub fn empty() -> Self {
+        Self { handles: BTreeSet::new(), roles: BTreeSet::new(), strict: true }
+    }
+
+    /// Constructs a strict multi-user handle set seeded solely with an explicit `human:<id>`
+    /// principal (rejecting bare/unnamed `"human"` fallbacks and nested prefixes).
+    pub fn strict_for_human(principal: &str) -> Self {
+        let mut out = Self::empty();
+        let lc = principal.trim().trim_start_matches('@').to_ascii_lowercase();
+        if let Some(id) = lc.strip_prefix("human:") {
+            if !id.is_empty()
+                && !id.contains(':')
+                && !id.starts_with('@')
+                && !id.chars().any(char::is_whitespace)
+                && id != "human"
+            {
+                out.handles.insert(id.to_string());
+            }
         }
+        out
+    }
+
+    pub fn is_strict(&self) -> bool {
+        self.strict
+    }
+
+    pub fn handles(&self) -> &BTreeSet<String> {
+        &self.handles
+    }
+
+    pub fn roles(&self) -> &BTreeSet<String> {
+        &self.roles
+    }
+
+    pub fn insert(&mut self, handle: &str) {
+        let clean = handle.trim().trim_start_matches('@').to_ascii_lowercase();
+        let bare = clean.strip_prefix("human:").unwrap_or(&clean);
+        if bare.is_empty() || bare.contains(':') || bare.chars().any(char::is_whitespace) {
+            return;
+        }
+        if self.strict && (bare == "human" || bare.starts_with('@')) {
+            return;
+        }
+        self.handles.insert(bare.to_string());
+    }
+
+    pub fn insert_role(&mut self, role: &str) {
+        let clean = role.trim().to_ascii_lowercase();
+        let bare = clean.strip_prefix("role:").unwrap_or(&clean);
+        if matches!(bare, "owner" | "admin") || (!self.strict && bare == "human") {
+            self.roles.insert(bare.to_string());
+        }
+    }
+
+    pub fn matches_role(&self, role: &str) -> bool {
+        let clean = role.trim().to_ascii_lowercase();
+        let bare = clean.strip_prefix("role:").unwrap_or(&clean);
+        !bare.is_empty() && !bare.contains(':') && self.roles.contains(bare)
     }
 
     pub fn matches_human_id(&self, id: &str) -> bool {
         let lc = id.trim().trim_start_matches('@').to_ascii_lowercase();
         let bare = lc.strip_prefix("human:").unwrap_or(&lc);
+        if bare.is_empty() || bare.contains(':') || (self.strict && bare == "human") {
+            return false;
+        }
         self.handles.contains(bare)
     }
 
     pub fn matches_principal(&self, raw: &str) -> bool {
         let lc = raw.trim().trim_start_matches('@').to_ascii_lowercase();
         if let Some(id) = lc.strip_prefix("human:") {
-            self.handles.contains(id)
+            !id.is_empty()
+                && !id.contains(':')
+                && (!self.strict || id != "human")
+                && self.handles.contains(id)
+        } else if let Some(role) = lc.strip_prefix("role:") {
+            !role.is_empty() && !role.contains(':') && self.roles.contains(role)
         } else {
-            !lc.contains(':') && self.handles.contains(&lc)
+            !lc.contains(':') && (!self.strict || lc != "human") && self.handles.contains(&lc)
         }
     }
 }

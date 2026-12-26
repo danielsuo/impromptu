@@ -23,6 +23,10 @@ path = "tests/bridge_test.rs"
 name = "checkpoints_quota_test"
 path = "tests/checkpoints_quota_test.rs"
 
+[[test]]
+name = "standing_test"
+path = "tests/standing_test.rs"
+
 [dependencies]
 async-trait.workspace = true
 axum.workspace = true

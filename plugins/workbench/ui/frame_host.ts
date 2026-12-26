@@ -1,4 +1,4 @@
-// Fail-closed Unified Blocks plugin provenance/block gate & `<imp-frame>` host (specs/blocks.md §§2.6, 6.1, 8 #2, 9.1(1), OD-5(A)).
+// Fail-closed Unified Blocks plugin provenance/block gate & `<imp-frame>` host (specs/blocks.md, OD-5(A)).
 import type { ImpClient } from '@imp/core/host/client';
 import type { JsonSchema } from '@imp/core/dispatch';
 import { type Capability, type CapabilityManifest, clampTaintedManifest, isReadOnlyCapability } from '@imp/core/doors';

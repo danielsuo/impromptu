@@ -443,3 +443,75 @@ fn traces_db_path_for_store_derives_sibling_traces_db() {
         std::path::Path::new("/tmp/traces.db")
     );
 }
+
+#[test]
+fn traces_db_path_for_store_hashes_remote_uris_without_leaking_credentials() {
+    let u1 = Path::new(
+        "postgres://alice:trace_pw_one@127.0.0.1:55432/impromptu?sslmode=verify-full&sslrootcert=/etc/certs/ca.crt",
+    );
+    let u2 = Path::new(
+        "postgres://alice:trace_pw_two@127.0.0.1:55432/impromptu?sslmode=verify-full&sslrootcert=/etc/certs/ca.crt",
+    );
+    let u_red = Path::new(
+        "postgres://alice:<redacted>@127.0.0.1:55432/impromptu?sslmode=verify-full&sslrootcert=/etc/certs/ca.crt",
+    );
+    let u_alt = Path::new(
+        "postgresql://alice:trace_pw_one@127.0.0.1:55433/alt_app?sslmode=require&schema=alt",
+    );
+    let p1 = traces_db_path_for_store(u1);
+    let p2 = traces_db_path_for_store(u2);
+    let p_red = traces_db_path_for_store(u_red);
+    let p_alt = traces_db_path_for_store(u_alt);
+
+    let expected_base = std::env::var("IMP_STATE_DIR")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(impromptu_core::config::state_dir);
+
+    for (p, label) in [(&p1, "p1"), (&p2, "p2"), (&p_red, "p_red"), (&p_alt, "p_alt")] {
+        let s = p.to_string_lossy();
+        assert_eq!(p.file_name().and_then(|n| n.to_str()), Some("traces.db"), "{label}: {s}");
+        assert!(p.starts_with(&expected_base), "{label}: {s} not under {}", expected_base.display());
+        for forbidden in [
+            "trace_pw_one",
+            "trace_pw_two",
+            "postgres:",
+            "postgresql:",
+            "alice",
+            "sslrootcert",
+            "<redacted>",
+        ] {
+            assert!(!s.contains(forbidden), "{label}: leaked '{forbidden}' in {s}");
+        }
+    }
+    assert_eq!(p1, p2, "remote traces.db path must stay stable across password rotation");
+    assert_eq!(p1, p_red, "redacted and raw remote URIs must share one traces.db path");
+    assert_ne!(p1, p_alt, "distinct remote endpoints must isolate traces.db paths");
+
+    // Defense in depth: opening a raw remote URI directly must fail closed with
+    // a redacted error and never create a relative `<scheme>:` directory.
+    let raw_uri = Path::new("pgtapeleak://alice:trace_pw_raw@127.0.0.1:55432/app/traces.db");
+    let res = TraceDb::open(raw_uri);
+    let stray = Path::new("pgtapeleak:");
+    let created_stray = stray.exists();
+    if created_stray {
+        let _ = std::fs::remove_dir_all(stray);
+    }
+    let err = match res {
+        Ok(_) => panic!("TraceDb::open must reject raw remote URI (created_stray={created_stray})"),
+        Err(e) => e,
+    };
+    assert!(!created_stray, "TraceDb::open created relative pgtapeleak: directory");
+    assert!(!err.contains("trace_pw_raw"), "password leaked in error: {err}");
+    assert!(TraceDb::open_readonly(raw_uri).unwrap().is_none());
+
+    // Even a remote URI whose last path segment is `traces.db` must not leak in errors.
+    let fric_err = impromptu_tape::diagnose_friction(&impromptu_tape::FrictionDiagnosisInput {
+        store_path: Some(raw_uri.to_string_lossy().into_owned()),
+        ..Default::default()
+    })
+    .expect_err("missing remote sidecar traces.db should error cleanly");
+    assert!(!fric_err.contains("trace_pw_raw") && !fric_err.contains("pgtapeleak:"), "{fric_err}");
+}

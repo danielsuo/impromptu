@@ -1,4 +1,4 @@
-// V0 Component #13: <imp-switch> — Light-DOM role="switch" w/ crisp thumb glide, RTL mirror & touch drag (ui/SPEC.md §§2.5, 7.3 #13).
+// V0 Component #13: <imp-switch> — Light-DOM role="switch" w/ crisp thumb glide, RTL mirror & touch drag (ui/SPEC.md).
 
 import type { DrivableSpec, JsonObject } from '../core/drivable';
 import { projectSnap } from '../core/gesture';

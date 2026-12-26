@@ -1,4 +1,4 @@
-// <imp-skeleton> — zero-CLS 120ms-delayed phase-synced shimmer (ui/SPEC.md §7.1, §7.3 #42).
+// <imp-skeleton> — zero-CLS 120ms-delayed phase-synced shimmer (ui/SPEC.md).
 
 export type SkeletonVariant = 'text' | 'rect' | 'circle';
 

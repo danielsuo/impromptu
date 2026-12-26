@@ -3,6 +3,43 @@
 
 use super::*;
 
+pub(super) fn register_shared_edge_schemas(reg: &mut GraphSchemaRegistry) -> Result<(), String> {
+    // Match canonical edge schemas in `plugins/tasks` and `plugins/swarm` regardless of plugin
+    // registration order on a shared `Store`.
+    reg.register_edge(
+        EdgeSchema::any(EdgeKind::new(EDGE_ASSIGNED_TO).expect("valid edge")).with_to_actors([
+            ActorHandleKind::Human,
+            ActorHandleKind::Agent,
+            ActorHandleKind::Role,
+        ]),
+    )?;
+    reg.register_edge(
+        EdgeSchema::new(
+            EdgeKind::new(EDGE_LEADS).expect("valid edge"),
+            std::iter::empty(),
+            std::iter::empty(),
+        )
+        .with_from_actors([ActorHandleKind::Human, ActorHandleKind::Agent]),
+    )?;
+    let task_kind = NodeKind::new(NODE_KIND_TASK).expect("valid kind");
+    reg.register_edge(EdgeSchema::new(
+        EdgeKind::new(EDGE_SUBTASK_OF).expect("valid edge"),
+        [task_kind.clone()],
+        [task_kind],
+    ))?;
+    for ek in [
+        EDGE_ABOUT,
+        EDGE_DEPENDS_ON,
+        EDGE_DERIVED_FROM,
+        EDGE_RELATES_TO,
+        EDGE_REPLIES_TO,
+        EDGE_WORKING_ON,
+    ] {
+        reg.register_edge(EdgeSchema::any(EdgeKind::new(ek).expect("valid edge")))?;
+    }
+    Ok(())
+}
+
 impl AgentCoordinator {
     pub(super) async fn capture_baseline_checkpoint(
         &self,
@@ -177,6 +214,18 @@ impl AgentCoordinator {
         plugin_ids: &[String],
         caller: Arc<dyn RpcAgentRuntimeCaller>,
     ) -> Vec<String> {
+        self.sync_rpc_runtimes_with_generations(plugin_ids, None, caller)
+            .await
+    }
+
+    /// Like [`Self::sync_rpc_runtimes`], additionally disconnecting live sessions owned by any
+    /// runtime plugin whose running generation changed or disappeared from `runtime_generations`.
+    pub async fn sync_rpc_runtimes_with_generations(
+        &self,
+        plugin_ids: &[String],
+        runtime_generations: Option<&BTreeMap<String, String>>,
+        caller: Arc<dyn RpcAgentRuntimeCaller>,
+    ) -> Vec<String> {
         let desired: BTreeSet<String> = plugin_ids
             .iter()
             .map(|s| s.trim().to_string())
@@ -194,11 +243,30 @@ impl AgentCoordinator {
             }
             removed
         };
-        for (_, rid) in stale {
+        for (pid, rid) in stale {
+            lock_or_recover(&self.inner.rpc_runtime_generations).remove(&pid);
+            self.disconnect_runtime_sessions(&rid, "agent_runtime_removed");
             let _ = self.inner.registry.unregister_runtime(&rid);
         }
         let mut warnings = Vec::new();
         for pid in desired {
+            if let Some(gens) = runtime_generations {
+                let next_gen = gens.get(&pid).map(String::as_str);
+                let prev_gen = lock_or_recover(&self.inner.rpc_runtime_generations)
+                    .get(&pid)
+                    .cloned();
+                if let Some(prev) = prev_gen {
+                    if next_gen != Some(prev.as_str()) {
+                        lock_or_recover(&self.inner.rpc_runtime_generations).remove(&pid);
+                        let reason = if next_gen.is_some() {
+                            "agent_runtime_restarted"
+                        } else {
+                            "agent_runtime_exited"
+                        };
+                        self.disconnect_runtime_sessions(&pid, reason);
+                    }
+                }
+            }
             match RpcAgentRuntime::connect(
                 pid.clone(),
                 Arc::clone(&caller),
@@ -216,18 +284,230 @@ impl AgentCoordinator {
                     }
                     match self.register_runtime(Arc::new(rt)) {
                         Ok(()) => {
-                            lock_or_recover(&self.inner.rpc_runtimes).insert(pid, rid);
+                            lock_or_recover(&self.inner.rpc_runtimes).insert(pid.clone(), rid);
+                            if let Some(gen_id) =
+                                runtime_generations.and_then(|m| m.get(&pid)).cloned()
+                            {
+                                lock_or_recover(&self.inner.rpc_runtime_generations)
+                                    .insert(pid, gen_id);
+                            }
                         }
                         Err(e) => warnings.push(format!("register '{pid}': {e}")),
                     }
                 }
-                Err(e) => warnings.push(format!("describe '{pid}': {e}")),
+                Err(e) => {
+                    if lock_or_recover(&self.inner.rpc_runtime_generations)
+                        .remove(&pid)
+                        .is_some()
+                    {
+                        self.disconnect_runtime_sessions(&pid, "agent_runtime_unavailable");
+                    }
+                    warnings.push(format!("describe '{pid}': {e}"));
+                }
             }
         }
         self.inner
             .rpc_runtimes_synced
             .store(true, Ordering::Release);
         warnings
+    }
+
+    /// Marks every live session owned by `runtime_id` as `Disconnected` and cancels pending
+    /// interactions/turns so standing supervisors and callers can cleanly resume.
+    pub fn disconnect_runtime_sessions(&self, runtime_id: &str, reason: &str) -> Vec<String> {
+        let sids: Vec<String> = lock_or_recover(&self.inner.live)
+            .iter()
+            .filter(|(_, l)| l.runtime.descriptor().runtime_id == runtime_id)
+            .map(|(sid, _)| sid.clone())
+            .collect();
+        for sid in &sids {
+            self.on_disconnect(sid, reason);
+        }
+        sids
+    }
+
+    pub(crate) fn disconnect_session(&self, session_id: &str, reason: &str) {
+        self.on_disconnect(session_id, reason);
+    }
+
+    pub(crate) async fn create_standing_session(
+        &self,
+        req: CreateSessionRequest,
+        deploy_name: &str,
+    ) -> Result<AgentSessionRecord, String> {
+        self.create_session_inner(req, None, Some(deploy_name.to_string()))
+            .await
+    }
+
+    pub(crate) async fn resume_standing_session(
+        &self,
+        req: ResumeSessionRequest,
+        preserve_quota_wakes: bool,
+    ) -> Result<AgentSessionRecord, String> {
+        self.resume_session_inner(req, preserve_quota_wakes).await
+    }
+
+    pub(crate) fn is_session_live(&self, session_id: &str) -> bool {
+        lock_or_recover(&self.inner.live).contains_key(session_id)
+    }
+
+    pub(crate) fn set_standing_guard(&self, session_id: &str, deploy_name: &str) {
+        lock_or_recover(&self.inner.standing_guards)
+            .insert(session_id.to_string(), deploy_name.to_string());
+    }
+
+    pub(crate) fn clear_standing_guard(&self, session_id: &str, deploy_name: &str) {
+        let mut g = lock_or_recover(&self.inner.standing_guards);
+        if g.get(session_id).is_some_and(|d| d == deploy_name) {
+            g.remove(session_id);
+        }
+    }
+
+    pub(crate) fn is_standing_guarded(&self, session_id: &str) -> bool {
+        lock_or_recover(&self.inner.standing_guards).contains_key(session_id)
+    }
+
+    pub(crate) fn prepare_standing_resume(
+        &self,
+        session_id: &str,
+        principal: &str,
+        deploy_name: &str,
+        reason: &str,
+    ) -> Result<AgentSessionRecord, String> {
+        let cur = self.require_session(session_id)?;
+        if let Some(ref existing_p) = cur.principal {
+            if existing_p != principal {
+                return Err(format!(
+                    "standing session '{session_id}' belongs to principal '{existing_p}', expected '{principal}'"
+                ));
+            }
+        }
+        let is_live = self.is_session_live(session_id);
+        let orphan_active =
+            !is_live && (cur.status.is_turn_active() || cur.status == SessionStatus::Creating);
+        let needs_meta = cur.principal.as_deref() != Some(principal)
+            || cur.standing_deploy.as_deref() != Some(deploy_name);
+        if !orphan_active && !needs_meta {
+            return Ok(cur);
+        }
+        let fail = TurnFailure::new(TurnFailureCode::Disconnected, redact_secrets(reason));
+        self.update_session(session_id, |r| {
+            r.principal = Some(principal.to_string());
+            r.standing_deploy = Some(deploy_name.to_string());
+            if orphan_active && (r.status.is_turn_active() || r.status == SessionStatus::Creating) {
+                r.status = SessionStatus::Disconnected;
+                r.active_turn_id = None;
+                r.last_error = Some(fail.clone());
+            }
+            r.updated_at_ms = epoch_now_ms();
+        })
+    }
+
+    pub(crate) async fn close_session_internal(
+        &self,
+        session_id: &str,
+        preserve_quota_wakes: bool,
+    ) -> Result<AgentSessionRecord, String> {
+        self.close_session_with_timeout(session_id, preserve_quota_wakes, None)
+            .await
+    }
+
+    pub(crate) async fn close_session_with_timeout(
+        &self,
+        session_id: &str,
+        preserve_quota_wakes: bool,
+        close_timeout: Option<Duration>,
+    ) -> Result<AgentSessionRecord, String> {
+        let sid = req_str("session_id", session_id)?;
+        let cur = self.require_session(&sid)?;
+        let removed = lock_or_recover(&self.inner.live).remove(&sid);
+        if let Some(ref l) = removed {
+            l.session_cancel.cancel();
+            l.revoke_bridges();
+            self.inner.event_router.unbind(&sid);
+        }
+        let _ = self.inner.inbox.cancel_session(&sid, "session_closed")?;
+        if cur.status == SessionStatus::Closed && removed.is_none() {
+            if !preserve_quota_wakes {
+                let _ = cancel_session_quota_wakes(
+                    &self.inner.store,
+                    &self.inner.caller,
+                    &sid,
+                    "session_closed",
+                    false,
+                    epoch_now_ms(),
+                );
+            }
+            return Ok(cur);
+        }
+        let close_err = match removed {
+            Some(mut l) => {
+                finish_active(l.active_turn.take(), &sid, "session_closed", None);
+                let err = if l.runtime_session_id.is_empty() {
+                    None
+                } else if let Some(limit) = close_timeout {
+                    match tokio::time::timeout(
+                        limit,
+                        l.runtime.close_session(&l.runtime_session_id),
+                    )
+                    .await
+                    {
+                        Ok(res) => res.err(),
+                        Err(_) => Some(format!("runtime close timed out after {limit:?}")),
+                    }
+                } else {
+                    l.runtime.close_session(&l.runtime_session_id).await.err()
+                };
+                l.shutdown_bridges().await;
+                err
+            }
+            None => None,
+        };
+        let now = epoch_now_ms();
+        if !preserve_quota_wakes {
+            let _ = cancel_session_quota_wakes(
+                &self.inner.store,
+                &self.inner.caller,
+                &sid,
+                "session_closed",
+                false,
+                now,
+            );
+        }
+        let closed = self.update_session(&sid, |r| {
+            r.status = SessionStatus::Closed;
+            r.active_turn_id = None;
+            r.updated_at_ms = now;
+            r.closed_at_ms = Some(now);
+        })?;
+        close_err.map_or(Ok(closed), |e| {
+            Err(format!("close_session failed for '{sid}': {e}"))
+        })
+    }
+
+    pub async fn usage_snapshot(&self, session_id: &str) -> Result<RuntimeUsageSnapshot, String> {
+        let sid = req_str("session_id", session_id)?;
+        let rec = self.require_session(&sid)?;
+        let live_rt = lock_or_recover(&self.inner.live)
+            .get(&sid)
+            .map(|l| (l.runtime.clone(), l.runtime_session_id.clone()));
+        if let Some((rt, rsid)) = live_rt {
+            let pulled = rt.usage_snapshot(&rsid).await?;
+            for mut ev in pulled.events {
+                ev.provenance.session_id.get_or_insert_with(|| sid.clone());
+                if ev.provenance.agent_id.is_empty() {
+                    ev.provenance.agent_id = rec.agent_id.clone();
+                }
+                self.inner.usage.ingest_event(&rec.origin, ev)?;
+            }
+            for p in pulled.quota_profiles {
+                self.inner.usage.ingest_quota_profile(p)?;
+            }
+            for s in pulled.quota_snapshots {
+                self.inner.usage.ingest_quota_snapshot(s)?;
+            }
+        }
+        Ok(self.inner.usage.session_snapshot(&sid))
     }
 
     pub async fn revert_session(
@@ -490,7 +770,12 @@ impl AgentCoordinator {
                 cur.status.as_str()
             ));
         }
-        if quota_wake && cur.status == SessionStatus::Closed {
+        if quota_wake && cur.status == SessionStatus::Closed && !self.is_standing_guarded(&sid) {
+            if cur.standing_deploy.is_some() {
+                return Err(format!(
+                    "target standing agent_session '{sid}' is closed pending supervisor resume"
+                ));
+            }
             trig.status = CronTriggerStatus::Paused;
             trig.next_fire_at_ms = None;
             let _ = persist_cron_trigger(
@@ -552,7 +837,7 @@ impl AgentCoordinator {
 
         let is_live = lock_or_recover(&self.inner.live).contains_key(&sid);
         let needs_resume = if quota_wake {
-            !is_live || matches!(cur.status, SessionStatus::Disconnected)
+            !is_live || matches!(cur.status, SessionStatus::Disconnected | SessionStatus::Closed)
         } else {
             !is_live
                 || matches!(
@@ -701,13 +986,18 @@ impl AgentCoordinator {
         let mut out = Vec::with_capacity(due.len());
         for trig in due {
             // Defer quota_reset wakes quietly until the target runtime is registered or the first
-            // `sync_rpc_runtimes` pass completes, avoiding startup spin or premature attempt burn.
-            if !synced && is_quota_reset_trigger(&trig) {
+            // `sync_rpc_runtimes` pass completes (and while a closed standing session awaits its
+            // supervisor), avoiding startup spin or premature attempt burn.
+            if is_quota_reset_trigger(&trig) {
                 if let Some(ref sid) = trig.target_session_id {
                     let is_live = lock_or_recover(&self.inner.live).contains_key(sid);
                     if !is_live {
                         if let Ok(rec) = self.require_session(sid) {
-                            if self.inner.registry.runtime(&rec.runtime_id).is_none() {
+                            if (!synced && self.inner.registry.runtime(&rec.runtime_id).is_none())
+                                || (rec.standing_deploy.is_some()
+                                    && rec.status == SessionStatus::Closed
+                                    && !self.is_standing_guarded(sid))
+                            {
                                 continue;
                             }
                         }

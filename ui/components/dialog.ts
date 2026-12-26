@@ -1,4 +1,4 @@
-// <imp-dialog> — Native Top-Layer modal <dialog>, FocusLayer 'modal', CloseWatcher, scroll lock & presence() (ui/SPEC.md §7.3 #90).
+// <imp-dialog> — Native Top-Layer modal <dialog>, FocusLayer 'modal', CloseWatcher, scroll lock & presence() (ui/SPEC.md).
 import { type DrivableHandle, attachDrivable } from '../core/drivable';
 import { getResponderChain, isElementInert, isElementVisible, pushFocusScope } from '../core/focus';
 import { presence } from '../core/motion';

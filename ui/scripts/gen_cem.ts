@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Deterministic zero-dependency Custom Elements Manifest v2.1.0 + /llms.txt generator
-// for Impromptu UI (ui/SPEC.md §§1.2, 2.2, 5.1, 7.1, 8.4).
+// for Impromptu UI (ui/SPEC.md).
 //
 // Auto-discovers all shipped v2 Light-DOM components (paired ui/components/<name>.{ts,css}),
 // the 44 public semantic --imp-* tokens (ui/theme/theme.ts), and all @imp/core modules,

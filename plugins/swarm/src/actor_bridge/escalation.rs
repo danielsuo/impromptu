@@ -2,7 +2,10 @@
 
 use crate::activity::{extract_explicit_trigger_refs, normalize_node_ref};
 use crate::actors::{actor_get, actor_patch_meta, agent_list, set_working_on, strip_agent_prefix};
-use crate::conversation::{is_valid_thread_parent, reply_in_store, walk_to_thread_root, ReplyReq, BRANCH_TAG};
+use crate::conversation::{
+    is_isolated_branch_node, is_side_question_branch, is_valid_thread_parent, reply_in_store,
+    walk_to_thread_root, ReplyReq,
+};
 use crate::edges::{
     list_registered_plugin_channels, list_registered_user_channels,
     resolve_about_tag_plugin_channel, resolve_node_channel,
@@ -10,9 +13,10 @@ use crate::edges::{
 use crate::process::opt_trimmed;
 use crate::store_util::has_tag;
 use crate::task_dispatch::TAG_TASK;
+use crate::waiting::{is_multi_user_config_path, is_multi_user_store, WaitTarget, WaitTargetKind};
 use impromptu_core::{lock_or_recover, Context, Output};
 use impromptu_turn::ContextTurnExt;
-use impromptu_store::{Caller, Handle, Node, Store, DEFAULT_HUMAN_PRINCIPAL};
+use impromptu_store::{is_human_principal, Caller, Handle, Node, Store, DEFAULT_HUMAN_PRINCIPAL};
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
 
@@ -91,20 +95,23 @@ pub fn attach_error_escalation(
         }
     });
 
-    let (st_d, caller_d, role_d, target_d, trig_d, esc_d) = (
+    let cfg_path = impromptu_core::config::config_path(&ctx.trusted());
+    let (st_d, caller_d, role_d, target_d, cfg_d, trig_d, esc_d) = (
         st.clone(),
         caller.clone(),
         role_owned.clone(),
         target.clone(),
+        cfg_path,
         Arc::clone(&active_trigger),
         Arc::clone(&escalated_turn),
     );
     ctx.on("store:error_escalation", ["turn.error", "turn.done"], move |inp, _| {
-        let (st_c, caller_c, role_c, target_c, trig_slot, esc_slot) = (
+        let (st_c, caller_c, role_c, target_c, cfg_c, trig_slot, esc_slot) = (
             st_d.clone(),
             caller_d.clone(),
             role_d.clone(),
             target_d.clone(),
+            cfg_d.clone(),
             Arc::clone(&trig_d),
             Arc::clone(&esc_d),
         );
@@ -204,6 +211,7 @@ pub fn attach_error_escalation(
                             &st_c,
                             &caller_c,
                             role_c.as_deref(),
+                            cfg_c.as_deref(),
                             &trig_nids,
                             &summary,
                         );
@@ -454,10 +462,92 @@ fn resolve_error_reply_root(store: &Store, trigger_node: &Node) -> Option<Node> 
     None
 }
 
+fn parse_escalation_human(raw: &str, multi_user: bool) -> Option<String> {
+    let low = raw.trim().to_ascii_lowercase();
+    is_human_principal(&low)
+        .then(|| WaitTarget::parse(&low).ok())
+        .flatten()
+        .filter(|t| t.kind() == WaitTargetKind::Human)
+        .map(|t| t.as_target_string())
+        .filter(|s| !multi_user || s != DEFAULT_HUMAN_PRINCIPAL)
+}
+
+fn node_human_principal(node: &Node, multi_user: bool) -> Option<String> {
+    if let Some(h) = parse_escalation_human(&node.owner, multi_user) {
+        return Some(h);
+    }
+    for key in ["initiating_principal", "initiator", "author", "assigned_to", "to"] {
+        if let Some(raw) = node.body.get(key).and_then(Value::as_str) {
+            if let Some(h) = parse_escalation_human(raw, multi_user) {
+                return Some(h);
+            }
+        }
+        if let Some(arr) = node.body.get(key).and_then(Value::as_array) {
+            for raw in arr.iter().filter_map(Value::as_str) {
+                if let Some(h) = parse_escalation_human(raw, multi_user) {
+                    return Some(h);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn resolve_escalation_human_target(
+    store: &Store,
+    trigger_node: &Node,
+    root_node: &Node,
+    cfg_path: Option<&std::path::Path>,
+) -> String {
+    let multi_user = is_multi_user_config_path(cfg_path) || is_multi_user_store(store);
+    if let Some(h) = node_human_principal(trigger_node, multi_user)
+        .or_else(|| node_human_principal(root_node, multi_user))
+    {
+        return h;
+    }
+    for n in [trigger_node, root_node] {
+        for e in store
+            .edge_list_kind(Some(&n.id), None, Some(crate::edges::EDGE_KIND_ASSIGNED_TO))
+            .unwrap_or_default()
+        {
+            if let Some(h) = parse_escalation_human(&e.dst, multi_user) {
+                return h;
+            }
+        }
+        for key in ["origin_message_id", "origin_thread_id"] {
+            if let Some(id) = n.body.get(key).and_then(Value::as_str).and_then(normalize_node_ref) {
+                if let Some(orig) = store.node_get(&id).ok().flatten().filter(|x| !x.deleted) {
+                    if let Some(h) = node_human_principal(&orig, multi_user) {
+                        return h;
+                    }
+                }
+            }
+        }
+        for e in store
+            .edge_list_kind(Some(&n.id), None, Some(crate::edges::EDGE_KIND_DERIVED_FROM))
+            .unwrap_or_default()
+        {
+            if let Some(id) = normalize_node_ref(&e.dst) {
+                if let Some(orig) = store.node_get(&id).ok().flatten().filter(|x| !x.deleted) {
+                    if let Some(h) = node_human_principal(&orig, multi_user) {
+                        return h;
+                    }
+                }
+            }
+        }
+    }
+    if multi_user {
+        crate::waiting::MULTI_USER_FALLBACK_WAIT_TARGET.to_string()
+    } else {
+        DEFAULT_HUMAN_PRINCIPAL.to_string()
+    }
+}
+
 fn surface_conversational_turn_error(
     store: &Store,
     caller: &Caller,
     role: Option<&str>,
+    cfg_path: Option<&std::path::Path>,
     trigger_ids: &[String],
     summary: &str,
 ) {
@@ -471,8 +561,8 @@ fn surface_conversational_turn_error(
     let trigger_id = trigger_node.id.as_str();
     let trigger_ts = trigger_node.updated_at;
     let root_id = root_node.id.clone();
-    let isolated_branch =
-        root_node.has_tag(BRANCH_TAG) && root_node.body["isolated"].as_bool().unwrap_or(true);
+    let isolated_branch = is_isolated_branch_node(&root_node);
+    let side_question = is_side_question_branch(&root_node);
     let me = caller.principal.as_str();
     let mut reply_targets = vec![Handle::Node(root_id.clone()).as_str()];
     if trigger_id != root_id {
@@ -500,7 +590,13 @@ fn surface_conversational_turn_error(
     }
     let bare_me = strip_agent_prefix(me);
     let body = format!("⚠️ **@{bare_me}** could not respond ({summary})");
-    let to = if isolated_branch { Vec::new() } else { vec![DEFAULT_HUMAN_PRINCIPAL.into()] };
+    let (to, waiting_on) = if isolated_branch {
+        (Vec::new(), Vec::new())
+    } else {
+        let target = resolve_escalation_human_target(store, &trigger_node, &root_node, cfg_path);
+        let waits = if side_question { Vec::new() } else { vec![target.clone()] };
+        (vec![target], waits)
+    };
     if reply_in_store(
         store,
         caller,
@@ -509,6 +605,7 @@ fn surface_conversational_turn_error(
             thread_id: Some(root_id.clone()),
             node_id: Some(root_id),
             to,
+            waiting_on,
             ..Default::default()
         },
     )

@@ -457,17 +457,23 @@ impl StoreHooks {
         Ok(())
     }
 
-    fn apply_oop_isolated_edge_kinds(&self, exec: &ExecPlugins) {
+    fn apply_isolated_edge_kinds<'a>(&self, kinds: impl IntoIterator<Item = &'a str>) {
         let Some(backend) = self.backend.upgrade() else {
             return;
         };
-        for spec in exec.specs() {
-            for k in &spec.isolated_edge_kinds {
-                if let Ok(valid) = validate_edge_kind(Some(k)) {
-                    backend.isolate_edge_kind(&valid);
-                }
+        for k in kinds {
+            if let Ok(valid) = validate_edge_kind(Some(k)) {
+                backend.isolate_edge_kind(&valid);
             }
         }
+    }
+
+    fn apply_oop_isolated_edge_kinds(&self, exec: &ExecPlugins) {
+        self.apply_isolated_edge_kinds(
+            exec.specs()
+                .iter()
+                .flat_map(|spec| spec.isolated_edge_kinds.iter().map(String::as_str)),
+        );
     }
 
     /// Atomically enables or disables every `core::Func` owned by `group` on this
@@ -539,17 +545,23 @@ impl StoreHooks {
     ) -> Result<usize, String> {
         self.oop_load_once
             .get_or_try_init(|| async move {
-                let mut exec = ExecPlugins::from_store_config_with_roots(cfg_path, roots)?;
+                let resolved_cfg = impromptu_core::config::resolve_config_path(cfg_path);
+                let (spawnable_roots, skipped_isolated) =
+                    filter_ungranted_missing_store_roots(resolved_cfg.as_deref(), roots)?;
+                let mut exec =
+                    ExecPlugins::from_store_config_with_roots(cfg_path, &spawnable_roots)?;
                 if exec.specs().is_empty() {
+                    self.apply_isolated_edge_kinds(skipped_isolated.iter().map(String::as_str));
                     return Ok(0);
                 }
                 if host_ctx.config_path.is_none() {
-                    host_ctx.config_path = impromptu_core::config::resolve_config_path(cfg_path);
+                    host_ctx.config_path = resolved_cfg;
                 }
                 exec.apply_host_context(&host_ctx);
                 let count = exec.specs().len();
                 exec.prepare().await?;
                 self.install_plugin(&exec)?;
+                self.apply_isolated_edge_kinds(skipped_isolated.iter().map(String::as_str));
                 self.apply_oop_isolated_edge_kinds(&exec);
                 *self.oop_plugins.lock().unwrap_or_else(|e| e.into_inner()) = Some(exec);
                 Ok(count)
@@ -2138,4 +2150,91 @@ fn exec_table_state_query(
         Err(e) if e.contains("is not registered") || e.contains("no such table") => Ok(None),
         Err(e) => Err(e),
     }
+}
+
+/// Filters ambient `IMP_STORE_PLUGIN_ROOTS` entries for standalone OOP store
+/// binaries (e.g. `impromptu-postgres-store`) that do not link the host's
+/// in-process store-plugin built-ins.
+///
+/// An ambient root is skipped only when it is neither registered in-process nor
+/// backed by an executable on disk, AND the operator did not explicitly enable,
+/// grant capabilities to, or override `cmd` for it (or any of its store-scoped
+/// groups). Explicitly enabled/granted roots and `[plugins].paths` entries stay
+/// strictly fail-closed. Declared `isolated_edge_kinds` from enabled skipped
+/// manifests are returned so pub/sub edge isolation still applies before the
+/// first commit.
+fn filter_ungranted_missing_store_roots(
+    cfg_path: Option<&Path>,
+    roots: &[std::path::PathBuf],
+) -> Result<(Vec<std::path::PathBuf>, Vec<String>), String> {
+    use impromptu_core::plugin::{
+        is_spec_enabled_in_config, is_store_backend_plugin, load_spec_from_path,
+        lookup_builtin_for_spec, policy_for_plugin, resolve_command_program,
+    };
+
+    if roots.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let root_val = cfg_path
+        .filter(|p| p.exists())
+        .map(impromptu_core::config::load_config_json)
+        .transpose()?;
+    let root_obj = root_val.as_ref().and_then(Value::as_object);
+    let mut kept = Vec::with_capacity(roots.len());
+    let mut skipped_isolated = Vec::new();
+    for root in roots {
+        let manifest_ok = if root.is_dir() {
+            root.join("plugin.toml").is_file()
+        } else {
+            root.is_file()
+        };
+        if !manifest_ok {
+            continue;
+        }
+        let mut spec = load_spec_from_path(root, cfg_path)?;
+        if !spec.is_store_oop_eligible()
+            || is_store_backend_plugin(&spec.name)
+            || spec.cmd.is_empty()
+            || lookup_builtin_for_spec(&spec).is_some()
+        {
+            kept.push(root.clone());
+            continue;
+        }
+        let policy = policy_for_plugin(cfg_path, &spec.name)?;
+        let mut explicitly_requested = policy.enabled == Some(true)
+            || policy.grant_manifest
+            || policy.allow.is_some()
+            || policy.cmd.is_some()
+            || spec.cmd_overridden
+            || !spec.allowed.0.is_empty();
+        if !explicitly_requested {
+            for group in spec.groups_in_scope("store") {
+                if policy_for_plugin(cfg_path, &group.name)?.enabled == Some(true) {
+                    explicitly_requested = true;
+                    break;
+                }
+            }
+        }
+        if explicitly_requested {
+            kept.push(root.clone());
+            continue;
+        }
+        let prog = &spec.cmd[0];
+        let Ok(resolved) = resolve_command_program(prog, &spec) else {
+            kept.push(root.clone());
+            continue;
+        };
+        let is_bare = !prog.contains('/') && !prog.contains('\\');
+        let exists = resolved.is_file()
+            || (is_bare && crate::rpc_backend::resolve_bare_store_exe(prog, false).is_file());
+        if exists {
+            kept.push(root.clone());
+            continue;
+        }
+        spec.scope = Some("store".to_string());
+        if is_spec_enabled_in_config(&spec, root_obj, None, None) {
+            skipped_isolated.extend(spec.isolated_edge_kinds);
+        }
+    }
+    Ok((kept, skipped_isolated))
 }

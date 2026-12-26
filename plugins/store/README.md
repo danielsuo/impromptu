@@ -8,7 +8,11 @@ Domain-free, tag-native durable coordination graph (`Store`, `StoreBackend`,
 adapter (`StoreAdapter`, `StoreRouter`, `StoreWatcher` + `StoreWatcherHooks`).
 Contains zero application domain schemas or coordination policy: actors,
 conversations, dependency DAG rules, deduplication, UI widgets, and external
-connectors live in their owning plugins and crates.
+connectors live in their owning plugins and crates. `StoreBackend` and the typed
+`store/*` RPC catalog are the primary Store contract; `SqliteBackend` and
+`MemoryBackend` are strictly zero-config reference implementations. Follow
+`plugins/store/skills/store/SKILL.md` when editing `plugins/store/` or any
+`[contracts] store = 1` backend.
 
 ## Structure
 
@@ -80,5 +84,17 @@ connectors live in their owning plugins and crates.
     or Unix domain sockets (`--listen <SOCKET_PATH>`).
 -   `src/bin/{cli,store}.rs`: Standalone `store_cli` terminal binary (`status`,
     `node`, `edge`, `commit`, `event-emit`, `events-since`, `tail`, `compact`).
--   `tests/*.rs`: Store, SQLite, RPC, scratch, parity, CLI, watcher, and tags
-    tests.
+-   `src/conformance.rs` / `src/conformance/checks.rs`: Domain-free,
+    `default = []` (zero-SQLite) multi-backend conformance suite
+    (`BackendCapabilities` without `Default`, `run_conformance`,
+    `run_conformance_with_clock`, `run_op_dedupe_limits_conformance`,
+    `ConformanceSnapshot`, `assert_snapshot_parity`).
+-   `skills/store/SKILL.md` & `skills/store/references/contract-surface.md`:
+    Auto-discovered bidirectional Store contract propagation skill for writers
+    and reviewers.
+-   `verifiers/contract_matrix.toml` & `verifiers/verify.sh`: Canonical
+    per-backend default/N-A matrix, classified inherent `pub fn` map, and
+    `METHOD_STORE_*` surface map enforced by `verifiers/doctor.sh`
+    (`store-contract-parity`).
+-   `tests/*.rs`: Store, SQLite, RPC, scratch, conformance, parity, CLI,
+    watcher, and tags tests.

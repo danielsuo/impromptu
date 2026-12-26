@@ -1,4 +1,4 @@
-// Gallery Lookbook + Motion Lab fixture for <imp-menu> (ui/SPEC.md §§2.5, 7.3 #95).
+// Gallery Lookbook + Motion Lab fixture for <imp-menu> (ui/SPEC.md).
 import { type ImpMenu, type MenuItem } from '../../components/menu';
 import '../../components/menu';
 

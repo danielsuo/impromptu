@@ -1,4 +1,4 @@
-// Drivable element & virtual collection registry with monotonic ref & mandatory expectEpoch (ui/SPEC.md §5.1).
+// Drivable element & virtual collection registry with monotonic ref & mandatory expectEpoch (ui/SPEC.md).
 
 import type { CommandSpec, DispatchResult, Dispatcher, JsonSchema } from './dispatch';
 import type { CapabilityManifest, CommandSource, DoorClass } from './doors';

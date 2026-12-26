@@ -1,13 +1,16 @@
 //! Thin human-only HTTP-to-`PluginHost` relay for platform-wide `plugin.toml [setup]` readiness,
-//! `DoorClass::OneWay` binary install/uninstall recipes, and write-only scoped plugin secrets
-//! (`GET /api/plugins/setup`, `POST /api/plugins/{name}/setup/{install,uninstall,verify}`,
+//! `DoorClass::OneWay` binary install/uninstall recipes, manifest-declared CLI login/device-code/
+//! logout execution, per-track live verification, and write-only scoped plugin secrets
+//! (`GET /api/plugins/setup`, `POST /api/plugins/{name}/setup/{install,uninstall,verify,auth}`,
+//! `GET|DELETE /api/plugins/{name}/setup/auth`, `POST /api/plugins/{name}/setup/auth/cancel`,
 //! `PUT|DELETE /api/plugins/{name}/secrets`). All domain logic lives in `impromptu_services`.
 
 use crate::api_settings::{
     is_direct_human_caller, is_settings_request_tainted, resolve_settings_paths,
     verify_mutation_csrf, SettingsTargetPaths,
 };
-use crate::auth::{resolve_http_caller, AuthContext, TrustedProxy};
+use crate::auth::{effective_request_host, resolve_http_caller, AuthContext, TrustedProxy};
+use crate::device_auth::DeviceScope;
 use crate::server::{blocking, json_ok, AppState};
 use crate::services::{
     build_settings_cache_slot, collect_settings_watch_and_host, hash_plugin_host_specs,
@@ -18,16 +21,21 @@ use axum::body::Bytes;
 use axum::extract::{Extension, Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::Response;
-use impromptu_core::plugin::PluginSpec;
+use impromptu_core::config::is_loopback_host;
+use impromptu_core::plugin::{PluginSpec, SetupAuthDecl, SetupBinaryDecl};
 use impromptu_core::redact::redact_secrets;
 use impromptu_services::plugin_bridge::PluginRecord;
-use impromptu_services::plugin_host::{PluginHost, PluginHostSetup};
+use impromptu_services::plugin_host::{PluginHost, PluginHostSetup, PluginRunState};
 use impromptu_services::plugin_setup::{
-    api_delete_plugin_secret, api_install_plugin_binary, api_list_plugins_setup,
-    api_put_plugin_secret, api_uninstall_plugin_binary, api_verify_plugin_setup,
-    append_builtin_setup_entries, reconcile_setup_entries_with_overlay, HostRecipeExecutor,
-    HostSetupProbe, HttpDeleteSecretQuery, HttpPutSecretBody, HttpSetupInstallBody,
-    HttpSetupUninstallBody, HttpSetupVerifyBody, PluginsSetupOverview, SetupApiEnv, SetupApiError,
+    api_cancel_setup_auth, api_delete_plugin_secret, api_get_setup_auth_status,
+    api_install_plugin_binary, api_list_plugins_setup, api_put_plugin_secret,
+    api_setup_auth_action, api_uninstall_plugin_binary, api_verify_plugin_setup,
+    append_builtin_setup_entries, apply_remote_auth_hint, evaluate_plugin_setup,
+    evaluate_rpc_auth_probe_value, reconcile_setup_entries_with_overlay, sync_plugin_setup_inbox,
+    AuthCompleteHook, AuthProbeOutcome, BinaryProbeOutcome, HostRecipeExecutor, HostSetupProbe,
+    HttpDeleteSecretQuery, HttpPutSecretBody, HttpSetupAuthBody, HttpSetupAuthCancelBody,
+    HttpSetupAuthCancelQuery, HttpSetupInstallBody, HttpSetupUninstallBody, HttpSetupVerifyBody,
+    PluginsSetupOverview, SetupApiEnv, SetupApiError, SetupAuthExecOptions, SetupProbe,
     SetupVerifyOptions, SETUP_RECEIPTS_FILENAME,
 };
 use impromptu_services::secrets::SecretStore;
@@ -39,8 +47,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{Hash, Hasher};
 use std::path::{Path as FsPath, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 const MAX_SETUP_BODY_BYTES: usize = 64 * 1024;
+const LIVE_RPC_AUTH_PROBE_TIMEOUT: Duration = Duration::from_millis(3500);
 
 #[derive(Clone)]
 pub(crate) struct PluginSetupHook(pub(crate) Arc<PluginHostSetup>);
@@ -70,12 +80,158 @@ fn setup_err(err: SetupApiError) -> Response {
         SetupApiError::BadRequest(_) => (StatusCode::BAD_REQUEST, "bad_request"),
         SetupApiError::Forbidden(_) => (StatusCode::FORBIDDEN, "forbidden"),
         SetupApiError::NotFound(_) => (StatusCode::NOT_FOUND, "not_found"),
+        SetupApiError::Conflict(_) => (StatusCode::CONFLICT, "conflict"),
+        SetupApiError::Unsupported { .. } => (StatusCode::UNPROCESSABLE_ENTITY, "unsupported"),
         SetupApiError::Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
     };
-    no_store(json_ok(
-        status,
-        json!({ "ok": false, "code": code, "error": redact_secrets(err.message()) }),
-    ))
+    let mut payload = json!({
+        "ok": false,
+        "code": code,
+        "error": redact_secrets(err.message()),
+    });
+    if let Some(guidance) = err.guidance() {
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("guidance".into(), json!(redact_secrets(guidance)));
+        }
+    }
+    no_store(json_ok(status, payload))
+}
+
+fn is_remote_http_session(headers: &HeaderMap, trusted_proxy: bool) -> bool {
+    effective_request_host(headers, trusted_proxy).is_none_or(|h| !is_loopback_host(&h))
+}
+
+fn authorize_setup_auth_request(
+    state: &AppState,
+    headers: &HeaderMap,
+    is_mutation: bool,
+    trusted_proxy: Option<Extension<TrustedProxy>>,
+    auth_ctx: Option<Extension<AuthContext>>,
+) -> Result<Caller, SetupApiError> {
+    if let Some(Extension(AuthContext::Device(ref dev))) = auth_ctx {
+        if !dev.has_scope(DeviceScope::Owner) {
+            return Err(SetupApiError::Forbidden(
+                "read_only device scope cannot access CLI setup auth endpoints".into(),
+            ));
+        }
+    }
+    authorize_human_admin_request(
+        state,
+        headers,
+        is_mutation,
+        trusted_proxy,
+        auth_ctx,
+        "plugin setup auth",
+    )
+}
+
+struct LiveRpcSetupProbe {
+    inner: Arc<dyn SetupProbe>,
+    host: Arc<PluginHost>,
+    runtime: tokio::runtime::Handle,
+    enabled_plugins: BTreeSet<String>,
+}
+
+impl LiveRpcSetupProbe {
+    fn wrap(
+        inner: Arc<dyn SetupProbe>,
+        host: Arc<PluginHost>,
+        runtime: tokio::runtime::Handle,
+        entries: &[(PluginSpec, bool)],
+    ) -> Arc<dyn SetupProbe> {
+        if inner.has_rpc_auth_probe() {
+            return inner;
+        }
+        let enabled_plugins: BTreeSet<String> = entries
+            .iter()
+            .filter(|(spec, enabled)| {
+                *enabled
+                    && spec
+                        .setup
+                        .as_ref()
+                        .and_then(|s| s.auth.as_ref())
+                        .and_then(|a| a.probe_rpc.as_ref())
+                        .is_some()
+            })
+            .map(|(spec, _)| spec.name.clone())
+            .collect();
+        if enabled_plugins.is_empty() {
+            return inner;
+        }
+        Arc::new(Self {
+            inner,
+            host,
+            runtime,
+            enabled_plugins,
+        })
+    }
+}
+
+impl SetupProbe for LiveRpcSetupProbe {
+    fn target_os(&self) -> &'static str {
+        self.inner.target_os()
+    }
+
+    fn has_binary(&self, binary: &str) -> bool {
+        self.inner.has_binary(binary)
+    }
+
+    fn probe_binary(
+        &self,
+        decl: &SetupBinaryDecl,
+        override_path: Option<&str>,
+    ) -> BinaryProbeOutcome {
+        self.inner.probe_binary(decl, override_path)
+    }
+
+    fn has_rpc_auth_probe(&self) -> bool {
+        self.inner.has_rpc_auth_probe() || !self.enabled_plugins.is_empty()
+    }
+
+    fn probe_auth(&self, plugin: &str, decl: &SetupAuthDecl) -> AuthProbeOutcome {
+        let Some(ref method) = decl.probe_rpc else {
+            return self.inner.probe_auth(plugin, decl);
+        };
+        // Never block cold `GET /api/plugins/setup` on disabled plugins or error-stopped hosts.
+        if !self.enabled_plugins.contains(plugin) || self.host.lock_held() {
+            return self.inner.probe_auth(plugin, decl);
+        }
+        if let Some(st) = self.host.status(plugin) {
+            if !matches!(st.state, PluginRunState::Running | PluginRunState::Starting) {
+                return self.inner.probe_auth(plugin, decl);
+            }
+        }
+        let host = Arc::clone(&self.host);
+        let plugin_owned = plugin.to_string();
+        let method_owned = method.clone();
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        self.runtime.spawn(async move {
+            let out = tokio::time::timeout(
+                LIVE_RPC_AUTH_PROBE_TIMEOUT,
+                host.call_rpc(
+                    &plugin_owned,
+                    &method_owned,
+                    json!({}),
+                    Some(LIVE_RPC_AUTH_PROBE_TIMEOUT),
+                ),
+            )
+            .await;
+            let _ = tx.send(out);
+        });
+        let recv_wait = LIVE_RPC_AUTH_PROBE_TIMEOUT + Duration::from_millis(250);
+        match rx.recv_timeout(recv_wait) {
+            Ok(Ok(Ok(val))) => evaluate_rpc_auth_probe_value(&val, decl.ok_json_path.as_deref()),
+            Ok(Ok(Err(err))) if err.contains("not running") => AuthProbeOutcome::Unauthenticated {
+                detail: Some(format!(
+                    "plugin '{plugin}' is not running yet for '{method}'"
+                )),
+            },
+            Ok(Ok(Err(err))) => AuthProbeOutcome::Error(redact_secrets(&err)),
+            Ok(Err(_)) | Err(_) => {
+                AuthProbeOutcome::Error(format!("RPC auth probe '{method}' timed out"))
+            }
+        }
+    }
 }
 
 pub(crate) fn authorize_human_admin_request(
@@ -259,6 +415,7 @@ where
     let store = state.active.borrow().store.clone();
     let (builtin_roots, cfg_path, user_cfg_path) = setup_discovery_paths(state);
     let reconcile_on_ok = mutation.is_some();
+    let runtime = tokio::runtime::Handle::current();
     match blocking(move || {
         let entries = collect_setup_entries(
             &host,
@@ -267,11 +424,12 @@ where
             cfg_path.as_deref(),
             user_cfg_path.as_deref(),
         );
+        let probe = LiveRpcSetupProbe::wrap(Arc::clone(&rt.probe), Arc::clone(&host), runtime, &entries);
         let env = SetupApiEnv {
             is_untrusted: false,
             plugins: &entries,
             secret_store: rt.secret_store.as_ref(),
-            probe: rt.probe.as_ref(),
+            probe: probe.as_ref(),
             executor: rt.executor.as_ref(),
             store: Some((&store, &caller)),
         };
@@ -316,12 +474,14 @@ fn build_setup_cache_key(
     store_id: &str,
     paths: &SettingsTargetPaths,
     secret_state_dir: &FsPath,
+    remote_session: bool,
 ) -> PluginSetupCacheKey {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     (
         &cfg.plugin_roots,
         &cfg.builtin_plugin_roots,
         &paths.protected_paths,
+        remote_session,
         std::env::var(impromptu_core::stack::STACK_ENV_VAR).ok(),
     )
         .hash(&mut h);
@@ -350,6 +510,7 @@ async fn load_cached_plugins_setup(
     state: &AppState,
     caller: Caller,
     force_refresh: bool,
+    remote_session: bool,
 ) -> Result<(CachedProjectionHit, String), SetupApiError> {
     let cfg = state.cfg.clone();
     let host = Arc::clone(&state.plugin_host);
@@ -357,6 +518,7 @@ async fn load_cached_plugins_setup(
     let cache = Arc::clone(&state.read_cache);
     let rt = resolve_setup_runtime(state);
     let act = state.active.borrow().clone();
+    let runtime = tokio::runtime::Handle::current();
     blocking(move || {
         let paths = resolve_settings_paths(&cfg);
         let key = build_setup_cache_key(
@@ -365,6 +527,7 @@ async fn load_cached_plugins_setup(
             &act.store_id,
             &paths,
             rt.secret_store.state_dir(),
+            remote_session,
         );
         let try_hit = |k: &PluginSetupCacheKey| {
             let cs = crate::tasks_cache::TasksConfigStamp::capture(&cfg);
@@ -397,18 +560,27 @@ async fn load_cached_plugins_setup(
             cfg_path.as_deref(),
             user_cfg_path.as_deref(),
         );
+        let probe = LiveRpcSetupProbe::wrap(
+            Arc::clone(&rt.probe),
+            Arc::clone(&host),
+            runtime,
+            &entries,
+        );
         let env = SetupApiEnv {
             is_untrusted: false,
             plugins: &entries,
             secret_store: rt.secret_store.as_ref(),
-            probe: rt.probe.as_ref(),
+            probe: probe.as_ref(),
             executor: rt.executor.as_ref(),
             store: Some((&act.store, &caller)),
         };
-        let overview = match api_list_plugins_setup(&env) {
+        let mut overview = match api_list_plugins_setup(&env) {
             Ok(v) => v,
             Err(e) => return Ok(Err(e)),
         };
+        for rep in &mut overview.plugins {
+            apply_remote_auth_hint(rep, remote_session);
+        }
         let payload = match crate::tasks_cache::encode_json_payload(&overview) {
             Ok(p) => p,
             Err(e) => return Ok(Err(SetupApiError::Internal(redact_secrets(&e.1)))),
@@ -475,6 +647,7 @@ async fn load_cached_plugins_setup(
             &act.store_id,
             &paths,
             rt.secret_store.state_dir(),
+            remote_session,
         );
         if post_key == key
             && post_cfg == pre_cfg
@@ -498,11 +671,13 @@ pub(crate) async fn handle_get_plugins_setup(
     auth: Option<Extension<AuthContext>>,
     headers: HeaderMap,
 ) -> Response {
+    let tp_flag = tp.as_ref().is_some_and(|Extension(v)| v.0);
     let caller = match authorize_setup_request(&s, &headers, false, tp, auth.clone()) {
         Ok(c) => c,
         Err(e) => return setup_err(e),
     };
-    match load_cached_plugins_setup(&s, caller, wants_live_refresh(&query)).await {
+    let remote_session = is_remote_http_session(&headers, tp_flag);
+    match load_cached_plugins_setup(&s, caller, wants_live_refresh(&query), remote_session).await {
         Ok((hit, sid)) => settings_private_etag_response(
             &s.cfg,
             &method,
@@ -609,10 +784,12 @@ pub(crate) async fn handle_post_plugin_setup_verify(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    let tp_flag = tp.as_ref().is_some_and(|Extension(v)| v.0);
     let caller = match authorize_setup_request(&s, &headers, true, tp, ac) {
         Ok(c) => c,
         Err(e) => return setup_err(e),
     };
+    let remote_session = is_remote_http_session(&headers, tp_flag);
     let req: HttpSetupVerifyBody =
         if body.len() <= MAX_SETUP_BODY_BYTES && body.iter().all(u8::is_ascii_whitespace) {
             HttpSetupVerifyBody::default()
@@ -628,11 +805,17 @@ pub(crate) async fn handle_post_plugin_setup_verify(
         Err(e) => return setup_err(e),
     };
     let rt = resolve_setup_runtime(&s);
+    let probe = LiveRpcSetupProbe::wrap(
+        Arc::clone(&rt.probe),
+        Arc::clone(&s.plugin_host),
+        tokio::runtime::Handle::current(),
+        &entries,
+    );
     let env = SetupApiEnv {
         is_untrusted: false,
         plugins: &entries,
         secret_store: rt.secret_store.as_ref(),
-        probe: rt.probe.as_ref(),
+        probe: probe.as_ref(),
         executor: rt.executor.as_ref(),
         store: Some((&store, &caller)),
     };
@@ -643,8 +826,11 @@ pub(crate) async fn handle_post_plugin_setup_verify(
             Box::pin(host.call_rpc(&plugin, &method, json!({}), Some(timeout))).await
         })
     }));
-    match api_verify_plugin_setup(&env, Arc::clone(&rt.probe), &name, req, &opts).await {
-        Ok(out) => {
+    match api_verify_plugin_setup(&env, Arc::clone(&probe), &name, req, &opts).await {
+        Ok(mut out) => {
+            if let Some(ref mut rep) = out.setup {
+                apply_remote_auth_hint(rep, remote_session);
+            }
             s.read_cache.invalidate_plugin_setup();
             let _ = blocking(move || {
                 emit_setup_updated(&store, &caller, &name, "verify");
@@ -655,6 +841,285 @@ pub(crate) async fn handle_post_plugin_setup_verify(
         }
         Err(err) => setup_err(err),
     }
+}
+
+fn build_auth_complete_hook(state: &AppState, caller: Caller) -> AuthCompleteHook {
+    let state = state.clone();
+    Arc::new(move |plugin, action, _final_state| {
+        let state = state.clone();
+        let caller = caller.clone();
+        Box::pin(async move {
+            // Invalidate immediately before re-evaluating so concurrent readers never observe
+            // pre-completion cached setup state.
+            state.read_cache.invalidate_plugin_setup();
+            state.read_cache.invalidate_catalog();
+            let store = state.active.borrow().store.clone();
+            let rt = resolve_setup_runtime(&state);
+            let host = Arc::clone(&state.plugin_host);
+            let (builtin_roots, cfg_path, user_cfg_path) = setup_discovery_paths(&state);
+            let runtime = tokio::runtime::Handle::current();
+            let plugin_for_eval = plugin.clone();
+            let action_label = action.as_str();
+            let _ = blocking(move || {
+                let entries = collect_setup_entries(
+                    &host,
+                    &store,
+                    &builtin_roots,
+                    cfg_path.as_deref(),
+                    user_cfg_path.as_deref(),
+                );
+                let probe = LiveRpcSetupProbe::wrap(
+                    Arc::clone(&rt.probe),
+                    Arc::clone(&host),
+                    runtime,
+                    &entries,
+                );
+                if let Some((spec, enabled)) =
+                    entries.iter().find(|(sp, _)| sp.name == plugin_for_eval)
+                {
+                    let rep = evaluate_plugin_setup(
+                        spec,
+                        *enabled,
+                        rt.secret_store.as_ref(),
+                        probe.as_ref(),
+                    );
+                    let _ = sync_plugin_setup_inbox(&store, &rep, &caller);
+                }
+                emit_setup_updated(&store, &caller, &plugin_for_eval, action_label);
+                Ok(())
+            })
+            .await;
+            state.read_cache.invalidate_plugin_setup();
+            state.read_cache.invalidate_catalog();
+            state.rev_hub.bump_config_all(Some(&state.cfg));
+            state.plugin_host.notify_reconcile();
+        })
+    })
+}
+
+pub(crate) async fn handle_post_plugin_setup_auth(
+    State(s): State<AppState>,
+    Path(name): Path<String>,
+    tp: Option<Extension<TrustedProxy>>,
+    ac: Option<Extension<AuthContext>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let tp_flag = tp.as_ref().is_some_and(|Extension(v)| v.0);
+    let caller = match authorize_setup_auth_request(&s, &headers, true, tp, ac) {
+        Ok(c) => c,
+        Err(e) => return setup_err(e),
+    };
+    let req: HttpSetupAuthBody = match parse_bounded_json(&body, false) {
+        Ok(v) => v,
+        Err(e) => return setup_err(e),
+    };
+    let store = s.active.borrow().store.clone();
+    let entries = match collect_setup_entries_async(&s, &store).await {
+        Ok(v) => v,
+        Err(e) => return setup_err(e),
+    };
+    let rt = resolve_setup_runtime(&s);
+    let probe = LiveRpcSetupProbe::wrap(
+        Arc::clone(&rt.probe),
+        Arc::clone(&s.plugin_host),
+        tokio::runtime::Handle::current(),
+        &entries,
+    );
+    let env = SetupApiEnv {
+        is_untrusted: false,
+        plugins: &entries,
+        secret_store: rt.secret_store.as_ref(),
+        probe: probe.as_ref(),
+        executor: rt.executor.as_ref(),
+        store: Some((&store, &caller)),
+    };
+    let remote_session = is_remote_http_session(&headers, tp_flag);
+    let opts = SetupAuthExecOptions {
+        headless_or_remote: remote_session,
+        on_complete: Some(build_auth_complete_hook(&s, caller.clone())),
+    };
+    let is_cancel_action = req.action == impromptu_services::plugin_setup::SetupAuthAction::Cancel;
+    match api_setup_auth_action(&env, Arc::clone(&probe), &s.setup_auth, &name, req, &opts).await {
+        Ok(mut out) => {
+            if let Some(ref mut rep) = out.setup {
+                apply_remote_auth_hint(rep, remote_session);
+                // Non-cancel settled actions already ran `on_complete` (invalidation, Inbox sync,
+                // event emission, and `notify_reconcile`) before publishing terminal state.
+                if is_cancel_action {
+                    s.read_cache.invalidate_plugin_setup();
+                    let _ = blocking(move || {
+                        emit_setup_updated(&store, &caller, &name, "cancel");
+                        Ok(())
+                    })
+                    .await;
+                    s.plugin_host.notify_reconcile();
+                }
+            }
+            no_store(json_ok(StatusCode::OK, out))
+        }
+        Err(err) => setup_err(err),
+    }
+}
+
+pub(crate) async fn handle_get_plugin_setup_auth(
+    State(s): State<AppState>,
+    Path(name): Path<String>,
+    Query(query): Query<GetPluginsSetupQuery>,
+    tp: Option<Extension<TrustedProxy>>,
+    ac: Option<Extension<AuthContext>>,
+    headers: HeaderMap,
+) -> Response {
+    let tp_flag = tp.as_ref().is_some_and(|Extension(v)| v.0);
+    let caller = match authorize_setup_auth_request(&s, &headers, false, tp, ac) {
+        Ok(c) => c,
+        Err(e) => return setup_err(e),
+    };
+    let remote_session = is_remote_http_session(&headers, tp_flag);
+    let force_refresh = wants_live_refresh(&query);
+    let store = s.active.borrow().store.clone();
+    let rt = resolve_setup_runtime(&s);
+    let host = Arc::clone(&s.plugin_host);
+    let manager = Arc::clone(&s.setup_auth);
+    let (builtin_roots, cfg_path, user_cfg_path) = setup_discovery_paths(&s);
+    let runtime = tokio::runtime::Handle::current();
+    match blocking(move || {
+        let entries = collect_setup_entries(
+            &host,
+            &store,
+            &builtin_roots,
+            cfg_path.as_deref(),
+            user_cfg_path.as_deref(),
+        );
+        let probe = LiveRpcSetupProbe::wrap(Arc::clone(&rt.probe), Arc::clone(&host), runtime, &entries);
+        let env = SetupApiEnv {
+            is_untrusted: false,
+            plugins: &entries,
+            secret_store: rt.secret_store.as_ref(),
+            probe: probe.as_ref(),
+            executor: rt.executor.as_ref(),
+            store: Some((&store, &caller)),
+        };
+        let mut res = match api_get_setup_auth_status(&env, &manager, &name, force_refresh) {
+            Ok(v) => v,
+            Err(e) => return Ok(Err(e)),
+        };
+        if let Some(ref mut rep) = res.setup {
+            apply_remote_auth_hint(rep, remote_session);
+        }
+        Ok(Ok(res))
+    })
+    .await
+    {
+        Ok(Ok(out)) => no_store(json_ok(StatusCode::OK, out)),
+        Ok(Err(err)) => setup_err(err),
+        Err(e) => setup_err(SetupApiError::Internal(redact_secrets(&e.1))),
+    }
+}
+
+async fn run_cancel_auth_op(
+    state: &AppState,
+    caller: Caller,
+    name: String,
+    session_id: Option<String>,
+    confirmed: bool,
+    remote_session: bool,
+) -> Response {
+    let store = state.active.borrow().store.clone();
+    let entries = match collect_setup_entries_async(state, &store).await {
+        Ok(v) => v,
+        Err(e) => return setup_err(e),
+    };
+    let rt = resolve_setup_runtime(state);
+    let probe = LiveRpcSetupProbe::wrap(
+        Arc::clone(&rt.probe),
+        Arc::clone(&state.plugin_host),
+        tokio::runtime::Handle::current(),
+        &entries,
+    );
+    let env = SetupApiEnv {
+        is_untrusted: false,
+        plugins: &entries,
+        secret_store: rt.secret_store.as_ref(),
+        probe: probe.as_ref(),
+        executor: rt.executor.as_ref(),
+        store: Some((&store, &caller)),
+    };
+    match api_cancel_setup_auth(
+        &env,
+        Arc::clone(&probe),
+        &state.setup_auth,
+        &name,
+        session_id.as_deref(),
+        confirmed,
+    )
+    .await
+    {
+        Ok(mut out) => {
+            if let Some(ref mut rep) = out.setup {
+                apply_remote_auth_hint(rep, remote_session);
+            }
+            state.read_cache.invalidate_plugin_setup();
+            let _ = blocking(move || {
+                emit_setup_updated(&store, &caller, &name, "auth_cancel");
+                Ok(())
+            })
+            .await;
+            state.plugin_host.notify_reconcile();
+            no_store(json_ok(StatusCode::OK, out))
+        }
+        Err(err) => setup_err(err),
+    }
+}
+
+pub(crate) async fn handle_delete_plugin_setup_auth(
+    State(s): State<AppState>,
+    Path(name): Path<String>,
+    Query(query): Query<HttpSetupAuthCancelQuery>,
+    tp: Option<Extension<TrustedProxy>>,
+    ac: Option<Extension<AuthContext>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let tp_flag = tp.as_ref().is_some_and(|Extension(v)| v.0);
+    let caller = match authorize_setup_auth_request(&s, &headers, true, tp, ac) {
+        Ok(c) => c,
+        Err(e) => return setup_err(e),
+    };
+    let body_req: HttpSetupAuthCancelBody =
+        if body.len() <= MAX_SETUP_BODY_BYTES && body.iter().all(u8::is_ascii_whitespace) {
+            HttpSetupAuthCancelBody::default()
+        } else {
+            match parse_bounded_json(&body, false) {
+                Ok(v) => v,
+                Err(e) => return setup_err(e),
+            }
+        };
+    let confirmed = query.confirmed || body_req.confirmed;
+    let session_id = query.session_id.or(body_req.session_id);
+    let remote_session = is_remote_http_session(&headers, tp_flag);
+    run_cancel_auth_op(&s, caller, name, session_id, confirmed, remote_session).await
+}
+
+pub(crate) async fn handle_post_plugin_setup_auth_cancel(
+    State(s): State<AppState>,
+    Path(name): Path<String>,
+    tp: Option<Extension<TrustedProxy>>,
+    ac: Option<Extension<AuthContext>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let tp_flag = tp.as_ref().is_some_and(|Extension(v)| v.0);
+    let caller = match authorize_setup_auth_request(&s, &headers, true, tp, ac) {
+        Ok(c) => c,
+        Err(e) => return setup_err(e),
+    };
+    let req: HttpSetupAuthCancelBody = match parse_bounded_json(&body, false) {
+        Ok(v) => v,
+        Err(e) => return setup_err(e),
+    };
+    let remote_session = is_remote_http_session(&headers, tp_flag);
+    run_cancel_auth_op(&s, caller, name, req.session_id, req.confirmed, remote_session).await
 }
 
 pub(crate) async fn handle_put_plugin_secret(

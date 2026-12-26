@@ -854,7 +854,11 @@ def _ts_prev_tok(text: str, start: int, end: int) -> str | None:
   return text[j]
 
 
-def mask_ts(text: str) -> tuple[str, str]:
+def mask_ts(
+    text: str,
+    *,
+    comment_spans: list[tuple[int, int]] | None = None,
+) -> tuple[str, str]:
   """Returns ``(no_comments, no_comments_or_strings)`` keeping lines/offsets.
 
   Template-literal ``${...}`` interpolations remain unmasked in both outputs so
@@ -862,6 +866,8 @@ def mask_ts(text: str) -> tuple[str, str]:
 
   Args:
     text: Raw TypeScript source text.
+    comment_spans: Optional output list receiving exact ``(start, end)`` spans
+      for ``//`` and ``/* ... */`` comments (excluding regex literals).
   """
   n = len(text)
   nc_spans: list[tuple[int, int]] = []
@@ -907,6 +913,8 @@ def mask_ts(text: str) -> tuple[str, str]:
               prev_tok = pt
           j = text.find("\n", pos + 2)
           end = n if j == -1 else j
+          if comment_spans is not None:
+            comment_spans.append((pos, end))
           nc_spans.append((pos, end))
           ncs_spans.append((pos, end))
           i = prev_end = end
@@ -918,6 +926,8 @@ def mask_ts(text: str) -> tuple[str, str]:
               prev_tok = pt
           j = text.find("*/", pos + 2)
           end = n if j == -1 else j + 2
+          if comment_spans is not None:
+            comment_spans.append((pos, end))
           nc_spans.append((pos, end))
           ncs_spans.append((pos, end))
           i = prev_end = end
@@ -4562,3 +4572,358 @@ def scan_core_zone_contracts(
           f" {list(FRAME_EXCLUDED_CORE_SUFFIXES)}",
       ))
   return out
+
+
+# ---------------------------------------------------------------------------
+# R8-3: Deterministic non-doc `//` comment hygiene (shared with downstream).
+# ---------------------------------------------------------------------------
+
+_TS_JS_COMMENT_EXTS = (".ts", ".tsx", ".mts", ".cts", ".js", ".mjs", ".cjs")
+_C_COMMENT_EXTS = (".c", ".cc", ".cpp", ".h", ".hpp")
+_COMMENT_HYGIENE_EXTS = (
+    (".rs", ".swift") + _TS_JS_COMMENT_EXTS + _C_COMMENT_EXTS
+)
+_COMMENT_NEEDLES = (
+    "TODO",
+    "FIXME",
+    "HACK",
+    "XXX",
+    "todo/",
+    "docs/",
+    "host/src/",
+    "§",
+)
+_COMMENT_LINE_PREFILTER_RE = re.compile(
+    r"^(?![ \t]*//(?:/(?!/)|!)(?:(?!//)[^\n])*$)[^\n]*//[^\n]*"
+    r"(?:(?<![A-Za-z0-9_.])(?:TODO|FIXME|HACK|XXX)\b|todo/|docs/|host/src/|§)",
+    re.M,
+)
+_COMMENT_MARKER_RE = re.compile(
+    r"(?<![A-Za-z0-9_./])\b(TODO|FIXME|HACK|XXX)\b(?!\.(?:md|txt)\b)"
+)
+_DEFAULT_STRONG_TRACKED_REFS = (
+    r"https://\S+",
+    r"\btask-(?:\d+|fw-[0-9a-f]+)\b",
+)
+_DEFAULT_INLINE_TRACKED_REFS = _DEFAULT_STRONG_TRACKED_REFS + (
+    r"#\d+\b",
+    r"\b[A-Z]{2,10}-\d+\b",
+)
+_COMMENT_DEAD_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9_./:-])(?:\.\.?/)*(?:todo/|docs/|host/src/)"
+    r"|(?<![A-Za-z0-9_.-])impromptu/(?:todo/|docs/|host/src/)"
+)
+_COMMENT_VOLATILE_SEC_RE = re.compile(
+    r"§+\s*(?:\d+(?:\s*[,–—\-&/]\s*§*\s*|\s+and\s+))*\d+\.\d+(?:\.\d+)*[a-z]?"
+)
+
+
+def _mask_swift_or_c_comments(text: str, *, swift: bool) -> str:
+  """Blanks comments in Swift (nested, multiline) or C/C++ keeping offsets."""
+  out = list(text)
+  n = len(text)
+  i = 0
+
+  def blank(a: int, b: int) -> None:
+    for k in range(a, b):
+      if out[k] != "\n":
+        out[k] = " "
+
+  while i < n:
+    ch = text[i]
+    if ch == "/" and i + 1 < n:
+      nxt = text[i + 1]
+      if nxt == "/":
+        end = text.find("\n", i + 2)
+        stop = n if end == -1 else end
+        blank(i, stop)
+        i = stop
+        continue
+      if nxt == "*":
+        if swift:
+          depth = 1
+          j = i + 2
+          while j < n and depth > 0:
+            pair = text[j : j + 2]
+            if pair == "/*":
+              depth += 1
+              j += 2
+            elif pair == "*/":
+              depth -= 1
+              j += 2
+            else:
+              j += 1
+          stop = j
+        else:
+          end = text.find("*/", i + 2)
+          stop = n if end == -1 else end + 2
+        blank(i, stop)
+        i = stop
+        continue
+    if swift and ch == "#":
+      j = i
+      while j < n and text[j] == "#":
+        j += 1
+      hashes = j - i
+      if text[j : j + 3] == '"""':
+        delim = '"""' + ("#" * hashes)
+        end = text.find(delim, j + 3)
+        i = n if end == -1 else end + len(delim)
+        continue
+      if j < n and text[j] == '"':
+        delim = '"' + ("#" * hashes)
+        end = text.find(delim, j + 1)
+        i = n if end == -1 else end + len(delim)
+        continue
+    if swift and text[i : i + 3] == '"""':
+      i += 3
+      while i < n:
+        if text[i] == "\\":
+          i = min(n, i + 2)
+        elif text[i : i + 3] == '"""':
+          i += 3
+          break
+        else:
+          i += 1
+      continue
+    if (
+        not swift
+        and ch == "R"
+        and i + 1 < n
+        and text[i + 1] == '"'
+        and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_"))
+    ):
+      lp = text.find("(", i + 2)
+      if lp != -1 and lp - (i + 2) <= 16:
+        delim = text[i + 2 : lp]
+        if all(c not in " \t\r\n()\\" for c in delim):
+          end_seq = f"){delim}\""
+          end = text.find(end_seq, lp + 1)
+          i = n if end == -1 else end + len(end_seq)
+          continue
+    if ch == '"' or (not swift and ch == "'"):
+      q = ch
+      i += 1
+      while i < n:
+        if text[i] == "\\":
+          i = min(n, i + 2)
+        elif text[i] == q:
+          i += 1
+          break
+        else:
+          i += 1
+      continue
+    i += 1
+  return "".join(out)
+
+
+def _iter_nondoc_line_comments(
+    text: str, nc: str, *, nested_block: bool
+) -> Iterable[tuple[int, str]]:
+  """Yields ``(lineno, body)`` for non-doc ``//`` comments (skips doc/block)."""
+  n = len(text)
+  i = 0
+  while True:
+    pos = text.find("/", i)
+    if pos == -1 or pos + 1 >= n:
+      break
+    if nc[pos] == " " and nc[pos + 1] == " ":
+      nxt = text[pos + 1]
+      if nxt == "*":
+        if nested_block:
+          depth = 1
+          j = pos + 2
+          while j < n and depth > 0:
+            pair = text[j : j + 2]
+            if pair == "/*":
+              depth += 1
+              j += 2
+            elif pair == "*/":
+              depth -= 1
+              j += 2
+            else:
+              j += 1
+          i = j
+        else:
+          end = text.find("*/", pos + 2)
+          i = n if end == -1 else end + 2
+        continue
+      if nxt == "/":
+        end = text.find("\n", pos + 2)
+        stop = n if end == -1 else end
+        raw = text[pos:stop]
+        is_doc = raw.startswith("//!") or (
+            raw.startswith("///") and not raw.startswith("////")
+        )
+        if not is_doc:
+          yield _line_of(text, pos), raw.lstrip("/")
+        i = stop
+        continue
+    i = pos + 1
+
+
+def scan_comment_hygiene(
+    rel: str,
+    text: str,
+    *,
+    extra_tracked_ref_patterns: tuple[str, ...] = (),
+) -> list[tuple[str, str, str]]:
+  """Checks non-doc ``//`` comments for bare markers, dead paths, and ``§X.Y``.
+
+  Preserves ``///``, ``//!``, JSDoc ``/** */`` (and block comments), string and
+  regex literals, URLs, and valid ``// SAFETY:`` comments.
+
+  Args:
+    rel: Repository-relative POSIX path of the source file.
+    text: Raw UTF-8 source text.
+    extra_tracked_ref_patterns: Optional downstream regex fragments accepted as
+      tracked references on ``TODO``/``FIXME``/``HACK``/``XXX`` markers.
+
+  Returns:
+    List of ``(category, location, message)`` findings.
+  """
+  if (
+      "//" not in text
+      or not any(k in text for k in _COMMENT_NEEDLES)
+      or _COMMENT_LINE_PREFILTER_RE.search(text) is None
+  ):
+    return []
+  if rel.endswith(".rs"):
+    nc = mask_rust_comments_and_literals(text, keep_strings=True)
+    line_comments = _iter_nondoc_line_comments(text, nc, nested_block=True)
+  elif rel.endswith(_TS_JS_COMMENT_EXTS):
+    ts_spans: list[tuple[int, int]] = []
+    mask_ts(text, comment_spans=ts_spans)
+    ts_lines: list[tuple[int, str]] = []
+    for start, end in ts_spans:
+      raw = text[start:end]
+      if not raw.startswith("//"):
+        continue
+      if raw.startswith("//!") or (
+          raw.startswith("///") and not raw.startswith("////")
+      ):
+        continue
+      ts_lines.append((_line_of(text, start), raw.lstrip("/")))
+    line_comments = ts_lines
+  elif rel.endswith(".swift"):
+    nc = _mask_swift_or_c_comments(text, swift=True)
+    line_comments = _iter_nondoc_line_comments(text, nc, nested_block=True)
+  elif rel.endswith(_C_COMMENT_EXTS):
+    nc = _mask_swift_or_c_comments(text, swift=False)
+    line_comments = _iter_nondoc_line_comments(text, nc, nested_block=False)
+  else:
+    return []
+
+  inline_alt = "|".join(
+      _DEFAULT_INLINE_TRACKED_REFS + extra_tracked_ref_patterns
+  )
+  strong_alt = "|".join(
+      _DEFAULT_STRONG_TRACKED_REFS + extra_tracked_ref_patterns
+  )
+  inline_re = re.compile(inline_alt)
+  lead_re = re.compile(r"^\s*[:\-]?\s*(?:" + inline_alt + r")")
+  strong_re = re.compile(strong_alt)
+  paren_re = re.compile(r"^\s*(?:\(([^)]+)\)|\[([^\]]+)\])")
+
+  findings: list[tuple[str, str, str]] = []
+  for ln, body in line_comments:
+    markers = list(_COMMENT_MARKER_RE.finditer(body))
+    for idx, m in enumerate(markers):
+      clause_end = (
+          markers[idx + 1].start() if idx + 1 < len(markers) else len(body)
+      )
+      tail = body[m.end() : clause_end]
+      pm = paren_re.match(tail)
+      ref_tok = (pm.group(1) or pm.group(2)) if pm else None
+      has_ref = (
+          (ref_tok is not None and inline_re.search(ref_tok) is not None)
+          or lead_re.match(tail) is not None
+          or strong_re.search(tail) is not None
+      )
+      if not has_ref:
+        findings.append((
+            "comment-hygiene",
+            f"{rel}:{ln}",
+            (
+                f"bare `{m.group(1)}` in non-doc `//` comment without a"
+                " tracked reference (e.g. `https://...`, `task-N`, or `#N`)"
+            ),
+        ))
+    m_dead = _COMMENT_DEAD_PATH_RE.search(body)
+    if m_dead:
+      findings.append((
+          "comment-hygiene",
+          f"{rel}:{ln}",
+          (
+              f"dead path `{m_dead.group(0)}` in non-doc `//` comment"
+              " (use `specs/` or current crate path)"
+          ),
+      ))
+    m_sec = _COMMENT_VOLATILE_SEC_RE.search(body)
+    if m_sec:
+      findings.append((
+          "comment-hygiene",
+          f"{rel}:{ln}",
+          (
+              f"volatile spec-section citation `{m_sec.group(0)}` in non-doc"
+              " `//` comment (cite the spec path or invariant name instead)"
+          ),
+      ))
+  return findings
+
+
+def scan_comment_hygiene_trees(
+    root: pathlib.Path,
+    tops: Iterable[pathlib.Path],
+    *,
+    include_rust: bool = True,
+    include_ts: bool = True,
+    include_other_comments: bool = True,
+    skip_prefixes: tuple[str, ...] = (),
+    extra_tracked_ref_patterns: tuple[str, ...] = (),
+    protected_legacy_caps: Mapping[str, int] | None = None,
+) -> list[tuple[str, str, str]]:
+  """Runs non-doc ``//`` comment-hygiene scans across directory trees."""
+  findings: list[tuple[str, str, str]] = []
+  seen: set[str] = set()
+  caps = protected_legacy_caps or {}
+  for top in tops:
+    if not top.is_dir():
+      continue
+    for dirpath, dirnames, filenames in os.walk(top):
+      dirnames[:] = sorted(
+          d for d in dirnames if d not in SKIP_DIRS and d != "dist"
+      )
+      dp = pathlib.Path(dirpath)
+      for fn in sorted(filenames):
+        if not fn.endswith(_COMMENT_HYGIENE_EXTS):
+          continue
+        is_rs = fn.endswith(".rs")
+        is_ts_js = fn.endswith(_TS_JS_COMMENT_EXTS)
+        if is_rs and not include_rust:
+          continue
+        if is_ts_js and not include_ts:
+          continue
+        if not is_rs and not is_ts_js and not include_other_comments:
+          continue
+        fp = dp / fn
+        if fp.is_symlink() or not fp.is_file():
+          continue
+        rel = fp.relative_to(root).as_posix()
+        if rel in seen or any(rel.startswith(sp) for sp in skip_prefixes):
+          continue
+        seen.add(rel)
+        try:
+          text = fp.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+          continue
+        file_hits = scan_comment_hygiene(
+            rel,
+            text,
+            extra_tracked_ref_patterns=extra_tracked_ref_patterns,
+        )
+        if file_hits:
+          cap = caps.get(rel, 0)
+          if cap <= 0 or len(file_hits) > cap:
+            findings.extend(file_hits)
+  return findings

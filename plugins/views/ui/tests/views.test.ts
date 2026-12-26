@@ -140,12 +140,32 @@ describe('plugins/views/ui — manifest, budgets, purity, domain model, and offl
     } as never);
     assert.deepEqual(registered, ['views.catalog', 'views.host', 'views.dashboard', 'views.page']);
 
-    let captured: { plugin: string; chrome?: readonly unknown[]; pageHooks?: readonly { id: string; renderAuxView?: unknown }[] } | null = null;
+    const slotCalls: Array<[number, unknown]> = [];
+    const fakeTarget = { id: 'pane-x' } as unknown as Element;
+    let captured: {
+      plugin: string;
+      chrome?: readonly unknown[];
+      commands?: readonly { id: string; door: string; run: (args: Record<string, unknown>, ctx: { target: Element | null }) => unknown }[];
+      pageHooks?: readonly { id: string; renderAuxView?: unknown }[];
+    } | null = null;
     viewsIdx.registerWorkbenchPlugin({
-      registerPlugin(c) { captured = c; return () => {}; },
+      nav: {
+        switchSlot(slot, target) {
+          slotCalls.push([slot, target]);
+          return { switched: true, view: `v${slot}` };
+        },
+      },
+      registerPlugin(c) { captured = c as typeof captured; return () => {}; },
     });
     assert.equal(captured?.plugin, 'views');
     assert.deepEqual(captured?.chrome, []);
+    assert.deepEqual(
+      captured?.commands?.map((c) => c.id),
+      [1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((i) => `views.switch_slot_${i}`),
+    );
+    assert.deepEqual(captured?.commands?.[0]?.run({}, { target: fakeTarget }), { switched: true, view: 'v1' });
+    assert.deepEqual(captured?.commands?.[9]?.run({}, { target: null }), { switched: true, view: 'v10' });
+    assert.deepEqual(slotCalls, [[1, fakeTarget], [10, null]]);
     assert.equal(captured?.pageHooks?.length, 1);
     assert.equal(captured?.pageHooks?.[0]?.id, 'views');
     assert.equal(typeof captured?.pageHooks?.[0]?.renderAuxView, 'function');

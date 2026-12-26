@@ -2,15 +2,19 @@
 //! (`kind = "inbox_for"`), `AttentionReason` (`decision | review | triage | stalled`),
 //! `GraphSchemaRegistry` registration, unified human-action resolvers, and race-free wait helper.
 
+use crate::elevations::tenancy_has_human_owner;
+use crate::input_bridge::INPUT_RESPONDED_EVENT;
+use crate::rbac::TenancyMode;
 use impromptu_store::{
-    canonical_caller_principal, epoch_now_ms, next_numbered_id, normalize_tags, validate_non_empty,
-    ActorHandleKind, Caller, CommitError, CommitOp, EdgeKind, EdgeSchema, GraphSchemaProvider,
-    GraphSchemaRegistry, Handle, Node, NodeKind, NodeQuery, NodeSchema, Precondition, Store,
-    StoreEvent, TypedEdge, TypedNode,
+    canonical_caller_principal, epoch_now_ms, is_human_principal, next_numbered_id, normalize_tags,
+    validate_non_empty, ActorHandleKind, Caller, CommitError, CommitOp, CommitResult, EdgeKind,
+    EdgeSchema, GraphSchemaProvider, GraphSchemaRegistry, Handle, Node, NodeKind, NodeQuery,
+    NodeSchema, Precondition, Store, StoreEvent, TypedEdge, TypedNode,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+use std::collections::BTreeSet;
 use std::fmt;
 use std::str::FromStr;
 use std::time::Duration;
@@ -810,6 +814,7 @@ pub fn create_decision_inbox_node(
     if req.decision_kind == DecisionPromptKind::Choice && clean_options.len() < 2 {
         return Err("choice decision requires at least 2 distinct non-empty options".into());
     }
+    let explicit_handles = req.target_handles.clone();
     let handles = if req.target_handles.is_empty() {
         vec!["role:human".to_string(), requested_by.clone()]
     } else {
@@ -866,6 +871,9 @@ pub fn create_decision_inbox_node(
         if let Some(ref m) = metadata {
             node.payload.insert("metadata".into(), m.clone());
         }
+        if !explicit_handles.is_empty() {
+            node.payload.insert("handles".into(), json!(explicit_handles));
+        }
         node
     })
 }
@@ -908,6 +916,176 @@ pub fn validate_decision_answer(inbox: &InboxNode, raw_answer: &str) -> Result<S
     Ok(ans.to_string())
 }
 
+const EDGE_KIND_AWAITS_READ: &str = "awaits";
+
+/// Caller-supplied target-scoping context for resolving `decision_request` / `input_request` items.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct InboxResponderScope<'a> {
+    /// Canonical human/role wait targets projected by the caller (e.g. from Swarm wait tags).
+    pub wait_targets: &'a [String],
+    /// Active Store tenancy used to authorize explicit Store `Owner` overrides.
+    pub tenancy: Option<&'a TenancyMode>,
+    /// Explicit Store `Owner` override flag; when authorized, records `overridden_target`.
+    pub override_target: bool,
+}
+
+#[derive(Default)]
+struct CollectedHumanTargets {
+    humans: BTreeSet<String>,
+    role_human: bool,
+    role_owner: bool,
+    role_admin: bool,
+}
+
+impl CollectedHumanTargets {
+    fn is_empty(&self) -> bool {
+        self.humans.is_empty() && !self.role_human && !self.role_owner && !self.role_admin
+    }
+
+    fn collect<'a>(&mut self, items: impl IntoIterator<Item = &'a str>) {
+        for raw in items {
+            let t = raw.trim();
+            if is_human_principal(t) {
+                self.humans.insert(t.to_ascii_lowercase());
+            } else if t.eq_ignore_ascii_case("role:human") {
+                self.role_human = true;
+            } else if t.eq_ignore_ascii_case("role:owner") {
+                self.role_owner = true;
+            } else if t.eq_ignore_ascii_case("role:admin") {
+                self.role_admin = true;
+            }
+        }
+    }
+
+    fn formatted(&self) -> String {
+        let mut parts: Vec<String> = self.humans.iter().cloned().collect();
+        if self.role_owner {
+            parts.push("role:owner".into());
+        }
+        if self.role_admin {
+            parts.push("role:admin".into());
+        }
+        parts.join(",")
+    }
+}
+
+fn caller_owner_admin_flags(
+    store: &Store,
+    caller: &str,
+    tenancy: Option<&TenancyMode>,
+) -> Result<(bool, bool), String> {
+    if let Some(t) = tenancy {
+        return Ok((
+            tenancy_has_human_owner(t, caller),
+            crate::elevations::tenancy_has_human_admin(t, caller),
+        ));
+    }
+    if let Some(n) = store.node_get(caller)?.filter(|n| !n.deleted) {
+        let revoked = crate::elevations::REVOKED_PRINCIPAL_TAGS
+            .iter()
+            .any(|rev| n.has_tag(rev));
+        if revoked {
+            return Ok((false, false));
+        }
+        let is_own = n.has_tag("role:owner");
+        let is_adm = n.has_tag("role:admin");
+        if is_own || is_adm {
+            return Ok((is_own, is_adm));
+        }
+    }
+    if !impromptu_store::policy::is_multi_user_store(store)?
+        && caller.trim().eq_ignore_ascii_case("human:owner")
+    {
+        return Ok((true, false));
+    }
+    Ok((false, false))
+}
+
+/// Authorizes `caller` to resolve a targeted `decision_request` or `input_request` node.
+///
+/// Returns `Ok(None)` when `caller` is a listed target (or the item has no specific human/role
+/// restriction), `Ok(Some(overridden_target))` when a Store `Owner` supplies `override_target = true`,
+/// and `Err("permission denied: ...")` otherwise.
+pub fn check_inbox_target_responder(
+    store: &Store,
+    node: &Node,
+    caller: &Caller,
+    scope: InboxResponderScope<'_>,
+) -> Result<Option<String>, String> {
+    if !caller.is_human() {
+        return Err("permission denied: only human callers may respond to inbox input prompts".into());
+    }
+    let mut targets = CollectedHumanTargets::default();
+    targets.collect(scope.wait_targets.iter().map(String::as_str));
+    if targets.is_empty() {
+        let awaits = store.edge_list_kind(Some(&node.id), None, Some(EDGE_KIND_AWAITS_READ))?;
+        targets.collect(awaits.iter().map(|e| e.dst.as_str()));
+    }
+    if targets.is_empty() {
+        for key in ["handles", "target_handles"] {
+            if let Some(arr) = node.body.get(key).and_then(Value::as_array) {
+                targets.collect(arr.iter().filter_map(Value::as_str));
+            }
+        }
+    }
+    if targets.is_empty() || targets.role_human {
+        return Ok(None);
+    }
+    let caller_lc = caller.principal.trim().to_ascii_lowercase();
+    if targets.humans.contains(&caller_lc) {
+        return Ok(None);
+    }
+    let (is_owner, is_admin) = caller_owner_admin_flags(store, &caller.principal, scope.tenancy)?;
+    if (targets.role_owner && is_owner) || (targets.role_admin && (is_owner || is_admin)) {
+        return Ok(None);
+    }
+    let target_list = targets.formatted();
+    if scope.override_target && is_owner {
+        return Ok(Some(target_list));
+    }
+    Err(format!(
+        "permission denied: caller '{}' is not a listed target for inbox item '{}' (targeted to [{target_list}]; Store Owner must pass override_target=true)",
+        caller.principal.trim(),
+        node.id
+    ))
+}
+
+/// Records an audited `overridden_target` annotation and `decision.resolved` audit event when a
+/// Store `Owner` overrides a non-inbox (e.g. task-backed) decision item.
+pub fn record_decision_override_audit(
+    store: &Store,
+    caller: &Caller,
+    node_id: &str,
+    overridden_target: &str,
+) -> Result<(), String> {
+    let now = store.now_ms();
+    store
+        .commit_as(
+            caller,
+            &[],
+            &[
+                CommitOp::PatchNode {
+                    id: node_id.to_string(),
+                    patch: json!({ "overridden_target": overridden_target }),
+                    actor: caller.principal.clone(),
+                },
+                CommitOp::EmitEvent {
+                    kind: DECISION_RESOLVED_EVENT.into(),
+                    actor: caller.principal.clone(),
+                    target: node_id.to_string(),
+                    payload: json!({
+                        "node_id": node_id,
+                        "resolved_by": caller.principal,
+                        "resolved_at": now,
+                        "overridden_target": overridden_target,
+                    }),
+                },
+            ],
+        )
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
 /// Resolves or cancels a pending [`InboxItemKind::DecisionRequest`] [`InboxNode`] atomically with
 /// CAS protection, validating `choice` options, preserving creator `node.owner`, flipping
 /// `status:pending -> status:responded|cancelled`, clearing `attention:decision`, and emitting
@@ -918,6 +1096,26 @@ pub fn resolve_decision_inbox_node(
     node_id: &str,
     answer: Option<&str>,
     cancelled: bool,
+) -> Result<Node, String> {
+    resolve_decision_inbox_node_scoped(
+        store,
+        caller,
+        node_id,
+        answer,
+        cancelled,
+        InboxResponderScope::default(),
+    )
+}
+
+/// Like [`resolve_decision_inbox_node`], enforcing [`InboxResponderScope`] target restrictions and
+/// auditing explicit Store `Owner` overrides via `overridden_target`.
+pub fn resolve_decision_inbox_node_scoped(
+    store: &Store,
+    caller: &Caller,
+    node_id: &str,
+    answer: Option<&str>,
+    cancelled: bool,
+    scope: InboxResponderScope<'_>,
 ) -> Result<Node, String> {
     if !caller.is_human() {
         return Err("only human callers may resolve decision requests".into());
@@ -940,6 +1138,7 @@ pub fn resolve_decision_inbox_node(
             inbox.inbox_kind.as_str()
         ));
     }
+    let overridden_target = check_inbox_target_responder(store, &node, caller, scope)?;
     if !inbox.status.is_pending() {
         return Err(format!(
             "decision '{node_id}' already resolved (status '{}')",
@@ -976,6 +1175,9 @@ pub fn resolve_decision_inbox_node(
         json!({ "text": ans, "value": ans })
     };
     inbox.payload.insert("response".into(), response_val.clone());
+    if let Some(ref ot) = overridden_target {
+        inbox.payload.insert("overridden_target".into(), json!(ot));
+    }
 
     let (next_tags, new_body) = inbox.transition_tags_and_body(&node.tags, next_status)?;
     let mut handles = vec![format!("node:{}", node.id)];
@@ -983,6 +1185,20 @@ pub fn resolve_decision_inbox_node(
         if let Ok(canon) = canonical_caller_principal(req_by) {
             handles.push(canon);
         }
+    }
+    let mut ev_payload = json!({
+        "node_id": node.id,
+        "request_id": node.id,
+        "status": next_status.as_str(),
+        "cancelled": cancelled,
+        "answer": clean_answer,
+        "response": response_val,
+        "resolved_by": caller.principal,
+        "resolved_at": resolved_at_ms,
+        "handles": handles,
+    });
+    if let Some(ref ot) = overridden_target {
+        ev_payload["overridden_target"] = json!(ot);
     }
     let pre = [Precondition::NodeVersion { id: node.id.clone(), expected: node.version }];
     let ops = [
@@ -996,17 +1212,7 @@ pub fn resolve_decision_inbox_node(
             kind: DECISION_RESOLVED_EVENT.into(),
             actor: caller.principal.clone(),
             target: node.id.clone(),
-            payload: json!({
-                "node_id": node.id,
-                "request_id": node.id,
-                "status": next_status.as_str(),
-                "cancelled": cancelled,
-                "answer": clean_answer,
-                "response": response_val,
-                "resolved_by": caller.principal,
-                "resolved_at": resolved_at_ms,
-                "handles": handles,
-            }),
+            payload: ev_payload,
         },
     ];
     store.commit_as(caller, &pre, &ops).map_err(|e| e.to_string())?;
@@ -1014,6 +1220,87 @@ pub fn resolve_decision_inbox_node(
         .node_get(&node.id)
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("node '{}' missing after commit", node.id))
+}
+
+/// Resolves or cancels a pending [`InboxItemKind::InputRequest`] [`InboxNode`] atomically with CAS,
+/// enforcing [`InboxResponderScope`] target restrictions and emitting [`INPUT_RESPONDED_EVENT`].
+pub fn resolve_input_inbox_node_scoped(
+    store: &Store,
+    caller: &Caller,
+    node: &Node,
+    cancelled: bool,
+    response_obj: Value,
+    scope: InboxResponderScope<'_>,
+) -> Result<(CommitResult, Node), String> {
+    let overridden_target = check_inbox_target_responder(store, node, caller, scope)?;
+    let cur_status = node
+        .body
+        .get("status")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("pending");
+    if !cur_status.eq_ignore_ascii_case("pending") {
+        return Err(format!("inbox item '{}' is already {cur_status}", node.id));
+    }
+    let next_status_enum =
+        if cancelled { InboxItemStatus::Cancelled } else { InboxItemStatus::Responded };
+    let now = epoch_now_ms();
+    let agent = node
+        .body
+        .get("agent")
+        .or_else(|| node.body.get("principal"))
+        .and_then(Value::as_str)
+        .unwrap_or(&node.owner)
+        .trim()
+        .to_string();
+    let agent_handle = if agent.contains(':') { agent } else { format!("agent:{agent}") };
+    let mut inbox =
+        InboxNode::from_body_compat(&node.body, &node.tags, Some(InboxItemKind::InputRequest))?;
+    inbox.payload.insert("responded_by".into(), Value::String(caller.principal.clone()));
+    inbox.payload.insert("responded_ms".into(), json!(now));
+    inbox.payload.insert("response".into(), response_obj.clone());
+    if let Some(ref ot) = overridden_target {
+        inbox.payload.insert("overridden_target".into(), json!(ot));
+    }
+    let (next_tags, updated_body) =
+        inbox.transition_tags_and_body(&node.tags, next_status_enum)?;
+    let mut event_payload = json!({
+        "node_id": node.id,
+        "request_id": node.id,
+        "status": next_status_enum.as_str(),
+        "cancelled": cancelled,
+        "responded_by": caller.principal,
+        "responded_ms": now,
+        "response": response_obj,
+        "handles": ["role:human", agent_handle, format!("node:{}", node.id)],
+    });
+    if let Some(ref ot) = overridden_target {
+        event_payload["overridden_target"] = json!(ot);
+    }
+    let pre = [Precondition::NodeVersion { id: node.id.clone(), expected: node.version }];
+    let ops = [
+        CommitOp::PutNode {
+            id: Some(node.id.clone()),
+            tags: next_tags,
+            owner: node.owner.clone(),
+            body: updated_body,
+        },
+        CommitOp::EmitEvent {
+            kind: INPUT_RESPONDED_EVENT.into(),
+            actor: caller.principal.clone(),
+            target: node.id.clone(),
+            payload: event_payload,
+        },
+    ];
+    let commit_res = store.commit_as(caller, &pre, &ops).map_err(|e| match e {
+        CommitError::PreconditionFailed(msg) => format!("precondition failed: {msg}"),
+        other => other.to_string(),
+    })?;
+    let fresh = store
+        .node_get(&node.id)?
+        .ok_or_else(|| format!("inbox node '{}' not found after commit", node.id))?;
+    Ok((commit_res, fresh))
 }
 
 fn parse_review_verdict(verdict: &str) -> Result<&'static str, String> {

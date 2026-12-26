@@ -3833,6 +3833,7 @@ describe(
         const bar = document.querySelector('.swarm-feed-bar');
         const box = document.querySelector('.swarm-feed-filter');
         const pip = document.querySelector('${activePillSel}');
+        const merged = document.querySelector('#pane-topbar [data-filter-merged="true"]:not([hidden])');
         const top = document.querySelector('#pane-topbar .imp-wb-topbar');
         return {
           tag: el.tagName, type: el.getAttribute('type'), text: el.textContent || '',
@@ -3844,7 +3845,7 @@ describe(
           filter: p.filter || '', q: p.q || '', urlFilter: sp.get('filter'), urlQ: sp.get('q'),
           barHidden: Boolean(bar?.hidden), boxOpen: Boolean(box?.open),
           searchOpen: Boolean(document.querySelector('#workbench-omnibox[data-page-search]')),
-          indicator: Boolean(pip && !pip.hidden),
+          indicator: Boolean(merged) && !(pip && !pip.hidden),
           topOv: top.scrollWidth - top.clientWidth,
           docOv: document.documentElement.scrollWidth - document.documentElement.clientWidth,
           topbarH: top.getBoundingClientRect().height,
@@ -4060,7 +4061,7 @@ describe(
           titleRight: titleR.right,
           searchLeft: rightR.left,
           drawerOpen: Boolean(document.querySelector('.swarm-channel-drawer[open]')),
-          indicator: !searchBtn && Boolean(activePill && activePill.getBoundingClientRect().height > 0),
+          indicator: !searchBtn && Boolean(document.querySelector('#pane-topbar [data-filter-merged="true"]:not([hidden])')) && !activePill,
           barHidden: Boolean(document.querySelector('.swarm-feed-bar')?.hidden),
           searchOpen: Boolean(document.querySelector('#workbench-omnibox[data-page-search]')),
           filter: window.__t6346.wb.params.peek().filter || '',
@@ -4600,7 +4601,11 @@ describe(
         assert.notEqual(onState.bg, seeded.bg, 'pressed waiting chip switches to solid warn fill');
         assert.notEqual(onState.boxShadow, 'none', 'pressed chip renders explicit selection ring');
         assert.equal(onState.barHidden && onState.barH === 0 && !onState.boxOpen, true);
-        assert.equal(await cdp.eval<boolean>(`Boolean(document.querySelector('${activePillSel}'))`), true, 'active-filter pill synced');
+        assert.equal(
+          await cdp.eval<boolean>(`document.querySelector('${btnSel}')?.getAttribute('data-filter-merged') === 'true' && !document.querySelector('${activePillSel}')`),
+          true,
+          'waiting filter folds into pressed header badge without duplicate active-filter pill',
+        );
 
         // 1:1 sync with omnibox `?` page search shortcut chip (hourglass icon) and swarm.feed.filter command.
         await cdp.eval(`window.__t6346.wb.omnibox.element.openBrowse('?', '')`);
@@ -4638,6 +4643,11 @@ describe(
           return { q: sp.get('q'), ids: (document.querySelector('#pane-chat imp-feed')?.items ?? []).map((r) => r.key) };
         })()`);
         assert.deepEqual(composed, {q: 'Morning', ids: ['msg-main-1']});
+        assert.equal(
+          await cdp.eval<boolean>(`Boolean(document.querySelector('#pane-topbar ${activePillSel}')) && !document.querySelector('#pane-topbar [data-filter-merged="true"]')`),
+          true,
+          'composed q + shortcuts unmerge into inline topbar active-filter pill',
+        );
         await cdp.eval(`window.__t6346.wb.dispatcher.dispatch('workbench.navigate', { view: 'chat', thread: 'msg-main-1' })`);
         await waitFor(cdp, `document.querySelector('#pane-topbar [data-part="context-title"]')?.dataset.depth === '3' && !document.querySelector('${btnSel}:not([hidden])')`, 'open-thread crumb drops channel waiting chip');
         await cdp.eval(`document.querySelector('#pane-chat .swarm-feed-filter').toggleShortcut('waiting')`);
@@ -5385,9 +5395,17 @@ describe(
         assert.deepEqual(await feedIds(), ['msg-main-1', 'msg-u-root-m', 'msg-w-reply-parent', 'msg-w-task']);
         await clickCenter(cdp, unSel);
         await waitFor(cdp, `window.__t6346.wb.params.peek().filter === 'unread,waiting'`, 'waiting composes with unread');
+        assert.equal(
+          await cdp.eval<boolean>(`document.querySelector('${waitSel}')?.getAttribute('data-filter-merged') === 'true' && document.querySelector('${unSel}')?.getAttribute('data-filter-merged') === 'true' && !document.querySelector('${activePillSel}')`),
+          true,
+          'unread + waiting both fold into pressed header badges without duplicate pill',
+        );
         await clickCenter(cdp, unSel);
         await waitFor(cdp, `window.__t6346.wb.params.peek().filter === 'waiting'`, 'unread clears leaving waiting');
-        assert.equal(await cdp.eval<boolean>(`Boolean(document.querySelector('${activePillSel}'))`), true);
+        assert.equal(
+          await cdp.eval<boolean>(`document.querySelector('${waitSel}')?.getAttribute('data-filter-merged') === 'true' && !document.querySelector('${unSel}')?.hasAttribute('data-filter-merged') && !document.querySelector('${activePillSel}')`),
+          true,
+        );
         // Mark all read hides @N and N while keeping waiting === 3 untouched.
         await cdp.eval(`window.__t6346.wb.dispatcher.dispatch('swarm.chat.mark_read')`);
         await waitFor(cdp, `!document.querySelector('${mentSel}:not([hidden])') && !document.querySelector('${unSel}:not([hidden])') && document.querySelector('${waitSel}:not([hidden])')?.textContent?.trim() === '3'`, 'mark_read leaves waiting 3');

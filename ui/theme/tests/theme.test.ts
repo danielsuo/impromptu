@@ -428,7 +428,7 @@ describe('@imp/theme — (b) WCAG 2.2 AA/AAA, WCAG 1.4.11, APCA-W3 |Lc| & hierar
             );
           }
 
-          // Exact ui/SPEC.md §2.2/§2.4 --imp-state-selected (OKLab mix of accent into surface-2:
+          // Exact ui/SPEC.md --imp-state-selected (OKLab mix of accent into surface-2:
           // 9%/16% normal, 6%/12% HC), plus surface-1..3/bg/overlay compositing guard.
           const s2Lab = labOf('--imp-surface-2');
           const fgLab = labOf('--imp-fg');
@@ -735,7 +735,7 @@ describe('@imp/theme — (c) Machado 2009 CVD, semantic non-collision & continuo
             'sequential midpoint stays colorful',
           );
 
-          // Diverging: CVD-safe poles (>= 0.14 per ui/SPEC.md §2.4), visible zero midpoint, symmetric V-shape.
+          // Diverging: CVD-safe poles (>= 0.14 per ui/SPEC.md), visible zero midpoint, symmetric V-shape.
           for (const [kind, mat] of Object.entries(CVD)) {
             const d = dEOk(
               cvdLab(linOf('--imp-chart-div-neg'), mat),
@@ -796,7 +796,7 @@ describe('@imp/theme — (d) 1:1 CSS <-> ThemeTokenName parity & structural puri
     );
     assert.deepEqual(cssTokens, [...THEME_TOKEN_NAMES]);
 
-    // Lock 3-way 1:1 parity against canonical ui/SPEC.md §2.2 table & §2.3 ThemeTokenName union.
+    // Lock 3-way 1:1 parity against canonical ui/SPEC.md table & ThemeTokenName union.
     const specPath = path.join(THEME_DIR, '..', 'SPEC.md');
     if (fs.existsSync(specPath)) {
       const spec = fs.readFileSync(specPath, 'utf8');
@@ -998,7 +998,7 @@ describe('@imp/theme — (d) 1:1 CSS <-> ThemeTokenName parity & structural puri
         false,
         `${rel}: transition: all forbidden`,
       );
-      // ui/SPEC.md §1.2 #10e: !important permitted solely in reduced-motion (incl. explicit
+      // ui/SPEC.md (#10e): !important permitted solely in reduced-motion (incl. explicit
       // data-motion='reduce' override of inline --imp-motion-scale), forced-colors, and data-theme-switching.
       if (rel !== 'base.css' && rel !== 'reset.css') {
         const checked =

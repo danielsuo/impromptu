@@ -1,4 +1,4 @@
-// <imp-split> — N-pane resizable split with zero-reparent responsive modes, zoom & edge-peek (ui/SPEC.md §§6.2, 6.4, 7.3 #72).
+// <imp-split> — N-pane resizable split with zero-reparent responsive modes, zoom & edge-peek (ui/SPEC.md).
 import { type DrivableHandle, attachDrivable } from '../core/drivable';
 import { isElementInert } from '../core/focus';
 import { attachDrag } from '../core/gesture';

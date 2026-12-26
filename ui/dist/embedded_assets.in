@@ -139,6 +139,7 @@
     EmbeddedUiAsset { path: "ui/core/motion.js", bytes: include_bytes!("../core/dist/motion.js") },
     EmbeddedUiAsset { path: "ui/core/mount.js", bytes: include_bytes!("../core/dist/mount.js") },
     EmbeddedUiAsset { path: "ui/core/plot_math.js", bytes: include_bytes!("../core/dist/plot_math.js") },
+    EmbeddedUiAsset { path: "ui/core/prefetch.js", bytes: include_bytes!("../core/dist/prefetch.js") },
     EmbeddedUiAsset { path: "ui/core/press.js", bytes: include_bytes!("../core/dist/press.js") },
     EmbeddedUiAsset { path: "ui/core/queue.js", bytes: include_bytes!("../core/dist/queue.js") },
     EmbeddedUiAsset { path: "ui/core/reactive.js", bytes: include_bytes!("../core/dist/reactive.js") },

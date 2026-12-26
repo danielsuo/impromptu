@@ -1,4 +1,4 @@
-// Gallery Lookbook + Motion Lab fixture for <imp-switch> (ui/SPEC.md §7.3 #13).
+// Gallery Lookbook + Motion Lab fixture for <imp-switch> (ui/SPEC.md).
 import { type ImpSwitch, type SwitchSize } from '../../components/switch';
 import '../../components/switch';
 

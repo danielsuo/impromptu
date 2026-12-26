@@ -1,4 +1,4 @@
-// <imp-icon> — Crisp 1.5px round-cap/round-join inline SVG registry via createElementNS (ui/SPEC.md §§2.5, 7.3 #29).
+// <imp-icon> — Crisp 1.5px round-cap/round-join inline SVG registry via createElementNS (ui/SPEC.md).
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const SIZE_PX = { sm: 14, md: 16, lg: 18 } as const;
 

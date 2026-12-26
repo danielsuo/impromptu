@@ -18,14 +18,16 @@ use crate::task_shepherd::{
 };
 use crate::store_util::{has_tag, read_edges, read_node, read_nodes, read_state_typed};
 use crate::waiting::{
-    authorize_waiting_mutation, collect_waiting_tags, infer_default_human_attention,
-    is_human_wait_tag, is_inactive_work_node, is_wait_message_node, is_waiting_tag,
-    list_active_waits, load_waiting_tag_sources, node_should_clear_waits, node_wait_requester,
-    plan_attention_tag_ops, project_waiting_on, set_waiting_on_typed, wait_target_for_actor,
-    ActiveWaitNodeKind, ActiveWaitsSnapshot, AttentionReason, SetWaitingOnReq, WaitEventCtx,
-    WaitTagDelta, WaitTarget,
-    WaitTargetKind, WaitTargetView, WaitingError, WAITING_TAG_PREFIX, WAIT_REASON_CLEARED,
-    WAIT_REASON_CLOSED, WAIT_REASON_REPLIED,
+    authorize_waiting_mutation, collect_waiting_tags, extract_explicit_human_target_from_body,
+    infer_default_human_attention, is_human_or_privileged_role_target, is_human_wait_tag,
+    is_human_wait_view, is_inactive_work_node, is_multi_user_state, is_multi_user_store,
+    is_wait_message_node, is_waiting_tag, list_active_waits, load_waiting_tag_sources,
+    node_should_clear_waits, node_wait_requester, plan_attention_tag_ops, project_waiting_on,
+    set_waiting_on_typed, wait_target_for_actor, ActiveWaitNodeKind, ActiveWaitsSnapshot,
+    AttentionReason, SetWaitingOnReq, WaitEventCtx, WaitTagDelta, WaitTarget, WaitTargetKind,
+    WaitTargetView, WaitingError, MULTI_USER_ADMIN_WAIT_TAG, MULTI_USER_FALLBACK_WAIT_TAG,
+    MULTI_USER_FALLBACK_WAIT_TARGET, WAITING_TAG_PREFIX, WAIT_REASON_CLEARED, WAIT_REASON_CLOSED,
+    WAIT_REASON_REPLIED,
 };
 use impromptu_core::{Event, StateFn};
 use impromptu_store::backend::{opt_trimmed, StoreRead, StoreReadResult, MAX_SNAPSHOT_READS};
@@ -285,17 +287,33 @@ fn is_human_authored_message(node: &Node) -> bool {
         && (is_human_principal(&node.owner) || node_body_human_author_tag(node).is_some())
 }
 
+fn accept_origin_human_tag(node: &Node, multi_user: bool) -> Option<String> {
+    let default_tag = default_human_wait_tag();
+    let keep = |tag: &String| !multi_user || default_tag.as_ref() != Some(tag);
+    node_human_owner_or_author_tag(node)
+        .filter(keep)
+        .or_else(|| node_body_human_author_tag(node).filter(keep))
+}
+
 fn default_human_wait_tag_for_body(store: &Store, body: &Value) -> Option<String> {
+    let multi_user = is_multi_user_store(store);
+    if let Some(t) = extract_explicit_human_target_from_body(body, multi_user) {
+        return Some(t.to_tag());
+    }
     for key in ["origin_message_id", "origin_thread_id", "thread_id"] {
         if let Some(id) = body_str(body, key).and_then(normalize_node_ref) {
             if let Some(node) = store.node_get(&id).ok().flatten().filter(|n| !n.deleted) {
-                if let Some(tag) = node_human_owner_or_author_tag(&node) {
+                if let Some(tag) = accept_origin_human_tag(&node, multi_user) {
                     return Some(tag);
                 }
             }
         }
     }
-    default_human_wait_tag()
+    if multi_user {
+        Some(MULTI_USER_FALLBACK_WAIT_TAG.to_string())
+    } else {
+        default_human_wait_tag()
+    }
 }
 
 /// Builds `RemoveTags` / `AddTags` / `PatchNode` ops transitioning a pure legacy `goal` node
@@ -520,8 +538,7 @@ pub fn projected_legacy_goal_origin(node: &Node) -> Option<String> {
 pub fn project_legacy_goal_as_task_node(store: &Store, goal: &Node) -> Node {
     let has_children = parent_child_ids(store, &goal.id).is_ok_and(|ids| !ids.is_empty());
     let has_human = has_human_wait_tag(goal.tags.iter());
-    let has_human_target =
-        project_waiting_on(&goal.tags).iter().any(|w| w.kind == WaitTargetKind::Human);
+    let has_human_target = project_waiting_on(&goal.tags).iter().any(is_human_wait_view);
     let status = legacy_goal_status(&goal.tags, &goal.body);
     let mapped = match status {
         LegacyGoalStatus::Shipped => "done",
@@ -559,6 +576,7 @@ fn is_goal_waiting_for_viewer(
     node: &Node,
     waits: &[WaitTargetView],
     matches_viewer: &impl Fn(&WaitTargetView) -> bool,
+    multi_user: bool,
 ) -> bool {
     if !is_pure_goal_node(node)
         || is_shepherd_terminal_node(node)
@@ -566,10 +584,15 @@ fn is_goal_waiting_for_viewer(
     {
         return false;
     }
-    if waits.iter().any(|w| w.kind == WaitTargetKind::Human) {
+    if waits.iter().any(is_human_wait_view) {
         waits.iter().any(matches_viewer)
+    } else if legacy_goal_status(&node.tags, &node.body) == LegacyGoalStatus::WaitingOnHuman {
+        !multi_user
+            || WaitTarget::parse(MULTI_USER_FALLBACK_WAIT_TARGET)
+                .ok()
+                .is_some_and(|t| matches_viewer(&WaitTargetView::from(t)))
     } else {
-        legacy_goal_status(&node.tags, &node.body) == LegacyGoalStatus::WaitingOnHuman
+        false
     }
 }
 
@@ -609,6 +632,7 @@ pub fn load_waiting_legacy_goals_as_tasks(
     })? {
         goals.entry(node.id.clone()).or_insert(node);
     }
+    let multi_user = !goals.is_empty() && is_multi_user_store(store);
     Ok(goals
         .into_values()
         .filter(|n| {
@@ -617,7 +641,7 @@ pub fn load_waiting_legacy_goals_as_tasks(
             }
             let waits =
                 waits_by_id.get(&n.id).cloned().unwrap_or_else(|| project_waiting_on(&n.tags));
-            is_goal_waiting_for_viewer(n, &waits, &matches_viewer)
+            is_goal_waiting_for_viewer(n, &waits, &matches_viewer, multi_user)
         })
         .map(|g| project_legacy_goal_as_task_node(store, &g))
         .collect())
@@ -1185,7 +1209,7 @@ pub(crate) fn append_reply_work_wait_sync_ops(
     let human_waits: BTreeSet<String> = spec
         .desired_waits
         .iter()
-        .filter(|t| WaitTarget::from_tag(t).is_ok_and(|wt| wt.kind() == WaitTargetKind::Human))
+        .filter(|t| WaitTarget::from_tag(t).is_ok_and(|wt| is_human_or_privileged_role_target(&wt)))
         .cloned()
         .collect();
     if human_waits.is_empty() {
@@ -1274,13 +1298,26 @@ fn reply_parent_refs(
     (parents, explicit_node)
 }
 
+#[derive(Clone, Copy, Default)]
+struct HumanClearRoles {
+    owner: bool,
+    admin: bool,
+}
+
+impl HumanClearRoles {
+    fn from_tags(tags: &[String]) -> Self {
+        Self { owner: has_tag(tags, "role:owner"), admin: has_tag(tags, "role:admin") }
+    }
+}
+
 fn compute_human_clear_tags(
     actor: &str,
     msg_body: &Value,
     msg_own_waits: &BTreeSet<String>,
     extra_human_handles: &[&str],
     thread_root: Option<&Node>,
-    actor_has_owner_role: bool,
+    actor_roles: HumanClearRoles,
+    multi_user: bool,
 ) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     if !is_human_principal(actor) {
@@ -1293,7 +1330,7 @@ fn compute_human_clear_tags(
     };
     let actor_tag = actor_target.to_tag();
     out.insert(actor_tag.clone());
-    if is_generic_human_id(actor_target.id()) {
+    if !multi_user && is_generic_human_id(actor_target.id()) {
         if let Some(def) = default_human_wait_tag() {
             out.insert(def);
         }
@@ -1311,7 +1348,7 @@ fn compute_human_clear_tags(
                 out.insert(author_tag);
             }
         }
-    } else {
+    } else if !multi_user {
         // Concrete human principal (`human:alice`): never trust `body.author` or extra handles
         // so `human:bob` cannot clear `human:alice`. Also clear generic `waiting:human:owner`
         // only when this caller holds `role:owner` or matches the concrete `body.author` of a
@@ -1320,10 +1357,17 @@ fn compute_human_clear_tags(
             root.owner.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL)
                 && node_body_human_author_tag(root).as_ref() == Some(&actor_tag)
         });
-        if actor_has_owner_role || root_matches_owner {
+        if actor_roles.owner || root_matches_owner {
             if let Some(def) = default_human_wait_tag() {
                 out.insert(def);
             }
+        }
+    } else {
+        if actor_roles.owner {
+            out.insert(MULTI_USER_FALLBACK_WAIT_TAG.to_string());
+        }
+        if actor_roles.admin {
+            out.insert(MULTI_USER_ADMIN_WAIT_TAG.to_string());
         }
     }
     for own in msg_own_waits {
@@ -1450,17 +1494,20 @@ pub(crate) fn plan_human_reply_clear_sync(
     let explicit_work_id = explicit_node_id.as_deref().and_then(|nid| {
         store.node_get(nid).ok().flatten().filter(is_active_work_node).map(|n| n.id)
     });
-    let actor_has_owner_role = actor_get(store, spec.actor)
+    let actor_roles = actor_get(store, spec.actor)
         .ok()
         .flatten()
-        .is_some_and(|a| has_tag(&a.tags, "role:owner"));
+        .map(|a| HumanClearRoles::from_tags(&a.tags))
+        .unwrap_or_default();
+    let multi_user = is_multi_user_store(store);
     let clear_tags = compute_human_clear_tags(
         spec.actor,
         spec.msg_body,
         spec.msg_own_waits,
         spec.extra_human_handles,
         thread_root.as_ref(),
-        actor_has_owner_role,
+        actor_roles,
+        multi_user,
     );
     if clear_tags.is_empty() {
         return Ok((Vec::new(), Vec::new(), 0));
@@ -1678,16 +1725,24 @@ async fn default_human_wait_tag_for_body_state(
     sf: &StateFn,
     body: &Value,
 ) -> Result<Option<String>, String> {
+    let multi_user = is_multi_user_state(sf).await;
+    if let Some(t) = extract_explicit_human_target_from_body(body, multi_user) {
+        return Ok(Some(t.to_tag()));
+    }
     for key in ["origin_message_id", "origin_thread_id", "thread_id"] {
         if let Some(id) = body_str(body, key).and_then(normalize_node_ref) {
             if let Some(node) = read_node(sf, &id).await?.filter(|n| !n.deleted) {
-                if let Some(tag) = node_human_owner_or_author_tag(&node) {
+                if let Some(tag) = accept_origin_human_tag(&node, multi_user) {
                     return Ok(Some(tag));
                 }
             }
         }
     }
-    Ok(default_human_wait_tag())
+    if multi_user {
+        Ok(Some(MULTI_USER_FALLBACK_WAIT_TAG.to_string()))
+    } else {
+        Ok(default_human_wait_tag())
+    }
 }
 
 /// `store.commit.after` hook handler clearing matching `waiting:human:*` tags when a human
@@ -1725,9 +1780,12 @@ pub(crate) async fn reconcile_human_reply_after_commit(
         Some(nid) => read_node(sf, nid).await?.filter(is_active_work_node).map(|n| n.id),
         None => None,
     };
-    let actor_has_owner_role = read_node(sf, &ev.actor)
+    let actor_roles = read_node(sf, &ev.actor)
         .await?
-        .is_some_and(|n| !n.deleted && has_tag(&n.tags, "role:owner"));
+        .filter(|n| !n.deleted)
+        .map(|n| HumanClearRoles::from_tags(&n.tags))
+        .unwrap_or_default();
+    let multi_user = is_multi_user_state(sf).await;
     let own_waits = collect_waiting_tags(&msg.tags);
     let clear_tags = compute_human_clear_tags(
         &ev.actor,
@@ -1735,7 +1793,8 @@ pub(crate) async fn reconcile_human_reply_after_commit(
         &own_waits,
         &[],
         thread_root.as_ref(),
-        actor_has_owner_role,
+        actor_roles,
+        multi_user,
     );
     if clear_tags.is_empty() {
         return Ok(None);
@@ -2124,6 +2183,7 @@ pub(crate) fn check_untagged_human_decision_reply(
         return Ok(());
     }
 
+    let multi_user = is_multi_user_store(store);
     let suggested = to_clean
         .iter()
         .find_map(|s| {
@@ -2133,17 +2193,24 @@ pub(crate) fn check_untagged_human_decision_reply(
                 .flatten()
                 .filter(|t| t.kind() == WaitTargetKind::Human)
                 .map(|t| t.as_target_string())
+                .filter(|s| !multi_user || s != DEFAULT_HUMAN_PRINCIPAL)
         })
         .or_else(|| {
             thread_root
                 .as_ref()
                 .or(target_node.as_ref())
-                .and_then(node_human_owner_or_author_tag)
+                .and_then(|n| accept_origin_human_tag(n, multi_user))
                 .and_then(|tag| WaitTarget::from_tag(&tag).ok())
                 .map(|t| t.as_target_string())
         })
-        .or(mentioned_human)
-        .unwrap_or_else(|| DEFAULT_HUMAN_PRINCIPAL.to_string());
+        .or(mentioned_human.filter(|s| !multi_user || s != DEFAULT_HUMAN_PRINCIPAL))
+        .unwrap_or_else(|| {
+            if multi_user {
+                MULTI_USER_FALLBACK_WAIT_TARGET.to_string()
+            } else {
+                DEFAULT_HUMAN_PRINCIPAL.to_string()
+            }
+        });
     let work_hint = if linked_work.is_empty() {
         String::new()
     } else {

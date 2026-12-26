@@ -218,6 +218,7 @@ class FakeEl extends FakeNode {
       if (s === '[data-imp-secret]' && this.hasAttribute('data-imp-secret')) return true;
       if (s === '[hidden][id]' && this.hidden && Boolean(this.id)) return true;
       if (s === '[hidden]' && this.hidden) return true;
+      if (s === '[data-filter-key]' && this.hasAttribute('data-filter-key')) return true;
       if (s === 'imp-icon' && this.tagName === 'IMP-ICON') return true;
       const part = /^\[data-part="([^"]+)"\]$/.exec(s);
       if (part && this.getAttribute('data-part') === part[1]) return true;
@@ -1681,5 +1682,138 @@ describe('page-scoped omnibox helpers, Settings index, routing & controller (tas
     assert.equal(ctrl.hasActiveFilter(standaloneRoot as unknown as HTMLElement), false);
     assert.deepEqual(clearCalls, ['detail', 'primary', 'vis1:escape', 'vis2:escape']);
     ac.abort();
+  });
+
+  it('14. mounts active-filters before filterBarBefore, sets data-count, and merges visible pressed [data-filter-key] badges (task-fw-3d944bc5523d3a17)', () => {
+    const doc = new FakeDoc();
+    const shell = doc.createElement('div');
+    const bar = doc.createElement('div');
+    const title = doc.createElement('nav');
+    const right = doc.createElement('div');
+    const mkBadge = (key: string) => {
+      const b = doc.createElement('button');
+      b.setAttribute('data-filter-key', key);
+      b.setAttribute('aria-pressed', 'false');
+      const pill = doc.createElement('imp-badge');
+      pill.textContent = '2';
+      b.appendChild(pill);
+      return b;
+    };
+    const unBadge = mkBadge('unread');
+    const waitBadge = mkBadge('waiting');
+    title.append(waitBadge, unBadge);
+    bar.append(title, right);
+    const viewRoot = doc.createElement('div');
+    shell.append(bar, viewRoot);
+    doc.body.append(shell);
+    const { wrap, box } = makeDockOmnibox(doc, shell);
+
+    const valSig = signal('');
+    const scSig = signal([
+      { id: 'waiting', label: 'Waiting on me', active: false },
+      { id: 'unread', label: 'Unread', active: false },
+      { id: 'working', label: 'Working', active: false },
+    ]);
+    const filterKey = signal(0);
+    const filterBox = {
+      open: false,
+      hidden: true,
+      disabled: false,
+      get value() { return valSig.value; },
+      get shortcuts() { return scSig.value; },
+      get active() { return valSig.value.trim().length > 0 || scSig.value.some((s) => s.active); },
+      observe: () => () => {},
+      clear() {
+        valSig.value = '';
+        scSig.value = scSig.peek().map((s) => ({ ...s, active: false }));
+        return true;
+      },
+    } as unknown as NonNullable<WorkbenchPageSearchRequest['filterBox']>;
+    const ac = new AbortController();
+    const ctrl = wb.createWorkbenchPageSearch({
+      omnibox: box as never,
+      shell: shell as unknown as HTMLElement,
+      filterBarHost: bar as unknown as HTMLElement,
+      filterBarBefore: right as unknown as HTMLElement,
+      getViewRoot: () => viewRoot as unknown as HTMLElement,
+      getViewMeta: () => ({ view: 'chat', label: 'Chat', placeholder: 'Search…' }),
+      getScopes: () => [{
+        id: 'chat',
+        label: 'Chat',
+        root: viewRoot as unknown as HTMLElement,
+        meta: { view: 'chat', label: 'Chat', placeholder: 'Search…' },
+        filterBox,
+      }],
+      routeKey: signal('chat'),
+      filterKey,
+      signal: ac.signal,
+    });
+
+    // Inactive: zero extra child in topbar or omnibox wrap.
+    assert.equal(bar.children.length, 2);
+    assert.equal(bar.dataset['hasFilters'], undefined);
+
+    // Single unread shortcut matching pressed visible badge folds with zero duplicate pill.
+    unBadge.setAttribute('aria-pressed', 'true');
+    scSig.value = scSig.peek().map((s) => ({ ...s, active: s.id === 'unread' }));
+    assert.equal(bar.children.length, 2, 'merged filter does not mount active-filters strip');
+    assert.equal(wrap.querySelector('[data-part="active-filters"]'), null);
+    assert.equal(unBadge.getAttribute('data-filter-merged'), 'true');
+    assert.equal(waitBadge.getAttribute('data-filter-merged'), null);
+    assert.equal(bar.dataset['hasFilters'], undefined);
+    assert.equal(ctrl.hasActiveFilter(viewRoot as unknown as HTMLElement), true, 'Escape still sees merged filter');
+
+    // Multiple badge-backed shortcuts (unread + waiting) both fold when both badges are pressed.
+    waitBadge.setAttribute('aria-pressed', 'true');
+    scSig.value = scSig.peek().map((s) => ({ ...s, active: s.id === 'unread' || s.id === 'waiting' }));
+    assert.equal(bar.querySelector('[data-part="active-filters"]'), null);
+    assert.equal(unBadge.getAttribute('data-filter-merged'), 'true');
+    assert.equal(waitBadge.getAttribute('data-filter-merged'), 'true');
+
+    // Adding q unmerges badges, mounts strip strictly before right, and sets data-count="3".
+    valSig.value = 'Zephyr';
+    const strip = bar.querySelector('[data-part="active-filters"]')!;
+    assert.ok(strip && !strip.hidden);
+    assert.deepEqual(bar.children, [title, strip, right]);
+    assert.equal(bar.dataset['hasFilters'], 'true');
+    assert.equal(unBadge.getAttribute('data-filter-merged'), null);
+    assert.equal(waitBadge.getAttribute('data-filter-merged'), null);
+    const pill = strip.querySelector('[data-part="active-filter"]')!;
+    assert.equal(pill.children[0]!.getAttribute('data-count'), '3');
+    assert.equal(pill.children[0]!.children[1]!.textContent, 'Zephyr \u00b7 Waiting on me \u00b7 Unread');
+
+    // Removing shortcuts while keeping q clears data-count in place on the same pill.
+    scSig.value = scSig.peek().map((s) => ({ ...s, active: false }));
+    assert.equal(strip.querySelector('[data-part="active-filter"]'), pill);
+    assert.equal(pill.children[0]!.getAttribute('data-count'), null);
+
+    // Non-badge shortcut alone stays unmerged without data-count.
+    unBadge.setAttribute('aria-pressed', 'false');
+    waitBadge.setAttribute('aria-pressed', 'false');
+    scSig.value = scSig.peek().map((s) => ({ ...s, active: s.id === 'working' }));
+    valSig.value = '';
+    assert.equal(strip.hidden, false);
+    assert.equal(strip.querySelector('[data-part="active-filter"]')!.children[0]!.getAttribute('data-count'), null);
+
+    // Hidden badge (e.g. split-thread breadcrumb drops channel badge) restores the pill; unhiding re-merges.
+    unBadge.setAttribute('aria-pressed', 'true');
+    unBadge.hidden = true;
+    scSig.value = scSig.peek().map((s) => ({ ...s, active: s.id === 'unread' }));
+    assert.equal(strip.hidden, false);
+    assert.equal(unBadge.getAttribute('data-filter-merged'), null);
+    unBadge.hidden = false;
+    filterKey.value++;
+    assert.equal(strip.hidden, true);
+    assert.equal(bar.dataset['hasFilters'], undefined);
+    assert.equal(unBadge.getAttribute('data-filter-merged'), 'true');
+
+    // clearFilter clears merged state cleanly; abort cleans attributes.
+    assert.equal(ctrl.clearFilter(viewRoot as unknown as HTMLElement, { reason: 'escape' }), true);
+    assert.equal(unBadge.getAttribute('data-filter-merged'), null);
+    scSig.value = scSig.peek().map((s) => ({ ...s, active: s.id === 'unread' }));
+    assert.equal(unBadge.getAttribute('data-filter-merged'), 'true');
+    ac.abort();
+    assert.equal(unBadge.getAttribute('data-filter-merged'), null);
+    assert.equal(bar.dataset['hasFilters'], undefined);
   });
 });

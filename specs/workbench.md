@@ -426,7 +426,7 @@ visible window-control buttons at rest):
     inside a plugin widget (see `specs/visual-style.md` §6).
 -   **Unified layered `Escape` unwind:** Plain `Escape` (unmodified,
     unprevented, outside IME composition including `isComposing`, `keyCode 229`,
-    `Process`, and `Dead`, plus forwarded `imp-frame-key` and `onFrameChord`)
+    `Process`, and `Dead`, plus forwarded `imp-frame-chord` and `onFrameChord`)
     runs through one Workbench handler across both `'base'` and `'pane'` focus
     layers: topmost overlay/dialog/confirm-gate/popover/menu/select/drawer or
     feedback annotator → open omnibox trigger popup / `?` page search → focused
@@ -680,14 +680,22 @@ native menus), the always-reachable trailing `#imp-wb-nav-customize` button
 (`data-part="nav-customize"`, no `data-slot-id`, own `Tab` stop after the view
 roving ring so `End` stays on the last visible view slot), `> Customize
 navigation`, or `workbench.nav.{customize,reset,set_pinned,move,reorder}`.
-Unpinning keeps the active view rendered and reachable via `/` and `>` while
-enforcing `>= 1` pinned view. On compact horizontal bars (`<= 768 px`),
+Unpinning keeps the active view rendered and reachable via `/`, `>`, and direct
+row activation in the `Customize navigation` picker while enforcing `>= 1`
+pinned view: every `Pinned` and `Available` item pairs an interactive
+`<imp-row data-action="nav-open">` (`selected` and `aria-current="page"` when
+active; exits edit mode, closes the overlay, and navigates without pinning)
+with sibling trailing reorder/`pin-off`/`pin` buttons (zero nested
+interactives). On compact horizontal bars (`<= 768 px`),
 `resolveMobileNavCapacity` bounds slots to `clamp(floor(availPx / 44), 2, 8)`
 so every hit area stays `>= 44×44 px` with `0 px` overflow; excess pinned views
 fold into `#imp-wb-nav-customize` as `More` (`more-horizontal`, active highlight
 plus aggregated unread/mention/indicator badge or pip), opening a lazy
-`<imp-sheet>` (or `<imp-popover>` on desktop) with `<imp-row>` items and a
-`Customize navigation` entry. Plugins consume the same `0 ms` pin/unpin and
+`<imp-sheet>` (or `<imp-popover>` on desktop) with overflowed `<imp-row>` items,
+a separate `Available` section (`data-part="nav-more-available"`, hidden when
+empty, excluded from `data-nav-overflow-id` and overflow count/badge rollups)
+for one-tap access to unpinned views without pinning, and a `Customize
+navigation` entry. Plugins consume the same `0 ms` pin/unpin and
 cross-surface drag-to-nav contract (`NavHost` in `ui/core/mount.ts`) through
 `wb.nav` / `pluginHost.nav`: `beginDrop(pageId, signal?)` shares
 `resolveNavDropSlot` with in-bar reorder to highlight the active `#pane-rail` or
@@ -757,9 +765,14 @@ sign-out, auth expiry, store-UID rotation, and `purgeInstance`.
     without snapping upward).
     Submitting a message from a focused docked `<imp-omnibox>` or
     `<imp-composer>` (`Enter`, `Mod+Enter`, or clicking/tapping Send, including
-    attachment-only and flushed pending sends) keeps focus, caret, and the soft
-    keyboard open with zero blur frame (`mode="modal"` still closes on submit,
-    and unfocused programmatic submits never steal focus). On mobile or
+    markdown, attachment-only, thread reply, pre-upgrade stub replay, and
+    flushed pending sends) preserves focus and caret with zero blur frames on
+    desktop/tablet or fine-pointer viewports, while blurring the active input
+    (and never shifting focus onto Send) on mobile phone coarse-pointer
+    viewports (`<= 768 px`) via `settleComposerFocusAfterSend` so the OS soft
+    keyboard dismisses cleanly and restores the bottom nav row (`mode="modal"`
+    still closes on submit, rejected `ok === false` submits keep draft & focus,
+    and unfocused submits never flash or steal focus). On mobile or
     coarse-pointer viewports, `attachKeyboardScrollDismiss` passively blurs a
     focused `<imp-omnibox>` / `<imp-composer>` once on a vertical-dominant
     downward touch drag (`>= 16 px`) or active-gesture downward `scrollTop`
@@ -774,10 +787,14 @@ sign-out, auth expiry, store-UID rotation, and `purgeInstance`.
     bottom inset) so full-width views, split panes, and split dividers extend to
     the bottom viewport edge and flanking regions receive click, hover, and
     wheel events directly. Only the centered `<= var(--imp-measure)` omnibox
-    capsule (`--imp-surface-overlay`, `--imp-shadow-2`), `fit-content`
-    `[data-part="active-filters"]` strip, opaque elevated
+    capsule (`--imp-surface-overlay`, `--imp-shadow-2`), opaque elevated
     `.imp-wb-omnibox-meta` strip (attachments, hints, pending send, dictation
-    status), and open `[popover]` surfaces restore `pointer-events: auto`.
+    status), and open `[popover]` surfaces restore `pointer-events: auto`
+    (active view filters mount inline in `#pane-topbar` before
+    `.imp-wb-topbar-right` for `0 px` added vertical height, folding
+    shortcut-only filters into matching visible pressed
+    `BreadcrumbBadgeAction.filterKey` header badges via
+    `data-filter-merged="true"`).
     `ImpShell.measure()` detects `[data-slot="main"]` extending behind
     `[data-slot="bottombar"]` and publishes the live unabsorbed overlap into
     `--imp-reserve-bottom` inside `main` (excluding `--imp-inset-kb`, keeping
@@ -1035,7 +1052,9 @@ hardcoded sibling page IDs), then resolves the target and outbound route with
         indexes exact `#view:<slug>` chat/thread search (with `data-source-view`
         on `.swarm-entry` and no redundant row tag pills).
     -   In the same frame (`<= 16 ms`): clears `drafts[key]`, keeps omnibox
-        editable and focused for immediate follow-up messages, and appends an
+        editable and focused for immediate follow-up messages on desktop (while
+        blurring cleanly on mobile `<= 768 px` coarse-pointer viewports to
+        dismiss the virtual keyboard with 1-tap re-focus), and appends an
         optimistic record to `state.pending` (persisted in IDB `outbox`). If
         sent off `composer.targetPageId` (or redirected via an explicit channel
         override), shows a quiet 2.5s `<imp-toast>` (`Sent to <Page> · View` or
@@ -1125,10 +1144,10 @@ LOC):
 
 | Canonical Chord | Apple Display | Linux / Win / ChromeOS | Dispatched Command | `allowInEditable` | Behavior |
 |---|---|---|---|---|---|
-| `Mod+1`..`Mod+9` | `⌘1`..`⌘9` | `Ctrl+1`..`Ctrl+9` | `layout.switch_view_1`..`9` | `true` *(except focus-capture / modal)* | Navigates immediately (`0 ms`, `preventDefault()`) to the 1-based Nth view in live `resolvedNav.pinned` order (tracking reorder, pin/unpin, promoted views, and enabled plugins; `0` hardcoded page IDs). Closes transient `?`/omnibox popups while preserving unsent drafts; no-ops when `N > pinned.length`, already on view `N`, or blocked by a modal/`<imp-confirm-gate>`/inert shell/focus-capture input. |
+| `Mod+1`..`Mod+9` | `⌘1`..`⌘9` | `Ctrl+1`..`Ctrl+9` | `views.switch_slot_1`..`9` *(owned by `views`; unbound slot 10 `views.switch_slot_10`; legacy `layout.switch_view*`)* | `true` *(except focus-capture / modal)* | Declared in `plugins/views/plugin.toml` (`[[ui.shortcuts]]`) and dispatched via generic `WorkbenchNavHandle.switchSlot(slot)` (`0` sibling IDs in Workbench; unloaded when `views` is disabled/omitted). Navigates immediately (`0 ms`, `preventDefault()`) to the 1-based Nth view in live `resolvedNav.pinned` order (tracking reorder, pin/unpin, promoted views, and enabled plugins). Closes transient `?`/omnibox popups while preserving unsent drafts; no-ops when `N > pinned.length`, already on view `N`, or blocked by a modal/`<imp-confirm-gate>`/inert shell/focus-capture input. |
 | `Mod+Shift+f` | `⌘⇧F` | `Ctrl+Shift+F` | `workbench.feedback.open` | `true` | Captures viewport silently & opens Feedback dialog (if already open, focuses its `Summary` input) |
 | `Mod+Shift+p` | `⌘⇧P` | `Ctrl+Shift+P` | `workbench.omnibox.focus` | `true` | Opens the `?` browse palette on an empty draft; otherwise focuses `workbench.omnibox` input at saved caret (if already focused, selects input text) |
-| `Mod+p` | `⌘P` | `Ctrl+P` | `omnibox.focus` | `true` | Focuses `workbench.omnibox` input directly without prefilling `?` (suppresses browser Print; closes open page-search/popup, clears a transient `?` page-search/browse prompt back to the saved draft, preserves non-empty drafts, non-`?` transient input, and caret, and no-ops when the omnibox is `inert` behind a modal) |
+| `Mod+p` | `⌘P` | `Ctrl+P` | `workbench.omnibox.input` *(legacy `omnibox.focus`)* | `true` | Focuses `workbench.omnibox` input directly without prefilling `?` (suppresses browser Print; closes open page-search/popup, clears a transient `?` page-search/browse prompt back to the saved draft, preserves non-empty drafts, non-`?` transient input, and caret, and no-ops when the omnibox is `inert` behind a modal) |
 
 <!-- mdformat on -->
 
@@ -1136,14 +1155,17 @@ LOC):
 
 **Explicitly zero other global bindings by default:**
 
--   `ShortcutsConfig::default()` (`ui/src/shortcuts.rs`) reduces to
-    `focus_omni = "Mod+Shift+p"`, `open_feedback = "Mod+Shift+f"`, and
-    `bindings: BTreeMap<String, String> = {}` (empty; `Mod+p` → `omnibox.focus`
-    is rebound or unbound via `bindings["omnibox.focus"]`, e.g. `""` to restore
-    native browser Print; `Mod+1..9` are rebound or unbound individually via
-    `bindings["layout.switch_view_1"]`..`["layout.switch_view_9"]`, unbound
-    wholesale via `bindings["layout.switch_view"] = ""`, or displaced cleanly
-    when any user binding claims `Mod+N`, and Reset restores defaults). Active
+-   Every shortcut is declared by its owning plugin via `[[ui.shortcuts]]`
+    (`plugins/workbench/plugin.toml` owns `workbench.omnibox.{focus,input}`,
+    `workbench.feedback.open`, and default-unbound `workbench.view.settings` &
+    `workbench.shortcuts.help`; `plugins/views/plugin.toml` owns
+    `views.switch_slot_1..10`) and edited in one place in Settings →
+    **Keyboard Shortcuts**, persisting sparsely into
+    `[ui.shortcuts.plugins.<plugin>]` (with lossless legacy
+    `[ui.shortcuts].bindings` / `omnibox.focus` / `layout.switch_view*`
+    compatibility; `""` unbinds, `views.switch_slot = ""` or
+    `layout.switch_view = ""` unbinds all slots wholesale, and user bindings
+    displace colliding defaults cleanly). Active
     slot chords surface only in nav `<imp-tooltip chord>`, `aria-keyshortcuts`,
     and expanded-rail `title` (zero visible numeric badges). Legacy default
     chords `Mod+Shift+a`, `Mod+;`, `Mod+Shift+r`, `Mod+,`, `Mod+]`, `Mod+[`,
@@ -1171,10 +1193,11 @@ LOC):
         non-composing, and has a removable target chip (`Thread #<shortId>`),
         dismisses chip to `omni`.
 -   **`<imp-frame>` keyboard escape hatch:** Focused sandboxed frames forward
-    trusted `F6`/`Shift+F6`, `Mod+Shift+p`, `Mod+Shift+f`, platform-gated
-    `Mod+1..9`, and unhandled `Escape` via nonced `frame.escape_focus`
-    (`imp-frame-chord`) so embedded widgets never trap keyboard focus (WCAG
-    2.1.2).
+    trusted `F6`/`Shift+F6`, platform-gated dynamic host escape chords (default
+    `Mod+Shift+p`, `Mod+Shift+f`, `Mod+p`, and active `Mod+1..9` slot chords,
+    synced via `host.init` and `host.chords`), and unhandled `Escape` via
+    nonced `frame.escape_focus` (`imp-frame-chord`; legacy `imp-frame-key`
+    retired) so embedded widgets never trap keyboard focus (WCAG 2.1.2).
 -   **Zero-code extensibility via user `config.toml`:** Because `ui/core/key.ts`
     runs the full 1–4 stroke prefix-trie engine underneath, users can rebind or
     unbind (`""`) any default key or add any single-stroke or multi-stroke
@@ -1590,7 +1613,14 @@ export interface SettingsPatchRequest {
     `Cache-Control: private, no-cache`,
     `Vary: Accept-Encoding, Cookie, Authorization`, immediate invalidation on
     setup/secret/plugin/config/manifest/store changes, and `?refresh=1` live
-    re-probe). Cold uncached skeletons and loading copy wait `120 ms`
+    re-probe). Each expanded provider renders dual-track **CLI Sign-In
+    (Subscription)** and **API Key (Metered)** cards (omitting CLI controls on
+    API-only providers), `<imp-confirm-gate>`-guarded `Sign in` / `Device code`
+    / `Sign out` / `Delete key` / `Share from <plugin>` actions, ephemeral
+    `https://`-only challenge links + copyable codes (never persisted to SWR or
+    `localStorage`), a compact `credential_mode` selector (`Auto | CLI login |
+    API key`), and per-track `Verify CLI` / `Verify API key` / `Verify both`
+    receipts. Cold uncached skeletons and loading copy wait `120 ms`
     (`LOADING_DELAY_MS`); sign-out, `401`, revocation, store switch, and
     cross-tab purge wipe cached and live state within `<= 100 ms`.
 
@@ -2362,7 +2392,7 @@ and `frame_entry = "ui/dist/page.js"` (and optional `detail_frame_entry` when
 | `slash_arg_param` | `string?` (`none`) | Key in `params` populated from a bare trailing argument in `/<slash> <arg>` (e.g. `/tasks task-42` -> `{ focus: "task-42" }`, `/notes auth` -> `{ q: "auth" }`). |
 | `omnibox` | `bool` (`true`) | When `true` and `[ui.omnibox].enabled = true`, projects the page into `workbench.omnibox.layouts` (`?` trigger) and `workbench.omnibox.go` (`>` Go trigger), and exposes `workbench.view.<id>` in `/` command autocomplete. |
 | `focus` | `bool` (`true`) | When `true`, registers `id` (and aliases with `omnibox = true`) in `workbench.focus.set` and `/focus ` step suggestions. |
-| `search` | `table` (`{ enabled = true }`) | Page-scoped omnibox `?` search metadata (unified inside the docked `#workbench-omnibox` upward popup; Workbench strips dedicated topbar `icon: 'search'` buttons and surfaces active filters in a `0px`-when-inactive `[data-part="active-filters"]` strip above the omnibox): `enabled` (`true`), `label` (`title`), `placeholder` (`"Search <title>…"`), `icon` (`page.icon`), and for `layout = "split"` optional `detail_label` (`detail_title`), `detail_placeholder` (`"Search <detail_label>…"`), and `detail_action_id` (e.g. `"search-thread"`). With an open non-hidden detail pane, `?` search automatically targets the detail scope on viewports `< stack_below_px`, when the detail pane is focused, or when the omnibox targets it (exposing scope-switch chips on visible split/drawer layouts). |
+| `search` | `table` (`{ enabled = true }`) | Page-scoped omnibox `?` search metadata (unified inside the docked `#workbench-omnibox` upward popup; Workbench strips dedicated topbar `icon: 'search'` buttons and surfaces active filters in a `0px`-when-inactive `[data-part="active-filters"]` strip inline in `#pane-topbar`, or folds shortcut-only filters into matching visible pressed `BreadcrumbBadgeAction.filterKey` header badges): `enabled` (`true`), `label` (`title`), `placeholder` (`"Search <title>…"`), `icon` (`page.icon`), and for `layout = "split"` optional `detail_label` (`detail_title`), `detail_placeholder` (`"Search <detail_label>…"`), and `detail_action_id` (e.g. `"search-thread"`). With an open non-hidden detail pane, `?` search automatically targets the detail scope on viewports `< stack_below_px`, when the detail pane is focused, or when the omnibox targets it (exposing scope-switch chips on visible split/drawer layouts). |
 | `offline` | `table?` (`none`) | Declarative `BootSnapshot` ranking hints (`offline_cache.ts`): `node_tag_tiers` (`string[][]`, `<= 6` tiers of `<= 8` tags), `row_table_tiers` (`string[][]`, `<= 4` tiers of `<= 8` tables), `row_budget_pct` (`0..=90`, default `25`), and `edge_budget_pct` (`0..=50`, default `15`, with `row_budget_pct + edge_budget_pct <= 95`; remainder forms the node budget with unused-headroom cascade). |
 
 <!-- mdformat on -->

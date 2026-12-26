@@ -136,11 +136,8 @@ pub fn migrate_legacy_usage_cursors_from_primary(
     store: &Store,
     caller: &Caller,
 ) -> Result<usize, String> {
-    if store
-        .path()
-        .and_then(|p| p.file_name())
-        .and_then(|n| n.to_str())
-        == Some(TELEMETRY_DB_FILENAME)
+    if store.backend().is_distributed()
+        || (store.path().is_some() && crate::local_telemetry_sibling_path(store).is_none())
     {
         return Ok(0);
     }
@@ -167,6 +164,9 @@ pub fn migrate_legacy_usage_cursors_from_primary(
             let Some(opened) = store.open_sibling(TELEMETRY_DB_FILENAME)? else {
                 return Ok(0);
             };
+            if std::sync::Arc::ptr_eq(store.backend(), opened.backend()) {
+                return Ok(0);
+            }
             sibling = Some(opened.clone());
             opened
         };
@@ -194,7 +194,15 @@ pub fn migrate_legacy_usage_cursors_from_primary(
         .try_table_query::<UsageSourceCursor>(TableQuery::new().limit(1))?
         .is_empty()
     {
-        let _ = store.drop_table(UsageSourceCursor::SCHEMA.name)?;
+        let has_distinct_sibling = sibling.is_some()
+            || crate::local_telemetry_sibling_path(store).is_some()
+            || (store.path().is_none()
+                && store
+                    .open_sibling(TELEMETRY_DB_FILENAME)?
+                    .is_some_and(|sib| !std::sync::Arc::ptr_eq(store.backend(), sib.backend())));
+        if has_distinct_sibling {
+            let _ = store.drop_table(UsageSourceCursor::SCHEMA.name)?;
+        }
     }
     Ok(migrated)
 }

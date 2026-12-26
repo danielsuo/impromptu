@@ -1,5 +1,5 @@
 // Deterministic unit tests for plugins/workbench/ui/ios_shell_warm.ts and native Zone B wiring
-// (specs/mobile-native.md §§3.3, 4.4, 5.4; specs/offline.md §§4.1, 6.3).
+// (specs/mobile-native.md; specs/offline.md).
 
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
@@ -300,6 +300,19 @@ function makeCache(now: () => number) {
   return ocMod.createOfflineCache({ idb, now });
 }
 
+function assertNoUnexpandedSwiftInterpolations(rawSwiftBody: string): void {
+  const unexpanded = rawSwiftBody
+    .split('\n')
+    .map((line, idx) => ({ lineNo: idx + 1, line: line.trim() }))
+    .filter(({ line }) => /(?:^|[^\\])(?:\\\\)*\\\(/.test(line));
+  assert.equal(
+    unexpanded.length,
+    0,
+    'Unexpanded Swift interpolation(s) remaining in BridgeEnvelope.swift bootstrap script; update extractSwiftBootstrapScript:\n'
+      + unexpanded.map(({ lineNo, line }) => `  +${lineNo}: ${line}`).join('\n'),
+  );
+}
+
 function extractSwiftBootstrapScript(vars: {
   origin: string;
   basePath: string;
@@ -307,6 +320,8 @@ function extractSwiftBootstrapScript(vars: {
   token: string;
   guard: boolean;
   bootGeneration: number | null;
+  isDemoContext?: boolean;
+  capabilities?: string[];
 }): string {
   const swift = readFileSync(
     resolve(REPO_ROOT, 'mobile/ios/Sources/ImpromptuIOSCore/BridgeEnvelope.swift'),
@@ -317,7 +332,7 @@ function extractSwiftBootstrapScript(vars: {
   const start = swift.indexOf(startMarker);
   const end = swift.indexOf(endMarker, start);
   assert.ok(start >= 0 && end > start, 'expected makeBootstrapScript literal in BridgeEnvelope.swift');
-  const caps = [
+  const caps = vars.capabilities ?? [
     'auth.session_v1',
     'share.out_v1',
     'haptics.v1',
@@ -326,20 +341,23 @@ function extractSwiftBootstrapScript(vars: {
     'offline.shell_warm_v1',
     'switcher.v1',
   ];
+  const isDemoContext = vars.isDemoContext ?? false;
   const raw = swift.slice(start + startMarker.length, end)
     .split('\n')
     .map((line) => (line.startsWith('        ') ? line.slice(8) : line))
     .join('\n');
-  return raw
-    .replace('\\(originJSON)', JSON.stringify(vars.origin))
-    .replace('\\(basePathJSON)', JSON.stringify(vars.basePath))
-    .replace('\\(channelJSON)', JSON.stringify(vars.channel))
-    .replace('\\(tokenJSON)', JSON.stringify(vars.token))
-    .replace('\\(guardFlag)', vars.guard ? 'true' : 'false')
-    .replace('\\(bootGenJSON)', vars.bootGeneration === null ? 'null' : String(vars.bootGeneration))
-    .replace('\\(capsJSON)', JSON.stringify(caps))
-    .replace('\\(insetsJSON)', JSON.stringify({ top: 44, right: 0, bottom: 34, left: 0, keyboard: 0 }))
-    .replace(/\\\\/g, '\\');
+  const substituted = raw
+    .replaceAll('\\(originJSON)', JSON.stringify(vars.origin))
+    .replaceAll('\\(basePathJSON)', JSON.stringify(vars.basePath))
+    .replaceAll('\\(channelJSON)', JSON.stringify(vars.channel))
+    .replaceAll('\\(tokenJSON)', JSON.stringify(vars.token))
+    .replaceAll('\\(guardFlag)', vars.guard ? 'true' : 'false')
+    .replaceAll('\\(bootGenJSON)', vars.bootGeneration === null ? 'null' : String(vars.bootGeneration))
+    .replaceAll('\\(capsJSON)', JSON.stringify(caps))
+    .replaceAll('\\(isDemoContext ? "true" : "false")', isDemoContext ? 'true' : 'false')
+    .replaceAll('\\(insetsJSON)', JSON.stringify({ top: 44, right: 0, bottom: 34, left: 0, keyboard: 0 }));
+  assertNoUnexpandedSwiftInterpolations(substituted);
+  return substituted.replace(/\\\\/g, '\\');
 }
 
 function runBootstrapInVm(opts: {
@@ -347,6 +365,9 @@ function runBootstrapInVm(opts: {
   isSubframe?: boolean;
   guard?: boolean;
   bootGeneration?: number | null;
+  isDemoContext?: boolean;
+  capabilities?: string[];
+  eventSourceCtor?: unknown;
 }) {
   const posted: Array<Record<string, unknown>> = [];
   const win = new EventTarget() as EventTarget & Record<string, unknown>;
@@ -354,6 +375,9 @@ function runBootstrapInVm(opts: {
   doc['documentElement'] = { style: { setProperty: () => {} } };
   win['top'] = opts.isSubframe ? {} : win;
   win['location'] = { origin: 'https://lab.example.com', pathname: opts.pathname };
+  if (opts.eventSourceCtor !== undefined) {
+    win['EventSource'] = opts.eventSourceCtor;
+  }
   win['webkit'] = {
     messageHandlers: {
       impHost: {
@@ -376,13 +400,15 @@ function runBootstrapInVm(opts: {
     token,
     guard: opts.guard ?? true,
     bootGeneration: opts.bootGeneration ?? null,
+    isDemoContext: opts.isDemoContext ?? false,
+    capabilities: opts.capabilities,
   });
   const run = vm.compileFunction(source, ['window', 'document']);
   run(win, doc);
   const emitNative = (kind: string, payload: unknown = null, overrideToken = token): void => {
     win.dispatchEvent(new CustomEvent(channel, { detail: { token: overrideToken, kind, payload } }));
   };
-  return { win, posted, emitNative };
+  return { win, posted, emitNative, source };
 }
 
 describe('iOS WKWebsiteDataStore offline shell warmer & Zone B bridge', () => {
@@ -1136,5 +1162,61 @@ describe('iOS WKWebsiteDataStore offline shell warmer & Zone B bridge', () => {
       cache.dispose();
       idb.close();
     }
+  });
+
+  it('expands BridgeEnvelope.swift isDemoContext for live and demo contexts and guards against future unexpanded Swift interpolations', async () => {
+    const liveCaps = ['auth.session_v1', 'live_activity.v1', 'offline.shell_warm_v1'];
+
+    class FakeEventSource extends EventTarget {
+      readonly url: string;
+      constructor(url: string) {
+        super();
+        this.url = url;
+      }
+    }
+
+    // Default (isDemoContext: false) emits literal `false` and enables Live Activity EventSource auto-sync.
+    const live = runBootstrapInVm({
+      pathname: '/imp/shell.html',
+      capabilities: liveCaps,
+      eventSourceCtor: FakeEventSource,
+    });
+    assert.match(live.source, /\bconst IS_DEMO_CONTEXT = false;/);
+    assert.ok(live.win['ImpHost'], 'expected window.ImpHost in live context');
+    assert.notEqual(live.win['EventSource'], FakeEventSource, 'live context should wrap EventSource for Live Activity');
+    const LiveES = live.win['EventSource'] as typeof FakeEventSource;
+    const liveEs = new LiveES('https://lab.example.com/imp/api/events');
+    liveEs.dispatchEvent(new MessageEvent('chrome_summary', {
+      data: JSON.stringify({ store_id: 'default', waiting_for_me_count: 2, active_tasks: 1 }),
+    }));
+    await flushMicrotasks(10);
+    assert.equal(live.posted.some((env) => env['op'] === 'liveActivity.sync'), true);
+
+    // Embedded demo (isDemoContext: true) emits literal `true` and suppresses Live Activity EventSource auto-sync.
+    const demo = runBootstrapInVm({
+      pathname: '/imp/shell.html',
+      isDemoContext: true,
+      capabilities: liveCaps,
+      eventSourceCtor: FakeEventSource,
+    });
+    assert.match(demo.source, /\bconst IS_DEMO_CONTEXT = true;/);
+    assert.ok(demo.win['ImpHost'], 'expected window.ImpHost in demo context');
+    assert.equal(demo.win['EventSource'], FakeEventSource, 'demo context must not wrap EventSource for Live Activity');
+    const DemoES = demo.win['EventSource'] as typeof FakeEventSource;
+    const demoEs = new DemoES('https://lab.example.com/imp/api/events');
+    demoEs.dispatchEvent(new MessageEvent('chrome_summary', {
+      data: JSON.stringify({ store_id: 'default', waiting_for_me_count: 2, active_tasks: 1 }),
+    }));
+    await flushMicrotasks(10);
+    assert.equal(demo.posted.some((env) => env['op'] === 'liveActivity.sync'), false);
+
+    // Interpolation drift guard ignores escaped backslashes in Swift string literals but fails fast on `\(`.
+    assert.doesNotThrow(() => {
+      assertNoUnexpandedSwiftInterpolations("if (rawPath.indexOf('\\\\\\\\') !== -1 && /\\\\s+/.test('a b') && '\\\\\\\\(') {}");
+    });
+    assert.throws(
+      () => assertNoUnexpandedSwiftInterpolations('const FUTURE_FLAG = \\(futureSwiftVar);'),
+      /Unexpanded Swift interpolation\(s\) remaining in BridgeEnvelope\.swift bootstrap script[\s\S]*futureSwiftVar/,
+    );
   });
 });

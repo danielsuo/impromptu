@@ -1,4 +1,4 @@
-// Pure 7-state per-agent & 4-mood cat pet classifier with >= 1.5 s working hysteresis + @mention ranking (WORKBENCH.md §§5.2.3, 5.5, 5.6).
+// Pure 7-state per-agent & 4-mood cat pet classifier with >= 1.5 s working hysteresis + @mention ranking (specs/workbench.md).
 // Zero DOM dependencies, zero I/O, zero cross-plugin imports.
 
 import type { EdgeRecord, Handle, JsonValue, NodeRecord } from '@imp/core/state.js';

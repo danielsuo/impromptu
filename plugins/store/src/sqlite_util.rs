@@ -169,6 +169,15 @@ pub(crate) fn classify_sqlite_path(path: Option<&Path>) -> SqlitePathKind {
 }
 
 pub fn ensure_sqlite_parent_dir(path: Option<&Path>) -> Result<(), String> {
+    if let Some(p) = path {
+        let raw = p.to_string_lossy();
+        if crate::adapter::is_remote_store_target(&raw) {
+            return Err(format!(
+                "refusing to create SQLite parent directory for remote store URI '{}'",
+                crate::adapter::redact_store_uri(&raw)
+            ));
+        }
+    }
     let create_for = match classify_sqlite_path(path) {
         SqlitePathKind::File(p) => Some(p),
         SqlitePathKind::ReadWriteUri { db_path, create: true, .. } => db_path,

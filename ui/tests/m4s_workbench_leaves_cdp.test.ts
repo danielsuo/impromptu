@@ -1,4 +1,4 @@
-// M4-S (task-6129) live headless Chrome CDP verification for all 5 paired WORKBENCH.md §1.5 Cohort-S leaf components:
+// M4-S (task-6129) live headless Chrome CDP verification for all 5 paired specs/workbench.md Cohort-S leaf components:
 // <imp-textarea> (#8), <imp-kpi> (#50), <imp-list> (#83), <imp-row> (#84), <imp-nav-stack> (#98) + 5 gallery fixtures.
 // Covers shipped craft_tier_a audit (3 real themes x light/dark x contrast=more x forced-colors x reduced-motion x RTL x
 // coarse 44x44px x 30x+ 0-leak teardown), all 5 Must-Handle Edge Cases, AXTree roles, WebMCP expectEpoch/itemKey, & 0 leaked tmpdirs.

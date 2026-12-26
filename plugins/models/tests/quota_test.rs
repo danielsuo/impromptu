@@ -974,6 +974,196 @@ fn drop_legacy_quota_tables_cleans_primary_and_sibling_telemetry_db_idempotently
 }
 
 #[test]
+fn drop_legacy_quota_tables_and_cursor_migration_preserve_remote_single_namespace_store() {
+    use impromptu_store::{
+        ColDef, ColType, CommitError, CommitOp, CommitResult, Handle, MemoryBackend, Precondition,
+        Store, StoreBackend, StoreRead, StoreReadResult, StoreRecord, StoreSubscription,
+        TableQuery, TableSchema, TableSpec,
+    };
+    use impromptu_telemetry::{
+        migrate_legacy_usage_cursors_from_primary, migrate_legacy_usage_to_events,
+        QuotaSnapshotRecord, UsageSourceCursor,
+    };
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+
+    struct RemoteSingleNamespaceBackend {
+        inner: MemoryBackend,
+        reported_path: Option<PathBuf>,
+        distributed: bool,
+    }
+
+    impl StoreBackend for RemoteSingleNamespaceBackend {
+        fn ensure_table(&self, schema: &TableSchema) -> Result<(), String> {
+            self.inner.ensure_table(schema)
+        }
+        fn ensure_table_spec(&self, spec: &TableSpec) -> Result<(), String> {
+            self.inner.ensure_table_spec(spec)
+        }
+        fn commit(
+            &self,
+            pre: &[Precondition],
+            ops: &[CommitOp],
+        ) -> Result<CommitResult, CommitError> {
+            self.inner.commit(pre, ops)
+        }
+        fn read(&self, req: StoreRead) -> Result<StoreReadResult, String> {
+            self.inner.read(req)
+        }
+        fn try_read_table_spec(
+            &self,
+            spec: &TableSpec,
+            req: StoreRead,
+        ) -> Result<Option<StoreReadResult>, String> {
+            self.inner.try_read_table_spec(spec, req)
+        }
+        fn subscribe(&self, handles: &[Handle]) -> StoreSubscription {
+            self.inner.subscribe(handles)
+        }
+        fn subscribe_all(&self) -> StoreSubscription {
+            self.inner.subscribe_all()
+        }
+        fn path(&self) -> Option<&Path> {
+            self.reported_path.as_deref()
+        }
+        fn is_distributed(&self) -> bool {
+            self.distributed
+        }
+        fn open_sibling(&self, _filename: &str) -> Result<Option<Arc<dyn StoreBackend>>, String> {
+            Ok(None)
+        }
+        fn drop_table(&self, table: &str) -> Result<bool, String> {
+            self.inner.drop_table(table)
+        }
+    }
+
+    const LEGACY_BUCKETS: TableSchema = TableSchema {
+        name: "quota_buckets",
+        columns: &[ColDef::new("bucket_key", ColType::Text)],
+        primary_key: "bucket_key",
+        indexes: &[],
+        versioned: true,
+    };
+    const LEGACY_SAMPLES: TableSchema = TableSchema {
+        name: "quota_samples",
+        columns: &[ColDef::new("id", ColType::Text)],
+        primary_key: "id",
+        indexes: &[],
+        versioned: false,
+    };
+    let has = |db: &Store, spec: &TableSpec| {
+        db.try_read_table_spec(
+            spec,
+            StoreRead::TableQuery {
+                table: spec.name.clone(),
+                query: TableQuery::new().limit(1),
+            },
+        )
+        .unwrap()
+        .is_some()
+    };
+    let schema_ver = |db: &Store| match db.backend().read(StoreRead::SyncMeta).unwrap() {
+        StoreReadResult::SyncMeta(meta) => meta.schema_version,
+        other => panic!("unexpected SyncMeta result: {other:?}"),
+    };
+
+    // Test `RpcStoreBackend`-style remote URI (`is_distributed() == false`),
+    // an in-process distributed backend reporting a non-URI path, and a
+    // pathless single-namespace backend (`path() == None`, `open_sibling() == Ok(None)`).
+    let tmp = tempfile::tempdir().unwrap();
+    let cases = [
+        (
+            Some(PathBuf::from(
+                "postgres://app:<redacted>@127.0.0.1:55432/impromptu?sslmode=verify-full&schema=impromptu&scope=default",
+            )),
+            false,
+        ),
+        (Some(tmp.path().join("distributed.db")), true),
+        (None, false),
+    ];
+    for (reported_path, distributed) in cases {
+        let label = reported_path
+            .as_deref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "<none>".to_string());
+        let store = Store::from_backend(Arc::new(RemoteSingleNamespaceBackend {
+            inner: MemoryBackend::new(),
+            reported_path,
+            distributed,
+        }));
+        let caller = Caller::new("discover-models");
+        store.ensure_table(&LEGACY_BUCKETS).unwrap();
+        store.ensure_table(&LEGACY_SAMPLES).unwrap();
+        ensure_usage_events_tables(&store).unwrap();
+        assert!(!has(&store, &TableSpec::from(&LEGACY_BUCKETS)));
+        assert!(!has(&store, &TableSpec::from(&LEGACY_SAMPLES)));
+        assert!(has(&store, &TableSpec::from(&QuotaProfileRecord::SCHEMA)));
+        assert!(has(&store, &TableSpec::from(&QuotaSnapshotRecord::SCHEMA)));
+        assert!(has(&store, &TableSpec::from(&UsageSourceCursor::SCHEMA)));
+
+        let now_ms = 1_800_000_000_000;
+        ingest_quota(
+            &store,
+            &caller,
+            &[rolling_profile(
+                "acme:pro",
+                "acme",
+                "api",
+                Some(0.8),
+                Some(1000.0),
+                Some(now_ms + 3_600_000),
+                now_ms,
+            )],
+            &[QuotaSnapshot {
+                bucket_key: "acme:pro".into(),
+                constraint_id: "default".into(),
+                ts_ms: now_ms,
+                remaining_fraction: Some(0.8),
+                ..Default::default()
+            }],
+        )
+        .unwrap();
+        let ver_before = schema_ver(&store);
+
+        drop_legacy_quota_tables(&store).unwrap();
+        assert_eq!(migrate_legacy_usage_to_events(&store, &caller).unwrap(), 0);
+        assert_eq!(migrate_legacy_usage_cursors_from_primary(&store, &caller).unwrap(), 0);
+        assert!(
+            impromptu_telemetry::local_telemetry_sibling_path(&store).is_none(),
+            "expected no local telemetry sibling for {label}"
+        );
+        assert!(
+            has(&store, &TableSpec::from(&UsageSourceCursor::SCHEMA)),
+            "empty usage_source_cursors dropped for {label}"
+        );
+        ensure_usage_events_tables(&store).unwrap();
+
+        assert_eq!(
+            query_quota_profiles(&store).unwrap().len(),
+            1,
+            "quota_profiles wiped for {label}"
+        );
+        assert_eq!(
+            query_quota_snapshots(&store, None, 0, 10).unwrap().len(),
+            1,
+            "quota_snapshots wiped for {label}"
+        );
+        assert_eq!(
+            schema_ver(&store),
+            ver_before,
+            "schema_version churned for {label}"
+        );
+    }
+
+    let remote_tel = impromptu_telemetry::telemetry_db_path_for_store(Path::new(
+        "postgres://app:tel_pw_secret@127.0.0.1:55432/impromptu?sslmode=verify-full&sslrootcert=/etc/ca.crt",
+    ));
+    let remote_tel_s = remote_tel.to_string_lossy();
+    assert!(!remote_tel_s.contains("tel_pw_secret") && !remote_tel_s.contains("postgres:"), "{remote_tel_s}");
+    assert!(remote_tel.ends_with("telemetry.db"), "{remote_tel_s}");
+}
+
+#[test]
 fn quota_profile_round_trip_catalog_delta_and_strict_validation() {
     use impromptu_models::{apply_catalog_delta, CatalogDelta, CatalogHealthEvent};
 

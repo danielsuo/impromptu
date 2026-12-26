@@ -1,8 +1,9 @@
-// Pure domain-free record, query, merge-patch, and causal-outbox helpers for state.ts (ui/SPEC.md §4.3-§4.4).
+// Pure domain-free record, query, merge-patch, and causal-outbox helpers for state.ts (ui/SPEC.md).
 
-import type {
-  CommitOp, EdgeRecord, EntityKey, Handle, JsonObject, JsonValue,
-  NodeRecord, OutboxEntry, PendingStatus, Precondition, SqlScalar, TableRowRecord,
+import {
+  type CommitOp, type EdgeRecord, type EntityKey, type Handle, type JsonObject, type JsonValue,
+  type NodeRecord, type OutboxEntry, type PendingStatus, type Precondition, type SqlScalar, type TableRowRecord,
+  utf8ByteLength as u8,
 } from './idb.js';
 
 type Entity = NodeRecord | TableRowRecord;
@@ -17,11 +18,14 @@ type QSpec = {
   readonly anyTags?: readonly string[]; readonly excludeTags?: readonly string[];
   readonly table?: string; readonly filters?: readonly QFilter[]; readonly orderBy?: unknown; readonly limit?: number;
 };
+export const MAX_L1_CACHE_BYTES = 16777216;
 export interface StateIndex {
   readonly map: Map<EntityKey, Entity>;
   readonly byTag: Map<string, Set<NodeRecord>>;
   readonly byTable: Map<string, Set<TableRowRecord>>;
+  readonly bytes: number;
   put(k: EntityKey, v?: Entity): void;
+  touch(k: EntityKey): void;
   clear(): void;
 }
 
@@ -129,15 +133,30 @@ export const stateOps = {
   clE: (e: Entity): Entity => 'body' in e ? { ...e, tags: normalizeTags(e.tags), body: clO(e.body) } : { ...e, fields: { ...e.fields } },
   mkIdx(): StateIndex {
     let e = new Map<EntityKey, Entity>(), t = new Map<string, Set<NodeRecord>>(), n = new Map<string, Set<TableRowRecord>>(),
+      o = new Map<EntityKey, number>(), l = 0,
+      jB = (v: unknown): number => {
+        if (isS(v)) return u8(v) + 2;
+        if (typeof v !== 'object' || !v) return 8;
+        if (A(v)) { let n = 2; for (let i = 0; i < v.length; i++) n += 1 + jB(v[i]); return n; }
+        let n = 2;
+        for (let k in v) { let x = (v as JsonObject)[k]; if (x !== U) n += u8(k) + 4 + jB(x); }
+        return n;
+      },
+      eB = (e: Entity): number => {
+        if ('body' in e) { let n = 64 + u8(e.id) + jB(e.body); for (let g of e.tags) n += u8(g) + 3; return n; }
+        return 48 + u8(e.table) + jB(e.pk) + jB(e.fields);
+      },
       s = <T>(t: Map<string, Set<T>>, n: string, r: T, s?: boolean) => { let e = t.get(n); s ? e?.delete(r) && !e.size && t.delete(n) : e ? e.add(r) : t.set(n, new Set([r])); },
       a = (e: Entity, r?: boolean) => { if ('body' in e) for (let n of e.tags) s(t, n, e, r); else s(n, e.table, e, r); };
     return {
       map: e, byTag: t, byTable: n,
-      clear() { e.clear(); t.clear(); n.clear(); },
+      get bytes() { return l; },
+      clear() { e.clear(); t.clear(); n.clear(); o.clear(); l = 0; },
+      touch(k) { let r = e.get(k); if (r) e.delete(k), e.set(k, r); },
       put(t, n) {
         let r = e.get(t);
-        if (r) { e.delete(t); a(r, !0); }
-        if (n) { e.set(t, n); a(n); }
+        if (r) { e.delete(t); a(r, !0); l -= o.get(t) ?? 0; if (!n) o.delete(t); }
+        if (n) { let c = u8(t) + eB(n); e.set(t, n); a(n); o.set(t, c); l += c; }
       },
     };
   },
@@ -159,16 +178,16 @@ export const stateOps = {
   evict(
     n: number, i: readonly { e: OutboxEntry }[], a: StateIndex,
     o: Map<EntityKey, Entity>, r: Map<EntityKey, number>,
-    c: Iterable<{ g: string }>, l: Iterable<{ it: Entity[] }>,
+    c: Iterable<{ g: string }>, l: Iterable<{ it: Entity[] }>, m = MAX_L1_CACHE_BYTES,
   ) {
     let t = a.map, e = new Set<string | undefined>(), s = 0;
     for (let n of i) for (let t of n.e.ops) e.add(oOf(t)[2]);
     for (let t of o.keys()) if (!e.has(t)) o.delete(t);
     for (let e of r.keys()) if (r.size > n) r.delete(e); else break;
-    if (t.size <= n) return 0;
+    if (t.size <= n && a.bytes <= m) return 0;
     for (let t of c) e.add(t.g);
     for (let n of l) for (let t of n.it) e.add(kOf(t as OpBag));
-    for (let r of t.keys()) if (t.size > n && !e.has(r)) { a.put(r); s = 1; }
+    for (let r of t.keys()) if ((t.size > n || a.bytes > m) && !e.has(r)) { a.put(r); s = 1; }
     return s;
   },
   rsyReqs<R>(t: readonly { sp: QSpec; sc: string; qk: string }[], s: Iterable<{ g: string }>): R[] {

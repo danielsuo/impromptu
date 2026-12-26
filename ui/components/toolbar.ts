@@ -1,4 +1,4 @@
-// <imp-toolbar> — single-row RTL-aware roving toolbar with auto overflow popover (ui/SPEC.md §7.2.5, §7.3 #78).
+// <imp-toolbar> — single-row RTL-aware roving toolbar with auto overflow popover (ui/SPEC.md).
 import { type DrivableHandle, attachDrivable } from '../core/drivable';
 import { attachFloating } from '../core/floating';
 import { attachRovingFocus, pushFocusScope } from '../core/focus';

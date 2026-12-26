@@ -10,15 +10,17 @@ use impromptu_turn::{
     TurnState as State,
     ToolResult,
 };
-pub use impromptu_core::config::traces_db_path_for_store;
-use impromptu_store::{ensure_sqlite_parent_dir, retry_sqlite_busy, sq, sqlite_wal_init_sql};
+use impromptu_store::{
+    ensure_sqlite_parent_dir, is_remote_store_target, resolve_store_sidecar_path,
+    retry_sqlite_busy, sq, sqlite_wal_init_sql,
+};
 use rusqlite::{params, types::Value as Sv, Connection, TransactionBehavior::Immediate};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::{sync::Mutex as AsyncMutex, time::Instant};
@@ -27,6 +29,13 @@ use tokio_util::sync::CancellationToken;
 pub const MAX_TRACES_PER_AGENT: usize = 2000;
 pub const MAX_SUMMARY_TRACES_PER_AGENT: usize = 20_000;
 pub const MAX_TRACE_PREVIEW_BYTES: usize = 2048;
+
+/// Resolves the sibling `traces.db` path adjacent to a local Store file path,
+/// or a credential-free hashed sidecar path under the state directory for remote
+/// store URIs (never treating `scheme://user:pw@...` as a relative directory).
+pub fn traces_db_path_for_store(store_path: &Path) -> PathBuf {
+    resolve_store_sidecar_path(store_path, "traces.db")
+}
 
 const MAX_TELEMETRY_FIELD_PREVIEW_BYTES: usize = 256;
 const SUMMARY_KINDS_SQL: &str =
@@ -231,7 +240,7 @@ impl TraceDb {
     /// `Ok(None)` if the file does not exist so callers never create or mutate `traces.db`.
     pub fn open_readonly(p: impl AsRef<Path>) -> Res<Option<Self>> {
         let path = p.as_ref();
-        if !path.is_file() {
+        if is_remote_store_target(&path.to_string_lossy()) || !path.is_file() {
             return Ok(None);
         }
         let flags =

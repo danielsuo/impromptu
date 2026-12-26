@@ -328,6 +328,7 @@ export function detectExternalChange(
 
 export interface Speech2TextController {
   readonly isActive: () => boolean;
+  readonly isFlushing: () => boolean;
   readonly getState: () => DictationUiState;
   updateConfig: (cfg: Speech2TextConfig) => void;
   setOffline: (offline: boolean) => void;
@@ -345,6 +346,10 @@ const MEDIA_MIME_CANDIDATES = [
   'audio/ogg;codecs=opus',
   'audio/mp4',
 ] as const;
+
+const WEB_SPEECH_FLUSH_TIMEOUT_MS = 500;
+
+type ReleaseMode = 'cancel' | 'stop_immediate' | 'stop_flush';
 
 function defaultEnv(): DictationEnv {
   const g = globalThis as unknown as Record<string, unknown>;
@@ -394,6 +399,8 @@ export function createSpeech2TextController(opts: {
   let epoch = 0;
   let active: DictationSessionState | null = null;
   let stoppingSession: DictationSessionState | null = null;
+  let flushingSession: DictationSessionState | null = null;
+  let flushSel: { readonly start: number; readonly end: number } | null = null;
   let startingMedia = false;
   let statusCache: TranscribeStatusResponse | null = null;
   let speechBlocked = false;
@@ -474,12 +481,49 @@ export function createSpeech2TextController(opts: {
     } catch {}
   };
 
-  const releaseActive = (cancel: boolean): void => {
+  const hasFlushConflict = (s: DictationSessionState): boolean => {
+    if (detectExternalChange(s, opts.surface)) return true;
+    const sel = opts.surface.getSelection();
+    if (flushSel) {
+      return sel.start !== flushSel.start || sel.end !== flushSel.end;
+    }
+    return sel.start !== sel.end || sel.start !== s.lastAppliedPos;
+  };
+
+  const abortFlushing = (): void => {
+    const f = flushingSession;
+    if (!f) return;
+    flushingSession = null;
+    flushSel = null;
+    epoch += 1;
+    f.stopped = true;
+    f.cancelled = true;
+    clearSessionTimer(f);
+    if (f.rec) {
+      f.rec.onresult = null;
+      f.rec.onerror = null;
+      f.rec.onend = null;
+      try {
+        if (typeof f.rec.abort === 'function') {
+          f.rec.abort();
+        } else {
+          f.rec.stop();
+        }
+      } catch {}
+      f.rec = null;
+    }
+  };
+
+  const releaseActive = (mode: ReleaseMode): void => {
+    const cancel = mode === 'cancel';
+    const flushWebSpeech = mode === 'stop_flush';
+    abortFlushing();
     const s = active;
     active = null;
     const keepMediaTranscribe =
-      !cancel && Boolean(s?.mediaRecorder && s.mediaRecorder.state !== 'inactive');
-    if (!keepMediaTranscribe) {
+      mode === 'stop_flush' && Boolean(s?.mediaRecorder && s.mediaRecorder.state !== 'inactive');
+    const keepWebSpeechFlush = flushWebSpeech && Boolean(s?.rec);
+    if (!keepMediaTranscribe && !keepWebSpeechFlush) {
       epoch += 1;
       transcribing = false;
       if (uploadAbort) {
@@ -506,10 +550,30 @@ export function createSpeech2TextController(opts: {
       emitState();
       return;
     }
-    s.stopped = true;
-    s.cancelled = cancel;
     clearSessionTimer(s);
     if (s.rec) {
+      if (keepWebSpeechFlush) {
+        detectExternalChange(s, opts.surface);
+        flushingSession = s;
+        const sel = opts.surface.getSelection();
+        flushSel = { start: sel.start, end: sel.end };
+        if (env.setTimer) {
+          s.timerId = env.setTimer(() => {
+            if (flushingSession === s) {
+              abortFlushing();
+            }
+          }, WEB_SPEECH_FLUSH_TIMEOUT_MS);
+        }
+        try {
+          s.rec.stop();
+        } catch {
+          abortFlushing();
+        }
+        emitState();
+        return;
+      }
+      s.stopped = true;
+      s.cancelled = cancel;
       s.rec.onresult = null;
       s.rec.onerror = null;
       s.rec.onend = null;
@@ -525,13 +589,16 @@ export function createSpeech2TextController(opts: {
         } catch {}
       }
       s.rec = null;
+    } else {
+      s.stopped = true;
+      s.cancelled = cancel;
     }
     if (s.mediaRecorder) {
-      if (cancel) {
+      if (cancel || !keepMediaTranscribe) {
         s.mediaRecorder.ondataavailable = null;
         s.mediaRecorder.onstop = null;
         s.mediaRecorder.onerror = null;
-      } else if (keepMediaTranscribe) {
+      } else {
         stoppingSession = s;
       }
       let stopThrew = false;
@@ -585,6 +652,37 @@ export function createSpeech2TextController(opts: {
     }
   };
 
+  const commitSplice = (
+    s: DictationSessionState,
+    cur: string,
+    next: string,
+    pos: number,
+  ): void => {
+    if (next === cur && pos === s.lastAppliedPos) {
+      const sel = opts.surface.getSelection();
+      if (sel.start === pos && sel.end === pos) {
+        s.lastAppliedValue = cur;
+        s.lastAppliedPos = pos;
+        if (flushingSession === s) {
+          flushSel = { start: pos, end: pos };
+        }
+        return;
+      }
+    }
+    s.applying = true;
+    try {
+      opts.surface.setValue(next, pos);
+    } finally {
+      s.applying = false;
+    }
+    s.lastAppliedValue = opts.surface.getValue();
+    s.lastAppliedPos = pos;
+    if (flushingSession === s) {
+      const sel = opts.surface.getSelection();
+      flushSel = { start: sel.start, end: sel.end };
+    }
+  };
+
   const applySplice = (
     s: DictationSessionState,
     spanStart: number,
@@ -598,14 +696,7 @@ export function createSpeech2TextController(opts: {
   } => {
     const cur = opts.surface.getValue();
     const res = spliceAtSpan(cur, spanStart, spanEnd, text);
-    s.applying = true;
-    try {
-      opts.surface.setValue(res.next, res.pos);
-    } finally {
-      s.applying = false;
-    }
-    s.lastAppliedValue = opts.surface.getValue();
-    s.lastAppliedPos = res.pos;
+    commitSplice(s, cur, res.next, res.pos);
     return res;
   };
 
@@ -702,7 +793,7 @@ export function createSpeech2TextController(opts: {
     if (env.setTimer) {
       s.timerId = env.setTimer(() => {
         if (active === s && !s.stopped) {
-          releaseActive(false);
+          releaseActive('stop_flush');
         }
       }, maxMs);
     }
@@ -867,18 +958,24 @@ export function createSpeech2TextController(opts: {
     if (env.setTimer) {
       s.timerId = env.setTimer(() => {
         if (active === s && !s.stopped) {
-          releaseActive(false);
+          releaseActive('stop_flush');
         }
       }, config.max_duration_secs * 1000);
     }
 
     rec.onresult = (ev) => {
       if (s.stopped || s.cancelled || myEpoch !== epoch || destroyed) return;
+      const isFlushing = flushingSession === s;
+      if (!isFlushing && active !== s) return;
       const results = ev.results;
       if (!results) return;
 
       // Sync any user edits or cursor moves before applying incoming results.
-      detectExternalChange(s, opts.surface);
+      // During a post-stop flush window, any conflicting edit/move cancels the flush immediately.
+      if (isFlushing ? hasFlushConflict(s) : (detectExternalChange(s, opts.surface), false)) {
+        abortFlushing();
+        return;
+      }
 
       const total = results.length;
       if (s.committedCount > total) {
@@ -931,8 +1028,10 @@ export function createSpeech2TextController(opts: {
 
       if (finText && intmText) {
         const span = s.interimSpan ?? opts.surface.getSelection();
-        const finRes = applySplice(s, span.start, span.end, finText);
-        const intmRes = applySplice(s, finRes.pos, finRes.pos, intmText);
+        const cur = opts.surface.getValue();
+        const finRes = spliceAtSpan(cur, span.start, span.end, finText);
+        const intmRes = spliceAtSpan(finRes.next, finRes.pos, finRes.pos, intmText);
+        commitSplice(s, cur, intmRes.next, intmRes.pos);
         s.interimSpan = { start: intmRes.spanStart, end: intmRes.spanEnd };
       } else if (finText) {
         const span = s.interimSpan ?? opts.surface.getSelection();
@@ -951,17 +1050,19 @@ export function createSpeech2TextController(opts: {
 
     rec.onerror = (ev) => {
       if (s.stopped || s.cancelled || myEpoch !== epoch || destroyed) return;
+      if (flushingSession === s) {
+        abortFlushing();
+        return;
+      }
       const errCode = typeof ev.error === 'string' ? ev.error : '';
       if (errCode === 'aborted' || errCode === 'no-speech') {
         return;
       }
+      const permanentBlock =
+        errCode === 'service-not-allowed' || errCode === 'language-not-supported';
+      const transientFallback = errCode === 'network' || errCode === 'audio-capture';
       const preResultFallback =
-        !s.gotAnyResult &&
-        config.provider === 'auto' &&
-        (errCode === 'network' ||
-          errCode === 'audio-capture' ||
-          errCode === 'service-not-allowed' ||
-          errCode === 'language-not-supported');
+        !s.gotAnyResult && config.provider === 'auto' && (permanentBlock || transientFallback);
       rec.onresult = null;
       rec.onerror = null;
       rec.onend = null;
@@ -974,7 +1075,9 @@ export function createSpeech2TextController(opts: {
       if (active === s) active = null;
 
       if (preResultFallback) {
-        speechBlocked = true;
+        if (permanentBlock) {
+          speechBlocked = true;
+        }
         void startMediaRecorderFallback();
         return;
       }
@@ -989,8 +1092,16 @@ export function createSpeech2TextController(opts: {
     rec.onend = () => {
       if (s.stopped || s.cancelled || myEpoch !== epoch || destroyed) return;
       clearSessionTimer(s);
+      rec.onresult = null;
+      rec.onerror = null;
+      rec.onend = null;
       s.stopped = true;
       s.rec = null;
+      if (flushingSession === s) {
+        flushingSession = null;
+        flushSel = null;
+        return;
+      }
       if (active === s) active = null;
       emitState();
     };
@@ -1019,6 +1130,7 @@ export function createSpeech2TextController(opts: {
   const start = (): void => {
     if (destroyed || !config.enabled) return;
     if (active || stoppingSession || startingMedia || transcribing) return;
+    abortFlushing();
     if (isOfflineNow()) {
       setError('Unavailable offline');
       emitState();
@@ -1049,7 +1161,7 @@ export function createSpeech2TextController(opts: {
   const toggle = (): void => {
     if (destroyed || !config.enabled) return;
     if (active || startingMedia) {
-      releaseActive(false);
+      releaseActive('stop_flush');
     } else if (!transcribing && !stoppingSession) {
       start();
     }
@@ -1057,7 +1169,9 @@ export function createSpeech2TextController(opts: {
 
   const cancel = (): void => {
     if (active || stoppingSession || startingMedia || transcribing) {
-      releaseActive(true);
+      releaseActive('cancel');
+    } else if (flushingSession) {
+      abortFlushing();
     } else if (lastError) {
       clearError();
       emitState();
@@ -1067,11 +1181,24 @@ export function createSpeech2TextController(opts: {
   const stopOnSend = (): void => {
     if (active || stoppingSession || startingMedia || transcribing) {
       // Stop synchronously without erasing live text in the surface.
-      releaseActive(Boolean(active?.mediaRecorder || stoppingSession || startingMedia || transcribing));
+      releaseActive(
+        active?.mediaRecorder || stoppingSession || startingMedia || transcribing
+          ? 'cancel'
+          : 'stop_immediate',
+      );
+    } else if (flushingSession) {
+      abortFlushing();
     }
   };
 
   const syncExternalChange = (force = false): void => {
+    if (flushingSession) {
+      if (flushingSession.applying) return;
+      if (force || hasFlushConflict(flushingSession)) {
+        abortFlushing();
+      }
+      return;
+    }
     if (active && !active.stopped) {
       if (force) {
         if (active.applying) return;
@@ -1097,9 +1224,9 @@ export function createSpeech2TextController(opts: {
     config = next;
     if (
       (!next.enabled && wasEnabled) ||
-      (providerChanged && (active || stoppingSession || startingMedia || transcribing))
+      (providerChanged && (active || stoppingSession || flushingSession || startingMedia || transcribing))
     ) {
-      releaseActive(true);
+      releaseActive('cancel');
       return;
     }
     emitState();
@@ -1110,7 +1237,7 @@ export function createSpeech2TextController(opts: {
     if (offlineFlag === flag) return;
     offlineFlag = flag;
     if (flag && (active?.mediaRecorder || stoppingSession || startingMedia || transcribing)) {
-      releaseActive(true);
+      releaseActive('cancel');
       return;
     }
     if (!flag && lastError === 'Unavailable offline') {
@@ -1120,12 +1247,13 @@ export function createSpeech2TextController(opts: {
   };
 
   const destroy = (): void => {
-    releaseActive(true);
+    releaseActive('cancel');
     destroyed = true;
   };
 
   return {
     isActive: () => Boolean(active || stoppingSession || startingMedia || transcribing),
+    isFlushing: () => Boolean(flushingSession),
     getState: buildState,
     updateConfig,
     setOffline,

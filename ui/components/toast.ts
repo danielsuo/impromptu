@@ -1,4 +1,4 @@
-// <imp-toast> + toast() — Top-Layer non-stealing stack (<=3), pause, undo, swipe & safeWorkRect (ui/SPEC.md §7.3 #38).
+// <imp-toast> + toast() — Top-Layer non-stealing stack (<=3), pause, undo, swipe & safeWorkRect (ui/SPEC.md).
 import type { UndoStack } from '../core/doors';
 import { type DrivableHandle, attachDrivable } from '../core/drivable';
 import { resolveSafeWorkRect } from '../core/floating';

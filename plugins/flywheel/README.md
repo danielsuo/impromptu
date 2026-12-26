@@ -66,3 +66,67 @@ self-cleanup, and the unified `flywheel` Impromptu development & UI skill
     storms), `flywheel_health_snapshot` Store history, `flywheel_health_run` /
     `flywheel_health_status` tools & RPCs, and the **Project Health Scorecard**
     on `/?view=flywheel` (`/api/flywheel/health`).
+
+## Scoped `imp/` Protected-Root Grants (`MergeTrain`)
+
+`verifiers/doctor.sh` blocks pending edits under `core/` and `imp/` by default.
+`IMPROMPTU_OWNER_APPROVED_IMP=1` unlocks pending edits strictly under `imp/`
+(never `core/`, and never skipping VCS-check errors);
+`IMPROMPTU_OWNER_APPROVED_CORE=1` stays unchanged.
+`verifiers/pre_push_audit.sh` has no separate protected-root gate and inherits
+both variables into its child `doctor.sh` call.
+
+For automated `MergeTrain` landing (`src/merge_train/shell.rs`), store
+per-task grants in `policy:flywheel.protected_root_approvals` with strict
+`tags = ["kind:policy"]`, enforced on write by `Rbac`
+(`plugins/services/src/rbac/protected_roots.rs`) and re-validated on read:
+
+-   **Who may write:** A direct `human:*` `Owner`, a tenancy-configured human
+    `Admin`, or a standing `role:lead` agent (not ephemeral forks, `role:pm`,
+    workers, reviewers, `Member`, `Guest`, `system`, or `store`) may add, edit,
+    or revoke `roots = ["imp"]` entries. Adding, editing, or removing `core`
+    entries (and deleting the policy node) is strictly direct-`human:*`
+    `Owner`-only.
+-   **Verified origin:** Every added or changed entry must set `granted_by` to
+    the caller and cite a live `task` whose `origin_message_id` matches an
+    existing `human:*`-owned `message` node (optional `reason` `<= 512` bytes
+    and non-negative `granted_at_ms`; unknown fields are rejected).
+-   **Zero piggybacking & cache isolation:** `MergeTrain` exports
+    `IMPROMPTU_OWNER_APPROVED_IMP=1` to `pre_submit_verify_cmds` only when
+    every stacked task touching `imp/` holds a valid `imp` grant (and
+    `IMPROMPTU_OWNER_APPROVED_CORE=1` only when every `core/`- and
+    `imp/`-touching task holds its matching grant). Tasks without exact
+    reported `changed_files` must hold every unlocked root, ambient overrides
+    are cleared when ungranted, and active overrides partition `ProofReceipt`
+    cache keys.
+
+Grant `imp/`-only approval in one `node_put` commit (for example, `task-434`
+and `specs/service-topology.md` `S1`–`S5` tasks that touch `imp/` with zero
+`core/` edits), passing `expected_version` and keeping prior entries (including
+any `core` grants) verbatim on updates:
+
+```json
+{
+  "id": "policy:flywheel.protected_root_approvals",
+  "tags": ["kind:policy"],
+  "body": {
+    "schema_version": 1,
+    "grants": [
+      {
+        "task_id": "task-434",
+        "origin_message_id": "<task-434-human-origin-msg-id>",
+        "roots": ["imp"],
+        "granted_by": "agent:lead",
+        "reason": "Owner-approved imp/ CLI changes (0 LOC in core/)"
+      },
+      {
+        "task_id": "<topology-s1-to-s5-task-id>",
+        "origin_message_id": "<topology-human-origin-msg-id>",
+        "roots": ["imp"],
+        "granted_by": "agent:lead",
+        "reason": "Owner-approved service-topology S1-S5 imp/ slice"
+      }
+    ]
+  }
+}
+```

@@ -1,4 +1,4 @@
-// Authenticated per-tab server-drive bridge with reply_nonce & stopAgentDriving (ui/SPEC.md §5.3).
+// Authenticated per-tab server-drive bridge with reply_nonce & stopAgentDriving (ui/SPEC.md).
 
 import { type DispatchErrorCode, type DispatchResult, type Dispatcher, type JsonSchema, defaultDispatcher, mintClientOpId } from '../dispatch';
 import { type CapabilityManifest, FIRST_PARTY_MANIFEST, can } from '../doors';

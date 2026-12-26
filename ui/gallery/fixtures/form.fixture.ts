@@ -1,4 +1,4 @@
-// Gallery Lookbook fixture for <imp-form> — JsonSchema + native composition (ui/SPEC.md §7.3 #25).
+// Gallery Lookbook fixture for <imp-form> — JsonSchema + native composition (ui/SPEC.md).
 import '../../components/button';
 import { type FormValidateOn, type ImpForm, type JsonSchema } from '../../components/form';
 import '../../components/form';

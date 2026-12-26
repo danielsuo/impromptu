@@ -14,6 +14,10 @@ use crate::types::{
     TAG_PREFIX_CHANNEL, TAG_PREFIX_STATUS, TAG_REVIEW,
 };
 use impromptu_store::backend::{next_node_id, normalize_tag};
+use impromptu_store::policy::{
+    check_controller_conflict, count_distinct_approvers_in_store, effective_controller_in_store,
+    is_multi_user_store,
+};
 use impromptu_store::{
     normalize_tags, Caller, CommitError, CommitOp, Edge, Handle, Node, Precondition, Store,
     StoreRead, StoreReadResult,
@@ -189,8 +193,37 @@ fn principal_matches(store: &Store, candidate: &str, reviewer: &str) -> bool {
     matches!((cand_h, rev_h), (Some(a), Some(b)) if a.eq_ignore_ascii_case(&b))
 }
 
+fn resolve_actor_controller(store: &Store, raw: &str) -> Result<Option<String>, String> {
+    let clean = raw.trim().trim_start_matches('@').trim();
+    if clean.is_empty() || is_reserved_store_principal(clean) {
+        return Ok(None);
+    }
+    let canon = match resolve_task_actor_handle(store, clean) {
+        Ok(h @ (Handle::Human(_) | Handle::Agent(_))) => h.as_str(),
+        _ => return Ok(None),
+    };
+    effective_controller_in_store(store, &canon)
+}
+
+fn check_candidate_controller(
+    store: &Store,
+    task_id: &str,
+    rev: &str,
+    rev_ctrl: Option<&str>,
+    candidate: &str,
+    relation: &str,
+) -> Result<(), String> {
+    if rev_ctrl.is_none() {
+        return Ok(());
+    }
+    let cand_ctrl = resolve_actor_controller(store, candidate)?;
+    check_controller_conflict(task_id, rev, rev_ctrl, candidate, cand_ctrl.as_deref(), relation)
+        .map_err(|e| format!("PermissionDenied: {e}"))
+}
+
 /// Rejects self-approval when `reviewer_principal` created, owns, is `assigned_to`, is
-/// `working_on`, `claims`, or was `dispatched_worker` for `task`.
+/// `working_on`, `claims`, was `dispatched_worker` for `task`, or shares a direct `owned_by`
+/// controller with any such actor or an existing counting approver.
 pub fn check_not_self_approver(
     store: &Store,
     task: &Node,
@@ -200,13 +233,20 @@ pub fn check_not_self_approver(
     if rev.is_empty() {
         return Err("PermissionDenied: reviewer principal must not be empty".into());
     }
+    let rev_ctrl = resolve_actor_controller(store, rev)?;
     if principal_matches(store, &task.owner, rev) {
         return Err(format!(
             "PermissionDenied: reviewer '{rev}' cannot self-approve task '{}' created by '{}'",
             task.id, task.owner
         ));
     }
-    for field in ["owner", "dispatched_worker"] {
+    check_candidate_controller(store, &task.id, rev, rev_ctrl.as_deref(), &task.owner, "task owner")?;
+    for (field, rel) in [
+        ("owner", "task owner"),
+        ("created_by", "task creator"),
+        ("creator", "task creator"),
+        ("dispatched_worker", "dispatched implementer"),
+    ] {
         if let Some(val) = task.body.get(field).and_then(Value::as_str) {
             if principal_matches(store, val, rev) {
                 return Err(format!(
@@ -214,6 +254,25 @@ pub fn check_not_self_approver(
                     task.id
                 ));
             }
+            check_candidate_controller(store, &task.id, rev, rev_ctrl.as_deref(), val, rel)?;
+        }
+    }
+    if let Some(arr) = task.body.get("dispatched_workers").and_then(Value::as_array) {
+        for val in arr.iter().filter_map(Value::as_str) {
+            if principal_matches(store, val, rev) {
+                return Err(format!(
+                    "PermissionDenied: reviewer '{rev}' cannot self-approve own task '{}' (dispatched_workers='{val}')",
+                    task.id
+                ));
+            }
+            check_candidate_controller(
+                store,
+                &task.id,
+                rev,
+                rev_ctrl.as_deref(),
+                val,
+                "dispatched implementer",
+            )?;
         }
     }
     for edge in store.edge_list_kind(Some(&task.id), None, Some(EDGE_KIND_ASSIGNED_TO))? {
@@ -223,8 +282,32 @@ pub fn check_not_self_approver(
                 task.id
             ));
         }
+        check_candidate_controller(
+            store,
+            &task.id,
+            rev,
+            rev_ctrl.as_deref(),
+            &edge.dst,
+            "implementer (assigned_to)",
+        )?;
     }
     let task_dst = Handle::Node(task.id.clone()).as_str();
+    for edge in store.edge_list_kind(None, Some(&task_dst), Some(EDGE_KIND_ASSIGNED_TO))? {
+        if principal_matches(store, &edge.src, rev) {
+            return Err(format!(
+                "PermissionDenied: reviewer '{rev}' cannot self-approve assigned task '{}'",
+                task.id
+            ));
+        }
+        check_candidate_controller(
+            store,
+            &task.id,
+            rev,
+            rev_ctrl.as_deref(),
+            &edge.src,
+            "implementer (assigned_to)",
+        )?;
+    }
     for kind in [EDGE_KIND_WORKING_ON, EDGE_KIND_CLAIMS] {
         for edge in store.edge_list_kind(None, Some(&task_dst), Some(kind))? {
             if principal_matches(store, &edge.src, rev) {
@@ -233,6 +316,30 @@ pub fn check_not_self_approver(
                     task.id
                 ));
             }
+            check_candidate_controller(
+                store,
+                &task.id,
+                rev,
+                rev_ctrl.as_deref(),
+                &edge.src,
+                &format!("implementer ({kind})"),
+            )?;
+        }
+    }
+    if rev_ctrl.is_some() {
+        let (approvers, changers) = read_verdict_sets(store, &task_dst)?;
+        for other in approvers.difference(&changers) {
+            if principal_matches(store, other, rev) {
+                continue;
+            }
+            check_candidate_controller(
+                store,
+                &task.id,
+                rev,
+                rev_ctrl.as_deref(),
+                other,
+                "existing approver",
+            )?;
         }
     }
     Ok(())
@@ -259,6 +366,12 @@ fn resolve_reviewer_principal(store: &Store, raw: &str) -> Result<String, String
         );
     }
     if trimmed.eq_ignore_ascii_case("human") {
+        if is_multi_user_store(store)? {
+            return Err(
+                "PermissionDenied: bare 'human' principal is forbidden on multi-user stores; expected 'human:<id>'"
+                    .into(),
+            );
+        }
         return Ok(impromptu_store::backend::DEFAULT_HUMAN_PRINCIPAL.to_string());
     }
     if trimmed.starts_with("role:") || trimmed.starts_with("node:") {
@@ -627,7 +740,10 @@ pub fn review_task_in_store(
         .map(|n| n as u32)
         .unwrap_or_else(|| reviewers_len.max(DEFAULT_REQUIRED_APPROVALS));
     let needed_approvals = required_approvals.max(1);
-    let predicted_approvals = approvers.difference(&changers).count() as u32;
+    let predicted_approvals = count_distinct_approvers_in_store(
+        store,
+        approvers.difference(&changers).map(String::as_str),
+    )? as u32;
     let predicted_changes = changers.len() as u32;
     let predicted_quorum = predicted_approvals >= needed_approvals && predicted_changes == 0;
 
@@ -890,7 +1006,10 @@ pub fn review_task_in_store(
         .node_get(&task.id)?
         .ok_or_else(|| format!("task '{}' disappeared after review", task.id))?;
     let (post_app, post_chg) = read_verdict_sets(store, &task_dst)?;
-    let approvals = post_app.difference(&post_chg).count() as u32;
+    let approvals = count_distinct_approvers_in_store(
+        store,
+        post_app.difference(&post_chg).map(String::as_str),
+    )? as u32;
     let outstanding_changes = post_chg.len() as u32;
     let post_status = status_of_node(&updated_node);
     let quorum_met = outstanding_changes == 0

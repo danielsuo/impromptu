@@ -1,4 +1,4 @@
-// <imp-kbd> — Platform-aware Mac (⌘⇧⌥⌃) vs Linux/Win (Ctrl+Alt+Shift) keycap sequence (ui/SPEC.md §7.3 #28).
+// <imp-kbd> — Platform-aware Mac (⌘⇧⌥⌃) vs Linux/Win (Ctrl+Alt+Shift) keycap sequence (ui/SPEC.md).
 import { type KeyPlatform, detectPlatform, formatChord } from '../core/key';
 
 export type { KeyPlatform };

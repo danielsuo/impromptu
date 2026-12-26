@@ -1,4 +1,4 @@
-// <imp-spinner> — 120ms-delayed calm activity indicator (ui/SPEC.md §7.1, §7.3 #41).
+// <imp-spinner> — 120ms-delayed calm activity indicator (ui/SPEC.md).
 
 export type SpinnerSize = 'sm' | 'md' | 'lg';
 

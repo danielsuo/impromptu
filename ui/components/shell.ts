@@ -1,4 +1,4 @@
-// <imp-shell> — 100dvh chromeless-first workspace root, skip link, F6 ring & safeWorkRect solver (ui/SPEC.md §§6.2, 6.4, 7.3 #71).
+// <imp-shell> — 100dvh chromeless-first workspace root, skip link, F6 ring & safeWorkRect solver (ui/SPEC.md).
 import { type DrivableHandle, attachDrivable } from '../core/drivable';
 import {
   type ChromeRect, type FloatAnchor, type ReservedInsets, type SafeRect, type ShellSlot, type ViewportTier,

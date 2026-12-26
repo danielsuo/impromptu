@@ -7,8 +7,9 @@ mod auth;
 use auth::read_store_path_from_config;
 use auth::SessionScopedBackend;
 pub use auth::{
-    SessionReadPolicy, StoreInitFn, StoreServerAuth, StoreSessionAuth, DEFAULT_ALLOWED_SIBLING_DB,
-    DEFAULT_STORE_CRON_TICK_INTERVAL, STORE_ALLOWED_SIBLINGS_ENV, STORE_AUTH_SCOPE_ENV,
+    store_method_auth_tier, SessionReadPolicy, StoreInitFn, StoreMethodAuthTier, StoreServerAuth,
+    StoreSessionAuth, DEFAULT_ALLOWED_SIBLING_DB, DEFAULT_STORE_CRON_TICK_INTERVAL,
+    STORE_ALLOWED_SIBLINGS_ENV, STORE_AUTH_SCOPE_ENV, STORE_METHOD_AUTH_TIERS,
     STORE_RESTRICTED_TABLES_ENV,
 };
 
@@ -307,15 +308,21 @@ impl StoreServerOpener for SqliteStoreOpener {
     }
 
     fn default_store(&self) -> Result<Option<(String, OpenedStore)>, RpcError> {
+        let is_sqlite_candidate = |s: &String| {
+            let t = s.trim();
+            !t.is_empty()
+                && (!crate::adapter::is_remote_store_target(t) || t.starts_with("sqlite://"))
+        };
         let target = std::env::var("IMP_STORE_TARGET")
             .ok()
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| std::env::var("IMP_STORE_PATH").ok().filter(|s| !s.trim().is_empty()))
+            .filter(is_sqlite_candidate)
+            .or_else(|| std::env::var("IMP_STORE_PATH").ok().filter(is_sqlite_candidate))
             .or_else(|| {
                 std::env::var("IMP_CONFIG_PATH")
                     .ok()
                     .filter(|s| !s.trim().is_empty())
                     .and_then(|p| read_store_path_from_config(Path::new(&p)))
+                    .filter(is_sqlite_candidate)
             });
         let Some(target) = target else { return Ok(None) };
         let read_only = is_read_only_sqlite_target(&target);
@@ -703,7 +710,7 @@ fn parse_target_kind(raw: &str) -> Result<AnchoredTarget, RpcError> {
         ));
     }
     if t.contains("://") && !t.starts_with("sqlite://") {
-        return Ok(AnchoredTarget::Uri(t.to_string()));
+        return Ok(AnchoredTarget::Uri(redact_store_uri(t)));
     }
     let path_str = t.strip_prefix("sqlite://").unwrap_or(t);
     if path_str.trim().is_empty() {
@@ -1037,13 +1044,8 @@ async fn handle_watch(
     cancel: CancellationToken,
     shutdown: CancellationToken,
 ) -> Result<StoreWatchEnded, RpcError> {
+    session.require_method_auth(METHOD_STORE_WATCH)?;
     let policy = session.read_policy();
-    if matches!(policy, SessionReadPolicy::DenyAll) {
-        return Err(RpcError::new(
-            RpcErrorCode::Forbidden,
-            "permission denied: unauthenticated store client cannot watch store events",
-        ));
-    }
     let filter = match p.filter.as_ref() {
         Some(raw) => {
             let norm = raw
@@ -1386,6 +1388,7 @@ fn register_open_close(
     reg.register_rpc(METHOD_STORE_OPEN, move |p: StoreOpenParams| {
         let (t, o, session) = (t_open.clone(), o_open.clone(), s_open.clone());
         async move {
+            session.require_method_auth(METHOD_STORE_OPEN)?;
             if !session.allows_admin_config() && p.config_path.is_some() {
                 return Err(RpcError::new(
                     RpcErrorCode::Forbidden,
@@ -1444,6 +1447,7 @@ fn register_open_close(
     reg.register_rpc(METHOD_STORE_OPEN_SIBLING, move |p: StoreOpenSiblingParams| {
         let (t, o, s) = (t_sib.clone(), o_sib.clone(), s_sib.clone());
         async move {
+            s.require_method_auth(METHOD_STORE_OPEN_SIBLING)?;
             let (primary_store, primary_ro) = t.get_store_with_ro(&p.store_id).await?;
             let primary_base = primary_store
                 .path()
@@ -1525,7 +1529,7 @@ fn register_open_close(
                     ));
                 }
             } else {
-                s.require_write_session()?;
+                s.require_method_auth(METHOD_STORE_CLOSE)?;
             }
             Ok(StoreCloseResult { closed: t.remove(&p.store_id).await? })
         }
@@ -1542,7 +1546,7 @@ fn register_rw_methods(
     reg.register_rpc(METHOD_STORE_ENSURE_TABLE, move |p: StoreEnsureTableParams| {
         let (t, s) = (t_ens.clone(), s_ens.clone());
         async move {
-            s.require_write_session()?;
+            s.require_method_auth(METHOD_STORE_ENSURE_TABLE)?;
             s.read_policy().authorize_ensure_table(&p.spec.name)?;
             let b = t.get_writable(&p.store_id).await?;
             run_blocking(move || {
@@ -1558,12 +1562,7 @@ fn register_rw_methods(
     reg.register_rpc(METHOD_STORE_DROP_TABLE, move |p: StoreDropTableParams| {
         let (t, s) = (t_drop.clone(), s_drop.clone());
         async move {
-            if !s.is_admin_or_unarmed() {
-                return Err(RpcError::new(
-                    RpcErrorCode::Forbidden,
-                    "permission denied: drop_table requires admin or unarmed session",
-                ));
-            }
+            s.require_method_auth(METHOD_STORE_DROP_TABLE)?;
             let clean = validate_droppable_table(&p.table)
                 .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))?;
             let b = t.get_writable(&p.store_id).await?;
@@ -1580,6 +1579,7 @@ fn register_rw_methods(
     reg.register_rpc(METHOD_STORE_READ, move |p: StoreReadParams| {
         let (t, s) = (t_read.clone(), s_read.clone());
         async move {
+            s.require_method_auth(METHOD_STORE_READ)?;
             let policy = s.read_policy();
             policy.authorize_read_req(&p.req)?;
             if matches!(policy, SessionReadPolicy::DenyAll) {
@@ -1596,13 +1596,8 @@ fn register_rw_methods(
     reg.register_rpc(METHOD_STORE_ACTIVE_NODES_PAGE, move |p: StoreActiveNodesPageParams| {
         let (t, s) = (t_apage.clone(), s_apage.clone());
         async move {
+            s.require_method_auth(METHOD_STORE_ACTIVE_NODES_PAGE)?;
             let policy = s.read_policy();
-            if matches!(policy, SessionReadPolicy::DenyAll) {
-                return Err(RpcError::new(
-                    RpcErrorCode::Forbidden,
-                    "permission denied: unauthenticated store client cannot read nodes",
-                ));
-            }
             let b = t.get(&p.store_id).await?;
             run_blocking(move || {
                 policy.execute_active_nodes_page(b.as_ref(), p.after_id.as_deref(), p.limit)
@@ -1615,13 +1610,8 @@ fn register_rw_methods(
     reg.register_rpc(METHOD_STORE_TAGGED_PAGE, move |p: StoreTaggedPageParams| {
         let (t, s) = (t_tpage.clone(), s_tpage.clone());
         async move {
+            s.require_method_auth(METHOD_STORE_TAGGED_PAGE)?;
             let policy = s.read_policy();
-            if matches!(policy, SessionReadPolicy::DenyAll) {
-                return Err(RpcError::new(
-                    RpcErrorCode::Forbidden,
-                    "permission denied: unauthenticated store client cannot query tagged pages",
-                ));
-            }
             let b = t.get(&p.store_id).await?;
             run_blocking(move || policy.execute_tagged_page(b.as_ref(), &p.req)).await
         }
@@ -1631,13 +1621,8 @@ fn register_rw_methods(
     reg.register_rpc(METHOD_STORE_INCOMING_TREE, move |p: StoreIncomingTreeParams| {
         let (t, s) = (t_itree.clone(), s_itree.clone());
         async move {
+            s.require_method_auth(METHOD_STORE_INCOMING_TREE)?;
             let policy = s.read_policy();
-            if matches!(policy, SessionReadPolicy::DenyAll) {
-                return Err(RpcError::new(
-                    RpcErrorCode::Forbidden,
-                    "permission denied: unauthenticated store client cannot query incoming trees",
-                ));
-            }
             let b = t.get(&p.store_id).await?;
             run_blocking(move || policy.execute_incoming_tree(b.as_ref(), &p.req)).await
         }
@@ -1647,13 +1632,8 @@ fn register_rw_methods(
     reg.register_rpc(METHOD_STORE_TRY_READ_TABLE, move |p: StoreTryReadTableParams| {
         let (t, s) = (t_try.clone(), s_try.clone());
         async move {
+            s.require_method_auth(METHOD_STORE_TRY_READ_TABLE)?;
             let policy = s.read_policy();
-            if matches!(policy, SessionReadPolicy::DenyAll) {
-                return Err(RpcError::new(
-                    RpcErrorCode::Forbidden,
-                    "permission denied: unauthenticated store client cannot read tables",
-                ));
-            }
             let b = t.get(&p.store_id).await?;
             run_blocking(move || {
                 policy
@@ -1668,6 +1648,7 @@ fn register_rw_methods(
     reg.register_rpc(METHOD_STORE_COMMIT, move |p: StoreCommitParams| {
         let (t, s) = (t_commit.clone(), s_commit.clone());
         async move {
+            s.require_method_auth(METHOD_STORE_COMMIT)?;
             let (caller, allowed_roles) = s
                 .authorize_commit(p.caller.as_deref(), &p.ops, &p.delegated_tags)
                 .map_err(commit_error_to_rpc)?;
@@ -1712,6 +1693,7 @@ fn register_rw_methods(
     reg.register_rpc(METHOD_STORE_RESERVE_OP, move |p: StoreReserveOpParams| {
         let (t, s) = (t_res_op.clone(), s_res_op.clone());
         async move {
+            s.require_method_auth(METHOD_STORE_RESERVE_OP)?;
             let (caller, _) =
                 s.authorize_commit(Some(&p.caller), &[], &[]).map_err(commit_error_to_rpc)?;
             let b = t.get_writable(&p.store_id).await?;
@@ -1727,6 +1709,7 @@ fn register_rw_methods(
     reg.register_rpc(METHOD_STORE_COMPLETE_OP, move |p: StoreCompleteOpParams| {
         let (t, s) = (t_cmp_op.clone(), s_cmp_op.clone());
         async move {
+            s.require_method_auth(METHOD_STORE_COMPLETE_OP)?;
             let (caller, _) =
                 s.authorize_commit(Some(&p.caller), &[], &[]).map_err(commit_error_to_rpc)?;
             let b = t.get_writable(&p.store_id).await?;
@@ -1742,6 +1725,7 @@ fn register_rw_methods(
     reg.register_rpc(METHOD_STORE_FAIL_OP_UNKNOWN, move |p: StoreFailOpUnknownParams| {
         let (t, s) = (t_unk_op.clone(), s_unk_op.clone());
         async move {
+            s.require_method_auth(METHOD_STORE_FAIL_OP_UNKNOWN)?;
             let (caller, _) =
                 s.authorize_commit(Some(&p.caller), &[], &[]).map_err(commit_error_to_rpc)?;
             let b = t.get_writable(&p.store_id).await?;
@@ -1758,6 +1742,7 @@ fn register_rw_methods(
     reg.register_rpc(METHOD_STORE_OP_STATUS, move |p: StoreOpStatusParams| {
         let (t, s) = (t_stat_op.clone(), s_stat_op.clone());
         async move {
+            s.require_method_auth(METHOD_STORE_OP_STATUS)?;
             let (caller, _) =
                 s.authorize_commit(Some(&p.caller), &[], &[]).map_err(commit_error_to_rpc)?;
             let b = t.get(&p.store_id).await?;
@@ -1779,12 +1764,7 @@ fn register_rw_methods(
     reg.register_rpc(METHOD_STORE_PRUNE_EVENTS, move |p: StorePruneEventsParams| {
         let (t, s) = (t_prune.clone(), s_prune.clone());
         async move {
-            if !s.is_admin_or_unarmed() {
-                return Err(RpcError::new(
-                    RpcErrorCode::Forbidden,
-                    "permission denied: prune_events requires admin or unarmed session",
-                ));
-            }
+            s.require_method_auth(METHOD_STORE_PRUNE_EVENTS)?;
             let b = t.get_writable(&p.store_id).await?;
             run_blocking(move || {
                 b.prune_events_through(p.through_seq)
@@ -1799,12 +1779,7 @@ fn register_rw_methods(
     reg.register_rpc(METHOD_STORE_EXPORT, move |p: StoreExportParams| {
         let (t, s) = (t_export.clone(), s_export.clone());
         async move {
-            if !s.is_admin_or_unarmed() {
-                return Err(RpcError::new(
-                    RpcErrorCode::Forbidden,
-                    "permission denied: store/export requires admin or unarmed session",
-                ));
-            }
+            s.require_method_auth(METHOD_STORE_EXPORT)?;
             let b = t.get(&p.store_id).await?;
             run_blocking(move || {
                 b.export(p.req).map_err(|e| RpcError::new(RpcErrorCode::InternalError, e))
@@ -1817,6 +1792,7 @@ fn register_rw_methods(
     reg.register_rpc(METHOD_STORE_SIMULATE_SCRATCH, move |p: StoreSimulateScratchParams| {
         let (t, s) = (t_scratch.clone(), s_scratch.clone());
         async move {
+            s.require_method_auth(METHOD_STORE_SIMULATE_SCRATCH)?;
             let policy = s.read_policy();
             policy.authorize_scratch_request(&p.req)?;
             let allowed_siblings = s.server().allowed_siblings();
@@ -1849,6 +1825,7 @@ fn register_rw_methods(
     reg.register_rpc(METHOD_STORE_FILE_ACTION, move |p: StoreFileActionParams| {
         let (t, s) = (t_file.clone(), s_file.clone());
         async move {
+            s.require_method_auth(METHOD_STORE_FILE_ACTION)?;
             let rel = validate_store_relative_path(&p.path)
                 .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))?;
             if let StoreFileAction::Write { ref data, .. } = p.action {

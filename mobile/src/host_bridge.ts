@@ -1,5 +1,5 @@
 // Canonical frozen Zone A <-> native `impZoneA` JSON bridge and web/headless fallback
-// (specs/mobile-native.md §2.3–§2.4, §3.5, §4.2). Shared 1:1 with native iOS Zone A host.
+// (specs/mobile-native.md). Shared 1:1 with native iOS Zone A host.
 
 import { getWebStorage } from '@imp/core/idb';
 import {
@@ -1176,7 +1176,7 @@ export function createFallbackZoneABridge(opts: FallbackZoneABridgeOptions = {})
             serverRevoked = false;
           }
         }
-        // Unconditional local teardown even when offline or server revoke fails (§3.5).
+        // Unconditional local teardown even when offline or server revoke fails (specs/mobile-native.md).
         const next = removeInstance(current, key);
         if (inst) {
           try {

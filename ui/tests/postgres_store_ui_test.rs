@@ -9,7 +9,7 @@ use flate2::read::GzDecoder;
 use impromptu_postgres_store::{mirror_store_backend_to_postgres, MirrorOptions};
 use impromptu_services::{AgentServices, DiagnosticSeverity, StartupDiagnostic};
 use impromptu_store::{
-    CommitOp, IncomingTreeQuery, MemoryBackend, RpcStoreOpener, Store, TaggedPageQuery,
+    Caller, CommitOp, IncomingTreeQuery, MemoryBackend, RpcStoreOpener, Store, TaggedPageQuery,
 };
 use impromptu_swarm::{read_marker_row_pk, TABLE_UI_READ_MARKERS};
 use impromptu_ui::{
@@ -190,6 +190,41 @@ async fn postgres_backend_ui_http_sse_parity_and_uri_password_redaction() {
     assert!(desc.store_path.contains("alice:<redacted>@"), "{}", desc.store_path);
     let addr: SocketAddr = format!("127.0.0.1:{}", desc.port).parse().unwrap();
 
+    // Register an agent whose spec.args carries `--store <dsn>` (matching live
+    // `imp --ui run --keep-alive` self-registration) plus a legacy actor node
+    // written directly with an unredacted URI password to prove both write-time
+    // and UI read-time (state, agents, SSE) redaction.
+    impromptu_swarm::register_agent_spec(
+        &pg_store,
+        "lead",
+        Some("lead"),
+        &impromptu_swarm::StoreAgentSpec {
+            command: Some("imp".into()),
+            args: vec!["--principal".into(), "lead".into(), "--store".into(), dsn.clone()],
+            cwd: None,
+            model: None,
+        },
+        None,
+    )
+    .unwrap();
+    let stored_lead = pg_store.node_get("agent:lead").unwrap().expect("agent:lead persisted");
+    assert_no_secrets("persisted agent:lead node", &stored_lead.body.to_string(), &secrets);
+    assert!(
+        stored_lead.body.to_string().contains("alice:<redacted>@"),
+        "expected redacted spec.args in agent:lead: {}",
+        stored_lead.body
+    );
+    impromptu_swarm::actor_upsert(
+        &pg_store,
+        &Caller::new("legacy-bot"),
+        impromptu_swarm::ActorUpsertReq {
+            id: Some("legacy-bot".into()),
+            spec: Some(json!({"args": ["--principal", "legacy-bot", "--store", &dsn]})),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
     // 2. Verify URI password redaction across every UI route (including gzipped /api/settings).
     for route in [
         "/api/config",
@@ -198,6 +233,9 @@ async fn postgres_backend_ui_http_sse_parity_and_uri_password_redaction() {
         "/api/settings/raw",
         "/api/state",
         "/api/state?stores=all",
+        "/api/agents",
+        "/api/agents/lead",
+        "/api/agents/legacy-bot",
         "/api/stores",
         "/api/inspect",
         "/.well-known/impromptu",
@@ -355,13 +393,32 @@ async fn postgres_backend_ui_http_sse_parity_and_uri_password_redaction() {
     assert_eq!(st, 200, "{raw}");
     assert_eq!(op_st["status"], json!("committed"));
 
-    // Confirm live SSE delivered the new reply event.
+    // Confirm live SSE delivered the new reply event and redacts URI passwords
+    // in live `node.put` events (e.g. a legacy actor carrying `--store <dsn>`).
     read_sse_until(
         &mut sse_live,
         &mut live_buf,
         Duration::from_secs(5),
         |b| b.contains(&root_id),
         "live reply event over SSE",
+    )
+    .await;
+    impromptu_swarm::actor_upsert(
+        &pg_store,
+        &Caller::new("legacy-sse"),
+        impromptu_swarm::ActorUpsertReq {
+            id: Some("legacy-sse".into()),
+            spec: Some(json!({"args": ["--store", &dsn]})),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    read_sse_until(
+        &mut sse_live,
+        &mut live_buf,
+        Duration::from_secs(5),
+        |b| b.contains("legacy-sse"),
+        "live legacy-sse actor event over SSE",
     )
     .await;
     assert_no_secrets("SSE live", &live_buf, &secrets);

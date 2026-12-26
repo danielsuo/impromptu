@@ -12,7 +12,10 @@ updated: 2026-12-23
 **Status:** Active rollout — `OD-1(A)`–`OD-5(A)` adopted with uniform plugin
 ownership (every shortcut, including `workbench` and `views`, is owned by its
 declaring plugin; `K1` backend validator, discovery, G8 gate, and Settings
-schema landed; `K2`–`K3` frontend cutover and plugin migrations follow). \
+schema plus `K2` unified shell keymap resolver, `views`-owned `Mod+1..9`
+view-slot shortcuts, platform-gated dynamic `<imp-frame>` chord forwarding, and
+unified Settings Keyboard Shortcuts editor landed; `K3` sibling plugin
+migrations follow). \
 **Scope:** End-to-end keyboard navigation, command-driven manipulation,
 declarative plugin shortcut contributions (`[[ui.shortcuts]]`), and
 plugin-modular sparse user configuration overrides in `config.toml`, built
@@ -862,9 +865,11 @@ succeeds in a single `PATCH` with `0` false `E_DUPLICATE_CHORD` errors.
         and active conflicts, with a direct link to edit in Settings.
 3.  **Settings UI ergonomics (`plugins/workbench/ui/settings.ts`):**
     -   Replaces raw `record_map` key/value typing for shortcuts with a
-        dedicated **Keyboard Shortcuts** panel grouped by `Base` + each enabled
-        plugin (plus a collapsed **Inactive plugin overrides** disclosure), and
-        surfaces a compact link/count inside each plugin's own Settings section.
+        dedicated **Keyboard Shortcuts** panel grouped by owning plugin
+        (`Workbench`, `Views`, and every enabled plugin declaring
+        `[[ui.shortcuts]]`, plus a collapsed **Inactive plugin overrides**
+        disclosure), and surfaces a compact jump link/count inside each plugin's
+        own Settings section.
     -   **Press-to-record chord control:** Focusing the recorder sets
         `data-focus-capture="true"` and consumes captured `keydown` events
         (`preventDefault()` + `stopPropagation()`, so even unguarded `Mod+`
@@ -873,7 +878,7 @@ succeeds in a single `PATCH` with `0` false `E_DUPLICATE_CHORD` errors.
         `PATCH /api/settings` with `validateOnly: true` for instant inline
         conflict diagnostics (`E_SACRED_SHORTCUT`, `E_DUPLICATE_CHORD`,
         `E_PREFIX_SHADOW`, `E_BARE_ONE_WAY`) and offers a one-click atomic
-        `[Swap]` action when colliding with another user binding.
+        `[Swap]` action when colliding with another user or plugin binding.
     -   Every row exposes `[Reset]` (prunes back to default) and `[Unbind]`
         (writes `""`, explicitly noting `"Still available via Omnibox /"`).
 4.  **Offline behavior (`specs/offline.md` §6.1):**
@@ -908,13 +913,15 @@ succeeds in a single `PATCH` with `0` false `E_DUPLICATE_CHORD` errors.
         Workbench shell root (removing duplicated per-plugin `onFrameChord`
         forwarding in `plugins/swarm/ui/{feed,thread,message_body}.ts`).
     -   Pass the resolved platform (`mac` | `other`) and active host escape
-        chords (`omnibox.focus`, `workbench.omnibox.focus`,
-        `workbench.feedback.open`, `F6`, `Shift+F6`, `Escape`) into the frame
-        init payload (and host-side `FRAME_CHORDS` allowlist check) so both
-        `ui/src/frame.rs` and `ui/components/frame.ts` check platform-accurate
-        modifiers (fixing macOS `Ctrl+Shift+{p,f}` and preventing macOS `Ctrl+p`
-        interception) and forward user-remapped escape chords over
-        nonce-verified `frame.escape_focus`.
+        chords (`workbench.omnibox.input`, `workbench.omnibox.focus`,
+        `workbench.feedback.open`, `workbench.view.settings`,
+        `workbench.shortcuts.help`, active single-stroke slot chords, `F6`,
+        `Shift+F6`, `Escape`) in `host.init` (with live `host.chords` updates
+        and host-side allowlist checks) so both `ui/src/frame.rs` and
+        `ui/components/frame.ts` check platform-accurate modifiers (fixing macOS
+        `Ctrl+Shift+{p,f}` and preventing macOS `Ctrl+p` interception) and
+        forward user-remapped escape chords over nonce-verified
+        `frame.escape_focus`.
     -   Sandboxed frames (`Ring2`/`Ring3a`) may handle component-local keys
         inside their own iframe and invoke declared `[[ui.shortcuts]]` scoped to
         their own `view.id` / `pane.kind`, but `MUST NOT` inject global host

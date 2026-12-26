@@ -85,6 +85,10 @@ impl PgRow {
         self.values.is_empty()
     }
 
+    pub(crate) fn into_values(self) -> Vec<PgValue> {
+        self.values
+    }
+
     pub fn get(&self, idx: usize) -> Result<&PgValue, String> {
         self.values.get(idx).ok_or_else(|| {
             format!(

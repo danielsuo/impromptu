@@ -1448,7 +1448,7 @@ impl DiffEngine {
                         task_tags.push(TAG_HOLD_PENDING.to_string());
                     }
 
-                    // Deliberately omits any human chat `thread_id` (`specs/diff-mode.md` §7.4).
+                    // Deliberately omits any human chat `thread_id` (`specs/diff-mode.md`).
                     let mut task_body = serde_json::Map::new();
                     task_body.insert("title".into(), json!(title));
                     task_body.insert("description".into(), json!(description));
@@ -1856,7 +1856,7 @@ impl DiffEngine {
             actor: caller.principal.clone(),
         });
 
-        // Stage a `local_draft` reply on remote-backed threads (never auto-published, §7.5).
+        // Stage a `local_draft` reply on remote-backed threads (never auto-published; `specs/diff-mode.md`).
         let should_stage = view.external.is_some() && req.stage_draft_reply.unwrap_or(true);
         let staged_id = if should_stage {
             let rid = fresh_local_comment_id(now_ms);
@@ -1929,7 +1929,7 @@ impl DiffEngine {
             sanitize_await_targets(&req.await_targets)?
         };
 
-        // Defense-in-depth enforcement matching `diff_policy` (§7.6).
+        // Defense-in-depth enforcement matching `diff_policy` (`specs/diff-mode.md`).
         if req.resolved
             && !caller.is_human()
             && !caller.is_store()

@@ -786,3 +786,229 @@ async fn sse_uds_rpc_backend_tag_filters_node_deleted_and_pushes_immediate_chrom
     u.end().await;
 }
 
+#[tokio::test]
+async fn multi_user_m01_sse_chrome_summary_isolates_waiting_approvals_and_diff_attention() {
+    use impromptu_store::{Caller, NodePutReq};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_path = tmp.path().join("mu_sse.toml");
+    std::fs::write(
+        &cfg_path,
+        r#"
+[plugins.rbac]
+enabled = false
+
+[plugins.rbac.tenancy]
+mode = "multi_user"
+owners = ["human:alice"]
+
+[plugins.rbac.tenancy.members]
+"human:bob" = "member"
+"human:ops" = "admin"
+
+[plugins.tasks.badge]
+preset = "needs_you"
+"#,
+    )
+    .unwrap();
+
+    let cfg_clone = cfg_path.clone();
+    let u = Ui::start_seeded(
+        "mu_m01_sse.db",
+        |s, _| {
+            let lead = Caller::new("agent:lead");
+            for (id, wait) in [
+                ("t-bob", "waiting:human:bob"),
+                ("t-alice", "waiting:human:alice"),
+                ("t-owner-role", "waiting:role:owner"),
+                ("t-admin-role", "waiting:role:admin"),
+                ("t-role-human", "waiting:role:human"),
+                ("t-legacy-owner", "waiting:human:owner"),
+                ("t-cfguser", "waiting:human:cfguser"),
+            ] {
+                s.node_put(
+                    &lead,
+                    NodePutReq {
+                        id: Some(id.into()),
+                        tags: vec!["task".into(), "status:in_progress".into(), wait.into()],
+                        body: json!({ "title": id, "status": "in_progress", "priority": 1 }),
+                        expected_version: None,
+                    },
+                )
+                .unwrap();
+            }
+            s.node_put(
+                &lead,
+                NodePutReq {
+                    id: Some("inbox-aod-bob".into()),
+                    tags: vec!["inbox".into(), "status:pending".into(), "waiting:human:bob".into()],
+                    body: json!({
+                        "inbox_kind": "tool_access_request",
+                        "status": "pending",
+                        "tool": "run_shell_command",
+                    }),
+                    expected_version: None,
+                },
+            )
+            .unwrap();
+            s.node_put(
+                &lead,
+                NodePutReq {
+                    id: Some("diff:review:bob-1".into()),
+                    tags: vec!["diff_review".into()],
+                    body: json!({
+                        "change_key": "ck-bob-1",
+                        "review": {
+                            "state": "pending",
+                            "participants": [
+                                { "id": "bob", "principal": "human:bob", "kind": "human", "in_attention": true },
+                                { "id": "alice", "principal": "agent:alice", "kind": "agent", "in_attention": true }
+                            ],
+                            "attention_set": [{ "participant_id": "bob" }, { "participant_id": "alice" }]
+                        }
+                    }),
+                    expected_version: None,
+                },
+            )
+            .unwrap();
+        },
+        move |mut c| {
+            c.config_path = Some(cfg_clone.clone());
+            c.with_human_user("cfguser")
+        },
+    )
+    .await;
+
+    let first_cs = |addr, hdrs: Vec<(&'static str, &'static str)>, label: &'static str| async move {
+        let mut sse = SseConn::connect_with_headers(addr, "/api/events?chrome_summary=1", &hdrs)
+            .await
+            .unwrap();
+        sse.until(5, |b| !parse_sse_named_events(b, "chrome_summary").is_empty(), label).await;
+        let cs = parse_sse_named_events(&sse.buf, "chrome_summary").pop().unwrap();
+        (sse, cs)
+    };
+
+    // Alice (owner): t-alice + t-owner-role (2), 0 approvals, 0 diff_attention (agent:alice ignored).
+    let (mut sse_alice, alice_cs) = first_cs(
+        u.addr,
+        vec![("x-impromptu-principal", "human:alice"), ("x-forwarded-user", "bob")],
+        "alice initial chrome_summary",
+    )
+    .await;
+    assert_eq!(alice_cs["waiting_for_me_count"], 2, "{alice_cs}");
+    assert_eq!(alice_cs["open_approvals"], 0, "{alice_cs}");
+    assert_eq!(alice_cs["diff_attention"], 0, "{alice_cs}");
+    assert_eq!(alice_cs["tasks"]["needs_you_counts"]["total"], 2, "{alice_cs}");
+
+    // Bob (member): t-bob + inbox-aod-bob (2), 1 approval, 1 diff_attention.
+    let (mut sse_bob, bob_cs) = first_cs(
+        u.addr,
+        vec![("x-impromptu-principal", "human:bob")],
+        "bob initial chrome_summary",
+    )
+    .await;
+    assert_eq!(bob_cs["waiting_for_me_count"], 2, "{bob_cs}");
+    assert_eq!(bob_cs["open_approvals"], 1, "{bob_cs}");
+    assert_eq!(bob_cs["diff_attention"], 1, "{bob_cs}");
+    assert_eq!(bob_cs["tasks"]["needs_you_counts"]["total"], 2, "{bob_cs}");
+
+    // Ops (admin): t-admin-role only (1).
+    let (_sse_ops, ops_cs) = first_cs(
+        u.addr,
+        vec![("x-impromptu-principal", "human:ops")],
+        "ops initial chrome_summary",
+    )
+    .await;
+    assert_eq!(ops_cs["waiting_for_me_count"], 1, "{ops_cs}");
+    assert_eq!(ops_cs["open_approvals"], 0, "{ops_cs}");
+    assert_eq!(ops_cs["diff_attention"], 0, "{ops_cs}");
+
+    // Bare/omitted header: strictly 0 across all viewer-scoped counts.
+    for hdrs in [vec![], vec![("x-impromptu-principal", "human")]] {
+        let (_sse, cs) = first_cs(u.addr, hdrs, "anon chrome_summary").await;
+        assert_eq!(cs["waiting_for_me_count"], 0, "{cs}");
+        assert_eq!(cs["open_approvals"], 0, "{cs}");
+        assert_eq!(cs["diff_attention"], 0, "{cs}");
+    }
+
+    // Live new `waiting:human:bob` task increments Bob's waiting_for_me_count (2 -> 3),
+    // never Alice's (stays 2 even after active_tasks advances to 8).
+    u.store
+        .node_put(
+            &Caller::new("agent:lead"),
+            NodePutReq {
+                id: Some("t-bob-2".into()),
+                tags: vec!["task".into(), "status:in_progress".into(), "waiting:human:bob".into()],
+                body: json!({ "title": "Bob second", "status": "in_progress", "priority": 1 }),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    sse_bob
+        .until(
+            5,
+            |b| {
+                parse_sse_named_events(b, "chrome_summary")
+                    .iter()
+                    .any(|v| v["active_tasks"].as_u64() == Some(8))
+            },
+            "bob updated chrome_summary",
+        )
+        .await;
+    let bob_latest = parse_sse_named_events(&sse_bob.buf, "chrome_summary").pop().unwrap();
+    assert_eq!(bob_latest["waiting_for_me_count"], 3, "{bob_latest}");
+    assert_eq!(bob_latest["tasks"]["needs_you_counts"]["total"], 3, "{bob_latest}");
+
+    sse_alice
+        .until(
+            5,
+            |b| {
+                parse_sse_named_events(b, "chrome_summary")
+                    .iter()
+                    .any(|v| v["active_tasks"].as_u64() == Some(8))
+            },
+            "alice updated chrome_summary",
+        )
+        .await;
+    let alice_latest = parse_sse_named_events(&sse_alice.buf, "chrome_summary").pop().unwrap();
+    assert_eq!(alice_latest["waiting_for_me_count"], 2, "{alice_latest}");
+    assert_eq!(alice_latest["tasks"]["needs_you_counts"]["total"], 2, "{alice_latest}");
+    u.end().await;
+
+    // Also verify tasks-disabled SSE fallback path isolates waiting_for_me_count & open_approvals.
+    let dis_cfg = tmp.path().join("mu_sse_dis.toml");
+    std::fs::write(
+        &dis_cfg,
+        "[plugins.tasks]\nenabled = false\n[plugins.rbac]\nenabled = false\n[plugins.rbac.tenancy]\nmode = \"multi_user\"\nowners = [\"human:alice\"]\n[plugins.rbac.tenancy.members]\n\"human:bob\" = \"member\"\n",
+    )
+    .unwrap();
+    let dis_clone = dis_cfg.clone();
+    let u_dis = Ui::start_seeded(
+        "mu_m01_sse_dis.db",
+        |s, _| {
+            s.node_put(
+                &Caller::new("agent:lead"),
+                NodePutReq {
+                    id: Some("inbox-aod-bob".into()),
+                    tags: vec!["inbox".into(), "status:pending".into(), "waiting:human:bob".into()],
+                    body: json!({ "inbox_kind": "tool_access_request", "status": "pending" }),
+                    expected_version: None,
+                },
+            )
+            .unwrap();
+        },
+        move |mut c| {
+            c.config_path = Some(dis_clone.clone());
+            c
+        },
+    )
+    .await;
+    let (_sa, a_dis) = first_cs(u_dis.addr, vec![("x-impromptu-principal", "human:alice")], "alice dis").await;
+    assert_eq!(a_dis["waiting_for_me_count"], 0, "{a_dis}");
+    assert_eq!(a_dis["open_approvals"], 0, "{a_dis}");
+    let (_sb, b_dis) = first_cs(u_dis.addr, vec![("x-impromptu-principal", "human:bob")], "bob dis").await;
+    assert_eq!(b_dis["waiting_for_me_count"], 1, "{b_dis}");
+    assert_eq!(b_dis["open_approvals"], 1, "{b_dis}");
+    u_dis.end().await;
+}
+

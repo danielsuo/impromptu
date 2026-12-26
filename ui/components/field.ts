@@ -1,4 +1,4 @@
-// V0 Component #16: <imp-field> — accessible label/hint/error/required wrapper (ui/SPEC.md §§2.5, 7.3 #16).
+// V0 Component #16: <imp-field> — accessible label/hint/error/required wrapper (ui/SPEC.md).
 
 import type { DrivableSpec, JsonObject } from '../core/drivable';
 import { ImpElement, type PropSpec, defineComponent, slotChildren } from './element';

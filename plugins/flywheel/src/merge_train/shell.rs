@@ -1,7 +1,15 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
-use impromptu_store::{opt_trimmed_str, Node};
+use impromptu_store::{
+    is_agent_principal, is_human_principal, normalize_tags, opt_trimmed_str, validate_id, Node,
+    Store, STORE_PRINCIPAL,
+};
+use serde::Deserialize;
 use serde_json::Value;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
@@ -276,8 +284,11 @@ impl IntegrationWorkspaceOps for ShellIntegrationWorkspaceOps {
                             .map(str::to_string)
                             .or_else(|| task_pending_cl_str(task))
                             .unwrap_or_else(|| task.id.clone());
-                        let mut changed_files = parse_string_list_field(&val, "changed_files");
-                        if changed_files.is_empty() {
+                        let (mut changed_files, exact) =
+                            parse_exact_string_list_field(&val, "changed_files");
+                        if exact {
+                            mark_stack_files_exact();
+                        } else if changed_files.is_empty() {
                             changed_files = extract_task_scopes(task);
                         }
                         return Ok(StackCandidateOutcome::Merged {
@@ -510,11 +521,15 @@ async fn run_shell_verify(
             .collect::<Vec<_>>()
             .join(",");
 
+        let protected_overrides = current_protected_root_overrides();
         let mut base_env = ShellIntegrationWorkspaceOps::base_env(prep, cfg);
         base_env.push(("FLYWHEEL_PRESUBMIT_SCOPE", scope_label.to_string()));
         base_env.push(("FLYWHEEL_TOUCHED_FILES", touched_files.join(",")));
         base_env.push(("FLYWHEEL_BATCH_TASKS", task_ids));
         base_env.push(("FLYWHEEL_BATCH_CLS", pending_cls));
+        // Always stamp both keys (empty when ungranted) so an ambient daemon-level
+        // override can never leak into an unapproved pre-submit verification run.
+        base_env.extend(protected_overrides.child_env());
         let in_proof_scope = tasks_in_proof_scope(cfg, stacked);
         if in_proof_scope {
             base_env.extend(proof_cache_env_from_config(cfg));
@@ -546,7 +561,12 @@ async fn run_shell_verify(
                 })
                 .collect();
             let suite = CheckSuiteSpec::new("flywheel.pre_submit", specs);
-            let overrides = policy.select_env_overrides(&base_env);
+            let mut overrides = policy.select_env_overrides(&base_env);
+            for (key, val) in protected_overrides.active_env() {
+                if !overrides.iter().any(|(k, _)| k == key) {
+                    overrides.push((key.to_string(), val.to_string()));
+                }
+            }
             match policy
                 .begin_async(ws.to_path_buf(), suite, prep.base_rev, true, overrides)
                 .await
@@ -742,4 +762,568 @@ async fn run_shell_verify(
         checks,
         duration_ms: started.elapsed().as_millis() as u64,
     })
+}
+
+/// Canonical Store policy node (`kind:policy`) holding RBAC-gated per-task
+/// protected-root merge approvals (schema mirrored with `plugins/services`
+/// `Rbac` to keep plugin crates decoupled).
+pub const PROTECTED_ROOT_APPROVALS_NODE_ID: &str = "policy:flywheel.protected_root_approvals";
+/// Environment variable unlocking pending `core/` (and `imp/`) edits in `verifiers/doctor.sh`.
+pub const ENV_OWNER_APPROVED_CORE: &str = "IMPROMPTU_OWNER_APPROVED_CORE";
+/// Environment variable unlocking strictly pending `imp/` edits in `verifiers/doctor.sh`.
+pub const ENV_OWNER_APPROVED_IMP: &str = "IMPROMPTU_OWNER_APPROVED_IMP";
+
+const POLICY_KIND_TAG: &str = "kind:policy";
+const APPROVALS_SCHEMA_VERSION: u32 = 1;
+const MAX_APPROVAL_GRANTS: usize = 256;
+const MAX_APPROVAL_REASON_BYTES: usize = 512;
+const REVOKED_PRINCIPAL_TAGS: &[&str] = &["status:suspended", "role:revoked", "rbac:denied"];
+const DISALLOWED_LEAD_ROLE_TAGS: &[&str] = &["role:worker", "role:reviewer"];
+const RESERVED_PRINCIPAL_TOKENS: &[&str] =
+    &["store", "system", "plugin", "agent", "role", "human"];
+
+tokio::task_local! {
+    static STACK_FILES_EXACT: Arc<AtomicBool>;
+    static VERIFY_PROTECTED_ROOT_ENV: ProtectedRootOverrides;
+}
+
+/// Verified protected-root override flags authorized for a single stacked
+/// `pre_submit_verify_cmds` invocation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ProtectedRootOverrides {
+    pub imp: bool,
+    pub core: bool,
+}
+
+impl ProtectedRootOverrides {
+    pub const NONE: Self = Self {
+        imp: false,
+        core: false,
+    };
+
+    /// Returns both override variables for child subprocess execution, setting
+    /// `"1"` strictly when authorized and `""` otherwise to neutralize any
+    /// ambient parent-process override.
+    pub fn child_env(self) -> [(&'static str, String); 2] {
+        [
+            (
+                ENV_OWNER_APPROVED_CORE,
+                if self.core { "1" } else { "" }.to_string(),
+            ),
+            (
+                ENV_OWNER_APPROVED_IMP,
+                if self.imp { "1" } else { "" }.to_string(),
+            ),
+        ]
+    }
+
+    /// Returns only active (`"1"`) overrides in sorted key order for
+    /// `ProofReceipt` cache-key partitioning.
+    pub fn active_env(self) -> Vec<(&'static str, &'static str)> {
+        let mut out = Vec::with_capacity(2);
+        if self.core {
+            out.push((ENV_OWNER_APPROVED_CORE, "1"));
+        }
+        if self.imp {
+            out.push((ENV_OWNER_APPROVED_IMP, "1"));
+        }
+        out
+    }
+}
+
+pub(super) async fn capture_stack_files_exact<T>(fut: impl Future<Output = T>) -> (T, bool) {
+    let flag = Arc::new(AtomicBool::new(false));
+    let out = STACK_FILES_EXACT.scope(Arc::clone(&flag), fut).await;
+    (out, flag.load(Ordering::Acquire))
+}
+
+fn mark_stack_files_exact() {
+    let _ = STACK_FILES_EXACT.try_with(|flag| flag.store(true, Ordering::Release));
+}
+
+pub(super) async fn with_protected_root_overrides<T>(
+    overrides: ProtectedRootOverrides,
+    fut: impl Future<Output = T>,
+) -> T {
+    VERIFY_PROTECTED_ROOT_ENV.scope(overrides, fut).await
+}
+
+fn current_protected_root_overrides() -> ProtectedRootOverrides {
+    VERIFY_PROTECTED_ROOT_ENV
+        .try_with(|ov| *ov)
+        .unwrap_or(ProtectedRootOverrides::NONE)
+}
+
+fn parse_exact_string_list_field(val: &Value, key: &str) -> (Vec<String>, bool) {
+    let Some(arr) = val.get(key).and_then(Value::as_array) else {
+        return (Vec::new(), false);
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    let mut all_valid = !arr.is_empty();
+    for item in arr {
+        match item.as_str().and_then(trim_non_empty) {
+            Some(s) => out.push(s.to_string()),
+            None => all_valid = false,
+        }
+    }
+    (out, all_valid)
+}
+
+fn default_approvals_schema_version() -> u32 {
+    APPROVALS_SCHEMA_VERSION
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ProtectedRoot {
+    Core,
+    Imp,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ApprovalGrant {
+    task_id: String,
+    origin_message_id: String,
+    roots: Vec<ProtectedRoot>,
+    granted_by: String,
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    granted_at_ms: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ApprovalsDoc {
+    #[serde(default = "default_approvals_schema_version")]
+    schema_version: u32,
+    grants: Vec<ApprovalGrant>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct PathRootScan {
+    imp: bool,
+    core: bool,
+    inexact: bool,
+}
+
+fn strip_leading_dot_slash(mut s: &str) -> &str {
+    while let Some(rest) = s.strip_prefix("./") {
+        s = rest;
+    }
+    s
+}
+
+fn scan_rel_path(rel: &str, out: &mut PathRootScan) {
+    let clean = strip_leading_dot_slash(rel);
+    if clean.is_empty() || clean == "." {
+        out.inexact = true;
+        return;
+    }
+    let mut first_seg: Option<&str> = None;
+    for seg in clean.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            out.inexact = true;
+            return;
+        }
+        if first_seg.is_none() {
+            if seg.bytes().any(|b| matches!(b, b'*' | b'?' | b'[' | b']' | b'{' | b'}')) {
+                out.inexact = true;
+                return;
+            }
+            first_seg = Some(seg);
+        } else if seg.bytes().any(|b| matches!(b, b'*' | b'?')) {
+            out.inexact = true;
+        }
+    }
+    match first_seg {
+        Some("imp") => out.imp = true,
+        Some("core") => out.core = true,
+        Some(_) => {}
+        None => out.inexact = true,
+    }
+}
+
+fn scan_paths(paths: &[String], scope_repos: &[String]) -> PathRootScan {
+    let mut out = PathRootScan::default();
+    let mut saw_any = false;
+    for raw in paths {
+        let Some(trimmed) = trim_non_empty(raw) else {
+            continue;
+        };
+        saw_any = true;
+        if trimmed.starts_with('/')
+            || trimmed.contains('\\')
+            || trimmed.chars().any(char::is_control)
+        {
+            out.inexact = true;
+            continue;
+        }
+        let clean = strip_leading_dot_slash(trimmed);
+        scan_rel_path(clean, &mut out);
+        for repo in scope_repos {
+            let repo_norm = strip_leading_dot_slash(repo.trim()).trim_matches('/');
+            if repo_norm.is_empty() {
+                continue;
+            }
+            if clean == repo_norm {
+                out.inexact = true;
+            } else if let Some(rest) = clean
+                .strip_prefix(repo_norm)
+                .and_then(|r| r.strip_prefix('/'))
+            {
+                scan_rel_path(rest, &mut out);
+            }
+        }
+    }
+    if !saw_any {
+        out.inexact = true;
+    }
+    out
+}
+
+fn is_reserved_token(raw: &str) -> bool {
+    raw.eq_ignore_ascii_case(STORE_PRINCIPAL)
+        || RESERVED_PRINCIPAL_TOKENS
+            .iter()
+            .any(|tok| raw.eq_ignore_ascii_case(tok))
+}
+
+fn is_canonical_human(principal: &str) -> bool {
+    principal == principal.trim()
+        && is_human_principal(principal)
+        && principal
+            .strip_prefix("human:")
+            .is_some_and(|bare| !is_reserved_token(bare))
+}
+
+fn is_canonical_agent(principal: &str) -> bool {
+    principal == principal.trim()
+        && is_agent_principal(principal)
+        && principal
+            .strip_prefix("agent:")
+            .is_some_and(|bare| !is_reserved_token(bare))
+}
+
+fn validate_exact_id(field: &str, raw: &str) -> Result<(), String> {
+    if raw != raw.trim() {
+        return Err(format!("{field} '{raw}' has surrounding whitespace"));
+    }
+    validate_id(field, raw)?;
+    if raw
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '*' | '?' | '[' | ']'))
+    {
+        return Err(format!(
+            "{field} '{raw}' must not contain wildcards or control characters"
+        ));
+    }
+    Ok(())
+}
+
+fn node_has_any_tag(node: &Node, wanted: &[&str]) -> bool {
+    node.tags
+        .iter()
+        .any(|t| wanted.iter().any(|w| t.trim().eq_ignore_ascii_case(w)))
+}
+
+fn is_ephemeral_agent_node(node: &Node) -> bool {
+    if node_has_any_tag(node, &["role:standing"]) {
+        return false;
+    }
+    if node.tags.iter().any(|t| {
+        let low = t.trim().to_ascii_lowercase();
+        low == "ephemeral" || low.starts_with("ephemeral_for:")
+    }) {
+        return true;
+    }
+    let meta = node.body.get("meta");
+    meta.and_then(|m| m.get("ephemeral")).and_then(Value::as_bool) == Some(true)
+        || meta
+            .and_then(|m| m.get("lifecycle"))
+            .and_then(Value::as_str)
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("ephemeral"))
+}
+
+fn is_valid_human_grantor(store: &Store, principal: &str) -> bool {
+    if !is_canonical_human(principal) {
+        return false;
+    }
+    match store.node_get(principal) {
+        Ok(None) => true,
+        Ok(Some(node)) => !node.deleted && !node_has_any_tag(&node, REVOKED_PRINCIPAL_TAGS),
+        Err(_) => false,
+    }
+}
+
+fn is_valid_imp_grantor(store: &Store, principal: &str) -> bool {
+    if is_canonical_human(principal) {
+        return is_valid_human_grantor(store, principal);
+    }
+    if !is_canonical_agent(principal) {
+        return false;
+    }
+    match store.node_get(principal) {
+        Ok(Some(node)) => {
+            !node.deleted
+                && node_has_any_tag(&node, &["role:lead"])
+                && !node_has_any_tag(&node, REVOKED_PRINCIPAL_TAGS)
+                && !node_has_any_tag(&node, DISALLOWED_LEAD_ROLE_TAGS)
+                && !is_ephemeral_agent_node(&node)
+        }
+        Ok(None) | Err(_) => false,
+    }
+}
+
+fn parse_approvals_node(node: &Node) -> Result<BTreeMap<String, ApprovalGrant>, String> {
+    let tags = normalize_tags(&node.tags)?;
+    if tags.len() != 1 || tags[0] != POLICY_KIND_TAG {
+        return Err(format!("tags must be strictly [\"{POLICY_KIND_TAG}\"]"));
+    }
+    let doc: ApprovalsDoc =
+        serde_json::from_value(node.body.clone()).map_err(|e| format!("invalid body: {e}"))?;
+    if doc.schema_version != APPROVALS_SCHEMA_VERSION {
+        return Err(format!(
+            "unsupported schema_version {} (expected {APPROVALS_SCHEMA_VERSION})",
+            doc.schema_version
+        ));
+    }
+    if doc.grants.len() > MAX_APPROVAL_GRANTS {
+        return Err(format!("exceeds maximum of {MAX_APPROVAL_GRANTS} grants"));
+    }
+    let mut by_task = BTreeMap::new();
+    for grant in doc.grants {
+        validate_exact_id("task_id", &grant.task_id)?;
+        validate_exact_id("origin_message_id", &grant.origin_message_id)?;
+        validate_exact_id("granted_by", &grant.granted_by)?;
+        if grant.roots.is_empty() {
+            return Err(format!("grant for '{}' has empty roots", grant.task_id));
+        }
+        let mut seen = BTreeSet::new();
+        for root in &grant.roots {
+            if !seen.insert(*root) {
+                return Err(format!(
+                    "grant for '{}' has duplicate root {root:?}",
+                    grant.task_id
+                ));
+            }
+        }
+        let valid_gb = if seen.contains(&ProtectedRoot::Core) {
+            is_canonical_human(&grant.granted_by)
+        } else {
+            is_canonical_human(&grant.granted_by) || is_canonical_agent(&grant.granted_by)
+        };
+        if !valid_gb {
+            return Err(format!(
+                "grant for '{}' has invalid granted_by '{}'",
+                grant.task_id, grant.granted_by
+            ));
+        }
+        if grant
+            .reason
+            .as_ref()
+            .is_some_and(|r| r.len() > MAX_APPROVAL_REASON_BYTES)
+        {
+            return Err(format!(
+                "grant for '{}' reason exceeds {MAX_APPROVAL_REASON_BYTES} bytes",
+                grant.task_id
+            ));
+        }
+        if grant.granted_at_ms.is_some_and(|ts| ts < 0) {
+            return Err(format!(
+                "grant for '{}' has negative granted_at_ms",
+                grant.task_id
+            ));
+        }
+        let task_id = grant.task_id.clone();
+        if by_task.insert(task_id.clone(), grant).is_some() {
+            return Err(format!("duplicate task_id '{task_id}'"));
+        }
+    }
+    Ok(by_task)
+}
+
+fn task_origin_matches(task: &Node, expected_origin: &str) -> bool {
+    !task.deleted
+        && node_has_any_tag(task, &["task"])
+        && opt_trimmed_str(task.body.get("origin_message_id").and_then(Value::as_str))
+            == Some(expected_origin)
+}
+
+fn verified_grant_roots(
+    store: &Store,
+    task: &Node,
+    grants: &BTreeMap<String, ApprovalGrant>,
+) -> (bool, bool) {
+    let Some(grant) = grants.get(&task.id) else {
+        return (false, false);
+    };
+    let has_core = grant.roots.contains(&ProtectedRoot::Core);
+    let has_imp = grant.roots.contains(&ProtectedRoot::Imp);
+    let grantor_ok = if has_core {
+        is_valid_human_grantor(store, &grant.granted_by)
+    } else {
+        is_valid_imp_grantor(store, &grant.granted_by)
+    };
+    if !grantor_ok || !task_origin_matches(task, &grant.origin_message_id) {
+        return (false, false);
+    }
+    let live_task_ok = matches!(
+        store.node_get(&task.id),
+        Ok(Some(ref live)) if task_origin_matches(live, &grant.origin_message_id)
+    );
+    if !live_task_ok {
+        return (false, false);
+    }
+    let origin_ok = matches!(
+        store.node_get(&grant.origin_message_id),
+        Ok(Some(ref msg))
+            if !msg.deleted
+                && node_has_any_tag(msg, &["message"])
+                && is_canonical_human(msg.owner.trim())
+    );
+    if !origin_ok {
+        return (false, false);
+    }
+    (has_imp, has_core)
+}
+
+/// Resolves fail-closed [`ProtectedRootOverrides`] for a stacked verification
+/// batch from [`PROTECTED_ROOT_APPROVALS_NODE_ID`].
+///
+/// Each task with an entry in `exact_files_by_task` (and no globs, `..`,
+/// backslashes, or leading `/`) is checked against its own touched protected
+/// roots. Any task without exact per-task files must hold every protected root
+/// being unlocked (including `imp` whenever `core` is unlocked, because
+/// `IMPROMPTU_OWNER_APPROVED_CORE=1` also unlocks `imp/` in `doctor.sh`).
+pub fn resolve_protected_root_overrides(
+    store: &Store,
+    stacked: &[&Node],
+    exact_files_by_task: &BTreeMap<String, Vec<String>>,
+    touched_files: &[String],
+    scope_repos: &[String],
+) -> ProtectedRootOverrides {
+    if stacked.is_empty() {
+        return ProtectedRootOverrides::NONE;
+    }
+    let union_scan = scan_paths(touched_files, scope_repos);
+    let mut union_imp = union_scan.imp;
+    let mut union_core = union_scan.core;
+    let mut any_exact_imp = false;
+    let mut any_exact_core = false;
+    let mut any_inexact = false;
+    let mut per_task = Vec::with_capacity(stacked.len());
+    for task in stacked {
+        let scan = match exact_files_by_task.get(&task.id) {
+            Some(files) => scan_paths(files, scope_repos),
+            None => PathRootScan {
+                imp: false,
+                core: false,
+                inexact: true,
+            },
+        };
+        union_imp |= scan.imp;
+        union_core |= scan.core;
+        if scan.inexact {
+            any_inexact = true;
+        } else {
+            any_exact_imp |= scan.imp;
+            any_exact_core |= scan.core;
+        }
+        per_task.push((*task, scan));
+    }
+    if !union_imp && !union_core {
+        return ProtectedRootOverrides::NONE;
+    }
+
+    let policy_node = match store.node_get(PROTECTED_ROOT_APPROVALS_NODE_ID) {
+        Ok(Some(node)) if !node.deleted => node,
+        Ok(_) => return ProtectedRootOverrides::NONE,
+        Err(err) => {
+            eprintln!(
+                "[flywheel] failed reading {PROTECTED_ROOT_APPROVALS_NODE_ID} (fail-closed): {err}"
+            );
+            return ProtectedRootOverrides::NONE;
+        }
+    };
+    if !is_valid_imp_grantor(store, policy_node.owner.trim()) {
+        eprintln!(
+            "[flywheel] ignoring {PROTECTED_ROOT_APPROVALS_NODE_ID}: unauthorized owner '{}'",
+            policy_node.owner
+        );
+        return ProtectedRootOverrides::NONE;
+    }
+    let grants = match parse_approvals_node(&policy_node) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            eprintln!(
+                "[flywheel] ignoring malformed {PROTECTED_ROOT_APPROVALS_NODE_ID}: {err}"
+            );
+            return ProtectedRootOverrides::NONE;
+        }
+    };
+
+    // If every task reports exact files yet `touched_files` carries an extra
+    // protected or inexact path unclaimed by any stacked task, require every
+    // stacked task to hold the matching grant (fail-closed union-only mode).
+    let unclaimed_scan = if any_inexact {
+        PathRootScan::default()
+    } else {
+        let unclaimed: Vec<String> = touched_files
+            .iter()
+            .filter_map(|p| trim_non_empty(p))
+            .filter(|p| {
+                !stacked.iter().any(|t| {
+                    exact_files_by_task
+                        .get(&t.id)
+                        .is_some_and(|fs| fs.iter().any(|f| f.trim() == *p))
+                })
+            })
+            .map(str::to_string)
+            .collect();
+        if unclaimed.is_empty() {
+            PathRootScan::default()
+        } else {
+            scan_paths(&unclaimed, scope_repos)
+        }
+    };
+    let require_all_imp = union_imp
+        && !any_inexact
+        && (!any_exact_imp || unclaimed_scan.imp || unclaimed_scan.inexact);
+    let require_all_core = union_core
+        && !any_inexact
+        && (!any_exact_core || unclaimed_scan.core || unclaimed_scan.inexact);
+
+    let mut allow_imp = union_imp;
+    let mut allow_core = union_core;
+    for (task, scan) in per_task {
+        let needs_imp_for_imp = union_imp && (scan.imp || scan.inexact || require_all_imp);
+        let needs_core = union_core && (scan.core || scan.inexact || require_all_core);
+        // `IMPROMPTU_OWNER_APPROVED_CORE=1` unlocks both `core/` and `imp/` in
+        // `doctor.sh`, so never export it if any task could carry an unapproved
+        // `imp/` edit alongside a `core`-granted sibling.
+        let needs_imp_for_core =
+            union_core && (scan.imp || scan.inexact || require_all_imp || require_all_core);
+        if !needs_imp_for_imp && !needs_core && !needs_imp_for_core {
+            continue;
+        }
+        let (has_imp, has_core) = verified_grant_roots(store, task, &grants);
+        if needs_imp_for_imp && !has_imp {
+            allow_imp = false;
+        }
+        if (needs_core && !has_core) || (needs_imp_for_core && !has_imp) {
+            allow_core = false;
+        }
+        if !allow_imp && !allow_core {
+            break;
+        }
+    }
+    ProtectedRootOverrides {
+        imp: allow_imp,
+        core: allow_core,
+    }
 }

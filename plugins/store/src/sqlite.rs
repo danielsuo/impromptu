@@ -2032,7 +2032,7 @@ impl SqliteBackend {
     }
     /// Atomically deletes all `events` with `seq <= min(through_seq, head_seq)` and monotonically
     /// advances `store_meta['events_floor_seq']` in the same `BEGIN IMMEDIATE` transaction.
-    pub fn prune_events_before_or_at(&self, through_seq: u64) -> Result<u64, String> {
+    fn prune_events_before_or_at(&self, through_seq: u64) -> Result<u64, String> {
         self.check_writable("prune_events")?;
         retry_if(
             || {

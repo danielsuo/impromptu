@@ -1,127 +1,20285 @@
+import '@imp/components/drawer';
+import '@imp/components/dialog';
+import { defineBadge } from '@imp/components/badge';
+import type { BadgeTone, ImpBadge } from '@imp/components/badge';
+import { getDefaultImpClient } from '@imp/core/host/client';
+import type { ImpClient } from '@imp/core/host/client';
+import { mintClientOpId } from '@imp/core/dispatch';
+import { IDB_PREFIX, formatIdbName, onCrossTabPurge } from '@imp/core/idb';
+import type { PurgeTarget } from '@imp/core/idb';
+import { parseOptionalSourceView, isValidSourceView } from '@imp/components/omnibox_search';
+import { createQueue } from '@imp/core/queue';
+import type { IdleDeadlineLike, Queue } from '@imp/core/queue';
+import { effect, untrack, signal, batch, computed, reconcileKeyed } from '@imp/core/reactive';
+import type { ReadonlySignal } from '@imp/core/reactive';
+import { mintUuidV7, putEdge } from '@imp/core/state';
+import type { CommitOp, JsonObject, JsonValue, MutateInput, NodeRecord, OutboxActionExecutor, OutboxEntry, PendingStatus, SyncStatus, TransportCommitResult, EdgeRecord, InboundSyncEvent, NodeQuerySpec, QueryResult } from '@imp/core/state';
+import type { PluginSyncStatus, Signal, ChromeSummarySnapshot } from '@imp/core/mount';
+import { hasOpenOverlay, isEditableElement, isRovingTypeaheadActive } from '@imp/core/focus';
+import { formatDuration, isSafeUrl, MISSING_VALUE } from '@imp/core/format';
+import type { WidgetContext, WidgetManifest, WidgetRegistry } from '@imp/core/widgets';
+import { defineButton } from '@imp/components/button';
+import type { ImpButton } from '@imp/components/button';
+import type { ImpDrawer } from '@imp/components/drawer';
+import { defineIcon } from '@imp/components/icon';
+import type { IconName } from '@imp/components/icon';
+import { appendMarkdownInline, defineMarkdown } from '@imp/components/markdown';
+import type { ImpMarkdown } from '@imp/components/markdown';
+import { shouldSuppressAutoFocus, isImeComposing, recoverFilterFocus, registerPageSearch, requestPageSearch, isSearchTagBody, sanitizeNodeSearchTag } from '@imp/components/omnibox_helpers';
+import type { PageSearchItem, PageSearchTag, SearchTagExclude } from '@imp/components/omnibox_helpers';
+import { defineSelect } from '@imp/components/select';
+import type { ImpSelect, SelectOption } from '@imp/components/select';
+import { defineSkeleton } from '@imp/components/skeleton';
+import type { ImpSkeleton } from '@imp/components/skeleton';
+import { defineStateCard } from '@imp/components/state_card';
+import type { ImpStateCard } from '@imp/components/state_card';
+import { createWorkingToasts, toast } from '@imp/components/toast';
+import type { ImpToast, ToastTone, ToastOptions } from '@imp/components/toast';
+import { createKeyEngine } from '@imp/core/key';
+import { createVirtualizer } from '@imp/core/virtual';
+import type { ScrollAlign, Virtualizer } from '@imp/core/virtual';
+import { confirmGate } from '@imp/components/confirm_gate';
+import type { ImpDialog } from '@imp/components/dialog';
+import { createFilterBoxDisclosure, defineFilterBox } from '@imp/components/filter_box';
+import type { FilterBoxDisclosureTarget, FilterBoxQueryDetail, FilterBoxToggleDetail, ImpFilterBox } from '@imp/components/filter_box';
+import type { OmniboxItem, OmniboxProvider } from '@imp/components/omnibox';
+
+// Offline page-cache keys, scoped frame-0 SWR, 8-item detail LRU, single-flight GETs & durable causal
+// outbox actions for plugins/tasks/ui (`specs/offline.md`). Zero cross-plugin imports, zero DOM side effects.
+
+
+
+import type { TaskStatus, BlockedKind, TaskResolutionBadgeKind, TaskTab, TaskDefaultTabSetting, TasksPipelineWindow, TasksPipelineStageId, AttentionReason, StallKind, AutoHandlingKind, WorkstreamKind, TaskStageFilter, TaskSlaThresholds, StallActorState, TaskStallInfo, TaskStallPrimaryAction, TaskStallDiagnosis, TaskAttention, TaskAutoHandling, NeedsYouCounts, StageCounts, TaskReviewView, TaskReviewRecord, TaskDiffStat, TaskChangeView, TaskEdgesView, MergeTrainBatch, MergeTrainSummary, TaskTriageFinding, TaskTriageRelatedTask, TaskTriageLink, TaskTriageContext, TaskTriageItem, TaskInboxItem, TaskApprovalDecision, TaskPendingApproval, WorkstreamOriginThread, CriticalBlockerView, WorkstreamView, TaskThreadMessage, TaskBlockerCategory, TaskBlocker, TaskDecision, TaskDecisionCard, TaskFrontierItem, TaskRollup, TaskOriginEntry, TaskPrereqEntry, TaskWaitingEntry, TaskDecisionRecord, TaskRow, TaskTimelineEvent, TaskDetailPayload, TaskProposalMember, TaskProposal, TasksListResponse, TasksBoardRouteParams, ParsedTaskFilterTokens, TaskFilterInput, TaskFilterState, ScopeFacetPill, TaskProfileTarget, TaskProfileRoute, TaskProfileContext, TaskPrincipalOverlay, ResolvedTaskPrincipals, TaskMentionSpan, TasksListQueryOptions, TasksBoardDataInput, TasksBoardRevision, AttentionBucketMeta, NeedsYouTaskEntry, NeedsYouInboxEntry, NeedsYouEntry, NeedsYouBuckets, NeedsYouEmptyStrip, AutoHandlingEntry, StageRowItem, GlobalStageId, StageSection, ApprovedBatchGroup, DoneBucketId, DoneGroup, GlobalViewProjection, ExploreFacets, ExploreViewProjection, DagExternalStub, DagNode, DagWave, DagComponent, WorkstreamDag, TaskFilterShortcut, TasksVirtualGap, TasksVirtualSectionSpec, TasksVirtualAnchor, TasksVirtualHostOptions, TasksVirtualHost } from './tasks_model.js';
+export type * from './tasks_model.js';
+
+const frz = Object.freeze;
+
+
+// Pure data model, parsers, markdown/principal helpers & filter matching for `plugins/tasks/ui`
+// (`specs/tasks.md`). Zero DOM, zero raw wait-tag parsing.
+
+
+export const TASKS_LIST_PATH: string = ['', 'api', 'tasks'].join('/');
+export const TASKS_PIPELINE_PATH: string = ['', 'api', 'tasks', 'pipeline'].join('/');
+export const TASKS_PIPELINE_CONTROL_PATH: string = ['', 'api', 'tasks', 'pipeline', 'control'].join('/');
+export const TASKS_PROPOSAL_RESOLVE_PREFIX: string = ['', 'api', 'tasks', 'proposals'].join('/');
+export const TASKS_INBOX_PREFIX: string = ['', 'api', 'inbox'].join('/');
+export const TASKS_TOOL_ACCESS_KIND = 'tool_access_request' as const;
+export const TASKS_TOOL_ACCESS_SYNC_EVENT = 'imp-tool-access-sync' as const;
+export const TASKS_TRIAGE_SYNC_EVENT = 'imp-triage-sync' as const;
+export const TASKS_DEFAULT_APPROVAL_TTL_SECS = 1800;
+export const TASKS_MAX_NET_APPROVAL_TTL_SECS = 14400;
+export const TASKS_SHELL_NET_SCOPE_NOTE =
+  'Lifts shell network isolation for matching commands (other sandbox guards stay on).';
+export const DEFAULT_TASK_DEFER_MS = 4 * 60 * 60 * 1_000;
+export const TASK_NUDGE_COOLDOWN_MS = 5 * 60 * 1_000;
+export const DONE_WINDOW_30M_MS = 30 * 60 * 1_000;
+export const DONE_WINDOW_24H_MS = 24 * 60 * 60 * 1_000;
+export const DONE_WINDOW_WEEK_MS = 7 * 24 * 60 * 60 * 1_000;
+
+
+export const PIPELINE_WINDOWS: readonly TasksPipelineWindow[] = frz(['6h', '24h', '4d', '7d']);
+export const PIPELINE_STAGE_IDS: readonly TasksPipelineStageId[] = frz([
+  'queued',
+  'in_flight',
+  'approved',
+  'promoting',
+  'landed',
+]);
+
+export const ATTENTION_REASONS: readonly AttentionReason[] = frz([
+  'decision',
+  'review',
+  'triage',
+  'stalled',
+]);
+
+
+export const DEFAULT_TASK_SLA: TaskSlaThresholds = frz({
+  in_progress_ms: 1_800_000,
+  in_review_ms: 1_800_000,
+  approved_ms: 900_000,
+  external_ms: 0,
+  peel_threshold: 2,
+});
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+/** Resolved, UI-ready blocker explanation for a blocked or prerequisite-gated task. */
+
+
+/** Normalized 3-part decision card projection shared by Global Needs You and tasks.detail. */
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+/** Resolved profile destination for an agent or human principal. */
+
+/** Canonical Workbench navigation patch for an agent or human profile. */
+
+/** Context used to classify bare `@mention` handles into agent vs human profiles. */
+
+/** Optional live Store node/edge overlay supplying dispatched or working principals. */
+
+/** Concrete principals projected for a task (never collapsing fork/scoped/UUID IDs). */
+
+
+const GENERIC_HUMAN_HANDLES: ReadonlySet<string> = new Set(['', 'human', 'owner', 'local', 'user', 'you']);
+const SYNTHETIC_PRINCIPAL_RE = /^(?:system|store|unknown)$/i;
+const NON_PROFILE_PREFIX_RE = /^(?:system|store|role|node|external):/i;
+const NON_HUMAN_PREFIX_RE = /^(?:agent|role|system|store|node|external):/i;
+const MENTION_LEAD_SRC = '(^|[^a-zA-Z0-9._%+/=:&?#@\\\\-])';
+const MENTION_BODY_SRC =
+  '((?:role|human|agent|external|system|store|node):[a-z0-9][a-z0-9._-]{0,127}|[a-z0-9][a-z0-9._-]{0,127})';
+const MENTION_TAIL_SRC = '(?![a-zA-Z0-9._@-])';
+const MENTION_RE_SRC = `${MENTION_LEAD_SRC}@${MENTION_BODY_SRC}${MENTION_TAIL_SRC}`;
+const URL_PREFIX_RE = /(?:[a-z][a-z0-9+.-]*:\/\/|mailto:|www\.|waiting:)/i;
+const TRAILING_MENTION_PUNCT_RE = /[.,;:!?)]+$/;
+
+const VALID_STATUSES: ReadonlySet<TaskStatus> = new Set([
+  'todo',
+  'in_progress',
+  'in_review',
+  'approved',
+  'needs_decision',
+  'blocked',
+  'done',
+  'archived',
+]);
+
+const VALID_BLOCKED_KINDS: ReadonlySet<BlockedKind> = new Set([
+  'dependency',
+  'external',
+  'parked',
+  'owner',
+]);
+
+const VALID_ATTENTION_REASONS: ReadonlySet<AttentionReason> = new Set(ATTENTION_REASONS);
+const VALID_STAGE_FILTERS: ReadonlySet<TaskStageFilter> = new Set([
+  'queued', 'in_progress', 'in_review', 'merge_train', 'done', 'blocked',
+]);
+const KNOWN_AREA_SLUGS: ReadonlySet<string> = new Set([
+  'agents', 'core', 'cron', 'docs', 'eval', 'feedback', 'flywheel', 'fs', 'gemini', 'imp',
+  'knowledge', 'mobile', 'models', 'net', 'pulse', 'services', 'shell', 'skills', 'spawn',
+  'specs', 'speech2text', 'store', 'swarm', 'tape', 'tasks', 'telemetry', 'turn', 'ui',
+  'verifiers', 'workbench',
+]);
+const TOP_LEVEL_SCOPE_AREAS: ReadonlySet<string> = new Set([
+  'agents', 'core', 'docs', 'eval', 'imp', 'mobile', 'skills', 'specs', 'ui', 'verifiers',
+]);
+
+function isRecord(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v);
+}
+
+function asString(v: unknown): string | null {
+  return typeof v === 'string' && v.trim().length > 0 ? v.trim() : null;
+}
+
+function asRefString(v: unknown): string | null {
+  if (typeof v === 'number' && Number.isFinite(v)) return String(v);
+  return asString(v);
+}
+
+const EMPTY_FROZEN_LIST: readonly never[] = frz([]);
+const EMPTY_STR_LIST: readonly string[] = EMPTY_FROZEN_LIST;
+
+function asStringList(v: unknown): readonly string[] {
+  if (!Array.isArray(v) || v.length === 0) return EMPTY_STR_LIST;
+  const out: string[] = [];
+  for (let i = 0; i < v.length; i += 1) {
+    const x: unknown = v[i];
+    if (typeof x !== 'string') continue;
+    const t = x.trim();
+    if (t.length > 0) out.push(t);
+  }
+  return out.length > 0 ? frz(out) : EMPTY_STR_LIST;
+}
+
+function asFiniteNumber(v: unknown, fallback = 0): number {
+  return typeof v === 'number' && Number.isFinite(v) ? v : fallback;
+}
+
+function asOptNumber(v: unknown): number | null {
+  return typeof v === 'number' && Number.isFinite(v) ? v : null;
+}
+
+function asNonNegInt(v: unknown, fallback = 0): number {
+  return typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.floor(v) : fallback;
+}
+
+function mapFrozen<T>(raw: unknown, fn: (v: unknown) => T | null, limit?: number): readonly T[] {
+  if (!Array.isArray(raw) || raw.length === 0) return EMPTY_FROZEN_LIST;
+  const out: T[] = [];
+  const n = limit !== undefined ? Math.min(raw.length, limit) : raw.length;
+  for (let i = 0; i < n; i += 1) {
+    const item = fn(raw[i]);
+    if (item !== null) out.push(item);
+  }
+  return out.length > 0 ? frz(out) : EMPTY_FROZEN_LIST;
+}
+
+function pickMap<const K extends string, V>(
+  raw: Record<string, unknown>,
+  keys: readonly K[],
+  fn: (v: unknown, k: K) => V,
+): Record<K, V> {
+  const out = {} as Record<K, V>;
+  for (const k of keys) out[k] = fn(raw[k], k);
+  return out;
+}
+
+const pickStrMap = <K extends string>(raw: Record<string, unknown>, keys: readonly K[]): Record<K, string | null> =>
+  pickMap(raw, keys, asString);
+
+const asPriority = (v: unknown): number => Math.max(0, Math.min(4, Math.floor(asFiniteNumber(v, 2))));
+
+function parseCountsMap(obj: unknown): Readonly<Record<string, number>> {
+  const out: Record<string, number> = Object.create(null) as Record<string, number>;
+  if (!isRecord(obj)) return out;
+  for (const [k, v] of Object.entries(obj)) {
+    if (k !== '__proto__' && typeof v === 'number' && Number.isFinite(v)) out[k] = v;
+  }
+  return frz(out);
+}
+
+export function normalizeAttentionReason(raw: unknown): AttentionReason | null {
+  if (typeof raw !== 'string') return null;
+  const clean = raw.trim().toLowerCase() as AttentionReason;
+  return VALID_ATTENTION_REASONS.has(clean) ? clean : null;
+}
+
+export function normalizeTaskStatus(raw: unknown): TaskStatus {
+  if (typeof raw !== 'string') return 'todo';
+  const clean = raw.trim().toLowerCase() as TaskStatus;
+  return VALID_STATUSES.has(clean) ? clean : 'todo';
+}
+
+export function normalizeBlockedKind(raw: unknown): BlockedKind | null {
+  if (typeof raw !== 'string') return null;
+  const clean = raw.trim().toLowerCase() as BlockedKind;
+  return VALID_BLOCKED_KINDS.has(clean) ? clean : null;
+}
+
+const RESOLUTION_BADGE_LABELS: Readonly<Record<TaskResolutionBadgeKind, string>> = frz({
+  superseded: 'Superseded',
+  already_shipped: 'Already shipped',
+  duplicate: 'Duplicate',
+});
+
+/** Normalizes a canonical terminal-done resolution marker (`superseded`, `already_shipped`, `duplicate`). */
+export function normalizeTaskResolutionBadge(raw: unknown): TaskResolutionBadgeKind | null {
+  if (typeof raw !== 'string') return null;
+  const clean = raw.trim().toLowerCase();
+  if (clean === 'superseded' || clean === 'already_shipped' || clean === 'duplicate') return clean;
+  return null;
+}
+
+/** Returns the human-readable badge label for a canonical terminal-done resolution, or `null`. */
+export function taskResolutionLabel(raw: unknown): string | null {
+  const kind = normalizeTaskResolutionBadge(raw);
+  return kind ? RESOLUTION_BADGE_LABELS[kind] : null;
+}
+
+/** Resolves a `status:done` task's displayable resolution badge kind (never shown on non-done rows). */
+export function doneTaskResolutionKind(
+  task: Pick<TaskRow, 'status' | 'resolution' | 'superseded_by'>,
+): TaskResolutionBadgeKind | null {
+  if (task.status !== 'done') return null;
+  return normalizeTaskResolutionBadge(task.resolution)
+    ?? (normalizeTaskRefId(task.superseded_by) ? 'superseded' : null);
+}
+
+/** Normalizes an optional `superseded_by` task ID or `node:<id>` handle to a bare ID. */
+export function normalizeTaskRefId(raw: unknown): string | null {
+  const s = asString(raw);
+  if (!s) return null;
+  const bare = (s.startsWith('node:') ? s.slice(5) : s).trim();
+  return bare.length > 0 ? bare : null;
+}
+
+export function isTerminalStatus(status: TaskStatus): boolean {
+  return status === 'done' || status === 'archived';
+}
+
+/** Normalizes `[plugins.tasks].default_tab` (`auto`, `attention`, unknown -> `global`). */
+export function normalizeDefaultTabSetting(raw: unknown): TaskDefaultTabSetting {
+  if (typeof raw !== 'string') return 'global';
+  const clean = raw.trim().toLowerCase();
+  return clean === 'explore' || clean === 'pipeline' ? clean : 'global';
+}
+
+/** Normalizes URL `tab` param: empty stays `''`, `explore`/`pipeline` preserved, legacy/unknown -> `global`. */
+export function normalizeTaskTabParam(raw: unknown): TaskTab | '' {
+  if (typeof raw !== 'string') return '';
+  const clean = raw.trim().toLowerCase();
+  if (!clean) return '';
+  return clean === 'explore' || clean === 'pipeline' ? clean : 'global';
+}
+
+export function normalizePipelineWindow(raw: unknown): TasksPipelineWindow {
+  if (typeof raw !== 'string') return '24h';
+  const clean = raw.trim().toLowerCase();
+  return clean === '6h' || clean === '24h' || clean === '4d' || clean === '7d' ? clean : '24h';
+}
+
+export function normalizePipelineStageParam(raw: unknown): TasksPipelineStageId | '' {
+  if (typeof raw !== 'string') return '';
+  const clean = raw.trim().toLowerCase();
+  if (clean === 'working' || clean === 'in_review' || clean === 'in-flight') return 'in_flight';
+  if (clean === 'submitted') return 'promoting';
+  return (PIPELINE_STAGE_IDS as readonly string[]).includes(clean)
+    ? (clean as TasksPipelineStageId)
+    : '';
+}
+
+export function isPipelineDrawerFocus(focus: string | null | undefined): boolean {
+  if (typeof focus !== 'string') return false;
+  const lc = focus.trim().toLowerCase();
+  return lc.startsWith('lane:') || lc.startsWith('batch:') || lc.startsWith('kpi:');
+}
+
+export function isBatchFocus(focus: string | null | undefined): boolean {
+  return typeof focus === 'string' && focus.trim().toLowerCase().startsWith('batch:');
+}
+
+export function parseBatchFocusId(focus: string | null | undefined): string {
+  if (!isBatchFocus(focus)) return '';
+  return focus!.trim().slice('batch:'.length).trim();
+}
+
+/**
+ * Resolves the initial active tab (`Global` | `Explore` | `Pipeline`, `specs/tasks.md`):
+ * - Explicit `paramTab` wins (preserving `global`, `explore`, `pipeline`; legacy `attention`/unknown -> `global`).
+ * - Empty `paramTab` with `lane:*`/`kpi:*` focus opens `pipeline`; non-`batch:` focus opens `explore`.
+ * - Otherwise uses `defaultTab` (or `summary.defaultTab`), defaulting to `global`.
+ */
+export function resolveInitialTasksTab(
+  paramTab: string | undefined,
+  defaultTab: string | null | undefined,
+  summary?: { readonly defaultTab?: TaskDefaultTabSetting | null } | null,
+  focus?: string | null,
+): TaskTab {
+  const normParam = normalizeTaskTabParam(paramTab);
+  if (normParam) return normParam;
+  if (typeof focus === 'string' && focus.trim().length > 0) {
+    const lc = focus.trim().toLowerCase();
+    if (lc.startsWith('lane:') || lc.startsWith('kpi:')) return 'pipeline';
+    if (!isBatchFocus(focus)) return 'explore';
+  }
+  if (defaultTab && defaultTab.trim().length > 0) return normalizeDefaultTabSetting(defaultTab);
+  if (summary?.defaultTab) return normalizeDefaultTabSetting(summary.defaultTab);
+  return 'global';
+}
+
+export function parseTaskFilterTokens(raw: string | null | undefined): ParsedTaskFilterTokens {
+  let needsYou = false;
+  const reasons = new Set<AttentionReason>();
+  let owner = '';
+  let role = '';
+  let completed = false;
+  let batch = '';
+  let stage: TaskStageFilter | '' = '';
+  for (const part of (raw ?? '').split(',')) {
+    const t = part.trim();
+    if (!t) continue;
+    const lc = t.toLowerCase();
+    if (lc === 'needs_you') needsYou = true;
+    else if (lc === 'completed') completed = true;
+    else if (lc === 'waiting_on_me') {
+      reasons.add('decision');
+      reasons.add('review');
+    } else if (lc.startsWith('reason:')) {
+      const r = normalizeAttentionReason(lc.slice(7));
+      if (r) reasons.add(r);
+    } else if (lc.startsWith('owner:')) {
+      owner = lc.slice(6).trim();
+    } else if (lc.startsWith('role:')) {
+      role = lc.slice(5).trim();
+    } else if (lc.startsWith('batch:')) {
+      batch = t.slice(6).trim();
+    } else if (lc.startsWith('stage:')) {
+      const st = lc.slice(6).trim() as TaskStageFilter;
+      if (VALID_STAGE_FILTERS.has(st)) stage = st;
+    }
+  }
+  return frz({
+    needsYou,
+    reasons: frz(ATTENTION_REASONS.filter((r) => reasons.has(r))),
+    owner,
+    role,
+    completed,
+    batch,
+    stage,
+  });
+}
+
+export function serializeTaskFilterTokens(tokens: Partial<ParsedTaskFilterTokens>): string {
+  const out: string[] = [];
+  if (tokens.needsYou) out.push('needs_you');
+  const seen = new Set(tokens.reasons ?? []);
+  for (const r of ATTENTION_REASONS) {
+    if (seen.has(r)) out.push(`reason:${r}`);
+  }
+  if (tokens.owner?.trim()) out.push(`owner:${tokens.owner.trim().toLowerCase()}`);
+  if (tokens.role?.trim()) out.push(`role:${tokens.role.trim().toLowerCase().replace(/^role:/, '')}`);
+  if (tokens.batch?.trim()) out.push(`batch:${tokens.batch.trim().replace(/^batch:/i, '')}`);
+  if (tokens.stage) out.push(`stage:${tokens.stage}`);
+  if (tokens.completed) out.push('completed');
+  return out.join(',');
+}
+
+export function parseTasksBoardParams(raw: Readonly<Record<string, unknown>>): TasksBoardRouteParams {
+  const str = (k: string): string => (typeof raw[k] === 'string' ? raw[k].trim() : '');
+  const rawTab = str('tab').toLowerCase();
+  const tab = normalizeTaskTabParam(rawTab);
+  const rawScope = str('scope');
+  const rawStatus = str('status').toLowerCase();
+  const needsTabRedirect = rawTab.length > 0 && rawTab !== tab;
+  const rawSection = str('section').toLowerCase();
+  const section = rawSection === 'items' || rawSection === 'trends' ? rawSection : '';
+  const rawWin = str('window');
+  const rawStage = str('stage');
+  return frz({
+    tab,
+    focus: str('focus'),
+    scope: rawScope.toLowerCase() === 'all' ? '' : rawScope,
+    status: rawStatus === 'all' ? '' : rawStatus,
+    filter: serializeTaskFilterTokens(parseTaskFilterTokens(str('filter'))),
+    q: typeof raw['q'] === 'string' ? raw['q'] : '',
+    task: str('task'),
+    ...(rawWin ? { window: normalizePipelineWindow(rawWin) } : {}),
+    ...(rawStage ? { stage: normalizePipelineStageParam(rawStage) } : {}),
+    ...(section ? { section } : {}),
+    ...(needsTabRedirect ? { needsTabRedirect: true } : {}),
+  });
+}
+
+
+export function buildTasksListUrl(opts: TasksListQueryOptions = {}): string {
+  const params = new URLSearchParams();
+  if (opts.view) params.set('view', opts.view);
+  if (opts.focus) params.set('focus', opts.focus);
+  if (opts.scope) params.set('scope', opts.scope);
+  if (opts.area) params.set('area', opts.area);
+  if (opts.attentionReason) params.set('attention_reason', opts.attentionReason);
+  if (opts.owner) params.set('owner', opts.owner);
+  if (opts.role) params.set('role', opts.role);
+  if (opts.batchId) params.set('batch_id', opts.batchId);
+  if (opts.status) params.set('status', opts.status);
+  if (opts.channel) params.set('channel', opts.channel);
+  if (opts.tag) params.set('tag', opts.tag);
+  if (opts.q && opts.q.trim()) params.set('q', opts.q.trim());
+  if (opts.includeCompleted !== undefined) params.set('include_completed', opts.includeCompleted ? 'true' : 'false');
+  if (opts.includeArchived !== undefined) params.set('include_archived', opts.includeArchived ? 'true' : 'false');
+  if (opts.includeProposals !== undefined) params.set('include_proposals', opts.includeProposals ? 'true' : 'false');
+  if (opts.limit !== undefined) params.set('limit', String(opts.limit));
+  if (opts.cursorTs != null && opts.cursorId) {
+    params.set('cursor_ts', String(opts.cursorTs));
+    params.set('cursor_id', opts.cursorId);
+  }
+  const cleanStore = (opts.storeId ?? '').trim();
+  if (cleanStore && cleanStore !== 'default') params.set('store_id', cleanStore);
+  const qs = params.toString();
+  return qs ? `${TASKS_LIST_PATH}?${qs}` : TASKS_LIST_PATH;
+}
+
+export function buildTasksMutationUrl(path: string, storeId?: string): string {
+  const clean = (storeId ?? '').trim();
+  if (!clean || clean === 'default') return path;
+  const sep = path.includes('?') ? '&' : '?';
+  return `${path}${sep}store_id=${encodeURIComponent(clean)}`;
+}
+
+function inferWaitingKindFromTarget(target: string): TaskWaitingEntry['kind'] | null {
+  const s = stripAt(target);
+  if (/^agent:/i.test(s)) return 'agent';
+  if (/^human:/i.test(s)) return 'human';
+  if (/^role:/i.test(s)) return 'role';
+  if (/^external:/i.test(s)) return 'external';
+  return null;
+}
+
+/** Resolves a waiting entry's effective kind, honoring explicit `human:`/`agent:`/`role:`/`external:` prefixes. */
+export function resolveWaitingEntryKind(entry: TaskWaitingEntry): TaskWaitingEntry['kind'] {
+  if (entry.kind === 'external') return 'external';
+  return inferWaitingKindFromTarget(entry.target) ?? entry.kind;
+}
+
+function parseWaitingEntries(raw: unknown): readonly TaskWaitingEntry[] {
+  if (!Array.isArray(raw) || raw.length === 0) return EMPTY_FROZEN_LIST;
+  const out: TaskWaitingEntry[] = [];
+  for (const item of raw) {
+    if (!isRecord(item)) continue;
+    const target = asString(item['wait_target']) ?? asString(item['target']) ?? asString(item['id']) ?? '';
+    if (!target) continue;
+    const rawKind = asString(item['kind'])?.toLowerCase();
+    const kind: TaskWaitingEntry['kind'] =
+      rawKind === 'human' || rawKind === 'agent' || rawKind === 'role' || rawKind === 'external'
+        ? rawKind
+        : (inferWaitingKindFromTarget(target) ?? 'human');
+    const label = asString(item['label']) ?? undefined;
+    const since_ms = typeof item['since_ms'] === 'number' && Number.isFinite(item['since_ms']) ? item['since_ms'] : null;
+    out.push(frz({ kind, target, ...(label ? { label } : {}), since_ms }));
+  }
+  return frz(out);
+}
+
+function parseRollup(raw: unknown): TaskRollup | null {
+  if (!isRecord(raw)) return null;
+  const frontier = mapFrozen<TaskFrontierItem>(raw['frontier'], (f) => {
+    if (!isRecord(f)) return null;
+    const id = asString(f['id']);
+    const title = asString(f['title']) ?? id;
+    return id && title ? frz({ id, title, status: normalizeTaskStatus(f['status']), active_form: asString(f['active_form']) }) : null;
+  });
+  return frz({
+    direct_counts: parseCountsMap(raw['direct_counts']),
+    leaf_counts: parseCountsMap(raw['leaf_counts']),
+    leaf_done: asFiniteNumber(raw['leaf_done'], 0),
+    leaf_total: asFiniteNumber(raw['leaf_total'], 0),
+    active_leaves: asFiniteNumber(raw['active_leaves'], 0),
+    live: Boolean(raw['live']),
+    own_decision: Boolean(raw['own_decision']),
+    descendant_decisions: asFiniteNumber(raw['descendant_decisions'], 0),
+    frontier,
+  });
+}
+
+/** Document event emitted by `tasks.detail` to share the active task's resolved discussion thread ID with Workbench. */
+export const WORKBENCH_TASK_TARGET_EVENT = 'imp-workbench-task-target' as const;
+
+function parseDecision(raw: unknown): TaskDecision | null {
+  if (!isRecord(raw)) return null;
+  const id = asString(raw['id']) ?? '';
+  const whyBlocked = asString(raw['why_blocked']);
+  const question = asString(raw['question']) ?? whyBlocked ?? '';
+  if (!id && !question && !whyBlocked) return null;
+  const recommendation = asString(raw['recommendation']);
+  const decider = asString(raw['decider']);
+  const messageId = asString(raw['message_id']);
+  return frz({
+    id,
+    kind: asString(raw['kind']) ?? 'question',
+    question,
+    ...(whyBlocked ? { why_blocked: whyBlocked } : {}),
+    options: asStringList(raw['options']),
+    ...(recommendation ? { recommendation } : {}),
+    ...(decider ? { decider } : {}),
+    requested_by: asString(raw['requested_by']) ?? '',
+    requested_at_ms: asFiniteNumber(raw['requested_at_ms'], 0),
+    ...(raw['resume_status'] ? { resume_status: normalizeTaskStatus(raw['resume_status']) } : {}),
+    ...(messageId ? { message_id: messageId } : {}),
+    inbox_id: asString(raw['inbox_id']),
+  });
+}
+
+function normDecisionToken(s: string): string {
+  return s.trim().replace(/\s+/g, ' ').toLowerCase();
+}
+
+/** Returns the index of the option unambiguously matching `recommendation`, or `-1`. */
+export function matchRecommendedOptionIndex(
+  options: readonly string[],
+  recommendation: string | null | undefined,
+): number {
+  const rec = recommendation ? normDecisionToken(recommendation) : '';
+  if (!rec || options.length === 0) return -1;
+  let exactIdx = -1;
+  let bestPrefixIdx = -1;
+  let bestPrefixLen = 0;
+  let prefixTie = false;
+  for (let i = 0; i < options.length; i += 1) {
+    const opt = normDecisionToken(options[i] ?? '');
+    if (!opt) continue;
+    if (opt === rec) {
+      if (exactIdx >= 0) return -1;
+      exactIdx = i;
+      continue;
+    }
+    if (rec.startsWith(opt)) {
+      const rest = rec.slice(opt.length);
+      if (/^(?:[:.,;!]|\s+(?:[\u2014\u2013\-:(]|because\b))/.test(rest)) {
+        if (opt.length > bestPrefixLen) {
+          bestPrefixIdx = i;
+          bestPrefixLen = opt.length;
+          prefixTie = false;
+        } else if (opt.length === bestPrefixLen) {
+          prefixTie = true;
+        }
+      }
+    }
+  }
+  if (exactIdx >= 0) return exactIdx;
+  return prefixTie ? -1 : bestPrefixIdx;
+}
+
+/** Projects a normalized 3-part decision card (`why_blocked`, `options[]`, `recommendation`). */
+export function resolveTaskDecisionCard(input: {
+  readonly question?: string | null | undefined;
+  readonly why_blocked?: string | null | undefined;
+  readonly options?: readonly string[] | undefined;
+  readonly recommendation?: string | null | undefined;
+  readonly decider?: string | null | undefined;
+  readonly fallbackAsk?: string | null | undefined;
+  readonly fallbackWhyBlocked?: string | null | undefined;
+}): TaskDecisionCard {
+  const rawQ = input.question?.trim() || '';
+  const rawRec = input.recommendation?.trim() || null;
+  const rawWhy = input.why_blocked?.trim()
+    || (rawRec ? (input.fallbackWhyBlocked?.trim() || '') : '')
+    || null;
+  const options = frz((input.options ?? []).map((o) => o.trim()).filter((o) => o.length > 0));
+  const question = rawQ || rawWhy || input.fallbackAsk?.trim() || 'Reply to unblock this task.';
+  const whyBlocked = rawWhy;
+  const decider = input.decider?.trim() || null;
+  const structured = Boolean(whyBlocked || rawRec);
+  return frz({
+    question,
+    whyBlocked,
+    options,
+    recommendation: rawRec,
+    recommendedIndex: matchRecommendedOptionIndex(options, rawRec),
+    decider,
+    structured,
+  });
+}
+
+/** Resolves a task's human-facing discussion thread ID, excluding a mirrored `activity_thread_id`. */
+export function resolveTaskDiscussionThreadId(task: {
+  readonly discussion_thread_id?: string | null;
+  readonly activity_thread_id?: string | null;
+  readonly thread_id?: string | null;
+  readonly origin_thread_id?: string | null;
+}): string | null {
+  const disc = task.discussion_thread_id?.trim() || '';
+  if (disc) return disc;
+  const act = task.activity_thread_id?.trim() || '';
+  const tid = task.thread_id?.trim() || '';
+  if (tid && tid !== act) return tid;
+  const orig = task.origin_thread_id?.trim() || '';
+  return orig || null;
+}
+
+/** Splits `derived_from` origins into the pinned primary origin and secondary "Also linked from" entries. */
+export function partitionTaskOrigins(
+  origins: readonly TaskOriginEntry[],
+  originMessageId?: string | null,
+): { readonly primary: TaskOriginEntry | null; readonly alsoLinked: readonly TaskOriginEntry[] } {
+  if (origins.length === 0) return { primary: null, alsoLinked: [] };
+  const want = originMessageId?.trim().replace(/^node:/, '') ?? '';
+  const idx = want ? origins.findIndex((o) => o.id === want || o.handle === `node:${want}`) : 0;
+  const primaryIdx = idx >= 0 ? idx : 0;
+  const primary = origins[primaryIdx] ?? null;
+  const alsoLinked = origins.filter((_, i) => i !== primaryIdx);
+  return { primary, alsoLinked };
+}
+
+/**
+ * Scopes inline discussion messages for `taskId`.
+ * In `1:N` shared threads, keeps only `body.node_id === taskId` plus origin messages (or the thread
+ * root when no origin ID is known). In `0:1` / `1:1` threads, keeps unscoped Chat replies too while
+ * still filtering out messages explicitly tagged with another task's `node_id`.
+ */
+export function scopeTaskThreadMessages(
+  messages: readonly TaskThreadMessage[],
+  opts: {
+    readonly taskId: string;
+    readonly threadId?: string | null | undefined;
+    readonly originMessageId?: string | null | undefined;
+    readonly originIds?: readonly string[] | undefined;
+    readonly sharedThread?: boolean | undefined;
+  },
+): readonly TaskThreadMessage[] {
+  const origins = new Set<string>();
+  const primary = opts.originMessageId?.trim().replace(/^node:/, '');
+  if (primary) origins.add(primary);
+  for (const raw of opts.originIds ?? []) {
+    const clean = raw.trim().replace(/^node:/, '');
+    if (clean) origins.add(clean);
+  }
+  const tid = opts.threadId?.trim() || '';
+  const shared = opts.sharedThread === true;
+  return messages.filter((m) => {
+    const nid = m.node_id?.trim() || '';
+    if (nid === opts.taskId) return true;
+    if (origins.has(m.id)) return true;
+    if (shared) return origins.size === 0 && tid.length > 0 && m.id === tid;
+    if (tid.length > 0 && m.id === tid) return true;
+    return nid.length === 0;
+  });
+}
+
+function parseOrigins(raw: unknown): readonly TaskOriginEntry[] {
+  return mapFrozen<TaskOriginEntry>(raw, (o) => {
+    if (!isRecord(o)) return null;
+    const oid = asString(o['id']) ?? asString(o['handle']) ?? '';
+    return oid ? frz({
+      handle: asString(o['handle']) ?? oid, id: oid, exists: Boolean(o['exists']), deleted: Boolean(o['deleted']),
+      ...pickStrMap(o, ['title', 'text', 'author', 'channel', 'thread_id', 'stub']),
+    }) : null;
+  });
+}
+
+function parsePrereqEntries(raw: unknown): readonly TaskPrereqEntry[] {
+  return mapFrozen<TaskPrereqEntry>(raw, (p) => {
+    if (!isRecord(p)) return null;
+    const id = asString(p['id']);
+    if (!id) return null;
+    const status = p['status'] != null ? normalizeTaskStatus(p['status']) : null;
+    const stateStr = asString(p['state']);
+    const resolved = typeof p['resolved'] === 'boolean' ? p['resolved'] : (stateStr ?? status) === 'done';
+    return frz({
+      id, exists: p['exists'] !== false, deleted: Boolean(p['deleted']),
+      title: asString(p['title']), status, resolved, stub: asString(p['stub']),
+    });
+  });
+}
+
+function parseStallInfo(raw: unknown): TaskStallInfo | null {
+  if (!isRecord(raw)) return null;
+  const out: Record<string, unknown> = {};
+  for (const k of ['stage', 'label', 'cause', 'actor', 'actor_tool'] as const) {
+    const v = asString(raw[k]);
+    if (v) out[k] = v;
+  }
+  for (const k of ['count', 'limit', 'sla_ms', 'actor_last_seen_ms'] as const) {
+    const v = asOptNumber(raw[k]);
+    if (v !== null && v > 0) out[k] = k === 'actor_last_seen_ms' ? v : Math.floor(v);
+  }
+  if (raw['circuit_open'] === true) out['circuit_open'] = true;
+  const conflicts = asStringList(raw['conflict_files']);
+  if (conflicts.length > 0) out['conflict_files'] = conflicts;
+  const st = asString(raw['actor_state']);
+  if (st === 'working' || st === 'idle' || st === 'stale' || st === 'offline') out['actor_state'] = st;
+  return frz(out as TaskStallInfo);
+}
+
+const AUTO_HANDLING_META: Readonly<Record<AutoHandlingKind, readonly [string, string, string]>> = {
+  long_running: ['Long-running', '', 'work stops'],
+  auto_retrying: ['Auto-retrying', 'automation is retrying this task', 'retries stop'],
+  auto_rebasing: ['Auto-rebasing', 'automation is rebasing this change', 'recovery stops'],
+  auto_landing: ['Auto-landing', 'the landing train is handling this change', 'the lane pauses or blocks'],
+};
+
+function parseStallMeta(raw: Record<string, unknown>) {
+  const sk = asString(raw['stall_kind']);
+  const stall_kind: StallKind | null =
+    sk === 'retry_capped' || sk === 'conflict_peeled' || sk === 'idle_past_sla' ? sk : null;
+  const stall = parseStallInfo(raw['stall']);
+  return {
+    unblocks_count: asNonNegInt(raw['unblocks_count'], 0),
+    since_ms: asFiniteNumber(raw['since_ms'], 0),
+    ...(stall_kind ? { stall_kind } : {}),
+    ...(stall ? { stall } : {}),
+    inline_actions: asStringList(raw['inline_actions']),
+  };
+}
+
+function parseAttention(raw: unknown): TaskAttention | null {
+  if (!isRecord(raw)) return null;
+  const reason = normalizeAttentionReason(raw['reason']);
+  return reason ? frz({ reason, ask: asString(raw['ask']) ?? '', ...parseStallMeta(raw) }) : null;
+}
+
+function parseAutoHandling(raw: unknown): TaskAutoHandling | null {
+  if (!isRecord(raw)) return null;
+  const kind = asString(raw['kind']);
+  if (!kind || !Object.hasOwn(AUTO_HANDLING_META, kind)) return null;
+  const k = kind as AutoHandlingKind;
+  return frz({
+    kind: k,
+    label: asString(raw['label']) ?? AUTO_HANDLING_META[k][0],
+    summary: asString(raw['summary']) ?? '',
+    ...parseStallMeta(raw),
+  });
+}
+
+function parseReviewView(raw: unknown): TaskReviewView | null {
+  if (!isRecord(raw)) return null;
+  return frz({
+    reviewers: asStringList(raw['reviewers']),
+    round: Math.max(1, asNonNegInt(raw['round'], 1)),
+    approvals: asNonNegInt(raw['approvals'], 0),
+    required_approvals: Math.max(1, asNonNegInt(raw['required_approvals'], 1)),
+  });
+}
+
+function parseChangeView(raw: unknown): TaskChangeView | null {
+  if (!isRecord(raw)) return null;
+  const dsRaw = isRecord(raw['diff_stat']) ? raw['diff_stat'] : null;
+  const diff_stat: TaskDiffStat | null = dsRaw
+    ? frz({
+        additions: asNonNegInt(dsRaw['additions'], 0),
+        deletions: asNonNegInt(dsRaw['deletions'], 0),
+        files: asOptNumber(dsRaw['files']),
+      })
+    : null;
+  return frz({
+    ...pickMap(raw, ['pending_change', 'submitted_change', 'promoted_rev', 'batch_id'], asRefString),
+    ...pickStrMap(raw, ['state', 'batch_phase', 'batch_tier', 'review_url']),
+    peel_count: asOptNumber(raw['peel_count']),
+    conflict_files: asStringList(raw['conflict_files']),
+    diff_stat,
+  });
+}
+
+function parseEdgesView(raw: unknown): TaskEdgesView | null {
+  if (!isRecord(raw)) return null;
+  return frz({
+    parent_id: asString(raw['parent_id']),
+    ...pickMap(raw, ['child_ids', 'depends_on', 'unblocks', 'derived_from', 'relates_to', 'assigned_to', 'review_by', 'working_on'], asStringList),
+  });
+}
+
+export function parseNeedsYouCounts(raw: unknown): NeedsYouCounts | null {
+  if (!isRecord(raw)) return null;
+  const decision = asNonNegInt(raw['decision'], 0);
+  const review = asNonNegInt(raw['review'], 0);
+  const triage = asNonNegInt(raw['triage'], 0);
+  const stalled = asNonNegInt(raw['stalled'], 0);
+  return frz({
+    total: asNonNegInt(raw['total'], decision + review + triage + stalled),
+    decision,
+    review,
+    triage,
+    stalled,
+  });
+}
+
+export function parseStageCounts(raw: unknown): StageCounts | null {
+  if (!isRecord(raw)) return null;
+  return frz(pickMap(raw, ['blocked', 'in_progress', 'in_review', 'approved', 'todo', 'done'], (v) => asNonNegInt(v, 0)));
+}
+
+export function parseMergeTrainSummary(raw: unknown): MergeTrainSummary | null {
+  if (!isRecord(raw)) return null;
+  const batches = mapFrozen<MergeTrainBatch>(raw['batches'], (b) => {
+    if (!isRecord(b)) return null;
+    const batch_id = asRefString(b['batch_id']);
+    if (!batch_id) return null;
+    const task_ids = asStringList(b['task_ids']);
+    return frz({
+      batch_id,
+      phase: asString(b['phase']) ?? 'assembling/verifying',
+      tier: asString(b['tier']),
+      task_ids,
+      count: asNonNegInt(b['count'], task_ids.length),
+      base_rev: asRefString(b['base_rev']),
+      target_rev: asRefString(b['target_rev']),
+      started_at_ms: asFiniteNumber(b['started_at_ms'], 0),
+    });
+  });
+  const unbatched_count = asNonNegInt(raw['unbatched_count'], 0);
+  const batchedSum = batches.reduce((acc, b) => acc + b.count, 0);
+  return frz({
+    in_train_count: asNonNegInt(raw['in_train_count'], batchedSum + unbatched_count),
+    unbatched_count,
+    batches,
+  });
+}
+
+const TRIAGE_VIEW_ID_RE = /^[a-z][a-z0-9_-]{0,31}$/;
+const TRIAGE_RESERVED_PARAMS = new Set(['view', 'replace', '__proto__', 'constructor', 'prototype']);
+
+/** Validates an external triage source URL strictly as credential-free `https://`. */
+export function isSafeTriageHttpsUrl(raw: string | null | undefined): raw is string {
+  if (typeof raw !== 'string') return false;
+  const s = raw.trim();
+  if (!s.startsWith('https://') || s.length > 2048 || !isSafeUrl(s)) return false;
+  if (/[\s\u0000-\u001f\u007f]/.test(s)) return false;
+  const host = s.slice('https://'.length).split(/[/?#]/, 1)[0] ?? '';
+  return host.length > 0 && !host.includes('@');
+}
+
+function parseTriageContext(raw: unknown, trusted: boolean): TaskTriageContext | null {
+  if (!isRecord(raw)) return null;
+  const findings = mapFrozen<TaskTriageFinding>(raw['findings'], (f) => {
+    if (!isRecord(f)) return null;
+    const summary = asString(f['summary']);
+    return summary ? frz({ summary, location: asString(f['location']), detail: asString(f['detail']) }) : null;
+  }, 12);
+  const related_tasks = trusted ? mapFrozen<TaskTriageRelatedTask>(raw['related_tasks'], (rt) => {
+    if (!isRecord(rt)) return null;
+    const id = asString(rt['id']);
+    if (!id) return null;
+    const rs = asString(rt['status'])?.toLowerCase() as TaskStatus | undefined;
+    return frz({ id, exists: Boolean(rt['exists']), title: asString(rt['title']), status: rs && VALID_STATUSES.has(rs) ? rs : null });
+  }, 16) : EMPTY_FROZEN_LIST;
+  const related_links = mapFrozen<TaskTriageLink>(raw['related_links'], (lk) => {
+    if (!isRecord(lk)) return null;
+    const label = asString(lk['label']), view = asString(lk['view']);
+    if (!label || !view || !TRIAGE_VIEW_ID_RE.test(view)) return null;
+    const params: Record<string, string> = Object.create(null) as Record<string, string>;
+    if (isRecord(lk['params'])) {
+      for (const [k, v] of Object.entries(lk['params'])) {
+        if (TRIAGE_VIEW_ID_RE.test(k) && !TRIAGE_RESERVED_PARAMS.has(k) && typeof v === 'string' && v.length <= 256 && !/[\u0000-\u001f\u007f]/.test(v)) params[k] = v;
+      }
+    }
+    return frz({ label, view, params: frz(params), plugin: asString(lk['plugin']) });
+  }, 4);
+  const cnt = asOptNumber(raw['finding_count']), occ = asOptNumber(raw['occurrence']), seen = asOptNumber(raw['last_seen_at']);
+  return frz({
+    ...pickStrMap(raw, [
+      'kind_label', 'source_label', 'source_description', 'rule_id', 'rule_label', 'severity',
+      'headline', 'summary', 'why_it_matters', 'recommendation', 'caveat', 'scope_label',
+      'detail', 're_triage_reason', 'accept_hint', 'reject_hint',
+    ]),
+    automated: trusted && raw['automated'] === true,
+    blocks_landing: typeof raw['blocks_landing'] === 'boolean' ? raw['blocks_landing'] : null,
+    finding_count: cnt !== null && cnt >= 0 ? Math.floor(cnt) : null,
+    occurrence: occ !== null && occ >= 1 ? Math.floor(occ) : null,
+    findings,
+    file_scopes: frz(asStringList(raw['file_scopes']).slice(0, 12)),
+    related_tasks,
+    related_links,
+    last_seen_at: seen !== null && seen > 0 ? seen : null,
+  });
+}
+
+function parseTriageItem(raw: unknown): TaskTriageItem | null {
+  if (!isRecord(raw)) return null;
+  const id = asString(raw['id']);
+  if (!id) return null;
+  const title = asString(raw['title']) ?? id;
+  const trusted = Boolean(raw['trusted']);
+  const rawUrl = asString(raw['url']);
+  const context = parseTriageContext(raw['context'], trusted);
+  return frz({
+    id,
+    title,
+    ask: asString(raw['ask']) ?? title,
+    source: asString(raw['source']) ?? 'external',
+    kind: asString(raw['kind']) ?? 'issue',
+    author: asString(raw['author']),
+    trusted,
+    priority: asPriority(raw['priority']),
+    areas: asStringList(raw['areas']),
+    url: isSafeTriageHttpsUrl(rawUrl) ? rawUrl.trim() : null,
+    action_path: asString(raw['action_path']),
+    expected_revision: asString(raw['expected_revision']),
+    updated_at: asFiniteNumber(raw['updated_at'], 0),
+    ...(context ? { context } : {}),
+  });
+}
+
+function parseInboxItem(raw: unknown): TaskInboxItem | null {
+  if (!isRecord(raw)) return null;
+  const id = asString(raw['id']);
+  if (!id) return null;
+  const reason = raw['reason'] === 'review' ? 'review' : 'decision';
+  const ask = asString(raw['ask']) ?? asString(raw['title']) ?? 'Pending request';
+  const whyBlocked = asString(raw['why_blocked']);
+  const recommendation = asString(raw['recommendation']);
+  return frz({
+    id,
+    reason,
+    kind: asString(raw['kind']) ?? 'input_request',
+    title: asString(raw['title']) ?? ask,
+    ask,
+    ...(whyBlocked ? { why_blocked: whyBlocked } : {}),
+    options: asStringList(raw['options']),
+    ...(recommendation ? { recommendation } : {}),
+    requester: asString(raw['requester']) ?? '',
+    since_ms: asFiniteNumber(raw['since_ms'], 0),
+    one_way: Boolean(raw['one_way']),
+  });
+}
+
+function isUnsafeApprovalCodePoint(cp: number): boolean {
+  return (
+    cp <= 0x1f ||
+    (cp >= 0x7f && cp <= 0x9f) ||
+    cp === 0x00ad ||
+    cp === 0x061c ||
+    (cp >= 0x200b && cp <= 0x200f) ||
+    (cp >= 0x2028 && cp <= 0x202e) ||
+    (cp >= 0x2060 && cp <= 0x206f) ||
+    cp === 0xfeff ||
+    (cp >= 0xe0000 && cp <= 0xe007f)
+  );
+}
+
+/** Escapes ASCII control, Unicode bidi, and invisible format characters for safe textContent display. */
+export function escapeTaskApprovalText(raw: string): string {
+  if (!raw) return '';
+  let out = '';
+  let dirty = false;
+  for (const ch of raw) {
+    const cp = ch.codePointAt(0);
+    if (cp === undefined || !isUnsafeApprovalCodePoint(cp)) {
+      out += ch;
+      continue;
+    }
+    dirty = true;
+    if (cp === 0x09) out += '\\t';
+    else if (cp === 0x0a) out += '\\n';
+    else if (cp === 0x0d) out += '\\r';
+    else out += `\\u{${cp.toString(16).toUpperCase()}}`;
+  }
+  return dirty ? out : raw;
+}
+
+export function isNetTaskApproval(ap: Pick<TaskPendingApproval, 'action' | 'scope' | 'domain'>): boolean {
+  if (ap.action?.toLowerCase() === 'net') return true;
+  if (ap.scope && ap.scope.toLowerCase().startsWith('net:')) return true;
+  return Boolean(ap.domain);
+}
+
+export function formatTaskApprovalTtl(ttlSecs: number | null | undefined, isNet: boolean): string {
+  const raw = typeof ttlSecs === 'number' && Number.isFinite(ttlSecs)
+    ? Math.floor(ttlSecs)
+    : TASKS_DEFAULT_APPROVAL_TTL_SECS;
+  const clamped = isNet ? Math.min(TASKS_MAX_NET_APPROVAL_TTL_SECS, Math.max(1, raw)) : Math.max(1, raw);
+  return formatDuration(clamped * 1000, { maxDecimals: 0 });
+}
+
+export function taskApprovalSubject(ap: TaskPendingApproval): string {
+  if (isNetTaskApproval(ap)) {
+    const scopeNet = ap.scope && ap.scope.toLowerCase().startsWith('net:') ? ap.scope.slice(4).trim() : '';
+    return ap.domain ?? ap.target ?? (scopeNet || ap.tool || 'network');
+  }
+  return ap.target ?? ap.scope ?? ap.tool ?? 'tool';
+}
+
+export function isApprovalOnlyAttention(att: TaskAttention | null | undefined): boolean {
+  if (!att || att.reason !== 'decision') return false;
+  const acts = att.inline_actions;
+  return acts.length === 3 && acts.includes('allow_once') && acts.includes('allow_session') && acts.includes('deny');
+}
+
+export function parseTaskPendingApproval(raw: unknown): TaskPendingApproval | null {
+  if (!isRecord(raw)) return null;
+  const id = asString(raw['id']) ?? asString(raw['inbox_node_id']) ?? asString(raw['node_id']);
+  if (!id) return null;
+  const kind = (asString(raw['inbox_kind']) ?? asString(raw['kind']) ?? TASKS_TOOL_ACCESS_KIND).toLowerCase();
+  if (kind !== TASKS_TOOL_ACCESS_KIND) return null;
+  const status = (asString(raw['status']) ?? 'pending').toLowerCase();
+  const scope = asString(raw['scope']);
+  const scopeNet = scope && scope.toLowerCase().startsWith('net:') ? scope.slice(4).trim() : '';
+  const action = asString(raw['action'])?.toLowerCase() ?? (scopeNet ? 'net' : null);
+  const target = asString(raw['target']);
+  const domain = asString(raw['domain']) ?? (action === 'net' ? (scopeNet || target) : null);
+  const rawTtl = asOptNumber(raw['ttl_secs']);
+  const ttl_secs = rawTtl !== null && rawTtl >= 0 ? Math.trunc(rawTtl) : null;
+  return frz({
+    id,
+    node_version: Math.max(0, Math.trunc(asFiniteNumber(raw['node_version'], 0))),
+    status,
+    agent: asString(raw['agent']) ?? asString(raw['principal']) ?? asString(raw['requester']) ?? 'agent',
+    tool: asString(raw['tool']),
+    scope,
+    action,
+    target,
+    domain,
+    command: asString(raw['command']),
+    reason: asString(raw['reason']) ?? asString(raw['prompt']) ?? asString(raw['ask']) ?? '',
+    ttl_secs,
+    task_id: asString(raw['task_id']),
+    task_title: asString(raw['task_title']),
+    updated_ms: asFiniteNumber(raw['updated_ms'] ?? raw['since_ms'], 0),
+  });
+}
+
+function parseWorkstream(raw: unknown): WorkstreamView | null {
+  if (!isRecord(raw)) return null;
+  const id = asString(raw['id']);
+  if (!id) return null;
+  const rk = asString(raw['kind']);
+  const kind: WorkstreamKind =
+    rk === 'container' || rk === 'thread' || rk === 'chain' || rk === 'standalone' ? rk : 'standalone';
+  const cbRaw = isRecord(raw['critical_blocker']) ? raw['critical_blocker'] : null;
+  const cbId = cbRaw ? asString(cbRaw['task_id']) : null;
+  const critical_blocker: CriticalBlockerView | null = cbRaw && cbId
+    ? frz({
+        task_id: cbId,
+        title: asString(cbRaw['title']) ?? cbId,
+        status: cbRaw['status'] != null ? normalizeTaskStatus(cbRaw['status']) : null,
+        attention_reason: normalizeAttentionReason(cbRaw['attention_reason']),
+        unblocks_count: asNonNegInt(cbRaw['unblocks_count'], 0),
+        chain_len: asNonNegInt(cbRaw['chain_len'], 1),
+        external: Boolean(cbRaw['external']),
+        missing: Boolean(cbRaw['missing']),
+      })
+    : null;
+  const otRaw = isRecord(raw['origin_thread']) ? raw['origin_thread'] : null;
+  const otId = otRaw ? asString(otRaw['id']) : null;
+  const origin_thread: WorkstreamOriginThread | null = otRaw && otId
+    ? frz({ id: otId, channel: asString(otRaw['channel']), title: asString(otRaw['title']) })
+    : null;
+  return frz({
+    id,
+    kind,
+    title: asString(raw['title']) ?? id,
+    done_count: asNonNegInt(raw['done_count'], 0),
+    total_count: asNonNegInt(raw['total_count'], 0),
+    leaf_counts: parseCountsMap(raw['leaf_counts']),
+    active_agents: asStringList(raw['active_agents']),
+    critical_blocker,
+    areas: asStringList(raw['areas']),
+    origin_thread,
+    completed: Boolean(raw['completed']),
+    task_ids: asStringList(raw['task_ids']),
+    updated_at: asFiniteNumber(raw['updated_at'], 0),
+    priority: asPriority(raw['priority']),
+  });
+}
+
+export function parseTaskRow(raw: unknown): TaskRow | null {
+  if (!isRecord(raw)) return null;
+  const id = asString(raw['id']);
+  if (!id) return null;
+  const origins = parseOrigins(raw['origins']);
+  const prerequisites = parsePrereqEntries(raw['prerequisites']);
+  const decision_history = mapFrozen<TaskDecisionRecord>(raw['decision_history'], (h) => {
+    if (!isRecord(h)) return null;
+    const hid = asString(h['id']) ?? '', question = asString(h['question']) ?? '', answer = asString(h['answer']) ?? '';
+    if (!hid && !question && !answer) return null;
+    const hWhy = asString(h['why_blocked']), hRec = asString(h['recommendation']), hDec = asString(h['decider']);
+    return frz({
+      id: hid, kind: asString(h['kind']) ?? 'question', question: question || hWhy || '',
+      ...(hWhy ? { why_blocked: hWhy } : {}), ...(hRec ? { recommendation: hRec } : {}), ...(hDec ? { decider: hDec } : {}),
+      answer, resolved_by: asString(h['resolved_by']) ?? '', resolved_at_ms: asFiniteNumber(h['resolved_at_ms'], 0),
+    });
+  });
+  const rawBody = isRecord(raw['body']) ? raw['body'] : null;
+  const pickStr = (k: string): string | null => asString(raw[k]) ?? (rawBody ? asString(rawBody[k]) : null);
+  const opt: Record<string, unknown> = {};
+  for (const k of [
+    'assignee', 'dispatched_worker', 'dispatched_reviewer', 'dispatched_agent', 'dispatched_pm',
+    'parked_stage', 'last_promote_error', 'last_canary_error', 'last_submit_error', 'last_dispatch_error',
+  ] as const) {
+    const v = pickStr(k);
+    if (v) opt[k] = v;
+  }
+  for (const k of ['dispatched_workers', 'dispatched_reviewers', 'reviewers'] as const) {
+    const top = asStringList(raw[k]);
+    const v = top.length > 0 ? top : (rawBody ? asStringList(rawBody[k]) : EMPTY_STR_LIST);
+    if (v.length > 0) opt[k] = v;
+  }
+  if (raw['circuit_open'] === true || rawBody?.['circuit_open'] === true) opt['circuit_open'] = true;
+  const blocker = parseTaskBlocker(raw['blocker']);
+  if (blocker) opt['blocker'] = blocker;
+  return frz({
+    id,
+    title: asString(raw['title']) ?? id,
+    ...pickStrMap(raw, ['summary', 'description', 'channel', 'active_form', 'resolution', 'parent_id', 'parent_title']),
+    ...pickMap(raw, ['owner', 'blocked_reason', 'parked_reason', 'origin_message_id', 'origin_thread_id', 'discussion_thread_id', 'activity_thread_id', 'thread_id'], (_, k) => pickStr(k)),
+    ...pickMap(raw, ['created_ms', 'active_form_at_ms', 'stage_entered_ms', 'completed_at_ms', 'deferred_until_ms', 'last_nudged_at_ms'], asOptNumber),
+    status: normalizeTaskStatus(raw['status']),
+    priority: asPriority(raw['priority']),
+    ...(opt as Partial<TaskRow>),
+    ...pickMap(raw, ['acceptance', 'steps', 'file_scopes', 'tags', 'children_ids', 'depends_on', 'derived_from'], asStringList),
+    blocked_kind: normalizeBlockedKind(raw['blocked_kind'] ?? rawBody?.['blocked_kind']),
+    superseded_by: normalizeTaskRefId(pickStr('superseded_by')),
+    is_container: Boolean(raw['is_container']),
+    version: asFiniteNumber(raw['version'], 1),
+    updated_at: asFiniteNumber(raw['updated_at'], 0),
+    origins,
+    prerequisites,
+    rollup: parseRollup(raw['rollup']),
+    decision: parseDecision(raw['decision'] ?? rawBody?.['decision']),
+    decision_history,
+    waiting_on: parseWaitingEntries(raw['waiting_on']),
+    descendant_waiting: parseWaitingEntries(raw['descendant_waiting']),
+    unblocks_count: typeof raw['unblocks_count'] === 'number' && Number.isFinite(raw['unblocks_count'])
+      ? Math.max(0, Math.floor(raw['unblocks_count']))
+      : null,
+    ...(Object.hasOwn(raw, 'attention_reason') ? { attention_reason: normalizeAttentionReason(raw['attention_reason']) } : {}),
+    ...(Object.hasOwn(raw, 'attention') ? { attention: parseAttention(raw['attention']) } : {}),
+    ...(Object.hasOwn(raw, 'auto_handling') ? { auto_handling: parseAutoHandling(raw['auto_handling']) } : {}),
+    ...(Array.isArray(raw['areas']) ? { areas: asStringList(raw['areas']) } : {}),
+    review: parseReviewView(raw['review']),
+    change: parseChangeView(raw['change']),
+    edges: parseEdgesView(raw['edges']),
+  });
+}
+
+export function parseTaskDetailResponse(raw: unknown): TaskDetailPayload | null {
+  if (!isRecord(raw)) return null;
+  const baseTask = parseTaskRow(raw['task']);
+  if (!baseTask) return null;
+  const topOrigins = parseOrigins(raw['origins']);
+  const topPrereqs = parsePrereqEntries(raw['prerequisites']);
+  const pickIds = (k: string, fb: readonly string[]): readonly string[] => {
+    const l = asStringList(raw[k]);
+    return l.length > 0 ? l : fb;
+  };
+  const task: TaskRow = frz({
+    ...baseTask,
+    parent_id: asString(raw['parent_id']) ?? baseTask.parent_id ?? null,
+    superseded_by: normalizeTaskRefId(raw['superseded_by']) ?? baseTask.superseded_by ?? null,
+    children_ids: pickIds('children_ids', baseTask.children_ids),
+    depends_on: pickIds('depends_on', baseTask.depends_on),
+    derived_from: pickIds('derived_from', baseTask.derived_from),
+    origins: topOrigins.length > 0 ? topOrigins : baseTask.origins,
+    prerequisites: topPrereqs.length > 0 ? topPrereqs : baseTask.prerequisites,
+  });
+  const readiness = isRecord(raw['readiness']) ? raw['readiness'] : null;
+  const timeline = mapFrozen<TaskTimelineEvent>(raw['timeline'], (ev) => {
+    if (!isRecord(ev)) return null;
+    const kind = asString(ev['kind']) ?? 'event';
+    const pl = isRecord(ev['payload']) ? ev['payload'] : null;
+    const summary = asString(ev['summary']) ?? asString(ev['comment']) ?? (pl ? (asString(pl['comment']) ?? asString(pl['summary'])) : null) ?? kind;
+    return frz({ id: asString(ev['id']) ?? '', kind, actor: asString(ev['actor']) ?? 'system', ts: asFiniteNumber(ev['ts'], asFiniteNumber(ev['created_at'], 0)), summary });
+  });
+  const review_history = mapFrozen<TaskReviewRecord>(raw['review_history'], (r) => {
+    if (!isRecord(r)) return null;
+    const verdict = asString(r['verdict']);
+    return verdict ? frz({ reviewer: asString(r['reviewer']) ?? 'unknown', verdict, comment: asString(r['comment']), at: asFiniteNumber(r['at'], 0) }) : null;
+  });
+  const parseThreadList = (val: unknown): readonly TaskThreadMessage[] => mapFrozen(val, (m) => {
+    if (!isRecord(m)) return null;
+    const id = asString(m['id']), body = typeof m['body'] === 'string' ? m['body'] : '';
+    return id && body.trim() ? frz({
+      id, author: asString(m['author']) ?? 'unknown', body,
+      thread_id: asString(m['thread_id']), node_id: asString(m['node_id']),
+      waiting_on: parseWaitingEntries(m['waiting_on']), created_at: asFiniteNumber(m['created_at'], 0),
+    }) : null;
+  });
+  const activityThreadId = asString(raw['activity_thread_id']) ?? task.activity_thread_id ?? null;
+  const resolvedThreadId = asString(raw['discussion_thread_id'])
+    ?? asString(raw['thread_id'])
+    ?? resolveTaskDiscussionThreadId({ ...task, activity_thread_id: activityThreadId });
+  return frz({
+    store_id: asString(raw['store_id']) ?? 'default',
+    task,
+    children: mapFrozen(raw['children'], parseTaskRow),
+    ancestors: mapFrozen(raw['ancestors'], parseTaskRow),
+    relates_to: asStringList(raw['relates_to']),
+    related: parsePrereqEntries(raw['related']),
+    unblocks: parsePrereqEntries(raw['unblocks']),
+    edges: parseEdgesView(raw['edges']) ?? task.edges ?? null,
+    review_history,
+    thread_id: resolvedThreadId,
+    discussion_thread_id: resolvedThreadId,
+    thread_channel: asString(raw['thread_channel']),
+    shared_thread: raw['shared_thread'] === true,
+    thread: parseThreadList(raw['thread']),
+    activity_thread_id: activityThreadId,
+    activity_thread: parseThreadList(raw['activity_thread']),
+    readiness_ready: readiness ? readiness['ready'] !== false : true,
+    readiness_unblocks_count: readiness ? asFiniteNumber(readiness['unblocks_count'], 0) : 0,
+    nudge_enabled: raw['nudge_enabled'] !== false,
+    timeline,
+  });
+}
+
+/** Returns the active unblock-nudge cooldown deadline, or `null` when ready to nudge. */
+export function taskNudgeCooldownUntil(lastMs: number | null | undefined, nowMs = Date.now()): number | null {
+  if (typeof lastMs !== 'number' || !Number.isFinite(lastMs) || lastMs <= 0 || lastMs > nowMs + 60_000) return null;
+  const until = lastMs + TASK_NUDGE_COOLDOWN_MS;
+  return nowMs < until ? until : null;
+}
+
+const MD_FENCE_OPEN_RE = /^ {0,3}(`{3,}|~{3,})(.*)$/;
+const MD_ESC_FENCE_OPEN_RE = /^ {0,3}(`{3,}|~{3,})/;
+const MD_ESC_BLOCK_AFTER_RE =
+  /^(?:\\r\\n|\\n| {0,3}(?:#{1,6}[ \t]|[-*+\u2022][ \t]|\d{1,9}[.)][ \t]|>|`{3,}|~{3,}|\||(?:-{3,}|\*{3,}|_{3,})(?:\\r\\n|\\n|$)))/;
+const MD_WIN_DRIVE_RE = /(?:^|[\s"'(\[])[A-Za-z]:\\/;
+const MD_WIN_DRIVE_END_RE = /(?:^|[\s"'(\[])[A-Za-z]:$/;
+const MD_HR_RE = /^ {0,3}(?:(\*[ \t]*){3,}|(-[ \t]*){3,}|(_[ \t]*){3,})$/;
+const MD_ATX_RE = /^ {0,3}#{1,6}[ \t]+(.*?)(?:[ \t]+#+[ \t]*)?$/;
+const MD_QUOTE_PREFIX_RE = /^(?: {0,3}>[ \t]?)+/;
+const MD_BULLET_PREFIX_RE = /^ {0,3}[-*+\u2022][ \t]+/;
+const MD_SINGLE_BLOCK_RE =
+  /^ {0,3}(?:#{1,6}[ \t]|[-*+\u2022][ \t]|\d{1,9}[.)][ \t]|>|`{3,}|~{3,})/;
+
+function findExactBacktickRun(s: string, from: number, len: number): number {
+  let p = from;
+  while (p < s.length) {
+    const idx = s.indexOf('`', p);
+    if (idx < 0) return -1;
+    let end = idx;
+    while (end < s.length && s[end] === '`') end += 1;
+    if (end - idx === len) return idx;
+    p = end;
+  }
+  return -1;
+}
+
+function countBackslashes(s: string, at: number): number {
+  let k = at;
+  while (k < s.length && s[k] === '\\') k += 1;
+  return k - at;
+}
+
+function matchEscapedNewline(s: string, afterBs: number): number {
+  if (s[afterBs] === 'n') return 1;
+  if (s[afterBs] === 'r' && s[afterBs + 1] === '\\' && s[afterBs + 2] === 'n') return 3;
+  return 0;
+}
+
+function hasUnescapedQuote(s: string): boolean {
+  for (let i = 0; i < s.length; i += 1) {
+    if (s[i] === '\\') {
+      i += 1;
+      continue;
+    }
+    if (s[i] === '"') return true;
+  }
+  return false;
+}
+
+function unescapeQuotesOnly(s: string): string {
+  return s.replace(/(\\+)"/g, (_m, bs: string) =>
+    bs.length % 2 === 1 ? `${'\\'.repeat((bs.length - 1) / 2)}"` : `${'\\'.repeat(bs.length / 2)}"`,
+  );
+}
+
+function wrapInlineCodeSpan(code: string): string {
+  let maxRun = 0;
+  for (let i = 0; i < code.length; ) {
+    if (code[i] !== '`') {
+      i += 1;
+      continue;
+    }
+    let k = i;
+    while (k < code.length && code[k] === '`') k += 1;
+    if (k - i > maxRun) maxRun = k - i;
+    i = k;
+  }
+  const fence = '`'.repeat(maxRun + 1);
+  const pad = code.startsWith('`') || code.endsWith('`') ? ' ' : '';
+  return `${fence}${pad}${code}${pad}${fence}`;
+}
+
+/**
+ * Normalizes CRLF/CR and decodes double-escaped single-line markdown payloads (e.g. literal `\n`
+ * / `\r\n` and uniformly escaped `\"`) while preserving real multi-line text, Windows paths, and
+ * literal `\n` inside 1-2-backtick inline code spans.
+ */
+export function normalizeTaskMarkdown(raw: string): string {
+  if (!raw) return '';
+  const text = raw.replace(/\r\n?/g, '\n');
+  if (text.includes('\n') || !text.includes('\\n')) return text;
+
+  const hasWinDrive = MD_WIN_DRIVE_RE.test(text);
+  const decodeQuotes = text.includes('\\"') && !hasUnescapedQuote(text);
+  let out = '';
+  let lineStart = true;
+  let inFence: { readonly ch: string; readonly len: number } | null = null;
+  let sawStructuralBreak = false;
+
+  const updateFenceAtLineStart = (pos: number): number => {
+    const m = MD_ESC_FENCE_OPEN_RE.exec(text.slice(pos));
+    if (!m) return 0;
+    const marker = m[1]!;
+    const ch = marker[0]!;
+    const len = marker.length;
+    if (inFence) {
+      if (ch === inFence.ch && len >= inFence.len) {
+        const rest = text.slice(pos + m[0].length);
+        if (/^[ \t]*(?:\\r\\n|\\n|$)/.test(rest)) {
+          inFence = null;
+          return m[0].length;
+        }
+      }
+      return 0;
+    }
+    if (ch === '`') {
+      const rest = text.slice(pos + m[0].length);
+      const nextNl = rest.search(/\\r\\n|\\n/);
+      const info = nextNl >= 0 ? rest.slice(0, nextNl) : rest;
+      if (info.includes('`')) return 0;
+    }
+    inFence = { ch, len };
+    return m[0].length;
+  };
+
+  for (let i = 0; i < text.length; ) {
+    if (lineStart) {
+      lineStart = false;
+      const consumed = updateFenceAtLineStart(i);
+      if (consumed > 0) {
+        out += text.slice(i, i + consumed);
+        i += consumed;
+        continue;
+      }
+    }
+    const c = text[i]!;
+    if (!inFence && c === '`') {
+      let k = i;
+      while (k < text.length && text[k] === '`') k += 1;
+      const run = k - i;
+      if (run <= 2) {
+        const end = findExactBacktickRun(text, k, run);
+        if (end >= 0) {
+          const span = text.slice(i, end + run);
+          out += decodeQuotes ? unescapeQuotesOnly(span) : span;
+          i = end + run;
+          continue;
+        }
+      }
+      out += text.slice(i, k);
+      i = k;
+      continue;
+    }
+    if (c === '\\') {
+      const bs = countBackslashes(text, i);
+      const afterBs = i + bs;
+      const nlLen = matchEscapedNewline(text, afterBs);
+      if (nlLen > 0) {
+        if (bs % 2 === 1) {
+          const before = text.slice(0, i);
+          const after = text.slice(afterBs + nlLen);
+          const prevCh = before[before.length - 1] ?? '';
+          const nextCh = after[0] ?? '';
+          const isDrive = MD_WIN_DRIVE_END_RE.test(before);
+          if (
+            inFence !== null
+            || MD_ESC_BLOCK_AFTER_RE.test(after)
+            || (!isDrive && /[.!?:)\]`]/.test(prevCh) && nextCh !== '' && !/[\s\\]/.test(nextCh))
+            || (!hasWinDrive && /[A-Za-z0-9]/.test(prevCh) && /[A-Z]/.test(nextCh))
+          ) {
+            sawStructuralBreak = true;
+          }
+          out += `${'\\'.repeat((bs - 1) / 2)}\n`;
+          lineStart = true;
+        } else {
+          out += `${'\\'.repeat(bs / 2)}${nlLen === 3 ? 'r\\n' : 'n'}`;
+        }
+        i = afterBs + nlLen;
+        continue;
+      }
+      if (decodeQuotes && text[afterBs] === '"') {
+        out += `${'\\'.repeat(Math.floor(bs / 2))}"`;
+        i = afterBs + 1;
+        continue;
+      }
+      out += text.slice(i, afterBs);
+      i = afterBs;
+      continue;
+    }
+    out += c;
+    i += 1;
+  }
+
+  return sawStructuralBreak ? out : text;
+}
+
+/** Returns true when normalized task markdown should render as a block `<imp-markdown>` tree. */
+export function hasTaskBlockMarkdown(raw: string): boolean {
+  const norm = normalizeTaskMarkdown(raw);
+  if (!norm) return false;
+  return norm.includes('\n') || MD_SINGLE_BLOCK_RE.test(norm) || MD_HR_RE.test(norm);
+}
+
+function stripInlineBlockPrefix(line: string): string {
+  let s = line.replace(MD_QUOTE_PREFIX_RE, '');
+  const atx = MD_ATX_RE.exec(s);
+  if (atx) s = atx[1] ?? '';
+  else s = s.replace(MD_BULLET_PREFIX_RE, '');
+  return s;
+}
+
+/**
+ * Flattens block markdown markers, fenced code blocks, and newlines into a single compact line
+ * preserving inline formatting (`code`, **bold**, *italic*, ~~del~~, links, and `@mentions`).
+ */
+export function normalizeTaskInlineMarkdown(raw: string): string {
+  const norm = normalizeTaskMarkdown(raw);
+  if (!norm) return '';
+  if (!norm.includes('\n')) return stripInlineBlockPrefix(norm);
+
+  const parts: string[] = [];
+  let fence: { readonly ch: string; readonly len: number; readonly lines: string[] } | null = null;
+  const flushFence = (): void => {
+    if (!fence) return;
+    const joined = fence.lines.map((l) => l.trim()).filter(Boolean).join(' ');
+    if (joined) parts.push(wrapInlineCodeSpan(joined));
+    fence = null;
+  };
+
+  for (const line of norm.split('\n')) {
+    if (fence) {
+      const trimmed = line.replace(/^ {0,3}/, '').replace(/[ \t]+$/, '');
+      if (trimmed.length >= fence.len && trimmed.replaceAll(fence.ch, '') === '') {
+        flushFence();
+      } else {
+        fence.lines.push(line);
+      }
+      continue;
+    }
+    const fm = MD_FENCE_OPEN_RE.exec(line);
+    if (fm && !(fm[1]![0] === '`' && (fm[2] ?? '').includes('`'))) {
+      fence = { ch: fm[1]![0]!, len: fm[1]!.length, lines: [] };
+      continue;
+    }
+    if (!line.trim() || MD_HR_RE.test(line)) continue;
+    const cleaned = stripInlineBlockPrefix(line).trim();
+    if (cleaned) parts.push(cleaned);
+  }
+  flushFence();
+  return parts.join(' ');
+}
+
+/** Formats task acceptance/step entries into a single GFM list (preserving `[x]`/`[~]`/`[ ]` markers). */
+export function formatTaskMarkdownList(items: readonly string[]): string {
+  const out: string[] = [];
+  for (const item of items) {
+    const norm = normalizeTaskMarkdown(item).trim();
+    if (!norm) continue;
+    const lines = norm.split('\n');
+    const head = (lines[0] ?? '').replace(MD_BULLET_PREFIX_RE, '');
+    out.push(`- ${head}`);
+    for (let i = 1; i < lines.length; i += 1) {
+      const ln = lines[i]!;
+      out.push(ln.trim() ? `  ${ln}` : '');
+    }
+  }
+  return out.join('\n');
+}
+
+export function parseTaskProposal(raw: unknown): TaskProposal | null {
+  if (!isRecord(raw)) return null;
+  const id = asString(raw['id']);
+  if (!id) return null;
+  const membersRaw = Array.isArray(raw['members']) ? raw['members'] : [];
+  const members: TaskProposalMember[] = [];
+  for (const m of membersRaw) {
+    if (!isRecord(m)) continue;
+    const mid = asString(m['id']);
+    if (!mid) continue;
+    members.push(
+      frz({
+        id: mid,
+        exists: m['exists'] !== false,
+        title: asString(m['title']),
+        status: m['status'] != null ? normalizeTaskStatus(m['status']) : null,
+      }),
+    );
+  }
+  return frz({
+    id,
+    title: asString(raw['title']) ?? id,
+    rule: asString(raw['rule']) ?? 'cluster',
+    score: typeof raw['score'] === 'number' && Number.isFinite(raw['score']) ? raw['score'] : null,
+    area: asString(raw['area']),
+    member_ids: asStringList(raw['member_ids']),
+    members: frz(members),
+    updated_at: asFiniteNumber(raw['updated_at'], 0),
+    node_version: asFiniteNumber(raw['node_version'], 1),
+  });
+}
+
+export function parseTasksListResponse(raw: unknown): TasksListResponse | null {
+  if (!isRecord(raw)) return null;
+  const tasks = mapFrozen(raw['tasks'], parseTaskRow);
+  const approvalIds = new Set<string>();
+  const pending_approvals = mapFrozen<TaskPendingApproval>(raw['pending_approvals'], (it) => {
+    const p = parseTaskPendingApproval(it);
+    if (!p || p.status !== 'pending' || approvalIds.has(p.id)) return null;
+    approvalIds.add(p.id);
+    return p;
+  });
+  const inbox_items = mapFrozen<TaskInboxItem>(raw['inbox_items'], (it) => {
+    const p = parseInboxItem(it);
+    return p && !approvalIds.has(p.id) ? p : null;
+  });
+  const completedCount = asOptNumber(raw['completed_workstream_count']);
+  return frz({
+    ok: raw['ok'] !== false,
+    store_id: asString(raw['store_id']) ?? 'default',
+    tasks,
+    total: asFiniteNumber(raw['total'], tasks.length),
+    next_cursor_ts: asOptNumber(raw['next_cursor_ts']),
+    next_cursor_id: asString(raw['next_cursor_id']),
+    proposals: mapFrozen(raw['proposals'], parseTaskProposal),
+    triage_items: mapFrozen(raw['triage_items'], parseTriageItem),
+    inbox_items,
+    pending_approvals,
+    pending_tool_access_count: asNonNegInt(raw['pending_tool_access_count'], pending_approvals.length),
+    merge_train: parseMergeTrainSummary(raw['merge_train']),
+    default_defer_ms: asOptNumber(raw['default_defer_ms']),
+    nudge_enabled: raw['nudge_enabled'] !== false,
+    ...(Array.isArray(raw['workstreams']) ? { workstreams: mapFrozen(raw['workstreams'], parseWorkstream) } : {}),
+    ...(completedCount !== null ? { completed_workstream_count: Math.max(0, Math.floor(completedCount)) } : {}),
+    dag_epoch: asFiniteNumber(raw['dag_epoch'], 0),
+  });
+}
+
+export function isContainerTask(task: TaskRow): boolean {
+  return task.is_container || task.children_ids.length > 0;
+}
+
+export function extractTaskAreas(task: TaskRow): readonly string[] {
+  if (task.areas && task.areas.length > 0) return task.areas;
+  const out = new Set<string>();
+  for (const raw of task.tags) {
+    const lc = raw.trim().toLowerCase();
+    if (lc.startsWith('area:')) {
+      const slug = lc.slice(5).trim();
+      if (slug) out.add(slug);
+    } else if (KNOWN_AREA_SLUGS.has(lc)) {
+      out.add(lc);
+    }
+  }
+  for (const raw of task.file_scopes ?? []) {
+    const parts = raw.trim().replace(/^\.\//, '').replace(/^\/+/, '').toLowerCase().split('/').filter(Boolean);
+    const first = parts[0];
+    if (!first) continue;
+    if (first === 'plugins') {
+      const slug = parts[1];
+      if (slug && !slug.includes('*') && !slug.includes('.')) out.add(slug);
+    } else if (TOP_LEVEL_SCOPE_AREAS.has(first)) {
+      out.add(first);
+    }
+  }
+  return [...out].sort();
+}
+
+export function primaryAreaOfTask(task: TaskRow): string | null {
+  for (const t of task.tags) {
+    if (t.toLowerCase().startsWith('area:')) {
+      const rest = t.slice(5).trim();
+      if (rest) return rest;
+    }
+  }
+  const areas = extractTaskAreas(task);
+  if (areas.length > 0) return areas[0]!;
+  return task.channel ?? null;
+}
+
+export function isViewerHumanTarget(target: string, viewerHandle?: string): boolean {
+  const cleanViewer = normalizeHumanHandle(viewerHandle ?? '');
+  if (!cleanViewer) return true;
+  const tgt = normalizeHumanHandle(target);
+  return tgt === cleanViewer || tgt === 'owner' || tgt === 'human';
+}
+
+export function canonicalWaitTarget(entry: TaskWaitingEntry): string {
+  const kind = resolveWaitingEntryKind(entry);
+  const bare = stripAt(entry.target).replace(/^(?:human|agent|role|external):/i, '').trim().toLowerCase();
+  return bare ? `${kind}:${bare}` : '';
+}
+
+export function viewerWaitTargetsOf(task: TaskRow, viewerHandle?: string): readonly string[] {
+  const out: string[] = [];
+  for (const w of task.waiting_on ?? []) {
+    if (resolveWaitingEntryKind(w) !== 'human' || !isViewerHumanTarget(w.target, viewerHandle)) continue;
+    const ct = canonicalWaitTarget(w);
+    if (ct && !out.includes(ct)) out.push(ct);
+  }
+  return out;
+}
+
+export function hasHumanWaiting(task: TaskRow, viewerHandle?: string): boolean {
+  const entries = task.waiting_on ?? [];
+  return entries.some((w) => resolveWaitingEntryKind(w) === 'human' && isViewerHumanTarget(w.target, viewerHandle));
+}
+
+export function hasOtherHumanWaiting(task: TaskRow, viewerHandle?: string): boolean {
+  const cleanViewer = normalizeHumanHandle(viewerHandle ?? '');
+  if (!cleanViewer) return false;
+  return (task.waiting_on ?? []).some(
+    (w) => resolveWaitingEntryKind(w) === 'human' && !isViewerHumanTarget(w.target, viewerHandle),
+  );
+}
+
+export function isParkedTask(task: TaskRow): boolean {
+  return task.blocked_kind === 'parked' || task.tags.some((t) => t.toLowerCase() === 'parked');
+}
+
+export function isWaitingOnYouTask(task: TaskRow, viewerHandle?: string): boolean {
+  if (isTerminalStatus(task.status)) return false;
+  if (hasHumanWaiting(task, viewerHandle)) return true;
+  if (hasOtherHumanWaiting(task, viewerHandle)) return false;
+  if (task.decision != null) return true;
+  if (!isContainerTask(task) && task.status === 'needs_decision') return true;
+  if (!isContainerTask(task) && task.status === 'blocked' && task.blocked_kind === 'owner') return true;
+  return false;
+}
+
+export function isBlockedEscalationTask(task: TaskRow, viewerHandle?: string): boolean {
+  if (isTerminalStatus(task.status)) return false;
+  if (isWaitingOnYouTask(task, viewerHandle)) return false;
+  if (isParkedTask(task)) return false;
+  if (task.tags.some((t) => t.toLowerCase() === 'circuit-open')) return true;
+  return !isContainerTask(task) && task.status === 'blocked' && task.blocked_kind === 'external';
+}
+
+/** Formats a positive millisecond duration compactly (`30m`, `4h`, `1h 30m`, `2d`). */
+export function formatTaskCompactDuration(ms: number): string {
+  const mins = Math.max(1, Math.floor(ms / 60_000));
+  if (mins < 60) return `${mins}m`;
+  const hrs = Math.floor(mins / 60);
+  const rem = mins % 60;
+  return rem > 0 && hrs < 48 ? `${hrs}h ${rem}m` : hrs < 48 ? `${hrs}h` : `${Math.floor(hrs / 24)}d`;
+}
+
+const formatCompactDuration = formatTaskCompactDuration;
+
+const isAutoIneligible = (t: TaskRow): boolean =>
+  isTerminalStatus(t.status) || t.status === 'blocked' || isParkedTask(t);
+
+function inferLegacyAutoHandling(task: TaskRow, att: TaskAttention | null | undefined): TaskAutoHandling | null {
+  const stall = att?.reason === 'stalled' && !isAutoIneligible(task) ? att.stall : null;
+  if (!att || !stall || stall.actor_state !== 'working' || stall.stage === 'external') return null;
+  if (stall.circuit_open === true || task.circuit_open === true || task.tags.some((t) => t.toLowerCase() === 'circuit-open')) {
+    return null;
+  }
+  const inRev = task.status === 'in_review';
+  const kind: AutoHandlingKind = att.stall_kind === 'conflict_peeled' ? 'auto_rebasing'
+    : att.stall_kind === 'retry_capped' && !inRev ? 'auto_retrying' : 'long_running';
+  const label = kind === 'long_running' && inRev ? 'Long-running review' : AUTO_HANDLING_META[kind][0];
+  return frz({
+    kind, label, summary: '',
+    unblocks_count: att.unblocks_count,
+    since_ms: att.since_ms,
+    ...(att.stall_kind ? { stall_kind: att.stall_kind } : {}),
+    stall: frz({ ...stall, label }),
+    inline_actions: att.inline_actions,
+  });
+}
+
+/**
+ * Resolves a task's passive `TaskAutoHandling` state (no human action needed).
+ * Trusts server-projected `task.auto_handling` whenever present (including explicit `null`);
+ * falls back to live-actor reclassification for cached pre-upgrade stalled payloads.
+ */
+export function resolveTaskAutoHandling(task: TaskRow): TaskAutoHandling | null {
+  if (isAutoIneligible(task)) return null;
+  return task.auto_handling !== undefined ? task.auto_handling : inferLegacyAutoHandling(task, task.attention);
+}
+
+/**
+ * Resolves a task's typed `TaskAttention` (`specs/tasks.md` §3.3).
+ * Trusts server-projected `task.attention` whenever present (including explicit `null`);
+ * falls back to typed `waiting_on` / task-field classification for minimal payloads.
+ */
+export function resolveTaskAttention(
+  task: TaskRow,
+  opts: {
+    readonly viewerHandle?: string;
+    readonly nowMs?: number;
+    readonly unblocksCount?: number;
+    readonly sla?: TaskSlaThresholds;
+  } = {},
+): TaskAttention | null {
+  if (task.attention !== undefined) {
+    return task.auto_handling === undefined && inferLegacyAutoHandling(task, task.attention)
+      ? null
+      : task.attention;
+  }
+  if (task.attention_reason === null) return null;
+  if (isTerminalStatus(task.status) || task.tags.some((t) => t.toLowerCase() === 'superseded')) return null;
+  const nowMs = opts.nowMs ?? Date.now();
+  if (typeof task.deferred_until_ms === 'number' && task.deferred_until_ms > nowMs) return null;
+
+  const parked = isParkedTask(task);
+  const container = isContainerTask(task);
+  const unblocks = opts.unblocksCount ?? task.unblocks_count ?? 0;
+  const waits = task.waiting_on ?? [];
+  const hasViewer = hasHumanWaiting(task, opts.viewerHandle);
+  const hasOther = hasOtherHumanWaiting(task, opts.viewerHandle);
+  const otherOnly = hasOther && !hasViewer;
+  const hasAuto = waits.some((w) => {
+    const k = resolveWaitingEntryKind(w);
+    return k === 'agent' || k === 'role';
+  });
+  const extWaits = waits.filter((w) => resolveWaitingEntryKind(w) === 'external');
+  const stageMs = task.stage_entered_ms && task.stage_entered_ms > 0 ? task.stage_entered_ms : task.updated_at;
+  const oldestViewerWait = waits
+    .filter((w) => resolveWaitingEntryKind(w) === 'human' && isViewerHumanTarget(w.target, opts.viewerHandle) && (w.since_ms ?? 0) > 0)
+    .reduce<number | null>((acc, w) => (acc === null || w.since_ms! < acc ? w.since_ms! : acc), null);
+  const waitSince = oldestViewerWait ?? stageMs;
+  const reviewByViewer = (task.edges?.review_by ?? []).some(
+    (r) => r.toLowerCase().startsWith('human:') && isViewerHumanTarget(r, opts.viewerHandle),
+  );
+  const ownDecision = !otherOnly && (task.decision != null || (!container && task.status === 'needs_decision'));
+  const ownerHold = !container && !parked && task.status === 'blocked' && task.blocked_kind === 'owner'
+    && (hasViewer || (!hasOther && !hasAuto));
+  const isReview = task.attention_reason === 'review'
+    || (hasViewer && (task.status === 'in_review' || reviewByViewer));
+  const isTriage = task.attention_reason === 'triage'
+    || (!parked && task.status === 'todo' && task.tags.some((t) => t.toLowerCase() === 'triage') && hasViewer);
+  const isDecision = task.attention_reason === 'decision'
+    || ownDecision || ownerHold || (hasViewer && !isReview && !isTriage);
+
+  if (isDecision) {
+    const since = task.decision?.requested_at_ms && task.decision.requested_at_ms > 0
+      ? task.decision.requested_at_ms
+      : waitSince;
+    const ask = task.decision?.question || task.decision?.why_blocked || task.blocked_reason || task.summary || task.origins.find((o) => o.exists && o.text)?.text || 'Decision needed from you';
+    return frz({ reason: 'decision', ask, unblocks_count: unblocks, since_ms: since, inline_actions: ['decide', 'defer'] });
+  }
+  if (isReview) {
+    const ref = task.change?.pending_change;
+    const ask = task.summary || (ref ? `Review and sign off on ${ref}` : 'Awaiting your review');
+    return frz({ reason: 'review', ask, unblocks_count: unblocks, since_ms: waitSince, inline_actions: ['approve', 'decide', 'defer'] });
+  }
+  if (isTriage) {
+    return frz({
+      reason: 'triage',
+      ask: task.summary || task.title || 'Intake item awaiting triage',
+      unblocks_count: unblocks,
+      since_ms: waitSince,
+      inline_actions: ['accept', 'reject', 'defer'],
+    });
+  }
+  if (parked || container) return null;
+  const lastProg = Math.max(task.updated_at || 0, task.active_form_at_ms || 0, task.stage_entered_ms || 0);
+  if (task.tags.some((t) => t.toLowerCase() === 'circuit-open')) {
+    return frz({
+      reason: 'stalled',
+      ask: task.blocked_reason ? `circuit-open · ${task.blocked_reason}` : 'circuit-open',
+      unblocks_count: unblocks,
+      since_ms: lastProg,
+      stall_kind: 'retry_capped',
+      inline_actions: ['decide', 'defer'],
+    });
+  }
+  if (task.status === 'blocked' && task.blocked_kind === 'external') {
+    return frz({
+      reason: 'stalled',
+      ask: task.blocked_reason || 'blocked on external failure',
+      unblocks_count: unblocks,
+      since_ms: lastProg,
+      stall_kind: 'retry_capped',
+      inline_actions: ['decide', 'defer'],
+    });
+  }
+  const peelThresh = opts.sla?.peel_threshold ?? DEFAULT_TASK_SLA.peel_threshold;
+  const peels = task.change?.peel_count ?? 0;
+  if (peelThresh > 0 && peels >= peelThresh) {
+    const topFile = task.change?.conflict_files[0];
+    return frz({
+      reason: 'stalled',
+      ask: topFile ? `peeled ${peels}x · ${topFile}` : `peeled ${peels}x`,
+      unblocks_count: unblocks,
+      since_ms: lastProg,
+      stall_kind: 'conflict_peeled',
+      inline_actions: ['decide', 'defer'],
+    });
+  }
+  if (task.attention_reason === 'stalled') {
+    return frz({
+      reason: 'stalled',
+      ask: task.blocked_reason || 'Stalled — needs review',
+      unblocks_count: unblocks,
+      since_ms: lastProg,
+      stall_kind: 'idle_past_sla',
+      inline_actions: ['decide', 'defer'],
+    });
+  }
+  const sla = opts.sla;
+  if (!sla || otherOnly || lastProg <= 0) return null;
+  if (extWaits.length > 0) {
+    if (sla.external_ms <= 0) return null;
+    const extSince = extWaits.reduce((acc, w) => (w.since_ms && w.since_ms > 0 ? Math.min(acc, w.since_ms) : acc), lastProg);
+    const elapsed = nowMs - extSince;
+    if (elapsed >= sla.external_ms) {
+      return frz({
+        reason: 'stalled',
+        ask: `idle ${formatCompactDuration(elapsed)} on external wait`,
+        unblocks_count: unblocks,
+        since_ms: extSince,
+        stall_kind: 'idle_past_sla',
+        inline_actions: ['decide', 'defer'],
+      });
+    }
+    return null;
+  }
+  const stageSla =
+    task.status === 'in_progress' ? [sla.in_progress_ms, 'in progress'] as const
+    : task.status === 'in_review' ? [sla.in_review_ms, 'in review'] as const
+    : task.status === 'approved' ? [sla.approved_ms, 'in approved'] as const
+    : null;
+  if (stageSla && stageSla[0] > 0 && nowMs - lastProg >= stageSla[0]) {
+    return frz({
+      reason: 'stalled',
+      ask: `idle ${formatCompactDuration(nowMs - lastProg)} ${stageSla[1]}`,
+      unblocks_count: unblocks,
+      since_ms: lastProg,
+      stall_kind: 'idle_past_sla',
+      inline_actions: ['decide', 'defer'],
+    });
+  }
+  return null;
+}
+
+export function computeTransitiveUnblocksMap(tasks: readonly TaskRow[]): ReadonlyMap<string, number> {
+  const reverse = new Map<string, string[]>();
+  const liveIds = new Set<string>();
+  for (const t of tasks) {
+    if (!isTerminalStatus(t.status)) liveIds.add(t.id);
+  }
+  for (const t of tasks) {
+    if (isTerminalStatus(t.status)) continue;
+    for (const dep of t.depends_on) {
+      if (!liveIds.has(dep) || dep === t.id) continue;
+      const list = reverse.get(dep) ?? [];
+      list.push(t.id);
+      reverse.set(dep, list);
+    }
+  }
+  const counts = new Map<string, number>();
+  for (const t of tasks) {
+    if (typeof t.unblocks_count === 'number') {
+      counts.set(t.id, t.unblocks_count);
+      continue;
+    }
+    const direct = reverse.get(t.id);
+    if (!direct || direct.length === 0) {
+      counts.set(t.id, 0);
+      continue;
+    }
+    const visited = new Set<string>([t.id]);
+    const queue: string[] = [...direct];
+    let qi = 0;
+    while (qi < queue.length) {
+      const cur = queue[qi++]!;
+      if (visited.has(cur)) continue;
+      visited.add(cur);
+      const next = reverse.get(cur);
+      if (next) {
+        for (const nxt of next) {
+          if (!visited.has(nxt)) queue.push(nxt);
+        }
+      }
+    }
+    counts.set(t.id, Math.max(0, visited.size - 1));
+  }
+  return counts;
+}
+
+export function buildTaskIndex(tasks: readonly TaskRow[]): ReadonlyMap<string, TaskRow> {
+  const map = new Map<string, TaskRow>();
+  for (const t of tasks) map.set(t.id, t);
+  return map;
+}
+
+const MAX_BLOCKER_SUMMARY_CHARS = 160;
+const MAX_BLOCKER_DETAIL_CHARS = 16_384;
+const VALID_BLOCKER_CATEGORIES: ReadonlySet<TaskBlockerCategory> = new Set([
+  'waiting',
+  'dependency',
+  'parked',
+  'failure',
+  'other',
+]);
+const BLOCKER_STAGE_LABELS: Readonly<Record<string, readonly [string, string]>> = frz({
+  promote: ['promote', 'Promote failed'],
+  canary: ['canary', 'Promote failed'],
+  submit: ['submit', 'Submit failed'],
+  dispatch: ['dispatch', 'Dispatch failed'],
+});
+const EMPTY_TASK_INDEX: ReadonlyMap<string, TaskRow> = new Map();
+
+function nonNegInt(n: number): number {
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+}
+
+/** Formats an aggregate blocked-task count (`1 task blocked`, `3 tasks blocked`). */
+export function formatTasksBlocked(count: number): string {
+  const n = nonNegInt(count);
+  return n === 1 ? '1 task blocked' : `${n} tasks blocked`;
+}
+
+/** Formats a per-task prerequisite count (`Blocked by 1 task`, `Blocked by 3 tasks`). */
+export function formatBlockedByTasks(count: number): string {
+  const n = nonNegInt(count);
+  return n === 1 ? 'Blocked by 1 task' : `Blocked by ${n} tasks`;
+}
+
+/** Formats a per-task downstream unblock count (`Unblocks 1 task`, `Unblocks 3 tasks`). */
+export function formatUnblocksTasks(count: number): string {
+  const n = nonNegInt(count);
+  return n === 1 ? 'Unblocks 1 task' : `Unblocks ${n} tasks`;
+}
+
+function clipChars(raw: string, max: number): string {
+  const t = raw.trim();
+  if (max <= 0) return '';
+  const chars = Array.from(t);
+  if (chars.length <= max) return t;
+  return `${chars.slice(0, max - 1).join('').trimEnd()}…`;
+}
+
+function oneLineBlocker(raw: string, max: number): string {
+  return clipChars(raw.replace(/\s+/g, ' '), max);
+}
+
+function shortTargetName(tok: string): string {
+  const t = tok.trim().replace(/^[`"',;]+|[`"',;]+$/g, '');
+  const ci = t.lastIndexOf(':');
+  if (ci >= 0 && ci + 1 < t.length) return t.slice(ci + 1);
+  const si = t.lastIndexOf('/');
+  return si >= 0 && si + 1 < t.length ? t.slice(si + 1) : t;
+}
+
+function stripStagePrefix(raw: string): string {
+  let s = raw.trimStart();
+  const re = /^(?:promote failed|canary failed|submit failed|dispatch failed|error|caused by):/i;
+  while (re.test(s)) {
+    s = s.replace(re, '').trim();
+    if (s.length >= 2 && s.startsWith('"') && s.endsWith('"')) s = s.slice(1, -1);
+    else if (s.startsWith('"')) s = s.slice(1);
+    s = s.trimStart();
+  }
+  return s;
+}
+
+function trimLogNoise(raw: string): string {
+  let s = raw.trim();
+  for (const marker of ['; server log tail:', '; run `', '; dev lkg rollback:', ' (initial submit error:']) {
+    const idx = s.toLowerCase().indexOf(marker);
+    if (idx > 0) s = s.slice(0, idx).trim();
+  }
+  return s.replace(/"$/, '').trim();
+}
+
+/** Condenses a multi-line or escaped execution/submit/promote error into one plain line. */
+export function summarizeTaskErrorLine(raw: string, maxChars = MAX_BLOCKER_SUMMARY_CHARS): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  const rawLines = trimmed.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  const focusRaw = rawLines.find((l) => /^error:/i.test(l))
+    ?? rawLines.find((l) => l.toLowerCase().includes(': error:'))
+    ?? rawLines[0]
+    ?? trimmed;
+  const unescaped = focusRaw.includes('\\n') || focusRaw.includes('\\"')
+    ? focusRaw.replace(/\\n/g, '\n').replace(/\\"/g, '"')
+    : focusRaw;
+  const focusLines = unescaped.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  const lines = focusLines.length <= 1 && rawLines.length > 1 ? rawLines : focusLines;
+  const first = focusLines[0] ?? focusRaw;
+  const errIdx = first.toLowerCase().indexOf(': error:');
+  const afterErr = stripStagePrefix(errIdx >= 0 ? first.slice(errIdx + 2) : first);
+
+  const mcIdx = afterErr.toLowerCase().indexOf('merge conflict');
+  if (mcIdx >= 0) {
+    const clause = (afterErr.slice(mcIdx).split(';')[0] ?? '').trim();
+    const ci = clause.indexOf(':');
+    if (ci >= 0) {
+      const files = clause.slice(ci + 1).split(',').map(shortTargetName).filter(Boolean);
+      if (files.length > 0) {
+        const shown = files.length <= 2 ? files.join(', ') : `${files[0]}, ${files[1]} (+${files.length - 2} more)`;
+        return oneLineBlocker(`merge conflict in ${shown}`, maxChars);
+      }
+    }
+    return oneLineBlocker(clause, maxChars);
+  }
+  const hpIdx = afterErr.toLowerCase().indexOf('failed health probe');
+  if (hpIdx >= 0) {
+    const clause = afterErr.slice(hpIdx).split(';')[0] ?? '';
+    const ci = clause.indexOf(':');
+    const cause = ci >= 0 ? clause.slice(ci + 1).trim().replace(/[")]+$/, '') : '';
+    if (cause) return oneLineBlocker(cause, maxChars);
+  }
+  const scIdx = afterErr.toLowerCase().indexOf('turn step cap reached');
+  if (scIdx >= 0) {
+    const tail = afterErr.slice(scIdx);
+    const end = tail.indexOf(']');
+    const clean = (end >= 0 ? tail.slice(0, end) : tail).trim();
+    if (clean) return oneLineBlocker(clean, maxChars);
+  }
+  const handoffMarker = 'exited without completing review handoff:';
+  const hoIdx = afterErr.toLowerCase().indexOf(handoffMarker);
+  if (hoIdx >= 0) {
+    const rest = afterErr.slice(hoIdx + handoffMarker.length).trim();
+    const inner = rest.startsWith('[') ? rest.slice(1) : rest;
+    const closeIdx = rest.startsWith('[') ? inner.lastIndexOf(']') : -1;
+    const clean = trimLogNoise(closeIdx >= 0 ? inner.slice(0, closeIdx) : inner);
+    if (clean) return oneLineBlocker(clean, maxChars);
+  }
+
+  const targets: string[] = [];
+  for (const line of lines) {
+    const parts = line.split(/\s+/);
+    const p0 = parts[0] ?? '';
+    const p1 = parts[1] ?? '';
+    if ((p1 === 'FAILED' || p1 === 'TIMEOUT') && (p0.includes(':') || p0.includes('/'))) {
+      const name = shortTargetName(p0);
+      if (name && !targets.includes(name)) targets.push(name);
+    } else if (p0 === 'test' && line.endsWith('... FAILED')) {
+      const name = shortTargetName(p1);
+      if (name && !targets.includes(name)) targets.push(name);
+    }
+    if (targets.length >= 4) break;
+  }
+  let countLine = '';
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const t = lines[i]!.replace(/"$/, '').trim();
+    if (/^executed /i.test(t) && /tests:/i.test(t)) {
+      const ci = t.indexOf(':');
+      if (ci >= 0) { countLine = t.slice(ci + 1).trim().replace(/\.$/, ''); break; }
+    } else if (/^test result: failed\./i.test(t)) {
+      countLine = t.replace(/^test result: failed\./i, '').split(';').map((s) => s.trim()).filter(Boolean).slice(0, 2).join(', ');
+      if (countLine) break;
+    }
+  }
+  if (targets.length > 0) {
+    const shown = targets.length <= 2 ? `${targets.join(', ')} failed` : `${targets[0]} (+${targets.length - 1} more) failed`;
+    return oneLineBlocker(countLine ? `${shown} (${countLine})` : shown, maxChars);
+  }
+  if (countLine) return oneLineBlocker(countLine, maxChars);
+
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const m = /^invocation failed with message:(.*)$/i.exec(lines[i]!);
+    if (m) {
+      const clean = trimLogNoise(m[1] ?? '');
+      if (clean) return oneLineBlocker(clean, maxChars);
+    }
+  }
+
+  let candidate = trimLogNoise(afterErr);
+  const feIdx = afterErr.toLowerCase().indexOf('failed (exit');
+  if (feIdx >= 0) {
+    const tail = afterErr.slice(feIdx);
+    const cmd = afterErr.slice(0, feIdx).trim().split(/\s+/)[0] ?? '';
+    const sep = tail.indexOf('):');
+    if (sep >= 0) {
+      const rest = trimLogNoise(tail.slice(sep + 2));
+      const exitPart = `${tail.slice(0, sep)})`;
+      candidate = rest && !rest.includes('PASSED in') ? rest : (cmd ? `${cmd} ${exitPart}` : exitPart);
+    } else if (cmd && feIdx > 48) {
+      candidate = `${cmd} ${trimLogNoise(tail)}`;
+    }
+  }
+  const cleaned = stripStagePrefix(candidate);
+  return oneLineBlocker(cleaned || trimmed, maxChars);
+}
+
+/** Parses a server-projected `TaskBlocker` payload. */
+export function parseTaskBlocker(raw: unknown): TaskBlocker | null {
+  if (!isRecord(raw)) return null;
+  const cat = (asString(raw['category']) ?? '').toLowerCase() as TaskBlockerCategory;
+  const summary = asString(raw['summary']);
+  if (!VALID_BLOCKER_CATEGORIES.has(cat) || !summary) return null;
+  const stage = asString(raw['stage']);
+  const target = asString(raw['target']);
+  const detail = asString(raw['detail']);
+  const depCount = typeof raw['dependency_count'] === 'number' ? nonNegInt(raw['dependency_count']) : 0;
+  return frz({
+    category: cat,
+    label: asString(raw['label']) ?? 'Blocked',
+    summary,
+    ...(stage ? { stage } : {}),
+    ...(target ? { target } : {}),
+    ...(depCount > 0 ? { dependency_count: depCount } : {}),
+    ...(raw['circuit_open'] === true ? { circuit_open: true } : {}),
+    ...(detail ? { detail } : {}),
+  });
+}
+
+function formatPrefixedBlocker(prefix: string, body: string): string {
+  const clean = body.trim();
+  if (!clean) return clipChars(prefix, MAX_BLOCKER_SUMMARY_CHARS);
+  const head = `${prefix}: `;
+  const rem = MAX_BLOCKER_SUMMARY_CHARS - Array.from(head).length;
+  return rem < 12 ? clipChars(`${head}${clean}`, MAX_BLOCKER_SUMMARY_CHARS) : `${head}${oneLineBlocker(clean, rem)}`;
+}
+
+function formatBlockerWaitTarget(entry: TaskWaitingEntry, viewerHandle?: string): string {
+  const kind = resolveWaitingEntryKind(entry);
+  const cleanViewer = normalizeHumanHandle(viewerHandle ?? '');
+  if (kind === 'human') {
+    const bare = normalizeHumanHandle(entry.target);
+    if (!bare || bare === 'owner' || bare === 'human') return 'owner';
+    if (cleanViewer && bare === cleanViewer) return 'you';
+    return `@${bare}`;
+  }
+  if (kind === 'agent') return `@${stripAgentPrincipal(entry.target)}`;
+  if (kind === 'role') return `role:${entry.target.trim().replace(/^@+/, '').replace(/^role:/i, '')}`;
+  return entry.target.trim().replace(/^external:/i, '');
+}
+
+function formatWaitingSummary(target: string, ask: string | null): string {
+  const prefix = `Waiting on ${target}`;
+  const clean = ask?.trim() ?? '';
+  if (!clean) return clipChars(prefix, MAX_BLOCKER_SUMMARY_CHARS);
+  if (clean.toLowerCase().startsWith(prefix.toLowerCase())) return oneLineBlocker(clean, MAX_BLOCKER_SUMMARY_CHARS);
+  if ((target === 'owner' || target === 'you' || target === 'external') && /^waiting on /i.test(clean)) {
+    return oneLineBlocker(clean, MAX_BLOCKER_SUMMARY_CHARS);
+  }
+  return formatPrefixedBlocker(prefix, clean);
+}
+
+function formatDepBlockerSummary(deps: readonly TaskPrereqEntry[]): string {
+  const head = formatBlockedByTasks(deps.length);
+  const shown = deps.slice(0, 2).map((d) => oneLineBlocker(d.title?.trim() || d.id.trim(), 56)).filter(Boolean);
+  if (shown.length === 0) return head;
+  const suffix = deps.length > shown.length ? ` (+${deps.length - shown.length} more)` : '';
+  return formatPrefixedBlocker(head, `${shown.join(', ')}${suffix}`);
+}
+
+function buildBlockerDetail(
+  fields: {
+    blockedReason: string | null;
+    parkedReason: string | null;
+    parkedStage: string | null;
+    circuitOpen: boolean;
+    promote: string | null;
+    canary: string | null;
+    submit: string | null;
+    dispatch: string | null;
+    deps: readonly TaskPrereqEntry[];
+  },
+  summary: string,
+): string | null {
+  const sections: string[] = [];
+  const seen = new Set<string>();
+  const push = (heading: string, raw: string | null): void => {
+    const v = raw?.trim() ?? '';
+    if (!v || seen.has(v)) return;
+    seen.add(v);
+    const fmt = v.includes('\\n') ? v.replace(/\\n/g, '\n').replace(/\\"/g, '"') : v;
+    sections.push(`${heading}:\n${fmt}`);
+  };
+  const rawErrs = new Set([fields.promote, fields.canary, fields.submit, fields.dispatch].map((s) => s?.trim() ?? '').filter(Boolean));
+  if (fields.blockedReason && !rawErrs.has(fields.blockedReason.trim())) push('Blocked reason', fields.blockedReason);
+  if (fields.parkedReason && !rawErrs.has(fields.parkedReason.trim())) push('Parked reason', fields.parkedReason);
+  if (fields.deps.length > 0) {
+    const rows = fields.deps.map((d) => (d.title && d.title !== d.id ? `- ${d.id}: ${d.title}` : `- ${d.id}`));
+    sections.push(`Unresolved prerequisites (${fields.deps.length}):\n${rows.join('\n')}`);
+  }
+  push('Last promote error', fields.promote);
+  push('Last canary error', fields.canary);
+  push('Last submit error', fields.submit);
+  push('Last dispatch error', fields.dispatch);
+  const flags: string[] = [];
+  if (fields.parkedStage) flags.push(`stage=${fields.parkedStage}`);
+  if (fields.circuitOpen) flags.push('circuit_open=true (retry limit reached)');
+  if (flags.length > 0) sections.push(`State: ${flags.join(', ')}`);
+  if (sections.length === 0) return null;
+  const joined = sections.join('\n\n');
+  if (sections.length === 1) {
+    const idx = joined.indexOf(':\n');
+    if (idx >= 0) {
+      const body = joined.slice(idx + 2);
+      if (!body.includes('\n') && summary.includes(body.trim())) return null;
+    }
+  }
+  return clipChars(joined, MAX_BLOCKER_DETAIL_CHARS);
+}
+
+/**
+ * Resolves the canonical typed blocker explanation for a blocked or prerequisite-gated task.
+ * Mirrors `plugins/tasks/src/blocker.rs`; never falls back to stale `active_form`.
+ */
+export function resolveTaskBlocker(
+  task: TaskRow,
+  opts: {
+    readonly unresolvedPrereqs?: readonly TaskPrereqEntry[] | undefined;
+    readonly byId?: ReadonlyMap<string, TaskRow> | undefined;
+    readonly viewerHandle?: string | undefined;
+    readonly includeDetail?: boolean | undefined;
+    readonly overlayBody?: Readonly<Record<string, unknown>> | null | undefined;
+  } = {},
+): TaskBlocker | null {
+  if (isTerminalStatus(task.status)) return null;
+  const {
+    tags, blockedReason: blockedReasonRaw, parkedReason: parkedReasonRaw, parkedStage,
+    promote, canary, submit, dispatch, circuitOpen, hasCancelled,
+  } = readTaskFailureFields(task, opts.overlayBody);
+  const deps = opts.unresolvedPrereqs ?? unresolvedPrereqsOf(task, opts.byId ?? EMPTY_TASK_INDEX);
+  const detailFields = {
+    blockedReason: blockedReasonRaw, parkedReason: parkedReasonRaw, parkedStage,
+    circuitOpen, promote, canary, submit, dispatch, deps,
+  };
+
+  if (task.blocker && task.blocker.summary.trim() && (task.status === 'blocked' || task.blocker.category === 'dependency')) {
+    let summary = task.blocker.summary;
+    let target = task.blocker.target;
+    const cleanViewer = normalizeHumanHandle(opts.viewerHandle ?? '');
+    if (task.blocker.category === 'waiting' && cleanViewer && target === `@${cleanViewer}`) {
+      const from = `Waiting on @${cleanViewer}`;
+      if (summary.startsWith(from)) summary = `Waiting on you${summary.slice(from.length)}`;
+      target = 'you';
+    }
+    const detail = opts.includeDetail
+      ? (task.blocker.detail ?? buildBlockerDetail(detailFields, summary))
+      : task.blocker.detail;
+    return frz({
+      ...task.blocker,
+      summary,
+      ...(target ? { target } : {}),
+      ...(detail ? { detail } : {}),
+    });
+  }
+
+  if (task.status !== 'blocked') {
+    if (deps.length === 0) return null;
+    const summary = formatDepBlockerSummary(deps);
+    const detail = opts.includeDetail && deps.length > 2 ? buildBlockerDetail(detailFields, summary) : null;
+    return frz({
+      category: 'dependency',
+      label: 'Dependency',
+      summary,
+      dependency_count: deps.length,
+      ...(detail ? { detail } : {}),
+    });
+  }
+
+  const rawErrors = [promote, canary, submit, dispatch].filter((e): e is string => Boolean(e));
+  const isStopped = parkedStage?.toLowerCase() === 'stopped';
+  const stageMeta = parkedStage ? BLOCKER_STAGE_LABELS[parkedStage.toLowerCase()] : undefined;
+  const explicitParked = parkedReasonRaw && (
+    isStopped || hasCancelled || (!rawErrors.includes(parkedReasonRaw) && !(circuitOpen && stageMeta && rawErrors.length === 0))
+  ) ? parkedReasonRaw : null;
+  const explicitBlocked = blockedReasonRaw && !rawErrors.includes(blockedReasonRaw) ? blockedReasonRaw : null;
+  const decisionQ = asString(task.decision?.question);
+
+  const failure = pickTaskFailure({
+    parkedStage, parkedReason: parkedReasonRaw, circuitOpen, hasCancelled,
+    promote, canary, submit, dispatch, includeDispatch: true,
+  });
+  const failureSummary = failure
+    ? (() => {
+      const rem = MAX_BLOCKER_SUMMARY_CHARS - failure.label.length - 2;
+      let cause: string;
+      if (failure.raw) {
+        const short = summarizeTaskErrorLine(failure.raw, rem);
+        cause = failure.stage === 'canary' && short && !/canary/i.test(short) ? `canary — ${short}` : short;
+      } else if (circuitOpen) cause = 'retry limit reached (circuit open)';
+      else if (failure.stage === 'canary') cause = 'canary check failed';
+      else cause = 'stopped after stage error';
+      return formatPrefixedBlocker(failure.label, cause);
+    })()
+    : null;
+
+  const finish = (
+    category: TaskBlockerCategory,
+    label: string,
+    summary: string,
+    stage?: string | null,
+    target?: string | null,
+  ): TaskBlocker => {
+    const detail = opts.includeDetail ? buildBlockerDetail(detailFields, summary) : null;
+    return frz({
+      category,
+      label,
+      summary,
+      ...(stage ? { stage } : {}),
+      ...(target ? { target } : {}),
+      ...(deps.length > 0 ? { dependency_count: deps.length } : {}),
+      ...(circuitOpen ? { circuit_open: true } : {}),
+      ...(detail ? { detail } : {}),
+    });
+  };
+
+  const rank: Record<string, number> = { human: 0, external: 1, role: 2, agent: 3 };
+  const pickWaits = (includeAgents: boolean): TaskWaitingEntry[] =>
+    (task.waiting_on ?? [])
+      .filter((w) => w.target.trim().length > 0 && (includeAgents || resolveWaitingEntryKind(w) !== 'agent'))
+      .sort((a, b) => (rank[resolveWaitingEntryKind(a)] ?? 4) - (rank[resolveWaitingEntryKind(b)] ?? 4));
+  const fmtWaits = (list: readonly TaskWaitingEntry[]): string => {
+    const first = formatBlockerWaitTarget(list[0]!, opts.viewerHandle);
+    if (list.length === 1) return first;
+    if (list.length === 2) return `${first}, ${formatBlockerWaitTarget(list[1]!, opts.viewerHandle)}`;
+    return `${first} (+${list.length - 1} more)`;
+  };
+
+  const waits = pickWaits(false);
+  if (waits.length > 0) {
+    const target = fmtWaits(waits);
+    const ask = decisionQ ?? explicitBlocked ?? explicitParked ?? failureSummary;
+    return finish('waiting', 'Waiting', formatWaitingSummary(target, ask), null, target);
+  }
+  if (decisionQ) {
+    return finish('waiting', 'Waiting', formatWaitingSummary('owner', decisionQ), null, 'owner');
+  }
+  const bk = task.blocked_kind ?? normalizeBlockedKind(opts.overlayBody?.['blocked_kind']);
+  if (explicitBlocked) {
+    if (bk === 'owner') return finish('waiting', 'Waiting', formatWaitingSummary('owner', explicitBlocked), null, 'owner');
+    if (bk === 'external') return finish('waiting', 'Waiting', formatWaitingSummary('external', explicitBlocked), null, 'external');
+    if (bk === 'parked') return finish('parked', 'Parked', formatPrefixedBlocker('Parked', explicitBlocked.replace(/^parked:/i, '')), parkedStage);
+    if (bk === 'dependency') {
+      const s = deps.length > 0 ? formatDepBlockerSummary(deps) : formatPrefixedBlocker('Blocked by dependency', explicitBlocked);
+      return finish('dependency', 'Dependency', s);
+    }
+    return finish('other', 'Blocked', oneLineBlocker(explicitBlocked, MAX_BLOCKER_SUMMARY_CHARS));
+  }
+  if (isStopped || hasCancelled) {
+    const r = (explicitParked ?? (isStopped ? 'stopped by operator' : 'cancelled')).replace(/^parked:/i, '');
+    return finish('parked', 'Parked', formatPrefixedBlocker('Parked', r), isStopped ? 'stopped' : null);
+  }
+  if (deps.length > 0) {
+    return finish('dependency', 'Dependency', formatDepBlockerSummary(deps));
+  }
+  if (explicitParked) {
+    return finish('parked', 'Parked', formatPrefixedBlocker('Parked', explicitParked.replace(/^parked:/i, '')), parkedStage);
+  }
+  if (failure && failureSummary) {
+    return finish('failure', failure.label, failureSummary, failure.stage);
+  }
+  const agentWaits = pickWaits(true);
+  if (agentWaits.length > 0) {
+    const target = fmtWaits(agentWaits);
+    return finish('waiting', 'Waiting', formatWaitingSummary(target, null), null, target);
+  }
+  if (tags.includes('parked') || bk === 'parked') {
+    return finish('parked', 'Parked', 'Parked: no reason recorded', parkedStage);
+  }
+  if (bk === 'owner') return finish('waiting', 'Waiting', 'Waiting on owner: decision or input needed', null, 'owner');
+  if (bk === 'external') return finish('waiting', 'Waiting', 'Waiting on external input', null, 'external');
+  if (bk === 'dependency') return finish('dependency', 'Dependency', 'Blocked by prerequisite task');
+  const blockedSub = task.rollup?.leaf_counts['blocked'] ?? 0;
+  if (isContainerTask(task) && blockedSub > 0) {
+    return finish('dependency', 'Dependency', blockedSub === 1 ? '1 subtask blocked' : `${blockedSub} subtasks blocked`);
+  }
+  return finish('other', 'Blocked', 'Blocked — no reason recorded');
+}
+
+function readTaskFailureFields(task: TaskRow, ov: Readonly<Record<string, unknown>> | null | undefined) {
+  const pick = (k: 'blocked_reason' | 'parked_reason' | 'parked_stage' | 'last_promote_error' | 'last_canary_error' | 'last_submit_error' | 'last_dispatch_error'): string | null =>
+    asString(task[k]) ?? (ov ? asString(ov[k]) : null);
+  const tags = task.tags.map((t) => t.toLowerCase());
+  return {
+    tags,
+    blockedReason: pick('blocked_reason'),
+    parkedReason: pick('parked_reason'),
+    parkedStage: pick('parked_stage'),
+    promote: pick('last_promote_error'),
+    canary: pick('last_canary_error'),
+    submit: pick('last_submit_error'),
+    dispatch: pick('last_dispatch_error'),
+    circuitOpen: task.circuit_open === true || ov?.['circuit_open'] === true || tags.includes('circuit-open'),
+    hasCancelled: tags.includes('cancelled') || tags.includes('canceled'),
+  };
+}
+
+function pickTaskFailure(fields: {
+  parkedStage: string | null;
+  parkedReason: string | null;
+  circuitOpen: boolean;
+  hasCancelled: boolean;
+  promote: string | null;
+  canary: string | null;
+  submit: string | null;
+  dispatch: string | null;
+  includeDispatch: boolean;
+}): { stage: string; label: string; raw: string | null } | null {
+  const dispatch = fields.includeDispatch ? fields.dispatch : null;
+  const stageMeta = fields.parkedStage ? BLOCKER_STAGE_LABELS[fields.parkedStage.toLowerCase()] : undefined;
+  let picked: { stage: string; label: string; raw: string | null } | null = null;
+  if (stageMeta) {
+    const [st, label] = stageMeta;
+    const matched = st === 'promote' ? (fields.promote ?? fields.canary)
+      : st === 'canary' ? (fields.canary ?? fields.promote)
+        : st === 'submit' ? fields.submit : dispatch;
+    if (matched) picked = { stage: st, label, raw: matched };
+  }
+  if (!picked) {
+    if (fields.promote) picked = { stage: 'promote', label: 'Promote failed', raw: fields.promote };
+    else if (fields.canary) picked = { stage: 'canary', label: 'Promote failed', raw: fields.canary };
+    else if (fields.submit) picked = { stage: 'submit', label: 'Submit failed', raw: fields.submit };
+    else if (dispatch) picked = { stage: 'dispatch', label: 'Dispatch failed', raw: dispatch };
+    else if (stageMeta) {
+      picked = {
+        stage: stageMeta[0],
+        label: stageMeta[1],
+        raw: fields.circuitOpen && !fields.hasCancelled ? fields.parkedReason : null,
+      };
+    } else if (fields.circuitOpen) {
+      picked = { stage: 'dispatch', label: 'Dispatch failed', raw: null };
+    }
+  }
+  if (!fields.includeDispatch && picked?.stage === 'dispatch') return null;
+  return picked;
+}
+
+const STEP_DONE_RE = /^\s*(?:[-*]\s*)?\[[xX]\]/;
+const STEP_CAP_CAUSE_RE = /^turn step cap reached:\s*step\s+(\d+)\s+exceeds\s+max_steps_per_turn\s+(\d+)$/i;
+const STEP_ABORT_CAUSE_RE = /^step aborted:\s*(.+)$/i;
+const LEGACY_RETRY_ASK_RE = /^retry-capped\s*\((\d+)\/(\d+)(?:\s+(submit))?/i;
+const LEGACY_CIRCUIT_ASK_RE = /^circuit-open\s*[·:]\s*(.+)$/i;
+const LEGACY_PEEL_ASK_RE = /^peeled\s+(\d+)x(?:\s*·\s*(.+))?$/i;
+const LEGACY_IDLE_ASK_RE = /^idle\s+(\d+[mhd](?:\s+\d+m)?)\b/i;
+
+function humanizeStallCause(raw: string): string {
+  const clean = raw.trim();
+  const cap = STEP_CAP_CAUSE_RE.exec(clean);
+  if (cap) return `Hit the ${cap[2]}-step turn limit (step ${cap[1]}) before handing off for review.`;
+  const abort = STEP_ABORT_CAUSE_RE.exec(clean);
+  if (abort) return `Step aborted: ${abort[1]!.trim()}`;
+  return clean;
+}
+
+function formatStallProgress(task: TaskRow): string | null {
+  const steps = task.steps ?? [];
+  const total = steps.length;
+  const done = total > 0 ? steps.filter((s) => STEP_DONE_RE.test(s)).length : 0;
+  const stepPart = total > 0 ? `${done}/${total} ${total === 1 ? 'step' : 'steps'} done` : '';
+  let activePart = '';
+  if (task.status === 'approved' && task.change?.state?.trim()) {
+    activePart = oneLineBlocker(task.change.state, 120);
+  } else if (task.status !== 'blocked' && task.active_form?.trim()) {
+    activePart = oneLineBlocker(task.active_form, 120);
+  }
+  const joined = [stepPart, activePart].filter(Boolean).join(' · ');
+  return joined || null;
+}
+
+function formatStallActorStatus(state: StallActorState, tool: string | null): string {
+  if (state === 'working') return tool ? `still running (${tool})` : 'still running';
+  if (state === 'idle') return 'online, idle';
+  if (state === 'stale') return 'no recent heartbeat';
+  return 'stopped (offline)';
+}
+
+/**
+ * Builds a plain-English, UI-ready diagnosis and contextual action recommendation for a
+ * `stalled` task card or detail banner, including legacy/minimal payloads lacking `attention.stall`.
+ */
+export function resolveTaskStallDiagnosis(
+  task: TaskRow,
+  attention: TaskAttention | null | undefined,
+  opts: {
+    readonly nowMs?: number | undefined;
+    readonly deferMs?: number | undefined;
+    readonly includeDetail?: boolean | undefined;
+    readonly overlayBody?: Readonly<Record<string, unknown>> | null | undefined;
+  } = {},
+): TaskStallDiagnosis | null {
+  if (!attention || attention.reason !== 'stalled') return null;
+  const nowMs = opts.nowMs ?? Date.now();
+  const deferMs = typeof opts.deferMs === 'number' && Number.isFinite(opts.deferMs) && opts.deferMs >= 60_000
+    ? Math.floor(opts.deferMs)
+    : DEFAULT_TASK_DEFER_MS;
+  const deferLabel = `Defer ${formatTaskCompactDuration(deferMs)}`;
+  const stall = attention.stall ?? null;
+  const kind: StallKind = attention.stall_kind ?? 'idle_past_sla';
+  const ff = readTaskFailureFields(task, opts.overlayBody);
+  const { tags, blockedReason, parkedReason, parkedStage, promote, canary, submit, dispatch, hasCancelled } = ff;
+  const circuitOpen = stall?.circuit_open === true || ff.circuitOpen;
+  const hasSubmitted = Boolean(task.change?.submitted_change);
+  const canRetry = !hasSubmitted
+    && !(kind === 'idle_past_sla' && (task.status === 'in_review' || task.status === 'approved'));
+  const canUnblock = task.status === 'blocked' && !hasSubmitted;
+
+  const actor = stall?.actor ?? null;
+  const actorState = stall?.actor_state ?? null;
+  const actorTool = stall?.actor_tool ?? null;
+  const actorRole: 'Worker' | 'Reviewer' = task.status === 'in_review' ? 'Reviewer' : 'Worker';
+  const actorStatusText = actorState ? formatStallActorStatus(actorState, actorTool) : null;
+  const progress = formatStallProgress(task);
+  const ask = attention.ask.trim();
+
+  const pickFail = (includeDispatch: boolean) => pickTaskFailure({
+    parkedStage, parkedReason, circuitOpen, hasCancelled,
+    promote, canary, submit, dispatch, includeDispatch,
+  });
+
+  let tone: 'danger' | 'warn' = 'danger';
+  let badgeLabel = stall?.label ?? 'Stalled';
+  let headline = '';
+  const setFailCause = (lbl: 'Last error' | 'Prior error', inc: boolean): void => {
+    const f = pickFail(inc);
+    const rc = stall?.cause ?? (f?.raw ? summarizeTaskErrorLine(f.raw, 200) : null);
+    if (rc) { causeLabel = lbl; cause = humanizeStallCause(rc); }
+  };
+  let causeLabel: 'Why' | 'Prior error' | 'Last error' | null = null;
+  let cause: string | null = null;
+  let conflicts: string | null = null;
+  let primaryAction: TaskStallPrimaryAction = 'retry';
+  let guidance = '';
+  let allConflicts: readonly string[] = [];
+
+  if (kind === 'retry_capped') {
+    const legacy = LEGACY_RETRY_ASK_RE.exec(ask);
+    const count = stall?.count ?? (legacy ? Number(legacy[1]) : null);
+    const limit = stall?.limit ?? (legacy ? Number(legacy[2]) : null);
+    const isExternal = stall?.stage === 'external'
+      || (task.status === 'blocked' && task.blocked_kind === 'external' && !tags.includes('circuit-open'));
+    const fail = pickFail(true);
+    const preferSubmit = (stall?.stage === 'submit' || Boolean(legacy?.[3]))
+      && (!fail || fail.stage === 'dispatch');
+    const stage = stall?.stage ?? (isExternal ? 'external' : preferSubmit ? 'submit' : (fail?.stage ?? 'dispatch'));
+    const failCause = (!preferSubmit && fail?.raw) ? summarizeTaskErrorLine(fail.raw, 200) : null;
+    const blockedCause = blockedReason ? summarizeTaskErrorLine(blockedReason, 200) : null;
+    let rawCause = stall?.cause ?? (isExternal || tags.includes('circuit-open')
+      ? (blockedCause ?? failCause)
+      : (failCause ?? blockedCause));
+    if (!rawCause && ask) {
+      const cm = LEGACY_CIRCUIT_ASK_RE.exec(ask);
+      if (cm) {
+        rawCause = cm[1]!.trim();
+      } else if (
+        !/^(?:circuit-open|retry-capped\b|blocked on (?:an )?external failure|stopped after |stalled\s*[—-])/i.test(ask)
+      ) {
+        rawCause = ask;
+      }
+    }
+    if (isExternal) {
+      badgeLabel = stall?.label ?? 'External failure';
+      headline = 'Blocked on an external failure';
+    } else {
+      const noun = stage === 'submit' ? 'submit'
+        : stage === 'promote' ? 'promote'
+          : stage === 'canary' ? 'canary'
+            : 'worker';
+      badgeLabel = stall?.label
+        ?? (stage === 'submit' ? 'Submit failed'
+          : stage === 'promote' || stage === 'canary' ? 'Promote failed'
+            : 'Dispatch failed');
+      headline = count && limit
+        ? `Stopped after ${count} of ${limit} ${noun} ${limit === 1 ? 'attempt' : 'attempts'}`
+        : `Stopped after repeated ${noun} failures`;
+    }
+    causeLabel = 'Why';
+    cause = rawCause
+      ? humanizeStallCause(rawCause)
+      : 'No error message was recorded. Open Details to check the thread and timeline.';
+    if (hasSubmitted) {
+      primaryAction = 'inspect';
+      guidance = 'Change is already submitted. Open Details to inspect the failure, defer, or park to hold.';
+    } else if (actorState === 'working') {
+      primaryAction = 'defer';
+      guidance = `A worker is still running. ${deferLabel} to let it finish, or inspect before retrying.`;
+    } else if (isExternal && canUnblock) {
+      primaryAction = 'unblock';
+      guidance = 'Resume once the external issue clears, unblock to nudge lead, retry, or park.';
+    } else {
+      primaryAction = 'retry';
+      guidance = 'Auto-retries are paused. Retry to run another attempt, inspect to split or debug, or park to hold.';
+    }
+  } else if (kind === 'conflict_peeled') {
+    const legacy = LEGACY_PEEL_ASK_RE.exec(ask);
+    const count = stall?.count ?? (task.change?.peel_count && task.change.peel_count > 0 ? task.change.peel_count : null)
+      ?? (legacy ? Number(legacy[1]) : null);
+    const changeFiles = task.change?.conflict_files ?? [];
+    const stallFiles = stall?.conflict_files ?? [];
+    allConflicts = changeFiles.length > 0
+      ? changeFiles
+      : stallFiles.length > 0
+        ? stallFiles
+        : (legacy?.[2]?.trim() ? [legacy[2].trim()] : []);
+    if (allConflicts.length > 0) {
+      const shown = allConflicts.slice(0, 3).join(', ');
+      conflicts = allConflicts.length > 3 ? `${shown} (+${allConflicts.length - 3} more)` : shown;
+    }
+    badgeLabel = stall?.label ?? 'Merge conflict';
+    headline = count && count > 0
+      ? `Pulled from merge train ${count} ${count === 1 ? 'time' : 'times'} due to conflicts`
+      : 'Pulled from merge train due to conflicts';
+    setFailCause('Last error', false);
+    if (actorState === 'working') {
+      primaryAction = 'defer';
+      guidance = `A worker is still running. ${deferLabel} to let it finish, or inspect conflicts.`;
+    } else if (canRetry) {
+      primaryAction = 'retry';
+      guidance = 'Retry to requeue for rebase, inspect conflicting files, or park until overlapping work lands.';
+    } else {
+      primaryAction = 'inspect';
+      guidance = 'Open Details to inspect conflicting files, defer, or park until overlapping work lands.';
+    }
+  } else {
+    tone = 'warn';
+    const hasExtWait = (task.waiting_on ?? []).some((w) => resolveWaitingEntryKind(w) === 'external');
+    const stage = stall?.stage ?? (hasExtWait ? 'external' : task.status);
+    const elapsedMs = attention.since_ms > 0 ? Math.max(0, nowMs - attention.since_ms) : 0;
+    const elapsedStr = elapsedMs > 0
+      ? formatTaskCompactDuration(elapsedMs)
+      : (LEGACY_IDLE_ASK_RE.exec(ask)?.[1] ?? '');
+    const forPart = elapsedStr ? ` for ${elapsedStr}` : '';
+    const slaPart = stall?.sla_ms && stall.sla_ms > 0
+      ? ` (${formatTaskCompactDuration(stall.sla_ms)} threshold)`
+      : '';
+    if (stage === 'external') {
+      badgeLabel = stall?.label ?? 'External wait';
+      headline = `Waiting on external dependency${forPart}${slaPart}`;
+      const rawCause = stall?.cause ?? (blockedReason ? oneLineBlocker(blockedReason, 200) : null);
+      if (rawCause) {
+        causeLabel = 'Why';
+        cause = humanizeStallCause(rawCause);
+      }
+    } else if (stage === 'in_review') {
+      badgeLabel = stall?.label ?? 'Quiet in review';
+      headline = `No task update${forPart} while in review${slaPart}`;
+    } else if (stage === 'approved' || task.status === 'approved') {
+      badgeLabel = stall?.label ?? 'Waiting to land';
+      headline = `No task update${forPart} while approved${slaPart}`;
+      setFailCause('Last error', false);
+    } else {
+      badgeLabel = stall?.label ?? 'No recent update';
+      headline = `No task update${forPart} while in progress${slaPart}`;
+      setFailCause('Prior error', true);
+    }
+    if (actorState === 'working') {
+      primaryAction = 'defer';
+      guidance = `${actorRole} is still active — no update was posted yet. ${deferLabel} to keep waiting, or ${canRetry ? 'check Details before retrying.' : 'open Details to check progress.'}`;
+    } else if (task.status === 'in_review' || task.status === 'approved') {
+      primaryAction = 'inspect';
+      guidance = `Unblock to nudge lead, check Details for ${task.status === 'in_review' ? 'review' : 'landing'} status, ${deferLabel.toLowerCase()}, or park.`;
+    } else if (stage === 'external') {
+      primaryAction = 'defer';
+      guidance = `${deferLabel} while waiting, check Details, or park to hold.`;
+    } else if (actorState === 'offline' || actorState === 'stale') {
+      primaryAction = canRetry ? 'retry' : 'inspect';
+      guidance = 'No active worker update. Retry to requeue, check Details, or park to hold.';
+    } else {
+      primaryAction = 'inspect';
+      guidance = canRetry
+        ? `Check Details to see if work is stuck, retry to requeue, or ${deferLabel.toLowerCase()} to wait.`
+        : `Check Details to see if work is stuck, ${deferLabel.toLowerCase()} to wait, or park to hold.`;
+    }
+  }
+
+  let detail: string | null = null;
+  if (opts.includeDetail) {
+    const includeDispatchDetail = !(kind === 'idle_past_sla'
+      && (task.status === 'in_review' || task.status === 'approved'));
+    const baseDetail = buildBlockerDetail(
+      {
+        blockedReason, parkedReason, parkedStage, circuitOpen,
+        promote, canary, submit, dispatch: includeDispatchDetail ? dispatch : null, deps: [],
+      },
+      cause ?? headline,
+    );
+    const conflictSec = allConflicts.length > 0
+      ? `Conflicting files (${allConflicts.length}):\n${allConflicts.map((f) => `- ${f}`).join('\n')}`
+      : null;
+    const parts = [conflictSec, baseDetail].filter((p): p is string => Boolean(p));
+    detail = parts.length > 0 ? clipChars(parts.join('\n\n'), MAX_BLOCKER_DETAIL_CHARS) : null;
+  }
+
+  return frz({
+    kind,
+    tone,
+    badgeLabel,
+    headline,
+    causeLabel,
+    cause,
+    conflicts,
+    actorRole,
+    actor,
+    actorState,
+    actorStatusText,
+    progress,
+    guidance,
+    primaryAction,
+    canRetry,
+    canUnblock,
+    detail,
+  });
+}
+
+/** Builds a calm, non-alarming diagnosis block for an automatically handled task. */
+export function resolveTaskAutoHandlingDiagnosis(
+  task: TaskRow,
+  auto: TaskAutoHandling | null | undefined,
+  opts: {
+    readonly nowMs?: number | undefined;
+    readonly deferMs?: number | undefined;
+    readonly includeDetail?: boolean | undefined;
+    readonly overlayBody?: Readonly<Record<string, unknown>> | null | undefined;
+  } = {},
+): TaskStallDiagnosis | null {
+  if (!auto) return null;
+  const base = resolveTaskStallDiagnosis(task, { ...auto, reason: 'stalled', ask: '' }, opts);
+  if (!base) return null;
+  const k = auto.kind;
+  const lowerBase = base.headline ? `${base.headline[0]!.toLowerCase()}${base.headline.slice(1)}` : '';
+  const headline = auto.summary.trim() || (
+    k === 'auto_rebasing' ? `Rebasing automatically \u2014 ${lowerBase}`
+      : k === 'auto_retrying' ? 'Retry in progress \u2014 worker is still running'
+        : k === 'auto_landing' ? 'Queued for automatic landing'
+          : `${task.status === 'in_review' ? 'Still in review' : 'Still running'} \u2014 ${lowerBase}`
+  );
+  const cause = base.kind === 'retry_capped' && base.cause?.startsWith('No error message was recorded.') ? null : base.cause;
+  const [, activeText, stopText] = AUTO_HANDLING_META[k];
+  return frz({
+    ...base,
+    tone: 'info',
+    autoHandlingKind: k,
+    badgeLabel: auto.label,
+    headline,
+    causeLabel: !cause ? null : (base.causeLabel === 'Why' ? 'Prior error' : base.causeLabel),
+    cause,
+    guidance: `No action needed \u2014 ${activeText || `the ${base.actorRole.toLowerCase()} is still active`}. It moves to Needs You if ${stopText}.`,
+    primaryAction: 'none',
+    canRetry: base.canRetry && k !== 'auto_landing',
+  });
+}
+
+/** Returns the secondary card subtitle for a task, never exposing stale `active_form` on blocked tasks. */
+export function resolveTaskSubtitle(task: TaskRow): string {
+  if (task.status === 'blocked') return '';
+  return task.active_form || task.summary || '';
+}
+
+export function startOfLocalDayMs(nowMs: number): number {
+  const d = new Date(nowMs);
+  d.setHours(0, 0, 0, 0);
+  return d.getTime();
+}
+
+export function unresolvedPrereqsOf(
+  task: TaskRow,
+  byId: ReadonlyMap<string, TaskRow>,
+): readonly TaskPrereqEntry[] {
+  if (task.prerequisites.length > 0) {
+    return task.prerequisites.filter((p) => !p.resolved && p.status !== 'done');
+  }
+  const out: TaskPrereqEntry[] = [];
+  for (const depId of task.depends_on) {
+    const dep = byId.get(depId);
+    if (!dep) {
+      out.push(frz({ id: depId, exists: false, deleted: false, title: null, status: null, resolved: false, stub: 'Prerequisite unavailable' }));
+    } else if (dep.status !== 'done') {
+      out.push(frz({ id: dep.id, exists: true, deleted: false, title: dep.title, status: dep.status, resolved: false }));
+    }
+  }
+  return frz(out);
+}
+
+export function ancestorTrailOf(
+  task: TaskRow,
+  byId: ReadonlyMap<string, TaskRow>,
+): readonly { readonly id: string; readonly title: string }[] {
+  const trail: { readonly id: string; readonly title: string }[] = [];
+  const seen = new Set<string>([task.id]);
+  let curId = task.parent_id;
+  while (curId && !seen.has(curId) && trail.length < 12) {
+    seen.add(curId);
+    const node = byId.get(curId);
+    trail.unshift(frz({ id: curId, title: node?.title ?? curId }));
+    curId = node?.parent_id ?? null;
+  }
+  return frz(trail);
+}
+
+const TASK_TAG_EXCLUDE: SearchTagExclude = {
+  tags: new Set(['task', 'waiting']),
+  prefixes: ['waiting:', 'status:', 'priority:'],
+};
+
+/** Declared `#<tag>` facets surfaced by `tasks.board` inside `<imp-omnibox mode="search">`. */
+export const TASK_SEARCH_TAGS: readonly PageSearchTag[] = frz([
+  { tag: 'needs_you', description: 'Needs your action', icon: 'inbox', alwaysShow: true },
+  { tag: 'attention', description: 'Needs decision or blocked escalation', icon: 'alert-circle', alwaysShow: true },
+  { tag: 'waiting:me', description: 'Waiting on you', icon: 'hourglass', alwaysShow: true },
+  { tag: 'waiting', description: 'Has active wait', icon: 'hourglass' },
+  { tag: 'reason:decision', description: 'Decision needed', icon: 'alert-circle' },
+  { tag: 'reason:review', description: 'Awaiting your review', icon: 'eye' },
+  { tag: 'reason:triage', description: 'Awaiting triage', icon: 'inbox' },
+  { tag: 'reason:stalled', description: 'Stalled or failed (action needed)', icon: 'alert-triangle' },
+  { tag: 'auto_handling', description: 'Auto-handling (no action needed)', icon: 'refresh-cw' },
+  { tag: 'in_progress', description: 'In progress', icon: 'bot', alwaysShow: true },
+  { tag: 'in_review', description: 'In review', icon: 'eye', alwaysShow: true },
+  { tag: 'blocked', description: 'Blocked tasks', icon: 'alert-triangle', alwaysShow: true },
+  { tag: 'todo', description: 'Todo', icon: 'square' },
+  { tag: 'approved', description: 'Approved', icon: 'check' },
+  { tag: 'needs_decision', description: 'Needs decision', icon: 'alert-circle' },
+  { tag: 'done', description: 'Done', icon: 'check-circle', alwaysShow: true },
+  { tag: 'archived', description: 'Archived', icon: 'folder' },
+  { tag: 'working', description: 'Actively in progress', icon: 'bot' },
+  { tag: 'container', description: 'Container task with subtasks', icon: 'folder' },
+  { tag: 'proposal', description: 'Proposed grouping', icon: 'folder' },
+]);
+
+function formatTaskWaitingTag(entry: TaskWaitingEntry): string | null {
+  const kind = resolveWaitingEntryKind(entry);
+  const id = stripAt(entry.target).replace(/^(?:human|agent|role|external):/i, '').trim().toLowerCase();
+  if (!id) return null;
+  const tok = `waiting:${kind}:${id}`;
+  return isSearchTagBody(tok) ? tok : null;
+}
+
+function collectRealTaskTags(task: TaskRow): string[] {
+  const out = new Set<string>();
+  for (const raw of task.tags) {
+    const t = sanitizeNodeSearchTag(raw, TASK_TAG_EXCLUDE);
+    if (t) out.add(t);
+  }
+  return [...out];
+}
+
+/**
+ * Collects canonical lowercase `#` search tags for a task, deriving `#waiting*` strictly
+ * from typed `waiting_on` / `descendant_waiting` entries (never raw `waiting:*` node tags).
+ */
+export function collectTaskSearchTags(task: TaskRow, viewerHandle?: string): readonly string[] {
+  const out = new Set<string>();
+  out.add(task.status);
+  out.add(`status:${task.status}`);
+  if (Number.isFinite(task.priority)) out.add(`priority:${Math.trunc(task.priority)}`);
+  const waitMe = isWaitingOnYouTask(task, viewerHandle);
+  const att = resolveTaskAttention(task, viewerHandle ? { viewerHandle } : {});
+  if (att) {
+    out.add('needs_you');
+    out.add(`reason:${att.reason}`);
+  } else if (resolveTaskAutoHandling(task)) {
+    out.add('auto_handling');
+  }
+  if (waitMe || isBlockedEscalationTask(task, viewerHandle) || att !== null) out.add('attention');
+  if (task.status === 'in_progress' || (task.rollup?.active_leaves ?? 0) > 0) out.add('working');
+  const entries = [...(task.waiting_on ?? []), ...(task.descendant_waiting ?? [])];
+  if (waitMe || entries.length > 0) out.add('waiting');
+  if (waitMe) out.add('waiting:me');
+  for (const w of entries) {
+    const ct = formatTaskWaitingTag(w);
+    if (ct) out.add(ct);
+  }
+  if (isContainerTask(task)) out.add('container');
+  if (task.channel) {
+    const ch = sanitizeNodeSearchTag(`channel:${task.channel}`, TASK_TAG_EXCLUDE);
+    if (ch) out.add(ch);
+  }
+  for (const t of collectRealTaskTags(task)) out.add(t);
+  return [...out];
+}
+
+function matchesTaskWaitingToken(task: TaskRow, tok: string, viewerHandle?: string): boolean {
+  if (tok === 'waiting:me' || tok === 'waiting:human') {
+    return isWaitingOnYouTask(task, viewerHandle);
+  }
+  const rest = tok.slice('waiting:'.length);
+  const entries = [...(task.waiting_on ?? []), ...(task.descendant_waiting ?? [])];
+  if (rest.startsWith('@')) {
+    const who = stripAgentPrincipal(rest).toLowerCase();
+    const active = stripAgentPrincipal(resolveTaskAssignee(task)).toLowerCase();
+    return who.length > 0 && (
+      entries.some(
+        (w) => resolveWaitingEntryKind(w) === 'agent' && stripAgentPrincipal(w.target).toLowerCase() === who,
+      )
+      || stripAgentPrincipal(task.owner ?? '').toLowerCase() === who
+      || (active.length > 0 && active === who)
+    );
+  }
+  if (rest.startsWith('human:') || rest.startsWith('agent:')) {
+    return entries.some((w) => formatTaskWaitingTag(w) === tok);
+  }
+  if (rest.startsWith('role:')) {
+    const role = rest.slice(5);
+    return entries.some(
+      (w) => resolveWaitingEntryKind(w) === 'role' && stripAt(w.target).replace(/^role:/i, '').toLowerCase() === role,
+    );
+  }
+  if (rest.startsWith('external:')) {
+    const ext = rest.slice(9);
+    return entries.some((w) => resolveWaitingEntryKind(w) === 'external' && w.target.toLowerCase().includes(ext))
+      || (task.status === 'blocked' && task.blocked_kind === 'external');
+  }
+  return entries.some((w) => w.target.toLowerCase().includes(rest));
+}
+
+export function collectTaskActors(task: TaskRow): readonly string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const push = (raw: string | null | undefined): void => {
+    const clean = raw?.trim() ?? '';
+    if (!clean) return;
+    const lc = clean.toLowerCase();
+    if (seen.has(lc)) return;
+    seen.add(lc);
+    out.push(clean);
+  };
+  for (const a of task.edges?.assigned_to ?? []) push(a);
+  for (const a of task.edges?.working_on ?? []) push(a);
+  for (const a of task.edges?.review_by ?? []) push(a);
+  push(task.dispatched_worker);
+  push(task.dispatched_reviewer);
+  push(task.assignee);
+  push(task.owner);
+  for (const r of task.reviewers ?? []) push(r);
+  for (const r of task.review?.reviewers ?? []) push(r);
+  return out;
+}
+
+export function matchesTaskOwner(task: TaskRow, wantRaw: string, viewerHandle?: string): boolean {
+  const want = wantRaw.trim().toLowerCase();
+  if (!want) return true;
+  const actors = collectTaskActors(task);
+  if (want === 'unassigned') {
+    return actors.every((a) => a.toLowerCase().startsWith('role:') || isSyntheticTaskPrincipal(a));
+  }
+  if (want === 'me') {
+    return actors.some((a) => {
+      const lc = a.toLowerCase();
+      if (lc.startsWith('human:')) return isViewerHumanTarget(a, viewerHandle);
+      if (lc.includes(':')) return false;
+      const cleanViewer = normalizeHumanHandle(viewerHandle ?? '');
+      const bare = normalizeHumanHandle(a);
+      return bare === 'owner' || bare === 'human' || (Boolean(cleanViewer) && bare === cleanViewer);
+    });
+  }
+  const bare = want.replace(/^@+/, '');
+  return actors.some((a) => {
+    const al = a.toLowerCase();
+    return al === bare
+      || al.replace(/^agent:/, '') === bare
+      || al.replace(/^human:/, '') === bare;
+  });
+}
+
+export function matchesTaskRole(task: TaskRow, wantRaw: string): boolean {
+  const bare = wantRaw.trim().toLowerCase().replace(/^role:/, '');
+  if (!bare) return true;
+  const full = `role:${bare}`;
+  const inActors = [
+    ...(task.edges?.assigned_to ?? []),
+    ...(task.edges?.review_by ?? []),
+    ...(task.reviewers ?? []),
+    ...(task.review?.reviewers ?? []),
+  ].some((a) => a.trim().toLowerCase() === full);
+  if (inActors) return true;
+  return (task.waiting_on ?? []).some(
+    (w) => resolveWaitingEntryKind(w) === 'role' && stripAt(w.target).replace(/^role:/i, '').toLowerCase() === bare,
+  );
+}
+
+export function matchesTaskStage(task: TaskRow, stage: TaskStageFilter, att: TaskAttention | null): boolean {
+  switch (stage) {
+    case 'queued':
+      return task.status === 'todo';
+    case 'in_progress':
+      return task.status === 'in_progress';
+    case 'in_review':
+      return task.status === 'in_review';
+    case 'merge_train':
+      return task.status === 'approved';
+    case 'done':
+      return task.status === 'done';
+    case 'blocked':
+      return task.status === 'blocked' || att?.reason === 'stalled';
+  }
+}
+
+const clipSearchText = (raw: string, max: number): string => {
+  const s = raw.replace(/\s+/g, ' ').trim();
+  return s.length <= max ? s : `${s.slice(0, max - 1).trimEnd()}\u2026`;
+};
+
+/** Builds page-scoped search entries for `tasks.board` rows (incl. collapsed batches/workstreams) & peer items. */
+export function buildTaskSearchItems(
+  entries: readonly { readonly task: TaskRow; readonly category: string; readonly workstream?: string }[],
+  opts: {
+    readonly viewerHandle?: string;
+    readonly proposals?: readonly TaskProposal[];
+    readonly triageItems?: readonly TaskTriageItem[];
+    readonly inboxItems?: readonly TaskInboxItem[];
+    readonly formatStatus?: (status: TaskStatus) => string;
+    readonly resolveTaskTarget?: (taskId: string) => HTMLElement | null;
+    readonly resolveProposalTarget?: (proposalId: string) => HTMLElement | null;
+    readonly resolvePeerTarget?: (navKey: string) => HTMLElement | null;
+    readonly onSelectTask?: (taskId: string) => void;
+  } = {},
+): readonly PageSearchItem[] {
+  const out: PageSearchItem[] = [];
+  const seen = new Set<string>();
+  for (const { task: t, category, workstream } of entries) {
+    if (seen.has(t.id)) continue;
+    seen.add(t.id);
+    const assignee = resolveTaskAssignee(t);
+    const areas = extractTaskAreas(t);
+    const area = primaryAreaOfTask(t) ?? '';
+    const st = opts.formatStatus ? opts.formatStatus(t.status) : t.status;
+    const prio = `P${Math.trunc(t.priority)}`;
+    const realTags = collectRealTaskTags(t);
+    const att = resolveTaskAttention(t, opts.viewerHandle ? { viewerHandle: opts.viewerHandle } : {});
+    const ah = att ? null : resolveTaskAutoHandling(t);
+    const reviewers = t.review?.reviewers ?? t.reviewers ?? [];
+    const changeRef = t.change?.pending_change ?? t.change?.submitted_change ?? '';
+    const blocker = t.status === 'blocked' ? resolveTaskBlocker(t, { viewerHandle: opts.viewerHandle }) : null;
+    const line = t.status === 'blocked'
+      ? (blocker?.summary ?? 'Blocked — no reason recorded')
+      : (t.active_form ?? t.summary ?? '');
+    const desc = clipSearchText(
+      [st, t.id, assignee, area, workstream ?? '', changeRef, line].filter(Boolean).join(' \u00b7 '),
+      200,
+    );
+    const kws = new Set<string>([
+      t.id, t.status, st, prio,
+      t.owner ?? '', assignee, assignee ? `@${stripAgentPrincipal(assignee)}` : '',
+      ...reviewers,
+      t.channel ?? '', area, ...areas, ...areas.map((a) => `area:${a}`),
+      workstream ?? '', t.parent_title ?? '',
+      att?.reason ?? '', att ? `reason:${att.reason}` : '',
+      ah?.label ?? '', ah ? 'auto_handling' : '',
+      t.change?.pending_change ?? '', t.change?.submitted_change ?? '',
+      t.change?.batch_id ? `batch:${t.change.batch_id}` : '',
+      t.status === 'blocked' ? '' : (t.active_form ?? ''),
+      blocker?.label ?? '', blocker?.summary ?? '', t.summary ?? '',
+      ...realTags,
+    ].map((s) => s.trim()).filter(Boolean));
+    out.push({
+      id: `item:${t.id}`,
+      label: clipSearchText(t.title || t.id, 120),
+      ...(desc ? { description: desc } : {}),
+      category,
+      badge: prio,
+      icon: 'check-square',
+      keywords: [...kws],
+      tags: collectTaskSearchTags(t, opts.viewerHandle),
+      ...(opts.resolveTaskTarget ? { resolveTarget: () => opts.resolveTaskTarget!(t.id) } : {}),
+      ...(opts.onSelectTask ? { onSelect: () => opts.onSelectTask!(t.id) } : {}),
+    });
+  }
+  for (const p of opts.proposals ?? []) {
+    const pTags = ['proposal', 'attention', 'needs_you', 'reason:triage'];
+    if (p.area) {
+      const at = sanitizeNodeSearchTag(`area:${p.area}`, TASK_TAG_EXCLUDE);
+      if (at) pTags.push(at);
+    }
+    const desc = clipSearchText([p.area ?? '', p.rule, `${p.members.length} tasks`].filter(Boolean).join(' \u00b7 '), 200);
+    out.push({
+      id: `item:${p.id}`,
+      label: clipSearchText(p.title || p.id, 120),
+      ...(desc ? { description: desc } : {}),
+      category: 'Triage',
+      badge: 'Proposal',
+      icon: 'folder',
+      keywords: [p.id, 'triage', p.area ?? '', p.rule, ...p.members.map((m) => m.title ?? m.id)].filter(Boolean),
+      tags: pTags,
+      ...(opts.resolveProposalTarget ? { resolveTarget: () => opts.resolveProposalTarget!(p.id) } : {}),
+    });
+  }
+  for (const tr of opts.triageItems ?? []) {
+    const tc = tr.context;
+    const label = tc?.headline || tr.title || tr.id;
+    const desc = [
+      tc?.kind_label || tr.kind,
+      tc?.source_label || tr.source,
+      tc?.rule_label ?? '',
+      ...tr.areas,
+      tc?.summary || tc?.why_it_matters || tr.ask,
+    ].filter(Boolean).join(' \u00b7 ');
+    out.push({
+      id: `item:triage:${tr.id}`,
+      label: clipSearchText(label, 120),
+      description: clipSearchText(desc, 200),
+      category: 'Triage',
+      badge: `P${tr.priority}`,
+      icon: 'inbox',
+      keywords: [
+        tr.id, 'triage', tr.title, tr.kind, tr.source, tr.author ?? '', ...tr.areas, tr.ask,
+        tc?.kind_label ?? '', tc?.source_label ?? '', tc?.rule_id ?? '', tc?.rule_label ?? '',
+        tc?.why_it_matters ?? '', tc?.scope_label ?? '',
+        ...(tc?.file_scopes ?? []),
+        ...(tc?.related_tasks.flatMap((rt) => [rt.id, rt.title ?? '']) ?? []),
+      ].filter(Boolean),
+      tags: ['attention', 'needs_you', 'reason:triage', ...tr.areas.map((a) => `area:${a}`)],
+      ...(opts.resolvePeerTarget ? { resolveTarget: () => opts.resolvePeerTarget!(`triage:${tr.id}`) } : {}),
+    });
+  }
+  for (const ib of opts.inboxItems ?? []) {
+    out.push({
+      id: `item:inbox:${ib.id}`,
+      label: clipSearchText(ib.title || ib.id, 120),
+      description: clipSearchText([ib.kind, ib.requester, ib.ask].filter(Boolean).join(' \u00b7 '), 200),
+      category: ib.reason === 'review' ? 'Review' : 'Decision',
+      badge: ib.reason === 'review' ? 'Review' : 'Decision',
+      icon: ib.reason === 'review' ? 'eye' : 'alert-circle',
+      keywords: [ib.id, ib.reason, ib.kind, ib.requester, ib.ask].filter(Boolean),
+      tags: ['attention', 'needs_you', `reason:${ib.reason}`],
+      ...(opts.resolvePeerTarget ? { resolveTarget: () => opts.resolvePeerTarget!(`inbox:${ib.id}`) } : {}),
+    });
+  }
+  return out;
+}
+
+export function matchesTaskFilter(
+  task: TaskRow,
+  filter: TaskFilterInput,
+  viewerHandle?: string,
+  opts: {
+    readonly attention?: TaskAttention | null;
+    readonly nowMs?: number;
+    readonly sla?: TaskSlaThresholds;
+    readonly batchId?: string | null;
+  } = {},
+): boolean {
+  let cachedAreas: readonly string[] | null = null;
+  const areasOf = (): readonly string[] => (cachedAreas ??= extractTaskAreas(task));
+  let attResolved = opts.attention !== undefined;
+  let cachedAtt: TaskAttention | null = opts.attention ?? null;
+  const attOf = (): TaskAttention | null => {
+    if (!attResolved) {
+      attResolved = true;
+      cachedAtt = resolveTaskAttention(task, {
+        ...(viewerHandle ? { viewerHandle } : {}),
+        ...(opts.nowMs !== undefined ? { nowMs: opts.nowMs } : {}),
+        ...(opts.sla ? { sla: opts.sla } : {}),
+      });
+    }
+    return cachedAtt;
+  };
+  const taskBatch = (opts.batchId !== undefined ? opts.batchId : task.change?.batch_id)?.trim().toLowerCase() ?? '';
+
+  const scope = filter.scope.trim().toLowerCase();
+  if (scope && scope !== 'all') {
+    if (scope === 'waiting:me') {
+      if (!isWaitingOnYouTask(task, viewerHandle)) return false;
+    } else if (scope.startsWith('area:')) {
+      const want = scope.slice(5).trim();
+      if (!areasOf().includes(want)) return false;
+    } else if (scope.startsWith('channel:')) {
+      const want = scope.slice(8).trim();
+      if ((task.channel ?? '').toLowerCase() !== want) return false;
+    } else if (scope.startsWith('tag:')) {
+      const want = scope.slice(4).trim();
+      if (!collectRealTaskTags(task).includes(want)) return false;
+    } else if (!areasOf().includes(scope)) {
+      return false;
+    }
+  }
+
+  if (filter.filter && filter.filter.trim()) {
+    const ft = parseTaskFilterTokens(filter.filter);
+    if (ft.needsYou && attOf() === null) return false;
+    if (ft.reasons.length > 0) {
+      const a = attOf();
+      if (!a || !ft.reasons.includes(a.reason)) return false;
+    }
+    if (ft.owner && !matchesTaskOwner(task, ft.owner, viewerHandle)) return false;
+    if (ft.role && !matchesTaskRole(task, ft.role)) return false;
+    if (ft.batch && taskBatch !== ft.batch.toLowerCase()) return false;
+    if (ft.stage && !matchesTaskStage(task, ft.stage, ft.stage === 'blocked' ? attOf() : null)) return false;
+  }
+
+  const rawQ = filter.q.trim();
+  const tokens = rawQ ? rawQ.split(/\s+/).filter(Boolean) : [];
+  const wantStatus = filter.status.trim().toLowerCase();
+  if (wantStatus && wantStatus !== 'all') {
+    if (task.status !== wantStatus) return false;
+  } else if (
+    task.status === 'archived'
+    && !tokens.some((t) => {
+      const l = t.toLowerCase();
+      return l === 'status:archived' || l === '#status:archived' || l === '#archived';
+    })
+  ) {
+    return false;
+  }
+
+  if (tokens.length === 0) return true;
+  let cachedTags: readonly string[] | null = null;
+  for (const rawTok of tokens) {
+    const tok = rawTok.toLowerCase();
+    if (tok.startsWith('#')) {
+      const tag = tok.slice(1);
+      if (!tag) continue;
+      if (isSearchTagBody(tag)) {
+        if (tag.startsWith('waiting:')) {
+          if (!matchesTaskWaitingToken(task, tag, viewerHandle)) return false;
+          continue;
+        }
+        if (cachedTags === null) cachedTags = collectTaskSearchTags(task, viewerHandle);
+        if (!cachedTags.includes(tag)) return false;
+        continue;
+      }
+    }
+    if (tok.startsWith('waiting:')) {
+      if (!matchesTaskWaitingToken(task, tok, viewerHandle)) return false;
+      continue;
+    }
+    if (tok.startsWith('status:')) {
+      if (task.status !== tok.slice(7)) return false;
+      continue;
+    }
+    if (tok.startsWith('reason:')) {
+      if ((attOf()?.reason ?? '') !== tok.slice(7)) return false;
+      continue;
+    }
+    if (tok.startsWith('owner:')) {
+      if (!matchesTaskOwner(task, tok.slice(6), viewerHandle)) return false;
+      continue;
+    }
+    if (tok.startsWith('role:')) {
+      if (!matchesTaskRole(task, tok.slice(5))) return false;
+      continue;
+    }
+    if (tok.startsWith('batch:')) {
+      if (taskBatch !== tok.slice(6)) return false;
+      continue;
+    }
+    if (tok.startsWith('area:')) {
+      if (!areasOf().includes(tok.slice(5))) return false;
+      continue;
+    }
+    if (tok.startsWith('channel:')) {
+      if ((task.channel ?? '').toLowerCase() !== tok.slice(8)) return false;
+      continue;
+    }
+    const hay = [
+      task.id,
+      task.title,
+      task.summary ?? '',
+      task.owner ?? '',
+      resolveTaskAssignee(task),
+      task.channel ?? '',
+      task.active_form ?? '',
+      task.blocked_reason ?? '',
+      task.parked_reason ?? '',
+      task.blocker?.summary ?? '',
+      task.parent_title ?? '',
+      task.change?.pending_change ?? '',
+      task.change?.submitted_change ?? '',
+      ...areasOf(),
+      ...collectRealTaskTags(task),
+    ]
+      .join('\n')
+      .toLowerCase();
+    if (!hay.includes(tok)) return false;
+  }
+  return true;
+}
+
+export function hasActiveBoardFilter(filter: TaskFilterInput): boolean {
+  const sc = filter.scope.trim().toLowerCase();
+  const st = filter.status.trim().toLowerCase();
+  return Boolean(
+    (sc && sc !== 'all')
+    || (st && st !== 'all')
+    || filter.q.trim()
+    || (filter.filter ?? '').trim(),
+  );
+}
+
+/** Returns true when any task-narrowing filter (excluding Explore's `completed` toggle) is active. */
+export function hasNarrowingTaskFilter(filter: TaskFilterInput): boolean {
+  const sc = filter.scope.trim().toLowerCase();
+  const st = filter.status.trim().toLowerCase();
+  if ((sc && sc !== 'all') || (st && st !== 'all') || filter.q.trim()) return true;
+  if (!filter.filter?.trim()) return false;
+  const ft = parseTaskFilterTokens(filter.filter);
+  return Boolean(ft.needsYou || ft.reasons.length > 0 || ft.owner || ft.role || ft.batch || ft.stage);
+}
+
+/** Returns true when filtering requests `done` or `archived` tasks (requiring `include_archived=true` on list fetch). */
+export function needsTerminalTaskFetch(status: string, q = '', filter = ''): boolean {
+  const st = status.trim().toLowerCase();
+  if (st === 'done' || st === 'archived') return true;
+  if (filter.trim() && parseTaskFilterTokens(filter).stage === 'done') return true;
+  const rawQ = q.trim().toLowerCase();
+  if (!rawQ) return false;
+  return rawQ.split(/\s+/).some((tok) =>
+    tok === 'status:done' || tok === 'status:archived'
+    || tok === '#done' || tok === '#archived'
+    || tok === '#status:done' || tok === '#status:archived',
+  );
+}
+
+/** Returns true when any `scope`/`status`/`filter`/`q` filter is active on the current Tasks tab. */
+export function hasActiveTaskViewFilter(state: TaskFilterState): boolean {
+  return hasActiveBoardFilter(state);
+}
+
+function stripAt(raw: string): string {
+  return (typeof raw === 'string' ? raw : '').trim().replace(/^@+/, '').trim();
+}
+
+/** Returns true when `handle` is empty or a generic human placeholder. */
+export function isGenericHumanHandle(handle: string): boolean {
+  return GENERIC_HUMAN_HANDLES.has(handle.trim().toLowerCase());
+}
+
+/** Normalizes a human handle or email-form principal into a lowercase ASCII display handle. */
+export function normalizeHumanHandle(raw: string): string {
+  const s = stripAt(raw);
+  if (!s || NON_HUMAN_PREFIX_RE.test(s)) return '';
+  const noPrefix = s.replace(/^human:/i, '').trim().replace(/^@+/, '');
+  const local = noPrefix.split('@')[0] ?? '';
+  return local.toLowerCase().replace(/[^a-z0-9._-]/g, '').slice(0, 64);
+}
+
+/** Strips leading `@` and `agent:` prefixes while preserving the exact principal ID and casing. */
+export function stripAgentPrincipal(raw: string): string {
+  const s = stripAt(raw);
+  return /^agent:/i.test(s) ? stripAt(s.slice(6)) : s;
+}
+
+/** Returns true for synthetic/non-profile handles (`system`, `store`, `unknown`, `role:*`, `node:*`, `external:*`). */
+export function isSyntheticTaskPrincipal(raw: string): boolean {
+  const s = stripAt(raw);
+  if (!s || NON_PROFILE_PREFIX_RE.test(s)) return true;
+  const bare = stripAgentPrincipal(s);
+  return !bare || SYNTHETIC_PRINCIPAL_RE.test(bare) || NON_PROFILE_PREFIX_RE.test(bare);
+}
+
+/** Builds the canonical deep-link URL for an exact agent or human profile. */
+export function taskProfileHref(target: TaskProfileTarget): string {
+  const q = encodeURIComponent(target.id);
+  if (target.kind === 'human') return `/?view=agents&human=${q}`;
+  return target.id ? `/?view=agents&agent=${q}` : '/?view=agents';
+}
+
+/** Builds the canonical Workbench navigation patch for a resolved agent or human profile. */
+export function taskProfileRoute(target: TaskProfileTarget): TaskProfileRoute {
+  return target.kind === 'human'
+    ? frz({ view: 'agents', agent: '', human: target.id, focus: '' })
+    : frz({ view: 'agents', agent: target.id, human: '', focus: '' });
+}
+
+/** Resolves a principal or `@mention` into an exact agent/human profile target, or `null` when non-profile. */
+export function resolveTaskProfileTarget(
+  raw: string,
+  kindHint?: 'human' | 'agent' | 'role' | 'external' | 'system',
+  ctx?: TaskProfileContext,
+): TaskProfileTarget | null {
+  if (kindHint === 'role' || kindHint === 'external' || kindHint === 'system') return null;
+  const s = stripAt(raw);
+  if (!s || NON_PROFILE_PREFIX_RE.test(s)) return null;
+  const vc = normalizeHumanHandle(ctx?.viewerHandle ?? '');
+  const ev = vc && !isGenericHumanHandle(vc) ? vc : '';
+  const toHuman = (input: string): TaskProfileTarget | null => {
+    const h = normalizeHumanHandle(input);
+    if (!h) return input.replace(/^human:/i, '').trim() ? null : { kind: 'human', id: ev || 'owner' };
+    return { kind: 'human', id: isGenericHumanHandle(h) ? (ev || h) : h };
+  };
+  const toAgent = (input: string): TaskProfileTarget | null => {
+    const id = stripAgentPrincipal(input);
+    return !id || isSyntheticTaskPrincipal(id) || /^human:/i.test(id) || /\s/.test(id)
+      ? null
+      : { kind: 'agent', id };
+  };
+  if (/^human:/i.test(s)) return toHuman(s);
+  if (/^agent:/i.test(s)) return toAgent(s);
+  if (kindHint === 'human') return toHuman(s);
+  if (kindHint === 'agent') return toAgent(s);
+  if (SYNTHETIC_PRINCIPAL_RE.test(s) || /\s/.test(s)) return null;
+  const lower = s.toLowerCase();
+  if (isGenericHumanHandle(lower)) return { kind: 'human', id: ev || lower };
+  if (ev && lower === ev) return { kind: 'human', id: ev };
+  if (ctx?.knownAgents?.has(lower)) return { kind: 'agent', id: s };
+  if (ctx?.knownHumans?.has(lower)) return { kind: 'human', id: lower };
+  const looked = ctx?.lookupKind?.(s);
+  if (looked === 'agent') return { kind: 'agent', id: s };
+  if (looked === 'human') return { kind: 'human', id: lower };
+  if (s.includes('@')) return toHuman(s);
+  // Keep bare VCS `@HEAD` revision refs inert unless explicitly prefixed or a known actor.
+  return lower === 'head' ? null : { kind: 'agent', id: s };
+}
+
+/** Canonical deduplication key for comparing raw principals (e.g. `agent:worker-1` vs `worker-1`). */
+export function taskPrincipalKey(raw: string, ctx?: TaskProfileContext): string {
+  const s = stripAt(raw);
+  if (!s) return '';
+  const t = resolveTaskProfileTarget(s, undefined, ctx);
+  return t ? `${t.kind}:${t.id.toLowerCase()}` : `raw:${s.toLowerCase()}`;
+}
+
+function pickLastNonEmpty(list: readonly unknown[] | undefined): string {
+  if (!list) return '';
+  let fallback = '';
+  for (let i = list.length - 1; i >= 0; i -= 1) {
+    const item = list[i];
+    if (typeof item !== 'string') continue;
+    const clean = item.trim();
+    if (!clean) continue;
+    if (!isSyntheticTaskPrincipal(clean)) return clean;
+    if (!fallback) fallback = clean;
+  }
+  return fallback;
+}
+
+function pickPrincipalField(body: Readonly<Record<string, unknown>> | null | undefined, key: string): string {
+  if (!body) return '';
+  const v = body[key];
+  if (typeof v === 'string') return v.trim();
+  return Array.isArray(v) ? pickLastNonEmpty(v) : '';
+}
+
+/**
+ * Resolves exact concrete principals for a task, preferring dispatched reviewer (when `in_review`)
+ * or dispatched/working agent instances over generic assignee/owner fields.
+ */
+export function resolveTaskPrincipals(task: TaskRow, overlay?: TaskPrincipalOverlay): ResolvedTaskPrincipals {
+  const body = overlay?.body ?? null;
+  const reviewer =
+    task.dispatched_reviewer?.trim()
+    || pickLastNonEmpty(task.dispatched_reviewers)
+    || pickPrincipalField(body, 'dispatched_reviewer')
+    || pickPrincipalField(body, 'dispatched_reviewers');
+  const dispatchedWorker =
+    task.dispatched_worker?.trim()
+    || pickLastNonEmpty(task.dispatched_workers)
+    || task.dispatched_agent?.trim()
+    || task.dispatched_pm?.trim()
+    || pickPrincipalField(body, 'dispatched_worker')
+    || pickPrincipalField(body, 'dispatched_workers')
+    || pickPrincipalField(body, 'dispatched_agent')
+    || pickPrincipalField(body, 'dispatched_pm');
+  const activeWorking = isTerminalStatus(task.status) ? '' : pickLastNonEmpty(overlay?.workingOn);
+  const assignee =
+    task.assignee?.trim()
+    || pickPrincipalField(body, 'assignee')
+    || pickLastNonEmpty(overlay?.assignedTo);
+  const owner = task.owner?.trim() || pickPrincipalField(body, 'owner');
+  const order = task.status === 'in_review'
+    ? [reviewer, activeWorking, dispatchedWorker, assignee, owner]
+    : [dispatchedWorker, activeWorking, assignee, owner, reviewer];
+  const primary = order.find((c) => c.length > 0 && !isSyntheticTaskPrincipal(c)) ?? order.find(Boolean) ?? '';
+
+  const seenRev = new Set<string>();
+  const reviewers: string[] = [];
+  const pushRev = (raw: string | undefined): void => {
+    const clean = raw?.trim() ?? '';
+    if (!clean) return;
+    const k = taskPrincipalKey(clean);
+    if (!k || seenRev.has(k)) return;
+    seenRev.add(k);
+    reviewers.push(clean);
+  };
+  pushRev(reviewer);
+  for (const r of task.dispatched_reviewers ?? []) pushRev(r);
+  if (body) for (const r of asStringList(body['dispatched_reviewers'])) pushRev(r);
+  for (const r of task.reviewers ?? []) pushRev(r);
+  if (body) for (const r of asStringList(body['reviewers'])) pushRev(r);
+  for (const r of overlay?.reviewBy ?? []) pushRev(r);
+
+  return frz({
+    primary,
+    owner,
+    worker: dispatchedWorker || activeWorking,
+    reviewer,
+    assignee,
+    reviewers: frz(reviewers),
+  });
+}
+
+/** Returns the single most concrete active principal ID for a task (or `''`). */
+export function resolveTaskAssignee(task: TaskRow, overlay?: TaskPrincipalOverlay): string {
+  return resolveTaskPrincipals(task, overlay).primary;
+}
+
+/** Collects lowercase known agent/human handle sets from Store actors and explicit task principals. */
+export function collectTaskProfileContext(opts: {
+  readonly viewerHandle?: string | undefined;
+  readonly actors?: Iterable<{ readonly id: string; readonly tags?: readonly string[]; readonly deleted?: boolean }> | undefined;
+  readonly tasks?: Iterable<TaskRow> | undefined;
+  readonly timeline?: Iterable<TaskTimelineEvent> | undefined;
+  readonly lookupKind?: ((handle: string) => 'agent' | 'human' | null) | undefined;
+}): TaskProfileContext {
+  const knownAgents = new Set<string>();
+  const knownHumans = new Set<string>();
+  const recordPrefixed = (raw: string | null | undefined, hint?: 'agent' | 'human'): void => {
+    if (!raw) return;
+    const s = stripAt(raw);
+    if (!s || NON_PROFILE_PREFIX_RE.test(s)) return;
+    if (/^human:/i.test(s)) {
+      const h = normalizeHumanHandle(s);
+      if (h && !isGenericHumanHandle(h)) knownHumans.add(h);
+    } else if (/^agent:/i.test(s)) {
+      const a = stripAgentPrincipal(s).toLowerCase();
+      if (a && !isSyntheticTaskPrincipal(a)) knownAgents.add(a);
+    } else if (hint === 'human') {
+      const h = normalizeHumanHandle(s);
+      if (h && !isGenericHumanHandle(h)) knownHumans.add(h);
+    } else if (hint === 'agent') {
+      const a = stripAgentPrincipal(s).toLowerCase();
+      if (a && !isSyntheticTaskPrincipal(a)) knownAgents.add(a);
+    }
+  };
+  for (const a of opts.actors ?? []) {
+    if (a.deleted) continue;
+    const isH = Boolean(a.tags?.includes('human')) || /^human:/i.test(a.id);
+    if (isH) recordPrefixed(a.id, 'human');
+    else if (a.tags?.includes('agent') || /^agent:/i.test(a.id)) recordPrefixed(a.id, 'agent');
+  }
+  const actorHumans = knownHumans.size > 0 ? new Set(knownHumans) : null;
+  const recordTaskRef = (raw: string | null | undefined, hint?: 'agent' | 'human'): void => {
+    if (!raw) return;
+    if (hint === 'agent' && actorHumans?.has(stripAgentPrincipal(raw).toLowerCase())) return;
+    recordPrefixed(raw, hint);
+  };
+  for (const t of opts.tasks ?? []) {
+    recordTaskRef(t.owner);
+    recordTaskRef(t.assignee);
+    recordTaskRef(t.dispatched_worker, 'agent');
+    recordTaskRef(t.dispatched_reviewer, 'agent');
+    recordTaskRef(t.dispatched_agent, 'agent');
+    recordTaskRef(t.dispatched_pm, 'agent');
+    for (const r of t.dispatched_workers ?? []) recordTaskRef(r, 'agent');
+    for (const r of t.dispatched_reviewers ?? []) recordTaskRef(r, 'agent');
+    for (const r of t.reviewers ?? []) recordTaskRef(r);
+    recordTaskRef(t.decision?.requested_by);
+    for (const h of t.decision_history ?? []) recordTaskRef(h.resolved_by);
+    for (const o of t.origins) recordTaskRef(o.author);
+    for (const w of [...(t.waiting_on ?? []), ...(t.descendant_waiting ?? [])]) {
+      const wk = resolveWaitingEntryKind(w);
+      if (wk === 'human' || wk === 'agent') recordTaskRef(w.target, wk);
+    }
+  }
+  for (const ev of opts.timeline ?? []) recordTaskRef(ev.actor);
+  return {
+    viewerHandle: opts.viewerHandle,
+    knownAgents,
+    knownHumans,
+    lookupKind: opts.lookupKind,
+  };
+}
+
+/** Replaces fenced (` ``` ` / `~~~`) and inline backtick code spans with spaces, preserving offsets. */
+function maskCodeSpans(src: string): string {
+  const n = src.length;
+  const out: string[] = [];
+  let i = 0;
+  let bol = true;
+  while (i < n) {
+    if (bol) {
+      let sp = i;
+      while (sp < n && sp - i < 3 && src[sp] === ' ') sp += 1;
+      const ch = src[sp];
+      if (ch === '`' || ch === '~') {
+        let fe = sp;
+        while (fe < n && src[fe] === ch) fe += 1;
+        const flen = fe - sp;
+        if (flen >= 3) {
+          let le = src.indexOf('\n', fe);
+          if (le < 0) le = n;
+          if (ch !== '`' || !src.slice(fe, le).includes('`')) {
+            let cur = le < n ? le + 1 : n;
+            let end = n;
+            while (cur < n) {
+              let nl = src.indexOf('\n', cur);
+              if (nl < 0) nl = n;
+              let cs = cur;
+              while (cs < nl && cs - cur < 3 && src[cs] === ' ') cs += 1;
+              let ce = cs;
+              while (ce < nl && src[ce] === ch) ce += 1;
+              if (ce - cs >= flen && src.slice(ce, nl).trim() === '') {
+                end = nl < n ? nl + 1 : n;
+                break;
+              }
+              cur = nl < n ? nl + 1 : n;
+            }
+            for (let k = i; k < end; k += 1) out.push(src[k] === '\n' ? '\n' : ' ');
+            i = end;
+            bol = true;
+            continue;
+          }
+        }
+      }
+    }
+    const c = src[i]!;
+    if (c === '`') {
+      let te = i;
+      while (te < n && src[te] === '`') te += 1;
+      const tlen = te - i;
+      const closeIdx = findExactBacktickRun(src, te, tlen);
+      if (closeIdx >= 0) {
+        const closeEnd = closeIdx + tlen;
+        for (let k = i; k < closeEnd; k += 1) out.push(src[k] === '\n' ? '\n' : ' ');
+        i = closeEnd;
+        bol = src[closeEnd - 1] === '\n';
+        continue;
+      }
+      for (let k = i; k < te; k += 1) out.push(src[k]!);
+      i = te;
+      bol = false;
+      continue;
+    }
+    out.push(c);
+    bol = c === '\n';
+    i += 1;
+  }
+  return out.join('');
+}
+
+function isInsideUrl(text: string, atStart: number): boolean {
+  let i = atStart - 1;
+  while (i >= 0 && !/[\s<>"'`]/.test(text[i]!)) i -= 1;
+  if (i + 1 >= atStart) return false;
+  return URL_PREFIX_RE.test(text.slice(i + 1, atStart));
+}
+
+/** Splits plain text into literal and `@mention` spans, skipping emails, URLs, and code spans/blocks. */
+export function splitTaskMentionSpans(text: string): readonly TaskMentionSpan[] {
+  if (!text.includes('@')) return [{ kind: 'text', text }];
+  const scan = text.includes('`') || text.includes('~~~') ? maskCodeSpans(text) : text;
+  const re = new RegExp(MENTION_RE_SRC, 'gi');
+  const out: TaskMentionSpan[] = [];
+  let cursor = 0;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(scan)) !== null) {
+    const atStart = m.index + (m[1]?.length ?? 0);
+    if (isInsideUrl(scan, atStart)) continue;
+    const raw = m[2]!;
+    const clean = raw.replace(TRAILING_MENTION_PUNCT_RE, '');
+    if (!clean || clean.endsWith(':')) continue;
+    const trailLen = raw.length - clean.length;
+    if (atStart > cursor) out.push({ kind: 'text', text: text.slice(cursor, atStart) });
+    out.push({ kind: 'mention', handle: `@${clean}`, target: clean });
+    cursor = m.index + m[0].length - trailLen;
+  }
+  if (cursor < text.length) out.push({ kind: 'text', text: text.slice(cursor) });
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// O(N) exact revision-tuple diffing (zero full-payload JSON serialization).
+// ---------------------------------------------------------------------------
+
+/** Input feeds tracked by `diffTasksBoardRevision` for `tasks.board`. */
+
+/** Compact revision-tuple fingerprint and per-feed monotonic epochs for `tasks.board`. */
+
+const EMPTY_PENDING_SNAPSHOT: ReadonlyMap<string, string> = new Map();
+const hasOwn = Object.prototype.hasOwnProperty;
+
+function sameList<T>(
+  a: readonly T[] | null | undefined,
+  b: readonly T[] | null | undefined,
+  eq: (x: T, y: T) => boolean,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (!eq(a[i]!, b[i]!)) return false;
+  }
+  return true;
+}
+
+function sameMap<V>(a: ReadonlyMap<string, V>, b: ReadonlyMap<string, V>): boolean {
+  if (a === b) return true;
+  if (a.size !== b.size) return false;
+  for (const [k, v] of a) {
+    if (!b.has(k) || !sameTaskValue(v, b.get(k))) return false;
+  }
+  return true;
+}
+
+/** Exact O(1)-allocation structural equality for plain task records and revision tuples (zero JSON serialization). */
+export function sameTaskValue(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (typeof a !== 'object' || typeof b !== 'object' || a === null || b === null) {
+    return Number.isNaN(a) && Number.isNaN(b);
+  }
+  if (Array.isArray(a)) {
+    if (!Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i += 1) {
+      if (a[i] !== b[i] && !sameTaskValue(a[i], b[i])) return false;
+    }
+    return true;
+  }
+  if (Array.isArray(b)) return false;
+  const ao = a as Readonly<Record<string, unknown>>;
+  const bo = b as Readonly<Record<string, unknown>>;
+  let aCount = 0;
+  for (const k in ao) {
+    if (!hasOwn.call(ao, k)) continue;
+    if (!hasOwn.call(bo, k)) return false;
+    const av = ao[k], bv = bo[k];
+    if (av !== bv && !sameTaskValue(av, bv)) return false;
+    aCount += 1;
+  }
+  let bCount = 0;
+  for (const k in bo) {
+    if (hasOwn.call(bo, k)) bCount += 1;
+  }
+  return aCount === bCount;
+}
+
+/** Exact O(1)-allocation revision-tuple comparison across every `TaskRow` field (header-first). */
+export function sameTaskRow(a: TaskRow, b: TaskRow): boolean {
+  return a === b || (a.version === b.version && a.updated_at === b.updated_at && a.id === b.id && a.status === b.status && sameTaskValue(a, b));
+}
+
+/** Exact revision-tuple comparison across every `TaskProposal` field. */
+export function sameTaskProposal(a: TaskProposal, b: TaskProposal): boolean {
+  return a === b || (a.id === b.id && a.node_version === b.node_version && a.updated_at === b.updated_at && sameTaskValue(a, b));
+}
+
+/** Exact revision-tuple comparison across every `TaskTriageItem` field (including nested context). */
+export function sameTaskTriageItem(a: TaskTriageItem, b: TaskTriageItem): boolean {
+  return a === b || (a.id === b.id && a.updated_at === b.updated_at && a.expected_revision === b.expected_revision && sameTaskValue(a, b));
+}
+
+/** Exact revision-tuple comparison across every `TaskInboxItem` field. */
+export function sameTaskInboxItem(a: TaskInboxItem, b: TaskInboxItem): boolean {
+  return a === b || (a.id === b.id && a.since_ms === b.since_ms && sameTaskValue(a, b));
+}
+
+/** Exact revision-tuple comparison across every `TaskPendingApproval` field. */
+export function sameTaskPendingApproval(a: TaskPendingApproval, b: TaskPendingApproval): boolean {
+  return a === b || (a.id === b.id && a.node_version === b.node_version && a.updated_ms === b.updated_ms && sameTaskValue(a, b));
+}
+
+/** Exact revision-tuple comparison across every `WorkstreamView` field. */
+export function sameWorkstreamView(a: WorkstreamView, b: WorkstreamView): boolean {
+  return a === b || (a.id === b.id && a.updated_at === b.updated_at && sameTaskValue(a, b));
+}
+
+/** Exact O(N) comparison of resolved per-task principal maps without JSON serialization. */
+export function sameTaskPrincipalsMap(
+  a: ReadonlyMap<string, ResolvedTaskPrincipals>,
+  b: ReadonlyMap<string, ResolvedTaskPrincipals>,
+): boolean {
+  return sameMap(a, b);
+}
+
+/**
+ * Diffs all `tasks.board` feeds + optimistic outbox `pendingById` against `prev` in O(N) with zero
+ * payload stringification, returning a compact fixed-size revision-tuple fingerprint (`sig`).
+ */
+export function diffTasksBoardRevision(
+  prev: TasksBoardRevision | null,
+  next: TasksBoardDataInput,
+): TasksBoardRevision {
+  const ps = prev?.snapshot;
+  const tasksChanged = !ps || !sameList(ps.tasks, next.tasks, sameTaskRow);
+  const doneChanged = !ps || !sameList(ps.doneTasks, next.doneTasks, sameTaskRow);
+  const proposalsChanged = !ps || !sameList(ps.proposals, next.proposals, sameTaskProposal);
+  const triageChanged = !ps || !sameList(ps.triageItems, next.triageItems, sameTaskTriageItem);
+  const inboxChanged = !ps || !sameList(ps.inboxItems, next.inboxItems, sameTaskInboxItem);
+  const approvalsChanged = !ps || !sameList(ps.pendingApprovals, next.pendingApprovals, sameTaskPendingApproval);
+  const wsChanged = !ps
+    || ps.completedWorkstreamCount !== next.completedWorkstreamCount
+    || !sameList(ps.workstreams, next.workstreams, sameWorkstreamView);
+  const pendingChanged = !ps || !sameMap(ps.pendingById, next.pendingById);
+  const changed = tasksChanged || doneChanged || proposalsChanged || triageChanged
+    || inboxChanged || approvalsChanged || wsChanged || pendingChanged;
+
+  if (prev && !changed) {
+    return prev.changed ? frz({ ...prev, changed: false }) : prev;
+  }
+
+  const rev = (prev?.rev ?? 0) + 1;
+  const tasksRev = (prev?.tasksRev ?? 0) + (tasksChanged ? 1 : 0);
+  const doneRev = (prev?.doneRev ?? 0) + (doneChanged ? 1 : 0);
+  const proposalsRev = (prev?.proposalsRev ?? 0) + (proposalsChanged ? 1 : 0);
+  const triageRev = (prev?.triageRev ?? 0) + (triageChanged ? 1 : 0);
+  const inboxRev = (prev?.inboxRev ?? 0) + (inboxChanged ? 1 : 0);
+  const approvalsRev = (prev?.approvalsRev ?? 0) + (approvalsChanged ? 1 : 0);
+  const workstreamsRev = (prev?.workstreamsRev ?? 0) + (wsChanged ? 1 : 0);
+  const pendingRev = (prev?.pendingRev ?? 0) + (pendingChanged ? 1 : 0);
+  const wsLen = next.workstreams === undefined ? -1 : next.workstreams.length;
+  const wsDone = next.completedWorkstreamCount === undefined ? -1 : next.completedWorkstreamCount;
+  const sig = `r${rev}:${next.tasks.length}:${next.doneTasks.length}:${next.proposals.length}:${next.triageItems.length}:${next.inboxItems.length}:${next.pendingApprovals.length}:${wsLen}:${wsDone}:${next.pendingById.size}`;
+  const snapshot: TasksBoardDataInput = frz({
+    tasks: next.tasks,
+    doneTasks: next.doneTasks,
+    proposals: next.proposals,
+    triageItems: next.triageItems,
+    inboxItems: next.inboxItems,
+    pendingApprovals: next.pendingApprovals,
+    workstreams: next.workstreams,
+    completedWorkstreamCount: next.completedWorkstreamCount,
+    pendingById: next.pendingById.size > 0 ? new Map(next.pendingById) : EMPTY_PENDING_SNAPSHOT,
+  });
+  return frz({
+    rev,
+    sig,
+    changed: true,
+    tasksRev,
+    doneRev,
+    proposalsRev,
+    triageRev,
+    inboxRev,
+    approvalsRev,
+    workstreamsRev,
+    pendingRev,
+    snapshot,
+  });
+}
+
+// Global, Explore, Typed-Edge mini-DAG, facet & shortcut projections, plus shared-scroller
+// `createVirtualizer` section host for `plugins/tasks/ui` (`specs/tasks.md`).
+// Zero top-level DOM side effects, zero cross-plugin imports.
+
+
+
+
+export const ATTENTION_BUCKET_META: Readonly<Record<AttentionReason, AttentionBucketMeta>> = frz({
+  decision: frz({ reason: 'decision', label: 'Decision', shortLabel: 'Decision', tone: 'warn', icon: 'alert-circle' }),
+  review: frz({ reason: 'review', label: 'Review', shortLabel: 'Review', tone: 'accent', icon: 'eye' }),
+  triage: frz({ reason: 'triage', label: 'Triage', shortLabel: 'Triage', tone: 'info', icon: 'inbox' }),
+  stalled: frz({ reason: 'stalled', label: 'Stalled / Failed', shortLabel: 'Stalled', tone: 'danger', icon: 'alert-triangle' }),
+});
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+const MAX_TASK_DEPTH = 8;
+
+function cmpNeedsYou(a: NeedsYouEntry | AutoHandlingEntry, b: NeedsYouEntry | AutoHandlingEntry): number {
+  const ub = b.unblocksCount - a.unblocksCount;
+  if (ub !== 0) return ub;
+  const pr = a.priority - b.priority;
+  if (pr !== 0) return pr;
+  const sa = a.sinceMs > 0 ? a.sinceMs : Number.MAX_SAFE_INTEGER;
+  const sb = b.sinceMs > 0 ? b.sinceMs : Number.MAX_SAFE_INTEGER;
+  if (sa !== sb) return sa - sb;
+  return a.key.localeCompare(b.key);
+}
+
+function finalizeBuckets(
+  decision: NeedsYouEntry[],
+  review: NeedsYouEntry[],
+  triage: NeedsYouEntry[],
+  stalled: NeedsYouEntry[],
+): NeedsYouBuckets {
+  decision.sort(cmpNeedsYou);
+  review.sort(cmpNeedsYou);
+  triage.sort(cmpNeedsYou);
+  stalled.sort(cmpNeedsYou);
+  const taskIds = new Set<string>();
+  for (const list of [decision, review, triage, stalled]) {
+    for (const e of list) {
+      if (e.kind === 'task') taskIds.add(e.task.id);
+    }
+  }
+  const total = decision.length + review.length + triage.length + stalled.length;
+  return frz({
+    decision: frz(decision),
+    review: frz(review),
+    triage: frz(triage),
+    stalled: frz(stalled),
+    total,
+    taskIds,
+    counts: frz({
+      total,
+      decision: decision.length,
+      review: review.length,
+      triage: triage.length,
+      stalled: stalled.length,
+    }),
+  });
+}
+
+function resolveTrailAndRoot(
+  task: TaskRow,
+  byId: ReadonlyMap<string, TaskRow>,
+): {
+  readonly trail: readonly { readonly id: string; readonly title: string }[];
+  readonly parentId: string | null;
+  readonly parentTitle: string | null;
+  readonly rootId: string | null;
+  readonly rootTitle: string | null;
+} {
+  const rawTrail = ancestorTrailOf(task, byId);
+  const trail = rawTrail.map((seg) => {
+    if (seg.id === task.parent_id && seg.title === seg.id && task.parent_title) {
+      return frz({ id: seg.id, title: task.parent_title });
+    }
+    return seg;
+  });
+  const parent = trail.at(-1) ?? null;
+  const root = trail[0] ?? null;
+  return {
+    trail: frz(trail),
+    parentId: parent?.id ?? null,
+    parentTitle: parent?.title ?? null,
+    rootId: root?.id ?? null,
+    rootTitle: root?.title ?? null,
+  };
+}
+
+export function stageEnteredMs(task: TaskRow): number {
+  if (typeof task.stage_entered_ms === 'number' && task.stage_entered_ms > 0) return task.stage_entered_ms;
+  return task.updated_at || 0;
+}
+
+export function completedMs(task: TaskRow): number {
+  if (typeof task.completed_at_ms === 'number' && task.completed_at_ms > 0) return task.completed_at_ms;
+  return task.updated_at || 0;
+}
+
+/** Partitions tasks and optional peer items into the 4 typed `Needs You` buckets (§3.3, §7.1). */
+export function buildNeedsYou(
+  tasks: readonly TaskRow[],
+  opts: {
+    readonly proposals?: readonly TaskProposal[];
+    readonly triageItems?: readonly TaskTriageItem[];
+    readonly inboxItems?: readonly TaskInboxItem[];
+    readonly pendingApprovals?: readonly TaskPendingApproval[];
+    readonly viewerHandle?: string;
+    readonly nowMs?: number;
+    readonly sla?: TaskSlaThresholds;
+    readonly unblocksMap?: ReadonlyMap<string, number>;
+    readonly byId?: ReadonlyMap<string, TaskRow>;
+  } = {},
+): NeedsYouBuckets {
+  const byId = opts.byId ?? buildTaskIndex(tasks);
+  const unblocksMap = opts.unblocksMap ?? computeTransitiveUnblocksMap(tasks);
+  const nowMs = opts.nowMs ?? Date.now();
+  const decision: NeedsYouEntry[] = [];
+  const review: NeedsYouEntry[] = [];
+  const triage: NeedsYouEntry[] = [];
+  const stalled: NeedsYouEntry[] = [];
+
+  const uniqueApprovals: TaskPendingApproval[] = [];
+  const seenApprovalIds = new Set<string>();
+  const approvalsByTask = new Map<string, TaskPendingApproval[]>();
+  const attachedApprovalIds = new Set<string>();
+  for (const ap of opts.pendingApprovals ?? []) {
+    if (ap.status !== 'pending' || seenApprovalIds.has(ap.id)) continue;
+    seenApprovalIds.add(ap.id);
+    uniqueApprovals.push(ap);
+    if (ap.task_id) {
+      const list = approvalsByTask.get(ap.task_id);
+      if (list) list.push(ap);
+      else approvalsByTask.set(ap.task_id, [ap]);
+    }
+  }
+
+  for (const task of tasks) {
+    const ub = unblocksMap.get(task.id) ?? task.unblocks_count ?? 0;
+    let att = resolveTaskAttention(task, {
+      ...(opts.viewerHandle ? { viewerHandle: opts.viewerHandle } : {}),
+      ...(opts.nowMs !== undefined ? { nowMs: opts.nowMs } : {}),
+      ...(opts.sla ? { sla: opts.sla } : {}),
+      unblocksCount: ub,
+    });
+    const taskEligible = !isTerminalStatus(task.status)
+      && !task.tags.some((t) => t.toLowerCase() === 'superseded')
+      && !(typeof task.deferred_until_ms === 'number' && task.deferred_until_ms > nowMs);
+    const linked = taskEligible ? approvalsByTask.get(task.id) : undefined;
+    if (linked && linked.length > 0 && (!att || att.reason === 'stalled')) {
+      const first = linked[0]!;
+      const label = isNetTaskApproval(first) ? 'Network access' : 'Tool access';
+      const subj = taskApprovalSubject(first);
+      const minSince = linked.reduce(
+        (acc, a) => (a.updated_ms > 0 && (acc === 0 || a.updated_ms < acc) ? a.updated_ms : acc),
+        0,
+      );
+      att = frz({
+        reason: 'decision',
+        ask: first.reason ? `${label}: ${subj} \u2014 ${first.reason}` : `${label}: ${subj}`,
+        unblocks_count: ub,
+        since_ms: minSince || stageEnteredMs(task),
+        inline_actions: frz(['allow_once', 'allow_session', 'deny']),
+      });
+    } else if (
+      (!linked || linked.length === 0)
+      && opts.pendingApprovals !== undefined
+      && isApprovalOnlyAttention(att)
+      && !task.decision
+      && task.status !== 'needs_decision'
+    ) {
+      att = null;
+    }
+    if (!att) continue;
+    let attached: readonly TaskPendingApproval[] | undefined;
+    if (linked && linked.length > 0 && att.reason === 'decision') {
+      attached = frz([...linked]);
+      for (const ap of linked) attachedApprovalIds.add(ap.id);
+    }
+    const { parentId, parentTitle, rootId, rootTitle } = resolveTrailAndRoot(task, byId);
+    const entry: NeedsYouTaskEntry = frz({
+      kind: 'task',
+      key: `task:${task.id}`,
+      reason: att.reason,
+      task,
+      attention: att,
+      parentId,
+      parentTitle,
+      rootId,
+      rootTitle,
+      unresolvedPrereqs: unresolvedPrereqsOf(task, byId),
+      primaryArea: primaryAreaOfTask(task),
+      unblocksCount: att.unblocks_count > 0 ? att.unblocks_count : ub,
+      priority: task.priority,
+      sinceMs: att.since_ms || stageEnteredMs(task),
+      ...(attached ? { pendingApprovals: attached } : {}),
+    });
+    if (att.reason === 'decision') decision.push(entry);
+    else if (att.reason === 'review') review.push(entry);
+    else if (att.reason === 'triage') triage.push(entry);
+    else stalled.push(entry);
+  }
+
+  for (const proposal of opts.proposals ?? []) {
+    triage.push(frz({
+      kind: 'proposal',
+      key: `proposal:${proposal.id}`,
+      reason: 'triage',
+      proposal,
+      unblocksCount: 0,
+      priority: 2,
+      sinceMs: proposal.updated_at,
+    }));
+  }
+
+  for (const item of opts.triageItems ?? []) {
+    triage.push(frz({
+      kind: 'triage',
+      key: `triage:${item.id}`,
+      reason: 'triage',
+      item,
+      unblocksCount: 0,
+      priority: item.priority,
+      sinceMs: item.updated_at,
+    }));
+  }
+
+  for (const ap of uniqueApprovals) {
+    if (attachedApprovalIds.has(ap.id)) continue;
+    const subj = taskApprovalSubject(ap);
+    const item: TaskInboxItem = frz({
+      id: ap.id,
+      reason: 'decision',
+      kind: TASKS_TOOL_ACCESS_KIND,
+      title: `${isNetTaskApproval(ap) ? 'Network access' : 'Tool access'}: ${subj}`,
+      ask: ap.reason || subj,
+      options: frz([]),
+      requester: ap.agent,
+      since_ms: ap.updated_ms,
+      one_way: false,
+    });
+    decision.push(frz({
+      kind: 'inbox',
+      key: `inbox:${ap.id}`,
+      reason: 'decision',
+      item,
+      approval: ap,
+      unblocksCount: 0,
+      priority: 1,
+      sinceMs: ap.updated_ms,
+    }));
+  }
+
+  for (const item of opts.inboxItems ?? []) {
+    if (seenApprovalIds.has(item.id)) continue;
+    const entry: NeedsYouInboxEntry = frz({
+      kind: 'inbox',
+      key: `inbox:${item.id}`,
+      reason: item.reason,
+      item,
+      unblocksCount: 0,
+      priority: 1,
+      sinceMs: item.since_ms,
+    });
+    if (item.reason === 'review') review.push(entry);
+    else decision.push(entry);
+  }
+
+  return finalizeBuckets(decision, review, triage, stalled);
+}
+
+function matchesPeerMeta(
+  reason: AttentionReason,
+  areas: readonly string[],
+  extraTags: readonly string[],
+  hayParts: readonly string[],
+  filter: TaskFilterInput,
+): boolean {
+  const wantStatus = filter.status.trim().toLowerCase();
+  if (wantStatus && wantStatus !== 'all') return false;
+  const ft = parseTaskFilterTokens(filter.filter);
+  if (ft.owner || ft.role || ft.batch || ft.stage) return false;
+  if (ft.reasons.length > 0 && !ft.reasons.includes(reason)) return false;
+  const scope = filter.scope.trim().toLowerCase();
+  if (scope && scope !== 'all') {
+    if (scope === 'waiting:me') {
+      if (reason !== 'decision' && reason !== 'review') return false;
+    } else if (scope.startsWith('channel:') || scope.startsWith('tag:')) {
+      return false;
+    } else {
+      const wantArea = scope.startsWith('area:') ? scope.slice(5).trim() : scope;
+      if (!areas.includes(wantArea)) return false;
+    }
+  }
+  const rawQ = filter.q.trim().toLowerCase();
+  if (!rawQ) return true;
+  const hay = hayParts.join('\n').toLowerCase();
+  const tagSet = new Set(['attention', 'needs_you', `reason:${reason}`, ...extraTags, ...areas.map((a) => `area:${a}`)]);
+  for (const tok of rawQ.split(/\s+/).filter(Boolean)) {
+    if (tok === '#') continue;
+    if (tok.startsWith('#') && isSearchTagBody(tok.slice(1))) {
+      if (!tagSet.has(tok.slice(1))) return false;
+      continue;
+    }
+    if (tok.startsWith('reason:')) {
+      if (tok.slice(7) !== reason) return false;
+      continue;
+    }
+    if (tok.startsWith('area:')) {
+      if (!areas.includes(tok.slice(5))) return false;
+      continue;
+    }
+    if (tok.startsWith('status:') || tok.startsWith('owner:') || tok.startsWith('role:') || tok.startsWith('batch:') || tok.startsWith('channel:') || tok.startsWith('waiting:')) {
+      return false;
+    }
+    if (!hay.includes(tok)) return false;
+  }
+  return true;
+}
+
+export function filterNeedsYou(
+  buckets: NeedsYouBuckets,
+  filter: TaskFilterInput,
+  viewerHandle?: string,
+  batchByTask?: ReadonlyMap<string, { readonly id: string; readonly phase: string; readonly tier: string | null }>,
+): NeedsYouBuckets {
+  if (!hasNarrowingTaskFilter(filter)) return buckets;
+  const keep = (e: NeedsYouEntry): boolean => {
+    if (e.kind === 'task') {
+      if (matchesTaskFilter(e.task, filter, viewerHandle, {
+        attention: e.attention,
+        ...(batchByTask ? { batchId: batchByTask.get(e.task.id)?.id ?? e.task.change?.batch_id ?? null } : {}),
+      })) {
+        return true;
+      }
+      if (e.pendingApprovals && e.pendingApprovals.length > 0) {
+        const areas = extractTaskAreas(e.task);
+        return e.pendingApprovals.some((ap) => matchesPeerMeta(
+          'decision',
+          areas,
+          [TASKS_TOOL_ACCESS_KIND, ...(isNetTaskApproval(ap) ? ['net'] : [])],
+          [ap.id, taskApprovalSubject(ap), ap.domain ?? '', ap.target ?? '', ap.tool ?? '', ap.command ?? '', ap.reason, ap.agent, e.task.id, e.task.title],
+          filter,
+        ));
+      }
+      return false;
+    }
+    if (e.kind === 'proposal') {
+      const p = e.proposal;
+      const areas = p.area ? [p.area.toLowerCase()] : [];
+      return matchesPeerMeta('triage', areas, ['proposal'], [p.id, p.title, p.area ?? '', p.rule, ...p.members.map((m) => m.title ?? m.id)], filter);
+    }
+    if (e.kind === 'triage') {
+      const tr = e.item;
+      const tc = tr.context;
+      return matchesPeerMeta(
+        'triage',
+        tr.areas.map((a) => a.toLowerCase()),
+        [tr.kind.toLowerCase()],
+        [
+          tr.id, tr.title, tr.ask, tr.source, tr.kind, tr.author ?? '',
+          tc?.headline ?? '', tc?.summary ?? '', tc?.kind_label ?? '', tc?.source_label ?? '',
+          tc?.rule_id ?? '', tc?.rule_label ?? '', tc?.why_it_matters ?? '',
+          tc?.recommendation ?? '', tc?.scope_label ?? '', tc?.detail ?? '',
+          ...(tc?.file_scopes ?? []),
+          ...(tc?.related_tasks.flatMap((rt) => [rt.id, rt.title ?? '']) ?? []),
+          ...(tc?.findings.map((f) => f.summary) ?? []),
+        ],
+        filter,
+      );
+    }
+    const ib = e.item;
+    const ap = e.approval;
+    return matchesPeerMeta(
+      ib.reason,
+      [],
+      [ib.kind.toLowerCase(), ...(ap && isNetTaskApproval(ap) ? ['net'] : [])],
+      [
+        ib.id, ib.title, ib.ask, ib.kind, ib.requester,
+        ...(ap ? [ap.domain ?? '', ap.target ?? '', ap.tool ?? '', ap.command ?? '', ap.task_id ?? '', ap.task_title ?? ''] : []),
+      ],
+      filter,
+    );
+  };
+  return finalizeBuckets(
+    buckets.decision.filter(keep),
+    buckets.review.filter(keep),
+    buckets.triage.filter(keep),
+    buckets.stalled.filter(keep),
+  );
+}
+
+/** Formats the calm empty `Needs You` strip with graceful non-train fallback (§3.3). */
+export function formatNeedsYouEmptyStrip(
+  runningCount: number,
+  mergeTrain: MergeTrainSummary | null | undefined,
+  approvedCount: number,
+): NeedsYouEmptyStrip {
+  const running = Math.max(0, Math.floor(runningCount));
+  const runningLabel = `${running} running`;
+  if (mergeTrain != null) {
+    const m = Math.max(0, Math.floor(mergeTrain.in_train_count));
+    const trainLabel = `${m} in merge train`;
+    return frz({
+      text: `Nothing needs you \u2014 ${runningLabel}, ${trainLabel}`,
+      runningCount: running,
+      runningLabel,
+      trainCount: m,
+      trainLabel,
+      trainKind: 'merge_train',
+    });
+  }
+  const app = Math.max(0, Math.floor(approvedCount));
+  if (app > 0) {
+    const trainLabel = `${app} approved`;
+    return frz({
+      text: `Nothing needs you \u2014 ${runningLabel}, ${trainLabel}`,
+      runningCount: running,
+      runningLabel,
+      trainCount: app,
+      trainLabel,
+      trainKind: 'approved',
+    });
+  }
+  return frz({
+    text: `Nothing needs you \u2014 ${runningLabel}`,
+    runningCount: running,
+    runningLabel,
+    trainCount: 0,
+    trainLabel: null,
+    trainKind: 'none',
+  });
+}
+
+export function formatDoneRollupLabel(done30m: number, done24h: number, expanded: boolean): string {
+  return `${Math.max(0, done30m)} landed (30m) \u00b7 ${Math.max(0, done24h)} (24h) \u2014 ${expanded ? 'collapse' : 'expand'}`;
+}
+
+export function shouldExpandTodoByDefault(
+  todoTotal: number,
+  inProgressTotal: number,
+  inReviewTotal: number,
+  explicitTodo: boolean,
+): boolean {
+  if (explicitTodo) return true;
+  if (todoTotal <= 5) return true;
+  return inProgressTotal === 0 && inReviewTotal === 0;
+}
+
+export function formatBlockedReasonChip(item: StageRowItem): string {
+  const t = item.task;
+  const peels = t.change?.peel_count ?? 0;
+  if (t.tags.some((tag) => tag.toLowerCase() === 'circuit-open')) return 'circuit-open';
+  if (peels >= 2) return `peeled ${peels}x`;
+  if (isParkedTask(t)) return 'parked';
+  if (t.blocked_kind === 'external') return 'external';
+  if (t.blocked_kind === 'owner') return 'owner hold';
+  const firstDep = item.unresolvedPrereqs[0];
+  if (firstDep) return `depends on ${firstDep.id}`;
+  if (t.blocked_kind === 'dependency') return 'dependency';
+  if (item.attention?.reason === 'stalled') return item.attention.stall_kind?.replace(/_/g, ' ') ?? 'stalled';
+  return 'blocked';
+}
+
+export function formatCriticalBlockerLabel(cb: CriticalBlockerView): string {
+  if (cb.attention_reason) {
+    const short = ATTENTION_BUCKET_META[cb.attention_reason].shortLabel;
+    const suffix = cb.unblocks_count > 0
+      ? ` \u00b7 unblocks ${cb.unblocks_count} task${cb.unblocks_count === 1 ? '' : 's'}`
+      : '';
+    return `${short} \u00b7 ${cb.task_id}${suffix}`;
+  }
+  if (cb.missing) return `Missing prereq ${cb.task_id}`;
+  const prefix = cb.external ? 'Blocked by \u2197 ' : 'Blocked by ';
+  return `${prefix}${cb.task_id}`;
+}
+
+export function buildApprovedBatchGroups(
+  rows: readonly StageRowItem[],
+  mergeTrain: MergeTrainSummary | null | undefined,
+): readonly ApprovedBatchGroup[] {
+  if (rows.length === 0) return frz([]);
+  const batches = mergeTrain?.batches ?? [];
+  const rowById = new Map(rows.map((r) => [r.task.id, r]));
+  const grouped: Array<{
+    batchId: string;
+    phase: string;
+    tier: string | null;
+    rows: StageRowItem[];
+  }> = [];
+  const claimed = new Set<string>();
+
+  for (const b of batches) {
+    const members: StageRowItem[] = [];
+    for (const tid of b.task_ids) {
+      const r = rowById.get(tid);
+      if (r && !claimed.has(tid)) {
+        claimed.add(tid);
+        members.push(r);
+      }
+    }
+    if (members.length > 0) {
+      grouped.push({ batchId: b.batch_id, phase: b.phase, tier: b.tier ?? null, rows: members });
+    }
+  }
+  // Also honor per-task `change.batch_id` when `mergeTrain.batches` wasn't populated separately.
+  for (const r of rows) {
+    if (claimed.has(r.task.id) || !r.batchId) continue;
+    let g = grouped.find((x) => x.batchId === r.batchId);
+    if (!g) {
+      g = { batchId: r.batchId, phase: r.batchPhase ?? 'assembling/verifying', tier: r.batchTier, rows: [] };
+      grouped.push(g);
+    }
+    claimed.add(r.task.id);
+    g.rows.push(r);
+  }
+
+  const unbatched = rows.filter((r) => !claimed.has(r.task.id));
+  if (grouped.length === 0) {
+    return frz([
+      frz({
+        key: 'fallback',
+        batchId: null,
+        label: `${rows.length} approved \u00b7 awaiting close`,
+        phase: null,
+        tier: null,
+        rows: frz([...rows]),
+        count: rows.length,
+        queuedCount: 0,
+        isFallback: true,
+      }),
+    ]);
+  }
+
+  if (grouped.length === 1 && unbatched.length > 0) {
+    const g = grouped[0]!;
+    return frz([
+      frz({
+        key: `batch:${g.batchId}`,
+        batchId: g.batchId,
+        label: `batch:${g.batchId} \u00b7 ${g.rows.length} ${g.phase} \u00b7 +${unbatched.length} queued`,
+        phase: g.phase,
+        tier: g.tier,
+        rows: frz([...g.rows, ...unbatched]),
+        count: g.rows.length,
+        queuedCount: unbatched.length,
+        isFallback: false,
+      }),
+    ]);
+  }
+
+  const out: ApprovedBatchGroup[] = grouped.map((g) =>
+    frz({
+      key: `batch:${g.batchId}`,
+      batchId: g.batchId,
+      label: `batch:${g.batchId} \u00b7 ${g.rows.length} ${g.phase}`,
+      phase: g.phase,
+      tier: g.tier,
+      rows: frz(g.rows),
+      count: g.rows.length,
+      queuedCount: 0,
+      isFallback: false,
+    }),
+  );
+  if (unbatched.length > 0) {
+    out.push(frz({
+      key: 'unbatched',
+      batchId: null,
+      label: `${unbatched.length} unbatched \u00b7 queued`,
+      phase: 'queued',
+      tier: null,
+      rows: frz(unbatched),
+      count: unbatched.length,
+      queuedCount: unbatched.length,
+      isFallback: false,
+    }));
+  }
+  return frz(out);
+}
+
+export function groupDoneItems(items: readonly StageRowItem[], nowMs: number): readonly DoneGroup[] {
+  const buckets: Record<DoneBucketId, StageRowItem[]> = {
+    last_30m: [],
+    last_24h: [],
+    earlier_week: [],
+    older: [],
+  };
+  const sorted = [...items].sort((a, b) => completedMs(b.task) - completedMs(a.task) || a.task.id.localeCompare(b.task.id));
+  for (const it of sorted) {
+    const ts = completedMs(it.task);
+    if (ts >= nowMs - DONE_WINDOW_30M_MS) buckets.last_30m.push(it);
+    else if (ts >= nowMs - DONE_WINDOW_24H_MS) buckets.last_24h.push(it);
+    else if (ts >= nowMs - DONE_WINDOW_WEEK_MS) buckets.earlier_week.push(it);
+    else buckets.older.push(it);
+  }
+  const specs: readonly (readonly [DoneBucketId, string])[] = [
+    ['last_30m', 'Last 30m'],
+    ['last_24h', 'Last 24h'],
+    ['earlier_week', 'Earlier this week'],
+    ['older', 'Older'],
+  ];
+  const out: DoneGroup[] = [];
+  for (const [bucket, label] of specs) {
+    if (buckets[bucket].length > 0) {
+      out.push(frz({ bucket, label, items: frz(buckets[bucket]) }));
+    }
+  }
+  return frz(out);
+}
+
+/** Projects the `Global` tab: 4 typed `Needs You` buckets, split leaf stages, batch pills & `Done` rollup (§7.1). */
+export function projectGlobalView(
+  tasks: readonly TaskRow[],
+  opts: {
+    readonly doneTasks?: readonly TaskRow[];
+    readonly proposals?: readonly TaskProposal[];
+    readonly triageItems?: readonly TaskTriageItem[];
+    readonly inboxItems?: readonly TaskInboxItem[];
+    readonly pendingApprovals?: readonly TaskPendingApproval[];
+    readonly mergeTrain?: MergeTrainSummary | null;
+    readonly summaryCounts?: {
+      readonly stageCounts?: StageCounts | null;
+      readonly runningCount?: number | null;
+      readonly done30mCount?: number | null;
+      readonly done24hCount?: number | null;
+    } | null;
+    readonly filter?: TaskFilterInput;
+    readonly focus?: string;
+    readonly viewerHandle?: string;
+    readonly nowMs?: number;
+    readonly sla?: TaskSlaThresholds;
+  } = {},
+): GlobalViewProjection {
+  const nowMs = opts.nowMs ?? Date.now();
+  const baseFilter = opts.filter ?? { scope: '', status: '', filter: '', q: '' };
+  const activeBatchFocus = parseBatchFocusId(opts.focus);
+  const baseTokens = parseTaskFilterTokens(baseFilter.filter);
+  const effFilter: TaskFilterInput = activeBatchFocus && !baseTokens.batch
+    ? { ...baseFilter, filter: serializeTaskFilterTokens({ ...baseTokens, batch: activeBatchFocus }) }
+    : baseFilter;
+  const effTokens = parseTaskFilterTokens(effFilter.filter);
+  const hasFilter = hasNarrowingTaskFilter(effFilter);
+  const wantStatus = effFilter.status.trim().toLowerCase();
+  const explicitStageOrStatus = Boolean(
+    (wantStatus && wantStatus !== 'all' && wantStatus !== 'needs_decision')
+    || effTokens.stage
+    || effTokens.batch,
+  );
+
+  const mergedById = new Map<string, TaskRow>();
+  for (const t of tasks) mergedById.set(t.id, t);
+  for (const t of opts.doneTasks ?? []) {
+    if (!mergedById.has(t.id)) mergedById.set(t.id, t);
+  }
+  const allTasks = [...mergedById.values()];
+  const unblocksMap = computeTransitiveUnblocksMap(tasks);
+  const batchByTask = new Map<string, { readonly id: string; readonly phase: string; readonly tier: string | null }>();
+  for (const b of opts.mergeTrain?.batches ?? []) {
+    for (const tid of b.task_ids) {
+      batchByTask.set(tid, { id: b.batch_id, phase: b.phase, tier: b.tier ?? null });
+    }
+  }
+
+  const allNeedsYou = buildNeedsYou(tasks, {
+    ...(opts.proposals ? { proposals: opts.proposals } : {}),
+    ...(opts.triageItems ? { triageItems: opts.triageItems } : {}),
+    ...(opts.inboxItems ? { inboxItems: opts.inboxItems } : {}),
+    ...(opts.pendingApprovals !== undefined ? { pendingApprovals: opts.pendingApprovals } : {}),
+    ...(opts.viewerHandle ? { viewerHandle: opts.viewerHandle } : {}),
+    nowMs,
+    ...(opts.sla ? { sla: opts.sla } : {}),
+    unblocksMap,
+    byId: mergedById,
+  });
+  const attById = new Map<string, TaskAttention>();
+  for (const r of ATTENTION_REASONS) {
+    for (const e of allNeedsYou[r]) {
+      if (e.kind === 'task') attById.set(e.task.id, e.attention);
+    }
+  }
+  const needsYou = filterNeedsYou(allNeedsYou, effFilter, opts.viewerHandle, batchByTask);
+  const showNeedsYou = !explicitStageOrStatus;
+
+  const makeRow = (t: TaskRow): StageRowItem => {
+    const { trail, rootId, rootTitle } = resolveTrailAndRoot(t, mergedById);
+    const bm = batchByTask.get(t.id);
+    const att = attById.get(t.id) ?? null;
+    return frz({
+      task: t,
+      attention: att,
+      autoHandling: att ? null : resolveTaskAutoHandling(t),
+      unblocksCount: unblocksMap.get(t.id) ?? t.unblocks_count ?? 0,
+      ancestorTrail: trail,
+      rootId,
+      rootTitle,
+      unresolvedPrereqs: unresolvedPrereqsOf(t, mergedById),
+      primaryArea: primaryAreaOfTask(t),
+      stageAgeMs: stageEnteredMs(t),
+      batchId: bm?.id ?? t.change?.batch_id ?? null,
+      batchPhase: bm?.phase ?? t.change?.batch_phase ?? null,
+      batchTier: bm?.tier ?? t.change?.batch_tier ?? null,
+    });
+  };
+
+  const stageAcc: Record<GlobalStageId, { rows: StageRowItem[]; total: number; blocked: number; inNy: number }> = {
+    blocked: { rows: [], total: 0, blocked: 0, inNy: 0 },
+    in_progress: { rows: [], total: 0, blocked: 0, inNy: 0 },
+    in_review: { rows: [], total: 0, blocked: 0, inNy: 0 },
+    approved: { rows: [], total: 0, blocked: 0, inNy: 0 },
+    todo: { rows: [], total: 0, blocked: 0, inNy: 0 },
+  };
+  const autoHandling: AutoHandlingEntry[] = [];
+  const doneRows: StageRowItem[] = [];
+  const archivedRows: StageRowItem[] = [];
+  let localDone30m = 0;
+  let localDone24h = 0;
+  let localDoneTotal = 0;
+
+  const isLandedDone = (t: TaskRow): boolean =>
+    doneTaskResolutionKind(t) === null && !t.tags.some((tag) => tag.toLowerCase() === 'superseded');
+
+  for (const t of allTasks) {
+    if (t.status !== 'done' && t.tags.some((tag) => tag.toLowerCase() === 'superseded')) continue;
+    if (isContainerTask(t)) continue;
+    if (t.status === 'done') {
+      localDoneTotal += 1;
+      if (isLandedDone(t)) {
+        const cts = completedMs(t);
+        if (cts >= nowMs - DONE_WINDOW_30M_MS) localDone30m += 1;
+        if (cts >= nowMs - DONE_WINDOW_24H_MS) localDone24h += 1;
+      }
+    }
+    const att = attById.get(t.id) ?? null;
+    const bid = batchByTask.get(t.id)?.id ?? t.change?.batch_id ?? null;
+    if (!matchesTaskFilter(t, effFilter, opts.viewerHandle, { attention: att, nowMs, batchId: bid })) continue;
+
+    if (t.status === 'done') {
+      doneRows.push(makeRow(t));
+      continue;
+    }
+    if (t.status === 'archived') {
+      archivedRows.push(makeRow(t));
+      continue;
+    }
+    const sid: GlobalStageId | null =
+      effTokens.stage === 'blocked' && att?.reason === 'stalled' ? 'blocked'
+      : t.status === 'blocked' ? 'blocked'
+      : t.status === 'in_progress' ? 'in_progress'
+      : t.status === 'in_review' ? 'in_review'
+      : t.status === 'approved' ? 'approved'
+      : t.status === 'todo' ? 'todo'
+      : t.status === 'needs_decision' && !needsYou.taskIds.has(t.id) ? 'blocked'
+      : null;
+    if (!sid) continue;
+    const acc = stageAcc[sid];
+    acc.total += 1;
+    if (t.status === 'blocked') acc.blocked += 1;
+    const promoted = showNeedsYou && needsYou.taskIds.has(t.id);
+    if (promoted) {
+      acc.inNy += 1;
+    } else {
+      const row = makeRow(t);
+      acc.rows.push(row);
+      if (showNeedsYou && row.autoHandling) {
+        const ah = row.autoHandling;
+        autoHandling.push(frz({
+          key: `auto:${t.id}`,
+          task: t,
+          autoHandling: ah,
+          parentTitle: row.ancestorTrail.at(-1)?.title ?? t.parent_title ?? null,
+          rootId: row.rootId,
+          rootTitle: row.rootTitle,
+          unresolvedPrereqs: row.unresolvedPrereqs,
+          primaryArea: row.primaryArea,
+          unblocksCount: Math.max(row.unblocksCount, ah.unblocks_count),
+          priority: t.priority,
+          sinceMs: ah.since_ms > 0 ? ah.since_ms : t.updated_at,
+        }));
+      }
+    }
+  }
+
+  autoHandling.sort(cmpNeedsYou);
+
+  stageAcc.blocked.rows.sort(
+    (a, b) => b.unblocksCount - a.unblocksCount || a.task.priority - b.task.priority || a.stageAgeMs - b.stageAgeMs || a.task.id.localeCompare(b.task.id),
+  );
+  stageAcc.in_progress.rows.sort(
+    (a, b) => a.task.priority - b.task.priority || b.task.updated_at - a.task.updated_at || a.task.id.localeCompare(b.task.id),
+  );
+  stageAcc.in_review.rows.sort(
+    (a, b) => a.task.priority - b.task.priority || a.stageAgeMs - b.stageAgeMs || a.task.id.localeCompare(b.task.id),
+  );
+  stageAcc.approved.rows.sort(
+    (a, b) => a.task.priority - b.task.priority || a.stageAgeMs - b.stageAgeMs || a.task.id.localeCompare(b.task.id),
+  );
+  stageAcc.todo.rows.sort((a, b) => {
+    const ra = a.unresolvedPrereqs.length === 0 ? 0 : 1;
+    const rb = b.unresolvedPrereqs.length === 0 ? 0 : 1;
+    if (ra !== rb) return ra - rb;
+    if (a.task.priority !== b.task.priority) return a.task.priority - b.task.priority;
+    if (a.unblocksCount !== b.unblocksCount) return b.unblocksCount - a.unblocksCount;
+    const ca = a.task.created_ms ?? a.task.updated_at;
+    const cb = b.task.created_ms ?? b.task.updated_at;
+    return ca - cb || a.task.id.localeCompare(b.task.id);
+  });
+  archivedRows.sort((a, b) => b.task.updated_at - a.task.updated_at || a.task.id.localeCompare(b.task.id));
+
+  const mkStage = (id: GlobalStageId, label: string): StageSection =>
+    frz({
+      id,
+      label,
+      rows: frz(stageAcc[id].rows),
+      totalCount: stageAcc[id].total,
+      blockedCount: stageAcc[id].blocked,
+      inNeedsYouCount: stageAcc[id].inNy,
+    });
+
+  const todoReadyCount = stageAcc.todo.rows.filter((r) => r.unresolvedPrereqs.length === 0).length;
+  const todoWaitingCount = stageAcc.todo.rows.length - todoReadyCount;
+  const approvedBatches = buildApprovedBatchGroups(stageAcc.approved.rows, opts.mergeTrain);
+  const doneGroups = groupDoneItems(doneRows, nowMs);
+
+  const sc = opts.summaryCounts;
+  const done30mCount = hasFilter
+    ? doneRows.filter((r) => isLandedDone(r.task) && completedMs(r.task) >= nowMs - DONE_WINDOW_30M_MS).length
+    : (sc?.done30mCount ?? localDone30m);
+  const done24hCount = hasFilter
+    ? doneRows.filter((r) => isLandedDone(r.task) && completedMs(r.task) >= nowMs - DONE_WINDOW_24H_MS).length
+    : (sc?.done24hCount ?? localDone24h);
+  const doneTotalCount = hasFilter
+    ? doneRows.length
+    : Math.max(sc?.stageCounts?.done ?? 0, localDoneTotal, done24hCount);
+
+  const runningCount = !hasFilter && typeof sc?.runningCount === 'number'
+    ? sc.runningCount
+    : stageAcc.in_progress.total + stageAcc.in_review.total;
+  const approvedCount = !hasFilter && typeof sc?.stageCounts?.approved === 'number'
+    ? sc.stageCounts.approved
+    : stageAcc.approved.total;
+  const emptyStrip = formatNeedsYouEmptyStrip(runningCount, opts.mergeTrain, approvedCount);
+
+  const stageRowSum =
+    stageAcc.blocked.rows.length
+    + stageAcc.in_progress.rows.length
+    + stageAcc.in_review.rows.length
+    + stageAcc.approved.rows.length
+    + stageAcc.todo.rows.length;
+  const hasAnyMatch =
+    (showNeedsYou && needsYou.total > 0)
+    || stageRowSum > 0
+    || doneRows.length > 0
+    || archivedRows.length > 0;
+
+  return frz({
+    needsYou,
+    allNeedsYou,
+    showNeedsYou,
+    emptyStrip,
+    autoHandling: frz(autoHandling),
+    blocked: mkStage('blocked', 'Blocked / Stalled'),
+    inProgress: mkStage('in_progress', 'In Progress'),
+    inReview: mkStage('in_review', 'In Review'),
+    approved: mkStage('approved', opts.mergeTrain != null ? 'Approved \u2192 Merge Train' : 'Approved'),
+    approvedBatches,
+    todo: mkStage('todo', 'Todo'),
+    todoReadyCount,
+    todoWaitingCount,
+    doneGroups,
+    doneLoadedCount: doneRows.length,
+    doneTotalCount,
+    done30mCount,
+    done24hCount,
+    archivedRows: frz(archivedRows),
+    explicitStageOrStatus,
+    activeBatchFocus: activeBatchFocus || effTokens.batch,
+    hasAnyMatch,
+    hasFilter,
+  });
+}
+
+function buildNormalizedDeps(tasks: readonly TaskRow[]): {
+  readonly deps: Map<string, Set<string>>;
+  readonly unblocks: Map<string, Set<string>>;
+} {
+  const deps = new Map<string, Set<string>>();
+  const unblocks = new Map<string, Set<string>>();
+  const add = (dep: string, prereq: string): void => {
+    if (!dep || !prereq || dep === prereq) return;
+    let ds = deps.get(dep);
+    if (!ds) { ds = new Set(); deps.set(dep, ds); }
+    ds.add(prereq);
+    let us = unblocks.get(prereq);
+    if (!us) { us = new Set(); unblocks.set(prereq, us); }
+    us.add(dep);
+  };
+  for (const t of tasks) {
+    for (const p of t.depends_on) add(t.id, p);
+    for (const p of t.edges?.depends_on ?? []) add(t.id, p);
+    for (const d of t.edges?.unblocks ?? []) add(d, t.id);
+  }
+  return { deps, unblocks };
+}
+
+/** Deterministic 3-tier client fallback workstream grouping mirroring `project_workstreams` (§7.2). */
+export function buildFallbackWorkstreams(
+  tasks: readonly TaskRow[],
+  attentions: ReadonlyMap<string, TaskAttention>,
+  unblocksMap: ReadonlyMap<string, number>,
+): readonly WorkstreamView[] {
+  const live = tasks.filter((t) => !t.tags.some((tag) => tag.toLowerCase() === 'superseded'));
+  const byId = buildTaskIndex(live);
+  const { deps, unblocks } = buildNormalizedDeps(live);
+  const parentOf = (t: TaskRow): string | null => t.parent_id ?? t.edges?.parent_id ?? null;
+
+  const makeWs = (
+    id: string,
+    kind: WorkstreamKind,
+    title: string,
+    memberIds: string[],
+    originThread: WorkstreamOriginThread | null,
+  ): WorkstreamView => {
+    const uniq = [...new Set(memberIds)].sort();
+    const memberSet = new Set(uniq);
+    const leafCounts: Record<string, number> = {};
+    let doneCount = 0;
+    let totalCount = 0;
+    let nonTerminal = 0;
+    let updatedAt = 0;
+    let priority = 4;
+    const areaCounts = new Map<string, number>();
+    const agents = new Set<string>();
+    const leaves: TaskRow[] = [];
+
+    for (const tid of uniq) {
+      const t = byId.get(tid);
+      if (!t) continue;
+      updatedAt = Math.max(updatedAt, t.updated_at);
+      priority = Math.min(priority, t.priority);
+      for (const a of extractTaskAreas(t)) areaCounts.set(a, (areaCounts.get(a) ?? 0) + 1);
+      if (isContainerTask(t)) continue;
+      leaves.push(t);
+      if (t.status === 'archived') continue;
+      totalCount += 1;
+      leafCounts[t.status] = (leafCounts[t.status] ?? 0) + 1;
+      if (t.status === 'done') doneCount += 1;
+      else nonTerminal += 1;
+      if (!isTerminalStatus(t.status) && t.status !== 'todo') {
+        for (const raw of [
+          ...(t.edges?.working_on ?? []),
+          ...(t.edges?.assigned_to ?? []),
+          ...(t.edges?.review_by ?? []),
+          t.dispatched_worker ?? '',
+          t.dispatched_reviewer ?? '',
+          t.assignee ?? '',
+          t.owner ?? '',
+        ]) {
+          const c = raw.trim();
+          if (c && !isSyntheticTaskPrincipal(c)) agents.add(c);
+        }
+      }
+    }
+
+    const memo = new Map<string, number>();
+    const chainLen = (tid: string, seen: Set<string>): number => {
+      const hit = memo.get(tid);
+      if (hit !== undefined) return hit;
+      let best = 0;
+      for (const nxt of unblocks.get(tid) ?? []) {
+        if (!memberSet.has(nxt) || seen.has(nxt)) continue;
+        const nt = byId.get(nxt);
+        if (!nt || isTerminalStatus(nt.status)) continue;
+        seen.add(nxt);
+        best = Math.max(best, chainLen(nxt, seen));
+        seen.delete(nxt);
+      }
+      memo.set(tid, 1 + best);
+      return 1 + best;
+    };
+
+    let bestBlocker: CriticalBlockerView | null = null;
+    const consider = (cand: CriticalBlockerView): void => {
+      if (!bestBlocker) { bestBlocker = cand; return; }
+      const score = (c: CriticalBlockerView): number =>
+        (c.attention_reason ? 1_000_000 : 0) + c.chain_len * 1_000 + c.unblocks_count;
+      if (score(cand) > score(bestBlocker) || (score(cand) === score(bestBlocker) && cand.task_id.localeCompare(bestBlocker.task_id) < 0)) {
+        bestBlocker = cand;
+      }
+    };
+    for (const tid of uniq) {
+      const t = byId.get(tid);
+      if (!t || isTerminalStatus(t.status)) continue;
+      const att = attentions.get(tid) ?? null;
+      if (att || t.status === 'blocked') {
+        consider(frz({
+          task_id: tid,
+          title: t.title,
+          status: t.status,
+          attention_reason: att?.reason ?? null,
+          unblocks_count: unblocksMap.get(tid) ?? 0,
+          chain_len: chainLen(tid, new Set([tid])),
+          external: false,
+          missing: false,
+        }));
+      }
+      for (const p of unresolvedPrereqsOf(t, byId)) {
+        if (memberSet.has(p.id)) continue;
+        const pt = byId.get(p.id);
+        const patt = attentions.get(p.id) ?? null;
+        const missing = !p.exists || Boolean(p.deleted) || p.status === 'archived';
+        if (missing || patt || p.status === 'blocked' || t.status === 'blocked') {
+          consider(frz({
+            task_id: p.id,
+            title: p.title ?? pt?.title ?? p.id,
+            status: p.status ?? pt?.status ?? null,
+            attention_reason: patt?.reason ?? null,
+            unblocks_count: unblocksMap.get(p.id) ?? 1,
+            chain_len: 1 + chainLen(tid, new Set([tid])),
+            external: true,
+            missing,
+          }));
+        }
+      }
+    }
+
+    const areas = [...areaCounts.entries()]
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+      .map(([a]) => a);
+    const completed = leaves.length > 0 && nonTerminal === 0 && (totalCount > 0 || leaves.every((l) => isTerminalStatus(l.status)));
+    return frz({
+      id,
+      kind,
+      title,
+      done_count: doneCount,
+      total_count: totalCount,
+      leaf_counts: frz(leafCounts),
+      active_agents: frz([...agents]),
+      critical_blocker: bestBlocker,
+      areas: frz(areas),
+      origin_thread: originThread,
+      completed,
+      task_ids: frz(uniq),
+      updated_at: updatedAt,
+      priority,
+    });
+  };
+
+  const assigned = new Set<string>();
+  const out: WorkstreamView[] = [];
+
+  // Tier 1: container roots with >= 1 live descendant.
+  const groups = new Map<string, string[]>();
+  for (const t of live) {
+    let cur = t.id;
+    const seen = new Set([cur]);
+    for (let hop = 0; hop < MAX_TASK_DEPTH; hop += 1) {
+      const node = byId.get(cur);
+      const pid = node ? parentOf(node) : null;
+      if (!pid || seen.has(pid)) break;
+      if (!byId.has(pid) && !node?.parent_title) break;
+      seen.add(pid);
+      cur = pid;
+    }
+    if (cur !== t.id) {
+      const list = groups.get(cur) ?? [];
+      list.push(t.id);
+      groups.set(cur, list);
+    }
+  }
+  for (const [rootId, members] of groups) {
+    if (byId.has(rootId)) members.push(rootId);
+    for (const m of members) assigned.add(m);
+    const rootNode = byId.get(rootId);
+    const firstChild = members.map((m) => byId.get(m)).find((n) => n?.parent_id === rootId && n.parent_title);
+    const title = rootNode?.title ?? firstChild?.parent_title ?? rootId;
+    const otId = rootNode?.origin_thread_id;
+    out.push(makeWs(rootId, 'container', title, members, otId ? { id: otId, channel: rootNode?.channel ?? null } : null));
+  }
+
+  // Tier 2: origin-thread clusters (>= 2 ungrouped root tasks).
+  const byThread = new Map<string, string[]>();
+  for (const t of live) {
+    if (assigned.has(t.id)) continue;
+    const ot = t.origin_thread_id ?? t.origins.find((o) => o.thread_id)?.thread_id ?? null;
+    if (!ot) continue;
+    const list = byThread.get(ot) ?? [];
+    list.push(t.id);
+    byThread.set(ot, list);
+  }
+  for (const [tid, members] of byThread) {
+    if (members.length < 2) continue;
+    for (const m of members) assigned.add(m);
+    const first = byId.get(members[0]!);
+    const orig = first?.origins.find((o) => o.exists && (o.title || o.text));
+    const title = orig?.title ?? orig?.text ?? first?.title ?? tid;
+    const channel = orig?.channel ?? first?.channel ?? null;
+    out.push(makeWs(`thread:${tid}`, 'thread', title, members, { id: tid, channel, title }));
+  }
+
+  // Tier 3: weakly connected dependency chains (>= 2) + standalone singletons.
+  const remaining = new Set(live.filter((t) => !assigned.has(t.id)).map((t) => t.id));
+  const visited = new Set<string>();
+  const activeSolo: string[] = [];
+  const doneSolo: string[] = [];
+  for (const start of [...remaining].sort()) {
+    if (visited.has(start)) continue;
+    visited.add(start);
+    const comp = [start];
+    const q = [start];
+    while (q.length > 0) {
+      const cur = q.shift()!;
+      for (const map of [deps, unblocks]) {
+        for (const nbr of map.get(cur) ?? []) {
+          if (remaining.has(nbr) && !visited.has(nbr)) {
+            visited.add(nbr);
+            comp.push(nbr);
+            q.push(nbr);
+          }
+        }
+      }
+    }
+    comp.sort();
+    if (comp.length >= 2) {
+      const head = comp[0]!;
+      out.push(makeWs(`chain:${head}`, 'chain', byId.get(head)?.title ?? head, comp, null));
+    } else if (isTerminalStatus(byId.get(start)!.status)) {
+      doneSolo.push(start);
+    } else {
+      activeSolo.push(start);
+    }
+  }
+  if (activeSolo.length > 0) out.push(makeWs('standalone', 'standalone', 'Standalone', activeSolo, null));
+  if (doneSolo.length > 0) out.push(makeWs('standalone-completed', 'standalone', 'Standalone (completed)', doneSolo, null));
+
+  out.sort((a, b) => {
+    if (a.completed !== b.completed) return a.completed ? 1 : -1;
+    const sa = a.kind === 'standalone' ? 1 : 0;
+    const sb = b.kind === 'standalone' ? 1 : 0;
+    if (sa !== sb) return sa - sb;
+    const na = a.critical_blocker?.attention_reason ? 0 : 1;
+    const nb = b.critical_blocker?.attention_reason ? 0 : 1;
+    if (na !== nb) return na - nb;
+    const ua = a.critical_blocker?.unblocks_count ?? 0;
+    const ub = b.critical_blocker?.unblocks_count ?? 0;
+    if (ua !== ub) return ub - ua;
+    const act = (w: WorkstreamView): number =>
+      (w.leaf_counts['in_progress'] ?? 0) + (w.leaf_counts['in_review'] ?? 0) + (w.leaf_counts['approved'] ?? 0);
+    if (act(a) !== act(b)) return act(b) - act(a);
+    return a.priority - b.priority || b.updated_at - a.updated_at || a.id.localeCompare(b.id);
+  });
+  return frz(out);
+}
+
+export function collectExploreFacets(
+  tasks: readonly TaskRow[],
+  attentions: ReadonlyMap<string, TaskAttention>,
+  viewerHandle?: string,
+): ExploreFacets {
+  const areaCounts = new Map<string, number>();
+  const reasonCounts: Record<AttentionReason, number> = { decision: 0, review: 0, triage: 0, stalled: 0 };
+  const ownerCounts = new Map<string, { label: string; count: number }>();
+  const roleCounts = new Map<string, number>();
+  let meCount = 0;
+  let unassignedCount = 0;
+
+  for (const t of tasks) {
+    if (t.status === 'archived') continue;
+    for (const a of extractTaskAreas(t)) areaCounts.set(a, (areaCounts.get(a) ?? 0) + 1);
+    const att = attentions.get(t.id);
+    if (att) reasonCounts[att.reason] += 1;
+    if (matchesTaskOwner(t, 'me', viewerHandle)) meCount += 1;
+    if (matchesTaskOwner(t, 'unassigned', viewerHandle)) unassignedCount += 1;
+    const seenOwner = new Set<string>();
+    const seenRole = new Set<string>();
+    for (const raw of collectTaskActors(t)) {
+      const lc = raw.toLowerCase();
+      if (lc.startsWith('role:')) {
+        const bare = lc.slice(5).trim();
+        if (bare && !seenRole.has(bare)) {
+          seenRole.add(bare);
+          roleCounts.set(bare, (roleCounts.get(bare) ?? 0) + 1);
+        }
+        continue;
+      }
+      if (isSyntheticTaskPrincipal(raw)) continue;
+      const id = `owner:${lc}`;
+      if (seenOwner.has(id)) continue;
+      seenOwner.add(id);
+      const label = lc.startsWith('human:') ? `@${raw.slice(6)}` : `@${stripAgentPrincipal(raw)}`;
+      ownerCounts.set(id, { label, count: (ownerCounts.get(id)?.count ?? 0) + 1 });
+    }
+    for (const w of t.waiting_on ?? []) {
+      if (resolveWaitingEntryKind(w) !== 'role') continue;
+      const bare = w.target.trim().toLowerCase().replace(/^role:/, '');
+      if (bare && !seenRole.has(bare)) {
+        seenRole.add(bare);
+        roleCounts.set(bare, (roleCounts.get(bare) ?? 0) + 1);
+      }
+    }
+  }
+
+  const areas = [...areaCounts.entries()]
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+    .map(([id, count]) => frz({ id, label: id, count }));
+  const nyTotal = reasonCounts.decision + reasonCounts.review + reasonCounts.triage + reasonCounts.stalled;
+  const reasons: ScopeFacetPill[] = [
+    frz({ id: 'needs_you', label: 'Any Needs You', count: nyTotal }),
+    ...ATTENTION_REASONS.map((r) =>
+      frz({ id: `reason:${r}`, label: ATTENTION_BUCKET_META[r].label, count: reasonCounts[r] }),
+    ),
+  ];
+  const owners: ScopeFacetPill[] = [];
+  if (meCount > 0) owners.push(frz({ id: 'owner:me', label: 'Me', count: meCount }));
+  if (unassignedCount > 0) owners.push(frz({ id: 'owner:unassigned', label: 'Unassigned', count: unassignedCount }));
+  for (const [bare, count] of [...roleCounts.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))) {
+    owners.push(frz({ id: `role:${bare}`, label: `role:${bare}`, count }));
+  }
+  for (const [id, meta] of [...ownerCounts.entries()].sort((a, b) => b[1].count - a[1].count || a[1].label.localeCompare(b[1].label))) {
+    owners.push(frz({ id, label: meta.label, count: meta.count }));
+  }
+  return frz({
+    areas: frz(areas),
+    reasons: frz(reasons),
+    owners: frz(owners),
+  });
+}
+
+/** Projects the `Explore` tab workstream cards, focus resolution, and live facet counts (§7.2). */
+export function projectExploreView(
+  tasks: readonly TaskRow[],
+  opts: {
+    readonly workstreams?: readonly WorkstreamView[];
+    readonly completedWorkstreamCount?: number;
+    readonly filter?: TaskFilterInput;
+    readonly focus?: string;
+    readonly viewerHandle?: string;
+    readonly nowMs?: number;
+    readonly sla?: TaskSlaThresholds;
+  } = {},
+): ExploreViewProjection {
+  const filter = opts.filter ?? { scope: '', status: '', filter: '', q: '' };
+  const ft = parseTaskFilterTokens(filter.filter);
+  const includeCompleted = ft.completed;
+  const hasTaskFilter = hasNarrowingTaskFilter(filter);
+  const wantArchived = filter.status.trim().toLowerCase() === 'archived'
+    || /(?:^|\s)(?:#?status:archived|#archived)(?:\s|$)/i.test(filter.q);
+  const scopedTasks = wantArchived ? tasks : tasks.filter((t) => t.status !== 'archived');
+  const byId = buildTaskIndex(scopedTasks);
+  const unblocksMap = computeTransitiveUnblocksMap(scopedTasks);
+  const attentions = new Map<string, TaskAttention>();
+  for (const t of scopedTasks) {
+    const att = resolveTaskAttention(t, {
+      ...(opts.viewerHandle ? { viewerHandle: opts.viewerHandle } : {}),
+      ...(opts.nowMs !== undefined ? { nowMs: opts.nowMs } : {}),
+      ...(opts.sla ? { sla: opts.sla } : {}),
+      unblocksCount: unblocksMap.get(t.id) ?? 0,
+    });
+    if (att) attentions.set(t.id, att);
+  }
+
+  const allWs = opts.workstreams ?? buildFallbackWorkstreams(scopedTasks, attentions, unblocksMap);
+  const wsByTaskId = new Map<string, WorkstreamView>();
+  for (const ws of allWs) {
+    for (const tid of ws.task_ids) wsByTaskId.set(tid, ws);
+  }
+
+  const rawFocus = (opts.focus ?? '').trim();
+  const focus = rawFocus && !isBatchFocus(rawFocus) ? rawFocus : '';
+  let focusedWorkstreamId: string | null = null;
+  let focusedTaskId: string | null = null;
+  if (focus) {
+    const direct = allWs.find((w) => w.id === focus);
+    if (direct) {
+      focusedWorkstreamId = direct.id;
+      if (byId.has(focus)) focusedTaskId = focus;
+    } else {
+      const owner = wsByTaskId.get(focus);
+      if (owner) {
+        focusedWorkstreamId = owner.id;
+        focusedTaskId = focus;
+      }
+    }
+  }
+  const missingFocus = focus && !focusedWorkstreamId ? focus : null;
+
+  const matchedTaskIds = new Set<string>();
+  for (const t of scopedTasks) {
+    if (matchesTaskFilter(t, filter, opts.viewerHandle, { attention: attentions.get(t.id) ?? null })) {
+      matchedTaskIds.add(t.id);
+    }
+  }
+
+  const visible = allWs.filter((ws) => {
+    const isFocused = focusedWorkstreamId === ws.id;
+    if (!includeCompleted && ws.completed && !isFocused) return false;
+    if (!hasTaskFilter) return true;
+    return ws.task_ids.some((tid) => matchedTaskIds.has(tid));
+  });
+
+  const completedCount = opts.completedWorkstreamCount ?? allWs.filter((w) => w.completed).length;
+  const facetTasks = includeCompleted
+    ? scopedTasks
+    : scopedTasks.filter((t) => {
+        const w = wsByTaskId.get(t.id);
+        return !w || !w.completed;
+      });
+  const facets = collectExploreFacets(facetTasks, attentions, opts.viewerHandle);
+
+  return frz({
+    workstreams: frz(visible),
+    completedCount,
+    includeCompleted,
+    matchedTaskIds,
+    hasTaskFilter,
+    focusedWorkstreamId,
+    focusedTaskId,
+    missingFocus,
+    wsByTaskId,
+    byId,
+    attentions,
+    facets,
+  });
+}
+
+export function dagStatusGlyph(status: TaskStatus | null, attention: TaskAttention | null): {
+  readonly glyph: string;
+  readonly tone: BadgeTone;
+} {
+  if (status === 'done') return { glyph: '\u2713', tone: 'ok' };
+  if (attention) return { glyph: '!', tone: ATTENTION_BUCKET_META[attention.reason].tone };
+  switch (status) {
+    case 'in_progress':
+      return { glyph: '\u25cf', tone: 'accent' };
+    case 'in_review':
+      return { glyph: '\u25d0', tone: 'info' };
+    case 'approved':
+      return { glyph: '\u25b8', tone: 'ok' };
+    case 'blocked':
+      return { glyph: '!', tone: 'danger' };
+    case 'needs_decision':
+      return { glyph: '!', tone: 'warn' };
+    case 'todo':
+      return { glyph: '\u25cb', tone: 'neutral' };
+    default:
+      return { glyph: '?', tone: 'neutral' };
+  }
+}
+
+/** Builds deterministic Kahn topological chains/waves for one expanded `Explore` workstream (§7.2). */
+export function projectWorkstreamDag(
+  ws: WorkstreamView,
+  byId: ReadonlyMap<string, TaskRow>,
+  wsByTaskId: ReadonlyMap<string, WorkstreamView>,
+  opts: {
+    readonly attentions?: ReadonlyMap<string, TaskAttention>;
+    readonly matchedTaskIds?: ReadonlySet<string>;
+    readonly hasTaskFilter?: boolean;
+  } = {},
+): WorkstreamDag {
+  const allMembers = ws.task_ids.map((id) => byId.get(id)).filter((t): t is TaskRow => t !== undefined);
+  const withoutRoot = ws.kind === 'container' ? allMembers.filter((t) => t.id !== ws.id) : allMembers;
+  const members = withoutRoot.length > 0 ? withoutRoot : allMembers;
+  const memberSet = new Set(members.map((t) => t.id));
+  const memberById = new Map(members.map((t) => [t.id, t]));
+
+  const upstream = new Map<string, Set<string>>();
+  const downstream = new Map<string, Set<string>>();
+  for (const t of members) {
+    upstream.set(t.id, new Set());
+    downstream.set(t.id, new Set());
+  }
+  const addEdge = (prereq: string, dep: string): void => {
+    if (prereq === dep || !memberSet.has(prereq) || !memberSet.has(dep)) return;
+    upstream.get(dep)!.add(prereq);
+    downstream.get(prereq)!.add(dep);
+  };
+  for (const t of members) {
+    for (const p of t.depends_on) addEdge(p, t.id);
+    for (const p of t.edges?.depends_on ?? []) addEdge(p, t.id);
+    for (const d of t.edges?.unblocks ?? []) addEdge(t.id, d);
+  }
+
+  const makeExtStub = (id: string, direction: 'in' | 'out', hint?: TaskPrereqEntry): DagExternalStub => {
+    const peerTask = byId.get(id);
+    const peerWs = wsByTaskId.get(id) ?? null;
+    const exists = hint ? hint.exists && !hint.deleted : Boolean(peerTask);
+    const status = hint?.status ?? peerTask?.status ?? null;
+    const deleted = Boolean(hint?.deleted);
+    const missing = !exists || status === 'archived';
+    return frz({
+      id,
+      title: hint?.title ?? peerTask?.title ?? id,
+      status,
+      missing,
+      deleted,
+      stub: hint?.stub ?? (deleted ? `Deleted prereq (${id})` : status === 'archived' ? `Archived prereq (${id})` : !exists ? `Missing prereq (${id})` : null),
+      peerWorkstreamId: peerWs && peerWs.id !== ws.id ? peerWs.id : null,
+      peerWorkstreamTitle: peerWs && peerWs.id !== ws.id ? peerWs.title : null,
+      direction,
+    });
+  };
+
+  const extByKey = new Map<string, DagExternalStub>();
+  const nodeExt = new Map<string, DagExternalStub[]>();
+  const relatesMap = new Map<string, string>();
+  const originMap = new Map<string, TaskOriginEntry>();
+
+  for (const t of members) {
+    const list: DagExternalStub[] = [];
+    const seenIn = new Set<string>();
+    const hintById = new Map(t.prerequisites.map((p) => [p.id, p]));
+    for (const pid of [...t.depends_on, ...(t.edges?.depends_on ?? []), ...t.prerequisites.map((p) => p.id)]) {
+      if (memberSet.has(pid) || pid === ws.id || seenIn.has(pid)) continue;
+      seenIn.add(pid);
+      const stub = makeExtStub(pid, 'in', hintById.get(pid));
+      list.push(stub);
+      extByKey.set(`in:${pid}`, stub);
+    }
+    for (const did of t.edges?.unblocks ?? []) {
+      if (memberSet.has(did) || did === ws.id) continue;
+      if (!extByKey.has(`out:${did}`)) extByKey.set(`out:${did}`, makeExtStub(did, 'out'));
+    }
+    nodeExt.set(t.id, list);
+    for (const rid of t.edges?.relates_to ?? []) {
+      if (!relatesMap.has(rid)) relatesMap.set(rid, byId.get(rid)?.title ?? rid);
+    }
+    for (const o of t.origins) {
+      if (!originMap.has(o.id)) originMap.set(o.id, o);
+    }
+  }
+
+  // On-matched-chain propagation for topological continuity under active facets.
+  const hasFilter = Boolean(opts.hasTaskFilter);
+  const matchedSet = opts.matchedTaskIds;
+  const onChain = new Set<string>();
+  if (hasFilter && matchedSet) {
+    const walk = (start: string, adj: Map<string, Set<string>>): void => {
+      const q = [start];
+      while (q.length > 0) {
+        const cur = q.shift()!;
+        for (const nxt of adj.get(cur) ?? []) {
+          if (!onChain.has(nxt)) {
+            onChain.add(nxt);
+            q.push(nxt);
+          }
+        }
+      }
+    };
+    for (const t of members) {
+      if (matchedSet.has(t.id)) {
+        onChain.add(t.id);
+        walk(t.id, upstream);
+        walk(t.id, downstream);
+      }
+    }
+  }
+
+  // Critical path: longest remaining non-terminal chain inside this workstream.
+  const remLen = new Map<string, number>();
+  const remNext = new Map<string, string | null>();
+  const calcRem = (id: string, seen: Set<string>): number => {
+    const hit = remLen.get(id);
+    if (hit !== undefined) return hit;
+    const t = memberById.get(id);
+    if (!t || isTerminalStatus(t.status)) { remLen.set(id, 0); return 0; }
+    let best = 0;
+    let bestNxt: string | null = null;
+    for (const nxt of [...(downstream.get(id) ?? [])].sort()) {
+      if (seen.has(nxt)) continue;
+      seen.add(nxt);
+      const l = calcRem(nxt, seen);
+      seen.delete(nxt);
+      if (l > best) { best = l; bestNxt = nxt; }
+    }
+    remLen.set(id, 1 + best);
+    remNext.set(id, bestNxt);
+    return 1 + best;
+  };
+  const criticalIds = new Set<string>();
+  const cbId = ws.critical_blocker?.task_id ?? null;
+  let cpStart: string | null = cbId && memberSet.has(cbId) ? cbId : null;
+  if (!cpStart) {
+    let maxL = 1;
+    for (const t of members) {
+      const l = calcRem(t.id, new Set([t.id]));
+      if (l > maxL) { maxL = l; cpStart = t.id; }
+    }
+  } else {
+    calcRem(cpStart, new Set([cpStart]));
+  }
+  while (cpStart && !criticalIds.has(cpStart)) {
+    criticalIds.add(cpStart);
+    cpStart = remNext.get(cpStart) ?? null;
+  }
+
+  const depthOf = (t: TaskRow): number => {
+    let d = 0;
+    let cur = t.parent_id ?? t.edges?.parent_id ?? null;
+    const seen = new Set([t.id]);
+    while (cur && cur !== ws.id && memberSet.has(cur) && !seen.has(cur) && d < MAX_TASK_DEPTH) {
+      seen.add(cur);
+      d += 1;
+      const p = memberById.get(cur);
+      cur = p ? (p.parent_id ?? p.edges?.parent_id ?? null) : null;
+    }
+    return d;
+  };
+
+  const toNode = (t: TaskRow): DagNode => {
+    const att = opts.attentions?.get(t.id) ?? null;
+    const { glyph, tone } = dagStatusGlyph(t.status, att);
+    const matched = !hasFilter || Boolean(matchedSet?.has(t.id));
+    return frz({
+      task: t,
+      depth: depthOf(t),
+      attention: att,
+      glyph,
+      tone,
+      matched,
+      dimmed: hasFilter && !matched,
+      onMatchedChain: !hasFilter || onChain.has(t.id),
+      onCriticalPath: criticalIds.has(t.id),
+      isCriticalBlocker: cbId === t.id,
+      upstreamIds: frz([...(upstream.get(t.id) ?? [])].sort()),
+      downstreamIds: frz([...(downstream.get(t.id) ?? [])].sort()),
+      externalDeps: frz(nodeExt.get(t.id) ?? []),
+    });
+  };
+
+  const cmpNode = (a: TaskRow, b: TaskRow): number => {
+    const da = a.status === 'done' ? 0 : 1;
+    const db = b.status === 'done' ? 0 : 1;
+    if (da !== db) return da - db;
+    return a.priority - b.priority || a.id.localeCompare(b.id);
+  };
+
+  const runKahn = (ids: readonly string[]): readonly DagWave[] => {
+    const sub = new Set(ids);
+    const inDeg = new Map<string, number>();
+    for (const id of ids) {
+      let c = 0;
+      for (const p of upstream.get(id) ?? []) if (sub.has(p)) c += 1;
+      inDeg.set(id, c);
+    }
+    let frontier = ids.filter((id) => (inDeg.get(id) ?? 0) === 0).map((id) => memberById.get(id)!);
+    const placed = new Set<string>();
+    const waves: DagWave[] = [];
+    while (frontier.length > 0) {
+      frontier.sort(cmpNode);
+      const idx = waves.length + 1;
+      waves.push(frz({ index: idx, label: `Wave ${idx}`, nodes: frz(frontier.map(toNode)) }));
+      const next: TaskRow[] = [];
+      for (const cur of frontier) {
+        placed.add(cur.id);
+        for (const nxt of downstream.get(cur.id) ?? []) {
+          if (!sub.has(nxt) || placed.has(nxt)) continue;
+          const nd = (inDeg.get(nxt) ?? 0) - 1;
+          inDeg.set(nxt, nd);
+          if (nd === 0) next.push(memberById.get(nxt)!);
+        }
+      }
+      frontier = next;
+    }
+    const leftover = ids.filter((id) => !placed.has(id)).map((id) => memberById.get(id)!);
+    if (leftover.length > 0) {
+      leftover.sort(cmpNode);
+      const idx = waves.length + 1;
+      waves.push(frz({ index: idx, label: `Wave ${idx}`, nodes: frz(leftover.map(toNode)) }));
+    }
+    return frz(waves);
+  };
+
+  const allIds = members.map((t) => t.id).sort();
+  const waves = runKahn(allIds);
+
+  // Split into connected components so linear chains render as compact `A ✓ → B → C` pills
+  // while branching components render as aligned `Wave 1 → Wave 2` columns.
+  const visited = new Set<string>();
+  const components: DagComponent[] = [];
+  const isolated: string[] = [];
+  for (const start of allIds) {
+    if (visited.has(start)) continue;
+    visited.add(start);
+    const comp = [start];
+    const q = [start];
+    while (q.length > 0) {
+      const cur = q.shift()!;
+      for (const adj of [upstream, downstream]) {
+        for (const nbr of adj.get(cur) ?? []) {
+          if (!visited.has(nbr)) {
+            visited.add(nbr);
+            comp.push(nbr);
+            q.push(nbr);
+          }
+        }
+      }
+    }
+    comp.sort();
+    if (comp.length === 1) {
+      isolated.push(comp[0]!);
+    } else {
+      const cw = runKahn(comp);
+      const isLinear = cw.length >= 2 && cw.every((w) => w.nodes.length === 1);
+      components.push(frz({ key: comp[0]!, isLinear, hasEdges: true, waves: cw }));
+    }
+  }
+  if (isolated.length > 0) {
+    components.push(frz({ key: 'items', isLinear: false, hasEdges: false, waves: runKahn(isolated) }));
+  }
+
+  return frz({
+    components: frz(components),
+    waves,
+    externalStubs: frz([...extByKey.values()]),
+    relatesTo: frz([...relatesMap.entries()].map(([id, title]) => frz({ id, title }))),
+    originLinks: frz([...originMap.values()]),
+    totalNodes: members.length,
+  });
+}
+
+export function collectScopeFacets(tasks: readonly TaskRow[], maxPills = 4): readonly ScopeFacetPill[] {
+  const counts = new Map<string, { label: string; count: number }>();
+  for (const t of tasks) {
+    if (isTerminalStatus(t.status)) continue;
+    for (const area of extractTaskAreas(t)) {
+      const id = `area:${area}`;
+      const prev = counts.get(id);
+      counts.set(id, { label: area, count: (prev?.count ?? 0) + 1 });
+    }
+    if (t.channel) {
+      const ch = t.channel.trim();
+      if (ch) {
+        const id = `channel:${ch.toLowerCase()}`;
+        const prev = counts.get(id);
+        counts.set(id, { label: `#${ch}`, count: (prev?.count ?? 0) + 1 });
+      }
+    }
+  }
+  return frz(
+    [...counts.entries()]
+      .sort((a, b) => b[1].count - a[1].count || a[1].label.localeCompare(b[1].label))
+      .slice(0, maxPills)
+      .map(([id, meta]) => frz({ id, label: meta.label, count: meta.count })),
+  );
+}
+
+type StatusShortcutVisibility = 'always' | 'nonempty' | 'active';
+
+const STATUS_SHORTCUT_SPECS: readonly (readonly [TaskStatus, string, IconName | undefined, StatusShortcutVisibility])[] = [
+  ['in_progress', 'In progress', 'bot', 'always'],
+  ['in_review', 'In review', 'eye', 'always'],
+  ['approved', 'Approved', 'check', 'nonempty'],
+  ['blocked', 'Blocked tasks', 'alert-triangle', 'always'],
+  ['todo', 'Todo', 'square', 'nonempty'],
+  ['done', 'Done', 'check-circle', 'always'],
+  ['needs_decision', 'Needs decision', 'alert-circle', 'active'],
+  ['archived', 'Archived', undefined, 'nonempty'],
+];
+
+function makeShortcut(id: string, label: string, active: boolean, count: number, icon?: IconName): TaskFilterShortcut {
+  return frz({
+    id,
+    label,
+    ...(icon ? { icon } : {}),
+    active,
+    ...(count > 0 ? { count } : {}),
+  });
+}
+
+/** Builds `<imp-filter-box>` / page-search shortcut descriptors with live counts for `tasks.board`. */
+export function buildTaskFilterShortcuts(
+  tasks: readonly TaskRow[],
+  needsYou: NeedsYouBuckets,
+  state: TaskFilterState,
+  opts: { readonly completedWorkstreamCount?: number; readonly stageCounts?: StageCounts | null } = {},
+): readonly TaskFilterShortcut[] {
+  const statusCounts = new Map<TaskStatus, number>();
+  let openCount = 0;
+  for (const t of tasks) {
+    statusCounts.set(t.status, (statusCounts.get(t.status) ?? 0) + 1);
+    if (!isTerminalStatus(t.status)) openCount += 1;
+  }
+  const activeScope = state.scope.trim().toLowerCase();
+  const activeStatus = state.status.trim().toLowerCase();
+  const ft = parseTaskFilterTokens(state.filter);
+
+  const out: TaskFilterShortcut[] = [
+    makeShortcut('needs_you', 'Needs You', ft.needsYou, needsYou.total, 'inbox'),
+    makeShortcut('scope:waiting:me', 'Waiting on me', activeScope === 'waiting:me', needsYou.counts.decision + needsYou.counts.review, 'hourglass'),
+  ];
+  for (const r of ATTENTION_REASONS) {
+    const meta = ATTENTION_BUCKET_META[r];
+    const count = needsYou.counts[r];
+    const active = ft.reasons.includes(r);
+    if (active || count > 0) {
+      out.push(makeShortcut(`reason:${r}`, meta.shortLabel, active, count, meta.icon));
+    }
+  }
+  if (state.tab === 'explore' || ft.completed) {
+    out.push(makeShortcut('completed', 'Show completed', ft.completed, opts.completedWorkstreamCount ?? 0, 'check-circle'));
+  }
+
+  let sawActiveStatus = !activeStatus;
+  for (const [st, label, icon, vis] of STATUS_SHORTCUT_SPECS) {
+    const loaded = statusCounts.get(st) ?? 0;
+    const count = st === 'done' && loaded === 0 && opts.stageCounts ? opts.stageCounts.done : loaded;
+    const active = activeStatus === st;
+    if (active) sawActiveStatus = true;
+    if (vis === 'always' || active || (vis === 'nonempty' && count > 0)) {
+      out.push(makeShortcut(`status:${st}`, label, active, count, icon));
+    }
+  }
+  if (!sawActiveStatus) {
+    out.push(makeShortcut(`status:${activeStatus}`, activeStatus, true, 0));
+  }
+
+  const facets = collectScopeFacets(tasks);
+  let sawActiveScope = !activeScope || activeScope === 'waiting:me';
+  for (const f of facets) {
+    const active = activeScope === f.id || (f.id.startsWith('area:') && activeScope === f.id.slice(5));
+    if (active) sawActiveScope = true;
+    if (active || facets.length > 1 || f.count < openCount) {
+      out.push(makeShortcut(`scope:${f.id}`, f.label, active, f.count));
+    }
+  }
+  if (!sawActiveScope) {
+    const label = activeScope.startsWith('channel:')
+      ? `#${activeScope.slice(8)}`
+      : activeScope.startsWith('area:')
+        ? activeScope.slice(5)
+        : activeScope;
+    out.push(makeShortcut(`scope:${activeScope}`, label, true, 0));
+  }
+
+  return frz(out);
+}
+
+/** Applies a single shortcut toggle onto canonical `tab`/`scope`/`status`/`filter`/`q` state. */
+export function applyTaskFilterShortcutToggle(
+  state: TaskFilterState,
+  id: string,
+  active: boolean,
+): TaskFilterState {
+  const ft = parseTaskFilterTokens(state.filter);
+  if (id === 'needs_you' || id === 'attention') {
+    const nextFilter = serializeTaskFilterTokens({
+      ...ft,
+      needsYou: active,
+      ...(active ? { stage: '' } : {}),
+    });
+    return frz(
+      active
+        ? { ...state, status: '', filter: nextFilter }
+        : { ...state, filter: nextFilter },
+    );
+  }
+  if (id.startsWith('reason:')) {
+    const r = normalizeAttentionReason(id.slice(7));
+    if (!r) return state;
+    const set = new Set(ft.reasons);
+    if (active) set.add(r);
+    else set.delete(r);
+    return frz({
+      ...state,
+      ...(active ? { status: '' } : {}),
+      filter: serializeTaskFilterTokens({ ...ft, reasons: [...set], ...(active ? { stage: '' } : {}) }),
+    });
+  }
+  if (id === 'completed') {
+    return frz({ ...state, filter: serializeTaskFilterTokens({ ...ft, completed: active }) });
+  }
+  if (id.startsWith('owner:')) {
+    const val = id.slice(6).trim().toLowerCase();
+    return frz({
+      ...state,
+      filter: serializeTaskFilterTokens({ ...ft, owner: active ? val : (ft.owner === val ? '' : ft.owner), ...(active ? { role: '' } : {}) }),
+    });
+  }
+  if (id.startsWith('role:')) {
+    const val = id.slice(5).trim().toLowerCase();
+    return frz({
+      ...state,
+      filter: serializeTaskFilterTokens({ ...ft, role: active ? val : (ft.role === val ? '' : ft.role), ...(active ? { owner: '' } : {}) }),
+    });
+  }
+  if (id.startsWith('scope:')) {
+    const val = id.slice(6).trim().toLowerCase();
+    if (!val) return state;
+    const cur = state.scope.trim().toLowerCase();
+    const same = cur === val || (val.startsWith('area:') && cur === val.slice(5));
+    return frz(
+      active
+        ? { ...state, scope: val }
+        : { ...state, scope: same ? '' : state.scope },
+    );
+  }
+  if (id.startsWith('status:')) {
+    const val = id.slice(7).trim().toLowerCase();
+    if (!val) return state;
+    return frz(
+      active
+        ? { ...state, status: val, filter: serializeTaskFilterTokens({ ...ft, stage: '' }) }
+        : { ...state, status: state.status.trim().toLowerCase() === val ? '' : state.status },
+    );
+  }
+  return state;
+}
+
+// ---------------------------------------------------------------------------
+// Keyed DOM reconciliation & shared-scroller multi-section virtualization.
+// ---------------------------------------------------------------------------
+
+/** Total rendered-row threshold above which `tasks.board` virtualizes list sections. */
+export const TASKS_VIRTUAL_THRESHOLD = 30;
+/** Extra rows mounted before and after the visible window in each active virtual section. */
+export const TASKS_VIRTUAL_OVERSCAN = 3;
+
+const FALLBACK_VIEWPORT_PX = 720;
+const EST_SECTION_CHROME_PX = 36;
+const EST_NESTED_HEAD_PX = 64;
+const MAX_SYNC_PASSES = 4;
+const DEFAULT_GAP_PX: Readonly<Record<TasksVirtualGap, number>> = frz({
+  sm: 4,
+  md: 8,
+  lg: 12,
+});
+
+
+
+
+
+
+
+const taskElSeq = new WeakMap<Element, number>();
+let nextTaskElSeq = 1;
+function taskElKey(el: Element): number {
+  let id = taskElSeq.get(el);
+  if (id === undefined) {
+    id = nextTaskElSeq++;
+    taskElSeq.set(el, id);
+  }
+  return id;
+}
+
+/** Reconciles element-only children in place via `reconcileKeyed` (LIS + `moveBefore`, zero wipe). */
+export function reconcileTaskElements(parent: HTMLElement, desired: readonly HTMLElement[]): void {
+  if (desired.length === 0) {
+    if (parent.childNodes.length > 0) parent.replaceChildren();
+    return;
+  }
+  const cur = parent.children;
+  if (cur.length === desired.length) {
+    let same = true;
+    for (let i = 0; i < desired.length; i += 1) {
+      if (cur[i] !== desired[i]) {
+        same = false;
+        break;
+      }
+    }
+    if (same) return;
+  }
+  reconcileKeyed(parent, desired, taskElKey, (el) => el);
+}
+
+/** Returns `true` when `el` is hidden or nested inside a closed `<details>` below `root`. */
+export function isTaskNodeHidden(el: HTMLElement, root: HTMLElement): boolean {
+  let cur: HTMLElement | null = el;
+  while (cur && cur !== root) {
+    if (cur.hidden || cur.hasAttribute('hidden')) return true;
+    const parent: HTMLElement | null = cur.parentElement;
+    if (parent && parent.tagName.toUpperCase() === 'DETAILS' && cur.tagName.toUpperCase() !== 'SUMMARY') {
+      if (!(parent as HTMLDetailsElement).open) return true;
+    }
+    cur = parent;
+  }
+  return false;
+}
+
+function hasHiddenAncestor(el: HTMLElement): boolean {
+  let cur: HTMLElement | null = el;
+  while (cur) {
+    if (cur.hidden || cur.hasAttribute('hidden')) return true;
+    cur = cur.parentElement;
+  }
+  return false;
+}
+
+function clearVirtualRowAttrs(el: HTMLElement): void {
+  if (el.dataset['vlast'] !== undefined) delete el.dataset['vlast'];
+  if (el.dataset['vpinned'] !== undefined) {
+    delete el.dataset['vpinned'];
+    el.style.removeProperty('inset-block-start');
+  }
+}
+
+interface MountedVirtualRow {
+  el: HTMLElement;
+  idx: number;
+  renderGen: number;
+  isLast: boolean;
+  isPinned: boolean;
+  pinnedTop: number;
+}
+
+interface VirtualSectionState {
+  readonly id: string;
+  readonly el: HTMLDivElement;
+  readonly lead: HTMLDivElement;
+  readonly trail: HTMLDivElement;
+  ac: AbortController;
+  virt: Virtualizer;
+  items: readonly unknown[];
+  keys: string[];
+  render: (item: unknown, index: number) => HTMLElement;
+  estimateSize: number;
+  gap: TasksVirtualGap;
+  overscan: number;
+  parentSectionId: string | null;
+  parentItemKey: string | null;
+  depth: number;
+  order: number;
+  specGen: number;
+  dirty: boolean;
+  winStart: number;
+  winEnd: number;
+  lastPinned: string | null;
+  leadPx: number;
+  trailPx: number;
+  lastTop: number;
+  mounted: Map<string, MountedVirtualRow>;
+}
+
+/**
+ * Coordinates one or more `createVirtualizer` list sections sharing a single bounded scroller
+ * (preserving semantic section/bucket/details/workstream wrappers and zero nested scrollbars).
+ * Reuses `createVirtualizer.attach` for the single passive scroll + resize observer, pauses while
+ * inactive or 0-sized, and disconnects cleanly on `signal` abort.
+ */
+export function createTasksVirtualHost(opts: TasksVirtualHostOptions): TasksVirtualHost {
+  const { scroller, onMount, onUnmount, onReveal } = opts;
+  const doc = scroller.ownerDocument;
+  const hostAc = new AbortController();
+  const sig = AbortSignal.any([opts.signal, hostAc.signal]);
+  const sections = new Map<string, VirtualSectionState>();
+  const seenInPass = new Set<string>();
+  const gapCache = new Map<TasksVirtualGap, number>();
+  const pendingRemeasure = new Map<string, Set<string>>();
+  const pinnedBySection = new Map<string, string>();
+
+  let active = opts.isActive ? opts.isActive() : true;
+  let disposed = false;
+  let inPass = false;
+  let syncing = false;
+  let suppressAttachNotify = false;
+  let renderGen = 0;
+  let nextOrder = 0;
+  let paneHidden = false;
+  let needsMeasure = false;
+  let lastWidth = 0;
+  let lastVp = 0;
+  let lastSyncedScrollTop = -1;
+  let expectedScrollTop: number | null = null;
+  let savedScrollTop = 0;
+  let savedAnchors: readonly TasksVirtualAnchor[] = [];
+  let attachAc: AbortController | null = null;
+  let detachProbe: (() => void) | null = null;
+
+  const checkHidden = (): boolean => {
+    if (!active || (opts.isActive && !opts.isActive())) return true;
+    if (doc.visibilityState === 'hidden') return true;
+    if (hasHiddenAncestor(scroller)) return true;
+    if (typeof scroller.clientHeight === 'number' && scroller.clientHeight <= 0) return true;
+    if (typeof scroller.clientWidth === 'number' && scroller.clientWidth <= 0) return true;
+    return false;
+  };
+
+  const canMeasureLayout = (): boolean =>
+    !checkHidden()
+    && typeof scroller.clientHeight === 'number'
+    && scroller.clientHeight > 0
+    && typeof scroller.getBoundingClientRect === 'function';
+
+  const readClientWidth = (): number =>
+    typeof scroller.clientWidth === 'number' && scroller.clientWidth > 0 ? scroller.clientWidth : 0;
+
+  const readViewportHeight = (): number =>
+    typeof scroller.clientHeight === 'number' && scroller.clientHeight > 0
+      ? scroller.clientHeight
+      : (lastVp > 0 ? lastVp : FALLBACK_VIEWPORT_PX);
+
+  const readScrollerTop = (): number =>
+    scroller.getBoundingClientRect().top + (typeof scroller.clientTop === 'number' ? scroller.clientTop : 0);
+
+  const readScrollPadBottom = (): number => {
+    const gcs = doc.defaultView?.getComputedStyle;
+    if (typeof gcs !== 'function') return 0;
+    const raw = parseFloat(gcs.call(doc.defaultView, scroller).scrollPaddingBottom || '0');
+    return Number.isFinite(raw) && raw > 0 ? raw : 0;
+  };
+
+  const setSpacer = (sec: VirtualSectionState, leadPx: number, trailPx: number): void => {
+    const l = Math.max(0, Math.round(leadPx * 100) / 100);
+    const t = Math.max(0, Math.round(trailPx * 100) / 100);
+    if (Math.abs(l - sec.leadPx) >= 0.25) {
+      sec.leadPx = l;
+      sec.lead.style.setProperty('block-size', `${l}px`);
+    }
+    if (Math.abs(t - sec.trailPx) >= 0.25) {
+      sec.trailPx = t;
+      sec.trail.style.setProperty('block-size', `${t}px`);
+    }
+  };
+
+  const setScrollTop = (next: number): void => {
+    const clamped = Math.max(0, next);
+    const cur = scroller.scrollTop ?? 0;
+    if (Math.abs(cur - clamped) < 0.5) return;
+    expectedScrollTop = clamped;
+    scroller.scrollTop = clamped;
+    expectedScrollTop = scroller.scrollTop ?? clamped;
+  };
+
+  const makeVirt = (
+    keysRef: () => readonly string[],
+    count: number,
+    estimateSize: number,
+    overscan: number,
+    pinnedKey: string | null,
+    secSig: AbortSignal,
+  ): Virtualizer =>
+    createVirtualizer({
+      count,
+      estimateSize,
+      keyFor: (i) => keysRef()[i] ?? String(i),
+      overscan,
+      pinnedKey,
+      signal: secSig,
+    });
+
+  const resetSectionVirt = (sec: VirtualSectionState): void => {
+    const pk = pinnedBySection.get(sec.id) ?? null;
+    sec.ac.abort();
+    sec.ac = new AbortController();
+    sec.virt = makeVirt(
+      () => sec.keys,
+      sec.keys.length,
+      sec.estimateSize,
+      sec.overscan,
+      pk,
+      AbortSignal.any([sig, sec.ac.signal]),
+    );
+    sec.winStart = -1;
+    sec.winEnd = -1;
+  };
+
+  const flagRemeasure = (sectionId: string, key: string): void => {
+    let set = pendingRemeasure.get(sectionId);
+    if (!set) {
+      set = new Set();
+      pendingRemeasure.set(sectionId, set);
+    }
+    set.add(key);
+  };
+
+  const destroyChildrenOf = (parentId: string, parentItemKey?: string): void => {
+    const doomed: string[] = [];
+    for (const sec of sections.values()) {
+      if (sec.parentSectionId === parentId && (parentItemKey === undefined || sec.parentItemKey === parentItemKey)) {
+        doomed.push(sec.id);
+      }
+    }
+    for (const id of doomed) destroySection(id);
+  };
+
+  const destroySection = (id: string): void => {
+    const sec = sections.get(id);
+    if (!sec) return;
+    destroyChildrenOf(id);
+    for (const row of sec.mounted.values()) {
+      const pe = row.el.parentElement;
+      if (pe === sec.el || !pe?.classList.contains('imp-tasks-vlist')) {
+        clearVirtualRowAttrs(row.el);
+      }
+      onUnmount?.(row.el);
+    }
+    sec.mounted.clear();
+    pendingRemeasure.delete(id);
+    sec.ac.abort();
+    sections.delete(id);
+  };
+
+  const getGapPx = (sec: VirtualSectionState, el: HTMLElement, isLast: boolean, isPinned: boolean): number => {
+    const cached = gapCache.get(sec.gap);
+    if (cached !== undefined) return cached;
+    if (!isLast && !isPinned) {
+      const gcs = doc.defaultView?.getComputedStyle;
+      if (typeof gcs === 'function') {
+        const raw = parseFloat(gcs.call(doc.defaultView, el).marginBottom || '');
+        if (Number.isFinite(raw) && raw >= 0) {
+          gapCache.set(sec.gap, raw);
+          return raw;
+        }
+      }
+    }
+    return DEFAULT_GAP_PX[sec.gap];
+  };
+
+  const readRowHeight = (el: HTMLElement): number => {
+    if (typeof el.getBoundingClientRect === 'function') {
+      const h = el.getBoundingClientRect().height;
+      return Number.isFinite(h) ? h : 0;
+    }
+    const oh = el.offsetHeight;
+    return typeof oh === 'number' && Number.isFinite(oh) ? oh : 0;
+  };
+
+  const syncPinnedTop = (sec: VirtualSectionState, row: MountedVirtualRow): void => {
+    const top = Math.max(0, Math.round(sec.virt.offsetOf(row.idx) * 100) / 100);
+    if (Math.abs(top - row.pinnedTop) >= 0.25) {
+      row.pinnedTop = top;
+      row.el.style.setProperty('inset-block-start', `${top}px`);
+    }
+  };
+
+  const syncSectionSpacers = (sec: VirtualSectionState): void => {
+    const tot = sec.virt.totalSize;
+    if (sec.winStart < 0 || sec.winEnd <= sec.winStart) {
+      setSpacer(sec, tot, 0);
+    } else {
+      const before = sec.virt.offsetOf(sec.winStart);
+      const after = Math.max(0, tot - sec.virt.offsetOf(sec.winEnd));
+      setSpacer(sec, before, after);
+    }
+    for (const row of sec.mounted.values()) {
+      if (row.isPinned) syncPinnedTop(sec, row);
+    }
+  };
+
+  const computeWindow = (
+    sec: VirtualSectionState,
+    secTop: number,
+    scrollTop: number,
+    vp: number,
+    closed: boolean,
+  ): { start: number; end: number; before: number; after: number; pinnedIdx: number } => {
+    const n = sec.keys.length;
+    const tot = sec.virt.totalSize;
+    if (n === 0 || closed) {
+      return { start: 0, end: 0, before: 0, after: 0, pinnedIdx: -1 };
+    }
+    const pk = pinnedBySection.get(sec.id) ?? null;
+    if (sec.virt.pinnedKey !== pk) sec.virt.setPinnedKey(pk);
+    const relTop = scrollTop - secTop;
+    const relBot = relTop + vp;
+    const margin = sec.overscan * sec.estimateSize;
+    if (relBot + margin <= 0 || relTop - margin >= tot) {
+      const pi = pk !== null ? sec.virt.indexOfKey(pk) : -1;
+      return { start: 0, end: 0, before: tot, after: 0, pinnedIdx: pi };
+    }
+    const visStart = Math.max(0, Math.min(tot, relTop));
+    const visEnd = Math.max(visStart, Math.min(tot, relBot));
+    sec.virt.setViewport(visStart, visEnd - visStart);
+    const r = sec.virt.range();
+    const pi = pk !== null ? sec.virt.indexOfKey(pk) : -1;
+    const offPinned = pi >= 0 && (pi < r.startIndex || pi >= r.endIndex) ? pi : -1;
+    return {
+      start: r.startIndex,
+      end: r.endIndex,
+      before: r.offsetBefore,
+      after: r.offsetAfter,
+      pinnedIdx: offPinned,
+    };
+  };
+
+  interface MeasureTarget {
+    readonly sec: VirtualSectionState;
+    readonly key: string;
+    readonly row: MountedVirtualRow;
+  }
+
+  const paintSection = (
+    sec: VirtualSectionState,
+    secTop: number,
+    scrollTop: number,
+    vp: number,
+    closed: boolean,
+    useLayout: boolean,
+    measureLeaving: boolean,
+    fresh: MeasureTarget[],
+  ): void => {
+    sec.lastTop = secTop;
+    const win = computeWindow(sec, secTop, scrollTop, vp, closed);
+    const pk = win.pinnedIdx >= 0 ? (sec.keys[win.pinnedIdx] ?? null) : null;
+    if (!sec.dirty && win.start === sec.winStart && win.end === sec.winEnd && pk === sec.lastPinned) {
+      setSpacer(sec, win.before, win.after);
+      if (pk !== null) {
+        const pr = sec.mounted.get(pk);
+        if (pr && pr.isPinned) syncPinnedTop(sec, pr);
+      }
+      return;
+    }
+
+    const wantIndices: number[] = [];
+    const keep = new Set<string>();
+    if (win.pinnedIdx >= 0 && win.pinnedIdx < win.start) {
+      wantIndices.push(win.pinnedIdx);
+      keep.add(sec.keys[win.pinnedIdx]!);
+    }
+    for (let i = win.start; i < win.end; i += 1) {
+      const k = sec.keys[i]!;
+      if (!keep.has(k)) {
+        keep.add(k);
+        wantIndices.push(i);
+      }
+    }
+    if (win.pinnedIdx >= 0 && win.pinnedIdx >= win.end) {
+      const k = sec.keys[win.pinnedIdx]!;
+      if (!keep.has(k)) {
+        keep.add(k);
+        wantIndices.push(win.pinnedIdx);
+      }
+    }
+
+    // Measure rows leaving the window before detaching so spacers replace their exact in-flow height
+    // (no scrollTop adjustment: the leaving row already occupied `nextSize` in the DOM).
+    let beforePx = win.before;
+    let afterPx = win.after;
+    if (measureLeaving && useLayout && !closed && sec.mounted.size > 0) {
+      let changed = false;
+      for (const [k, row] of sec.mounted) {
+        if (keep.has(k) && k !== pk) continue;
+        const idx = sec.virt.indexOfKey(k);
+        if (idx < 0) continue;
+        const h = readRowHeight(row.el);
+        if (!(h > 0)) continue;
+        const nextSize = h + (row.isLast ? 0 : getGapPx(sec, row.el, row.isLast, row.isPinned));
+        if (Math.abs(nextSize - sec.virt.sizeOf(idx)) >= 0.5) {
+          sec.virt.measureIndex(idx, nextSize);
+          changed = true;
+        }
+      }
+      if (changed) {
+        const tot = sec.virt.totalSize;
+        if (win.end <= win.start) {
+          beforePx = tot;
+          afterPx = 0;
+        } else {
+          beforePx = sec.virt.offsetOf(win.start);
+          afterPx = Math.max(0, tot - sec.virt.offsetOf(win.end));
+        }
+        if (sec.parentSectionId && sec.parentItemKey) {
+          flagRemeasure(sec.parentSectionId, sec.parentItemKey);
+        }
+      }
+    }
+
+    const desired: HTMLElement[] = [sec.lead];
+    const newlyMounted: HTMLElement[] = [];
+    const lastIdx = sec.keys.length - 1;
+    const prevMounted = sec.mounted;
+    const nextMounted = new Map<string, MountedVirtualRow>();
+    const replacedEls: HTMLElement[] = [];
+
+    for (const idx of wantIndices) {
+      const k = sec.keys[idx]!;
+      const isPinned = idx === win.pinnedIdx;
+      const isLast = idx === lastIdx;
+      const prev = prevMounted.get(k);
+      let el: HTMLElement;
+      let isFresh = false;
+      if (prev && !sec.dirty && prev.renderGen === sec.specGen) {
+        el = prev.el;
+      } else {
+        el = sec.render(sec.items[idx], idx);
+        isFresh = true;
+        if (prev && prev.el !== el) {
+          replacedEls.push(prev.el);
+          newlyMounted.push(el);
+        } else if (!prev) {
+          newlyMounted.push(el);
+        }
+      }
+      if (isLast) {
+        if (el.dataset['vlast'] !== 'true') el.dataset['vlast'] = 'true';
+      } else if (el.dataset['vlast'] !== undefined) {
+        delete el.dataset['vlast'];
+      }
+      let pinnedTop = prev?.isPinned && prev.el === el ? prev.pinnedTop : -1;
+      if (isPinned) {
+        if (el.dataset['vpinned'] !== 'true') el.dataset['vpinned'] = 'true';
+        const top = Math.max(0, Math.round(sec.virt.offsetOf(idx) * 100) / 100);
+        if (Math.abs(top - pinnedTop) >= 0.25) {
+          pinnedTop = top;
+          el.style.setProperty('inset-block-start', `${top}px`);
+        }
+      } else {
+        if (el.dataset['vpinned'] !== undefined) {
+          delete el.dataset['vpinned'];
+          el.style.removeProperty('inset-block-start');
+        }
+        pinnedTop = -1;
+      }
+      const row: MountedVirtualRow = { el, idx, renderGen: sec.specGen, isLast, isPinned, pinnedTop };
+      nextMounted.set(k, row);
+      if (isFresh || (prev && prev.isLast !== isLast)) {
+        fresh.push({ sec, key: k, row });
+      }
+      desired.push(el);
+    }
+    desired.push(sec.trail);
+
+    reconcileTaskElements(sec.el, desired);
+    setSpacer(sec, beforePx, afterPx);
+
+    for (const [k, row] of prevMounted) {
+      if (keep.has(k)) continue;
+      destroyChildrenOf(sec.id, k);
+      const pe = row.el.parentElement;
+      if (!pe || pe === sec.el || !pe.classList.contains('imp-tasks-vlist')) {
+        clearVirtualRowAttrs(row.el);
+      }
+      onUnmount?.(row.el);
+    }
+    for (const oldEl of replacedEls) {
+      clearVirtualRowAttrs(oldEl);
+      onUnmount?.(oldEl);
+    }
+
+    sec.mounted = nextMounted;
+    sec.winStart = win.start;
+    sec.winEnd = win.end;
+    sec.lastPinned = pk;
+    sec.dirty = false;
+
+    for (const el of newlyMounted) onMount?.(el);
+  };
+
+  const sectionsAtDepth = (depth: number): VirtualSectionState[] => {
+    const out: VirtualSectionState[] = [];
+    for (const sec of sections.values()) {
+      if (sec.depth === depth) out.push(sec);
+    }
+    if (out.length > 1) out.sort((a, b) => a.order - b.order);
+    return out;
+  };
+
+  const paintAndMeasure = (
+    adjustScroll: boolean,
+    measureAll: boolean,
+    measureLeaving = false,
+    overrideScrollTop?: number,
+    forceEstimated = false,
+  ): void => {
+    if (disposed || sig.aborted || syncing || sections.size === 0) return;
+    syncing = true;
+    try {
+      let needAll = measureAll;
+      let checkLeave = measureLeaving;
+      for (let pass = 0; pass < MAX_SYNC_PASSES; pass += 1) {
+        const useLayout = !forceEstimated && canMeasureLayout();
+        const scrollTop = overrideScrollTop !== undefined ? overrideScrollTop : (scroller.scrollTop ?? 0);
+        const vp = forceEstimated ? (lastVp > 0 ? lastVp : FALLBACK_VIEWPORT_PX) : readViewportHeight();
+        const scTop = useLayout ? readScrollerTop() : 0;
+        const fresh: MeasureTarget[] = [];
+        let estCursor = 0;
+        let recheckTops = false;
+
+        for (let depth = 0; depth < 6; depth += 1) {
+          const level = sectionsAtDepth(depth);
+          if (level.length === 0) break;
+          const closedFlags = new Array<boolean>(level.length);
+          const tops = new Array<number>(level.length);
+          for (let i = 0; i < level.length; i += 1) {
+            const sec = level[i]!;
+            const closed = isTaskNodeHidden(sec.el, scroller);
+            closedFlags[i] = closed;
+            if (closed) {
+              tops[i] = 0;
+            } else if (useLayout) {
+              tops[i] = sec.el.getBoundingClientRect().top - scTop + scrollTop;
+            } else if (depth === 0) {
+              tops[i] = estCursor;
+              estCursor += sec.virt.totalSize + EST_SECTION_CHROME_PX;
+            } else {
+              const parent = sec.parentSectionId ? sections.get(sec.parentSectionId) : undefined;
+              const pIdx = parent && sec.parentItemKey ? parent.virt.indexOfKey(sec.parentItemKey) : -1;
+              if (parent && pIdx >= 0) {
+                const minParent = EST_NESTED_HEAD_PX + sec.virt.totalSize;
+                if (parent.virt.sizeOf(pIdx) < minParent) parent.virt.measureIndex(pIdx, minParent);
+                tops[i] = parent.lastTop + parent.virt.offsetOf(pIdx) + EST_NESTED_HEAD_PX;
+              } else {
+                tops[i] = estCursor;
+              }
+            }
+          }
+          for (let i = 0; i < level.length; i += 1) {
+            const sec = level[i]!;
+            if (!sections.has(sec.id)) continue;
+            const wasDirty = sec.dirty || sec.winStart < 0;
+            const wasZero = sec.leadPx === 0 && sec.trailPx === 0;
+            paintSection(sec, tops[i]!, scrollTop, vp, closedFlags[i]!, useLayout, checkLeave, fresh);
+            if (wasDirty || (wasZero && sec.leadPx + sec.trailPx > 0)) recheckTops = true;
+          }
+          if (inPass) {
+            const stale: string[] = [];
+            for (const sec of sections.values()) {
+              if (sec.depth === depth + 1 && sec.specGen !== renderGen) stale.push(sec.id);
+            }
+            for (const id of stale) destroySection(id);
+          }
+        }
+        checkLeave = false;
+        const postTop = overrideScrollTop !== undefined ? overrideScrollTop : (scroller.scrollTop ?? 0);
+        const scrollClamped = overrideScrollTop === undefined && Math.abs(postTop - scrollTop) >= 0.5;
+        lastSyncedScrollTop = postTop;
+
+        if (!useLayout) break;
+        const mustRepaint = scrollClamped || (recheckTops && sections.size > 1);
+
+        const targets: Array<MeasureTarget & { readonly fromChild: boolean }> = [];
+        const seenEls = new Set<HTMLElement>();
+        const pushTarget = (t: MeasureTarget, fromChild: boolean): void => {
+          if (!seenEls.has(t.row.el) && sections.has(t.sec.id)) {
+            seenEls.add(t.row.el);
+            targets.push({ ...t, fromChild });
+          }
+        };
+        if (needAll) {
+          for (const sec of sections.values()) {
+            for (const [key, row] of sec.mounted) pushTarget({ sec, key, row }, false);
+          }
+        } else {
+          for (const t of fresh) pushTarget(t, false);
+          for (const [sid, keys] of pendingRemeasure) {
+            const sec = sections.get(sid);
+            if (!sec) continue;
+            for (const key of keys) {
+              const row = sec.mounted.get(key);
+              if (row) pushTarget({ sec, key, row }, true);
+            }
+          }
+        }
+        pendingRemeasure.clear();
+        needAll = false;
+        if (targets.length === 0) {
+          if (mustRepaint) continue;
+          break;
+        }
+
+        const updates: Array<{
+          readonly sec: VirtualSectionState;
+          readonly key: string;
+          readonly idx: number;
+          readonly size: number;
+          readonly oldEnd: number;
+          readonly fromChild: boolean;
+        }> = [];
+        for (const { sec, key, row, fromChild } of targets) {
+          const h = readRowHeight(row.el);
+          if (!(h > 0)) continue;
+          const nextSize = h + (row.isLast ? 0 : getGapPx(sec, row.el, row.isLast, row.isPinned));
+          const curSize = sec.virt.sizeOf(row.idx);
+          if (Math.abs(nextSize - curSize) >= 0.5) {
+            updates.push({
+              sec,
+              key,
+              idx: row.idx,
+              size: nextSize,
+              oldEnd: sec.lastTop + sec.virt.offsetOf(row.idx) + curSize,
+              fromChild,
+            });
+          }
+        }
+        if (updates.length === 0) {
+          if (mustRepaint) continue;
+          break;
+        }
+        if (updates.length > 1) updates.sort((a, b) => a.sec.depth - b.sec.depth || a.idx - b.idx);
+
+        let scrollDelta = 0;
+        const adjustedKeys = new Set<string>();
+        const changedSecs = new Set<VirtualSectionState>();
+        let flaggedParent = false;
+        for (const u of updates) {
+          const oldSize = u.sec.virt.sizeOf(u.idx);
+          const d = u.sec.virt.measureIndex(u.idx, u.size);
+          if (adjustScroll && !u.fromChild) {
+            const parentAdjusted = Boolean(
+              u.sec.parentSectionId
+              && u.sec.parentItemKey
+              && adjustedKeys.has(`${u.sec.parentSectionId}\0${u.sec.parentItemKey}`),
+            );
+            if (parentAdjusted) {
+              adjustedKeys.add(`${u.sec.id}\0${u.key}`);
+            } else {
+              const adj = d !== 0 ? d : (scrollTop >= u.oldEnd ? u.size - oldSize : 0);
+              if (adj !== 0) {
+                scrollDelta += adj;
+                adjustedKeys.add(`${u.sec.id}\0${u.key}`);
+              }
+            }
+          }
+          changedSecs.add(u.sec);
+          if (u.sec.parentSectionId && u.sec.parentItemKey) {
+            flagRemeasure(u.sec.parentSectionId, u.sec.parentItemKey);
+            flaggedParent = true;
+          }
+        }
+        for (const sec of changedSecs) syncSectionSpacers(sec);
+        if (adjustScroll && Math.abs(scrollDelta) >= 0.5) {
+          setScrollTop((scroller.scrollTop ?? 0) + scrollDelta);
+        }
+        const curTop = scroller.scrollTop ?? 0;
+        lastSyncedScrollTop = curTop;
+
+        let needAnother = mustRepaint || flaggedParent || Math.abs(scrollDelta) >= 0.5 || sections.size > 1;
+        if (!needAnother) {
+          for (const sec of changedSecs) {
+            const w = computeWindow(sec, sec.lastTop, curTop, vp, false);
+            if (w.start !== sec.winStart || w.end !== sec.winEnd) {
+              needAnother = true;
+              break;
+            }
+          }
+        }
+        if (!needAnother) break;
+      }
+    } finally {
+      syncing = false;
+    }
+  };
+
+  const recordFastScroll = (): void => {
+    if (checkHidden()) return;
+    const top = scroller.scrollTop ?? 0;
+    savedScrollTop = top;
+    if (top <= 0 || sections.size === 0) {
+      savedAnchors = [];
+      return;
+    }
+    const vp = readViewportHeight();
+    const out: TasksVirtualAnchor[] = [];
+    for (const sec of sectionsAtDepth(0)) {
+      if (sec.keys.length === 0 || sec.winEnd <= sec.winStart) continue;
+      const relTop = top - sec.lastTop;
+      if (relTop >= sec.virt.totalSize || relTop + vp <= 0) continue;
+      const i0 = Math.max(0, sec.virt.indexAtOffset(Math.max(0, relTop)));
+      for (let i = i0; i < sec.keys.length && out.length < 4; i += 1) {
+        out.push({
+          sectionId: sec.id,
+          key: sec.keys[i]!,
+          relTop: sec.lastTop + sec.virt.offsetOf(i) - top,
+        });
+      }
+      if (out.length >= 4) break;
+    }
+    savedAnchors = out;
+  };
+
+  const pickAnchor = (
+    anchors: readonly TasksVirtualAnchor[] | undefined,
+  ): { readonly anchor: TasksVirtualAnchor; readonly sec: VirtualSectionState; readonly idx: number } | null => {
+    if (!anchors || anchors.length === 0) return null;
+    for (const a of anchors) {
+      const sec = sections.get(a.sectionId);
+      if (!sec || isTaskNodeHidden(sec.el, scroller)) continue;
+      const idx = sec.virt.indexOfKey(a.key);
+      if (idx >= 0) return { anchor: a, sec, idx };
+    }
+    return null;
+  };
+
+  const restoreToAnchor = (
+    hit: { readonly anchor: TasksVirtualAnchor; readonly sec: VirtualSectionState; readonly idx: number },
+    measureAll: boolean,
+  ): void => {
+    const useLayout = canMeasureLayout();
+    const secTop = useLayout
+      ? hit.sec.el.getBoundingClientRect().top - readScrollerTop() + (scroller.scrollTop ?? 0)
+      : hit.sec.lastTop;
+    const estTop = Math.max(0, secTop + hit.sec.virt.offsetOf(hit.idx) - hit.anchor.relTop);
+    setScrollTop(estTop);
+    paintAndMeasure(false, measureAll);
+    if (!useLayout) return;
+    for (let pass = 0; pass < 2; pass += 1) {
+      if (!sections.has(hit.sec.id)) break;
+      const row = hit.sec.mounted.get(hit.anchor.key);
+      if (!row) {
+        const curIdx = hit.sec.virt.indexOfKey(hit.anchor.key);
+        if (curIdx < 0) break;
+        const curSecTop = hit.sec.el.getBoundingClientRect().top - readScrollerTop() + (scroller.scrollTop ?? 0);
+        const retryTop = Math.max(0, curSecTop + hit.sec.virt.offsetOf(curIdx) - hit.anchor.relTop);
+        const prev = scroller.scrollTop ?? 0;
+        setScrollTop(retryTop);
+        if (Math.abs((scroller.scrollTop ?? 0) - prev) < 0.5) break;
+        paintAndMeasure(false, false);
+        continue;
+      }
+      const drift = (row.el.getBoundingClientRect().top - readScrollerTop()) - hit.anchor.relTop;
+      if (Math.abs(drift) <= 0.5) break;
+      const prev = scroller.scrollTop ?? 0;
+      setScrollTop(prev + drift);
+      if (Math.abs((scroller.scrollTop ?? 0) - prev) < 0.5) break;
+      paintAndMeasure(false, false);
+    }
+  };
+
+  const preSizeSections = (): void => {
+    for (const sec of sections.values()) {
+      if (!sec.dirty) continue;
+      if (sec.mounted.size === 0 || sec.winEnd <= sec.winStart) {
+        setSpacer(sec, isTaskNodeHidden(sec.el, scroller) ? 0 : sec.virt.totalSize, 0);
+      } else {
+        const tot = sec.virt.totalSize;
+        const mountedSpan = Math.max(0, sec.mounted.size * sec.estimateSize);
+        const needTrail = Math.max(0, tot - sec.leadPx - mountedSpan);
+        if (needTrail > sec.trailPx) setSpacer(sec, sec.leadPx, needTrail);
+      }
+    }
+  };
+
+  const handleViewportEvent = (forceRemeasure: boolean): void => {
+    if (disposed || sig.aborted || syncing || sections.size === 0) return;
+    if (checkHidden()) {
+      paneHidden = true;
+      if (forceRemeasure) needsMeasure = true;
+      return;
+    }
+    const useLayout = canMeasureLayout();
+    const cw = readClientWidth();
+    const ch = readViewportHeight();
+    const wasHidden = paneHidden;
+    const widthChanged = useLayout && lastWidth > 0 && cw > 0 && Math.abs(cw - lastWidth) >= 1;
+    const heightChanged = lastVp > 0 && Math.abs(ch - lastVp) >= 1;
+
+    if (wasHidden || widthChanged || heightChanged || needsMeasure || forceRemeasure) {
+      const needMeasureAll = widthChanged || heightChanged || needsMeasure || forceRemeasure;
+      if (widthChanged) {
+        gapCache.clear();
+        for (const sec of sections.values()) resetSectionVirt(sec);
+      }
+      if (cw > 0) lastWidth = cw;
+      lastVp = ch;
+      paneHidden = false;
+      needsMeasure = false;
+      const curTop = scroller.scrollTop ?? 0;
+      if (wasHidden && savedScrollTop > 0 && curTop === 0) {
+        const hit = widthChanged ? pickAnchor(savedAnchors) : null;
+        if (hit) {
+          restoreToAnchor(hit, true);
+        } else {
+          setScrollTop(savedScrollTop);
+          paintAndMeasure(false, needMeasureAll);
+          if (Math.abs((scroller.scrollTop ?? 0) - savedScrollTop) > 0.5) {
+            setScrollTop(savedScrollTop);
+            paintAndMeasure(false, false);
+          }
+        }
+      } else if (widthChanged && curTop > 0) {
+        const hit = pickAnchor(savedAnchors);
+        if (hit) restoreToAnchor(hit, true);
+        else paintAndMeasure(false, true);
+      } else if (needMeasureAll || Math.abs(curTop - lastSyncedScrollTop) >= 0.5) {
+        paintAndMeasure(forceRemeasure && !wasHidden && !widthChanged, needMeasureAll);
+      }
+      recordFastScroll();
+      if (wasHidden) onReveal?.();
+      return;
+    }
+
+    const top = scroller.scrollTop ?? 0;
+    if (expectedScrollTop !== null) {
+      const exp = expectedScrollTop;
+      expectedScrollTop = null;
+      if (Math.abs(top - exp) < 1) return;
+    }
+    if (Math.abs(top - lastSyncedScrollTop) < 0.5) return;
+    paintAndMeasure(true, false, true);
+    recordFastScroll();
+  };
+
+  const stopProbe = (): void => {
+    detachProbe?.();
+    detachProbe = null;
+    attachAc?.abort();
+    attachAc = null;
+  };
+
+  const ensureProbe = (): void => {
+    if (disposed || sig.aborted || !active || sections.size === 0) {
+      stopProbe();
+      return;
+    }
+    if (detachProbe) return;
+    const ac = new AbortController();
+    attachAc = ac;
+    const pSig = AbortSignal.any([sig, ac.signal]);
+    const probe = createVirtualizer({ count: 0, estimateSize: 1, signal: pSig });
+    suppressAttachNotify = true;
+    try {
+      detachProbe = probe.attach(scroller, {
+        axis: 'y',
+        signal: pSig,
+        onChange: () => {
+          if (suppressAttachNotify) return;
+          handleViewportEvent(false);
+        },
+      });
+    } finally {
+      suppressAttachNotify = false;
+    }
+  };
+
+  const syncHasVirtualAttr = (): void => {
+    if (sections.size > 0) {
+      if (scroller.dataset['hasVirtual'] !== 'true') scroller.dataset['hasVirtual'] = 'true';
+    } else if (scroller.dataset['hasVirtual'] !== undefined) {
+      delete scroller.dataset['hasVirtual'];
+    }
+  };
+
+  const clear = (): void => {
+    for (const id of [...sections.keys()]) destroySection(id);
+    seenInPass.clear();
+    pendingRemeasure.clear();
+    pinnedBySection.clear();
+    savedAnchors = [];
+    savedScrollTop = 0;
+    lastSyncedScrollTop = -1;
+    syncHasVirtualAttr();
+    stopProbe();
+  };
+
+  const dispose = (): void => {
+    if (disposed) return;
+    disposed = true;
+    clear();
+    hostAc.abort();
+  };
+
+  sig.addEventListener('abort', dispose, { once: true });
+
+  return {
+    hasSections: () => sections.size > 0,
+    isHidden: () => checkHidden(),
+    beginPass() {
+      if (disposed || sig.aborted) return;
+      renderGen += 1;
+      nextOrder = 0;
+      seenInPass.clear();
+      inPass = true;
+    },
+    mountSection<T>(spec: TasksVirtualSectionSpec<T>): HTMLElement {
+      const gap = spec.gap ?? 'md';
+      const overscan = spec.overscan ?? TASKS_VIRTUAL_OVERSCAN;
+      const parentId = spec.parentSectionId ?? null;
+      const parentKey = spec.parentItemKey ?? null;
+      const parent = parentId ? sections.get(parentId) : undefined;
+      const depth = parent ? parent.depth + 1 : 0;
+      const count = spec.items.length;
+      const keys = new Array<string>(count);
+      for (let i = 0; i < count; i += 1) keys[i] = spec.keyFor(spec.items[i]!, i);
+      const renderFn = spec.render as (item: unknown, index: number) => HTMLElement;
+
+      let sec = sections.get(spec.id);
+      if (!sec) {
+        const el = doc.createElement('div');
+        el.className = 'imp-tasks-vlist';
+        el.dataset['vlist'] = spec.id;
+        el.dataset['gap'] = gap;
+        el.dataset['count'] = String(count);
+        const lead = doc.createElement('div');
+        lead.className = 'imp-tasks-vspacer';
+        lead.dataset['part'] = 'spacer-before';
+        lead.setAttribute('aria-hidden', 'true');
+        const trail = doc.createElement('div');
+        trail.className = 'imp-tasks-vspacer';
+        trail.dataset['part'] = 'spacer-after';
+        trail.setAttribute('aria-hidden', 'true');
+        const ac = new AbortController();
+        const pk = pinnedBySection.get(spec.id) ?? null;
+        let holder: VirtualSectionState | null = null;
+        const virt = makeVirt(
+          () => holder?.keys ?? keys,
+          count,
+          spec.estimateSize,
+          overscan,
+          pk,
+          AbortSignal.any([sig, ac.signal]),
+        );
+        sec = {
+          id: spec.id,
+          el,
+          lead,
+          trail,
+          ac,
+          virt,
+          items: spec.items,
+          keys,
+          render: renderFn,
+          estimateSize: spec.estimateSize,
+          gap,
+          overscan,
+          parentSectionId: parentId,
+          parentItemKey: parentKey,
+          depth,
+          order: nextOrder++,
+          specGen: renderGen,
+          dirty: true,
+          winStart: -1,
+          winEnd: -1,
+          lastPinned: null,
+          leadPx: 0,
+          trailPx: 0,
+          lastTop: 0,
+          mounted: new Map(),
+        };
+        holder = sec;
+        setSpacer(sec, virt.totalSize, 0);
+        reconcileTaskElements(el, [lead, trail]);
+        sections.set(spec.id, sec);
+      } else {
+        sec.items = spec.items;
+        sec.keys = keys;
+        sec.render = renderFn;
+        sec.estimateSize = spec.estimateSize;
+        sec.gap = gap;
+        sec.overscan = overscan;
+        sec.parentSectionId = parentId;
+        sec.parentItemKey = parentKey;
+        sec.depth = depth;
+        sec.order = nextOrder++;
+        sec.specGen = renderGen;
+        sec.dirty = true;
+        if (sec.el.dataset['gap'] !== gap) sec.el.dataset['gap'] = gap;
+        const cntStr = String(count);
+        if (sec.el.dataset['count'] !== cntStr) sec.el.dataset['count'] = cntStr;
+        const curSec = sec;
+        sec.virt.setItems({
+          count,
+          keyFor: (i) => curSec.keys[i] ?? String(i),
+          estimateSize: spec.estimateSize,
+        });
+        if (sec.mounted.size === 0) setSpacer(sec, sec.virt.totalSize, 0);
+      }
+      if (inPass) seenInPass.add(spec.id);
+      return sec.el;
+    },
+    commit(cOpts) {
+      if (disposed || sig.aborted) {
+        inPass = false;
+        return;
+      }
+      for (const sec of [...sections.values()]) {
+        if (!sec.parentSectionId && !seenInPass.has(sec.id)) destroySection(sec.id);
+      }
+      syncHasVirtualAttr();
+      if (!cOpts.sameView) {
+        savedScrollTop = 0;
+        savedAnchors = [];
+      }
+      if (sections.size === 0) {
+        inPass = false;
+        savedAnchors = [];
+        stopProbe();
+        return;
+      }
+      ensureProbe();
+      if (checkHidden()) {
+        paneHidden = true;
+        needsMeasure = true;
+        const estTop = cOpts.sameView ? (cOpts.prevScroll > 0 ? cOpts.prevScroll : savedScrollTop) : 0;
+        paintAndMeasure(false, false, false, estTop, true);
+        inPass = false;
+        return;
+      }
+      const useLayout = canMeasureLayout();
+      const cw = readClientWidth();
+      const ch = readViewportHeight();
+      const widthChanged = useLayout && lastWidth > 0 && cw > 0 && Math.abs(cw - lastWidth) >= 1;
+      if (widthChanged) {
+        gapCache.clear();
+        for (const sec of sections.values()) resetSectionVirt(sec);
+      }
+      if (cw > 0) lastWidth = cw;
+      lastVp = ch;
+      const wasHidden = paneHidden;
+      const hadPendingMeasure = needsMeasure;
+      paneHidden = false;
+      needsMeasure = false;
+      preSizeSections();
+
+      const resumeHidden = cOpts.sameView && cOpts.prevScroll <= 0 && wasHidden && savedScrollTop > 0;
+      const targetScroll = resumeHidden ? savedScrollTop : cOpts.prevScroll;
+      const anchorList = resumeHidden ? savedAnchors : cOpts.anchors;
+      const measureAll = widthChanged || hadPendingMeasure;
+      const hit = cOpts.sameView && targetScroll > 0 ? pickAnchor(anchorList) : null;
+      if (hit) {
+        restoreToAnchor(hit, measureAll);
+      } else {
+        if (!cOpts.sameView) setScrollTop(0);
+        else if (targetScroll > 0) setScrollTop(targetScroll);
+        paintAndMeasure(false, measureAll);
+        if (cOpts.sameView && targetScroll > 0 && Math.abs((scroller.scrollTop ?? 0) - targetScroll) > 0.5) {
+          setScrollTop(targetScroll);
+          paintAndMeasure(false, false);
+        }
+      }
+      inPass = false;
+      recordFastScroll();
+    },
+    captureAnchors(): readonly TasksVirtualAnchor[] {
+      if (disposed || sections.size === 0 || !canMeasureLayout()) return [];
+      const sr = scroller.getBoundingClientRect();
+      const top = sr.top + (typeof scroller.clientTop === 'number' ? scroller.clientTop : 0);
+      const bot = sr.bottom;
+      const cands: Array<{ readonly anchor: TasksVirtualAnchor; readonly depth: number; readonly top: number }> = [];
+      for (const sec of sections.values()) {
+        if (sec.mounted.size === 0 || isTaskNodeHidden(sec.el, scroller)) continue;
+        for (const [key, row] of sec.mounted) {
+          if (row.isPinned) continue;
+          const r = row.el.getBoundingClientRect();
+          if (r.bottom > top + 1 && (bot <= top || r.top < bot)) {
+            cands.push({ anchor: { sectionId: sec.id, key, relTop: r.top - top }, depth: sec.depth, top: r.top });
+          }
+        }
+      }
+      cands.sort((a, b) => {
+        const an = a.anchor.relTop <= 24 ? 0 : 1;
+        const bn = b.anchor.relTop <= 24 ? 0 : 1;
+        return an - bn || b.depth - a.depth || a.top - b.top;
+      });
+      const first = cands[0];
+      if (!first || first.anchor.relTop > 24) return [];
+      return cands.slice(0, 4).map((c) => c.anchor);
+    },
+    sync(remeasureAll = false) {
+      handleViewportEvent(remeasureAll);
+    },
+    remeasure() {
+      if (disposed || sig.aborted || sections.size === 0) return;
+      if (checkHidden()) {
+        paneHidden = true;
+        needsMeasure = true;
+        return;
+      }
+      paintAndMeasure(true, true);
+      recordFastScroll();
+    },
+    scrollToKey(sectionId: string, key: string, align: ScrollAlign = 'nearest'): HTMLElement | null {
+      if (disposed || sig.aborted) return null;
+      const sec = sections.get(sectionId);
+      if (!sec || isTaskNodeHidden(sec.el, scroller)) return null;
+      const idx = sec.virt.indexOfKey(key);
+      if (idx < 0) return null;
+
+      const hidden = checkHidden();
+      const useLayout = !hidden && canMeasureLayout();
+      if (useLayout) {
+        for (const s of sections.values()) {
+          if (s.winEnd <= s.winStart && s.leadPx + 0.5 < s.virt.totalSize && !isTaskNodeHidden(s.el, scroller)) {
+            setSpacer(s, s.virt.totalSize, 0);
+          }
+        }
+      } else if (sec.winEnd <= sec.winStart && sec.leadPx === 0 && sec.virt.totalSize > 0) {
+        paintAndMeasure(false, false, false, hidden ? savedScrollTop : undefined, hidden);
+      }
+      const vp = hidden ? (lastVp > 0 ? lastVp : FALLBACK_VIEWPORT_PX) : readViewportHeight();
+      const padBottom = useLayout ? readScrollPadBottom() : 0;
+      const effVp = Math.max(1, vp - padBottom);
+      const curTop = hidden ? savedScrollTop : (scroller.scrollTop ?? 0);
+      const secTop = useLayout
+        ? sec.el.getBoundingClientRect().top - readScrollerTop() + curTop
+        : sec.lastTop;
+
+      sec.virt.setViewport(Math.max(0, curTop - secTop), effVp);
+      if (sec.virt.scrollToKey(key, { align }) === null) return null;
+
+      const absStart = secTop + sec.virt.offsetOf(idx);
+      const size = sec.virt.sizeOf(idx);
+      const absEnd = absStart + size;
+      let targetTop = curTop;
+      if (align === 'start') targetTop = absStart;
+      else if (align === 'end') targetTop = absEnd - effVp;
+      else if (align === 'center') targetTop = absStart - (effVp - size) * 0.5;
+      else if (absStart < curTop) targetTop = absStart;
+      else if (absEnd > curTop + effVp) targetTop = size >= effVp ? absStart : absEnd - effVp;
+      targetTop = Math.max(0, targetTop);
+
+      if (hidden) {
+        savedScrollTop = targetTop;
+        savedAnchors = [{ sectionId, key, relTop: Math.max(0, absStart - targetTop) }];
+        needsMeasure = true;
+        paintAndMeasure(false, false, false, targetTop, true);
+        return sec.mounted.get(key)?.el ?? null;
+      }
+
+      setScrollTop(targetTop);
+      paintAndMeasure(false, false);
+      if (useLayout) {
+        for (let pass = 0; pass < 3; pass += 1) {
+          const row = sec.mounted.get(key);
+          const viewTop = readScrollerTop();
+          const viewBot = viewTop + effVp;
+          if (!row) {
+            const nowTop = scroller.scrollTop ?? 0;
+            const nowSecTop = sec.el.getBoundingClientRect().top - viewTop + nowTop;
+            const retry = Math.max(0, nowSecTop + sec.virt.offsetOf(idx) - (align === 'center' ? effVp * 0.35 : 0));
+            setScrollTop(retry);
+            if (Math.abs((scroller.scrollTop ?? 0) - nowTop) < 0.5) break;
+            paintAndMeasure(false, false);
+            continue;
+          }
+          const er = row.el.getBoundingClientRect();
+          let drift = 0;
+          if (align === 'start') drift = er.top - viewTop;
+          else if (align === 'end') drift = er.bottom - viewBot;
+          else if (align === 'center') drift = er.top - (viewTop + (effVp - er.height) * 0.5);
+          else if (er.top < viewTop) drift = er.top - viewTop;
+          else if (er.bottom > viewBot) drift = er.height >= effVp ? er.top - viewTop : er.bottom - viewBot;
+          if (Math.abs(drift) <= 1) break;
+          const before = scroller.scrollTop ?? 0;
+          setScrollTop(before + drift);
+          if (Math.abs((scroller.scrollTop ?? 0) - before) < 0.5) break;
+          paintAndMeasure(false, false);
+        }
+      }
+      recordFastScroll();
+      return sec.mounted.get(key)?.el ?? null;
+    },
+    getMounted(sectionId: string, key: string): HTMLElement | null {
+      return sections.get(sectionId)?.mounted.get(key)?.el ?? null;
+    },
+    setPinned(sectionId: string | null, key: string | null) {
+      const next = new Map<string, string>();
+      let sid = sectionId;
+      let k = key;
+      while (sid && k) {
+        next.set(sid, k);
+        const sec = sections.get(sid);
+        sid = sec?.parentSectionId ?? null;
+        k = sec?.parentItemKey ?? null;
+      }
+      let changed = next.size !== pinnedBySection.size;
+      if (!changed) {
+        for (const [s, v] of next) {
+          if (pinnedBySection.get(s) !== v) { changed = true; break; }
+        }
+      }
+      if (!changed) return;
+      pinnedBySection.clear();
+      for (const [s, v] of next) pinnedBySection.set(s, v);
+      for (const sec of sections.values()) {
+        const pk = pinnedBySection.get(sec.id) ?? null;
+        if (sec.virt.pinnedKey !== pk) sec.virt.setPinnedKey(pk);
+      }
+    },
+    setActive(nextActive: boolean, syncNow = true) {
+      if (disposed || sig.aborted || active === nextActive) return;
+      if (!nextActive) {
+        if (!checkHidden()) recordFastScroll();
+        active = false;
+        paneHidden = true;
+        stopProbe();
+        return;
+      }
+      active = true;
+      ensureProbe();
+      if (syncNow && sections.size > 0) handleViewportEvent(false);
+    },
+    noteScrollTop(top: number) {
+      if (Number.isFinite(top) && top >= 0) savedScrollTop = top;
+    },
+    clear,
+    dispose,
+  };
+}
+
+export const ACTION_TASK_CREATE = 'task.create' as const;
+export const ACTION_TASK_UPDATE = 'task.update' as const;
+export const ACTION_TASK_DECIDE = 'task.decide' as const;
+export const ACTION_TASK_PROPOSAL_RESOLVE = 'task.proposal_resolve' as const;
+export const TASKS_SUMMARY_SNAP_KEY = 'snap:tasks_summary' as const;
+export const TASKS_PIPELINE_SNAP_KEY = 'snap:tasks_pipeline' as const;
+
+export function tasksPipelineScopeKey(storeId?: string): string {
+  const sid = (storeId ?? '').trim();
+  return sid && sid !== 'default'
+    ? `${TASKS_PIPELINE_SNAP_KEY}:store=${encodeURIComponent(sid)}`
+    : TASKS_PIPELINE_SNAP_KEY;
+}
+
+export function tasksPipelineCacheKey(
+  window?: string,
+  source?: string,
+  storeId?: string,
+): string {
+  const win: TasksPipelineWindow = normalizePipelineWindow(window);
+  const src = (source ?? '').trim().toLowerCase();
+  const normSrc = !src || src === 'all' ? 'all' : src;
+  return `${tasksPipelineScopeKey(storeId)}:w=${win}:s=${encodeURIComponent(normSrc)}`;
+}
+
+export function buildTasksPipelineUrl(opts: {
+  readonly window?: string;
+  readonly source?: string;
+  readonly executor?: string;
+  readonly tzOffsetMin?: number;
+  readonly storeId?: string;
+} = {}): string {
+  const qs = new URLSearchParams();
+  qs.set('window', normalizePipelineWindow(opts.window));
+  const src = (opts.source ?? '').trim();
+  if (src && src.toLowerCase() !== 'all') qs.set('source', src);
+  const ex = (opts.executor ?? '').trim();
+  if (ex && ex.toLowerCase() !== 'all') qs.set('executor', ex);
+  if (typeof opts.tzOffsetMin === 'number' && Number.isFinite(opts.tzOffsetMin)) {
+    qs.set('tz_offset_min', String(Math.max(-840, Math.min(840, Math.trunc(opts.tzOffsetMin)))));
+  }
+  const sid = (opts.storeId ?? '').trim();
+  if (sid && sid !== 'default') qs.set('store_id', sid);
+  return `${TASKS_PIPELINE_PATH}?${qs.toString()}`;
+}
+export const TASKS_LOADING_DELAY_MS = 120;
+export const TASKS_DETAIL_LRU_MAX = 8;
+export const TASKS_PREFETCH_DWELL_MS = 80;
+export const TASKS_PREFETCH_MAX_CONCURRENCY = 2;
+export const TASKS_PREFETCH_IDLE_TOP_N = 5;
+export const TASKS_PREFETCH_FRESH_MS = 15_000;
+export const TASKS_PREFETCH_NAV_YIELD_MS = 200;
+const TASKS_PAGE_MIRROR_MAX = 8;
+const TASKS_BOARD_SEED_MAX = 64;
+const PANE_ATTRS = ['hidden', 'data-pane-hidden', 'data-pane-inactive'];
+const TASKS_SWR_META_KEY = '_imp_swr';
+const INITIAL_HELLO_GRACE_MS = 2_000;
+const STORE_WEAK_ETAG_SEQ_RE = /^W\/"[^":]+:(\d+):[^":]+:[0-9a-f]+"$/;
+
+const OFFLINE_CACHE_KEY = Symbol.for('imp.offlineCache.v1');
+const STATUS_RANK: Readonly<Record<PendingStatus, number>> = {
+  acked: 0,
+  queued: 1,
+  inflight: 2,
+  failed: 3,
+  unknown: 4,
+  conflict: 5,
+};
+const ALL_STATUS_TAGS: readonly string[] = [
+  'status:todo',
+  'status:in_progress',
+  'status:in_review',
+  'status:approved',
+  'status:needs_decision',
+  'status:blocked',
+  'status:done',
+  'status:archived',
+];
+
+export interface TasksOfflineCachePartition {
+  readonly instanceId: string;
+  readonly principalHash: string;
+  readonly storeId: string;
+  readonly dbName?: string;
+}
+
+export interface TasksCacheScopeInput {
+  readonly instanceId?: string;
+  readonly principalHash?: string;
+  readonly storeId?: string;
+}
+
+export interface TasksPeekPageOptions extends TasksCacheScopeInput {
+  readonly storeUid?: string | null;
+  readonly schemaVersion?: number;
+  readonly allowStale?: boolean;
+  readonly maxAgeMs?: number;
+}
+
+export interface TasksCachedPageHit<T = JsonValue> {
+  readonly payload: T;
+  readonly stale?: boolean;
+  readonly asOfSeq?: number;
+  readonly storeUid?: string | null;
+  readonly schemaVersion?: number;
+}
+
+/** Minimal structural contract for the host-published offline page cache (`specs/offline.md`). */
+export interface TasksOfflineCacheLike {
+  readonly partition?: TasksOfflineCachePartition;
+  peekPage?<T = JsonValue>(key: string, opts?: TasksPeekPageOptions): TasksCachedPageHit<T> | null;
+  getPage<T = JsonValue>(key: string): Promise<TasksCachedPageHit<T> | null>;
+  putPage(input: {
+    readonly key: string;
+    readonly scopeKey: string;
+    readonly kind: 'feed' | 'thread' | 'tasks' | 'snap';
+    readonly payload: JsonValue;
+    readonly asOfSeq?: number;
+    readonly pinned?: 0 | 1;
+    readonly stale?: boolean;
+  }): Promise<boolean>;
+  deletePage?(key: string): Promise<void>;
+  handleAuthRequired?(): Promise<void>;
+}
+
+export interface TasksCacheScope {
+  readonly instanceId: string;
+  readonly principalHash: string;
+  readonly storeId: string;
+  readonly dbName: string;
+  readonly viewer: string;
+  readonly hasExplicitPrincipal: boolean;
+  readonly partitionKey: string;
+  readonly key: string;
+}
+
+export type TasksLoadState =
+  | 'quiet'
+  | 'skeleton'
+  | 'offline'
+  | 'error'
+  | 'content'
+  | 'empty'
+  | 'empty_filtered';
+
+export interface TasksLoadStateInput {
+  readonly waitingUncached: boolean;
+  readonly skeletonReady: boolean;
+  readonly offlineUncached: boolean;
+  readonly hasError: boolean;
+  readonly hasLoadedData: boolean;
+  readonly hasItems: boolean;
+  readonly isEmpty?: boolean;
+  readonly hasActiveFilter?: boolean;
+}
+
+export type TasksCacheWipeReason = 'auth' | 'purge' | 'scope' | 'unmount' | 'manual';
+export type TasksCacheLeaseKind = 'board' | 'detail' | 'watcher';
+
+export interface TasksCachedPageResult {
+  readonly raw: JsonValue;
+  readonly etag: string | null;
+  readonly stale: boolean;
+  readonly source: 'offline_cache' | 'memory';
+}
+
+export interface TasksJsonGetOptions {
+  readonly scope?: TasksCacheScope;
+  readonly cache?: TasksOfflineCacheLike | null;
+  readonly signal?: AbortSignal;
+  readonly etag?: string | null;
+  readonly cachedRaw?: JsonValue;
+  readonly bypassInFlight?: boolean;
+  readonly bypassEtag?: boolean;
+  readonly priority?: RequestPriority;
+  readonly prefetch?: boolean;
+}
+
+export interface TasksJsonGetResult {
+  readonly status: number;
+  readonly notModified: boolean;
+  readonly raw: JsonValue;
+  readonly etag: string | null;
+  readonly serverSeq: number | null;
+  readonly hadForeground?: boolean;
+}
+
+export interface TaskDetailInitialHit {
+  readonly detail: TaskDetailPayload;
+  readonly isSeed: boolean;
+  readonly raw?: JsonValue;
+  readonly etag: string | null;
+  readonly stale: boolean;
+  readonly patchedAtGen: number;
+  readonly source: 'lru' | 'offline_cache' | 'seed';
+  readonly freshPrefetch?: boolean;
+  readonly asOfSeq?: number | null;
+}
+
+export interface ResolveInitialTaskDetailOptions {
+  readonly curSeq?: number;
+  readonly nowMs?: number;
+  readonly freshMs?: number;
+  readonly consumePrefetch?: boolean;
+}
+
+export interface TasksBoardSeedLookup {
+  readonly row: TaskRow;
+  readonly byId?: ReadonlyMap<string, TaskRow>;
+  readonly patchedAtGen?: number;
+}
+
+export interface TasksSyncDecision {
+  readonly action: 'none' | 'auth_required' | 'store_changed' | 'reload';
+  readonly recoveredLive: boolean;
+}
+
+export interface TasksSyncSnapshot {
+  readonly storeId: string;
+  readonly phase?: string | undefined;
+  readonly storeEpoch?: number | undefined;
+  readonly authRequired?: boolean | undefined;
+}
+
+export interface TasksSyncTracker {
+  observe(sync: TasksSyncSnapshot, nowMs?: number): TasksSyncDecision;
+  markFetchStarted(): void;
+  markFetchSucceeded(serverSeq?: number | null, nowMs?: number): void;
+  markFetchFailed(): void;
+  reset(sync?: TasksSyncSnapshot | null): void;
+}
+
+/** Minimal structural contract for the unified `ui/core` causal outbox (`specs/offline.md`). */
+export interface TasksOutboxState {
+  readonly sync: ReadonlySignal<SyncStatus | PluginSyncStatus>;
+  readonly outbox: ReadonlySignal<readonly OutboxEntry[]>;
+  enqueue(tx: MutateInput): Promise<OutboxEntry>;
+  registerActionExecutor?(kind: string, fn: OutboxActionExecutor, signal?: AbortSignal): () => void;
+}
+
+export interface TaskPageCursor {
+  readonly beforeTs: number;
+  readonly beforeId: string;
+}
+
+export interface TaskCreateInput {
+  readonly id?: string;
+  readonly title: string;
+  readonly summary?: string;
+  readonly description?: string;
+  readonly status?: TaskStatus;
+  readonly priority?: number;
+  readonly owner?: string;
+  readonly channel?: string;
+  readonly tags?: readonly string[];
+  readonly parent_id?: string;
+  readonly depends_on?: readonly string[];
+  readonly origin_message_id?: string;
+  readonly origins?: readonly string[];
+  readonly client_op_id?: string;
+}
+
+export interface TaskUpdateInput {
+  readonly expected_version?: number;
+  readonly title?: string;
+  readonly summary?: string;
+  readonly description?: string;
+  readonly status?: TaskStatus;
+  readonly priority?: number;
+  readonly parked_reason?: string;
+  readonly add_tags?: readonly string[];
+  readonly remove_tags?: readonly string[];
+  readonly comment?: string;
+  readonly reply?: string;
+  readonly source_view?: string;
+  readonly parent_id?: string;
+  readonly add_depends_on?: readonly string[];
+  readonly remove_depends_on?: readonly string[];
+  readonly client_op_id?: string;
+}
+
+const UNPARK_REMOVE_TAGS: readonly string[] = ['parked', 'circuit-open'];
+
+/** Canonical task-retry mutation: requeues to `todo` and clears `parked` + `circuit-open` state. */
+export function buildTaskRetryUpdate(expectedVersion?: number): TaskUpdateInput {
+  return {
+    ...(expectedVersion !== undefined ? { expected_version: expectedVersion } : {}),
+    status: 'todo',
+    parked_reason: '',
+    remove_tags: UNPARK_REMOVE_TAGS,
+    comment: 'Retry requested',
+  };
+}
+
+/** Canonical task-unblock mutation: moves to `in_progress` and clears `parked` + `circuit-open`. */
+export function buildTaskUnblockUpdate(expectedVersion?: number): TaskUpdateInput {
+  return {
+    ...(expectedVersion !== undefined ? { expected_version: expectedVersion } : {}),
+    status: 'in_progress',
+    parked_reason: '',
+    remove_tags: UNPARK_REMOVE_TAGS,
+  };
+}
+
+export interface TaskDecideInput {
+  readonly action: 'resolve' | 'request' | 'cancel';
+  readonly decision_id?: string;
+  readonly answer?: string;
+  readonly expected_version?: number;
+  readonly resume_status?: TaskStatus;
+  readonly client_op_id?: string;
+}
+
+export interface TaskProposalResolveInput {
+  readonly action: 'accept' | 'dismiss';
+  readonly title?: string;
+  readonly expected_version?: number;
+  readonly member_ids?: readonly string[];
+  readonly client_op_id?: string;
+}
+
+export interface TaskMutationResult {
+  readonly queued: boolean;
+  readonly clientOpId: string;
+  readonly taskId?: string;
+  readonly data?: Record<string, unknown>;
+  readonly entry?: OutboxEntry;
+}
+
+export class TaskApiError extends Error {
+  readonly status: number;
+  readonly code?: string;
+  readonly retryAfterMs?: number;
+  readonly serverVersion?: number;
+  readonly serverNode?: NodeRecord;
+  readonly aborted?: boolean;
+
+  constructor(
+    message: string,
+    opts: {
+      readonly status: number;
+      readonly code?: string;
+      readonly retryAfterMs?: number;
+      readonly serverVersion?: number;
+      readonly serverNode?: NodeRecord;
+      readonly aborted?: boolean;
+    },
+  ) {
+    super(message);
+    this.name = 'TaskApiError';
+    this.status = opts.status;
+    if (opts.code) this.code = opts.code;
+    if (opts.retryAfterMs !== undefined) this.retryAfterMs = opts.retryAfterMs;
+    if (opts.serverVersion !== undefined) this.serverVersion = opts.serverVersion;
+    if (opts.serverNode) this.serverNode = opts.serverNode;
+    if (opts.aborted) this.aborted = true;
+  }
+}
+
+const isObj = (v: unknown): v is Record<string, unknown> =>
+  typeof v === 'object' && v !== null && !Array.isArray(v);
+const asStr = (v: unknown): string => (typeof v === 'string' ? v : '');
+const asStrList = (v: unknown): string[] =>
+  Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string' && x.trim().length > 0).map((x) => x.trim()) : [];
+const isUnsent = (e: OutboxEntry): boolean => e.status === 'queued' && e.attempts === 0;
+const normStore = (storeId?: string): string => {
+  const s = (storeId ?? '').trim();
+  return s && s !== 'default' ? s : '';
+};
+const clampLimit = (limit: number): number =>
+  Math.max(1, Math.min(100, Number.isFinite(limit) ? Math.trunc(limit) : 75));
+const fmtCursor = (cursor?: TaskPageCursor | null): string =>
+  cursor && cursor.beforeId ? `${cursor.beforeTs}:${encodeURIComponent(cursor.beforeId)}` : 'head';
+const safeTags = (tags: readonly string[]): string[] =>
+  [...new Set(tags.map((t) => t.trim()).filter((t) => t.length > 0 && !t.startsWith('wl:')))];
+
+export function mintTaskId(nowMs = Date.now()): string {
+  return `task-${mintUuidV7(nowMs)}`;
+}
+
+export function tasksSummaryCacheKey(storeId?: string): string {
+  const sid = normStore(storeId);
+  return sid ? `${TASKS_SUMMARY_SNAP_KEY}:${encodeURIComponent(sid)}` : TASKS_SUMMARY_SNAP_KEY;
+}
+
+export function tasksListFilterKey(includeArchived: boolean, storeId?: string): string {
+  const sid = normStore(storeId);
+  return `view=all&archived=${includeArchived ? '1' : '0'}&proposals=1${sid ? `&store=${sid}` : ''}`;
+}
+
+export function tasksListScopeKey(filterKey: string): string {
+  return `tasks:list:${encodeURIComponent(filterKey)}`;
+}
+
+export function tasksListPageKey(filterKey: string, limit: number, cursor?: TaskPageCursor | null): string {
+  return `${tasksListScopeKey(filterKey)}:l${clampLimit(limit)}:c${fmtCursor(cursor)}`;
+}
+
+export function tasksDetailCacheKey(taskId: string, storeId?: string): string {
+  const sid = normStore(storeId);
+  return `tasks:detail:${encodeURIComponent(sid ? `${sid}:${taskId}` : taskId)}`;
+}
+
+export function getTasksOfflineCache(explicit?: TasksOfflineCacheLike | null): TasksOfflineCacheLike | null {
+  if (explicit !== undefined) return explicit;
+  const raw = (globalThis as Record<symbol, unknown>)[OFFLINE_CACHE_KEY];
+  if (!isObj(raw)) return null;
+  return typeof raw['getPage'] === 'function' && typeof raw['putPage'] === 'function'
+    ? (raw as unknown as TasksOfflineCacheLike)
+    : null;
+}
+
+export function isTasksOutboxState(state: unknown): state is TasksOutboxState {
+  if (!isObj(state)) return false;
+  return Boolean(state['sync'] && state['outbox']) && typeof state['enqueue'] === 'function';
+}
+
+export function peekTasksOutbox(state?: TasksOutboxState | null): readonly OutboxEntry[] {
+  if (!state) return [];
+  try {
+    const raw = state.outbox.peek();
+    return Array.isArray(raw) ? raw : [];
+  } catch {
+    return [];
+  }
+}
+
+export function isTaskNetworkError(err: unknown): boolean {
+  if (err instanceof TaskApiError) return err.status === 0 && !err.aborted;
+  return err instanceof TypeError;
+}
+
+export function isRetryableTaskStatus(status: number): boolean {
+  return status === 0 || status === 202 || status === 408 || status === 429 || status >= 500;
+}
+
+function parseRetryAfterMs(raw: string | null | undefined, nowMs = Date.now()): number | undefined {
+  const s = (raw ?? '').trim();
+  if (!s) return undefined;
+  const ms = /^\d+(?:\.\d+)?$/.test(s) ? Number(s) * 1_000 : Date.parse(s) - nowMs;
+  return Number.isFinite(ms) ? Math.max(250, Math.min(300_000, Math.round(ms))) : undefined;
+}
+
+function parseNodeRecord(raw: unknown): NodeRecord | undefined {
+  if (!isObj(raw) || typeof raw['id'] !== 'string' || !Array.isArray(raw['tags']) || !isObj(raw['body'])) {
+    return undefined;
+  }
+  const version = raw['version'];
+  if (typeof version !== 'number' || !Number.isSafeInteger(version) || version < 0) return undefined;
+  return {
+    id: raw['id'],
+    tags: raw['tags'].filter((t): t is string => typeof t === 'string'),
+    owner: typeof raw['owner'] === 'string' ? raw['owner'] : '',
+    body: raw['body'] as JsonObject,
+    version,
+    updated_at: typeof raw['updated_at'] === 'number' ? raw['updated_at'] : 0,
+    ...(raw['deleted'] === true ? { deleted: true } : {}),
+  };
+}
+
+export function taskRowToNodeRecord(task: TaskRow): NodeRecord {
+  const body: Record<string, JsonValue> = {
+    title: task.title,
+    status: task.status,
+    priority: task.priority,
+    updated_at_ms: task.updated_at,
+    decision: task.decision ? (task.decision as unknown as JsonObject) : null,
+  };
+  if (task.summary != null) body['summary'] = task.summary;
+  if (task.description != null) body['description'] = task.description;
+  if (task.parent_id != null) body['parent_id'] = task.parent_id;
+  return {
+    id: task.id,
+    tags: [...task.tags],
+    owner: task.owner ?? '',
+    body,
+    version: Math.max(0, Math.trunc(task.version)),
+    updated_at: task.updated_at,
+  };
+}
+
+async function readTaskError(res: Response): Promise<TaskApiError> {
+  const retryAfterMs = parseRetryAfterMs(res.headers.get('retry-after'));
+  let msg = res.status === 202 ? 'Task request pending.' : `Request failed (HTTP ${res.status})`;
+  let code: string | undefined;
+  let serverVersion: number | undefined;
+  let serverNode: NodeRecord | undefined;
+  try {
+    const raw: unknown = await res.json();
+    if (isObj(raw)) {
+      if (typeof raw['error'] === 'string' && raw['error'].trim()) msg = raw['error'];
+      else if (typeof raw['message'] === 'string' && raw['message'].trim()) msg = raw['message'];
+      if (typeof raw['code'] === 'string' && raw['code'].trim()) code = raw['code'].trim();
+      if (typeof raw['server_version'] === 'number' && Number.isFinite(raw['server_version'])) {
+        serverVersion = raw['server_version'];
+      }
+      serverNode = parseNodeRecord(raw['server_record']);
+    }
+  } catch {
+    // Fallback to HTTP status message.
+  }
+  return new TaskApiError(msg, {
+    status: res.status,
+    ...(code ? { code } : {}),
+    ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+    ...(serverVersion !== undefined ? { serverVersion } : {}),
+    ...(serverNode ? { serverNode } : {}),
+  });
+}
+
+function toTaskApiError(err: unknown): TaskApiError {
+  if (err instanceof TaskApiError) return err;
+  const aborted = err instanceof Error && err.name === 'AbortError';
+  return new TaskApiError(
+    aborted ? 'Request cancelled.' : (err instanceof Error && err.message ? err.message : String(err)),
+    { status: 0, ...(aborted ? { aborted: true } : {}) },
+  );
+}
+
+type TasksFetchClient = Pick<ImpClient, 'fetch'>;
+
+interface TasksPageMirrorEntry {
+  readonly scopeKey: string;
+  readonly partitionKey: string;
+  readonly viewer: string;
+  readonly kind: 'feed' | 'thread' | 'tasks' | 'snap';
+  readonly raw: JsonValue;
+  etag: string | null;
+  stale: boolean;
+  readonly writeGen: number;
+  persistedInOc: TasksOfflineCacheLike | null;
+}
+
+interface TasksDetailLruEntry {
+  readonly scopeKey: string;
+  readonly detail: TaskDetailPayload;
+  readonly raw?: JsonValue;
+  etag: string | null;
+  stale: boolean;
+  readonly patchedAtGen: number;
+  readonly writeGen: number;
+  persistedInOc: TasksOfflineCacheLike | null;
+  ocPayloadRef: unknown;
+  at: number | null;
+  seq: number | null;
+  sSeq: number | null;
+  mGen: number;
+  pf: boolean;
+}
+
+interface TasksBoardSeedEntry {
+  readonly scopeKey: string;
+  readonly row: TaskRow;
+  readonly byId?: ReadonlyMap<string, TaskRow>;
+  readonly patchedAtGen: number;
+}
+
+type TasksBoardSeedProvider = (taskId: string, scope: TasksCacheScope) => TasksBoardSeedLookup | null;
+type TasksWipeListener = (reason: TasksCacheWipeReason) => void;
+
+interface TasksInFlightEntry {
+  readonly key: string;
+  readonly partitionKey: string;
+  readonly url: string;
+  readonly viewer: string;
+  readonly hasExplicitPrincipal: boolean;
+  readonly startedMutGen: number;
+  readonly ac: AbortController;
+  readonly promise: Promise<TasksJsonGetResult>;
+  refs: number;
+  fgRefs: number;
+}
+
+interface TasksClientStore {
+  activeScope: TasksCacheScope | null;
+  epoch: number;
+  mutationGen: number;
+  writeSeq: number;
+  authBlocked: boolean;
+  boardLeases: number;
+  detailLeases: number;
+  watcherLeases: number;
+  unsubPurge: (() => void) | null;
+  readonly detailLru: Map<string, TasksDetailLruEntry>;
+  readonly boardSeeds: Map<string, TasksBoardSeedEntry>;
+  readonly seedProviders: Set<TasksBoardSeedProvider>;
+  readonly pageMirror: Map<string, TasksPageMirrorEntry>;
+  readonly inFlight: Map<string, TasksInFlightEntry>;
+  readonly wipeListeners: Set<TasksWipeListener>;
+  readonly pfWipe: Set<TasksWipeListener>;
+}
+
+const tasksClientStores = new WeakMap<TasksFetchClient, TasksClientStore>();
+const activeTasksClientStores = new Set<TasksClientStore>();
+let purgeBc: BroadcastChannel | null = null;
+
+const unref = (h: unknown): void => { (h as { unref?: () => void } | null)?.unref?.(); };
+const fin = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+const nn = (v: number | undefined, d: number): number => Math.max(0, Math.trunc(v ?? d));
+const isNewer = (v: number, g: number, cv: number, cg: number): boolean => v > cv || (v === cv && g > cg);
+const fireWipe = (fns: Set<TasksWipeListener>, r: TasksCacheWipeReason): void => {
+  for (const f of [...fns]) { try { f(r); } catch { /* isolate listener */ } }
+};
+
+function getClientStore(client: TasksFetchClient, create: true): TasksClientStore;
+function getClientStore(client: TasksFetchClient, create: false): TasksClientStore | undefined;
+function getClientStore(client: TasksFetchClient, create: boolean): TasksClientStore | undefined {
+  const existing = tasksClientStores.get(client);
+  if (existing || !create) return existing;
+  const store: TasksClientStore = {
+    activeScope: null, epoch: 0, mutationGen: 0, writeSeq: 0, authBlocked: false,
+    boardLeases: 0, detailLeases: 0, watcherLeases: 0, unsubPurge: null,
+    detailLru: new Map(), boardSeeds: new Map(), seedProviders: new Set(),
+    pageMirror: new Map(), inFlight: new Map(), wipeListeners: new Set(), pfWipe: new Set(),
+  };
+  tasksClientStores.set(client, store);
+  return store;
+}
+
+function safeFormatDbName(principalHash: string, storeId: string, instanceId: string): string {
+  try {
+    return formatIdbName(principalHash, storeId, instanceId);
+  } catch {
+    return '';
+  }
+}
+
+function matchesTasksPurgeTarget(target: PurgeTarget, scope: TasksCacheScope | null): boolean {
+  if (target === null) return true;
+  if (!scope) return false;
+  if (typeof target === 'string') {
+    if (scope.dbName && target === scope.dbName) return true;
+    const formatted = safeFormatDbName(scope.principalHash, scope.storeId, scope.instanceId);
+    return Boolean(formatted && target === formatted);
+  }
+  return isObj(target) && target.instanceId === scope.instanceId;
+}
+
+const totalLeases = (s: TasksClientStore): number => s.boardLeases + s.detailLeases + s.watcherLeases;
+const viewLeases = (s: TasksClientStore): number => s.boardLeases + s.detailLeases;
+const storeHasCachedData = (s: TasksClientStore): boolean => s.detailLru.size > 0 || s.boardSeeds.size > 0 || s.pageMirror.size > 0;
+
+function ensurePurgeSubscription(store: TasksClientStore): void {
+  activeTasksClientStores.add(store);
+  if (!purgeBc && typeof BroadcastChannel === 'function') {
+    try {
+      const bc = new BroadcastChannel(`${IDB_PREFIX}:cache-purge`);
+      unref(bc);
+      bc.onmessage = (ev: MessageEvent) => {
+        const d: unknown = ev.data;
+        if (!isObj(d) || typeof d['dbName'] !== 'string' || typeof d['instanceId'] !== 'string') return;
+        for (const s of [...activeTasksClientStores]) {
+          const sc = s.activeScope;
+          if (sc && (matchesTasksPurgeTarget(d['dbName'], sc) || ((!sc.dbName || !d['dbName']) && d['instanceId'] === sc.instanceId))) {
+            wipeClientStore(s, 'purge', { notify: true, clearActiveScope: true });
+          }
+        }
+      };
+      purgeBc = bc;
+    } catch { /* ignore */ }
+  }
+  if (store.unsubPurge) return;
+  store.unsubPurge = onCrossTabPurge((target) => {
+    if (matchesTasksPurgeTarget(target, store.activeScope)) {
+      wipeClientStore(store, 'purge', { notify: true, clearActiveScope: true });
+    }
+  });
+}
+
+function maybeReleasePurgeSubscription(store: TasksClientStore): void {
+  if (totalLeases(store) > 0 || store.pfWipe.size > 0 || storeHasCachedData(store)) return;
+  if (store.unsubPurge) {
+    const off = store.unsubPurge;
+    store.unsubPurge = null;
+    off();
+  }
+  activeTasksClientStores.delete(store);
+  if (!activeTasksClientStores.size && purgeBc) {
+    try { purgeBc.close(); } catch { /* ignore */ }
+    purgeBc = null;
+  }
+}
+
+function notifyHostAuthWipe(cache?: TasksOfflineCacheLike | null): void {
+  if (typeof cache?.handleAuthRequired !== 'function') return;
+  try { void cache.handleAuthRequired().catch(() => undefined); } catch { /* best-effort after local wipe */ }
+}
+
+function wipeClientStore(
+  store: TasksClientStore,
+  reason: TasksCacheWipeReason,
+  opts: {
+    readonly notify?: boolean;
+    readonly clearActiveScope?: boolean;
+    readonly nextScope?: TasksCacheScope;
+    readonly clearAuthBlock?: boolean;
+    readonly keepSummarySnaps?: boolean;
+    readonly cache?: TasksOfflineCacheLike | null;
+  } = {},
+): void {
+  store.epoch += 1;
+  if (reason === 'auth') store.authBlocked = true;
+  else if (reason === 'manual' || reason === 'unmount' || opts.clearAuthBlock) store.authBlocked = false;
+  store.detailLru.clear();
+  store.boardSeeds.clear();
+  if (opts.keepSummarySnaps) {
+    for (const [k, entry] of [...store.pageMirror.entries()]) {
+      if (entry.kind !== 'snap') store.pageMirror.delete(k);
+    }
+  } else {
+    store.pageMirror.clear();
+  }
+  const abortPf: TasksInFlightEntry[] = [];
+  for (const [k, e] of [...store.inFlight]) {
+    if (!e.fgRefs) { store.inFlight.delete(k); abortPf.push(e); }
+  }
+  if (reason === 'auth' || reason === 'purge') store.inFlight.clear();
+  if (opts.nextScope !== undefined) store.activeScope = opts.nextScope;
+  else if (opts.clearActiveScope) store.activeScope = null;
+  if (reason === 'auth') notifyHostAuthWipe(opts.cache);
+  fireWipe(store.pfWipe, reason);
+  for (const e of abortPf) if (!e.ac.signal.aborted) e.ac.abort();
+  if (opts.notify) fireWipe(store.wipeListeners, reason);
+  maybeReleasePurgeSubscription(store);
+}
+
+function lruSet<V>(map: Map<string, V>, key: string, value: V, max: number): void {
+  if (map.has(key)) map.delete(key);
+  map.set(key, value);
+  while (map.size > max) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+}
+
+function lruTouch<V>(map: Map<string, V>, key: string, value: V): void {
+  map.delete(key);
+  map.set(key, value);
+}
+
+function readClientInstanceId(client?: TasksFetchClient | null): string {
+  if (!client || typeof client !== 'object') return '';
+  const raw = (client as { readonly instanceId?: unknown }).instanceId;
+  return typeof raw === 'string' ? raw.trim() : '';
+}
+
+/** Resolves the canonical `(instanceId, principalHash, storeId)` + viewer cache scope. */
+export function resolveTasksCacheScope(opts: {
+  readonly client?: TasksFetchClient | null;
+  readonly cache?: TasksOfflineCacheLike | null;
+  readonly storeId?: string;
+  readonly viewer?: string;
+  readonly scope?: TasksCacheScopeInput;
+} = {}): TasksCacheScope {
+  const part = opts.cache?.partition;
+  const instanceId = (opts.scope?.instanceId ?? part?.instanceId ?? readClientInstanceId(opts.client)).trim() || 'default';
+  const explicitPrincipal = (opts.scope?.principalHash ?? part?.principalHash ?? '').trim();
+  const viewer = (opts.viewer ?? '').trim().toLowerCase();
+  const hasExplicitPrincipal = explicitPrincipal.length > 0;
+  const principalHash = hasExplicitPrincipal ? explicitPrincipal : (viewer ? `viewer:${viewer}` : 'anon');
+  const storeId = (opts.scope?.storeId ?? opts.storeId ?? part?.storeId ?? '').trim() || 'default';
+  const partitionKey = [instanceId, principalHash, storeId].map(encodeURIComponent).join(':');
+  const key = `${partitionKey}\0${viewer}`;
+  const dbName = part?.dbName?.trim() || safeFormatDbName(principalHash, part?.storeId?.trim() || storeId, instanceId);
+  return frz({ instanceId, principalHash, storeId, dbName, viewer, hasExplicitPrincipal, partitionKey, key });
+}
+
+function isWatcherCompatibleScope(prev: TasksCacheScope, next: TasksCacheScope): boolean {
+  return next.viewer === ''
+    && prev.hasExplicitPrincipal === next.hasExplicitPrincipal
+    && prev.instanceId === next.instanceId
+    && prev.storeId === next.storeId
+    && (!next.hasExplicitPrincipal || prev.principalHash === next.principalHash);
+}
+
+/**
+ * Aligns a client's in-memory L1 caches to `scope`, wiping the 8-item detail LRU,
+ * board-row seeds, and page mirror synchronously whenever `(instanceId, principalHash, storeId)`
+ * or the active viewer changes. Returns `true` when a prior scope was wiped.
+ */
+export function syncTasksCacheScope(
+  client: TasksFetchClient,
+  scope: TasksCacheScope,
+  opts: { readonly fromWatcher?: boolean } = {},
+): boolean {
+  const store = getClientStore(client, true);
+  const prev = store.activeScope;
+  if (!prev) {
+    store.activeScope = scope;
+    return false;
+  }
+  if (prev.key === scope.key) return false;
+  if (opts.fromWatcher && isWatcherCompatibleScope(prev, scope)) return false;
+  // A viewer-less watcher seeded the initial scope before board/detail attached with its viewer handle.
+  if (
+    !opts.fromWatcher
+    && scope.viewer !== ''
+    && isWatcherCompatibleScope(scope, prev)
+    && !store.detailLru.size
+    && !store.boardSeeds.size
+    && (scope.hasExplicitPrincipal
+      ? [...store.pageMirror.values()].every((e) => e.kind === 'snap')
+      : !store.pageMirror.size)
+  ) {
+    store.activeScope = scope;
+    return false;
+  }
+  wipeClientStore(store, 'scope', {
+    notify: false,
+    nextScope: scope,
+    clearAuthBlock: prev.instanceId !== scope.instanceId || prev.principalHash !== scope.principalHash,
+  });
+  return true;
+}
+
+/** Acquires a ref-counted L1 cache lease; releasing the last board/detail lease wipes the detail LRU & seeds synchronously. */
+export function acquireTasksCacheLease(
+  client: TasksFetchClient,
+  kind: TasksCacheLeaseKind,
+  opts: {
+    readonly scope?: TasksCacheScope;
+    readonly onWipe?: TasksWipeListener;
+  } = {},
+): () => void {
+  const store = getClientStore(client, true);
+  if (kind === 'board') store.boardLeases += 1;
+  else if (kind === 'detail') store.detailLeases += 1;
+  else store.watcherLeases += 1;
+  if (opts.onWipe) store.wipeListeners.add(opts.onWipe);
+  if (opts.scope) {
+    syncTasksCacheScope(client, opts.scope, { fromWatcher: kind === 'watcher' });
+  }
+  ensurePurgeSubscription(store);
+  let done = false;
+  return () => {
+    if (done) return;
+    done = true;
+    if (opts.onWipe) store.wipeListeners.delete(opts.onWipe);
+    if (kind === 'board') { if (!(store.boardLeases = Math.max(0, store.boardLeases - 1))) store.boardSeeds.clear(); }
+    else if (kind === 'detail') store.detailLeases = Math.max(0, store.detailLeases - 1);
+    else store.watcherLeases = Math.max(0, store.watcherLeases - 1);
+    const view = kind === 'board' || kind === 'detail';
+    if (!totalLeases(store)) wipeClientStore(store, 'unmount', { notify: false, clearActiveScope: true });
+    else if (view && !viewLeases(store)) wipeClientStore(store, 'unmount', { notify: false, clearActiveScope: false, keepSummarySnaps: true });
+    else maybeReleasePurgeSubscription(store);
+  };
+}
+
+export function clearTasksMemoryCache(
+  client?: TasksFetchClient | null, reason: TasksCacheWipeReason = 'manual', cache?: TasksOfflineCacheLike | null,
+): void {
+  const opt = { notify: reason === 'auth' || reason === 'purge', clearActiveScope: true, ...(cache !== undefined && { cache }) };
+  if (client) {
+    const s = getClientStore(client, false);
+    s ? wipeClientStore(s, reason, opt) : reason === 'auth' && notifyHostAuthWipe(cache);
+    return;
+  }
+  for (const s of [...activeTasksClientStores]) wipeClientStore(s, reason, opt);
+}
+
+export const getTasksCacheEpoch = (c: TasksFetchClient): number => getClientStore(c, false)?.epoch ?? 0;
+export const getTasksMutationGen = (c: TasksFetchClient): number => getClientStore(c, false)?.mutationGen ?? 0;
+
+function clearDetailFresh(s: TasksClientStore | undefined, dropEtag: boolean): void {
+  if (!s) return;
+  for (const e of s.detailLru.values()) {
+    if (dropEtag) e.etag = null;
+    e.at = null;
+    e.pf = false;
+  }
+}
+
+/** Clears L1 detail prefetch/TTL freshness while keeping payloads and ETags for 304 SWR. */
+export function invalidateTasksDetailFreshness(client: TasksFetchClient): void {
+  clearDetailFresh(getClientStore(client, false), false);
+}
+
+/** Bumps the client's mutation generation and drops cached ETags while keeping L1 payloads for zero-flash SWR. */
+export function invalidateTasksClientEtags(client: TasksFetchClient): number {
+  const store = getClientStore(client, true);
+  store.mutationGen += 1;
+  clearDetailFresh(store, true);
+  for (const e of store.pageMirror.values()) e.etag = null;
+  return store.mutationGen;
+}
+
+export const resolveTasksLoadState = (x: TasksLoadStateInput): TasksLoadState =>
+  x.waitingUncached ? (x.skeletonReady ? 'skeleton' : 'quiet')
+    : !x.hasLoadedData && !x.hasItems && (x.offlineUncached || x.hasError) ? (x.offlineUncached ? 'offline' : 'error')
+    : x.isEmpty ? (x.hasActiveFilter ? 'empty_filtered' : 'empty') : 'content';
+
+export const isTasksSyncAuthRequired = (s?: Pick<TasksSyncSnapshot, 'phase' | 'authRequired'> | null): boolean =>
+  !!s && (s.authRequired === true || s.phase === 'paused_auth');
+
+const sp = (s: string): string[] => s.split(' '),
+  TP = sp('task: task- proposal: goal: goal- triage: inbox: approval: approve: decision: flywheel: friction:'),
+  TX = sp('agent: presence: wm: read_marker: trace: telemetry: session: heartbeat: quota: usage:'),
+  TT = sp('task proposal task_proposal goal workstream flywheel_triage flywheel_binding flywheel_state merge_train tool_access_request inbox input_request approval review decision friction status: waiting: attention: review: reviewer: priority: goal: task: flywheel: triage: approval: decision: blocked blocked: needs_decision needs_review needs_triage'),
+  TB = sp('flywheel_triage flywheel_state flywheel_bindings tool_access_requests approvals'),
+  TE = sp('task. tasks. proposal. goal. flywheel. triage. tool_access. approval. inbox. decision.'),
+  act = (action: TasksSyncDecision['action'], recoveredLive = false): TasksSyncDecision => ({ action, recoveredLive }),
+  S0 = act('none'), SR = act('reload', true);
+
+export const subscribeTasksScoped = (
+  sub: ((f: object, fn: () => void, sig?: AbortSignal) => () => void) | undefined,
+  p: readonly string[], t: readonly string[], fn: () => void, sig: AbortSignal,
+): (() => void) | null => sub
+  ? sub({ prefixes: [...TP, ...p], excludePrefixes: TX, tags: [...TT, ...t], tables: TB, eventKinds: TE }, fn, sig)
+  : null;
+
+export function createTasksSyncTracker(initial?: TasksSyncSnapshot | null): TasksSyncTracker {
+  let sid = '', ph = '', ep = 0, okAt = 0, wl = false, wo = false, wa = false, tr = false, bs = false, fl = false;
+  const init = (s?: TasksSyncSnapshot | null): void => {
+    sid = s?.storeId ?? ''; ph = s?.phase ?? ''; ep = fin(s?.storeEpoch) ?? 0;
+    wa = isTasksSyncAuthRequired(s); wl = ph === 'live'; wo = ph === 'offline'; tr = bs = fl = false; okAt = 0;
+  };
+  init(initial);
+  return {
+    observe(s, now = Date.now()) {
+      const np = s.phase ?? '', ne = fin(s.storeEpoch) ?? 0;
+      if (isTasksSyncAuthRequired(s)) { sid = s.storeId; ph = np; ep = ne; wa = wo = fl = true; tr = bs = false; return act('auth_required'); }
+      if (s.storeId !== sid || ne !== ep) { init(s); return act('store_changed'); }
+      const pp = ph, pa = wa, fr = tr && !fl, rc = pp === 'reconnecting' && !wl && !wo && !pa && fr && (bs || (okAt > 0 && now - okAt <= INITIAL_HELLO_GRACE_MS));
+      ph = np; ep = ne; wa = false;
+      if (np === 'offline') { wo = true; return S0; }
+      if (np !== 'live') return S0;
+      wl = true; wo = false;
+      return pp === 'offline' || pa || (pp === 'reconnecting' && !rc) || (!fr && (rc || pp === 'hydrating' || pp === 'connecting')) ? SR : S0;
+    },
+    markFetchStarted() { tr = bs = true; fl = false; },
+    markFetchSucceeded(_s, now = Date.now()) { tr = true; bs = fl = false; okAt = now; },
+    markFetchFailed() { bs = false; fl = true; },
+    reset: init,
+  };
+}
+
+function cacheMatchesScope(cache: TasksOfflineCacheLike, scope: TasksCacheScope): boolean {
+  const part = cache.partition;
+  if (!part) return true;
+  if (part.instanceId.trim() !== scope.instanceId) return false;
+  if (part.principalHash.trim() !== scope.principalHash) return false;
+  const partStore = part.storeId.trim() || 'default';
+  // Workbench mounts one default-partitioned OfflineCache whose keys encode non-default storeIds;
+  // any explicitly non-default partition must match scope.storeId verbatim.
+  return partStore === scope.storeId || partStore === 'default';
+}
+
+function buildPeekOpts(cache: TasksOfflineCacheLike, scope: TasksCacheScope): TasksPeekPageOptions | undefined {
+  const part = cache.partition;
+  if (!part) return undefined;
+  const partStore = part.storeId.trim() || 'default';
+  return {
+    instanceId: scope.instanceId,
+    principalHash: scope.principalHash,
+    storeId: partStore === 'default' ? partStore : scope.storeId,
+  };
+}
+
+function peekOfflineCacheRaw(
+  cache: TasksOfflineCacheLike | null | undefined,
+  key: string,
+  scope: TasksCacheScope,
+): TasksCachedPageHit<JsonValue> | null {
+  if (!cache || typeof cache.peekPage !== 'function' || !cacheMatchesScope(cache, scope)) return null;
+  try {
+    return cache.peekPage<JsonValue>(key, buildPeekOpts(cache, scope));
+  } catch {
+    return null;
+  }
+}
+
+/** Keeps top-level `tasks`/`proposals` intact so host `stripDeletedNode` continues working on cached pages. */
+function wrapTasksCachedPayload(raw: JsonValue, scope: TasksCacheScope, etag: string | null): JsonValue {
+  if (!isObj(raw)) return raw;
+  const meta: Record<string, JsonValue> = { v: 1, scope: scope.partitionKey };
+  if (scope.viewer) meta['viewer'] = scope.viewer;
+  if (etag) meta['etag'] = etag;
+  if (Array.isArray(raw['tasks'])) meta['tc'] = raw['tasks'].length;
+  if (Array.isArray(raw['proposals'])) meta['pc'] = raw['proposals'].length;
+  return { ...(raw as Record<string, JsonValue>), [TASKS_SWR_META_KEY]: meta };
+}
+
+function unwrapTasksCachedPayload(
+  payload: JsonValue,
+  scope: TasksCacheScope,
+  stale: boolean,
+): { readonly raw: JsonValue; readonly etag: string | null } | null {
+  if (!isObj(payload)) return { raw: payload, etag: null };
+  if (!Object.hasOwn(payload, TASKS_SWR_META_KEY)) {
+    const sid = typeof payload['store_id'] === 'string' ? payload['store_id'].trim() : '';
+    return sid && sid !== scope.storeId ? null : { raw: payload, etag: null };
+  }
+  const meta = payload[TASKS_SWR_META_KEY];
+  if (!isObj(meta) || meta['v'] !== 1 || meta['scope'] !== scope.partitionKey) return null;
+  const metaViewer = typeof meta['viewer'] === 'string' ? meta['viewer'] : '';
+  if (metaViewer && scope.viewer && metaViewer !== scope.viewer) return null;
+  const { [TASKS_SWR_META_KEY]: _drop, ...rest } = payload as Record<string, JsonValue>;
+  const rawEtag = typeof meta['etag'] === 'string' && meta['etag'].trim() ? meta['etag'].trim() : null;
+  const tcMismatch = typeof meta['tc'] === 'number' && Array.isArray(rest['tasks']) && rest['tasks'].length !== meta['tc'];
+  const pcMismatch = typeof meta['pc'] === 'number' && Array.isArray(rest['proposals']) && rest['proposals'].length !== meta['pc'];
+  return { raw: rest, etag: stale || tcMismatch || pcMismatch ? null : rawEtag };
+}
+
+function mirrorMatchesScope(entry: TasksPageMirrorEntry, scope: TasksCacheScope): boolean {
+  if (entry.scopeKey === scope.key) return true;
+  return entry.kind === 'snap'
+    && scope.hasExplicitPrincipal
+    && entry.partitionKey === scope.partitionKey
+    && (entry.viewer === '' || scope.viewer === '');
+}
+
+/** Synchronously reads a cached Tasks page from host L1 `peekPage` (or scoped in-memory mirror before IDB settles). */
+export function peekTasksPage(
+  client: TasksFetchClient | null | undefined,
+  cache: TasksOfflineCacheLike | null | undefined,
+  key: string,
+  scope: TasksCacheScope,
+): TasksCachedPageResult | null {
+  const store = client ? getClientStore(client, false) : undefined;
+  const ocHit = peekOfflineCacheRaw(cache, key, scope);
+  const rawMem = store?.pageMirror.get(key);
+  const mem = rawMem && mirrorMatchesScope(rawMem, scope) ? rawMem : undefined;
+  if (mem && cache && mem.persistedInOc === cache && !ocHit) {
+    // Host L1 dropped/purged/deleted this entry; never resurrect it from the local mirror.
+    store!.pageMirror.delete(key);
+    return null;
+  }
+  if (ocHit) {
+    const stale = ocHit.stale === true;
+    const unwrapped = unwrapTasksCachedPayload(ocHit.payload, scope, stale);
+    if (unwrapped) {
+      if (mem && mem.persistedInOc === null && !stale) {
+        // Newer in-flight putPage has not yet committed to host L1.
+        lruTouch(store!.pageMirror, key, mem);
+        return { raw: mem.raw, etag: mem.etag, stale: mem.stale, source: 'memory' };
+      }
+      const etag = unwrapped.etag === null
+        ? null
+        : (mem && mem.persistedInOc === cache ? mem.etag : unwrapped.etag);
+      return { raw: unwrapped.raw, etag, stale, source: 'offline_cache' };
+    }
+  }
+  if (mem && store) {
+    lruTouch(store.pageMirror, key, mem);
+    return { raw: mem.raw, etag: mem.etag, stale: mem.stale, source: 'memory' };
+  }
+  return null;
+}
+
+/** Reads a cached Tasks page asynchronously from `offlineCache.getPage` with fail-closed scope verification. */
+export async function getTasksPage(
+  cache: TasksOfflineCacheLike | null | undefined,
+  key: string,
+  scope: TasksCacheScope,
+): Promise<TasksCachedPageResult | null> {
+  if (!cache || !cacheMatchesScope(cache, scope)) return null;
+  const hit = await cache.getPage<JsonValue>(key).catch(() => null);
+  if (!hit || !cacheMatchesScope(cache, scope)) return null;
+  const stale = hit.stale === true;
+  const unwrapped = unwrapTasksCachedPayload(hit.payload, scope, stale);
+  return unwrapped ? { raw: unwrapped.raw, etag: unwrapped.etag, stale, source: 'offline_cache' } : null;
+}
+
+/** Persists a Tasks page into the scoped in-memory mirror (if leased) and host `offlineCache.putPage`. */
+export function putTasksPage(
+  client: TasksFetchClient | null | undefined,
+  cache: TasksOfflineCacheLike | null | undefined,
+  scope: TasksCacheScope,
+  input: {
+    readonly key: string;
+    readonly scopeKey: string;
+    readonly kind: 'tasks' | 'snap';
+    readonly raw: JsonValue;
+    readonly etag?: string | null;
+    readonly asOfSeq?: number;
+    readonly stale?: boolean;
+    readonly expectedEpoch?: number;
+    readonly mirror?: boolean;
+  },
+): Promise<boolean> {
+  const store = client ? getClientStore(client, false) : undefined;
+  if (store && input.expectedEpoch !== undefined && store.epoch !== input.expectedEpoch) {
+    return Promise.resolve(false);
+  }
+  const etag = input.etag?.trim() || null;
+  const stale = input.stale === true;
+  let memEntry: TasksPageMirrorEntry | null = null;
+  const canMirror = Boolean(
+    store
+    && input.mirror !== false
+    && (viewLeases(store) > 0 || (input.kind === 'snap' && store.watcherLeases > 0))
+    && (!store.activeScope || store.activeScope.key === scope.key || (input.kind === 'snap' && isWatcherCompatibleScope(store.activeScope, scope))),
+  );
+  if (canMirror && store) {
+    if (!store.activeScope) store.activeScope = scope;
+    memEntry = {
+      scopeKey: scope.key,
+      partitionKey: scope.partitionKey,
+      viewer: scope.viewer,
+      kind: input.kind,
+      raw: input.raw,
+      etag,
+      stale,
+      writeGen: ++store.writeSeq,
+      persistedInOc: null,
+    };
+    lruSet(store.pageMirror, input.key, memEntry, TASKS_PAGE_MIRROR_MAX);
+  }
+  if (!cache || !cacheMatchesScope(cache, scope)) return Promise.resolve(false);
+  const startEpoch = store?.epoch ?? 0;
+  const wrapped = wrapTasksCachedPayload(input.raw, scope, etag);
+  return cache.putPage({
+    key: input.key,
+    scopeKey: input.scopeKey,
+    kind: input.kind,
+    payload: wrapped,
+    ...(input.asOfSeq !== undefined ? { asOfSeq: input.asOfSeq } : {}),
+    ...(stale ? { stale: true } : {}),
+  }).then((ok) => {
+    if (
+      ok
+      && store
+      && memEntry
+      && store.epoch === startEpoch
+      && store.pageMirror.get(input.key)?.writeGen === memEntry.writeGen
+      && peekOfflineCacheRaw(cache, input.key, scope) !== null
+    ) {
+      memEntry.persistedInOc = cache;
+    }
+    return ok;
+  }).catch(() => false);
+}
+
+/** Merges a newer-version `TaskRow` over an older detailed row without dropping omitted detail-only fields. */
+export function mergeNewerTaskRow(older: TaskRow, newer: TaskRow): TaskRow {
+  return frz({
+    ...older,
+    ...newer,
+    ...(newer.description === undefined && older.description !== undefined ? { description: older.description } : {}),
+    ...(newer.summary === undefined && older.summary !== undefined ? { summary: older.summary } : {}),
+    ...(newer.acceptance === undefined && older.acceptance !== undefined ? { acceptance: older.acceptance } : {}),
+    ...(newer.steps === undefined && older.steps !== undefined ? { steps: older.steps } : {}),
+    ...(newer.decision_history === undefined && older.decision_history !== undefined ? { decision_history: older.decision_history } : {}),
+    ...(newer.origins.length === 0 && older.origins.length > 0 && newer.derived_from.length === older.derived_from.length
+      ? { origins: older.origins }
+      : {}),
+  });
+}
+
+function toSeedPrereq(id: string, byId?: ReadonlyMap<string, TaskRow>): TaskPrereqEntry {
+  const hit = byId?.get(id);
+  return {
+    id,
+    exists: true,
+    title: hit?.title ?? id,
+    status: hit?.status ?? null,
+    ...(hit ? { resolved: hit.status === 'done' } : {}),
+  };
+}
+
+/** Builds a frame-0 partial `TaskDetailPayload` from a board `TaskRow` (including ancestor crumbs to prevent CLS). */
+export function buildTaskDetailSeed(
+  row: TaskRow,
+  byId?: ReadonlyMap<string, TaskRow>,
+  storeId = 'default',
+): TaskDetailPayload {
+  const ancestors: TaskRow[] = [];
+  const seen = new Set<string>([row.id]);
+  let pid = row.parent_id?.trim() || '';
+  while (pid && !seen.has(pid) && ancestors.length < 16) {
+    seen.add(pid);
+    const parent = byId?.get(pid);
+    if (!parent) break;
+    ancestors.push(parent);
+    pid = parent.parent_id?.trim() || '';
+  }
+  if (ancestors.length === 0 && row.parent_id?.trim()) {
+    const parentId = row.parent_id.trim();
+    const stub = parseTaskRow({
+      id: parentId,
+      title: row.parent_title?.trim() || parentId,
+      status: 'in_progress',
+      is_container: true,
+    });
+    if (stub) ancestors.push(stub);
+  }
+  const children: TaskRow[] = [];
+  if (byId) {
+    for (const cid of row.children_ids) {
+      const child = byId.get(cid);
+      if (child) children.push(child);
+    }
+  }
+  const edges = row.edges ?? null;
+  const relatesTo = edges?.relates_to ? [...edges.relates_to] : [];
+  const unblockIds = edges?.unblocks ?? [];
+  const discussionThreadId = resolveTaskDiscussionThreadId(row);
+  return {
+    store_id: storeId.trim() || 'default',
+    task: row,
+    children,
+    ancestors,
+    relates_to: relatesTo,
+    ...(relatesTo.length > 0 ? { related: relatesTo.map((id) => toSeedPrereq(id, byId)) } : {}),
+    ...(unblockIds.length > 0 ? { unblocks: unblockIds.map((id) => toSeedPrereq(id, byId)) } : {}),
+    ...(edges ? { edges } : {}),
+    ...(discussionThreadId ? { thread_id: discussionThreadId, discussion_thread_id: discussionThreadId } : {}),
+    ...(row.channel ? { thread_channel: row.channel } : {}),
+    ...(row.activity_thread_id !== undefined ? { activity_thread_id: row.activity_thread_id } : {}),
+    readiness_ready: unresolvedPrereqsOf(row, byId ?? new Map()).length === 0,
+    readiness_unblocks_count: Math.max(row.unblocks_count ?? 0, row.attention?.unblocks_count ?? 0, unblockIds.length),
+    timeline: [],
+  };
+}
+
+/** Registers a live board-row seed provider scoped strictly to its owning `tasks.board` mount. */
+export function registerTasksBoardSeedProvider(
+  client: TasksFetchClient,
+  provider: TasksBoardSeedProvider,
+): () => void {
+  const store = getClientStore(client, true);
+  store.seedProviders.add(provider);
+  return () => {
+    store.seedProviders.delete(provider);
+  };
+}
+
+/** Records a board-row seed for instant frame-0 `tasks.detail` painting without overwriting higher-version seeds. */
+export function seedTaskDetailFromRow(
+  client: TasksFetchClient,
+  scope: TasksCacheScope,
+  row: TaskRow,
+  byId?: ReadonlyMap<string, TaskRow>,
+  patchedAtGen = 0,
+): void {
+  const store = getClientStore(client, true);
+  syncTasksCacheScope(client, scope);
+  const prev = store.boardSeeds.get(row.id);
+  if (prev && prev.scopeKey === scope.key && isNewer(prev.row.version, prev.patchedAtGen, row.version, patchedAtGen)) return;
+  lruSet(store.boardSeeds, row.id, {
+    scopeKey: scope.key,
+    row,
+    ...(byId ? { byId } : {}),
+    patchedAtGen,
+  }, TASKS_BOARD_SEED_MAX);
+  ensurePurgeSubscription(store);
+}
+
+/** Records a local post-mutation/optimistic board-row patch and advances any older L1 detail entry for the same task. */
+export function recordTasksLocalRowPatch(
+  client: TasksFetchClient,
+  scope: TasksCacheScope,
+  row: TaskRow,
+  byId?: ReadonlyMap<string, TaskRow>,
+): number {
+  const gen = invalidateTasksClientEtags(client);
+  seedTaskDetailFromRow(client, scope, row, byId, gen);
+  const store = getClientStore(client, true);
+  const cur = store.detailLru.get(row.id);
+  if (cur && cur.scopeKey === scope.key && row.version >= cur.detail.task.version) {
+    store.detailLru.set(row.id, {
+      scopeKey: scope.key,
+      detail: { ...cur.detail, task: mergeNewerTaskRow(cur.detail.task, row) },
+      etag: null,
+      stale: true,
+      patchedAtGen: gen,
+      writeGen: ++store.writeSeq,
+      persistedInOc: cur.persistedInOc,
+      ocPayloadRef: null,
+      at: null, seq: null, sSeq: null, mGen: gen, pf: false,
+    });
+  }
+  return gen;
+}
+
+/** Inserts or promotes a full `TaskDetailPayload` in the bounded 8-item scoped L1 LRU (never downgrading `version`). */
+export function putTaskDetailLru(
+  client: TasksFetchClient,
+  scope: TasksCacheScope,
+  detail: TaskDetailPayload,
+  opts: {
+    readonly raw?: JsonValue;
+    readonly etag?: string | null;
+    readonly stale?: boolean;
+    readonly patchedAtGen?: number;
+    readonly expectedEpoch?: number;
+    readonly persistedInOc?: TasksOfflineCacheLike | null;
+    readonly ocPayloadRef?: unknown;
+    readonly fetchedAtMs?: number | null;
+    readonly asOfSeq?: number | null;
+    readonly syncSeq?: number | null;
+    readonly fetchedMutGen?: number;
+    readonly prefetched?: boolean;
+  } = {},
+): number | null {
+  const store = getClientStore(client, true);
+  if (opts.expectedEpoch !== undefined) {
+    if (store.epoch !== opts.expectedEpoch) return null;
+    if (store.activeScope && store.activeScope.key !== scope.key && !isWatcherCompatibleScope(scope, store.activeScope)) {
+      return null;
+    }
+  }
+  syncTasksCacheScope(client, scope);
+  const taskId = detail.task.id;
+  if (!taskId) return null;
+  const patchedAtGen = opts.patchedAtGen ?? 0;
+  const prev = store.detailLru.get(taskId);
+  if (prev && prev.scopeKey === scope.key && isNewer(prev.detail.task.version, prev.patchedAtGen, detail.task.version, patchedAtGen)) return null;
+  const writeGen = ++store.writeSeq, stale = opts.stale === true;
+  const at = stale ? null : fin(opts.fetchedAtMs), seq = fin(opts.asOfSeq);
+  lruSet(store.detailLru, taskId, {
+    scopeKey: scope.key, detail, ...(opts.raw !== undefined ? { raw: opts.raw } : {}),
+    etag: opts.etag?.trim() || null, stale, patchedAtGen, writeGen,
+    persistedInOc: opts.persistedInOc ?? null, ocPayloadRef: opts.ocPayloadRef ?? null,
+    at, seq, sSeq: opts.syncSeq !== undefined ? fin(opts.syncSeq) : seq,
+    mGen: opts.fetchedMutGen ?? store.mutationGen, pf: Boolean(opts.prefetched && at !== null),
+  }, TASKS_DETAIL_LRU_MAX);
+  ensurePurgeSubscription(store);
+  return writeGen;
+}
+
+/** Binds an existing 8-item LRU entry to host `offlineCache` L1 once `putPage` commits so later host wipes drop it. */
+export function markTaskDetailPersisted(
+  client: TasksFetchClient,
+  scope: TasksCacheScope,
+  taskId: string,
+  writeGen: number,
+  cache: TasksOfflineCacheLike,
+  cacheKey: string,
+  expectedEpoch: number,
+): void {
+  const store = getClientStore(client, false);
+  if (!store || store.epoch !== expectedEpoch) return;
+  const entry = store.detailLru.get(taskId);
+  if (!entry || entry.scopeKey !== scope.key || entry.writeGen !== writeGen) return;
+  const ocHit = peekOfflineCacheRaw(cache, cacheKey, scope);
+  if (!ocHit) return;
+  entry.persistedInOc = cache;
+  entry.ocPayloadRef = ocHit.payload;
+}
+
+/** Evicts a single task from the scoped 8-item L1 detail LRU and board-row seeds (e.g. on HTTP 404). */
+export function deleteTaskDetailCache(
+  client: TasksFetchClient,
+  scope: TasksCacheScope,
+  taskId: string,
+  cache?: TasksOfflineCacheLike | null,
+  cacheKey?: string,
+): void {
+  const store = getClientStore(client, false);
+  if (store) {
+    if (store.detailLru.get(taskId)?.scopeKey === scope.key) store.detailLru.delete(taskId);
+    if (store.boardSeeds.get(taskId)?.scopeKey === scope.key) store.boardSeeds.delete(taskId);
+    if (cacheKey && store.pageMirror.get(cacheKey)?.scopeKey === scope.key) store.pageMirror.delete(cacheKey);
+    maybeReleasePurgeSubscription(store);
+  }
+  if (cache && cacheKey && typeof cache.deletePage === 'function' && cacheMatchesScope(cache, scope)) {
+    void cache.deletePage(cacheKey).catch(() => undefined);
+  }
+}
+
+/** Returns task IDs currently in the client's 8-item L1 detail LRU in oldest-to-newest order. */
+export function getTasksDetailLruKeys(client: TasksFetchClient, scope?: TasksCacheScope): readonly string[] {
+  const store = getClientStore(client, false);
+  if (!store) return [];
+  if (!scope) return [...store.detailLru.keys()];
+  const out: string[] = [];
+  for (const [id, entry] of store.detailLru.entries()) {
+    if (entry.scopeKey === scope.key) out.push(id);
+  }
+  return out;
+}
+
+function lookupBoardSeed(store: TasksClientStore | undefined, taskId: string, scope: TasksCacheScope): TasksBoardSeedEntry | null {
+  if (!store) return null;
+  let best: TasksBoardSeedEntry | null = null;
+  const saved = store.boardSeeds.get(taskId);
+  if (saved && saved.scopeKey === scope.key) best = saved;
+  for (const provider of store.seedProviders) {
+    const hit = provider(taskId, scope);
+    if (!hit || hit.row.id !== taskId) continue;
+    const gen = hit.patchedAtGen ?? 0;
+    if (
+      !best
+      || hit.row.version > best.row.version
+      || (hit.row.version === best.row.version && gen >= best.patchedAtGen)
+    ) {
+      best = { scopeKey: scope.key, row: hit.row, ...(hit.byId ? { byId: hit.byId } : {}), patchedAtGen: gen };
+    }
+  }
+  return best;
+}
+
+function isEntryFresh(
+  st: TasksClientStore,
+  e: TasksDetailLruEntry,
+  curSeq: number | undefined,
+  nowMs = Date.now(),
+  freshMs = TASKS_PREFETCH_FRESH_MS,
+): boolean {
+  if (e.stale || e.at === null || e.mGen !== st.mutationGen) return false;
+  const age = nowMs - e.at;
+  if (age < 0 || age > Math.max(0, freshMs)) return false;
+  if (curSeq !== undefined && Number.isFinite(curSeq) && e.seq !== null) {
+    if (curSeq > e.seq || (e.sSeq !== null && curSeq < e.sSeq)) return false;
+  }
+  return true;
+}
+
+function isLruFresh(
+  st: TasksClientStore,
+  scope: TasksCacheScope,
+  id: string,
+  cache: TasksOfflineCacheLike | null,
+  curSeq: number | undefined,
+  nowMs: number,
+  freshMs: number,
+  meta?: { readonly version: number; readonly patchedAtGen?: number } | null,
+): boolean {
+  const e = st.detailLru.get(id);
+  if (!e || e.scopeKey !== scope.key) return false;
+  if (cache && e.persistedInOc === cache) {
+    const oc = peekOfflineCacheRaw(cache, tasksDetailCacheKey(id, scope.storeId), scope);
+    if (!oc) { st.detailLru.delete(id); st.boardSeeds.delete(id); return false; }
+    if (oc.stale === true) return false;
+  }
+  if (!isEntryFresh(st, e, curSeq, nowMs, freshMs)) return false;
+  const cv = e.detail.task.version, cg = e.patchedAtGen;
+  if (meta && isNewer(meta.version, meta.patchedAtGen ?? 0, cv, cg)) return false;
+  const sd = st.boardSeeds.get(id);
+  return !(sd && sd.scopeKey === scope.key && isNewer(sd.row.version, sd.patchedAtGen, cv, cg));
+}
+
+/**
+ * Synchronously resolves frame-0 task detail from (1) the scoped 8-item L1 LRU,
+ * (2) host `offlineCache.peekPage`, or (3) a scoped board-row seed, enforcing
+ * version/optimistic monotonicity so stale entries never overwrite newer data.
+ */
+export function resolveInitialTaskDetail(
+  client: TasksFetchClient,
+  scope: TasksCacheScope,
+  taskId: string,
+  cache: TasksOfflineCacheLike | null | undefined,
+  storeId?: string,
+  opts?: ResolveInitialTaskDetailOptions,
+): TaskDetailInitialHit | null {
+  if (!taskId) return null;
+  const store = getClientStore(client, false);
+  const cacheKey = tasksDetailCacheKey(taskId, storeId ?? scope.storeId);
+  const ocRawHit = peekOfflineCacheRaw(cache, cacheKey, scope);
+
+  let lru = store?.detailLru.get(taskId);
+  if (lru && lru.scopeKey !== scope.key) lru = undefined;
+  let droppedByHost = false;
+  if (lru && cache && lru.persistedInOc === cache && !ocRawHit) {
+    store!.detailLru.delete(taskId);
+    store!.boardSeeds.delete(taskId);
+    lru = undefined;
+    droppedByHost = true;
+  }
+
+  let full: TaskDetailInitialHit | null = null;
+  if (lru && store) {
+    lruTouch(store.detailLru, taskId, lru);
+    full = {
+      detail: lru.detail, isSeed: false, ...(lru.raw !== undefined ? { raw: lru.raw } : {}),
+      etag: lru.etag, stale: lru.stale, patchedAtGen: lru.patchedAtGen, source: 'lru',
+      ...(lru.seq !== null ? { asOfSeq: lru.seq } : {}),
+    };
+  }
+  if (ocRawHit && (!lru || lru.ocPayloadRef !== ocRawHit.payload)) {
+    const stale = ocRawHit.stale === true;
+    const unwrapped = unwrapTasksCachedPayload(ocRawHit.payload, scope, stale);
+    const parsed = unwrapped ? parseTaskDetailResponse(unwrapped.raw) : null;
+    if (parsed && unwrapped && (!full || parsed.task.version > full.detail.task.version)) {
+      if (store && viewLeases(store) > 0) {
+        putTaskDetailLru(client, scope, parsed, {
+          raw: unwrapped.raw, etag: unwrapped.etag, stale, patchedAtGen: 0,
+          persistedInOc: cache ?? null, ocPayloadRef: ocRawHit.payload,
+        });
+      }
+      full = { detail: parsed, isSeed: false, raw: unwrapped.raw, etag: unwrapped.etag, stale, patchedAtGen: 0, source: 'offline_cache' };
+    }
+  }
+  if (full && lru && lru.persistedInOc === cache && ocRawHit?.stale === true && !full.stale) {
+    full = { ...full, stale: true, etag: null };
+  }
+
+  const seed = droppedByHost ? null : lookupBoardSeed(store, taskId, scope);
+  if (full) {
+    if (seed && isNewer(seed.row.version, seed.patchedAtGen, full.detail.task.version, full.patchedAtGen)) {
+      return {
+        detail: { ...full.detail, task: mergeNewerTaskRow(full.detail.task, seed.row) },
+        isSeed: false, etag: null, stale: true,
+        patchedAtGen: Math.max(full.patchedAtGen, seed.patchedAtGen), source: full.source,
+      };
+    }
+    if (full.source === 'lru' && !full.stale && store && lru?.pf && isEntryFresh(store, lru, opts?.curSeq, opts?.nowMs, opts?.freshMs)) {
+      if (opts?.consumePrefetch) lru.pf = false;
+      return { ...full, freshPrefetch: true };
+    }
+    return full;
+  }
+  if (seed) {
+    return {
+      detail: buildTaskDetailSeed(seed.row, seed.byId, scope.storeId),
+      isSeed: true,
+      etag: null,
+      stale: true,
+      patchedAtGen: seed.patchedAtGen,
+      source: 'seed',
+    };
+  }
+  return null;
+}
+
+function readHeader(res: Response, name: string): string | null {
+  try {
+    const v = res.headers?.get?.(name);
+    return typeof v === 'string' && v.trim() ? v.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+function parseServerSeq(res: Response, etag: string | null): number | null {
+  const hdr = readHeader(res, 'x-imp-store-seq');
+  if (hdr && /^\d+$/.test(hdr)) {
+    const n = Number(hdr);
+    if (Number.isSafeInteger(n) && n >= 0) return n;
+  }
+  if (etag) {
+    const m = STORE_WEAK_ETAG_SEQ_RE.exec(etag);
+    if (m?.[1]) {
+      const n = Number(m[1]);
+      if (Number.isSafeInteger(n) && n >= 0) return n;
+    }
+  }
+  return null;
+}
+
+function makeAbortError(): TaskApiError {
+  return new TaskApiError('Request cancelled.', { status: 0, aborted: true });
+}
+
+const isJoinableFlight = (store: TasksClientStore, entry: TasksInFlightEntry): boolean =>
+  !entry.ac.signal.aborted && (entry.fgRefs > 0 || entry.startedMutGen === store.mutationGen);
+
+function findCompatibleFlight(store: TasksClientStore, scope: TasksCacheScope, url: string): TasksInFlightEntry | undefined {
+  const exact = store.inFlight.get(`${scope.key}\0${url}`);
+  if (exact && isJoinableFlight(store, exact)) return exact;
+  if (!scope.hasExplicitPrincipal) return undefined;
+  for (const entry of store.inFlight.values()) {
+    if (
+      isJoinableFlight(store, entry)
+      && entry.hasExplicitPrincipal
+      && entry.partitionKey === scope.partitionKey
+      && entry.url === url
+      && (entry.viewer === '' || scope.viewer === '')
+    ) {
+      return entry;
+    }
+  }
+  return undefined;
+}
+
+const taskPath = (id: string, sub = ''): string => `${TASKS_LIST_PATH}/${encodeURIComponent(id)}${sub}`;
+const propPath = (id: string): string => `${TASKS_PROPOSAL_RESOLVE_PREFIX}/${encodeURIComponent(id)}/resolve`;
+const taskDetailUrl = (id: string, storeId?: string): string => buildTasksMutationUrl(taskPath(id), storeId);
+
+/** Returns `true` when a joinable single-flight `GET /api/tasks/<id>` is currently active. */
+export function hasInFlightTaskDetail(
+  client: TasksFetchClient,
+  scope: TasksCacheScope,
+  taskId: string,
+  storeId?: string,
+): boolean {
+  if (!taskId) return false;
+  const store = getClientStore(client, false);
+  return Boolean(store && findCompatibleFlight(store, scope, taskDetailUrl(taskId, storeId)));
+}
+
+/**
+ * Coalesces identical concurrent `/api/tasks*` GETs per `(client, scope, url)` with
+ * ref-counted abort isolation (aborting one caller never aborts sibling callers),
+ * conditional `If-None-Match` ETag/304 support, and synchronous L1 wipe on HTTP 401.
+ */
+export function singleFlightTasksGet(
+  client: TasksFetchClient,
+  url: string,
+  opts: TasksJsonGetOptions = {},
+): Promise<TasksJsonGetResult> {
+  const callerSig = opts.signal;
+  if (callerSig?.aborted) return Promise.reject(makeAbortError());
+  const scope = opts.scope ?? resolveTasksCacheScope({ client, ...(opts.cache !== undefined ? { cache: opts.cache } : {}) });
+  const store = getClientStore(client, true);
+  const flightKey = `${scope.key}\0${url}`;
+  const isPrefetch = opts.prefetch === true;
+
+  let entry = opts.bypassInFlight ? undefined : findCompatibleFlight(store, scope, url);
+  if (!entry) {
+    const ac = new AbortController();
+    const startEpoch = store.epoch;
+    const startedMutGen = store.mutationGen;
+    const priority = opts.priority ?? (isPrefetch ? 'low' : undefined);
+    const sendEtag = !opts.bypassEtag && opts.cachedRaw !== undefined ? (opts.etag?.trim() || null) : null;
+    const cachedRaw = sendEtag ? opts.cachedRaw : undefined;
+    const cacheRef = opts.cache;
+    const headers: Record<string, string> = { accept: 'application/json' };
+    if (sendEtag) headers['if-none-match'] = sendEtag;
+    let created: TasksInFlightEntry | null = null;
+    let finished = false;
+    const fetchOnce = async (hdrs: Record<string, string>): Promise<Response> => {
+      let r: Response;
+      try {
+        r = await client.fetch(url, { headers: hdrs, signal: ac.signal, ...(priority ? { priority } : {}) });
+      } catch (err) {
+        throw toTaskApiError(err);
+      }
+      if (ac.signal.aborted) throw makeAbortError();
+      if (r.status === 401) {
+        if (store.epoch === startEpoch) {
+          wipeClientStore(store, 'auth', { notify: true, clearActiveScope: true, ...(cacheRef !== undefined ? { cache: cacheRef } : {}) });
+        }
+        throw await readTaskError(r);
+      }
+      if ((r.ok || r.status === 304) && store.epoch === startEpoch && (created?.fgRefs ?? 0) > 0) {
+        store.authBlocked = false;
+      }
+      return r;
+    };
+    const run = async (): Promise<TasksJsonGetResult> => {
+      try {
+        let res = await fetchOnce(headers);
+        let etag = readHeader(res, 'etag');
+        if (res.status === 304) {
+          if (cachedRaw !== undefined) {
+            const outEtag = etag ?? sendEtag;
+            return { status: 304, notModified: true, raw: cachedRaw, etag: outEtag, serverSeq: parseServerSeq(res, outEtag) };
+          }
+          res = await fetchOnce({ accept: 'application/json' });
+          etag = readHeader(res, 'etag');
+        }
+        if (!res.ok) throw await readTaskError(res);
+        const raw = (await res.json()) as JsonValue;
+        return { status: res.status, notModified: false, raw, etag, serverSeq: parseServerSeq(res, etag) };
+      } finally {
+        finished = true;
+        if (created && store.inFlight.get(flightKey) === created) store.inFlight.delete(flightKey);
+      }
+    };
+    const promise = run();
+    promise.catch(() => undefined);
+    created = {
+      key: flightKey, partitionKey: scope.partitionKey, url, viewer: scope.viewer,
+      hasExplicitPrincipal: scope.hasExplicitPrincipal, startedMutGen, ac, promise, refs: 0, fgRefs: 0,
+    };
+    if (!finished) store.inFlight.set(flightKey, created);
+    entry = created;
+  }
+
+  const active = entry;
+  active.refs += 1;
+  if (!isPrefetch) active.fgRefs += 1;
+  return new Promise<TasksJsonGetResult>((resolve, reject) => {
+    let settled = false;
+    const onAbort = (): void => {
+      if (settled) return;
+      settled = true;
+      active.refs = Math.max(0, active.refs - 1);
+      if (!isPrefetch) active.fgRefs = Math.max(0, active.fgRefs - 1);
+      if (active.refs === 0) {
+        if (store.inFlight.get(active.key) === active) store.inFlight.delete(active.key);
+        active.ac.abort();
+      }
+      reject(makeAbortError());
+    };
+    callerSig?.addEventListener('abort', onAbort, { once: true });
+    const settle = (fn: () => void): void => {
+      if (settled) return;
+      settled = true;
+      active.refs = Math.max(0, active.refs - 1);
+      callerSig?.removeEventListener('abort', onAbort);
+      fn();
+    };
+    active.promise.then(
+      (v) => settle(() => resolve(isPrefetch && active.fgRefs > 0 ? { ...v, hadForeground: true } : v)),
+      (e: unknown) => settle(() => reject(e)),
+    );
+  });
+}
+
+/** Sends an idempotent JSON mutation to a tasks endpoint with `client_op_id` + `Idempotency-Key`. */
+export async function requestTaskJson(
+  client: Pick<ImpClient, 'fetch'>,
+  method: 'POST' | 'PATCH',
+  path: string,
+  payload: Record<string, unknown>,
+  storeId?: string,
+  signal?: AbortSignal,
+): Promise<Record<string, unknown>> {
+  const url = buildTasksMutationUrl(path, storeId);
+  const clientOpId = typeof payload['client_op_id'] === 'string' && payload['client_op_id'].trim()
+    ? payload['client_op_id'].trim()
+    : mintClientOpId();
+  let res: Response;
+  try {
+    res = await client.fetch(url, {
+      method,
+      headers: {
+        accept: 'application/json',
+        'content-type': 'application/json',
+        'idempotency-key': clientOpId,
+      },
+      body: JSON.stringify({ ...payload, client_op_id: clientOpId }),
+      ...(signal ? { signal } : {}),
+    });
+  } catch (err) {
+    throw toTaskApiError(err);
+  }
+  if (res.status === 401) {
+    clearTasksMemoryCache(client, 'auth');
+  }
+  if (res.status === 202 || !res.ok) {
+    throw await readTaskError(res);
+  }
+  const parsed: unknown = await res.json();
+  return isObj(parsed) ? parsed : {};
+}
+
+export interface RequestTaskDetailOptions {
+  readonly scope?: TasksCacheScope;
+  readonly cache?: TasksOfflineCacheLike | null;
+  readonly etag?: string | null;
+  readonly cachedRaw?: JsonValue;
+  readonly cachedParsed?: TaskDetailPayload;
+  readonly bypassInFlight?: boolean;
+  readonly bypassEtag?: boolean;
+  readonly priority?: RequestPriority;
+  readonly prefetch?: boolean;
+}
+
+/** Fetches a single task detail payload via single-flight GET (returning parsed, raw JSON, and ETag metadata). */
+export async function requestTaskDetail(
+  client: Pick<ImpClient, 'fetch'>,
+  taskId: string,
+  storeId?: string,
+  signal?: AbortSignal,
+  opts?: RequestTaskDetailOptions,
+): Promise<{
+  readonly parsed: TaskDetailPayload;
+  readonly raw: JsonValue;
+  readonly etag: string | null;
+  readonly notModified: boolean;
+  readonly serverSeq: number | null;
+  readonly hadForeground?: boolean;
+}> {
+  const url = taskDetailUrl(taskId, storeId);
+  const scope = opts?.scope ?? resolveTasksCacheScope({
+    client,
+    ...(opts?.cache !== undefined ? { cache: opts.cache } : {}),
+    ...(storeId !== undefined ? { storeId } : {}),
+  });
+  const res = await singleFlightTasksGet(client, url, { ...opts, scope, ...(signal ? { signal } : {}) });
+  const parsed = res.notModified && opts?.cachedParsed && opts.cachedRaw !== undefined && res.raw === opts.cachedRaw
+    ? opts.cachedParsed
+    : parseTaskDetailResponse(res.raw);
+  if (!parsed) throw new Error('Invalid task detail payload');
+  return {
+    parsed, raw: res.raw, etag: res.etag, notModified: res.notModified, serverSeq: res.serverSeq,
+    ...(res.hadForeground ? { hadForeground: true } : {}),
+  };
+}
+
+export type TasksPrefetchDwellSource = 'pointer' | 'focus';
+
+export interface TasksNetworkConnectionLike {
+  readonly saveData?: boolean;
+  readonly effectiveType?: string;
+  readonly type?: string;
+  readonly metered?: boolean;
+  readonly expensive?: boolean;
+  readonly isExpensive?: boolean;
+  readonly isConstrained?: boolean;
+  addEventListener?(type: string, fn: () => void, opts?: { readonly signal?: AbortSignal }): void;
+  removeEventListener?(type: string, fn: () => void): void;
+}
+
+export interface TasksNavigatorLike {
+  readonly onLine?: boolean;
+  readonly connection?: TasksNetworkConnectionLike | null;
+}
+
+export interface TasksPaneElementLike {
+  readonly isConnected?: boolean;
+  readonly hidden?: boolean | string;
+  readonly parentElement?: TasksPaneElementLike | null;
+  hasAttribute?(name: string): boolean;
+  getAttribute?(name: string): string | null;
+}
+
+export interface TasksPrefetchGateInput {
+  readonly client?: TasksFetchClient | null | undefined;
+  readonly doc?: {
+    readonly hidden?: boolean;
+    readonly visibilityState?: string;
+    readonly defaultView?: { readonly navigator?: TasksNavigatorLike } | null;
+  } | null | undefined;
+  readonly el?: TasksPaneElementLike | null | undefined;
+  readonly nav?: TasksNavigatorLike | null | undefined;
+  readonly connection?: TasksNetworkConnectionLike | null | undefined;
+  readonly sync?: Pick<TasksSyncSnapshot, 'phase' | 'authRequired'> | null | undefined;
+  readonly hidden?: boolean | undefined;
+  readonly online?: boolean | undefined;
+  readonly authBlocked?: boolean | undefined;
+  readonly disabled?: boolean | undefined;
+  readonly paused?: boolean | undefined;
+}
+
+function paneHidden(el: TasksPaneElementLike): boolean {
+  if (el.isConnected === false) return true;
+  for (let c: TasksPaneElementLike | null | undefined = el; c; c = c.parentElement) {
+    if (c.hidden || c.hasAttribute?.('hidden') || c.getAttribute?.(PANE_ATTRS[1]!) === 'true' || c.getAttribute?.(PANE_ATTRS[2]!) === 'true') return true;
+  }
+  return false;
+}
+
+const docHidden = (d: { readonly hidden?: boolean; readonly visibilityState?: string } | null | undefined): boolean =>
+  Boolean(d && (d.hidden === true || d.visibilityState === 'hidden'));
+
+/** Returns `true` strictly when online, live-synced, visible, unconstrained (no `saveData` / `<= 3g`), and authed. */
+export function canTasksPrefetch(i: TasksPrefetchGateInput = {}): boolean {
+  if (i.disabled || i.paused || i.authBlocked || i.online === false) return false;
+  if (i.client && getClientStore(i.client, false)?.authBlocked) return false;
+  const d = 'doc' in i ? i.doc : (typeof document !== 'undefined' ? document : null);
+  const n = ('nav' in i ? i.nav : (d?.defaultView?.navigator ?? globalThis.navigator)) as TasksNavigatorLike | null | undefined;
+  const s = i.sync, c = 'connection' in i ? i.connection : n?.connection;
+  if (n?.onLine === false || (i.hidden ?? docHidden(d)) || (i.el && paneHidden(i.el))) return false;
+  if (s && (isTasksSyncAuthRequired(s) || s.phase !== 'live')) return false;
+  return !c || !(
+    c.saveData === true || c.type === 'none'
+    || (typeof c.effectiveType === 'string' && /^(?:slow-2g|2g|3g)$/i.test(c.effectiveType.trim()))
+    || c.metered === true || c.expensive === true || c.isExpensive === true || c.isConstrained === true
+  );
+}
+
+export interface TasksDetailPrefetcherOptions {
+  readonly client: TasksFetchClient;
+  readonly signal: AbortSignal;
+  readonly hostSignal?: AbortSignal;
+  readonly doc?: Document | null;
+  readonly el?: HTMLElement | null;
+  readonly sync?: ReadonlySignal<TasksSyncSnapshot> | undefined;
+  readonly getCache?: () => TasksOfflineCacheLike | null;
+  readonly getScope?: (cache: TasksOfflineCacheLike | null, storeId?: string) => TasksCacheScope;
+  readonly getActiveTaskId?: () => string;
+  readonly getRowMeta?: (taskId: string) => { readonly version: number; readonly patchedAtGen?: number } | null;
+  readonly canFetchTask?: (taskId: string) => boolean;
+  readonly isBusy?: () => boolean;
+  readonly isPrimaryLoading?: () => boolean;
+  readonly isDisabled?: () => boolean;
+  readonly getNavigator?: () => TasksNavigatorLike | null | undefined;
+  readonly maxConcurrency?: number;
+  readonly dwellMs?: number;
+  readonly freshMs?: number;
+  readonly navYieldMs?: number;
+  readonly idleFallbackMs?: number;
+  readonly idleTimeoutMs?: number;
+  readonly now?: () => number;
+}
+
+export interface TasksDetailPrefetcher {
+  readonly activeCount: number;
+  readonly queuedCount: number;
+  readonly pendingDwellCount: number;
+  canPrefetch(): boolean;
+  syncScope(): boolean;
+  dwell(taskId: string, source?: TasksPrefetchDwellSource): void;
+  cancelDwell(source?: TasksPrefetchDwellSource, taskId?: string): void;
+  prefetchNow(taskId: string): boolean;
+  scheduleIdle(taskIds: readonly string[]): void;
+  deferIdle(ms?: number): void;
+  yieldToNavigation(opts?: { readonly keepKey?: string; readonly ms?: number }): void;
+  resume(): void;
+  cancelAll(clearCooldown?: boolean): void;
+  dispose(): void;
+}
+
+type IdleWin = {
+  readonly requestIdleCallback?: (cb: (d: IdleDeadlineLike) => void, o?: { readonly timeout: number }) => number;
+  readonly cancelIdleCallback?: (id: number) => void;
+  readonly requestAnimationFrame?: (cb: (ts: number) => void) => number;
+  readonly cancelAnimationFrame?: (id: number) => void;
+  readonly MutationObserver?: typeof MutationObserver;
+  readonly navigator?: TasksNavigatorLike;
+};
+
+interface ActivePf { readonly ac: AbortController; idle: boolean; done: boolean; }
+
+/** Creates a tenant-fenced, network-gated, bounded 2-way intent & P2 idle task-detail prefetcher. */
+export function createTasksDetailPrefetcher(o: TasksDetailPrefetcherOptions): TasksDetailPrefetcher {
+  const { client, el = null, sync } = o, st = getClientStore(client, true);
+  const ac = new AbortController(), sig = ac.signal;
+  const doc = o.doc !== undefined ? o.doc : (typeof document !== 'undefined' ? document : null);
+  const win = doc?.defaultView ?? null, w = win as unknown as IdleWin | null, iw = (w ?? globalThis) as unknown as IdleWin;
+  const now = o.now ?? Date.now;
+  const maxC = Math.max(1, Math.min(TASKS_PREFETCH_MAX_CONCURRENCY, Math.trunc(o.maxConcurrency ?? TASKS_PREFETCH_MAX_CONCURRENCY)));
+  const dwellMs = nn(o.dwellMs, TASKS_PREFETCH_DWELL_MS), freshMs = nn(o.freshMs, TASKS_PREFETCH_FRESH_MS);
+  const yieldMs = nn(o.navYieldMs, TASKS_PREFETCH_NAV_YIELD_MS), idleFb = nn(o.idleFallbackMs, 250);
+  const idleTo = Math.max(idleFb, nn(o.idleTimeoutMs, 1_500));
+
+  const dw = new Map<TasksPrefetchDwellSource, { k: string; t: ReturnType<typeof setTimeout> }>();
+  const act = new Map<string, ActivePf>(), cd = new Map<string, number>();
+  let cdGen = st.mutationGen, iq: string[] = [], lq: string[] = [], p2: Queue | null = null;
+  let rafId: number | null = null, dt: ReturnType<typeof setTimeout> | null = null, yt: ReturnType<typeof setTimeout> | null = null;
+  let yUntil = 0, ep = 0, dead = false, wasAuth = false;
+  let scKey: string | null = null, curC: TasksOfflineCacheLike | null = null;
+  let conn: TasksNetworkConnectionLike | null = null, mo: MutationObserver | null = null, offSync: (() => void) | null = null;
+
+  const setT = (fn: () => void, ms: number) => { const t = setTimeout(fn, ms); unref(t); return t; };
+  const clrT = (t: ReturnType<typeof setTimeout> | null): null => { if (t !== null) clearTimeout(t); return null; };
+  const cacheOf = () => (o.getCache ? o.getCache() : getTasksOfflineCache());
+  const readEnv = () => untrack(() => {
+    const cache = cacheOf(), storeId = sync?.peek().storeId;
+    const scope = o.getScope ? o.getScope(cache, storeId) : resolveTasksCacheScope({ client, cache, ...(storeId !== undefined ? { storeId } : {}) });
+    return { cache, storeId, scope };
+  });
+  const navOf = () => (o.getNavigator ? o.getNavigator() : (w?.navigator ?? (globalThis.navigator as TasksNavigatorLike | undefined))) ?? null;
+  const onGate = () => { if (!allowed()) cancelAll(); };
+  const bindConn = (n: TasksNetworkConnectionLike | null) => {
+    if (dead || n === conn) return;
+    conn?.removeEventListener?.('change', onGate);
+    (conn = n)?.addEventListener?.('change', onGate, { signal: sig });
+  };
+  const allowed = (): boolean => {
+    if (dead || sig.aborted || o.hostSignal?.aborted) return false;
+    const nav = navOf(), c = nav?.connection ?? null;
+    bindConn(c);
+    return canTasksPrefetch({ client, doc, el, nav, connection: c, sync: sync?.peek(), disabled: o.isDisabled?.() === true });
+  };
+  const cancelDwell = (src?: TasksPrefetchDwellSource, id?: string): void => {
+    for (const [s, d] of [...dw]) {
+      if ((!src || s === src) && (!id || d.k === id)) { clearTimeout(d.t); dw.delete(s); }
+    }
+    if (id && iq.includes(id) && ![...dw.values()].some((d) => d.k === id)) iq = iq.filter((k) => k !== id);
+  };
+  const stopIdle = () => {
+    dt = clrT(dt);
+    if (rafId !== null) { w?.cancelAnimationFrame?.(rafId); rafId = null; }
+    if (p2) { const q = p2; p2 = null; q.dispose(); }
+  };
+  const drop = (k: string, e: ActivePf, abort: boolean) => {
+    if (e.done) return;
+    e.done = true;
+    if (act.get(k) === e) act.delete(k);
+    if (abort) e.ac.abort();
+  };
+  const cancelAll = (clrCd = false): void => {
+    ep++; cancelDwell(); stopIdle(); yt = clrT(yt); yUntil = 0; iq = []; lq = [];
+    if (clrCd) { cd.clear(); cdGen = st.mutationGen; }
+    for (const [k, e] of [...act]) drop(k, e, true);
+  };
+  const syncScope = (): boolean => {
+    if (dead) return false;
+    const { cache, scope } = readEnv(), pk = scKey, pc = curC, wiped = syncTasksCacheScope(client, scope);
+    const chg = wiped || (pk !== null && pk !== scope.key) || (pc !== null && pc !== cache);
+    scKey = scope.key; curC = cache;
+    if (chg && !wiped) cancelAll(true);
+    return chg;
+  };
+  const guard = (chk = true): boolean => {
+    if (dead || (chk && syncScope())) return false;
+    if (!allowed()) { cancelAll(); return false; }
+    return true;
+  };
+  const skip = (id: string, env = readEnv()): boolean => {
+    if (!id || id === o.getActiveTaskId?.() || act.has(id)) return true;
+    if (cdGen !== st.mutationGen) { cd.clear(); cdGen = st.mutationGen; }
+    const exp = cd.get(id);
+    if (exp !== undefined) { if (now() < exp) return true; cd.delete(id); }
+    if ((o.canFetchTask && !o.canFetchTask(id)) || hasInFlightTaskDetail(client, env.scope, id, env.storeId)) return true;
+    return isLruFresh(st, env.scope, id, env.cache, undefined, now(), freshMs, o.getRowMeta?.(id));
+  };
+  const armYield = () => {
+    const rem = yUntil - now();
+    if (dead || yt !== null || rem <= 0 || (!iq.length && !lq.length)) return;
+    yt = setT(() => { yt = null; if (guard(false)) { pump(false, false); armIdle(); } }, rem);
+  };
+  const idleArmed = () => Boolean(p2 || rafId !== null || dt !== null);
+  const runP2 = () => {
+    if (!lq.length || p2 || act.size >= maxC || !guard(false)) return;
+    if (now() < yUntil || o.isBusy?.()) { armIdle(); return; }
+    const q = createQueue({
+      idleFallbackMs: idleFb, idleTimeoutMs: idleTo, onError: () => {},
+      host: {
+        now, setTimeout: (cb, ms) => setT(cb, ms) as unknown as number, clearTimeout: (id) => clearTimeout(id),
+        requestIdleCallback: iw.requestIdleCallback?.bind(iw), cancelIdleCallback: iw.cancelIdleCallback?.bind(iw),
+        isHidden: () => docHidden(doc) || Boolean(el && paneHidden(el)), onVisibilityChange: () => () => {},
+      },
+    });
+    (p2 = q).schedule('P2', () => {
+      if (p2 === q) { p2 = null; q.dispose(); }
+      if (!guard()) return;
+      if (now() < yUntil || o.isBusy?.()) armIdle(); else pump(true, false);
+    }, { key: 'pf', droppable: true, signal: sig });
+  };
+  const armIdle = () => {
+    if (!lq.length || idleArmed() || act.size >= maxC || !guard(false)) return;
+    if (now() < yUntil) { armYield(); return; }
+    if (o.isBusy?.()) { dt = setT(() => { dt = null; armIdle(); }, yieldMs || 50); return; }
+    if (typeof w?.requestAnimationFrame === 'function') rafId = w.requestAnimationFrame(() => { rafId = null; runP2(); });
+    else runP2();
+  };
+  const fetchOne = async (id: string, env: ReturnType<typeof readEnv>, cs: AbortSignal, myEp: number): Promise<boolean> => {
+    const { cache, storeId, scope } = env, sEp = st.epoch, sMg = st.mutationGen, sSeq: number | undefined = undefined;
+    const ck = tasksDetailCacheKey(id, scope.storeId), lru = st.detailLru.get(id);
+    let hint: { etag: string; cachedRaw: JsonValue; cachedParsed?: TaskDetailPayload } | null = null, inOc = false;
+    if (lru && lru.scopeKey === scope.key) {
+      if (!lru.stale && lru.etag && lru.raw !== undefined) {
+        hint = { etag: lru.etag, cachedRaw: lru.raw, cachedParsed: lru.detail };
+        inOc = Boolean(cache && lru.persistedInOc === cache);
+      }
+    } else {
+      const oc = peekOfflineCacheRaw(cache, ck, scope);
+      const u = oc && oc.stale !== true ? unwrapTasksCachedPayload(oc.payload, scope, false) : null;
+      if (u?.etag) { hint = { etag: u.etag, cachedRaw: u.raw }; inOc = true; }
+    }
+    const r = await requestTaskDetail(client, id, storeId, cs, { scope, cache, prefetch: true, priority: 'low', ...hint });
+    if (cs.aborted || ep !== myEp || st.epoch !== sEp || st.mutationGen !== sMg || !allowed()) return true;
+    const aft = readEnv();
+    if (aft.scope.key !== scope.key || aft.cache !== cache) return true;
+    const m = o.getRowMeta?.(id);
+    if (r.parsed.task.id !== id || (m && isNewer(m.version, m.patchedAtGen ?? 0, r.parsed.task.version, sMg))) return false;
+    const asOfSeq = r.serverSeq ?? sSeq ?? null;
+    const wg = putTaskDetailLru(client, scope, r.parsed, {
+      raw: r.raw, etag: r.etag, patchedAtGen: sMg, expectedEpoch: sEp,
+      fetchedAtMs: now(), asOfSeq, syncSeq: sSeq ?? null, fetchedMutGen: sMg, prefetched: !r.hadForeground,
+    });
+    if (wg === null || !cache || r.hadForeground) return true;
+    const mark = () => markTaskDetailPersisted(client, scope, id, wg, cache, ck, sEp);
+    if (r.notModified && inOc) mark();
+    else void putTasksPage(client, cache, scope, {
+      key: ck, scopeKey: 'tasks:detail', kind: 'tasks', raw: r.raw, etag: r.etag,
+      expectedEpoch: sEp, mirror: false, ...(asOfSeq !== null ? { asOfSeq } : {}),
+    }).then((ok) => { if (ok && ep === myEp) mark(); });
+    return true;
+  };
+  const launch = (id: string, idle: boolean, env: ReturnType<typeof readEnv>) => {
+    if (skip(id, env)) return;
+    const e: ActivePf = { ac: new AbortController(), idle, done: false };
+    const sEp = st.epoch, myEp = ep, sk = env.scope.key;
+    act.set(id, e);
+    const fail = () => {
+      if (freshMs > 0 && !e.ac.signal.aborted && ep === myEp && st.epoch === sEp && scKey === sk) lruSet(cd, id, now() + freshMs, 64);
+    };
+    fetchOne(id, env, e.ac.signal, myEp).then(
+      (ok) => { if (!ok) fail(); },
+      (err: unknown) => { if (!(err instanceof TaskApiError && err.aborted)) fail(); },
+    ).finally(() => {
+      if (e.done) return;
+      drop(id, e, false);
+      if (!dead) { if (iq.length) pump(false, false); else if (lq.length) armIdle(); }
+    });
+  };
+  const pump = (idle: boolean, force: boolean) => {
+    if (!guard()) return;
+    if (now() < yUntil) { armYield(); return; }
+    const env = readEnv();
+    if (force || !o.isPrimaryLoading?.()) {
+      while (act.size < maxC && iq.length) {
+        launch(iq.shift()!, false, env);
+        if (force && o.isPrimaryLoading?.()) break;
+      }
+    }
+    if (idle && !o.isBusy?.()) while (act.size < maxC && lq.length) launch(lq.shift()!, true, env);
+    if (act.size < maxC && lq.length) armIdle();
+  };
+  const push = (id: string, front: boolean): boolean => {
+    const ex = act.get(id);
+    if (ex) { if (front) ex.idle = false; return false; }
+    if (skip(id)) return false;
+    iq = iq.filter((k) => k !== id); lq = lq.filter((k) => k !== id);
+    if (front) iq.unshift(id); else iq.push(id);
+    if (iq.length > 8) { if (front) iq.pop(); else iq.shift(); }
+    if (front && act.size >= maxC) {
+      let v: [string, ActivePf] | undefined;
+      for (const p of act) if (p[1].idle) v = p;
+      v ??= act.entries().next().value;
+      if (v) drop(v[0], v[1], true);
+    }
+    pump(false, front);
+    return true;
+  };
+  const deferIdle = (ms = yieldMs): void => {
+    if (dead || (!lq.length && !idleArmed())) return;
+    stopIdle();
+    if (lq.length && allowed()) dt = setT(() => { dt = null; armIdle(); }, nn(ms, yieldMs));
+  };
+  const onWipe: TasksWipeListener = () => { scKey = st.activeScope?.key ?? null; curC = null; cancelAll(true); };
+  const dispose = (): void => {
+    if (dead) return;
+    dead = true;
+    st.pfWipe.delete(onWipe);
+    offSync?.(); mo?.disconnect();
+    conn?.removeEventListener?.('change', onGate);
+    offSync = mo = conn = null;
+    cancelAll(true);
+    o.signal.removeEventListener('abort', dispose);
+    o.hostSignal?.removeEventListener('abort', dispose);
+    ac.abort();
+    maybeReleasePurgeSubscription(st);
+  };
+
+  if (o.signal.aborted || o.hostSignal?.aborted) { dead = true; ac.abort(); }
+  else {
+    const init = readEnv();
+    syncTasksCacheScope(client, init.scope);
+    scKey = init.scope.key; curC = init.cache;
+    st.pfWipe.add(onWipe);
+    ensurePurgeSubscription(st);
+    o.signal.addEventListener('abort', dispose, { once: true });
+    o.hostSignal?.addEventListener('abort', dispose, { once: true });
+    doc?.addEventListener?.('visibilitychange', onGate, { signal: sig });
+    win?.addEventListener?.('offline', () => cancelAll(), { signal: sig });
+    win?.addEventListener?.('pagehide', () => cancelAll(), { signal: sig });
+    bindConn(navOf()?.connection ?? null);
+    if (el && typeof iw.MutationObserver === 'function') {
+      try {
+        mo = new iw.MutationObserver(onGate);
+        for (let c: HTMLElement | null = el; c; c = c.parentElement) {
+          mo.observe(c, { attributes: true, attributeFilter: PANE_ATTRS });
+          if (c === doc?.body) break;
+        }
+      } catch { mo = null; }
+    }
+    if (sync) {
+      offSync = effect(() => {
+        const s = sync.value, auth = isTasksSyncAuthRequired(s), ph = s.phase;
+        untrack(() => {
+          if (auth) {
+            wasAuth = true;
+            if (!st.wipeListeners.size && !st.authBlocked) clearTasksMemoryCache(client, 'auth', cacheOf());
+            else { st.authBlocked = true; cancelAll(true); }
+            return;
+          }
+          if (wasAuth && ph === 'live') { wasAuth = false; st.authBlocked = false; }
+          syncScope();
+          if (ph !== 'live') cancelAll();
+        });
+      });
+    }
+  }
+
+  return {
+    get activeCount() { return act.size; },
+    get queuedCount() { return iq.length + lq.length; },
+    get pendingDwellCount() { return dw.size; },
+    canPrefetch: allowed,
+    syncScope,
+    dwell(raw, src = 'pointer') {
+      const id = raw.trim();
+      if (dead || !id) { cancelDwell(src); return; }
+      syncScope();
+      if (!guard(false)) return;
+      if (skip(id)) { cancelDwell(src); return; }
+      const cur = dw.get(src);
+      if (cur?.k === id) return;
+      if (cur) clearTimeout(cur.t);
+      const t = setT(() => {
+        if (dw.get(src)?.t === t) dw.delete(src);
+        if (guard()) push(id, false);
+      }, dwellMs);
+      dw.set(src, { k: id, t });
+    },
+    cancelDwell,
+    prefetchNow(raw) {
+      const id = raw.trim();
+      if (dead || !id) return false;
+      syncScope();
+      cancelDwell(undefined, id);
+      if (!guard(false)) return false;
+      yt = clrT(yt); yUntil = 0;
+      const ok = push(id, true);
+      if (lq.length || p2 || rafId !== null) deferIdle();
+      return ok;
+    },
+    scheduleIdle(ids) {
+      if (dead) return;
+      syncScope();
+      if (!guard(false)) return;
+      const env = readEnv(), aid = o.getActiveTaskId?.() ?? '', seen = new Set<string>(), next: string[] = [];
+      for (const raw of ids) {
+        if (seen.size >= TASKS_PREFETCH_IDLE_TOP_N) break;
+        const id = raw.trim();
+        if (!id || id === aid || seen.has(id) || (o.canFetchTask && !o.canFetchTask(id))) continue;
+        seen.add(id);
+        if (!iq.includes(id) && !skip(id, env)) next.push(id);
+      }
+      if (next.length === lq.length && next.every((id, i) => id === lq[i]) && (!next.length || idleArmed() || yt !== null || act.size >= maxC)) return;
+      stopIdle();
+      lq = next;
+      if (lq.length) armIdle();
+    },
+    deferIdle,
+    yieldToNavigation(yo) {
+      if (dead) return;
+      const keep = yo?.keepKey?.trim() || '';
+      cancelDwell(); stopIdle(); yt = clrT(yt); iq = [];
+      if (keep) lq = lq.filter((k) => k !== keep);
+      for (const [k, e] of [...act]) if (k === keep) e.idle = false; else drop(k, e, true);
+      const ms = nn(yo?.ms, yieldMs);
+      yUntil = ms > 0 ? now() + ms : 0;
+      if (yUntil) armYield();
+    },
+    resume() {
+      if (!guard(false)) return;
+      if (iq.length) pump(false, false);
+      if (lq.length) armIdle();
+    },
+    cancelAll,
+    dispose,
+  };
+}
+
+function entryCreatesNode(e: OutboxEntry, nodeId: string): boolean {
+  if (e.action?.kind === ACTION_TASK_CREATE && asStr(e.action.payload['id']) === nodeId) return true;
+  if (e.action?.kind === 'reply.send' && (e.clientOpId === nodeId || `msg-${e.clientOpId}` === nodeId)) return true;
+  return e.ops.some((op) => 'PutNode' in op && op.PutNode.id === nodeId);
+}
+
+function entryTargetsTask(e: OutboxEntry, taskId: string): boolean {
+  const k = e.action?.kind;
+  return (k === ACTION_TASK_CREATE || k === ACTION_TASK_UPDATE || k === ACTION_TASK_DECIDE)
+    && asStr(e.action?.payload['id']) === taskId;
+}
+
+export function hasUnackedTaskCreate(outbox: readonly OutboxEntry[], taskId: string): boolean {
+  return outbox.some(
+    (e) => e.status !== 'acked' && e.action?.kind === ACTION_TASK_CREATE && asStr(e.action.payload['id']) === taskId,
+  );
+}
+
+/** Resolves causal `dependsOn` onto queued parent/prereq/origin creates and prior unacked ops on `targetTaskId`. */
+export function resolveTaskOutboxDeps(
+  outbox: readonly OutboxEntry[],
+  opts: {
+    readonly clientOpId: string;
+    readonly refIds?: readonly string[];
+    readonly targetTaskId?: string;
+    readonly targetProposalId?: string;
+    readonly skipUnsentCoalesceKey?: string;
+  },
+): string[] {
+  const refs = new Set((opts.refIds ?? []).map((s) => s.trim().replace(/^node:/, '')).filter(Boolean));
+  const deps = new Set<string>();
+  for (const e of outbox) {
+    if (e.status === 'acked' || e.clientOpId === opts.clientOpId) continue;
+    if (opts.skipUnsentCoalesceKey && e.coalesceKey === opts.skipUnsentCoalesceKey && isUnsent(e)) continue;
+    if (opts.targetTaskId && entryTargetsTask(e, opts.targetTaskId)) deps.add(e.clientOpId);
+    if (
+      opts.targetProposalId
+      && e.action?.kind === ACTION_TASK_PROPOSAL_RESOLVE
+      && asStr(e.action.payload['id']) === opts.targetProposalId
+    ) {
+      deps.add(e.clientOpId);
+    }
+    for (const rid of refs) {
+      if (entryCreatesNode(e, rid)) deps.add(e.clientOpId);
+    }
+  }
+  return [...deps];
+}
+
+function buildCreateBody(input: TaskCreateInput, id: string): JsonObject {
+  const body: Record<string, JsonValue> = {
+    id,
+    title: input.title,
+    priority: input.priority ?? 2,
+  };
+  for (const k of ['summary', 'description', 'status', 'owner', 'channel'] as const) {
+    if (input[k]) body[k] = input[k];
+  }
+  const tags = input.tags ? safeTags(input.tags) : [];
+  if (tags.length > 0) body['tags'] = tags;
+  if (input.parent_id?.trim()) body['parent_id'] = input.parent_id.trim();
+  const deps = input.depends_on ? [...new Set(asStrList(input.depends_on))] : [];
+  if (deps.length > 0) body['depends_on'] = deps;
+  if (input.origin_message_id?.trim()) body['origin_message_id'] = input.origin_message_id.trim();
+  const origins = input.origins ? [...new Set(asStrList(input.origins))] : [];
+  if (origins.length > 0) body['origins'] = origins;
+  return body;
+}
+
+function buildCreateOps(body: JsonObject, now: number): CommitOp[] {
+  const id = asStr(body['id']);
+  const status = normalizeTaskStatus(body['status'] ?? 'todo');
+  const priority = typeof body['priority'] === 'number' ? body['priority'] : 2;
+  const tags = safeTags(['task', `status:${status}`, `priority:${priority}`, ...asStrList(body['tags'])]);
+  const parentId = asStr(body['parent_id']).trim();
+  const nodeBody: Record<string, JsonValue> = {
+    title: asStr(body['title']),
+    status,
+    priority,
+    created_ms: now,
+    updated_at_ms: now,
+    ...(typeof body['summary'] === 'string' ? { summary: body['summary'] } : {}),
+    ...(typeof body['description'] === 'string' ? { description: body['description'] } : {}),
+    ...(parentId ? { parent_id: parentId } : {}),
+  };
+  const ops: CommitOp[] = [{ PutNode: { id, tags, body: nodeBody } }];
+  if (parentId) ops.push(putEdge(id, `node:${parentId}`, 'subtask_of'));
+  for (const dep of asStrList(body['depends_on'])) {
+    ops.push(putEdge(id, `node:${dep}`, 'depends_on'));
+  }
+  const origs = new Set<string>(asStrList(body['origins']));
+  const origMsg = asStr(body['origin_message_id']).trim();
+  if (origMsg) origs.add(origMsg);
+  for (const o of origs) {
+    ops.push(putEdge(id, `node:${o.replace(/^node:/, '')}`, 'derived_from'));
+  }
+  return ops;
+}
+
+export async function enqueueTaskCreate(
+  state: TasksOutboxState,
+  input: TaskCreateInput,
+): Promise<{ readonly entry: OutboxEntry; readonly taskId: string }> {
+  const now = Date.now();
+  const taskId = input.id?.trim() || mintTaskId(now);
+  const clientOpId = input.client_op_id?.trim() || mintClientOpId(now);
+  const body = buildCreateBody(input, taskId);
+  const refIds = [
+    asStr(body['parent_id']),
+    ...asStrList(body['depends_on']),
+    asStr(body['origin_message_id']),
+    ...asStrList(body['origins']),
+  ];
+  const dependsOn = resolveTaskOutboxDeps(peekTasksOutbox(state), { clientOpId, refIds });
+  const entry = await state.enqueue({
+    clientOpId,
+    door: 'two-way',
+    ...(dependsOn.length > 0 ? { dependsOn } : {}),
+    ops: buildCreateOps(body, now),
+    mergePolicy: 'additive',
+    action: { kind: ACTION_TASK_CREATE, payload: { id: taskId, body } },
+    label: `Create task: ${input.title.trim()}`.slice(0, 60),
+  });
+  return { entry, taskId };
+}
+
+function isLinkUpdate(input: TaskUpdateInput): boolean {
+  return input.parent_id !== undefined
+    || (input.add_depends_on !== undefined && input.add_depends_on.length > 0)
+    || (input.remove_depends_on !== undefined && input.remove_depends_on.length > 0);
+}
+
+function buildUpdateBody(input: TaskUpdateInput, link: boolean): JsonObject {
+  const sourceView = parseOptionalSourceView(input.source_view);
+  const hasReply = typeof input.reply === 'string' && input.reply.trim().length > 0;
+  if (sourceView !== undefined && (link || !hasReply)) {
+    throw new Error('source_view requires a non-empty reply');
+  }
+  const body: Record<string, JsonValue> = {};
+  if (input.expected_version !== undefined) body['expected_version'] = input.expected_version;
+  if (link) {
+    if (input.parent_id !== undefined) body['parent_id'] = input.parent_id.trim();
+    const addD = asStrList(input.add_depends_on);
+    const remD = asStrList(input.remove_depends_on);
+    if (addD.length > 0) body['add_depends_on'] = addD;
+    if (remD.length > 0) body['remove_depends_on'] = remD;
+    return body;
+  }
+  for (const k of ['title', 'summary', 'description', 'status', 'priority', 'parked_reason', 'comment', 'reply'] as const) {
+    if (input[k] !== undefined) body[k] = input[k];
+  }
+  if (sourceView !== undefined) body['source_view'] = sourceView;
+  const addT = input.add_tags ? safeTags(input.add_tags) : [];
+  const remT = input.remove_tags ? safeTags(input.remove_tags) : [];
+  if (addT.length > 0) body['add_tags'] = addT;
+  if (remT.length > 0) body['remove_tags'] = remT;
+  return body;
+}
+
+function mergePatchBodies(prev: JsonObject, next: JsonObject): JsonObject {
+  const out: Record<string, JsonValue> = { ...prev, ...next };
+  if (typeof prev['expected_version'] === 'number') out['expected_version'] = prev['expected_version'];
+  const addSet = new Set(asStrList(prev['add_tags']));
+  const remSet = new Set(asStrList(prev['remove_tags']));
+  for (const t of asStrList(next['remove_tags'])) { addSet.delete(t); remSet.add(t); }
+  for (const t of asStrList(next['add_tags'])) { remSet.delete(t); addSet.add(t); }
+  if (addSet.size > 0) out['add_tags'] = [...addSet]; else delete out['add_tags'];
+  if (remSet.size > 0) out['remove_tags'] = [...remSet]; else delete out['remove_tags'];
+  return out;
+}
+
+function buildUpdateOps(taskId: string, body: JsonObject, link: boolean, now: number): CommitOp[] {
+  if (link) {
+    const ops: CommitOp[] = [{ PatchNode: { id: taskId, patch: { updated_at_ms: now } } }];
+    const parentId = typeof body['parent_id'] === 'string' ? body['parent_id'].trim() : undefined;
+    if (parentId) ops.push(putEdge(taskId, `node:${parentId}`, 'subtask_of'));
+    for (const d of asStrList(body['add_depends_on'])) {
+      ops.push(putEdge(taskId, `node:${d}`, 'depends_on'));
+    }
+    for (const d of asStrList(body['remove_depends_on'])) {
+      ops.push({ DeleteEdge: { src: taskId, dst: `node:${d}`, kind: 'depends_on' } });
+    }
+    return ops;
+  }
+  const patch: Record<string, JsonValue> = { updated_at_ms: now };
+  for (const k of ['title', 'summary', 'description', 'status', 'priority'] as const) {
+    if (body[k] !== undefined) patch[k] = body[k]!;
+  }
+  const parkedReason = typeof body['parked_reason'] === 'string' ? body['parked_reason'].trim() : undefined;
+  const add = new Set(safeTags(asStrList(body['add_tags'])));
+  const rem = new Set(safeTags(asStrList(body['remove_tags'])));
+  if (parkedReason !== undefined) {
+    patch['parked_reason'] = parkedReason.length > 0 ? parkedReason : null;
+    if (parkedReason.length > 0) {
+      rem.delete('parked');
+      add.add('parked');
+    } else {
+      add.delete('parked');
+      rem.add('parked');
+    }
+  }
+  const explicitPark = (parkedReason !== undefined && parkedReason.length > 0)
+    || add.has('parked')
+    || add.has('circuit-open');
+  const nextStatus = typeof body['status'] === 'string' ? normalizeTaskStatus(body['status']) : undefined;
+  if (nextStatus === 'todo' && !explicitPark) {
+    rem.add('parked');
+    rem.add('circuit-open');
+    patch['parked_reason'] = null;
+  }
+  if (rem.has('parked') && !add.has('circuit-open')) rem.add('circuit-open');
+  if (rem.has('parked')) {
+    patch['parked'] = null;
+    patch['parked_stage'] = null;
+    if (nextStatus !== undefined && nextStatus !== 'blocked' && patch['blocked_kind'] === undefined) {
+      patch['blocked_kind'] = null;
+    }
+  }
+  if (rem.has('circuit-open')) patch['circuit_open'] = null;
+  const ops: CommitOp[] = [{ PatchNode: { id: taskId, patch } }];
+  if (nextStatus !== undefined) {
+    const nextTag = `status:${nextStatus}`;
+    for (const st of ALL_STATUS_TAGS) if (st !== nextTag) rem.add(st);
+    add.add(nextTag);
+  }
+  if (rem.size > 0) ops.push({ RemoveTags: { id: taskId, tags: [...rem] } });
+  if (add.size > 0) ops.push({ AddTags: { id: taskId, tags: [...add] } });
+  return ops;
+}
+
+export async function enqueueTaskUpdate(
+  state: TasksOutboxState,
+  taskId: string,
+  input: TaskUpdateInput,
+  opts?: { readonly allowCoalesce?: boolean },
+): Promise<OutboxEntry> {
+  const now = Date.now();
+  const link = isLinkUpdate(input);
+  const clientOpId = input.client_op_id?.trim() || mintClientOpId(now);
+  const outbox = peekTasksOutbox(state);
+  const hasReply = typeof input.reply === 'string' && input.reply.trim().length > 0;
+  const coalesceKey = link || hasReply || opts?.allowCoalesce === false ? undefined : `task:upd:${taskId}`;
+  // Only fold into a prior unsent PATCH when no later op (e.g. decide/link) targets the same task.
+  let canCoalesce = false;
+  let body = buildUpdateBody(input, link);
+  if (coalesceKey) {
+    const lastTaskOp = [...outbox].reverse().find((e) => e.status !== 'acked' && entryTargetsTask(e, taskId));
+    if (lastTaskOp && lastTaskOp.coalesceKey === coalesceKey && isUnsent(lastTaskOp)) {
+      const prevBody = lastTaskOp.action?.payload['body'];
+      if (isObj(prevBody)) body = mergePatchBodies(prevBody as JsonObject, body);
+      canCoalesce = true;
+    }
+  }
+  const refIds = link ? [asStr(body['parent_id']), ...asStrList(body['add_depends_on'])] : [];
+  const dependsOn = resolveTaskOutboxDeps(outbox, {
+    clientOpId,
+    targetTaskId: taskId,
+    refIds,
+    ...(canCoalesce && coalesceKey ? { skipUnsentCoalesceKey: coalesceKey } : {}),
+  });
+  return state.enqueue({
+    clientOpId,
+    door: 'two-way',
+    ...(dependsOn.length > 0 ? { dependsOn } : {}),
+    ops: buildUpdateOps(taskId, body, link, now),
+    mergePolicy: hasReply && input.expected_version === undefined ? 'additive' : 'cas',
+    ...(coalesceKey && (canCoalesce || !outbox.some((e) => e.coalesceKey === coalesceKey && isUnsent(e)))
+      ? { coalesceKey }
+      : {}),
+    action: {
+      kind: ACTION_TASK_UPDATE,
+      payload: { id: taskId, ...(link ? { mode: 'link' } : {}), body },
+    },
+    label: `Update ${taskId}`.slice(0, 60),
+  });
+}
+
+export async function enqueueTaskDecide(
+  state: TasksOutboxState,
+  taskId: string,
+  input: TaskDecideInput,
+): Promise<OutboxEntry> {
+  const now = Date.now();
+  const clientOpId = input.client_op_id?.trim() || mintClientOpId(now);
+  const body: Record<string, JsonValue> = { action: input.action };
+  if (input.decision_id) body['decision_id'] = input.decision_id;
+  if (input.answer !== undefined) body['answer'] = input.answer;
+  if (input.expected_version !== undefined) body['expected_version'] = input.expected_version;
+  const resumeStatus = input.resume_status ?? 'in_progress';
+  const dependsOn = resolveTaskOutboxDeps(peekTasksOutbox(state), { clientOpId, targetTaskId: taskId });
+  const patch: Record<string, JsonValue> = {
+    updated_at_ms: now,
+    ...(input.action === 'resolve' ? { decision: null, status: resumeStatus } : {}),
+  };
+  return state.enqueue({
+    clientOpId,
+    door: 'two-way',
+    ...(dependsOn.length > 0 ? { dependsOn } : {}),
+    ops: [{ PatchNode: { id: taskId, patch } }],
+    mergePolicy: 'cas',
+    action: {
+      kind: ACTION_TASK_DECIDE,
+      payload: {
+        id: taskId,
+        body,
+        ...(input.action === 'resolve' ? { resume_status: resumeStatus } : {}),
+      },
+    },
+    label: `Decide ${taskId}`.slice(0, 60),
+  });
+}
+
+export async function enqueueTaskProposalResolve(
+  state: TasksOutboxState,
+  proposalId: string,
+  input: TaskProposalResolveInput,
+  opts?: { readonly allowCoalesce?: boolean },
+): Promise<OutboxEntry> {
+  const now = Date.now();
+  const clientOpId = input.client_op_id?.trim() || mintClientOpId(now);
+  const body: Record<string, JsonValue> = { action: input.action };
+  if (input.title && input.title.trim()) body['title'] = input.title.trim();
+  if (input.expected_version !== undefined) body['expected_version'] = input.expected_version;
+  const coalesceKey = opts?.allowCoalesce === false ? undefined : `task:prop:${proposalId}`;
+  const dependsOn = resolveTaskOutboxDeps(peekTasksOutbox(state), {
+    clientOpId,
+    targetProposalId: proposalId,
+    refIds: input.member_ids ?? [],
+    ...(coalesceKey ? { skipUnsentCoalesceKey: coalesceKey } : {}),
+  });
+  return state.enqueue({
+    clientOpId,
+    door: 'two-way',
+    ...(dependsOn.length > 0 ? { dependsOn } : {}),
+    ops: [{
+      PatchNode: {
+        id: proposalId,
+        patch: { status: input.action === 'accept' ? 'accepted' : 'dismissed', updated_at_ms: now },
+      },
+    }],
+    mergePolicy: 'cas',
+    ...(coalesceKey ? { coalesceKey } : {}),
+    action: { kind: ACTION_TASK_PROPOSAL_RESOLVE, payload: { id: proposalId, body } },
+    label: `${input.action === 'accept' ? 'Accept' : 'Dismiss'} ${proposalId}`.slice(0, 60),
+  });
+}
+
+function shouldQueueAfterError(err: unknown, signal?: AbortSignal): boolean {
+  if (signal?.aborted) return false;
+  const apiErr = toTaskApiError(err);
+  return !apiErr.aborted && isRetryableTaskStatus(apiErr.status);
+}
+
+async function tryLive(
+  client: TasksFetchClient,
+  outbox: TasksOutboxState | null | undefined,
+  depOpts: Parameters<typeof resolveTaskOutboxDeps>[1],
+  method: 'POST' | 'PATCH',
+  path: string,
+  body: Record<string, unknown>,
+  storeId?: string,
+  signal?: AbortSignal,
+): Promise<{ data?: Record<string, unknown>; tried: boolean }> {
+  if (outbox && (outbox.sync.peek().phase !== 'live' || resolveTaskOutboxDeps(peekTasksOutbox(outbox), depOpts).length > 0)) {
+    return { tried: false };
+  }
+  try {
+    return { data: await requestTaskJson(client, method, path, body, storeId, signal), tried: true };
+  } catch (err) {
+    if (!outbox || !shouldQueueAfterError(err, signal)) throw err;
+    return { tried: true };
+  }
+}
+
+export async function submitTaskCreate(opts: {
+  readonly client: Pick<ImpClient, 'fetch'>;
+  readonly outbox?: TasksOutboxState | null;
+  readonly input: TaskCreateInput;
+  readonly storeId?: string;
+  readonly signal?: AbortSignal;
+}): Promise<TaskMutationResult> {
+  const { client, outbox, input, storeId, signal } = opts, now = Date.now();
+  const taskId = input.id?.trim() || mintTaskId(now), clientOpId = input.client_op_id?.trim() || mintClientOpId(now);
+  const body = buildCreateBody(input, taskId);
+  const refIds = [asStr(body['parent_id']), ...asStrList(body['depends_on']), asStr(body['origin_message_id']), ...asStrList(body['origins'])];
+  const live = await tryLive(client, outbox, { clientOpId, refIds }, 'POST', TASKS_LIST_PATH, { ...body, client_op_id: clientOpId }, storeId, signal);
+  if (live.data) {
+    const created = isObj(live.data['task']) ? asStr(live.data['task']['id']) : '';
+    return { queued: false, clientOpId, taskId: created || taskId, data: live.data };
+  }
+  const queued = await enqueueTaskCreate(outbox!, { ...input, id: taskId, client_op_id: clientOpId });
+  return { queued: true, clientOpId: queued.entry.clientOpId, taskId: queued.taskId, entry: queued.entry };
+}
+
+export async function submitTaskUpdate(opts: {
+  readonly client: Pick<ImpClient, 'fetch'>;
+  readonly outbox?: TasksOutboxState | null;
+  readonly taskId: string;
+  readonly input: TaskUpdateInput;
+  readonly storeId?: string;
+  readonly signal?: AbortSignal;
+}): Promise<TaskMutationResult> {
+  const { client, outbox, taskId, input, storeId, signal } = opts, link = isLinkUpdate(input);
+  const clientOpId = input.client_op_id?.trim() || mintClientOpId(), body = buildUpdateBody(input, link);
+  const refIds = link ? [asStr(body['parent_id']), ...asStrList(body['add_depends_on'])] : [];
+  const live = await tryLive(client, outbox, { clientOpId, targetTaskId: taskId, refIds }, link ? 'POST' : 'PATCH', taskPath(taskId, link ? '/link' : ''), { ...body, client_op_id: clientOpId }, storeId, signal);
+  if (live.data) return { queued: false, clientOpId, taskId, data: live.data };
+  const entry = await enqueueTaskUpdate(outbox!, taskId, { ...input, client_op_id: clientOpId }, { allowCoalesce: !live.tried });
+  return { queued: true, clientOpId: entry.clientOpId, taskId, entry };
+}
+
+export async function submitTaskDecide(opts: {
+  readonly client: Pick<ImpClient, 'fetch'>;
+  readonly outbox?: TasksOutboxState | null;
+  readonly taskId: string;
+  readonly input: TaskDecideInput;
+  readonly storeId?: string;
+  readonly signal?: AbortSignal;
+}): Promise<TaskMutationResult> {
+  const { client, outbox, taskId, input, storeId, signal } = opts;
+  const clientOpId = input.client_op_id?.trim() || mintClientOpId();
+  const body: Record<string, unknown> = { action: input.action, client_op_id: clientOpId };
+  if (input.decision_id) body['decision_id'] = input.decision_id;
+  if (input.answer !== undefined) body['answer'] = input.answer;
+  if (input.expected_version !== undefined) body['expected_version'] = input.expected_version;
+  const live = await tryLive(client, outbox, { clientOpId, targetTaskId: taskId }, 'POST', taskPath(taskId, '/decide'), body, storeId, signal);
+  if (live.data) return { queued: false, clientOpId, taskId, data: live.data };
+  const entry = await enqueueTaskDecide(outbox!, taskId, { ...input, client_op_id: clientOpId });
+  return { queued: true, clientOpId: entry.clientOpId, taskId, entry };
+}
+
+export async function submitTaskProposalResolve(opts: {
+  readonly client: Pick<ImpClient, 'fetch'>;
+  readonly outbox?: TasksOutboxState | null;
+  readonly proposalId: string;
+  readonly input: TaskProposalResolveInput;
+  readonly storeId?: string;
+  readonly signal?: AbortSignal;
+}): Promise<TaskMutationResult> {
+  const { client, outbox, proposalId, input, storeId, signal } = opts;
+  const clientOpId = input.client_op_id?.trim() || mintClientOpId();
+  const body: Record<string, unknown> = { action: input.action, client_op_id: clientOpId };
+  if (input.title && input.title.trim()) body['title'] = input.title.trim();
+  if (input.expected_version !== undefined) body['expected_version'] = input.expected_version;
+  const live = await tryLive(client, outbox, { clientOpId, targetProposalId: proposalId, refIds: input.member_ids ?? [] }, 'POST', propPath(proposalId), body, storeId, signal);
+  if (live.data) return { queued: false, clientOpId, data: live.data };
+  const entry = await enqueueTaskProposalResolve(outbox!, proposalId, { ...input, client_op_id: clientOpId }, { allowCoalesce: !live.tried });
+  return { queued: true, clientOpId: entry.clientOpId, entry };
+}
+
+async function mapTaskFailure(
+  rawErr: unknown,
+  opts: {
+    readonly client: Pick<ImpClient, 'fetch'>;
+    readonly taskId?: string;
+    readonly storeId: string;
+    readonly signal: AbortSignal;
+  },
+): Promise<TransportCommitResult> {
+  const err = toTaskApiError(rawErr);
+  if (err.status === 401) return { ok: false, kind: 'auth_required', message: err.message, sent: true };
+  if (err.status === 403) return { ok: false, kind: 'permission', message: err.message };
+  if (err.code === 'E_OP_UNKNOWN') return { ok: false, kind: 'unknown', code: err.code, message: err.message, sent: true };
+  if (err.code === 'E_IDEMPOTENCY_MISMATCH') {
+    return { ok: false, kind: 'idempotency', code: err.code, message: err.message };
+  }
+  if (err.status === 409 || err.code === 'E_CAS_CONFLICT' || err.code === 'E_CYCLE') {
+    let serverNode = err.serverNode;
+    let serverVersion = err.serverVersion;
+    if (!serverNode && opts.taskId) {
+      const cur = await requestTaskDetail(opts.client, opts.taskId, opts.storeId, opts.signal).catch(() => null);
+      if (cur) {
+        serverNode = taskRowToNodeRecord(cur.parsed.task);
+        serverVersion = serverNode.version;
+      }
+    }
+    return {
+      ok: false,
+      kind: 'precondition',
+      code: err.code || 'E_CAS_CONFLICT',
+      message: err.message,
+      ...(serverVersion !== undefined ? { serverVersion } : {}),
+      ...(serverNode ? { serverNode } : {}),
+    };
+  }
+  if (isRetryableTaskStatus(err.status)) {
+    return {
+      ok: false,
+      kind: err.status === 0 ? 'network' : 'backend',
+      message: err.message,
+      sent: true,
+      ...(err.code ? { code: err.code } : {}),
+      ...(err.retryAfterMs !== undefined ? { retryAfterMs: err.retryAfterMs } : {}),
+    };
+  }
+  return { ok: false, kind: 'validation', message: err.message, ...(err.code ? { code: err.code } : {}) };
+}
+
+/** Registers `task.{create,update,decide,proposal_resolve}` executors on the unified `ui/core` outbox. */
+export function registerTaskOutboxExecutors(opts: {
+  readonly state: TasksOutboxState;
+  readonly client: Pick<ImpClient, 'fetch'>;
+  readonly registerActionExecutor?: (kind: string, fn: OutboxActionExecutor, sig?: AbortSignal) => () => void;
+  readonly onCommitted?: (kind: string, entry: OutboxEntry, data: Record<string, unknown>) => void;
+  readonly signal?: AbortSignal;
+}): () => void {
+  const reg = opts.registerActionExecutor ?? opts.state.registerActionExecutor?.bind(opts.state);
+  if (!reg) return () => {};
+  const run = async (
+    entry: OutboxEntry,
+    ctx: { readonly storeId: string; readonly signal: AbortSignal },
+    method: 'POST' | 'PATCH',
+    path: string,
+    body: JsonObject,
+    conflictTaskId?: string,
+  ): Promise<TransportCommitResult> => {
+    try {
+      const data = await requestTaskJson(
+        opts.client,
+        method,
+        path,
+        { ...body, client_op_id: entry.clientOpId },
+        ctx.storeId,
+        ctx.signal,
+      );
+      opts.onCommitted?.(entry.action?.kind ?? '', entry, data);
+      const seq = typeof data['seq'] === 'number' && Number.isSafeInteger(data['seq'])
+        ? data['seq']
+        : 0;
+      const deduped = typeof data['deduped'] === 'boolean' ? data['deduped'] : undefined;
+      return {
+        ok: true,
+        headSeq: seq,
+        clientOpId: entry.clientOpId,
+        ...(deduped !== undefined ? { deduped } : {}),
+      };
+    } catch (err) {
+      return mapTaskFailure(err, {
+        client: opts.client,
+        ...(conflictTaskId ? { taskId: conflictTaskId } : {}),
+        storeId: ctx.storeId,
+        signal: ctx.signal,
+      });
+    }
+  };
+  const readBody = (entry: OutboxEntry): { id: string; body: JsonObject } | null => {
+    const p = entry.action?.payload;
+    if (!p || !isObj(p['body'])) return null;
+    const id = asStr(p['id']).trim();
+    return id ? { id, body: p['body'] as JsonObject } : null;
+  };
+  const bind = (
+    kind: string,
+    fn: (p: { id: string; body: JsonObject }, e: OutboxEntry) => readonly ['POST' | 'PATCH', string, string?],
+  ) => reg(kind, async (e, ctx) => {
+    const p = readBody(e);
+    if (!p) return { ok: false, kind: 'validation', message: `Invalid ${kind} payload.` };
+    const [m, path, cid] = fn(p, e);
+    return run(e, ctx, m, path, p.body, cid);
+  }, opts.signal);
+  const offs = [
+    bind(ACTION_TASK_CREATE, () => ['POST', TASKS_LIST_PATH]),
+    bind(ACTION_TASK_UPDATE, (p, e) => {
+      const link = e.action?.payload['mode'] === 'link';
+      return [link ? 'POST' : 'PATCH', taskPath(p.id, link ? '/link' : ''), p.id];
+    }),
+    bind(ACTION_TASK_DECIDE, (p) => ['POST', taskPath(p.id, '/decide'), p.id]),
+    bind(ACTION_TASK_PROPOSAL_RESOLVE, (p) => ['POST', propPath(p.id)]),
+  ];
+  return () => { for (const off of offs) off(); };
+}
+
+function recordPending(map: Map<string, PendingStatus>, id: string, status: PendingStatus): void {
+  if (status === 'acked') return;
+  const prev = map.get(id);
+  if (!prev || STATUS_RANK[status] > STATUS_RANK[prev]) map.set(id, status);
+}
+
+function makeOptimisticTaskRow(id: string, body: JsonObject, createdAt: number, index: ReadonlyMap<string, TaskRow>): TaskRow {
+  const status = normalizeTaskStatus(body['status'] ?? 'todo');
+  const priority = typeof body['priority'] === 'number' ? body['priority'] : 2;
+  const parentId = asStr(body['parent_id']).trim() || null;
+  const deps = asStrList(body['depends_on']);
+  const prerequisites: TaskPrereqEntry[] = deps.map((depId) => {
+    const hit = index.get(depId);
+    return {
+      id: depId,
+      exists: true,
+      title: hit?.title ?? depId,
+      status: hit?.status ?? null,
+      resolved: hit ? isTerminalStatus(hit.status) && hit.status !== 'archived' : false,
+    };
+  });
+  const origs = new Set(asStrList(body['origins']));
+  const origMsg = asStr(body['origin_message_id']).trim();
+  if (origMsg) origs.add(origMsg);
+  return {
+    id,
+    title: asStr(body['title']) || id,
+    summary: typeof body['summary'] === 'string' ? body['summary'] : null,
+    description: typeof body['description'] === 'string' ? body['description'] : null,
+    status,
+    priority,
+    owner: typeof body['owner'] === 'string' ? body['owner'] : null,
+    channel: typeof body['channel'] === 'string' ? body['channel'] : null,
+    is_container: false,
+    tags: safeTags(['task', `status:${status}`, `priority:${priority}`, ...asStrList(body['tags'])]),
+    version: 1,
+    updated_at: createdAt,
+    parent_id: parentId,
+    children_ids: [],
+    depends_on: deps,
+    derived_from: [...origs],
+    origins: [],
+    prerequisites,
+    decision: null,
+  };
+}
+
+function patchTaskRow(cur: TaskRow, entry: OutboxEntry, index: ReadonlyMap<string, TaskRow>): TaskRow {
+  const kind = entry.action?.kind;
+  const body = isObj(entry.action?.payload['body']) ? (entry.action!.payload['body'] as JsonObject) : null;
+  if (!body) return cur;
+  const exp = typeof body['expected_version'] === 'number' ? body['expected_version'] : undefined;
+  if (entry.status === 'acked' && (exp === undefined || cur.version > exp)) return cur;
+  const updatedAt = Math.max(cur.updated_at, entry.createdAt);
+  if (kind === ACTION_TASK_DECIDE) {
+    if (body['action'] !== 'resolve') return cur;
+    const resume = normalizeTaskStatus(entry.action?.payload['resume_status'] ?? cur.decision?.resume_status ?? 'in_progress');
+    return { ...cur, status: resume, decision: null, attention: null, attention_reason: null, updated_at: updatedAt };
+  }
+  if (entry.action?.payload['mode'] === 'link') {
+    const depSet = new Set(cur.depends_on);
+    for (const d of asStrList(body['remove_depends_on'])) depSet.delete(d);
+    for (const d of asStrList(body['add_depends_on'])) depSet.add(d);
+    const deps = [...depSet];
+    const prevById = new Map(cur.prerequisites.map((p) => [p.id, p]));
+    const prerequisites = deps.map((d): TaskPrereqEntry => {
+      const existing = prevById.get(d);
+      if (existing) return existing;
+      const hit = index.get(d);
+      return { id: d, exists: true, title: hit?.title ?? d, status: hit?.status ?? null, resolved: hit?.status === 'done' };
+    });
+    const parentId = typeof body['parent_id'] === 'string' ? (body['parent_id'].trim() || null) : cur.parent_id;
+    return {
+      ...cur,
+      parent_id: parentId ?? null,
+      depends_on: deps,
+      prerequisites,
+      ...(cur.blocker?.category === 'dependency' ? { blocker: null } : {}),
+      updated_at: updatedAt,
+    };
+  }
+  const tagSet = new Set(cur.tags);
+  const remTags = asStrList(body['remove_tags']);
+  const addTags = asStrList(body['add_tags']);
+  for (const t of remTags) tagSet.delete(t);
+  for (const t of addTags) tagSet.add(t);
+  const rawParked = typeof body['parked_reason'] === 'string' ? body['parked_reason'].trim() : undefined;
+  const explicitPark = (rawParked !== undefined && rawParked.length > 0)
+    || addTags.some((t) => t === 'parked' || t === 'circuit-open');
+  const requestedStatus = typeof body['status'] === 'string' ? normalizeTaskStatus(body['status']) : undefined;
+  const status = requestedStatus ?? cur.status;
+  const clearsPark = !explicitPark && (
+    requestedStatus === 'todo'
+    || (cur.status === 'blocked' && requestedStatus === 'in_progress')
+    || (rawParked !== undefined && rawParked.length === 0)
+    || remTags.includes('parked')
+  );
+  const clearsCircuit = !addTags.includes('circuit-open') && (
+    clearsPark
+    || remTags.includes('circuit-open')
+  );
+  if (rawParked !== undefined && rawParked.length > 0) tagSet.add('parked');
+  if (clearsPark) tagSet.delete('parked');
+  if (clearsCircuit) tagSet.delete('circuit-open');
+  if (requestedStatus !== undefined) {
+    for (const st of ALL_STATUS_TAGS) tagSet.delete(st);
+    tagSet.add(`status:${status}`);
+  }
+  const { circuit_open: prevCircuitOpen, parked_stage: prevParkedStage, ...base } = cur;
+  const nextParkedReason = rawParked !== undefined
+    ? (rawParked.length > 0 ? rawParked : null)
+    : (clearsPark ? null : cur.parked_reason);
+  const clearBlocker = (clearsPark || clearsCircuit) && status !== 'blocked';
+  const clearAuto = clearBlocker || explicitPark || status === 'blocked' || isTerminalStatus(status);
+  return {
+    ...base,
+    ...(!clearsCircuit && prevCircuitOpen === true ? { circuit_open: true } : {}),
+    ...(!clearsPark && prevParkedStage !== undefined ? { parked_stage: prevParkedStage } : {}),
+    ...(nextParkedReason !== undefined ? { parked_reason: nextParkedReason } : {}),
+    ...(clearBlocker ? { blocker: null, attention: null } : {}),
+    ...(clearAuto ? { auto_handling: null } : {}),
+    ...(typeof body['title'] === 'string' ? { title: body['title'] } : {}),
+    ...(typeof body['summary'] === 'string' ? { summary: body['summary'] } : {}),
+    ...(typeof body['description'] === 'string' ? { description: body['description'] } : {}),
+    status,
+    ...(typeof body['priority'] === 'number' ? { priority: body['priority'] } : {}),
+    tags: [...tagSet],
+    updated_at: updatedAt,
+  };
+}
+
+/** Projects pending `task.*` outbox entries onto cached/remote board rows & proposals. */
+export function applyTasksOutboxOverlay(
+  baseTasks: readonly TaskRow[],
+  baseProposals: readonly TaskProposal[],
+  outbox: readonly OutboxEntry[],
+): {
+  readonly tasks: readonly TaskRow[];
+  readonly proposals: readonly TaskProposal[];
+  readonly pendingById: ReadonlyMap<string, PendingStatus>;
+} {
+  const relevant = outbox.filter((e) => {
+    const k = e.action?.kind;
+    return k === ACTION_TASK_CREATE || k === ACTION_TASK_UPDATE || k === ACTION_TASK_DECIDE || k === ACTION_TASK_PROPOSAL_RESOLVE;
+  });
+  if (relevant.length === 0) {
+    return { tasks: baseTasks, proposals: baseProposals, pendingById: new Map() };
+  }
+  const byId = new Map<string, TaskRow>(baseTasks.map((t) => [t.id, t]));
+  const pendingById = new Map<string, PendingStatus>();
+  const hiddenProposals = new Set<string>();
+  for (const e of relevant) {
+    const k = e.action!.kind;
+    const id = asStr(e.action!.payload['id']).trim();
+    if (!id) continue;
+    recordPending(pendingById, id, e.status);
+    if (k === ACTION_TASK_PROPOSAL_RESOLVE) {
+      if (e.status === 'queued' || e.status === 'inflight') hiddenProposals.add(id);
+      continue;
+    }
+    if (k === ACTION_TASK_CREATE) {
+      const body = isObj(e.action!.payload['body']) ? (e.action!.payload['body'] as JsonObject) : null;
+      if (body && !byId.has(id)) {
+        const row = makeOptimisticTaskRow(id, body, e.createdAt, byId);
+        byId.set(id, row);
+        if (row.parent_id) {
+          const parent = byId.get(row.parent_id);
+          if (parent && !parent.children_ids.includes(id)) {
+            byId.set(parent.id, { ...parent, is_container: true, children_ids: [...parent.children_ids, id] });
+          }
+        }
+      }
+      continue;
+    }
+    const cur = byId.get(id);
+    if (cur) byId.set(id, patchTaskRow(cur, e, byId));
+  }
+  const proposals = hiddenProposals.size > 0
+    ? baseProposals.filter((p) => !hiddenProposals.has(p.id))
+    : baseProposals;
+  return { tasks: [...byId.values()], proposals, pendingById };
+}
+
+/** Projects pending `task.*` outbox entries onto a single task detail (synthesizing queued `task.create` rows). */
+export function applyTaskDetailOutboxOverlay(
+  taskId: string,
+  base: TaskDetailPayload | null,
+  outbox: readonly OutboxEntry[],
+  storeId = 'default',
+): { readonly detail: TaskDetailPayload | null; readonly pendingStatus: PendingStatus | null } {
+  if (!taskId) return { detail: null, pendingStatus: null };
+  const seed = base ? [base.task, ...base.ancestors, ...base.children] : [];
+  const { tasks, pendingById } = applyTasksOutboxOverlay(seed, [], outbox);
+  const pendingStatus = pendingById.get(taskId) ?? null;
+  if (tasks === seed) return { detail: base, pendingStatus };
+  const byId = new Map(tasks.map((t) => [t.id, t]));
+  const task = byId.get(taskId);
+  if (!task) return { detail: base, pendingStatus };
+  const childIds = new Set([...(base?.children.map((c) => c.id) ?? []), ...task.children_ids]);
+  const children = [...childIds].map((id) => byId.get(id)).filter((c): c is TaskRow => Boolean(c));
+  const ancestors = base
+    ? (task.parent_id === null ? [] : base.ancestors.map((a) => byId.get(a.id) ?? a))
+    : (task.parent_id && byId.has(task.parent_id) ? [byId.get(task.parent_id)!] : []);
+  return {
+    detail: {
+      ...(base ?? {}),
+      store_id: base?.store_id ?? (storeId || 'default'),
+      task,
+      children,
+      ancestors,
+      relates_to: base?.relates_to ?? [],
+      readiness_ready: base?.readiness_ready ?? task.prerequisites.every((p) => p.resolved === true),
+      readiness_unblocks_count: base?.readiness_unblocks_count ?? 0,
+      timeline: base?.timeline ?? [],
+    },
+    pendingStatus,
+  };
+}
+
+export function outboxStatusBadge(status: PendingStatus | null | undefined): { readonly label: string; readonly tone: BadgeTone } | null {
+  switch (status) {
+    case 'queued':
+      return { label: 'Queued', tone: 'neutral' };
+    case 'inflight':
+      return { label: 'Sending…', tone: 'info' };
+    case 'conflict':
+    case 'unknown':
+      return { label: 'Needs review', tone: 'warn' };
+    case 'failed':
+      return { label: 'Failed', tone: 'danger' };
+    default:
+      return null;
+  }
+}
+
+export function createOfflineStateCard(doc: Document, title: string, description: string): HTMLElement {
+  const card = doc.createElement('imp-state-card') as HTMLElement & {
+    kind: string;
+    icon: string;
+    description: string;
+  };
+  card.kind = 'offline';
+  card.icon = 'wifi-off';
+  card.setAttribute('title', title);
+  card.description = description;
+  return card;
+}
+
+// `tasks.detail` widget + shared HTTP/reactive task mutation runtime (`specs/tasks.md`).
+// Zero cross-plugin imports; uses `@imp/core/*`, `@imp/components/*`, and `./tasks_model.js`.
+
+
+
+export const TASKS_DETAIL_WIDGET = 'tasks.detail' as const;
+
+export const TASKS_DETAIL_MANIFEST: WidgetManifest = frz({
+  schemaVersion: 1,
+  kind: TASKS_DETAIL_WIDGET,
+  title: 'Task Detail',
+  description: 'Inspect and act on a single task, its dependencies, origins, decisions, and timeline.',
+  icon: 'check-square',
+  mode: 'module',
+  slot: 'view:tasks.detail',
+  order: 31,
+  capabilities: frz({
+    capabilities: frz(['ui.read', 'ui.navigate', 'state.read', 'state.write'] as const),
+    reads: frz(['tasks:*', 'sync:*']),
+    writes: frz(['tasks:*']),
+  }),
+});
+
+export interface TasksStoreNodeLike {
+  readonly id: string;
+  readonly tags?: readonly string[];
+  readonly body?: unknown;
+  readonly deleted?: boolean;
+}
+
+export interface TasksReadableState {
+  readonly sync?: ReadonlySignal<SyncStatus | PluginSyncStatus>;
+  readonly outbox?: ReadonlySignal<readonly OutboxEntry[]>;
+  readonly enqueue?: (tx: MutateInput) => Promise<OutboxEntry>;
+  readonly registerActionExecutor?: (kind: string, fn: OutboxActionExecutor, signal?: AbortSignal) => () => void;
+  readonly node?: (id: string) => ReadonlySignal<TasksStoreNodeLike | undefined>;
+  readonly edges?: (nodeId: string, dir?: 'out' | 'in', kind?: string) => ReadonlySignal<readonly EdgeRecord[]>;
+  readonly query?: (
+    spec: NodeQuerySpec,
+    opts: { readonly signal: AbortSignal },
+  ) => ReadonlySignal<QueryResult<TasksStoreNodeLike>>;
+}
+
+/** Store sync delta or resync event inspected by Tasks views for selective invalidation. */
+export type TasksStoreDeltaEvent = Extract<InboundSyncEvent, { readonly kind: 'delta' | 'resync' }>;
+/** Subscribes to live Store sync delta/resync events from the host workbench shell. */
+export type TasksSubscribeStoreDelta = (
+  listener: (ev: TasksStoreDeltaEvent) => void,
+  signal?: AbortSignal,
+) => () => void;
+
+const TASKS_RELEVANT_NODE_TAGS: ReadonlySet<string> = new Set([
+  'task',
+  'proposal',
+  'goal',
+  'workstream',
+  'flywheel_triage',
+  'flywheel_binding',
+  'flywheel_state',
+  'merge_train',
+  'tool_access_request',
+  'inbox',
+  'input_request',
+  'decision',
+  'friction',
+]);
+
+const TASKS_RELEVANT_TAG_PREFIXES = [
+  'status:',
+  'waiting:',
+  'attention:',
+  'review:',
+  'reviewer:',
+  'priority:',
+  'goal:',
+  'task:',
+  'flywheel:',
+  'triage:',
+  'approval:',
+  'decision:',
+  'blocked',
+  'needs_',
+] as const;
+
+const TASKS_NOISE_ID_PREFIXES = [
+  'agent:',
+  'presence:',
+  'wm:',
+  'read_marker:',
+  'trace:',
+  'telemetry:',
+  'session:',
+  'heartbeat:',
+  'quota:',
+  'usage:',
+] as const;
+
+const TASKS_NOISE_TABLES: ReadonlySet<string> = new Set([
+  'usage_events',
+  'quota_snapshots',
+  'quota_profiles',
+  'models',
+  'agents',
+  'plugins',
+  'traces',
+  'presence',
+]);
+
+const TASKS_NOISE_EVENT_PREFIXES = [
+  'agent.',
+  'quota.',
+  'usage.',
+  'models.',
+  'presence.',
+  'trace.',
+  'typing.',
+  'read.',
+  'reaction.',
+] as const;
+
+function hasTasksRelevantTag(tags: readonly string[]): boolean {
+  for (const tag of tags) {
+    if (TASKS_RELEVANT_NODE_TAGS.has(tag)) return true;
+    for (const pfx of TASKS_RELEVANT_TAG_PREFIXES) {
+      if (tag.startsWith(pfx)) return true;
+    }
+  }
+  return false;
+}
+
+function isTasksNoiseNodeId(id: string): boolean {
+  for (const pfx of TASKS_NOISE_ID_PREFIXES) {
+    if (id.startsWith(pfx)) return true;
+  }
+  return false;
+}
+
+/**
+ * Returns `true` when a Store sync delta/resync can affect `/api/tasks/summary` or `/api/tasks`.
+ * Filters out high-frequency `agent:*` heartbeat writes, quota/usage table updates, and unrelated
+ * chat message nodes while failing open for `patch_node`/`delete_node` on non-noise node IDs.
+ */
+export function isTasksRelevantDelta(ev: TasksStoreDeltaEvent): boolean {
+  if (ev.kind === 'resync') return true;
+  for (const op of ev.ops) {
+    switch (op.kind) {
+      case 'put_node': {
+        const id = op.node.id;
+        // `agent:*` heartbeat nodes can inherit `waiting:*` / `task:*` tags; they are never
+        // tasks/inbox items themselves, so skip noise-prefixed IDs before matching tags.
+        if (isTasksNoiseNodeId(id)) break;
+        if (hasTasksRelevantTag(op.node.tags)) return true;
+        if (
+          id.startsWith('state:flywheel') ||
+          id.includes('merge_train') ||
+          id.includes('promote_train') ||
+          id.includes('task_dispatch') ||
+          id.startsWith('tool_access')
+        ) {
+          return true;
+        }
+        break;
+      }
+      case 'set_tags':
+        if (!isTasksNoiseNodeId(op.id)) return true;
+        break;
+      case 'patch_node':
+      case 'delete_node':
+        if (!isTasksNoiseNodeId(op.id)) return true;
+        break;
+      case 'put_edge':
+        if (!isTasksNoiseNodeId(op.edge.src) || op.edge.kind === 'working_on' || op.edge.kind === 'claims') {
+          return true;
+        }
+        break;
+      case 'delete_edge':
+        if (!isTasksNoiseNodeId(op.src) || op.edgeKind === 'working_on' || op.edgeKind === 'claims') {
+          return true;
+        }
+        break;
+      case 'table_put':
+        if (!TASKS_NOISE_TABLES.has(op.row.table)) return true;
+        break;
+      case 'table_patch':
+      case 'table_delete':
+        if (!TASKS_NOISE_TABLES.has(op.table)) return true;
+        break;
+      case 'emit_event': {
+        const k = op.eventKind;
+        if (
+          (k === 'table.put' || k === 'table.patch' || k === 'table.deleted')
+          && typeof op.payload?.['table'] === 'string'
+        ) {
+          if (!TASKS_NOISE_TABLES.has(op.payload['table'])) return true;
+          break;
+        }
+        if (!TASKS_NOISE_EVENT_PREFIXES.some((pfx) => k.startsWith(pfx))) return true;
+        break;
+      }
+      default:
+        break;
+    }
+  }
+  return false;
+}
+
+function isTaskDetailRelevantDelta(
+  ev: TasksStoreDeltaEvent,
+  taskId: string,
+  threadIds: ReadonlySet<string>,
+): boolean {
+  if (ev.kind === 'resync' || isTasksRelevantDelta(ev)) return true;
+  for (const op of ev.ops) {
+    if (op.kind !== 'put_node') continue;
+    const { id, tags, body } = op.node;
+    if (isTasksNoiseNodeId(id) || !tags.includes('message')) continue;
+    if (threadIds.has(id)) return true;
+    for (const tag of tags) {
+      if (tag.startsWith('thread:') && threadIds.has(tag.slice(7))) return true;
+    }
+    if (!isRecord(body)) continue;
+    for (const key of ['thread_id', 'node_id', 'parent_id', 'task_id'] as const) {
+      const val = body[key];
+      if (typeof val === 'string' && val && (val === taskId || threadIds.has(val))) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+const DETAIL_TOUCH_DEFER_MAX_MS = 4_000;
+
+export interface TasksUiHost {
+  readonly signal?: AbortSignal;
+  readonly document?: Document | null;
+  readonly view?: ReadonlySignal<string>;
+  readonly client?: Pick<ImpClient, 'fetch'>;
+  readonly state?: TasksReadableState;
+  readonly subscribeStoreDelta?: TasksSubscribeStoreDelta;
+  readonly minRefreshIntervalMs?: number;
+  readonly offlineCache?: TasksOfflineCacheLike | null;
+  readonly cacheScope?: TasksCacheScopeInput;
+  readonly getSetting?: (path: string) => unknown;
+  readonly getViewerUserName?: () => string;
+  readonly navigate?: (next: Readonly<Record<string, unknown>>, opts?: { readonly replace?: boolean }) => void;
+  readonly registerCommand?: (spec: unknown, sig?: AbortSignal) => () => void;
+  readonly registerActionExecutor?: (kind: string, fn: OutboxActionExecutor, sig?: AbortSignal) => () => void;
+  readonly notifyMutated?: () => void;
+  readonly onRefreshSummary?: () => void;
+}
+
+export interface TasksDetailHandle {
+  readonly refresh: () => Promise<void>;
+  readonly dispose: () => void;
+}
+
+/** Shared reactive epoch bumped on every UI-driven task mutation so board + detail + badge stay in lockstep. */
+export const tasksMutationEpoch = signal(0);
+
+/** Reactive count of mounted non-standalone `tasks.detail` panes (prevents duplicate inline drawers). */
+export const mountedDetailCount = signal(0);
+
+export function hasMountedDetailWidget(): boolean {
+  return mountedDetailCount.peek() > 0;
+}
+
+export function bumpTasksMutationEpoch(host?: TasksUiHost): void {
+  invalidateTasksClientEtags(resolveTasksClient(host));
+  tasksMutationEpoch.value = tasksMutationEpoch.peek() + 1;
+  host?.notifyMutated?.();
+  host?.onRefreshSummary?.();
+}
+
+export function resolveTasksClient(host?: Pick<TasksUiHost, 'client'>): Pick<ImpClient, 'fetch'> {
+  return host?.client ?? getDefaultImpClient();
+}
+
+export function mkTaskEl<K extends keyof HTMLElementTagNameMap>(
+  doc: Document, tag: K, cls?: string, text?: string, part?: string,
+): HTMLElementTagNameMap[K] {
+  const e = doc.createElement(tag);
+  if (tag === 'button') (e as HTMLButtonElement).type = 'button';
+  if (cls) e.className = cls;
+  if (part) e.dataset['part'] = part;
+  if (text !== undefined) e.textContent = text;
+  return e;
+}
+
+export function createTasksWidgetEnv(ctx: WidgetContext, host: TasksUiHost | undefined, sig: AbortSignal, doc: Document) {
+  const client = resolveTasksClient(host);
+  const outboxState = isTasksOutboxState(host?.state) ? host.state : null;
+  const syncSig = host?.state?.sync ?? ctx.state.sync;
+  const getCache = (): TasksOfflineCacheLike | null => getTasksOfflineCache(host?.offlineCache);
+  const getStoreId = (): string | undefined => syncSig?.peek().storeId;
+  const getSourceView = (): string | undefined => {
+    const raw = host?.view?.peek() ?? ctx.params.peek()['view'];
+    return isValidSourceView(raw) ? raw : undefined;
+  };
+  const isOffline = (): boolean => syncSig?.peek().phase === 'offline';
+  const getViewer = (): string | undefined => {
+    const h = host?.getViewerUserName?.();
+    if (h) return h;
+    const s = ctx.params.peek()['selfId'];
+    return typeof s === 'string' && s.trim() ? s.trim() : undefined;
+  };
+  const getScope = (storeId = getStoreId(), cache = getCache()): TasksCacheScope => {
+    const viewer = getViewer();
+    return resolveTasksCacheScope({
+      client, cache,
+      ...(storeId !== undefined ? { storeId } : {}),
+      ...(viewer ? { viewer } : {}),
+      ...(host?.cacheScope ? { scope: host.cacheScope } : {}),
+    });
+  };
+  const updateTask = (taskId: string, input: TaskUpdateInput) => {
+    const storeId = getStoreId();
+    return submitTaskUpdate({ client, outbox: outboxState, taskId, input, ...(storeId !== undefined ? { storeId } : {}), signal: sig });
+  };
+  const patchTaskApi = (t: TaskRow, payload: Record<string, unknown>): Promise<unknown> =>
+    postTaskJson(client, 'PATCH', `${TASKS_LIST_PATH}/${encodeURIComponent(t.id)}`, { expected_version: t.version, ...payload }, getStoreId(), sig);
+  const toasts = createWorkingToasts(doc, sig);
+  const warnOffline = (what = 'complete this action', oneWay = false): void => {
+    toasts.emit({ title: 'Unavailable offline', description: `Reconnect to ${what}${oneWay ? ' (E_OFFLINE_ONE_WAY)' : ''}.`, tone: 'warn', durationMs: 3000 });
+  };
+  const readMutErr = (err: unknown, wt: ImpToast | null, isLive: () => boolean): { status: number; msg: string; safe: string } | null => {
+    const status = err instanceof TaskApiError ? err.status : 0;
+    if (status === 401) { toasts.dismiss(wt); clearTasksMemoryCache(client, 'auth', getCache()); return null; }
+    if (!isLive()) { toasts.dismiss(wt); return null; }
+    const msg = err instanceof Error && err.message.trim() ? err.message.trim() : String(err);
+    return { status, msg, safe: escapeTaskApprovalText(msg) };
+  };
+  const hasOb = Boolean(outboxState);
+  const hasHostDelta = typeof host?.subscribeStoreDelta === 'function';
+  const hasDeltaFilter = hasHostDelta || typeof ctx.subscribeScopedDelta === 'function';
+  const minIntervalMs = Math.max(0, host?.minRefreshIntervalMs ?? (hasHostDelta ? 1_200 : 0));
+  const mkEl = <K extends keyof HTMLElementTagNameMap>(tag: K, cls?: string, text?: string, part?: string) => mkTaskEl(doc, tag, cls, text, part);
+  const act = (k: TaskActKind, id: string, o?: Parameters<typeof buildTaskAct>[3]): TaskMutMeta => buildTaskAct(k, id, hasOb, o);
+  const settleMutErr = (wt: ImpToast | null, status: number, description: string, title?: string, conflictTitle = 'Task changed \u2014 refreshing'): void => {
+    toasts.settle(wt, { title: status === 409 ? conflictTitle : (title ?? 'Action failed'), description, tone: status === 409 ? 'warn' : 'danger', durationMs: 5000 });
+  };
+  return { client, outboxState, hasOb, hasDeltaFilter, minIntervalMs, syncSig, getCache, getStoreId, getSourceView, isOffline, getViewer, getScope, updateTask, patchTaskApi, toasts, warnOffline, readMutErr, settleMutErr, mkEl, act };
+}
+
+export function deferOnOpenSelect(
+  root: HTMLElement, sig: AbortSignal, isArmed: () => boolean, setArmed: (v: boolean) => void, rerun: () => void,
+): boolean {
+  const s = root.querySelector<ImpSelect>('imp-select[open]');
+  if (!s) return false;
+  if (!isArmed()) {
+    setArmed(true);
+    s.addEventListener('imp-open-change', () => {
+      if (!s.open && isArmed() && !sig.aborted) { setArmed(false); queueMicrotask(() => { if (!sig.aborted) rerun(); }); }
+    }, { once: true, signal: sig });
+  }
+  return true;
+}
+
+export function ensureTasksComponents(): void {
+  defineBadge();
+  defineButton();
+  defineIcon();
+  defineMarkdown();
+  defineSelect();
+  defineSkeleton();
+  defineStateCard();
+}
+
+const TASKS_OVERLAY_SELECTORS = [
+  'imp-dialog[open]',
+  'imp-confirm-gate[open]',
+  'imp-popover[open]',
+  'imp-menu[open]',
+  'imp-select[open]',
+  'imp-sheet[open]',
+  'imp-drawer[open]:not([pin="docked"])',
+  'imp-omnibox[open]',
+  'imp-omnibox[data-page-search]',
+  'imp-omnibox [data-part="input"][aria-expanded="true"]',
+  '.imp-wb-attach-picker[data-state="open"]',
+  'dialog[open]',
+  '[data-construct-mode="tab"]',
+] as const;
+
+export function hasTasksBlockingOverlay(doc: Document, shell: HTMLElement): boolean {
+  if (hasOpenOverlay(doc)) return true;
+  for (const sel of TASKS_OVERLAY_SELECTORS) {
+    if (shell.querySelector(sel) || doc.querySelector?.(sel)) return true;
+  }
+  return false;
+}
+
+export function fillSkeletonSlot(doc: Document, slot: HTMLElement, ready: boolean, names: readonly string[]): void {
+  slot.dataset['state'] = ready ? 'skeleton' : 'quiet';
+  if (!ready) { if (slot.childNodes.length > 0) slot.replaceChildren(); return; }
+  if (slot.childNodes.length > 0) return;
+  for (const name of names) {
+    const sk = doc.createElement('imp-skeleton') as ImpSkeleton;
+    sk.setAttribute('variant', 'rect');
+    sk.setAttribute('delay', '0');
+    if (name) sk.dataset['slot'] = name;
+    slot.append(sk);
+  }
+}
+
+export function createSkeletonGate(sig: AbortSignal, isLoading: () => boolean, onReady: () => void) {
+  let ready = false, timer: ReturnType<typeof setTimeout> | null = null;
+  const clear = (): void => { if (timer !== null) { clearTimeout(timer); timer = null; } ready = false; };
+  const sync = (active: boolean): void => {
+    if (!active) { clear(); return; }
+    if (ready || timer !== null || sig.aborted) return;
+    timer = setTimeout(() => { timer = null; if (!sig.aborted && isLoading()) { ready = true; onReady(); } }, TASKS_LOADING_DELAY_MS);
+  };
+  return { ready: () => ready, clear, sync };
+}
+
+export function createReloadQueue() {
+  let pending = false, bypass = false, waiters: Array<() => void> = [];
+  const take = (): [boolean, boolean, Array<() => void>] => {
+    const out: [boolean, boolean, Array<() => void>] = [pending, bypass, waiters];
+    pending = false; bypass = false; waiters = [];
+    return out;
+  };
+  const drain = (ws: readonly (() => void)[]): void => { for (const r of ws) r(); };
+  return {
+    isPending: () => pending,
+    enqueue: (bp?: boolean): Promise<void> => { pending = true; if (bp) bypass = true; return new Promise((r) => { waiters.push(r); }); },
+    clear: (): void => { drain(take()[2]); },
+    finish: (canRun: boolean, run: (bp: boolean) => Promise<void>): boolean => {
+      const [p, bp, ws] = take();
+      if (p && canRun) { void run(bp).finally(() => drain(ws)); return true; }
+      drain(ws);
+      return false;
+    },
+  };
+}
+
+export function createReloadTimer(
+  doc: Document, sig: AbortSignal, baseMs: number, minMs: number,
+  keepOnRespect: boolean, canRun: () => boolean, run: () => void,
+) {
+  let timer: ReturnType<typeof setTimeout> | null = null, dirty = false, lastAt = 0;
+  const hidden = (): boolean => doc.visibilityState === 'hidden';
+  const cancel = (): void => { if (timer) { clearTimeout(timer); timer = null; } dirty = false; };
+  const schedule = (respect: boolean, fixedMs?: number): void => {
+    if (fixedMs !== undefined) {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => { timer = null; run(); }, fixedMs);
+      return;
+    }
+    if (sig.aborted || !canRun()) return;
+    if (hidden()) { dirty = true; return; }
+    let delay = baseMs;
+    if (respect && minMs > 0 && lastAt > 0) delay = Math.max(delay, minMs - (Date.now() - lastAt));
+    if (timer) { if (respect && keepOnRespect) return; clearTimeout(timer); }
+    timer = setTimeout(() => {
+      timer = null;
+      if (sig.aborted || !canRun()) return;
+      if (hidden()) { dirty = true; return; }
+      lastAt = Date.now(); dirty = false; run();
+    }, delay);
+  };
+  return {
+    hidden, cancel, schedule,
+    clearDirty: () => { dirty = false; },
+    takeDirty: () => { const d = dirty; dirty = false; return d; },
+    markLoaded: () => { dirty = false; lastAt = Date.now(); },
+  };
+}
+
+export function createRouteLink(
+  doc: Document, label: string, params: Record<string, string>,
+  onNav: (p: Record<string, string>) => void, part?: string, stop = false,
+): HTMLAnchorElement {
+  const a = mkTaskEl(doc, 'a', 'imp-tasks-ext-link', label, part);
+  a.setAttribute('href', `/?${Object.entries(params).map(([k, v]) => `${k}=${encodeURIComponent(v)}`).join('&')}`);
+  a.addEventListener('click', (ev) => {
+    if (stop) ev.stopPropagation();
+    if (isModifiedEvent(ev)) return;
+    ev.preventDefault();
+    onNav(params);
+  });
+  return a;
+}
+
+const STATUS_META: Record<TaskStatus, readonly [string, BadgeTone]> = {
+  todo: ['Todo', 'neutral'],
+  in_progress: ['In progress', 'accent'],
+  in_review: ['In review', 'accent'],
+  approved: ['Approved', 'ok'],
+  needs_decision: ['Needs decision', 'warn'],
+  blocked: ['Blocked', 'danger'],
+  done: ['Done', 'ok'],
+  archived: ['Archived', 'neutral'],
+};
+export const statusTone = (s: TaskStatus): BadgeTone => STATUS_META[s]?.[1] ?? 'neutral';
+export const statusLabel = (s: TaskStatus): string => STATUS_META[s][0];
+export const blockerTone = (c: TaskBlockerCategory): BadgeTone =>
+  c === 'waiting' ? 'warn' : c === 'dependency' ? 'info' : c === 'parked' ? 'neutral' : 'danger';
+
+const TASK_STATUS_OPTIONS: readonly SelectOption[] = frz(
+  (Object.keys(STATUS_META) as TaskStatus[]).map((value) => frz({ value, label: STATUS_META[value][0] })),
+);
+
+export const TASK_PRIORITY_OPTIONS: readonly SelectOption[] = frz(
+  [0, 1, 2, 3, 4].map((p) => frz({ value: String(p), label: `P${p}` })),
+);
+
+export function priorityTone(priority: number): BadgeTone {
+  if (priority === 0) return 'danger';
+  if (priority === 1) return 'warn';
+  if (priority === 2) return 'info';
+  return 'neutral';
+}
+
+export function formatRelativeAge(tsMs: number, nowMs = Date.now()): string {
+  if (!Number.isFinite(tsMs) || tsMs <= 0) return '';
+  const diff = Math.max(0, nowMs - tsMs);
+  const mins = Math.floor(diff / 60_000);
+  if (mins < 1) return 'just now';
+  if (mins < 60) return `${mins}m ago`;
+  const hrs = Math.floor(mins / 60);
+  if (hrs < 48) return `${hrs}h ago`;
+  const days = Math.floor(hrs / 24);
+  return `${days}d ago`;
+}
+
+export function formatWaitingLabel(entry: TaskWaitingEntry, viewerHandle?: string): string {
+  if (entry.label) return entry.label;
+  const kind = resolveWaitingEntryKind(entry);
+  const cleanViewer = normalizeHumanHandle(viewerHandle ?? '');
+  if (kind === 'human') {
+    const t = normalizeHumanHandle(entry.target);
+    if (!cleanViewer || t === cleanViewer || t === 'owner' || t === 'human') {
+      return 'Waiting on you';
+    }
+    return t ? `Waiting on @${t}` : `Waiting on ${entry.target}`;
+  }
+  if (kind === 'agent') {
+    return `Waiting on @${stripAgentPrincipal(entry.target)}`;
+  }
+  if (kind === 'role') {
+    const role = entry.target.trim().replace(/^@+/, '').replace(/^role:/i, '');
+    return `Waiting on role:${role}`;
+  }
+  return `Waiting on ${entry.target}`;
+}
+
+export interface TaskProfileLinkOptions {
+  readonly onOpenProfile?: ((target: TaskProfileTarget) => void) | undefined;
+  readonly getProfileContext?: (() => TaskProfileContext | undefined) | undefined;
+  readonly className?: string | undefined;
+  readonly label?: string | undefined;
+  readonly signal?: AbortSignal | undefined;
+}
+
+/** Options controlling link/mention hydration and lifetime for Tasks markdown helpers. */
+export interface TaskMarkdownOptions extends TaskProfileLinkOptions {
+  readonly getViewerHandle?: (() => string | undefined) | undefined;
+  readonly allowLinks?: boolean | undefined;
+}
+
+export interface TaskStoreOverlayReader {
+  readonly ensureHydrated: (taskIds: readonly string[]) => void;
+  readonly getActors: () => readonly TasksStoreNodeLike[];
+  readonly lookupKind: (handle: string) => 'agent' | 'human' | null;
+  readonly readOverlay: (taskId: string) => TaskPrincipalOverlay | undefined;
+  readonly dispose: () => void;
+}
+
+
+function safePeek<T>(fn: () => ReadonlySignal<T> | undefined): T | undefined {
+  try {
+    return fn()?.peek();
+  } catch {
+    return undefined;
+  }
+}
+
+function sortedEdgeEnds(edges: readonly EdgeRecord[] | undefined, end: 'src' | 'dst'): readonly string[] {
+  if (!edges || edges.length === 0) return [];
+  return [...edges]
+    .sort((a, b) => a.created_at - b.created_at)
+    .map((e) => (end === 'src' ? e.src : e.dst))
+    .filter((v) => typeof v === 'string' && v.trim().length > 0);
+}
+
+function actorKindSig(items: readonly TasksStoreNodeLike[]): string {
+  if (items.length === 0) return '';
+  const parts: string[] = [];
+  for (const a of items) {
+    if (a.deleted) continue;
+    const isH = Boolean(a.tags?.includes('human')) || /^human:/i.test(a.id);
+    const isA = !isH && (Boolean(a.tags?.includes('agent')) || /^agent:/i.test(a.id));
+    if (isH || isA) parts.push(`${isH ? 'h' : 'a'}:${a.id}`);
+  }
+  parts.sort();
+  return parts.join('\0');
+}
+
+/** Reads live Store task bodies, `working_on`/`assigned_to`/`review_by` edges, and actor kinds without cross-plugin imports. */
+export function createTaskStoreOverlayReader(
+  ctx: WidgetContext,
+  host: TasksUiHost | undefined,
+  sig: AbortSignal,
+  onChange: () => void,
+): TaskStoreOverlayReader {
+  const hostState = host?.state;
+  const ctxState = ctx.state as unknown as TasksReadableState | undefined;
+  const state: TasksReadableState | undefined =
+    hostState && (hostState.node || hostState.edges || hostState.query) ? hostState : (ctxState ?? hostState);
+  let actors: readonly TasksStoreNodeLike[] = [];
+  let lastActorSig = '';
+  let tasksStarted = false;
+  let actorsStarted = false;
+  const stops: (() => void)[] = [];
+
+  const startQuery = (spec: NodeQuerySpec, onItems?: (items: readonly TasksStoreNodeLike[]) => boolean | void): void => {
+    if (!state?.query || sig.aborted) return;
+    try {
+      const q = state.query(spec, { signal: sig });
+      let ready = false;
+      stops.push(
+        effect(() => {
+          const res = q.value;
+          const changed = onItems ? onItems(res.items) !== false : true;
+          if (ready && changed && !sig.aborted) onChange();
+        }),
+      );
+      ready = true;
+    } catch {
+      // Capability-restricted or passive host state: fall back to API payload fields.
+    }
+  };
+
+  return {
+    ensureHydrated(taskIds) {
+      if (taskIds.length === 0 || !state?.query || sig.aborted) return;
+      if (!tasksStarted && taskIds.some((id) => !safePeek(() => state.node?.(id)))) {
+        tasksStarted = true;
+        startQuery({ kind: 'nodes', tags: ['task'] });
+      }
+      if (!actorsStarted) {
+        actorsStarted = true;
+        startQuery({ kind: 'nodes', anyTags: ['actor', 'agent'] }, (items) => {
+          actors = items;
+          const nextSig = actorKindSig(items);
+          if (nextSig === lastActorSig) return false;
+          lastActorSig = nextSig;
+          return true;
+        });
+      }
+    },
+    getActors: () => actors,
+    lookupKind(handle) {
+      if (!state?.node) return null;
+      const lower = handle.toLowerCase();
+      const candidates = [`agent:${handle}`, `agent:${lower}`, `human:${lower}`, `human:${handle}`, handle, lower];
+      for (const id of candidates) {
+        const n = safePeek(() => state.node?.(id));
+        if (!n || n.deleted) continue;
+        if (n.tags?.includes('human') || /^human:/i.test(n.id)) return 'human';
+        if (n.tags?.includes('agent') || /^agent:/i.test(n.id)) return 'agent';
+      }
+      return null;
+    },
+    readOverlay(taskId) {
+      if (!state) return undefined;
+      const node = safePeek(() => state.node?.(taskId));
+      const body = node && !node.deleted && isRecord(node.body) ? node.body : null;
+      const workingOn = sortedEdgeEnds(safePeek(() => state.edges?.(taskId, 'in', 'working_on')), 'src');
+      const assignedTo = sortedEdgeEnds(safePeek(() => state.edges?.(taskId, 'out', 'assigned_to')), 'dst');
+      const reviewBy = sortedEdgeEnds(safePeek(() => state.edges?.(taskId, 'out', 'review_by')), 'dst');
+      if (!body && workingOn.length === 0 && assignedTo.length === 0 && reviewBy.length === 0) return undefined;
+      return { body, workingOn, assignedTo, reviewBy };
+    },
+    dispose() {
+      for (const stop of stops) stop();
+      stops.length = 0;
+    },
+  };
+}
+
+/** Navigates to the canonical agent or human profile view via `host.navigate` or `workbench.navigate`. */
+export function navigateTaskProfile(
+  ctx: WidgetContext,
+  host: TasksUiHost | undefined,
+  target: TaskProfileTarget,
+): void {
+  const route = taskProfileRoute(target);
+  if (host?.navigate) {
+    host.navigate({ ...route });
+  } else {
+    void ctx.dispatch('workbench.navigate', { ...route });
+  }
+}
+
+/** Builds a compact signature of `TaskProfileContext` for DOM-preserving SSE refreshes. */
+export function taskProfileContextSig(
+  ctx: TaskProfileContext,
+  probeHandles?: Iterable<string>,
+): string {
+  const agents = ctx.knownAgents ? [...ctx.knownAgents].sort().join(',') : '';
+  const humans = ctx.knownHumans ? [...ctx.knownHumans].sort().join(',') : '';
+  let looked = '';
+  if (ctx.lookupKind && probeHandles) {
+    const seen = new Set<string>();
+    const pairs: string[] = [];
+    for (const h of probeHandles) {
+      if (!h || seen.has(h)) continue;
+      seen.add(h);
+      const k = ctx.lookupKind(h);
+      if (k) pairs.push(`${h}=${k[0]}`);
+    }
+    if (pairs.length > 0) looked = pairs.sort().join(',');
+  }
+  return `${normalizeHumanHandle(ctx.viewerHandle ?? '')}|${agents}|${humans}|${looked}`;
+}
+
+/** Scopes a profile-context signature strictly to referenced handles so unrelated actor churn stays a no-op. */
+function scopedTaskProfileSig(ctx: TaskProfileContext, probeHandles: Iterable<string>): string {
+  const seen = new Set<string>();
+  const pairs: string[] = [];
+  for (const h of probeHandles) {
+    if (!h || seen.has(h)) continue;
+    seen.add(h);
+    const low = h.toLowerCase();
+    const kind = ctx.knownAgents?.has(low)
+      ? 'a'
+      : ctx.knownHumans?.has(low)
+        ? 'h'
+        : (ctx.lookupKind?.(h)?.[0] ?? '');
+    if (kind) pairs.push(`${h}=${kind}`);
+  }
+  return `${normalizeHumanHandle(ctx.viewerHandle ?? '')}|${pairs.sort().join(',')}`;
+}
+
+function addTextProbeHandles(s: string | null | undefined, out: Set<string>): void {
+  if (!s || !s.includes('@')) return;
+  const text = s.includes('\\n') ? normalizeTaskMarkdown(s) : s;
+  for (const sp of splitTaskMentionSpans(text)) {
+    if (sp.kind === 'mention' && !sp.target.includes(':')) out.add(sp.target);
+  }
+}
+
+/** Collects bare `@mention` and principal handles from a task for `lookupKind` signature tracking. */
+export function collectTaskProbeHandles(task: TaskRow, principals: ResolvedTaskPrincipals, out: Set<string>): void {
+  const addRaw = (s: string | null | undefined): void => {
+    const c = s?.trim().replace(/^@+/, '') ?? '';
+    if (c && !c.includes(':')) out.add(c);
+  };
+  const d = task.decision;
+  for (const r of [principals.primary, principals.owner, principals.worker, principals.assignee, ...principals.reviewers, d?.requested_by, d?.decider]) addRaw(r);
+  for (const t of [
+    task.title, task.summary, task.description, task.active_form, task.blocked_reason, task.parked_reason,
+    task.blocker?.summary, task.resolution, d?.question, d?.why_blocked, d?.recommendation,
+    ...(task.acceptance ?? []), ...(task.steps ?? []),
+  ]) addTextProbeHandles(t, out);
+  for (const o of task.origins) {
+    addRaw(o.author);
+    addTextProbeHandles(o.title, out);
+    addTextProbeHandles(o.text, out);
+  }
+  for (const h of task.decision_history ?? []) {
+    addRaw(h.resolved_by);
+    addTextProbeHandles(h.question, out);
+    addTextProbeHandles(h.answer, out);
+  }
+  for (const w of [...(task.waiting_on ?? []), ...(task.descendant_waiting ?? [])]) addTextProbeHandles(w.label, out);
+  for (const p of task.prerequisites) addTextProbeHandles(p.title, out);
+  for (const f of task.rollup?.frontier ?? []) {
+    addTextProbeHandles(f.title, out);
+    addTextProbeHandles(f.active_form, out);
+  }
+}
+
+const INLINE_MD_HINT_RE = /[`*_~[\]<!\\]|https?:\/\//i;
+const MENTION_SKIP_TAGS: ReadonlySet<string> = new Set([
+  'a',
+  'button',
+  'code',
+  'imp-button',
+  'imp-code-block',
+  'input',
+  'kbd',
+  'pre',
+  'samp',
+  'select',
+  'svg',
+  'textarea',
+]);
+
+const isolatedLinkSet = new WeakSet<object>();
+const mentionSigCache = new WeakMap<object, string>();
+const mentionOptsCache = new WeakMap<object, TaskProfileLinkOptions | undefined>();
+const inlineMdSigCache = new WeakMap<object, string>();
+const inlineMdOptsCache = new WeakMap<object, TaskMarkdownOptions | undefined>();
+const blockMdSigCache = new WeakMap<object, string>();
+const blockMdOptsCache = new WeakMap<object, TaskMarkdownOptions | undefined>();
+const enhancedBlockSet = new WeakSet<object>();
+const delegatedMdSet = new WeakSet<object>();
+
+function isActivationKey(ev: Event): boolean {
+  const k = (ev as KeyboardEvent).key;
+  return k === 'Enter' || k === ' ';
+}
+
+function isModifiedEvent(ev: Event): boolean {
+  const me = ev as MouseEvent;
+  return Boolean(
+    me.metaKey
+    || me.ctrlKey
+    || me.shiftKey
+    || me.altKey
+    || (typeof me.button === 'number' && me.button !== 0),
+  );
+}
+
+function isTextLikeNode(node: Node): boolean {
+  return node.nodeType === 3 || (node as { tagName?: string }).tagName === '#TEXT';
+}
+
+function makeTextNode(doc: Document, text: string): Node {
+  if (typeof doc.createTextNode === 'function') return doc.createTextNode(text);
+  const s = mkTaskEl(doc, 'span', '', text);
+  return s;
+}
+
+function replaceChildWithNodes(parent: Node, target: Node, nodes: readonly Node[]): void {
+  if (typeof parent.insertBefore === 'function') {
+    for (const n of nodes) parent.insertBefore(n, target);
+    parent.removeChild(target);
+    return;
+  }
+  const el = parent as HTMLElement;
+  if (typeof el.replaceChildren === 'function') {
+    const next: Node[] = [];
+    for (const c of Array.from(parent.childNodes)) {
+      if (c === target) next.push(...nodes);
+      else next.push(c);
+    }
+    el.replaceChildren(...next);
+  }
+}
+
+function resolveMdProfileContext(opts: TaskMarkdownOptions | undefined): TaskProfileContext | undefined {
+  const ctx = opts?.getProfileContext?.();
+  if (ctx) {
+    if (ctx.viewerHandle !== undefined || !opts?.getViewerHandle) return ctx;
+    return { ...ctx, viewerHandle: opts.getViewerHandle() };
+  }
+  const viewer = opts?.getViewerHandle?.();
+  return viewer !== undefined ? { viewerHandle: viewer } : undefined;
+}
+
+function mdProfileCtxSig(
+  opts: TaskMarkdownOptions | undefined,
+  norm: string,
+  allowLinks: boolean,
+): string {
+  if (!allowLinks || !norm.includes('@')) return '';
+  const ctx = resolveMdProfileContext(opts);
+  if (!ctx) return '';
+  const probes = new Set<string>();
+  for (const sp of splitTaskMentionSpans(norm)) {
+    if (sp.kind === 'mention' && !sp.target.includes(':')) probes.add(sp.target);
+  }
+  return scopedTaskProfileSig(ctx, probes);
+}
+
+function resolveSpanTargets(
+  spans: readonly TaskMentionSpan[],
+  ctx: TaskProfileContext | undefined,
+): readonly (TaskProfileTarget | null)[] {
+  return spans.map((sp) => (sp.kind === 'mention' ? resolveTaskProfileTarget(sp.target, undefined, ctx) : null));
+}
+
+function hasLinkableTaskMention(text: string, ctx: TaskProfileContext | undefined): boolean {
+  if (!text.includes('@')) return false;
+  return splitTaskMentionSpans(text).some(
+    (sp) => sp.kind === 'mention' && resolveTaskProfileTarget(sp.target, undefined, ctx) !== null,
+  );
+}
+
+function isolateTaskAnchor(a: HTMLElement, sig?: AbortSignal, onRun?: () => boolean): void {
+  if (isolatedLinkSet.has(a)) return;
+  isolatedLinkSet.add(a);
+  const lo = sig ? { signal: sig } : undefined;
+  const plo: AddEventListenerOptions = sig ? { passive: true, signal: sig } : { passive: true };
+  const stop = (ev: Event): void => { ev.stopPropagation(); };
+  a.addEventListener('pointerdown', stop, plo);
+  a.addEventListener('pointerup', stop, plo);
+  a.addEventListener('dblclick', stop, lo);
+  a.addEventListener('click', onRun ? (ev) => { ev.stopPropagation(); if (!isModifiedEvent(ev) && onRun()) ev.preventDefault(); } : stop, lo);
+  a.addEventListener('keydown', (ev) => {
+    if (!isActivationKey(ev)) return;
+    ev.stopPropagation();
+    if (!onRun) return;
+    const k = (ev as KeyboardEvent).key;
+    if (k === 'Enter' && isModifiedEvent(ev)) return;
+    if (onRun()) ev.preventDefault();
+    else if (k === ' ') { ev.preventDefault(); a.click?.(); }
+  }, lo);
+  a.addEventListener('keyup', (ev) => { if (isActivationKey(ev)) ev.stopPropagation(); }, lo);
+}
+
+function buildProfileAnchor(
+  doc: Document,
+  target: TaskProfileTarget,
+  text: string,
+  getOpts: () => TaskProfileLinkOptions | undefined,
+  className?: string,
+  sig?: AbortSignal,
+  label?: string,
+): HTMLAnchorElement {
+  const isAgent = target.kind === 'agent';
+  const a = doc.createElement('a');
+  a.className = className ? `imp-tasks-principal-ref ${className}` : 'imp-tasks-principal-ref';
+  a.setAttribute('href', taskProfileHref(target));
+  a.setAttribute(isAgent ? 'data-agent' : 'data-human', target.id);
+  if (a.dataset) a.dataset[target.kind] = target.id;
+  a.setAttribute('aria-label', label ?? `Open ${isAgent ? 'agent' : 'profile'} @${target.id}`);
+  a.textContent = text;
+  isolateTaskAnchor(a, sig, () => {
+    const fn = getOpts()?.onOpenProfile;
+    if (!target.id || !fn) return false;
+    fn(target);
+    return true;
+  });
+  return a;
+}
+
+/** Creates an accessible, click/pointer-isolated `<a>` link to an exact agent or human profile. */
+export function createTaskProfileLink(
+  doc: Document,
+  target: TaskProfileTarget,
+  opts?: TaskProfileLinkOptions,
+  text = `@${target.id}`,
+): HTMLAnchorElement {
+  return buildProfileAnchor(doc, target, text, () => opts, opts?.className, opts?.signal, opts?.label);
+}
+
+/** Renders a structured principal as a clickable `@<exact-id>` link, or plain text for non-profile handles. */
+export function createTaskPrincipalNode(
+  doc: Document,
+  raw: string,
+  opts?: TaskProfileLinkOptions,
+  kindHint?: 'human' | 'agent' | 'role' | 'external' | 'system',
+): Node {
+  const target = resolveTaskProfileTarget(raw, kindHint, opts?.getProfileContext?.());
+  if (!target) return makeTextNode(doc, raw.trim());
+  const a = createTaskProfileLink(doc, target, opts, `@${target.id}`);
+  a.title = `@${target.id}`;
+  return a;
+}
+
+/** Renders a compact badge pill for a principal: clickable `<a>` for agent/human, static `<imp-badge>` otherwise. */
+export function createTaskPrincipalBadge(
+  doc: Document,
+  raw: string,
+  opts?: TaskProfileLinkOptions,
+  tone: 'info' | 'warn' = 'info',
+  variant: 'soft' | 'outline' = 'outline',
+): HTMLElement {
+  const target = resolveTaskProfileTarget(raw, undefined, opts?.getProfileContext?.());
+  if (!target) return createBadgeEl(doc, raw.trim(), tone, variant);
+  const text = `@${target.id}`;
+  const cls = opts?.className ? `imp-tasks-principal-badge ${opts.className}` : 'imp-tasks-principal-badge';
+  const a = buildProfileAnchor(doc, target, text, () => opts, cls, opts?.signal, opts?.label);
+  a.setAttribute('data-tone', tone);
+  a.setAttribute('data-variant', variant);
+  a.title = text;
+  return a;
+}
+
+/** Renders a restrained resolution badge (`Superseded`, `Already shipped`, `Duplicate`) for `status:done` tasks. */
+export function createTaskResolutionBadge(
+  doc: Document,
+  task: Pick<TaskRow, 'status' | 'resolution' | 'superseded_by'>,
+  opts?: {
+    readonly onOpenTask?: (taskId: string) => void;
+    readonly signal?: AbortSignal;
+    readonly allowNonDone?: boolean;
+  },
+): HTMLElement | null {
+  const target = normalizeTaskRefId(task.superseded_by);
+  const kind = opts?.allowNonDone
+    ? (normalizeTaskResolutionBadge(task.resolution) ?? (target ? 'superseded' : null))
+    : doneTaskResolutionKind(task);
+  if (!kind) return null;
+  const label = taskResolutionLabel(kind)!;
+  if (!target) {
+    const b = createBadgeEl(doc, label, 'neutral', 'outline');
+    b.className = 'imp-tasks-resolution-badge';
+    b.setAttribute('data-resolution', kind);
+    b.title = label;
+    return b;
+  }
+  const text = `${label} → ${target}`;
+  const a = mkTaskEl(doc, 'a', 'imp-tasks-resolution-badge imp-tasks-resolution-link');
+  a.setAttribute('href', `/?view=tasks&task=${encodeURIComponent(target)}`);
+  a.setAttribute('data-resolution', kind);
+  a.setAttribute('data-superseded-by', target);
+  a.setAttribute('aria-label', `${label} — open replacement task ${target}`);
+  a.title = `${label} by ${target}`;
+  a.textContent = text;
+  isolateTaskAnchor(a, opts?.signal, () => {
+    if (!opts?.onOpenTask) return false;
+    opts.onOpenTask(target);
+    return true;
+  });
+  return a;
+}
+
+function createWaitingIconEl(doc: Document): HTMLElement {
+  const ic = doc.createElement('imp-icon');
+  ic.setAttribute('name', 'hourglass');
+  ic.setAttribute('size', '12');
+  ic.setAttribute('aria-hidden', 'true');
+  return ic;
+}
+
+function createWaitingBadgeEl(doc: Document, label: string, tone: 'info' | 'warn'): ImpBadge {
+  const b = createBadgeEl(doc, '', tone);
+  b.append(createWaitingIconEl(doc), makeTextNode(doc, label));
+  b.title = label;
+  return b;
+}
+
+/** Renders a `Waiting on ...` pill, linking agents to `&agent=`, humans to `&human=`, and leaving role/external inert. */
+export function createTaskWaitingBadge(
+  doc: Document,
+  entry: TaskWaitingEntry,
+  opts?: TaskProfileLinkOptions,
+): HTMLElement {
+  const ctx = opts?.getProfileContext?.();
+  const kind = resolveWaitingEntryKind(entry);
+  const tone: 'info' | 'warn' = kind === 'human' ? 'warn' : 'info';
+  const label = formatWaitingLabel(entry, ctx?.viewerHandle);
+  if (kind === 'role' || kind === 'external') {
+    return createWaitingBadgeEl(doc, label, tone);
+  }
+  if (entry.label && hasLinkableTaskMention(entry.label, ctx)) {
+    const pill = mkTaskEl(doc, 'span', 'imp-tasks-waiting-pill');
+    pill.setAttribute('data-tone', tone);
+    pill.title = label;
+    setTaskMentionText(pill, entry.label, opts);
+    pill.insertBefore(createWaitingIconEl(doc), pill.childNodes[0] ?? null);
+    return pill;
+  }
+  const target = resolveTaskProfileTarget(entry.target, kind, ctx);
+  if (!target) {
+    return createWaitingBadgeEl(doc, label, tone);
+  }
+  const aria = `${label} — open ${target.kind === 'agent' ? 'agent' : 'profile'} @${target.id}`;
+  const a = buildProfileAnchor(doc, target, '', () => opts, 'imp-tasks-principal-badge', opts?.signal, aria);
+  a.append(createWaitingIconEl(doc), makeTextNode(doc, label));
+  a.setAttribute('data-tone', tone);
+  a.setAttribute('data-variant', 'soft');
+  a.title = label;
+  return a;
+}
+
+function buildMentionSpanNodes(
+  doc: Document,
+  spans: readonly TaskMentionSpan[],
+  targets: readonly (TaskProfileTarget | null)[],
+  getOpts: () => TaskProfileLinkOptions | undefined,
+  className?: string,
+  sig?: AbortSignal,
+): Node[] {
+  return spans.map((sp, i) => {
+    const t = targets[i];
+    return sp.kind === 'mention' && t
+      ? buildProfileAnchor(doc, t, sp.handle, getOpts, className, sig)
+      : makeTextNode(doc, sp.kind === 'text' ? sp.text : sp.handle);
+  });
+}
+
+function applyMentionSpansInPlace(
+  el: HTMLElement,
+  text: string,
+  sigCache: WeakMap<object, string>,
+  ctx: TaskProfileContext | undefined,
+  getOpts: () => TaskProfileLinkOptions | undefined,
+  className?: string,
+  abortSig?: AbortSignal,
+): boolean {
+  const prev = sigCache.get(el);
+  const setPlain = (): boolean => {
+    const sig = `p\0${text}`;
+    if (el.textContent === text && (prev === sig || (!prev?.startsWith('l\0') && !el.firstElementChild))) {
+      sigCache.set(el, sig);
+      return false;
+    }
+    el.replaceChildren();
+    el.textContent = text;
+    sigCache.set(el, sig);
+    return true;
+  };
+  const doc = el.ownerDocument;
+  if (!text.includes('@') || !doc || typeof doc.createElement !== 'function') {
+    return setPlain();
+  }
+  const spans = splitTaskMentionSpans(text);
+  const targets = resolveSpanTargets(spans, ctx);
+  let hasLink = false;
+  let sig = `l\0${className ?? ''}`;
+  for (const t of targets) {
+    if (t) {
+      hasLink = true;
+      sig += `\0${t.kind[0]}:${t.id}`;
+    } else {
+      sig += '\0t';
+    }
+  }
+  if (!hasLink) return setPlain();
+  const kids = el.childNodes;
+  if (prev === sig && kids.length === spans.length && targets.every((t, i) => !t || (kids[i] as Element).tagName === 'A')) {
+    let changed = false;
+    spans.forEach((sp, i) => {
+      const want = sp.kind === 'text' ? sp.text : sp.handle;
+      if (kids[i]!.textContent !== want) {
+        kids[i]!.textContent = want;
+        changed = true;
+      }
+    });
+    return changed;
+  }
+  el.replaceChildren(...buildMentionSpanNodes(doc, spans, targets, getOpts, className, abortSig));
+  sigCache.set(el, sig);
+  return true;
+}
+
+/** Sets `el`'s text while linkifying `@agent` / `@human` mentions in place, preserving `<a>` nodes across updates. */
+export function setTaskMentionText(el: HTMLElement, text: string, opts?: TaskProfileLinkOptions): boolean {
+  mentionOptsCache.set(el, opts);
+  return applyMentionSpansInPlace(
+    el,
+    text,
+    mentionSigCache,
+    opts?.getProfileContext?.(),
+    () => mentionOptsCache.get(el),
+    opts?.className,
+    opts?.signal,
+  );
+}
+
+const TASK_BLOB_PATH_RE = /^((?:\/[A-Za-z0-9._-]+)*\/api\/blobs\/[A-Za-z0-9._-]+)(?:\?([^#]*))?$/;
+const TASK_COMPACT_THUMB_MAX_VW = 480;
+const TASK_SVG_NAME_RE = /\.svgz?$/i;
+
+export interface TaskBlobThumbTarget {
+  readonly thumbUrl: string;
+  readonly fullUrl: string;
+  readonly thumbWidth: 320 | 640;
+}
+
+/**
+ * Resolves an inline `/api/blobs/<id>` image URL to the server's canonical `{320, 640}` thumbnail
+ * tier (`?w=320|640`) plus its full-resolution click/fallback URL. Returns `null` for non-blob
+ * URLs, explicit `thumb=0`/`thumb=false`, unsafe path segments, or SVG filenames.
+ */
+export function resolveTaskBlobThumb(
+  rawSrc: string,
+  viewportWidth?: number,
+  alt?: string,
+): TaskBlobThumbTarget | null {
+  const trimmed = rawSrc.trim();
+  if (!trimmed || trimmed.startsWith('//')) return null;
+  if (alt && TASK_SVG_NAME_RE.test(alt.trim())) return null;
+  const m = TASK_BLOB_PATH_RE.exec(trimmed);
+  if (!m) return null;
+  const pathPart = m[1]!;
+  if (pathPart.split('/').some((seg) => seg === '.' || seg === '..')) return null;
+  const qs = new URLSearchParams(m[2] ?? '');
+  const thumbFlag = qs.get('thumb')?.trim().toLowerCase();
+  if (thumbFlag === '0' || thumbFlag === 'false') return null;
+  const fullQs = new URLSearchParams(qs);
+  fullQs.delete('w');
+  fullQs.delete('thumb');
+  const fullQ = fullQs.toString();
+  const fullUrl = fullQ ? `${pathPart}?${fullQ}` : pathPart;
+  const thumbWidth: 320 | 640 =
+    typeof viewportWidth === 'number' && viewportWidth > 0 && viewportWidth <= TASK_COMPACT_THUMB_MAX_VW
+      ? 320
+      : 640;
+  const thumbQs = new URLSearchParams(fullQs);
+  thumbQs.set('w', String(thumbWidth));
+  return { thumbUrl: `${pathPart}?${thumbQs.toString()}`, fullUrl, thumbWidth };
+}
+
+function hydrateTaskBlobImage(
+  img: HTMLImageElement,
+  doc: Document,
+  allowLinks: boolean,
+  inAnchor: boolean,
+  sig?: AbortSignal,
+): boolean {
+  if (img.dataset?.['blobThumbWired'] === '1') return false;
+  const rawSrc = (img.getAttribute?.('src') || img.src || '').trim();
+  if (!rawSrc || !TASK_BLOB_PATH_RE.test(rawSrc)) return false;
+  const alt = (img.alt || img.getAttribute?.('alt') || '').trim();
+  const vw = doc.defaultView?.innerWidth;
+  const resolved = resolveTaskBlobThumb(rawSrc, vw, alt);
+  const isSvg = TASK_SVG_NAME_RE.test(alt);
+  const fullUrl = resolved ? resolved.fullUrl : rawSrc;
+  if (img.dataset) {
+    img.dataset['blobThumbWired'] = '1';
+    img.dataset['fullSrc'] = fullUrl;
+  }
+  img.loading = 'lazy';
+  img.decoding = 'async';
+  if (resolved && rawSrc !== resolved.thumbUrl) {
+    img.setAttribute('src', resolved.thumbUrl);
+  }
+  let addedAnchor = false;
+  const parent = img.parentNode as HTMLElement | null;
+  let ancAnchor: HTMLElement | null = null;
+  if (inAnchor) {
+    for (let cur = parent; cur; cur = cur.parentNode as HTMLElement | null) {
+      if ((cur.tagName ?? '').toLowerCase() === 'a') { ancAnchor = cur; break; }
+    }
+  }
+  if (ancAnchor) {
+    const href = (ancAnchor.getAttribute?.('href') ?? '').trim();
+    const hrefTarget = resolveTaskBlobThumb(href, vw);
+    if (hrefTarget && hrefTarget.fullUrl === fullUrl && href !== fullUrl) {
+      ancAnchor.setAttribute('href', fullUrl);
+    }
+  } else if (allowLinks && !inAnchor && parent) {
+    const a = mkTaskEl(doc, 'a', 'imp-tasks-md-img-link');
+    a.setAttribute('href', fullUrl);
+    a.setAttribute('target', '_blank');
+    a.setAttribute('rel', 'noopener noreferrer');
+    replaceChildWithNodes(parent, img, [a]);
+    a.appendChild(img);
+    isolateTaskAnchor(a, sig);
+    addedAnchor = true;
+  }
+  const replaceWithLabel = (): void => {
+    const host = img.parentNode;
+    if (!host) return;
+    const label = alt || 'Attachment';
+    replaceChildWithNodes(host, img, [makeTextNode(doc, label)]);
+  };
+  if (isSvg) {
+    replaceWithLabel();
+    return addedAnchor;
+  }
+  if (typeof img.addEventListener === 'function') {
+    let triedFallback = img.dataset?.['thumbFallback'] === '1';
+    img.addEventListener('error', () => {
+      if (resolved && !triedFallback && img.getAttribute?.('src') !== fullUrl) {
+        triedFallback = true;
+        if (img.dataset) img.dataset['thumbFallback'] = '1';
+        img.setAttribute('src', fullUrl);
+        return;
+      }
+      replaceWithLabel();
+    }, sig ? { signal: sig } : undefined);
+  }
+  return addedAnchor;
+}
+
+function hydrateMarkdownSubtree(
+  root: Node,
+  doc: Document,
+  getOpts: () => TaskMarkdownOptions | undefined,
+  allowLinks: boolean,
+  stripImages: boolean,
+): boolean {
+  const opts = getOpts();
+  const profileCtx = resolveMdProfileContext(opts);
+  const sig = opts?.signal;
+  let hasAnchor = false;
+  const textHits: Node[] = [];
+  const unwrapAnchors: HTMLElement[] = [];
+  const imageHits: HTMLImageElement[] = [];
+  const inlineImages: Array<{ readonly img: HTMLImageElement; readonly inAnchor: boolean }> = [];
+
+  const walk = (node: Node, inAnchor: boolean): void => {
+    for (const c of Array.from(node.childNodes)) {
+      if (isTextLikeNode(c)) {
+        if (!inAnchor && allowLinks && (c.textContent ?? '').includes('@')) textHits.push(c);
+        continue;
+      }
+      const el = c as HTMLElement;
+      const tag = (el.tagName ?? '').toLowerCase();
+      if (!tag) continue;
+      if (tag === 'img') {
+        if (stripImages) imageHits.push(el as HTMLImageElement);
+        else inlineImages.push({ img: el as HTMLImageElement, inAnchor });
+        continue;
+      }
+      if (tag === 'a') {
+        if (allowLinks) {
+          isolateTaskAnchor(el, sig);
+          hasAnchor = true;
+        } else {
+          unwrapAnchors.push(el);
+        }
+        walk(el, true);
+        continue;
+      }
+      if (MENTION_SKIP_TAGS.has(tag)) continue;
+      walk(el, inAnchor);
+    }
+  };
+  walk(root, false);
+
+  for (const img of imageHits) {
+    const parent = img.parentNode;
+    if (!parent) continue;
+    const alt = (img.alt || img.getAttribute?.('alt') || '').trim();
+    replaceChildWithNodes(parent, img, alt ? [makeTextNode(doc, alt)] : []);
+  }
+  for (const { img, inAnchor } of inlineImages) {
+    if (hydrateTaskBlobImage(img, doc, allowLinks, inAnchor, sig)) hasAnchor = true;
+  }
+  for (const a of unwrapAnchors) {
+    const parent = a.parentNode;
+    if (!parent) continue;
+    const kids = Array.from(a.childNodes);
+    const sp = mkTaskEl(doc, 'span', 'imp-tasks-md-link-text');
+    if (kids.length > 0) {
+      for (const k of kids) sp.append(k);
+    } else if (a.textContent) {
+      sp.textContent = a.textContent;
+    }
+    replaceChildWithNodes(parent, a, [sp]);
+  }
+  for (const tn of textHits) {
+    const parent = tn.parentNode;
+    if (!parent) continue;
+    const raw = tn.textContent ?? '';
+    const spans = splitTaskMentionSpans(raw);
+    const targets = resolveSpanTargets(spans, profileCtx);
+    if (!targets.some((t) => t !== null)) continue;
+    hasAnchor = true;
+    replaceChildWithNodes(parent, tn, buildMentionSpanNodes(doc, spans, targets, getOpts, opts?.className, sig));
+  }
+  return hasAnchor;
+}
+
+function buildInlineMarkdownNodes(
+  doc: Document,
+  norm: string,
+  getOpts: () => TaskMarkdownOptions | undefined,
+  allowLinks: boolean,
+): { readonly nodes: readonly Node[]; readonly hasAnchor: boolean } {
+  const stage = doc.createElement('span');
+  if (INLINE_MD_HINT_RE.test(norm) && typeof doc.createTextNode === 'function') {
+    appendMarkdownInline(doc, stage, norm, false, 0, false);
+  } else {
+    stage.append(makeTextNode(doc, norm));
+  }
+  const hasAnchor = hydrateMarkdownSubtree(stage, doc, getOpts, allowLinks, true);
+  return { nodes: Array.from(stage.childNodes), hasAnchor };
+}
+
+/** Appends sanitized single-line inline markdown (with isolated links and `@mentions`) to `dst`. */
+export function appendTaskInlineMarkdown(
+  dst: HTMLElement,
+  text: string,
+  opts?: TaskMarkdownOptions,
+): boolean {
+  const norm = normalizeTaskInlineMarkdown(text);
+  if (!norm) return false;
+  const doc = dst.ownerDocument;
+  const allowLinks = opts?.allowLinks !== false;
+  const { nodes, hasAnchor } = buildInlineMarkdownNodes(doc, norm, () => opts, allowLinks);
+  for (const n of nodes) dst.append(n);
+  return hasAnchor;
+}
+
+/**
+ * Sets `el` to sanitized inline markdown using `@imp/components/markdown`, preserving DOM nodes
+ * (and plain-text `@mention` `<a>` identity) across unchanged or text-only SSE updates.
+ */
+export function setTaskInlineMarkdown(
+  el: HTMLElement,
+  text: string,
+  opts?: TaskMarkdownOptions,
+): boolean {
+  inlineMdOptsCache.set(el, opts);
+  el.classList.add('imp-tasks-md-inline');
+  const norm = normalizeTaskInlineMarkdown(text);
+  const allowLinks = opts?.allowLinks !== false;
+  const prev = inlineMdSigCache.get(el);
+  const doc = el.ownerDocument;
+  const hasMdHint = INLINE_MD_HINT_RE.test(norm);
+
+  if (!hasMdHint && (!allowLinks || !norm.includes('@'))) {
+    const sig = `p\0${norm}`;
+    if (prev === sig && el.textContent === norm) return false;
+    el.replaceChildren();
+    el.textContent = norm;
+    inlineMdSigCache.set(el, sig);
+    return true;
+  }
+
+  if (!hasMdHint && allowLinks) {
+    return applyMentionSpansInPlace(
+      el,
+      norm,
+      inlineMdSigCache,
+      resolveMdProfileContext(opts),
+      () => inlineMdOptsCache.get(el),
+      opts?.className,
+      opts?.signal,
+    );
+  }
+
+  const ctxSig = mdProfileCtxSig(opts, norm, allowLinks);
+  const sig = `m\0${allowLinks ? '1' : '0'}\0${opts?.className ?? ''}\0${ctxSig}\0${norm}`;
+  if (prev === sig) return false;
+  const getOpts = (): TaskMarkdownOptions | undefined => inlineMdOptsCache.get(el);
+  const { nodes } = buildInlineMarkdownNodes(doc, norm, getOpts, allowLinks);
+  el.replaceChildren(...nodes);
+  inlineMdSigCache.set(el, sig);
+  return true;
+}
+
+function attachDelegatedMarkdownIsolation(md: HTMLElement, sig?: AbortSignal): void {
+  if (delegatedMdSet.has(md)) return;
+  delegatedMdSet.add(md);
+  const lo = sig ? { signal: sig } : undefined;
+  const findAnchor = (target: EventTarget | null): boolean => {
+    let cur = target as Node | null;
+    while (cur && cur !== md) {
+      if (((cur as HTMLElement).tagName ?? '').toUpperCase() === 'A') return true;
+      cur = cur.parentNode;
+    }
+    return false;
+  };
+  const stopIfAnchor = (ev: Event): void => {
+    if (findAnchor(ev.target)) ev.stopPropagation();
+  };
+  const plo: AddEventListenerOptions = sig ? { passive: true, signal: sig } : { passive: true };
+  md.addEventListener('pointerdown', stopIfAnchor, plo);
+  md.addEventListener('pointerup', stopIfAnchor, plo);
+  md.addEventListener('dblclick', stopIfAnchor, lo);
+  md.addEventListener('click', stopIfAnchor, lo);
+  md.addEventListener('keydown', (ev) => {
+    if (isActivationKey(ev) && findAnchor(ev.target)) ev.stopPropagation();
+  }, lo);
+  md.addEventListener('keyup', (ev) => {
+    if (isActivationKey(ev) && findAnchor(ev.target)) ev.stopPropagation();
+  }, lo);
+}
+
+function enhanceBlockMarkdownEl(md: ImpMarkdown): void {
+  const doc = md.ownerDocument;
+  const getOpts = (): TaskMarkdownOptions | undefined => blockMdOptsCache.get(md);
+  const allowLinks = getOpts()?.allowLinks !== false;
+  for (const child of Array.from(md.children)) {
+    const key = child.classList.contains('imp-md-table-wrap')
+      ? (child.firstElementChild ?? child)
+      : child;
+    if (enhancedBlockSet.has(key)) continue;
+    enhancedBlockSet.add(key);
+    hydrateMarkdownSubtree(child, doc, getOpts, allowLinks, false);
+  }
+}
+
+/** Hydrates links and `@mentions` on any `<imp-markdown class="imp-tasks-md">` under `root`. */
+export function flushTaskMarkdown(root: HTMLElement): void {
+  for (const el of Array.from(root.querySelectorAll('.imp-tasks-md'))) {
+    if (el.tagName === 'IMP-MARKDOWN') enhanceBlockMarkdownEl(el as ImpMarkdown);
+  }
+}
+
+/**
+ * Renders sanitized GFM block markdown inside `el` via `<imp-markdown class="imp-tasks-md">`,
+ * reusing the existing element and hydrating isolated links and `@mentions` after connect.
+ */
+export function setTaskBlockMarkdown(
+  el: HTMLElement,
+  text: string,
+  opts?: TaskMarkdownOptions,
+  reuseMd?: ImpMarkdown,
+): ImpMarkdown {
+  const doc = el.ownerDocument;
+  const norm = normalizeTaskMarkdown(text);
+  const allowLinks = opts?.allowLinks !== false;
+  const ctxSig = mdProfileCtxSig(opts, norm, allowLinks);
+  const ctxPrefix = `${allowLinks ? '1' : '0'}\0${opts?.className ?? ''}\0${ctxSig}\0`;
+  const sig = `${ctxPrefix}${norm}`;
+  const candidate =
+    reuseMd
+    ?? (el.firstElementChild?.tagName === 'IMP-MARKDOWN'
+      && el.firstElementChild.classList.contains('imp-tasks-md')
+      ? (el.firstElementChild as ImpMarkdown)
+      : null);
+  const candSig = candidate ? blockMdSigCache.get(candidate) : undefined;
+  const existing = candidate && (candSig === undefined || candSig.startsWith(ctxPrefix)) ? candidate : null;
+  const md = existing ?? (doc.createElement('imp-markdown') as ImpMarkdown);
+  md.classList.add('imp-tasks-md');
+  blockMdOptsCache.set(md, opts);
+  attachDelegatedMarkdownIsolation(md, opts?.signal);
+  el.classList.remove('imp-tasks-md-inline');
+  inlineMdSigCache.delete(el);
+
+  if (blockMdSigCache.get(md) !== sig) {
+    md.src = norm;
+    blockMdSigCache.set(md, sig);
+  }
+  if (md.parentNode !== el || el.childNodes.length !== 1) {
+    el.replaceChildren(md);
+  }
+  if (md.children.length > 0) {
+    enhanceBlockMarkdownEl(md);
+  } else if (norm.trim() && !opts?.signal?.aborted) {
+    queueMicrotask(() => {
+      if (!opts?.signal?.aborted && md.children.length > 0) enhanceBlockMarkdownEl(md);
+    });
+  }
+  return md;
+}
+
+/** Renders block `<imp-markdown>` when `text` is multi-line/block, else inline markdown. */
+export function setTaskRichMarkdown(
+  el: HTMLElement,
+  text: string,
+  opts?: TaskMarkdownOptions,
+): void {
+  if (hasTaskBlockMarkdown(text)) {
+    setTaskBlockMarkdown(el, text, opts);
+  } else {
+    setTaskInlineMarkdown(el, text, opts);
+  }
+}
+
+/**
+ * Creates a clickable title/link control with inline markdown; uses `<span role="button">` when
+ * rendered content contains `<a>` links or `@mentions` so interactive anchors are never nested in
+ * `<button>`.
+ */
+export function createTaskMarkdownTitleEl(
+  doc: Document,
+  text: string,
+  className: string,
+  onActivate: () => void,
+  opts?: TaskMarkdownOptions,
+): HTMLElement {
+  const lo = opts?.signal ? { signal: opts.signal } : undefined;
+  const norm = normalizeTaskInlineMarkdown(text);
+  const allowLinks = opts?.allowLinks !== false;
+  const { nodes, hasAnchor } = buildInlineMarkdownNodes(doc, norm, () => opts, allowLinks);
+  const cls = `${className} imp-tasks-md-inline`.trim();
+  if (hasAnchor) {
+    const span = doc.createElement('span');
+    span.className = cls;
+    span.setAttribute('role', 'button');
+    span.tabIndex = 0;
+    span.replaceChildren(...nodes);
+    span.addEventListener('click', () => onActivate(), lo);
+    span.addEventListener('keydown', (ev) => {
+      if (!isActivationKey(ev) || ev.target !== span) return;
+      ev.preventDefault();
+      onActivate();
+    }, lo);
+    return span;
+  }
+  const btn = doc.createElement('button');
+  btn.type = 'button';
+  btn.className = cls;
+  if (nodes.length === 1 && isTextLikeNode(nodes[0]!)) {
+    btn.textContent = nodes[0]!.textContent ?? '';
+  } else {
+    btn.replaceChildren(...nodes);
+  }
+  btn.addEventListener('click', () => onActivate(), lo);
+  return btn;
+}
+
+export function createBadgeEl(
+  doc: Document,
+  text: string,
+  tone: BadgeTone = 'neutral',
+  variant: 'soft' | 'solid' | 'outline' | 'dot' = 'soft',
+): ImpBadge {
+  const b = doc.createElement('imp-badge') as ImpBadge;
+  b.tone = tone;
+  b.variant = variant;
+  b.size = 'sm';
+  b.textContent = text;
+  return b;
+}
+
+export function createAutoHandlingBadge(doc: Document, label: string): ImpBadge {
+  const b = createBadgeEl(doc, label, 'info', 'soft');
+  b.dataset['part'] = 'auto-handling-badge';
+  b.title = `${label} \u2014 no action needed`;
+  return b;
+}
+
+export function createBtnEl(
+  doc: Document,
+  label: string,
+  opts: {
+    readonly variant?: 'primary' | 'secondary' | 'outline' | 'ghost' | 'danger';
+    readonly size?: 'sm' | 'md';
+    readonly className?: string;
+    readonly disabled?: boolean;
+    readonly loading?: boolean;
+    readonly action?: string;
+    readonly title?: string;
+    readonly markdown?: boolean;
+    readonly onClick?: (ev: Event) => void;
+  } = {},
+): ImpButton {
+  const btn = doc.createElement('imp-button') as ImpButton;
+  btn.variant = opts.variant ?? 'secondary';
+  btn.size = opts.size ?? 'sm';
+  if (opts.markdown) {
+    const norm = normalizeTaskInlineMarkdown(label);
+    if (INLINE_MD_HINT_RE.test(norm)) {
+      const span = mkTaskEl(doc, 'span', 'imp-tasks-btn-label');
+      setTaskInlineMarkdown(span, norm, { allowLinks: false });
+      btn.append(span);
+    } else {
+      btn.textContent = norm;
+    }
+  } else {
+    btn.textContent = label;
+  }
+  if (opts.className) btn.className = opts.className;
+  if (opts.loading) btn.loading = true;
+  if (opts.disabled) btn.disabled = true;
+  if (opts.action) btn.dataset['action'] = opts.action;
+  if (opts.title) btn.title = opts.title;
+  if (opts.onClick) {
+    // `<imp-button>` emits `imp-action` (never `imp-click`) for pointer, touch, Enter/Space, and AT presses.
+    btn.addEventListener('imp-action', opts.onClick);
+  }
+  return btn;
+}
+
+/** Returns the button variant for a decision option, highlighting a matched recommendation. */
+export function decisionOptionVariant(card: TaskDecisionCard, index: number): 'primary' | 'secondary' {
+  if (card.recommendedIndex < 0) return 'primary';
+  return index === card.recommendedIndex ? 'primary' : 'secondary';
+}
+
+/** Renders the shared 3-part decision packet (`why_blocked`, question, `recommendation`). */
+export function renderTaskDecisionPacket(
+  doc: Document,
+  card: TaskDecisionCard,
+  mdOpts: TaskMarkdownOptions,
+  opts: {
+    readonly embedded?: boolean;
+    readonly plainText?: boolean;
+    readonly mountMd?: (slot: string, hostEl: HTMLElement, text: string) => void;
+  } = {},
+): HTMLElement {
+  const box = mkTaskEl(doc, 'div', 'imp-tasks-decision-packet', undefined, 'decision-packet');
+  if (opts.embedded) box.dataset['embedded'] = 'true';
+
+  const fill = (slot: string, hostEl: HTMLElement, text: string): void => {
+    if (opts.plainText) {
+      hostEl.textContent = text;
+    } else if (opts.mountMd) {
+      opts.mountMd(slot, hostEl, text);
+    } else {
+      setTaskRichMarkdown(hostEl, text, mdOpts);
+    }
+  };
+  const addRow = (part: string, label: string, slot: string, text: string, extraValClass?: string): void => {
+    const row = mkTaskEl(doc, 'div', 'imp-tasks-decision-row');
+    row.dataset['part'] = part;
+    const key = mkTaskEl(doc, 'div', 'imp-tasks-decision-key', label);
+    const val = doc.createElement('div');
+    val.className = extraValClass ? `imp-tasks-decision-val ${extraValClass}` : 'imp-tasks-decision-val';
+    fill(slot, val, text);
+    row.append(key, val);
+    box.append(row);
+  };
+
+  const why = card.whyBlocked;
+  const distinctQuestion = Boolean(card.question && (!why || card.question.trim() !== why.trim()));
+  if (why) {
+    addRow(
+      'decision-why-blocked',
+      'Why blocked',
+      'decision:why',
+      why,
+      opts.embedded && !distinctQuestion ? 'imp-tasks-decision-question' : undefined,
+    );
+  }
+  if (distinctQuestion) {
+    addRow(
+      'decision-question',
+      'Decision',
+      'decision',
+      card.question,
+      opts.embedded ? 'imp-tasks-decision-question' : undefined,
+    );
+  }
+  if (card.recommendation) {
+    addRow('decision-recommendation', 'Recommendation', 'decision:rec', card.recommendation);
+  }
+  return box;
+}
+
+/** Renders the shared plain-English diagnosis block for stalled/failed board cards and detail banners. */
+export function renderTaskStallBox(
+  doc: Document,
+  diag: TaskStallDiagnosis,
+  mdOpts: TaskMarkdownOptions,
+  opts: {
+    readonly embedded?: boolean;
+    readonly showDetail?: boolean;
+    readonly keepDetailOpen?: boolean;
+  } = {},
+): HTMLElement {
+  const box = mkTaskEl(doc, 'div', 'imp-tasks-stall', undefined, 'stall-box');
+  box.dataset['tone'] = diag.tone;
+  box.dataset['stallKind'] = diag.kind;
+  if (diag.autoHandlingKind) box.dataset['autoHandling'] = diag.autoHandlingKind;
+  if (opts.embedded) box.dataset['embedded'] = 'true';
+
+  const headline = mkTaskEl(doc, 'div', 'imp-tasks-stall-headline', diag.headline, 'stall-headline');
+  box.append(headline);
+
+  const rows = mkTaskEl(doc, 'div', 'imp-tasks-stall-rows');
+  const addRow = (part: string, label: string, fill: (val: HTMLElement) => void, mono = false): void => {
+    const row = mkTaskEl(doc, 'div', 'imp-tasks-stall-row');
+    row.dataset['part'] = part;
+    const key = mkTaskEl(doc, 'span', 'imp-tasks-stall-key', `${label}:`);
+    const val = doc.createElement('span');
+    val.className = mono ? 'imp-tasks-stall-val is-mono' : 'imp-tasks-stall-val';
+    fill(val);
+    row.append(key, makeTextNode(doc, ' '), val);
+    rows.append(row);
+  };
+
+  if (diag.cause && diag.causeLabel) {
+    addRow('stall-cause', diag.causeLabel, (val) => { val.textContent = diag.cause!; });
+  }
+  if (diag.conflicts) {
+    addRow('stall-conflicts', 'Conflicts', (val) => { val.textContent = diag.conflicts!; }, true);
+  }
+  if (diag.actor && diag.actorStatusText) {
+    addRow('stall-actor', diag.actorRole, (val) => {
+      if (diag.actorState) val.dataset['actorState'] = diag.actorState;
+      val.append(
+        createTaskPrincipalNode(doc, diag.actor!, mdOpts),
+        makeTextNode(doc, ` \u2014 ${diag.actorStatusText!}`),
+      );
+    });
+  }
+  if (diag.progress) {
+    addRow('stall-progress', 'Progress', (val) => { setTaskInlineMarkdown(val, diag.progress!, mdOpts); });
+  }
+  if (rows.childNodes.length > 0) box.append(rows);
+
+  const guide = mkTaskEl(doc, 'p', 'imp-tasks-stall-guide', diag.guidance, 'stall-guidance');
+  box.append(guide);
+
+  if (opts.showDetail && diag.detail) {
+    const det = mkTaskEl(doc, 'details', 'imp-tasks-blocker-details', undefined, 'stall-details');
+    det.open = Boolean(opts.keepDetailOpen);
+    const sum = mkTaskEl(doc, 'summary', '', 'Full error & context');
+    const pre = mkTaskEl(doc, 'pre', 'imp-tasks-blocker-pre', diag.detail);
+    det.append(sum, pre);
+    box.append(det);
+  }
+
+  return box;
+}
+
+export const NUDGE_ACTION = 'nudge-unblock';
+
+/** Updates a lead-nudge `Unblock` button in place while keeping `<imp-button>`'s overlay intact. */
+export function syncNudgeBtn(btn: ImpButton, untilMs: number | null, busy = false, nowMs = Date.now()): void {
+  const nudged = untilMs !== null && untilMs > nowMs;
+  const lbl = btn.querySelector<HTMLElement>('[data-part="nudge-label"]');
+  const text = nudged ? 'Nudged' : 'Unblock';
+  if (lbl && lbl.textContent !== text) lbl.textContent = text;
+  const title = nudged
+    ? `Lead nudged \u2014 try again in ${formatTaskCompactDuration(untilMs - nowMs)}`
+    : 'Nudge lead to investigate and unblock this task';
+  if (btn.title !== title) btn.title = title;
+  if (nudged) btn.dataset['nudged'] = 'true';
+  else delete btn.dataset['nudged'];
+  const dis = nudged || busy;
+  if (Boolean(btn.disabled) !== dis) btn.disabled = dis;
+}
+
+export function createNudgeBtn(doc: Document, onClick: () => void, untilMs: number | null = null, busy = false): ImpButton {
+  const btn = createBtnEl(doc, '', { variant: 'secondary', action: NUDGE_ACTION, onClick });
+  btn.append(mkTaskEl(doc, 'span', '', 'Unblock', 'nudge-label'));
+  syncNudgeBtn(btn, untilMs, busy);
+  return btn;
+}
+
+export function readNudgeRes(res: unknown): { readonly at: number | null; readonly cooldown: boolean } {
+  const r = res && typeof res === 'object' ? res as Record<string, unknown> : null;
+  const at = r?.['last_nudged_at_ms'];
+  return { at: typeof at === 'number' && Number.isFinite(at) && at > 0 ? at : null, cooldown: r?.['cooldown'] === true };
+}
+
+export const nudgeTask = (client: Pick<ImpClient, 'fetch'>, taskId: string, storeId?: string, signal?: AbortSignal): Promise<unknown> =>
+  postTaskJson(client, 'POST', `${TASKS_LIST_PATH}/${encodeURIComponent(taskId)}/nudge`, {}, storeId, signal);
+
+type StallAct = 'retry' | 'unblock' | 'nudge' | 'inspect' | 'park' | 'defer';
+const STALL_ORDER: Record<TaskStallDiagnosis['primaryAction'], readonly StallAct[]> = {
+  none: ['inspect', 'nudge', 'unblock', 'retry', 'park', 'defer'],
+  defer: ['defer', 'inspect', 'nudge', 'unblock', 'retry', 'park'],
+  inspect: ['inspect', 'nudge', 'unblock', 'retry', 'defer', 'park'],
+  unblock: ['unblock', 'nudge', 'retry', 'inspect', 'park', 'defer'],
+  retry: ['retry', 'unblock', 'nudge', 'inspect', 'park', 'defer'],
+};
+
+/** Appends contextual 1-tap stalled/failed actions ordered around `diag.primaryAction`. */
+export function appendTaskStallActions(
+  doc: Document,
+  row: HTMLElement,
+  diag: TaskStallDiagnosis,
+  opts: {
+    readonly deferLabel: string;
+    readonly deferDuration: string;
+    readonly disabled: boolean;
+    readonly nudgeUntil?: number | null;
+    readonly onRetry: () => void;
+    readonly onUnblock: () => void;
+    readonly onNudge?: (() => void) | undefined;
+    readonly onPark: () => void;
+    readonly onDefer: () => void;
+    readonly onInspect?: () => void;
+  },
+): void {
+  const isAuto = Boolean(diag.autoHandlingKind);
+  const specs: Record<Exclude<StallAct, 'nudge'>, readonly [string, string, (() => void) | undefined, boolean]> = {
+    retry: ['Retry', diag.actorState === 'working' ? 'Requeue task as Todo (a worker is still running)' : 'Requeue task as Todo for another attempt', opts.onRetry, diag.canRetry],
+    unblock: ['Resume', 'Return task to In progress', opts.onUnblock, diag.canUnblock],
+    inspect: ['Details', 'Open full task context, errors, and thread', opts.onInspect, Boolean(opts.onInspect)],
+    park: ['Park', isAuto ? 'Hold task as parked and pause automation' : 'Hold task as parked and remove from Needs You', opts.onPark, true],
+    defer: [opts.deferLabel, isAuto ? `Snooze monitoring for ${opts.deferDuration}` : `Snooze from Needs You for ${opts.deferDuration}`, opts.onDefer, true],
+  };
+  for (const act of STALL_ORDER[diag.primaryAction]) {
+    if (act === 'nudge') {
+      if (opts.onNudge) row.append(createNudgeBtn(doc, opts.onNudge, opts.nudgeUntil ?? null, opts.disabled));
+      continue;
+    }
+    const [label, title, onClick, show] = specs[act];
+    if (!show || !onClick) continue;
+    const variant = act === diag.primaryAction ? 'primary'
+      : act === 'inspect' ? 'outline'
+        : act === 'retry' || act === 'unblock' || (act === 'defer' && !opts.onInspect && !isAuto) ? 'secondary' : 'ghost';
+    row.append(createBtnEl(doc, label, { variant, action: act, disabled: act !== 'inspect' && opts.disabled, title, onClick }));
+  }
+}
+
+export async function postTaskJson(
+  client: Pick<ImpClient, 'fetch'>,
+  method: 'POST' | 'PATCH',
+  path: string,
+  payload: Record<string, unknown>,
+  storeId?: string,
+  signal?: AbortSignal,
+): Promise<unknown> {
+  return requestTaskJson(client, method, path, payload, storeId, signal);
+}
+
+export async function submitTaskDecisionOrUnblock(
+  client: Pick<ImpClient, 'fetch'>,
+  task: TaskRow,
+  answer: string,
+  storeId?: string,
+  signal?: AbortSignal,
+  outbox?: TasksOutboxState | null,
+  sourceView?: string,
+): Promise<TaskMutationResult> {
+  const trimmed = answer.trim();
+  if (!trimmed) throw new Error('Reply text cannot be empty');
+  const sv = parseOptionalSourceView(sourceView);
+  const base = { client, taskId: task.id, ...(outbox !== undefined ? { outbox } : {}), ...(storeId !== undefined ? { storeId } : {}), ...(signal ? { signal } : {}) };
+  const d = task.decision;
+  if (d) return submitTaskDecide({ ...base, input: { action: 'resolve', answer: trimmed, expected_version: task.version, ...(d.id ? { decision_id: d.id } : {}), ...(d.resume_status ? { resume_status: d.resume_status } : {}) } });
+  const resume = task.status === 'blocked' || task.status === 'needs_decision';
+  return submitTaskUpdate({ ...base, input: { expected_version: task.version, ...(resume ? { status: 'in_progress' } : {}), reply: trimmed, ...(sv ? { source_view: sv } : {}) } });
+}
+
+export async function deferTask(
+  client: Pick<ImpClient, 'fetch'>,
+  task: TaskRow,
+  deferMs: number,
+  storeId?: string,
+  signal?: AbortSignal,
+): Promise<void> {
+  const windowMs = Number.isFinite(deferMs) && deferMs >= 60_000 ? Math.floor(deferMs) : DEFAULT_TASK_DEFER_MS;
+  await postTaskJson(
+    client,
+    'PATCH',
+    `${TASKS_LIST_PATH}/${encodeURIComponent(task.id)}`,
+    { expected_version: task.version, deferred_until_ms: Date.now() + windowMs },
+    storeId,
+    signal,
+  );
+}
+
+export async function resolveTaskProposal(
+  client: Pick<ImpClient, 'fetch'>,
+  proposalId: string,
+  action: 'accept' | 'dismiss' | 'defer',
+  storeId?: string,
+  title?: string,
+  signal?: AbortSignal,
+  opts?: {
+    readonly expectedVersion?: number;
+    readonly memberIds?: readonly string[];
+    readonly outbox?: TasksOutboxState | null;
+    readonly deferredUntilMs?: number;
+  },
+): Promise<TaskMutationResult | undefined> {
+  if (action === 'defer') {
+    await postTaskJson(
+      client,
+      'POST',
+      `${TASKS_PROPOSAL_RESOLVE_PREFIX}/${encodeURIComponent(proposalId)}/resolve`,
+      {
+        action,
+        ...(opts?.expectedVersion !== undefined ? { expected_version: opts.expectedVersion } : {}),
+        ...(typeof opts?.deferredUntilMs === 'number' ? { deferred_until_ms: opts.deferredUntilMs } : {}),
+      },
+      storeId,
+      signal,
+    );
+    return undefined;
+  }
+  return submitTaskProposalResolve({
+    client,
+    ...(opts?.outbox !== undefined ? { outbox: opts.outbox } : {}),
+    proposalId,
+    input: {
+      action,
+      ...(title && title.trim() ? { title: title.trim() } : {}),
+      ...(opts?.expectedVersion !== undefined ? { expected_version: opts.expectedVersion } : {}),
+      ...(opts?.memberIds ? { member_ids: opts.memberIds } : {}),
+    },
+    ...(storeId !== undefined ? { storeId } : {}),
+    ...(signal ? { signal } : {}),
+  });
+}
+
+export type TaskRowPatcher = (cur: TaskRow, ver?: number) => TaskRow;
+export interface TaskMutMeta {
+  readonly pending: string;
+  readonly done: string;
+  readonly errorTitle: string;
+  readonly tone?: ToastTone;
+  readonly requireOnline: boolean;
+  readonly patch?: TaskRowPatcher;
+}
+const NO_ATT = { attention: null, attention_reason: null, auto_handling: null } as const;
+const TASK_ACT = {
+  defer: ['Deferring', 'Deferred', 'defer', 1, 1],
+  retry: ['Retrying', 'Retry requested for', 'retry', 0, 0],
+  unblock: ['Resuming', 'Resumed', 'resume', 0, 0],
+  nudge: ['Nudging lead for', 'Nudged lead to unblock', 'nudge lead for', 0, 1],
+  park: ['Parking', 'Parked', 'park', 1, 1],
+  decide: ['Sending decision for', 'Decision sent for', 'send decision for', 0, 0],
+  reply: ['Sending reply for', 'Reply sent for', 'send reply for', 0, 0],
+  thread: ['Sending reply on', 'Reply sent on', 'send reply on', 0, 0],
+  approve: ['Approving', 'Approved', 'approve', 0, 1],
+  changes: ['Requesting changes on', 'Requested changes on', 'request changes on', 1, 1],
+  accept: ['Accepting', 'Accepted', 'accept', 0, 1],
+  reject: ['Rejecting', 'Rejected', 'reject', 1, 1],
+  clearWait: ['Clearing wait on', 'Cleared wait on', 'clear wait on', 1, 1],
+  unparent: ['Unparenting', 'Unparented', 'unparent', 1, 0],
+  reopen: ['Reopening', 'Reopened', 'reopen', 0, 0],
+  archive: ['Archiving', 'Archived', 'archive', 1, 0],
+  title: ['Saving title for', 'Saved title for', 'save title for', 0, 1],
+  addDep: ['Adding prerequisite', 'Added prerequisite', 'add prerequisite', 0, 0],
+  unlink: ['Unlinking', 'Unlinked', 'unlink', 1, 0],
+} as const;
+export type TaskActKind = keyof typeof TASK_ACT;
+const withStatus = (tags: readonly string[], s: TaskStatus, drop?: (g: string) => boolean): string[] =>
+  [...tags.filter((g) => !g.startsWith('status:') && (!drop || !drop(g))), `status:${s}`];
+const dropWaits = (r: TaskRow, rm: ReadonlySet<string>): Partial<TaskRow> =>
+  r.waiting_on ? { waiting_on: r.waiting_on.filter((w) => !rm.has(canonicalWaitTarget(w))) } : {};
+const patchStatus = (s: TaskStatus, at = Date.now()): TaskRowPatcher =>
+  (r, v = r.version) => ({ ...r, status: s, version: v, updated_at: at, tags: withStatus(r.tags, s), ...(isTerminalStatus(s) ? NO_ATT : {}) });
+export const isQueuedTaskRes = (res: unknown): boolean =>
+  Boolean(res && typeof res === 'object' && (res as Record<string, unknown>)['queued'] === true);
+export const canClearTaskStall = (t: TaskRow, stallKind?: string | null): boolean =>
+  stallKind !== 'conflict_peeled' && !(t.waiting_on ?? []).some((w) => w.kind === 'external');
+export const taskRmWait = (waits: readonly string[]): Record<string, unknown> =>
+  waits.length > 0 ? { waiting_on: { remove: waits, reason: 'cleared' } } : {};
+export function buildTaskAct(
+  kind: TaskActKind, id: string, hasOutbox: boolean,
+  o?: { readonly waits?: readonly string[]; readonly ms?: number; readonly clear?: boolean; readonly patch?: TaskRowPatcher },
+): TaskMutMeta {
+  const [p, d, e, neu, onl] = TASK_ACT[kind];
+  const at = Date.now(), rm = o?.waits ? new Set(o.waits) : new Set<string>(), clear = Boolean(o?.clear);
+  let patch = o?.patch;
+  if (!patch) {
+    if (kind === 'defer') patch = (r, v = r.version) => ({ ...r, version: v, updated_at: at, deferred_until_ms: at + (o?.ms ?? 0), ...NO_ATT });
+    else if (kind === 'retry' || kind === 'unblock') {
+      const s: TaskStatus = kind === 'retry' ? 'todo' : 'in_progress';
+      patch = (r, v = r.version) => ({ ...r, status: s, version: v, updated_at: at, tags: withStatus(r.tags, s, (g) => g === 'circuit-open' || g === 'parked'), blocked_kind: null, blocked_reason: null, parked_reason: null, parked_stage: null, circuit_open: false, ...(r.blocker && r.blocker.category !== 'dependency' ? { blocker: null } : {}), ...(clear ? NO_ATT : {}) });
+    } else if (kind === 'park') {
+      patch = (r, v = r.version) => ({ ...r, status: 'blocked', blocked_kind: 'parked', version: v, updated_at: at, tags: [...withStatus(r.tags, 'blocked', (g) => g === 'parked'), 'parked'], ...(clear ? { blocker: null, ...NO_ATT } : {}) });
+    } else if (kind === 'decide' || kind === 'reply') {
+      patch = (r, v = r.version) => {
+        const s = r.decision ? normalizeTaskStatus(r.decision.resume_status ?? 'in_progress') : (r.status === 'blocked' || r.status === 'needs_decision' ? 'in_progress' : r.status);
+        return { ...r, status: s, version: v, updated_at: at, tags: withStatus(r.tags, s), ...(r.decision ? { decision: null } : {}), ...dropWaits(r, rm), ...NO_ATT };
+      };
+    } else if (kind === 'approve' || kind === 'changes') {
+      const ok = kind === 'approve';
+      patch = (r, v = r.version) => {
+        const n = (r.review?.approvals ?? 0) + (ok ? 1 : 0);
+        const s = ok ? (n >= (r.review?.required_approvals ?? 1) ? 'approved' : r.status) : (r.status === 'in_review' || r.status === 'approved' ? 'in_progress' : r.status);
+        return { ...r, status: s, version: v, updated_at: at, tags: withStatus(r.tags, s), ...(r.review && ok ? { review: { ...r.review, approvals: n } } : {}), ...dropWaits(r, rm), ...NO_ATT };
+      };
+    } else if (kind === 'accept' || kind === 'reject') {
+      const rej = kind === 'reject';
+      patch = (r, v = r.version) => {
+        const ft = r.tags.filter((g) => g.toLowerCase() !== 'triage');
+        return { ...r, ...(rej ? { status: 'archived' as const, resolution: 'wontfix' as const, tags: withStatus(ft, 'archived') } : { tags: ft }), version: v, updated_at: at, ...dropWaits(r, rm), ...NO_ATT };
+      };
+    } else if (kind === 'clearWait') patch = (r, v = r.version) => ({ ...r, version: v, updated_at: at, ...dropWaits(r, rm), ...NO_ATT });
+    else if (kind === 'reopen' || kind === 'archive') patch = patchStatus(kind === 'reopen' ? 'todo' : 'archived', at);
+    else if (kind === 'nudge') patch = (r, v = r.version) => ({ ...r, version: v, last_nudged_at_ms: o?.ms ?? at });
+  }
+  return { pending: `${p} ${id}\u2026`, done: `${d} ${id}`, errorTitle: `Could not ${e} ${id}`, ...(neu ? { tone: 'neutral' } : {}), requireOnline: Boolean(onl) || !hasOutbox, ...(patch ? { patch } : {}) };
+}
+
+function detailDrawerMode(win: Window | null): 'docked' | 'overlay' | 'sheet' {
+  if (!win) return 'docked';
+  if (win.innerWidth < 768) return 'sheet';
+  if (win.innerWidth < 1120) return 'overlay';
+  return 'docked';
+}
+
+export function mountTasksDetail(
+  root: HTMLElement,
+  ctx: WidgetContext,
+  host?: TasksUiHost,
+  options?: { readonly isStandaloneDrawer?: boolean; readonly onClose?: () => void },
+): TasksDetailHandle {
+  ensureTasksComponents();
+  const doc = root.ownerDocument;
+  const ac = new AbortController();
+  const sig = AbortSignal.any([ctx.signal, ac.signal]);
+  const { client, outboxState, hasOb, hasDeltaFilter, minIntervalMs: detailMinIntervalMs, syncSig, getCache, getStoreId, getSourceView, isOffline, getViewer, getScope, updateTask, patchTaskApi, toasts: detailToasts, warnOffline, readMutErr, settleMutErr, mkEl, act } = createTasksWidgetEnv(ctx, host, sig, doc);
+  const getDeferMs = (): number => {
+    const raw = host?.getSetting?.('plugins.tasks.sla.default_defer_ms');
+    return typeof raw === 'number' && Number.isFinite(raw) && raw >= 60_000 ? raw : DEFAULT_TASK_DEFER_MS;
+  };
+
+  if (!options?.isStandaloneDrawer) {
+    mountedDetailCount.value = mountedDetailCount.peek() + 1;
+  }
+
+  const navigateRoute = (args: Record<string, string>): void => {
+    if (host?.navigate) {
+      host.navigate(args);
+    } else {
+      void ctx.dispatch('workbench.navigate', args);
+    }
+  };
+  const navigateParams = (patch: Record<string, string>): void => {
+    navigateRoute({ view: 'tasks', ...patch });
+  };
+
+  const closeDetail = (): void => {
+    if (options?.onClose) options.onClose();
+    else navigateParams({ task: '' });
+  };
+
+  // List-detail `<imp-drawer side="end" pin="docked">` keeps `.imp-tasks-detail` as the single
+  // bounded scroller inside Workbench's split/drawer-trail/nav-stack pane (zero double scrim/scroll).
+  const drawer = doc.createElement('imp-drawer') as ImpDrawer;
+  drawer.className = 'imp-tasks-detail-drawer';
+  drawer.setAttribute('side', 'end');
+  drawer.setAttribute('pin', 'docked');
+  drawer.setAttribute('dismissible', 'true');
+  drawer.setAttribute('aria-label', 'Task detail drawer');
+  drawer.dataset['drawerMode'] = detailDrawerMode(doc.defaultView);
+  drawer.setAttribute('open', '');
+  drawer.addEventListener('imp-close', (ev) => {
+    if (ev.target !== drawer) return;
+    if (!sig.aborted && currentTaskId) closeDetail();
+  }, { signal: sig });
+  if (doc.defaultView) {
+    const win = doc.defaultView;
+    win.addEventListener('resize', () => {
+      const m = detailDrawerMode(win);
+      if (drawer.dataset['drawerMode'] !== m) drawer.dataset['drawerMode'] = m;
+    }, { signal: sig });
+  }
+
+  const shell = mkEl('section', 'imp-tasks-detail');
+  shell.setAttribute('aria-label', 'Task detail');
+  shell.setAttribute('data-part', 'scroll');
+  shell.tabIndex = 0;
+  drawer.append(shell);
+  root.replaceChildren(drawer);
+
+  const rawInitTask = ctx.params.peek()['task'];
+  let currentTaskId = typeof rawInitTask === 'string' ? rawInitTask.trim() : '';
+  let baseDetail: TaskDetailPayload | null = null;
+  let baseRaw: JsonValue | undefined;
+  let baseEtag: string | null = null;
+  let baseIsSeed = false;
+  let basePatchedAtGen = 0;
+  let detail: TaskDetailPayload | null = null;
+  let pendingStatus: PendingStatus | null = null;
+  let offlineUncached = false;
+  let notFound = false;
+  let loading = false;
+  let nudgeTimer: ReturnType<typeof setTimeout> | null = null;
+  let errorMsg: string | null = null;
+  let detailScopeGen = 0;
+  let detailMutSeq = 0;
+  let detailMutGen = 0;
+  interface PendingDetailPatch {
+    readonly token: number;
+    readonly gen: number;
+    readonly pending: boolean;
+    readonly patch: (cur: TaskDetailPayload) => TaskDetailPayload;
+  }
+  const pendingDetailPatches = new Map<string, PendingDetailPatch>();
+  const inFlightDetailTasks = new Map<string, number>();
+  const recomputeDetail = (): void => {
+    const pp = currentTaskId && baseDetail ? pendingDetailPatches.get(currentTaskId) : undefined;
+    const patched = pp && baseDetail ? pp.patch(baseDetail) : baseDetail;
+    const projected = applyTaskDetailOutboxOverlay(currentTaskId, patched, peekTasksOutbox(outboxState), getStoreId());
+    detail = projected.detail;
+    pendingStatus = projected.pendingStatus;
+  };
+  let mutating = false;
+  const syncMutating = (): void => { mutating = currentTaskId.length > 0 && inFlightDetailTasks.has(currentTaskId); };
+  let reqAc: AbortController | null = null;
+  let reqPromise: Promise<void> | null = null;
+  let reqKey: string | null = null;
+  let reqSeq = -1;
+  let reqDeltaGen = -1;
+  let relevantDeltaGen = 0;
+  let reqMutGen = -1;
+  const reloadQ = createReloadQueue();
+  const draftsByTask = new Map<string, { readonly thread: string; readonly decision: string }>();
+  const initSyncSnap = syncSig?.peek() ?? null;
+  const syncTracker = createTasksSyncTracker(initSyncSnap);
+  let lastScopeKey = getScope(initSyncSnap?.storeId).key;
+  const reloadT = createReloadTimer(doc, sig, 180, detailMinIntervalMs, detailMinIntervalMs > 0, () => Boolean(currentTaskId), () => { void load({ trailing: true }); });
+  let lastShellKey = '';
+  let lastThreadKey = '';
+  let lastEmittedTargetKey = '';
+  let renderedTaskId = '';
+  let deferredRender = false;
+  let touchActive = false;
+  let touchDeferredRender = false;
+  let touchTimer: ReturnType<typeof setTimeout> | null = null;
+  let editingTitle = false;
+  let showFullThread = false;
+  let replyMode: 'reply' | 'changes' = 'reply';
+  let decisionDraft = '';
+  let activeThreadId: string | null = null;
+  let activeThreadChannel = 'main';
+  let currentProfileCtx: TaskProfileContext = {};
+  let ageEls: Array<{ readonly el: HTMLElement; readonly ts: number }> = [];
+  let threadAgeEls: Array<{ readonly el: HTMLElement; readonly ts: number }> = [];
+  let mdCache = new Map<string, ImpMarkdown>();
+  const mdCacheByTask = new Map<string, Map<string, ImpMarkdown>>();
+  const setBounded = <V,>(m: Map<string, V>, k: string, v: V): void => {
+    m.delete(k); m.set(k, v);
+    while (m.size > TASKS_DETAIL_LRU_MAX) {
+      const first = m.keys().next().value;
+      if (first === undefined) break;
+      m.delete(first);
+    }
+  };
+  const saveTaskMdCache = (id: string, m: Map<string, ImpMarkdown>): void => { if (id && m.size) setBounded(mdCacheByTask, id, m); };
+  const clearMdCaches = (): void => { mdCache.clear(); mdCacheByTask.clear(); };
+  const reconcileChildren = (parent: HTMLElement, desired: readonly Node[]): void => {
+    const keep = new Set<Node>(desired);
+    for (let i = 0; i < desired.length; i += 1) {
+      const node = desired[i]!;
+      let cur = parent.childNodes[i] ?? null;
+      if (node.parentNode === parent) {
+        while (cur && !keep.has(cur)) {
+          parent.removeChild(cur);
+          cur = parent.childNodes[i] ?? null;
+        }
+      }
+      if (cur === node) continue;
+      // Insert new nodes before removing the displaced node so scroll height never drops mid-swap.
+      parent.insertBefore(node, cur);
+      if (cur && !keep.has(cur)) parent.removeChild(cur);
+    }
+    while (parent.childNodes.length > desired.length) {
+      parent.removeChild(parent.childNodes[parent.childNodes.length - 1]!);
+    }
+  };
+  interface CachedThreadRow {
+    readonly key: string;
+    readonly el: HTMLElement;
+    readonly ageEl: HTMLElement;
+    readonly ts: number;
+    readonly md: ImpMarkdown;
+  }
+  const threadRowCache = new Map<string, CachedThreadRow>();
+
+  const emitTaskTarget = (taskId: string, threadId: string | null): void => {
+    if (options?.isStandaloneDrawer) return;
+    const key = `${taskId}\0${threadId ?? ''}`;
+    if (key === lastEmittedTargetKey) return;
+    lastEmittedTargetKey = key;
+    root.dispatchEvent(
+      new CustomEvent(WORKBENCH_TASK_TARGET_EVENT, {
+        bubbles: true,
+        detail: { taskId, threadId, signal: sig },
+      }),
+    );
+  };
+
+  const refreshAgeEls = (): void => {
+    for (const { el, ts } of [...ageEls, ...threadAgeEls]) {
+      const nextAge = formatRelativeAge(ts);
+      if (el.textContent !== nextAge) el.textContent = nextAge;
+    }
+  };
+
+  const mdOpts: TaskMarkdownOptions = {
+    onOpenProfile: (target) => navigateTaskProfile(ctx, host, target),
+    getProfileContext: () => currentProfileCtx,
+    getViewerHandle: getViewer,
+    signal: sig,
+  };
+
+  const storeReader = createTaskStoreOverlayReader(ctx, host, sig, () => {
+    if (detail) render();
+  });
+
+  // Persistent <imp-select> controls preserve identity/focus across SSE refreshes
+  // and always read the latest `detail.task` (including expected_version) on commit.
+  const mkSel = (field: string, ph: string, opts: readonly SelectOption[], onChange: (cur: TaskRow, val: string) => void): ImpSelect => {
+    const s = doc.createElement('imp-select') as ImpSelect;
+    s.className = 'imp-tasks-select'; s.size = 'sm'; s.placeholder = ph;
+    s.dataset['taskField'] = field; s.setAttribute('aria-label', `Task ${field}`); s.options = opts;
+    s.addEventListener('imp-change', () => { const c = detail?.task; if (c) onChange(c, s.value); }, { signal: sig });
+    return s;
+  };
+  const updMeta = (id: string, pending: string, done: string, patch: TaskRowPatcher): DetailMutationOpts =>
+    ({ requireOnline: !hasOb, pending, done, errorTitle: `Could not update ${id}`, patch });
+  const statusSel = mkSel('status', 'Status', TASK_STATUS_OPTIONS, (c, v) => {
+    const ns = v as TaskStatus;
+    if (ns !== c.status) void runMutation(() => updateTask(c.id, { expected_version: c.version, status: ns }), updMeta(c.id, `Updating ${c.id} status\u2026`, `Updated ${c.id} to ${ns.replace(/_/g, ' ')}`, patchStatus(ns)));
+  });
+  const prioSel = mkSel('priority', 'P0', TASK_PRIORITY_OPTIONS, (c, v) => {
+    const np = Number(v), at = Date.now();
+    if (Number.isFinite(np) && np !== c.priority) void runMutation(() => updateTask(c.id, { expected_version: c.version, priority: np }), updMeta(c.id, `Updating ${c.id} priority\u2026`, `Set ${c.id} to P${np}`, (r) => ({ ...r, priority: np, updated_at: at })));
+  });
+
+  // Persistent header, footer, and add-dep chrome avoid disconnecting <imp-select> and
+  // rebuilding <imp-button> SVG overlays/drivables on warm in-place task-to-task swaps.
+  const headEl = mkEl('header', 'imp-tasks-detail-head');
+  const headTopEl = mkEl('div', 'imp-tasks-detail-head-top');
+  const idEl = mkEl('code', 'imp-tasks-id');
+  idEl.title = 'Click to copy task ID';
+  idEl.addEventListener('click', () => {
+    const id = detail?.task.id;
+    if (id) void doc.defaultView?.navigator?.clipboard?.writeText?.(id).catch(() => {});
+  }, { signal: sig });
+  const badgesEl = mkEl('div', 'imp-tasks-badges');
+  const closeBtn = createBtnEl(doc, 'Close', {
+    variant: 'ghost',
+    title: 'Close detail (Escape)',
+    onClick: closeDetail,
+  });
+  closeBtn.dataset['action'] = 'close-detail';
+  headTopEl.append(idEl, badgesEl, closeBtn);
+  const controlsEl = mkEl('div', 'imp-tasks-detail-controls');
+  const focusExploreBtn = createBtnEl(doc, 'Focus in Explore', {
+    variant: 'outline',
+    onClick: () => {
+      const cur = detail?.task;
+      if (cur) navigateParams({ tab: 'explore', focus: cur.id });
+    },
+  });
+  let cachedDeferBtn: ImpButton | null = null;
+  let cachedDeferLabel = '';
+  const getDeferBtn = (label: string, dur: string, disabled: boolean): ImpButton => {
+    if (!cachedDeferBtn || cachedDeferLabel !== label) {
+      cachedDeferLabel = label;
+      cachedDeferBtn = createBtnEl(doc, label, {
+        variant: 'ghost',
+        onClick: () => {
+          const cur = detail?.task;
+          if (!cur) return;
+          const ms = getDeferMs();
+          void runMutation(() => deferTask(client, cur, ms, getStoreId(), sig), act('defer', cur.id, { ms }));
+        },
+      });
+    }
+    cachedDeferBtn.disabled = disabled;
+    cachedDeferBtn.title = `Snooze from Needs You for ${dur}`;
+    return cachedDeferBtn;
+  };
+  const makeMutBtn = (
+    label: string,
+    variant: 'primary' | 'secondary' | 'ghost',
+    patch: TaskUpdateInput,
+    mkOpts?: (c: TaskRow) => DetailMutationOpts,
+  ): ImpButton =>
+    createBtnEl(doc, label, {
+      variant,
+      onClick: () => {
+        const c = detail?.task;
+        if (c) void runMutation(() => updateTask(c.id, { ...patch, expected_version: c.version }), mkOpts?.(c));
+      },
+    });
+  const unparentOpts = (c: TaskRow): DetailMutationOpts => ({
+    ...act('unparent', c.id),
+    patchDetail: (d) => ({ ...d, ancestors: [], task: { ...d.task, parent_id: null, updated_at: Date.now() } }),
+  });
+  const unparentBtn = makeMutBtn('Unparent', 'ghost', { parent_id: '' }, unparentOpts);
+  const ungroupBtn = makeMutBtn('Ungroup', 'ghost', { parent_id: '' }, unparentOpts);
+  const addDepForm = mkEl('form', 'imp-tasks-reply-form');
+  const addDepInput = doc.createElement('input');
+  addDepInput.type = 'text';
+  addDepInput.className = 'imp-tasks-input';
+  addDepInput.placeholder = 'Add prerequisite task ID…';
+  const addDepBtn = createBtnEl(doc, 'Add', {
+    variant: 'outline',
+    onClick: () => addDepForm.requestSubmit(),
+  });
+  addDepForm.addEventListener('submit', (ev) => {
+    ev.preventDefault();
+    const cur = detail?.task;
+    const depId = addDepInput.value.trim();
+    if (!cur || !depId) return;
+    void runMutation(() => updateTask(cur.id, { add_depends_on: [depId], expected_version: cur.version }), act('addDep', depId, {
+      patch: (r) => ({ ...r, updated_at: Date.now(), depends_on: r.depends_on.includes(depId) ? r.depends_on : [...r.depends_on, depId] }),
+    }));
+  }, { signal: sig });
+  addDepForm.append(addDepInput, addDepBtn);
+  const footerEl = mkEl('footer', 'imp-tasks-detail-footer');
+  const markDoneBtn = makeMutBtn('Mark Done', 'primary', { status: 'done' }, (c) => updMeta(c.id, `Marking ${c.id} done\u2026`, `Marked ${c.id} done`, patchStatus('done')));
+  const reopenBtn = makeMutBtn('Reopen', 'secondary', { status: 'todo' }, (c) => act('reopen', c.id));
+  const archiveBtn = makeMutBtn('Archive', 'ghost', { status: 'archived' }, (c) => act('archive', c.id));
+  let renderedHeadShape = '';
+
+  // Persistent inline discussion section keeps message rows, draft input, and focus stable
+  // across live SSE updates (and supports lazy 0:1 thread creation on first send).
+  const threadSec = mkEl('section', 'imp-tasks-detail-section imp-tasks-thread', undefined, 'thread');
+  const threadHead = mkEl('div', 'imp-tasks-section-head');
+  const threadLbl = mkEl('h3', 'imp-tasks-section-label');
+  const threadActs = mkEl('div', 'imp-tasks-chip-row');
+  const threadScopeBtn = createBtnEl(doc, 'Show full thread', {
+    variant: 'ghost',
+    action: 'toggle-thread-scope',
+    onClick: () => {
+      showFullThread = !showFullThread;
+      render();
+    },
+  });
+  threadScopeBtn.hidden = true;
+  const threadOpenBtn = createBtnEl(doc, 'Open in Chat', {
+    variant: 'ghost',
+    action: 'open-thread-chat',
+    onClick: () => {
+      if (!activeThreadId) return;
+      navigateRoute({ view: 'chat', channel: activeThreadChannel, thread: activeThreadId });
+    },
+  });
+  threadOpenBtn.hidden = true;
+  threadActs.append(threadScopeBtn, threadOpenBtn);
+  threadHead.append(threadLbl, threadActs);
+  const threadEmpty = mkEl('p', 'imp-tasks-thread-empty', undefined, 'thread-empty');
+  const threadSeedSlot = mkEl('div', 'imp-tasks-detail-seed-slot', undefined, 'seed-slot');
+  threadSeedSlot.dataset['seedKind'] = 'thread';
+  threadSeedSlot.dataset['state'] = 'quiet';
+  threadSeedSlot.setAttribute('aria-hidden', 'true');
+  threadSeedSlot.hidden = true;
+  const threadList = mkEl('div', 'imp-tasks-thread-list', undefined, 'thread-list');
+  const threadForm = mkEl('form', 'imp-tasks-reply-form');
+  const threadInput = doc.createElement('input');
+  threadInput.type = 'text';
+  threadInput.className = 'imp-tasks-input';
+  threadInput.dataset['part'] = 'thread-reply';
+  threadInput.placeholder = 'Start task discussion…';
+  threadInput.setAttribute('aria-label', 'Reply on task thread');
+  const threadSendBtn = createBtnEl(doc, 'Send', {
+    variant: 'secondary',
+    action: 'send-thread-reply',
+    onClick: () => threadForm.requestSubmit(),
+  });
+  threadForm.addEventListener(
+    'submit',
+    (ev) => {
+      ev.preventDefault();
+      const cur = detail?.task;
+      const val = threadInput.value.trim();
+      if (!cur || !val) return;
+      const sv = getSourceView();
+      void runMutation(async () => {
+        const res = await updateTask(cur.id, { reply: val, ...(sv ? { source_view: sv } : {}) });
+        threadInput.value = '';
+        const saved = draftsByTask.get(cur.id);
+        if (saved) {
+          if (saved.decision) draftsByTask.set(cur.id, { thread: '', decision: saved.decision });
+          else draftsByTask.delete(cur.id);
+        }
+        if (shouldSuppressAutoFocus(doc.defaultView)) threadInput.blur();
+        return res;
+      }, act('thread', cur.id));
+    },
+    { signal: sig },
+  );
+  threadForm.append(threadInput, threadSendBtn);
+  threadSec.append(threadHead, threadEmpty, threadSeedSlot, threadList, threadForm);
+
+  const saveTaskDraft = (taskId: string): void => {
+    if (!taskId) return;
+    const liveDec = shell.querySelector<HTMLInputElement>('[data-part="decision-reply"]');
+    const dec = liveDec ? liveDec.value : decisionDraft;
+    const thr = threadInput.value;
+    draftsByTask.delete(taskId);
+    if (!thr && !dec) return;
+    setBounded(draftsByTask, taskId, { thread: thr, decision: dec });
+  };
+
+  const resetThreadDom = (restoreTaskId?: string): void => {
+    threadRowCache.clear();
+    threadAgeEls = [];
+    if (threadList.childNodes.length > 0) threadList.replaceChildren();
+    if (threadSeedSlot.childNodes.length > 0) threadSeedSlot.replaceChildren();
+    threadSeedSlot.dataset['state'] = 'quiet';
+    threadSeedSlot.hidden = true;
+    const saved = restoreTaskId ? draftsByTask.get(restoreTaskId) : undefined;
+    threadInput.value = saved?.thread ?? '';
+    decisionDraft = saved?.decision ?? '';
+    activeThreadId = null;
+    activeThreadChannel = 'main';
+    lastThreadKey = '';
+  };
+
+  const fillSeedSlot = (slot: HTMLElement, ready: boolean): void => fillSkeletonSlot(doc, slot, ready, ['']);
+  const fillDetailLoadingSlot = (slot: HTMLElement, ready: boolean): void => fillSkeletonSlot(doc, slot, ready, ['head', 'meta', 'body']);
+  const skel = createSkeletonGate(sig, () => loading, () => {
+    const coldSlot = shell.querySelector<HTMLElement>('.imp-tasks-detail-loading');
+    if (coldSlot && !detail) { shell.dataset['loadState'] = 'skeleton'; fillDetailLoadingSlot(coldSlot, true); return; }
+    if (baseIsSeed && detail) {
+      for (const slot of shell.querySelectorAll<HTMLElement>('.imp-tasks-detail-seed-slot')) {
+        if (!slot.hidden) fillSeedSlot(slot, true);
+      }
+    }
+  });
+  const makeSeedSlot = (kind: 'body' | 'timeline'): HTMLElement => {
+    const slot = mkEl('div', 'imp-tasks-detail-seed-slot', undefined, 'seed-slot');
+    slot.dataset['seedKind'] = kind;
+    slot.setAttribute('aria-hidden', 'true');
+    fillSeedSlot(slot, skel.ready());
+    return slot;
+  };
+
+  const syncThreadSection = (
+    curDetail: TaskDetailPayload,
+    profileSig: string,
+    viewer: string | undefined,
+    threadKey: string,
+    threadMsgs: NonNullable<TaskDetailPayload['thread']>,
+    seedPending = false,
+  ): void => {
+    const t = curDetail.task;
+    const threadId = curDetail.discussion_thread_id
+      ?? curDetail.thread_id
+      ?? resolveTaskDiscussionThreadId(t);
+    const threadChannel = curDetail.thread_channel?.trim() || t.channel?.trim() || 'main';
+    activeThreadId = threadId;
+    activeThreadChannel = threadChannel;
+    if (threadKey === lastThreadKey) return;
+    lastThreadKey = threadKey;
+
+    const shared = curDetail.shared_thread === true;
+    const originIds = t.origins.map((o) => o.id);
+    const scoped = scopeTaskThreadMessages(threadMsgs, {
+      taskId: t.id,
+      threadId,
+      originMessageId: t.origin_message_id,
+      originIds,
+      sharedThread: shared,
+    });
+    const canToggleScope = scoped.length < threadMsgs.length;
+    const shown = showFullThread || !canToggleScope ? threadMsgs : scoped;
+
+    if (threadId) threadSec.dataset['threadId'] = threadId;
+    else delete threadSec.dataset['threadId'];
+    threadSec.dataset['shared'] = shared ? 'true' : 'false';
+    const nextLbl = seedPending && shown.length === 0 ? 'Discussion' : `Discussion (${shown.length})`;
+    if (threadLbl.textContent !== nextLbl) threadLbl.textContent = nextLbl;
+
+    threadScopeBtn.hidden = !canToggleScope;
+    if (canToggleScope) {
+      const scopeText = showFullThread ? 'Scope to task' : `Show full thread (${threadMsgs.length})`;
+      if (threadScopeBtn.textContent !== scopeText) threadScopeBtn.textContent = scopeText;
+    }
+    threadOpenBtn.hidden = !threadId;
+
+    if (shown.length === 0 && seedPending) {
+      threadEmpty.hidden = true;
+      threadSeedSlot.hidden = false;
+      fillSeedSlot(threadSeedSlot, skel.ready());
+    } else if (shown.length === 0) {
+      threadSeedSlot.hidden = true;
+      fillSeedSlot(threadSeedSlot, false);
+      const emptyText = threadMsgs.length > 0
+        ? 'No messages scoped to this task yet.'
+        : threadId
+          ? 'No messages in this thread yet.'
+          : 'No discussion yet. Send a reply to start a shared thread.';
+      if (threadEmpty.textContent !== emptyText) threadEmpty.textContent = emptyText;
+      threadEmpty.hidden = false;
+    } else {
+      threadSeedSlot.hidden = true;
+      fillSeedSlot(threadSeedSlot, false);
+      threadEmpty.hidden = true;
+    }
+
+    const desired: HTMLElement[] = [];
+    const seenIds = new Set<string>();
+    const nextAges: Array<{ readonly el: HTMLElement; readonly ts: number }> = [];
+    for (const msg of shown) {
+      seenIds.add(msg.id);
+      const isScopedHit = shared && msg.node_id === t.id;
+      const rowKey = JSON.stringify([
+        msg.author,
+        msg.body,
+        msg.node_id ?? '',
+        msg.created_at,
+        msg.waiting_on,
+        isScopedHit,
+        profileSig,
+        viewer ?? '',
+      ]);
+      const prev = threadRowCache.get(msg.id);
+      if (prev && prev.key === rowKey) {
+        if (prev.ts > 0) {
+          const nextAge = formatRelativeAge(prev.ts);
+          if (prev.ageEl.textContent !== nextAge) prev.ageEl.textContent = nextAge;
+          nextAges.push({ el: prev.ageEl, ts: prev.ts });
+        }
+        desired.push(prev.el);
+        continue;
+      }
+      const mRow = prev?.el ?? doc.createElement('div');
+      mRow.className = 'imp-tasks-thread-msg';
+      mRow.dataset['msgId'] = msg.id;
+      if (isScopedHit) mRow.dataset['scoped'] = 'true';
+      else delete mRow.dataset['scoped'];
+      const mHead = mkEl('div', 'imp-tasks-thread-msg-head');
+      const mMeta = mkEl('div', 'imp-tasks-chip-row');
+      mMeta.append(createTaskPrincipalNode(doc, msg.author, mdOpts));
+      for (const w of msg.waiting_on) {
+        mMeta.append(createTaskWaitingBadge(doc, w, mdOpts));
+      }
+      const age = mkEl('span', 'imp-tasks-age', formatRelativeAge(msg.created_at));
+      if (msg.created_at > 0) nextAges.push({ el: age, ts: msg.created_at });
+      mHead.append(mMeta, age);
+      const mBody = mkEl('div', 'imp-tasks-thread-msg-body');
+      const md = setTaskBlockMarkdown(mBody, msg.body, mdOpts, prev?.md);
+      mRow.replaceChildren(mHead, mBody);
+      threadRowCache.set(msg.id, { key: rowKey, el: mRow, ageEl: age, ts: msg.created_at, md });
+      desired.push(mRow);
+    }
+    for (const id of [...threadRowCache.keys()]) {
+      if (!seenIds.has(id)) threadRowCache.delete(id);
+    }
+    const desiredSet = new Set<Node>(desired);
+    for (const child of Array.from(threadList.childNodes)) {
+      if (!desiredSet.has(child)) threadList.removeChild(child);
+    }
+    for (let i = 0; i < desired.length; i += 1) {
+      const want = desired[i]!;
+      const curNode = threadList.childNodes[i] ?? null;
+      if (curNode !== want) threadList.insertBefore(want, curNode);
+    }
+    threadAgeEls = nextAges;
+
+    const nextPh = threadId ? 'Reply on task thread…' : 'Start task discussion…';
+    if (threadInput.placeholder !== nextPh) threadInput.placeholder = nextPh;
+    threadInput.disabled = mutating;
+    threadSendBtn.disabled = mutating;
+  };
+
+  const render = (): void => {
+    const viewer = getViewer();
+    let principals: ResolvedTaskPrincipals | null = null;
+    let profileSig = '';
+    if (detail) {
+      storeReader.ensureHydrated([detail.task.id]);
+      principals = resolveTaskPrincipals(detail.task, storeReader.readOverlay(detail.task.id));
+      currentProfileCtx = collectTaskProfileContext({
+        viewerHandle: viewer,
+        actors: storeReader.getActors(),
+        tasks: [detail.task, ...detail.ancestors, ...detail.children],
+        timeline: detail.timeline,
+        lookupKind: (h) => storeReader.lookupKind(h),
+      });
+      const probes = new Set<string>();
+      collectTaskProbeHandles(detail.task, principals, probes);
+      for (const ev of detail.timeline) {
+        const acClean = ev.actor.trim().replace(/^@+/, '');
+        if (acClean && !acClean.includes(':')) probes.add(acClean);
+        addTextProbeHandles(ev.summary, probes);
+      }
+      for (const msg of [...(detail.thread ?? []), ...(detail.activity_thread ?? [])]) {
+        const auClean = msg.author.trim().replace(/^@+/, '');
+        if (auClean && !auClean.includes(':')) probes.add(auClean);
+        addTextProbeHandles(msg.body, probes);
+      }
+      for (const rel of [...detail.ancestors, ...detail.children]) {
+        addTextProbeHandles(rel.title, probes);
+      }
+      for (const rel of [...(detail.related ?? []), ...(detail.unblocks ?? [])]) {
+        addTextProbeHandles(rel.title, probes);
+      }
+      for (const rv of detail.review_history ?? []) {
+        const rvClean = rv.reviewer.trim().replace(/^@+/, '');
+        if (rvClean && !rvClean.includes(':')) probes.add(rvClean);
+        addTextProbeHandles(rv.comment, probes);
+      }
+      const probeEdges = detail.edges ?? detail.task.edges;
+      if (probeEdges) {
+        for (const raw of [...probeEdges.assigned_to, ...probeEdges.review_by]) {
+          const clean = raw.trim().replace(/^@+/, '');
+          if (clean && !clean.includes(':')) probes.add(clean);
+        }
+      }
+      profileSig = scopedTaskProfileSig(currentProfileCtx, probes);
+    } else {
+      currentProfileCtx = { viewerHandle: viewer };
+    }
+    const detailOverlayBody = detail ? (storeReader.readOverlay(detail.task.id)?.body ?? null) : null;
+    const deferMs = getDeferMs();
+    const deferDur = formatTaskCompactDuration(deferMs);
+    const deferLabel = `Defer ${deferDur}`;
+    const detailBlocker = detail
+      ? resolveTaskBlocker(detail.task, {
+        viewerHandle: viewer,
+        includeDetail: true,
+        overlayBody: detailOverlayBody,
+      })
+      : null;
+    const detailAtt = detail
+      ? resolveTaskAttention(detail.task, {
+        ...(viewer ? { viewerHandle: viewer } : {}),
+        unblocksCount: detail.readiness_unblocks_count || detail.task.unblocks_count || 0,
+      })
+      : null;
+    const diagOpts = { deferMs, includeDetail: true, overlayBody: detailOverlayBody };
+    const detailStall = detail && detailAtt?.reason === 'stalled'
+      ? resolveTaskStallDiagnosis(detail.task, detailAtt, diagOpts)
+      : null;
+    const detailAuto = detail && !detailAtt ? resolveTaskAutoHandling(detail.task) : null;
+    const detailAutoDiag = detail && detailAuto
+      ? resolveTaskAutoHandlingDiagnosis(detail.task, detailAuto, diagOpts)
+      : null;
+    const resolvedThreadId = detail
+      ? (detail.discussion_thread_id ?? detail.thread_id ?? resolveTaskDiscussionThreadId(detail.task))
+      : null;
+    const resolvedThreadChannel = detail
+      ? (detail.thread_channel?.trim() || detail.task.channel?.trim() || 'main')
+      : 'main';
+    emitTaskTarget(currentTaskId, resolvedThreadId);
+    const detailShell = detail
+      ? {
+        ...detail,
+        thread: undefined,
+        thread_id: undefined,
+        discussion_thread_id: undefined,
+        thread_channel: undefined,
+        shared_thread: undefined,
+      }
+      : null;
+    const waitingCold = Boolean(currentTaskId) && loading && !detail;
+    const seedPending = Boolean(detail) && baseIsSeed && loading;
+    skel.sync(waitingCold || seedPending);
+    const loadState = !currentTaskId
+      ? 'empty'
+      : resolveTasksLoadState({
+        waitingUncached: waitingCold,
+        skeletonReady: skel.ready(),
+        offlineUncached,
+        hasError: errorMsg !== null,
+        hasLoadedData: detail !== null,
+        hasItems: detail !== null,
+        isEmpty: detail === null,
+      });
+    shell.dataset['loadState'] = loadState;
+    if (detail && baseIsSeed) shell.dataset['seeded'] = 'true';
+    else delete shell.dataset['seeded'];
+    if (waitingCold || seedPending) shell.setAttribute('aria-busy', 'true');
+    else shell.removeAttribute('aria-busy');
+    const detailNudgeUntil = detail ? taskNudgeCooldownUntil(detail.task.last_nudged_at_ms) : null;
+    if (nudgeTimer) { clearTimeout(nudgeTimer); nudgeTimer = null; }
+    if (detailNudgeUntil !== null) {
+      nudgeTimer = setTimeout(() => { nudgeTimer = null; if (!sig.aborted) render(); }, Math.max(50, detailNudgeUntil - Date.now() + 25));
+    }
+    const shellKey = JSON.stringify([
+      currentTaskId,
+      waitingCold,
+      seedPending,
+      offlineUncached && !detail,
+      pendingStatus,
+      errorMsg,
+      mutating,
+      editingTitle,
+      replyMode,
+      viewer ?? '',
+      profileSig,
+      principals,
+      detailBlocker,
+      detailStall,
+      detailAutoDiag,
+      deferLabel,
+      detailNudgeUntil !== null,
+      detailShell,
+    ]);
+    const threadKey = detail
+      ? JSON.stringify([
+        currentTaskId,
+        seedPending,
+        showFullThread,
+        mutating,
+        viewer ?? '',
+        profileSig,
+        resolvedThreadId,
+        resolvedThreadChannel,
+        detail.shared_thread === true,
+        detail.task.origin_message_id ?? '',
+        detail.task.origins.map((o) => o.id),
+        detail.thread ?? [],
+      ])
+      : '';
+    const sameTask = currentTaskId.length > 0 && currentTaskId === renderedTaskId;
+    if (shellKey === lastShellKey) {
+      if (waitingCold) {
+        const coldSlot = shell.querySelector<HTMLElement>('.imp-tasks-detail-loading');
+        if (coldSlot) fillDetailLoadingSlot(coldSlot, skel.ready());
+      } else if (sameTask && detail && threadKey !== lastThreadKey && threadSec.parentNode) {
+        if (touchActive && !mutating) {
+          touchDeferredRender = true;
+          return;
+        }
+        const keepTop = shell.scrollTop || 0;
+        syncThreadSection(detail, profileSig, viewer, threadKey, detail.thread ?? [], seedPending);
+        flushTaskMarkdown(threadSec);
+        if (keepTop > 0 && shell.scrollTop !== keepTop) shell.scrollTop = keepTop;
+      }
+      refreshAgeEls();
+      return;
+    }
+    if (sameTask && detail && !mutating) {
+      if (deferOnOpenSelect(shell, sig, () => deferredRender, (v) => { deferredRender = v; }, render)) return;
+      if (touchActive && !editingTitle && !errorMsg) {
+        touchDeferredRender = true;
+        return;
+      }
+    }
+    deferredRender = false;
+    touchDeferredRender = false;
+    const prevScrollTop = sameTask ? (shell.scrollTop || 0) : 0;
+    const prevHist = sameTask ? (shell.querySelector('.imp-tasks-collapsible') as HTMLDetailsElement | null) : null;
+    const keepHistOpen = Boolean(prevHist?.open);
+    const prevBlockerDet = sameTask
+      ? (shell.querySelector('.imp-tasks-detail-blocker')?.querySelector('.imp-tasks-blocker-details') as HTMLDetailsElement | null)
+      : null;
+    const keepBlockerOpen = Boolean(prevBlockerDet?.open);
+    const prevStallDet = sameTask
+      ? (shell.querySelector('[data-part="stall-details"]') as HTMLDetailsElement | null)
+      : null;
+    const keepStallOpen = Boolean(prevStallDet?.open);
+    const prevDecInput = sameTask
+      ? shell.querySelector<HTMLInputElement>('[data-part="decision-reply"]')
+      : null;
+    if (prevDecInput) decisionDraft = prevDecInput.value;
+    const activeEl = sameTask && detail ? doc.activeElement : null;
+    const focusedSel =
+      activeEl && statusSel.contains(activeEl)
+        ? statusSel
+        : activeEl && prioSel.contains(activeEl)
+          ? prioSel
+          : null;
+    const focusedThreadInput = activeEl === threadInput;
+    const focusedDecInput = Boolean(prevDecInput && activeEl === prevDecInput);
+    if (statusSel.open) statusSel.open = false;
+    if (prioSel.open) prioSel.open = false;
+    const prevMdMap = sameTask ? mdCache : mdCacheByTask.get(currentTaskId);
+    const nextMdCache = new Map<string, ImpMarkdown>();
+    const mountCachedMd = (slot: string, hostEl: HTMLElement, text: string): void => {
+      const md = setTaskBlockMarkdown(hostEl, text, mdOpts, prevMdMap?.get(slot));
+      nextMdCache.set(slot, md);
+    };
+    lastShellKey = shellKey;
+    renderedTaskId = detail ? currentTaskId : '';
+    ageEls = [];
+    let nextDecInput: HTMLInputElement | null = null;
+    const commit = (...nodes: Node[]): void => {
+      mdCache = nextMdCache;
+      if (detail && currentTaskId) saveTaskMdCache(currentTaskId, nextMdCache);
+      shell.replaceChildren(...nodes);
+      flushTaskMarkdown(shell);
+      // Avoid forcing synchronous layout after replaceChildren when already reset to 0.
+      if (sameTask && prevScrollTop > 0 && shell.scrollTop !== prevScrollTop) {
+        shell.scrollTop = prevScrollTop;
+      }
+    };
+    if (!currentTaskId) {
+      const empty = mkEl('div', 'imp-tasks-detail-empty', 'Select a task to inspect details, dependencies, and history.');
+      commit(empty);
+      return;
+    }
+
+    if (waitingCold) {
+      const slot = mkEl('div', 'imp-tasks-detail-loading', undefined, 'detail-loading');
+      slot.setAttribute('aria-hidden', 'true');
+      fillDetailLoadingSlot(slot, skel.ready());
+      commit(slot);
+      return;
+    }
+
+    if (offlineUncached && !detail) {
+      const card = createOfflineStateCard(
+        doc,
+        'Task not available offline',
+        'This task has not been cached on this device yet. Reconnect to view it.',
+      );
+      const closeBtn = createBtnEl(doc, 'Close', { variant: 'ghost', onClick: closeDetail });
+      closeBtn.dataset['action'] = 'close-detail';
+      closeBtn.setAttribute('slot', 'actions');
+      card.append(closeBtn);
+      commit(card);
+      return;
+    }
+
+    if (errorMsg && !detail) {
+      const errBox = mkEl('div', 'imp-tasks-error');
+      const msg = mkEl('span', '', errorMsg);
+      const retry = createBtnEl(doc, 'Retry', { onClick: () => void load({ revalidate: true }) });
+      const closeBtn = createBtnEl(doc, 'Close', { variant: 'ghost', onClick: closeDetail });
+      closeBtn.dataset['action'] = 'close-detail';
+      errBox.append(msg, retry, closeBtn);
+      commit(errBox);
+      return;
+    }
+
+    if (!detail || !principals) {
+      commit();
+      return;
+    }
+    const t = detail.task;
+
+    const att = detailAtt;
+    const viewerWaits = viewerWaitTargetsOf(t, viewer);
+    const patchTask = (payload: Record<string, unknown>): Promise<unknown> => patchTaskApi(t, payload);
+
+    // Header (reconciled in place so statusSel, prioSel, closeBtn, and focusExploreBtn stay connected)
+    const headShape = `${detail.ancestors.length > 0 ? 1 : 0}:${errorMsg ? 1 : 0}:${editingTitle ? 1 : 0}`;
+    const canSwapInPlace = headEl.parentNode === shell
+      && footerEl.parentNode === shell
+      && (sameTask || renderedHeadShape === headShape);
+    renderedHeadShape = headShape;
+
+    if (idEl.textContent !== t.id) idEl.textContent = t.id;
+
+    const badgeNodes: Node[] = [createBadgeEl(doc, statusLabel(t.status), statusTone(t.status))];
+    const headResBadge = createTaskResolutionBadge(doc, t, {
+      onOpenTask: (taskId) => navigateParams({ task: taskId }),
+      signal: sig,
+    });
+    if (headResBadge) badgeNodes.push(headResBadge);
+    badgeNodes.push(createBadgeEl(doc, `P${t.priority}`, priorityTone(t.priority), 'outline'));
+    if (att) {
+      const bm = ATTENTION_BUCKET_META[att.reason];
+      const ab = createBadgeEl(doc, bm.label, bm.tone);
+      ab.dataset['part'] = 'attention-badge';
+      badgeNodes.push(ab);
+    } else if (detailAuto) {
+      badgeNodes.push(createAutoHandlingBadge(doc, detailAuto.label));
+    }
+    if (isContainerTask(t)) {
+      badgeNodes.push(createBadgeEl(doc, 'Container', 'info', 'outline'));
+    }
+    const obBadge = outboxStatusBadge(pendingStatus);
+    if (obBadge) {
+      badgeNodes.push(createBadgeEl(doc, obBadge.label, obBadge.tone, 'outline'));
+    }
+    badgesEl.replaceChildren(...badgeNodes);
+
+    const headNodes: Node[] = [headTopEl];
+    if (detail.ancestors.length > 0) {
+      const crumbs = mkEl('nav', 'imp-tasks-breadcrumbs');
+      crumbs.setAttribute('aria-label', 'Workstream');
+      [...detail.ancestors].reverse().forEach((anc, idx) => {
+        if (idx > 0) crumbs.append(makeTextNode(doc, ' / '));
+        crumbs.append(
+          createTaskMarkdownTitleEl(doc, anc.title || anc.id, 'imp-tasks-crumb-btn', () => navigateParams({ tab: 'explore', focus: anc.id }), mdOpts),
+        );
+      });
+      headNodes.push(crumbs);
+    }
+
+    if (editingTitle) {
+      const tf = mkEl('form', 'imp-tasks-reply-form');
+      const ti = doc.createElement('input');
+      ti.type = 'text';
+      ti.className = 'imp-tasks-input';
+      ti.value = t.title;
+      ti.setAttribute('aria-label', 'Edit task title');
+      ti.disabled = mutating;
+      tf.addEventListener('submit', (ev) => {
+        ev.preventDefault();
+        const nextTitle = ti.value.trim();
+        editingTitle = false;
+        if (!nextTitle || nextTitle === t.title) { render(); return; }
+        const at = Date.now();
+        void runMutation(() => patchTask({ title: nextTitle }), act('title', t.id, { patch: (r) => ({ ...r, title: nextTitle, updated_at: at }) }));
+      });
+      tf.append(
+        ti,
+        createBtnEl(doc, 'Save', { variant: 'primary', disabled: mutating, onClick: () => tf.requestSubmit() }),
+        createBtnEl(doc, 'Cancel', { variant: 'ghost', disabled: mutating, onClick: () => { editingTitle = false; render(); } }),
+      );
+      headNodes.push(tf);
+    } else {
+      const titleEl = mkEl('h2', 'imp-tasks-detail-title');
+      titleEl.title = 'Double-click to edit title';
+      setTaskInlineMarkdown(titleEl, t.title, mdOpts);
+      titleEl.addEventListener('dblclick', () => {
+        if (mutating) return;
+        editingTitle = true;
+        render();
+        shell.querySelector<HTMLInputElement>('input[aria-label="Edit task title"]')?.focus({ preventScroll: true });
+      });
+      headNodes.push(titleEl);
+    }
+
+    if (errorMsg) {
+      const warn = mkEl('div', 'imp-tasks-inline-error', errorMsg);
+      headNodes.push(warn);
+    }
+
+    // Inline controls & context-sensitive quick actions
+    if (statusSel.disabled !== mutating) statusSel.disabled = mutating;
+    if (statusSel.value !== t.status) statusSel.value = t.status;
+    if (prioSel.disabled !== mutating) prioSel.disabled = mutating;
+    const nextPrioStr = String(t.priority);
+    if (prioSel.value !== nextPrioStr) prioSel.value = nextPrioStr;
+
+    const controlNodes: Node[] = [statusSel, prioSel];
+    if (att?.reason === 'review') {
+      controlNodes.push(
+        createBtnEl(doc, 'Approve', { variant: 'primary', disabled: mutating, onClick: () => void runMutation(() => patchTask({ verdict: 'approve' }), act('approve', t.id, { waits: viewerWaits })) }),
+        createBtnEl(doc, 'Request changes', {
+          variant: 'outline', disabled: mutating,
+          onClick: () => { replyMode = 'changes'; render(); shell.querySelector<HTMLInputElement>('[data-part="decision-reply"]')?.focus({ preventScroll: true }); },
+        }),
+      );
+    } else if (att?.reason === 'triage') {
+      const rmWait = taskRmWait(viewerWaits);
+      controlNodes.push(
+        createBtnEl(doc, 'Accept', { variant: 'primary', disabled: mutating, onClick: () => void runMutation(() => patchTask({ remove_tags: ['triage'], ...rmWait }), act('accept', t.id, { waits: viewerWaits })) }),
+        createBtnEl(doc, 'Reject', { variant: 'danger', disabled: mutating, onClick: () => void runMutation(() => patchTask({ status: 'archived', resolution: 'wontfix', remove_tags: ['triage'], ...rmWait }), act('reject', t.id, { waits: viewerWaits })) }),
+      );
+    }
+    if (att && !detailStall) controlNodes.push(getDeferBtn(deferLabel, deferDur, mutating));
+    if (viewerWaits.length > 0) {
+      controlNodes.push(createBtnEl(doc, 'Clear wait', { variant: 'ghost', disabled: mutating, onClick: () => void runMutation(() => patchTask(taskRmWait(viewerWaits)), act('clearWait', t.id, { waits: viewerWaits })) }));
+    }
+    controlNodes.push(focusExploreBtn);
+    reconcileChildren(controlsEl, controlNodes);
+    headNodes.push(controlsEl);
+    reconcileChildren(headEl, headNodes);
+
+    const body = mkEl('div', 'imp-tasks-detail-body');
+
+    const unresolvedPrereqs = unresolvedPrereqsOf(t, new Map());
+    const unresolvedCount = Math.max(unresolvedPrereqs.length, detailBlocker?.dependency_count ?? 0);
+    const canNudge = detail.nudge_enabled !== false && !isTerminalStatus(t.status);
+    const runNudge = (): void => {
+      if (!canNudge || taskNudgeCooldownUntil(detail?.task.last_nudged_at_ms) !== null) return;
+      let at = Date.now();
+      void runMutation(async () => {
+        const res = await nudgeTask(client, t.id, getStoreId(), sig);
+        at = readNudgeRes(res).at ?? at;
+        return res;
+      }, act('nudge', t.id, { patch: (r, v = r.version) => ({ ...r, version: v, last_nudged_at_ms: at }) }));
+    };
+
+    // Top-of-detail blocker explanation + expandable full error/context
+    if (detailBlocker) {
+      const tone = blockerTone(detailBlocker.category);
+      const blkCard = mkEl('section', 'imp-tasks-detail-blocker');
+      blkCard.setAttribute('data-category', detailBlocker.category);
+      blkCard.setAttribute('data-tone', tone);
+
+      const blkHead = mkEl('div', 'imp-tasks-detail-blocker-head');
+      const blkTitle = mkEl('span', 'imp-tasks-section-label', t.status === 'blocked' ? 'Why blocked' : 'Prerequisite gate');
+      blkHead.append(blkTitle, createBadgeEl(doc, detailBlocker.label, tone, 'outline'));
+      if (detailBlocker.circuit_open) {
+        blkHead.append(createBadgeEl(doc, 'Circuit open', 'danger', 'outline'));
+      }
+      if (unresolvedCount > 0 && detailBlocker.category !== 'dependency') {
+        blkHead.append(createBadgeEl(doc, formatBlockedByTasks(unresolvedCount), 'info', 'outline'));
+      }
+
+      const blkSum = mkEl('p', 'imp-tasks-detail-blocker-summary');
+      setTaskInlineMarkdown(blkSum, detailBlocker.summary, mdOpts);
+      blkCard.append(blkHead, blkSum);
+
+      if (detailBlocker.detail) {
+        const det = mkEl('details', 'imp-tasks-blocker-details');
+        det.open = keepBlockerOpen;
+        const sum = mkEl('summary', '', detailBlocker.category === 'failure' ? 'Full error & context' : 'Full blocker details');
+        const pre = mkEl('pre', 'imp-tasks-blocker-pre', detailBlocker.detail);
+        det.append(sum, pre);
+        blkCard.append(det);
+      }
+      if (t.status === 'blocked' && !(detailStall && !t.decision) && canNudge) {
+        const blkRow = mkEl('div', 'imp-tasks-options-row');
+        blkRow.append(createNudgeBtn(doc, runNudge, detailNudgeUntil, mutating));
+        blkCard.append(blkRow);
+      }
+      body.append(blkCard);
+    }
+
+    // Needs You / decision / waiting action banner, or calm auto-handling banner
+    const waitingOnViewer = isWaitingOnYouTask(t, viewer);
+    const showDec = Boolean(t.decision || waitingOnViewer || att);
+    const autoBanner = !showDec && detailAuto && detailAutoDiag ? detailAuto : null;
+    if (showDec || autoBanner) {
+      const bannerStall = autoBanner ? detailAutoDiag : (!t.decision ? detailStall : null);
+      const decCard = autoBanner
+        ? mkEl('section', 'imp-tasks-detail-auto', undefined, 'auto-handling-banner')
+        : mkEl('section', 'imp-tasks-detail-decision');
+      if (autoBanner) decCard.dataset['autoHandling'] = autoBanner.kind;
+      else if (att) decCard.dataset['attentionReason'] = att.reason;
+      if (bannerStall) decCard.dataset['tone'] = bannerStall.tone;
+      const decHead = mkEl('div', 'imp-tasks-section-head');
+      decHead.append(mkEl('div', 'imp-tasks-section-label', autoBanner
+        ? `${autoBanner.label} \u2014 no action needed`
+        : t.decision
+          ? 'Decision needed'
+          : att
+            ? ATTENTION_BUCKET_META[att.reason].label
+            : 'Waiting on you'));
+      if (bannerStall && !autoBanner) {
+        decHead.append(mkEl('span', 'imp-tasks-stage-note', '\u00b7 Action needed'));
+      }
+      const blast = Math.max((autoBanner ?? att)?.unblocks_count ?? 0, detail.readiness_unblocks_count);
+      if (blast > 0) {
+        decHead.append(createBadgeEl(doc, `unblocks ${blast} task${blast === 1 ? '' : 's'}`, autoBanner ? 'info' : 'warn', 'outline'));
+      }
+      decCard.append(decHead);
+
+      const decPacket = autoBanner ? null : resolveTaskDecisionCard({
+        question: t.decision?.question,
+        why_blocked: t.decision?.why_blocked,
+        options: t.decision?.options,
+        recommendation: t.decision?.recommendation,
+        decider: t.decision?.decider,
+        fallbackAsk: att?.ask || t.blocked_reason || t.parked_reason || detailBlocker?.summary || t.summary || 'Reply to unblock this task.',
+        fallbackWhyBlocked: t.blocked_reason || t.parked_reason || detailBlocker?.summary,
+      });
+      if (bannerStall) {
+        const stallRow = mkEl('div', 'imp-tasks-options-row');
+        const clear = canClearTaskStall(t, (autoBanner ?? att)?.stall_kind);
+        appendTaskStallActions(doc, stallRow, bannerStall, {
+          deferLabel, deferDuration: deferDur, disabled: mutating, nudgeUntil: detailNudgeUntil,
+          onRetry: () => void runMutation(() => updateTask(t.id, buildTaskRetryUpdate(t.version)), act('retry', t.id, { clear })),
+          onUnblock: () => void runMutation(() => updateTask(t.id, buildTaskUnblockUpdate(t.version)), act('unblock', t.id, { clear })),
+          onNudge: canNudge ? runNudge : undefined,
+          onPark: () => void runMutation(() => patchTask({ status: 'blocked', blocked_kind: 'parked', add_tags: ['parked'] }), act('park', t.id)),
+          onDefer: () => void runMutation(() => deferTask(client, t, deferMs, getStoreId(), sig), act('defer', t.id, { ms: deferMs })),
+        });
+        decCard.append(
+          renderTaskStallBox(doc, bannerStall, mdOpts, {
+            embedded: true,
+            showDetail: !detailBlocker?.detail,
+            keepDetailOpen: keepStallOpen,
+          }),
+          stallRow,
+        );
+      } else if (decPacket?.structured) {
+        decCard.append(
+          renderTaskDecisionPacket(doc, decPacket, mdOpts, {
+            embedded: true,
+            mountMd: mountCachedMd,
+          }),
+        );
+      } else if (decPacket) {
+        const decQ = mkEl('div', 'imp-tasks-decision-question');
+        mountCachedMd('decision', decQ, decPacket.question);
+        decCard.append(decQ);
+      }
+      if (decPacket && (t.decision?.requested_by || decPacket.decider)) {
+        const decMeta = mkEl('div', 'imp-tasks-decision-meta');
+        if (t.decision?.requested_by) {
+          decMeta.append(
+            makeTextNode(doc, 'Requested by '),
+            createTaskPrincipalNode(doc, t.decision.requested_by, mdOpts),
+          );
+        }
+        if (decPacket.decider) {
+          decMeta.append(
+            makeTextNode(doc, t.decision?.requested_by ? ' · For ' : 'For '),
+            createTaskPrincipalNode(doc, decPacket.decider, mdOpts),
+          );
+        }
+        decCard.append(decMeta);
+      }
+
+      if (decPacket && t.decision && decPacket.options.length > 0) {
+        const optsRow = mkEl('div', 'imp-tasks-options-row', undefined, 'decision-options');
+        for (const [optIdx, optText] of decPacket.options.entries()) {
+          const isRec = optIdx === decPacket.recommendedIndex;
+          const optBtn = createBtnEl(doc, optText, {
+            variant: decisionOptionVariant(decPacket, optIdx),
+            className: 'imp-tasks-md-btn',
+            markdown: true,
+            disabled: mutating,
+            ...(isRec ? { title: 'Recommended option' } : {}),
+            onClick: () => { const sv = getSourceView(); void runMutation(() => submitTaskDecisionOrUnblock(client, t, optText, getStoreId(), sig, outboxState, sv), act('decide', t.id, { waits: viewerWaits })); },
+          });
+          if (isRec) optBtn.dataset['recommended'] = 'true';
+          optsRow.append(optBtn);
+        }
+        decCard.append(optsRow);
+      }
+
+      if (!autoBanner && (!detailStall || t.decision || waitingOnViewer)) {
+        const isChanges = replyMode === 'changes' && att?.reason === 'review';
+        const replyForm = mkEl('form', 'imp-tasks-reply-form');
+        const replyInput = mkEl('input', 'imp-tasks-input', undefined, 'decision-reply');
+        replyInput.type = 'text';
+        replyInput.placeholder = isChanges ? 'Note for requested changes…' : 'Write answer or unblock note…';
+        replyInput.value = decisionDraft;
+        replyInput.disabled = mutating;
+        nextDecInput = replyInput;
+        const replyBtn = createBtnEl(doc, isChanges ? 'Send changes' : 'Reply', {
+          variant: 'secondary',
+          disabled: mutating,
+          onClick: () => replyForm.requestSubmit(),
+        });
+        replyForm.addEventListener('submit', (ev) => {
+          ev.preventDefault();
+          const val = replyInput.value.trim();
+          if (!val) return;
+          const clearDecDraft = (): void => {
+            decisionDraft = '';
+            replyInput.value = '';
+            const saved = draftsByTask.get(t.id);
+            if (saved) {
+              if (saved.thread) draftsByTask.set(t.id, { thread: saved.thread, decision: '' });
+              else draftsByTask.delete(t.id);
+            }
+            const liveInp = shell.querySelector<HTMLInputElement>('[data-part="decision-reply"]');
+            if (liveInp) {
+              liveInp.value = '';
+              if (shouldSuppressAutoFocus(doc.defaultView)) liveInp.blur();
+            }
+          };
+          decisionDraft = val;
+          if (isChanges) replyMode = 'reply';
+          const sv = getSourceView();
+          void runMutation(async () => {
+            const res = await (isChanges ? patchTask({ verdict: 'changes', reply: val, ...(sv ? { source_view: sv } : {}) }) : submitTaskDecisionOrUnblock(client, t, val, getStoreId(), sig, outboxState, sv));
+            clearDecDraft();
+            return res;
+          }, {
+            ...act(isChanges ? 'changes' : 'reply', t.id, { waits: viewerWaits }),
+            onRollback: () => { if (isChanges) replyMode = 'changes'; decisionDraft = val; },
+          });
+        });
+        replyForm.append(replyInput, replyBtn);
+        decCard.append(replyForm);
+      }
+      body.append(decCard);
+    }
+
+    // Change / PR & diff card
+    const ch = t.change;
+    const revHist = detail.review_history ?? [];
+    if (ch || revHist.length > 0) {
+      const chSec = mkEl('section', 'imp-tasks-change-card', undefined, 'change-card');
+      const chHead = mkEl('div', 'imp-tasks-section-head');
+      const chLbl = mkEl('h3', 'imp-tasks-section-label', 'Change & diff');
+      chHead.append(chLbl);
+      if (ch?.state) chHead.append(createBadgeEl(doc, ch.state, ch.promoted_rev ? 'ok' : 'info'));
+      chSec.append(chHead);
+
+      const chMeta = mkEl('div', 'imp-tasks-chip-row');
+      const changeRef = ch?.submitted_change ?? ch?.pending_change ?? ch?.promoted_rev ?? null;
+      if (changeRef) {
+        const refEl = mkEl('code', 'imp-tasks-id', changeRef);
+        chMeta.append(refEl);
+      }
+      if (ch?.diff_stat) {
+        const ds = ch.diff_stat;
+        const filesNote = typeof ds.files === 'number' ? ` · ${ds.files} file${ds.files === 1 ? '' : 's'}` : '';
+        chMeta.append(createBadgeEl(doc, `+${ds.additions}/-${ds.deletions}${filesNote}`, 'neutral', 'outline'));
+      }
+      if (ch?.batch_tier) chMeta.append(createBadgeEl(doc, ch.batch_tier, 'neutral', 'outline'));
+      if (ch?.peel_count && ch.peel_count > 0) {
+        chMeta.append(createBadgeEl(doc, `peeled ${ch.peel_count}x`, detailAuto ? 'info' : 'danger', 'outline'));
+      }
+      if (t.review) {
+        const q = t.review.required_approvals > 1 ? ` · ${t.review.approvals}/${t.review.required_approvals}` : '';
+        chMeta.append(createBadgeEl(doc, `r${t.review.round}${q}`, 'info', 'outline'));
+      }
+      const diffAvailable = !doc.querySelector?.('.imp-wb-views')
+        || Boolean(doc.querySelector('[data-wb-view="diff"]:not([data-wb-disabled="true"])'));
+      if (changeRef && diffAvailable) {
+        chMeta.append(createRouteLink(doc, 'Open diff', { view: 'diff', change: changeRef, task: t.id }, navigateRoute));
+      }
+      if (ch?.review_url && isSafeUrl(ch.review_url)) {
+        const revA = mkEl('a', 'imp-tasks-ext-link');
+        revA.setAttribute('href', ch.review_url);
+        revA.setAttribute('target', '_blank');
+        revA.setAttribute('rel', 'noopener noreferrer');
+        revA.textContent = 'Open review';
+        chMeta.append(revA);
+      }
+      if (chMeta.childNodes.length > 0) chSec.append(chMeta);
+
+      if (ch && ch.conflict_files.length > 0) {
+        const cf = mkEl('div', 'imp-tasks-history-row', `Conflicts: ${ch.conflict_files.join(', ')}`);
+        chSec.append(cf);
+      }
+      for (const rv of revHist.slice(-5)) {
+        const rr = mkEl('div', 'imp-tasks-history-row');
+        rr.append(
+          createTaskPrincipalNode(doc, rv.reviewer, mdOpts),
+          makeTextNode(doc, ` · ${rv.verdict}${rv.comment ? ` — ${rv.comment}` : ''}`),
+        );
+        chSec.append(rr);
+      }
+      body.append(chSec);
+    }
+
+    // Metadata + summary + description
+    const metaGrid = mkEl('div', 'imp-tasks-meta-grid');
+    const addMeta = (k: string, fill: string | ((val: HTMLElement) => void)): HTMLSpanElement => {
+      const row = mkEl('div', 'imp-tasks-meta-row');
+      const kk = mkEl('span', 'imp-tasks-meta-key', k);
+      const vv = mkEl('span', 'imp-tasks-meta-val');
+      if (typeof fill === 'string') vv.textContent = fill;
+      else fill(vv);
+      row.append(kk, vv);
+      metaGrid.append(row);
+      return vv;
+    };
+    const resolved = principals;
+    const ownerKey = taskPrincipalKey(resolved.owner, currentProfileCtx);
+    const workerKey = taskPrincipalKey(resolved.worker, currentProfileCtx);
+    const assigneeKey = taskPrincipalKey(resolved.assignee, currentProfileCtx);
+    if (resolved.worker && workerKey !== ownerKey) {
+      addMeta('Worker', (vv) => vv.append(createTaskPrincipalNode(doc, resolved.worker, mdOpts)));
+    }
+    if (resolved.assignee && assigneeKey !== ownerKey && assigneeKey !== workerKey) {
+      addMeta('Assignee', (vv) => vv.append(createTaskPrincipalNode(doc, resolved.assignee, mdOpts)));
+    }
+    if (resolved.owner) {
+      addMeta('Owner', (vv) => vv.append(createTaskPrincipalNode(doc, resolved.owner, mdOpts)));
+    }
+    if (resolved.reviewers.length > 0) {
+      addMeta(resolved.reviewers.length === 1 ? 'Reviewer' : 'Reviewers', (vv) => {
+        resolved.reviewers.forEach((rev, idx) => {
+          if (idx > 0) vv.append(makeTextNode(doc, ', '));
+          vv.append(createTaskPrincipalNode(doc, rev, mdOpts));
+        });
+      });
+    }
+    if (t.channel) addMeta('Channel', `#${t.channel}`);
+    if (t.active_form) {
+      addMeta(t.status === 'blocked' || detailStall ? 'Last active' : 'Active', (vv) => { setTaskInlineMarkdown(vv, t.active_form!, mdOpts); });
+    }
+    if (t.blocked_reason) addMeta('Blocked', (vv) => { setTaskInlineMarkdown(vv, t.blocked_reason!, mdOpts); });
+    const parkedIsRawError = Boolean(
+      t.parked_reason && (detailBlocker?.detail || detailStall?.detail) && (
+        t.parked_reason === t.last_promote_error
+        || t.parked_reason === t.last_canary_error
+        || t.parked_reason === t.last_submit_error
+        || t.parked_reason === t.last_dispatch_error
+      ),
+    );
+    if (t.parked_reason && t.parked_reason !== t.blocked_reason && !parkedIsRawError) {
+      addMeta('Parked', (vv) => { setTaskInlineMarkdown(vv, t.parked_reason!, mdOpts); });
+    }
+    const metaResKind = normalizeTaskResolutionBadge(t.resolution);
+    const metaSupersededBy = normalizeTaskRefId(t.superseded_by);
+    if (t.resolution || metaSupersededBy) {
+      addMeta('Resolution', (vv) => {
+        if (metaResKind || (!t.resolution && metaSupersededBy)) {
+          const badge = createTaskResolutionBadge(doc, t, {
+            onOpenTask: (taskId) => navigateParams({ task: taskId }),
+            signal: sig,
+            allowNonDone: true,
+          });
+          if (badge) vv.append(badge);
+        } else if (t.resolution) {
+          setTaskInlineMarkdown(vv, t.resolution, mdOpts);
+        }
+      });
+    }
+    if (t.updated_at > 0) {
+      const ageVal = addMeta('Updated', formatRelativeAge(t.updated_at));
+      ageEls.push({ el: ageVal, ts: t.updated_at });
+    }
+    if (t.tags.length > 0) addMeta('Tags', t.tags.join(', '));
+    addMeta(
+      'Readiness',
+      detail.readiness_ready
+        ? 'Ready'
+        : (unresolvedCount > 0 ? formatBlockedByTasks(unresolvedCount) : 'Waiting on prerequisites'),
+    );
+    if (detail.readiness_unblocks_count > 0) {
+      addMeta('Unblocks', `${detail.readiness_unblocks_count} task${detail.readiness_unblocks_count === 1 ? '' : 's'}`);
+    }
+    body.append(metaGrid);
+
+    if (t.summary || t.description || seedPending) {
+      const descSec = mkEl('section', 'imp-tasks-detail-section');
+      if (t.summary || t.description) {
+        const h = mkEl('h3', 'imp-tasks-section-label', 'Summary');
+        descSec.append(h);
+      }
+      if (t.summary) {
+        const sumEl = mkEl('div', 'imp-tasks-prose');
+        mountCachedMd('summary', sumEl, t.summary);
+        descSec.append(sumEl);
+      }
+      if (t.description && t.description !== t.summary) {
+        const descEl = doc.createElement('div');
+        descEl.className = t.summary ? 'imp-tasks-prose imp-tasks-prose-muted' : 'imp-tasks-prose';
+        mountCachedMd('description', descEl, t.description);
+        descSec.append(descEl);
+      } else if (seedPending && !t.description) {
+        descSec.append(makeSeedSlot('body'));
+      }
+      body.append(descSec);
+    }
+
+    const mkSec = (heading: string, group?: string): HTMLElement => {
+      const s = mkEl('section', 'imp-tasks-detail-section');
+      if (group) s.dataset['edgeGroup'] = group;
+      s.append(mkEl('h3', 'imp-tasks-section-label', heading));
+      return s;
+    };
+    const mkTaskLink = (title: string, id: string) =>
+      createTaskMarkdownTitleEl(doc, title, 'imp-tasks-link-btn', () => navigateParams({ task: id }), mdOpts);
+
+    // Waiting-on badges
+    const allWaiting = [...(t.waiting_on ?? []), ...(t.descendant_waiting ?? [])];
+    if (allWaiting.length > 0) {
+      const wSec = mkSec('Waiting on'), list = mkEl('div', 'imp-tasks-chip-row');
+      for (const w of allWaiting) list.append(createTaskWaitingBadge(doc, w, mdOpts));
+      wSec.append(list);
+      body.append(wSec);
+    }
+
+    // Steps & acceptance
+    for (const [key, label, items] of [['acceptance', 'Acceptance criteria', t.acceptance], ['steps', 'Steps', t.steps]] as const) {
+      if (!items?.length) continue;
+      const sec = mkSec(label), list = mkEl('div', 'imp-tasks-list-md');
+      mountCachedMd(key, list, formatTaskMarkdownList(items));
+      sec.append(list);
+      body.append(sec);
+    }
+
+    // Typed edges: Parent & Subtasks (subtask_of / child_of)
+    if (detail.ancestors.length > 0 || detail.children.length > 0) {
+      const childDone = detail.children.filter((c) => c.status === 'done').length;
+      const childTotal = detail.children.filter((c) => c.status !== 'archived').length;
+      const hierSec = mkSec(detail.children.length > 0 ? `Hierarchy · ${childDone}/${childTotal} done` : 'Hierarchy', 'hierarchy');
+
+      if (detail.ancestors.length > 0) {
+        const parent = detail.ancestors[0]!;
+        const pRow = mkEl('div', 'imp-tasks-link-row');
+        const detachBtn = t.tags.some((tag) => tag.toLowerCase() === 'auto_grouped') ? ungroupBtn : unparentBtn;
+        detachBtn.disabled = mutating;
+        pRow.append(mkTaskLink(`Parent: ${normalizeTaskInlineMarkdown(parent.title)}`, parent.id), detachBtn);
+        hierSec.append(pRow);
+      }
+
+      if (detail.children.length > 0) {
+        const cList = mkEl('div', 'imp-tasks-sublist');
+        for (const c of detail.children) {
+          const cRow = mkEl('div', 'imp-tasks-link-row');
+          cRow.append(mkTaskLink(c.title, c.id), createBadgeEl(doc, `${dagStatusGlyph(c.status, null).glyph} ${statusLabel(c.status)}`, statusTone(c.status)));
+          const cb = c.status === 'blocked' ? resolveTaskBlocker(c, { viewerHandle: viewer }) : null;
+          if (cb) {
+            const note = mkEl('span', 'imp-tasks-frontier-active');
+            note.title = cb.summary;
+            setTaskInlineMarkdown(note, cb.summary, mdOpts);
+            cRow.append(note);
+          }
+          cList.append(cRow);
+          const rb = createTaskResolutionBadge(doc, c, { onOpenTask: (taskId) => navigateParams({ task: taskId }), signal: sig });
+          if (rb) cRow.append(rb);
+        }
+        hierSec.append(cList);
+      }
+      body.append(hierSec);
+    }
+
+    // Typed edges: Depends on (normalized depends_on / blocks)
+    const depSec = mkSec(unresolvedCount > 0 ? `Depends on · ${formatBlockedByTasks(unresolvedCount)}` : 'Depends on', 'depends_on');
+    for (const p of t.prerequisites) {
+      const row = mkEl('div', 'imp-tasks-link-row');
+      if (p.exists && !p.deleted) {
+        row.append(mkTaskLink(p.title || p.id, p.id), createBadgeEl(doc, p.status ? statusLabel(p.status) : 'Unknown', p.status ? statusTone(p.status) : 'neutral'));
+      } else {
+        row.append(mkEl('span', 'imp-tasks-stub', p.stub || (p.deleted ? `Deleted prerequisite (${p.id})` : `Prerequisite unavailable (${p.id})`)));
+      }
+      row.append(createBtnEl(doc, 'Unlink', {
+        variant: 'ghost', disabled: mutating,
+        onClick: () => void runMutation(() => updateTask(t.id, { remove_depends_on: [p.id], expected_version: t.version }), act('unlink', p.id, {
+          patch: (r) => ({ ...r, updated_at: Date.now(), depends_on: r.depends_on.filter((id) => id !== p.id), prerequisites: r.prerequisites.filter((pr) => pr.id !== p.id) }),
+        })),
+      }));
+      depSec.append(row);
+    }
+
+    addDepInput.value = '';
+    addDepInput.disabled = mutating;
+    addDepBtn.disabled = mutating;
+    depSec.append(addDepForm);
+    body.append(depSec);
+
+    const appendEdgeList = (group: string, label: string, entries: readonly TaskPrereqEntry[]): void => {
+      if (entries.length === 0) return;
+      const sec = mkSec(group === 'unblocks' ? formatUnblocksTasks(entries.length) : `${label} (${entries.length})`, group);
+      for (const e of entries) {
+        const row = mkEl('div', 'imp-tasks-link-row');
+        if (e.exists && !e.deleted) {
+          row.append(mkTaskLink(e.title || e.id, e.id), createBadgeEl(doc, e.status ? `${dagStatusGlyph(e.status, null).glyph} ${statusLabel(e.status)}` : e.id, e.status ? statusTone(e.status) : 'neutral'));
+        } else {
+          row.append(mkEl('span', 'imp-tasks-stub', e.stub || `Unavailable (${e.id})`));
+        }
+        sec.append(row);
+      }
+      body.append(sec);
+    };
+    const edges = detail.edges ?? t.edges ?? null;
+    const toEdge = (id: string): TaskPrereqEntry => ({ id, exists: true, title: id, status: null });
+    appendEdgeList('unblocks', 'Unblocks', detail.unblocks?.length ? detail.unblocks : (edges?.unblocks ?? []).map(toEdge));
+    appendEdgeList('relates_to', 'Relates to', detail.related?.length ? detail.related : detail.relates_to.map(toEdge));
+
+    if (edges && (edges.assigned_to.length > 0 || edges.review_by.length > 0)) {
+      const actSec = mkSec('Actor edges', 'actors'), row = mkEl('div', 'imp-tasks-chip-row');
+      for (const a of [...edges.assigned_to, ...edges.review_by]) row.append(createTaskPrincipalBadge(doc, a, mdOpts));
+      actSec.append(row);
+      body.append(actSec);
+    }
+
+    // Derived from (primary origin + "Also linked from" with calm deleted-origin stub)
+    if (t.origins.length > 0) {
+      const oSec = mkSec('Derived from', 'derived_from');
+      const makeOriginRow = (o: TaskRow['origins'][number], isPrimary: boolean): HTMLElement => {
+        const row = mkEl('div', 'imp-tasks-origin-row');
+        row.dataset['originId'] = o.id;
+        if (isPrimary) row.dataset['primary'] = 'true';
+        if (o.exists && !o.deleted) {
+          const title = mkEl('div', 'imp-tasks-origin-title imp-tasks-md-inline');
+          appendTaskInlineMarkdown(title, o.title || 'Origin message', mdOpts);
+          if (o.author) {
+            const auth = mkEl('span', 'imp-tasks-origin-author');
+            auth.append(makeTextNode(doc, ' · '), createTaskPrincipalNode(doc, o.author, mdOpts));
+            title.append(auth);
+          }
+          if (o.thread_id || o.channel) {
+            title.append(makeTextNode(doc, ' · '), createRouteLink(doc, 'Open in Chat', { view: 'chat', channel: o.channel ?? t.channel ?? 'main', thread: o.thread_id ?? o.id }, navigateRoute));
+          }
+          row.append(title);
+          if (o.text) {
+            const snippet = mkEl('div', 'imp-tasks-origin-text');
+            mountCachedMd(`origin:${o.id}`, snippet, o.text);
+            row.append(snippet);
+          }
+        } else {
+          const stub = mkEl('span', 'imp-tasks-stub', o.stub || (o.deleted ? 'Origin message deleted' : 'Origin message unavailable'), 'origin-stub');
+          row.append(stub);
+        }
+        return row;
+      };
+      const { primary, alsoLinked } = partitionTaskOrigins(t.origins, t.origin_message_id);
+      if (primary) oSec.append(makeOriginRow(primary, true));
+      if (alsoLinked.length > 0) {
+        const sub = mkEl('div', 'imp-tasks-origin-subhead', 'Also linked from', 'origins-also-linked');
+        oSec.append(sub);
+        for (const o of alsoLinked) oSec.append(makeOriginRow(o, false));
+      }
+      body.append(oSec);
+    }
+
+    // Inline shared thread
+    const threadMsgs = detail.thread ?? [];
+    syncThreadSection(detail, profileSig, viewer, threadKey, threadMsgs, seedPending);
+    body.append(threadSec);
+
+    // Collapsed Activity trail (decision history, lifecycle events, and distinct activity thread)
+    const activityThreadId = detail.activity_thread_id ?? t.activity_thread_id ?? null;
+    const distinctActivityId = activityThreadId && activityThreadId !== resolvedThreadId ? activityThreadId : null;
+    const activityMsgs = distinctActivityId ? (detail.activity_thread ?? []) : [];
+    const decHistCount = t.decision_history?.length ?? 0;
+    const activityCount = decHistCount + detail.timeline.length + activityMsgs.length;
+    if (activityCount > 0 || distinctActivityId) {
+      const histDetails = mkEl('details', 'imp-tasks-detail-section imp-tasks-collapsible', undefined, 'activity');
+      if (keepHistOpen) histDetails.open = true;
+      const sum = mkEl('summary', 'imp-tasks-section-label');
+      const latestEv = detail.timeline.length > 0 ? detail.timeline[detail.timeline.length - 1] : undefined;
+      const latestLabel = latestEv?.kind || (activityMsgs.length > 0 ? 'thread note' : '');
+      sum.textContent = latestLabel ? `Activity (${activityCount}) · ${latestLabel}` : `Activity (${activityCount})`;
+      histDetails.append(sum);
+
+      if (t.decision_history) {
+        for (const rec of t.decision_history) {
+          const dRow = mkEl('div', 'imp-tasks-history-row imp-tasks-md-inline');
+          appendTaskInlineMarkdown(dRow, rec.question, mdOpts);
+          dRow.append(makeTextNode(doc, ' -> '));
+          appendTaskInlineMarkdown(dRow, rec.answer, mdOpts);
+          if (rec.resolved_by) {
+            dRow.append(
+              makeTextNode(doc, ' ('),
+              createTaskPrincipalNode(doc, rec.resolved_by, mdOpts),
+              makeTextNode(doc, ')'),
+            );
+          }
+          histDetails.append(dRow);
+        }
+      }
+      detail.timeline.forEach((ev, idx) => {
+        const tRow = mkEl('div', 'imp-tasks-history-row');
+        const ageSpan = mkEl('span', '', formatRelativeAge(ev.ts));
+        if (ev.ts > 0) ageEls.push({ el: ageSpan, ts: ev.ts });
+        tRow.append(
+          makeTextNode(doc, `${ev.kind} · `),
+          createTaskPrincipalNode(doc, ev.actor, mdOpts),
+          makeTextNode(doc, ' · '),
+          ageSpan,
+        );
+        if (ev.summary && ev.summary !== ev.kind) {
+          if (hasTaskBlockMarkdown(ev.summary)) {
+            const evBody = mkEl('div', 'imp-tasks-history-body');
+            mountCachedMd(`timeline:${ev.id || idx}`, evBody, ev.summary);
+            tRow.append(evBody);
+          } else {
+            tRow.classList.add('imp-tasks-md-inline');
+            tRow.append(makeTextNode(doc, ' — '));
+            appendTaskInlineMarkdown(tRow, ev.summary, mdOpts);
+          }
+        }
+        histDetails.append(tRow);
+      });
+      if (distinctActivityId) {
+        histDetails.append(createRouteLink(doc, 'Open activity thread', { view: 'chat', channel: t.channel ?? 'main', thread: distinctActivityId }, navigateRoute, 'activity-thread-link'));
+      }
+      for (const msg of activityMsgs) {
+        const aRow = mkEl('div', 'imp-tasks-history-row', undefined, 'activity-msg');
+        aRow.dataset['msgId'] = msg.id;
+        const ageSpan = mkEl('span', '', formatRelativeAge(msg.created_at));
+        if (msg.created_at > 0) ageEls.push({ el: ageSpan, ts: msg.created_at });
+        aRow.append(
+          createTaskPrincipalNode(doc, msg.author, mdOpts),
+          makeTextNode(doc, ' · '),
+          ageSpan,
+        );
+        const aBody = mkEl('div', 'imp-tasks-history-body');
+        mountCachedMd(`activity:${msg.id}`, aBody, msg.body);
+        aRow.append(aBody);
+        histDetails.append(aRow);
+      }
+      body.append(histDetails);
+    } else if (seedPending) {
+      body.append(makeSeedSlot('timeline'));
+    }
+
+    // Footer actions
+    const footerNodes: Node[] = [];
+    if (!isTerminalStatus(t.status)) {
+      markDoneBtn.disabled = mutating;
+      footerNodes.push(markDoneBtn);
+    } else {
+      reopenBtn.disabled = mutating;
+      footerNodes.push(reopenBtn);
+    }
+    if (t.status !== 'archived') {
+      archiveBtn.disabled = mutating;
+      footerNodes.push(archiveBtn);
+    }
+    reconcileChildren(footerEl, footerNodes);
+
+    if (canSwapInPlace) {
+      mdCache = nextMdCache;
+      saveTaskMdCache(currentTaskId, nextMdCache);
+      reconcileChildren(shell, [headEl, body, footerEl]);
+      flushTaskMarkdown(body);
+      if (sameTask && prevScrollTop > 0 && shell.scrollTop !== prevScrollTop) {
+        shell.scrollTop = prevScrollTop;
+      }
+    } else {
+      commit(headEl, body, footerEl);
+    }
+    if (focusedSel && !focusedSel.disabled) {
+      focusedSel.focus({ preventScroll: true });
+    } else if (!shouldSuppressAutoFocus(doc.defaultView)) {
+      if (focusedThreadInput && !threadInput.disabled) {
+        threadInput.focus({ preventScroll: true });
+      } else if (focusedDecInput && nextDecInput && !nextDecInput.disabled) {
+        nextDecInput.focus({ preventScroll: true });
+      }
+    }
+  };
+
+  const cancelActiveRequest = (): void => {
+    reloadQ.clear();
+    const prev = reqAc;
+    if (prev) { reqAc = null; reqPromise = null; reqKey = null; prev.abort(); }
+  };
+
+  const clearDetailState = (opts: { readonly clearDrafts?: boolean; readonly restoreTaskId?: string } = {}): void => {
+    baseDetail = null; baseRaw = undefined; baseEtag = null; baseIsSeed = false; basePatchedAtGen = 0;
+    detail = null; pendingStatus = null; offlineUncached = false; notFound = false; loading = false; errorMsg = null;
+    skel.clear();
+    if (nudgeTimer) { clearTimeout(nudgeTimer); nudgeTimer = null; }
+    if (opts.clearDrafts) {
+      detailScopeGen += 1; detailMutGen += 1;
+      pendingDetailPatches.clear(); inFlightDetailTasks.clear(); detailToasts.clear();
+      draftsByTask.clear(); clearMdCaches();
+      idEl.textContent = ''; badgesEl.replaceChildren(); addDepInput.value = ''; renderedHeadShape = '';
+      reconcileChildren(controlsEl, [statusSel, prioSel, focusExploreBtn]);
+      reconcileChildren(headEl, [headTopEl, controlsEl]);
+    }
+    syncMutating();
+    resetThreadDom(opts.restoreTaskId);
+  };
+
+  const applyFullCandidate = (
+    candidate: TaskDetailPayload,
+    opts: {
+      readonly raw?: JsonValue;
+      readonly etag: string | null;
+      readonly patchedAtGen: number;
+      readonly fromNetwork: boolean;
+    },
+  ): 'applied' | 'merged' | 'ignored' => {
+    if (baseDetail) {
+      const curVer = baseDetail.task.version;
+      const nextVer = candidate.task.version;
+      const curIsNewer = nextVer < curVer
+        || (nextVer === curVer && opts.patchedAtGen < basePatchedAtGen);
+      if (curIsNewer) {
+        if (baseIsSeed) {
+          baseDetail = { ...candidate, task: mergeNewerTaskRow(candidate.task, baseDetail.task) };
+          baseRaw = undefined;
+          baseEtag = null;
+          baseIsSeed = false;
+          offlineUncached = false;
+          notFound = false;
+          recomputeDetail();
+          return 'merged';
+        }
+        return 'ignored';
+      }
+      if (!opts.fromNetwork && !baseIsSeed && nextVer === curVer && opts.patchedAtGen <= basePatchedAtGen) {
+        if (baseRaw === undefined && opts.raw !== undefined) {
+          baseRaw = opts.raw;
+          baseEtag = opts.etag;
+        }
+        return 'ignored';
+      }
+    }
+    baseDetail = candidate;
+    baseRaw = opts.raw;
+    baseEtag = opts.etag;
+    baseIsSeed = false;
+    basePatchedAtGen = opts.patchedAtGen;
+    offlineUncached = false;
+    notFound = false;
+    recomputeDetail();
+    return 'applied';
+  };
+
+  const syncTaskFromParams = (p: Readonly<Record<string, unknown>>): boolean => {
+    const nextId = typeof p['task'] === 'string' ? p['task'].trim() : '';
+    const nextScope = getScope();
+    const scopeChanged = nextScope.key !== lastScopeKey;
+    if (scopeChanged) {
+      lastScopeKey = nextScope.key;
+      syncTasksCacheScope(client, nextScope);
+      reloadT.cancel();
+      cancelActiveRequest();
+      currentTaskId = nextId;
+      editingTitle = false;
+      showFullThread = false;
+      replyMode = 'reply';
+      renderedTaskId = ''; lastShellKey = '';
+      if (shell.scrollTop !== 0) shell.scrollTop = 0;
+      clearDetailState({ clearDrafts: true });
+      syncTracker.reset(syncSig?.peek() ?? null);
+      return true;
+    }
+    if (nextId !== currentTaskId) {
+      saveTaskDraft(currentTaskId);
+      currentTaskId = nextId;
+      editingTitle = false;
+      showFullThread = false;
+      replyMode = 'reply';
+      reloadT.clearDirty();
+      if (shell.scrollTop !== 0) shell.scrollTop = 0;
+      clearDetailState({ restoreTaskId: nextId });
+      return true;
+    }
+    return false;
+  };
+
+  const load = async (lOpts: { readonly trailing?: boolean; readonly bypassEtag?: boolean; readonly revalidate?: boolean } = {}): Promise<void> => {
+    if (sig.aborted) return;
+    const taskChanged = syncTaskFromParams(ctx.params.peek());
+    const initSync = syncSig?.peek();
+    const cache = getCache();
+    if (isTasksSyncAuthRequired(initSync)) { clearTasksMemoryCache(client, 'auth', cache); return; }
+    if (!currentTaskId) { cancelActiveRequest(); clearDetailState(); render(); return; }
+    const taskId = currentTaskId;
+    const storeId = initSync?.storeId;
+    const scope = getScope(storeId, cache);
+    syncTasksCacheScope(client, scope);
+    lastScopeKey = scope.key;
+    const loadKey = `${scope.key}\0${taskId}`;
+    const offline = initSync?.phase === 'offline';
+    const curSeq = relevantDeltaGen;
+    const curMutGen = getTasksMutationGen(client);
+
+    if (!offline && reqAc && !reqAc.signal.aborted && reqKey === loadKey) {
+      const wantTrailing = Boolean(lOpts.trailing || lOpts.bypassEtag || reloadQ.isPending())
+        || (hasDeltaFilter ? relevantDeltaGen !== reqDeltaGen : curSeq !== reqSeq)
+        || curMutGen !== reqMutGen;
+      if (!wantTrailing && reqPromise) return reqPromise;
+      return reloadQ.enqueue(lOpts.bypassEtag);
+    }
+    cancelActiveRequest();
+
+    const myAc = new AbortController();
+    reqAc = myAc;
+    reqKey = loadKey;
+    reqSeq = curSeq;
+    const startedDeltaGen = relevantDeltaGen;
+    reqDeltaGen = startedDeltaGen;
+    reqMutGen = curMutGen;
+    const callSig = AbortSignal.any([sig, myAc.signal]);
+    const cacheKey = tasksDetailCacheKey(taskId, scope.storeId);
+    const startedEpoch = getTasksCacheEpoch(client);
+    const startedMutGen = curMutGen;
+    const startedDetailMutGen = detailMutGen;
+    const hadError = errorMsg !== null;
+
+    if (hasUnackedTaskCreate(peekTasksOutbox(outboxState), taskId)) {
+      reqAc = null; reqKey = null; reqPromise = null;
+      recomputeDetail();
+      loading = false; errorMsg = null; offlineUncached = false; notFound = false;
+      skel.clear();
+      render();
+      return;
+    }
+
+    if (!offline) syncTracker.markFetchStarted();
+
+    let resolveReq = (): void => {};
+    reqPromise = new Promise<void>((r) => { resolveReq = r; });
+    try {
+      let syncChanged = false;
+      const allowFreshPrefetch = !offline
+        && !lOpts.trailing
+        && !lOpts.bypassEtag
+        && !pendingDetailPatches.has(taskId)
+        && (!lOpts.revalidate || taskChanged)
+        && (initSync?.phase === undefined || initSync.phase === 'live');
+      const initHit = resolveInitialTaskDetail(client, scope, taskId, cache, scope.storeId, {
+        ...(initSync ? { curSeq } : {}),
+        consumePrefetch: allowFreshPrefetch,
+      });
+      if (initHit) {
+        if (initHit.isSeed) {
+          if (!baseDetail) {
+            baseDetail = initHit.detail;
+            baseRaw = undefined;
+            baseEtag = null;
+            baseIsSeed = true;
+            basePatchedAtGen = initHit.patchedAtGen;
+            offlineUncached = false;
+            notFound = false;
+            syncChanged = true;
+          } else if (
+            initHit.detail.task.version > baseDetail.task.version
+            || (initHit.detail.task.version === baseDetail.task.version && initHit.patchedAtGen > basePatchedAtGen)
+          ) {
+            baseDetail = { ...baseDetail, task: mergeNewerTaskRow(baseDetail.task, initHit.detail.task) };
+            baseRaw = undefined;
+            baseEtag = null;
+            basePatchedAtGen = initHit.patchedAtGen;
+            syncChanged = true;
+          }
+        } else {
+          const outcome = applyFullCandidate(initHit.detail, {
+            ...(initHit.raw !== undefined ? { raw: initHit.raw } : {}),
+            etag: initHit.etag,
+            patchedAtGen: initHit.patchedAtGen,
+            fromNetwork: false,
+          });
+          if (outcome !== 'ignored') syncChanged = true;
+        }
+      }
+      recomputeDetail();
+
+      const hasFullBase = baseDetail !== null && !baseIsSeed;
+      loading = !offline || (!hasFullBase && cache !== null);
+      errorMsg = null;
+      if (offline && (hasFullBase || !cache)) {
+        loading = false;
+        offlineUncached = !detail && !notFound;
+        render();
+        return;
+      }
+      if (allowFreshPrefetch && initHit?.freshPrefetch && hasFullBase) {
+        loading = false;
+        offlineUncached = false;
+        notFound = false;
+        skel.clear();
+        syncTracker.markFetchSucceeded(initHit.asOfSeq ?? null);
+        if (!detail || syncChanged || hadError || renderedTaskId !== taskId) {
+          render();
+        }
+        return;
+      }
+      if (!detail || syncChanged || hadError || renderedTaskId !== taskId) {
+        render();
+      }
+
+      // Join an active single-flight prefetch synchronously before awaiting IDB so it cannot settle or abort first.
+      const joinedReq = cache && !hasFullBase && !offline && !lOpts.bypassEtag
+        && hasInFlightTaskDetail(client, scope, taskId, storeId)
+        ? requestTaskDetail(client, taskId, storeId, callSig, { scope, cache })
+        : null;
+      joinedReq?.catch(() => undefined);
+
+      let asyncCachedHit = false;
+      if (cache && !hasFullBase) {
+        const pageP = getTasksPage(cache, cacheKey, scope);
+        const hit = joinedReq ? await Promise.race([pageP, joinedReq.then(() => null, () => pageP)]) : await pageP;
+        if (callSig.aborted || getTasksCacheEpoch(client) !== startedEpoch) {
+          if (joinedReq && !myAc.signal.aborted) myAc.abort();
+          return;
+        }
+        const parsed = hit ? parseTaskDetailResponse(hit.raw) : null;
+        if (parsed && hit) {
+          const outcome = applyFullCandidate(parsed, {
+            raw: hit.raw,
+            etag: hit.etag,
+            patchedAtGen: 0,
+            fromNetwork: false,
+          });
+          if (outcome !== 'ignored') {
+            asyncCachedHit = true;
+            if (outcome === 'applied') {
+              const wg = putTaskDetailLru(client, scope, parsed, {
+                raw: hit.raw,
+                etag: hit.etag,
+                stale: hit.stale,
+                patchedAtGen: 0,
+                expectedEpoch: startedEpoch,
+              });
+              if (wg !== null) {
+                markTaskDetailPersisted(client, scope, taskId, wg, cache, cacheKey, startedEpoch);
+              }
+            }
+          }
+        }
+      }
+      if (isOffline()) {
+        if (joinedReq) myAc.abort();
+        loading = false;
+        errorMsg = null;
+        offlineUncached = !detail && !notFound;
+        render();
+        return;
+      }
+      if (asyncCachedHit) {
+        render();
+      }
+
+      const canSendEtag = !joinedReq
+        && !lOpts.bypassEtag
+        && baseDetail !== null
+        && !baseIsSeed
+        && baseRaw !== undefined
+        && baseEtag !== null
+        && getTasksMutationGen(client) === startedMutGen;
+      const sentRaw = canSendEtag ? baseRaw : undefined;
+      const sentParsed = canSendEtag && baseDetail ? baseDetail : undefined;
+      const res = await (joinedReq ?? requestTaskDetail(client, taskId, storeId, callSig, {
+        scope,
+        cache,
+        ...(canSendEtag && sentRaw !== undefined && sentParsed
+          ? { etag: baseEtag, cachedRaw: sentRaw, cachedParsed: sentParsed }
+          : {}),
+        ...(lOpts.bypassEtag ? { bypassEtag: true, bypassInFlight: true } : {}),
+      }));
+      if (callSig.aborted || getTasksCacheEpoch(client) !== startedEpoch) return;
+      syncTracker.markFetchSucceeded(res.serverSeq);
+      if (relevantDeltaGen !== startedDeltaGen) {
+        void reloadQ.enqueue();
+      }
+      const mutatedMidFlight = getTasksMutationGen(client) > startedMutGen;
+      const settledPatch = pendingDetailPatches.get(taskId);
+      if (settledPatch && !settledPatch.pending && settledPatch.gen <= startedDetailMutGen) {
+        pendingDetailPatches.delete(taskId);
+        recomputeDetail();
+      }
+      loading = false;
+      errorMsg = null;
+      const freshMeta = mutatedMidFlight
+        ? {}
+        : {
+          fetchedAtMs: Date.now(),
+          asOfSeq: res.serverSeq ?? (initSync ? curSeq : null),
+          syncSeq: initSync ? curSeq : null,
+          fetchedMutGen: startedMutGen,
+          prefetched: false,
+        };
+      if (res.notModified && sentRaw !== undefined && res.raw === sentRaw && baseDetail && !baseIsSeed) {
+        if (!mutatedMidFlight) {
+          baseEtag = res.etag;
+          const wg = putTaskDetailLru(client, scope, baseDetail, {
+            ...(baseRaw !== undefined ? { raw: baseRaw } : {}),
+            etag: res.etag,
+            patchedAtGen: Math.max(basePatchedAtGen, startedMutGen),
+            expectedEpoch: startedEpoch,
+            ...freshMeta,
+          });
+          if (cache && wg !== null) {
+            markTaskDetailPersisted(client, scope, taskId, wg, cache, cacheKey, startedEpoch);
+          }
+        }
+        render();
+        return;
+      }
+      if (mutatedMidFlight) {
+        const newer = resolveInitialTaskDetail(client, scope, taskId, cache, scope.storeId);
+        if (
+          newer
+          && (
+            newer.detail.task.version > res.parsed.task.version
+            || (newer.detail.task.version === res.parsed.task.version && newer.patchedAtGen > startedMutGen)
+          )
+        ) {
+          if (!baseDetail || newer.detail.task.version >= baseDetail.task.version) {
+            baseDetail = { ...res.parsed, task: mergeNewerTaskRow(res.parsed.task, newer.detail.task) };
+            baseRaw = undefined;
+            baseEtag = null;
+            baseIsSeed = false;
+            basePatchedAtGen = newer.patchedAtGen;
+            recomputeDetail();
+          }
+          render();
+          return;
+        }
+      }
+      const outcome = applyFullCandidate(res.parsed, {
+        raw: res.raw,
+        etag: mutatedMidFlight ? null : res.etag,
+        patchedAtGen: startedMutGen,
+        fromNetwork: true,
+      });
+      if (outcome === 'applied') {
+        const writeGen = putTaskDetailLru(client, scope, res.parsed, {
+          raw: res.raw,
+          etag: mutatedMidFlight ? null : res.etag,
+          patchedAtGen: startedMutGen,
+          expectedEpoch: startedEpoch,
+          ...freshMeta,
+        });
+        if (cache && !mutatedMidFlight) {
+          const asOfSeq = res.serverSeq ?? undefined;
+          void putTasksPage(client, cache, scope, {
+            key: cacheKey,
+            scopeKey: 'tasks:detail',
+            kind: 'tasks',
+            raw: res.raw,
+            etag: res.etag,
+            expectedEpoch: startedEpoch,
+            mirror: false,
+            ...(asOfSeq !== undefined ? { asOfSeq } : {}),
+          }).then((ok) => {
+            if (ok && writeGen !== null) {
+              markTaskDetailPersisted(client, scope, taskId, writeGen, cache, cacheKey, startedEpoch);
+            }
+          });
+        }
+      }
+      render();
+    } catch (err: unknown) {
+      if (callSig.aborted) return;
+      loading = false;
+      syncTracker.markFetchFailed();
+      if (err instanceof TaskApiError && err.status === 404) {
+        notFound = true;
+        deleteTaskDetailCache(client, scope, taskId, cache, cacheKey);
+        baseDetail = null;
+        baseRaw = undefined;
+        baseEtag = null;
+        baseIsSeed = false;
+        basePatchedAtGen = 0;
+        recomputeDetail();
+      }
+      if ((isOffline() || isTaskNetworkError(err)) && !notFound) {
+        errorMsg = null;
+        offlineUncached = !detail;
+      } else {
+        offlineUncached = false;
+        errorMsg = err instanceof Error ? err.message : String(err);
+      }
+      render();
+    } finally {
+      if (reqAc === myAc) {
+        reqAc = null; reqPromise = null; reqKey = null;
+        reloadQ.finish(!sig.aborted && !myAc.signal.aborted, (bp) => load({ bypassEtag: bp, revalidate: true }));
+      }
+      resolveReq();
+    }
+  };
+
+  interface DetailMutationOpts extends Partial<TaskMutMeta> {
+    readonly patchDetail?: (cur: TaskDetailPayload) => TaskDetailPayload;
+    readonly onRollback?: () => void;
+  }
+  let lastEpoch = tasksMutationEpoch.peek();
+  const runMutation = async (fn: () => Promise<unknown>, o: DetailMutationOpts = {}): Promise<void> => {
+    const id = currentTaskId;
+    if (sig.aborted || !id || inFlightDetailTasks.has(id)) return;
+    if (o.requireOnline && isOffline()) { warnOffline(); o.onRollback?.(); render(); return; }
+    const token = ++detailMutSeq, sc = detailScopeGen;
+    const pf = o.patchDetail ?? (o.patch ? (d: TaskDetailPayload) => ({ ...d, task: o.patch!(d.task) }) : null);
+    inFlightDetailTasks.set(id, token);
+    syncMutating();
+    errorMsg = null;
+    if (pf && baseDetail) {
+      pendingDetailPatches.set(id, { token, gen: ++detailMutGen, pending: true, patch: pf });
+      recomputeDetail();
+    }
+    render();
+    const wt = o.pending ? detailToasts.open(o.pending) : null;
+    const clearOwn = (): boolean => {
+      if (inFlightDetailTasks.get(id) === token) inFlightDetailTasks.delete(id);
+      syncMutating();
+      return !sig.aborted && detailScopeGen === sc;
+    };
+    const isCur = (): boolean => currentTaskId === id;
+    try {
+      const res = await fn();
+      if (!clearOwn()) { detailToasts.dismiss(wt); return; }
+      const queued = isQueuedTaskRes(res);
+      if (pendingDetailPatches.get(id)?.token === token) {
+        if (queued || !pf) pendingDetailPatches.delete(id);
+        else { invalidateTasksClientEtags(client); pendingDetailPatches.set(id, { token, gen: ++detailMutGen, pending: false, patch: pf }); }
+        if (isCur()) recomputeDetail();
+      }
+      if (o.done) {
+        const cd = readNudgeRes(res).cooldown;
+        detailToasts.settle(wt, { title: cd ? `Lead already nudged for ${id}` : (queued ? `${o.done} (queued)` : o.done), tone: cd ? 'neutral' : (o.tone ?? 'ok'), durationMs: 3000 });
+      } else detailToasts.dismiss(wt);
+      if (isCur()) render();
+      lastEpoch = tasksMutationEpoch.peek() + 1;
+      bumpTasksMutationEpoch(host);
+      if (isCur()) await load({ trailing: true, bypassEtag: true });
+    } catch (err: unknown) {
+      const info = readMutErr(err, wt, clearOwn);
+      if (!info) return;
+      if (pendingDetailPatches.get(id)?.token === token) { pendingDetailPatches.delete(id); if (isCur()) recomputeDetail(); }
+      if (isCur()) { o.onRollback?.(); errorMsg = info.msg; render(); }
+      settleMutErr(wt, info.status, info.safe, o.errorTitle);
+      if (info.status === 409 && isCur()) void load({ trailing: true, bypassEtag: true });
+    }
+  };
+
+  const releaseLease = acquireTasksCacheLease(client, 'detail', {
+    scope: getScope(initSyncSnap?.storeId),
+    onWipe: (reason) => {
+      if (reason !== 'auth' && reason !== 'purge') return;
+      reloadT.cancel();
+      cancelActiveRequest();
+      renderedTaskId = ''; lastShellKey = '';
+      clearDetailState({ clearDrafts: true });
+      if (reason === 'auth' && currentTaskId) errorMsg = 'Authentication required.';
+      syncTracker.markFetchFailed();
+      if (!sig.aborted) render();
+    },
+  });
+
+  const unsubParams = ctx.params.subscribe((p) => {
+    if (syncTaskFromParams(p)) {
+      void load();
+    }
+  });
+
+  const stopEpoch = effect(() => {
+    const ep = tasksMutationEpoch.value;
+    if (ep === lastEpoch) return;
+    lastEpoch = ep;
+    if (currentTaskId) void load({ trailing: true, bypassEtag: true });
+  });
+
+  const endTouch = (ev?: Event): void => {
+    const touches = (ev as TouchEvent | undefined)?.touches;
+    if (touches && touches.length > 0) return;
+    if (touchTimer) {
+      clearTimeout(touchTimer);
+      touchTimer = null;
+    }
+    if (!touchActive) return;
+    touchActive = false;
+    if (touchDeferredRender && !sig.aborted) {
+      touchDeferredRender = false;
+      queueMicrotask(() => {
+        if (!sig.aborted) render();
+      });
+    }
+  };
+  const armTouch = (): void => {
+    touchActive = true;
+    if (touchTimer) clearTimeout(touchTimer);
+    touchTimer = setTimeout(() => endTouch(), DETAIL_TOUCH_DEFER_MAX_MS);
+  };
+  shell.addEventListener('touchstart', armTouch, { passive: true, signal: sig });
+  shell.addEventListener('touchend', endTouch, { passive: true, signal: sig });
+  shell.addEventListener('touchcancel', endTouch, { passive: true, signal: sig });
+  if (typeof doc.addEventListener === 'function') {
+    doc.addEventListener('touchend', endTouch, { passive: true, capture: true, signal: sig });
+    doc.addEventListener('touchcancel', endTouch, { passive: true, capture: true, signal: sig });
+  }
+  doc.defaultView?.addEventListener?.('blur', () => endTouch(), { passive: true, signal: sig });
+
+  const collectActiveThreadIds = (): Set<string> => {
+    const ids = new Set<string>();
+    const add = (v: string | null | undefined): void => {
+      if (v) ids.add(v);
+    };
+    add(activeThreadId);
+    if (detail) {
+      add(detail.discussion_thread_id);
+      add(detail.thread_id);
+      add(detail.activity_thread_id);
+      add(detail.task.activity_thread_id);
+      add(detail.task.origin_message_id);
+      add(resolveTaskDiscussionThreadId(detail.task));
+    }
+    return ids;
+  };
+  const stopDelta = typeof host?.subscribeStoreDelta === 'function'
+    ? host!.subscribeStoreDelta!((ev) => {
+        if (sig.aborted || !currentTaskId) return;
+        if (!isTaskDetailRelevantDelta(ev, currentTaskId, collectActiveThreadIds())) return;
+        relevantDeltaGen += 1;
+        reloadT.schedule(true);
+      }, sig)
+    : subscribeTasksScoped(ctx.subscribeScopedDelta, ['msg:', 'post-'], ['message'], () => {
+        if (!sig.aborted && currentTaskId) { relevantDeltaGen += 1; reloadT.schedule(true); }
+      }, sig);
+  if (typeof doc.addEventListener === 'function') {
+    doc.addEventListener('visibilitychange', () => {
+      if (sig.aborted) return;
+      if (reloadT.hidden()) { endTouch(); return; }
+      if (currentTaskId && reloadT.takeDirty()) reloadT.schedule(false);
+    }, { signal: sig });
+  }
+
+  let firstSyncRun = true;
+  const stopSync = syncSig
+    ? effect(() => {
+        const sync = syncSig.value;
+        if (firstSyncRun) {
+          firstSyncRun = false;
+          return;
+        }
+        const decision = syncTracker.observe(sync);
+        if (decision.action === 'auth_required') {
+          clearTasksMemoryCache(client, 'auth', getCache());
+          return;
+        }
+        const nextScope = getScope(sync.storeId);
+        const scopeChanged = decision.action === 'store_changed' || nextScope.key !== lastScopeKey;
+        if (scopeChanged) {
+          lastScopeKey = nextScope.key;
+          syncTasksCacheScope(client, nextScope);
+          reloadT.cancel();
+          cancelActiveRequest();
+          renderedTaskId = ''; lastShellKey = '';
+          reloadT.markLoaded();
+          if (shell.scrollTop !== 0) shell.scrollTop = 0;
+          clearDetailState({ clearDrafts: true });
+          syncTracker.reset(sync);
+          if (currentTaskId) void load();
+          return;
+        }
+        if (decision.recoveredLive) invalidateTasksDetailFreshness(client);
+        if (decision.action === 'none' || !currentTaskId) return;
+        if (hasDeltaFilter && !decision.recoveredLive) return;
+        reloadT.schedule(!decision.recoveredLive);
+      })
+    : null;
+
+  let firstOutbox = true;
+  const stopOutbox = outboxState
+    ? effect(() => {
+        void outboxState.outbox.value;
+        if (firstOutbox) { firstOutbox = false; return; }
+        if (!currentTaskId || sig.aborted) return;
+        recomputeDetail();
+        render();
+      })
+    : null;
+
+  const hasBlockingDetailOverlay = (): boolean => hasTasksBlockingOverlay(doc, shell);
+  const cancelTitleEdit = (): boolean => {
+    if (!editingTitle) return false;
+    editingTitle = false;
+    render();
+    shell.focus({ preventScroll: true });
+    return true;
+  };
+  const onKeyDown = (ev: KeyboardEvent): void => {
+    if (
+      ev.key !== 'Escape'
+      || !currentTaskId
+      || ev.defaultPrevented
+      || ev.isComposing
+      || ev.keyCode === 229
+      || ev.ctrlKey
+      || ev.metaKey
+      || ev.altKey
+      || ev.shiftKey
+    ) {
+      return;
+    }
+    const target = ev.target as HTMLElement | null;
+    const impSel = target?.closest?.('imp-select') as (ImpSelect | null) | undefined;
+    if (impSel && (impSel.open || impSel.hasAttribute('open'))) return;
+    if (hasBlockingDetailOverlay()) return;
+    if (cancelTitleEdit()) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      return;
+    }
+    if (target) {
+      if (target.tagName === 'SELECT') return;
+      if (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA') {
+        const inp = target as HTMLInputElement | HTMLTextAreaElement;
+        if (!inp.readOnly && (inp.value ?? '').length > 0) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          inp.blur?.();
+          shell.focus({ preventScroll: true });
+          return;
+        }
+      }
+    }
+    ev.preventDefault();
+    ev.stopPropagation();
+    closeDetail();
+  };
+  shell.addEventListener('keydown', onKeyDown, { signal: sig });
+  doc.addEventListener('imp-workbench-escape', (ev: Event) => {
+    if (sig.aborted || !currentTaskId || ev.defaultPrevented || hasBlockingDetailOverlay()) return;
+    const view = (ev as CustomEvent<{ view?: string }>).detail?.view;
+    if (view && view !== 'tasks') return;
+    if (cancelTitleEdit()) ev.preventDefault();
+  }, { signal: sig });
+
+  let disposed = false;
+  const dispose = (): void => {
+    if (disposed) return;
+    disposed = true;
+    if (!options?.isStandaloneDrawer) {
+      mountedDetailCount.value = Math.max(0, mountedDetailCount.peek() - 1);
+    }
+    emitTaskTarget('', null);
+    unsubParams();
+    stopEpoch();
+    stopDelta?.();
+    stopSync?.();
+    stopOutbox?.();
+    storeReader.dispose();
+    reloadT.cancel();
+    if (touchTimer) clearTimeout(touchTimer);
+    touchActive = false;
+    touchDeferredRender = false;
+    cancelActiveRequest();
+    clearDetailState({ clearDrafts: true });
+    releaseLease();
+    ac.abort();
+    drawer.remove();
+  };
+
+  sig.addEventListener('abort', dispose, { once: true });
+  void load();
+
+  return { refresh: () => load({ revalidate: true }), dispose };
+}
+
+// `tasks.board` widget: 2-tab `Global | Explore` navigation, typed `Needs You`, split stages,
+// expandable merge-train batch pills, collapsed `Done` rollup, workstream Typed-Edge mini-DAG,
+// list-detail drawer handoff, and guarded keyboard shortcuts (`specs/tasks.md`).
+// Zero cross-plugin imports.
+
+
+
+export const TASKS_BOARD_WIDGET = 'tasks.board' as const;
+const MOBILE_TASK_BP_PX = 768;
+const DONE_PAGE_LIMIT = 50;
+const EST_STAGE_ROW_PX = 56;
+const EST_NEEDS_YOU_ROW_PX = 112;
+const EST_BATCH_GROUP_PX = 48;
+const EST_WORKSTREAM_ROW_PX = 84;
+const EST_DAG_NODE_PX = 48;
+const EST_DAG_COMP_PX = 64;
+const TAB_FILTERS_STORAGE_KEY = 'tasks.tab_filters.v1';
+const SEG_STATUS_ORDER = ['done', 'approved', 'in_review', 'in_progress', 'todo', 'blocked'] as const;
+const TASKS_TAB_ITEMS = frz([
+  frz({ id: 'global', label: 'Global' }),
+  frz({ id: 'explore', label: 'Explore' }),
+  frz({ id: 'pipeline', label: 'Pipeline' }),
+]);
+
+export const TASKS_BOARD_MANIFEST: WidgetManifest = frz({
+  schemaVersion: 1,
+  kind: TASKS_BOARD_WIDGET,
+  title: 'Tasks',
+  description: 'Global typed Needs You and split lifecycle stages, Explore workstream DAG, and list-detail drawer.',
+  icon: 'check-square',
+  mode: 'module',
+  slot: 'view:tasks',
+  order: 30,
+  capabilities: TASKS_DETAIL_MANIFEST.capabilities,
+});
+
+export interface TasksBoardHost extends TasksUiHost {
+  readonly getSummary?: () => TasksSummarySnapshot | null;
+  readonly ensureSummary?: () => Promise<TasksSummarySnapshot | null> | null;
+  readonly summarySignal?: ReadonlySignal<TasksSummarySnapshot | null>;
+  readonly getBadgeCount?: () => number;
+  readonly forceInlineDetail?: boolean;
+}
+
+export interface TasksBoardHandle {
+  readonly refresh: () => Promise<void>;
+  readonly getActiveTab: () => TaskTab;
+  readonly setTab: (tab: TaskTab) => void;
+  readonly dispose: () => void;
+}
+
+interface SavedTabFilter {
+  readonly scope: string;
+  readonly status: string;
+  readonly filter: string;
+  readonly q: string;
+}
+
+const EMPTY_SAVED_FILTER: SavedTabFilter = frz({ scope: '', status: '', filter: '', q: '' });
+
+let tasksFilterSeq = 0;
+
+export interface TasksTopbarSyncOptions {
+  readonly wrap: HTMLElement;
+  readonly bar: HTMLElement;
+  readonly addBtn: HTMLElement;
+  readonly soloTabs?: HTMLElement;
+  readonly filterBox: FilterBoxDisclosureTarget & { readonly id?: string };
+  readonly signal: AbortSignal;
+  readonly isActive: () => boolean;
+  readonly onAdd: () => void;
+  readonly onTabChange?: (tab: TaskTab) => void;
+}
+
+/** Syncs `tasks.board`'s `new-task` topbar action and `Global | Explore` tabs into `workbench.shell`. */
+export function createTasksTopbarSync(opts: TasksTopbarSyncOptions): {
+  readonly sync: (state: {
+    readonly inTasks: boolean;
+    readonly hideTrigger: boolean;
+    readonly activeTab?: TaskTab;
+  }) => boolean;
+  readonly reset: () => void;
+  readonly dismiss: (expectActive?: boolean) => void;
+} {
+  const { wrap, bar, addBtn, soloTabs, filterBox, signal: sig } = opts;
+  let lastSig = '';
+  const disclosure = createFilterBoxDisclosure(filterBox, {
+    signal: sig,
+    isActive: opts.isActive,
+    isAlwaysOpen: () => wrap.dataset['inShell'] !== 'true',
+    isVisible: () => !bar.hidden,
+  });
+  const handleTabChange = (id: string): void => {
+    if (id === 'global' || id === 'explore' || id === 'pipeline') opts.onTabChange?.(id);
+  };
+  const dispatch = (sigKey: string, detail: Record<string, unknown>): void => {
+    if (sig.aborted || sigKey === lastSig) return;
+    lastSig = sigKey;
+    wrap.dispatchEvent(new CustomEvent('imp-workbench-view-actions', { bubbles: true, detail }));
+  };
+  return {
+    sync({ inTasks, hideTrigger, activeTab }): boolean {
+      const inShell = Boolean(wrap.closest('[data-widget="workbench.shell"]'));
+      wrap.dataset['inShell'] = inShell ? 'true' : 'false';
+      addBtn.hidden = inShell;
+      if (soloTabs) soloTabs.hidden = inShell;
+      if (inShell) delete addBtn.dataset['action'];
+      else addBtn.dataset['action'] = 'new-task';
+      if (!inTasks) {
+        disclosure.reset();
+        untrack(() => {
+          if (filterBox.open) filterBox.open = false;
+          if (!filterBox.hidden) filterBox.hidden = true;
+        });
+        bar.hidden = true;
+        if (inShell) dispatch('O', { view: 'tasks', signal: sig, actions: [], tabs: null });
+        else lastSig = '';
+        return false;
+      }
+      // In shell, omnibox `?` page search owns search/filter UI; keep the docked box collapsed.
+      const showFilter = disclosure.sync(false, !inShell);
+      bar.hidden = !showFilter;
+      if (!inShell) {
+        lastSig = '';
+        return showFilter;
+      }
+      if (hideTrigger) {
+        dispatch('D', { view: 'tasks', signal: sig, actions: [], tabs: null });
+        return showFilter;
+      }
+      const tabVal = opts.onTabChange ? (activeTab ?? 'global') : '';
+      const sigKey = `T:${tabVal}`;
+      dispatch(sigKey, {
+        view: 'tasks',
+        signal: sig,
+        actions: [
+          {
+            id: 'new-task',
+            role: 'create',
+            icon: 'plus',
+            action: 'new-task',
+            ariaLabel: 'New task',
+            title: 'New task',
+            hasPopup: 'dialog',
+            onActivate: opts.onAdd,
+          },
+        ],
+        tabs: opts.onTabChange
+          ? { ariaLabel: 'Tasks views', value: tabVal, items: TASKS_TAB_ITEMS, onChange: handleTabChange }
+          : null,
+      });
+      return showFilter;
+    },
+    reset: () => disclosure.reset(),
+    dismiss: (expectActive) => disclosure.dismiss(expectActive),
+  };
+}
+
+function isTasksViewParam(raw: Readonly<Record<string, unknown>>): boolean {
+  return typeof raw['view'] !== 'string' || raw['view'] === '' || raw['view'] === 'tasks';
+}
+
+
+interface OptimisticHideEntry {
+  readonly pending: boolean;
+  readonly gen: number;
+  readonly token: number;
+}
+
+const OPTIMISTIC_HIDE_CAP = 128;
+
+function setBoundedHide(map: Map<string, OptimisticHideEntry>, id: string, entry: OptimisticHideEntry): void {
+  map.delete(id);
+  map.set(id, entry);
+  if (map.size <= OPTIMISTIC_HIDE_CAP) return;
+  for (const [k, v] of map.entries()) {
+    if (!v.pending) {
+      map.delete(k);
+      return;
+    }
+  }
+  const oldest = map.keys().next().value;
+  if (oldest !== undefined) map.delete(oldest);
+}
+
+function pruneSettledHides(map: Map<string, OptimisticHideEntry>, startedGen: number): void {
+  for (const [id, entry] of [...map.entries()]) {
+    if (!entry.pending && entry.gen <= startedGen) map.delete(id);
+  }
+}
+
+function shortToastLabel(raw: string, max = 64): string {
+  const clean = escapeTaskApprovalText(raw).replace(/\s+/g, ' ').trim();
+  return clean.length > max ? `${clean.slice(0, max - 1)}\u2026` : clean;
+}
+
+function sameApiActionPath(endpoint: string, actionPath: string): boolean {
+  if (endpoint === actionPath) return true;
+  if (!endpoint.startsWith('/api/') || /[?#]/.test(endpoint)) return false;
+  const a = endpoint.split('/');
+  const b = actionPath.split('/');
+  if (a.length !== b.length) return false;
+  try {
+    return a.every((seg, i) => decodeURIComponent(seg) === decodeURIComponent(b[i]!));
+  } catch {
+    return false;
+  }
+}
+
+function extractTriageReopenRevision(res: unknown, actionPath: string): string | null {
+  if (!isRecord(res) || !isRecord(res['receipt']) || !isRecord(res['receipt']['undo'])) return null;
+  const undo = res['receipt']['undo'];
+  if (typeof undo['endpoint'] !== 'string' || !sameApiActionPath(undo['endpoint'], actionPath)) return null;
+  const payload = isRecord(undo['payload']) ? undo['payload'] : null;
+  if (!payload || payload['action'] !== 'reopen') return null;
+  const rev = typeof payload['expected_revision'] === 'string' ? payload['expected_revision'].trim() : '';
+  return rev || null;
+}
+
+function readSavedFilter(raw: unknown): SavedTabFilter {
+  if (!isRecord(raw)) return EMPTY_SAVED_FILTER;
+  const s = (k: string): string => (typeof raw[k] === 'string' ? raw[k] : '');
+  const parsed = parseTasksBoardParams({ scope: s('scope'), status: s('status'), filter: s('filter'), q: s('q') });
+  if (!hasActiveBoardFilter(parsed)) return EMPTY_SAVED_FILTER;
+  return frz({ scope: parsed.scope, status: parsed.status, filter: parsed.filter, q: parsed.q });
+}
+
+function isSameFilter(a: SavedTabFilter, b: SavedTabFilter): boolean {
+  return a.scope === b.scope && a.status === b.status && a.filter === b.filter && a.q === b.q;
+}
+
+function wantsArchived(status: string, q: string): boolean {
+  return status.trim().toLowerCase() === 'archived'
+    || /(?:^|\s)(?:#?status:archived|#archived)(?:\s|$)/i.test(q);
+}
+
+const INTERACTIVE_TAGS = new Set(['A', 'BUTTON', 'IMP-BUTTON', 'IMP-SELECT', 'INPUT', 'TEXTAREA', 'SELECT', 'SUMMARY']);
+const isActionContainer = (el: Element): boolean =>
+  el.classList.contains('imp-tasks-card-actions')
+  || el.classList.contains('imp-tasks-options-row')
+  || el.classList.contains('imp-tasks-approval-actions');
+
+function isInteractiveDescendant(target: Element | null, boundary: Element): boolean {
+  for (let cur = target; cur && cur !== boundary; cur = cur.parentElement) {
+    const tag = cur.tagName.toUpperCase(), role = cur.getAttribute('role');
+    if (INTERACTIVE_TAGS.has(tag) || tag === 'FORM' || role === 'button' || role === 'link' || isActionContainer(cur)) return true;
+  }
+  return false;
+}
+
+function isInteractiveElement(el: Element | null): boolean {
+  if (!el) return false;
+  if (INTERACTIVE_TAGS.has(el.tagName.toUpperCase())) return true;
+  const role = el.getAttribute('role');
+  return role === 'button' || role === 'link' || role === 'tab' || role === 'option' || role === 'menuitem';
+}
+
+function isPrefetchExcluded(el: Element): boolean {
+  if (isInteractiveElement(el) || isActionContainer(el) || el.hasAttribute('aria-haspopup') || el.classList.contains('imp-tasks-triage-actions')) return true;
+  const tag = el.tagName.toUpperCase(), role = el.getAttribute('role');
+  return tag === 'FORM' || tag === 'IMP-MENU' || tag === 'IMP-POPOVER' || tag === 'IMP-CHIP'
+    || role === 'menu' || role === 'menubar' || role === 'menuitemcheckbox' || role === 'menuitemradio';
+}
+
+const isTaskNavKey = (k: string): boolean => k.startsWith('task:') || k.startsWith('auto:');
+const setTxt = (el: Element | undefined, v: string): void => {
+  if (el && el.textContent !== v) el.textContent = v;
+};
+const setExp = (el: Element | null, open: boolean): void => {
+  const w = open ? 'true' : 'false';
+  if (el && el.getAttribute('aria-expanded') !== w) el.setAttribute('aria-expanded', w);
+};
+
+function resolveTaskPrefetchTarget(raw: EventTarget | null, root: HTMLElement): string {
+  const parent = raw && typeof raw === 'object' && 'parentElement' in raw ? (raw as Node).parentElement : null;
+  let cur: Element | null = raw instanceof Element ? raw : (parent instanceof Element ? parent : null);
+  if (!cur || !root.contains(cur)) return '';
+  for (; cur && cur !== root; cur = cur.parentElement) {
+    const nk = cur.getAttribute('data-nav-key');
+    if (nk) return isTaskNavKey(nk) ? (cur.getAttribute('data-task-id') ?? nk.slice(5)).trim() : '';
+    if (!cur.classList.contains('imp-tasks-card-title-btn') && isPrefetchExcluded(cur)) return '';
+  }
+  return '';
+}
+
+function escAttr(v: string): string {
+  return typeof CSS !== 'undefined' && typeof CSS.escape === 'function' ? CSS.escape(v) : v.replace(/["\\]/g, '\\$&');
+}
+
+function sortedSetKey(s: ReadonlySet<string> | ReadonlyMap<string, unknown>): string {
+  if (s.size === 0) return '';
+  if (s.size === 1) return s.keys().next().value ?? '';
+  return [...s.keys()].sort().join('\x01');
+}
+
+function ensureBoardComponents(): void {
+  ensureTasksComponents();
+  defineFilterBox();
+}
+
+export function mountTasksBoard(
+  root: HTMLElement,
+  ctx: WidgetContext,
+  host?: TasksBoardHost,
+): TasksBoardHandle {
+  ensureBoardComponents();
+  const doc = root.ownerDocument;
+  const ac = new AbortController();
+  const sig = AbortSignal.any([ctx.signal, ac.signal]);
+  const { client, outboxState, hasOb, hasDeltaFilter, minIntervalMs: boardMinIntervalMs, syncSig, getCache, getStoreId, getSourceView, isOffline, getViewer, getScope, updateTask, patchTaskApi: patchTask, toasts: boardToasts, warnOffline, readMutErr, settleMutErr, mkEl, act } = createTasksWidgetEnv(ctx, host, sig, doc);
+
+  // Per-tab filter persistence backed strictly by `ctx.state.local('persisted', ...)` (zero raw Web Storage).
+  const persistedFilters: Signal<JsonValue> = typeof ctx.state.local === 'function'
+    ? ctx.state.local<JsonValue>('persisted', TAB_FILTERS_STORAGE_KEY, null)
+    : signal<JsonValue>(null);
+  const filterScopeKey = (): string => `${(getStoreId() || 'default').trim()}:${(getViewer() || 'anon').toLowerCase()}`;
+  const loadTabFilter = (tab: TaskTab): SavedTabFilter => {
+    const all = persistedFilters.peek();
+    if (!isRecord(all)) return EMPTY_SAVED_FILTER;
+    const bucket = all[filterScopeKey()];
+    if (!isRecord(bucket)) return EMPTY_SAVED_FILTER;
+    return readSavedFilter(bucket[tab]);
+  };
+  const saveTabFilter = (tab: TaskTab, next: SavedTabFilter): void => {
+    const clean = hasActiveBoardFilter(next) ? next : EMPTY_SAVED_FILTER;
+    if (isSameFilter(loadTabFilter(tab), clean)) return;
+    const rawAll = persistedFilters.peek();
+    const all: Record<string, JsonValue> = isRecord(rawAll) ? { ...(rawAll as Record<string, JsonValue>) } : {};
+    const sk = filterScopeKey();
+    const rawBucket = all[sk];
+    const bucket: Record<string, JsonValue> = isRecord(rawBucket) ? { ...(rawBucket as Record<string, JsonValue>) } : {};
+    if (clean === EMPTY_SAVED_FILTER) {
+      delete bucket[tab];
+    } else {
+      bucket[tab] = { scope: clean.scope, status: clean.status, filter: clean.filter, q: clean.q } as JsonObject;
+    }
+    if (Object.keys(bucket).length === 0) delete all[sk];
+    else all[sk] = bucket;
+    persistedFilters.value = Object.keys(all).length === 0 ? null : all;
+  };
+  const filterOfRoute = (r: TasksBoardRouteParams): SavedTabFilter => ({
+    scope: r.scope,
+    status: r.status,
+    filter: r.filter,
+    q: r.q,
+  });
+
+  const initRawParams = ctx.params.peek();
+  let route = parseTasksBoardParams(initRawParams);
+  let fetchedSummary: TasksSummarySnapshot | null = null;
+  let fetchedSummaryRaw: JsonValue | undefined;
+  let fetchedSummaryEtag: string | null = null;
+  let userPickedTab = false;
+  const getEffectiveSummary = (): TasksSummarySnapshot | null =>
+    host?.getSummary?.() ?? host?.summarySignal?.peek() ?? fetchedSummary;
+  const getExplicitDefaultTabSetting = (): string | null => {
+    const raw = host?.getSetting?.('plugins.tasks.default_tab');
+    if (raw === undefined || raw === null) return null;
+    const s = String(raw).trim();
+    return s.length > 0 ? s : null;
+  };
+  const getEffectiveDefaultTab = (s: TasksSummarySnapshot | null): string | null => {
+    const explicit = getExplicitDefaultTabSetting();
+    if (explicit !== null) return normalizeDefaultTabSetting(explicit);
+    return s?.defaultTab ?? null;
+  };
+
+  const initSyncSnap = syncSig?.peek() ?? null;
+  const initCache = getCache();
+  const initScope = getScope(initSyncSnap?.storeId, initCache);
+  if (getEffectiveSummary() === null && !isTasksSyncAuthRequired(initSyncSnap)) {
+    const peekSum = peekTasksPage(client, initCache, tasksSummaryCacheKey(initScope.storeId), initScope);
+    const parsedSum = peekSum ? parseTasksSummaryPayload(peekSum.raw) : null;
+    if (parsedSum && peekSum) {
+      fetchedSummary = parsedSum;
+      fetchedSummaryRaw = peekSum.raw;
+      fetchedSummaryEtag = peekSum.etag;
+    }
+  }
+  const initSummary = getEffectiveSummary();
+  const initExplicitSetting = getExplicitDefaultTabSetting();
+  const initHasBoardFilter = hasActiveBoardFilter(route);
+  let tabLatched = Boolean(route.tab || route.focus || initHasBoardFilter || initExplicitSetting !== null || initSummary !== null);
+  let latchedTab: TaskTab = resolveInitialTasksTab(route.tab, getEffectiveDefaultTab(initSummary), initSummary, route.focus);
+  let lastExplicitParamTab: TaskTab | '' = route.tab;
+
+  // Restore saved per-tab filter on bare initial entry (explicit deep-link params always win).
+  let pendingInitPatch: Partial<Record<keyof TasksBoardRouteParams, string>> | null = null;
+  if (route.needsTabRedirect) {
+    pendingInitPatch = { tab: route.tab || 'global' };
+  }
+  if (!initHasBoardFilter && !route.tab && !route.focus && !route.task) {
+    const saved = loadTabFilter(latchedTab);
+    if (hasActiveBoardFilter(saved)) {
+      route = { ...route, ...saved };
+      pendingInitPatch = {
+        ...(pendingInitPatch ?? {}),
+        ...(saved.scope ? { scope: saved.scope } : {}),
+        ...(saved.status ? { status: saved.status } : {}),
+        ...(saved.filter ? { filter: saved.filter } : {}),
+        ...(saved.q ? { q: saved.q } : {}),
+      };
+    }
+  } else if (initHasBoardFilter) {
+    saveTabFilter(latchedTab, filterOfRoute(route));
+  }
+
+  let baseTasks: readonly TaskRow[] = [];
+  let baseProposals: readonly TaskProposal[] = [];
+  let baseTriageItems: readonly TaskTriageItem[] = [];
+  let baseInboxItems: readonly TaskInboxItem[] = [];
+  let basePendingApprovals: readonly TaskPendingApproval[] = [];
+  let tasks: readonly TaskRow[] = [];
+  let proposals: readonly TaskProposal[] = [];
+  let pendingById: ReadonlyMap<string, PendingStatus> = new Map();
+  let triageItems: readonly TaskTriageItem[] = [];
+  let inboxItems: readonly TaskInboxItem[] = [];
+  let pendingApprovals: readonly TaskPendingApproval[] = [];
+  const inFlightApprovalIds = new Map<string, number>();
+  const resolvedApprovalGen = new Map<string, number>();
+  let approvalMutationGen = 0;
+  interface CachedApprovalCard {
+    readonly key: readonly unknown[];
+    readonly el: HTMLElement;
+    readonly ageEl: HTMLElement | null;
+  }
+  let approvalCardCache = new Map<string, CachedApprovalCard>();
+  let nextApprovalCardCache = new Map<string, CachedApprovalCard>();
+  let listMergeTrain: MergeTrainSummary | null = null;
+  let listDefaultDeferMs: number | null = null;
+  let listNudgeEnabled = true;
+  const nudgeAtById = new Map<string, number>();
+  let nudgeTimer: ReturnType<typeof setTimeout> | null = null;
+  let serverWorkstreams: readonly WorkstreamView[] | undefined;
+  let serverCompletedWsCount: number | undefined;
+  let totalTasks: number | null = null;
+  let nextCursorTs: number | null = null;
+  let nextCursorId: string | null = null;
+  let loading = true;
+  let hasLoadedData = false;
+  let loadedModeKey = '';
+  let loadedPageKey = '';
+  let loadedPageRaw: JsonValue | undefined;
+  let loadedPageEtag: string | null = null;
+  let loadedTerminal = false;
+  let offlineUncached = false;
+  let olderOfflineUncached = false;
+
+  let doneTasks: readonly TaskRow[] = [];
+  let doneNextCursorTs: number | null = null;
+  let doneNextCursorId: string | null = null;
+  let doneLoading = false;
+  let doneLoaded = false;
+  let doneReqAc: AbortController | null = null;
+
+  interface InFlightBoardAction {
+    readonly action: string;
+    readonly token: number;
+  }
+  const inFlightBoardActions = new Map<string, InFlightBoardAction>();
+  let boardActionSeq = 0;
+  let storeGen = 0;
+  let taskMutationGen = 0;
+  const localTaskPatches = new Map<string, { readonly gen: number; readonly clientGen: number; readonly row: TaskRow }>();
+  const pendingTaskPatches = new Map<string, { readonly token: number; readonly patch: (cur: TaskRow) => TaskRow }>();
+  const hiddenTriage = new Map<string, OptimisticHideEntry>();
+  const hiddenProposals = new Map<string, OptimisticHideEntry>();
+  const hiddenInbox = new Map<string, OptimisticHideEntry>();
+  const decidePanelBuilders = new WeakMap<HTMLElement, () => HTMLElement>();
+  let lastEpoch = tasksMutationEpoch.peek();
+  let errorMsg: string | null = null;
+  let dataRev: TasksBoardRevision | null = null;
+  let dataSig = '';
+  let lastBodyKey = '';
+  let lastViewKey = '';
+  let lastBannerKey = '';
+  let lastShortcuts: readonly TaskFilterShortcut[] | null = null;
+  let lastBodySummaryTuple: readonly unknown[] | null = null;
+  let bodySummaryRev = 0;
+  let lastSyncedQ = '';
+  let deferredRender = false;
+  let achievedOpen = false;
+  let lastDone30m = 0;
+  let lastDone24h = 0;
+  const collapsedStages = new Set<GlobalStageId>();
+  let todoExpandedOverride: boolean | null = null;
+  let autoHandlingExpanded = false;
+  const expandedBatches = new Set<string>();
+  const expandedWorkstreams = new Set<string>();
+  const expandedTriageIds = new Set<string>();
+  const inFlightTriageTokens = new Map<string, number>();
+  const openDecideKeys = new Set<string>();
+  const replyDrafts = new Map<string, string>();
+
+  let cursorKey: string | null = null;
+  let pendingDeepLinkTask: string | null = route.task || null;
+  let pendingDeepLinkFocus: string | null = route.focus || null;
+  let lastLocalOpenedTask: string | null = null;
+  let flushingDeepLink = false;
+  let preserveScrollOnNextRender = false;
+  let lastKnownScrollTop = 0;
+  let drawerReturnScrollTop: number | null = null;
+  let drawerReturnKey: string | null = null;
+  let searchDebounce: ReturnType<typeof setTimeout> | null = null;
+  let reqAc: AbortController | null = null;
+  let reqPromise: Promise<void> | null = null;
+  let reqScopeKey: string | null = null;
+  let reqSeq = -1;
+  let boardDeltaGen = 0;
+  let reqMutGen = -1;
+  const reloadQ = createReloadQueue();
+  const cancelActiveLoad = (): void => {
+    reloadQ.clear();
+    const prev = reqAc;
+    if (prev) { reqAc = null; reqPromise = null; reqScopeKey = null; prev.abort(); }
+  };
+  const syncTracker = createTasksSyncTracker(initSyncSnap);
+  let lastScopeKey = initScope.key;
+  const reloadT = createReloadTimer(doc, sig, 160, boardMinIntervalMs, true, () => true, () => { void load(false, { trailing: true }); });
+  const notifyOwnMutation = (): void => {
+    lastEpoch = tasksMutationEpoch.peek() + 1;
+    bumpTasksMutationEpoch(host);
+  };
+  let inlineDrawerHandle: TasksDetailHandle | null = null;
+  let inlineDrawerTaskId = '';
+  let currentProfileCtx: TaskProfileContext = {};
+  let currentProfileSig = '';
+  let currentPrincipals = new Map<string, ResolvedTaskPrincipals>();
+  let principalsRev = 0;
+  let currentOverlayBlockerSig = '';
+  let currentTaskIndex: ReadonlyMap<string, TaskRow> = new Map();
+  let lastProfileCacheKey = '';
+  let overlayGen = 0;
+  let cachedNeedsYou: NeedsYouBuckets | null = null;
+  let cachedNeedsYouKey = '';
+  let visibleNeedsYouTaskIds: string[] = [];
+  let boardInitialized = false;
+  const ageMap = new Map<HTMLElement, number>();
+  const syncAge = (el: HTMLElement | null, ts: number): void => {
+    if (!el || ts <= 0) return;
+    const next = formatRelativeAge(ts);
+    if (el.textContent !== next) el.textContent = next;
+    ageMap.set(el, ts);
+  };
+  const mkAge = (parent: HTMLElement, ts: number, cls = 'imp-tasks-age'): HTMLElement | null => {
+    if (ts <= 0) return null;
+    const e = mkEl('span', cls, formatRelativeAge(ts));
+    ageMap.set(e, ts);
+    parent.append(e);
+    return e;
+  };
+  interface CachedBoardCard {
+    readonly key: readonly unknown[];
+    readonly el: HTMLElement;
+    readonly subEl: HTMLElement | null;
+    readonly blockerEl: HTMLElement | null;
+    readonly ageEl: HTMLElement | null;
+  }
+  let cardCache = new Map<string, CachedBoardCard>();
+  let nextCardCache = new Map<string, CachedBoardCard>();
+  const elCardCacheId = new WeakMap<HTMLElement, string>();
+  const elApprovalCacheId = new WeakMap<HTMLElement, string>();
+  const saveCardCache = (id: string, entry: CachedBoardCard): void => {
+    elCardCacheId.set(entry.el, id);
+    nextCardCache.set(id, entry);
+  };
+  const saveApprovalCache = (id: string, entry: CachedApprovalCard): void => {
+    elApprovalCacheId.set(entry.el, id);
+    nextApprovalCardCache.set(id, entry);
+  };
+  let shellCache = new Map<string, HTMLElement>();
+  let nextShellCache = new Map<string, HTMLElement>();
+  const elShellCacheId = new WeakMap<HTMLElement, string>();
+  const reuseShell = <K extends keyof HTMLElementTagNameMap>(
+    key: string,
+    tag: K,
+    init: (el: HTMLElementTagNameMap[K]) => void,
+  ): HTMLElementTagNameMap[K] => {
+    const prev = shellCache.get(key) as HTMLElementTagNameMap[K] | undefined;
+    if (prev) {
+      nextShellCache.set(key, prev);
+      return prev;
+    }
+    const el = doc.createElement(tag);
+    init(el);
+    elShellCacheId.set(el, key);
+    nextShellCache.set(key, el);
+    return el;
+  };
+  type NavVirtPath = readonly (readonly [string, string])[];
+  interface BoardNavEntry {
+    readonly key: string;
+    readonly path?: NavVirtPath;
+    readonly inDone?: boolean;
+  }
+  let navEntries: BoardNavEntry[] = [];
+  let navByKey = new Map<string, BoardNavEntry>();
+  const pushNav = (key: string, path?: NavVirtPath, inDone?: boolean): void => {
+    const entry: BoardNavEntry = {
+      key,
+      ...(path && path.length > 0 ? { path } : {}),
+      ...(inDone ? { inDone: true } : {}),
+    };
+    navEntries.push(entry);
+    if (!navByKey.has(key)) navByKey.set(key, entry);
+  };
+  let inBodyRender = false;
+
+  const getMergeTrain = (): MergeTrainSummary | null => listMergeTrain ?? getEffectiveSummary()?.mergeTrain ?? null;
+  const getDeferMs = (): number => {
+    const v = listDefaultDeferMs ?? getEffectiveSummary()?.defaultDeferMs ?? DEFAULT_TASK_DEFER_MS;
+    return Number.isFinite(v) && v >= 60_000 ? v : DEFAULT_TASK_DEFER_MS;
+  };
+  const fetchModeKey = (tab: TaskTab, r: TasksBoardRouteParams): string => {
+    if (tab === 'pipeline') {
+      return `pipeline:${normalizePipelineWindow(r.window)}:${r.scope}`;
+    }
+    if (tab === 'explore') {
+      const comp = parseTaskFilterTokens(r.filter).completed ? '1' : '0';
+      const arch = wantsArchived(r.status, r.q) ? '1' : '0';
+      const foc = r.focus && !isBatchFocus(r.focus) ? r.focus : '';
+      return `explore:${comp}:${arch}:${foc}`;
+    }
+    return `global:${needsTerminalTaskFetch(r.status, r.q, r.filter) ? '1' : '0'}`;
+  };
+
+  const mdOpts: TaskMarkdownOptions = {
+    onOpenProfile: (target) => navigateTaskProfile(ctx, host, target),
+    getProfileContext: () => currentProfileCtx,
+    getViewerHandle: getViewer,
+    signal: sig,
+  };
+
+  const rawOverlayState = (host?.state && (host.state.node || host.state.edges || host.state.query))
+    ? host.state
+    : (ctx.state as unknown as { readonly node?: unknown; readonly edges?: unknown; readonly query?: unknown } | undefined);
+  const hasStoreOverlay = Boolean(rawOverlayState?.node || rawOverlayState?.edges);
+  const hasPassiveStoreOverlay = hasStoreOverlay && !rawOverlayState?.query;
+  const storeReader = createTaskStoreOverlayReader(ctx, host, sig, () => {
+    overlayGen += 1;
+    if (tasks.length === 0 && doneTasks.length === 0) return;
+    renderAll();
+  });
+
+  const principalsOf = (t: TaskRow): ResolvedTaskPrincipals =>
+    currentPrincipals.get(t.id) ?? resolveTaskPrincipals(t, storeReader.readOverlay(t.id));
+
+  const currentFilterState = (): TaskFilterState => ({
+    tab: latchedTab,
+    scope: route.scope,
+    status: route.status,
+    filter: route.filter,
+    q: route.q,
+  });
+
+  const win = doc.defaultView;
+  const inTasksSig = signal(isTasksViewParam(initRawParams));
+  const hasFilterSig = signal(hasActiveTaskViewFilter(currentFilterState()));
+  const hasTaskSig = signal(Boolean(route.task));
+  const activeTabSig = signal<TaskTab>(latchedTab);
+  const searchVersion = signal(0);
+  const isMobileSig = signal(Boolean(win && win.innerWidth < MOBILE_TASK_BP_PX));
+  const syncMobileFlag = (): void => {
+    if (!win) return;
+    const m = win.innerWidth < MOBILE_TASK_BP_PX;
+    if (isMobileSig.peek() !== m) isMobileSig.value = m;
+  };
+  if (win) {
+    win.addEventListener('resize', () => {
+      if (!inTasksSig.peek()) return;
+      syncMobileFlag();
+    }, { signal: sig });
+  }
+
+  const shell = mkEl('div', 'imp-tasks-shell');
+  shell.setAttribute('data-view', 'tasks');
+  if (!inTasksSig.peek()) shell.dataset['paneHidden'] = 'true';
+  root.replaceChildren(shell);
+
+  const mainCol = mkEl('div', 'imp-tasks-main');
+
+  // Filter bar: hidden backing state in workbench.shell (page-scoped omnibox owns the UI); inline when standalone.
+  const filterBar = mkEl('div', 'imp-tasks-filter-bar');
+  filterBar.hidden = true;
+
+  const soloTabs = mkEl('div', 'imp-tasks-solo-tabs');
+  soloTabs.setAttribute('role', 'tablist');
+  soloTabs.setAttribute('aria-label', 'Tasks views');
+  const soloTabBtns: Record<TaskTab, HTMLButtonElement> = {
+    global: doc.createElement('button'),
+    explore: doc.createElement('button'),
+    pipeline: doc.createElement('button'),
+  };
+  for (const [id, label, keyHint] of [['global', 'Global', '1'], ['explore', 'Explore', '2'], ['pipeline', 'Pipeline', '3']] as const) {
+    const btn = soloTabBtns[id];
+    btn.type = 'button';
+    btn.className = 'imp-tasks-solo-tab';
+    btn.setAttribute('role', 'tab');
+    btn.dataset['tabId'] = id;
+    const lbl = mkEl('span', '', label);
+    const kbd = mkEl('kbd', 'imp-tasks-kbd', keyHint);
+    btn.append(lbl, kbd);
+    btn.addEventListener('click', () => setTab(id), { signal: sig });
+    soloTabs.append(btn);
+  }
+
+  const filterBox = doc.createElement('imp-filter-box') as ImpFilterBox;
+  filterBox.id = `imp-tasks-filter-${++tasksFilterSeq}`;
+  filterBox.className = 'imp-tasks-filter';
+  filterBox.size = 'sm';
+  filterBox.placeholder = 'Filter tasks, reason:, area:, owner:';
+  filterBox.setAttribute('aria-label', 'Filter tasks');
+
+  const newBtn = createBtnEl(doc, '+ New Task', {
+    variant: 'primary',
+    className: 'imp-tasks-new-btn',
+    onClick: () => openCreateDialog(),
+  });
+  filterBar.append(soloTabs, filterBox, newBtn);
+
+  const topbar = createTasksTopbarSync({
+    wrap: shell,
+    bar: filterBar,
+    addBtn: newBtn,
+    soloTabs,
+    filterBox,
+    signal: sig,
+    isActive: () => hasFilterSig.peek() || filterBox.value.trim().length > 0,
+    onAdd: () => openCreateDialog(),
+    onTabChange: (tab) => setTab(tab),
+  });
+
+  const cancelSearchDebounce = (): void => {
+    if (searchDebounce) {
+      clearTimeout(searchDebounce);
+      searchDebounce = null;
+    }
+  };
+  const scheduleSearchUpdate = (nextQ: string): void => {
+    cancelSearchDebounce();
+    if (nextQ === '') {
+      if (route.q !== '') applyFilterState({ ...currentFilterState(), q: '' }, { replace: true });
+      return;
+    }
+    searchDebounce = setTimeout(() => {
+      searchDebounce = null;
+      if (route.q !== nextQ) applyFilterState({ ...currentFilterState(), q: nextQ }, { replace: true });
+    }, 150);
+  };
+  filterBox.addEventListener('imp-input', (ev) => {
+    const d = (ev as CustomEvent<FilterBoxQueryDetail>).detail;
+    scheduleSearchUpdate(typeof d?.value === 'string' ? d.value : filterBox.value);
+  }, { signal: sig });
+  filterBox.addEventListener('imp-toggle', (ev) => {
+    const d = (ev as CustomEvent<FilterBoxToggleDetail>).detail;
+    if (!d?.id) return;
+    const pendingQ = searchDebounce !== null ? filterBox.value : route.q;
+    cancelSearchDebounce();
+    applyFilterState(applyTaskFilterShortcutToggle({ ...currentFilterState(), q: pendingQ }, d.id, Boolean(d.active)), { replace: true });
+  }, { signal: sig });
+  filterBox.addEventListener('imp-clear', () => clearAllFilters(false), { signal: sig });
+
+  // Persistent Explore facet <imp-select> controls (zero native select elements, survive SSE updates).
+  const makeFacetSelect = (label: string, facet: string, placeholder: string, onChange: (val: string) => void): ImpSelect => {
+    const sel = doc.createElement('imp-select') as ImpSelect;
+    sel.className = 'imp-tasks-select';
+    sel.size = 'sm';
+    sel.placeholder = placeholder;
+    sel.dataset['facet'] = facet;
+    sel.setAttribute('aria-label', label);
+    sel.addEventListener('imp-change', () => onChange(String(sel.value ?? '').trim()), { signal: sig });
+    return sel;
+  };
+  const areaSel = makeFacetSelect('Area / Plugin', 'area', 'All areas', (val) => {
+    if (val === route.scope) return;
+    applyFilterState({ ...currentFilterState(), scope: val }, { replace: true });
+  });
+  const reasonSel = makeFacetSelect('Attention Reason', 'reason', 'All reasons', (val) => {
+    const ft = parseTaskFilterTokens(route.filter);
+    const r = val.startsWith('reason:') ? normalizeAttentionReason(val.slice(7)) : null;
+    const nextFilter = serializeTaskFilterTokens({ ...ft, needsYou: val === 'needs_you', reasons: r ? [r] : [] });
+    if (nextFilter === route.filter) return;
+    applyFilterState({ ...currentFilterState(), filter: nextFilter }, { replace: true });
+  });
+  const ownerSel = makeFacetSelect('Owner / Role', 'owner', 'All owners / roles', (val) => {
+    const ft = parseTaskFilterTokens(route.filter);
+    const owner = val.startsWith('owner:') ? val.slice(6) : '';
+    const role = val.startsWith('role:') ? val.slice(5) : '';
+    const nextFilter = serializeTaskFilterTokens({ ...ft, owner, role });
+    if (nextFilter === route.filter) return;
+    applyFilterState({ ...currentFilterState(), filter: nextFilter }, { replace: true });
+  });
+  const completedToggleBtn = mkEl('button', 'imp-tasks-toggle-btn');
+  completedToggleBtn.dataset['action'] = 'toggle-completed';
+  completedToggleBtn.addEventListener('click', () => {
+    const ft = parseTaskFilterTokens(route.filter);
+    applyFilterState(
+      { ...currentFilterState(), filter: serializeTaskFilterTokens({ ...ft, completed: !ft.completed }) },
+      { replace: true },
+    );
+  }, { signal: sig });
+
+  const scrollEl = mkEl('div', 'imp-tasks-scroll', undefined, 'scroll');
+  scrollEl.addEventListener('scroll', () => {
+    const ch = scrollEl.clientHeight;
+    if ((inTasksSig.peek() && (typeof ch !== 'number' || ch > 0)) || (!route.task && typeof ch !== 'number')) {
+      lastKnownScrollTop = scrollEl.scrollTop ?? 0;
+    }
+    prefetcher.cancelDwell('pointer');
+    prefetcher.deferIdle();
+  }, { passive: true, signal: sig });
+  const bannerBox = mkEl('div', 'imp-tasks-banner');
+  const contentEl = mkEl('div', 'imp-tasks-content');
+  scrollEl.append(bannerBox, contentEl);
+  mainCol.append(filterBar, scrollEl);
+
+  const headerHandlers = new WeakMap<HTMLElement, () => void>();
+  const virtHost = createTasksVirtualHost({
+    scroller: scrollEl,
+    signal: sig,
+    isActive: () => inTasksSig.peek(),
+    onMount: (el) => {
+      flushTaskMarkdown(el);
+      if (inBodyRender) return;
+      syncSelectionIn(el);
+    },
+    onUnmount: (el) => {
+      if (inBodyRender) {
+        if (!el.parentElement) {
+          for (const age of el.querySelectorAll<HTMLElement>('.imp-tasks-age')) ageMap.delete(age);
+        }
+        return;
+      }
+      const evictEl = (node: HTMLElement): void => {
+        const tid = node.dataset['taskId'];
+        if (tid) {
+          prefetcher.cancelDwell('pointer', tid);
+          if (cursorKey !== `task:${tid}`) prefetcher.cancelDwell('focus', tid);
+        }
+        const cid = elCardCacheId.get(node);
+        if (cid && cardCache.get(cid)?.el === node) cardCache.delete(cid);
+        const aid = elApprovalCacheId.get(node);
+        if (aid && approvalCardCache.get(aid)?.el === node) approvalCardCache.delete(aid);
+        const sid = elShellCacheId.get(node);
+        if (sid && shellCache.get(sid) === node) shellCache.delete(sid);
+      };
+      evictEl(el);
+      for (const ch of el.querySelectorAll<HTMLElement>('[data-nav-key]')) evictEl(ch);
+      for (const age of el.querySelectorAll<HTMLElement>('.imp-tasks-age')) ageMap.delete(age);
+    },
+    onReveal: () => {
+      flushPendingDeepLink();
+      scheduleIdlePrefetch();
+    },
+  });
+  const pinNavKey = (key: string | null): void => {
+    const path = key ? navByKey.get(key)?.path : undefined;
+    if (path && path.length > 0) {
+      const last = path[path.length - 1]!;
+      virtHost.setPinned(last[0], last[1]);
+    } else {
+      virtHost.setPinned(null, null);
+    }
+  };
+  const isPrimaryBoardLoading = (): boolean => loading || reqAc !== null || reloadQ.isPending();
+  const isPrefetchBusy = (): boolean =>
+    isPrimaryBoardLoading()
+    || doneLoading
+    || inFlightBoardActions.size > 0
+    || inFlightTriageTokens.size > 0
+    || inFlightApprovalIds.size > 0;
+  const prefetcher = createTasksDetailPrefetcher({
+    client, signal: sig, ...(host?.signal ? { hostSignal: host.signal } : {}),
+    doc, el: shell, sync: syncSig, getCache,
+    getScope: (cache, storeId) => getScope(storeId, cache),
+    getActiveTaskId: () => route.task,
+    getRowMeta: (id) => {
+      const row = currentTaskIndex.get(id);
+      return row ? { version: row.version, patchedAtGen: localTaskPatches.get(id)?.clientGen ?? 0 } : null;
+    },
+    canFetchTask: (id) => !pendingTaskPatches.has(id) && !hasUnackedTaskCreate(peekTasksOutbox(outboxState), id),
+    isPrimaryLoading: isPrimaryBoardLoading,
+    isBusy: isPrefetchBusy,
+    isDisabled: () => !inTasksSig.peek() || host?.getSetting?.('plugins.tasks.enabled') === false,
+  });
+  const yieldNav = (keep = route.task): void => prefetcher.yieldToNavigation(keep ? { keepKey: keep } : undefined);
+  function scheduleIdlePrefetch(): void {
+    if (sig.aborted || !boardInitialized || !hasLoadedData || !inTasksSig.peek() || latchedTab !== 'global') {
+      prefetcher.scheduleIdle([]);
+    } else if (isPrefetchBusy()) {
+      prefetcher.deferIdle();
+    } else {
+      prefetcher.scheduleIdle(visibleNeedsYouTaskIds);
+    }
+  }
+  const passiveLo = { passive: true, signal: sig };
+  const pfIdOf = (t: EventTarget | null | undefined): string => resolveTaskPrefetchTarget(t ?? null, contentEl);
+  const cancelLeave = (ev: Event, src: 'pointer' | 'focus'): EventTarget | null => {
+    const rel = (ev as { relatedTarget?: EventTarget | null }).relatedTarget ?? null;
+    const id = pfIdOf(ev.target);
+    if (id && pfIdOf(rel) !== id) prefetcher.cancelDwell(src, id);
+    return rel;
+  };
+  contentEl.addEventListener('pointerover', (ev) => {
+    if ((ev as Partial<PointerEvent>).pointerType !== 'touch') prefetcher.dwell(pfIdOf(ev.target), 'pointer');
+  }, passiveLo);
+  contentEl.addEventListener('pointerout', (ev) => { cancelLeave(ev, 'pointer'); }, passiveLo);
+  contentEl.addEventListener('pointerleave', () => prefetcher.cancelDwell('pointer'), passiveLo);
+  contentEl.addEventListener('pointerdown', (ev) => {
+    const pe = ev as Partial<PointerEvent>;
+    if (pe.isPrimary === false || (pe.button !== undefined && pe.button !== 0) || pe.metaKey || pe.ctrlKey || pe.shiftKey || pe.altKey) return;
+    const id = pfIdOf(ev.target);
+    if (id) prefetcher.prefetchNow(id); else prefetcher.cancelDwell('pointer');
+  }, passiveLo);
+  contentEl.addEventListener('focusin', (ev) => {
+    prefetcher.dwell(pfIdOf(ev.target), 'focus');
+    if (!virtHost.hasSections()) return;
+    const t = ev.target instanceof HTMLElement ? ev.target : null;
+    const nav = t?.closest?.('[data-nav-key]') as HTMLElement | null | undefined;
+    pinNavKey(nav?.dataset['navKey'] ?? null);
+  }, passiveLo);
+  contentEl.addEventListener('focusout', (ev) => {
+    const rel = cancelLeave(ev, 'focus');
+    if (!virtHost.hasSections()) return;
+    if (rel instanceof HTMLElement && contentEl.contains(rel)) return;
+    virtHost.setPinned(null, null);
+  }, passiveLo);
+  contentEl.addEventListener('toggle', (ev) => {
+    if (!virtHost.hasSections()) return;
+    const t = ev.target instanceof HTMLElement ? ev.target : null;
+    if (t && !t.classList.contains('imp-tasks-achieved')) virtHost.remeasure();
+  }, { capture: true, signal: sig });
+
+  const inlineDrawerHost = mkEl('aside', 'imp-tasks-inline-drawer');
+  inlineDrawerHost.hidden = true;
+
+  // Create-task dialog
+  const createDlg = doc.createElement('imp-dialog') as ImpDialog;
+  createDlg.title = 'New Task';
+  createDlg.size = 'md';
+  const createForm = mkEl('form', 'imp-tasks-create-form');
+  const makeField = (label: string, inputEl: HTMLElement): HTMLElement => {
+    const isSelect = inputEl.tagName === 'IMP-SELECT';
+    const wrap = doc.createElement(isSelect ? 'div' : 'label');
+    wrap.className = 'imp-tasks-field';
+    const lbl = mkEl('span', 'imp-tasks-field-label', label);
+    if (isSelect) {
+      inputEl.setAttribute('aria-label', label);
+      lbl.addEventListener('click', () => inputEl.focus(), { signal: sig });
+    }
+    wrap.append(lbl, inputEl);
+    return wrap;
+  };
+  const mkTextInput = (placeholder: string, required = false): HTMLInputElement => {
+    const el = mkEl('input', 'imp-tasks-input');
+    el.type = 'text';
+    el.placeholder = placeholder;
+    if (required) el.required = true;
+    return el;
+  };
+  const titleInput = mkTextInput('Task title…', true);
+  const summaryInput = mkEl('textarea', 'imp-tasks-textarea');
+  summaryInput.rows = 3;
+  summaryInput.placeholder = 'Optional summary or acceptance context…';
+  const prioInput = doc.createElement('imp-select') as ImpSelect;
+  prioInput.className = 'imp-tasks-select';
+  prioInput.size = 'sm';
+  prioInput.placeholder = 'P2';
+  prioInput.options = TASK_PRIORITY_OPTIONS;
+  prioInput.value = '2';
+  const areaInput = mkTextInput('e.g. ui, store, tasks');
+  const parentInput = mkTextInput('Optional parent task ID');
+  const dependsInput = mkTextInput('Optional comma-separated prerequisite IDs');
+  createForm.noValidate = true;
+
+  const createError = mkEl('div', 'imp-tasks-inline-error');
+  createError.setAttribute('role', 'alert');
+  createError.hidden = true;
+  let creating = false;
+  const setCreateError = (msg: string): void => {
+    createError.textContent = msg;
+    createError.hidden = msg.length === 0;
+  };
+  const createActions = mkEl('div', 'imp-tasks-dialog-actions');
+  const cancelCreateBtn = createBtnEl(doc, 'Cancel', {
+    variant: 'ghost',
+    onClick: () => { if (!creating) createDlg.close('programmatic'); },
+  });
+  const submitCreateBtn = createBtnEl(doc, 'Create Task', {
+    variant: 'primary',
+    onClick: () => createForm.requestSubmit(),
+  });
+  createActions.append(cancelCreateBtn, submitCreateBtn);
+  const setCreateBusy = (next: boolean): void => {
+    creating = next;
+    createDlg.loading = next;
+    createDlg.dismissible = !next;
+    submitCreateBtn.loading = next;
+    submitCreateBtn.disabled = next;
+    cancelCreateBtn.disabled = next;
+  };
+  createForm.append(
+    makeField('Title', titleInput),
+    makeField('Summary', summaryInput),
+    makeField('Priority', prioInput),
+    makeField('Area tag', areaInput),
+    makeField('Parent ID', parentInput),
+    makeField('Depends on', dependsInput),
+    createError,
+    createActions,
+  );
+  titleInput.addEventListener('input', () => {
+    if (!createError.hidden && titleInput.value.trim()) setCreateError('');
+  }, { signal: sig });
+  const onCreateInputKeyDown = (ev: KeyboardEvent): void => {
+    if (ev.key === 'Enter' && !isImeComposing(ev) && !ev.shiftKey && !ev.metaKey && !ev.ctrlKey && !ev.altKey) {
+      ev.preventDefault();
+      createForm.requestSubmit();
+    }
+  };
+  for (const inp of [titleInput, areaInput, parentInput, dependsInput]) {
+    inp.addEventListener('keydown', onCreateInputKeyDown, { signal: sig });
+  }
+  createForm.addEventListener('submit', (ev) => {
+    ev.preventDefault();
+    if (creating || sig.aborted) return;
+    const title = titleInput.value.trim();
+    if (!title) {
+      setCreateError('Please enter a task title.');
+      titleInput.focus();
+      return;
+    }
+    setCreateError('');
+    setCreateBusy(true);
+    void (async () => {
+      let createdId = '';
+      try {
+        const summaryVal = summaryInput.value.replace(/\r\n?/g, '\n').trim();
+        const areaVal = areaInput.value.trim().replace(/^area:/i, '').trim();
+        const deps = dependsInput.value.split(',').map((s) => s.trim()).filter(Boolean);
+        const rawPrioStr = String(prioInput.value ?? '').trim();
+        const rawPrio = rawPrioStr === '' ? NaN : Number(rawPrioStr);
+        const priority = Number.isInteger(rawPrio) && rawPrio >= 0 && rawPrio <= 4 ? rawPrio : 2;
+        const parentVal = parentInput.value.trim();
+        const storeId = getStoreId();
+        const res = await submitTaskCreate({
+          client,
+          outbox: outboxState,
+          input: {
+            title,
+            priority,
+            ...(summaryVal ? { summary: summaryVal } : {}),
+            ...(areaVal ? { tags: [`area:${areaVal}`] } : {}),
+            ...(parentVal ? { parent_id: parentVal } : {}),
+            ...(deps.length > 0 ? { depends_on: deps } : {}),
+          },
+          ...(storeId !== undefined ? { storeId } : {}),
+          signal: sig,
+        });
+        if (sig.aborted) return;
+        createdId = res.taskId ?? '';
+        createDlg.close('programmatic');
+      } catch (err: unknown) {
+        if (err instanceof TaskApiError && err.status === 401) {
+          clearTasksMemoryCache(client, 'auth', getCache());
+        }
+        if (!sig.aborted) setCreateError(err instanceof Error ? err.message : String(err));
+        return;
+      } finally {
+        setCreateBusy(false);
+      }
+      notifyOwnMutation();
+      await load(false, { trailing: true, bypassEtag: true });
+      if (!sig.aborted && createdId) openTaskDrawer(createdId, `task:${createdId}`);
+    })();
+  }, { signal: sig });
+  createDlg.append(createForm);
+  shell.append(mainCol, inlineDrawerHost, createDlg);
+
+  function openCreateDialog(prefillParentId?: string): void {
+    if (creating || sig.aborted) return;
+    titleInput.value = '';
+    summaryInput.value = '';
+    prioInput.value = '2';
+    const sc = route.scope.trim();
+    areaInput.value = sc.startsWith('area:') ? sc.slice(5) : (sc && !sc.includes(':') ? sc : '');
+    const foc = route.focus;
+    const validParentFocus = foc && !isBatchFocus(foc) && !foc.startsWith('thread:') && !foc.startsWith('chain:') && !foc.startsWith('standalone') ? foc : '';
+    parentInput.value = prefillParentId ?? validParentFocus;
+    dependsInput.value = '';
+    setCreateError('');
+    setCreateBusy(false);
+    createDlg.show();
+    titleInput.focus({ preventScroll: true });
+  }
+
+  function navigateRoute(args: Record<string, unknown>, replace = false): void {
+    if (host?.navigate) {
+      host.navigate(args, { replace });
+    } else {
+      void ctx.dispatch('workbench.navigate', { ...args, ...(replace ? { replace: true } : {}) });
+    }
+  }
+
+  function navigatePatch(patch: Partial<Record<keyof TasksBoardRouteParams, string>>, replace = false): void {
+    navigateRoute({ view: 'tasks', ...patch }, replace);
+  }
+
+  function snapshotDrawerOrigin(key: string | null): void {
+    const curTop = scrollEl.scrollTop ?? 0;
+    const isVisible = (scrollEl.clientHeight ?? 0) > 0;
+    if (isVisible || curTop > 0) lastKnownScrollTop = curTop;
+    if (!route.task || drawerReturnScrollTop === null) {
+      drawerReturnScrollTop = isVisible || curTop > 0 ? curTop : lastKnownScrollTop;
+    }
+    if (key) {
+      drawerReturnKey = key;
+      cursorKey = key;
+    }
+  }
+
+  function lookupBoardSeedRow(taskId: string): {
+    readonly row: TaskRow;
+    readonly byId: ReadonlyMap<string, TaskRow>;
+    readonly patchedAtGen: number;
+  } | null {
+    const row = baseTasks.find((t) => t.id === taskId) ?? doneTasks.find((t) => t.id === taskId);
+    if (!row) return null;
+    const byId = buildTaskIndex(doneTasks.length > 0 ? [...baseTasks, ...doneTasks] : baseTasks);
+    const patchedAtGen = localTaskPatches.get(taskId)?.clientGen ?? 0;
+    return { row, byId, patchedAtGen };
+  }
+
+  function openTaskDrawer(taskId: string, triggerKey?: string): void {
+    prefetcher.yieldToNavigation({ keepKey: taskId });
+    const seed = lookupBoardSeedRow(taskId);
+    if (seed) {
+      seedTaskDetailFromRow(client, getScope(), seed.row, seed.byId, seed.patchedAtGen);
+    }
+    lastLocalOpenedTask = taskId;
+    pendingDeepLinkTask = null;
+    snapshotDrawerOrigin(triggerKey ?? cursorKey ?? `task:${taskId}`);
+    navigatePatch({ task: taskId });
+  }
+
+  function closeTaskDrawer(): void {
+    if (!route.task) return;
+    navigatePatch({ task: '' });
+  }
+
+  function restoreAfterDrawerClose(): void {
+    const savedTop = drawerReturnScrollTop;
+    const savedKey = drawerReturnKey;
+    drawerReturnScrollTop = null;
+    drawerReturnKey = null;
+    if (savedKey) cursorKey = savedKey;
+    const apply = (): void => {
+      if (sig.aborted || route.task) return;
+      if (savedTop !== null && scrollEl.scrollTop !== savedTop) {
+        scrollEl.scrollTop = savedTop;
+      }
+      if (virtHost.hasSections()) {
+        if (savedTop !== null) virtHost.noteScrollTop(savedTop);
+        virtHost.sync(false);
+      }
+      if (savedKey) {
+        let el = contentEl.querySelector<HTMLElement>(`[data-nav-key="${escAttr(savedKey)}"]`);
+        if (!el && virtHost.hasSections() && !virtHost.isHidden()) {
+          el = scrollToNavKey(savedKey, 'nearest');
+        }
+        syncSelectionAndCursor();
+        if (el && !isTaskNodeHidden(el, contentEl)) {
+          el.focus({ preventScroll: true });
+        }
+      }
+    };
+    apply();
+    if (typeof win?.requestAnimationFrame === 'function') {
+      win.requestAnimationFrame(() => apply());
+    }
+  }
+
+  function applyFilterState(
+    next: TaskFilterState,
+    opts: { readonly replace?: boolean; readonly collapse?: boolean; readonly clearFocus?: boolean } = {},
+  ): void {
+    const prevMode = fetchModeKey(latchedTab, route);
+    const prevTab = latchedTab;
+    const patch: Partial<Record<keyof TasksBoardRouteParams, string>> = {};
+    if (next.tab !== prevTab) {
+      userPickedTab = true;
+      tabLatched = true;
+      latchedTab = next.tab;
+      lastExplicitParamTab = next.tab;
+      patch.tab = next.tab;
+    }
+    if (next.scope !== route.scope) patch.scope = next.scope;
+    if (next.status !== route.status) patch.status = next.status || 'all';
+    if (next.filter !== route.filter) patch.filter = next.filter;
+    if (next.q !== route.q) patch.q = next.q;
+    if (opts.clearFocus && route.focus) patch.focus = '';
+    route = {
+      ...route,
+      ...(patch.tab !== undefined ? { tab: next.tab } : {}),
+      ...(patch.focus !== undefined ? { focus: '' } : {}),
+      scope: next.scope,
+      status: next.status,
+      filter: next.filter,
+      q: next.q,
+    };
+    saveTabFilter(next.tab, { scope: next.scope, status: next.status, filter: next.filter, q: next.q });
+    const nextMode = fetchModeKey(latchedTab, route);
+    yieldNav();
+    batch(() => {
+      if (opts.collapse) topbar.reset();
+      if (prevMode !== nextMode) void load(false);
+      if (Object.keys(patch).length > 0) navigatePatch(patch, opts.replace ?? false);
+      renderAll();
+    });
+  }
+
+  function clearAllFilters(collapse: boolean): void {
+    cancelSearchDebounce();
+    lastSyncedQ = '';
+    if (filterBox.value !== '') filterBox.value = '';
+    saveTabFilter(latchedTab, EMPTY_SAVED_FILTER);
+    applyFilterState(
+      { tab: latchedTab, scope: '', status: '', filter: '', q: '' },
+      { replace: true, collapse, clearFocus: isBatchFocus(route.focus) },
+    );
+  }
+
+  function setTab(tab: TaskTab): void {
+    if (tab === latchedTab && route.tab === tab) {
+      userPickedTab = true;
+      tabLatched = true;
+      return;
+    }
+    cancelSearchDebounce();
+    saveTabFilter(latchedTab, filterOfRoute(route));
+    const saved = tab === latchedTab ? filterOfRoute(route) : loadTabFilter(tab);
+    const prevMode = fetchModeKey(latchedTab, route);
+    const dropFocus = Boolean(route.focus) && (
+      (tab === 'global' && !isBatchFocus(route.focus))
+      || (tab === 'explore' && isPipelineDrawerFocus(route.focus))
+      || (tab === 'pipeline' && !isPipelineDrawerFocus(route.focus))
+    );
+    const dropPipelineParams = latchedTab === 'pipeline' && tab !== 'pipeline';
+    userPickedTab = true;
+    tabLatched = true;
+    latchedTab = tab;
+    lastExplicitParamTab = tab;
+    const patch: Partial<Record<keyof TasksBoardRouteParams, string>> = { tab };
+    if (saved.scope !== route.scope) patch.scope = saved.scope;
+    if (saved.status !== route.status) patch.status = saved.status || 'all';
+    if (saved.filter !== route.filter) patch.filter = saved.filter;
+    if (saved.q !== route.q) patch.q = saved.q;
+    if (dropFocus) patch.focus = '';
+    if (dropPipelineParams) {
+      if (route.stage) patch.stage = '';
+      if (route.section) patch.section = '';
+    }
+    const { stage: _st, section: _sec, ...restRoute } = route;
+    route = {
+      ...(dropPipelineParams ? restRoute : route),
+      tab,
+      ...saved,
+      ...(dropFocus ? { focus: '' } : {}),
+    };
+    if (filterBox.value !== route.q) {
+      lastSyncedQ = route.q;
+      filterBox.value = route.q;
+    }
+    cursorKey = null;
+    virtHost.setPinned(null, null);
+    if (dropFocus) pendingDeepLinkFocus = null;
+    yieldNav();
+    batch(() => {
+      if (prevMode !== fetchModeKey(latchedTab, route)) void load(false);
+      navigatePatch(patch);
+      renderAll();
+    });
+  }
+
+  function focusInExplore(focusId: string): void {
+    saveTabFilter(latchedTab, filterOfRoute(route));
+    const saved = latchedTab === 'explore' ? filterOfRoute(route) : loadTabFilter('explore');
+    const prevMode = fetchModeKey(latchedTab, route);
+    userPickedTab = true;
+    tabLatched = true;
+    latchedTab = 'explore';
+    lastExplicitParamTab = 'explore';
+    pendingDeepLinkFocus = focusId || null;
+    const patch: Partial<Record<keyof TasksBoardRouteParams, string>> = { tab: 'explore', focus: focusId };
+    if (saved.scope !== route.scope) patch.scope = saved.scope;
+    if (saved.status !== route.status) patch.status = saved.status || 'all';
+    if (saved.filter !== route.filter) patch.filter = saved.filter;
+    if (saved.q !== route.q) patch.q = saved.q;
+    route = { ...route, tab: 'explore', focus: focusId, ...saved };
+    yieldNav();
+    batch(() => {
+      if (prevMode !== fetchModeKey(latchedTab, route)) void load(false);
+      navigatePatch(patch);
+      renderAll();
+    });
+  }
+
+  function syncInlineDrawer(): void {
+    const wbShell = shell.closest('[data-widget="workbench.shell"]');
+    const hasShellDetailSlot = Boolean(wbShell?.querySelector('[data-widget-slot="tasks.detail"]'));
+    const useInline = Boolean(route.task)
+      && (host?.forceInlineDetail === true || (!hasShellDetailSlot && !hasMountedDetailWidget()));
+    if (!useInline) {
+      if (inlineDrawerHandle) {
+        inlineDrawerHandle.dispose();
+        inlineDrawerHandle = null;
+        inlineDrawerTaskId = '';
+      }
+      if (!inlineDrawerHost.hidden) inlineDrawerHost.hidden = true;
+      return;
+    }
+    if (inlineDrawerHost.hidden) inlineDrawerHost.hidden = false;
+    if (!inlineDrawerHandle) {
+      inlineDrawerTaskId = route.task;
+      inlineDrawerHandle = mountTasksDetail(inlineDrawerHost, ctx, host, {
+        isStandaloneDrawer: true,
+        onClose: closeTaskDrawer,
+      });
+    } else if (inlineDrawerTaskId !== route.task) {
+      inlineDrawerTaskId = route.task;
+      void inlineDrawerHandle.refresh();
+    }
+  }
+
+  interface BoardOptimisticHandle {
+    readonly commit: (res: unknown, queued: boolean) => void;
+    readonly rollback: () => void;
+  }
+
+  interface BoardMutationOpts extends Partial<TaskMutMeta> {
+    readonly closeDecide?: boolean;
+    readonly clearDraft?: boolean;
+    readonly desc?: string;
+    readonly oneWay?: boolean;
+    readonly onOptimistic?: (token: number) => BoardOptimisticHandle | null;
+    readonly onSuccessLocal?: (res: unknown) => void;
+  }
+
+  function findNeedsYouCard(itemKey: string): HTMLElement | null {
+    const ny = contentEl.querySelector<HTMLElement>('[data-part="needs-you"]');
+    return (ny ?? contentEl).querySelector<HTMLElement>(`[data-nav-key="${escAttr(itemKey)}"]`);
+  }
+
+  const getNudgeUntil = (id: string, now = Date.now()): number | null => taskNudgeCooldownUntil(nudgeAtById.get(id), now);
+
+  function syncCardBusy(card: HTMLElement, itemKey: string): void {
+    const active = inFlightBoardActions.get(itemKey)?.action ?? null;
+    const busy = active !== null;
+    if (busy) {
+      if (card.dataset['busy'] !== 'true') card.dataset['busy'] = 'true';
+    } else if (card.dataset['busy'] !== undefined) {
+      delete card.dataset['busy'];
+    }
+    const tid = card.dataset['taskId'];
+    for (const btn of card.querySelectorAll<ImpButton>('imp-button[data-board-action]')) {
+      const ba = btn.dataset['boardAction'];
+      if (ba === NUDGE_ACTION) {
+        if (btn.loading) btn.loading = false;
+        syncNudgeBtn(btn, tid ? getNudgeUntil(tid) : null, busy);
+        continue;
+      }
+      const isSelf = busy && ba === active;
+      if (Boolean(btn.loading) !== isSelf) btn.loading = isSelf;
+      const wantDisabled = busy && !isSelf;
+      if (Boolean(btn.disabled) !== wantDisabled) btn.disabled = wantDisabled;
+    }
+    for (const inp of card.querySelectorAll<HTMLInputElement>('input[data-board-input]')) {
+      if (inp.disabled !== busy) inp.disabled = busy;
+    }
+  }
+
+  function syncCardBusyByKey(itemKey: string): void {
+    for (const card of contentEl.querySelectorAll<HTMLElement>(`[data-nav-key="${escAttr(itemKey)}"]`)) {
+      syncCardBusy(card, itemKey);
+    }
+  }
+
+  function syncNudgeBtns(): void {
+    const now = Date.now();
+    for (const btn of contentEl.querySelectorAll<ImpButton>(`imp-button[data-action="${NUDGE_ACTION}"]`)) {
+      const card = btn.closest<HTMLElement>('[data-task-id]');
+      const tid = card?.dataset['taskId'];
+      if (tid) syncNudgeBtn(btn, getNudgeUntil(tid, now), inFlightBoardActions.has(card.dataset['navKey'] ?? ''), now);
+    }
+  }
+
+  function armNudgeTimer(): void {
+    if (nudgeTimer) { clearTimeout(nudgeTimer); nudgeTimer = null; }
+    if (nudgeAtById.size === 0 || sig.aborted) return;
+    const now = Date.now();
+    let next = Infinity;
+    for (const at of nudgeAtById.values()) {
+      const u = taskNudgeCooldownUntil(at, now);
+      if (u !== null && u < next) next = u;
+    }
+    if (next < Infinity) {
+      nudgeTimer = setTimeout(() => { nudgeTimer = null; if (!sig.aborted) { syncNudgeBtns(); armNudgeTimer(); } }, Math.max(50, next - now + 25));
+    }
+  }
+
+  function syncCardDecidePanel(card: HTMLElement, itemKey: string): boolean {
+    const actions = card.querySelector<HTMLElement>('.imp-tasks-card-actions');
+    const build = actions ? decidePanelBuilders.get(actions) : undefined;
+    if (!actions || !build) return false;
+    const wantOpen = openDecideKeys.has(itemKey);
+    const trigger = actions.querySelector<HTMLElement>('[data-action="decide"]');
+    setExp(trigger, wantOpen);
+    const existing = actions.querySelector<HTMLElement>('[data-part="decide-panel"]');
+    if (wantOpen && !existing) {
+      const panel = build();
+      panel.dataset['part'] = 'decide-panel';
+      actions.append(panel);
+      syncCardBusy(card, itemKey);
+    } else if (!wantOpen && existing) {
+      const hadFocus = doc.activeElement instanceof HTMLElement && existing.contains(doc.activeElement);
+      existing.remove();
+      if (hadFocus && trigger) trigger.focus({ preventScroll: true });
+    }
+    return true;
+  }
+
+  function makeBoardActionBtn(
+    itemKey: string,
+    actionId: string,
+    label: string,
+    opts: Parameters<typeof createBtnEl>[2] = {},
+  ): ImpButton {
+    const active = inFlightBoardActions.get(itemKey)?.action ?? null;
+    const isSelf = active !== null && active === actionId;
+    const btn = createBtnEl(doc, label, {
+      ...opts,
+      action: opts.action ?? actionId,
+      loading: isSelf,
+      disabled: active !== null && !isSelf,
+    });
+    btn.dataset['boardAction'] = actionId;
+    return btn;
+  }
+
+  function extractMutationVersion(res: unknown, fallback: number): number {
+    if (!isRecord(res)) return fallback;
+    const data = isRecord(res['data']) ? res['data'] : res;
+    if (typeof data['node_version'] === 'number' && Number.isFinite(data['node_version'])) {
+      return data['node_version'];
+    }
+    if (isRecord(data['task']) && typeof data['task']['version'] === 'number' && Number.isFinite(data['task']['version'])) {
+      return data['task']['version'];
+    }
+    return fallback;
+  }
+
+  const reproject = (): void => { recomputeTasks(); renderAll(); };
+  const reloadFresh = (): Promise<void> => load(false, { trailing: true, bypassEtag: true });
+  const isLiveGen = (g: number): boolean => !sig.aborted && storeGen === g;
+  const finishMut = (): Promise<void> => { notifyOwnMutation(); return reloadFresh(); };
+
+  function applyLocalTaskPatch(taskId: string, patch: (cur: TaskRow) => TaskRow): void {
+    const idx = baseTasks.findIndex((r) => r.id === taskId);
+    if (idx < 0) return;
+    const nextRow = patch(baseTasks[idx]!);
+    taskMutationGen += 1;
+    const clientGen = recordTasksLocalRowPatch(client, getScope(), nextRow);
+    localTaskPatches.set(taskId, { gen: taskMutationGen, clientGen, row: nextRow });
+    if (localTaskPatches.size > 128) {
+      const oldest = localTaskPatches.keys().next().value;
+      if (oldest !== undefined) localTaskPatches.delete(oldest);
+    }
+    baseTasks = baseTasks.map((r, i) => (i === idx ? nextRow : r));
+    reproject();
+  }
+
+  function removalScopeFor(navKey: string): HTMLElement | null {
+    const part = navKey.startsWith('auto:') ? 'auto-handling' : 'needs-you';
+    return contentEl.querySelector<HTMLElement>(`[data-part="${part}"]`);
+  }
+
+  function captureRemovalFocus(navKey: string): string | null {
+    const active = doc.activeElement;
+    if (!(active instanceof HTMLElement)) return null;
+    const scope = removalScopeFor(navKey);
+    const card = scope?.querySelector<HTMLElement>(`[data-nav-key="${escAttr(navKey)}"]`) ?? null;
+    if (!card || !card.contains(active) || isTaskNodeHidden(card, contentEl)) return null;
+    const keys = getNavigableKeys();
+    const idx = keys.indexOf(navKey);
+    if (idx < 0) return null;
+    return keys[idx + 1] ?? keys[idx - 1] ?? null;
+  }
+
+  function restoreRemovalFocus(removedKey: string, fallbackKey: string | null): void {
+    if (!fallbackKey) return;
+    const scope = removalScopeFor(removedKey);
+    if (scope?.querySelector(`[data-nav-key="${escAttr(removedKey)}"]`)) return;
+    let target = contentEl.querySelector<HTMLElement>(`[data-nav-key="${escAttr(fallbackKey)}"]`);
+    if (!target && virtHost.hasSections() && !virtHost.isHidden()) {
+      target = scrollToNavKey(fallbackKey, 'nearest');
+    }
+    if (!target || isTaskNodeHidden(target, contentEl)) return;
+    cursorKey = fallbackKey;
+    pinNavKey(cursorKey);
+    syncSelectionAndCursor();
+    target.focus({ preventScroll: true });
+  }
+
+  function beginOptimisticTaskPatch(
+    itemKey: string, taskId: string, token: number, patch: (cur: TaskRow, nextVersion: number) => TaskRow,
+  ): BoardOptimisticHandle | null {
+    if (!baseTasks.some((r) => r.id === taskId)) return null;
+    const fb = captureRemovalFocus(itemKey);
+    taskMutationGen += 1;
+    // Keep baseTasks and L1 detail cache at the server version until the write commits.
+    pendingTaskPatches.set(taskId, { token, patch: (cur) => patch(cur, cur.version) });
+    prefetcher.cancelDwell(undefined, taskId);
+    reproject();
+    restoreRemovalFocus(itemKey, fb);
+    const drop = (): boolean => pendingTaskPatches.get(taskId)?.token === token && pendingTaskPatches.delete(taskId);
+    return {
+      commit: (res, queued) => {
+        if (!drop()) return;
+        if (queued) reproject();
+        else applyLocalTaskPatch(taskId, (cur) => patch(cur, extractMutationVersion(res, cur.version + 1)));
+      },
+      rollback: () => { if (drop()) reproject(); },
+    };
+  }
+
+  function beginOptimisticHide(map: Map<string, OptimisticHideEntry>, itemKey: string, id: string, token: number): BoardOptimisticHandle {
+    const fb = captureRemovalFocus(itemKey);
+    setBoundedHide(map, id, { pending: true, gen: ++taskMutationGen, token });
+    reproject();
+    restoreRemovalFocus(itemKey, fb);
+    const drop = (): boolean => map.get(id)?.token === token && map.delete(id);
+    return {
+      commit: (_res, queued) => {
+        if (map.get(id)?.token !== token) return;
+        if (queued) { map.delete(id); reproject(); return; }
+        invalidateTasksClientEtags(client);
+        setBoundedHide(map, id, { pending: false, gen: ++taskMutationGen, token });
+      },
+      rollback: () => { if (drop()) reproject(); },
+    };
+  }
+
+  async function runBoardMutation(itemKey: string, actionId: string, fn: () => Promise<unknown>, opts: BoardMutationOpts = {}): Promise<void> {
+    if (sig.aborted || inFlightBoardActions.has(itemKey)) return;
+    if (opts.requireOnline && isOffline()) { warnOffline('complete this action', Boolean(opts.oneWay)); return; }
+    const token = ++boardActionSeq, g = storeGen;
+    inFlightBoardActions.set(itemKey, { action: actionId, token });
+    prefetcher.deferIdle();
+    errorMsg = null;
+    const opt = opts.onOptimistic ? opts.onOptimistic(token) : null;
+    if (!opt) { renderBanner(); syncCardBusyByKey(itemKey); }
+    const wt = opts.pending ? boardToasts.open(opts.pending, opts.desc) : null;
+    const clearOwn = (): boolean => {
+      if (inFlightBoardActions.get(itemKey)?.token === token) inFlightBoardActions.delete(itemKey);
+      return isLiveGen(g);
+    };
+    try {
+      const res = await fn();
+      if (!clearOwn()) { boardToasts.dismiss(wt); return; }
+      if (opts.clearDraft) replyDrafts.delete(itemKey);
+      if (opts.closeDecide) openDecideKeys.delete(itemKey);
+      const card = findNeedsYouCard(itemKey);
+      if (card && opts.closeDecide) { syncCardDecidePanel(card, itemKey); virtHost.remeasure(); }
+      syncCardBusyByKey(itemKey);
+      const queued = isQueuedTaskRes(res);
+      opt?.commit(res, queued);
+      if (!queued) opts.onSuccessLocal?.(res);
+      if (opts.done) {
+        const cd = actionId === NUDGE_ACTION && readNudgeRes(res).cooldown;
+        boardToasts.settle(wt, { title: cd ? 'Lead already nudged recently' : (queued ? `${opts.done} (queued)` : opts.done), ...(opts.desc ? { description: opts.desc } : {}), tone: cd ? 'neutral' : (opts.tone ?? 'ok'), durationMs: 3000 });
+      } else boardToasts.dismiss(wt);
+      await finishMut();
+    } catch (err: unknown) {
+      const info = readMutErr(err, wt, clearOwn);
+      if (!info) return;
+      if (info.status === 404 && opt && actionId !== NUDGE_ACTION) {
+        opt.commit(undefined, false);
+        boardToasts.settle(wt, { title: 'Already resolved', description: info.safe, tone: 'neutral', durationMs: 3500 });
+        void reloadFresh();
+        return;
+      }
+      errorMsg = info.msg;
+      if (opt) opt.rollback();
+      else { syncCardBusyByKey(itemKey); renderBanner(); }
+      settleMutErr(wt, info.status, info.safe, opts.errorTitle);
+      if (info.status === 409) void reloadFresh();
+      else scheduleIdlePrefetch();
+    }
+  }
+
+  const runBoardNudge = (itemKey: string, taskId: string): void => {
+    if (!listNudgeEnabled || getNudgeUntil(taskId) !== null) return;
+    let at = Date.now();
+    const m = act('nudge', taskId, { patch: (r, v = r.version) => ({ ...r, version: v, last_nudged_at_ms: at }) });
+    void runBoardMutation(itemKey, NUDGE_ACTION, async () => {
+      const res = await nudgeTask(client, taskId, getStoreId(), sig);
+      at = readNudgeRes(res).at ?? at;
+      return res;
+    }, { ...m, onOptimistic: (tk) => beginOptimisticTaskPatch(itemKey, taskId, tk, m.patch!) });
+  };
+  const makeBoardNudgeBtn = (itemKey: string, taskId: string): ImpButton => {
+    const b = createNudgeBtn(doc, () => runBoardNudge(itemKey, taskId));
+    b.dataset['boardAction'] = NUDGE_ACTION;
+    return b;
+  };
+
+  function markApprovalResolved(id: string): void {
+    resolvedApprovalGen.set(id, ++approvalMutationGen);
+    if (resolvedApprovalGen.size > 128) {
+      const oldest = resolvedApprovalGen.keys().next().value;
+      if (oldest !== undefined) resolvedApprovalGen.delete(oldest);
+    }
+  }
+
+  function dismissApprovalLocal(id: string): void {
+    const na = basePendingApprovals.filter((a) => a.id !== id);
+    const ni = baseInboxItems.filter((ib) => ib.id !== id);
+    if (na.length === basePendingApprovals.length && ni.length === baseInboxItems.length) return;
+    basePendingApprovals = na; baseInboxItems = ni; reproject();
+  }
+
+  function emitSync(name: string, detail: Record<string, unknown>): void {
+    if (sig.aborted || typeof CustomEvent !== 'function' || typeof doc.dispatchEvent !== 'function') return;
+    doc.dispatchEvent(new CustomEvent(name, { detail: { ...detail, storeId: (getStoreId() ?? 'default').trim() || 'default', source: 'tasks' } }));
+  }
+  const dispatchTriageSync = (kind: 'pending' | 'resolved' | 'rollback' | 'reopened', id: string, action?: 'accept' | 'reject' | 'defer'): void =>
+    emitSync(TASKS_TRIAGE_SYNC_EVENT, { kind, id, ...(action ? { action } : {}) });
+
+  async function respondToApproval(ap: TaskPendingApproval, decision: TaskApprovalDecision, cardNavKey?: string): Promise<void> {
+    if (sig.aborted || inFlightApprovalIds.has(ap.id)) return;
+    if (isOffline()) { warnOffline('respond to access requests', true); return; }
+    const token = ++boardActionSeq, g = storeGen;
+    const navKey = cardNavKey ?? (ap.task_id ? `task:${ap.task_id}` : `inbox:${ap.id}`);
+    const fb = captureRemovalFocus(navKey);
+    const fmtTitle = (item: TaskPendingApproval, pending: boolean): string => {
+      const clean = escapeTaskApprovalText(taskApprovalSubject(item));
+      const subj = clean.length > 64 ? `${clean.slice(0, 61)}\u2026` : clean;
+      const ttl = formatTaskApprovalTtl(item.ttl_secs ?? ap.ttl_secs, isNetTaskApproval(item));
+      const end = pending ? '\u2026' : '', allow = pending ? 'Allowing' : 'Allowed';
+      return decision === 'deny' ? `${pending ? 'Denying' : 'Denied'} ${subj}${end}`
+        : `${allow} ${subj} ${decision === 'allow_once' ? 'once' : `for ${ttl}`}${end}`;
+    };
+    inFlightApprovalIds.set(ap.id, token);
+    errorMsg = null;
+    reproject();
+    restoreRemovalFocus(navKey, fb);
+    const wt = boardToasts.open(fmtTitle(ap, true));
+    const clearOwn = (): boolean => {
+      if (inFlightApprovalIds.get(ap.id) === token) inFlightApprovalIds.delete(ap.id);
+      return isLiveGen(g);
+    };
+    const settleResolved = (t: ToastOptions): void => {
+      markApprovalResolved(ap.id);
+      invalidateTasksClientEtags(client);
+      dismissApprovalLocal(ap.id);
+      boardToasts.settle(wt, t);
+      emitSync(TASKS_TOOL_ACCESS_SYNC_EVENT, { kind: 'resolved', id: ap.id });
+      void finishMut();
+    };
+    try {
+      const raw = await postTaskJson(client, 'POST', `${TASKS_INBOX_PREFIX}/${encodeURIComponent(ap.id)}/respond`, { decision }, getStoreId(), sig);
+      if (!clearOwn()) { boardToasts.dismiss(wt); return; }
+      const resolved = parseTaskPendingApproval(isRecord(raw) ? raw['item'] : null) ?? ap;
+      settleResolved({ title: fmtTitle(resolved, false), tone: decision === 'deny' ? 'neutral' : 'ok', durationMs: 3000 });
+    } catch (err: unknown) {
+      const info = readMutErr(err, wt, clearOwn);
+      if (!info) return;
+      if (info.status === 409 || info.status === 404) { settleResolved({ title: 'Already resolved', tone: 'neutral', durationMs: 2500 }); return; }
+      if (resolvedApprovalGen.has(ap.id)) { boardToasts.dismiss(wt); reproject(); return; }
+      const retryable = isRetryableTaskStatus(info.status);
+      errorMsg = info.safe;
+      reproject();
+      boardToasts.settle(wt, {
+        title: retryable ? 'Could not send approval' : 'Approval rejected',
+        description: info.safe, tone: 'danger', durationMs: 5000,
+        ...(retryable ? { action: { label: 'Retry', onAction: () => { if (storeGen === g) return respondToApproval(basePendingApprovals.find((a) => a.id === ap.id) ?? ap, decision, cardNavKey); return undefined; } } } : {}),
+      });
+    }
+  }
+
+  function makeStateCard(title: string, description: string, action?: HTMLElement): HTMLElement {
+    const card = doc.createElement('imp-state-card') as ImpStateCard;
+    card.className = 'imp-tasks-empty-state';
+    card.kind = 'empty';
+    card.title = title;
+    card.description = description;
+    if (action) card.append(action);
+    return card;
+  }
+
+  function makeClearBtn(label = 'Clear filters'): HTMLElement {
+    return createBtnEl(doc, label, { variant: 'secondary', onClick: () => clearAllFilters(true) });
+  }
+
+  function makeWorkstreamChip(rootId: string, rootTitle: string): HTMLElement {
+    const btn = mkEl('button', 'imp-tasks-ws-chip');
+    btn.dataset['workstreamRef'] = rootId;
+    btn.textContent = normalizeTaskInlineMarkdown(rootTitle);
+    btn.title = `Open ${rootTitle} in Explore`;
+    btn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      focusInExplore(rootId);
+    });
+    return btn;
+  }
+
+  function makePrereqChip(prereq: TaskPrereqEntry, prefix = 'depends on'): HTMLElement {
+    if (!prereq.exists || prereq.deleted) {
+      const stub = mkEl('span', 'imp-tasks-dep-stub', prereq.stub || (prereq.deleted ? `Deleted prereq (${prereq.id})` : `Prereq unavailable (${prereq.id})`));
+      return stub;
+    }
+    return createBtnEl(doc, `${prefix} ${normalizeTaskInlineMarkdown(prereq.title || prereq.id)}`, {
+      variant: 'outline',
+      className: 'imp-tasks-dep-chip imp-tasks-md-btn',
+      markdown: true,
+      onClick: (ev) => {
+        ev.stopPropagation();
+        openTaskDrawer(prereq.id);
+      },
+    });
+  }
+
+  function renderBanner(): void {
+    const summaryTruncated = Boolean(getEffectiveSummary()?.truncated);
+    const hasCursor = nextCursorTs != null && nextCursorId != null;
+    const isPartial = hasCursor || summaryTruncated || (totalTasks !== null && tasks.length < totalTasks);
+    const hidePartial = !isPartial || (!hasLoadedData && loading) || (tasks.length === 0 && loading);
+    const bannerKey = errorMsg
+      ? `E:${errorMsg}`
+      : hidePartial
+        ? 'H'
+        : `P:${tasks.length}:${totalTasks ?? ''}:${summaryTruncated ? 1 : 0}:${hasCursor ? 1 : 0}:${loading ? 1 : 0}:${olderOfflineUncached ? 1 : 0}`;
+    if (bannerKey === lastBannerKey) return;
+    lastBannerKey = bannerKey;
+    bannerBox.replaceChildren();
+    if (errorMsg) {
+      bannerBox.className = 'imp-tasks-banner';
+      bannerBox.hidden = false;
+      const msg = mkEl('span', '', errorMsg);
+      bannerBox.append(msg, createBtnEl(doc, 'Retry', { variant: 'ghost', onClick: () => void load(false) }));
+      return;
+    }
+    if (hidePartial) {
+      bannerBox.hidden = true;
+      return;
+    }
+    bannerBox.className = 'imp-tasks-banner is-info';
+    bannerBox.hidden = false;
+    const msg = doc.createElement('span');
+    const totalSuffix = totalTasks !== null ? ` of ${totalTasks}` : '';
+    const truncNote = summaryTruncated ? ' (summary truncated at 500+)' : '';
+    msg.textContent = `Showing ${tasks.length}${totalSuffix} tasks${truncNote}`;
+    bannerBox.append(msg);
+    if (hasCursor) {
+      if (olderOfflineUncached) {
+        const note = mkEl('span', 'imp-tasks-stub', 'Older tasks unavailable offline');
+        bannerBox.append(note);
+      } else {
+        bannerBox.append(createBtnEl(doc, 'Load more', { variant: 'outline', disabled: loading, onClick: () => void load(true) }));
+      }
+    }
+  }
+
+  function toggleDecidePanel(key: string): void {
+    const opening = !openDecideKeys.has(key);
+    if (opening) openDecideKeys.add(key);
+    else openDecideKeys.delete(key);
+    const card = findNeedsYouCard(key);
+    if (!card || !syncCardDecidePanel(card, key)) {
+      lastBodyKey = '';
+      renderAll();
+    } else {
+      virtHost.remeasure();
+    }
+    if (opening) {
+      const cur = card ?? findNeedsYouCard(key);
+      cur?.querySelector<HTMLInputElement>('input')?.focus({ preventScroll: true });
+    }
+  }
+
+  function makeInlineReplyForm(
+    draftKey: string,
+    placeholder: string,
+    submitLabel: string,
+    onSubmit: (val: string) => void,
+  ): HTMLFormElement {
+    const form = mkEl('form', 'imp-tasks-reply-form');
+    const inp = doc.createElement('input');
+    inp.type = 'text';
+    inp.className = 'imp-tasks-input';
+    inp.dataset['boardInput'] = 'true';
+    inp.placeholder = placeholder;
+    inp.setAttribute('aria-label', placeholder);
+    inp.value = replyDrafts.get(draftKey) ?? '';
+    inp.disabled = inFlightBoardActions.has(draftKey);
+    inp.addEventListener('input', () => replyDrafts.set(draftKey, inp.value));
+    form.addEventListener('submit', (ev) => {
+      ev.preventDefault();
+      if (inFlightBoardActions.has(draftKey)) return;
+      const val = inp.value.trim();
+      if (!val) return;
+      replyDrafts.set(draftKey, val);
+      onSubmit(val);
+    });
+    form.append(inp, makeBoardActionBtn(draftKey, 'reply', submitLabel, { variant: 'primary', onClick: () => form.requestSubmit() }));
+    return form;
+  }
+
+  function resolveCardBlocker(
+    t: TaskRow,
+    fallbackPrereqs?: readonly TaskPrereqEntry[],
+    viewer: string | undefined = getViewer(),
+  ) {
+    const allUnresolved = unresolvedPrereqsOf(t, currentTaskIndex);
+    return resolveTaskBlocker(t, {
+      unresolvedPrereqs: allUnresolved.length > 0 ? allUnresolved : (fallbackPrereqs ?? allUnresolved),
+      byId: currentTaskIndex,
+      viewerHandle: viewer,
+      overlayBody: storeReader.readOverlay(t.id)?.body,
+    });
+  }
+
+  function makeCardBlockerEl(blocker: NonNullable<ReturnType<typeof resolveTaskBlocker>>): HTMLElement {
+    const el = mkEl('div', 'imp-tasks-card-blocker');
+    el.setAttribute('data-category', blocker.category);
+    el.setAttribute('data-tone', blockerTone(blocker.category));
+    el.title = blocker.summary;
+    setTaskInlineMarkdown(el, blocker.summary, mdOpts);
+    return el;
+  }
+
+  function appendDepsRow(card: HTMLElement, prereqs: readonly TaskPrereqEntry[], prefix?: string): void {
+    if (prereqs.length === 0) return;
+    const depsRow = mkEl('div', 'imp-tasks-deps-row');
+    depsRow.setAttribute('aria-label', formatBlockedByTasks(prereqs.length));
+    for (const p of prereqs.slice(0, 3)) depsRow.append(makePrereqChip(p, prefix));
+    card.append(depsRow);
+  }
+
+  function renderNeedsYouTaskCard(entry: NeedsYouTaskEntry | AutoHandlingEntry, viewer: string | undefined): HTMLElement {
+    const ah = 'autoHandling' in entry ? entry.autoHandling : null;
+    const ny = ah ? null : (entry as NeedsYouTaskEntry);
+    const reason = ny?.reason ?? null;
+    const att = ny?.attention ?? null;
+    const stallKind = (ah ?? att)?.stall_kind;
+    const t = entry.task;
+    const pr = principalsOf(t);
+    const actor = !ah && t.decision?.requested_by && !pr.worker && !pr.reviewer ? t.decision.requested_by : pr.primary;
+    const deferMs = getDeferMs();
+    const deferDur = formatTaskCompactDuration(deferMs);
+    const deferLabel = `Defer ${deferDur}`;
+    const overlayBody = storeReader.readOverlay(t.id)?.body;
+    const stallDiag = ah
+      ? resolveTaskAutoHandlingDiagnosis(t, ah, { deferMs, overlayBody })
+      : reason === 'stalled'
+        ? resolveTaskStallDiagnosis(t, att, { deferMs, overlayBody })
+        : null;
+    const blocker = resolveCardBlocker(t, entry.unresolvedPrereqs, viewer);
+    const useBlockerPrompt = !ah && !stallDiag && t.status === 'blocked' && blocker !== null && !t.decision?.question;
+    const showBlockerLine = !ah && !stallDiag && blocker !== null && !useBlockerPrompt;
+    const askText = ah ? '' : useBlockerPrompt ? blocker.summary : (att?.ask ?? '');
+    const askIsBlock = !useBlockerPrompt && hasTaskBlockMarkdown(askText);
+    const decCard = reason === 'decision'
+      ? resolveTaskDecisionCard({
+        question: t.decision?.question,
+        why_blocked: t.decision?.why_blocked,
+        options: t.decision?.options,
+        recommendation: t.decision?.recommendation,
+        decider: t.decision?.decider,
+        fallbackAsk: askText,
+        fallbackWhyBlocked: t.blocked_reason || t.parked_reason || blocker?.summary,
+      })
+      : null;
+    const showDecPacket = Boolean(decCard?.structured && !stallDiag);
+    const cacheId = `${ah ? 'ah' : 'ny'}:${t.id}`;
+    const attachedApprovals = ny?.pendingApprovals ?? [];
+    const approvalOnly = attachedApprovals.length > 0
+      && isApprovalOnlyAttention(att)
+      && !t.decision
+      && t.status !== 'needs_decision';
+    const approvalBusy = attachedApprovals.map((a) => inFlightApprovalIds.has(a.id));
+    const cardKey: readonly unknown[] = [
+      ah?.kind ?? reason, t.version, t.title, t.status, t.priority, entry.parentTitle, entry.rootId, entry.rootTitle,
+      attachedApprovals, approvalOnly, approvalBusy, approvalOnly ? askText : '',
+      entry.unblocksCount, entry.primaryArea, actor, t.decision?.id, t.decision?.options, t.decision?.resume_status,
+      showDecPacket ? decCard : null,
+      reason === 'triage' ? t.tags : null, t.waiting_on, Boolean(entry.sinceMs > 0),
+      t.review, t.change, entry.unresolvedPrereqs, askIsBlock, stallKind ?? '',
+      blocker?.category ?? '', blocker?.label ?? '', useBlockerPrompt, showBlockerLine,
+      stallDiag, deferLabel, listNudgeEnabled,
+      viewer ?? '', currentProfileSig, pendingById.get(t.id) ?? '',
+    ];
+    const cached = cardCache.get(cacheId);
+    if (cached && sameTaskValue(cached.key, cardKey)) {
+      if (cached.blockerEl && blocker) {
+        if (cached.blockerEl.title !== blocker.summary) cached.blockerEl.title = blocker.summary;
+        setTaskInlineMarkdown(cached.blockerEl, blocker.summary, mdOpts);
+      }
+      if (cached.subEl) {
+        if (useBlockerPrompt && cached.subEl.title !== blocker.summary) cached.subEl.title = blocker.summary;
+        setTaskRichMarkdown(cached.subEl, askText, mdOpts);
+      }
+      syncAge(cached.ageEl, entry.sinceMs);
+      if (!ah) syncCardDecidePanel(cached.el, entry.key);
+      syncCardBusy(cached.el, entry.key);
+      saveCardCache(cacheId, cached);
+      return cached.el;
+    }
+    if (approvalOnly) {
+      const reused = reuseApprovalCard(cacheId, cardKey, entry.sinceMs);
+      if (reused) return reused;
+    }
+
+    const card = mkEl('article', `imp-tasks-card ${ah ? 'imp-tasks-auto-card' : 'imp-tasks-attention-card'}`);
+    card.dataset['taskId'] = t.id;
+    if (ah) {
+      card.dataset['autoHandling'] = ah.kind;
+    } else {
+      card.dataset['attentionReason'] = reason!;
+      if (stallDiag) card.dataset['stallTone'] = stallDiag.tone;
+    }
+    card.dataset['navKey'] = entry.key;
+    card.tabIndex = -1;
+    card.addEventListener('click', (ev) => {
+      if (isInteractiveDescendant(ev.target as Element | null, card)) return;
+      openTaskDrawer(t.id, entry.key);
+    });
+
+    const top = mkEl('div', 'imp-tasks-card-top');
+    const titleWrap = mkEl('div', 'imp-tasks-card-title-wrap');
+    if (entry.parentTitle) {
+      const crumb = mkEl('span', 'imp-tasks-card-parent');
+      crumb.title = entry.parentTitle;
+      setTaskInlineMarkdown(crumb, `${normalizeTaskInlineMarkdown(entry.parentTitle)} / `, mdOpts);
+      titleWrap.append(crumb);
+    }
+    titleWrap.append(
+      mkEl('span', 'imp-tasks-card-id', t.id),
+      createTaskMarkdownTitleEl(doc, t.title, 'imp-tasks-card-title-btn', () => openTaskDrawer(t.id, entry.key), mdOpts),
+    );
+
+    const meta = mkEl('div', 'imp-tasks-badges');
+    meta.append(
+      createBadgeEl(doc, statusLabel(t.status), statusTone(t.status)),
+      createBadgeEl(doc, `P${t.priority}`, priorityTone(t.priority), 'outline'),
+    );
+    const attOb = outboxStatusBadge(pendingById.get(t.id));
+    if (attOb) meta.append(createBadgeEl(doc, attOb.label, attOb.tone, 'outline'));
+    if (ah || stallDiag) {
+      meta.append(ah
+        ? createAutoHandlingBadge(doc, stallDiag?.badgeLabel ?? ah.label)
+        : createBadgeEl(doc, stallDiag!.badgeLabel, stallDiag!.tone, 'soft'));
+      if (blocker?.category === 'dependency') {
+        meta.append(createBadgeEl(doc, blocker.label, blockerTone(blocker.category), 'soft'));
+      }
+    } else if (blocker && (t.status !== 'blocked' || blocker.label !== 'Blocked')) {
+      meta.append(createBadgeEl(doc, blocker.label, blockerTone(blocker.category), 'soft'));
+    }
+    if (entry.unblocksCount > 0) {
+      const blast = ah
+        ? createBadgeEl(doc, formatUnblocksTasks(entry.unblocksCount), 'info', 'outline')
+        : createBadgeEl(doc, `unblocks ${entry.unblocksCount} task${entry.unblocksCount === 1 ? '' : 's'}`, 'warn');
+      blast.dataset['part'] = 'blast-radius';
+      meta.append(blast);
+    }
+    if (reason === 'review') {
+      const ref = t.change?.pending_change ?? t.change?.submitted_change;
+      if (ref) {
+        const ds = t.change?.diff_stat;
+        meta.append(createBadgeEl(doc, ds ? `${ref} +${ds.additions}/-${ds.deletions}` : ref, 'accent', 'outline'));
+      }
+      if (t.review) meta.append(createBadgeEl(doc, `r${t.review.round}`, 'info', 'outline'));
+    } else if (reason === 'triage') {
+      const origTag = t.tags.find((tg) => tg.toLowerCase().startsWith('origin:'));
+      meta.append(createBadgeEl(doc, origTag ? origTag.slice(7) : 'intake', 'info', 'outline'));
+    }
+    if (entry.primaryArea) meta.append(createBadgeEl(doc, entry.primaryArea, 'neutral', 'outline'));
+    const actorInStallBox = Boolean(
+      actor
+      && stallDiag?.actor
+      && stallDiag.actorStatusText
+      && stripAgentPrincipal(actor).toLowerCase() === stripAgentPrincipal(stallDiag.actor).toLowerCase(),
+    );
+    if (actor && !actorInStallBox) meta.append(createTaskPrincipalBadge(doc, actor, mdOpts, 'info', 'outline'));
+    const dupRootChip = Boolean(
+      entry.parentTitle
+      && entry.rootTitle
+      && entry.rootTitle.trim() === entry.parentTitle.trim(),
+    );
+    if (entry.rootId && entry.rootTitle && !dupRootChip) {
+      meta.append(makeWorkstreamChip(entry.rootId, entry.rootTitle));
+    }
+    const ageEl = mkAge(meta, entry.sinceMs);
+    top.append(titleWrap, meta);
+    card.append(top);
+
+    let blockerEl: HTMLElement | null = null;
+    if (showBlockerLine && blocker) {
+      blockerEl = makeCardBlockerEl(blocker);
+      card.append(blockerEl);
+    }
+
+    let subEl: HTMLElement | null = null;
+    if (stallDiag) {
+      card.append(renderTaskStallBox(doc, stallDiag, mdOpts));
+    } else if (showDecPacket && decCard) {
+      card.append(renderTaskDecisionPacket(doc, decCard, mdOpts));
+    } else if (!ah) {
+      subEl = mkEl('div', useBlockerPrompt
+        ? 'imp-tasks-card-prompt is-clamped imp-tasks-card-blocker'
+        : (askIsBlock ? 'imp-tasks-card-prompt' : 'imp-tasks-card-prompt is-clamped'));
+      if (useBlockerPrompt) {
+        subEl.setAttribute('data-category', blocker.category);
+        subEl.setAttribute('data-tone', blockerTone(blocker.category));
+        subEl.title = blocker.summary;
+      }
+      setTaskRichMarkdown(subEl, askText, mdOpts);
+      if (!approvalOnly || askText !== att?.ask) card.append(subEl);
+    }
+
+    appendDepsRow(card, entry.unresolvedPrereqs);
+
+    for (const ap of attachedApprovals) {
+      card.append(renderApprovalBlock(ap, { attached: true, showTaskLink: false, navKey: entry.key }));
+    }
+
+    if (approvalOnly) {
+      saveApprovalCache(cacheId, { key: cardKey, el: card, ageEl });
+      return card;
+    }
+
+    const itemKey = entry.key;
+    if (!ah || stallDiag) {
+      const actions = mkEl('div', 'imp-tasks-card-actions');
+      const row = mkEl('div', 'imp-tasks-options-row');
+      const viewerWaits = viewerWaitTargetsOf(t, viewer);
+      const rmWait = taskRmWait(viewerWaits);
+      const clearStall = canClearTaskStall(t, stallKind);
+      const runAct = (id: string, fn: () => Promise<unknown>, m: TaskMutMeta, extra?: BoardMutationOpts, optimistic = true): void => {
+        const p = m.patch;
+        void runBoardMutation(itemKey, id, fn, {
+          ...m,
+          ...(p ? (optimistic
+            ? { onOptimistic: (tk) => beginOptimisticTaskPatch(itemKey, t.id, tk, p) }
+            : { onSuccessLocal: (res) => applyLocalTaskPatch(t.id, (cur) => p(cur, extractMutationVersion(res, cur.version + 1))) }) : {}),
+          ...extra,
+        });
+      };
+      const runDefer = (): void => runAct('defer', () => deferTask(client, t, deferMs, getStoreId(), sig), act('defer', t.id, { ms: deferMs }), { closeDecide: !ah });
+
+      if (stallDiag) {
+        appendTaskStallActions(doc, row, stallDiag, {
+          deferLabel, deferDuration: deferDur, disabled: false,
+          onRetry: () => runAct('retry', () => updateTask(t.id, buildTaskRetryUpdate(t.version)), act('retry', t.id, { clear: clearStall }), { closeDecide: true }, clearStall),
+          onUnblock: () => runAct('unblock', () => updateTask(t.id, buildTaskUnblockUpdate(t.version)), act('unblock', t.id, { clear: clearStall }), { closeDecide: true }, clearStall),
+          onNudge: listNudgeEnabled ? () => runBoardNudge(itemKey, t.id) : undefined,
+          onPark: () => runAct('park', () => patchTask(t, { status: 'blocked', blocked_kind: 'parked', add_tags: ['parked'] }), act('park', t.id, { clear: true }), { closeDecide: true }),
+          onDefer: runDefer,
+          onInspect: () => openTaskDrawer(t.id, itemKey),
+        });
+        for (const btn of row.querySelectorAll<ImpButton>('imp-button[data-action]')) {
+          const a = btn.dataset['action'];
+          if (a && a !== 'inspect') btn.dataset['boardAction'] = a;
+        }
+      } else {
+        if (reason === 'decision') {
+          const opts = decCard?.options ?? t.decision?.options ?? [];
+          if (opts.length > 0) row.dataset['part'] = 'decision-options';
+          for (const [optIdx, optText] of opts.entries()) {
+            const isRec = decCard !== null && optIdx === decCard.recommendedIndex;
+            const optBtn = makeBoardActionBtn(itemKey, `option:${optIdx}`, optText, {
+              variant: decCard ? decisionOptionVariant(decCard, optIdx) : 'primary',
+              className: 'imp-tasks-md-btn', markdown: true,
+              ...(isRec ? { title: 'Recommended option' } : {}),
+              onClick: () => { const sv = getSourceView(); runAct(`option:${optIdx}`, () => submitTaskDecisionOrUnblock(client, t, optText, getStoreId(), sig, outboxState, sv), act('decide', t.id, { waits: viewerWaits }), { closeDecide: true }); },
+            });
+            if (isRec) optBtn.dataset['recommended'] = 'true';
+            row.append(optBtn);
+          }
+          row.append(makeBoardActionBtn(itemKey, 'decide', 'Reply', {
+            variant: opts.length > 0 ? 'secondary' : 'primary', title: 'Write a decision reply', onClick: () => toggleDecidePanel(itemKey),
+          }));
+        } else if (reason === 'review') {
+          row.append(
+            makeBoardActionBtn(itemKey, 'approve', 'Approve', {
+              variant: 'primary',
+              onClick: () => runAct('approve', () => patchTask(t, { verdict: 'approve' }), act('approve', t.id, { waits: viewerWaits }), { closeDecide: true }),
+            }),
+            makeBoardActionBtn(itemKey, 'decide', 'Request changes', { variant: 'secondary', title: 'Request changes with a note', onClick: () => toggleDecidePanel(itemKey) }),
+          );
+        } else {
+          row.append(
+            makeBoardActionBtn(itemKey, 'accept', 'Accept', {
+              variant: 'primary',
+              onClick: () => runAct('accept', () => patchTask(t, { remove_tags: ['triage'], ...rmWait }), act('accept', t.id, { waits: viewerWaits })),
+            }),
+            makeBoardActionBtn(itemKey, 'reject', 'Reject', {
+              variant: 'danger',
+              onClick: () => runAct('reject', () => patchTask(t, { status: 'archived', resolution: 'wontfix', remove_tags: ['triage'], ...rmWait }), act('reject', t.id, { waits: viewerWaits })),
+            }),
+          );
+        }
+        if (t.status === 'blocked' && listNudgeEnabled) row.append(makeBoardNudgeBtn(itemKey, t.id));
+        row.append(makeBoardActionBtn(itemKey, 'defer', deferLabel, { variant: 'ghost', title: `Snooze from Needs You for ${deferDur}`, onClick: runDefer }));
+      }
+      actions.append(row);
+
+      const hasDecidePanel = !ah && !stallDiag && reason !== 'triage';
+      if (hasDecidePanel) {
+        decidePanelBuilders.set(actions, () => {
+          const isRev = reason === 'review';
+          return makeInlineReplyForm(
+            itemKey,
+            isRev ? 'Request changes note…' : 'Write decision reply…',
+            isRev ? 'Request changes' : 'Send',
+            (val) => {
+              const sv = getSourceView();
+              runAct('reply',
+                () => isRev ? patchTask(t, { verdict: 'changes', reply: val, ...(sv ? { source_view: sv } : {}) }) : submitTaskDecisionOrUnblock(client, t, val, getStoreId(), sig, outboxState, sv),
+                act(isRev ? 'changes' : 'reply', t.id, { waits: viewerWaits }),
+                { closeDecide: true, clearDraft: true });
+            },
+          );
+        });
+      }
+      card.append(actions);
+      if (hasDecidePanel) syncCardDecidePanel(card, itemKey);
+    }
+    syncCardBusy(card, itemKey);
+    saveCardCache(cacheId, { key: cardKey, el: card, subEl, blockerEl, ageEl });
+    return card;
+  }
+
+  function renderProposalCard(p: TaskProposal): HTMLElement {
+    const propKey = `proposal:${p.id}`;
+    const cacheId = `pr:${p.id}`;
+    const cardKey: readonly unknown[] = [p, pendingById.get(p.id) ?? '', currentProfileSig];
+    const cached = cardCache.get(cacheId);
+    if (cached && sameTaskValue(cached.key, cardKey)) {
+      syncAge(cached.ageEl, p.updated_at);
+      syncCardBusy(cached.el, propKey);
+      saveCardCache(cacheId, cached);
+      return cached.el;
+    }
+    const card = mkEl('article', 'imp-tasks-card imp-tasks-proposal-card imp-tasks-attention-card');
+    card.dataset['proposalId'] = p.id;
+    card.dataset['attentionReason'] = 'triage';
+    card.dataset['navKey'] = propKey;
+    card.tabIndex = -1;
+
+    const top = mkEl('div', 'imp-tasks-card-top');
+    const title = mkEl('div', 'imp-tasks-proposal-title');
+    setTaskInlineMarkdown(title, p.title, mdOpts);
+    const meta = mkEl('div', 'imp-tasks-badges');
+    meta.append(createBadgeEl(doc, 'proposal', 'info'));
+    if (p.area) meta.append(createBadgeEl(doc, p.area, 'neutral', 'outline'));
+    if (p.rule) meta.append(createBadgeEl(doc, p.rule, 'neutral', 'outline'));
+    const propOb = outboxStatusBadge(pendingById.get(p.id));
+    if (propOb) meta.append(createBadgeEl(doc, propOb.label, propOb.tone, 'outline'));
+    const ageEl = mkAge(meta, p.updated_at);
+    top.append(title, meta);
+    card.append(top);
+
+    if (p.members.length > 0) {
+      const chips = mkEl('div', 'imp-tasks-chip-row');
+      for (const m of p.members) {
+        if (m.exists) {
+          chips.append(createBtnEl(doc, m.title || m.id, {
+            variant: 'outline',
+            className: 'imp-tasks-md-btn',
+            markdown: true,
+            onClick: () => openTaskDrawer(m.id, `proposal:${p.id}`),
+          }));
+        } else {
+          const stub = mkEl('span', 'imp-tasks-stub', `Missing (${m.id})`);
+          chips.append(stub);
+        }
+      }
+      card.append(chips);
+    }
+
+    const propDesc = shortToastLabel(p.title);
+    const row = mkEl('div', 'imp-tasks-options-row');
+    for (const [a, lbl, variant, ing, ed] of [
+      ['accept', 'Accept', 'primary', 'Accepting', 'accepted'],
+      ['dismiss', 'Dismiss', 'secondary', 'Dismissing', 'dismissed'],
+      ['defer', 'Defer', 'ghost', 'Deferring', 'deferred'],
+    ] as const) {
+      row.append(makeBoardActionBtn(propKey, a, lbl, {
+        variant,
+        onClick: () => void runBoardMutation(propKey, a,
+          () => resolveTaskProposal(client, p.id, a, getStoreId(), undefined, sig, {
+            expectedVersion: p.node_version, memberIds: p.member_ids, outbox: outboxState,
+            ...(a === 'defer' ? { deferredUntilMs: Date.now() + getDeferMs() } : {}),
+          }),
+          {
+            requireOnline: a === 'defer' || !hasOb,
+            pending: `${ing} proposal\u2026`, done: `Proposal ${ed}`, errorTitle: `Could not ${a} proposal`,
+            tone: a === 'accept' ? 'ok' : 'neutral', ...(propDesc ? { desc: propDesc } : {}),
+            onOptimistic: (tk) => beginOptimisticHide(hiddenProposals, propKey, p.id, tk),
+          }),
+      }));
+    }
+    card.append(row);
+    syncCardBusy(card, propKey);
+    saveCardCache(cacheId, { key: cardKey, el: card, subEl: null, blockerEl: null, ageEl });
+    return card;
+  }
+
+  function formatTriageLabel(raw: string): string {
+    const clean = raw.trim().replace(/^health:/i, '');
+    const lc = clean.toLowerCase();
+    if (lc === 'health_finding') return 'Health check';
+    if (lc === 'shift_left_ratchet') return 'Recurring defect';
+    if (lc === 'pull_request') return 'Pull request';
+    if (lc === 'change_list') return 'Inbound change';
+    const words = clean.split(/[_-\s]+/).filter(Boolean);
+    if (words.length === 0) return 'Intake';
+    return words.map((w, i) => (i === 0 ? `${w.charAt(0).toUpperCase()}${w.slice(1)}` : w)).join(' ');
+  }
+
+  function escapeTriageMultiline(raw: string): string {
+    return raw.split(/\r?\n/).map(escapeTaskApprovalText).join('\n');
+  }
+
+  function toggleTriageExpand(id: string, restoreToggleFocus = false): void {
+    if (expandedTriageIds.has(id)) expandedTriageIds.delete(id);
+    else expandedTriageIds.add(id);
+    renderAll();
+    if (restoreToggleFocus) {
+      const card = contentEl.querySelector<HTMLElement>(`[data-triage-id="${escAttr(id)}"]`);
+      card?.querySelector<HTMLElement>('[data-part="triage-toggle"]')?.focus({ preventScroll: true });
+    }
+  }
+
+  async function undoTriage(tr: TaskTriageItem, actionPath: string, expectedRevision: string, g: number): Promise<void> {
+    if (!isLiveGen(g)) return;
+    if (isOffline()) { warnOffline('undo triage'); return; }
+    const desc = shortToastLabel(tr.context?.headline || tr.title);
+    const wt = boardToasts.open('Undoing\u2026', desc || undefined);
+    try {
+      await postTaskJson(client, 'POST', actionPath, { action: 'reopen', expected_revision: expectedRevision }, getStoreId(), sig);
+      if (!isLiveGen(g)) { boardToasts.dismiss(wt); return; }
+      if (hiddenTriage.delete(tr.id)) reproject();
+      dispatchTriageSync('reopened', tr.id);
+      invalidateTasksClientEtags(client);
+      boardToasts.settle(wt, { title: 'Restored to triage', ...(desc ? { description: desc } : {}), tone: 'ok', durationMs: 3000 });
+      void finishMut();
+    } catch (err: unknown) {
+      const info = readMutErr(err, wt, () => isLiveGen(g));
+      if (!info) return;
+      errorMsg = info.safe;
+      renderBanner();
+      settleMutErr(wt, info.status, info.safe, 'Could not undo', 'Could not undo');
+      if (info.status === 409) void reloadFresh();
+    }
+  }
+
+  async function respondToTriage(tr: TaskTriageItem, actionPath: string, action: 'accept' | 'reject' | 'defer'): Promise<void> {
+    if (sig.aborted || inFlightTriageTokens.has(tr.id)) return;
+    if (isOffline()) { warnOffline('triage this item'); return; }
+    const deferMs = getDeferMs(), deferLabel = formatTaskCompactDuration(deferMs);
+    const token = ++boardActionSeq, g = storeGen;
+    const desc = shortToastLabel(tr.context?.headline || tr.title);
+    const isAcc = action === 'accept', isRej = action === 'reject';
+    inFlightTriageTokens.set(tr.id, token);
+    errorMsg = null;
+    const hide = beginOptimisticHide(hiddenTriage, `triage:${tr.id}`, tr.id, token);
+    dispatchTriageSync('pending', tr.id, action);
+    const wt = boardToasts.open(isAcc ? 'Accepting \u2014 queuing task\u2026' : isRej ? 'Rejecting\u2026' : `Deferring for ${deferLabel}\u2026`, desc || undefined);
+    const clearOwn = (): boolean => {
+      if (inFlightTriageTokens.get(tr.id) === token) inFlightTriageTokens.delete(tr.id);
+      return isLiveGen(g);
+    };
+    const commitHide = (): void => { expandedTriageIds.delete(tr.id); hide.commit(undefined, false); dispatchTriageSync('resolved', tr.id, action); };
+    const dropHide = (): void => { if (hiddenTriage.get(tr.id)?.token === token) hiddenTriage.delete(tr.id); dispatchTriageSync('rollback', tr.id, action); };
+    try {
+      const res = await postTaskJson(client, 'POST', actionPath, {
+        action,
+        ...(tr.expected_revision ? { expected_revision: tr.expected_revision } : {}),
+        ...(action === 'defer' ? { defer_until_ms: Date.now() + deferMs } : {}),
+      }, getStoreId(), sig);
+      if (!clearOwn()) { boardToasts.dismiss(wt); return; }
+      commitHide();
+      const reopenRev = extractTriageReopenRevision(res, actionPath);
+      boardToasts.settle(wt, {
+        title: isAcc ? 'Accepted \u2014 task queued' : isRej ? 'Rejected \u2014 closed' : `Deferred for ${deferLabel}`,
+        ...(desc ? { description: desc } : {}),
+        tone: isAcc ? 'ok' : 'neutral',
+        durationMs: reopenRev ? 5000 : 3000,
+        ...(reopenRev ? { undoLabel: 'Undo', undo: () => undoTriage(tr, actionPath, reopenRev, g) } : {}),
+      });
+      void finishMut();
+    } catch (err: unknown) {
+      const info = readMutErr(err, wt, clearOwn);
+      if (!info) return;
+      if (info.status === 409 || info.status === 404) {
+        if (info.status === 404) {
+          commitHide();
+          boardToasts.settle(wt, { title: 'Already resolved', description: info.safe, tone: 'neutral', durationMs: 3500 });
+        } else {
+          dropHide(); recomputeTasks();
+          settleMutErr(wt, 409, info.safe, undefined, 'Item changed \u2014 refreshing');
+        }
+        await finishMut();
+        if (!isLiveGen(g)) return;
+        errorMsg = info.safe;
+        renderAll();
+        return;
+      }
+      dropHide();
+      errorMsg = info.safe;
+      reproject();
+      boardToasts.settle(wt, {
+        title: `Could not ${action} item`, description: info.safe, tone: 'danger', durationMs: 5000,
+        ...(isRetryableTaskStatus(info.status) ? { action: { label: 'Retry', onAction: () => { if (storeGen === g) void respondToTriage(baseTriageItems.find((it) => it.id === tr.id) ?? tr, actionPath, action); } } } : {}),
+      });
+    }
+  }
+
+  function makeTriageChipBtn(
+    label: string,
+    opts: { readonly title?: string; readonly variant?: 'task' | 'link' | 'more'; readonly onClick: () => void },
+  ): HTMLButtonElement {
+    const btn = mkEl('button', 'imp-tasks-triage-chip');
+    if (opts.variant) btn.dataset['variant'] = opts.variant;
+    if (opts.title) btn.title = opts.title;
+    const pill = mkEl('span', 'imp-tasks-triage-chip-pill', label);
+    btn.append(pill);
+    btn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      opts.onClick();
+    });
+    return btn;
+  }
+
+  function renderTriageCard(tr: TaskTriageItem): HTMLElement {
+    const tc = tr.context ?? null;
+    const navKey = `triage:${tr.id}`;
+    const expanded = expandedTriageIds.has(tr.id);
+    const busy = inFlightTriageTokens.has(tr.id);
+    const deferLabel = formatTaskCompactDuration(getDeferMs());
+    const cacheId = `tr:${tr.id}`;
+    const cardKey: readonly unknown[] = [tr, expanded, busy, deferLabel, currentProfileSig];
+    const cached = cardCache.get(cacheId);
+    if (cached && sameTaskValue(cached.key, cardKey)) {
+      syncAge(cached.ageEl, tr.updated_at);
+      saveCardCache(cacheId, cached);
+      return cached.el;
+    }
+
+    const setTriageText = (el: HTMLElement, text: string): void => {
+      if (tr.trusted) setTaskInlineMarkdown(el, text, mdOpts);
+      else el.textContent = escapeTaskApprovalText(text);
+    };
+    const isAutomated = tr.trusted && Boolean(tc?.automated);
+    const kindLabel = escapeTaskApprovalText(tc?.kind_label || formatTriageLabel(tr.kind));
+    const sourceLabel = escapeTaskApprovalText(tc?.source_label || formatTriageLabel(tr.source));
+    const ruleLabel = tc?.rule_label ? escapeTaskApprovalText(tc.rule_label) : '';
+    const ruleId = tc?.rule_id ? escapeTaskApprovalText(tc.rule_id) : '';
+    const headline = tc?.headline || tr.title;
+    const rawSummary = tc ? (tc.summary ?? '') : (tr.ask !== tr.title ? tr.ask : '');
+    const summary = rawSummary && rawSummary.trim() !== headline.trim() ? rawSummary : '';
+    const findings = tc?.findings ?? [];
+    const findingCount = Math.max(tc?.finding_count ?? 0, findings.length);
+    const relatedTasks = tr.trusted ? (tc?.related_tasks ?? []) : [];
+    const relatedLinks = tc?.related_links ?? [];
+    const fileScopes = tc?.file_scopes ?? [];
+    const safeUrl = isSafeTriageHttpsUrl(tr.url) ? tr.url.trim() : null;
+    const scopeLabel = tc?.scope_label
+      ? escapeTaskApprovalText(tc.scope_label)
+      : fileScopes.length > 0
+        ? escapeTaskApprovalText(fileScopes.length === 1 ? fileScopes[0]! : `${fileScopes[0]!} + ${fileScopes.length - 1} more`)
+        : tr.areas.length > 0
+          ? escapeTaskApprovalText(tr.areas.slice(0, 2).join(', '))
+          : '';
+    const detailText = tc?.detail ?? (!tc && tr.ask !== tr.title ? tr.ask : null);
+    const actionPath = tr.action_path && tr.action_path.startsWith('/api/') ? tr.action_path : null;
+    const acceptHint = tc?.accept_hint || `Creates a P${tr.priority} task for this item.`;
+    const rejectHint = tc?.reject_hint || 'Closes this item without creating a task.';
+    const hasDetails = findings.length > 0
+      || Boolean(detailText)
+      || Boolean(tc?.recommendation)
+      || Boolean(tc?.source_description)
+      || relatedTasks.length > 0
+      || fileScopes.length > 0
+      || Boolean(ruleId)
+      || Boolean(tc?.accept_hint)
+      || Boolean(tc?.reject_hint);
+    const detailsId = `imp-triage-det-${tr.id.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
+
+    const card = mkEl('article', 'imp-tasks-card imp-tasks-attention-card imp-tasks-triage-card');
+    card.dataset['triageId'] = tr.id;
+    card.dataset['attentionReason'] = 'triage';
+    card.dataset['navKey'] = navKey;
+    card.dataset['expanded'] = expanded ? 'true' : 'false';
+    if (busy) card.dataset['busy'] = 'true';
+    card.tabIndex = -1;
+    if (hasDetails) {
+      card.addEventListener('click', (ev) => {
+        const target = ev.target as Element | null;
+        if (isInteractiveDescendant(target, card)) return;
+        if (target?.closest?.('[data-part="triage-details"]')) return;
+        const sel = win?.getSelection?.();
+        if (sel && !sel.isCollapsed && String(sel).trim().length > 0) return;
+        toggleTriageExpand(tr.id, false);
+      });
+    }
+
+    // 1. Badges + age row
+    const metaRow = mkEl('div', 'imp-tasks-triage-meta-row');
+    const meta = mkEl('div', 'imp-tasks-badges');
+    meta.append(createBadgeEl(doc, kindLabel, 'info'));
+    if (tc?.blocks_landing === true) {
+      meta.append(createBadgeEl(doc, 'Blocks landing', 'danger', 'outline'));
+    } else if (tc?.blocks_landing === false) {
+      meta.append(createBadgeEl(doc, 'Non-blocking', 'neutral', 'outline'));
+    }
+    if (!tr.trusted) {
+      meta.append(createBadgeEl(doc, 'Untrusted', 'warn', 'outline'));
+    } else if (!isAutomated) {
+      meta.append(createBadgeEl(doc, 'Trusted', 'ok', 'outline'));
+    }
+    meta.append(createBadgeEl(doc, `P${tr.priority}`, priorityTone(tr.priority), 'outline'));
+    if (tc?.re_triage_reason === 'defer_expired') {
+      meta.append(createBadgeEl(doc, 'Snooze ended', 'info', 'outline'));
+    } else if (tc?.re_triage_reason === 'revision_changed') {
+      meta.append(createBadgeEl(doc, 'Updated', 'warn', 'outline'));
+    } else if (tc?.re_triage_reason) {
+      meta.append(createBadgeEl(doc, escapeTaskApprovalText(formatTriageLabel(tc.re_triage_reason)), 'info', 'outline'));
+    }
+    const srcParts: string[] = [sourceLabel];
+    if (ruleLabel && ruleLabel.toLowerCase() !== sourceLabel.toLowerCase()) srcParts.push(ruleLabel);
+    if (ruleId && ruleId.length <= 14 && ruleId.toLowerCase() !== ruleLabel.toLowerCase()) srcParts.push(ruleId);
+    if (!isAutomated && tr.author && tr.author.trim() !== tr.source.trim()) {
+      srcParts.push(`by ${escapeTaskApprovalText(tr.author.trim())}`);
+    }
+    metaRow.append(meta, mkEl('span', 'imp-tasks-triage-text', srcParts.join(' \u00b7 '), 'triage-source'));
+    const ageEl = mkAge(metaRow, tr.updated_at, 'imp-tasks-age imp-tasks-triage-age');
+    card.append(metaRow);
+
+    // 2. Headline + compact summary ("What is this?")
+    const headWrap = mkEl('div', 'imp-tasks-triage-head');
+    const title = mkEl('div', 'imp-tasks-triage-headline', undefined, 'triage-headline');
+    setTriageText(title, headline);
+    headWrap.append(title);
+    if (summary) {
+      const sumEl = mkEl('p', 'imp-tasks-triage-summary', undefined, 'triage-summary');
+      setTriageText(sumEl, summary);
+      headWrap.append(sumEl);
+    }
+    card.append(headWrap);
+
+    // 3. Plain-English impact ("Why does this matter?") + optional caveat
+    if (tc?.why_it_matters) {
+      const why = mkEl('p', 'imp-tasks-triage-why', undefined, 'triage-why');
+      const key = mkEl('span', 'imp-tasks-triage-key', 'Why it matters: ');
+      const body = doc.createElement('span');
+      setTriageText(body, tc.why_it_matters);
+      why.append(key, body);
+      card.append(why);
+    }
+    if (tc?.caveat) {
+      const caveat = mkEl('p', 'imp-tasks-triage-caveat', undefined, 'triage-caveat');
+      const key = mkEl('span', 'imp-tasks-triage-key', 'Note: ');
+      const body = mkEl('span', '', escapeTaskApprovalText(tc.caveat));
+      caveat.append(key, body);
+      card.append(caveat);
+    }
+
+    // 4. Scope & clickable links ("What does this relate to?")
+    const previewTasks = relatedTasks.filter((rt) => rt.exists).slice(0, 3);
+    const hiddenTaskCount = relatedTasks.length - previewTasks.length;
+    const hasChips = previewTasks.length > 0 || hiddenTaskCount > 0 || relatedLinks.length > 0 || Boolean(safeUrl);
+    if (scopeLabel || hasChips) {
+      const rel = mkEl('div', 'imp-tasks-triage-related', undefined, 'triage-related');
+      const relLabel = mkEl('div', 'imp-tasks-triage-scope');
+      const key = mkEl('span', 'imp-tasks-triage-key', scopeLabel ? 'Relates to: ' : 'Relates to');
+      relLabel.append(key);
+      if (scopeLabel) relLabel.append(doc.createTextNode(scopeLabel));
+      rel.append(relLabel);
+
+      if (hasChips) {
+        const chips = mkEl('div', 'imp-tasks-triage-chips');
+        for (const rt of previewTasks) {
+          const safeId = escapeTaskApprovalText(rt.id);
+          const safeTitle = rt.title ? `${safeId} \u00b7 ${escapeTaskApprovalText(rt.title)}` : safeId;
+          const btn = makeTriageChipBtn(safeId, {
+            variant: 'task',
+            title: `Open ${safeTitle}`,
+            onClick: () => openTaskDrawer(rt.id, navKey),
+          });
+          btn.dataset['taskLink'] = rt.id;
+          chips.append(btn);
+        }
+        if (hiddenTaskCount > 0 && !expanded) {
+          chips.append(makeTriageChipBtn(`+${hiddenTaskCount} more`, {
+            variant: 'more',
+            title: `Show all ${relatedTasks.length} related tasks`,
+            onClick: () => toggleTriageExpand(tr.id, true),
+          }));
+        }
+        for (const lk of relatedLinks) {
+          const btn = makeTriageChipBtn(`${escapeTaskApprovalText(lk.label)} \u2192`, {
+            variant: 'link',
+            title: `Open ${escapeTaskApprovalText(lk.label)}`,
+            onClick: () => navigateRoute({ ...lk.params, view: lk.view }),
+          });
+          btn.dataset['viewLink'] = lk.view;
+          chips.append(btn);
+        }
+        if (safeUrl) {
+          const link = mkEl('a', 'imp-tasks-ext-link imp-tasks-triage-chip');
+          link.dataset['variant'] = 'link';
+          link.setAttribute('href', safeUrl);
+          link.setAttribute('target', '_blank');
+          link.setAttribute('rel', 'noopener noreferrer');
+          const pill = mkEl('span', 'imp-tasks-triage-chip-pill', 'Source \u2197');
+          link.append(pill);
+          chips.append(link);
+        }
+        rel.append(chips);
+      }
+      card.append(rel);
+    }
+
+    // 5. Inline expandable evidence & context drawer
+    if (hasDetails) {
+      const toggle = mkEl('button', 'imp-tasks-triage-toggle', undefined, 'triage-toggle');
+      toggle.setAttribute('aria-expanded', expanded ? 'true' : 'false');
+      toggle.setAttribute('aria-controls', detailsId);
+      const chev = mkEl('span', 'imp-tasks-triage-chev');
+      chev.setAttribute('aria-hidden', 'true');
+      chev.textContent = expanded ? '\u25be' : '\u25b8';
+      const lbl = doc.createElement('span');
+      lbl.textContent = expanded
+        ? 'Hide details'
+        : findingCount > 1
+          ? `Details (${findingCount} findings)`
+          : 'Details & evidence';
+      toggle.append(chev, lbl);
+      toggle.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        toggleTriageExpand(tr.id, true);
+      });
+      card.append(toggle);
+    }
+
+    if (hasDetails && expanded) {
+      const det = doc.createElement('div');
+      det.id = detailsId;
+      det.className = 'imp-tasks-triage-details';
+      det.dataset['part'] = 'triage-details';
+      const addSection = (heading: string): HTMLElement => {
+        const sec = mkEl('div', 'imp-tasks-triage-sec');
+        const h = mkEl('div', 'imp-tasks-triage-sec-label', heading);
+        sec.append(h);
+        det.append(sec);
+        return sec;
+      };
+
+      if (findings.length > 0) {
+        const heading = findingCount > findings.length
+          ? `Showing ${findings.length} of ${findingCount} findings`
+          : `Findings (${findings.length})`;
+        const sec = addSection(heading);
+        const uniqueLocs = new Set(findings.map((f) => f.location ?? '').filter(Boolean));
+        const showLoc = uniqueLocs.size > 1 || (uniqueLocs.size === 1 && fileScopes.length !== 1);
+        const list = mkEl('ul', 'imp-tasks-triage-findings');
+        for (const f of findings) {
+          const li = mkEl('li', 'imp-tasks-triage-finding');
+          const sEl = mkEl('div', 'imp-tasks-triage-finding-sum');
+          setTriageText(sEl, f.summary);
+          li.append(sEl);
+          if (showLoc && f.location) {
+            const loc = mkEl('div', 'imp-tasks-triage-finding-meta', escapeTaskApprovalText(f.location));
+            li.append(loc);
+          }
+          if (f.detail) {
+            const dEl = mkEl('div', 'imp-tasks-triage-finding-meta', escapeTriageMultiline(f.detail));
+            li.append(dEl);
+          }
+          list.append(li);
+        }
+        sec.append(list);
+      }
+
+      if (detailText) {
+        const sec = addSection(isAutomated ? 'Evidence' : 'Full description');
+        if (tr.trusted && !isAutomated) {
+          const prose = mkEl('div', 'imp-tasks-prose');
+          setTaskRichMarkdown(prose, detailText, mdOpts);
+          sec.append(prose);
+        } else {
+          const pre = mkEl('pre', 'imp-tasks-triage-evidence', escapeTriageMultiline(detailText));
+          sec.append(pre);
+        }
+      }
+
+      if (tc?.recommendation) {
+        const sec = addSection('Suggested fix');
+        const p = mkEl('p', 'imp-tasks-triage-text');
+        setTriageText(p, tc.recommendation);
+        sec.append(p);
+      }
+
+      if (relatedTasks.length > 0) {
+        const sec = addSection(`Related tasks (${relatedTasks.length})`);
+        const list = mkEl('div', 'imp-tasks-triage-task-list');
+        for (const rt of relatedTasks) {
+          const safeId = escapeTaskApprovalText(rt.id);
+          if (!rt.exists) {
+            const stub = mkEl('span', 'imp-tasks-stub', `Missing (${safeId})`);
+            list.append(stub);
+            continue;
+          }
+          const rowBtn = mkEl('button', 'imp-tasks-triage-task-row');
+          rowBtn.dataset['taskLink'] = rt.id;
+          const idEl = mkEl('span', 'imp-tasks-triage-task-id', safeId);
+          const tEl = mkEl('span', 'imp-tasks-triage-task-title');
+          if (rt.title) setTaskInlineMarkdown(tEl, rt.title, { allowLinks: false });
+          else tEl.textContent = safeId;
+          rowBtn.append(idEl, tEl);
+          if (rt.status) {
+            rowBtn.append(createBadgeEl(doc, statusLabel(rt.status), statusTone(rt.status), 'outline'));
+          }
+          rowBtn.addEventListener('click', (ev) => {
+            ev.stopPropagation();
+            openTaskDrawer(rt.id, navKey);
+          });
+          list.append(rowBtn);
+        }
+        sec.append(list);
+      }
+
+      const facts: Array<readonly [string, string]> = [];
+      if (ruleId) facts.push(['Rule', ruleId]);
+      if (tc?.severity) facts.push(['Severity', escapeTaskApprovalText(tc.severity)]);
+      if (tc?.occurrence) facts.push(['Occurrence', `#${tc.occurrence}`]);
+      if (fileScopes.length > 0) facts.push(['Scope', fileScopes.map(escapeTaskApprovalText).join(', ')]);
+      if (tr.updated_at > 0) facts.push(['First seen', formatRelativeAge(tr.updated_at)]);
+      if (tc?.last_seen_at && tc.last_seen_at > tr.updated_at + 60_000) {
+        facts.push(['Last checked', formatRelativeAge(tc.last_seen_at)]);
+      }
+      if (tc?.source_description || facts.length > 0) {
+        const sec = addSection(isAutomated ? 'About this check' : 'Source & scope');
+        if (tc?.source_description) {
+          const p = mkEl('p', 'imp-tasks-triage-text', escapeTaskApprovalText(tc.source_description));
+          sec.append(p);
+        }
+        if (facts.length > 0) {
+          const dl = mkEl('dl', 'imp-tasks-triage-facts');
+          for (const [k, v] of facts) {
+            const dt = mkEl('dt', '', k);
+            const dd = mkEl('dd', '', v);
+            dl.append(dt, dd);
+          }
+          sec.append(dl);
+        }
+      }
+
+      if (actionPath) {
+        const sec = addSection('What each action does');
+        const notes: Array<readonly [string, string]> = [
+          ['Accept', escapeTaskApprovalText(acceptHint)],
+          ['Reject', escapeTaskApprovalText(rejectHint)],
+          [`Defer ${deferLabel}`, `Hides this card for ${deferLabel}, then brings it back if still open.`],
+        ];
+        for (const [k, v] of notes) {
+          const p = mkEl('p', 'imp-tasks-triage-action-note');
+          const ks = mkEl('span', 'imp-tasks-triage-key', `${k}: `);
+          p.append(ks, doc.createTextNode(v));
+          sec.append(p);
+        }
+      }
+
+      card.append(det);
+    }
+
+    // 6. Per-card triage actions
+    if (actionPath) {
+      const row = mkEl('div', 'imp-tasks-options-row imp-tasks-triage-actions');
+      for (const [a, lbl, variant, title] of [
+        ['accept', 'Accept', 'primary', escapeTaskApprovalText(acceptHint)],
+        ['reject', 'Reject', 'danger', escapeTaskApprovalText(rejectHint)],
+        ['defer', `Defer ${deferLabel}`, 'ghost', `Snooze for ${deferLabel}`],
+      ] as const) {
+        row.append(createBtnEl(doc, lbl, { variant, disabled: busy, title, action: a, onClick: () => void respondToTriage(tr, actionPath, a) }));
+      }
+      card.append(row);
+    }
+    saveCardCache(cacheId, { key: cardKey, el: card, subEl: null, blockerEl: null, ageEl });
+    return card;
+  }
+
+  function renderApprovalBlock(
+    ap: TaskPendingApproval,
+    opts: { readonly attached: boolean; readonly showTaskLink: boolean; readonly navKey: string },
+  ): HTMLElement {
+    const isNet = isNetTaskApproval(ap);
+    const busy = inFlightApprovalIds.has(ap.id);
+    const box = mkEl('div', 'imp-tasks-approval');
+    box.dataset['approvalId'] = ap.id;
+    box.dataset['action'] = isNet ? 'net' : (ap.action ?? 'tool');
+    box.dataset['attached'] = opts.attached ? 'true' : 'false';
+    if (busy) box.dataset['busy'] = 'true';
+
+    if (opts.attached) {
+      const head = mkEl('div', 'imp-tasks-approval-head');
+      const label = mkEl('span', 'imp-tasks-approval-label', isNet ? 'Network access' : 'Tool access');
+      const agent = mkEl('span', 'imp-tasks-approval-agent', `@${escapeTaskApprovalText(stripAgentPrincipal(ap.agent) || 'agent')}`, 'agent');
+      head.append(label, agent);
+      box.append(head);
+    }
+
+    const safeSubj = escapeTaskApprovalText(taskApprovalSubject(ap));
+    const canExpand = safeSubj.length > 48;
+    const domainBtn = mkEl('button', 'imp-tasks-approval-domain', undefined, 'domain');
+    domainBtn.dataset['expanded'] = 'false';
+    domainBtn.setAttribute('aria-expanded', 'false');
+    const domainText = mkEl('span', 'imp-tasks-approval-domain-text', safeSubj);
+    domainBtn.append(domainText);
+    domainBtn.title = safeSubj;
+    domainBtn.disabled = !canExpand;
+    if (canExpand) {
+      domainBtn.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        const next = domainBtn.dataset['expanded'] !== 'true';
+        domainBtn.dataset['expanded'] = next ? 'true' : 'false';
+        domainBtn.setAttribute('aria-expanded', next ? 'true' : 'false');
+      });
+    }
+    box.append(domainBtn);
+
+    if (opts.showTaskLink && ap.task_id) {
+      const tid = ap.task_id;
+      const safeId = escapeTaskApprovalText(tid);
+      const label = ap.task_title ? `${safeId} \u00b7 ${escapeTaskApprovalText(ap.task_title)}` : safeId;
+      const taskBtn = mkEl('button', 'imp-tasks-approval-task', undefined, 'task-link');
+      taskBtn.dataset['taskId'] = tid;
+      taskBtn.textContent = label;
+      taskBtn.title = `Open ${label}`;
+      taskBtn.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        openTaskDrawer(tid, opts.navKey);
+      });
+      box.append(taskBtn);
+    }
+
+    const safeReason = escapeTaskApprovalText(ap.reason);
+    if (safeReason) {
+      const reasonEl = mkEl('p', 'imp-tasks-approval-reason', safeReason, 'reason');
+      box.append(reasonEl);
+    }
+
+    if (ap.command) {
+      const cmdEl = mkEl('pre', 'imp-tasks-approval-cmd', escapeTaskApprovalText(ap.command), 'command');
+      box.append(cmdEl);
+    }
+
+    if (isNet && ap.tool?.toLowerCase() === 'run_shell_command') {
+      const noteEl = mkEl('p', 'imp-tasks-approval-note', TASKS_SHELL_NET_SCOPE_NOTE, 'scope-note');
+      box.append(noteEl);
+    }
+
+    const ttlLabel = formatTaskApprovalTtl(ap.ttl_secs, isNet);
+    const row = mkEl('div', 'imp-tasks-approval-actions', undefined, 'actions');
+    for (const [dec, lbl, variant, title, aria] of [
+      ['allow_once', 'Allow once', 'primary', '', ''],
+      ['allow_session', `Allow ${ttlLabel}`, 'secondary', `Allow for session (${ttlLabel})`, `Allow session (${ttlLabel})`],
+      ['deny', 'Deny', 'danger', '', ''],
+    ] as const) {
+      const b = createBtnEl(doc, lbl, { variant, size: 'md', disabled: busy, ...(title ? { title } : {}), onClick: () => void respondToApproval(ap, dec, opts.navKey) });
+      b.dataset['decision'] = dec;
+      if (aria) b.setAttribute('aria-label', aria);
+      row.append(b);
+    }
+    box.append(row);
+    return box;
+  }
+
+  function reuseApprovalCard(cacheId: string, cardKey: readonly unknown[], ts: number): HTMLElement | null {
+    const cached = approvalCardCache.get(cacheId);
+    if (!cached || !sameTaskValue(cached.key, cardKey)) return null;
+    syncAge(cached.ageEl, ts);
+    saveApprovalCache(cacheId, cached);
+    return cached.el;
+  }
+
+  function renderApprovalCard(ap: TaskPendingApproval): HTMLElement {
+    const navKey = `inbox:${ap.id}`;
+    const cacheId = `ap:${ap.id}`;
+    const busy = inFlightApprovalIds.has(ap.id);
+    const cardKey: readonly unknown[] = [ap, busy];
+    const reused = reuseApprovalCard(cacheId, cardKey, ap.updated_ms);
+    if (reused) return reused;
+
+    const isNet = isNetTaskApproval(ap);
+    const card = mkEl('article', 'imp-tasks-card imp-tasks-attention-card');
+    card.dataset['inboxId'] = ap.id;
+    card.dataset['attentionReason'] = 'decision';
+    card.dataset['navKey'] = navKey;
+    card.tabIndex = -1;
+
+    const top = mkEl('div', 'imp-tasks-card-top');
+    const title = mkEl('div', 'imp-tasks-card-title-wrap', isNet ? 'Network access' : 'Tool access');
+    const meta = mkEl('div', 'imp-tasks-badges');
+    meta.append(createBadgeEl(doc, isNet ? 'network' : 'tool access', 'warn', 'outline'));
+    const agent = mkEl('span', 'imp-tasks-approval-agent', `@${escapeTaskApprovalText(stripAgentPrincipal(ap.agent) || 'agent')}`, 'agent');
+    meta.append(agent);
+    const ageEl = mkAge(meta, ap.updated_ms);
+    top.append(title, meta);
+    card.append(top, renderApprovalBlock(ap, { attached: false, showTaskLink: true, navKey }));
+    saveApprovalCache(cacheId, { key: cardKey, el: card, ageEl });
+    return card;
+  }
+
+  function renderInboxCard(ib: TaskInboxItem): HTMLElement {
+    if (ib.kind.toLowerCase() === TASKS_TOOL_ACCESS_KIND) {
+      const fallback = parseTaskPendingApproval({
+        id: ib.id,
+        kind: TASKS_TOOL_ACCESS_KIND,
+        status: 'pending',
+        agent: ib.requester || 'agent',
+        tool: ib.title,
+        reason: ib.ask,
+        updated_ms: ib.since_ms,
+      });
+      if (fallback) return renderApprovalCard(fallback);
+    }
+    const navKey = `inbox:${ib.id}`;
+    const cacheId = `ib:${ib.id}`;
+    const cardKey: readonly unknown[] = [ib, currentProfileSig];
+    const cached = cardCache.get(cacheId);
+    if (cached && sameTaskValue(cached.key, cardKey)) {
+      syncAge(cached.ageEl, ib.since_ms);
+      if (!ib.one_way) syncCardDecidePanel(cached.el, navKey);
+      syncCardBusy(cached.el, navKey);
+      saveCardCache(cacheId, cached);
+      return cached.el;
+    }
+    const card = mkEl('article', 'imp-tasks-card imp-tasks-attention-card');
+    card.dataset['inboxId'] = ib.id;
+    card.dataset['attentionReason'] = ib.reason;
+    card.dataset['navKey'] = navKey;
+    card.tabIndex = -1;
+
+    const top = mkEl('div', 'imp-tasks-card-top');
+    const title = mkEl('div', 'imp-tasks-card-title-wrap', ib.title);
+    const meta = mkEl('div', 'imp-tasks-badges');
+    meta.append(createBadgeEl(doc, ib.kind.replace(/_/g, ' '), ib.one_way ? 'warn' : 'info', 'outline'));
+    if (ib.requester) meta.append(createTaskPrincipalBadge(doc, ib.requester, mdOpts, 'info', 'outline'));
+    const ageEl = mkAge(meta, ib.since_ms);
+    top.append(title, meta);
+    const ibDec = ib.reason === 'decision'
+      ? resolveTaskDecisionCard({
+        question: ib.ask,
+        why_blocked: ib.why_blocked,
+        options: ib.options,
+        recommendation: ib.recommendation,
+      })
+      : null;
+    if (ibDec?.structured) {
+      card.append(top, renderTaskDecisionPacket(doc, ibDec, mdOpts, { plainText: true }));
+    } else {
+      const ask = mkEl('div', 'imp-tasks-card-prompt is-oneline', ib.ask);
+      card.append(top, ask);
+    }
+
+    const ibDesc = shortToastLabel(ib.title || ib.ask);
+    const respond = (actionId: string, payload: Record<string, unknown>, opts?: BoardMutationOpts): void => {
+      const isDeny = actionId === 'deny';
+      const isApprove = actionId === 'approve' || actionId === 'allow_once';
+      const isChanges = actionId === 'reply' && ib.reason === 'review';
+      void runBoardMutation(
+        navKey,
+        actionId,
+        () => postTaskJson(client, 'POST', `${TASKS_INBOX_PREFIX}/${encodeURIComponent(ib.id)}/respond`, payload, getStoreId(), sig),
+        {
+          closeDecide: true,
+          requireOnline: true,
+          ...(ib.one_way ? { oneWay: true } : {}),
+          pending: isDeny ? 'Denying\u2026' : isApprove ? 'Approving\u2026' : isChanges ? 'Requesting changes\u2026' : 'Sending response\u2026',
+          done: isDeny ? 'Denied' : isApprove ? 'Approved' : isChanges ? 'Changes requested' : 'Response sent',
+          tone: isDeny || isChanges ? 'neutral' : 'ok',
+          ...(ibDesc ? { desc: ibDesc } : {}),
+          errorTitle: 'Could not respond',
+          onOptimistic: (token) => beginOptimisticHide(hiddenInbox, navKey, ib.id, token),
+          ...opts,
+        },
+      );
+    };
+    const actions = mkEl('div', 'imp-tasks-card-actions');
+    const row = mkEl('div', 'imp-tasks-options-row');
+    if (ib.one_way) {
+      const isElevation = ib.kind.toLowerCase() === 'elevation_request';
+      const approveLabel = isElevation ? 'Approve' : 'Allow once';
+      const approveDecision = isElevation ? 'approve' : 'allow_once';
+      row.append(
+        makeBoardActionBtn(navKey, approveDecision, approveLabel, {
+          variant: 'primary',
+          onClick: () => {
+            if (isOffline()) { warnOffline('approve this action', true); return; }
+            const gateStoreGen = storeGen;
+            void confirmGate({
+              title: `Approve ${ib.title}?`,
+              description: ib.ask,
+              confirmLabel: approveLabel,
+              tone: 'warn',
+              reversibility: 'one-way',
+              signal: sig,
+            }).then((ok) => { if (ok && storeGen === gateStoreGen) respond(approveDecision, { decision: approveDecision }); });
+          },
+        }),
+        makeBoardActionBtn(navKey, 'deny', 'Deny', { variant: 'danger', onClick: () => respond('deny', { decision: 'deny' }) }),
+      );
+    } else if (ib.reason === 'review') {
+      row.append(
+        makeBoardActionBtn(navKey, 'approve', 'Approve', { variant: 'primary', onClick: () => respond('approve', { verdict: 'approve' }) }),
+        makeBoardActionBtn(navKey, 'decide', 'Decide', { variant: 'secondary', onClick: () => toggleDecidePanel(navKey) }),
+      );
+    } else {
+      for (const [optIdx, opt] of ib.options.entries()) {
+        const isRec = ibDec !== null && optIdx === ibDec.recommendedIndex;
+        const optBtn = makeBoardActionBtn(navKey, `option:${optIdx}`, opt, {
+          variant: ibDec ? decisionOptionVariant(ibDec, optIdx) : 'primary',
+          ...(isRec ? { title: 'Recommended option' } : {}),
+          onClick: () => respond(`option:${optIdx}`, { value: opt }),
+        });
+        if (isRec) optBtn.dataset['recommended'] = 'true';
+        row.append(optBtn);
+      }
+      row.append(makeBoardActionBtn(navKey, 'decide', 'Decide', { variant: ib.options.length > 0 ? 'secondary' : 'primary', onClick: () => toggleDecidePanel(navKey) }));
+    }
+    actions.append(row);
+    if (!ib.one_way) {
+      decidePanelBuilders.set(actions, () => makeInlineReplyForm(
+        navKey,
+        ib.reason === 'review' ? 'Request changes note…' : 'Write response…',
+        ib.reason === 'review' ? 'Request changes' : 'Send',
+        (val) => respond('reply', ib.reason === 'review' ? { verdict: 'changes', comment: val } : { value: val }, { clearDraft: true }),
+      ));
+    }
+    card.append(actions);
+    if (!ib.one_way) syncCardDecidePanel(card, navKey);
+    syncCardBusy(card, navKey);
+    saveCardCache(cacheId, { key: cardKey, el: card, subEl: null, blockerEl: null, ageEl });
+    return card;
+  }
+
+  function renderNeedsYouEntry(entry: NeedsYouEntry, viewer: string | undefined): HTMLElement {
+    if (entry.kind === 'task') return renderNeedsYouTaskCard(entry, viewer);
+    if (entry.kind === 'proposal') return renderProposalCard(entry.proposal);
+    if (entry.kind === 'triage') return renderTriageCard(entry.item);
+    if (entry.approval) return renderApprovalCard(entry.approval);
+    return renderInboxCard(entry.item);
+  }
+
+  function renderStageCard(
+    item: StageRowItem,
+    stage: GlobalStageId | 'done' | 'archived',
+    showTrail: boolean,
+  ): HTMLElement {
+    const t = item.task;
+    const pr = principalsOf(t);
+    const primary = pr.primary;
+    const reviewer = t.review?.reviewers[0] || pr.reviewer || pr.reviewers[0] || '';
+    const blocker = resolveCardBlocker(t, item.unresolvedPrereqs);
+    const subText = t.status === 'blocked'
+      ? ''
+      : stage === 'blocked'
+        ? (t.blocked_reason ?? t.parked_reason ?? t.summary ?? '')
+        : resolveTaskSubtitle(t);
+    const ageTs = stage === 'done' ? completedMs(t) : item.stageAgeMs;
+    const waits = (t.waiting_on ?? []).slice(0, 2);
+    const cacheId = `s:${stage}:${t.id}`;
+    const navKey = `task:${t.id}`;
+    const showNudge = stage === 'blocked' && (t.status === 'blocked' || item.attention?.reason === 'stalled') && listNudgeEnabled;
+    const cardKey: readonly unknown[] = [
+      stage, t.id, t.title, t.status, t.resolution, t.superseded_by, t.priority, t.blocked_kind, t.tags,
+      primary, reviewer, t.review, t.change, item.batchId, item.batchPhase, item.batchTier,
+      item.unblocksCount, item.primaryArea, item.rootId, item.rootTitle,
+      showTrail ? item.ancestorTrail : null, item.unresolvedPrereqs,
+      waits, item.attention?.reason ?? null, item.autoHandling?.kind ?? null, item.autoHandling?.label ?? '',
+      stage === 'blocked' ? formatBlockedReasonChip(item) : '', Boolean(subText),
+      blocker?.category ?? '', blocker?.label ?? '',
+      Boolean(ageTs > 0), showNudge, currentProfileSig, pendingById.get(t.id) ?? '',
+    ];
+    const cached = cardCache.get(cacheId);
+    if (cached && sameTaskValue(cached.key, cardKey)) {
+      if (cached.blockerEl && blocker) {
+        if (cached.blockerEl.title !== blocker.summary) cached.blockerEl.title = blocker.summary;
+        setTaskInlineMarkdown(cached.blockerEl, blocker.summary, mdOpts);
+      }
+      if (cached.subEl && subText) setTaskInlineMarkdown(cached.subEl, subText, mdOpts);
+      syncAge(cached.ageEl, ageTs);
+      if (showNudge) syncCardBusy(cached.el, navKey);
+      saveCardCache(cacheId, cached);
+      return cached.el;
+    }
+
+    const card = mkEl('article', 'imp-tasks-card');
+    card.dataset['taskId'] = t.id;
+    card.dataset['navKey'] = navKey;
+    card.tabIndex = -1;
+    card.addEventListener('click', (ev) => {
+      if (isInteractiveDescendant(ev.target as Element | null, card)) return;
+      openTaskDrawer(t.id, navKey);
+    });
+
+    const top = mkEl('div', 'imp-tasks-card-top');
+    const titleWrap = mkEl('div', 'imp-tasks-card-title-wrap');
+    if (showTrail && item.ancestorTrail.length > 0) {
+      const crumb = mkEl('span', 'imp-tasks-card-parent');
+      setTaskInlineMarkdown(crumb, `${item.ancestorTrail.map((a) => normalizeTaskInlineMarkdown(a.title)).join(' / ')} / `, mdOpts);
+      titleWrap.append(crumb);
+    }
+    const idSpan = mkEl('span', 'imp-tasks-card-id', t.id);
+    titleWrap.append(
+      idSpan,
+      createTaskMarkdownTitleEl(doc, t.title, 'imp-tasks-card-title-btn', () => openTaskDrawer(t.id, navKey), mdOpts),
+    );
+
+    const badges = mkEl('div', 'imp-tasks-badges');
+    badges.append(createBadgeEl(doc, `P${t.priority}`, priorityTone(t.priority), 'outline'));
+    const stOb = outboxStatusBadge(pendingById.get(t.id));
+    if (stOb) badges.append(createBadgeEl(doc, stOb.label, stOb.tone, 'outline'));
+
+    if (stage === 'blocked') {
+      const chip = formatBlockedReasonChip(item);
+      if (blocker) {
+        badges.append(createBadgeEl(doc, blocker.label, blockerTone(blocker.category), 'soft'));
+        if (chip === 'circuit-open' || chip.startsWith('peeled ')) {
+          badges.append(createBadgeEl(doc, chip, 'danger', 'outline'));
+        }
+      } else {
+        badges.append(createBadgeEl(doc, chip, 'danger'));
+      }
+      if (item.unblocksCount > 0) badges.append(createBadgeEl(doc, formatUnblocksTasks(item.unblocksCount), 'warn', 'outline'));
+      if (primary) badges.append(createTaskPrincipalBadge(doc, primary, mdOpts, 'info', 'outline'));
+    } else if (stage === 'in_progress') {
+      if (primary) badges.append(createTaskPrincipalBadge(doc, primary, mdOpts, 'info', 'outline'));
+      for (const w of waits) badges.append(createTaskWaitingBadge(doc, w, mdOpts));
+      if (item.unblocksCount > 0) badges.append(createBadgeEl(doc, formatUnblocksTasks(item.unblocksCount), 'accent', 'soft'));
+      if (item.primaryArea) badges.append(createBadgeEl(doc, item.primaryArea, 'neutral', 'outline'));
+    } else if (stage === 'in_review') {
+      if (reviewer) badges.append(createTaskPrincipalBadge(doc, reviewer, mdOpts, 'info', 'outline'));
+      const round = t.review?.round ?? 1;
+      const quorum = t.review && t.review.required_approvals > 1 ? ` · ${t.review.approvals}/${t.review.required_approvals}` : '';
+      const rb = createBadgeEl(doc, `r${round}${quorum}`, 'info');
+      rb.dataset['part'] = 'review-round';
+      badges.append(rb);
+      const ref = t.change?.pending_change ?? t.change?.submitted_change;
+      if (ref) badges.append(createBadgeEl(doc, ref, 'neutral', 'outline'));
+    } else if (stage === 'approved') {
+      const ref = t.change?.submitted_change ?? t.change?.pending_change;
+      if (ref) badges.append(createBadgeEl(doc, ref, 'neutral', 'outline'));
+      if (item.batchPhase) {
+        badges.append(createBadgeEl(doc, item.batchTier ? `${item.batchPhase} · ${item.batchTier}` : item.batchPhase, 'ok', 'outline'));
+      }
+    } else if (stage === 'todo') {
+      if (item.primaryArea) badges.append(createBadgeEl(doc, item.primaryArea, 'neutral', 'outline'));
+      if (item.unblocksCount > 0) badges.append(createBadgeEl(doc, formatUnblocksTasks(item.unblocksCount), 'neutral', 'outline'));
+    } else if (stage === 'done') {
+      const resBadge = createTaskResolutionBadge(doc, t, {
+        onOpenTask: (taskId) => openTaskDrawer(taskId, navKey),
+        signal: sig,
+      });
+      if (resBadge) badges.append(resBadge);
+      const landedRef = t.change?.submitted_change ?? t.change?.promoted_rev;
+      const ref = landedRef ?? t.change?.pending_change;
+      if (ref) badges.append(createBadgeEl(doc, ref, resBadge && !landedRef ? 'neutral' : 'ok', 'outline'));
+    } else {
+      badges.append(createBadgeEl(doc, 'Archived', 'neutral', 'outline'));
+    }
+
+    if (stage !== 'blocked' && blocker) {
+      badges.append(createBadgeEl(doc, blocker.label, blockerTone(blocker.category), 'soft'));
+    }
+    if (item.attention) {
+      const bm = ATTENTION_BUCKET_META[item.attention.reason];
+      badges.append(createBadgeEl(doc, bm.shortLabel, bm.tone));
+    } else if (item.autoHandling) {
+      badges.append(createAutoHandlingBadge(doc, item.autoHandling.label));
+    }
+    if (item.rootId && item.rootTitle && stage !== 'done') {
+      badges.append(makeWorkstreamChip(item.rootId, item.rootTitle));
+    }
+    const ageEl = mkAge(badges, ageTs);
+    top.append(titleWrap, badges);
+    card.append(top);
+
+    let blockerEl: HTMLElement | null = null;
+    if (blocker) {
+      blockerEl = makeCardBlockerEl(blocker);
+      card.append(blockerEl);
+    }
+
+    let subEl: HTMLElement | null = null;
+    if (subText) {
+      subEl = mkEl('div', stage === 'in_progress' ? 'imp-tasks-card-sub is-oneline' : 'imp-tasks-card-sub');
+      setTaskInlineMarkdown(subEl, subText, mdOpts);
+      card.append(subEl);
+    }
+
+    if (stage === 'blocked' || stage === 'todo') {
+      appendDepsRow(card, item.unresolvedPrereqs, stage === 'todo' ? 'after' : 'depends on');
+    }
+
+    if (showNudge) {
+      const row = mkEl('div', 'imp-tasks-options-row');
+      row.append(makeBoardNudgeBtn(navKey, t.id));
+      card.append(row);
+      syncCardBusy(card, navKey);
+    }
+
+    saveCardCache(cacheId, { key: cardKey, el: card, subEl, blockerEl, ageEl });
+    return card;
+  }
+
+  const mkChev = (): HTMLSpanElement => {
+    const c = mkEl('span', 'imp-tasks-chevron');
+    c.setAttribute('aria-hidden', 'true');
+    return c;
+  };
+
+  function makeToggleBtn(
+    key: string,
+    cls: string,
+    onToggle: () => void,
+    init: (b: HTMLButtonElement) => void,
+  ): HTMLButtonElement {
+    const btn = reuseShell(key, 'button', (b) => {
+      b.type = 'button';
+      b.className = cls;
+      init(b);
+      b.addEventListener('click', () => headerHandlers.get(b)?.());
+    });
+    headerHandlers.set(btn, onToggle);
+    return btn;
+  }
+
+  const syncData = (el: HTMLElement, k: string, v?: string): void => {
+    if (v) {
+      if (el.dataset[k] !== v) el.dataset[k] = v;
+    } else if (el.dataset[k] !== undefined) {
+      delete el.dataset[k];
+    }
+  };
+
+  function makeStageHeader(
+    stage: StageSection,
+    expanded: boolean,
+    onToggle: () => void,
+    extraNote?: string,
+    navKey?: string,
+    batchKey?: string,
+  ): HTMLButtonElement {
+    const btn = makeToggleBtn(`g:hdr:${stage.id}`, 'imp-tasks-stage-toggle', onToggle, (b) => {
+      b.append(mkChev(), mkEl('span', 'imp-tasks-section-label'));
+    });
+    setExp(btn, expanded);
+    const wantDis = stage.rows.length === 0;
+    if (btn.disabled !== wantDis) btn.disabled = wantDis;
+    syncData(btn, 'navKey', wantDis ? undefined : navKey);
+    syncData(btn, 'batchKey', wantDis ? undefined : batchKey);
+    if (wantDis || !navKey) syncData(btn, 'cursor');
+    setTxt(btn.children[0], wantDis ? '·' : (expanded ? '▾' : '▸'));
+    setTxt(btn.children[1], stage.id === 'blocked'
+      ? (stage.blockedCount > 0 && stage.blockedCount === stage.totalCount
+        ? `${stage.label} · ${formatTasksBlocked(stage.blockedCount)}`
+        : stage.blockedCount > 0
+          ? `${stage.label} (${stage.totalCount} tasks · ${formatTasksBlocked(stage.blockedCount)})`
+          : `${stage.label} (${stage.totalCount} task${stage.totalCount === 1 ? '' : 's'})`)
+      : `${stage.label} (${stage.totalCount})`);
+    const nyNote = stage.inNeedsYouCount > 0 ? `${stage.inNeedsYouCount} in Needs You` : '';
+    const noteTxt = nyNote && extraNote ? `· ${nyNote} · ${extraNote}` : (nyNote || extraNote ? `· ${nyNote || extraNote}` : '');
+    let note = btn.children[2] as HTMLElement | undefined;
+    if (noteTxt) {
+      if (!note) {
+        note = mkEl('span', 'imp-tasks-stage-note');
+        btn.append(note);
+      }
+      setTxt(note, noteTxt);
+    } else if (note) {
+      note.remove();
+    }
+    return btn;
+  }
+
+  function appendMaybeVirtual<T>(
+    out: HTMLElement[],
+    virtualize: boolean,
+    spec: {
+      readonly id: string;
+      readonly items: readonly T[];
+      readonly keyFor: (item: T, index: number) => string;
+      readonly render: (item: T, index: number) => HTMLElement;
+      readonly estimateSize: number;
+      readonly gap?: TasksVirtualGap;
+      readonly parentSectionId?: string;
+      readonly parentItemKey?: string;
+    },
+  ): void {
+    if (spec.items.length === 0) return;
+    if (virtualize) {
+      out.push(virtHost.mountSection(spec));
+      return;
+    }
+    for (let i = 0; i < spec.items.length; i += 1) {
+      out.push(spec.render(spec.items[i]!, i));
+    }
+  }
+
+  function isBatchExpanded(g: ApprovedBatchGroup, proj: GlobalViewProjection): boolean {
+    const ft = parseTaskFilterTokens(route.filter);
+    if (route.status === 'approved' || ft.stage === 'merge_train') return true;
+    if (proj.activeBatchFocus && g.batchId?.toLowerCase() === proj.activeBatchFocus.toLowerCase()) return true;
+    return expandedBatches.has(g.key);
+  }
+
+  function isTodoExpanded(proj: GlobalViewProjection): boolean {
+    const ft = parseTaskFilterTokens(route.filter);
+    const explicitTodo = route.status === 'todo' || ft.stage === 'queued';
+    if (explicitTodo) return true;
+    if (todoExpandedOverride !== null) return todoExpandedOverride;
+    return shouldExpandTodoByDefault(proj.todo.rows.length, proj.inProgress.totalCount, proj.inReview.totalCount, false);
+  }
+
+  function renderGlobalView(proj: GlobalViewProjection, viewer: string | undefined): 'content' | 'empty' | 'empty_filtered' {
+    const ft = parseTaskFilterTokens(route.filter);
+    const forceDone = route.status === 'done' || ft.stage === 'done'
+      || /(?:^|\s)(?:#?status:done|#done)(?:\s|$)/i.test(route.q);
+    const hasActiveFilter = proj.hasFilter && (hasNarrowingTaskFilter(route) || isBatchFocus(route.focus));
+
+    if (hasActiveFilter && !proj.hasAnyMatch) {
+      reconcileTaskElements(contentEl, [
+        makeStateCard('No matching tasks', 'Try adjusting or clearing the active filter.', makeClearBtn()),
+      ]);
+      return 'empty_filtered';
+    }
+    if (!hasActiveFilter && !proj.hasAnyMatch && proj.doneTotalCount === 0) {
+      reconcileTaskElements(contentEl, [
+        makeStateCard(
+          'No tasks yet',
+          'Create a task to track outcomes, dependencies, and reviews.',
+          createBtnEl(doc, '+ New Task', { variant: 'primary', onClick: () => openCreateDialog() }),
+        ),
+      ]);
+      return 'empty';
+    }
+
+    const midStages = [proj.blocked, proj.inProgress, proj.inReview] as const;
+    const isMidOpen = (st: StageSection): boolean =>
+      st.rows.length > 0 && (proj.explicitStageOrStatus || !collapsedStages.has(st.id));
+    const todoOpen = proj.todo.rows.length > 0 && isTodoExpanded(proj);
+    const autoOpen = proj.showNeedsYou && proj.autoHandling.length > 0 && autoHandlingExpanded;
+    let totalRows = (proj.showNeedsYou ? proj.needsYou.total : 0)
+      + (autoOpen ? proj.autoHandling.length : 0)
+      + proj.archivedRows.length
+      + proj.doneLoadedCount
+      + (todoOpen ? proj.todo.rows.length : 0);
+    for (const st of midStages) {
+      if (st.totalCount > 0 && isMidOpen(st)) totalRows += st.rows.length;
+    }
+    const appBatches = proj.approvedBatches;
+    const singleBatch = appBatches.length === 1 ? appBatches[0]! : null;
+    const appStageOpen = isMidOpen(proj.approved);
+    const appOpen = singleBatch ? (appStageOpen && isBatchExpanded(singleBatch, proj)) : appStageOpen;
+    if (proj.approved.totalCount > 0 && appOpen) {
+      if (!singleBatch) totalRows += appBatches.length;
+      for (const g of appBatches) {
+        if (isBatchExpanded(g, proj)) totalRows += g.rows.length;
+      }
+    }
+    const useVirt = totalRows > TASKS_VIRTUAL_THRESHOLD;
+    const rootKids: HTMLElement[] = [];
+
+    // Top: Needs You (4 typed buckets or single calm empty strip)
+    if (proj.showNeedsYou) {
+      if (proj.needsYou.total > 0) {
+        const nySec = reuseShell('g:ny', 'section', (el) => {
+          el.className = 'imp-tasks-section imp-tasks-needs-you';
+          el.dataset['part'] = 'needs-you';
+          el.setAttribute('aria-label', 'Needs You');
+        });
+        const nyKids: HTMLElement[] = [];
+        for (const r of ATTENTION_REASONS) {
+          const items = proj.needsYou[r];
+          if (items.length === 0) continue;
+          const bm = ATTENTION_BUCKET_META[r];
+          const bucket = reuseShell(`g:ny:${r}`, 'div', (el) => {
+            el.className = 'imp-tasks-bucket';
+            el.dataset['bucket'] = r;
+          });
+          const head = reuseShell(`g:nyh:${r}`, 'div', (el) => {
+            el.className = 'imp-tasks-bucket-head';
+            const h = mkEl('h3', 'imp-tasks-section-label', bm.label);
+            el.append(h, createBadgeEl(doc, String(items.length), bm.tone));
+            if (r === 'stalled') {
+              el.append(mkEl('span', 'imp-tasks-stage-note', '\u00b7 Action needed'));
+            }
+          });
+          setTxt(head.children[1], String(items.length));
+          const bKids: HTMLElement[] = [head];
+          if (r === 'triage' && items.some((e) => e.kind === 'triage')) {
+            const hint = reuseShell('g:ny:triage-hint', 'p', (el) => {
+              el.className = 'imp-tasks-bucket-hint';
+              el.dataset['part'] = 'triage-hint';
+            });
+            setTxt(hint, `Proposed items awaiting your call. Accept creates a task \u00b7 Reject closes \u00b7 Defer snoozes ${formatTaskCompactDuration(getDeferMs())}.`);
+            bKids.push(hint);
+          }
+          const sid = `g:ny:${r}`;
+          for (const entry of items) {
+            pushNav(entry.key, useVirt ? [[sid, entry.key]] : undefined);
+            if (entry.kind === 'task' && visibleNeedsYouTaskIds.length < TASKS_PREFETCH_IDLE_TOP_N * 4) {
+              visibleNeedsYouTaskIds.push(entry.task.id);
+            }
+          }
+          appendMaybeVirtual(bKids, useVirt, {
+            id: sid,
+            items,
+            keyFor: (e) => e.key,
+            render: (e) => renderNeedsYouEntry(e, viewer),
+            estimateSize: EST_NEEDS_YOU_ROW_PX,
+          });
+          reconcileTaskElements(bucket, bKids);
+          nyKids.push(bucket);
+        }
+        reconcileTaskElements(nySec, nyKids);
+        rootKids.push(nySec);
+      } else if (!proj.hasFilter) {
+        const strip = mkEl('div', 'imp-tasks-needs-you-empty', undefined, 'needs-you-empty');
+        strip.append(doc.createTextNode('Nothing needs you \u2014 '));
+        const runBtn = mkEl('button', 'imp-tasks-strip-link', proj.emptyStrip.runningLabel);
+        runBtn.addEventListener('click', () => {
+          if (collapsedStages.delete('in_progress')) renderAll();
+          contentEl.querySelector<HTMLElement>('[data-stage="in_progress"]')?.scrollIntoView?.({ block: 'nearest' });
+        });
+        strip.append(runBtn);
+        if (proj.emptyStrip.trainLabel) {
+          strip.append(doc.createTextNode(', '));
+          const trBtn = mkEl('button', 'imp-tasks-strip-link', proj.emptyStrip.trainLabel);
+          trBtn.addEventListener('click', () => {
+            collapsedStages.delete('approved');
+            for (const g of proj.approvedBatches) expandedBatches.add(g.key);
+            renderAll();
+            contentEl.querySelector<HTMLElement>('[data-stage="approved"]')?.scrollIntoView?.({ block: 'nearest' });
+          });
+          strip.append(trBtn);
+        }
+        rootKids.push(strip);
+      }
+    }
+
+    const stageSec = (id: string): HTMLElement => reuseShell(`g:st:${id}`, 'section', (el) => {
+      el.className = 'imp-tasks-section';
+      el.dataset['stage'] = id;
+    });
+    const appendStageRows = (
+      kids: HTMLElement[],
+      sid: string,
+      rows: readonly StageRowItem[],
+      stage: GlobalStageId | 'done' | 'archived',
+      showTrail = proj.hasFilter,
+      inDone?: boolean,
+    ): void => {
+      for (const row of rows) pushNav(`task:${row.task.id}`, useVirt ? [[sid, row.task.id]] : undefined, inDone);
+      appendMaybeVirtual(kids, useVirt, {
+        id: sid, items: rows, keyFor: (row) => row.task.id,
+        render: (row) => renderStageCard(row, stage, showTrail),
+        estimateSize: EST_STAGE_ROW_PX,
+      });
+    };
+
+    // Calm, collapsed-by-default disclosure for passively monitored auto-handled tasks
+    if (proj.showNeedsYou && proj.autoHandling.length > 0) {
+      const ahSec = reuseShell('g:ah', 'section', (el) => {
+        el.className = 'imp-tasks-section imp-tasks-auto-handling';
+        el.dataset['part'] = 'auto-handling';
+        el.setAttribute('aria-label', 'Auto-handling');
+      });
+      const ahToggle = makeToggleBtn('g:ah:toggle', 'imp-tasks-stage-toggle', () => {
+        autoHandlingExpanded = !autoHandlingExpanded;
+        renderAll();
+      }, (b) => {
+        b.dataset['part'] = 'auto-handling-toggle';
+        b.dataset['navKey'] = 'pill:auto';
+        b.append(
+          mkChev(),
+          mkEl('span', 'imp-tasks-section-label', 'Auto-handling'),
+          createBadgeEl(doc, String(proj.autoHandling.length), 'info', 'soft'),
+          mkEl('span', 'imp-tasks-stage-note', '\u00b7 No action needed'),
+        );
+      });
+      setExp(ahToggle, autoOpen);
+      setTxt(ahToggle.children[0], autoOpen ? '▾' : '▸');
+      setTxt(ahToggle.children[2], String(proj.autoHandling.length));
+      pushNav('pill:auto');
+      const ahKids: HTMLElement[] = [ahToggle];
+      if (autoOpen) {
+        const sid = 'g:ah';
+        for (const entry of proj.autoHandling) pushNav(entry.key, useVirt ? [[sid, entry.key]] : undefined);
+        appendMaybeVirtual(ahKids, useVirt, {
+          id: sid,
+          items: proj.autoHandling,
+          keyFor: (e) => e.key,
+          render: (e) => renderNeedsYouTaskCard(e, viewer),
+          estimateSize: EST_NEEDS_YOU_ROW_PX,
+        });
+      }
+      reconcileTaskElements(ahSec, ahKids);
+      rootKids.push(ahSec);
+    }
+
+    const toggleStage = (id: GlobalStageId): void => {
+      if (collapsedStages.has(id)) collapsedStages.delete(id);
+      else collapsedStages.add(id);
+      renderAll();
+    };
+
+    // Middle: Blocked / Stalled, In Progress, In Review
+    for (const stage of midStages) {
+      if (stage.totalCount === 0) continue;
+      const expanded = isMidOpen(stage);
+      const sec = stageSec(stage.id);
+      const kids: HTMLElement[] = [makeStageHeader(stage, expanded, () => toggleStage(stage.id))];
+      if (expanded) appendStageRows(kids, `g:st:${stage.id}`, stage.rows, stage.id);
+      reconcileTaskElements(sec, kids);
+      rootKids.push(sec);
+    }
+
+    // Middle: Approved -> Merge Train (single header for 1 group; collapsible batch pills for >= 2)
+    if (proj.approved.totalCount > 0) {
+      const sec = stageSec('approved');
+      let appNote: string | undefined;
+      if (singleBatch) {
+        appNote = singleBatch.isFallback
+          ? (proj.approved.inNeedsYouCount > 0 ? `${singleBatch.rows.length} awaiting close` : 'awaiting close')
+          : singleBatch.label;
+      } else if (appBatches.length > 1 && !appOpen) {
+        let nBatches = 0;
+        let queued = 0;
+        for (const g of appBatches) {
+          if (g.batchId) nBatches += 1;
+          else queued += g.rows.length;
+        }
+        appNote = `${nBatches} batches${queued > 0 ? ` · +${queued} queued` : ''}`;
+      }
+      const appNavKey = singleBatch ? `batch:${singleBatch.key}` : (appBatches.length > 1 ? 'pill:approved' : undefined);
+      const kids: HTMLElement[] = [
+        makeStageHeader(proj.approved, appOpen, () => {
+          if (singleBatch) {
+            if (appOpen) expandedBatches.delete(singleBatch.key);
+            else {
+              collapsedStages.delete('approved');
+              expandedBatches.add(singleBatch.key);
+            }
+            renderAll();
+          } else {
+            toggleStage('approved');
+          }
+        }, appNote, appNavKey, singleBatch?.key),
+      ];
+      if (appNavKey) pushNav(appNavKey);
+      if (singleBatch) {
+        if (appOpen) appendStageRows(kids, `g:batch:${singleBatch.key}`, singleBatch.rows, 'approved');
+      } else if (appOpen) {
+        const virtBatches = appBatches.length > TASKS_VIRTUAL_THRESHOLD;
+        const batchesSid = 'g:batches';
+        for (const g of appBatches) {
+          const open = isBatchExpanded(g, proj);
+          const bPath: NavVirtPath = virtBatches ? [[batchesSid, g.key]] : [];
+          pushNav(`batch:${g.key}`, bPath);
+          if (open) {
+            const rSid = `g:batch:${g.key}`;
+            for (const row of g.rows) {
+              pushNav(`task:${row.task.id}`, useVirt ? [...bPath, [rSid, row.task.id]] : bPath);
+            }
+          }
+        }
+        const renderBatchGroup = (g: ApprovedBatchGroup): HTMLElement => {
+          const open = isBatchExpanded(g, proj);
+          const grp = reuseShell(`g:bg:${g.key}`, 'div', (el) => {
+            el.className = 'imp-tasks-batch-group';
+          });
+          const pill = makeToggleBtn(`g:bp:${g.key}`, 'imp-tasks-batch-pill', () => {
+            if (expandedBatches.has(g.key)) expandedBatches.delete(g.key);
+            else expandedBatches.add(g.key);
+            renderAll();
+          }, (b) => {
+            b.dataset['batchKey'] = g.key;
+            b.dataset['navKey'] = `batch:${g.key}`;
+            b.append(mkEl('span'), mkChev());
+          });
+          setExp(pill, open);
+          setTxt(pill.children[0], g.label);
+          setTxt(pill.children[1], open ? '▾' : '▸');
+          const gKids: HTMLElement[] = [pill];
+          if (open) {
+            appendMaybeVirtual(gKids, useVirt, {
+              id: `g:batch:${g.key}`,
+              items: g.rows,
+              keyFor: (row) => row.task.id,
+              render: (row) => renderStageCard(row, 'approved', proj.hasFilter),
+              estimateSize: EST_STAGE_ROW_PX,
+              ...(virtBatches ? { parentSectionId: batchesSid, parentItemKey: g.key } : {}),
+            });
+          }
+          reconcileTaskElements(grp, gKids);
+          return grp;
+        };
+        appendMaybeVirtual(kids, virtBatches, {
+          id: batchesSid,
+          items: appBatches,
+          keyFor: (g) => g.key,
+          render: renderBatchGroup,
+          estimateSize: EST_BATCH_GROUP_PX,
+        });
+      }
+      reconcileTaskElements(sec, kids);
+      rootKids.push(sec);
+    }
+
+    // Middle: Todo (single stage-header disclosure; collapsed summary when active work exists and > 5)
+    if (proj.todo.totalCount > 0) {
+      const sec = stageSec('todo');
+      const hasRows = proj.todo.rows.length > 0;
+      const todoNote = hasRows && !todoOpen
+        ? `${proj.todoReadyCount} ready, ${proj.todoWaitingCount} waiting on deps`
+        : undefined;
+      const todoNav = hasRows ? 'pill:todo' : undefined;
+      const kids: HTMLElement[] = [
+        makeStageHeader(proj.todo, todoOpen, () => {
+          todoExpandedOverride = !todoOpen;
+          renderAll();
+        }, todoNote, todoNav),
+      ];
+      if (todoNav) pushNav(todoNav);
+      if (todoOpen) appendStageRows(kids, 'g:st:todo', proj.todo.rows, 'todo');
+      reconcileTaskElements(sec, kids);
+      rootKids.push(sec);
+    }
+
+    // Archived (only when explicitly filtered)
+    if (proj.archivedRows.length > 0) {
+      const sec = stageSec('archived');
+      const h = reuseShell('g:hdr:archived', 'h3', (el) => {
+        el.className = 'imp-tasks-section-label';
+      });
+      setTxt(h, `Archived (${proj.archivedRows.length})`);
+      const kids: HTMLElement[] = [h];
+      appendStageRows(kids, 'g:st:archived', proj.archivedRows, 'archived', true);
+      reconcileTaskElements(sec, kids);
+      rootKids.push(sec);
+    }
+
+    // Bottom: Done (collapsed rolling 30m/24h counter, lazy-loaded & cursor-paginated)
+    if (!proj.hasFilter || proj.doneLoadedCount > 0 || forceDone) {
+      lastDone30m = proj.done30mCount;
+      lastDone24h = proj.done24hCount;
+      const details = reuseShell('g:done', 'details', (det) => {
+        det.className = 'imp-tasks-achieved';
+        det.dataset['stage'] = 'done';
+        det.addEventListener('toggle', () => {
+          achievedOpen = Boolean(det.open);
+          const sumEl = det.children[0] as HTMLElement | undefined;
+          if (sumEl) sumEl.textContent = formatDoneRollupLabel(lastDone30m, lastDone24h, achievedOpen);
+          if (virtHost.hasSections()) virtHost.sync(true);
+          if (achievedOpen && !doneLoaded && !doneLoading && !loadedTerminal) {
+            void loadDone(false);
+          }
+        });
+      });
+      const isOpen = forceDone || achievedOpen;
+      if (Boolean(details.open) !== isOpen) details.open = isOpen;
+      const sum = reuseShell('g:done-sum', 'summary', (el) => {
+        el.className = 'imp-tasks-done-summary';
+        el.dataset['navKey'] = 'pill:done';
+      });
+      setTxt(sum, formatDoneRollupLabel(proj.done30mCount, proj.done24hCount, isOpen));
+      pushNav('pill:done');
+      const dKids: HTMLElement[] = [sum];
+
+      if (doneLoading && proj.doneLoadedCount === 0) {
+        dKids.push(mkEl('div', 'imp-tasks-age', 'Loading completed tasks…'));
+      } else if (proj.doneGroups.length > 0) {
+        for (const grp of proj.doneGroups) {
+          const bh = reuseShell(`g:done-h:${grp.bucket}`, 'div', (el) => {
+            el.className = 'imp-tasks-achieved-bucket';
+          });
+          setTxt(bh, `${grp.label} (${grp.items.length})`);
+          dKids.push(bh);
+          appendStageRows(dKids, `g:done:${grp.bucket}`, grp.items, 'done', proj.hasFilter, true);
+        }
+      } else if (doneLoaded) {
+        const note = mkEl('div', 'imp-tasks-age', 'No completed tasks yet.');
+        dKids.push(note);
+      }
+      if (doneNextCursorTs != null && doneNextCursorId != null) {
+        dKids.push(createBtnEl(doc, doneLoading ? 'Loading…' : 'Load more', {
+          variant: 'outline',
+          disabled: doneLoading,
+          onClick: () => void loadDone(true),
+        }));
+      }
+      reconcileTaskElements(details, dKids);
+      rootKids.push(details);
+    }
+    reconcileTaskElements(contentEl, rootKids);
+    return 'content';
+  }
+
+  function renderDagNode(node: DagNode, focusedTaskId: string | null, showConnectors: boolean): HTMLButtonElement {
+    const t = node.task;
+    const btn = mkEl('button', 'imp-tasks-dag-node');
+    if (node.onCriticalPath) btn.classList.add('is-critical');
+    if (node.dimmed) btn.classList.add('is-dimmed');
+    if (focusedTaskId === t.id) btn.classList.add('is-focused');
+    btn.dataset['taskId'] = t.id;
+    btn.dataset['navKey'] = `task:${t.id}`;
+    btn.dataset['tone'] = node.tone;
+    if (node.depth > 0) btn.style.setProperty('--_dag-depth', String(Math.min(node.depth, 6)));
+    const dagBlocker = t.status === 'blocked' ? resolveCardBlocker(t) : null;
+    btn.title = dagBlocker
+      ? `${t.id} · ${statusLabel(t.status)} — ${t.title} (${dagBlocker.summary})`
+      : `${t.id} · ${statusLabel(t.status)} — ${t.title}`;
+
+    const head = mkEl('span', 'imp-tasks-dag-node-head', t.status === 'done' ? `${t.id} ${node.glyph}` : `${node.glyph} ${t.id}`);
+    const title = mkEl('span', 'imp-tasks-dag-node-title');
+    setTaskInlineMarkdown(title, t.title, { allowLinks: false });
+    btn.append(head, title);
+    if (dagBlocker) {
+      const blk = mkEl('span', 'imp-tasks-dag-node-edges');
+      blk.setAttribute('data-category', dagBlocker.category);
+      setTaskInlineMarkdown(blk, dagBlocker.summary, { allowLinks: false });
+      btn.append(blk);
+    }
+
+    if (showConnectors && (node.upstreamIds.length > 0 || node.downstreamIds.length > 0)) {
+      const parts: string[] = [];
+      if (node.upstreamIds.length > 0) parts.push(`\u2190 ${node.upstreamIds.join(', ')}`);
+      if (node.downstreamIds.length > 0) parts.push(`\u2192 ${node.downstreamIds.join(', ')}`);
+      const edges = mkEl('span', 'imp-tasks-dag-node-edges', parts.join(' \u00b7 '));
+      btn.append(edges);
+    }
+    btn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      openTaskDrawer(t.id, `task:${t.id}`);
+    });
+    return btn;
+  }
+
+  function syncSelectOptions(sel: ImpSelect, opts: SelectOption[], value: string): void {
+    if (value && !opts.some((o) => o.value === value)) {
+      opts.push({ value, label: value });
+    }
+    sel.options = opts;
+    sel.value = value;
+  }
+
+  function renderExploreView(proj: ExploreViewProjection, waitingMode: boolean): 'content' | 'empty' | 'empty_filtered' {
+    const ft = parseTaskFilterTokens(route.filter);
+    const hasActiveFilter = proj.hasTaskFilter && hasNarrowingTaskFilter(route);
+    const rootKids: HTMLElement[] = [];
+    const facetBar = reuseShell('e:facets', 'div', (el) => {
+      el.className = 'imp-tasks-explore-facets';
+      el.dataset['part'] = 'explore-facets';
+    });
+    const areaVal = route.scope.startsWith('area:') ? route.scope.slice(5).toLowerCase() : route.scope.toLowerCase();
+    syncSelectOptions(
+      areaSel,
+      [{ value: '', label: 'All areas' }, ...proj.facets.areas.map((a) => ({ value: a.id, label: `${a.label} (${a.count})` }))],
+      areaVal,
+    );
+    const reasonVal = ft.needsYou ? 'needs_you' : (ft.reasons[0] ? `reason:${ft.reasons[0]}` : '');
+    syncSelectOptions(
+      reasonSel,
+      [{ value: '', label: 'All reasons' }, ...proj.facets.reasons.map((r) => ({ value: r.id, label: `${r.label} (${r.count})` }))],
+      reasonVal,
+    );
+    const ownerVal = ft.owner ? `owner:${ft.owner}` : (ft.role ? `role:${ft.role}` : '');
+    syncSelectOptions(
+      ownerSel,
+      [{ value: '', label: 'All owners / roles' }, ...proj.facets.owners.map((o) => ({ value: o.id, label: `${o.label} (${o.count})` }))],
+      ownerVal,
+    );
+    const compText = `Show completed (${proj.completedCount})`;
+    if (completedToggleBtn.textContent !== compText) completedToggleBtn.textContent = compText;
+    const compPressed = proj.includeCompleted ? 'true' : 'false';
+    if (completedToggleBtn.getAttribute('aria-pressed') !== compPressed) {
+      completedToggleBtn.setAttribute('aria-pressed', compPressed);
+    }
+    const facetKids: HTMLElement[] = [areaSel, reasonSel, ownerSel, completedToggleBtn];
+    if (hasActiveFilter) facetKids.push(makeClearBtn());
+    reconcileTaskElements(facetBar, facetKids);
+    rootKids.push(facetBar);
+
+    if (proj.missingFocus && !waitingMode) {
+      const miss = mkEl('div', 'imp-tasks-banner is-info');
+      const msg = mkEl('span', '', `Focused item "${proj.missingFocus}" was not found.`);
+      miss.append(msg, createBtnEl(doc, 'Clear focus', { variant: 'ghost', onClick: () => navigatePatch({ focus: '' }, true) }));
+      rootKids.push(miss);
+    } else if (proj.focusedWorkstreamId) {
+      const fws = proj.workstreams.find((w) => w.id === proj.focusedWorkstreamId);
+      if (fws) {
+        const crumbs = mkEl('nav', 'imp-tasks-breadcrumbs');
+        crumbs.setAttribute('aria-label', 'Explore focus');
+        const allBtn = mkEl('button', 'imp-tasks-crumb-btn', 'All workstreams');
+        allBtn.addEventListener('click', () => navigatePatch({ focus: '' }, true));
+        const cur = mkEl('span', 'imp-tasks-crumb-btn is-current');
+        setTaskInlineMarkdown(cur, fws.title, { allowLinks: false });
+        crumbs.append(allBtn, doc.createTextNode(' / '), cur);
+        rootKids.push(crumbs);
+      }
+    }
+
+    if (proj.workstreams.length === 0) {
+      if (hasActiveFilter) {
+        rootKids.push(makeStateCard('No matching workstreams', 'No workstreams match the active facets or search query.', makeClearBtn()));
+        reconcileTaskElements(contentEl, rootKids);
+        return 'empty_filtered';
+      }
+      if (!proj.includeCompleted && proj.completedCount > 0) {
+        rootKids.push(makeStateCard(
+          'No active workstreams',
+          `All ${proj.completedCount} workstream${proj.completedCount === 1 ? '' : 's'} are complete.`,
+          createBtnEl(doc, `Show completed (${proj.completedCount})`, {
+            variant: 'secondary',
+            onClick: () => completedToggleBtn.click(),
+          }),
+        ));
+      } else {
+        rootKids.push(makeStateCard(
+          'No workstreams yet',
+          'Create a task to organize workstreams and dependency chains.',
+          createBtnEl(doc, '+ New Task', { variant: 'primary', onClick: () => openCreateDialog() }),
+        ));
+      }
+      reconcileTaskElements(contentEl, rootKids);
+      return 'empty';
+    }
+
+    const openDags = new Map<string, WorkstreamDag>();
+    let openNodeCount = 0;
+    for (const ws of proj.workstreams) {
+      if (proj.focusedWorkstreamId === ws.id || expandedWorkstreams.has(ws.id)) {
+        const dag = projectWorkstreamDag(ws, proj.byId, proj.wsByTaskId, {
+          attentions: proj.attentions,
+          matchedTaskIds: proj.matchedTaskIds,
+          hasTaskFilter: proj.hasTaskFilter,
+        });
+        openDags.set(ws.id, dag);
+        openNodeCount += dag.totalNodes;
+      }
+    }
+    const wsSid = 'e:ws';
+    const virtWs = proj.workstreams.length > TASKS_VIRTUAL_THRESHOLD
+      || (proj.workstreams.length > 1 && proj.workstreams.length + openNodeCount > TASKS_VIRTUAL_THRESHOLD);
+    const virtDag = proj.workstreams.length + openNodeCount > TASKS_VIRTUAL_THRESHOLD;
+
+    for (const ws of proj.workstreams) {
+      const wsPath: NavVirtPath = virtWs ? [[wsSid, ws.id]] : [];
+      pushNav(`ws:${ws.id}`, wsPath);
+      const dag = openDags.get(ws.id);
+      if (!dag) continue;
+      const virtComps = dag.components.length > TASKS_VIRTUAL_THRESHOLD;
+      const compsSid = `e:dc:${ws.id}`;
+      for (const comp of dag.components) {
+        const cPath: NavVirtPath = virtComps ? [...wsPath, [compsSid, comp.key]] : wsPath;
+        if (comp.isLinear) {
+          for (const w of comp.waves) {
+            const n = w.nodes[0];
+            if (n) pushNav(`task:${n.task.id}`, cPath);
+          }
+        } else if (comp.hasEdges) {
+          for (const w of comp.waves) {
+            const virtWave = w.nodes.length > TASKS_VIRTUAL_THRESHOLD;
+            const wSid = `e:dw:${ws.id}:${comp.key}:${w.index}`;
+            for (const n of w.nodes) {
+              pushNav(`task:${n.task.id}`, virtWave ? [...cPath, [wSid, n.task.id]] : cPath);
+            }
+          }
+        } else {
+          const nodes = comp.waves[0]?.nodes ?? [];
+          const virtList = virtDag && nodes.length > TASKS_VIRTUAL_THRESHOLD;
+          const lSid = `e:dl:${ws.id}:${comp.key}`;
+          for (const n of nodes) {
+            pushNav(`task:${n.task.id}`, virtList ? [...cPath, [lSid, n.task.id]] : cPath);
+          }
+        }
+      }
+    }
+
+    const renderWsHead = (ws: WorkstreamView, isOpen: boolean, toggleWs: () => void): HTMLElement => {
+      const cbTask = ws.critical_blocker ? proj.byId.get(ws.critical_blocker.task_id) : undefined;
+      const cbBlocker = cbTask?.status === 'blocked' ? resolveCardBlocker(cbTask) : null;
+      const headCacheId = `wsh:${ws.id}`;
+      const headKey: readonly unknown[] = [ws, isOpen, cbBlocker?.summary ?? '', currentProfileSig];
+      const cachedHead = cardCache.get(headCacheId);
+      if (cachedHead && sameTaskValue(cachedHead.key, headKey)) {
+        headerHandlers.set(cachedHead.el, toggleWs);
+        saveCardCache(headCacheId, cachedHead);
+        return cachedHead.el;
+      }
+      const head = mkEl('div', 'imp-tasks-ws-head');
+      head.setAttribute('role', 'button');
+      head.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
+      head.dataset['navKey'] = `ws:${ws.id}`;
+      head.tabIndex = 0;
+      headerHandlers.set(head, toggleWs);
+      head.addEventListener('click', (ev) => {
+        if (isInteractiveDescendant(ev.target as Element | null, head)) return;
+        headerHandlers.get(head)?.();
+      });
+      head.addEventListener('keydown', (ev) => {
+        if (ev.target !== head) return;
+        if (ev.key === ' ' || ev.key === 'Enter') {
+          ev.preventDefault();
+          headerHandlers.get(head)?.();
+        }
+      });
+
+      const top = mkEl('div', 'imp-tasks-ws-top');
+      const titleWrap = mkEl('div', 'imp-tasks-ws-title-wrap');
+      const chev = mkEl('span', 'imp-tasks-chevron');
+      chev.setAttribute('aria-hidden', 'true');
+      chev.textContent = isOpen ? '▾' : '▸';
+      const titleSpan = mkEl('span', 'imp-tasks-focus-title');
+      setTaskInlineMarkdown(titleSpan, ws.title, mdOpts);
+      titleWrap.append(chev, titleSpan);
+
+      const pills = mkEl('div', 'imp-tasks-badges');
+      if (ws.kind === 'thread' && ws.origin_thread) {
+        const ch = ws.origin_thread.channel ?? 'main';
+        pills.append(createRouteLink(doc, `#${ch}`, { view: 'chat', channel: ch, thread: ws.origin_thread.id }, (p) => navigateRoute(p), undefined, true));
+      } else {
+        const kindLabel = ws.kind === 'container' ? 'Goal' : ws.kind === 'chain' ? 'Chain' : 'Standalone';
+        pills.append(createBadgeEl(doc, kindLabel, ws.kind === 'container' ? 'info' : 'neutral', 'outline'));
+      }
+      for (const area of ws.areas.slice(0, 3)) pills.append(createBadgeEl(doc, area, 'neutral', 'outline'));
+      top.append(titleWrap, pills);
+
+      const meta = mkEl('div', 'imp-tasks-ws-meta');
+      const progWrap = mkEl('div', 'imp-tasks-rollup-row');
+      const bar = mkEl('div', 'imp-tasks-seg-bar');
+      bar.setAttribute('role', 'progressbar');
+      bar.setAttribute('aria-valuemin', '0');
+      bar.setAttribute('aria-valuemax', String(ws.total_count));
+      bar.setAttribute('aria-valuenow', String(ws.done_count));
+      if (ws.total_count > 0) {
+        for (const st of SEG_STATUS_ORDER) {
+          const cnt = ws.leaf_counts[st] ?? 0;
+          if (cnt <= 0) continue;
+          const seg = mkEl('span', 'imp-tasks-seg');
+          seg.dataset['status'] = st;
+          seg.style.setProperty('inline-size', `${Math.round((cnt / ws.total_count) * 1000) / 10}%`);
+          bar.append(seg);
+        }
+      }
+      const stats = mkEl('span', 'imp-tasks-rollup-stats');
+      const wsBlocked = ws.leaf_counts['blocked'] ?? 0;
+      stats.textContent = wsBlocked > 0
+        ? `${ws.done_count}/${ws.total_count} done · ${formatTasksBlocked(wsBlocked)}`
+        : `${ws.done_count}/${ws.total_count} done`;
+      progWrap.append(bar, stats);
+
+      const right = mkEl('div', 'imp-tasks-badges');
+      for (const ag of ws.active_agents.slice(0, 3)) {
+        right.append(createTaskPrincipalBadge(doc, ag, mdOpts, 'info', 'outline'));
+      }
+      if (ws.active_agents.length > 3) {
+        right.append(createBadgeEl(doc, `+${ws.active_agents.length - 3}`, 'neutral', 'outline'));
+      }
+      if (ws.critical_blocker) {
+        const cb = ws.critical_blocker;
+        const tone = cb.attention_reason ? ATTENTION_BUCKET_META[cb.attention_reason].tone : 'danger';
+        const badge = createBadgeEl(doc, formatCriticalBlockerLabel(cb), tone);
+        badge.dataset['part'] = 'critical-blocker';
+        if (cbBlocker) badge.title = cbBlocker.summary;
+        right.append(badge);
+      }
+      meta.append(progWrap, right);
+      head.append(top, meta);
+      saveCardCache(headCacheId, { key: headKey, el: head, subEl: null, blockerEl: null, ageEl: null });
+      return head;
+    };
+
+    const renderWorkstream = (ws: WorkstreamView): HTMLElement => {
+      const isFocused = proj.focusedWorkstreamId === ws.id;
+      const dag = openDags.get(ws.id);
+      const isOpen = dag !== undefined;
+      const sec = reuseShell(`e:ws:${ws.id}`, 'section', (el) => { el.dataset['workstreamId'] = ws.id; });
+      const wantCls = isFocused ? 'imp-tasks-workstream is-focused' : 'imp-tasks-workstream';
+      if (sec.className !== wantCls) sec.className = wantCls;
+      if (sec.dataset['workstreamKind'] !== ws.kind) sec.dataset['workstreamKind'] = ws.kind;
+      const toggleWs = (): void => {
+        preserveScrollOnNextRender = true;
+        pendingDeepLinkFocus = null;
+        if (isOpen) {
+          expandedWorkstreams.delete(ws.id);
+          if (isFocused) { route = { ...route, focus: '' }; navigatePatch({ focus: '' }, true); }
+        } else {
+          expandedWorkstreams.add(ws.id);
+          route = { ...route, focus: ws.id };
+          navigatePatch({ focus: ws.id }, true);
+        }
+        renderAll();
+      };
+      const secKids: HTMLElement[] = [renderWsHead(ws, isOpen, toggleWs)];
+      if (dag) {
+        const body = mkEl('div', 'imp-tasks-ws-body', undefined, 'mini-dag');
+        const bodyKids: HTMLElement[] = [];
+        const rootTask = ws.kind === 'container' ? proj.byId.get(ws.id) : undefined;
+        if (rootTask?.summary) {
+          const sumEl = mkEl('div', 'imp-tasks-card-sub');
+          setTaskInlineMarkdown(sumEl, rootTask.summary, mdOpts);
+          bodyKids.push(sumEl);
+        }
+        const virtComps = dag.components.length > TASKS_VIRTUAL_THRESHOLD;
+        const compsSid = `e:dc:${ws.id}`;
+        const renderComp = (comp: DagComponent): HTMLElement => {
+          const parentRef = virtComps
+            ? { parentSectionId: compsSid, parentItemKey: comp.key }
+            : (virtWs ? { parentSectionId: wsSid, parentItemKey: ws.id } : {});
+          if (comp.isLinear) {
+            const rail = mkEl('div', 'imp-tasks-dag-chain');
+            comp.waves.forEach((w, idx) => {
+              if (idx > 0) {
+                const arr = mkEl('span', 'imp-tasks-dag-arrow');
+                arr.setAttribute('aria-hidden', 'true');
+                arr.textContent = '\u2192';
+                rail.append(arr);
+              }
+              rail.append(renderDagNode(w.nodes[0]!, proj.focusedTaskId, false));
+            });
+            return rail;
+          }
+          if (comp.hasEdges) {
+            const wavesEl = mkEl('div', 'imp-tasks-dag-waves');
+            comp.waves.forEach((w, idx) => {
+              if (idx > 0) {
+                const arr = mkEl('span', 'imp-tasks-dag-arrow');
+                arr.setAttribute('aria-hidden', 'true');
+                arr.textContent = '\u2192';
+                wavesEl.append(arr);
+              }
+              const col = mkEl('div', 'imp-tasks-dag-wave');
+              col.dataset['wave'] = String(w.index);
+              const wh = mkEl('div', 'imp-tasks-section-label', w.label);
+              const colKids: HTMLElement[] = [wh];
+              appendMaybeVirtual(colKids, w.nodes.length > TASKS_VIRTUAL_THRESHOLD, {
+                id: `e:dw:${ws.id}:${comp.key}:${w.index}`,
+                items: w.nodes,
+                keyFor: (n) => n.task.id,
+                render: (n) => renderDagNode(n, proj.focusedTaskId, true),
+                estimateSize: EST_DAG_NODE_PX,
+                gap: 'sm',
+                ...parentRef,
+              });
+              col.append(...colKids);
+              wavesEl.append(col);
+            });
+            return wavesEl;
+          }
+          const list = mkEl('div', 'imp-tasks-dag-list');
+          const nodes = comp.waves[0]?.nodes ?? [];
+          const listKids: HTMLElement[] = [];
+          appendMaybeVirtual(listKids, virtDag && nodes.length > TASKS_VIRTUAL_THRESHOLD, {
+            id: `e:dl:${ws.id}:${comp.key}`,
+            items: nodes,
+            keyFor: (n) => n.task.id,
+            render: (n) => renderDagNode(n, proj.focusedTaskId, false),
+            estimateSize: EST_DAG_NODE_PX,
+            gap: 'sm',
+            ...parentRef,
+          });
+          list.append(...listKids);
+          return list;
+        };
+        appendMaybeVirtual(bodyKids, virtComps, {
+          id: compsSid,
+          items: dag.components,
+          keyFor: (c) => c.key,
+          render: renderComp,
+          estimateSize: EST_DAG_COMP_PX,
+          ...(virtWs ? { parentSectionId: wsSid, parentItemKey: ws.id } : {}),
+        });
+
+        if (dag.externalStubs.length > 0) {
+          const extRow = mkEl('div', 'imp-tasks-chip-row');
+          for (const st of dag.externalStubs) {
+            if (st.missing) {
+              const span = mkEl('span', 'imp-tasks-dep-stub', st.stub ?? `Missing prereq (${st.id})`);
+              extRow.append(span);
+            } else {
+              const btn = mkEl('button', 'imp-tasks-ext-stub');
+              btn.dataset['peerId'] = st.id;
+              btn.textContent = `\u2197 ${st.id}${st.peerWorkstreamTitle ? ` \u00b7 ${st.peerWorkstreamTitle}` : ''}`;
+              btn.addEventListener('click', () => focusInExplore(st.peerWorkstreamId ?? st.id));
+              extRow.append(btn);
+            }
+          }
+          bodyKids.push(extRow);
+        }
+
+        if (dag.relatesTo.length > 0 || dag.originLinks.length > 0 || rootTask) {
+          const foot = mkEl('div', 'imp-tasks-dag-footer');
+          if (rootTask) {
+            foot.append(createBtnEl(doc, 'Inspect container', { variant: 'ghost', onClick: () => openTaskDrawer(rootTask.id, `ws:${ws.id}`) }));
+          }
+          for (const rel of dag.relatesTo.slice(0, 4)) {
+            foot.append(createBtnEl(doc, `relates: ${rel.id}`, { variant: 'ghost', onClick: () => openTaskDrawer(rel.id) }));
+          }
+          for (const o of dag.originLinks.slice(0, 2)) {
+            if (o.exists && !o.deleted && (o.thread_id || o.channel)) {
+              const ch = o.channel ?? 'main';
+              foot.append(createRouteLink(doc, `from #${ch}`, { view: 'chat', channel: ch, thread: o.thread_id ?? o.id }, (p) => navigateRoute(p)));
+            }
+          }
+          if (foot.childNodes.length > 0) bodyKids.push(foot);
+        }
+        body.append(...bodyKids);
+        secKids.push(body);
+      }
+      reconcileTaskElements(sec, secKids);
+      return sec;
+    };
+
+    appendMaybeVirtual(rootKids, virtWs, {
+      id: wsSid,
+      items: proj.workstreams,
+      keyFor: (ws) => ws.id,
+      render: renderWorkstream,
+      estimateSize: EST_WORKSTREAM_ROW_PX,
+      gap: 'lg',
+    });
+    reconcileTaskElements(contentEl, rootKids);
+    return 'content';
+  }
+
+  function syncNodeSelection(el: HTMLElement): void {
+    const tid = el.dataset['taskId'];
+    if (tid !== undefined) {
+      const sel = Boolean(route.task) && tid === route.task;
+      if (el.classList.contains('is-selected') !== sel) el.classList.toggle('is-selected', sel);
+    }
+    const nk = el.dataset['navKey'];
+    if (nk !== undefined) {
+      if (cursorKey && nk === cursorKey) {
+        if (el.dataset['cursor'] !== 'true') el.dataset['cursor'] = 'true';
+      } else if (el.dataset['cursor'] !== undefined) {
+        delete el.dataset['cursor'];
+      }
+    }
+  }
+
+  function syncSelectionIn(scope: HTMLElement): void {
+    syncNodeSelection(scope);
+    for (const el of scope.querySelectorAll<HTMLElement>('[data-task-id]')) syncNodeSelection(el);
+    for (const el of scope.querySelectorAll<HTMLElement>('[data-nav-key]')) syncNodeSelection(el);
+  }
+
+  function syncSelectionAndCursor(): void {
+    syncSelectionIn(contentEl);
+  }
+
+  function computeGlobalProjection(viewer: string | undefined): GlobalViewProjection {
+    const s = getEffectiveSummary();
+    return projectGlobalView(tasks, {
+      doneTasks,
+      proposals,
+      triageItems,
+      inboxItems,
+      pendingApprovals,
+      mergeTrain: getMergeTrain(),
+      summaryCounts: s ? {
+        stageCounts: s.stageCounts ?? null,
+        runningCount: s.runningCount ?? null,
+        done30mCount: s.done30mCount ?? null,
+        done24hCount: s.done24hCount ?? null,
+      } : null,
+      filter: route,
+      focus: route.focus,
+      ...(viewer ? { viewerHandle: viewer } : {}),
+    });
+  }
+
+  function computeExploreProjection(viewer: string | undefined): ExploreViewProjection {
+    return projectExploreView(tasks, {
+      ...(serverWorkstreams !== undefined ? { workstreams: serverWorkstreams } : {}),
+      ...(serverCompletedWsCount !== undefined ? { completedWorkstreamCount: serverCompletedWsCount } : {}),
+      filter: route,
+      focus: route.focus,
+      ...(viewer ? { viewerHandle: viewer } : {}),
+    });
+  }
+
+  function syncFilterUi(allNeedsYou: NeedsYouBuckets): void {
+    const state = currentFilterState();
+    const s = getEffectiveSummary();
+    const nextShortcuts = buildTaskFilterShortcuts(tasks, allNeedsYou, state, {
+      ...(serverCompletedWsCount !== undefined ? { completedWorkstreamCount: serverCompletedWsCount } : {}),
+      stageCounts: s?.stageCounts ?? null,
+    });
+    for (const id of ['global', 'explore', 'pipeline'] as const) {
+      const want = latchedTab === id ? 'true' : 'false';
+      if (soloTabBtns[id].getAttribute('aria-selected') !== want) {
+        soloTabBtns[id].setAttribute('aria-selected', want);
+      }
+    }
+    untrack(() => {
+      if (route.q !== lastSyncedQ) {
+        lastSyncedQ = route.q;
+        if (searchDebounce === null && filterBox.value !== route.q && doc.activeElement !== filterBox.inputElement) {
+          filterBox.value = route.q;
+        }
+      }
+      if (!lastShortcuts || !sameTaskValue(lastShortcuts, nextShortcuts)) {
+        lastShortcuts = nextShortcuts;
+        filterBox.shortcuts = nextShortcuts;
+      }
+    });
+    const nextActive = latchedTab === 'pipeline'
+      ? Boolean(route.stage || route.scope || route.q.trim())
+      : hasActiveTaskViewFilter(state);
+    const nextHasTask = Boolean(route.task);
+    batch(() => {
+      if (hasFilterSig.peek() !== nextActive) hasFilterSig.value = nextActive;
+      if (hasTaskSig.peek() !== nextHasTask) hasTaskSig.value = nextHasTask;
+      if (activeTabSig.peek() !== latchedTab) activeTabSig.value = latchedTab;
+    });
+  }
+
+  const fillBoardLoadingSlot = (slot: HTMLElement, ready: boolean): void =>
+    fillSkeletonSlot(doc, slot, ready, ['head', 'row', 'row', 'row']);
+  const skel = createSkeletonGate(sig, () => loading, () => {
+    const slot = contentEl.querySelector<HTMLElement>('.imp-tasks-loading-slot');
+    if (slot) { shell.dataset['loadState'] = 'skeleton'; fillBoardLoadingSlot(slot, true); }
+  });
+
+  function syncProfileContext(viewer: string | undefined): void {
+    const seqPart = hasStoreOverlay ? (syncSig?.peek().storeEpoch ?? 0) : 0;
+    const profileCacheKey = `${dataRev?.tasksRev ?? 0}:${dataRev?.doneRev ?? 0}:${dataRev?.proposalsRev ?? 0}:${overlayGen}:${seqPart}:${viewer ?? ''}`;
+    if (!hasPassiveStoreOverlay && profileCacheKey === lastProfileCacheKey) return;
+    lastProfileCacheKey = profileCacheKey;
+    const allForProfile = doneTasks.length > 0 ? [...tasks, ...doneTasks] : tasks;
+    if (allForProfile.length > 0) storeReader.ensureHydrated(allForProfile.map((t) => t.id));
+    currentTaskIndex = buildTaskIndex(allForProfile);
+    const nextPrincipals = new Map<string, ResolvedTaskPrincipals>();
+    const overlayBlockerParts: string[] = [];
+    const probes = new Set<string>();
+    for (const t of allForProfile) {
+      const ov = hasStoreOverlay ? storeReader.readOverlay(t.id) : undefined;
+      const pr = resolveTaskPrincipals(t, ov);
+      nextPrincipals.set(t.id, pr);
+      if (hasStoreOverlay) collectTaskProbeHandles(t, pr, probes);
+      if (t.status === 'blocked' && !t.blocker && ov?.body) {
+        const b = resolveTaskBlocker(t, { byId: currentTaskIndex, viewerHandle: viewer, overlayBody: ov.body });
+        if (b) overlayBlockerParts.push(`${t.id}:${b.category}:${b.summary}`);
+      } else if (t.attention?.reason === 'stalled' && !t.attention.stall?.cause && ov?.body) {
+        const sd = resolveTaskStallDiagnosis(t, t.attention, { overlayBody: ov.body });
+        if (sd?.cause) overlayBlockerParts.push(`${t.id}:stall:${sd.cause}`);
+      } else if (t.auto_handling && !t.auto_handling.stall?.cause && ov?.body) {
+        const ad = resolveTaskAutoHandlingDiagnosis(t, t.auto_handling, { overlayBody: ov.body });
+        if (ad?.cause) overlayBlockerParts.push(`${t.id}:auto:${ad.cause}`);
+      }
+    }
+    if (hasStoreOverlay) {
+      for (const p of proposals) {
+        if (p.title.includes('@')) {
+          const text = p.title.includes('\\n') ? normalizeTaskMarkdown(p.title) : p.title;
+          for (const sp of splitTaskMentionSpans(text)) {
+            if (sp.kind === 'mention' && !sp.target.includes(':')) probes.add(sp.target);
+          }
+        }
+      }
+    }
+    if (!sameTaskPrincipalsMap(currentPrincipals, nextPrincipals)) principalsRev += 1;
+    currentPrincipals = nextPrincipals;
+    currentOverlayBlockerSig = overlayBlockerParts.join('\x01');
+    currentProfileCtx = collectTaskProfileContext({
+      viewerHandle: viewer,
+      actors: storeReader.getActors(),
+      tasks: allForProfile,
+      lookupKind: (h) => storeReader.lookupKind(h),
+    });
+    currentProfileSig = taskProfileContextSig(currentProfileCtx, hasStoreOverlay ? probes : undefined);
+  }
+
+  function renderBody(viewer: string | undefined): void {
+    syncProfileContext(viewer);
+
+    const forceTerminal = latchedTab === 'global' && needsTerminalTaskFetch(route.status, route.q, route.filter);
+    const waitingTerminal = forceTerminal && !loadedTerminal;
+    const curModeKey = fetchModeKey(latchedTab, route);
+    const waitingMode = loading && loadedModeKey !== curModeKey && !isOffline();
+    const hasItems = tasks.length > 0 || proposals.length > 0 || triageItems.length > 0 || inboxItems.length > 0 || pendingApprovals.length > 0;
+    const waitingExplore = latchedTab === 'explore'
+      && waitingMode
+      && (
+        (tasks.length === 0 && serverWorkstreams === undefined)
+        || computeExploreProjection(viewer).workstreams.length === 0
+      );
+    const showLoading = loading && ((!hasLoadedData && !hasItems) || (waitingTerminal && !isOffline()) || waitingExplore);
+    const preState = resolveTasksLoadState({
+      waitingUncached: showLoading,
+      skeletonReady: skel.ready(),
+      offlineUncached,
+      hasError: errorMsg !== null,
+      hasLoadedData,
+      hasItems,
+    });
+    const showOffline = preState === 'offline';
+    const showErrorOnly = preState === 'error';
+    skel.sync(showLoading);
+    if (showLoading) {
+      if (shell.getAttribute('aria-busy') !== 'true') shell.setAttribute('aria-busy', 'true');
+    } else if (shell.hasAttribute('aria-busy')) {
+      shell.removeAttribute('aria-busy');
+    }
+    const viewKey = `${latchedTab}\0${route.focus}\0${route.scope}\0${route.status}\0${route.filter}\0${route.q}`;
+    const s = getEffectiveSummary();
+    const deferMs = getDeferMs();
+    const summaryTuple: readonly unknown[] = [
+      s?.runningCount, s?.done30mCount, s?.done24hCount, s?.stageCounts, getMergeTrain(), deferMs,
+    ];
+    if (!lastBodySummaryTuple || !sameTaskValue(lastBodySummaryTuple, summaryTuple)) {
+      lastBodySummaryTuple = summaryTuple;
+      bodySummaryRev += 1;
+    }
+    const uiSig = [
+      sortedSetKey(collapsedStages),
+      todoExpandedOverride === null ? '' : (todoExpandedOverride ? '1' : '0'),
+      autoHandlingExpanded ? '1' : '0',
+      sortedSetKey(expandedBatches),
+      sortedSetKey(expandedWorkstreams),
+      sortedSetKey(expandedTriageIds),
+      sortedSetKey(inFlightTriageTokens),
+      String(deferMs),
+      listNudgeEnabled ? '1' : '0',
+      sortedSetKey(inFlightApprovalIds),
+      achievedOpen ? '1' : '0',
+      doneLoading ? '1' : '0',
+      doneLoaded ? '1' : '0',
+      doneNextCursorTs == null ? '' : String(doneNextCursorTs),
+      doneNextCursorId ?? '',
+    ].join('\x02');
+    const focusWait = latchedTab === 'explore' && Boolean(route.focus) && waitingMode ? 1 : 0;
+    // `route.task`, `openDecideKeys`, and `inFlightBoardActions` are excluded so drawer, Decide, and busy updates stay in place.
+    const bodyKey = `${showLoading ? 1 : 0}\0${showOffline ? 1 : 0}\0${showErrorOnly ? 1 : 0}\0${focusWait}\0${olderOfflineUncached ? 1 : 0}\0${viewKey}\0${viewer ?? ''}\0${startOfLocalDayMs(Date.now())}\0${currentProfileSig}\0${principalsRev}\0${currentOverlayBlockerSig}\0${bodySummaryRev}\0${uiSig}\0${dataSig}`;
+    if (bodyKey === lastBodyKey) {
+      preserveScrollOnNextRender = false;
+      if (showLoading) {
+        if (shell.dataset['loadState'] !== preState) shell.dataset['loadState'] = preState;
+        const slot = contentEl.querySelector<HTMLElement>('.imp-tasks-loading-slot');
+        if (slot) fillBoardLoadingSlot(slot, skel.ready());
+      }
+      syncSelectionAndCursor();
+      for (const [el, ts] of ageMap) {
+        const nextAge = formatRelativeAge(ts);
+        if (el.textContent !== nextAge) el.textContent = nextAge;
+      }
+      syncNudgeBtns();
+      return;
+    }
+
+    const sameView = viewKey === lastViewKey;
+    const keepScroll = sameView || preserveScrollOnNextRender;
+    if (sameView && inFlightBoardActions.size === 0 && inFlightTriageTokens.size === 0) {
+      if (deferOnOpenSelect(contentEl, sig, () => deferredRender, (v) => { deferredRender = v; }, renderAll)) return;
+    }
+    deferredRender = false;
+    preserveScrollOnNextRender = false;
+    lastBodyKey = bodyKey;
+    lastViewKey = viewKey;
+    searchVersion.value = searchVersion.peek() + 1;
+    const prevScroll = scrollEl.scrollTop ?? 0;
+    const prevAnchors = keepScroll && prevScroll > 0 ? virtHost.captureAnchors() : [];
+    if (sameView && !forceTerminal) {
+      const prevAchieved = contentEl.querySelector('.imp-tasks-achieved') as HTMLDetailsElement | null;
+      if (prevAchieved) achievedOpen = Boolean(prevAchieved.open);
+    }
+    const prevFocus = doc.activeElement instanceof HTMLElement && contentEl.contains(doc.activeElement)
+      ? doc.activeElement
+      : null;
+    const prevFocusNavKey = (prevFocus?.closest?.('[data-nav-key]') as HTMLElement | null | undefined)?.dataset['navKey'] ?? null;
+    ageMap.clear();
+    nextCardCache = new Map();
+    nextApprovalCardCache = new Map();
+    nextShellCache = new Map();
+    navEntries = [];
+    navByKey = new Map();
+    visibleNeedsYouTaskIds = [];
+    inBodyRender = true;
+
+    const finishNonContent = (state: string, kids: readonly HTMLElement[]): void => {
+      if (shell.dataset['loadState'] !== state) shell.dataset['loadState'] = state;
+      virtHost.clear();
+      reconcileTaskElements(contentEl, kids);
+      cardCache = nextCardCache;
+      approvalCardCache = nextApprovalCardCache;
+      shellCache = nextShellCache;
+      inBodyRender = false;
+    };
+
+    if (showLoading) {
+      const slot = mkEl('div', 'imp-tasks-loading-slot', undefined, 'board-loading');
+      slot.setAttribute('aria-hidden', 'true');
+      fillBoardLoadingSlot(slot, skel.ready());
+      finishNonContent(preState, [slot]);
+      return;
+    }
+
+    if (showOffline) {
+      finishNonContent('offline', [
+        createOfflineStateCard(
+          doc,
+          'Tasks not cached yet',
+          'Tasks have not been cached on this device yet. Reconnect to load them.',
+        ),
+      ]);
+      return;
+    }
+
+    if (showErrorOnly) {
+      finishNonContent('error', []);
+      return;
+    }
+
+    try {
+      virtHost.beginPass();
+      const nextState = latchedTab === 'explore'
+        ? renderExploreView(computeExploreProjection(viewer), waitingMode)
+        : renderGlobalView(computeGlobalProjection(viewer), viewer);
+      if (shell.dataset['loadState'] !== nextState) shell.dataset['loadState'] = nextState;
+      pinNavKey(prevFocusNavKey);
+      virtHost.commit({ sameView: keepScroll, prevScroll, anchors: prevAnchors });
+    } finally {
+      cardCache = nextCardCache;
+      approvalCardCache = nextApprovalCardCache;
+      shellCache = nextShellCache;
+      inBodyRender = false;
+    }
+    syncSelectionAndCursor();
+    flushTaskMarkdown(contentEl);
+    if (!virtHost.hasSections() && keepScroll && prevScroll > 0 && scrollEl.scrollTop !== prevScroll) {
+      scrollEl.scrollTop = prevScroll;
+    }
+    if (prevFocus && prevFocus.isConnected && doc.activeElement !== prevFocus) {
+      prevFocus.focus({ preventScroll: true });
+    } else if (prevFocus && !prevFocus.isConnected && prevFocus.dataset['navKey']) {
+      const repl = contentEl.querySelector<HTMLElement>(`[data-nav-key="${escAttr(prevFocus.dataset['navKey'])}"]`);
+      if (repl && !isTaskNodeHidden(repl, contentEl)) repl.focus({ preventScroll: true });
+    }
+  }
+
+  type LazyPipelineCtrl = import('./tasks_pipeline.js').TasksPipelineController;
+  let pipelineCtrl: LazyPipelineCtrl | null = null;
+  let pipelineLoadPromise: Promise<LazyPipelineCtrl | null> | null = null;
+  let pipelineLoadFailed = false;
+  const currentPipelineRoute = (): import('./tasks_pipeline.js').PipelineRouteInput => ({
+    window: normalizePipelineWindow(route.window),
+    stage: normalizePipelineStageParam(route.stage),
+    scope: route.scope,
+    focus: route.focus,
+    q: route.q,
+    task: route.task,
+    section: route.section ?? '',
+  });
+  function ensurePipelineCtrl(autoLoad = true): Promise<LazyPipelineCtrl | null> {
+    if (pipelineCtrl) return Promise.resolve(pipelineCtrl);
+    if (pipelineLoadPromise) return pipelineLoadPromise;
+    pipelineLoadFailed = false;
+    pipelineLoadPromise = import('./tasks_pipeline.js')
+      .then((mod) => {
+        pipelineLoadPromise = null;
+        if (sig.aborted) return null;
+        pipelineCtrl = mod.mountTasksPipeline({
+          doc,
+          container: contentEl,
+          client,
+          signal: sig,
+          getScope: () => getScope(),
+          getOfflineCache: () => getCache(),
+          isOffline: () => isOffline(),
+          isAuthRequired: () => isTasksSyncAuthRequired(syncSig?.peek()),
+          isMobile: () => isMobileSig.peek(),
+          isActive: () => inTasksSig.peek() && latchedTab === 'pipeline',
+          onNavigatePatch: (patch, replace) => {
+            navigatePatch(patch as Partial<Record<keyof TasksBoardRouteParams, string>>, replace ?? true);
+          },
+          onNavigateUrl: (url) => {
+            if (typeof host?.navigate === 'function') {
+              const u = new URL(url, 'http://imp.local');
+              const p: Record<string, string> = {};
+              u.searchParams.forEach((v, k) => { p[k] = v; });
+              host.navigate(p);
+            } else if (win) {
+              win.location.assign(url);
+            }
+          },
+          onOpenTask: (taskId) => {
+            lastLocalOpenedTask = taskId;
+            route = { ...route, tab: 'pipeline', task: taskId };
+            navigatePatch({
+              tab: 'pipeline',
+              task: taskId,
+              ...(route.window ? { window: route.window } : {}),
+              ...(route.stage ? { stage: route.stage } : {}),
+            });
+            renderAll();
+          },
+          onStateChange: (st) => {
+            if (latchedTab === 'pipeline' && shell.dataset['loadState'] !== st) {
+              shell.dataset['loadState'] = st;
+            }
+          },
+          onSearchInvalidate: () => {
+            searchVersion.value += 1;
+          },
+        });
+        if (autoLoad) {
+          pipelineCtrl.syncRoute(currentPipelineRoute(), { reload: true });
+          if (latchedTab === 'pipeline' && inTasksSig.peek()) renderAll();
+        }
+        return pipelineCtrl;
+      })
+      .catch((err: unknown) => {
+        pipelineLoadPromise = null;
+        pipelineLoadFailed = true;
+        if (!sig.aborted && latchedTab === 'pipeline') {
+          errorMsg = err instanceof Error && err.message ? err.message : 'Failed to load pipeline tab.';
+          renderAll();
+        }
+        return null;
+      });
+    return pipelineLoadPromise;
+  }
+
+  function renderAll(): void {
+    const viewer = getViewer();
+    if (latchedTab === 'pipeline') {
+      pipelineCtrl?.setActive(inTasksSig.peek());
+      pipelineCtrl?.syncMobile(isMobileSig.peek());
+      syncFilterUi(cachedNeedsYou ?? buildNeedsYou([], {}));
+      renderBanner();
+      virtHost.clear();
+      lastBodyKey = '';
+      if (pipelineCtrl) {
+        pipelineCtrl.syncRoute(currentPipelineRoute());
+        reconcileTaskElements(contentEl, [pipelineCtrl.root]);
+        const pst = pipelineCtrl.getLoadState();
+        if (shell.dataset['loadState'] !== pst) shell.dataset['loadState'] = pst;
+      } else {
+        if (shell.dataset['loadState'] !== 'quiet') shell.dataset['loadState'] = 'quiet';
+        reconcileTaskElements(contentEl, []);
+        if (inTasksSig.peek() && !pipelineLoadFailed && !isTasksSyncAuthRequired(syncSig?.peek())) {
+          void ensurePipelineCtrl(true);
+        }
+      }
+      syncInlineDrawer();
+      return;
+    }
+    pipelineCtrl?.setActive(false);
+    const nyKey = `${dataRev?.tasksRev ?? 0}:${dataRev?.proposalsRev ?? 0}:${dataRev?.triageRev ?? 0}:${dataRev?.inboxRev ?? 0}:${dataRev?.approvalsRev ?? 0}:${viewer ?? ''}:${Math.floor(Date.now() / 5_000)}`;
+    if (!cachedNeedsYou || cachedNeedsYouKey !== nyKey) {
+      cachedNeedsYouKey = nyKey;
+      cachedNeedsYou = buildNeedsYou(tasks, {
+        proposals,
+        triageItems,
+        inboxItems,
+        pendingApprovals,
+        ...(viewer ? { viewerHandle: viewer } : {}),
+      });
+    }
+    syncFilterUi(cachedNeedsYou);
+    renderBanner();
+    renderBody(viewer);
+    flushPendingDeepLink();
+    syncInlineDrawer();
+    scheduleIdlePrefetch();
+  }
+
+  function applyColdSummaryTabIfNeeded(summary: TasksSummarySnapshot | null): boolean {
+    if (tabLatched || userPickedTab || summary === null) return false;
+    const prev = latchedTab;
+    latchedTab = resolveInitialTasksTab(route.tab, getEffectiveDefaultTab(summary), summary, route.focus);
+    tabLatched = true;
+    return latchedTab !== prev;
+  }
+
+  function syncDataRevision(): void {
+    dataRev = diffTasksBoardRevision(dataRev, {
+      tasks,
+      doneTasks,
+      proposals,
+      triageItems,
+      inboxItems,
+      pendingApprovals,
+      workstreams: serverWorkstreams,
+      completedWorkstreamCount: serverCompletedWsCount,
+      pendingById,
+    });
+    dataSig = dataRev.sig;
+  }
+
+  function recomputeTasks(): void {
+    const patchedBase = pendingTaskPatches.size > 0
+      ? baseTasks.map((r) => {
+          const pp = pendingTaskPatches.get(r.id);
+          return pp ? pp.patch(r) : r;
+        })
+      : baseTasks;
+    const projected = applyTasksOutboxOverlay(patchedBase, baseProposals, peekTasksOutbox(outboxState));
+    tasks = projected.tasks;
+    proposals = hiddenProposals.size > 0
+      ? projected.proposals.filter((p) => !hiddenProposals.has(p.id))
+      : projected.proposals;
+    triageItems = hiddenTriage.size > 0
+      ? baseTriageItems.filter((it) => !hiddenTriage.has(it.id))
+      : baseTriageItems;
+    inboxItems = hiddenInbox.size > 0 || inFlightApprovalIds.size > 0
+      ? baseInboxItems.filter((ib) => !hiddenInbox.has(ib.id) && !inFlightApprovalIds.has(ib.id))
+      : baseInboxItems;
+    pendingApprovals = inFlightApprovalIds.size > 0
+      ? basePendingApprovals.filter((ap) => !inFlightApprovalIds.has(ap.id))
+      : basePendingApprovals;
+    pendingById = projected.pendingById;
+    nudgeAtById.clear();
+    for (const r of tasks) {
+      if (typeof r.last_nudged_at_ms === 'number' && r.last_nudged_at_ms > 0) nudgeAtById.set(r.id, r.last_nudged_at_ms);
+    }
+    armNudgeTimer();
+    syncDataRevision();
+  }
+
+  async function loadDone(append: boolean): Promise<void> {
+    if (sig.aborted || isOffline()) return;
+    doneReqAc?.abort();
+    doneReqAc = new AbortController();
+    const callSig = AbortSignal.any([sig, doneReqAc.signal]);
+    const startedEpoch = getTasksCacheEpoch(client);
+    doneLoading = true;
+    renderAll();
+    try {
+      const storeId = getStoreId();
+      const cache = getCache();
+      const scope = getScope(storeId, cache);
+      const url = buildTasksListUrl({
+        view: 'all',
+        status: 'done',
+        scope: 'leaves',
+        includeProposals: false,
+        limit: DONE_PAGE_LIMIT,
+        ...(append && doneNextCursorTs != null && doneNextCursorId
+          ? { cursorTs: doneNextCursorTs, cursorId: doneNextCursorId }
+          : {}),
+        ...(storeId ? { storeId } : {}),
+      });
+      const res = await singleFlightTasksGet(client, url, { scope, cache, signal: callSig });
+      if (callSig.aborted || getTasksCacheEpoch(client) !== startedEpoch) return;
+      const parsed = parseTasksListResponse(res.raw);
+      if (!parsed) throw new Error('Invalid completed tasks payload');
+      const incoming = parsed.tasks.filter((t) => t.status === 'done');
+      if (append) {
+        const merged = new Map(doneTasks.map((t) => [t.id, t]));
+        for (const t of incoming) merged.set(t.id, t);
+        doneTasks = [...merged.values()];
+      } else {
+        doneTasks = incoming;
+      }
+      doneNextCursorTs = parsed.next_cursor_ts;
+      doneNextCursorId = parsed.next_cursor_id;
+      doneLoaded = true;
+      doneLoading = false;
+      syncDataRevision();
+      renderAll();
+    } catch (err: unknown) {
+      if (callSig.aborted) return;
+      doneLoading = false;
+      if (!isOffline() && !isTaskNetworkError(err)) {
+        errorMsg = err instanceof Error ? err.message : String(err);
+      }
+      renderAll();
+    }
+  }
+
+  function resetBoardState(): void {
+    baseTasks = []; baseProposals = []; baseTriageItems = []; triageItems = [];
+    baseInboxItems = []; inboxItems = []; basePendingApprovals = []; pendingApprovals = [];
+    expandedTriageIds.clear(); resolvedApprovalGen.clear(); inFlightApprovalIds.clear(); inFlightBoardActions.clear();
+    inFlightTriageTokens.clear(); pendingTaskPatches.clear(); hiddenTriage.clear(); hiddenProposals.clear(); hiddenInbox.clear();
+    boardToasts.clear();
+    localTaskPatches.clear(); openDecideKeys.clear(); replyDrafts.clear();
+    autoHandlingExpanded = false;
+    approvalMutationGen += 1; storeGen += 1; taskMutationGen += 1;
+    hasLoadedData = false; loading = false; offlineUncached = false; olderOfflineUncached = false;
+    errorMsg = null; nextCursorTs = null; nextCursorId = null; totalTasks = null;
+    fetchedSummary = null; fetchedSummaryRaw = undefined; fetchedSummaryEtag = null;
+    loadedTerminal = false; loadedModeKey = ''; loadedPageKey = '';
+    loadedPageRaw = undefined; loadedPageEtag = null;
+    doneTasks = []; doneLoaded = false; doneLoading = false;
+    doneNextCursorTs = null; doneNextCursorId = null;
+    doneReqAc?.abort(); doneReqAc = null;
+    listMergeTrain = null; listDefaultDeferMs = null; listNudgeEnabled = true;
+    serverWorkstreams = undefined; serverCompletedWsCount = undefined;
+    lastBodyKey = ''; lastBannerKey = '';
+    dataRev = null; lastProfileCacheKey = ''; cachedNeedsYou = null; cachedNeedsYouKey = '';
+    visibleNeedsYouTaskIds = [];
+    prefetcher.cancelAll(true);
+    lastBodySummaryTuple = null; lastShortcuts = null;
+    cardCache.clear(); approvalCardCache.clear(); shellCache.clear(); ageMap.clear();
+    navEntries = []; navByKey = new Map();
+    virtHost.clear();
+    skel.clear();
+    reloadT.cancel();
+    pipelineCtrl?.resetForScopeChange();
+    recomputeTasks();
+  }
+
+  const raceAbortNull = <T,>(p: Promise<T | null>, s: AbortSignal): Promise<T | null> =>
+    s.aborted ? Promise.resolve(null) : new Promise((resolve) => {
+      const done = (v: T | null): void => { s.removeEventListener('abort', onAbort); resolve(v); };
+      const onAbort = (): void => resolve(null);
+      s.addEventListener('abort', onAbort, { once: true });
+      p.then(done, () => done(null));
+    });
+
+  async function load(append: boolean, lOpts: { readonly trailing?: boolean; readonly bypassEtag?: boolean } = {}): Promise<void> {
+    if (sig.aborted) return;
+    const initSync = syncSig?.peek();
+    const cache = getCache();
+    if (isTasksSyncAuthRequired(initSync)) { clearTasksMemoryCache(client, 'auth', cache); return; }
+    const storeId = initSync?.storeId;
+    const scope = getScope(storeId, cache);
+    if (scope.key !== lastScopeKey) {
+      lastScopeKey = scope.key;
+      syncTasksCacheScope(client, scope);
+      cancelActiveLoad();
+      resetBoardState();
+      syncTracker.reset(initSync ?? null);
+    } else {
+      syncTasksCacheScope(client, scope);
+    }
+    if (latchedTab === 'pipeline' && !append) {
+      const ctrl = await ensurePipelineCtrl(false);
+      if (ctrl && !sig.aborted && latchedTab === 'pipeline' && !isTasksSyncAuthRequired(syncSig?.peek())) {
+        ctrl.setActive(inTasksSig.peek());
+        ctrl.syncRoute(currentPipelineRoute(), { reload: false });
+        reconcileTaskElements(contentEl, [ctrl.root]);
+        await ctrl.refresh({ force: true, ...(lOpts.bypassEtag ? { bypassEtag: true } : {}) });
+        renderAll();
+      }
+      return;
+    }
+    const isExplore = latchedTab === 'explore';
+    const includeTerminal = !isExplore && needsTerminalTaskFetch(route.status, route.q, route.filter);
+    const includeCompleted = isExplore && parseTaskFilterTokens(route.filter).completed;
+    const includeArchived = isExplore ? wantsArchived(route.status, route.q) : includeTerminal;
+    const modeKey = fetchModeKey(latchedTab, route);
+    const loadKey = `${scope.key}\0${modeKey}`;
+    const offline = initSync?.phase === 'offline';
+    const curSeq = boardDeltaGen;
+    const curMutGen = getTasksMutationGen(client);
+    if (!append && !offline && reqAc && !reqAc.signal.aborted && reqScopeKey === loadKey) {
+      const wantTrailing = Boolean(lOpts.trailing || lOpts.bypassEtag || reloadQ.isPending())
+        || curSeq !== reqSeq
+        || curMutGen !== reqMutGen;
+      if (!wantTrailing && reqPromise) return reqPromise;
+      return reloadQ.enqueue(lOpts.bypassEtag);
+    }
+    cancelActiveLoad();
+    const myAc = new AbortController();
+    reqAc = myAc;
+    reqScopeKey = append ? null : loadKey;
+    reqSeq = curSeq;
+    reqMutGen = curMutGen;
+    const callSig = AbortSignal.any([sig, myAc.signal]);
+    const cursor = append && nextCursorTs != null && nextCursorId
+      ? { beforeTs: nextCursorTs, beforeId: nextCursorId }
+      : null;
+    const exploreFocus = isExplore && route.focus && !isBatchFocus(route.focus) ? route.focus : '';
+    const baseFilterKey = tasksListFilterKey(includeArchived, scope.storeId);
+    const filterKey = isExplore
+      ? `${baseFilterKey}&mode=explore&completed=${includeCompleted ? '1' : '0'}${exploreFocus ? `&focus=${exploreFocus}` : ''}`
+      : baseFilterKey;
+    const scopeKey = tasksListScopeKey(filterKey);
+    const pageKey = tasksListPageKey(filterKey, 500, cursor);
+    const summaryKey = tasksSummaryCacheKey(scope.storeId);
+    const startedEpoch = getTasksCacheEpoch(client);
+    const startedMutGen = curMutGen;
+    const startedApprovalGen = approvalMutationGen;
+    const startedTaskGen = taskMutationGen;
+    const applyParsed = (
+      parsed: NonNullable<ReturnType<typeof parseTasksListResponse>>,
+      fromNetwork: boolean,
+    ): boolean => {
+      const patchRow = (row: TaskRow): TaskRow => {
+        const lp = localTaskPatches.get(row.id);
+        if (!lp || (fromNetwork && lp.gen <= startedTaskGen)) return row;
+        return lp.row;
+      };
+      if (append) {
+        const merged = new Map(baseTasks.map((t) => [t.id, t]));
+        for (const t of parsed.tasks) merged.set(t.id, patchRow(t));
+        baseTasks = [...merged.values()];
+      } else {
+        baseTasks = localTaskPatches.size > 0 ? parsed.tasks.map(patchRow) : parsed.tasks;
+        if (fromNetwork) {
+          for (const [id, lp] of [...localTaskPatches.entries()]) {
+            if (lp.gen <= startedTaskGen) localTaskPatches.delete(id);
+          }
+        }
+        baseProposals = parsed.proposals;
+        baseTriageItems = parsed.triage_items;
+        if (fromNetwork) {
+          pruneSettledHides(hiddenProposals, startedTaskGen);
+          pruneSettledHides(hiddenTriage, startedTaskGen);
+          pruneSettledHides(hiddenInbox, startedTaskGen);
+        }
+        const keepApproval = (id: string): boolean => {
+          const rGen = resolvedApprovalGen.get(id);
+          if (rGen === undefined) return true;
+          return fromNetwork && rGen <= startedApprovalGen;
+        };
+        baseInboxItems = parsed.inbox_items.filter((ib) => keepApproval(ib.id));
+        basePendingApprovals = parsed.pending_approvals.filter((ap) => keepApproval(ap.id));
+        if (fromNetwork) {
+          for (const [id, rGen] of [...resolvedApprovalGen.entries()]) {
+            if (rGen <= startedApprovalGen) resolvedApprovalGen.delete(id);
+          }
+        }
+        listMergeTrain = parsed.merge_train;
+        listDefaultDeferMs = parsed.default_defer_ms;
+        listNudgeEnabled = parsed.nudge_enabled !== false;
+        serverWorkstreams = isExplore ? parsed.workstreams : undefined;
+        if (parsed.completed_workstream_count !== undefined) {
+          serverCompletedWsCount = parsed.completed_workstream_count;
+        } else if (!isExplore) {
+          serverCompletedWsCount = undefined;
+        }
+      }
+      hasLoadedData = true;
+      loadedModeKey = modeKey;
+      loadedTerminal = includeTerminal;
+      offlineUncached = false;
+      olderOfflineUncached = false;
+      totalTasks = parsed.total;
+      nextCursorTs = parsed.next_cursor_ts;
+      nextCursorId = parsed.next_cursor_id;
+      recomputeTasks();
+      return applyColdSummaryTabIfNeeded(getEffectiveSummary());
+    };
+
+    if (!append && !offline) syncTracker.markFetchStarted();
+    prefetcher.deferIdle();
+
+    let resolveReq = (): void => {};
+    reqPromise = new Promise<void>((r) => { resolveReq = r; });
+    try {
+      loading = true;
+      errorMsg = null;
+      let cachedHit = false;
+      let cachedStale = false;
+      let peekedPage = false;
+      const needCacheRead = append || !hasLoadedData || loadedModeKey !== modeKey || (includeTerminal && !loadedTerminal) || offline;
+      let needColdSummary = !append && getEffectiveSummary() === null;
+
+      if (needColdSummary) {
+        const peekSum = peekTasksPage(client, cache, summaryKey, scope);
+        const parsedSum = peekSum ? parseTasksSummaryPayload(peekSum.raw) : null;
+        if (parsedSum && peekSum) {
+          fetchedSummary = parsedSum;
+          fetchedSummaryRaw = peekSum.raw;
+          fetchedSummaryEtag = peekSum.etag;
+          needColdSummary = false;
+          if (applyColdSummaryTabIfNeeded(getEffectiveSummary()) && fetchModeKey(latchedTab, route) !== modeKey) {
+            reqAc = null;
+            reqPromise = null;
+            reqScopeKey = null;
+            await load(false, lOpts);
+            return;
+          }
+        }
+      }
+
+      if (needCacheRead) {
+        const peekHit = peekTasksPage(client, cache, pageKey, scope);
+        const parsedPeek = peekHit ? parseTasksListResponse(peekHit.raw) : null;
+        if (parsedPeek && peekHit) {
+          peekedPage = true;
+          cachedHit = true;
+          cachedStale = peekHit.stale;
+          if (!append) {
+            loadedPageKey = pageKey;
+            loadedPageRaw = peekHit.raw;
+            loadedPageEtag = peekHit.etag;
+          }
+          applyParsed(parsedPeek, false);
+        }
+      } else if (!append && loadedPageKey === pageKey && cache) {
+        const peekCheck = peekTasksPage(client, cache, pageKey, scope);
+        if (peekCheck && peekCheck.etag === null) loadedPageEtag = null;
+      }
+
+      if (peekedPage && (offline || (append && !cachedStale))) {
+        loading = false;
+        errorMsg = null;
+        renderAll();
+        return;
+      }
+      if (offline && !cache) {
+        loading = false;
+        errorMsg = null;
+        if (append) olderOfflineUncached = true;
+        else if (!hasLoadedData) offlineUncached = true;
+        renderAll();
+        return;
+      }
+
+      const hasHostSummaryNow = (host?.getSummary?.() ?? host?.summarySignal?.peek() ?? null) !== null;
+      const delegatedSummary = !append && !hasHostSummaryNow ? (host?.ensureSummary?.() ?? null) : null;
+      const shouldAwaitCache = Boolean(cache && ((needCacheRead && !peekedPage) || (needColdSummary && !delegatedSummary)));
+      if (peekedPage) {
+        loading = false;
+        renderAll();
+      } else if (!append && (lastBodyKey === '' || !hasLoadedData || (includeTerminal && !loadedTerminal && !offline))) {
+        renderAll();
+      }
+
+      if (shouldAwaitCache && cache) {
+        const [pageHit, sumHit] = await Promise.all([
+          needCacheRead && !peekedPage ? getTasksPage(cache, pageKey, scope) : Promise.resolve(null),
+          needColdSummary && !delegatedSummary ? getTasksPage(cache, summaryKey, scope) : Promise.resolve(null),
+        ]);
+        if (callSig.aborted || getTasksCacheEpoch(client) !== startedEpoch) return;
+        if (sumHit && fetchedSummary === null) {
+          const parsedSum = parseTasksSummaryPayload(sumHit.raw);
+          if (parsedSum) {
+            fetchedSummary = parsedSum;
+            fetchedSummaryRaw = sumHit.raw;
+            fetchedSummaryEtag = sumHit.etag;
+          }
+        }
+        const parsedPage = pageHit ? parseTasksListResponse(pageHit.raw) : null;
+        if (parsedPage && pageHit) {
+          cachedHit = true;
+          cachedStale = pageHit.stale;
+          if (!append) {
+            loadedPageKey = pageKey;
+            loadedPageRaw = pageHit.raw;
+            loadedPageEtag = pageHit.etag;
+          }
+          const flipped = applyParsed(parsedPage, false);
+          if (flipped && fetchModeKey(latchedTab, route) !== modeKey) {
+            reqAc = null;
+            reqPromise = null;
+            reqScopeKey = null;
+            await load(false, lOpts);
+            return;
+          }
+        }
+      }
+
+      if (isOffline() || (append && cachedHit && !cachedStale)) {
+        loading = false;
+        errorMsg = null;
+        if (isOffline() && !cachedHit) {
+          if (append) olderOfflineUncached = true;
+          else if (!hasLoadedData) offlineUncached = true;
+        }
+        renderAll();
+        return;
+      }
+      if (cachedHit && !peekedPage) {
+        loading = false;
+        renderAll();
+      }
+
+      const url = buildTasksListUrl({
+        view: isExplore ? 'explore' : 'all',
+        ...(isExplore ? { includeCompleted } : {}),
+        ...(exploreFocus ? { focus: exploreFocus } : {}),
+        includeArchived,
+        includeProposals: true,
+        limit: 500,
+        ...(cursor ? { cursorTs: cursor.beforeTs, cursorId: cursor.beforeId } : {}),
+        ...(storeId ? { storeId } : {}),
+      });
+      const hasHostSummary = (host?.getSummary?.() ?? host?.summarySignal?.peek() ?? null) !== null;
+      let summaryPromise: Promise<TasksSummarySnapshot | null> = Promise.resolve(null);
+      if (!append && !hasHostSummary) {
+        const delegated = delegatedSummary ?? host?.ensureSummary?.() ?? null;
+        if (delegated) {
+          summaryPromise = raceAbortNull(delegated, callSig);
+        } else {
+          const useSumEtag = !lOpts.bypassEtag && fetchedSummaryRaw !== undefined ? fetchedSummaryEtag : null;
+          const sentSumRaw = useSumEtag ? fetchedSummaryRaw : undefined;
+          summaryPromise = singleFlightTasksGet(client, buildTasksSummaryUrl(storeId), {
+            scope,
+            cache,
+            signal: callSig,
+            ...(useSumEtag && sentSumRaw !== undefined ? { etag: useSumEtag, cachedRaw: sentSumRaw } : {}),
+            ...(lOpts.bypassEtag ? { bypassEtag: true, bypassInFlight: true } : {}),
+          })
+            .then((sr) => {
+              if (callSig.aborted || getTasksCacheEpoch(client) !== startedEpoch) return null;
+              if (sr.notModified && sentSumRaw !== undefined && sr.raw === sentSumRaw && fetchedSummary !== null) {
+                fetchedSummaryEtag = sr.etag;
+                return fetchedSummary;
+              }
+              const parsedSum = parseTasksSummaryPayload(sr.raw);
+              if (parsedSum) {
+                fetchedSummaryRaw = sr.raw;
+                fetchedSummaryEtag = sr.etag;
+                void putTasksPage(client, cache, scope, {
+                  key: summaryKey,
+                  scopeKey: 'snap',
+                  kind: 'snap',
+                  raw: sr.raw,
+                  etag: sr.etag,
+                  expectedEpoch: startedEpoch,
+                });
+              }
+              return parsedSum;
+            })
+            .catch(() => null);
+        }
+      }
+
+      const canSendListEtag = !append && !lOpts.bypassEtag && hasLoadedData
+        && loadedModeKey === modeKey && loadedPageKey === pageKey
+        && loadedPageRaw !== undefined && loadedPageEtag !== null
+        && localTaskPatches.size === 0 && pendingTaskPatches.size === 0
+        && hiddenTriage.size === 0 && hiddenProposals.size === 0 && hiddenInbox.size === 0
+        && inFlightApprovalIds.size === 0 && resolvedApprovalGen.size === 0
+        && getTasksMutationGen(client) === startedMutGen;
+      const sentListRaw = canSendListEtag ? loadedPageRaw : undefined;
+      const [res, coldSummary] = await Promise.all([
+        singleFlightTasksGet(client, url, {
+          scope,
+          cache,
+          signal: callSig,
+          ...(canSendListEtag && sentListRaw !== undefined ? { etag: loadedPageEtag, cachedRaw: sentListRaw } : {}),
+          ...(lOpts.bypassEtag ? { bypassEtag: true, bypassInFlight: true } : {}),
+        }),
+        summaryPromise,
+      ]);
+      if (callSig.aborted || getTasksCacheEpoch(client) !== startedEpoch) return;
+      if (!append) syncTracker.markFetchSucceeded(res.serverSeq);
+      if (coldSummary !== null) fetchedSummary = coldSummary;
+      const mutatedMidFlight = taskMutationGen > startedTaskGen
+        || approvalMutationGen > startedApprovalGen
+        || getTasksMutationGen(client) > startedMutGen;
+
+      if (!append && res.notModified && sentListRaw !== undefined && res.raw === sentListRaw && hasLoadedData && loadedModeKey === modeKey) {
+        if (!mutatedMidFlight) loadedPageEtag = res.etag;
+        const tabFlipped = applyColdSummaryTabIfNeeded(getEffectiveSummary());
+        loading = false;
+        errorMsg = null;
+        renderAll();
+        if (tabFlipped && fetchModeKey(latchedTab, route) !== loadedModeKey) {
+          void load(false);
+        } else if (!isExplore && achievedOpen && !includeTerminal && doneLoaded) {
+          void loadDone(false);
+        }
+        return;
+      }
+
+      const parsed = parseTasksListResponse(res.raw);
+      if (!parsed) throw new Error('Invalid tasks list payload');
+      if (!append) {
+        loadedPageKey = pageKey;
+        loadedPageRaw = mutatedMidFlight ? undefined : res.raw;
+        loadedPageEtag = mutatedMidFlight ? null : res.etag;
+      }
+      if (!mutatedMidFlight) {
+        const asOfSeq = res.serverSeq ?? undefined;
+        void putTasksPage(client, cache, scope, {
+          key: pageKey,
+          scopeKey,
+          kind: 'tasks',
+          raw: res.raw,
+          etag: res.etag,
+          expectedEpoch: startedEpoch,
+          ...(asOfSeq !== undefined ? { asOfSeq } : {}),
+        });
+      }
+      const tabFlipped = applyParsed(parsed, true);
+      loading = false;
+      errorMsg = null;
+      renderAll();
+      if (tabFlipped && fetchModeKey(latchedTab, route) !== loadedModeKey) {
+        void load(false);
+      } else if (!isExplore && achievedOpen && !includeTerminal && doneLoaded && !append) {
+        void loadDone(false);
+      }
+    } catch (err: unknown) {
+      if (callSig.aborted) return;
+      loading = false;
+      if (!append) syncTracker.markFetchFailed();
+      if (isOffline() || isTaskNetworkError(err)) {
+        errorMsg = null;
+        if (append) olderOfflineUncached = true;
+        else if (!hasLoadedData) offlineUncached = true;
+      } else {
+        errorMsg = err instanceof Error ? err.message : String(err);
+      }
+      renderAll();
+    } finally {
+      if (reqAc === myAc) {
+        reqAc = null; reqPromise = null; reqScopeKey = null;
+        const alive = !sig.aborted && !myAc.signal.aborted;
+        if (!reloadQ.finish(alive, (bp) => load(false, { bypassEtag: bp }))) {
+          if (!sig.aborted && (pendingDeepLinkFocus || pendingDeepLinkTask)) flushPendingDeepLink();
+          if (alive) { prefetcher.resume(); scheduleIdlePrefetch(); }
+        }
+      }
+      resolveReq();
+    }
+  }
+  function isDoneDetailsOpen(): boolean {
+    const det = contentEl.querySelector<HTMLDetailsElement>('.imp-tasks-achieved');
+    return Boolean(det?.open);
+  }
+
+  function scrollToNavKey(key: string, align: ScrollAlign = 'nearest'): HTMLElement | null {
+    const entry = navByKey.get(key);
+    if (entry?.path && entry.path.length > 0) {
+      const lastIdx = entry.path.length - 1;
+      for (let i = 0; i <= lastIdx; i += 1) {
+        const [sid, itemKey] = entry.path[i]!;
+        if (i < lastIdx) {
+          const pm = virtHost.getMounted(sid, itemKey);
+          if (!pm || pm.dataset['vpinned'] === 'true') {
+            if (!virtHost.scrollToKey(sid, itemKey, 'start')) return null;
+          }
+        } else {
+          const existing = virtHost.getMounted(sid, itemKey);
+          if (existing && existing.dataset['vpinned'] !== 'true' && existing.dataset['navKey'] !== key) {
+            const sub = existing.querySelector<HTMLElement>(`[data-nav-key="${escAttr(key)}"]`);
+            if (sub) {
+              if (!virtHost.isHidden()) {
+                sub.scrollIntoView?.({ block: align });
+                virtHost.sync(false);
+              }
+              return sub;
+            }
+          }
+          const mounted = virtHost.scrollToKey(sid, itemKey, align);
+          if (!mounted) return null;
+          if (mounted.dataset['navKey'] === key) return mounted;
+          const sub = mounted.querySelector<HTMLElement>(`[data-nav-key="${escAttr(key)}"]`);
+          if (sub && !virtHost.isHidden()) {
+            sub.scrollIntoView?.({ block: align });
+            virtHost.sync(false);
+          }
+          return sub;
+        }
+      }
+    }
+    return contentEl.querySelector<HTMLElement>(`[data-nav-key="${escAttr(key)}"]`);
+  }
+
+  function revealNavKeyForSearch(key: string): HTMLElement | null {
+    const el = scrollToNavKey(key, 'center');
+    if (!el) return null;
+    cursorKey = el.dataset['navKey'] ?? key;
+    pinNavKey(cursorKey);
+    syncSelectionAndCursor();
+    return el;
+  }
+
+  // Reveal helper for PageSearchSource & deep links: auto-expands collapsed stage, batch, Todo, Done, or workstream.
+  function revealTaskRow(taskId: string, openDrawerFallback: boolean, align: ScrollAlign = 'center'): HTMLElement | null {
+    const viewer = getViewer();
+    let changed = false;
+    if (latchedTab === 'explore') {
+      const ep = computeExploreProjection(viewer);
+      const ws = ep.wsByTaskId.get(taskId);
+      if (ws && !expandedWorkstreams.has(ws.id) && ep.focusedWorkstreamId !== ws.id) {
+        expandedWorkstreams.add(ws.id);
+        changed = true;
+      }
+    } else {
+      const gp = computeGlobalProjection(viewer);
+      for (const st of [gp.blocked, gp.inProgress, gp.inReview]) {
+        if (st.rows.some((r) => r.task.id === taskId) && collapsedStages.delete(st.id)) changed = true;
+      }
+      for (const g of gp.approvedBatches) {
+        if (g.rows.some((r) => r.task.id === taskId)) {
+          if (collapsedStages.delete('approved')) changed = true;
+          if (!isBatchExpanded(g, gp)) {
+            expandedBatches.add(g.key);
+            changed = true;
+          }
+        }
+      }
+      if (gp.todo.rows.some((r) => r.task.id === taskId) && !isTodoExpanded(gp)) {
+        todoExpandedOverride = true;
+        changed = true;
+      }
+    }
+    if (changed) renderAll();
+    const navKey = `task:${taskId}`;
+    const entry = navByKey.get(navKey);
+    if (entry?.inDone) {
+      const det = contentEl.querySelector<HTMLDetailsElement>('.imp-tasks-achieved');
+      if (det && !det.open) {
+        det.open = true;
+        achievedOpen = true;
+        const sumEl = det.children[0] as HTMLElement | undefined;
+        if (sumEl) sumEl.textContent = formatDoneRollupLabel(lastDone30m, lastDone24h, true);
+      }
+    }
+    const el = (entry?.path ? scrollToNavKey(navKey, align) : null)
+      ?? contentEl.querySelector<HTMLElement>(`[data-task-id="${escAttr(taskId)}"]`);
+    if (el) {
+      const det = el.closest('details') as HTMLDetailsElement | null;
+      if (det && !det.open) {
+        det.open = true;
+        achievedOpen = true;
+      }
+      cursorKey = el.dataset['navKey'] ?? navKey;
+      pinNavKey(cursorKey);
+      syncSelectionAndCursor();
+      return el;
+    }
+    if (openDrawerFallback) openTaskDrawer(taskId);
+    return null;
+  }
+
+  function revealTaskForSearch(taskId: string): HTMLElement | null {
+    return revealTaskRow(taskId, true, 'center');
+  }
+
+  function focusDeepLinkTarget(el: HTMLElement): void {
+    const ae = doc.activeElement;
+    if (ae && ae !== doc.body && ae !== doc.documentElement && !contentEl.contains(ae)) return;
+    if (isEditableElement(ae)) return;
+    el.focus({ preventScroll: true });
+  }
+
+  function flushPendingDeepLink(): void {
+    if (sig.aborted || flushingDeepLink || !hasLoadedData || !inTasksSig.peek()) return;
+    if (!pendingDeepLinkFocus && !pendingDeepLinkTask) return;
+    const settled = !loading && !reqAc;
+    if (shell.dataset['loadState'] !== 'content') {
+      if (settled) {
+        pendingDeepLinkFocus = null;
+        pendingDeepLinkTask = null;
+      }
+      return;
+    }
+    const largeBoard = virtHost.hasSections()
+      || tasks.length + doneTasks.length > TASKS_VIRTUAL_THRESHOLD
+      || (serverWorkstreams?.length ?? 0) > TASKS_VIRTUAL_THRESHOLD;
+    if (!largeBoard) {
+      if (settled) {
+        pendingDeepLinkFocus = null;
+        pendingDeepLinkTask = null;
+      }
+      return;
+    }
+    if (virtHost.isHidden()) return;
+    flushingDeepLink = true;
+    try {
+      if (pendingDeepLinkFocus) {
+        const foc = pendingDeepLinkFocus;
+        if (route.focus !== foc) {
+          pendingDeepLinkFocus = null;
+        } else {
+          let targetKey: string | null = null;
+          let align: ScrollAlign = 'center';
+          if (isBatchFocus(foc)) {
+            const bid = (parseBatchFocusId(foc) ?? '').toLowerCase();
+            const hit = navEntries.find((e) => e.key.toLowerCase() === `batch:batch:${bid}`);
+            if (hit) { targetKey = hit.key; align = 'start'; }
+          } else if (navByKey.has(`task:${foc}`)) {
+            targetKey = `task:${foc}`;
+          } else if (navByKey.has(`ws:${foc}`)) {
+            targetKey = `ws:${foc}`;
+            align = 'start';
+          }
+          const el = targetKey ? scrollToNavKey(targetKey, align) : null;
+          if (el) {
+            pendingDeepLinkFocus = null;
+            if (targetKey && !navByKey.get(targetKey)?.path) {
+              el.scrollIntoView?.({ block: align });
+              virtHost.sync(false);
+            }
+            cursorKey = el.dataset['navKey'] ?? targetKey;
+            pinNavKey(cursorKey);
+            syncSelectionAndCursor();
+            focusDeepLinkTarget(el);
+          } else if (settled) {
+            pendingDeepLinkFocus = null;
+          }
+        }
+      }
+      if (pendingDeepLinkTask) {
+        const tid = pendingDeepLinkTask;
+        if (route.task !== tid) {
+          pendingDeepLinkTask = null;
+        } else {
+          const already = contentEl.querySelector<HTMLElement>(`[data-task-id="${escAttr(tid)}"]`);
+          const align: ScrollAlign = already && already.dataset['vpinned'] !== 'true' ? 'nearest' : 'center';
+          const el = revealTaskRow(tid, false, align);
+          if (el) {
+            pendingDeepLinkTask = null;
+            if (!navByKey.get(`task:${tid}`)?.path) {
+              el.scrollIntoView?.({ block: align });
+              virtHost.sync(false);
+            }
+            focusDeepLinkTarget(el);
+          } else if (settled) {
+            pendingDeepLinkTask = null;
+          }
+        }
+      }
+    } finally {
+      flushingDeepLink = false;
+    }
+  }
+
+  // Keyboard navigation (`1`/`2`, `j`/`k`, `ArrowDown`/`ArrowUp`, `Enter`, `/`, `Escape`; `3` unbound).
+  function getNavigableKeys(): readonly string[] {
+    if (!virtHost.hasSections()) {
+      return [...contentEl.querySelectorAll<HTMLElement>('[data-nav-key]')]
+        .filter((el) => !isTaskNodeHidden(el, contentEl))
+        .map((el) => el.dataset['navKey'] ?? '')
+        .filter(Boolean);
+    }
+    const doneOpen = isDoneDetailsOpen();
+    const out: string[] = [];
+    for (const e of navEntries) {
+      if (e.inDone && !doneOpen) continue;
+      out.push(e.key);
+    }
+    return out;
+  }
+
+  function resolveActiveCursorEl(): HTMLElement | null {
+    if (!cursorKey) return null;
+    const entry = navByKey.get(cursorKey);
+    if (entry?.inDone && !isDoneDetailsOpen()) return null;
+    const mounted = contentEl.querySelector<HTMLElement>(`[data-nav-key="${escAttr(cursorKey)}"]`);
+    if (mounted) return isTaskNodeHidden(mounted, contentEl) ? null : mounted;
+    if (!entry?.path) return null;
+    const el = scrollToNavKey(cursorKey, 'nearest');
+    return el && !isTaskNodeHidden(el, contentEl) ? el : null;
+  }
+
+  function moveCursor(delta: 1 | -1): void {
+    const keys = getNavigableKeys();
+    if (keys.length === 0) return;
+    const curIdx = cursorKey ? keys.indexOf(cursorKey) : -1;
+    const nextIdx = curIdx < 0
+      ? (delta > 0 ? 0 : keys.length - 1)
+      : Math.max(0, Math.min(keys.length - 1, curIdx + delta));
+    const nextKey = keys[nextIdx]!;
+    const entry = navByKey.get(nextKey);
+    const target = scrollToNavKey(nextKey, 'nearest');
+    if (!target) return;
+    const prevCursor = cursorKey;
+    cursorKey = target.dataset['navKey'] ?? nextKey;
+    if (prevCursor && prevCursor !== cursorKey && isTaskNavKey(prevCursor)) {
+      prefetcher.cancelDwell('focus', prevCursor.slice(5));
+    }
+    pinNavKey(cursorKey);
+    syncSelectionAndCursor();
+    target.focus({ preventScroll: true });
+    prefetcher.dwell(isTaskNavKey(cursorKey) ? cursorKey.slice(5) : '', 'focus');
+    if (!entry?.path) {
+      target.scrollIntoView?.({ block: 'nearest' });
+      if (virtHost.hasSections()) virtHost.sync(false);
+    }
+  }
+
+  function activateNavRow(el: HTMLElement): void {
+    const key = el.dataset['navKey'] ?? '';
+    if (isTaskNavKey(key)) {
+      openTaskDrawer(key.slice(5), key);
+    } else if (key === 'pill:done') {
+      const det = el.closest('details') as HTMLDetailsElement | null;
+      if (det) {
+        det.open = !det.open;
+        achievedOpen = det.open;
+        det.dispatchEvent(new Event('toggle'));
+      }
+    } else {
+      el.click();
+    }
+  }
+
+  function openPageSearch(): void {
+    if (requestPageSearch({ scopeRoot: shell, actionId: 'filter' })) return;
+    if (!filterBar.hidden) {
+      (filterBox.inputElement ?? filterBox).focus({ preventScroll: true });
+    }
+  }
+
+  function stepTransientEscape(): boolean {
+    if (shell.dataset['inShell'] === 'true' && filterBox.open) {
+      filterBox.close('escape');
+      return true;
+    }
+    if (openDecideKeys.size > 0) {
+      const keys = [...openDecideKeys];
+      openDecideKeys.clear();
+      let needsFull = false;
+      for (const key of keys) {
+        const card = findNeedsYouCard(key);
+        if (card && !syncCardDecidePanel(card, key)) needsFull = true;
+      }
+      if (needsFull) {
+        lastBodyKey = '';
+        renderAll();
+      } else {
+        virtHost.remeasure();
+      }
+      return true;
+    }
+    return false;
+  }
+
+  function stepEscape(): boolean {
+    if (stepTransientEscape()) return true;
+    if (latchedTab === 'pipeline' && !route.task && pipelineCtrl?.stepEscape()) return true;
+    if (route.task) {
+      closeTaskDrawer();
+      return true;
+    }
+    if (latchedTab === 'pipeline' && pipelineCtrl?.stepEscape()) return true;
+    if (route.focus) {
+      const cur = isBatchFocus(route.focus) ? undefined : tasks.find((t) => t.id === route.focus);
+      const parentId = cur?.parent_id && cur.parent_id !== route.focus ? cur.parent_id : '';
+      route = { ...route, focus: parentId };
+      navigatePatch({ focus: parentId }, true);
+      renderAll();
+      return true;
+    }
+    if (shell.dataset['inShell'] !== 'true' && (hasFilterSig.peek() || filterBox.active || filterBox.value.length > 0)) {
+      const prev = doc.activeElement;
+      topbar.dismiss(false);
+      clearAllFilters(false);
+      recoverFilterFocus(doc, prev, shell);
+      return true;
+    }
+    return false;
+  }
+
+  const keyEngine = createKeyEngine({
+    preset: 'minimal',
+    target: null,
+    signal: sig,
+    getDoor: () => 'read',
+    onDispatch: ({ command }) => {
+      if (command === 'tasks.tab.global') setTab('global');
+      else if (command === 'tasks.tab.explore') setTab('explore');
+      else if (command === 'tasks.tab.pipeline') setTab('pipeline');
+      else if (command === 'tasks.cursor.next') moveCursor(1);
+      else if (command === 'tasks.cursor.prev') moveCursor(-1);
+      else if (command === 'tasks.search') openPageSearch();
+    },
+  });
+  const baseWhen = "view.id == 'tasks' && !focus.editable && !focus.capture && !overlay.open";
+  keyEngine.register([
+    { chord: '1', command: 'tasks.tab.global', when: baseWhen, layer: 'plugin' },
+    { chord: '2', command: 'tasks.tab.explore', when: baseWhen, layer: 'plugin' },
+    { chord: '3', command: 'tasks.tab.pipeline', when: baseWhen, layer: 'plugin' },
+    { chord: 'j', command: 'tasks.cursor.next', when: baseWhen, layer: 'plugin' },
+    { chord: 'k', command: 'tasks.cursor.prev', when: baseWhen, layer: 'plugin' },
+    { chord: '/', command: 'tasks.search', when: baseWhen, layer: 'plugin' },
+  ], { signal: sig });
+
+  if (typeof ctx.registerCommand === 'function') {
+    const cmds = [
+      ['tasks.tab.global', 'Tasks: Global', 'Switch to the Global Tasks tab.', () => setTab('global')],
+      ['tasks.tab.explore', 'Tasks: Explore', 'Switch to the Explore Tasks tab.', () => setTab('explore')],
+      ['tasks.tab.pipeline', 'Tasks: Pipeline', 'Switch to the Pipeline Tasks tab.', () => setTab('pipeline')],
+      ['tasks.search', 'Tasks: Search', 'Open page-scoped Tasks search.', () => openPageSearch()],
+      ['tasks.cursor.next', 'Tasks: Next row', 'Move cursor to the next visible Tasks row.', () => moveCursor(1)],
+      ['tasks.cursor.prev', 'Tasks: Previous row', 'Move cursor to the previous visible Tasks row.', () => moveCursor(-1)],
+      ['tasks.row.open', 'Tasks: Open row', 'Open or toggle the active Tasks row.', () => {
+        const el = resolveActiveCursorEl();
+        if (el) activateNavRow(el);
+      }],
+    ] as const;
+    for (const [id, title, description, fn] of cmds) {
+      ctx.registerCommand({ id, title, description, door: 'read', capabilities: ['ui.navigate'], run: () => { fn(); return { value: true }; } });
+    }
+  }
+
+  const hasBlockingOverlay = (): boolean => Boolean(createDlg.open) || hasTasksBlockingOverlay(doc, shell);
+
+  const handledKeyEvents = new WeakSet<Event>();
+  const onBoardKeyDown = (ev: KeyboardEvent): void => {
+    if (handledKeyEvents.has(ev)) return;
+    handledKeyEvents.add(ev);
+    if (sig.aborted || !inTasksSig.peek()) return;
+    prefetcher.deferIdle();
+    if (ev.defaultPrevented || isImeComposing(ev)) return;
+    if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
+    const rawTarget = (ev.target instanceof Element ? ev.target : null) ?? doc.activeElement;
+    const isPlainEsc = ev.key === 'Escape' && !ev.shiftKey;
+    const impSel = rawTarget?.closest?.('imp-select') as (ImpSelect | null) | undefined;
+    if (
+      isEditableElement(rawTarget)
+      || isRovingTypeaheadActive(rawTarget)
+      || rawTarget?.closest?.('imp-omnibox')
+      || rawTarget?.closest?.('imp-composer')
+      || rawTarget?.closest?.('imp-filter-box')
+      || rawTarget?.closest?.('[data-focus-capture]')
+      || (impSel && (!isPlainEsc || impSel.open || impSel.hasAttribute('open')))
+    ) {
+      return;
+    }
+    if (hasBlockingOverlay()) return;
+
+    if (ev.key === '1' || ev.key === '2' || ev.key === '3' || ev.key === 'j' || ev.key === 'k' || ev.key === '/') {
+      if (ev.shiftKey && ev.key !== '/') return;
+      keyEngine.setContext('view.id', 'tasks');
+      keyEngine.handleKeyDown(ev);
+      return;
+    }
+    if ((ev.key === 'ArrowDown' || ev.key === 'ArrowUp') && rawTarget && scrollEl.contains(rawTarget)) {
+      ev.preventDefault();
+      moveCursor(ev.key === 'ArrowDown' ? 1 : -1);
+      return;
+    }
+    if (ev.key === 'Enter' && !ev.shiftKey) {
+      if (rawTarget instanceof HTMLElement && rawTarget.dataset['navKey'] && contentEl.contains(rawTarget)) {
+        ev.preventDefault();
+        activateNavRow(rawTarget);
+        return;
+      }
+      if (isInteractiveElement(rawTarget)) return;
+      const active = resolveActiveCursorEl();
+      if (active) {
+        ev.preventDefault();
+        activateNavRow(active);
+      }
+      return;
+    }
+    if (isPlainEsc && stepEscape()) {
+      ev.preventDefault();
+    }
+  };
+  shell.addEventListener('keydown', onBoardKeyDown, { signal: sig });
+  doc.addEventListener('keydown', onBoardKeyDown, { signal: sig });
+  doc.addEventListener('imp-workbench-escape', (ev: Event) => {
+    if (sig.aborted || !inTasksSig.peek() || ev.defaultPrevented || hasBlockingOverlay()) return;
+    if (stepTransientEscape()) ev.preventDefault();
+  }, { signal: sig });
+
+  const stopTopbar = effect(() => {
+    topbar.sync({
+      inTasks: inTasksSig.value,
+      hideTrigger: hasTaskSig.value && isMobileSig.value,
+      activeTab: activeTabSig.value,
+    });
+  });
+
+  const releaseLease = acquireTasksCacheLease(client, 'board', {
+    scope: initScope,
+    onWipe: (reason) => {
+      if (reason !== 'auth' && reason !== 'purge') return;
+      cancelActiveLoad();
+      resetBoardState();
+      if (reason === 'auth') {
+        persistedFilters.value = null;
+        errorMsg = 'Authentication required.';
+      }
+      syncTracker.markFetchFailed();
+      if (!sig.aborted) renderAll();
+    },
+  });
+  const unregisterSeedProvider = registerTasksBoardSeedProvider(client, (taskId, scope) => {
+    if (sig.aborted || scope.key !== getScope().key) return null;
+    return lookupBoardSeedRow(taskId);
+  });
+
+  const stopDetailCount = effect(() => {
+    void mountedDetailCount.value;
+    if (boardInitialized && route.task) syncInlineDrawer();
+  });
+
+  const unsubParams = ctx.params.subscribe((raw) => {
+    if (!boardInitialized) return;
+    const nextScope = getScope();
+    const scopeChanged = nextScope.key !== lastScopeKey;
+    if (scopeChanged) {
+      lastScopeKey = nextScope.key;
+      syncTasksCacheScope(client, nextScope);
+      cancelActiveLoad();
+      resetBoardState();
+      syncTracker.reset(syncSig?.peek() ?? null);
+    }
+    const wasInTasks = inTasksSig.peek();
+    const nextInTasks = isTasksViewParam(raw);
+    if (!nextInTasks) {
+      cancelSearchDebounce();
+      prefetcher.cancelAll();
+      pipelineCtrl?.setActive(false);
+      virtHost.setActive(false);
+      if (shell.dataset['paneHidden'] !== 'true') shell.dataset['paneHidden'] = 'true';
+      if (wasInTasks) inTasksSig.value = false;
+      if (scopeChanged) renderAll();
+      return;
+    }
+    let next = parseTasksBoardParams(raw);
+    const prevMode = fetchModeKey(latchedTab, route);
+    const prevFocus = route.focus;
+    const prevTask = route.task;
+    const prevTab = latchedTab;
+
+    if (!prevTask && next.task && drawerReturnScrollTop === null) {
+      snapshotDrawerOrigin(cursorKey ?? `task:${next.task}`);
+    }
+
+    if (next.tab && next.tab !== lastExplicitParamTab) {
+      lastExplicitParamTab = next.tab;
+      userPickedTab = true;
+      tabLatched = true;
+      latchedTab = next.tab;
+    } else if (!next.tab) {
+      const hadExplicitTab = lastExplicitParamTab !== '';
+      lastExplicitParamTab = '';
+      if (next.focus && next.focus !== prevFocus) {
+        const flc = next.focus.toLowerCase();
+        latchedTab = (flc.startsWith('lane:') || flc.startsWith('kpi:'))
+          ? 'pipeline'
+          : (isBatchFocus(next.focus) ? 'global' : 'explore');
+        tabLatched = true;
+      } else if (hadExplicitTab) {
+        const s = getEffectiveSummary();
+        latchedTab = resolveInitialTasksTab('', getEffectiveDefaultTab(s), s, next.focus);
+        tabLatched = true;
+      }
+    }
+
+    let replacePatch: Partial<Record<keyof TasksBoardRouteParams, string>> | null = null;
+    if (next.needsTabRedirect) {
+      replacePatch = { tab: next.tab || 'global' };
+    }
+    if (!wasInTasks && !next.filter) {
+      const saved = loadTabFilter(latchedTab);
+      if (saved.filter && saved.scope === next.scope && saved.status === next.status && saved.q === next.q) {
+        next = { ...next, filter: saved.filter };
+        replacePatch = { ...(replacePatch ?? {}), filter: saved.filter };
+      }
+    } else if (wasInTasks && prevTab === latchedTab) {
+      saveTabFilter(latchedTab, filterOfRoute(next));
+    }
+
+    const prevRoute = route;
+    const externalQChanged = next.q !== prevRoute.q;
+    route = next;
+    if (externalQChanged) {
+      cancelSearchDebounce();
+      lastSyncedQ = next.q;
+      if (filterBox.value !== next.q) filterBox.value = next.q;
+    }
+
+    if (next.focus !== prevFocus) {
+      pendingDeepLinkFocus = next.focus || null;
+    }
+    if (next.task !== prevTask) {
+      if (next.task) {
+        if (lastLocalOpenedTask === next.task) {
+          lastLocalOpenedTask = null;
+          pendingDeepLinkTask = null;
+        } else {
+          pendingDeepLinkTask = next.task;
+        }
+      } else {
+        lastLocalOpenedTask = null;
+        pendingDeepLinkTask = null;
+      }
+    }
+
+    const tabHasData = latchedTab === 'pipeline' ? Boolean(pipelineCtrl?.getData()) : hasLoadedData;
+    const needLoad = scopeChanged
+      || prevMode !== fetchModeKey(latchedTab, route)
+      || (!tabHasData && !reqAc && !offlineUncached && !errorMsg && !(latchedTab === 'pipeline' && pipelineLoadPromise));
+    const sameView = prevTab === latchedTab && next.focus === prevRoute.focus && next.scope === prevRoute.scope
+      && next.status === prevRoute.status && next.filter === prevRoute.filter && next.q === prevRoute.q
+      && next.window === prevRoute.window && next.stage === prevRoute.stage && next.section === prevRoute.section;
+    const taskOnlyChange = !needLoad && wasInTasks && !scopeChanged && (lastBodyKey !== '' || latchedTab === 'pipeline') && sameView;
+
+    if (!wasInTasks) {
+      if (shell.dataset['paneHidden'] !== undefined) delete shell.dataset['paneHidden'];
+      syncMobileFlag();
+    }
+    if (!wasInTasks || !sameView || next.task !== prevTask) yieldNav(next.task);
+    batch(() => {
+      if (!inTasksSig.peek()) inTasksSig.value = true;
+      if (!wasInTasks) virtHost.setActive(true, false);
+      if (needLoad) void load(false);
+      if (taskOnlyChange) {
+        const nextHasTask = Boolean(route.task);
+        if (hasTaskSig.peek() !== nextHasTask) hasTaskSig.value = nextHasTask;
+        if (latchedTab === 'pipeline') pipelineCtrl?.syncRoute(currentPipelineRoute());
+        syncSelectionAndCursor();
+        flushPendingDeepLink();
+        syncInlineDrawer();
+      } else {
+        renderAll();
+      }
+      if (replacePatch) navigatePatch(replacePatch, true);
+    });
+    if (!wasInTasks && virtHost.hasSections()) virtHost.sync(false);
+    if (prevTask && !next.task) restoreAfterDrawerClose();
+    if (taskOnlyChange && next.task !== prevTask) scheduleIdlePrefetch();
+  });
+
+  const stopEpoch = effect(() => {
+    const ep = tasksMutationEpoch.value;
+    if (ep === lastEpoch) return;
+    lastEpoch = ep;
+    void load(false, { trailing: true, bypassEtag: true });
+  });
+
+  let lastSummaryTuple: readonly unknown[] = [
+    initSummary?.truncated, initSummary?.runningCount, initSummary?.done30mCount,
+    initSummary?.done24hCount, initSummary?.stageCounts, initSummary?.mergeTrain,
+  ];
+  const stopSummary = host?.summarySignal
+    ? effect(() => {
+        const s = host.summarySignal!.value;
+        if (s === null) return;
+        const flipped = applyColdSummaryTabIfNeeded(s);
+        const nextTuple: readonly unknown[] = [s.truncated, s.runningCount, s.done30mCount, s.done24hCount, s.stageCounts, s.mergeTrain];
+        if (flipped || !sameTaskValue(lastSummaryTuple, nextTuple)) {
+          lastSummaryTuple = nextTuple;
+          if (flipped && fetchModeKey(latchedTab, route) !== loadedModeKey) void load(false);
+          renderAll();
+        }
+      })
+    : null;
+
+  let firstSyncRun = true;
+  let lastSyncPhase = initSyncSnap?.phase;
+  const stopDelta = typeof host?.subscribeStoreDelta === 'function'
+    ? host.subscribeStoreDelta((ev) => {
+        if (!sig.aborted && isTasksRelevantDelta(ev)) { boardDeltaGen += 1; reloadT.schedule(true); }
+      }, sig)
+    : subscribeTasksScoped(ctx.subscribeScopedDelta, ['goal:', 'goal-'], ['goal'], () => {
+        if (!sig.aborted) { boardDeltaGen += 1; reloadT.schedule(true); }
+      }, sig);
+  if (typeof doc.addEventListener === 'function') {
+    doc.addEventListener('visibilitychange', () => {
+      if (sig.aborted || reloadT.hidden()) return;
+      if (virtHost.hasSections() && inTasksSig.peek()) virtHost.sync(false);
+      if (reloadT.takeDirty()) reloadT.schedule(false);
+      else scheduleIdlePrefetch();
+    }, { signal: sig });
+  }
+  const stopSync = syncSig
+    ? effect(() => {
+        const sync = syncSig.value;
+        const becameLive = lastSyncPhase !== 'live' && sync.phase === 'live';
+        lastSyncPhase = sync.phase;
+        if (firstSyncRun) {
+          firstSyncRun = false;
+          return;
+        }
+        const decision = syncTracker.observe(sync);
+        if (decision.action === 'auth_required') {
+          persistedFilters.value = null;
+          clearTasksMemoryCache(client, 'auth', getCache());
+          return;
+        }
+        const nextScope = getScope(sync.storeId);
+        const scopeChanged = decision.action === 'store_changed' || nextScope.key !== lastScopeKey;
+        if (scopeChanged) {
+          lastScopeKey = nextScope.key;
+          syncTasksCacheScope(client, nextScope);
+          cancelActiveLoad();
+          resetBoardState();
+          syncTracker.reset(sync);
+          reloadT.markLoaded();
+          void load(false);
+          return;
+        }
+        if (decision.recoveredLive) invalidateTasksDetailFreshness(client);
+        if (decision.action === 'none' || (hasDeltaFilter && !decision.recoveredLive)) {
+          if (becameLive && hasLoadedData && !isPrefetchBusy()) scheduleIdlePrefetch();
+          return;
+        }
+        if (decision.recoveredLive) olderOfflineUncached = false;
+        reloadT.schedule(!decision.recoveredLive);
+      })
+    : null;
+
+  let firstOutbox = true;
+  const stopOutbox = outboxState
+    ? effect(() => {
+        void outboxState.outbox.value;
+        if (firstOutbox) { firstOutbox = false; return; }
+        if (sig.aborted) return;
+        reproject();
+      })
+    : null;
+
+  if (typeof doc.addEventListener === 'function') {
+    doc.addEventListener(TASKS_TOOL_ACCESS_SYNC_EVENT, (ev: Event) => {
+      if (sig.aborted) return;
+      const detail = (ev as CustomEvent<{
+        readonly kind?: string;
+        readonly id?: string;
+        readonly storeId?: string;
+        readonly source?: string;
+      } | undefined>).detail;
+      if (!detail || detail.source === 'tasks') return;
+      const curStore = (getStoreId() ?? 'default').trim() || 'default';
+      if (detail.storeId && detail.storeId !== curStore) return;
+      if (detail.kind === 'resolved' && detail.id) {
+        markApprovalResolved(detail.id);
+        dismissApprovalLocal(detail.id);
+      } else if (detail.kind === 'requested' && detail.id) {
+        resolvedApprovalGen.delete(detail.id);
+      }
+      reloadT.schedule(false, 60);
+    }, { signal: sig });
+  }
+
+  let disposed = false;
+  const dispose = (): void => {
+    if (disposed) return;
+    disposed = true;
+    unsubParams();
+    stopTopbar();
+    stopDetailCount();
+    stopEpoch();
+    stopSummary?.();
+    stopSync?.();
+    stopDelta?.();
+    stopOutbox?.();
+    prefetcher.dispose();
+    virtHost.dispose();
+    cardCache.clear();
+    approvalCardCache.clear();
+    shellCache.clear();
+    ageMap.clear();
+    navEntries = [];
+    navByKey.clear();
+    dataRev = null;
+    storeReader.dispose();
+    if (searchDebounce) clearTimeout(searchDebounce);
+    reloadT.cancel();
+    if (nudgeTimer) clearTimeout(nudgeTimer);
+    skel.clear();
+    inlineDrawerHandle?.dispose();
+    inlineDrawerHandle = null;
+    pipelineCtrl?.dispose();
+    pipelineCtrl = null;
+    boardToasts.clear();
+    cancelActiveLoad();
+    doneReqAc?.abort();
+    unregisterSeedProvider();
+    releaseLease();
+    ac.abort();
+    shell.remove();
+  };
+
+  registerPageSearch(shell, {
+    id: 'tasks.board',
+    label: 'Search Tasks',
+    placeholder: 'Search tasks or #tag\u2026',
+    version: searchVersion,
+    filterActive: hasFilterSig,
+    getTags: () => (latchedTab === 'pipeline' && pipelineCtrl ? pipelineCtrl.getSearchTags() : TASK_SEARCH_TAGS),
+    getFilter: () => route.q,
+    applyFilter: (q) => {
+      cancelSearchDebounce();
+      const next: TaskFilterState = { ...currentFilterState(), q };
+      topbar.dismiss(hasActiveBoardFilter(next));
+      applyFilterState(next, { replace: true });
+    },
+    clearFilter: () => {
+      topbar.dismiss(false);
+      if (latchedTab === 'pipeline') {
+        route = { ...route, q: '', scope: '', stage: '' };
+        navigatePatch({ q: '', scope: '', stage: '' }, true);
+        renderAll();
+        return;
+      }
+      clearAllFilters(false);
+    },
+    getItems: (query?: string) => {
+      if (latchedTab === 'pipeline') {
+        return pipelineCtrl ? pipelineCtrl.getSearchItems(typeof query === 'string' ? query : '') : [];
+      }
+      const viewer = getViewer();
+      const entries: Array<{ readonly task: TaskRow; readonly category: string; readonly workstream?: string }> = [];
+      let visProposals: TaskProposal[] | undefined;
+      let visTriage: TaskTriageItem[] | undefined;
+      let visInbox: TaskInboxItem[] | undefined;
+      if (latchedTab === 'explore') {
+        const ep = computeExploreProjection(viewer);
+        for (const ws of ep.workstreams) {
+          for (const tid of ws.task_ids) {
+            const t = ep.byId.get(tid);
+            if (!t) continue;
+            if (ep.hasTaskFilter && !ep.matchedTaskIds.has(tid)) continue;
+            entries.push({ task: t, category: ws.title, workstream: ws.title });
+          }
+        }
+      } else {
+        const gp = computeGlobalProjection(viewer);
+        if (gp.showNeedsYou) {
+          visProposals = [];
+          visTriage = [];
+          visInbox = [];
+          for (const r of ATTENTION_REASONS) {
+            const cat = ATTENTION_BUCKET_META[r].label;
+            for (const e of gp.needsYou[r]) {
+              if (e.kind === 'task') entries.push({ task: e.task, category: cat, ...(e.rootTitle ? { workstream: e.rootTitle } : {}) });
+              else if (e.kind === 'proposal') visProposals.push(e.proposal);
+              else if (e.kind === 'triage') visTriage.push(e.item);
+              else visInbox.push(e.item);
+            }
+          }
+        }
+        for (const st of [gp.blocked, gp.inProgress, gp.inReview, gp.approved, gp.todo]) {
+          for (const row of st.rows) {
+            entries.push({ task: row.task, category: st.label, ...(row.rootTitle ? { workstream: row.rootTitle } : {}) });
+          }
+        }
+        for (const g of gp.doneGroups) {
+          for (const row of g.items) entries.push({ task: row.task, category: 'Done' });
+        }
+        for (const row of gp.archivedRows) entries.push({ task: row.task, category: 'Archived' });
+      }
+      return buildTaskSearchItems(entries, {
+        ...(viewer ? { viewerHandle: viewer } : {}),
+        ...(visProposals ? { proposals: visProposals } : {}),
+        ...(visTriage ? { triageItems: visTriage } : {}),
+        ...(visInbox ? { inboxItems: visInbox } : {}),
+        formatStatus: statusLabel,
+        resolveTaskTarget: revealTaskForSearch,
+        resolveProposalTarget: (id) =>
+          revealNavKeyForSearch(`proposal:${id}`)
+          ?? contentEl.querySelector<HTMLElement>(`[data-proposal-id="${escAttr(id)}"]`),
+        resolvePeerTarget: (key) => revealNavKeyForSearch(key),
+      });
+    },
+  }, sig);
+
+  sig.addEventListener('abort', dispose, { once: true });
+  recomputeTasks();
+  boardInitialized = true;
+  void load(false);
+  if (lastBodyKey === '' && !sig.aborted) renderAll();
+  if (pendingInitPatch) navigatePatch(pendingInitPatch, true);
+
+  return {
+    refresh: () => load(false),
+    getActiveTab: () => latchedTab,
+    setTab,
+    dispose,
+  };
+}
+
+export function registerBoardWidgets(registry: WidgetRegistry, host?: TasksBoardHost): void {
+  ensureBoardComponents();
+  if (isTasksOutboxState(host?.state)) {
+    registerTaskOutboxExecutors({
+      state: host.state,
+      client: resolveTasksClient(host),
+      ...(host.registerActionExecutor ? { registerActionExecutor: host.registerActionExecutor } : {}),
+      onCommitted: () => bumpTasksMutationEpoch(host),
+      ...(host.signal ? { signal: host.signal } : {}),
+    });
+  }
+  registry.register(TASKS_BOARD_MANIFEST, {
+    trust: 'first-party',
+    replace: true,
+    ...(host?.signal ? { signal: host.signal } : {}),
+    factory(root: HTMLElement, ctx: WidgetContext): void {
+      mountTasksBoard(root, ctx, host);
+    },
+  });
+  registry.register(TASKS_DETAIL_MANIFEST, {
+    trust: 'first-party',
+    replace: true,
+    ...(host?.signal ? { signal: host.signal } : {}),
+    factory(root: HTMLElement, ctx: WidgetContext): void {
+      mountTasksDetail(root, ctx, host);
+    },
+  });
+}
+
 // plugins/tasks/ui — Tasks bottom-nav/rail slot, live attention badge watcher, `tasks.board`, & `tasks.detail`
 // (`specs/tasks.md`).
 // Zero cross-plugin imports: depends only on `@imp/core/*`, `@imp/components/*`, and structural Workbench host interfaces.
-
-import type { OmniboxItem, OmniboxProvider } from '@imp/components/omnibox';
-import { MISSING_VALUE } from '@imp/core/format';
-import type { ImpClient } from '@imp/core/host/client';
-import { parseOptionalSourceView } from '@imp/components/omnibox_search';
-import type { ChromeSummarySnapshot, PluginSyncStatus, QueryResult } from '@imp/core/mount';
-import { type ReadonlySignal, computed, effect, signal } from '@imp/core/reactive';
-import type { JsonValue, SyncStatus } from '@imp/core/state';
-import type { WidgetRegistry } from '@imp/core/widgets';
-import { toast } from '@imp/components/toast';
-
-import {
-  TASKS_BOARD_MANIFEST,
-  TASKS_BOARD_WIDGET,
-  type TasksBoardHandle,
-  type TasksBoardHost,
-  mountTasksBoard,
-  registerWidgets as registerBoardAndDetailWidgets,
-} from './tasks_board.js';
-import {
-  TASKS_TOOL_ACCESS_SYNC_EVENT,
-  type MergeTrainSummary,
-  type NeedsYouCounts,
-  type StageCounts,
-  type TaskDefaultTabSetting,
-  formatTasksBlocked,
-  normalizeDefaultTabSetting,
-  parseMergeTrainSummary,
-  parseNeedsYouCounts,
-  parseStageCounts,
-} from './tasks_model.js';
-import {
-  TaskApiError,
-  type TasksCacheScope,
-  type TasksCacheScopeInput,
-  type TasksOfflineCacheLike,
-  acquireTasksCacheLease,
-  clearTasksMemoryCache,
-  createTasksSyncTracker,
-  getTasksCacheEpoch,
-  getTasksMutationGen,
-  getTasksOfflineCache,
-  getTasksPage,
-  isTasksOutboxState,
-  isTasksSyncAuthRequired,
-  peekTasksPage,
-  putTasksPage,
-  resolveTasksCacheScope,
-  singleFlightTasksGet,
-  submitTaskCreate,
-  submitTaskUpdate,
-  syncTasksCacheScope,
-  tasksSummaryCacheKey,
-} from './tasks_offline.js';
-import {
-  TASKS_DETAIL_MANIFEST,
-  TASKS_DETAIL_WIDGET,
-  type TaskMarkdownOptions,
-  type TaskProfileLinkOptions,
-  type TasksDetailHandle,
-  type TasksReadableState,
-  type TasksStoreDeltaEvent,
-  type TasksStoreNodeLike,
-  type TasksSubscribeStoreDelta,
-  type TasksUiHost,
-  appendTaskInlineMarkdown,
-  bumpTasksMutationEpoch,
-  createTaskMarkdownTitleEl,
-  createTaskPrincipalBadge,
-  createTaskProfileLink,
-  createTaskResolutionBadge,
-  createTaskWaitingBadge,
-  decisionOptionVariant,
-  flushTaskMarkdown,
-  formatWaitingLabel,
-  isTasksRelevantDelta,
-  mountTasksDetail,
-  renderTaskDecisionPacket,
-  resolveTasksClient,
-  setTaskBlockMarkdown,
-  setTaskInlineMarkdown,
-  setTaskMentionText,
-  setTaskRichMarkdown,
-} from './tasks_detail.js';
-
-export {
-  TASKS_BOARD_MANIFEST,
-  TASKS_BOARD_WIDGET,
-  TASKS_DETAIL_MANIFEST,
-  TASKS_DETAIL_WIDGET,
-  appendTaskInlineMarkdown,
-  createTaskMarkdownTitleEl,
-  createTaskPrincipalBadge,
-  createTaskProfileLink,
-  createTaskResolutionBadge,
-  createTaskWaitingBadge,
-  decisionOptionVariant,
-  flushTaskMarkdown,
-  formatWaitingLabel,
-  isTasksRelevantDelta,
-  mountTasksBoard,
-  mountTasksDetail,
-  renderTaskDecisionPacket,
-  setTaskBlockMarkdown,
-  setTaskInlineMarkdown,
-  setTaskMentionText,
-  setTaskRichMarkdown,
-};
-export type {
-  TaskMarkdownOptions,
-  TaskProfileLinkOptions,
-  TasksBoardHandle,
-  TasksBoardHost,
-  TasksDetailHandle,
-  TasksStoreDeltaEvent,
-  TasksSubscribeStoreDelta,
-  TasksUiHost,
-};
-export * from './tasks_model.js';
-export * from './tasks_offline.js';
-export * from './tasks_views.js';
 
 export const TASKS_NAV_SLOT_ID = 'tasks' as const;
 export const TASKS_NAV_ORDER = 30;
@@ -374,7 +20532,7 @@ const VALID_TONES: ReadonlySet<TasksBadgeConcreteTone> = new Set([
   'danger',
 ]);
 
-const DEFAULT_PRESET_TONE: Readonly<Record<TasksBadgePreset, TasksBadgeConcreteTone>> = Object.freeze({
+const DEFAULT_PRESET_TONE: Readonly<Record<TasksBadgePreset, TasksBadgeConcreteTone>> = frz({
   in_progress: 'accent',
   needs_you: 'warn',
   waiting_on_me: 'warn',
@@ -386,9 +20544,6 @@ const DEFAULT_PRESET_TONE: Readonly<Record<TasksBadgePreset, TasksBadgeConcreteT
   none: 'neutral',
 });
 
-function isRecord(v: unknown): v is Record<string, unknown> {
-  return typeof v === 'object' && v !== null && !Array.isArray(v);
-}
 
 function readNonNegInt(v: unknown): number | null {
   if (typeof v !== 'number' || !Number.isFinite(v) || v < 0) return null;
@@ -515,7 +20670,7 @@ export function parseTasksSummaryPayload(raw: unknown): TasksSummarySnapshot | n
     return null;
   }
 
-  return Object.freeze({
+  return frz({
     count,
     hidden,
     preset,
@@ -603,7 +20758,7 @@ export function resolveTasksBadgeConfigFromSettings(snap: unknown): TasksBadgeCo
     }
   }
 
-  return Object.freeze({ preset, tone, cap, hasExplicitPreset, hasExplicitTone, hasExplicitCap });
+  return frz({ preset, tone, cap, hasExplicitPreset, hasExplicitTone, hasExplicitCap });
 }
 
 /** Stable signature of all `[plugins.tasks.badge]` settings fields for change-triggered re-fetch. */
@@ -696,7 +20851,7 @@ export function buildTasksBadgeIndicator(
   const effectiveCap = clampBadgeCap(cfg.hasExplicitCap ? cfg.cap : (summary?.cap ?? cfg.cap)) ?? DEFAULT_TASKS_BADGE_CAP;
 
   if (effectivePreset === 'none' || !summary) {
-    return Object.freeze({
+    return frz({
       tone: 'neutral',
       count: 0,
       cap: effectiveCap,
@@ -741,12 +20896,12 @@ export function buildTasksBadgeIndicator(
         : `Tasks · ${secondaryApprovals} awaiting approval`)
     : ariaLabel;
 
-  return Object.freeze({
+  return frz({
     tone,
     count,
     cap: effectiveCap,
     ...(secondaryCount > 0
-      ? { secondary: Object.freeze({ tone: secondaryTone, count: secondaryCount, cap: effectiveCap }) }
+      ? { secondary: frz({ tone: secondaryTone, count: secondaryCount, cap: effectiveCap }) }
       : {}),
     tooltip,
     ariaLabel: tooltip,
@@ -787,7 +20942,7 @@ export function createTasksSummaryWatcher(opts: TasksSummaryWatcherOptions = {})
 
   const config = computed<TasksBadgeConfig>(() => {
     const fromSettings = resolveTasksBadgeConfigFromSettings(opts.settingsSnapshot?.value ?? null);
-    return Object.freeze({
+    return frz({
       preset: manualPreset.value ?? fromSettings.preset,
       tone: manualTone.value ?? fromSettings.tone,
       cap: manualCap.value ?? fromSettings.cap,
@@ -1375,7 +21530,7 @@ const TASK_GO_SLICES: readonly {
   readonly tab: 'global' | 'explore' | 'pipeline';
   readonly status: string;
   readonly filter: string;
-}[] = Object.freeze([
+}[] = frz([
   { id: 'global', label: 'Global', description: 'Needs You and lifecycle stages', icon: 'check-square', badge: 'View', tab: 'global', status: 'all', filter: '' },
   { id: 'explore', label: 'Explore', description: 'Workstream containers and task DAG', icon: 'folder', badge: 'View', tab: 'explore', status: 'all', filter: '' },
   { id: 'pipeline', label: 'Pipeline', description: 'Pipeline stages, lanes, items, and trends & dwell', icon: 'activity', badge: 'View', tab: 'pipeline', status: 'all', filter: '' },
@@ -1656,7 +21811,7 @@ export function registerWidgets(registry: WidgetRegistry, host?: TasksRegisterWi
       void peekWatcher()?.refresh(true);
     },
   };
-  registerBoardAndDetailWidgets(registry, mergedHost);
+  registerBoardWidgets(registry, mergedHost);
   if (typeof host?.registerCommand === 'function') {
     const outbox = isTasksOutboxState(host.state) ? host.state : null;
     const resolveClient = (): Pick<ImpClient, 'fetch'> => resolveTasksClient(host);

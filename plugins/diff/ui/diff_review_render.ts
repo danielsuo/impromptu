@@ -3,35 +3,52 @@
 
 import type { ImpAvatar } from '@imp/components/avatar';
 import type { BadgeTone } from '@imp/components/badge';
+import type { ImpCallout } from '@imp/components/callout';
 import type { ImpCheckbox } from '@imp/components/checkbox';
+import type { ImpInput } from '@imp/components/input';
 import type { ImpMarkdown } from '@imp/components/markdown';
+import type { ImpMeter } from '@imp/components/meter';
 import type { ImpSelect } from '@imp/components/select';
+import type { ImpStateCard } from '@imp/components/state_card';
+import type { ImpTabs, TabsChangeDetail } from '@imp/components/tabs';
 import type { ImpTextarea } from '@imp/components/textarea';
-import { formatRelativeTime } from '@imp/core/format';
-import { el, isSafeExternalUrl, mkBadge, mkButton, mkIcon, mkSelect, setAttr, setBoolAttr, setButtonLabel, setHidden, setText, syncChildren, syncSelect } from './diff_dom.js';
+import { formatBytes, formatRelativeTime } from '@imp/core/format';
+import { el, handleListNavKey, isSafeExternalUrl, mkBadge, mkButton, mkDelta, mkIcon, mkSelect, setAttr, setBoolAttr, setButtonLabel, setHidden, setText, syncChildren, syncDelayedSkeleton, syncSelect } from './diff_dom.js';
 import {
   CHECK_META,
   KIND_META,
+  PICKER_SCOPES,
   PUBLISH_META,
   REQ_META,
   type ThreadIndex,
   type ThreadPlacement,
   VERDICT_META,
   driftBadge,
+  filterPickerItems,
   formatAnchorLabel,
+  formatCoverageLabel,
   hasReviewWriteCaps,
+  isCoverageVerified,
+  isSafeRaster,
+  isSvgPath,
   isVerdictStale,
   previewTaskGroupCount,
+  shortChangeRef,
 } from './diff_model.js';
 import type {
+  ChangeSnapshot,
   ComposerCommentKind,
   DiffCallbacks,
   DiffCommentView,
   DiffComposerState,
   DiffDraft,
+  DiffPickerScope,
   DiffTaskInfo,
   DiffThread,
   DiffUiState,
+  FileDiff,
+  FileDiffMeta,
+  ImageCompareMode,
   ReviewState,
   SubmitGrouping,
   SubmitMode,
@@ -349,29 +366,29 @@ function renderTaskChip(doc: Document, tid: string, info: DiffTaskInfo | undefin
 }
 
 export class DiffReviewDom {
-  private readonly threads = new Map<string, ThreadRefs>();
-  private readonly drafts = new Map<string, HTMLElement>();
-  private composerEl: HTMLElement | null = null;
-  private composerLabel: HTMLElement | null = null;
-  private composerKind: ImpSelect | null = null;
-  private composerTa: ImpTextarea | null = null;
-  private composerSave: HTMLElement | null = null;
-  private composerNow: HTMLElement | null = null;
-  private composerKey = '';
-  private drawerBuilt = false;
-  private drawerList: HTMLElement | null = null;
-  private drawerGroup: ImpSelect | null = null;
-  private drawerMode: ImpSelect | null = null;
-  private drawerNote: HTMLElement | null = null;
-  private drawerErr: HTMLElement | null = null;
-  private drawerStart: HTMLElement | null = null;
-  private drawerSelectAll: HTMLElement | null = null;
-  private readonly intentInputs = new Map<string, HTMLInputElement>();
-  private readonly selectedRows = new Map<string, { row: HTMLElement; body: HTMLElement; inp: HTMLInputElement }>();
+  private readonly _a = new Map<string, ThreadRefs>();
+  private readonly _b = new Map<string, HTMLElement>();
+  private _c: HTMLElement | null = null;
+  private _d: HTMLElement | null = null;
+  private _e: ImpSelect | null = null;
+  private _f: ImpTextarea | null = null;
+  private _g: HTMLElement | null = null;
+  private _h: HTMLElement | null = null;
+  private _i = '';
+  private _j = false;
+  private _k: HTMLElement | null = null;
+  private _l: ImpSelect | null = null;
+  private _m: ImpSelect | null = null;
+  private _n: HTMLElement | null = null;
+  private _o: HTMLElement | null = null;
+  private _p: HTMLElement | null = null;
+  private _q: HTMLElement | null = null;
+  private readonly _r = new Map<string, HTMLInputElement>();
+  private readonly _s = new Map<string, { row: HTMLElement; body: HTMLElement; inp: HTMLInputElement }>();
 
   syncThread(doc: Document, th: DiffThread, pl: ThreadPlacement, state: DiffUiState, cb: DiffCallbacks): HTMLElement {
     const c = th.root;
-    let ref = this.threads.get(c.id);
+    let ref = this._a.get(c.id);
     if (!ref) {
       const root = el(doc, 'article', 'df-thread');
       root.dataset['commentId'] = c.id;
@@ -396,7 +413,7 @@ export class DiffReviewDom {
 
       root.append(head, body, extras, replies, actions);
       ref = { root, head, body, extras, replies, actions, selectCb, fixBtn, replyBtn, resolveBtn, replyBox: null, replyTa: null, replySend: null, sig: '' };
-      this.threads.set(c.id, ref);
+      this._a.set(c.id, ref);
     }
 
     const busy = state.busyComments.has(c.id);
@@ -535,11 +552,11 @@ export class DiffReviewDom {
   }
 
   syncDraftCard(doc: Document, d: DiffDraft, cb: DiffCallbacks): HTMLElement {
-    let card = this.drafts.get(d.id);
+    let card = this._b.get(d.id);
     if (!card) {
       card = el(doc, 'div', 'df-draft-card');
       card.dataset['draftId'] = d.id;
-      this.drafts.set(d.id, card);
+      this._b.set(d.id, card);
     }
     const sig = `${d.kind}\0${d.publish_state}\0${d.body}`;
     if (card.dataset['sig'] === sig) return card;
@@ -562,7 +579,7 @@ export class DiffReviewDom {
   }
 
   syncComposer(doc: Document, comp: DiffComposerState, submitting: boolean, cb: DiffCallbacks): HTMLElement {
-    if (!this.composerEl) {
+    if (!this._c) {
       const box = el(doc, 'div', 'df-composer');
       box.dataset['part'] = 'comment-composer';
       const top = el(doc, 'div', 'df-composer-top');
@@ -590,60 +607,60 @@ export class DiffReviewDom {
       const save = mkButton(doc, 'Add to review', { variant: 'primary', action: 'composer-save', onAction: () => cb.onComposerSave(false) });
       bar.append(cancel, now, save);
       box.append(top, ta, bar);
-      this.composerEl = box; this.composerLabel = lbl; this.composerKind = kindSel;
-      this.composerTa = ta; this.composerSave = save; this.composerNow = now;
+      this._c = box; this._d = lbl; this._e = kindSel;
+      this._f = ta; this._g = save; this._h = now;
     }
-    setText(this.composerLabel!, comp.label);
-    setAttr(this.composerEl, 'data-anchor-kind', comp.anchor.kind);
-    syncSelect(this.composerKind!, KIND_OPTS, comp.kind);
-    if (this.composerKey !== comp.key || this.composerTa!.value !== comp.body) {
-      this.composerTa!.value = comp.body;
-      this.composerKey = comp.key;
+    setText(this._d!, comp.label);
+    setAttr(this._c, 'data-anchor-kind', comp.anchor.kind);
+    syncSelect(this._e!, KIND_OPTS, comp.kind);
+    if (this._i !== comp.key || this._f!.value !== comp.body) {
+      this._f!.value = comp.body;
+      this._i = comp.key;
     }
     const empty = !comp.body.trim();
-    setButtonLabel(this.composerSave!, comp.editingDraftId ? 'Update draft' : 'Add to review');
-    setButtonLabel(this.composerNow!, comp.kind === 'action' ? 'Start work now' : 'Save now');
-    setBoolAttr(this.composerSave!, 'disabled', empty || submitting);
-    setBoolAttr(this.composerNow!, 'disabled', empty || submitting);
-    return this.composerEl;
+    setButtonLabel(this._g!, comp.editingDraftId ? 'Update draft' : 'Add to review');
+    setButtonLabel(this._h!, comp.kind === 'action' ? 'Start work now' : 'Save now');
+    setBoolAttr(this._g!, 'disabled', empty || submitting);
+    setBoolAttr(this._h!, 'disabled', empty || submitting);
+    return this._c;
   }
 
   getComposerInput(): HTMLElement | null {
-    return this.composerTa?.textareaElement ?? this.composerTa;
+    return this._f?.textareaElement ?? this._f;
   }
 
   syncReviewDrawer(host: HTMLElement, state: DiffUiState, thIdx: ThreadIndex, cb: DiffCallbacks): void {
     const doc = host.ownerDocument;
-    if (!this.drawerBuilt) {
-      this.drawerBuilt = true;
+    if (!this._j) {
+      this._j = true;
       const top = el(doc, 'div', 'df-drawer-top');
-      this.drawerSelectAll = mkButton(doc, 'Address unresolved', {
+      this._q = mkButton(doc, 'Address unresolved', {
         variant: 'outline', action: 'select-unresolved', onAction: () => cb.onSelectAllUnresolved(),
       });
-      top.appendChild(this.drawerSelectAll);
-      this.drawerList = el(doc, 'div', 'df-drawer-list');
+      top.appendChild(this._q);
+      this._k = el(doc, 'div', 'df-drawer-list');
       const opts = el(doc, 'div', 'df-drawer-opts');
-      this.drawerGroup = mkSelect(doc, 'Task grouping', 'review-grouping', (v) => {
+      this._l = mkSelect(doc, 'Task grouping', 'review-grouping', (v) => {
         if (v === 'smart' || v === 'single_task' || v === 'per_comment') cb.onSetGrouping(v as SubmitGrouping);
       });
-      this.drawerMode = mkSelect(doc, 'Dispatch mode', 'review-mode', (v) => {
+      this._m = mkSelect(doc, 'Dispatch mode', 'review-mode', (v) => {
         if (v === 'amend' || v === 'follow_up') cb.onSetSubmitMode(v as SubmitMode);
       });
-      opts.append(this.drawerGroup, this.drawerMode);
-      this.drawerNote = el(doc, 'p', 'df-muted');
-      this.drawerErr = el(doc, 'p', 'df-err-text');
-      this.drawerErr.hidden = true;
+      opts.append(this._l, this._m);
+      this._n = el(doc, 'p', 'df-muted');
+      this._o = el(doc, 'p', 'df-err-text');
+      this._o.hidden = true;
       const foot = el(doc, 'div', 'df-drawer-foot');
-      this.drawerStart = mkButton(doc, 'Start work on 0 comments', {
+      this._p = mkButton(doc, 'Start work on 0 comments', {
         variant: 'primary', size: 'md', action: 'start-work', onAction: () => cb.onSubmitReview(),
       });
-      foot.append(this.drawerStart);
-      host.append(top, this.drawerList, opts, this.drawerNote, this.drawerErr, foot);
+      foot.append(this._p);
+      host.append(top, this._k, opts, this._n, this._o, foot);
     }
 
     const unrN = thIdx.unresolved.length;
-    setHidden(this.drawerSelectAll!, unrN === 0);
-    setButtonLabel(this.drawerSelectAll!, `Address unresolved (${unrN})`);
+    setHidden(this._q!, unrN === 0);
+    setButtonLabel(this._q!, `Address unresolved (${unrN})`);
 
     const items: HTMLElement[] = [];
     for (const d of state.drafts) {
@@ -669,7 +686,7 @@ export class DiffReviewDom {
       const th = thIdx.byId.get(cid);
       if (!th) continue;
       keepIntents.add(cid);
-      let entry = this.selectedRows.get(cid);
+      let entry = this._s.get(cid);
       if (!entry) {
         const row = el(doc, 'div', 'df-drawer-item');
         row.dataset['selectedCommentId'] = cid;
@@ -686,24 +703,24 @@ export class DiffReviewDom {
         inp.placeholder = 'Optional steering note\u2026';
         inp.setAttribute('aria-label', `Steering note for ${cid}`);
         inp.addEventListener('input', () => cb.onCommentIntent(cid, inp.value));
-        this.intentInputs.set(cid, inp);
+        this._r.set(cid, inp);
         row.append(hd, body, inp);
         entry = { row, body, inp };
-        this.selectedRows.set(cid, entry);
+        this._s.set(cid, entry);
       }
       setText(entry.body, th.root.body.slice(0, 240));
       if (entry.inp.value !== intent) entry.inp.value = intent;
       items.push(entry.row);
     }
-    for (const k of this.selectedRows.keys()) {
-      if (!keepIntents.has(k)) { this.selectedRows.delete(k); this.intentInputs.delete(k); }
+    for (const k of this._s.keys()) {
+      if (!keepIntents.has(k)) { this._s.delete(k); this._r.delete(k); }
     }
     if (!items.length) items.push(el(doc, 'p', 'df-muted', 'No drafts or selected comments yet. Press c on any hunk or select a thread.'));
-    syncChildren(this.drawerList!, items);
+    syncChildren(this._k!, items);
 
     const mutable = state.snapshot?.mutable ?? false;
-    syncSelect(this.drawerGroup!, GROUP_OPTS, state.grouping);
-    syncSelect(this.drawerMode!, [
+    syncSelect(this._l!, GROUP_OPTS, state.grouping);
+    syncSelect(this._m!, [
       { value: 'amend', label: mutable ? 'Amend change' : 'Amend (immutable)', disabled: !mutable },
       { value: 'follow_up', label: 'Follow-up task' },
     ], mutable ? state.submitMode : 'follow_up');
@@ -712,20 +729,343 @@ export class DiffReviewDom {
     const actionCount = state.drafts.filter((d) => d.kind === 'action').length + keepIntents.size;
     const est = previewTaskGroupCount(actionCount, state.grouping, mutable ? state.submitMode : 'follow_up');
     setText(
-      this.drawerNote!,
+      this._n!,
       actionCount > 0
         ? `Local action only (never publishes externally). Creates ~${est} linked task${est === 1 ? '' : 's'}.`
         : 'Local action only (never publishes externally). Questions and notes save without spawning tasks.',
     );
-    setHidden(this.drawerErr!, !state.submitError);
-    setText(this.drawerErr!, state.submitError ?? '');
-    setButtonLabel(this.drawerStart!, state.submitting ? 'Starting work\u2026' : `Start work on ${total} comment${total === 1 ? '' : 's'}`);
-    setBoolAttr(this.drawerStart!, 'disabled', total === 0 || state.submitting || state.offline);
-    setBoolAttr(this.drawerStart!, 'loading', state.submitting);
+    setHidden(this._o!, !state.submitError);
+    setText(this._o!, state.submitError ?? '');
+    setButtonLabel(this._p!, state.submitting ? 'Starting work\u2026' : `Start work on ${total} comment${total === 1 ? '' : 's'}`);
+    setBoolAttr(this._p!, 'disabled', total === 0 || state.submitting || state.offline);
+    setBoolAttr(this._p!, 'loading', state.submitting);
   }
 
   prune(liveCommentIds: ReadonlySet<string>, liveDraftIds: ReadonlySet<string>): void {
-    for (const k of this.threads.keys()) if (!liveCommentIds.has(k)) this.threads.delete(k);
-    for (const k of this.drafts.keys()) if (!liveDraftIds.has(k)) this.drafts.delete(k);
+    for (const k of this._a.keys()) if (!liveCommentIds.has(k)) this._a.delete(k);
+    for (const k of this._b.keys()) if (!liveDraftIds.has(k)) this._b.delete(k);
+  }
+}
+
+const IMG_MODES: readonly { id: ImageCompareMode; label: string }[] = [
+  { id: 'side', label: 'Side by side' },
+  { id: 'wipe', label: 'Wipe' },
+  { id: 'toggle', label: 'Toggle' },
+  { id: 'overlay', label: 'Overlay' },
+];
+
+export function mkStateCard(doc: Document, kind: 'empty' | 'error' | 'offline', title: string, desc: string, action?: HTMLElement): ImpStateCard {
+  const sc = doc.createElement('imp-state-card') as ImpStateCard;
+  sc.setAttribute('kind', kind);
+  sc.title = title;
+  sc.setAttribute('description', desc);
+  if (action) { action.dataset['slot'] = 'actions'; sc.appendChild(action); }
+  return sc;
+}
+
+export function mkCallout(doc: Document, tone: 'info' | 'success' | 'warning' | 'danger', title: string, text: string, action?: HTMLElement): ImpCallout {
+  const c = doc.createElement('imp-callout') as ImpCallout;
+  c.setAttribute('tone', tone);
+  c.title = title;
+  if (text) c.appendChild(el(doc, 'span', undefined, text));
+  if (action) { action.dataset['slot'] = 'actions'; c.appendChild(action); }
+  return c;
+}
+
+export function syncCoverageMeter(meter: ImpMeter, labelEl: HTMLElement, state: DiffUiState): void {
+  const cov = state.tour?.coverage;
+  if (!cov) { meter.hidden = true; labelEl.hidden = true; return; }
+  meter.hidden = false;
+  labelEl.hidden = false;
+  const total = cov.total_hunks + cov.total_file_only;
+  const covered = cov.covered_hunks + cov.covered_file_only;
+  const ok = isCoverageVerified(cov);
+  const lbl = formatCoverageLabel(cov);
+  setAttr(meter, 'min', '0');
+  setAttr(meter, 'max', String(Math.max(1, total)));
+  setAttr(meter, 'value', String(total === 0 ? 1 : covered));
+  setAttr(meter, 'tone', ok ? 'ok' : 'warn');
+  setAttr(meter, 'label', lbl);
+  setAttr(meter, 'data-verified', ok ? 'true' : 'false');
+  setText(labelEl, ok ? 'Verified 100% coverage' : 'Coverage incomplete');
+}
+
+export function renderBinaryOrImage(
+  doc: Document,
+  file: FileDiffMeta,
+  fd: FileDiff | undefined,
+  state: DiffUiState,
+  cb: DiffCallbacks,
+): HTMLElement {
+  const box = el(doc, 'div', 'df-media-box');
+  box.dataset['part'] = 'binary-diff';
+  const bin = fd?.binary;
+  const mime = bin?.mime_type || (isSvgPath(file.path) ? 'image/svg+xml' : file.category === 'image' ? 'image/*' : 'application/octet-stream');
+  if (isSvgPath(file.path, mime)) {
+    box.dataset['kind'] = 'svg';
+    box.appendChild(mkCallout(doc, 'info', 'SVG shown as text only', 'Inline SVG rendering is disabled for safety. Inspect the source diff below or open the file directly.'));
+    return box;
+  }
+  const pair = state.fileBlobs.get(file.path);
+  const oldSz = bin?.old_size_bytes ?? pair?.oldMeta?.size_bytes ?? null;
+  const newSz = bin?.new_size_bytes ?? pair?.newMeta?.size_bytes ?? (file.size_bytes || null);
+  const metaParts = [mime];
+  if (oldSz !== null && newSz !== null) {
+    const d = newSz - oldSz;
+    metaParts.push(`${formatBytes(oldSz)} \u2192 ${formatBytes(newSz)} (${d >= 0 ? '+' : '-'}${formatBytes(Math.abs(d))})`);
+  } else if (newSz !== null) metaParts.push(formatBytes(newSz));
+  else if (oldSz !== null) metaParts.push(formatBytes(oldSz));
+  box.appendChild(el(doc, 'div', 'df-media-meta df-mono', metaParts.join(' \u00b7 ')));
+
+  const oldSha = bin?.old_sha256 ?? pair?.oldMeta?.sha256;
+  const newSha = bin?.new_sha256 ?? pair?.newMeta?.sha256;
+  if (oldSha || newSha) {
+    const shas = el(doc, 'div', 'df-muted df-mono');
+    shas.textContent = [oldSha ? `old ${oldSha.slice(0, 16)}` : '', newSha ? `new ${newSha.slice(0, 16)}` : ''].filter(Boolean).join(' \u00b7 ');
+    box.appendChild(shas);
+  }
+
+  const safeOld = isSafeRaster(file.path, pair?.oldMeta?.mime_type ?? mime, pair?.oldMeta?.safe_inline_image ?? bin?.safe_inline_image);
+  const safeNew = isSafeRaster(file.path, pair?.newMeta?.mime_type ?? mime, pair?.newMeta?.safe_inline_image ?? bin?.safe_inline_image);
+  const canPreview = (safeOld || safeNew) && !isSvgPath(file.path, mime);
+  if (!canPreview) {
+    box.dataset['kind'] = 'binary';
+    if (file.status === 'renamed' && file.old_path) {
+      box.appendChild(el(doc, 'p', 'df-muted', `Renamed from ${file.old_path} with no content hunks.`));
+    } else if (file.status === 'mode_only') {
+      box.appendChild(el(doc, 'p', 'df-muted', `Mode changed: ${file.old_mode ?? '?'} \u2192 ${file.new_mode ?? '?'}.`));
+    } else if (file.category !== 'binary' && file.category !== 'image') {
+      box.appendChild(el(doc, 'p', 'df-muted', 'No text hunks in this file.'));
+    }
+    return box;
+  }
+
+  box.dataset['kind'] = 'image';
+  if (!pair?.oldUrl && !pair?.newUrl) {
+    if (pair?.error) box.appendChild(el(doc, 'p', 'df-err-text', pair.error));
+    if (state.snapshot?.caps.blobs || bin?.old_blob_ref || bin?.new_blob_ref) {
+      const btn = mkButton(doc, pair?.loading ? 'Loading image\u2026' : 'Load image preview', {
+        variant: 'outline', action: 'load-image', onAction: () => cb.onLoadBlobs(file.path),
+      });
+      setBoolAttr(btn, 'disabled', Boolean(pair?.loading));
+      box.appendChild(btn);
+    }
+    return box;
+  }
+
+  const mode = state.imageModes.get(file.path) ?? 'side';
+  const step = state.imageSteps.get(file.path) ?? 5;
+  const showBefore = state.imageShowBefore.has(file.path);
+  const hasBoth = Boolean(pair.oldUrl && pair.newUrl);
+  if (hasBoth) {
+    const bar = el(doc, 'div', 'df-img-bar');
+    for (const m of IMG_MODES) {
+      const b = mkButton(doc, m.label, {
+        variant: mode === m.id ? 'primary' : 'ghost', action: `img-mode-${m.id}`,
+        onAction: () => cb.onImageMode(file.path, m.id),
+      });
+      setAttr(b, 'aria-pressed', mode === m.id ? 'true' : 'false');
+      bar.appendChild(b);
+    }
+    if (mode === 'wipe' || mode === 'overlay') {
+      const rng = el(doc, 'input', 'df-img-range');
+      rng.type = 'range'; rng.min = '0'; rng.max = '10'; rng.value = String(step);
+      rng.setAttribute('aria-label', mode === 'wipe' ? 'Wipe split position' : 'After image opacity');
+      rng.addEventListener('input', () => cb.onImageStep(file.path, Number(rng.value)));
+      bar.appendChild(rng);
+    } else if (mode === 'toggle') {
+      bar.appendChild(mkButton(doc, showBefore ? 'Showing: Before' : 'Showing: After', {
+        variant: 'outline', action: 'img-toggle-side', onAction: () => cb.onImageToggleSide(file.path),
+      }));
+    }
+    box.appendChild(bar);
+  }
+
+  const mkImg = (src: string, alt: string, cls: string): HTMLImageElement => {
+    const img = el(doc, 'img', cls);
+    img.src = src; img.alt = alt; img.decoding = 'async';
+    return img;
+  };
+  const stage = el(doc, 'div', 'df-img-stage');
+  stage.dataset['mode'] = hasBoth ? mode : 'side';
+  stage.dataset['step'] = String(step);
+  if (!hasBoth || mode === 'side') {
+    if (pair.oldUrl) {
+      const fig = el(doc, 'figure', 'df-img-fig');
+      fig.append(el(doc, 'figcaption', 'df-muted', 'Before'), mkImg(pair.oldUrl, `Before ${file.path}`, 'df-img'));
+      stage.appendChild(fig);
+    }
+    if (pair.newUrl) {
+      const fig = el(doc, 'figure', 'df-img-fig');
+      fig.append(el(doc, 'figcaption', 'df-muted', 'After'), mkImg(pair.newUrl, `After ${file.path}`, 'df-img'));
+      stage.appendChild(fig);
+    }
+  } else if (mode === 'toggle') {
+    stage.appendChild(mkImg(showBefore ? pair.oldUrl! : pair.newUrl!, `${showBefore ? 'Before' : 'After'} ${file.path}`, 'df-img'));
+  } else {
+    stage.append(
+      mkImg(pair.oldUrl!, `Before ${file.path}`, 'df-img df-img-before'),
+      mkImg(pair.newUrl!, `After ${file.path}`, 'df-img df-img-after'),
+    );
+  }
+  box.appendChild(stage);
+  return box;
+}
+
+export function renderVisualChecks(doc: Document, snap: ChangeSnapshot, state: DiffUiState, cb: DiffCallbacks): HTMLElement | null {
+  const media = snap.media ?? [];
+  if (!media.length) return null;
+  const det = el(doc, 'details', 'df-visual-checks');
+  det.dataset['part'] = 'visual-checks';
+  det.appendChild(el(doc, 'summary', 'df-fix-sum', `Visual checks (${media.length})`));
+  const grid = el(doc, 'div', 'df-media-grid');
+  for (const m of media) {
+    const card = el(doc, 'div', 'df-media-item');
+    card.appendChild(el(doc, 'div', 'df-author', m.label));
+    const info = [m.mime_type, m.width && m.height ? `${m.width}\u00d7${m.height}` : '', m.size_bytes ? formatBytes(m.size_bytes) : ''].filter(Boolean).join(' \u00b7 ');
+    card.appendChild(el(doc, 'div', 'df-muted df-mono', info));
+    const safe = isSafeRaster(m.path ?? m.label, m.mime_type, m.safe_inline_image);
+    for (const [tag, ref] of [['Before', m.before_blob], ['After', m.after_blob], ['Capture', m.blob_ref]] as const) {
+      if (!ref || !safe) continue;
+      const url = state.mediaUrls.get(ref);
+      if (url) {
+        const img = el(doc, 'img', 'df-img');
+        img.src = url; img.alt = `${m.label} (${tag})`;
+        card.appendChild(img);
+      } else {
+        card.appendChild(mkButton(doc, `Load ${tag}`, { variant: 'outline', onAction: () => cb.onLoadMedia(ref) }));
+      }
+    }
+    grid.appendChild(card);
+  }
+  det.appendChild(grid);
+  return det;
+}
+
+export class DiffPickerDom {
+  private _t = false;
+  private _u: ImpTabs | null = null;
+  private _v: ImpInput | null = null;
+  private _w: HTMLElement | null = null;
+  private _x: HTMLElement | null = null;
+  private sig = '';
+
+  sync(host: HTMLElement, state: DiffUiState, cb: DiffCallbacks): void {
+    const doc = host.ownerDocument;
+    if (!this._t) {
+      this._t = true;
+      const wrap = el(doc, 'div', 'df-picker-wrap');
+      const hd = el(doc, 'div', 'df-picker-head');
+      hd.appendChild(el(doc, 'h1', 'df-title', 'Changes & reviews'));
+      const form = el(doc, 'form', 'df-picker-form');
+      const inp = doc.createElement('imp-input') as ImpInput;
+      inp.dataset['part'] = 'picker-ref-input';
+      inp.setAttribute('size', 'sm');
+      inp.setAttribute('placeholder', 'Open ref (git:HEAD, jj:@, patch:\u2026, review:\u2026)');
+      inp.setAttribute('aria-label', 'Change reference');
+      inp.addEventListener('imp-input', (ev) => {
+        const d = (ev as CustomEvent<{ value?: string }>).detail;
+        cb.onPickerInput(typeof d?.value === 'string' ? d.value : inp.value);
+      });
+      const openBtn = mkButton(doc, 'Open', {
+        variant: 'primary', action: 'picker-open',
+        onAction: () => { if (inp.value.trim()) cb.onOpenChange(inp.value.trim()); },
+      });
+      form.addEventListener('submit', (ev) => {
+        ev.preventDefault();
+        if (inp.value.trim()) cb.onOpenChange(inp.value.trim());
+      });
+      form.append(inp, openBtn);
+      this._w = mkButton(doc, 'Refresh', {
+        variant: 'ghost', icon: 'refresh-cw', action: 'picker-refresh',
+        onAction: () => cb.onRefreshPicker(true),
+      });
+      hd.append(form, this._w);
+
+      const tabs = doc.createElement('imp-tabs') as ImpTabs;
+      tabs.dataset['part'] = 'picker-tabs';
+      tabs.setAttribute('variant', 'line');
+      tabs.setAttribute('aria-label', 'Change buckets');
+      tabs.tabs = PICKER_SCOPES.map((s) => ({ id: s.id, label: s.label }));
+      tabs.addEventListener('imp-change', (ev) => {
+        const v = (ev as CustomEvent<TabsChangeDetail>).detail?.value;
+        if (v === 'incoming' || v === 'authored' || v === 'cc' || v === 'recent') cb.onPickerScope(v as DiffPickerScope);
+      });
+      this._x = el(doc, 'div', 'df-picker-list');
+      this._x.addEventListener('keydown', (ev) => { handleListNavKey(ev, this._x!, '.df-picker-row', true); });
+      this._u = tabs;
+      this._v = inp;
+      wrap.append(hd, tabs, this._x);
+      host.appendChild(wrap);
+    }
+
+    if (this._u!.value !== state.pickerScope) this._u!.value = state.pickerScope;
+    if (this._v!.value !== state.pickerInput) this._v!.value = state.pickerInput;
+    setBoolAttr(this._w!, 'loading', state.pickerLoading);
+    setBoolAttr(this._w!, 'disabled', state.pickerLoading || state.offline);
+
+    const items = filterPickerItems(state.picker?.page.items ?? [], state.route.q);
+    const sig = JSON.stringify([
+      Boolean(state.picker), state.pickerLoading, state.pickerLoadingVisible, state.pickerError, state.pickerScope, state.route.q, state.offline,
+      items.map((i) => `${i.change_ref}:${i.latest_rev ?? ''}:${i.unresolved_count ?? 0}:${i.updated_at_ms ?? 0}`),
+    ]);
+    if (this.sig === sig) return;
+    this.sig = sig;
+
+    if (!state.picker && state.pickerError) {
+      syncChildren(this._x!, [mkStateCard(
+        doc, state.offline ? 'offline' : 'error', 'Could not load changes', state.pickerError,
+        mkButton(doc, 'Retry', { variant: 'primary', onAction: () => cb.onRefreshPicker(false) }),
+      )]);
+      return;
+    }
+    if (!state.picker) {
+      syncDelayedSkeleton(this._x!, 4, state.pickerLoading && state.pickerLoadingVisible);
+      return;
+    }
+    if (!items.length) {
+      if (state.route.q.trim()) {
+        syncChildren(this._x!, [mkStateCard(
+          doc, 'empty', 'No matching changes',
+          'Clear the active search filter to view all changes in this bucket.',
+          mkButton(doc, 'Clear filter', { variant: 'outline', action: 'clear-filter', onAction: () => cb.onQueryChange('') }),
+        )]);
+        return;
+      }
+      const bucket = PICKER_SCOPES.find((s) => s.id === state.pickerScope)?.label ?? 'this bucket';
+      syncChildren(this._x!, [mkStateCard(
+        doc, 'empty', `No changes in ${bucket}`,
+        'Enter a change reference above (or run /diff <ref> from the omnibox) to open a diff.',
+        state.picker.review_providers?.some((p) => p.caps?.list_changes)
+          ? mkButton(doc, 'Check remote reviews', { variant: 'outline', onAction: () => cb.onRefreshPicker(true) })
+          : undefined,
+      )]);
+      return;
+    }
+    const rows = items.map((it) => {
+      const a = el(doc, 'a', 'df-picker-row');
+      a.href = `/?view=diff&change=${encodeURIComponent(it.change_ref)}`;
+      a.dataset['changeRef'] = it.change_ref;
+      a.addEventListener('click', (ev) => {
+        if (ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey || ev.button !== 0) return;
+        ev.preventDefault();
+        cb.onOpenChange(it.change_ref);
+      });
+      const top = el(doc, 'div', 'df-picker-row-top');
+      top.appendChild(el(doc, 'span', 'df-picker-title', it.title || it.change_ref));
+      if (it.in_attention) top.appendChild(mkBadge(doc, 'Attention', 'accent'));
+      top.appendChild(mkBadge(doc, it.state, it.state === 'landed' ? 'ok' : it.state === 'abandoned' ? 'neutral' : 'info', 'outline'));
+      if (it.unresolved_count) top.appendChild(mkBadge(doc, `${it.unresolved_count} unresolved`, 'warn'));
+      const meta = [
+        shortChangeRef(it.change_ref), it.author, it.latest_rev ? `rev ${it.latest_rev}` : '',
+        it.updated_at_ms ? formatRelativeTime(it.updated_at_ms, { now: state.nowMs, style: 'short' }) : '',
+      ].filter(Boolean).join(' \u00b7 ');
+      const sub = el(doc, 'div', 'df-picker-meta');
+      sub.appendChild(el(doc, 'span', 'df-muted df-mono', meta));
+      if (it.stats) sub.appendChild(mkDelta(doc, it.stats.added, it.stats.deleted));
+      a.append(top, sub);
+      return a;
+    });
+    syncChildren(this._x!, rows);
   }
 }

@@ -1,4 +1,4 @@
-// <imp-error-boundary> — Per-scope BoundaryOwner fault quarantine with recoverable <imp-state-card> (ui/SPEC.md §§4.2, 7.3 #44).
+// <imp-error-boundary> — Per-scope BoundaryOwner fault quarantine with recoverable <imp-state-card> (ui/SPEC.md).
 import { type DrivableHandle, attachDrivable } from '../core/drivable';
 import { announce } from '../core/focus';
 import { attachPress } from '../core/press';

@@ -1,4 +1,4 @@
-// <imp-section> — 0fr->1fr presence() disclosure & exclusive group accordion (ui/SPEC.md §7.1, §7.3 #81).
+// <imp-section> — 0fr->1fr presence() disclosure & exclusive group accordion (ui/SPEC.md).
 import { type DrivableHandle, attachDrivable } from '../core/drivable';
 import { presence } from '../core/motion';
 import { attachPress } from '../core/press';

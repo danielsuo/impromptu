@@ -6,6 +6,7 @@
 
 pub mod adapter;
 pub mod backend;
+pub mod conformance;
 pub mod daemon;
 pub use rpc::export;
 pub mod hooks;
@@ -32,13 +33,14 @@ pub mod watcher;
 
 pub use adapter::{
     caller_for_store_ctx, format_store_uri, is_memory_target, is_remote_store_target,
-    parse_store_override, parse_store_uri_scheme, parse_stores_value, redact_store_path,
+    parse_store_override, parse_store_uri_scheme, parse_stores_value,
+    redact_json_uri_passwords_in_place, redact_store_path,
     redact_store_uri, redact_uri_passwords_in_text,
     resolve_configured_store_path, resolve_configured_store_target, AttachedStore, CoreStoreSection,
     ResolvedStoreTarget, StoreAdapter, StoreAttachment, StoreAttachmentInfo, StoreBackendKind,
     GraphSchemaMode, StoreConfig, StoreHandle, StorePluginSection, resolve_store_schema_mode,
-    DEFAULT_STORE_ALIAS, REDACTED_URI_PASSWORD, STORE_BACKEND_ENV_SCOPE,
-    STORE_BACKEND_ENV_TARGET,
+    DEFAULT_STORE_ALIAS, DRIVERLESS_BACKEND_ERR_MARKER, REDACTED_URI_PASSWORD,
+    STORE_BACKEND_ENV_SCOPE, STORE_BACKEND_ENV_TARGET,
 };
 pub use backend::{
     apply_json_merge_patch, build_event, build_event_with_op_id, build_node,
@@ -72,14 +74,15 @@ pub use daemon::{
     canonical_store_path_str, ensure_store_daemon, ensure_store_daemon_for_target,
     ensure_store_daemon_with_roots, is_noop_target, register_store_daemon_command,
     open_store_path, open_store_target, resolve_shared_store_lock_path,
-    resolve_shared_store_pid_path, resolve_shared_store_socket_path, resolve_ui_discovery_path,
-    SharedStoreServer, StorePeerEndpoint,
+    resolve_shared_store_pid_path, resolve_shared_store_socket_path, resolve_store_sidecar_path,
+    resolve_ui_discovery_path, SharedStoreServer, StorePeerEndpoint, STORE_LEGACY_CONFIG_ENV,
+    STORE_PLUGIN_ROOTS_ENV,
 };
 pub use export::{
-    clamp_export_limit, table_spec_meta_key, ExportBlobMeta, ExportEdgeCursor, ExportTableInfo,
-    ExportTableKey, ExportTagCursor, StoreExportManifest, StoreExportRequest, StoreExportResult,
-    DEFAULT_EXPORT_LIMIT, EXPORT_BLOBS_PREFIX, MAX_EXPORT_LIMIT, MAX_EXPORT_PAGE_BYTES,
-    STORE_META_TABLE_SPEC_PREFIX,
+    clamp_export_limit, table_spec_meta_key, write_store_export_ndjson, ExportBlobMeta,
+    ExportEdgeCursor, ExportTableInfo, ExportTableKey, ExportTagCursor, StoreExportManifest,
+    StoreExportRecord, StoreExportRequest, StoreExportResult, DEFAULT_EXPORT_LIMIT,
+    EXPORT_BLOBS_PREFIX, MAX_EXPORT_LIMIT, MAX_EXPORT_PAGE_BYTES, STORE_META_TABLE_SPEC_PREFIX,
 };
 pub use hooks::{
     store_read_state_fn, store_write_state_fn, StoreAfterCommit, StoreHooks,
@@ -129,7 +132,7 @@ pub use rpc::{
 };
 pub use rpc_backend::{
     mint_principal_token_for_socket, resolve_unix_client_auth_token, RpcStoreBackend,
-    RpcStoreClient, RpcStoreOpener, STORE_SOCKET_ENV,
+    RpcStoreClient, RpcStoreOpener, STORE_BIN_ENV, STORE_SOCKET_BACKEND_ENV, STORE_SOCKET_ENV,
 };
 #[cfg(feature = "sqlite")]
 pub use rpc_server::SqliteStoreOpener;
@@ -155,6 +158,11 @@ pub use scratch::{
 pub use sqlite::{
     compact_sqlite_store, open_sqlite_in_memory, open_sqlite_store, CompactOptions, CompactReport,
     DefaultStoreOpener, SqliteBackend,
+};
+#[cfg(feature = "sqlite")]
+pub use sqlite_orm::export::{
+    backup_sqlite_store, import_export_ndjson_to_sqlite, SqliteBackupReport, SqliteImportReport,
+    SqliteImportTableParity,
 };
 pub use sqlite_util::{ensure_sqlite_parent_dir, retry_sqlite_busy, sq, sqlite_wal_init_sql};
 pub use store::{

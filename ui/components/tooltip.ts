@@ -1,4 +1,4 @@
-// <imp-tooltip> — WCAG 1.4.13 Top-Layer hint: 400ms cold, 0ms warm handoff & single-level Esc (ui/SPEC.md §7.3 #93).
+// <imp-tooltip> — WCAG 1.4.13 Top-Layer hint: 400ms cold, 0ms warm handoff & single-level Esc (ui/SPEC.md).
 import { type Placement, attachFloating } from '../core/floating';
 import { isElementInert, registerEscapePreemptor, setAnchorOwner } from '../core/focus';
 import { formatChord } from '../core/key';

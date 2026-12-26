@@ -1,4 +1,4 @@
-// Dev-only unified interactive Component Gallery index (ui/SPEC.md §§1.2, 2.5, 7.1, 8.2, 8.4).
+// Dev-only unified interactive Component Gallery index (ui/SPEC.md).
 // Auto-discovers every shipped v2 <imp-*> component from /custom-elements.json (CEM 2.1.0),
 // normalizes its paired ui/gallery/fixtures/<name>.fixture.ts module, and mounts
 // ui/gallery/harness.{ts,css} with live theme/scheme/contrast/density/motion/RTL/pointer/text

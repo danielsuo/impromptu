@@ -1,4 +1,4 @@
-// Gallery Lookbook + Motion Lab fixture for <imp-sheet> (ui/SPEC.md §§2.5, 7.3 #99).
+// Gallery Lookbook + Motion Lab fixture for <imp-sheet> (ui/SPEC.md).
 import { type ImpSheet } from '../../components/sheet';
 import '../../components/sheet';
 

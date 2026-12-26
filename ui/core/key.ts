@@ -1,4 +1,4 @@
-// Prefix-trie chords, WhenExpr, 4 domain-free presets, hydra modes, IME/intl & WCAG 2.1.4/2.2.1 (ui/SPEC.md §3.2).
+// Prefix-trie chords, WhenExpr, 4 domain-free presets, hydra modes, IME/intl & WCAG 2.1.4/2.2.1 (ui/SPEC.md).
 
 import type { DoorClass } from './doors';
 import {
@@ -178,6 +178,7 @@ function parseChord(c: ChordString): Stroke[] | null {
 }
 
 export const canonicalizeChord = (c: ChordString): string | null => parseChord(c)?.map((s) => s.t).join(' ') ?? null;
+export const expandChord = (c: ChordString, p: KeyPlatform = detectPlatform()): string | null => parseChord(c)?.map((s) => expand(s, p)).join(' ') ?? null;
 
 const expandMods = (m: Set<Mod>, p: KeyPlatform): Set<string> =>
   new Set(Array.from(m, (x) => (x === 'Mod' ? (p === 'mac' ? 'Meta' : 'Ctrl') : x)));
@@ -349,7 +350,21 @@ const UNDO_KEYS: Record<KeyPlatform, Set<string>> = {
 
 const DIRS = [['h', 'left'], ['j', 'down'], ['k', 'up'], ['l', 'right'], ['ArrowLeft', 'left'], ['ArrowDown', 'down'], ['ArrowUp', 'up'], ['ArrowRight', 'right']] as const;
 const NO_CAP = '!focus.capture';
-const SINGLE = '!focus.editable && !focus.capture && !focus.activatable && !focus.composite && !overlay.open';
+const BARE_C = ['!focus.editable', NO_CAP, '!overlay.open'] as const;
+const STRICT_C = ['!focus.editable', NO_CAP, '!focus.activatable', '!focus.composite', '!overlay.open'] as const;
+const SINGLE = STRICT_C.join(' && ');
+export function applyAutoSafetyGuard(chord: ChordString, when?: WhenExpr): string {
+  const t = (when ?? '').trim(), st = chord ? parseChord(chord) : null, f = st?.[0];
+  if (!st || !f) return t;
+  const cs = (!f.m.size && (f.k === 'Space' || f.k === 'Enter')) || (st.length >= 2 && isSingle(f))
+    ? STRICT_C : isSingle(f) ? BARE_C : null;
+  if (!cs) return t;
+  if (!t) return cs.join(' && ');
+  let a: Ast;
+  try { a = getW(t).a; } catch { return `${cs.join(' && ')} && (${t})`; }
+  const miss = cs.filter((c) => sat([[a, true], [[1, c.slice(1) as ContextKey], true]]));
+  return miss.length ? `${a[0] === 4 ? `(${t})` : t} && ${miss.join(' && ')}` : t;
+}
 const LIST = `${SINGLE} && pane.kind in ['list', 'feed', 'table']`;
 const EMACS_W = '!focus.editable && !focus.capture && !text.selected';
 const pb = (chord: string, command: string, when?: string, args?: Readonly<Record<string, unknown>>): KeyBinding =>

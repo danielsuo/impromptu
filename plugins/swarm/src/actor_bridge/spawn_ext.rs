@@ -4,7 +4,8 @@ use super::store_wiring::register_agent_tools;
 use super::{ActorBridge, TAG_STATUS_STARTING};
 use crate::actors::{
     actor_active_node_ids, actor_delete, actor_get, actor_patch_meta, actor_upsert_host_spawn,
-    agent_list, canonical_actor_id, is_ephemeral_actor, is_standing_lifecycle_tag,
+    agent_list, canonical_actor_id, is_ephemeral_actor, is_peer_runtime_actor,
+    is_standing_lifecycle_tag,
     mark_actor_offline, mark_actor_retired_as, next_agent_principal, strip_agent_prefix,
     ActorUpsertReq, AgentTypeId, META_MANUALLY_STOPPED, TAG_ACTOR, TAG_AGENT, TAG_OFFLINE,
 };
@@ -31,16 +32,53 @@ use tokio_util::sync::CancellationToken;
 impl SpawnExtension for ActorBridge {
     fn next_principal(&self, role: &str) -> Result<Option<String>, String> {
         let self_p = self.cfg.spawn.config().self_principal;
+        let self_owner = canonical_actor_id(&self_p)
+            .ok()
+            .filter(|id| id.starts_with("agent:"))
+            .map(|id| impromptu_store::policy::effective_controller_in_store(&self.cfg.store, &id))
+            .transpose()?
+            .flatten()
+            .and_then(|ctrl| ctrl.strip_prefix("human:").map(str::to_string));
+        if let Some(owner) = self_owner {
+            let existing = agent_list(&self.cfg.store, None, None)?;
+            let mut taken: HashSet<String> =
+                existing.into_iter().map(|a| a.short_id().to_string()).collect();
+            for live in self.cfg.spawn.list(None, false) {
+                taken.insert(strip_agent_prefix(&live.principal).to_string());
+            }
+            taken.insert(strip_agent_prefix(&self_p).to_string());
+            let raw_prefix = AgentTypeId::parse(role)
+                .map(|t| t.principal_prefix())
+                .unwrap_or_else(|_| role.replace('/', "-"));
+            for i in 1..10_000u32 {
+                let cand = crate::edges::format_owned_child_candidate(&owner, &raw_prefix, i);
+                if !taken.contains(&cand) && !self.cfg.spawn.is_running(&cand) {
+                    return Ok(Some(cand));
+                }
+            }
+            return Ok(None);
+        }
+        let human_ids: Vec<String> =
+            if impromptu_store::policy::is_multi_user_store(&self.cfg.store)? {
+                crate::actors::human_list(&self.cfg.store, None)?
+                    .into_iter()
+                    .map(|h| h.short_id().to_string())
+                    .collect()
+            } else {
+                Vec::new()
+            };
         if let Ok(agent_type) = AgentTypeId::parse(role) {
             let live = self.cfg.spawn.list(None, false);
             let mut extra: Vec<&str> = live.iter().map(|s| s.principal.as_str()).collect();
             extra.push(self_p.as_str());
+            extra.extend(human_ids.iter().map(String::as_str));
             return next_agent_principal(&self.cfg.store, &agent_type, extra)
                 .map(|id| Some(strip_agent_prefix(&id).to_string()));
         }
         let existing = agent_list(&self.cfg.store, None, None)?;
-        let taken: HashSet<String> =
+        let mut taken: HashSet<String> =
             existing.into_iter().map(|a| a.short_id().to_string()).collect();
+        taken.extend(human_ids);
         let prefix = role.replace('/', "-");
         for i in 1..10_000u32 {
             let cand = format!("{prefix}{i}");
@@ -55,6 +93,9 @@ impl SpawnExtension for ActorBridge {
         let Some(actor) = actor_get(&self.cfg.store, principal)? else {
             return Ok(None);
         };
+        if is_peer_runtime_actor(&actor) {
+            return Ok(None);
+        }
         let role = actor
             .handles_list()
             .into_iter()
@@ -209,6 +250,12 @@ impl SpawnExtension for ActorBridge {
         // so Store-scope `PoolCaps`, `ModelPoolCaps`, and `DefaultStorePolicy` can veto BEFORE launch.
         let model_out = tokio::task::spawn_blocking(move || -> Result<Option<String>, String> {
             let existing = actor_get(&st, &spec_c.principal)?;
+            if existing.as_ref().is_some_and(is_peer_runtime_actor) {
+                return Err(format!(
+                    "actor '{}' is managed by plugins/agents peer runtime and cannot be spawned natively",
+                    spec_c.principal
+                ));
+            }
             let (tags, handles, spec_json, mut meta, model) = this.build_actor_tags_and_body(
                 &parent_s,
                 &spec_c,
@@ -216,6 +263,8 @@ impl SpawnExtension for ActorBridge {
                 existing.as_ref(),
                 true,
             );
+            let is_fork = impromptu_store::policy::actor_has_fork_marker(&tags, Some(&meta));
+            crate::edges::validate_spawn_child_ownership(&st, &parent_s, &spec_c.principal, is_fork)?;
             let is_fresh = !is_reload && existing.is_none();
             let initial_head_seq = is_fresh.then(|| st.head_seq().unwrap_or(0));
             if let Some(seq) = initial_head_seq {
@@ -400,6 +449,8 @@ impl SpawnExtension for ActorBridge {
                 existing.as_ref(),
                 false,
             );
+            let is_fork = impromptu_store::policy::actor_has_fork_marker(&tags, Some(&meta));
+            crate::edges::validate_spawn_child_ownership(st, &parent_s, &spec_c.principal, is_fork)?;
             if let Some(p) = pid {
                 meta["pid"] = json!(p);
             }

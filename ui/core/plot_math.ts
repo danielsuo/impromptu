@@ -1,4 +1,4 @@
-// Headless chart math kernel (@imp/core/plot-math, ui/SPEC.md §1.1, §7.2.2). Zero DOM, zero deps.
+// Headless chart math kernel (@imp/core/plot-math, ui/SPEC.md). Zero DOM, zero deps.
 
 export type NumericColumn = readonly number[] | Float32Array | Float64Array;
 export type Column = NumericColumn | readonly (string | number | null | undefined)[];

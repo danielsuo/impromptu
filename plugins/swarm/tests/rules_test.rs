@@ -5942,3 +5942,245 @@ fn typed_tags_only_quota_admission_ignores_freeform_interactive_tags() {
         );
     }
 }
+
+#[tokio::test]
+async fn quota_scale_overlays_merge_strictest_independently_and_survive_state_node_cap() {
+    use impromptu_store::STORE_PRINCIPAL;
+    use impromptu_swarm::{
+        load_quota_scale_state, plan_dispatch_cycle, quota_scale_state_from_nodes,
+        read_quota_scale_state, read_role_pools_snapshot, BucketScaleEntry, DispatchLedger,
+        LockIndex, QuotaAdmissionClass, QuotaScalePhase, QuotaScaleQuery, QuotaScaleState,
+        TaskDispatchConfig, STATE_SPARE_QUOTA_SCALE_NODE_ID,
+    };
+    use std::collections::{BTreeMap, HashSet};
+
+    let overlay_id = format!("{}ext_quota", QuotaScaleState::OVERLAY_NODE_ID_PREFIX);
+    assert_eq!(QuotaScaleState::overlay_plugin_name(&overlay_id), Some("ext_quota"));
+    assert_eq!(QuotaScaleState::overlay_plugin_name(QuotaScaleState::OVERLAY_NODE_ID_PREFIX), None);
+    assert!(QuotaScaleState::is_scale_node_id(STATE_SPARE_QUOTA_SCALE_NODE_ID));
+    assert!(QuotaScaleState::is_scale_node_id(&overlay_id));
+    assert!(!QuotaScaleState::is_scale_node_id("state:store:swarm.other"));
+
+    let st = hooked_store();
+    let sc = Caller::store();
+    let base = QuotaScaleState {
+        updated_at_ms: 1_000,
+        buckets: BTreeMap::from([
+            (
+                "bucket:alpha".into(),
+                BucketScaleEntry {
+                    bucket_key: "bucket:alpha".into(),
+                    bucket_id: "alpha".into(),
+                    models: vec!["alpha-high".into(), "alpha-base".into()],
+                    phase: QuotaScalePhase::ScaledDown,
+                    step: 4,
+                    steps: 5,
+                    scale_bps: 8_000,
+                    min_concurrent: 1,
+                    headroom_bps: 2_000,
+                    signal: "base".into(),
+                    reason: "base alpha".into(),
+                    ..Default::default()
+                },
+            ),
+            (
+                "bucket:beta".into(),
+                BucketScaleEntry {
+                    bucket_key: "bucket:beta".into(),
+                    bucket_id: "beta".into(),
+                    models: vec!["beta-high".into()],
+                    phase: QuotaScalePhase::HardStop,
+                    step: 0,
+                    steps: 5,
+                    scale_bps: 0,
+                    min_concurrent: 1,
+                    headroom_bps: 0,
+                    signal: "base.block".into(),
+                    reason: "base beta hard stop".into(),
+                    ..Default::default()
+                },
+            ),
+        ]),
+        model_aliases: BTreeMap::from([(
+            "virtual/alpha".into(),
+            vec!["alpha-high".into(), "gamma-high".into()],
+        )]),
+    };
+    let overlay = QuotaScaleState {
+        updated_at_ms: 2_000,
+        buckets: BTreeMap::from([
+            (
+                "bucket:alpha".into(),
+                BucketScaleEntry {
+                    bucket_key: "bucket:alpha".into(),
+                    bucket_id: "alpha".into(),
+                    models: vec!["alpha-high".into()],
+                    phase: QuotaScalePhase::ScaledDown,
+                    step: 1,
+                    steps: 5,
+                    scale_bps: 2_000,
+                    min_concurrent: 1,
+                    headroom_bps: 8_000,
+                    signal: "ext.alpha".into(),
+                    reason: "overlay alpha tighter".into(),
+                    ..Default::default()
+                },
+            ),
+            (
+                "bucket:beta".into(),
+                BucketScaleEntry {
+                    bucket_key: "bucket:beta".into(),
+                    bucket_id: "beta".into(),
+                    models: vec!["beta-high".into(), "beta-extra".into()],
+                    phase: QuotaScalePhase::ScaledDown,
+                    step: 3,
+                    steps: 5,
+                    scale_bps: 6_000,
+                    min_concurrent: 1,
+                    headroom_bps: 8_000,
+                    signal: "ext.beta".into(),
+                    reason: "overlay beta looser".into(),
+                    ..Default::default()
+                },
+            ),
+        ]),
+        model_aliases: BTreeMap::from([("virtual/alpha".into(), vec!["alpha-high".into()])]),
+    };
+
+    st.commit_as(
+        &sc,
+        &[],
+        &[
+            CommitOp::PutNode {
+                id: Some(STATE_SPARE_QUOTA_SCALE_NODE_ID.into()),
+                tags: vec!["state".into()],
+                owner: STORE_PRINCIPAL.into(),
+                body: serde_json::to_value(&base).unwrap(),
+            },
+            CommitOp::PutNode {
+                id: Some(overlay_id.clone()),
+                tags: vec!["state".into()],
+                owner: STORE_PRINCIPAL.into(),
+                body: serde_json::to_value(&overlay).unwrap(),
+            },
+        ],
+    )
+    .unwrap();
+
+    // Strictest cap wins per bucket across `load_quota_scale_state`, `read_quota_scale_state`,
+    // and `quota_scale_state_from_nodes`, and model lists union cleanly.
+    let loaded = load_quota_scale_state(&st).unwrap().expect("merged scale");
+    let sf = st.scoped_state_fn(STORE_PRINCIPAL);
+    let via_sf = read_quota_scale_state(&sf).await.unwrap().expect("merged via StateFn");
+    let slice_nodes = vec![
+        st.node_get(STATE_SPARE_QUOTA_SCALE_NODE_ID).unwrap().unwrap(),
+        st.node_get(&overlay_id).unwrap().unwrap(),
+    ];
+    let via_slice = quota_scale_state_from_nodes(&slice_nodes).expect("merged via slice");
+    assert_eq!(loaded, via_sf);
+    assert_eq!(loaded, via_slice);
+    assert_eq!(loaded.buckets["bucket:alpha"].scale_bps, 2_000);
+    assert!(loaded.buckets["bucket:alpha"].models.contains(&"alpha-base".to_string()));
+    assert_eq!(loaded.buckets["bucket:beta"].phase, QuotaScalePhase::HardStop);
+    assert!(loaded.buckets["bucket:beta"].models.contains(&"beta-extra".to_string()));
+    assert_eq!(
+        loaded
+            .effective_cap(
+                4,
+                &QuotaScaleQuery::for_model(Some("virtual/alpha")),
+                QuotaAdmissionClass::Background,
+            )
+            .effective_cap,
+        1
+    );
+
+    // Even when `SpareQuota`'s own `scale_down` is disabled, active overlays remain enforced.
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_base_off = tmp.path().join("base_off.toml");
+    std::fs::write(
+        &cfg_base_off,
+        r#"
+[plugins.spare_quota.scale_down]
+enabled = false
+
+[swarm.task_dispatch]
+enabled = true
+max_concurrent_tasks = 4
+default_worker_model = "virtual/alpha"
+
+[swarm.pools.worker]
+lifecycle = "scoped"
+scope = "task"
+binding = "task_claim"
+max_concurrent = 4
+model = "virtual/alpha"
+
+[swarm.pools.reviewer]
+lifecycle = "scoped"
+scope = "task"
+binding = "task_review"
+max_concurrent = 4
+model = "beta-high"
+"#,
+    )
+    .unwrap();
+    let td_base_off = TaskDispatchConfig::from_config_path(Some(&cfg_base_off)).unwrap();
+    assert!(td_base_off.quota_scale_disabled);
+    let plan_base_off = plan_dispatch_cycle(
+        3_000,
+        &td_base_off,
+        &slice_nodes,
+        &LockIndex::default(),
+        &[],
+        &HashSet::new(),
+        &DispatchLedger::default(),
+    );
+    assert_eq!(plan_base_off.quota_scale_caps["worker"].effective_cap, 1);
+    let snap_base_off =
+        read_role_pools_snapshot(&st, Some(&cfg_base_off), &[], Some("lead"), 120, 3_000).unwrap();
+    assert_eq!(snap_base_off.pools["worker"].effective_max_concurrent, Some(1));
+    // Reviewer sees only the overlay's ScaledDown (6000 bps -> 2), not the disabled base HardStop.
+    assert_eq!(
+        snap_base_off.pools["reviewer"].quota_scale_phase,
+        Some(QuotaScalePhase::ScaledDown)
+    );
+    assert_eq!(snap_base_off.pools["reviewer"].effective_max_concurrent, Some(2));
+
+    // Disabling `[plugins.ext_quota]` ignores a lingering overlay node immediately.
+    let cfg_ov_off = tmp.path().join("ov_off.toml");
+    std::fs::write(
+        &cfg_ov_off,
+        format!(
+            "{}\n[plugins.ext_quota]\nenabled = false\n",
+            std::fs::read_to_string(&cfg_base_off).unwrap()
+        ),
+    )
+    .unwrap();
+    let td_ov_off = TaskDispatchConfig::from_config_path(Some(&cfg_ov_off)).unwrap();
+    let plan_ov_off = plan_dispatch_cycle(
+        3_000,
+        &td_ov_off,
+        &slice_nodes,
+        &LockIndex::default(),
+        &[],
+        &HashSet::new(),
+        &DispatchLedger::default(),
+    );
+    assert!(plan_ov_off.quota_scale_caps.is_empty());
+    let snap_ov_off =
+        read_role_pools_snapshot(&st, Some(&cfg_ov_off), &[], Some("lead"), 120, 3_000).unwrap();
+    assert_eq!(snap_ov_off.pools["worker"].effective_max_concurrent, None);
+
+    // Keyset-paginated `load_quota_scale_state` still finds the overlay past 600 newer state nodes
+    // (exceeding `StoreRead::Nodes`'s 500-row clamp).
+    let filler: Vec<CommitOp> = (0..600)
+        .map(|i| CommitOp::PutNode {
+            id: Some(format!("state:store:aaa.filler.{i:04}")),
+            tags: vec!["state".into()],
+            owner: STORE_PRINCIPAL.into(),
+            body: json!({ "i": i }),
+        })
+        .collect();
+    st.commit_as(&sc, &[], &filler).unwrap();
+    assert_eq!(load_quota_scale_state(&st).unwrap().as_ref(), Some(&loaded));
+}

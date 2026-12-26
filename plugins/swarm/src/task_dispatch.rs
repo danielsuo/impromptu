@@ -60,9 +60,8 @@ use crate::role_pool::{
 };
 use crate::spare_quota::{
     classify_admission_class, classify_scope_node_admission, is_interactive_role_name,
-    is_quota_scale_enabled_in_config_root, quota_scale_query_for_node,
-    quota_scale_state_from_nodes, EffectiveQuotaCap, QuotaAdmissionClass, QuotaScaleQuery,
-    QuotaScaleState, EVENT_TRACE_QUOTA_SCALE_CHANGED, STATE_SPARE_QUOTA_SCALE_NODE_ID,
+    is_quota_scale_enabled_in_config_root, quota_scale_query_for_node, EffectiveQuotaCap,
+    QuotaAdmissionClass, QuotaScaleQuery, QuotaScaleState, EVENT_TRACE_QUOTA_SCALE_CHANGED,
 };
 use crate::spawn::{
     AgentStopArgs, ChildSpec, SpawnHandle, SpawnWorkspace, INPROC_SCHEME,
@@ -350,6 +349,9 @@ pub struct TaskDispatchConfig {
     /// into `[swarm.task_dispatch]` so older `deny_unknown_fields` rollback binaries keep parsing).
     #[serde(skip)]
     pub quota_scale_disabled: bool,
+    /// Store-scope plugin names disabled in config whose quota-scale overlays are ignored.
+    #[serde(skip)]
+    pub disabled_quota_overlays: BTreeSet<String>,
     /// Optional explicit task dispatch selector loaded from `[swarm.dispatch]` (never serialized
     /// into `[swarm.task_dispatch]` so older `deny_unknown_fields` rollback binaries keep parsing).
     #[serde(skip)]
@@ -578,6 +580,7 @@ impl Default for TaskDispatchConfig {
             pools: BTreeMap::new(),
             review_fast_track: ReviewFastTrackConfig::default(),
             quota_scale_disabled: false,
+            disabled_quota_overlays: BTreeSet::new(),
             dispatch: SwarmDispatchSelector::default(),
         }
     }
@@ -765,6 +768,8 @@ impl TaskDispatchConfig {
         parsed.pools = parse_role_pools_from_root(root, cp)?;
         parsed.review_fast_track = ReviewFastTrackConfig::from_config_root(root, cp)?;
         parsed.quota_scale_disabled = !is_quota_scale_enabled_in_config_root(root, cp)?;
+        parsed.disabled_quota_overlays =
+            impromptu_core::plugin::collect_disabled_group_names(root.as_object(), "store");
         parsed.dispatch = SwarmDispatchSelector::from_config_root(root, cp)?;
         parsed.validate()?;
         Ok(parsed)
@@ -2801,7 +2806,7 @@ fn select_claim_pool<'a>(
                 }
             }
         }
-        // If the task is explicitly tagged for a direct (todo/unfiltered) custom `Role` pool and
+        // If the task is explicitly tagged for a direct (todo or unfiltered) custom `Role` pool and
         // not for any `TaskClaim` pool, do not let the default `TaskClaim` pool steal it.
         let targets_direct_role_pool = declared.iter().any(|r| {
             pools.get(r).is_some_and(|p| {
@@ -2979,7 +2984,7 @@ pub(crate) fn split_state_node_key(id: &str) -> Option<&str> {
 }
 
 fn is_quota_state_node(id: &str) -> bool {
-    id == STATE_SPARE_QUOTA_SCALE_NODE_ID
+    QuotaScaleState::is_scale_node_id(id)
         || split_state_node_key(id).is_some_and(|k| {
             k.starts_with(STATE_QUOTA_MARK_PREFIX) || k.starts_with(STATE_QUOTA_CLEARED_PREFIX)
         })
@@ -3354,11 +3359,11 @@ pub fn plan_dispatch_cycle(
         todo_candidates.retain(|n| task_is_p0(n));
     }
 
-    let quota_scale = if cfg.quota_scale_disabled {
-        None
-    } else {
-        quota_scale_state_from_nodes(nodes)
-    };
+    let quota_scale = QuotaScaleState::from_nodes_filtered(
+        nodes,
+        !cfg.quota_scale_disabled,
+        &cfg.disabled_quota_overlays,
+    );
     if let Some(ref scale) = quota_scale {
         for pool in pools.values() {
             if pool.lifecycle.is_ephemeral() && pool.binding == PoolBinding::TaskClaim {
@@ -3632,7 +3637,7 @@ fn is_relevant_dispatch_event(ev: &StoreEvent) -> bool {
         || ev.kind == EVENT_ROLE_POOL_RESUMED
         || ev.kind == "config.updated"
         || ev.target.ends_with(STATE_TASK_DISPATCH_PAUSE)
-        || bare_target == STATE_SPARE_QUOTA_SCALE_NODE_ID
+        || QuotaScaleState::is_scale_node_id(bare_target)
         || bare_target == STATE_ROLE_POOL_STOPPED_NODE_ID
     {
         return true;
@@ -3734,6 +3739,7 @@ struct DispatchModelConfig {
     pool_models: BTreeMap<String, PoolModelEntry>,
     review_fast_track: ReviewFastTrackConfig,
     quota_scale_disabled: bool,
+    disabled_quota_overlays: BTreeSet<String>,
 }
 
 impl DispatchModelConfig {
@@ -3758,6 +3764,7 @@ impl DispatchModelConfig {
             pool_models,
             review_fast_track: cfg.review_fast_track.clone(),
             quota_scale_disabled: cfg.quota_scale_disabled,
+            disabled_quota_overlays: cfg.disabled_quota_overlays.clone(),
         }
     }
 
@@ -3772,6 +3779,7 @@ impl DispatchModelConfig {
         cfg.models_default_model = self.models_default_model.clone();
         cfg.review_fast_track = self.review_fast_track.clone();
         cfg.quota_scale_disabled = self.quota_scale_disabled;
+        cfg.disabled_quota_overlays = self.disabled_quota_overlays.clone();
         if !removed_pools.is_empty() {
             cfg.pools.retain(|role, _| !removed_pools.contains(&role.to_ascii_lowercase()));
         }
@@ -5095,7 +5103,8 @@ impl TaskDispatcher {
             limit: None,
             ..Default::default()
         })?;
-        for sn in state_nodes {
+        let scale_nodes = QuotaScaleState::load_scale_nodes(&self.store, true)?;
+        for sn in state_nodes.into_iter().chain(scale_nodes) {
             if !sn.deleted
                 && (is_quota_state_node(&sn.id) || sn.id == STATE_ROLE_POOL_STOPPED_NODE_ID)
                 && seen_ids.insert(sn.id.clone())
@@ -6521,11 +6530,11 @@ impl TaskDispatcher {
             .unwrap_or("worker")
             .to_ascii_lowercase();
         let spawn_state_dir = self.spawn.config().state_dir;
-        let dispatch_quota_scale = if eff_cfg.quota_scale_disabled {
-            None
-        } else {
-            quota_scale_state_from_nodes(&nodes)
-        };
+        let dispatch_quota_scale = QuotaScaleState::from_nodes_filtered(
+            &nodes,
+            !eff_cfg.quota_scale_disabled,
+            &eff_cfg.disabled_quota_overlays,
+        );
         let pool_ctrl = load_role_pool_control_state(&self.store)?;
         let node_by_id: HashMap<&str, &Node> = nodes.iter().map(|n| (n.id.as_str(), n)).collect();
         for mut item in plan.dispatches {
@@ -10413,11 +10422,11 @@ impl TaskDispatcher {
             .collect();
         self.augment_live_slot_pids(&ledger, &mut running);
         let cooled_models = active_model_cooldowns(nodes, now_ms);
-        let quota_scale = if cfg.quota_scale_disabled {
-            None
-        } else {
-            quota_scale_state_from_nodes(nodes)
-        };
+        let quota_scale = QuotaScaleState::from_nodes_filtered(
+            nodes,
+            !cfg.quota_scale_disabled,
+            &cfg.disabled_quota_overlays,
+        );
         let spawn_state_dir = self.spawn.config().state_dir;
         let node_map: HashMap<&str, &Node> =
             nodes.iter().filter(|n| !n.deleted).map(|n| (n.id.as_str(), n)).collect();

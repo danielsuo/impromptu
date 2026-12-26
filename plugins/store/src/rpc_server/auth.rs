@@ -14,7 +14,17 @@ use crate::policy::{
     ct_eq_32, decode_hex_32, generate_store_secret, read_admin_token_env, read_admin_token_file,
     socket_admin_token_path, verify_store_auth_token, write_admin_token_file,
 };
-use crate::rpc::commit_error_to_rpc;
+use crate::rpc::{
+    commit_error_to_rpc, METHOD_STORE_ACTIVE_NODES_PAGE, METHOD_STORE_CLOSE, METHOD_STORE_COMMIT,
+    METHOD_STORE_COMPLETE_OP, METHOD_STORE_DROP_TABLE, METHOD_STORE_ENSURE_TABLE,
+    METHOD_STORE_ENSURE_TABLES, METHOD_STORE_EXPORT, METHOD_STORE_FAIL_OP_UNKNOWN,
+    METHOD_STORE_FILE_ACTION, METHOD_STORE_INCOMING_TREE, METHOD_STORE_OPEN,
+    METHOD_STORE_OPEN_SIBLING, METHOD_STORE_OP_STATUS, METHOD_STORE_PRUNE_EVENTS,
+    METHOD_STORE_READ, METHOD_STORE_RESERVE_OP, METHOD_STORE_SIMULATE_SCRATCH,
+    METHOD_STORE_TABLE_DELETE, METHOD_STORE_TABLE_GET, METHOD_STORE_TABLE_PATCH,
+    METHOD_STORE_TABLE_PUT, METHOD_STORE_TABLE_QUERY, METHOD_STORE_TAGGED_PAGE,
+    METHOD_STORE_TRY_READ_TABLE, METHOD_STORE_WATCH,
+};
 use crate::scratch::ScratchCommitRequest;
 use crate::Store;
 use impromptu_core::rpc::{RpcError, RpcErrorCode};
@@ -1314,6 +1324,124 @@ impl SessionReadPolicy {
     }
 }
 
+/// Authorization tier governing each `METHOD_STORE_*` RPC constant in [`crate::rpc`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoreMethodAuthTier {
+    /// Target-anchored `store/open`; unauthenticated sessions are forced read-only
+    /// without file creation and cannot supply `config_path`.
+    OpenAnchored,
+    /// `SessionReadPolicy`-scoped `store/read`; unauthenticated sessions may read
+    /// only `StoreRead::HeadSeq`.
+    ScopedReadHeadSeq,
+    /// Authenticated `SessionReadPolicy`-scoped read, stream, scratch, sibling, or
+    /// file operation; unauthenticated (`DenyAll`) sessions fail closed with `Forbidden`.
+    ScopedRead,
+    /// Authenticated write session (admin/unarmed or bound principal), paired with
+    /// per-handler caller, table, and visibility checks.
+    ScopedWrite,
+    /// Admin or unarmed session only; scoped principals and unauthenticated sessions
+    /// fail closed with `Forbidden`.
+    AdminOnly,
+    /// Host-side plugin table-bridge RPC (`store_host_methods()`), mediated by the
+    /// host plugin bridge rather than the backend `store/*` RPC registry.
+    HostBridge,
+}
+
+impl StoreMethodAuthTier {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::OpenAnchored => "open_anchored",
+            Self::ScopedReadHeadSeq => "scoped_read_head_seq",
+            Self::ScopedRead => "scoped_read",
+            Self::ScopedWrite => "scoped_write",
+            Self::AdminOnly => "admin_only",
+            Self::HostBridge => "host_bridge",
+        }
+    }
+}
+
+/// Canonical authorization tier table covering every `METHOD_STORE_*` constant.
+/// Kept in 1:1 lockstep with `rpc.rs`, `rpc_server.rs`, `rpc_backend.rs`, and
+/// `plugins/store/verifiers/contract_matrix.toml` by `store-contract-parity`.
+pub const STORE_METHOD_AUTH_TIERS: &[(&str, StoreMethodAuthTier)] = &[
+    (METHOD_STORE_OPEN, StoreMethodAuthTier::OpenAnchored),
+    (METHOD_STORE_OPEN_SIBLING, StoreMethodAuthTier::ScopedRead),
+    (METHOD_STORE_CLOSE, StoreMethodAuthTier::ScopedWrite),
+    (METHOD_STORE_ENSURE_TABLE, StoreMethodAuthTier::ScopedWrite),
+    (METHOD_STORE_DROP_TABLE, StoreMethodAuthTier::AdminOnly),
+    (METHOD_STORE_READ, StoreMethodAuthTier::ScopedReadHeadSeq),
+    (METHOD_STORE_ACTIVE_NODES_PAGE, StoreMethodAuthTier::ScopedRead),
+    (METHOD_STORE_TAGGED_PAGE, StoreMethodAuthTier::ScopedRead),
+    (METHOD_STORE_INCOMING_TREE, StoreMethodAuthTier::ScopedRead),
+    (METHOD_STORE_TRY_READ_TABLE, StoreMethodAuthTier::ScopedRead),
+    (METHOD_STORE_COMMIT, StoreMethodAuthTier::ScopedWrite),
+    (METHOD_STORE_SIMULATE_SCRATCH, StoreMethodAuthTier::ScopedRead),
+    (METHOD_STORE_FILE_ACTION, StoreMethodAuthTier::ScopedRead),
+    (METHOD_STORE_RESERVE_OP, StoreMethodAuthTier::ScopedWrite),
+    (METHOD_STORE_COMPLETE_OP, StoreMethodAuthTier::ScopedWrite),
+    (METHOD_STORE_FAIL_OP_UNKNOWN, StoreMethodAuthTier::ScopedWrite),
+    (METHOD_STORE_OP_STATUS, StoreMethodAuthTier::ScopedWrite),
+    (METHOD_STORE_PRUNE_EVENTS, StoreMethodAuthTier::AdminOnly),
+    (METHOD_STORE_EXPORT, StoreMethodAuthTier::AdminOnly),
+    (METHOD_STORE_WATCH, StoreMethodAuthTier::ScopedRead),
+    (METHOD_STORE_ENSURE_TABLES, StoreMethodAuthTier::HostBridge),
+    (METHOD_STORE_TABLE_QUERY, StoreMethodAuthTier::HostBridge),
+    (METHOD_STORE_TABLE_GET, StoreMethodAuthTier::HostBridge),
+    (METHOD_STORE_TABLE_PUT, StoreMethodAuthTier::HostBridge),
+    (METHOD_STORE_TABLE_PATCH, StoreMethodAuthTier::HostBridge),
+    (METHOD_STORE_TABLE_DELETE, StoreMethodAuthTier::HostBridge),
+];
+
+/// Returns the registered [`StoreMethodAuthTier`] for `method`, or `None` if unknown.
+pub fn store_method_auth_tier(method: &str) -> Option<StoreMethodAuthTier> {
+    STORE_METHOD_AUTH_TIERS
+        .iter()
+        .find_map(|(name, tier)| (*name == method).then_some(*tier))
+}
+
+impl StoreSessionAuth {
+    /// Enforces the baseline [`StoreMethodAuthTier`] gate for `method` (fail-closed on
+    /// unknown and host-bridge-only methods) before handler-specific scoping checks run.
+    pub fn require_method_auth(&self, method: &str) -> Result<(), RpcError> {
+        let Some(tier) = store_method_auth_tier(method) else {
+            return Err(RpcError::new(
+                RpcErrorCode::Forbidden,
+                format!("permission denied: unregistered store RPC method '{method}'"),
+            ));
+        };
+        match tier {
+            StoreMethodAuthTier::OpenAnchored | StoreMethodAuthTier::ScopedReadHeadSeq => Ok(()),
+            StoreMethodAuthTier::ScopedRead => {
+                if self.is_unauthenticated() {
+                    Err(RpcError::new(
+                        RpcErrorCode::Forbidden,
+                        format!(
+                            "permission denied: unauthenticated store client cannot call {method}"
+                        ),
+                    ))
+                } else {
+                    Ok(())
+                }
+            }
+            StoreMethodAuthTier::ScopedWrite => self.require_write_session(),
+            StoreMethodAuthTier::AdminOnly => {
+                if self.is_admin_or_unarmed() {
+                    Ok(())
+                } else {
+                    Err(RpcError::new(
+                        RpcErrorCode::Forbidden,
+                        format!("permission denied: {method} requires admin or unarmed session"),
+                    ))
+                }
+            }
+            StoreMethodAuthTier::HostBridge => Err(RpcError::new(
+                RpcErrorCode::Forbidden,
+                format!("permission denied: {method} is restricted to the host plugin bridge"),
+            )),
+        }
+    }
+}
+
 pub(super) struct SessionScopedBackend {
     pub(super) inner: Arc<dyn StoreBackend>,
     pub(super) policy: SessionReadPolicy,
@@ -1342,6 +1470,48 @@ impl SessionScopedBackend {
             None => wrapped,
         }
     }
+
+    fn require_admin(&self, op: &str) -> Result<(), String> {
+        if matches!(self.policy, SessionReadPolicy::AllowAll) {
+            Ok(())
+        } else {
+            Err(format!("permission denied: {op} requires admin or unarmed session"))
+        }
+    }
+
+    fn authorize_op_caller(
+        &self,
+        caller: &str,
+        delegated_tags: &[String],
+    ) -> Result<String, CommitError> {
+        match &self.policy {
+            SessionReadPolicy::AllowAll => Ok(caller.to_string()),
+            SessionReadPolicy::DenyAll => Err(CommitError::PermissionDenied(
+                "permission denied: unauthenticated store client cannot invoke caller-scoped ops"
+                    .into(),
+            )),
+            SessionReadPolicy::Principal { bound, .. } => {
+                if caller.trim() == STORE_PRINCIPAL {
+                    return Err(CommitError::PermissionDenied(
+                        "permission denied: external caller cannot authenticate as reserved principal 'store'"
+                            .into(),
+                    ));
+                }
+                if !delegated_tags.is_empty() {
+                    return Err(CommitError::PermissionDenied(format!(
+                        "permission denied: principal '{bound}' cannot pass delegated_tags"
+                    )));
+                }
+                let canon = canonical_caller_principal(caller).map_err(CommitError::Validation)?;
+                if canon != *bound {
+                    return Err(CommitError::PermissionDenied(format!(
+                        "permission denied: session bound to '{bound}' cannot act as '{canon}'"
+                    )));
+                }
+                Ok(bound.clone())
+            }
+        }
+    }
 }
 
 impl StoreBackend for SessionScopedBackend {
@@ -1366,9 +1536,73 @@ impl StoreBackend for SessionScopedBackend {
         ops: &[CommitOp],
         meta: &crate::backend::CommitMeta,
     ) -> Result<crate::backend::CommitResult, CommitError> {
+        let eff_caller = self.authorize_op_caller(caller, &meta.delegated_tags)?;
         self.policy.authorize_commit_tables(preconditions, ops)?;
         self.policy.authorize_commit_nodes(self.inner.as_ref(), preconditions, ops)?;
-        self.inner.commit_with_meta(caller, preconditions, ops, meta)
+        self.inner.commit_with_meta(&eff_caller, preconditions, ops, meta)
+    }
+    fn commit_as_caller(
+        &self,
+        caller: &str,
+        preconditions: &[crate::backend::Precondition],
+        ops: &[CommitOp],
+        delegated_tags: &[String],
+    ) -> Result<crate::backend::CommitResult, CommitError> {
+        let eff_caller = self.authorize_op_caller(caller, delegated_tags)?;
+        self.policy.authorize_commit_tables(preconditions, ops)?;
+        self.policy.authorize_commit_nodes(self.inner.as_ref(), preconditions, ops)?;
+        self.inner.commit_as_caller(&eff_caller, preconditions, ops, delegated_tags)
+    }
+    fn lookup_commit_dedupe(
+        &self,
+        caller: &str,
+        client_op_id: &str,
+        request_hash: &str,
+    ) -> Result<Option<crate::backend::CommitResult>, CommitError> {
+        let eff_caller = self.authorize_op_caller(caller, &[])?;
+        self.inner.lookup_commit_dedupe(&eff_caller, client_op_id, request_hash)
+    }
+    fn reserve_op(
+        &self,
+        caller: &str,
+        client_op_id: &str,
+        boot_id: &str,
+        request_hash: &str,
+    ) -> Result<crate::backend::OpReserveResult, CommitError> {
+        let eff_caller = self.authorize_op_caller(caller, &[])?;
+        self.inner.reserve_op(&eff_caller, client_op_id, boot_id, request_hash)
+    }
+    fn complete_op(
+        &self,
+        caller: &str,
+        client_op_id: &str,
+        boot_id: &str,
+        completion: crate::backend::OpCompletion,
+    ) -> Result<crate::backend::OpStatusRecord, CommitError> {
+        let eff_caller = self.authorize_op_caller(caller, &[])?;
+        self.inner.complete_op(&eff_caller, client_op_id, boot_id, completion)
+    }
+    fn fail_op_unknown(
+        &self,
+        caller: &str,
+        client_op_id: &str,
+        boot_id: &str,
+    ) -> Result<Option<crate::backend::OpStatusRecord>, CommitError> {
+        let eff_caller = self.authorize_op_caller(caller, &[])?;
+        self.inner.fail_op_unknown(&eff_caller, client_op_id, boot_id)
+    }
+    fn op_status(
+        &self,
+        caller: &str,
+        client_op_id: &str,
+        current_boot_id: &str,
+    ) -> Result<Option<crate::backend::OpStatusRecord>, String> {
+        let eff_caller = self.authorize_op_caller(caller, &[]).map_err(|e| e.to_string())?;
+        self.inner.op_status(&eff_caller, client_op_id, current_boot_id)
+    }
+    fn prune_events_through(&self, through_seq: u64) -> Result<u64, String> {
+        self.require_admin("prune_events")?;
+        self.inner.prune_events_through(through_seq)
     }
     fn ensure_table(&self, schema: &TableSchema) -> Result<(), String> {
         self.policy.authorize_ensure_table(schema.name).map_err(|e| e.message)?;
@@ -1436,8 +1670,19 @@ impl StoreBackend for SessionScopedBackend {
     fn deleted_node_tags(&self, id: &str) -> Option<Vec<String>> {
         self.inner.deleted_node_tags(id)
     }
+    fn isolate_edge_kind(&self, kind: &str) {
+        if matches!(self.policy, SessionReadPolicy::AllowAll) {
+            self.inner.isolate_edge_kind(kind);
+        }
+    }
+    fn isolated_edge_kinds(&self) -> Vec<String> {
+        self.inner.isolated_edge_kinds()
+    }
     fn path(&self) -> Option<&Path> {
         self.inner.path()
+    }
+    fn now_ms(&self) -> i64 {
+        self.inner.now_ms()
     }
     fn after_cursor(&self) -> Result<u64, String> {
         self.inner.after_cursor()
@@ -1445,14 +1690,37 @@ impl StoreBackend for SessionScopedBackend {
     fn advance_after_cursor(&self, seq: u64) -> Result<u64, String> {
         self.inner.advance_after_cursor(seq)
     }
+    fn is_distributed(&self) -> bool {
+        self.inner.is_distributed()
+    }
+    fn is_remote_rpc(&self) -> bool {
+        self.inner.is_remote_rpc()
+    }
+    fn simulate_scratch(
+        &self,
+        known_tables: &[crate::backend::TableSpec],
+        req: &ScratchCommitRequest,
+    ) -> Result<crate::scratch::ScratchCommitResponse, String> {
+        self.policy.authorize_scratch_request(req).map_err(|e| e.message)?;
+        if matches!(self.policy, SessionReadPolicy::AllowAll) {
+            self.inner.simulate_scratch(known_tables, req)
+        } else {
+            crate::scratch::simulate_scratch_on_backend(Some(self), known_tables, req)
+        }
+    }
+    fn simulate_scratch_empty(
+        &self,
+        known_tables: &[crate::backend::TableSpec],
+        req: &ScratchCommitRequest,
+    ) -> Result<crate::scratch::ScratchCommitResponse, String> {
+        self.policy.authorize_scratch_request(req).map_err(|e| e.message)?;
+        self.inner.simulate_scratch_empty(known_tables, req)
+    }
     fn file_action(&self, path: &str, action: StoreFileAction) -> Result<StoreFileResult, String> {
         let rel = validate_store_relative_path(path)?;
         match action {
             StoreFileAction::Write { overwrite: true, .. } | StoreFileAction::Delete => {
-                return Err(
-                    "permission denied: file overwrite/delete requires admin or unarmed session"
-                        .into(),
-                );
+                self.require_admin("file overwrite/delete")?;
             }
             StoreFileAction::Write { overwrite: false, .. } => {
                 self.policy.authorize_file_write_noclobber(&rel).map_err(|e| e.message)?;
@@ -1481,6 +1749,22 @@ impl StoreBackend for SessionScopedBackend {
                 policy: self.policy.clone(),
                 allowed_siblings: self.allowed_siblings.clone(),
             }) as Arc<dyn StoreBackend>))
+    }
+    fn drop_table(&self, table: &str) -> Result<bool, String> {
+        self.require_admin("drop_table")?;
+        self.inner.drop_table(table)
+    }
+    fn export(
+        &self,
+        req: crate::export::StoreExportRequest,
+    ) -> Result<crate::export::StoreExportResult, String> {
+        self.require_admin("store/export")?;
+        self.inner.export(req)
+    }
+    fn cancel_reconnect(&self) {
+        if matches!(self.policy, SessionReadPolicy::AllowAll) {
+            self.inner.cancel_reconnect();
+        }
     }
 }
 
@@ -1676,5 +1960,186 @@ mod session_scoped_backend_tests {
         assert_eq!(visible_puts(&w1_pol), vec![("del-priv".into(), 1), ("del-priv".into(), 2)]);
         assert!(visible_puts(&w2_pol).is_empty());
         assert_eq!(visible_puts(&owner_pol), vec![("del-owner".into(), 1)]);
+    }
+
+    #[test]
+    fn session_scoped_backend_allow_all_passes_conformance_and_matches_memory() {
+        use crate::conformance::{
+            assert_snapshot_parity, run_conformance_with_clock, BackendCapabilities,
+            CONFORMANCE_INITIAL_CLOCK_MS,
+        };
+        use std::sync::atomic::{AtomicI64, Ordering};
+
+        let caps = BackendCapabilities {
+            persistent: true,
+            has_path: false,
+            is_distributed: false,
+            is_remote_rpc: false,
+            dynamic_table_ddl: true,
+            commit_dedupe: true,
+            op_reservation: true,
+            prune_events: true,
+            deleted_node_tags: true,
+            advance_after_cursor: true,
+            simulate_scratch: true,
+            file_action: true,
+            open_sibling: true,
+            drop_table: true,
+            export: true,
+            isolate_edge_kind: true,
+            push_watch_filter: true,
+        };
+
+        let c_mem = Arc::new(AtomicI64::new(CONFORMANCE_INITIAL_CLOCK_MS));
+        let cm = Arc::clone(&c_mem);
+        let mem: Arc<dyn StoreBackend> =
+            Arc::new(MemoryBackend::new().with_clock(Arc::new(move || cm.load(Ordering::SeqCst))));
+        let mem_rep = run_conformance_with_clock(mem, caps, Some(&c_mem)).expect("memory");
+
+        // Construct directly (bypassing wrap_store's AllowAll shortcut) so all
+        // 36 forwarded StoreBackend methods execute through SessionScopedBackend.
+        let c_sc = Arc::new(AtomicI64::new(CONFORMANCE_INITIAL_CLOCK_MS));
+        let cs = Arc::clone(&c_sc);
+        let inner: Arc<dyn StoreBackend> =
+            Arc::new(MemoryBackend::new().with_clock(Arc::new(move || cs.load(Ordering::SeqCst))));
+        let scoped: Arc<dyn StoreBackend> = Arc::new(SessionScopedBackend {
+            inner,
+            policy: SessionReadPolicy::AllowAll,
+            allowed_siblings: BTreeSet::new(),
+        });
+        let sc_rep =
+            run_conformance_with_clock(scoped, caps, Some(&c_sc)).expect("session_scoped");
+        assert_snapshot_parity("memory", &mem_rep.snapshot, "session_scoped", &sc_rep.snapshot)
+            .expect("snapshot parity");
+    }
+
+    #[test]
+    fn session_scoped_backend_enforces_principal_and_deny_all_on_forwarded_ops() {
+        use crate::backend::{
+            sha256_hex_json, CommitError, CommitMeta, CommitOp, OpCompletion, OpReserveResult,
+            OpStatusKind, StoreRead, StoreReadResult,
+        };
+        use crate::export::StoreExportRequest;
+        use crate::scratch::ScratchCommitRequest;
+        use serde_json::json;
+
+        let inner: Arc<dyn StoreBackend> =
+            Arc::new(MemoryBackend::new().with_clock(Arc::new(|| 1_700_000_123_000)));
+        inner
+            .commit(
+                &[],
+                &[CommitOp::PutNode {
+                    id: Some("priv-w2".into()),
+                    tags: vec!["note".into()],
+                    owner: "agent:w2".into(),
+                    body: json!({"visibility": "private", "secret": "hidden"}),
+                }],
+            )
+            .unwrap();
+        let w1 = SessionScopedBackend {
+            inner: Arc::clone(&inner),
+            policy: SessionReadPolicy::Principal {
+                bound: "agent:w1".into(),
+                is_human: false,
+                restricted_tables: BTreeSet::new(),
+            },
+            allowed_siblings: BTreeSet::new(),
+        };
+        assert_eq!(w1.now_ms(), 1_700_000_123_000);
+        assert!(!w1.is_distributed() && !w1.is_remote_rpc());
+
+        // Caller-scoped commit & two-phase op leases work for bound principal only.
+        let put_w1 = CommitOp::PutNode {
+            id: Some("pub-w1".into()),
+            tags: vec!["note".into()],
+            owner: "agent:w1".into(),
+            body: json!({"ok": true}),
+        };
+        assert!(w1
+            .commit_as_caller("agent:w1", &[], std::slice::from_ref(&put_w1), &[])
+            .is_ok());
+        assert!(matches!(
+            w1.commit_as_caller("agent:w2", &[], std::slice::from_ref(&put_w1), &[]),
+            Err(CommitError::PermissionDenied(_))
+        ));
+        assert!(matches!(
+            w1.commit_as_caller("store", &[], std::slice::from_ref(&put_w1), &[]),
+            Err(CommitError::PermissionDenied(_))
+        ));
+        assert!(matches!(
+            w1.commit_as_caller(
+                "agent:w1",
+                &[],
+                std::slice::from_ref(&put_w1),
+                &["role:dev".into()]
+            ),
+            Err(CommitError::PermissionDenied(_))
+        ));
+        assert!(matches!(
+            w1.commit_with_meta("agent:w2", &[], &[put_w1], &CommitMeta::with_client_op_id("op1")),
+            Err(CommitError::PermissionDenied(_))
+        ));
+
+        let h = sha256_hex_json(&json!({"op": 1}));
+        assert_eq!(w1.reserve_op("agent:w1", "op-a", "b1", &h).unwrap(), OpReserveResult::Reserved);
+        assert!(matches!(
+            w1.reserve_op("agent:w2", "op-b", "b1", &h),
+            Err(CommitError::PermissionDenied(_))
+        ));
+        assert!(matches!(
+            w1.lookup_commit_dedupe("agent:w2", "op-a", &h),
+            Err(CommitError::PermissionDenied(_))
+        ));
+        assert!(w1.op_status("agent:w2", "op-a", "b1").unwrap_err().contains("permission denied"));
+        let done = w1
+            .complete_op(
+                "agent:w1",
+                "op-a",
+                "b1",
+                OpCompletion::Committed { seq: None, outcome: json!({}) },
+            )
+            .unwrap();
+        assert_eq!(done.status, OpStatusKind::Committed);
+        w1.reserve_op("agent:w1", "op-u", "b1", &h).unwrap();
+        assert_eq!(
+            w1.fail_op_unknown("agent:w1", "op-u", "b1").unwrap().unwrap().status,
+            OpStatusKind::Unknown
+        );
+
+        // Admin-only ops fail closed; non-admin isolate_edge_kind / cancel_reconnect are no-ops.
+        assert!(w1.prune_events_through(1).unwrap_err().contains("permission denied"));
+        assert!(w1.drop_table("some_tbl").unwrap_err().contains("permission denied"));
+        assert!(w1
+            .export(StoreExportRequest::Manifest { include_blobs: false })
+            .unwrap_err()
+            .contains("permission denied"));
+        w1.isolate_edge_kind("conf_iso");
+        assert!(inner.isolated_edge_kinds().is_empty());
+        w1.cancel_reconnect();
+
+        // Scoped simulate_scratch must not leak another principal's private node.
+        let sreq = ScratchCommitRequest {
+            reads: vec![StoreRead::Node { id: "priv-w2".into() }],
+            ..Default::default()
+        };
+        let sresp = w1.simulate_scratch(&[], &sreq).unwrap();
+        assert_eq!(
+            sresp.reads.first().and_then(|o| o.result.as_ref()),
+            Some(&StoreReadResult::Node(None))
+        );
+        assert!(w1.simulate_scratch_empty(&[], &sreq).unwrap().ok);
+
+        // DenyAll rejects caller-scoped, scratch, and admin ops.
+        let deny = SessionScopedBackend {
+            inner,
+            policy: SessionReadPolicy::DenyAll,
+            allowed_siblings: BTreeSet::new(),
+        };
+        assert!(matches!(
+            deny.reserve_op("agent:w1", "op-d", "b1", &h),
+            Err(CommitError::PermissionDenied(_))
+        ));
+        assert!(deny.simulate_scratch_empty(&[], &sreq).is_err());
+        assert!(deny.export(StoreExportRequest::Manifest { include_blobs: false }).is_err());
     }
 }

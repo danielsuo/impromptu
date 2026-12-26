@@ -21,6 +21,14 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
+#[path = "agent_types_peer.rs"]
+mod agent_types_peer;
+pub use agent_types_peer::{
+    normalize_peer_channel_scope, normalize_peer_handle, normalize_peer_principal,
+    parse_peer_deploy, peer_runtime_of_agent_value, PeerDeploySpec, NATIVE_AGENT_RUNTIMES,
+    RESERVED_AGENT_IDS,
+};
+
 pub const TAG_PREFIX_ROLE: &str = "role:";
 pub const TAG_PREFIX_TYPE: &str = "type:";
 
@@ -1308,7 +1316,11 @@ pub struct AgentCatalog {
     pub config_path: Option<PathBuf>,
     pub base_dir: Option<PathBuf>,
     pub agents: BTreeMap<AgentTypeId, AgentCatalogEntry>,
+    /// Peer `[contracts] agent_runtime = 1` profiles (`agent_id -> runtime_id`) owned by `plugins/agents`.
+    pub peer_agents: BTreeMap<String, String>,
     pub deployments: BTreeMap<String, DeployConfig>,
+    /// Validated standing peer-runtime `[deploy.<name>]` specs supervised by `plugins/agents`.
+    pub peer_deployments: BTreeMap<String, PeerDeploySpec>,
     pub warnings: Vec<String>,
     /// Preserves raw `[roles.*]` entries so exact-case legacy lookup (`[roles.Lead]` vs
     /// `[roles.lead]`) retains 100% parity during M0.2.
@@ -1559,15 +1571,8 @@ impl AgentCatalog {
                 .as_object()
                 .ok_or_else(|| format!("invalid [agents] in {}: expected table", path.display()))?;
             for (raw_id, raw_cfg) in agents_obj {
-                if raw_cfg
-                    .as_object()
-                    .and_then(|m| m.get("runtime"))
-                    .and_then(Value::as_str)
-                    .is_some_and(|rt| {
-                        let rt = rt.trim();
-                        !rt.is_empty() && !matches!(rt, "imp" | "exec" | "endpoint")
-                    })
-                {
+                if let Some(rt) = peer_runtime_of_agent_value(raw_cfg) {
+                    catalog.peer_agents.insert(raw_id.trim().to_string(), rt.to_string());
                     continue;
                 }
                 let id = AgentTypeId::parse(raw_id)
@@ -1608,7 +1613,7 @@ impl AgentCatalog {
                 let folded = raw_key.trim().to_ascii_lowercase();
                 let id = AgentTypeId::parse(&folded)
                     .map_err(|e| format!("invalid [roles.{raw_key}] in {}: {e}", path.display()))?;
-                if explicit_agents.contains(&id) {
+                if explicit_agents.contains(&id) || catalog.peer_agents.contains_key(id.as_str()) {
                     return Err(format!(
                         "conflicting agent definition in {}: both [roles.{raw_key}] and [agents.{id}] are defined; remove legacy [roles.{raw_key}]",
                         path.display()
@@ -1665,11 +1670,27 @@ impl AgentCatalog {
                 let name = validate_deploy_name(raw_name).map_err(|e| {
                     format!("invalid [deploy.{raw_name}] in {}: {e}", path.display())
                 })?;
-                let cfg: DeployConfig = serde_json::from_value(raw_cfg.clone()).map_err(|e| {
-                    format!("invalid [deploy.{raw_name}] in {}: {e}", path.display())
-                })?;
-                cfg.validate(&name)
-                    .map_err(|e| format!("invalid [deploy.{name}] in {}: {e}", path.display()))?;
+                let peer_rt = raw_cfg
+                    .as_object()
+                    .and_then(|m| m.get("type"))
+                    .and_then(Value::as_str)
+                    .and_then(|ty| catalog.peer_agents.get(ty.trim()))
+                    .cloned();
+                let cfg = if let Some(rt) = peer_rt {
+                    let (cfg, spec) = parse_peer_deploy(&name, &rt, raw_cfg).map_err(|e| {
+                        format!("invalid [deploy.{name}] in {}: {e}", path.display())
+                    })?;
+                    catalog.peer_deployments.insert(name.clone(), spec);
+                    cfg
+                } else {
+                    let cfg: DeployConfig = serde_json::from_value(raw_cfg.clone()).map_err(|e| {
+                        format!("invalid [deploy.{raw_name}] in {}: {e}", path.display())
+                    })?;
+                    cfg.validate(&name).map_err(|e| {
+                        format!("invalid [deploy.{name}] in {}: {e}", path.display())
+                    })?;
+                    cfg
+                };
                 explicit_deploys.insert(name.clone());
                 catalog.deployments.insert(name, cfg);
             }
@@ -1766,60 +1787,14 @@ impl AgentCatalog {
             }
         }
 
-        for name in &explicit_deploys {
-            let dep = &catalog.deployments[name];
-            match catalog.agents.get(&dep.agent_type) {
-                Some(entry) => {
-                    if !entry.is_root_visible() {
-                        return Err(format!(
-                            "invalid [deploy.{name}] in {}: agent type '{}' is private to '{}'",
-                            path.display(),
-                            dep.agent_type,
-                            entry
-                                .lexical_parent
-                                .as_ref()
-                                .map(AgentTypeId::as_str)
-                                .unwrap_or("parent")
-                        ));
-                    }
-                    let scheme = dep.target_scheme()?;
-                    if entry.config.runtime.kind() == AgentRuntimeKind::Exec
-                        && scheme.as_deref() == Some(INPROC_SCHEME)
-                    {
-                        return Err(format!(
-                            "invalid [deploy.{name}] in {}: runtime = 'exec' agent '{}' cannot use target = 'inproc://'",
-                            path.display(),
-                            dep.agent_type
-                        ));
-                    }
-                    if entry.config.runtime.kind() == AgentRuntimeKind::Endpoint
-                        && matches!(
-                            dep.binding,
-                            PoolBinding::TaskClaim
-                                | PoolBinding::TaskReview
-                                | PoolBinding::GoalShepherd
-                        )
-                    {
-                        return Err(format!(
-                            "invalid [deploy.{name}] in {}: runtime = 'endpoint' agent '{}' cannot use binding = '{}'",
-                            path.display(),
-                            dep.agent_type,
-                            dep.binding.as_str()
-                        ));
-                    }
-                }
-                None if dep.agent_type.is_builtin() => {}
-                None => {
-                    return Err(format!(
-                        "invalid [deploy.{name}] in {}: unknown agent type '{}'",
-                        path.display(),
-                        dep.agent_type
-                    ));
-                }
-            }
-        }
+        agent_types_peer::validate_explicit_deploys(&catalog, &explicit_deploys, path)?;
 
         Ok(catalog)
+    }
+
+    /// Returns `true` when `[deploy.<name>]` targets a peer-runtime `[agents.<id>]` profile.
+    pub fn is_peer_deployment(&self, name: &str) -> bool {
+        self.peer_deployments.contains_key(name)
     }
 
     pub(crate) fn root_stack_value(&self) -> Option<&Value> {
@@ -2167,6 +2142,12 @@ impl AgentCatalog {
             .get(name)
             .ok_or_else(|| format!("unknown deployment '{name}'"))?
             .clone();
+        if let Some(rt) = self.peer_agents.get(deploy.agent_type.as_str()) {
+            return Err(format!(
+                "deployment '{name}' targets peer-runtime agent '{}' (runtime = '{rt}') managed by plugins/agents",
+                deploy.agent_type
+            ));
+        }
         let agent = if let Some(entry) = self.agents.get(&deploy.agent_type) {
             if entry.config.runtime.kind() == AgentRuntimeKind::Imp {
                 let order = self.extends_order(&deploy.agent_type)?;
@@ -2461,7 +2442,7 @@ pub fn resolve_role_spawn_bounds(
     let catalog = AgentCatalog::from_config_root(root, path)?;
     let resolved = if let Some(entry) = catalog.lookup_role(Some(r)) {
         catalog.resolve_agent(&entry.id, &BundleResolveOptions::default())?
-    } else if catalog.deployments.contains_key(r) {
+    } else if catalog.deployments.contains_key(r) && !catalog.is_peer_deployment(r) {
         catalog.resolve_deployment(r, &BundleResolveOptions::default())?.agent
     } else {
         return Ok(root_bounds);

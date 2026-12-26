@@ -1,4 +1,4 @@
-// <imp-state-card> — Unified calm empty/error/offline panel with ARIA live/alert & actions slot (ui/SPEC.md §7.3 #43).
+// <imp-state-card> — Unified calm empty/error/offline panel with ARIA live/alert & actions slot (ui/SPEC.md).
 import { type IconName, type ImpIcon, defineIcon } from './icon';
 
 export type StateCardKind = 'empty' | 'error' | 'offline';

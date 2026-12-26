@@ -9,14 +9,21 @@ use crate::backend::{
 };
 use crate::browser::keys::parse_key_chord;
 use crate::browser::{BrowserBackend, BrowserOpenOptions};
-use crate::config::{resolve_confined_profile_dir, ComputerConfig};
+use crate::config::{resolve_confined_profile_dir, ComputerConfig, ComputerHostConfig};
 use crate::contract::{
-    ActArgs, ActKind, ControlAction, NavigateAction, NavigateArgs, ScreenshotArgs, SessionAction,
-    SessionArgs, SessionMode, SessionState, SnapshotArgs, ZoomArgs, POLICY_BLOCKED_PREFIX,
+    ActArgs, ActKind, ControlAction, DesktopDriver, HostOpenArgs, HostScope, HostStopParams,
+    HostStopResult, NavigateAction, NavigateArgs, ScreenshotArgs, SessionAction, SessionArgs,
+    SessionMode, SessionState, SnapshotArgs, ZoomArgs, ERR_HUMAN_ONLY, ERR_HUMAN_TAKEOVER,
+    ERR_PAUSED_TAKEOVER, ERR_STALE_FRAME, POLICY_BLOCKED_PREFIX, TOOL_COMPUTER_HOST_OPEN,
     TOOL_COMPUTER_NAVIGATE, TOOL_COMPUTER_SESSION,
 };
 use crate::coords::{CoordSpace, DisplayGeometry, LogicalPoint, NormPoint, NormRect, ZoomRegion};
+use crate::desktop::container::CheckedDesktopEndpoint;
+use crate::desktop::{DesktopBackend, DesktopOpenOptions};
 use crate::framing::{sanitize_untrusted_text, truncate_utf8, wrap_untrusted_content};
+use crate::host::contention::{YieldEvent, YieldReason};
+use crate::host::coords::validate_zoom_geometry;
+use crate::host::{filter_host_env, host_env_from_process, HostBackend, HostOpenOptions};
 use crate::imaging::{crop_rgba, render_frame, EncodedFrame, RenderOptions};
 use crate::policy::{PolicyHandle, UrlCheckContext};
 use async_trait::async_trait;
@@ -52,12 +59,17 @@ const RELEASE_STEP_TIMEOUT: Duration = Duration::from_millis(500);
 pub struct BackendOpenRequest {
     pub backend: BackendKind,
     pub mode: SessionMode,
+    pub driver: Option<DesktopDriver>,
     pub profile_dir: Option<PathBuf>,
     pub cdp_url: Option<String>,
+    pub desktop_endpoint: Option<CheckedDesktopEndpoint>,
+    pub app_cmd: Vec<String>,
+    pub host: Option<HostOpenOptions>,
     pub viewport_width: u32,
     pub viewport_height: u32,
     pub device_scale_factor: f64,
     pub override_attached_viewport: bool,
+    pub override_attached_logical_size: bool,
     pub config: ComputerConfig,
     pub policy: PolicyHandle,
     pub principal: Option<String>,
@@ -110,14 +122,33 @@ impl BackendFactory for DefaultBackendFactory {
                 .await?;
                 Ok(Arc::new(backend))
             }
-            BackendKind::Desktop => Err(
-                "backend 'desktop' is not enabled in this build yet (isolated Linux desktop lands in a follow-up slice)"
-                    .into(),
-            ),
-            BackendKind::Host => Err(
-                "backend 'host' is not enabled in this build (requires the separate default-off computer_host group)"
-                    .into(),
-            ),
+            BackendKind::Desktop => {
+                let driver = req.driver.unwrap_or(req.config.desktop_driver);
+                let backend = DesktopBackend::open(
+                    DesktopOpenOptions {
+                        mode: req.mode,
+                        driver,
+                        attached_endpoint: req.desktop_endpoint,
+                        app_cmd: req.app_cmd,
+                        viewport_width: req.viewport_width,
+                        viewport_height: req.viewport_height,
+                        device_scale_factor: req.device_scale_factor,
+                        override_attached_viewport: req.override_attached_logical_size,
+                        config: req.config,
+                        policy: req.policy,
+                    },
+                    cancel,
+                )
+                .await?;
+                Ok(Arc::new(backend))
+            }
+            BackendKind::Host => {
+                let opts = req.host.ok_or_else(|| {
+                    "backend 'host' requires validated computer_host options".to_string()
+                })?;
+                let backend = Box::pin(HostBackend::open(opts, cancel)).await?;
+                Ok(Arc::new(backend))
+            }
         }
     }
 }
@@ -128,6 +159,9 @@ pub struct CallContext {
     pub principal: Option<String>,
     pub turn: u64,
     pub cancel: CancellationToken,
+    /// `true` when invoked from an `inproc://` (`trusted["spawn_id"]`) or
+    /// `proc://` (`HelloParams.host.is_subagent || spawn_depth > 0`) subagent.
+    pub is_subagent: bool,
 }
 
 /// Tool response produced by [`SessionManager`] (text + optional inline image
@@ -176,6 +210,14 @@ pub struct SessionSummary {
     pub cursor_norm: Option<NormPoint>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub target: Option<TargetInfo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_scope: Option<HostScope>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_apps: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub yield_reason: Option<YieldReason>,
     pub idle_secs: u64,
 }
 
@@ -195,10 +237,15 @@ struct CachedFrame {
 struct SessionFence {
     state: SessionState,
     pause_reason: Option<String>,
+    yield_reason: Option<YieldReason>,
     takeover_by: Option<String>,
     /// `true` when takeover was initiated by a human (so only a human caller
     /// may resume it, preventing an agent from grabbing control back mid-SSO).
     human_locked: bool,
+    /// `true` when a host session was permanently revoked (or its portal closed).
+    revoked: bool,
+    /// Monotonic counter bumped on every lifecycle transition to fence `Resume`.
+    epoch: u64,
     /// Cancelled immediately on `pause`, `takeover`, or `close` to abort any
     /// in-flight agent action.
     active_cancel: CancellationToken,
@@ -229,7 +276,43 @@ struct SessionEntry {
 }
 
 impl SessionEntry {
+    fn sync_host_yield(&self) -> Option<YieldEvent> {
+        let ev = self.backend.host_control()?.yielded()?;
+        let mut f = lock_or_recover(&self.fence);
+        if f.state == SessionState::Closed {
+            return Some(ev);
+        }
+        if matches!(f.state, SessionState::Active | SessionState::Paused) {
+            f.state = SessionState::PausedByUser;
+            f.pause_reason = Some(ev.detail.clone());
+            f.yield_reason = Some(ev.reason);
+            f.human_locked = true;
+            f.revoked |= ev.reason.is_terminal();
+            f.epoch = f.epoch.wrapping_add(1);
+            f.active_cancel.cancel();
+        } else if f.state == SessionState::PausedByUser
+            && (ev.reason.is_terminal()
+                || (ev.reason == YieldReason::KillSwitch
+                    && f.yield_reason == Some(YieldReason::KeyPress)))
+        {
+            f.pause_reason = Some(ev.detail.clone());
+            f.yield_reason = Some(ev.reason);
+            f.revoked |= ev.reason.is_terminal();
+            f.epoch = f.epoch.wrapping_add(1);
+        } else if ev.reason.is_terminal() {
+            f.revoked = true;
+            f.yield_reason = Some(ev.reason);
+            f.epoch = f.epoch.wrapping_add(1);
+        }
+        Some(ev)
+    }
+
     fn summary(&self, now: Instant) -> SessionSummary {
+        let _ = self.sync_host_yield();
+        let (host_scope, allowed_apps, display_id) = match self.backend.host_control() {
+            Some(hc) => (Some(hc.scope()), hc.allowed_apps(), hc.active_display_id()),
+            None => (None, Vec::new(), None),
+        };
         let f = lock_or_recover(&self.fence);
         SessionSummary {
             session_id: self.id.clone(),
@@ -247,11 +330,16 @@ impl SessionEntry {
             active_zoom_id: f.active_zoom_id.clone(),
             cursor_norm: f.cursor_norm,
             target: f.last_target.clone(),
+            host_scope,
+            allowed_apps,
+            display_id,
+            yield_reason: f.yield_reason,
             idle_secs: now.saturating_duration_since(f.last_used).as_secs(),
         }
     }
 
     fn check_agent_allowed(&self, op: &str) -> Result<CancellationToken, String> {
+        let _ = self.sync_host_yield();
         let mut f = lock_or_recover(&self.fence);
         match f.state {
             SessionState::Active => {
@@ -266,6 +354,17 @@ impl SessionEntry {
                     .unwrap_or_default();
                 Err(format!(
                     "{POLICY_BLOCKED_PREFIX} session '{}' is paused{why}; '{op}' is blocked until explicit resume",
+                    self.id
+                ))
+            }
+            SessionState::PausedByUser => {
+                let why = f
+                    .pause_reason
+                    .as_deref()
+                    .map(|r| format!(" ({r})"))
+                    .unwrap_or_default();
+                Err(format!(
+                    "{POLICY_BLOCKED_PREFIX} {ERR_PAUSED_TAKEOVER}: session '{}' is paused by user{why}; agent '{op}' is blocked until explicit human resume",
                     self.id
                 ))
             }
@@ -312,11 +411,13 @@ pub struct SessionManager {
 struct ManagerInner {
     config: RwLock<ComputerConfig>,
     state_dir: RwLock<Option<PathBuf>>,
+    host_env: RwLock<BTreeMap<String, String>>,
     policy: PolicyHandle,
     factory: Arc<dyn BackendFactory>,
     sessions: Mutex<BTreeMap<String, Arc<SessionEntry>>>,
     open_gate: AsyncMutex<()>,
     next_id: AtomicU64,
+    host_stop_epoch: AtomicU64,
 }
 
 impl SessionManager {
@@ -339,17 +440,24 @@ impl SessionManager {
         policy: PolicyHandle,
         factory: Arc<dyn BackendFactory>,
     ) -> Self {
+        policy.set_approval_state_dir(state_dir.clone());
         Self {
             inner: Arc::new(ManagerInner {
                 config: RwLock::new(config),
                 state_dir: RwLock::new(state_dir),
+                host_env: RwLock::new(host_env_from_process()),
                 policy,
                 factory,
                 sessions: Mutex::new(BTreeMap::new()),
                 open_gate: AsyncMutex::new(()),
                 next_id: AtomicU64::new(1),
+                host_stop_epoch: AtomicU64::new(0),
             }),
         }
+    }
+
+    pub fn set_host_env(&self, env: BTreeMap<String, String>) {
+        *self.inner.host_env.write().unwrap_or_else(|e| e.into_inner()) = filter_host_env(&env);
     }
 
     pub fn config(&self) -> ComputerConfig {
@@ -365,12 +473,162 @@ impl SessionManager {
     }
 
     pub fn set_config_sync(&self, config: ComputerConfig, state_dir: Option<PathBuf>) {
+        self.inner.policy.set_approval_state_dir(state_dir.clone());
         *self.inner.config.write().unwrap_or_else(|e| e.into_inner()) = config;
         *self
             .inner
             .state_dir
             .write()
             .unwrap_or_else(|e| e.into_inner()) = state_dir;
+    }
+
+    /// Updates `computer_host` enablement and config, narrowing active host
+    /// sessions and immediately revoking/closing any host session when
+    /// `computer_host` or `computer_policy` is disabled or its allowed apps
+    /// become empty.
+    pub async fn apply_host_config(&self, enabled: bool, config: ComputerHostConfig) {
+        self.inner.policy.update_host(enabled, config.clone());
+        let policy_on = self.inner.policy.is_enabled();
+        let entries: Vec<Arc<SessionEntry>> = lock_or_recover(&self.inner.sessions)
+            .values()
+            .filter(|e| e.backend.kind() == BackendKind::Host)
+            .cloned()
+            .collect();
+        for entry in entries {
+            let outcome = if !enabled {
+                Err("computer_host plugin group disabled".to_string())
+            } else if !policy_on {
+                Err("computer_policy plugin group disabled".to_string())
+            } else if let Some(hc) = entry.backend.host_control() {
+                hc.apply_host_config(&config)
+            } else {
+                Ok(false)
+            };
+            match outcome {
+                Err(reason) => self.revoke_entry(&entry, &reason).await,
+                Ok(true) => {
+                    let mut rt = entry.runtime.lock().await;
+                    rt.last_frame = None;
+                    rt.zooms.clear();
+                    lock_or_recover(&entry.fence).active_zoom_id = None;
+                }
+                Ok(false) => {}
+            }
+        }
+    }
+
+    fn guard_host_entry(&self, entry: &SessionEntry, ctx: &CallContext, op: &str) -> Result<(), String> {
+        if entry.backend.kind() == BackendKind::Host {
+            self.inner.policy.check_host_caller(ctx.is_subagent, op)?;
+        }
+        Ok(())
+    }
+
+    fn guard_host_subagent(
+        &self,
+        entry: &SessionEntry,
+        ctx: &CallContext,
+        op: &str,
+    ) -> Result<(), String> {
+        if entry.backend.kind() == BackendKind::Host {
+            self.inner
+                .policy
+                .check_host_not_subagent(ctx.is_subagent, op)?;
+        }
+        Ok(())
+    }
+
+    async fn revoke_entry(&self, entry: &Arc<SessionEntry>, reason: &str) {
+        lock_or_recover(&self.inner.sessions).remove(&entry.id);
+        {
+            let mut f = lock_or_recover(&entry.fence);
+            f.revoked = true;
+            f.yield_reason = Some(YieldReason::Revoked);
+            f.pause_reason = Some(truncate_utf8(reason.trim(), MAX_REASON_BYTES));
+            f.epoch = f.epoch.wrapping_add(1);
+            f.active_cancel.cancel();
+        }
+        if let Some(hc) = entry.backend.host_control() {
+            let _ = hc.emergency_stop(reason, true).await;
+        }
+        close_entry(entry).await;
+    }
+
+    /// Emergency stop or permanent revocation hook for one or all active
+    /// `computer_host` sessions (served by `computer/host_stop`).
+    pub async fn host_stop(&self, params: HostStopParams) -> Result<HostStopResult, String> {
+        let targets: Vec<Arc<SessionEntry>> = match params
+            .session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(id) => {
+                let entry = self.resolve_session(Some(id))?;
+                if entry.backend.kind() != BackendKind::Host {
+                    return Err(format!("session '{id}' is not a host session"));
+                }
+                vec![entry]
+            }
+            None => {
+                let map = lock_or_recover(&self.inner.sessions);
+                self.inner.host_stop_epoch.fetch_add(1, Ordering::AcqRel);
+                map.values()
+                    .filter(|e| e.backend.kind() == BackendKind::Host)
+                    .cloned()
+                    .collect()
+            }
+        };
+        let reason = params
+            .reason
+            .as_deref()
+            .map(|r| truncate_utf8(sanitize_untrusted_text(r).trim(), MAX_REASON_BYTES))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                if params.revoke {
+                    "host session revoked".to_string()
+                } else {
+                    "emergency stop requested".to_string()
+                }
+            });
+        let actor = params
+            .actor
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let mut stopped = Vec::with_capacity(targets.len());
+        for entry in targets {
+            stopped.push(entry.id.clone());
+            if params.revoke {
+                self.revoke_entry(&entry, &reason).await;
+            } else {
+                {
+                    let mut f = lock_or_recover(&entry.fence);
+                    if f.state != SessionState::Closed {
+                        f.state = SessionState::PausedByUser;
+                        f.pause_reason = Some(reason.clone());
+                        f.yield_reason = Some(YieldReason::EmergencyStop);
+                        f.takeover_by = actor.clone();
+                        f.human_locked = true;
+                        f.epoch = f.epoch.wrapping_add(1);
+                        f.active_cancel.cancel();
+                    }
+                }
+                if let Some(hc) = entry.backend.host_control() {
+                    let _ = hc.emergency_stop(&reason, false).await;
+                }
+                release_and_clear_frames(&entry).await;
+            }
+        }
+        if params.revoke {
+            self.inner.policy.host_approvals().clear_pending();
+        }
+        Ok(HostStopResult {
+            stopped,
+            revoked: params.revoke,
+            pending_approvals_cleared: params.revoke,
+        })
     }
 
     /// Updates runtime configuration and propagates live download policy to
@@ -395,22 +653,54 @@ impl SessionManager {
             .collect()
     }
 
-    /// Reaps sessions idle for at least `idle_ttl_secs` (or `ttl_override`).
+    /// Reaps sessions idle for at least `idle_ttl_secs` (or `ttl_override`),
+    /// and enforces `computer_host`'s bounded `idle_pause_secs` /
+    /// `idle_close_secs` (plus closing terminally revoked/portal-closed hosts).
     pub async fn reap_idle(&self, ttl_override: Option<Duration>) -> Vec<String> {
-        let ttl = ttl_override.unwrap_or_else(|| Duration::from_secs(self.config().idle_ttl_secs));
+        let base_ttl =
+            ttl_override.unwrap_or_else(|| Duration::from_secs(self.config().idle_ttl_secs));
+        let hcfg = self.inner.policy.host_config();
+        let host_close_ttl = ttl_override
+            .unwrap_or_else(|| base_ttl.min(Duration::from_secs(hcfg.idle_close_secs)));
+        let host_pause_ttl = Duration::from_secs(hcfg.idle_pause_secs);
         let now = Instant::now();
-        let expired: Vec<Arc<SessionEntry>> = {
+        let (expired, to_pause): (Vec<Arc<SessionEntry>>, Vec<Arc<SessionEntry>>) = {
             let mut map = lock_or_recover(&self.inner.sessions);
-            let ids: Vec<String> = map
-                .iter()
-                .filter(|(_, e)| {
-                    let f = lock_or_recover(&e.fence);
-                    now.saturating_duration_since(f.last_used) >= ttl
-                })
-                .map(|(id, _)| id.clone())
+            let mut close_ids = Vec::new();
+            let mut pause_list = Vec::new();
+            for (id, e) in map.iter() {
+                let is_host = e.backend.kind() == BackendKind::Host;
+                if is_host {
+                    let _ = e.sync_host_yield();
+                }
+                let mut f = lock_or_recover(&e.fence);
+                let idle = now.saturating_duration_since(f.last_used);
+                let ttl = if is_host { host_close_ttl } else { base_ttl };
+                if idle >= ttl || (is_host && f.revoked) {
+                    close_ids.push(id.clone());
+                } else if is_host && f.state == SessionState::Active && idle >= host_pause_ttl {
+                    f.state = SessionState::Paused;
+                    f.pause_reason = Some(format!(
+                        "host session auto-paused after {} s idle",
+                        hcfg.idle_pause_secs
+                    ));
+                    f.yield_reason = Some(YieldReason::IdleTimeout);
+                    f.human_locked = true;
+                    f.epoch = f.epoch.wrapping_add(1);
+                    f.active_cancel.cancel();
+                    // Preserve `last_used` so `idle_close_secs` still fires on schedule.
+                    pause_list.push(Arc::clone(e));
+                }
+            }
+            let closed = close_ids
+                .into_iter()
+                .filter_map(|id| map.remove(&id))
                 .collect();
-            ids.into_iter().filter_map(|id| map.remove(&id)).collect()
+            (closed, pause_list)
         };
+        for entry in to_pause {
+            release_and_clear_frames(&entry).await;
+        }
         let mut closed_ids = Vec::with_capacity(expired.len());
         for entry in expired {
             closed_ids.push(entry.id.clone());
@@ -451,6 +741,7 @@ impl SessionManager {
 
         match action {
             ControlAction::Pause | ControlAction::Takeover => {
+                let _ = entry.sync_host_yield();
                 let target_state = if action == ControlAction::Pause {
                     SessionState::Paused
                 } else {
@@ -461,12 +752,12 @@ impl SessionManager {
                     if f.state == SessionState::Closed {
                         return Err(format!("session '{}' is already closed", entry.id));
                     }
-                    if f.state == SessionState::Takeover
+                    if matches!(f.state, SessionState::Takeover | SessionState::PausedByUser)
                         && target_state == SessionState::Paused
                         && !actor_is_human
                     {
                         return Err(format!(
-                            "{POLICY_BLOCKED_PREFIX} session '{}' is under human takeover; \
+                            "{POLICY_BLOCKED_PREFIX} {ERR_HUMAN_ONLY}: session '{}' is under human takeover; \
                              only a human caller may change its state",
                             entry.id
                         ));
@@ -479,8 +770,11 @@ impl SessionManager {
                     } else if actor_is_human {
                         f.human_locked = true;
                     }
+                    f.epoch = f.epoch.wrapping_add(1);
                     f.active_cancel.cancel();
-                    f.last_used = Instant::now();
+                    if actor_is_human || entry.backend.kind() != BackendKind::Host {
+                        f.last_used = Instant::now();
+                    }
                 }
                 // Wait for any in-flight action to exit, release held inputs,
                 // and drop the cached frame on takeover so stale pre/mid-login
@@ -490,7 +784,9 @@ impl SessionManager {
                     .held
                     .release_all(entry.backend.as_ref(), RELEASE_STEP_TIMEOUT)
                     .await;
-                if target_state == SessionState::Takeover {
+                if target_state == SessionState::Takeover
+                    || entry.backend.kind() == BackendKind::Host
+                {
                     rt.last_frame = None;
                     rt.zooms.clear();
                     lock_or_recover(&entry.fence).active_zoom_id = None;
@@ -498,25 +794,83 @@ impl SessionManager {
                 Ok(entry.summary(Instant::now()))
             }
             ControlAction::Resume => {
-                {
-                    let mut f = lock_or_recover(&entry.fence);
+                let _ = entry.sync_host_yield();
+                let (was_user_paused, start_epoch) = {
+                    let f = lock_or_recover(&entry.fence);
                     if f.state == SessionState::Closed {
                         return Err(format!("session '{}' is closed", entry.id));
                     }
-                    if (f.human_locked || f.state == SessionState::Takeover) && !actor_is_human {
+                    if f.revoked {
                         return Err(format!(
-                            "{POLICY_BLOCKED_PREFIX} session '{}' is under human takeover or human pause; \
+                            "{POLICY_BLOCKED_PREFIX} session '{}' was revoked and cannot be resumed",
+                            entry.id
+                        ));
+                    }
+                    if (f.human_locked
+                        || matches!(f.state, SessionState::Takeover | SessionState::PausedByUser))
+                        && !actor_is_human
+                    {
+                        return Err(format!(
+                            "{POLICY_BLOCKED_PREFIX} {ERR_HUMAN_ONLY}: session '{}' is under human takeover or human pause; \
                              only a human caller may resume it",
+                            entry.id
+                        ));
+                    }
+                    (f.state == SessionState::PausedByUser, f.epoch)
+                };
+                if entry.backend.kind() == BackendKind::Host {
+                    self.inner.policy.check_host_caller(false, "resume")?;
+                }
+                if was_user_paused {
+                    release_and_clear_frames(&entry).await;
+                }
+                if lock_or_recover(&entry.fence).epoch != start_epoch {
+                    return Err(format!(
+                        "{POLICY_BLOCKED_PREFIX} {ERR_HUMAN_TAKEOVER}: session '{}' state changed concurrently during resume",
+                        entry.id
+                    ));
+                }
+                if let Some(hc) = entry.backend.host_control() {
+                    if let Err(err) = hc.rearm_after_resume(actor_is_human).await {
+                        let _ = entry.sync_host_yield();
+                        return Err(err);
+                    }
+                }
+                let _ = entry.sync_host_yield();
+                {
+                    let mut f = lock_or_recover(&entry.fence);
+                    if f.state == SessionState::Closed || f.revoked {
+                        return Err(format!("session '{}' is closed or revoked", entry.id));
+                    }
+                    let yielded = entry
+                        .backend
+                        .host_control()
+                        .is_some_and(|hc| hc.yielded().is_some());
+                    if f.epoch != start_epoch || yielded {
+                        return Err(format!(
+                            "{POLICY_BLOCKED_PREFIX} {ERR_HUMAN_TAKEOVER}: session '{}' state changed concurrently during resume",
+                            entry.id
+                        ));
+                    }
+                    if (f.human_locked
+                        || matches!(f.state, SessionState::Takeover | SessionState::PausedByUser))
+                        && !actor_is_human
+                    {
+                        return Err(format!(
+                            "{POLICY_BLOCKED_PREFIX} {ERR_HUMAN_ONLY}: session '{}' requires a human caller to resume",
                             entry.id
                         ));
                     }
                     f.state = SessionState::Active;
                     f.pause_reason = None;
+                    f.yield_reason = None;
                     f.takeover_by = None;
                     f.human_locked = false;
+                    f.epoch = f.epoch.wrapping_add(1);
                     f.active_cancel = CancellationToken::new();
                     f.last_used = Instant::now();
                 }
+                spawn_host_yield_watcher(&entry);
                 Ok(entry.summary(Instant::now()))
             }
             ControlAction::Close => {
@@ -524,7 +878,174 @@ impl SessionManager {
                 close_entry(&entry).await;
                 Ok(entry.summary(Instant::now()))
             }
+            ControlAction::Revoke => {
+                let why = clean_reason.as_deref().unwrap_or("session revoked");
+                self.revoke_entry(&entry, why).await;
+                if entry.backend.kind() == BackendKind::Host {
+                    self.inner.policy.host_approvals().clear_pending();
+                }
+                Ok(entry.summary(Instant::now()))
+            }
         }
+    }
+
+    /// Handles the `DoorClass::OneWay` `computer_host_open` tool.
+    pub async fn handle_host_open(
+        &self,
+        args: HostOpenArgs,
+        ctx: &CallContext,
+    ) -> Result<ToolOutcome, String> {
+        self.inner
+            .policy
+            .check_host_caller(ctx.is_subagent, TOOL_COMPUTER_HOST_OPEN)?;
+        self.reap_idle(None).await;
+        let _gate = self.inner.open_gate.lock().await;
+        let stop_epoch = self.inner.host_stop_epoch.load(Ordering::Acquire);
+        let cfg = self.config();
+        let current = lock_or_recover(&self.inner.sessions).len();
+        if current >= cfg.max_sessions {
+            return Err(format!(
+                "maximum concurrent computer sessions reached ({current}/{}); close an existing session first",
+                cfg.max_sessions
+            ));
+        }
+        let scope_policy = self
+            .inner
+            .policy
+            .check_host_open(&args, ctx.principal.as_deref(), ctx.is_subagent, true)
+            .await?;
+        let host_config = self.inner.policy.host_config();
+        let env = self
+            .inner
+            .host_env
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let host_opts = HostOpenOptions {
+            driver: args.driver.or(host_config.driver),
+            scope_policy,
+            display_id: args
+                .display_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            window_id: args
+                .window_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            computer_config: cfg.clone(),
+            host_config,
+            env,
+        };
+        let backend = self
+            .inner
+            .factory
+            .open(
+                BackendOpenRequest {
+                    backend: BackendKind::Host,
+                    mode: SessionMode::Attach,
+                    driver: None,
+                    profile_dir: None,
+                    cdp_url: None,
+                    desktop_endpoint: None,
+                    app_cmd: Vec::new(),
+                    host: Some(host_opts),
+                    viewport_width: cfg.viewport_width,
+                    viewport_height: cfg.viewport_height,
+                    device_scale_factor: cfg.device_scale_factor,
+                    override_attached_viewport: false,
+                    override_attached_logical_size: false,
+                    config: cfg,
+                    policy: self.inner.policy.clone(),
+                    principal: ctx.principal.clone(),
+                },
+                &ctx.cancel,
+            )
+            .await?;
+
+        let initial_target = backend.target_info().await.ok();
+        let seq = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
+        let id = format!("cs-{seq}");
+        let entry = Arc::new(SessionEntry {
+            id: id.clone(),
+            mode: SessionMode::Attach,
+            profile: None,
+            backend,
+            fence: Mutex::new(SessionFence {
+                state: SessionState::Active,
+                pause_reason: None,
+                yield_reason: None,
+                takeover_by: None,
+                human_locked: false,
+                revoked: false,
+                epoch: 0,
+                active_cancel: CancellationToken::new(),
+                last_used: Instant::now(),
+                tainted: true,
+                frame_count: 0,
+                last_frame_id: None,
+                active_zoom_id: None,
+                cursor_norm: None,
+                last_target: None,
+            }),
+            runtime: AsyncMutex::new(SessionRuntime {
+                held: HeldInputTracker::default(),
+                cursor_logical: None,
+                last_frame: None,
+                zooms: Vec::new(),
+                next_zoom: 1,
+            }),
+        });
+        if let Some(info) = initial_target {
+            entry.record_target(&info);
+        }
+        // Re-check enablement, hot-reloaded config, and global host_stop under
+        // the `sessions` lock so no concurrent reload/revoke can slip past.
+        let insert_res = {
+            let mut map = lock_or_recover(&self.inner.sessions);
+            let check = if self.inner.host_stop_epoch.load(Ordering::Acquire) != stop_epoch {
+                Err(format!(
+                    "{POLICY_BLOCKED_PREFIX} {ERR_HUMAN_TAKEOVER}: host_stop fired while opening host session"
+                ))
+            } else {
+                self.inner
+                    .policy
+                    .check_host_caller(ctx.is_subagent, TOOL_COMPUTER_HOST_OPEN)
+                    .and_then(|()| match entry.backend.host_control() {
+                        Some(hc) => hc.apply_host_config(&self.inner.policy.host_config()),
+                        None => Ok(false),
+                    })
+            };
+            match check {
+                Ok(changed) => {
+                    if changed {
+                        lock_or_recover(&entry.fence).last_target = None;
+                    }
+                    map.insert(id, Arc::clone(&entry));
+                    Ok(())
+                }
+                Err(err) => Err(err),
+            }
+        };
+        if let Err(err) = insert_res {
+            close_entry(&entry).await;
+            return Err(err);
+        }
+        spawn_host_yield_watcher(&entry);
+        let displays = entry
+            .backend
+            .host_control()
+            .map(|hc| hc.displays())
+            .unwrap_or_default();
+        let summary = entry.summary(Instant::now());
+        self.inner.policy.mark_turn_tainted(ctx.turn);
+        Ok(ToolOutcome::json(
+            json!({ "session": summary, "displays": displays, "untrusted": true }),
+            true,
+        ))
     }
 
     /// Handles `computer_session`.
@@ -537,7 +1058,12 @@ impl SessionManager {
         match args.action {
             SessionAction::Open => self.open_session(args, ctx).await,
             SessionAction::List => {
-                let sessions = self.list_summaries();
+                let is_sub = ctx.is_subagent || self.inner.policy.is_host_subagent();
+                let sessions: Vec<SessionSummary> = self
+                    .list_summaries()
+                    .into_iter()
+                    .filter(|s| !(is_sub && s.backend == BackendKind::Host))
+                    .collect();
                 let untrusted = sessions.iter().any(|s| s.tainted);
                 Ok(ToolOutcome::json(
                     json!({ "sessions": sessions, "untrusted": untrusted }),
@@ -546,6 +1072,7 @@ impl SessionManager {
             }
             SessionAction::Status => {
                 let entry = self.resolve_session(args.session_id.as_deref())?;
+                self.guard_host_subagent(&entry, ctx, TOOL_COMPUTER_SESSION)?;
                 let summary = entry.summary(Instant::now());
                 let untrusted = summary.tainted;
                 Ok(ToolOutcome::json(
@@ -553,14 +1080,20 @@ impl SessionManager {
                     untrusted,
                 ))
             }
-            SessionAction::Pause => {
+            SessionAction::Pause
+            | SessionAction::Takeover
+            | SessionAction::Resume
+            | SessionAction::Close => {
+                let entry = self.resolve_session(args.session_id.as_deref())?;
+                self.guard_host_subagent(&entry, ctx, TOOL_COMPUTER_SESSION)?;
+                let (ctrl, reason) = match args.action {
+                    SessionAction::Pause => (ControlAction::Pause, args.reason.as_deref()),
+                    SessionAction::Takeover => (ControlAction::Takeover, args.reason.as_deref()),
+                    SessionAction::Resume => (ControlAction::Resume, None),
+                    _ => (ControlAction::Close, None),
+                };
                 let summary = self
-                    .control(
-                        args.session_id.as_deref(),
-                        ControlAction::Pause,
-                        args.reason.as_deref(),
-                        ctx.principal.as_deref(),
-                    )
+                    .control(Some(&entry.id), ctrl, reason, ctx.principal.as_deref())
                     .await?;
                 let untrusted = summary.tainted;
                 Ok(ToolOutcome::json(
@@ -568,48 +1101,75 @@ impl SessionManager {
                     untrusted,
                 ))
             }
-            SessionAction::Takeover => {
-                let summary = self
-                    .control(
-                        args.session_id.as_deref(),
-                        ControlAction::Takeover,
-                        args.reason.as_deref(),
-                        ctx.principal.as_deref(),
+            SessionAction::ListWindows => {
+                let entry = self.resolve_session(args.session_id.as_deref())?;
+                self.guard_host_entry(&entry, ctx, "computer_session list_windows")?;
+                let fence_cancel = entry.check_agent_allowed("computer_session list_windows")?;
+                let win = entry.backend.windows().ok_or_else(|| {
+                    format!(
+                        "backend '{}' does not support window listing",
+                        entry.backend.kind().as_str()
                     )
-                    .await?;
-                let untrusted = summary.tainted;
+                })?;
+                let timeout = Duration::from_millis(self.config().action_timeout_ms);
+                let _rt = entry.runtime.lock().await;
+                let _ = entry.check_agent_allowed("computer_session list_windows")?;
+                let (cancel, _link) = link_cancel(&fence_cancel, &ctx.cancel);
+                let windows = tokio::time::timeout(timeout, win.list_windows(&cancel))
+                    .await
+                    .map_err(|_| "list_windows timed out".to_string())??;
+                {
+                    let mut f = lock_or_recover(&entry.fence);
+                    f.tainted = true;
+                    f.last_used = Instant::now();
+                }
+                self.inner.policy.mark_turn_tainted(ctx.turn);
                 Ok(ToolOutcome::json(
-                    json!({ "session": summary, "untrusted": untrusted }),
-                    untrusted,
+                    json!({
+                        "session_id": entry.id,
+                        "windows": windows,
+                        "untrusted": true,
+                    }),
+                    true,
                 ))
             }
-            SessionAction::Resume => {
-                let summary = self
-                    .control(
-                        args.session_id.as_deref(),
-                        ControlAction::Resume,
-                        None,
-                        ctx.principal.as_deref(),
+            SessionAction::FocusWindow => {
+                let wid = args
+                    .window_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "action=\"focus_window\" requires window_id".to_string())?;
+                let entry = self.resolve_session(args.session_id.as_deref())?;
+                self.guard_host_entry(&entry, ctx, "computer_session focus_window")?;
+                let fence_cancel = entry.check_agent_allowed("computer_session focus_window")?;
+                let win = entry.backend.windows().ok_or_else(|| {
+                    format!(
+                        "backend '{}' does not support window focusing",
+                        entry.backend.kind().as_str()
                     )
-                    .await?;
-                let untrusted = summary.tainted;
+                })?;
+                let timeout = Duration::from_millis(self.config().action_timeout_ms);
+                let mut rt = entry.runtime.lock().await;
+                let _ = entry.check_agent_allowed("computer_session focus_window")?;
+                let (cancel, _link) = link_cancel(&fence_cancel, &ctx.cancel);
+                let target = tokio::time::timeout(timeout, win.focus_window(wid, &cancel))
+                    .await
+                    .map_err(|_| "focus_window timed out".to_string())??;
+                rt.last_frame = None;
+                rt.zooms.clear();
+                lock_or_recover(&entry.fence).active_zoom_id = None;
+                entry.record_target(&target);
+                let untrusted = target.untrusted || lock_or_recover(&entry.fence).tainted;
+                if untrusted {
+                    self.inner.policy.mark_turn_tainted(ctx.turn);
+                }
                 Ok(ToolOutcome::json(
-                    json!({ "session": summary, "untrusted": untrusted }),
-                    untrusted,
-                ))
-            }
-            SessionAction::Close => {
-                let summary = self
-                    .control(
-                        args.session_id.as_deref(),
-                        ControlAction::Close,
-                        None,
-                        ctx.principal.as_deref(),
-                    )
-                    .await?;
-                let untrusted = summary.tainted;
-                Ok(ToolOutcome::json(
-                    json!({ "session": summary, "untrusted": untrusted }),
+                    json!({
+                        "session_id": entry.id,
+                        "target": target,
+                        "untrusted": untrusted,
+                    }),
                     untrusted,
                 ))
             }
@@ -621,6 +1181,10 @@ impl SessionManager {
         args: SessionArgs,
         ctx: &CallContext,
     ) -> Result<ToolOutcome, String> {
+        let backend_kind = args.backend.unwrap_or(BackendKind::Browser);
+        if backend_kind == BackendKind::Host {
+            return Err(self.inner.policy.reject_host_via_session(ctx.is_subagent));
+        }
         let _gate = self.inner.open_gate.lock().await;
         let cfg = self.config();
         let current = lock_or_recover(&self.inner.sessions).len();
@@ -630,9 +1194,9 @@ impl SessionManager {
                 cfg.max_sessions
             ));
         }
-
-        let backend_kind = args.backend.unwrap_or(BackendKind::Browser);
         let mode = args.mode.unwrap_or(SessionMode::Isolated);
+        let override_attached_logical_size =
+            args.viewport_width.is_some() && args.viewport_height.is_some();
         let override_attached_viewport = args.viewport_width.is_some()
             || args.viewport_height.is_some()
             || args.device_scale_factor.is_some();
@@ -658,58 +1222,141 @@ impl SessionManager {
             ));
         }
 
-        let (profile_name, profile_dir, cdp_url) = match mode {
-            SessionMode::Isolated => {
-                if args.profile.is_some() {
-                    return Err("profile is only valid with mode=\"persistent\"".into());
-                }
+        let (profile_name, profile_dir, cdp_url, driver, desktop_endpoint) =
+            if backend_kind == BackendKind::Desktop {
                 if args.cdp_url.is_some() {
-                    return Err("cdp_url is only valid with mode=\"attach\"".into());
+                    return Err("cdp_url is only valid with backend=\"browser\"".into());
                 }
-                (None, None, None)
-            }
-            SessionMode::Persistent => {
-                if args.cdp_url.is_some() {
-                    return Err("cdp_url is only valid with mode=\"attach\"".into());
-                }
-                self.inner.policy.check_persistent_profile()?;
-                let name = args
-                    .profile
-                    .as_deref()
-                    .ok_or_else(|| "mode=\"persistent\" requires a profile name".to_string())?;
-                let state_dir = self
-                    .inner
-                    .state_dir
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clone()
-                    .ok_or_else(|| {
-                        "mode=\"persistent\" requires a configured state_dir (plugins.computer.state_dir or host state_dir)"
-                            .to_string()
-                    })?;
-                let dir = resolve_confined_profile_dir(&state_dir, name)?;
-                let in_use = lock_or_recover(&self.inner.sessions)
-                    .values()
-                    .any(|s| s.profile.as_deref() == Some(name));
-                if in_use {
-                    return Err(format!(
-                        "persistent profile '{name}' is already open in another session"
-                    ));
-                }
-                (Some(name.to_string()), Some(dir), None)
-            }
-            SessionMode::Attach => {
                 if args.profile.is_some() {
-                    return Err("profile is not valid with mode=\"attach\"".into());
+                    return Err("profile is only valid with backend=\"browser\"".into());
                 }
-                let ep = args
-                    .cdp_url
-                    .as_deref()
-                    .ok_or_else(|| "mode=\"attach\" requires cdp_url".to_string())?;
-                self.inner.policy.check_attach_endpoint(ep).await?;
-                (None, None, Some(ep.trim().to_string()))
-            }
-        };
+                if args.url.is_some() {
+                    return Err("url is not supported for backend=\"desktop\"".into());
+                }
+                match mode {
+                    SessionMode::Isolated => {
+                        if args.container_endpoint.is_some() {
+                            return Err(
+                                "container_endpoint is only valid with mode=\"attach\"".into(),
+                            );
+                        }
+                        if args.xauthority_path.is_some() {
+                            return Err(
+                                "xauthority_path is only valid with mode=\"attach\"".into(),
+                            );
+                        }
+                        let drv = args.driver.unwrap_or(cfg.desktop_driver);
+                        if drv == DesktopDriver::Container {
+                            return Err(
+                                "driver=\"container\" requires mode=\"attach\" and container_endpoint"
+                                    .into(),
+                            );
+                        }
+                        if !args.app_cmd.is_empty() {
+                            self.inner.policy.check_desktop_app(&args.app_cmd)?;
+                        }
+                        (None, None, None, Some(drv), None)
+                    }
+                    SessionMode::Persistent => {
+                        return Err(
+                            "backend 'desktop' does not support mode=\"persistent\" (use isolated or attach)"
+                                .into(),
+                        );
+                    }
+                    SessionMode::Attach => {
+                        if !args.app_cmd.is_empty() {
+                            return Err("app_cmd is not valid with desktop mode=\"attach\"".into());
+                        }
+                        let ep = args.container_endpoint.as_deref().ok_or_else(|| {
+                            "desktop mode=\"attach\" requires container_endpoint".to_string()
+                        })?;
+                        let checked = self
+                            .inner
+                            .policy
+                            .check_desktop_attach_endpoint(ep, args.xauthority_path.as_deref())
+                            .await?;
+                        let drv = args.driver.unwrap_or(DesktopDriver::Container);
+                        match (drv, checked.endpoint.is_wayland()) {
+                            (DesktopDriver::X11, true) => {
+                                return Err(
+                                    "driver=\"x11\" cannot attach to a wayland+unix:// endpoint"
+                                        .into(),
+                                );
+                            }
+                            (DesktopDriver::Wayland, false) => {
+                                return Err(
+                                    "driver=\"wayland\" requires a wayland+unix:// endpoint".into(),
+                                );
+                            }
+                            _ => {}
+                        }
+                        (None, None, None, Some(drv), Some(checked))
+                    }
+                }
+            } else {
+                if args.driver.is_some()
+                    || args.container_endpoint.is_some()
+                    || args.xauthority_path.is_some()
+                    || !args.app_cmd.is_empty()
+                {
+                    return Err(
+                        "driver, container_endpoint, xauthority_path, and app_cmd are only valid with backend=\"desktop\""
+                            .into(),
+                    );
+                }
+                let (pname, pdir, cdp) = match mode {
+                    SessionMode::Isolated => {
+                        if args.profile.is_some() {
+                            return Err("profile is only valid with mode=\"persistent\"".into());
+                        }
+                        if args.cdp_url.is_some() {
+                            return Err("cdp_url is only valid with mode=\"attach\"".into());
+                        }
+                        (None, None, None)
+                    }
+                    SessionMode::Persistent => {
+                        if args.cdp_url.is_some() {
+                            return Err("cdp_url is only valid with mode=\"attach\"".into());
+                        }
+                        self.inner.policy.check_persistent_profile()?;
+                        let name = args.profile.as_deref().ok_or_else(|| {
+                            "mode=\"persistent\" requires a profile name".to_string()
+                        })?;
+                        let state_dir = self
+                            .inner
+                            .state_dir
+                            .read()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clone()
+                            .ok_or_else(|| {
+                                "mode=\"persistent\" requires a configured state_dir (plugins.computer.state_dir or host state_dir)"
+                                    .to_string()
+                            })?;
+                        let dir = resolve_confined_profile_dir(&state_dir, name)?;
+                        let in_use = lock_or_recover(&self.inner.sessions)
+                            .values()
+                            .any(|s| s.profile.as_deref() == Some(name));
+                        if in_use {
+                            return Err(format!(
+                                "persistent profile '{name}' is already open in another session"
+                            ));
+                        }
+                        (Some(name.to_string()), Some(dir), None)
+                    }
+                    SessionMode::Attach => {
+                        if args.profile.is_some() {
+                            return Err("profile is not valid with mode=\"attach\"".into());
+                        }
+                        let ep = args
+                            .cdp_url
+                            .as_deref()
+                            .ok_or_else(|| "mode=\"attach\" requires cdp_url".to_string())?;
+                        self.inner.policy.check_attach_endpoint(ep).await?;
+                        (None, None, Some(ep.trim().to_string()))
+                    }
+                };
+                (pname, pdir, cdp, None, None)
+            };
 
         if let Some(url) = args.url.as_deref() {
             self.inner
@@ -733,12 +1380,17 @@ impl SessionManager {
                 BackendOpenRequest {
                     backend: backend_kind,
                     mode,
+                    driver,
                     profile_dir,
                     cdp_url,
+                    desktop_endpoint,
+                    app_cmd: args.app_cmd.clone(),
+                    host: None,
                     viewport_width,
                     viewport_height,
                     device_scale_factor,
                     override_attached_viewport,
+                    override_attached_logical_size,
                     config: cfg,
                     policy: self.inner.policy.clone(),
                     principal: ctx.principal.clone(),
@@ -757,11 +1409,14 @@ impl SessionManager {
             fence: Mutex::new(SessionFence {
                 state: SessionState::Active,
                 pause_reason: None,
+                yield_reason: None,
                 takeover_by: None,
                 human_locked: false,
+                revoked: false,
+                epoch: 0,
                 active_cancel: CancellationToken::new(),
                 last_used: Instant::now(),
-                tainted: mode == SessionMode::Attach,
+                tainted: mode == SessionMode::Attach || backend_kind == BackendKind::Desktop,
                 frame_count: 0,
                 last_frame_id: None,
                 active_zoom_id: None,
@@ -820,6 +1475,7 @@ impl SessionManager {
     ) -> Result<ToolOutcome, String> {
         self.reap_idle(None).await;
         let entry = self.resolve_session(args.session_id.as_deref())?;
+        self.guard_host_entry(&entry, ctx, "computer_snapshot")?;
         let fence_cancel = entry.check_agent_allowed("computer_snapshot")?;
         let a11y = entry.backend.accessibility().ok_or_else(|| {
             format!(
@@ -881,10 +1537,31 @@ impl SessionManager {
     ) -> Result<ToolOutcome, String> {
         self.reap_idle(None).await;
         let entry = self.resolve_session(args.session_id.as_deref())?;
+        self.guard_host_entry(&entry, ctx, "computer_screenshot")?;
         let fence_cancel = entry.check_agent_allowed("computer_screenshot")?;
         let cfg = self.config();
         let mut rt = entry.runtime.lock().await;
         let _ = entry.check_agent_allowed("computer_screenshot")?;
+        if let Some(did) = args
+            .display_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let hc = entry.backend.host_control().ok_or_else(|| {
+                format!(
+                    "display_id is only supported on host sessions (got '{}')",
+                    entry.backend.kind().as_str()
+                )
+            })?;
+            let prev = hc.active_display_id();
+            let chosen = hc.select_display(did)?;
+            if prev.as_deref() != Some(chosen.display_id.as_str()) {
+                rt.last_frame = None;
+                rt.zooms.clear();
+                lock_or_recover(&entry.fence).active_zoom_id = None;
+            }
+        }
         let (cancel, _link) = link_cancel(&fence_cancel, &ctx.cancel);
 
         let (frame_id, encoded, geom, target) = capture_and_render(
@@ -901,7 +1578,7 @@ impl SessionManager {
             self.inner.policy.mark_turn_tainted(ctx.turn);
         }
         let cursor_norm = lock_or_recover(&entry.fence).cursor_norm;
-        let receipt = json!({
+        let mut receipt = json!({
             "session_id": entry.id,
             "frame_id": frame_id,
             "mime_type": encoded.mime_type,
@@ -914,6 +1591,13 @@ impl SessionManager {
             "target": target,
             "untrusted": untrusted,
         });
+        if let Some(did) = entry
+            .backend
+            .host_control()
+            .and_then(|hc| hc.active_display_id())
+        {
+            receipt["display_id"] = json!(did);
+        }
         Ok(ToolOutcome {
             text: receipt.to_string(),
             parts: vec![encoded.part],
@@ -930,6 +1614,7 @@ impl SessionManager {
         let norm_rect = NormRect::new(args.x1, args.y1, args.x2, args.y2)?;
         self.reap_idle(None).await;
         let entry = self.resolve_session(args.session_id.as_deref())?;
+        self.guard_host_entry(&entry, ctx, "computer_zoom")?;
         let fence_cancel = entry.check_agent_allowed("computer_zoom")?;
         let cfg = self.config();
         let mut rt = entry.runtime.lock().await;
@@ -951,6 +1636,18 @@ impl SessionManager {
                 geometry: raw.geometry,
                 target: raw.target,
             });
+        } else if let Some(hc) = entry.backend.host_control() {
+            hc.verify_focus_for_observation(&cancel).await?;
+            let live_geom = entry.backend.geometry().await?;
+            if let Some(ref cached) = rt.last_frame {
+                if cached.geometry != live_geom {
+                    rt.last_frame = None;
+                    return Err(format!(
+                        "{ERR_STALE_FRAME}: cached host frame geometry no longer matches live \
+                         display/window bounds; pass refresh=true or call computer_screenshot"
+                    ));
+                }
+            }
         }
 
         let cached = rt
@@ -1020,6 +1717,7 @@ impl SessionManager {
     pub async fn handle_act(&self, args: ActArgs, ctx: &CallContext) -> Result<ToolOutcome, String> {
         self.reap_idle(None).await;
         let entry = self.resolve_session(args.session_id.as_deref())?;
+        self.guard_host_entry(&entry, ctx, "computer_act")?;
         let fence_cancel = entry.check_agent_allowed("computer_act")?;
         let cfg = self.config();
         let settle_ms = args.settle_ms.unwrap_or(cfg.settle_ms);
@@ -1048,12 +1746,28 @@ impl SessionManager {
 
         // Always unwind any still-held keys/buttons/modifiers on error, timeout,
         // or cancellation so the backend is never left with stuck input state.
+        let yielded_ev = entry.sync_host_yield();
         let mut release_errs = Vec::new();
-        if !rt.held.is_empty() {
+        if !rt.held.is_empty() || !matches!(exec_res, Ok(Ok(_))) || yielded_ev.is_some() {
             release_errs = rt
                 .held
                 .release_all(entry.backend.as_ref(), RELEASE_STEP_TIMEOUT)
                 .await;
+        }
+        if let Some(ev) = yielded_ev {
+            rt.last_frame = None;
+            rt.zooms.clear();
+            lock_or_recover(&entry.fence).active_zoom_id = None;
+            let msg = format!(
+                "{POLICY_BLOCKED_PREFIX} {ERR_HUMAN_TAKEOVER}: host session yielded ({}): {}",
+                ev.reason.as_str(),
+                ev.detail
+            );
+            return if release_errs.is_empty() {
+                Err(msg)
+            } else {
+                Err(format!("{msg} (cleanup: {})", release_errs.join("; ")))
+            };
         }
 
         let resolved_point = match exec_res {
@@ -1088,6 +1802,20 @@ impl SessionManager {
                 .backend
                 .wait_settle(Duration::from_millis(settle_ms), &cancel)
                 .await;
+            if let Some(ev) = entry.sync_host_yield() {
+                let _ = rt
+                    .held
+                    .release_all(entry.backend.as_ref(), RELEASE_STEP_TIMEOUT)
+                    .await;
+                rt.last_frame = None;
+                rt.zooms.clear();
+                lock_or_recover(&entry.fence).active_zoom_id = None;
+                return Err(format!(
+                    "{POLICY_BLOCKED_PREFIX} {ERR_HUMAN_TAKEOVER}: host session yielded ({}): {}",
+                    ev.reason.as_str(),
+                    ev.detail
+                ));
+            }
         }
 
         let mut parts = Vec::new();
@@ -1159,6 +1887,7 @@ impl SessionManager {
     ) -> Result<ToolOutcome, String> {
         self.reap_idle(None).await;
         let entry = self.resolve_session(args.session_id.as_deref())?;
+        self.guard_host_entry(&entry, ctx, "computer_navigate")?;
         let fence_cancel = entry.check_agent_allowed("computer_navigate")?;
         let nav = entry.backend.navigation().ok_or_else(|| {
             format!(
@@ -1360,6 +2089,10 @@ async fn resolve_target(
                     "coord_space=\"zoom\" requires an active computer_zoom crop".to_string()
                 })?,
             };
+            if entry.backend.kind() == BackendKind::Host {
+                let live_geom = entry.backend.geometry().await?;
+                validate_zoom_geometry(region, &live_geom)?;
+            }
             region.crop_norm_to_logical(norm)?
         }
     };
@@ -1481,6 +2214,7 @@ async fn execute_action(
                 ActKind::RightClick => (MouseButton::Right, 1),
                 _ => unreachable!(),
             };
+            policy.check_clipboard_button(backend.kind(), args.action, button)?;
             update_cursor(entry, rt, pt).await;
             click_at(backend, &mut rt.held, pt, button, clicks, &args.modifiers, cancel).await?;
             Ok(Some(pt))
@@ -1516,6 +2250,7 @@ async fn execute_action(
             .await?;
             policy.check_target_sensitivity(ActKind::Drag, to_sens)?;
             let button = args.button.unwrap_or(MouseButton::Left);
+            policy.check_clipboard_button(backend.kind(), ActKind::Drag, button)?;
 
             update_cursor(entry, rt, from).await;
             press_modifiers(backend, &mut rt.held, &args.modifiers, cancel).await?;
@@ -1595,7 +2330,8 @@ async fn execute_action(
                 policy.check_target_sensitivity(ActKind::Type, focused)?;
             }
             if args.clear_first {
-                press_chord(backend, &mut rt.held, &[KeyModifier::Control], "a", cancel).await?;
+                let sel_mod = backend.select_all_modifier();
+                press_chord(backend, &mut rt.held, &[sel_mod], "a", cancel).await?;
                 press_chord(backend, &mut rt.held, &[], "Backspace", cancel).await?;
             }
             if !text.is_empty() {
@@ -1609,6 +2345,7 @@ async fn execute_action(
                 .as_deref()
                 .ok_or_else(|| "action=\"key\" requires key".to_string())?;
             let chord = parse_key_chord(raw_key, &args.modifiers)?;
+            policy.check_clipboard_chord(&chord.modifiers, &chord.key)?;
             let mut clicked = None;
             if has_primary {
                 let (pt, sens) = resolve_target(entry, rt, primary_spec, cancel).await?;
@@ -1641,10 +2378,50 @@ async fn execute_action(
     }
 }
 
+fn spawn_host_yield_watcher(entry: &Arc<SessionEntry>) {
+    let Some(hc) = entry.backend.host_control() else {
+        return;
+    };
+    let yield_tok = hc.contention_token();
+    let fence_tok = lock_or_recover(&entry.fence).active_cancel.clone();
+    let weak = Arc::downgrade(entry);
+    tokio::spawn(async move {
+        tokio::select! {
+            biased;
+            _ = fence_tok.cancelled() => {}
+            _ = yield_tok.cancelled() => {
+                if let Some(entry) = weak.upgrade() {
+                    let _ = entry.sync_host_yield();
+                    if let Some(hc) = entry.backend.host_control() {
+                        hc.release_all_synthetic().await;
+                    }
+                    release_and_clear_frames(&entry).await;
+                }
+            }
+        }
+    });
+}
+
+async fn release_and_clear_frames(entry: &SessionEntry) {
+    if let Ok(mut rt) = tokio::time::timeout(Duration::from_secs(2), entry.runtime.lock()).await {
+        let _ = rt
+            .held
+            .release_all(entry.backend.as_ref(), RELEASE_STEP_TIMEOUT)
+            .await;
+        if let Some(hc) = entry.backend.host_control() {
+            hc.release_all_synthetic().await;
+        }
+        rt.last_frame = None;
+        rt.zooms.clear();
+        lock_or_recover(&entry.fence).active_zoom_id = None;
+    }
+}
+
 async fn close_entry(entry: &SessionEntry) {
     {
         let mut f = lock_or_recover(&entry.fence);
         f.state = SessionState::Closed;
+        f.epoch = f.epoch.wrapping_add(1);
         f.active_cancel.cancel();
     }
     if let Ok(mut rt) = tokio::time::timeout(Duration::from_secs(2), entry.runtime.lock()).await {

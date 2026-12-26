@@ -1611,7 +1611,7 @@ public actor PairingCoordinator {
         bootMachines[pairingId] = machine
     }
 
-    // MARK: - Atomic 3-Tier Disconnect / Revoke Wipe (§3.5, offline.md §6.3)
+    // MARK: - Atomic 3-Tier Disconnect / Revoke Wipe (specs/mobile-native.md, specs/offline.md)
 
     public func disconnect(
         pairingId: String,

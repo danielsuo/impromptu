@@ -2,6 +2,7 @@
 
 pub mod inspect;
 mod inspect_graph;
+pub mod pair;
 pub mod plugin;
 mod plugin_archive;
 mod plugin_check;
@@ -13,10 +14,12 @@ mod plugin_share;
 mod plugin_toml;
 pub mod secret;
 pub mod setup;
+pub mod setup_tailscale;
 pub mod ui;
 pub mod upgrade;
 
 pub use inspect::{InspectArgs, InspectCommand};
+pub use pair::{PairArgs, PairScopeArg, PairSubcommand};
 pub use secret::{DoctorArgs, PluginSetupCliArgs, SecretCommand};
 pub use setup::SetupCommand;
 pub use ui::UiCommand;
@@ -174,6 +177,8 @@ pub enum EngineCommand {
         #[command(subcommand)]
         command: SetupCommand,
     },
+    /// Mint single-use mobile/PWA pairing QR codes & short codes, or list/revoke paired devices.
+    Pair(PairArgs),
     /// Manage plugin and provider secrets (OS keychain or `0600` AEAD vault; TTY or `--stdin` only).
     Secret {
         #[command(subcommand)]
@@ -538,6 +543,7 @@ pub fn is_headless(cmd: &EngineCommand, fmt: OutputFormat) -> bool {
             | EngineCommand::Serve { .. }
             | EngineCommand::Store { .. }
             | EngineCommand::Setup { .. }
+            | EngineCommand::Pair(_)
             | EngineCommand::Secret { .. }
             | EngineCommand::Doctor(_)
             | EngineCommand::Flywheel { .. }
@@ -621,12 +627,24 @@ pub async fn dispatch_cli_command(
             ),
             None => None,
         },
-        EngineCommand::Setup { command } => Some(setup::run_setup_command(
-            command,
+        EngineCommand::Setup { command } => Some(
+            setup::run_setup_command(
+                command,
+                cli.opts.config.as_deref(),
+                cli.opts.store.as_deref(),
+                cli.opts.principal.as_deref(),
+                cli.opts.output_format,
+                ui,
+            )
+            .await,
+        ),
+        EngineCommand::Pair(args) => Some(pair::run_pair_command(
+            args,
             cli.opts.config.as_deref(),
             cli.opts.store.as_deref(),
+            cli.opts.principal.as_deref(),
             cli.opts.output_format,
-            ui.is_some_and(crate::UiBackend::has_env_auth_token),
+            ui,
         )),
         EngineCommand::Secret { command } => Some(secret::run_secret_command(
             command,

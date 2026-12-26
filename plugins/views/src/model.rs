@@ -59,7 +59,7 @@ pub const MAX_SOFT_CLOSE_TTL_MS: i64 = 300_000;
 pub const MIN_SPLIT_RATIO: f64 = 0.20;
 pub const MAX_SPLIT_RATIO: f64 = 0.80;
 
-// Registered Store `NodeKind`s (`specs/views.md` §5.3).
+// Registered Store `NodeKind`s (`specs/views.md`).
 pub const NODE_KIND_VIEW_CLASS: &str = "view_class";
 pub const NODE_KIND_VIEW_REVISION: &str = "view_revision";
 pub const NODE_KIND_VIEW_INSTANCE: &str = "view_instance";
@@ -70,7 +70,7 @@ pub const NODE_KIND_VIEW_ROLLUP: &str = "view_rollup";
 pub const NODE_KIND_VIEW_DELETION_JOURNAL: &str = "view_deletion_journal";
 pub const NODE_KIND_CRON_TRIGGER: &str = "cron_trigger";
 
-// Registered Store `EdgeKind`s (`specs/views.md` §5.3).
+// Registered Store `EdgeKind`s (`specs/views.md`).
 pub const EDGE_KIND_INSTANCE_OF: &str = "instance_of";
 pub const EDGE_KIND_REVISION_OF: &str = "revision_of";
 pub const EDGE_KIND_OWNED_BY_CLASS: &str = "owned_by_class";
@@ -109,7 +109,7 @@ pub const MAX_SELECTION_REFS: usize = 64;
 pub const MAX_ROLLUP_METRICS: usize = 12;
 pub const MAX_ROLLUP_ROWS: usize = 500;
 
-// Canonical deterministic error codes (`specs/views.md` §§4.3, 6.4, 7).
+// Canonical deterministic error codes (`specs/views.md`).
 pub const ERR_TAINT_BLOCKED: &str = "E_TAINT_BLOCKED";
 pub const ERR_VIEW_CLASS_BUILTIN: &str = "E_VIEW_CLASS_BUILTIN";
 pub const ERR_VIEW_CLASS_IN_USE: &str = "E_VIEW_CLASS_IN_USE";
@@ -1046,7 +1046,7 @@ pub struct ConfirmSpec {
 }
 
 // ---------------------------------------------------------------------------
-// Responsive `PerTierLayoutDeltas` (`specs/views.md` §6.2, `ui/core/layout.ts`)
+// Responsive `PerTierLayoutDeltas` (`specs/views.md`, `ui/core/layout.ts`)
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema)]
@@ -1247,7 +1247,7 @@ impl PerTierLayoutDeltas {
 }
 
 // ---------------------------------------------------------------------------
-// Registered Store `TypedNode` bodies (`specs/views.md` §§5.1–5.3)
+// Registered Store `TypedNode` bodies (`specs/views.md`)
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]

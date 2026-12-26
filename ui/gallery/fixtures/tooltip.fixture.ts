@@ -1,4 +1,4 @@
-// Gallery Lookbook + Motion Lab fixture for <imp-tooltip> (ui/SPEC.md §§2.5, 7.3 #93).
+// Gallery Lookbook + Motion Lab fixture for <imp-tooltip> (ui/SPEC.md).
 import { type ImpTooltip, resetTooltipHandoff } from '../../components/tooltip';
 import '../../components/tooltip';
 

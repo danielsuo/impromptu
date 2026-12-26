@@ -186,14 +186,15 @@ pub use media::{
     TOOL_FLYWHEEL_MEDIA_POLL, TOOL_FLYWHEEL_MEDIA_STATUS,
 };
 pub use merge_train::{
-    ActivePrepState, ActivePromoteBatch, BaselineRedDiagnostic, CandidatePrepOutcome,
-    HeadRebaseOutcome, IntegrationPrepReceipt, IntegrationWorkspaceOps, MergeTrainCoordinator,
-    ShellIntegrationWorkspaceOps, StackCandidateOutcome, VerifyStackOutcome,
-    ACTION_MERGE_TRAIN_BASELINE_RED, ACTION_MERGE_TRAIN_DEFERRED, ACTION_MERGE_TRAIN_FAILED,
-    ACTION_MERGE_TRAIN_SHRUNK, ACTION_STALE_PREP_RECOVERED, EVENT_BATCH_ASSEMBLED,
-    EVENT_BATCH_PEELED, EVENT_BATCH_PROMOTED, EVENT_BATCH_SUBMITTED, EVENT_BATCH_VERIFIED,
-    REASON_BASELINE_RED, REASON_PREP_LEASE_EXPIRED, REASON_PREP_OWNER_DEAD, REASON_TEMPFAIL,
-    REASON_VERIFY_TIMEOUT,
+    resolve_protected_root_overrides, ActivePrepState, ActivePromoteBatch, BaselineRedDiagnostic,
+    CandidatePrepOutcome, HeadRebaseOutcome, IntegrationPrepReceipt, IntegrationWorkspaceOps,
+    MergeTrainCoordinator, ProtectedRootOverrides, ShellIntegrationWorkspaceOps,
+    StackCandidateOutcome, VerifyStackOutcome, ACTION_MERGE_TRAIN_BASELINE_RED,
+    ACTION_MERGE_TRAIN_DEFERRED, ACTION_MERGE_TRAIN_FAILED, ACTION_MERGE_TRAIN_SHRUNK,
+    ACTION_STALE_PREP_RECOVERED, ENV_OWNER_APPROVED_CORE, ENV_OWNER_APPROVED_IMP,
+    EVENT_BATCH_ASSEMBLED, EVENT_BATCH_PEELED, EVENT_BATCH_PROMOTED, EVENT_BATCH_SUBMITTED,
+    EVENT_BATCH_VERIFIED, PROTECTED_ROOT_APPROVALS_NODE_ID, REASON_BASELINE_RED,
+    REASON_PREP_LEASE_EXPIRED, REASON_PREP_OWNER_DEAD, REASON_TEMPFAIL, REASON_VERIFY_TIMEOUT,
 };
 pub use pipeline::{
     build_configured_executors, FlywheelPipeline, FlywheelSyncReport, SyncSourcesReq,

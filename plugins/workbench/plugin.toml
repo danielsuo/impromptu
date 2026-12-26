@@ -287,3 +287,38 @@ order = 90
 icon = "message-square-warning"
 aria_label = "Send feedback"
 command = "workbench.feedback.open"
+
+[[ui.shortcuts]]
+command = "workbench.omnibox.focus"
+chord = "Mod+Shift+p"
+title = "Open Omnibox palette"
+description = "Focus the Omnibox and open command and search browse."
+door = "two-way"
+
+[[ui.shortcuts]]
+command = "workbench.omnibox.input"
+chord = "Mod+p"
+title = "Focus Omnibox input"
+description = "Focus the Omnibox composer input without opening browse."
+door = "two-way"
+
+[[ui.shortcuts]]
+command = "workbench.feedback.open"
+chord = "Mod+Shift+f"
+title = "Send feedback"
+description = "Open the Send Feedback dialog."
+door = "two-way"
+
+[[ui.shortcuts]]
+command = "workbench.view.settings"
+chord = ""
+title = "Open Settings"
+description = "Open rolled-up core and plugin Settings."
+door = "two-way"
+
+[[ui.shortcuts]]
+command = "workbench.shortcuts.help"
+chord = ""
+title = "Keyboard shortcuts"
+description = "Open the Keyboard Shortcuts panel in Settings."
+door = "two-way"

@@ -575,10 +575,57 @@ model = "gemini-2.5-pro"
 mcp_plugins = ["store", "knowledge"]
 runtime_config = { preset = "gemini", user_hooks = "preserve" }
 
-[deploy.review]
-agent = "claude-reviewer"
-count = 1
+[deploy.peer-lead]
+type = "claude-reviewer"
+principal = "peer-lead"
+handles = ["type:claude-reviewer", "role:lead"]
+leads = ["imp::sandbox"]
+lifecycle = "standing"
+max_concurrent = 1
+[deploy.peer-lead.restart]
+policy = "on_failure"
+min_backoff_ms = 2000
+max_backoff_ms = 300000
 ```
+
+### 3.3 Standing Peer-Runtime Deployments (`lifecycle = "standing"`)
+
+`plugins/agents/src/standing.rs` (`StandingSupervisor`) supervises one
+persistent, non-ephemeral session per `[deploy.<name>]` targeting a composed
+peer-runtime `[agents.<id>]` profile. `ui/src/agents_rpc.rs` automatically runs
+`agents/sync_runtimes` (with running `runtime_generations` and config-hash
+tracking) on `PluginHost` startup, reconcile, and reload so standing actors boot
+without visiting `/?view=runtimes`.
+
+- **Actor & protection:** Registers `agent:<principal>` with tags `actor`,
+  `agent`, `standing`, `runtime:<id>`, and declared `handles` (granting `role:*`
+  via `commit_with_delegated_tags`), zero `ephemeral` tags,
+  `spec.keep_alive = true`, `meta.lifecycle = "standing"`,
+  `meta.managed_by = "agents"`, and reconciled `leads` edges to
+  `node:channel:<slug>`. Native `ActorBridge` and `CapacityWatchdog` treat it as
+  protected standing and never retire, page out, or `proc://`-respawn it;
+  `agent.stop`/`agent.start` toggle `meta.manually_stopped`, and closing an
+  active standing session returns `409` (`invalid_session_state`) until stopped.
+- **Wakes, resume & shutdown:** Persists session binding and monotonic
+  `wake_cursor` in `state:agent:<principal>:agents.standing.<deploy>`. Watches
+  `wake.deliver` for `agent:<principal>`, suppresses self-authored wakes, queues
+  mid-turn wakes sequentially on the same session, and updates heartbeat plus
+  `active_turn`, `active_thread`, `consumed_wake_seq`, and `last_turn_done_ms`
+  (advancing the cursor only after clean completion). Resumes across child exit
+  or host restart via `SessionOpenMode::Resume { runtime_session_id }` with
+  bounded exponential backoff (falling back to a fresh session with a recorded
+  diagnostic only when the runtime lacks `resume` or reports a missing native
+  session), coordinates `quota_reset` auto-resume wakes, and marks the actor
+  `offline` + closes cleanly on shutdown.
+- **Lead MCP parity:** Binds the session's loopback MCP bridge to
+  `Caller::agent(<principal>)` (rejecting `store` and `agent:agents`).
+  `store_reply` accepts `body`/`text`, `thread_id`, `node_id`, inherited/`main`
+  `channel`, `to`, and `waiting_on`; `store_conversation` traverses incoming
+  `replies_to` trees plus `node_id`/`channel`; `set_waiting_on` updates
+  `waiting:*`/`attention:*` with paired `wait.*` events; and
+  `task_{create,get,list,update}` support `origin_message_id`, `channel`,
+  `acceptance`, `file_scopes`, `depends_on`, and `parent_id` (with atomic
+  `tasks:dag_epoch` bumps, omitting `thread_id`).
 
 ## 4. Capability Split, Non-Clobbering Hooks, Loopback MCP & Durable `cron`
 

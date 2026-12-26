@@ -403,10 +403,11 @@ describe('desktop expanded collapsible navigation rail CDP (task-335)', { skip: 
     assert.ok(boot.borderEndW >= 1 && boot.borderEndW <= 2, `borderEndW=${boot.borderEndW}`);
     assert.equal(boot.reserveStart, '192px');
     assert.equal(boot.ovX, 0);
+    const hasViews = boot.items.some((it) => it.id === 'views');
     assert.deepEqual(
       boot.builtins,
       [
-        'Mod+1', 'Mod+2', 'Mod+3', 'Mod+4', 'Mod+5', 'Mod+6', 'Mod+7', 'Mod+8', 'Mod+9',
+        ...(hasViews ? ['Mod+1', 'Mod+2', 'Mod+3', 'Mod+4', 'Mod+5', 'Mod+6', 'Mod+7', 'Mod+8', 'Mod+9'] : []),
         'Mod+Shift+f', 'Mod+Shift+p', 'Mod+p',
       ],
       'default built-in keymap preserved',
@@ -757,10 +758,11 @@ describe('desktop expanded collapsible navigation rail CDP (task-335)', { skip: 
     assert.equal(settingsAux.tipOpen, false, 'duplicate Settings tooltip stays suppressed while aux popover is open');
     assert.equal(settingsAux.tipPlacement, 'end');
     assert.equal(settingsAux.tipText, 'Settings');
-    assert.equal(settingsAux.chord, `Mod+${settingsAux.slot}`);
-    assert.equal(settingsAux.kbd, `Ctrl+${settingsAux.slot}`);
+    const hasViewsAux = await ev<boolean>(`return window.__impWorkbench.nav.pinned.peek().includes('views');`);
+    assert.equal(settingsAux.chord, hasViewsAux ? `Mod+${settingsAux.slot}` : null);
+    assert.equal(settingsAux.kbd, hasViewsAux ? `Ctrl+${settingsAux.slot}` : null);
     assert.equal(settingsAux.title, null, 'collapsed rail avoids duplicate native title alongside imp-tooltip');
-    assert.equal(settingsAux.keyShortcuts, `Control+${settingsAux.slot}`);
+    assert.equal(settingsAux.keyShortcuts, hasViewsAux ? `Control+${settingsAux.slot}` : null);
     assert.ok(settingsAux.left >= settingsAux.railRight - 1, `end aux popover left=${settingsAux.left} railRight=${settingsAux.railRight}`);
 
     await ev(`

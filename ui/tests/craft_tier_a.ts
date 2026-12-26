@@ -1,4 +1,4 @@
-// Reusable headless Chrome CDP Tier-A craft auditor (ui/SPEC.md §§2.5, 8.2, 9).
+// Reusable headless Chrome CDP Tier-A craft auditor (ui/SPEC.md).
 // Verifies across any <imp-*> component:
 //   1. 0px (< 0.5px) 9-state bounding-box stability (zero layout shift)
 //   2. 3 themes (default, warm-paper, terminal) x light/dark WCAG AA + data-contrast="more" AAA

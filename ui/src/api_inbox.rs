@@ -15,20 +15,23 @@ use axum::response::Response;
 use impromptu_core::rpc::validate_json_schema;
 use impromptu_turn::Part;
 use impromptu_services::blobs::lookup_blob_mime_in_store;
-use impromptu_services::elevations::{approve_elevation, drop_elevation};
+use impromptu_services::elevations::{approve_elevation_with_config, drop_elevation, ElevationsConfig};
 use impromptu_services::inbox::{
-    acknowledge_digest_inbox_node, inbox_subject_handle, normalize_blocked_kind,
-    resolve_decision_inbox_node, resolve_review_inbox_node, resolve_task_linked_review_inbox_nodes,
-    validate_decision_answer, AttentionReason, InboxItemKind, InboxItemStatus, InboxNode, INBOX_KIND_DECISION_REQUEST,
+    acknowledge_digest_inbox_node, check_inbox_target_responder, inbox_subject_handle,
+    normalize_blocked_kind, record_decision_override_audit, resolve_decision_inbox_node_scoped,
+    resolve_input_inbox_node_scoped, resolve_review_inbox_node,
+    resolve_task_linked_review_inbox_nodes, validate_decision_answer, AttentionReason,
+    InboxItemKind, InboxItemStatus, InboxNode, InboxResponderScope, INBOX_KIND_DECISION_REQUEST,
     INBOX_KIND_DIGEST, INBOX_KIND_ELEVATION_REQUEST, INBOX_KIND_INPUT_REQUEST,
     INBOX_KIND_REVIEW_REQUEST, INBOX_KIND_TOOL_ACCESS_REQUEST, INBOX_NODE_KIND,
 };
 use impromptu_services::policy::{normalize_net_grant_target, ResourceAction};
-use impromptu_services::rbac::TrustedContext;
+use impromptu_services::rbac::{Rbac, TenancyMode, TrustedContext};
 use impromptu_services::tool_access::{
-    resolve_tool_access_inbox_node, sanitize_aod_command, AoDDecision,
+    is_tool_access_visible, resolve_tool_access_inbox_node_scoped, sanitize_aod_command,
+    AoDDecision,
 };
-use impromptu_services::{parse_terminal_input_line, INPUT_RESPONDED_EVENT};
+use impromptu_services::parse_terminal_input_line;
 use impromptu_store::{
     epoch_now_ms, is_human_principal, Caller, CommitError, CommitOp, Handle, Node, NodeQuery,
     Precondition, Store, PERMISSION_DENIED_PREFIX,
@@ -964,6 +967,9 @@ fn summarize_inbox_node_full(
         "waiting_on": project_waiting_on(&node.tags),
         "updated_ms": node.updated_at,
     });
+    if let Some(ot) = b.get("overridden_target").filter(|v| !v.is_null()) {
+        out["overridden_target"] = ot.clone();
+    }
     if kind.eq_ignore_ascii_case(INBOX_KIND_TOOL_ACCESS_REQUEST) {
         if let (Some(obj), Ok(Value::Object(extra))) = (
             out.as_object_mut(),
@@ -1004,9 +1010,15 @@ pub(crate) async fn handle_get_inbox(
         .unwrap_or(100)
         .clamp(1, MAX_INBOX_LIST_LIMIT);
 
+    let viewer_p = resolve_http_caller(&headers)?.principal;
     let (st_s, kd_s, at_s, lm_s) = (status_filter.clone().unwrap_or_default(), kind_filter.clone().unwrap_or_default(), attention_filter.map(|a| format!("{a:?}")).unwrap_or_default(), limit.to_string());
-    let qp = [("status", st_s.as_str()), ("kind", kd_s.as_str()), ("att", at_s.as_str()), ("limit", lm_s.as_str())];
-    crate::rev_table::serve_domain_params(&s, (&method, &headers, auth.as_ref().map(|e| &e.0)), (sid.as_deref(), "inbox", true, false), &qp, move |_, target| {
+    let qp = [("status", st_s.as_str()), ("kind", kd_s.as_str()), ("att", at_s.as_str()), ("limit", lm_s.as_str()), ("viewer", viewer_p.as_str())];
+    let viewer = viewer_p.clone();
+    crate::rev_table::serve_domain_params(&s, (&method, &headers, auth.as_ref().map(|e| &e.0)), (sid.as_deref(), "inbox", true, false), &qp, move |cfg, target| {
+        let tenancy = Rbac::from_config_path(cfg.config_path.as_deref())
+            .map_err(ApiErr::from)?
+            .config
+            .tenancy;
         let mut nodes = target
             .store
             .node_query(NodeQuery {
@@ -1015,6 +1027,10 @@ pub(crate) async fn handle_get_inbox(
                 ..Default::default()
             })
             .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        nodes.retain(|n| {
+            !inbox_item_kind(&n.body).eq_ignore_ascii_case(INBOX_KIND_TOOL_ACCESS_REQUEST)
+                || is_tool_access_visible(&target.store, n, &viewer, tenancy.as_ref())
+        });
 
         // Track linked inbox IDs and `inbox_for` subject node IDs so a pending decision/input
         // `InboxNode` linked to a task/message/feedback never double-counts the same decision
@@ -1100,7 +1116,9 @@ pub(crate) async fn handle_get_inbox(
                 ..Default::default()
             })
             .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))?;
-        nodes.extend(digest_nodes);
+        nodes.extend(digest_nodes.into_iter().filter(|n| {
+            !inbox_item_kind(&n.body).eq_ignore_ascii_case(INBOX_KIND_TOOL_ACCESS_REQUEST)
+        }));
 
         // Include any non-inbox, non-task Store nodes (e.g. feedback, thread/message, goal)
         // carrying an active human wait or explicit `attention:stalled` escalation.
@@ -1442,10 +1460,30 @@ pub(crate) async fn handle_post_inbox_respond(
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.trim() == "human");
     let inbox_id = validate_inbox_id(&raw_id)?;
-    let payload = parse_req_json(&body, "inbox response")?;
+    let payload: Value = parse_req_json(&body, "inbox response")?;
     let sid = extract_store_id_param(&q, None)?;
 
     run_json_for_store(&s, sid.as_deref(), move |cfg, target| {
+        let cfg_tenancy = Rbac::from_config_path(cfg.config_path.as_deref())
+            .map_err(ApiErr::from)?
+            .config
+            .tenancy;
+        let is_multi_user = matches!(cfg_tenancy, Some(TenancyMode::MultiUser { .. }))
+            || impromptu_store::policy::is_multi_user_store(&target.store)
+                .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        if explicit_bare_human && is_multi_user {
+            return Err(ApiErr(
+                StatusCode::FORBIDDEN,
+                format!("{PERMISSION_DENIED_PREFIX}bare 'human' principal is forbidden on multi-user stores"),
+            ));
+        }
+        let eff_tenancy = match cfg_tenancy.as_ref() {
+            Some(TenancyMode::MultiUser { .. }) => cfg_tenancy.clone(),
+            _ if is_multi_user => None,
+            other => other.cloned().or_else(|| Some(TenancyMode::single_user("human:owner"))),
+        };
+        let override_target =
+            payload.get("override_target").and_then(Value::as_bool) == Some(true);
         let node = target
             .store
             .node_get(&inbox_id)
@@ -1460,7 +1498,15 @@ pub(crate) async fn handle_post_inbox_respond(
             .ok_or_else(|| ApiErr::not_found(format!("inbox item '{inbox_id}' not found")))?;
 
         let kind = unified_item_kind(&node).to_string();
+        let wait_targets = human_wait_targets(&node);
+        let scope = InboxResponderScope {
+            wait_targets: &wait_targets,
+            tenancy: eff_tenancy.as_ref(),
+            override_target,
+        };
         if kind.eq_ignore_ascii_case(INBOX_KIND_DECISION_REQUEST) {
+            let overridden = check_inbox_target_responder(&target.store, &node, &caller, scope)
+                .map_err(map_services_inbox_err)?;
             let cancelled = is_cancelled_flag(&payload);
             let answer = payload
                 .get("answer")
@@ -1469,12 +1515,8 @@ pub(crate) async fn handle_post_inbox_respond(
                 .or_else(|| payload.get("value"))
                 .and_then(Value::as_str);
             if node.has_tag(INBOX_NODE_KIND) {
-                let fresh = resolve_decision_inbox_node(
-                    &target.store,
-                    &caller,
-                    &inbox_id,
-                    answer,
-                    cancelled,
+                let fresh = resolve_decision_inbox_node_scoped(
+                    &target.store, &caller, &inbox_id, answer, cancelled, scope,
                 )
                 .map_err(map_services_inbox_err)?;
                 clear_resolved_inbox_subject_decision_wait(
@@ -1503,7 +1545,9 @@ pub(crate) async fn handle_post_inbox_respond(
                 if let Some(iid) =
                     node.body.pointer("/decision/inbox_id").and_then(Value::as_str)
                 {
-                    validate_linked_inbox_answer(&target.store, &caller, iid, ans)?;
+                    validate_linked_inbox_answer_scoped(
+                        &target.store, &caller, iid, ans, eff_tenancy.as_ref(), override_target,
+                    )?;
                 }
                 let decide_req: TaskDecideReq = serde_json::from_value(json!({
                     "task_id": node.id,
@@ -1523,8 +1567,13 @@ pub(crate) async fn handle_post_inbox_respond(
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                 {
-                    let _ =
-                        resolve_input_request_node_with_answer(&target.store, &caller, iid, ans);
+                    let _ = resolve_input_request_node_scoped(
+                        &target.store, &caller, iid, ans, eff_tenancy.as_ref(), override_target,
+                    );
+                }
+                if let Some(ref ot) = overridden {
+                    record_decision_override_audit(&target.store, &caller, &inbox_id, ot)
+                        .map_err(map_services_inbox_err)?;
                 }
                 let fresh = target
                     .store
@@ -1542,8 +1591,13 @@ pub(crate) async fn handle_post_inbox_respond(
                     }),
                 ));
             }
-            let fresh =
+            let mut fresh =
                 resolve_human_wait_node(&target.store, &caller, &node, Some(WAIT_REASON_DECIDED))?;
+            if let Some(ref ot) = overridden {
+                record_decision_override_audit(&target.store, &caller, &inbox_id, ot)
+                    .map_err(map_services_inbox_err)?;
+                fresh = target.store.node_get(&inbox_id).ok().flatten().unwrap_or(fresh);
+            }
             return Ok((
                 StatusCode::OK,
                 json!({
@@ -1582,7 +1636,9 @@ pub(crate) async fn handle_post_inbox_respond(
             let now = epoch_now_ms();
             match action.as_str() {
                 "approve" | "approved" | "allow" => {
-                    approve_elevation(&target.store, &trusted, &elevation_id, now)
+                    let elev_cfg = ElevationsConfig::from_config_path(cfg.config_path.as_deref())
+                        .map_err(ApiErr::from)?;
+                    approve_elevation_with_config(&target.store, &trusted, &elevation_id, now, &elev_cfg)
                         .map_err(map_services_inbox_err)?;
                 }
                 "deny" | "denied" | "drop" | "dropped" | "reject" | "cancel" | "cancelled" => {
@@ -1633,6 +1689,9 @@ pub(crate) async fn handle_post_inbox_respond(
             ));
         }
         if kind.eq_ignore_ascii_case(INBOX_KIND_TOOL_ACCESS_REQUEST) {
+            if !is_tool_access_visible(&target.store, &node, &caller.principal, cfg_tenancy.as_ref()) {
+                return Err(ApiErr::not_found(format!("inbox item '{inbox_id}' not found")));
+            }
             let decision = parse_aod_decision_payload(&payload)?;
             let amended_target = (decision == AoDDecision::Amend)
                 .then(|| {
@@ -1650,13 +1709,9 @@ pub(crate) async fn handle_post_inbox_respond(
                         .ok_or_else(|| ApiErr::bad("ttl_secs must be a non-negative integer"))
                 })
                 .transpose()?;
-            let _res = resolve_tool_access_inbox_node(
-                &target.store,
-                &caller,
-                &inbox_id,
-                decision,
-                amended_target,
-                ttl_secs,
+            let _res = resolve_tool_access_inbox_node_scoped(
+                &target.store, &caller, &inbox_id, decision, amended_target, ttl_secs,
+                cfg_tenancy.as_ref(),
             )
             .map_err(map_services_inbox_err)?;
             let fresh = target
@@ -1737,6 +1792,8 @@ pub(crate) async fn handle_post_inbox_respond(
                 "inbox item '{inbox_id}' has unsupported kind '{kind}'"
             )));
         }
+        check_inbox_target_responder(&target.store, &node, &caller, scope)
+            .map_err(map_services_inbox_err)?;
 
         let cancelled = is_cancelled_flag(&payload);
         let schema = node
@@ -1769,8 +1826,10 @@ pub(crate) async fn handle_post_inbox_respond(
         };
 
         let resp_text = response_obj.get("text").and_then(Value::as_str).map(str::to_string);
-        let (commit_res, fresh) =
-            commit_input_response(&target.store, &caller, &node, cancelled, response_obj)?;
+        let (commit_res, fresh) = resolve_input_inbox_node_scoped(
+            &target.store, &caller, &node, cancelled, response_obj, scope,
+        )
+        .map_err(map_services_inbox_err)?;
         clear_resolved_inbox_subject_decision_wait(
             &target.store,
             &caller,
@@ -1793,13 +1852,25 @@ pub(crate) async fn handle_post_inbox_respond(
 }
 
 /// Pre-validates a linked Inbox item before mutating a task decision (`P1-3`):
-/// verifies non-human caller guard (`403`), supported kind (`input_request` or `digest`),
-/// and `input_schema` conformance (`400`) while `status == "pending"`.
+/// verifies non-human caller guard (`403`), responder target scoping (`403`), supported kind
+/// (`input_request`, `decision_request`, or `digest`), and `input_schema` conformance (`400`)
+/// while `status == "pending"`.
 pub(crate) fn validate_linked_inbox_answer(
     store: &Store,
     caller: &impromptu_store::Caller,
     inbox_id: &str,
     answer: &str,
+) -> Result<(), ApiErr> {
+    validate_linked_inbox_answer_scoped(store, caller, inbox_id, answer, None, false)
+}
+
+fn validate_linked_inbox_answer_scoped(
+    store: &Store,
+    caller: &impromptu_store::Caller,
+    inbox_id: &str,
+    answer: &str,
+    tenancy: Option<&TenancyMode>,
+    override_target: bool,
 ) -> Result<(), ApiErr> {
     let Some(node) = store
         .node_get(inbox_id)
@@ -1827,17 +1898,19 @@ pub(crate) fn validate_linked_inbox_answer(
                 "only human callers may resolve decisions linked to pending inbox prompts".into(),
             ));
         }
+        let wait_targets = human_wait_targets(&node);
+        let scope = InboxResponderScope { wait_targets: &wait_targets, tenancy, override_target };
         let kind = inbox_item_kind(&node.body);
         if kind.eq_ignore_ascii_case(INBOX_KIND_DECISION_REQUEST) {
+            check_inbox_target_responder(store, &node, caller, scope).map_err(map_services_inbox_err)?;
             let inbox = InboxNode::from_node_compat(&node).map_err(ApiErr::bad)?;
             validate_decision_answer(&inbox, answer).map_err(ApiErr::bad)?;
             return Ok(());
         }
         if !kind.eq_ignore_ascii_case(INPUT_REQUEST_KIND) {
-            return Err(ApiErr::bad(format!(
-                "inbox item '{inbox_id}' has unsupported kind '{kind}'"
-            )));
+            return Err(ApiErr::bad(format!("inbox item '{inbox_id}' has unsupported kind '{kind}'")));
         }
+        check_inbox_target_responder(store, &node, caller, scope).map_err(map_services_inbox_err)?;
         let schema = node.body.get("input_schema").filter(|v| v.is_object());
         let _ = extract_response_value(&json!({ "text": answer }), schema)?;
     }
@@ -1850,14 +1923,27 @@ pub(crate) fn resolve_input_request_node_with_answer(
     inbox_id: &str,
     answer: &str,
 ) -> Result<Value, ApiErr> {
+    resolve_input_request_node_scoped(store, caller, inbox_id, answer, None, false)
+}
+
+fn resolve_input_request_node_scoped(
+    store: &Store,
+    caller: &impromptu_store::Caller,
+    inbox_id: &str,
+    answer: &str,
+    tenancy: Option<&TenancyMode>,
+    override_target: bool,
+) -> Result<Value, ApiErr> {
     let node = store
         .node_get(inbox_id)
         .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))?
         .filter(|n| !n.deleted && n.has_tag(INBOX_NODE_KIND))
         .ok_or_else(|| ApiErr::not_found(format!("inbox item '{inbox_id}' not found")))?;
+    let wait_targets = human_wait_targets(&node);
+    let scope = InboxResponderScope { wait_targets: &wait_targets, tenancy, override_target };
     let kind = inbox_item_kind(&node.body);
     if kind.eq_ignore_ascii_case(INBOX_KIND_DECISION_REQUEST) {
-        let fresh = resolve_decision_inbox_node(store, caller, inbox_id, Some(answer), false)
+        let fresh = resolve_decision_inbox_node_scoped(store, caller, inbox_id, Some(answer), false, scope)
             .map_err(map_services_inbox_err)?;
         return Ok(summarize_inbox_node(&fresh));
     }
@@ -1868,13 +1954,18 @@ pub(crate) fn resolve_input_request_node_with_answer(
     }
     let schema = node.body.get("input_schema").filter(|v| v.is_object());
     let value = extract_response_value(&json!({ "text": answer }), schema)?;
-    let response_obj = json!({
-        "value": value,
-        "text": answer,
-        "parts": [],
-    });
-    let (_, fresh) = commit_input_response(store, caller, &node, false, response_obj)?;
+    let response_obj = json!({ "value": value, "text": answer, "parts": [] });
+    let (_, fresh) = resolve_input_inbox_node_scoped(store, caller, &node, false, response_obj, scope)
+        .map_err(map_services_inbox_err)?;
     Ok(summarize_inbox_node(&fresh))
+}
+
+fn human_wait_targets(node: &Node) -> Vec<String> {
+    node.tags
+        .iter()
+        .filter(|t| is_human_wait_tag(t))
+        .map(|t| target_from_waiting_tag(t).to_string())
+        .collect()
 }
 
 fn resolve_human_wait_node(
@@ -1883,12 +1974,7 @@ fn resolve_human_wait_node(
     node: &Node,
     reason: Option<&str>,
 ) -> Result<Node, ApiErr> {
-    let removable: Vec<String> = node
-        .tags
-        .iter()
-        .filter(|t| is_human_wait_tag(t))
-        .map(|t| target_from_waiting_tag(t).to_string())
-        .collect();
+    let removable = human_wait_targets(node);
     if removable.is_empty() {
         if node.has_tag(AttentionReason::Stalled.tag_str()) {
             store
@@ -1994,97 +2080,6 @@ fn clear_resolved_inbox_subject_decision_wait(
         let reason = if cancelled { WAIT_REASON_CLEARED } else { WAIT_REASON_DECIDED };
         let _ = resolve_human_wait_node(store, caller, &subject, Some(reason));
     }
-}
-
-fn commit_input_response(
-    store: &Store,
-    caller: &impromptu_store::Caller,
-    node: &Node,
-    cancelled: bool,
-    response_obj: Value,
-) -> Result<(impromptu_store::CommitResult, Node), ApiErr> {
-    if !caller.is_human() {
-        return Err(ApiErr(
-            StatusCode::FORBIDDEN,
-            "only human callers may respond to inbox input prompts".into(),
-        ));
-    }
-    let cur_status = inbox_item_status(&node.body);
-    if !cur_status.eq_ignore_ascii_case("pending") {
-        return Err(ApiErr(
-            StatusCode::CONFLICT,
-            format!("inbox item '{}' is already {cur_status}", node.id),
-        ));
-    }
-    let next_status_enum =
-        if cancelled { InboxItemStatus::Cancelled } else { InboxItemStatus::Responded };
-    let next_status = next_status_enum.as_str();
-    let now = epoch_now_ms();
-    let agent = node
-        .body
-        .get("agent")
-        .or_else(|| node.body.get("principal"))
-        .and_then(Value::as_str)
-        .unwrap_or(&node.owner)
-        .trim()
-        .to_string();
-    let agent_handle = if agent.contains(':') { agent } else { format!("agent:{agent}") };
-    let mut inbox =
-        InboxNode::from_body_compat(&node.body, &node.tags, Some(InboxItemKind::InputRequest))
-            .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    inbox.payload.insert("responded_by".into(), Value::String(caller.principal.clone()));
-    inbox.payload.insert("responded_ms".into(), json!(now));
-    inbox.payload.insert("response".into(), response_obj.clone());
-    let (next_tags, updated_body) = inbox
-        .transition_tags_and_body(&node.tags, next_status_enum)
-        .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))?;
-
-    let event_payload = json!({
-        "node_id": node.id,
-        "request_id": node.id,
-        "status": next_status,
-        "cancelled": cancelled,
-        "responded_by": caller.principal,
-        "responded_ms": now,
-        "response": response_obj,
-        "handles": [
-            "role:human",
-            agent_handle,
-            format!("node:{}", node.id)
-        ],
-    });
-
-    let pre = [Precondition::NodeVersion {
-        id: node.id.clone(),
-        expected: node.version,
-    }];
-    let ops = [
-        CommitOp::PutNode {
-            id: Some(node.id.clone()),
-            tags: next_tags,
-            owner: node.owner.clone(),
-            body: updated_body,
-        },
-        CommitOp::EmitEvent {
-            kind: INPUT_RESPONDED_EVENT.into(),
-            actor: caller.principal.clone(),
-            target: node.id.clone(),
-            payload: event_payload,
-        },
-    ];
-
-    let commit_res = store.commit_as(caller, &pre, &ops).map_err(|e| match e {
-        CommitError::PreconditionFailed(msg) => ApiErr(StatusCode::CONFLICT, msg),
-        other => ApiErr(StatusCode::INTERNAL_SERVER_ERROR, other.to_string()),
-    })?;
-
-    let fresh = store
-        .node_get(&node.id)
-        .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))?
-        .ok_or_else(|| {
-            ApiErr(StatusCode::INTERNAL_SERVER_ERROR, "inbox node missing after commit".into())
-        })?;
-    Ok((commit_res, fresh))
 }
 
 #[cfg(test)]

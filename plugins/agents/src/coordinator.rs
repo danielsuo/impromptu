@@ -6,7 +6,7 @@ use crate::checkpoints::{
     CheckpointErrorCode, CheckpointManager, FileCheckpointManifest, FileRevertOutcome,
     NODE_KIND_AGENT_CHECKPOINT,
 };
-use crate::config::{AgentsConfigSet, ComposedAgentProfile, ConfigError};
+use crate::config::{normalize_agent_principal, AgentsConfigSet, ComposedAgentProfile, ConfigError};
 use crate::hook_bridge::{
     default_bridge_runtime_root, parse_subscribed_hooks, sweep_stale_session_dirs,
     EphemeralSessionDir, HookBridge, HookBridgeDescriptor, HookBridgeParams, HookDispatcher,
@@ -17,8 +17,8 @@ use crate::inbox_broker::{
 use crate::mcp_bridge::{
     compute_next_fire_ms, list_cron_triggers, persist_cron_trigger, register_bridge_node_kinds,
     CronTriggerRecord, CronTriggerStatus, McpBridge, McpBridgeDescriptor, McpBridgeParams,
-    McpToolRegistry, SwarmSpawnRequest, EDGE_REPLIES_TO, IMPROMPTU_MCP_MOUNT_NAME,
-    NODE_KIND_CRON_TRIGGER,
+    McpToolRegistry, McpWaitingHandler, SwarmSpawnRequest, EDGE_REPLIES_TO,
+    IMPROMPTU_MCP_MOUNT_NAME, NODE_KIND_CRON_TRIGGER, NODE_KIND_TASK,
 };
 use crate::quota_wake::{
     advance_quota_reset_claim, can_wake_failure_for_quota_reset, cancel_session_quota_wakes,
@@ -59,9 +59,13 @@ use tokio_util::sync::CancellationToken;
 pub const NODE_KIND_AGENT_SESSION: &str = "agent_session";
 pub const NODE_KIND_AGENT_TAPE: &str = "agent_tape";
 pub const BASELINE_CHECKPOINT_ID: &str = "ckpt-baseline-0";
+pub const EDGE_ABOUT: &str = "about";
 pub const EDGE_ASSIGNED_TO: &str = "assigned_to";
+pub const EDGE_DEPENDS_ON: &str = "depends_on";
 pub const EDGE_DERIVED_FROM: &str = "derived_from";
+pub const EDGE_LEADS: &str = "leads";
 pub const EDGE_RELATES_TO: &str = "relates_to";
+pub const EDGE_SUBTASK_OF: &str = "subtask_of";
 pub const EDGE_WORKING_ON: &str = "working_on";
 
 fn clean(o: Option<String>) -> Option<String> {
@@ -78,6 +82,10 @@ fn req_str(f: &str, raw: &str) -> Result<String, String> {
 pub struct AgentSessionRecord {
     pub session_id: String,
     pub agent_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub principal: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub standing_deploy: Option<String>,
     pub runtime_id: String,
     pub origin: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -134,10 +142,17 @@ pub struct AgentSessionRecord {
 }
 
 impl AgentSessionRecord {
+    /// Bare agent principal used for session-scoped Store/MCP actions (`principal` or `agent_id`).
+    pub fn effective_principal(&self) -> &str {
+        self.principal.as_deref().unwrap_or(&self.agent_id)
+    }
+
     fn creating(session_id: String, p: &ComposedAgentProfile, cwd: String, now: i64) -> Self {
         Self {
             session_id,
             agent_id: p.agent_id.clone(),
+            principal: None,
+            standing_deploy: None,
             runtime_id: p.runtime_id.clone(),
             origin: agent_origin(&p.runtime_id),
             runtime_session_id: None,
@@ -241,25 +256,7 @@ impl GraphSchemaProvider for AgentGraphSchemas {
             ts = ts.with_field_type(f, FieldType::NonEmptyString);
         }
         reg.register_node(ts)?;
-        // Match canonical `AssignedToEdge` (`<src> --assigned_to--> <human|agent|role>`) and
-        // unconstrained `{derived_from, relates_to, working_on}` schemas in `plugins/tasks`
-        // regardless of plugin registration order on a shared `Store`.
-        reg.register_edge(
-            EdgeSchema::any(EdgeKind::new(EDGE_ASSIGNED_TO).expect("valid edge")).with_to_actors([
-                ActorHandleKind::Human,
-                ActorHandleKind::Agent,
-                ActorHandleKind::Role,
-            ]),
-        )?;
-        for ek in [
-            EDGE_DERIVED_FROM,
-            EDGE_RELATES_TO,
-            EDGE_REPLIES_TO,
-            EDGE_WORKING_ON,
-        ] {
-            reg.register_edge(EdgeSchema::any(EdgeKind::new(ek).expect("valid edge")))?;
-        }
-        Ok(())
+        coordinator_ops::register_shared_edge_schemas(reg)
     }
 }
 
@@ -276,6 +273,9 @@ pub fn register_agent_schemas_on_store(store: &Store) -> Result<(), String> {
 pub struct CreateSessionRequest {
     pub agent_id: String,
     pub cwd: String,
+    /// Optional bare or `agent:<id>` principal overriding `agent_id` for MCP/Store calls.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub principal: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model_override: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -435,6 +435,8 @@ pub struct CoordinatorBridgeConfig {
     /// Extra literal secrets scrubbed from all MCP tool outputs and hook payloads alongside
     /// [`impromptu_core::redact`] and per-session bridge tokens.
     pub extra_redacted_literals: Vec<String>,
+    /// Optional host/L2 delegate for `store_reply` `waiting_on` and `set_waiting_on` MCP calls.
+    pub waiting_handler: Option<Arc<dyn McpWaitingHandler>>,
     /// File-level checkpoint snapshot limits and enable toggle.
     pub checkpoint_config: CheckpointConfig,
     /// Optional explicit parent directory for content-addressed `0700`/`0600` file checkpoint blobs.
@@ -456,6 +458,7 @@ impl Default for CoordinatorBridgeConfig {
             store_auth_scope: None,
             delegated_tags: Vec::new(),
             extra_redacted_literals: Vec::new(),
+            waiting_handler: None,
             checkpoint_config: CheckpointConfig::default(),
             checkpoint_root: None,
         }
@@ -606,7 +609,10 @@ struct CoordinatorInner {
     ephemeral_checkpoint_root: Option<PathBuf>,
     event_router: AgentEventRouter,
     rpc_runtimes: Mutex<BTreeMap<String, String>>,
+    rpc_runtime_generations: Mutex<BTreeMap<String, String>>,
     rpc_runtimes_synced: AtomicBool,
+    standing_guards: Mutex<BTreeMap<String, String>>,
+    waiting_handler: Mutex<Option<Arc<dyn McpWaitingHandler>>>,
     bridges: CoordinatorBridgeConfig,
     runtime_root: PathBuf,
     live: Mutex<BTreeMap<String, LiveSession>>,
@@ -762,7 +768,10 @@ impl AgentCoordinator {
                 ephemeral_checkpoint_root,
                 event_router: AgentEventRouter::new(),
                 rpc_runtimes: Mutex::new(BTreeMap::new()),
+                rpc_runtime_generations: Mutex::new(BTreeMap::new()),
                 rpc_runtimes_synced: AtomicBool::new(false),
+                standing_guards: Mutex::new(BTreeMap::new()),
+                waiting_handler: Mutex::new(bridges.waiting_handler.clone()),
                 bridges,
                 runtime_root,
                 live: Mutex::new(BTreeMap::new()),
@@ -786,6 +795,18 @@ impl AgentCoordinator {
     }
     pub fn mcp_tool_registry(&self) -> &McpToolRegistry {
         &self.inner.bridges.mcp_registry
+    }
+    pub fn waiting_handler(&self) -> Option<Arc<dyn McpWaitingHandler>> {
+        lock_or_recover(&self.inner.waiting_handler).clone()
+    }
+    pub fn set_waiting_handler(&self, handler: Arc<dyn McpWaitingHandler>) {
+        *lock_or_recover(&self.inner.waiting_handler) = Some(handler);
+    }
+    pub(crate) fn set_waiting_handler_if_unset(&self, handler: Arc<dyn McpWaitingHandler>) {
+        let mut slot = lock_or_recover(&self.inner.waiting_handler);
+        if slot.is_none() {
+            *slot = Some(handler);
+        }
     }
     pub fn hook_dispatcher(&self) -> &HookDispatcher {
         &self.inner.bridges.hook_dispatcher
@@ -869,7 +890,19 @@ impl AgentCoordinator {
         req: CreateSessionRequest,
         parent_session_id: Option<String>,
     ) -> Result<AgentSessionRecord, String> {
+        self.create_session_inner(req, parent_session_id, None).await
+    }
+
+    async fn create_session_inner(
+        &self,
+        req: CreateSessionRequest,
+        parent_session_id: Option<String>,
+        standing_deploy: Option<String>,
+    ) -> Result<AgentSessionRecord, String> {
         let cwd = req_str("cwd", &req.cwd)?;
+        let principal = clean(req.principal)
+            .map(|p| normalize_agent_principal(&p))
+            .transpose()?;
         let cc = self.inner.registry.coordinator_config();
         if req.spawn_depth > cc.max_spawn_depth {
             return Err(format!(
@@ -888,6 +921,8 @@ impl AgentCoordinator {
             self.inner.next_num.fetch_add(1, Ordering::Relaxed)
         );
         let mut rec = AgentSessionRecord::creating(sid, &p, cwd, epoch_now_ms());
+        rec.principal = principal;
+        rec.standing_deploy = standing_deploy;
         if let Some(m) = clean(req.model_override) {
             rec.model = Some(m);
         }
@@ -1045,6 +1080,7 @@ impl AgentCoordinator {
             clean(req.cwd_override).unwrap_or(par.cwd),
             epoch_now_ms(),
         );
+        child.principal = par.principal.clone();
         child.parent_session_id = Some(pid.clone());
         child.forked_from_turn = Some(ft);
         child.turn_count = ft;
@@ -1251,80 +1287,12 @@ impl AgentCoordinator {
 
     pub async fn close_session(&self, session_id: &str) -> Result<AgentSessionRecord, String> {
         let sid = req_str("session_id", session_id)?;
-        let cur = self.require_session(&sid)?;
-        let removed = lock_or_recover(&self.inner.live).remove(&sid);
-        if let Some(ref l) = removed {
-            l.session_cancel.cancel();
-            l.revoke_bridges();
+        if let Some(deploy) = lock_or_recover(&self.inner.standing_guards).get(&sid).cloned() {
+            return Err(format!(
+                "[invalid_session_state] cannot close active standing deployment '{deploy}' session '{sid}'; stop the deployment (manually_stopped) first"
+            ));
         }
-        let _ = self.inner.inbox.cancel_session(&sid, "session_closed")?;
-        if cur.status == SessionStatus::Closed && removed.is_none() {
-            let _ = cancel_session_quota_wakes(
-                &self.inner.store,
-                &self.inner.caller,
-                &sid,
-                "session_closed",
-                false,
-                epoch_now_ms(),
-            );
-            return Ok(cur);
-        }
-        let close_err = match removed {
-            Some(mut l) => {
-                finish_active(l.active_turn.take(), &sid, "session_closed", None);
-                let err = if l.runtime_session_id.is_empty() {
-                    None
-                } else {
-                    l.runtime.close_session(&l.runtime_session_id).await.err()
-                };
-                l.shutdown_bridges().await;
-                err
-            }
-            None => None,
-        };
-        let now = epoch_now_ms();
-        let _ = cancel_session_quota_wakes(
-            &self.inner.store,
-            &self.inner.caller,
-            &sid,
-            "session_closed",
-            false,
-            now,
-        );
-        let closed = self.update_session(&sid, |r| {
-            r.status = SessionStatus::Closed;
-            r.active_turn_id = None;
-            r.updated_at_ms = now;
-            r.closed_at_ms = Some(now);
-        })?;
-        close_err.map_or(Ok(closed), |e| {
-            Err(format!("close_session failed for '{sid}': {e}"))
-        })
-    }
-
-    pub async fn usage_snapshot(&self, session_id: &str) -> Result<RuntimeUsageSnapshot, String> {
-        let sid = req_str("session_id", session_id)?;
-        let rec = self.require_session(&sid)?;
-        let live_rt = lock_or_recover(&self.inner.live)
-            .get(&sid)
-            .map(|l| (l.runtime.clone(), l.runtime_session_id.clone()));
-        if let Some((rt, rsid)) = live_rt {
-            let pulled = rt.usage_snapshot(&rsid).await?;
-            for mut ev in pulled.events {
-                ev.provenance.session_id.get_or_insert_with(|| sid.clone());
-                if ev.provenance.agent_id.is_empty() {
-                    ev.provenance.agent_id = rec.agent_id.clone();
-                }
-                self.inner.usage.ingest_event(&rec.origin, ev)?;
-            }
-            for p in pulled.quota_profiles {
-                self.inner.usage.ingest_quota_profile(p)?;
-            }
-            for s in pulled.quota_snapshots {
-                self.inner.usage.ingest_quota_snapshot(s)?;
-            }
-        }
-        Ok(self.inner.usage.session_snapshot(&sid))
+        self.close_session_internal(&sid, false).await
     }
 
     fn require_session(&self, sid: &str) -> Result<AgentSessionRecord, String> {
@@ -1546,7 +1514,7 @@ impl AgentCoordinator {
                 })),
                 tool_policy: p.tool_policy.clone(),
                 store: self.inner.store.clone(),
-                caller: Caller::agent(&rec.agent_id)?,
+                caller: Caller::agent(rec.effective_principal())?,
                 inbox: self.inner.inbox.clone(),
                 registry: self.inner.bridges.mcp_registry.clone(),
                 session_dir: session_dir.clone().expect("session_dir created"),
@@ -1578,6 +1546,7 @@ impl AgentCoordinator {
                         }))
                     })
                 })),
+                waiting_handler: self.waiting_handler(),
                 active_turn: Some(Arc::new(move || {
                     let coord = AgentCoordinator::from_weak(&turn_weak)?;
                     let g = lock_or_recover(&coord.inner.live);
@@ -1737,7 +1706,7 @@ impl AgentCoordinator {
                 hook_bridge,
             },
         );
-        let (ce, se, re, cd, sd) = (weak.clone(), sid.clone(), rid, weak, sid.clone());
+        let (ce, se, re, cd, sd, dsc) = (weak.clone(), sid.clone(), rid, weak, sid.clone(), sc.clone());
         let sink = AgentEventSink::new(
             Arc::new(move |t, ev| {
                 let (w, s, r) = (ce.clone(), se.clone(), re.clone());
@@ -1748,10 +1717,12 @@ impl AgentCoordinator {
                 })
             }),
             Arc::new(move |why| {
-                let (w, s) = (cd.clone(), sd.clone());
+                let (w, s, tok) = (cd.clone(), sd.clone(), dsc.clone());
                 Box::pin(async move {
-                    if let Some(c) = AgentCoordinator::from_weak(&w) {
-                        c.on_disconnect(&s, &why);
+                    if !tok.is_cancelled() {
+                        if let Some(c) = AgentCoordinator::from_weak(&w) {
+                            c.on_disconnect(&s, &why);
+                        }
                     }
                 })
             }),
@@ -1791,8 +1762,10 @@ impl AgentCoordinator {
                     c.session_id = sid.clone();
                     c
                 });
+                let ready_cwd = rec.cwd.clone();
                 let ready = self.update_session(&sid, |r| {
                     r.runtime_session_id = Some(rsid.clone());
+                    r.cwd.clone_from(&ready_cwd);
                     r.status = SessionStatus::Ready;
                     r.mcp_bridge_enabled = start_mcp;
                     r.hook_bridge_enabled = start_hook;
@@ -2205,6 +2178,7 @@ impl AgentCoordinator {
         if let Some(ref l) = removed {
             l.session_cancel.cancel();
             l.revoke_bridges();
+            self.inner.event_router.unbind(sid);
         }
         let _ = self.inner.inbox.cancel_session(sid, "agent_runtime_exited");
         let c = redact_secrets(raw);

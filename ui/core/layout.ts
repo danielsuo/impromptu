@@ -1,4 +1,4 @@
-// Pure declarative *.layout.json validator, per-tier delta engine, 0-reparent reflow & safeWorkRect (ui/SPEC.md §§6.2–6.4).
+// Pure declarative *.layout.json validator, per-tier delta engine, 0-reparent reflow & safeWorkRect (ui/SPEC.md).
 
 import type { JsonObject } from './drivable';
 import {

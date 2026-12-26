@@ -1,4 +1,4 @@
-// Cohort-S Component #83: <imp-list> — keyed Fenwick-virtualized 1D list w/ roving ARIA & itemKey WebMCP (ui/SPEC.md §§5.1, 7.3 #83).
+// Cohort-S Component #83: <imp-list> — keyed Fenwick-virtualized 1D list w/ roving ARIA & itemKey WebMCP (ui/SPEC.md).
 import { type DrivableHandle, type JsonObject, attachDrivable } from '../core/drivable';
 import { ensureFocusVisible } from '../core/focus';
 import { type ScrollAlign, type VirtualRange, type Virtualizer, createVirtualizer } from '../core/virtual';

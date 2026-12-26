@@ -2144,20 +2144,20 @@ impl StoreBackend for NoopBackend {
         })
     }
 
-    fn try_read_table(
+    fn try_read_table_spec(
         &self,
-        schema: &TableSchema,
+        spec: &TableSpec,
         req: StoreRead,
     ) -> Result<Option<StoreReadResult>, String> {
-        schema.validate()?;
+        spec.validate()?;
         let req_table = match &req {
             StoreRead::TableGet { table, .. } | StoreRead::TableQuery { table, .. } => table,
             _ => return Err("try_read_table only supports TableGet and TableQuery".into()),
         };
-        if req_table != schema.name {
+        if req_table != &spec.name {
             return Err(format!(
                 "table mismatch: expected '{}', got '{req_table}'",
-                schema.name
+                spec.name
             ));
         }
         Ok(None)

@@ -6,7 +6,7 @@ use super::{default_true, SpareQuota, SPARE_QUOTA_NAME};
 use crate::actors::{
     is_standing_lifecycle_tag, TAG_ACTOR, TAG_AGENT, TAG_HUMAN, TAG_USER_CREATED,
 };
-use crate::store_util::{has_tag, read_node};
+use crate::store_util::{has_tag, read_node, read_nodes};
 use crate::task_dispatch::models_config_table;
 use impromptu_core::StateFn;
 use impromptu_store::{Node, Store};
@@ -566,6 +566,99 @@ pub struct QuotaScaleState {
 }
 
 impl QuotaScaleState {
+    /// Store KV key prefix for single-writer external quota-scale overlay snapshots
+    /// (`swarm.quota_scale.overlay.<plugin>`).
+    pub const OVERLAY_KEY_PREFIX: &'static str = "swarm.quota_scale.overlay.";
+    /// Store node ID prefix for single-writer external quota-scale overlay snapshots.
+    pub const OVERLAY_NODE_ID_PREFIX: &'static str = "state:store:swarm.quota_scale.overlay.";
+
+    pub fn overlay_plugin_name(id: &str) -> Option<&str> {
+        id.strip_prefix(Self::OVERLAY_NODE_ID_PREFIX).filter(|s| !s.is_empty())
+    }
+
+    pub fn is_scale_node_id(id: &str) -> bool {
+        id == STATE_SPARE_QUOTA_SCALE_NODE_ID || Self::overlay_plugin_name(id).is_some()
+    }
+
+    /// Merges an external overlay snapshot into `self`, keeping the strictest cap per bucket.
+    pub fn merge_overlay(&mut self, other: Self) {
+        if other.is_empty() {
+            return;
+        }
+        self.updated_at_ms = self.updated_at_ms.max(other.updated_at_ms);
+        for (key, mut entry) in other.buckets {
+            if entry.phase == QuotaScalePhase::Full {
+                continue;
+            }
+            match self.buckets.get_mut(&key) {
+                Some(prev) => {
+                    if entry.is_tighter_than(prev) {
+                        std::mem::swap(prev, &mut entry);
+                    }
+                    for m in entry.models {
+                        if !prev.models.iter().any(|x| eq_ci(x, &m)) {
+                            prev.models.push(m);
+                        }
+                    }
+                }
+                None => {
+                    self.buckets.insert(key, entry);
+                }
+            }
+        }
+        for (alias, cands) in other.model_aliases {
+            if !cands.is_empty() {
+                self.model_aliases.insert(alias, cands);
+            }
+        }
+    }
+
+    /// Loads active base (when `include_base`) and overlay nodes via keyset prefix scan so
+    /// stores exceeding the `StoreRead::Nodes` limit never drop an active scale snapshot.
+    pub(crate) fn load_scale_nodes(store: &Store, include_base: bool) -> Result<Vec<Node>, String> {
+        let mut nodes = Vec::new();
+        if include_base {
+            nodes.extend(store.node_get(STATE_SPARE_QUOTA_SCALE_NODE_ID)?);
+        }
+        let mut cursor = Self::OVERLAY_NODE_ID_PREFIX.to_string();
+        loop {
+            let page = store.active_nodes_page(Some(&cursor), 32)?;
+            let full = page.len() == 32;
+            let mut past = false;
+            for node in page {
+                if Self::overlay_plugin_name(&node.id).is_none() {
+                    past = true;
+                    break;
+                }
+                cursor = node.id.clone();
+                nodes.push(node);
+            }
+            if past || !full {
+                break;
+            }
+        }
+        Ok(nodes)
+    }
+
+    /// Loads the base snapshot (when `include_base`) merged with active, non-disabled overlays.
+    pub fn load_filtered(
+        store: &Store,
+        include_base: bool,
+        disabled_overlays: &BTreeSet<String>,
+    ) -> Result<Option<Self>, String> {
+        let nodes = Self::load_scale_nodes(store, include_base)?;
+        merge_scale_nodes(&nodes, include_base, disabled_overlays, true)
+    }
+
+    /// Extracts the base snapshot (when `include_base`) merged with active, non-disabled overlays.
+    pub fn from_nodes_filtered(
+        nodes: &[Node],
+        include_base: bool,
+        disabled_overlays: &BTreeSet<String>,
+    ) -> Option<Self> {
+        merge_scale_nodes(nodes, include_base, disabled_overlays, false).ok().flatten()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.buckets.is_empty()
     }
@@ -1045,39 +1138,62 @@ pub fn evaluate_bucket_scale(
     })
 }
 
-/// Reads the published [`QuotaScaleState`] via a CAS-recorded `node:` graph lookup so consuming
-/// policies (`PoolCaps`, `ModelPoolCaps`) stay independently toggleable in `ContractGraph`.
+fn merge_scale_nodes(
+    nodes: &[Node],
+    include_base: bool,
+    disabled_overlays: &BTreeSet<String>,
+    strict: bool,
+) -> Result<Option<QuotaScaleState>, String> {
+    let decode = |n: &Node| -> Result<Option<QuotaScaleState>, String> {
+        match serde_json::from_value(n.body.clone()) {
+            Ok(st) => Ok(Some(st)),
+            Err(e) if strict => Err(format!("invalid {}: {e}", n.id)),
+            Err(_) => Ok(None),
+        }
+    };
+    let mut merged = match include_base
+        .then(|| nodes.iter().find(|n| !n.deleted && n.id == STATE_SPARE_QUOTA_SCALE_NODE_ID))
+        .flatten()
+    {
+        Some(node) => decode(node)?.unwrap_or_default(),
+        None => QuotaScaleState::default(),
+    };
+    let mut overlays: Vec<&Node> = nodes
+        .iter()
+        .filter(|n| {
+            !n.deleted
+                && QuotaScaleState::overlay_plugin_name(&n.id)
+                    .is_some_and(|p| !disabled_overlays.contains(p))
+        })
+        .collect();
+    overlays.sort_by(|a, b| a.id.cmp(&b.id));
+    for node in overlays {
+        if let Some(ov) = decode(node)? {
+            merged.merge_overlay(ov);
+        }
+    }
+    Ok((!merged.is_empty()).then_some(merged))
+}
+
+/// Reads the published [`QuotaScaleState`] merged with active external overlays via CAS-recorded
+/// graph lookups so consuming policies stay independently toggleable in `ContractGraph`.
 pub async fn read_quota_scale_state(sf: &StateFn) -> Result<Option<QuotaScaleState>, String> {
-    let Some(node) = read_node(sf, STATE_SPARE_QUOTA_SCALE_NODE_ID).await? else {
-        return Ok(None);
-    };
-    if node.deleted {
-        return Ok(None);
+    let mut nodes = read_nodes(sf, "nodes?tags=state&owner=store&limit=500").await?;
+    if let Some(base) = read_node(sf, STATE_SPARE_QUOTA_SCALE_NODE_ID).await? {
+        nodes.retain(|n| n.id != STATE_SPARE_QUOTA_SCALE_NODE_ID);
+        nodes.push(base);
     }
-    let st: QuotaScaleState = serde_json::from_value(node.body)
-        .map_err(|e| format!("invalid {STATE_SPARE_QUOTA_SCALE_NODE_ID}: {e}"))?;
-    Ok((!st.is_empty()).then_some(st))
+    merge_scale_nodes(&nodes, true, &BTreeSet::new(), true)
 }
 
-/// Reads the published [`QuotaScaleState`] directly from a [`Store`].
+/// Reads the published [`QuotaScaleState`] merged with active overlays directly from a [`Store`].
 pub fn load_quota_scale_state(store: &Store) -> Result<Option<QuotaScaleState>, String> {
-    let Some(node) = store.node_get(STATE_SPARE_QUOTA_SCALE_NODE_ID)? else {
-        return Ok(None);
-    };
-    if node.deleted {
-        return Ok(None);
-    }
-    let st: QuotaScaleState = serde_json::from_value(node.body)
-        .map_err(|e| format!("invalid {STATE_SPARE_QUOTA_SCALE_NODE_ID}: {e}"))?;
-    Ok((!st.is_empty()).then_some(st))
+    QuotaScaleState::load_filtered(store, true, &BTreeSet::new())
 }
 
-/// Extracts the published [`QuotaScaleState`] from an already-snapshotted slice of Store nodes.
+/// Extracts the published [`QuotaScaleState`] merged with active overlays from a node slice.
 pub fn quota_scale_state_from_nodes(nodes: &[Node]) -> Option<QuotaScaleState> {
-    let node = nodes.iter().find(|n| !n.deleted && n.id == STATE_SPARE_QUOTA_SCALE_NODE_ID)?;
-    serde_json::from_value::<QuotaScaleState>(node.body.clone())
-        .ok()
-        .filter(|st| !st.is_empty())
+    QuotaScaleState::from_nodes_filtered(nodes, true, &BTreeSet::new())
 }
 
 /// Parses `[[models.virtual]]` declarative alias -> candidate lists strictly from a config root.

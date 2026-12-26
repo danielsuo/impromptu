@@ -1,4 +1,4 @@
-// swarm.agents_pet — Passive top-right icon-only 4-mood animated 20x20 geometric cat pet (WORKBENCH.md §5.5).
+// swarm.agents_pet — Passive top-right icon-only 4-mood animated 20x20 geometric cat pet (specs/workbench.md).
 
 import type { CommandSpec } from '@imp/core/dispatch.js';
 import { attachDrivable } from '@imp/core/drivable.js';

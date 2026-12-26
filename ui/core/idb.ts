@@ -1,8 +1,8 @@
-// Partitioned IndexedDB storage, <=512 KiB CRC32 boot_snapshot, <=100ms purgeAll, and 5s leader lock (ui/SPEC.md §4.4).
+// Partitioned IndexedDB storage, <=512 KiB CRC32 boot_snapshot, <=100ms purgeAll, and 5s leader lock (ui/SPEC.md).
 
 export type JsonValue = string | number | boolean | null | readonly JsonValue[] | { readonly [k: string]: JsonValue }; export type JsonObject = { readonly [k: string]: JsonValue }; export type SqlScalar = string | number | boolean | null;
 export type Handle = `${'human' | 'agent' | 'role' | 'node'}:${string}`;
-export const CANONICAL_WRITE_EDGE_KINDS = Object.freeze(['about', 'approves', 'assigned_to', 'awaits', 'blocks', 'child_of', 'cites', 'claims', 'depends_on', 'derived_from', 'dismisses', 'forked_from', 'inbox_for', 'leads', 'mentions', 'proposes', 'relates_to', 'replies_to', 'requests_changes', 'review_by', 'step_of', 'subscribes', 'subtask_of', 'superseded_by', 'working_on'] as const);
+export const CANONICAL_WRITE_EDGE_KINDS = Object.freeze(['about', 'approves', 'assigned_to', 'awaits', 'blocks', 'child_of', 'cites', 'claims', 'depends_on', 'derived_from', 'dismisses', 'forked_from', 'inbox_for', 'leads', 'mentions', 'owned_by', 'proposes', 'relates_to', 'replies_to', 'requests_changes', 'review_by', 'step_of', 'subscribes', 'subtask_of', 'superseded_by', 'working_on'] as const);
 export type CanonicalWriteEdgeKind = (typeof CANONICAL_WRITE_EDGE_KINDS)[number];
 export const isCanonicalWriteEdgeKind = (k: unknown): k is CanonicalWriteEdgeKind => isS(k) && (CANONICAL_WRITE_EDGE_KINDS as readonly string[]).includes(k);
 export type PutEdgeOp = { readonly PutEdge: { readonly src: string; readonly dst: Handle; readonly kind: CanonicalWriteEdgeKind } };
@@ -30,23 +30,24 @@ export interface OutboxEntry {
 export type OutboxEntryExt = OutboxEntry; export interface SaveOutboxOptions { readonly promoteBlobs?: readonly string[]; readonly touch?: readonly string[]; readonly rename?: readonly [string, string]; }
 export interface PersistedMeta { readonly storeId: string; readonly storeUid?: string | null; readonly storeEpoch?: string | null; readonly schemaVersion: number; readonly lastSeq: number; readonly lastTxSeq: number; readonly updatedAt: number; readonly instanceId?: string; readonly principalHash?: string; readonly lastSyncedAt?: number | null; readonly truncated?: boolean; readonly completeScopes?: readonly string[]; }
 export interface PersistedMetaV2 extends PersistedMeta { readonly instanceId: string; readonly principalHash: string; readonly lastSyncedAt: number; }
-export interface CachedPageRecord { readonly key: string; readonly scopeKey: string; readonly kind: 'feed' | 'thread' | 'tasks' | 'snap'; readonly storeUid: string | null; readonly schemaVersion: number; readonly asOfSeq: number; readonly fetchedAt: number; readonly touchedAt: number; readonly bytes: number; readonly pinned?: 0 | 1; readonly stale?: boolean; readonly payload: JsonValue; }
+export interface CachedPageRecord { readonly key: string; readonly scopeKey: string; readonly kind: 'feed' | 'thread' | 'tasks' | 'snap' | 'read_cache' | 'boot_snapshot'; readonly storeUid: string | null; readonly schemaVersion: number; readonly asOfSeq: number; readonly fetchedAt: number; readonly touchedAt: number; readonly bytes: number; readonly pinned?: 0 | 1; readonly stale?: boolean; readonly domain?: string; readonly etag?: string; readonly viewerScope?: string; readonly domainRev?: number; readonly viewerRev?: number; readonly depRevs?: Readonly<Record<string, number>>; readonly viewerRevs?: Readonly<Record<string, number>>; readonly payload: JsonValue; }
+export interface ParsedDomainRevEtag { readonly raw: string; readonly domain: string; readonly storeUid: string; readonly viewerScope: string; readonly domainRev: number; readonly viewerRev: number; readonly qhash: string; }
 export interface CachedBlobRecord { readonly id: string; readonly mime: string; readonly filename: string; readonly size: number; readonly data: Blob; readonly state: 'cached' | 'staged'; readonly pinned: 0 | 1; readonly pinRefs: readonly string[]; readonly createdAt: number; readonly touchedAt: number; }
 export interface BootSnapshot { readonly viewId: string; readonly meta: PersistedMeta; readonly nodes: readonly NodeRecord[]; readonly rows: readonly TableRowRecord[]; readonly edges: readonly EdgeRecord[]; readonly truncated?: boolean; }
 export interface EncodeBootSnapshotOptions { readonly rankNode?: (node: NodeRecord) => number; readonly rankRow?: (row: TableRowRecord) => number; readonly rankEdge?: (edge: EdgeRecord) => number; }
 export interface PersistedCacheDump { readonly meta: PersistedMeta | null; readonly nodes: readonly NodeRecord[]; readonly rows: readonly TableRowRecord[]; readonly edges: readonly EdgeRecord[]; readonly outbox: readonly OutboxEntry[]; readonly localPersisted: Readonly<Record<string, JsonValue>>; readonly fromBootSnapshot?: boolean; }
-export interface CheckpointInput { readonly meta: PersistedMeta; readonly nodes: readonly NodeRecord[]; readonly rows: readonly TableRowRecord[]; readonly edges: readonly EdgeRecord[]; readonly pinnedKeys?: Iterable<string>; readonly incremental?: boolean; readonly deletedKeys?: Iterable<string>; }
+export interface CheckpointInput { readonly meta: PersistedMeta; readonly nodes: readonly NodeRecord[]; readonly rows: readonly TableRowRecord[]; readonly edges: readonly EdgeRecord[]; readonly pinnedKeys?: Iterable<string>; readonly incremental?: boolean; readonly deletedKeys?: Iterable<string>; readonly urgent?: boolean; }
 export interface StoredRecord { readonly key: string; readonly collection: string; readonly kind: 'n' | 'r' | 'e'; readonly value: NodeRecord | TableRowRecord | EdgeRecord; readonly touchedAt: number; readonly bytes: number; }
-export interface IdbStorageOptions { readonly instanceId?: string; readonly principalHash: string; readonly storeId: string; readonly schemaVersion?: number; readonly maxRecords?: number; readonly maxBytes?: number; readonly openTimeoutMs?: number; readonly indexedDB?: IDBFactory | null; readonly signal?: AbortSignal; readonly onDegraded?: (reason: string) => void; readonly onPurge?: () => void; }
+export interface IdbStorageOptions { readonly instanceId?: string; readonly principalHash: string; readonly storeId: string; readonly schemaVersion?: number; readonly maxRecords?: number; readonly maxBytes?: number; readonly openTimeoutMs?: number; readonly indexedDB?: IDBFactory | null; readonly signal?: AbortSignal; readonly onDegraded?: (reason: string) => void; readonly onPurge?: () => void; readonly scheduleIdle?: (fn: () => void) => void; readonly sliceBudgetMs?: number; readonly isInputPending?: () => boolean; readonly now?: () => number; }
 export interface IdbStoreStat { readonly count: number; readonly bytes: number; } export interface IdbStorageStats { readonly records: IdbStoreStat; readonly bootSnapshots: IdbStoreStat; readonly pages: IdbStoreStat; readonly cachedBlobs: IdbStoreStat; readonly stagedBlobs: IdbStoreStat; readonly outbox: IdbStoreStat; readonly drafts: IdbStoreStat; }
-export interface IdbStorage { readonly dbName: string; readonly degraded: boolean; readonly inc?: true; readonly dirty?: boolean; load(viewId?: string): Promise<PersistedCacheDump>; loadBootSnapshot(viewId: string): Promise<BootSnapshot | null>; saveBootSnapshot(snap: BootSnapshot, opts?: EncodeBootSnapshotOptions): Promise<void>; readCollection(collection: string): Promise<readonly StoredRecord[]>; saveCheckpoint(data: CheckpointInput): Promise<void>;
+export interface IdbStorage { readonly dbName: string; readonly degraded: boolean; readonly dataBytes?: number; readonly inc?: true; readonly dirty?: boolean; load(viewId?: string): Promise<PersistedCacheDump>; loadBootSnapshot(viewId: string): Promise<BootSnapshot | null>; saveBootSnapshot(snap: BootSnapshot, opts?: EncodeBootSnapshotOptions): Promise<void>; readCollection(collection: string): Promise<readonly StoredRecord[]>; saveCheckpoint(data: CheckpointInput): Promise<void>;
   saveOutbox(entries: readonly OutboxEntry[], opts?: SaveOutboxOptions): Promise<void>; loadOutbox(): Promise<readonly OutboxEntry[]>; getBlob(id: string): Promise<CachedBlobRecord | null>; saveLocal(key: string, value: JsonValue | undefined): Promise<void>; clearRemoteCache(includeBlobs?: boolean): Promise<void>; stats(): Promise<IdbStorageStats>; purge(): Promise<void>; close(): void; open(): Promise<IDBDatabase | null>; runWrite(fn: (db: IDBDatabase) => Promise<void>): Promise<void>; }
 export type PurgeTarget = string | { readonly instanceId: string } | null; export interface PurgeAllOptions { readonly indexedDB?: IDBFactory | null; readonly clearSession?: boolean; readonly clearLocal?: boolean; readonly localStorage?: Storage | null; readonly sessionStorage?: Storage | null; }
 export interface LeaderLockOptions { readonly locks?: LockManager | null; readonly storage?: Storage | null; readonly channelName?: string; readonly leaseTtlMs?: number; readonly tabId?: string; }
 export interface LeaderLock { readonly tabId: string; readonly usesWebLocks: boolean; withLock<T>(name: string, timeoutMs: number, fn: () => Promise<T>, signal?: AbortSignal): Promise<T>;
   tryLock<T>(name: string, timeoutMs: number, fn: () => Promise<T>, signal?: AbortSignal): Promise<{ readonly acquired: true; readonly value: T } | { readonly acquired: false }>; }
 
-export const IDB_PREFIX = 'imp-ui-v2', MAX_BOOT_SNAPSHOT_BYTES = 524288, DEFAULT_LEADER_TIMEOUT_MS = 5000;
+export const IDB_PREFIX = 'imp-ui-v2', MAX_BOOT_SNAPSHOT_BYTES = 524288, MAX_IDB_DATA_BYTES = 25165824, MAX_IDB_THUMB_BLOBS_BYTES = 33554432, MAX_P2_CHECKPOINT_SLICE_MS = 8, DEFAULT_LEADER_TIMEOUT_MS = 5000;
 const N = null, U = undefined;
 let G = globalThis, A = Array.isArray,
   R = 'records', B = 'boot_snapshot', L = 'local',
@@ -109,6 +110,23 @@ let G = globalThis, A = Array.isArray,
   memL = new Map<string, string>(), LTO = new WeakSet<Error>(),
   toErr = (): Error => { let e = new DOMException('TimeoutError', 'TimeoutError'); LTO.add(e); return e; };
 
+export function parseDomainRevEtag(raw: string | null | undefined): ParsedDomainRevEtag | null {
+  if (!isS(raw)) return N;
+  let t = raw.trim(), s = t.startsWith('W/') ? t.slice(2) : t;
+  if (s.length < 13 || s[0] !== '"' || s.at(-1) !== '"') return N;
+  let b = s.slice(1, -1), p: string[] = [], e = b.length;
+  for (let i = 0; i < 5; i++) { let n = b.lastIndexOf(':', e - 1); if (n < 1) return N; p.push(b.slice(n + 1, e)); e = n; }
+  let [qhash, vr, dr, viewerScope, storeUid] = p as [string, string, string, string, string],
+    domain = b.slice(0, e).replace(/(?:%[0-9A-Fa-f]{2})+/g, (m) => { try { return decodeURIComponent(m); } catch { return m; } }),
+    domainRev = +dr, viewerRev = +vr;
+  return domain && storeUid && viewerScope && qhash && /^\d+$/.test(dr) && /^\d+$/.test(vr) && Number.isSafeInteger(domainRev) && Number.isSafeInteger(viewerRev)
+    ? { raw: 'W/' + s, domain, storeUid, viewerScope, domainRev, viewerRev, qhash } : N;
+}
+export function utf8ByteLength(s: string): number {
+  let b = s.length;
+  for (let i = 0; i < s.length; i++) { let c = s.charCodeAt(i); if (c > 127) b += c < 2048 ? 1 : (c & 64512) === 55296 && (s.charCodeAt(i + 1) & 64512) === 56320 ? (i++, 2) : 2; }
+  return b;
+}
 export function formatIdbName(principalHash: string, storeId: string, instanceId = 'default'): string {
   let e = instanceId.trim(), t = principalHash.trim(), n = storeId.trim();
   if (!/^[\w.-]{1,64}$/.test(e) || !t || !n) throw Error('idb');
@@ -155,16 +173,19 @@ export const purgeInstance = (instanceId: string, o: PurgeAllOptions = {}): Prom
 
 export function createIdbStorage(opts: IdbStorageOptions): IdbStorage {
   let j = (opts.instanceId ?? 'default').trim(), w = opts.storeId, l = formatIdbName(opts.principalHash, w, j),
-    h = opts.schemaVersion, eo = opts.maxRecords ?? (/Mobi|Android|iP(hone|ad|od)/i.test(G.navigator?.userAgent ?? '') ? 5e3 : 1e4), ei = opts.maxBytes ?? 26214400,
+    h = opts.schemaVersion, eo = opts.maxRecords ?? (/Mobi|Android|iP(hone|ad|od)/i.test(G.navigator?.userAgent ?? '') ? 5e3 : 1e4), ei = opts.maxBytes ?? MAX_IDB_DATA_BYTES,
+    si = opts.scheduleIdle, sb = Math.max(0.5, Math.min(MAX_P2_CHECKPOINT_SLICE_MS, opts.sliceBudgetMs ?? MAX_P2_CHECKPOINT_SLICE_MS)),
+    ip = opts.isInputPending, clk = opts.now ?? (() => G.performance?.now?.() ?? Date.now()),
     u = opts.indexedDB === U ? getIdbFactory() : opts.indexedDB,
     o: IDBDatabase | null = N, p: Promise<IDBDatabase | null> | null = N, t = !1, f = !u, m = f, e = 0,
     n: PersistedMeta | null = N, s: readonly OutboxEntry[] = [], c: unknown, b: Promise<void> = Promise.resolve(),
     r = new Map<string, StoredRecord>(), d = new Map<string, JsonValue>(), a = new Map<string, Uint8Array>(),
-    v = 0, y = !1, x = 0, i = new Map<string, StoredRecord | 0>(),
+    v = 0, y = !1, x = 0, i = new Map<string, StoredRecord | 0>(), cg = 0, yw = new Set<() => void>(),
+    wY = (ab?: boolean) => { if (ab) cg++; for (let r of yw) r(); yw.clear(); },
     rC = (e = !1, t?: boolean) => { r.clear(); v = 0; y = e; if (t) { x = 0; i.clear(); } },
     rD = (e: string) => { v -= r.get(e)?.bytes ?? 0; r.delete(e); },
     rS = (t: unknown[]) => { rC(!0); for (let e of t) if (isO(e) && isS(e.key)) { let t = okRec(e) && isN(e.bytes) ? e.bytes : 0; v += t; r.set(e.key, { ...e, bytes: t } as StoredRecord); } },
-    drop = (n?: boolean): void => { if (n) e++; p = N; let t = o; o = N; try { t?.close(); } catch {} },
+    drop = (n?: boolean): void => { if (n) { e++; wY(!0); } p = N; let t = o; o = N; try { t?.close(); } catch {} },
     fail = (e: string): void => { if (!m) { m = !0; opts.onDegraded?.(e); } },
     k = onCrossTabPurge((e) => { if (!e || e === l || (isO(e) && e.instanceId === j)) { drop(!0); n = N; c = U; s = []; d.clear(); a.clear(); rC(!1, !0); opts.onPurge?.(); } }),
     close = (): void => { if (!t) { t = !0; drop(!0); k(); opts.signal?.removeEventListener?.('abort', close); } },
@@ -220,7 +241,7 @@ export function createIdbStorage(opts: IdbStorageOptions): IdbStorage {
     };
   opts.signal?.aborted ? close() : opts.signal?.addEventListener?.('abort', close, { once: !0 });
   let g: IdbStorage = {
-    dbName: l, get degraded() { return m; }, inc: !0, get dirty() { return !!(x || i.size); }, close, open: () => conn(e), runWrite: (n) => t ? Promise.resolve() : write(e, n),
+    dbName: l, get degraded() { return m; }, get dataBytes() { let s = v; for (let e of a.values()) s += e.byteLength; return s; }, inc: !0, get dirty() { return !!(x || i.size); }, close, open: () => conn(e), runWrite: (n) => t ? Promise.resolve() : write(e, n),
     async load(i) {
       let p = e, g = await conn(p), o: Record<string, JsonValue> = Object.fromEntries(d);
       if (!g) { let e = i ? decodeBootSnapshot(a.get(i)) : N; return okSn(e, n) ? { meta: e.meta, nodes: e.nodes, rows: e.rows, edges: e.edges, outbox: [...s], localPersisted: o, fromBootSnapshot: !0 } : unp(n, r.values(), [...s], o); }
@@ -253,30 +274,33 @@ export function createIdbStorage(opts: IdbStorageOptions): IdbStorage {
     },
     saveCheckpoint(o) {
       if (t) return Promise.resolve();
-      let k = e, l = async () => {
-        let m = o.meta, es = m.storeUid ?? m.storeEpoch ?? N, ea = m.schemaVersion, d = await conn(k);
+      let k = e, mg = cg, l = async () => {
+        let m = o.meta, es = m.storeUid ?? m.storeEpoch ?? N, ea = m.schemaVersion, d = await conn(k), st = () => t || k !== e || mg !== cg;
         if (d && !y) await g.load();
-        if (t || k !== e) return;
+        if (st()) return;
         let q = !!n && ((n.storeUid ?? n.storeEpoch ?? N) !== es || n.schemaVersion !== ea), b = !!o.incremental && !q,
+          ts = clk(), yl = si && !o.urgent ? async () => { if (clk() - ts >= sb || ip?.()) { await new Promise<void>((r) => { let d = () => { clearTimeout(tm); if (yw.delete(d)) r(); }, tm = setTimeout(d, 120); yw.add(d); si(d); }); ts = clk(); } } : N,
           l = (t: string, collection: string, kind: 'n' | 'r' | 'e', s: NodeRecord | TableRowRecord | EdgeRecord, touchedAt: number): void => {
-            let e = !b ? r.get(t) : U, n = e?.value === s ? '' : JSON.stringify(s), a = n ? t.length + n.length : e!.bytes;
+            let e = !b ? r.get(t) : U, n = e?.value === s ? '' : JSON.stringify(s), a = n ? utf8ByteLength(t) + utf8ByteLength(n) : e!.bytes;
             if (e && (!n || (e.bytes === a && JSON.stringify(e.value) === n))) { r.set(t, { ...e, value: s, touchedAt }); i.delete(t); }
             else i.set(t, { key: t, collection, kind, value: s, touchedAt, bytes: a });
           };
         if (!b) { i.clear(); for (let e of r.keys()) i.set(e, 0); }
         for (let e of o.deletedKeys ?? []) if (e) i.set(e, 0);
-        for (let e of o.nodes) e.deleted ? i.set('node:' + e.id, 0) : l('node:' + e.id, 'nodes', 'n', e, e.updated_at);
-        for (let e of o.rows) l(`row:${e.table}:${JSON.stringify(e.pk)}`, 'table:' + e.table, 'r', e, m.updatedAt);
-        for (let e of o.edges) l(`edge:${e.src}:${e.kind}:${e.dst}`, 'edges', 'e', e, e.created_at);
+        for (let c of o.nodes) { if (yl && (await yl(), st())) return; c.deleted ? i.set('node:' + c.id, 0) : l('node:' + c.id, 'nodes', 'n', c, c.updated_at); }
+        for (let c of o.rows) { if (yl && (await yl(), st())) return; l(`row:${c.table}:${JSON.stringify(c.pk)}`, 'table:' + c.table, 'r', c, m.updatedAt); }
+        for (let c of o.edges) { if (yl && (await yl(), st())) return; l(`edge:${c.src}:${c.kind}:${c.dst}`, 'edges', 'e', c, c.created_at); }
+        if (yl && (await yl(), st())) return;
         x = 1;
         let u = async (er?: IDBDatabase, u = 0) => {
-          let ee = pinsOf(s, u > 3 ? U : o.pinnedKeys), l = new Map<string, StoredRecord>(), p = new Set<string>(), f = r.size, g = v, z = q || u > 2, et = u > 2 || (q && !!o.incremental);
+          let ee = pinsOf(s, u > 3 ? U : o.pinnedKeys), l = new Map<string, StoredRecord>(), p = new Set<string>(), f = r.size, g = v, eb = ei, z = q || u > 2, et = u > 2 || (q && !!o.incremental);
+          for (let e of a.values()) eb -= e.byteLength;
           for (let [t, n] of i) { let e = r.get(t); if (n) { l.set(t, n); g += n.bytes - (e?.bytes ?? 0); if (!e) f++; } else { p.add(t); if (e) { f--; g -= e.bytes; } } }
-          if (f > eo || g > ei || u > 2) {
+          if (f > eo || g > eb || u > 2) {
             let e = [...r.values()].filter((e) => !p.has(e.key) && !l.has(e.key) && !ee.has(e.key));
             for (let t of l.values()) if (!ee.has(t.key)) e.push(t);
             e.sort(byT);
-            for (let n = 0, t = u > 3 ? e.length : u > 2 ? (e.length + 1) >> 1 : 0; n < e.length && (n < t || f > eo || g > ei); n++) { let t = e[n]!; et = !0; l.delete(t.key); if (r.has(t.key)) p.add(t.key); f--; g -= t.bytes; }
+            for (let n = 0, t = u > 3 ? e.length : u > 2 ? (e.length + 1) >> 1 : 0; n < e.length && (n < t || f > eo || g > eb); n++) { let t = e[n]!; et = !0; l.delete(t.key); if (r.has(t.key)) p.add(t.key); f--; g -= t.bytes; }
           }
           let h = !1, en = rid(), d: PersistedMeta | null = u > 3 ? N : { ...m, storeId: w, storeUid: es, schemaVersion: ea, instanceId: j, principalHash: opts.principalHash, ...((et || (b && n?.truncated && m.truncated === U)) && { truncated: !0 }) };
           if (er) {
@@ -319,7 +343,7 @@ export function createIdbStorage(opts: IdbStorageOptions): IdbStorage {
     async loadOutbox() { let r = e, a = await conn(r); if (!a) return [...s]; try { let n = sortOb(await reqP(ro(a, 'outbox').getAll())); return t || r !== e ? [] : (s = n, [...n]); } catch { return [...s]; } },
     async getBlob(a) { let r = e, s = await conn(r); if (!s) return N; let n = await reqP(ro(s, 'blobs').get(a)).catch(() => N); return !(t || r !== e) && isO(n) && isS(n.id) ? n as unknown as CachedBlobRecord : N; },
     async saveLocal(n, r) { if (t || BAD.has(n)) return; let s = e; r === U ? d.delete(n) : d.set(n, r!); await write(s, (s) => { let e = s.transaction(L, 'readwrite'), t = os(e, L); r === U ? t.delete(n) : t.put({ key: n, value: r }); return txP(e); }); },
-    clearRemoteCache(o) { let r = e, s = async () => { if (r !== e) return; n = N; c = U; a.clear(); rC(!1, !0); let s = await conn(r); if (s && !(t || r !== e)) await clrR(s, r, o).catch(() => {}); }; return b = b.then(s, s); },
+    clearRemoteCache(o) { wY(!0); let r = e, s = async () => { if (r !== e) return; n = N; c = U; a.clear(); rC(!1, !0); let s = await conn(r); if (s && !(t || r !== e)) await clrR(s, r, o).catch(() => {}); }; return b = b.then(s, s); },
     async stats() {
       let c = e, o = () => ({ count: 0, bytes: 0 }), l = (e: unknown) => { try { return ENC.encode(JSON.stringify(e)).byteLength; } catch { return 0; } }, i = (e: { count: number; bytes: number }, t: unknown) => { e.count++; e.bytes += isN(t) ? t : 0; },
         n = { records: o(), bootSnapshots: o(), pages: o(), cachedBlobs: o(), stagedBlobs: o(), outbox: o(), drafts: o() }, d = await conn(c);

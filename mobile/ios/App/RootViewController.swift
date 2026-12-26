@@ -233,7 +233,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         zoneBContainer.isHidden = true
         view.addSubview(zoneBContainer)
 
-        // Non-spoofable native left-edge swipe returning straight to Zone A (§4.4),
+        // Non-spoofable native left-edge swipe returning straight to Zone A (specs/mobile-native.md),
         // complementing Workbench's inline `Switch server` topbar action (`ImpHost.openInstanceSwitcher`)
         // without floating native chrome over topbar buttons.
         let edgePan = UIScreenEdgePanGestureRecognizer(target: self, action: #selector(handleEscapeEdgePan(_:)))
@@ -478,7 +478,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
             }
 
         case let .pair(rawURI):
-            // Always route pairing URIs to Zone A for mandatory exact-origin confirmation (§4.2).
+            // Always route pairing URIs to Zone A for mandatory exact-origin confirmation (specs/mobile-native.md).
             showZoneA()
             emitZoneAEvent(.pairURI(uri: rawURI))
 
@@ -586,7 +586,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         host.present(sheet, animated: true)
     }
 
-    // MARK: - Native Escape Hatch (§4.4, §6)
+    // MARK: - Native Escape Hatch (specs/mobile-native.md)
 
     @objc private func handleEscapeEdgePan(_ recognizer: UIScreenEdgePanGestureRecognizer) {
         guard recognizer.state == .ended else { return }

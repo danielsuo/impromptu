@@ -11,7 +11,8 @@ use impromptu_store::{
     resolve_ui_discovery_path,
 };
 use impromptu_swarm::DEFAULT_STALE_AFTER_SECS;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use std::fmt;
 use std::fs::TryLockError;
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -99,6 +100,98 @@ pub trait UiHandle: Send + Sync {
     async fn shutdown(self: Box<Self>);
 }
 
+/// Authorization scope granted to a paired mobile or browser device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PairScope {
+    Owner,
+    ReadOnly,
+}
+
+impl PairScope {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Owner => "owner",
+            Self::ReadOnly => "read_only",
+        }
+    }
+}
+
+/// Parameters for minting an offline single-use device pairing offer via [`UiBackend`].
+#[derive(Debug, Clone)]
+pub struct PairCreateRequest {
+    pub config_path: Option<PathBuf>,
+    pub store_paths: Vec<PathBuf>,
+    pub principal: String,
+    pub scope: PairScope,
+    pub ttl_secs: u64,
+    pub label: Option<String>,
+    pub base_url_override: Option<String>,
+}
+
+/// Newly minted single-use pairing offer returned once to the initiating local operator.
+#[derive(Clone, Serialize)]
+pub struct PairCreateOutput {
+    pub pairing_id: String,
+    pub code: String,
+    pub qr_code: String,
+    pub qr_uri: Option<String>,
+    pub web_pair_url: Option<String>,
+    pub base_url: String,
+    pub local_base_url: String,
+    pub instance_id: String,
+    pub principal: String,
+    pub scopes: Vec<PairScope>,
+    pub label: Option<String>,
+    pub expires_in: u64,
+    pub expires_at_ms: i64,
+    pub auth_dir: PathBuf,
+    pub device_auth_enabled: bool,
+    pub public_url: Option<String>,
+}
+
+impl fmt::Debug for PairCreateOutput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PairCreateOutput")
+            .field("pairing_id", &self.pairing_id)
+            .field("base_url", &self.base_url)
+            .field("instance_id", &self.instance_id)
+            .field("principal", &self.principal)
+            .field("scopes", &self.scopes)
+            .field("expires_at_ms", &self.expires_at_ms)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Scrubbed metadata for a paired device listed via `imp pair list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairedDeviceSummary {
+    pub device_id: String,
+    pub label: String,
+    pub platform: Option<String>,
+    pub app_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tailscale_login: Option<String>,
+    pub principal: String,
+    pub scopes: Vec<PairScope>,
+    pub created_at_ms: i64,
+    pub last_seen_ms: i64,
+    pub refresh_expires_at_ms: i64,
+    pub revoked_at_ms: Option<i64>,
+    pub revoke_reason: Option<String>,
+    pub current: bool,
+}
+
+/// Outcome of `imp pair revoke (<DEVICE_ID> | --all)`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PairRevokeOutput {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device_id: Option<String>,
+    pub all: bool,
+    pub already_revoked: bool,
+    pub revoked_count: usize,
+}
+
 /// Inversion trait allowing `impromptu` to wire a web UI without knowing HTTP server details.
 #[async_trait::async_trait]
 pub trait UiBackend: Send + Sync {
@@ -112,6 +205,36 @@ pub trait UiBackend: Send + Sync {
     /// Returns true if an explicit UI auth token is configured in the process environment.
     fn has_env_auth_token(&self) -> bool {
         false
+    }
+
+    /// Mints a single-use pairing offer against `<auth_dir>/devices.db` (`0600`).
+    fn pair_create(&self, _req: PairCreateRequest) -> Result<PairCreateOutput, String> {
+        Err("UI backend does not support device pairing; attach a UiBackend via Agent::with_ui(...)".into())
+    }
+
+    /// Lists scrubbed paired-device metadata from `<auth_dir>/devices.db` (`0600`).
+    fn pair_list(
+        &self,
+        _config_path: Option<&Path>,
+        _store_paths: &[PathBuf],
+    ) -> Result<Vec<PairedDeviceSummary>, String> {
+        Err("UI backend does not support listing paired devices; attach a UiBackend via Agent::with_ui(...)".into())
+    }
+
+    /// Revokes a single device or all active devices in `<auth_dir>/devices.db` (`0600`).
+    fn pair_revoke(
+        &self,
+        _config_path: Option<&Path>,
+        _store_paths: &[PathBuf],
+        _device_id: Option<&str>,
+        _all: bool,
+    ) -> Result<PairRevokeOutput, String> {
+        Err("UI backend does not support revoking paired devices; attach a UiBackend via Agent::with_ui(...)".into())
+    }
+
+    /// Encodes `payload` as an ISO/IEC 18004 QR code rendered in compact Unicode half-blocks.
+    fn render_qr_terminal(&self, _payload: &str) -> Result<String, String> {
+        Err("UI backend does not support terminal QR rendering".into())
     }
 
     async fn run_subcommand(

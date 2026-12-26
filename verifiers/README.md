@@ -70,8 +70,12 @@ subdirectory via `bash verifiers/<stage>.sh`.
         present alongside `imp/Cargo.toml`.
     -   Enforces zero `Mock*`/`MOCK_` in production `src/`, zero
         `#[allow(dead_code)]` or `#[allow(clippy::...)]` in production `src/`,
-        zero `Authorization:` / `Bearer` secrets in subprocess `argv`, zero
-        duplicate `#[test]` names across files, zero
+        deterministic non-doc `//` comment hygiene (`comment-hygiene`: no bare
+        `TODO`/`FIXME`/`HACK`/`XXX` without a tracked reference, no retired
+        legacy doc/host directory paths, and no volatile `§X.Y` spec-section
+        citations; `///`, `//!`, JSDoc `/** */`, string/regex literals, URLs,
+        and `SAFETY:` preserved), zero `Authorization:` / `Bearer` secrets in
+        subprocess `argv`, zero duplicate `#[test]` names across files, zero
         `unimplemented!()`/`todo!()` placeholders in production `src/`, thin
         `imp/src/bin/imp.rs` (`<= 30` LOC) and `Agent = core + plugins` caps
         (files and functions are scoped cleanly by domain/responsibility for

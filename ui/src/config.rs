@@ -46,16 +46,9 @@ pub(crate) fn set_if_missing(map: &mut Map<String, Value>, key: &str, value: Val
 }
 
 pub(crate) fn redact_json_uri_passwords(val: &Value) -> Value {
-    match val {
-        Value::String(s) => Value::String(impromptu_store::redact_uri_passwords_in_text(s)),
-        Value::Array(items) => Value::Array(items.iter().map(redact_json_uri_passwords).collect()),
-        Value::Object(map) => Value::Object(
-            map.iter()
-                .map(|(k, v)| (k.clone(), redact_json_uri_passwords(v)))
-                .collect(),
-        ),
-        other => other.clone(),
-    }
+    let mut out = val.clone();
+    impromptu_store::redact_json_uri_passwords_in_place(&mut out);
+    out
 }
 
 pub(crate) fn redact_config_json(val: &Value) -> Value {

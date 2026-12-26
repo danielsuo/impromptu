@@ -3,7 +3,7 @@ version = "0.1.0"
 rpc_version = 1
 distribution = "external-only"
 default_enabled = false
-description = "Opt-in computer-use plugin with backend-agnostic DisplayBackend/AccessibilityBackend, direct CDP browser backend, normalized 0..1000 HiDPI/zoom capture, and decoupled computer_policy (SSRF/grants, sensitive-action gates, monotonic taint, rolling screenshot pruning)."
+description = "Opt-in computer-use plugin with backend-agnostic DisplayBackend/AccessibilityBackend, direct CDP browser backend, isolated Linux virtual desktop backend (Xvfb/Wayland/container attach), separately gated default-off computer_host native macOS/Linux host-desktop driver, normalized 0..1000 HiDPI/zoom capture, and decoupled computer_policy."
 cmd = ["impromptu-computer"]
 handshake = true
 handshake_timeout_ms = 5000
@@ -16,12 +16,174 @@ computer_use = 1
 allow = ["tools", "events.blocking"]
 allow_in_subagent = false
 
+[setup]
+require_any_binary = false
+docs_url = "https://www.x.org/releases/current/doc/man/man1/Xvfb.1.xhtml"
+last_verified = "2026-12-25"
+update_instructions = "Upgrade or switch optional browser/desktop binaries through your OS package manager or override executable paths under [plugins.computer], then re-run `imp plugin setup computer` to refresh readiness."
+
+[[setup.steps]]
+id = "detect"
+kind = "detect"
+title = "Check installed browser, desktop, and host helpers"
+body = "Impromptu checks for optional Chromium/Chrome (browser), Xvfb and bubblewrap (isolated Linux X11 desktop), sway/cage with grim and wtype (Linux Wayland), and busctl (optional Linux AT-SPI2 accessibility and xdg-desktop-portal probing). Native macOS computer_host uses built-in ScreenCaptureKit (macOS 14.0+), CoreGraphics, and Accessibility frameworks."
+
+[[setup.steps]]
+id = "install"
+kind = "install"
+optional = true
+title = "Install binaries for the backend you plan to use"
+body = "Install only the runtime you need: Chromium for browser sessions, Xvfb (plus bubblewrap for namespace isolation) for Linux X11 desktop sessions, or sway/cage plus grim and wtype for Wayland. For opt-in Linux host Wayland, install grim and wtype (plus busctl for portal/AT-SPI2 checks). Skip local installs when attaching remotely or using macOS computer_host."
+url = "https://www.x.org/releases/current/doc/man/man1/Xvfb.1.xhtml"
+url_label = "Xvfb manual"
+
+[[setup.steps]]
+id = "auth"
+kind = "auth"
+title = "Run non-interactive readiness and OS permission probe"
+body = "Impromptu calls `computer/setup_probe` without opening system dialogs or taking screenshots. When `plugins.computer_host` is disabled, your host display is untouched. When enabled, macOS checks Screen Recording, Accessibility, and Input Monitoring (grant Screen Recording and Accessibility in System Settings -> Privacy & Security, plus optional Input Monitoring for a listen-only session CGEventTap instead of the Accessibility-gated pass-through tap, then restart); Linux checks local DISPLAY/XAUTHORITY (XTEST + XInput2) or WAYLAND_DISPLAY/SWAYSOCK, xdg-desktop-portal interfaces, and optional AT-SPI2."
+
+[[setup.steps]]
+id = "verify"
+kind = "verify"
+title = "Verify and enable selected computer groups"
+body = "Confirm `computer/setup_probe` reports `ready: true`, then enable `plugins.computer` and `plugins.computer_policy` with explicit allowlists. Leave `plugins.computer_host` disabled unless you want local host-desktop control; when enabling it, set explicit `plugins.computer_host.allow_apps` (and approve each session via one-way `computer_host_open`)."
+
+[[setup.requires_binaries]]
+name = "Chromium (browser backend)"
+binary = "chromium"
+config_key = "browser_bin"
+optional = true
+version_args = ["--version"]
+docs_url = "https://www.chromium.org/Home/"
+install.macos = [
+  { id = "brew", label = "Homebrew", manager = "brew", requires_bin = "brew", cmd = ["brew", "install", "--cask", "chromium"] },
+]
+uninstall.macos = [
+  { id = "brew", manager = "brew", cmd = ["brew", "uninstall", "--cask", "chromium"] },
+]
+install.linux = [
+  { id = "apt", label = "APT (Debian/Ubuntu)", manager = "apt", requires_bin = "apt-get", cmd = ["apt-get", "install", "-y", "chromium"] },
+]
+uninstall.linux = [
+  { id = "apt", manager = "apt", cmd = ["apt-get", "remove", "-y", "chromium"] },
+]
+
+[[setup.requires_binaries]]
+name = "Google Chrome (browser backend)"
+binary = "google-chrome"
+config_key = "browser_bin"
+optional = true
+version_args = ["--version"]
+docs_url = "https://www.chromium.org/Home/"
+manual_uninstall_instructions = "Uninstall Google Chrome using your OS package manager or remove the application bundle from /Applications."
+
+[[setup.requires_binaries]]
+name = "Xvfb (isolated Linux X11 desktop)"
+binary = "Xvfb"
+config_key = "xvfb_bin"
+optional = true
+version_args = ["-help"]
+identity_match = "use: X"
+docs_url = "https://www.x.org/releases/current/doc/man/man1/Xvfb.1.xhtml"
+install.linux = [
+  { id = "apt", label = "APT (Debian/Ubuntu)", manager = "apt", requires_bin = "apt-get", cmd = ["apt-get", "install", "-y", "xvfb"] },
+]
+uninstall.linux = [
+  { id = "apt", manager = "apt", cmd = ["apt-get", "remove", "-y", "xvfb"] },
+]
+
+[[setup.requires_binaries]]
+name = "bubblewrap (Linux desktop namespace isolation)"
+binary = "bwrap"
+optional = true
+version_args = ["--version"]
+docs_url = "https://github.com/containers/bubblewrap"
+install.linux = [
+  { id = "apt", label = "APT (Debian/Ubuntu)", manager = "apt", requires_bin = "apt-get", cmd = ["apt-get", "install", "-y", "bubblewrap"] },
+]
+uninstall.linux = [
+  { id = "apt", manager = "apt", cmd = ["apt-get", "remove", "-y", "bubblewrap"] },
+]
+
+[[setup.requires_binaries]]
+name = "Sway (headless Linux Wayland compositor)"
+binary = "sway"
+config_key = "wayland_compositor_bin"
+optional = true
+version_args = ["--version"]
+docs_url = "https://swaywm.org/"
+install.linux = [
+  { id = "apt", label = "APT (Debian/Ubuntu)", manager = "apt", requires_bin = "apt-get", cmd = ["apt-get", "install", "-y", "sway"] },
+]
+uninstall.linux = [
+  { id = "apt", manager = "apt", cmd = ["apt-get", "remove", "-y", "sway"] },
+]
+
+[[setup.requires_binaries]]
+name = "Cage (headless Linux Wayland kiosk compositor)"
+binary = "cage"
+config_key = "wayland_compositor_bin"
+optional = true
+version_args = ["-v"]
+docs_url = "https://www.hjdskes.nl/projects/cage/"
+install.linux = [
+  { id = "apt", label = "APT (Debian/Ubuntu)", manager = "apt", requires_bin = "apt-get", cmd = ["apt-get", "install", "-y", "cage"] },
+]
+uninstall.linux = [
+  { id = "apt", manager = "apt", cmd = ["apt-get", "remove", "-y", "cage"] },
+]
+
+[[setup.requires_binaries]]
+name = "grim (Linux Wayland screenshot capture)"
+binary = "grim"
+config_key = "grim_bin"
+optional = true
+version_args = ["-h"]
+docs_url = "https://sr.ht/~emersion/grim/"
+install.linux = [
+  { id = "apt", label = "APT (Debian/Ubuntu)", manager = "apt", requires_bin = "apt-get", cmd = ["apt-get", "install", "-y", "grim"] },
+]
+uninstall.linux = [
+  { id = "apt", manager = "apt", cmd = ["apt-get", "remove", "-y", "grim"] },
+]
+
+[[setup.requires_binaries]]
+name = "wtype (Linux Wayland virtual keyboard input)"
+binary = "wtype"
+config_key = "wtype_bin"
+optional = true
+version_args = ["-h"]
+docs_url = "https://github.com/atx/wtype"
+install.linux = [
+  { id = "apt", label = "APT (Debian/Ubuntu)", manager = "apt", requires_bin = "apt-get", cmd = ["apt-get", "install", "-y", "wtype"] },
+]
+uninstall.linux = [
+  { id = "apt", manager = "apt", cmd = ["apt-get", "remove", "-y", "wtype"] },
+]
+
+[[setup.requires_binaries]]
+name = "busctl (optional Linux AT-SPI2 accessibility)"
+binary = "busctl"
+config_key = "busctl_bin"
+optional = true
+version_args = ["--version"]
+docs_url = "https://www.freedesktop.org/software/systemd/man/latest/busctl.html"
+manual_uninstall_instructions = "busctl is provided by your OS systemd package; leave it installed or manage it via your distribution package manager."
+
+[setup.auth]
+label = "Computer-use backend readiness"
+probe_rpc = "computer/setup_probe"
+probe_format = "json"
+ok_json_path = "ready"
+help = "Install Chromium/Chrome (browser), Xvfb + bubblewrap or sway/cage + grim + wtype (isolated Linux desktop), or enable plugins.computer_policy.allow_attach. If plugins.computer_host is enabled: on macOS 14.0+, grant Screen Recording and Accessibility (plus Input Monitoring for a listen-only yield tap; otherwise an Accessibility-gated pass-through tap is used) in System Settings -> Privacy & Security; on Linux, verify local DISPLAY/XAUTHORITY (XTEST + XInput2) or WAYLAND_DISPLAY + SWAYSOCK + grim/wtype (Wayland lacks a global HID tap unless require_global_input_tap = false)."
+
 [[groups]]
 name = "computer"
 scope = "agent"
 kind = "capability"
 default_enabled = false
-description = "Computer-use sessions, bounded @eN accessibility snapshots, normalized 0..1000 screenshots/zoom crops, pointer/keyboard actions, and direct CDP browser navigation/tabs."
+description = "Computer-use sessions, bounded @eN accessibility snapshots, normalized 0..1000 screenshots/zoom crops, pointer/keyboard actions, direct CDP browser navigation/tabs, and isolated Linux virtual desktop sessions (Xvfb/Wayland/container attach)."
 tools = [
     "computer_session",
     "computer_snapshot",
@@ -39,7 +201,7 @@ additionalProperties = false
 "x-section" = "plugins.computer"
 "x-category" = "plugins"
 "x-title" = "Computer Use"
-"x-description" = "Managed Chromium/CDP browser defaults, viewport and capture bounds, session limits, and idle TTL."
+"x-description" = "Managed Chromium/CDP browser and isolated Linux virtual desktop defaults, viewport and capture bounds, session limits, and idle TTL."
 "x-order" = 62
 "x-reload" = "hot"
 
@@ -64,6 +226,15 @@ navigation_timeout_ms = { type = "integer", minimum = 500, maximum = 180000, def
 settle_ms = { type = "integer", minimum = 0, maximum = 5000, default = 200, title = "Post-action settle (ms)", description = "Default post-action UI/frame settle budget in milliseconds.", "x-reload" = "hot", "x-advanced" = true }
 max_snapshot_nodes = { type = "integer", minimum = 10, maximum = 5000, default = 400, title = "Max snapshot nodes", description = "Maximum accessibility-tree nodes emitted per computer_snapshot.", "x-reload" = "hot", "x-advanced" = true }
 max_snapshot_bytes = { type = "integer", minimum = 1024, maximum = 262144, default = 32768, title = "Max snapshot bytes", description = "Maximum UTF-8 bytes of accessibility-tree text per computer_snapshot.", "x-reload" = "hot", "x-advanced" = true }
+desktop_driver = { type = "string", enum = ["x11", "wayland", "container"], default = "x11", title = "Desktop driver", description = "Default display driver for backend=\"desktop\" (x11 via Xvfb, headless wayland, or container attach).", "x-reload" = "hot" }
+xvfb_bin = { type = ["string", "null"], minLength = 1, title = "Xvfb executable", description = "Optional Xvfb executable name or path override for managed Linux X11 desktop sessions.", "x-reload" = "hot", "x-advanced" = true }
+wayland_compositor_bin = { type = ["string", "null"], minLength = 1, title = "Wayland compositor executable", description = "Optional headless wlroots Wayland compositor executable override (sway, cage, or another compositor exposing zwlr_*).", "x-reload" = "hot", "x-advanced" = true }
+grim_bin = { type = ["string", "null"], minLength = 1, title = "grim executable", description = "Optional grim executable override for Wayland screenshot capture.", "x-reload" = "hot", "x-advanced" = true }
+wtype_bin = { type = ["string", "null"], minLength = 1, title = "wtype executable", description = "Optional wtype executable override for Wayland virtual keyboard input.", "x-reload" = "hot", "x-advanced" = true }
+busctl_bin = { type = ["string", "null"], minLength = 1, title = "busctl executable", description = "Optional busctl executable override for private-bus AT-SPI2 accessibility queries.", "x-reload" = "hot", "x-advanced" = true }
+desktop_wm_bin = { type = ["string", "null"], minLength = 1, title = "Desktop window manager", description = "Optional lightweight X11 window manager executable (e.g. openbox) launched inside managed Xvfb sessions.", "x-reload" = "hot", "x-advanced" = true }
+desktop_atspi = { type = "boolean", default = true, title = "Enable desktop AT-SPI2", description = "Start a private per-session AT-SPI2 accessibility bus when dbus-daemon, at-spi2-registryd, and busctl are present.", "x-reload" = "hot" }
+desktop_network_namespace = { type = "boolean", default = true, title = "Desktop network namespace", description = "Require private user/mount/network namespace isolation (bwrap or unshare) for managed Linux desktop sessions; fails closed when unavailable.", "x-reload" = "hot", "x-door" = "one-way" }
 
 [[groups]]
 name = "computer_policy"
@@ -83,7 +254,7 @@ additionalProperties = false
 "x-section" = "plugins.computer_policy"
 "x-category" = "plugins"
 "x-title" = "Computer Use Policy"
-"x-description" = "SSRF/domain allowlists, sensitive-action gates, CDP attach controls, and rolling screenshot retention."
+"x-description" = "SSRF/domain allowlists, sensitive-action and clipboard gates, attach and desktop app controls, and rolling screenshot retention."
 "x-order" = 63
 "x-reload" = "hot"
 
@@ -94,14 +265,56 @@ deny_private_cidrs = { type = "boolean", default = true, title = "Deny private C
 deny_metadata = { type = "boolean", default = true, title = "Deny cloud metadata", description = "Unconditionally block cloud instance metadata endpoints such as 169.254.169.254 and fd00:ec2::254.", "x-reload" = "hot", "x-door" = "one-way" }
 allow_http = { type = "boolean", default = true, title = "Allow plaintext HTTP", description = "Permit http:// in addition to https:// (file://, javascript:, data:, chrome://, and devtools:// remain blocked).", "x-reload" = "hot", "x-door" = "one-way" }
 allow_net_grants = { type = "boolean", default = true, title = "Honor net grants", description = "Consult active human-issued request_tool_access(action=\"net\") grants in tool_grants (read-only; deny always wins).", "x-reload" = "hot" }
-allow_attach = { type = "boolean", default = false, title = "Allow external CDP attach", description = "Permit attaching to an existing external CDP browser endpoint (opt-in; detaches without killing on close).", "x-reload" = "hot", "x-door" = "one-way" }
-allow_attach_hosts = { type = "array", items = { type = "string", minLength = 1 }, default = ["127.0.0.1", "::1", "localhost"], title = "Allowed CDP attach hosts", description = "Hosts permitted for external CDP attach when allow_attach is true (defaults to loopback).", "x-reload" = "hot", "x-door" = "one-way", "x-advanced" = true }
+allow_attach = { type = "boolean", default = false, title = "Allow external attach", description = "Permit attaching to an existing external CDP browser or pre-isolated container/VM desktop display endpoint (opt-in; detaches without killing on close).", "x-reload" = "hot", "x-door" = "one-way" }
+allow_attach_hosts = { type = "array", items = { type = "string", minLength = 1 }, default = ["127.0.0.1", "::1", "localhost"], title = "Allowed attach hosts", description = "Hosts permitted for external CDP or x11:// desktop attach when allow_attach is true (defaults to loopback).", "x-reload" = "hot", "x-door" = "one-way", "x-advanced" = true }
+allow_attach_socket_dirs = { type = "array", items = { type = "string", minLength = 1 }, default = [], title = "Allowed attach socket dirs", description = "Confined absolute directories permitted for x11+unix://, wayland+unix://, and explicit xauthority_path desktop attach (empty denies all; '/' rejected).", "x-reload" = "hot", "x-door" = "one-way", "x-advanced" = true }
+allow_clipboard = { type = "boolean", default = false, title = "Allow clipboard actions", description = "Permit clipboard copy/cut/paste key chords and desktop middle-button primary-selection paste (denied by default).", "x-reload" = "hot", "x-door" = "one-way" }
+allow_desktop_apps = { type = "array", items = { type = "string", minLength = 1 }, default = [], title = "Allowed desktop apps", description = "Explicit bare executable names or absolute paths permitted in managed desktop app_cmd launches (empty denies all; shell wrappers rejected).", "x-reload" = "hot", "x-door" = "one-way" }
 allow_downloads = { type = "boolean", default = false, title = "Allow downloads", description = "Permit unattended browser file downloads (denied by default).", "x-reload" = "hot", "x-door" = "one-way" }
 allow_file_uploads = { type = "boolean", default = false, title = "Allow file uploads", description = "Permit interacting with file-upload inputs and file choosers (denied by default).", "x-reload" = "hot", "x-door" = "one-way" }
 allow_credential_fields = { type = "boolean", default = false, title = "Allow credential fields", description = "Permit interacting with password, OTP, and payment-card fields (denied by default; prefer human takeover).", "x-reload" = "hot", "x-door" = "one-way" }
 allow_persistent_profiles = { type = "boolean", default = true, title = "Allow persistent profiles", description = "Permit named 0700-confined persistent browser profiles under state_dir/computer/profiles/.", "x-reload" = "hot", "x-door" = "one-way" }
 keep_last_screenshots = { type = "integer", minimum = 0, maximum = 20, default = 3, title = "Keep last screenshots", description = "Number of newest inline computer_* screenshot frames kept in turn context on step.start (older frames become compact text receipts).", "x-reload" = "hot" }
 dns_timeout_ms = { type = "integer", minimum = 100, maximum = 30000, default = 3000, title = "DNS timeout (ms)", description = "Timeout in milliseconds for phase-2 DNS resolution during SSRF checks.", "x-reload" = "hot", "x-advanced" = true }
+
+[[groups]]
+name = "computer_host"
+scope = "agent"
+kind = "capability"
+default_enabled = false
+requires = ["computer", "computer_policy"]
+description = "Separately gated, default-off native macOS (ScreenCaptureKit + CGEvent + AXUIElement) and Linux (X11/Wayland + optional AT-SPI2) host-desktop driver with one-way human-approved session open, app/window scoping, physical-input contention yield, emergency stop/revoke, and idle auto-pause/close."
+tools = ["computer_host_open"]
+state_reads = ["computer.taint_pending"]
+state_writes = ["computer.taint_pending"]
+
+[groups.config_schema]
+type = "object"
+additionalProperties = false
+"x-section" = "plugins.computer_host"
+"x-category" = "plugins"
+"x-title" = "Computer Use Host Desktop"
+"x-description" = "Opt-in native macOS and Linux host-desktop driver scoping, physical-input yield threshold, idle auto-pause/close bounds, and explicit local display overrides."
+"x-order" = 64
+"x-reload" = "hot"
+
+[groups.config_schema.properties]
+driver = { anyOf = [{ type = "string", enum = ["macos", "x11", "wayland"] }, { type = "null" }], title = "Host driver", description = "Optional native host driver override (macos, x11, or wayland; auto-detected when unset).", "x-reload" = "hot", "x-advanced" = true }
+default_scope = { type = "string", enum = ["window", "display", "all_displays"], default = "window", title = "Default host scope", description = "Default capture/input scope when computer_host_open omits scope (window, display, or all_displays).", "x-reload" = "hot", "x-door" = "one-way" }
+allow_apps = { type = "array", items = { type = "string", minLength = 1 }, default = [], title = "Allowed host apps", description = "Explicit macOS bundle IDs or Linux WM_CLASS / Wayland app_id names permitted for host sessions (empty denies all; built-in security denylist always wins).", "x-reload" = "hot", "x-door" = "one-way" }
+deny_apps = { type = "array", items = { type = "string", minLength = 1 }, default = [], title = "Denied host apps", description = "Additional app IDs or class names unconditionally blocked on host sessions (wins over allow_apps).", "x-reload" = "hot" }
+allow_window_titles = { type = "array", items = { type = "string", minLength = 1 }, default = [], title = "Allowed window titles", description = "Optional case-insensitive window-title substrings required when non-empty.", "x-reload" = "hot" }
+deny_window_titles = { type = "array", items = { type = "string", minLength = 1 }, default = [], title = "Denied window titles", description = "Additional case-insensitive window-title substrings unconditionally blocked on host sessions.", "x-reload" = "hot" }
+require_global_input_tap = { type = "boolean", default = true, title = "Require global input tap", description = "Require a non-modifying OS-wide physical-input tap (macOS session CGEventTap, listen-only with Input Monitoring or pass-through with Accessibility; Linux XInput2) for human contention yield and Mod+Period; fails closed when unavailable (e.g. Wayland).", "x-reload" = "hot", "x-door" = "one-way" }
+yield_pointer_delta_px = { type = "number", minimum = 1.0, maximum = 256.0, default = 12.0, title = "Yield pointer delta (px)", description = "Non-synthetic pointer movement in logical pixels that immediately pauses the host session and releases held synthetic inputs.", "x-reload" = "hot", "x-advanced" = true }
+idle_pause_secs = { type = "integer", minimum = 1, maximum = 3600, default = 60, title = "Host idle auto-pause (s)", description = "Seconds of inactivity before an active host session auto-pauses (releasing held inputs and requiring human resume).", "x-reload" = "hot" }
+idle_close_secs = { type = "integer", minimum = 1, maximum = 86400, default = 300, title = "Host idle auto-close (s)", description = "Seconds of inactivity before a host session auto-closes and detaches (must be >= idle_pause_secs).", "x-reload" = "hot" }
+enable_accessibility = { type = "boolean", default = true, title = "Enable host accessibility", description = "Expose bounded @eN snapshots and credential/file-dialog inspection via AXUIElement (macOS) or optional scoped AT-SPI2 (Linux). Disabling this also disables accessibility-based credential-field inspection.", "x-reload" = "hot", "x-door" = "one-way" }
+x11_display = { type = ["string", "null"], minLength = 1, title = "Host X11 display", description = "Optional explicit local Linux X11 display (e.g. :0 or absolute Unix socket path; remote TCP rejected).", "x-reload" = "hot", "x-advanced" = true }
+xauthority_path = { type = ["string", "null"], minLength = 1, title = "Host Xauthority path", description = "Optional explicit clean absolute path to the Linux Xauthority file for host X11.", "x-reload" = "hot", "x-advanced" = true }
+wayland_display = { type = ["string", "null"], minLength = 1, title = "Host Wayland display", description = "Optional explicit Linux WAYLAND_DISPLAY socket name or absolute path.", "x-reload" = "hot", "x-advanced" = true }
+swaysock_path = { type = ["string", "null"], minLength = 1, title = "Host Sway IPC socket", description = "Optional explicit clean absolute path to SWAYSOCK for Linux Wayland active-window scoping.", "x-reload" = "hot", "x-advanced" = true }
+atspi_bus_address = { type = ["string", "null"], minLength = 1, title = "Host AT-SPI2 bus address", description = "Optional explicit local unix:... D-Bus address for Linux host AT-SPI2 accessibility.", "x-reload" = "hot", "x-advanced" = true }
 
 [[callbacks]]
 pattern = "tool.call"
@@ -126,7 +339,7 @@ on_timeout = "fail_closed"
 
 [[tools]]
 name = "computer_session"
-description = "Open, inspect, pause, take over, resume, list, or close a computer-use session (isolated ephemeral browser by default; persistent profile and opt-in CDP attach supported)."
+description = "Open, inspect, pause, take over, resume, list, close, or list/focus windows on a computer-use session (isolated browser by default; isolated Linux desktop via Xvfb/Wayland and opt-in CDP or container/VM display attach supported)."
 door = "two_way"
 
 [tools.parameters]
@@ -135,12 +348,17 @@ additionalProperties = false
 required = ["action"]
 
 [tools.parameters.properties]
-action = { type = "string", enum = ["open", "close", "list", "status", "pause", "takeover", "resume"] }
+action = { type = "string", enum = ["open", "close", "list", "status", "pause", "takeover", "resume", "list_windows", "focus_window"] }
 session_id = { type = ["string", "null"] }
 backend = { anyOf = [{ type = "string", enum = ["browser", "desktop", "host"] }, { type = "null" }] }
 mode = { anyOf = [{ type = "string", enum = ["isolated", "persistent", "attach"] }, { type = "null" }] }
+driver = { anyOf = [{ type = "string", enum = ["x11", "wayland", "container"] }, { type = "null" }] }
 profile = { type = ["string", "null"] }
 cdp_url = { type = ["string", "null"] }
+container_endpoint = { type = ["string", "null"] }
+xauthority_path = { type = ["string", "null"] }
+app_cmd = { type = "array", items = { type = "string" }, default = [] }
+window_id = { type = ["string", "null"] }
 url = { type = ["string", "null"] }
 viewport_width = { type = ["integer", "null"], minimum = 320, maximum = 4096 }
 viewport_height = { type = ["integer", "null"], minimum = 240, maximum = 4096 }
@@ -173,6 +391,7 @@ additionalProperties = false
 
 [tools.parameters.properties]
 session_id = { type = ["string", "null"] }
+display_id = { type = ["string", "null"] }
 format = { anyOf = [{ type = "string", enum = ["png", "webp", "jpeg"] }, { type = "null" }] }
 draw_cursor = { type = ["boolean", "null"] }
 
@@ -244,3 +463,21 @@ action = { type = "string", enum = ["goto", "back", "forward", "reload", "list_t
 session_id = { type = ["string", "null"] }
 url = { type = ["string", "null"] }
 tab_id = { type = ["string", "null"] }
+
+[[tools]]
+name = "computer_host_open"
+description = "Open a scoped native local macOS or Linux host-desktop session (requires default-off computer_host + computer_policy enabled, top-level non-subagent caller, explicit allow_apps scope, and one-way human approval; yields immediately on physical human input or Mod+Period)."
+door = "one_way"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+
+[tools.parameters.properties]
+scope = { anyOf = [{ type = "string", enum = ["window", "display", "all_displays"] }, { type = "null" }] }
+driver = { anyOf = [{ type = "string", enum = ["macos", "x11", "wayland"] }, { type = "null" }] }
+allowed_apps = { type = "array", items = { type = "string" }, default = [] }
+display_id = { type = ["string", "null"] }
+window_id = { type = ["string", "null"] }
+approval_id = { type = ["string", "null"] }
+reason = { type = ["string", "null"] }

@@ -2,7 +2,11 @@
 
 Pure-Rust PostgreSQL `StoreBackend` plugin and `core::rpc` server
 (`impromptu-postgres-store`) built strictly atop `impromptu_store`
-(`default = []`, zero `rusqlite` dependency) and `impromptu_core`.
+(`default = []`, zero `rusqlite` dependency) and `impromptu_core`. Implements
+the canonical `[contracts] store = 1` surface alongside the zero-config
+SQLite/memory reference implementations; follow
+`plugins/store/skills/store/SKILL.md` when changing backend semantics or public
+APIs.
 
 ## Features
 
@@ -54,7 +58,12 @@ Pure-Rust PostgreSQL `StoreBackend` plugin and `core::rpc` server
   discovery JSON, and UI responses. `direct_url` inherits `sslmode`,
   `sslrootcert`, `channel_binding`, `connect_timeout`, `keepalives_idle`, and
   `application_name` when omitted (without forcing TLS onto Unix sockets).
-- **Streaming read-only mirror (`src/mirror.rs`, `src/mirror_tables.rs`):**
+- **Streaming read-only export & mirror (`src/export.rs`, `src/mirror.rs`,
+  `src/mirror_tables.rs`):** `PostgresBackend::export` serves bounded,
+  cursor-paginated `store/export` (`METHOD_STORE_EXPORT`) pages with
+  `RepeatableRead` manifests, `COLLATE "C"` binary keyset ordering, deleted node
+  tombstones, `affinity_inferred` flags, and `blobs/` metadata for backups and
+  reverse mirrors when PostgreSQL is primary.
   `impromptu-postgres-store mirror` streams an existing SQLite store strictly
   read-only (`SQLITE_OPEN_READ_ONLY` via an isolated `impromptu-store`
   `store/export` RPC peer, keeping this crate free of `rusqlite`/C deps) in
@@ -69,6 +78,20 @@ Pure-Rust PostgreSQL `StoreBackend` plugin and `core::rpc` server
   PostgreSQL-rejected `\u0000` codepoints with `U+FFFD` (reported in
   `nul_sanitized`), rejects embedded passwords in `--target` / `--direct-url`
   `argv`, and exits non-zero whenever `parity_ok` is `false`.
+
+- **Primary cutover, reverse rollback & pooled driver bridge
+  (`src/cutover.rs`, `src/oop_driver.rs`):** `impromptu-postgres-store cutover`
+  runs an atomic, fail-closed SQLite -> PostgreSQL primary switch with
+  automatic rollback to the untouched SQLite store on any failure.
+  `impromptu-postgres-store rollback` rolls back in one command via lossless
+  `--mode reverse` (`export-ndjson` piped into `impromptu-store import-ndjson`)
+  or SHA-256-verified `--mode snapshot`. Hosts compiled without
+  `postgres-client` can serve a shared Unix-socket `PostgresBackend` (keeping
+  `StoreHooks`, `StoreInitFn`, and store-scoped plugins authoritative in one
+  process) over a single parent-bound `impromptu-postgres-store driver` child,
+  routing clients with `IMP_STORE_SOCKET` + `IMP_STORE_SOCKET_BACKEND=postgres`
+  and a password-redacted `IMP_STORE_TARGET` rehydrated only for an exact match
+  against the server's configured default target.
 
 ## Endpoint Examples
 
@@ -151,6 +174,147 @@ closed and direct callers to `IMP_POSTGRES_URL` / `IMP_POSTGRES_DIRECT_URL`.
 Set `IMP_STORE_BIN` (or install `impromptu-store` on `PATH`) if the SQLite RPC
 peer lives outside the default search path.
 
+## Bootstrap, Mirror & Launch Helper (`scripts/postgres_store_ctl.sh`)
+
+`plugins/postgres_store/scripts/postgres_store_ctl.sh` is an idempotent,
+100% OSS-pure helper that works identically against an arbitrary remote
+`postgres://` endpoint (self-hosted TLS + `sslrootcert`, Cloud SQL/RDS, or
+pooled Neon/Supabase/PgBouncer with `IMP_POSTGRES_DIRECT_URL` and
+`--stmt-cache 0`) or an optional rootless local user-space PostgreSQL cluster
+(`init --init-local`). Credentials never enter `argv` or `config.toml`; they
+live solely in `IMP_POSTGRES_URL` / `IMP_POSTGRES_DIRECT_URL` and a `0600`
+env file. Each instance runs with isolated `XDG_STATE_HOME`, `IMP_STATE_DIR`,
+`IMP_CONFIG_PATH`, and `0700` `[ui].auth_dir`, and `init --init-local` embeds
+`sslmode` and `sslrootcert` in `IMP_POSTGRES_URL` (rather than pinning them in
+`config.toml`) so `switch-endpoint` works against any remote endpoint with zero
+config edits.
+
+```bash
+# 1a. Arbitrary remote or pooled endpoint (zero local Postgres install)
+export IMP_POSTGRES_URL=\
+"postgres://app:SECRET@db.example.com:6543/impromptu?sslmode=verify-full"
+export IMP_POSTGRES_DIRECT_URL=\
+"postgres://app:SECRET@db-direct.example.com:5432/impromptu?sslmode=verify-full"
+./plugins/postgres_store/scripts/postgres_store_ctl.sh init \
+  --state-dir ~/.local/state/impromptu/postgres-remote \
+  --schema impromptu --scope default --stmt-cache 0 --ui-port 7703
+
+# 1b. Or provision an isolated rootless local TLS+SCRAM PostgreSQL cluster
+./plugins/postgres_store/scripts/postgres_store_ctl.sh init --init-local \
+  --state-dir ~/.local/state/impromptu/postgres-local \
+  --pg-port 55432 --schema impromptu --scope default --ui-port 7703
+
+# 2. Mirror an existing SQLite store strictly read-only (full or incremental)
+./plugins/postgres_store/scripts/postgres_store_ctl.sh mirror \
+  --state-dir ~/.local/state/impromptu/postgres-local \
+  --source-store ~/.local/state/impromptu/store.db --json
+
+# 3. Launch / inspect / stop an isolated instance (automation fenced off)
+./plugins/postgres_store/scripts/postgres_store_ctl.sh start \
+  --state-dir ~/.local/state/impromptu/postgres-local --ui-port 7703
+./plugins/postgres_store/scripts/postgres_store_ctl.sh status \
+  --state-dir ~/.local/state/impromptu/postgres-local
+./plugins/postgres_store/scripts/postgres_store_ctl.sh stop \
+  --state-dir ~/.local/state/impromptu/postgres-local --stop-pg
+
+# 4. Switch to any other PostgreSQL endpoint without editing config.toml
+export IMP_POSTGRES_URL=\
+"postgres://app:NEW_SECRET@other-host:5432/other_db?sslmode=require&schema=alt"
+./plugins/postgres_store/scripts/postgres_store_ctl.sh switch-endpoint \
+  --state-dir ~/.local/state/impromptu/postgres-local --restart
+```
+
+## Primary Cutover & One-Command Rollback Runbook
+
+`impromptu-postgres-store cutover` and `rollback` (also forwarded by
+`scripts/postgres_store_ctl.sh cutover|rollback`) work identically with a local
+managed `systemd --user` PostgreSQL unit (`--pg-unit`) and any arbitrary
+external `postgres://` endpoint (omit `--pg-unit`). Credentials are read
+strictly from a regular, non-symlink `0600` (or `0400`) env file formatted as
+systemd-compatible `KEY='value'` lines (no `export` prefix; never placed in
+`argv`, `config.toml`, `manifest.json`, or logs).
+
+### Cutover sequence (fail-closed)
+
+1. Validate `0600` `--env-file` (`IMP_POSTGRES_URL`, optional
+   `IMP_POSTGRES_DIRECT_URL`, `IMP_POSTGRES_STORE_BIN`, `IMP_POSTGRES_SCHEMA`,
+   `IMP_POSTGRES_SCOPE`), reject embedded URI/DSN passwords in `--config`, and
+   refuse to overwrite an existing `<backup-dir>/manifest.json`.
+2. Optionally start and check `--pg-unit` (`systemctl --user`), run
+   `--quiesce-cmd` (for example, pause dispatch and drain active turns), stop
+   the service (`--service-unit` or `--stop-cmd`, or `--offline`), and confirm
+   the SQLite shared socket stops accepting connections.
+3. Create `0700` `<backup-dir>` with `config.toml.bak`, a WAL-safe
+   `store.db.bak` (`impromptu-store backup`), `blobs.bak/` (rejecting symlinks),
+   and a secret-free `manifest.json` recording SHA-256 digests and `head_seq`.
+4. Run the final incremental `mirror --include-blobs --json` against a staged
+   `config.toml.candidate`, asserting `parity_ok = true`,
+   `include_blobs = true`, exact `head_seq` / `events_floor_seq` /
+   `after_cursor` equality across backup, source, and target, matching blob
+   counts, and every ORM table `in_parity = true`.
+5. Atomically switch `--config` to `[store] backend = "postgres"` (dropping
+   stale local `[store].path` and any `--strip-store-path-section` local
+   `store_path` keys, preserving comments) and freeze `store.db` to `0400`
+   (unless `--no-freeze-sqlite`) to block split-brain writes.
+6. Start the service and run `--smoke-cmd` (required unless `--offline`). On any
+   failure after stop, `cutover` automatically stops a started candidate,
+   unfreezes `store.db`, restores SHA-256-verified `config.toml.bak`, restarts
+   the service on the untouched SQLite store, and exits non-zero.
+
+```bash
+# 0. Prepare a strict 0600 env file (systemd EnvironmentFile= compatible)
+umask 077
+cat > ~/.config/impromptu/postgres.env <<'EOF'
+IMP_POSTGRES_URL='postgres://imp:CHANGE_ME@db.example.com:5432/app'
+# Optional for transaction poolers or driverless host binaries:
+# IMP_POSTGRES_DIRECT_URL='postgres://imp:CHANGE_ME@direct.example.com:5432/app'
+# IMP_POSTGRES_STORE_BIN='/path/to/impromptu-postgres-store'
+EOF
+chmod 0600 ~/.config/impromptu/postgres.env
+
+# 1. Optional online pre-sync to shrink the quiesced cutover window
+./plugins/postgres_store/scripts/postgres_store_ctl.sh mirror \
+  --state-dir ~/.local/state/impromptu/pg-stage \
+  --env-file ~/.config/impromptu/postgres.env \
+  --source-store ~/.local/state/impromptu/store.db \
+  --include-blobs --json
+
+# 2. Atomic cutover (add --pg-unit <unit> for local systemd --user PostgreSQL;
+#    replace --service-unit with --stop-cmd/--start-cmd or --offline as needed;
+#    wrap in `systemd-run --user` when cutting over from inside the service)
+BK="$HOME/.local/state/impromptu/backups/pg-cutover-$(date -u +%Y%m%dT%H%M%SZ)"
+./plugins/postgres_store/scripts/postgres_store_ctl.sh cutover \
+  --source-store ~/.local/state/impromptu/store.db \
+  --config ~/.config/impromptu/config.toml \
+  --env-file ~/.config/impromptu/postgres.env \
+  --backup-dir "${BK}" \
+  --schema impromptu --scope default \
+  --service-unit impromptu.service \
+  --smoke-cmd "curl -sf http://127.0.0.1:7700/readyz" \
+  --json
+
+# 3a. One-command lossless rollback (default: exports post-cutover PostgreSQL
+#     state + blobs via store/export NDJSON into a verified SQLite DB)
+./plugins/postgres_store/scripts/postgres_store_ctl.sh rollback \
+  --backup-dir "${BK}" \
+  --mode reverse \
+  --service-unit impromptu.service \
+  --smoke-cmd "curl -sf http://127.0.0.1:7700/readyz" \
+  --json
+
+# 3b. Or restore the exact pre-cutover SQLite snapshot (works if PG is down)
+./plugins/postgres_store/scripts/postgres_store_ctl.sh rollback \
+  --backup-dir "${BK}" \
+  --mode snapshot \
+  --service-unit impromptu.service \
+  --json
+```
+
+Both rollback modes stage and verify the replacement database before swapping,
+archive the prior `store.db{,-wal,-shm}` and `blobs/` under
+`<backup-dir>/pre-rollback.<stamp>/`, never delete `store.db.bak`, and restart
+the previous service if staging fails before the swap.
+
 ## Verification
 
 Run the standalone plugin verifier:
@@ -160,4 +324,5 @@ Run the standalone plugin verifier:
 ```
 
 Set `IMP_TEST_POSTGRES_URL` to additionally execute the live PostgreSQL parity
-suite against a running PostgreSQL instance.
+and shared `impromptu_store::conformance` suite (`tests/conformance_test.rs`)
+against a running PostgreSQL instance.

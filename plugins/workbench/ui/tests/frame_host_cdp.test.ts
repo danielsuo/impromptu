@@ -842,8 +842,10 @@ describe('Workbench frame_host real-server CDP suite (task-309)', { skip: SKIP }
       const chordOpenedOmnibox = Boolean(wb.omnibox.element.hasAttribute('open') || document.activeElement && wb.omnibox.element.contains(document.activeElement));
       wb.omnibox.element.closeModal();
 
-      // Forwarded imp-frame-chord Mod+2 switches to the 2nd pinned view and Mod+1 returns cleanly.
+      // Forwarded imp-frame-chord Mod+2 switches to the 2nd pinned view and Mod+1 returns when views is enabled (no-op when omitted).
       const pinned = [...wb.nav.pinned.peek()];
+      const hasViews = pinned.includes('views');
+      const beforeView = wb.view.peek();
       frame.dispatchEvent(new CustomEvent('imp-frame-chord', {
         bubbles: true,
         composed: true,
@@ -855,7 +857,9 @@ describe('Workbench frame_host real-server CDP suite (task-309)', { skip: SKIP }
         composed: true,
         detail: { frameId: 'f1', chord: 'Mod+1', dir: 'prev' },
       }));
-      const chordSwitchedView = pinned.length >= 2 && afterMod2 === pinned[1] && wb.view.peek() === pinned[0];
+      const chordSwitchedView = hasViews
+        ? pinned.length >= 2 && afterMod2 === pinned[1] && wb.view.peek() === pinned[0]
+        : afterMod2 === beforeView && wb.view.peek() === beforeView;
 
       // Transient live -> offline keeps the already-mounted <imp-frame> connected and ready,
       // while offline frameBridge.confirm fails closed.

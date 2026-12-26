@@ -22,9 +22,14 @@ use crate::task_dispatch::{
     is_diff_amend_exemption_change, task_terminal_done_resolution, TaskDispatchConfig,
 };
 use impromptu_core::{Context, Event, Func, Input, Output, Plugin, StateFn};
+use impromptu_store::policy::{
+    check_controller_conflict, effective_controller_in_store, effective_controller_state,
+    is_multi_user_state,
+};
 use impromptu_store::{
-    opt_trimmed_str, CommitOp, Handle, Node, Precondition, Store, StoreAfterCommit, StoreEvent,
-    StoreEventKind, EVENT_STORE_COMMIT_AFTER, EVENT_STORE_COMMIT_BEFORE, STORE_PRINCIPAL,
+    is_human_principal, opt_trimmed_str, CommitOp, Handle, Node, Precondition, Store,
+    StoreAfterCommit, StoreEvent, StoreEventKind, EVENT_STORE_COMMIT_AFTER,
+    EVENT_STORE_COMMIT_BEFORE, STORE_PRINCIPAL,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -384,6 +389,16 @@ impl ReviewGate {
                             "self-approval forbidden on '{task_id}': '{src_trimmed}' is an implementer (working_on/assigned_to)"
                         ));
                     }
+                    check_approver_controller_conflicts_async(
+                        task_id,
+                        src_trimmed,
+                        &approver,
+                        &meta,
+                        &impls,
+                        &ops,
+                        sf,
+                    )
+                    .await?;
                 }
             }
         }
@@ -406,7 +421,13 @@ impl ReviewGate {
         // 3. Veto conflicting multi-status tags, fast-track receipt forgery/tampering, and
         //    transitions into `status:approved` or `status:done` when approvals < required or any
         //    `requests_changes` edge remains.
-        let is_human = caller.trim().starts_with("human:") || caller.trim() == "human";
+        if !projected.values().any(|p| !p.deleted && is_reviewable_task(&p.tags)) {
+            return Ok(Output::default());
+        }
+        let sf_opt = Some(sf.clone());
+        let is_multi_user = is_multi_user_state(&sf_opt).await?;
+        let is_human =
+            is_human_principal(&caller) || (!is_multi_user && caller.trim() == "human");
         for (task_id, proj) in &projected {
             if proj.deleted || !is_reviewable_task(&proj.tags) {
                 continue;
@@ -509,7 +530,7 @@ impl ReviewGate {
             // of pre- and post-batch effective requirements when entering/staying in a gated status
             // as a non-human caller.
             let mut tally = self.compute_tally(task_id, &meta, &ops, sf).await?;
-            if proj.existed && !is_human {
+            if proj.existed && (!is_human || (self.block_self_approve && is_multi_user)) {
                 let prev_req = self.effective_required(&proj.prev_body, tally.prev_reviewer_count);
                 tally.required = tally.required.max(prev_req);
             }
@@ -595,11 +616,13 @@ impl ReviewGate {
                 {
                     if !is_human {
                         self.verify_fast_track_retained(&ft_ctx).await?;
-                        if self.is_fast_track_implementer(&ft_ctx).await? {
-                            return Err(format!(
-                                "cannot move fast-tracked task '{task_id}' to status:done: implementer '{caller}' may not complete its own fast-tracked task"
-                            ));
-                        }
+                    }
+                    if (!is_human || is_multi_user)
+                        && self.is_fast_track_implementer(&ft_ctx).await?
+                    {
+                        return Err(format!(
+                            "cannot move fast-tracked task '{task_id}' to status:done: implementer '{caller}' may not complete its own fast-tracked task"
+                        ));
                     }
                     continue;
                 }
@@ -672,8 +695,45 @@ impl ReviewGate {
         // When no worker/assignee/body.owner is recorded, fall back to immutable `node.owner` so
         // an unassigned task author cannot self-fast-track. When a separate worker is recorded,
         // `node.owner` stays the task creator (commonly `agent:lead` running `TaskDispatcher`).
-        if dispatched.is_empty() && body_owners.is_empty() && impls.is_empty() {
-            return Ok(ctx.meta.owners().contains(&nc));
+        if dispatched.is_empty()
+            && body_owners.is_empty()
+            && impls.is_empty()
+            && ctx.meta.owners().contains(&nc)
+        {
+            return Ok(true);
+        }
+        let sf_opt = Some(ctx.sf.clone());
+        if let Some(caller_ctrl) = effective_controller_state(&sf_opt, &nc, ctx.ops).await? {
+            let mut cache = BTreeMap::new();
+            let (existing_app, existing_chg) =
+                projected_verdict_sets(ctx.task_id, ctx.ops, ctx.sf).await?;
+            let counting_app = existing_app
+                .into_iter()
+                .filter(|a| a != &nc && !existing_chg.contains(a));
+            for actor in ctx
+                .meta
+                .owners()
+                .into_iter()
+                .chain(ctx.meta.creators())
+                .chain(dispatched)
+                .chain(body_owners)
+                .chain(impls)
+                .chain(counting_app)
+            {
+                let ac = cached_controller_state(&mut cache, &sf_opt, &actor, ctx.ops).await?;
+                if check_controller_conflict(
+                    ctx.task_id,
+                    ctx.caller,
+                    Some(&caller_ctrl),
+                    &actor,
+                    ac.as_deref(),
+                    "participant",
+                )
+                .is_err()
+                {
+                    return Ok(true);
+                }
+            }
         }
         Ok(false)
     }
@@ -1372,21 +1432,52 @@ impl ReviewGate {
             }
         }
 
+        for c in &changes_by {
+            approvers.remove(c);
+        }
         if self.block_self_approve {
-            for actor in meta
+            let mut excluded: BTreeSet<String> = meta
                 .owners()
                 .into_iter()
                 .chain(meta.creators())
                 .chain(meta.dispatched_workers())
-            {
-                approvers.remove(&actor);
+                .collect();
+            excluded.extend(collect_implementers(task_id, ops, sf).await?);
+            for actor in &excluded {
+                approvers.remove(actor);
             }
-            for imp in collect_implementers(task_id, ops, sf).await? {
-                approvers.remove(&imp);
+            if !approvers.is_empty() {
+                let sf_opt = Some(sf.clone());
+                let mut cache = BTreeMap::new();
+                let mut app_ctrls = Vec::with_capacity(approvers.len());
+                let mut any_ctrl = false;
+                for a in &approvers {
+                    let ctrl = cached_controller_state(&mut cache, &sf_opt, a, ops).await?;
+                    any_ctrl |= ctrl.is_some();
+                    app_ctrls.push((a.clone(), ctrl));
+                }
+                if any_ctrl {
+                    let mut excluded_ctrls = BTreeSet::new();
+                    for ex in &excluded {
+                        if let Some(c) =
+                            cached_controller_state(&mut cache, &sf_opt, ex, ops).await?
+                        {
+                            excluded_ctrls.insert(c);
+                        }
+                    }
+                    let mut seen_ctrls = BTreeSet::new();
+                    let mut filtered = BTreeSet::new();
+                    for (a, ctrl) in app_ctrls {
+                        if let Some(c) = ctrl {
+                            if excluded_ctrls.contains(&c) || !seen_ctrls.insert(c) {
+                                continue;
+                            }
+                        }
+                        filtered.insert(a);
+                    }
+                    approvers = filtered;
+                }
             }
-        }
-        for c in &changes_by {
-            approvers.remove(c);
         }
 
         let required = self.effective_required(&meta.body, reviewers.len());
@@ -1547,21 +1638,173 @@ pub fn check_not_self_approver(store: &Store, task: &Node, reviewer: &str) -> Re
         ));
     }
     let dst = format!("node:{}", task.id);
+    let mut impls = BTreeSet::new();
     for kind in [EDGE_WORKING_ON, EDGE_ASSIGNED_TO] {
-        let is_impl = store
-            .edge_list_kind(None, Some(&dst), Some(kind))?
-            .iter()
-            .any(|edge| norm_actor(&edge.src) == approver)
-            || store
-                .edge_list_kind(Some(&task.id), None, Some(kind))?
-                .iter()
-                .any(|edge| norm_actor(&edge.dst.to_string()) == approver);
-        if is_impl {
-            return Err(format!(
-                "self-approval forbidden on '{}': '{trimmed}' is an implementer (working_on/assigned_to)",
-                task.id
-            ));
+        for edge in store.edge_list_kind(None, Some(&dst), Some(kind))? {
+            impls.insert(norm_actor(&edge.src));
         }
+        for edge in store.edge_list_kind(Some(&task.id), None, Some(kind))? {
+            impls.insert(norm_actor(&edge.dst));
+        }
+    }
+    if impls.contains(&approver) {
+        return Err(format!(
+            "self-approval forbidden on '{}': '{trimmed}' is an implementer (working_on/assigned_to)",
+            task.id
+        ));
+    }
+    if let Some(rev_ctrl) = effective_controller_in_store(store, &approver)? {
+        let groups: [(&str, BTreeSet<String>); 4] = [
+            ("task owner", meta.owners()),
+            ("task creator", meta.creators()),
+            ("dispatched implementer", meta.dispatched_workers()),
+            ("implementer (working_on/assigned_to)", impls),
+        ];
+        for (rel, actors) in groups {
+            for cand in actors {
+                let cc = effective_controller_in_store(store, &cand)?;
+                check_controller_conflict(
+                    &task.id,
+                    trimmed,
+                    Some(&rev_ctrl),
+                    &cand,
+                    cc.as_deref(),
+                    rel,
+                )?;
+            }
+        }
+        let changers: BTreeSet<String> = store
+            .edge_list_kind(None, Some(&dst), Some(EDGE_REQUESTS_CHANGES))?
+            .into_iter()
+            .map(|e| norm_actor(&e.src))
+            .collect();
+        for edge in store.edge_list_kind(None, Some(&dst), Some(EDGE_APPROVES))? {
+            let other = norm_actor(&edge.src);
+            if other == approver || changers.contains(&other) {
+                continue;
+            }
+            let oc = effective_controller_in_store(store, &other)?;
+            check_controller_conflict(
+                &task.id,
+                trimmed,
+                Some(&rev_ctrl),
+                &other,
+                oc.as_deref(),
+                "existing approver",
+            )?;
+        }
+    }
+    Ok(())
+}
+
+async fn cached_controller_state(
+    cache: &mut BTreeMap<String, Option<String>>,
+    sf_opt: &Option<StateFn>,
+    actor: &str,
+    ops: &[CommitOp],
+) -> Result<Option<String>, String> {
+    if let Some(hit) = cache.get(actor) {
+        return Ok(hit.clone());
+    }
+    let ctrl = effective_controller_state(sf_opt, actor, ops).await?;
+    cache.insert(actor.to_string(), ctrl.clone());
+    Ok(ctrl)
+}
+
+async fn projected_verdict_sets(
+    task_id: &str,
+    ops: &[CommitOp],
+    sf: &StateFn,
+) -> Result<(BTreeSet<String>, BTreeSet<String>), String> {
+    let mut approvers: BTreeSet<String> =
+        read_edges(sf, &format!("edges?dst=node:{task_id}&kind={EDGE_APPROVES}"))
+            .await?
+            .into_iter()
+            .map(|e| norm_actor(&e.src))
+            .collect();
+    let mut changes_by: BTreeSet<String> =
+        read_edges(sf, &format!("edges?dst=node:{task_id}&kind={EDGE_REQUESTS_CHANGES}"))
+            .await?
+            .into_iter()
+            .map(|e| norm_actor(&e.src))
+            .collect();
+    for op in ops {
+        match op {
+            CommitOp::PutEdge { src, dst: Handle::Node(d), kind, .. } if d.trim() == task_id => {
+                match kind.as_deref().map(str::trim) {
+                    Some(EDGE_APPROVES) => {
+                        approvers.insert(norm_actor(src));
+                    }
+                    Some(EDGE_REQUESTS_CHANGES) => {
+                        changes_by.insert(norm_actor(src));
+                    }
+                    _ => {}
+                }
+            }
+            CommitOp::DeleteEdge { src, dst: Handle::Node(d), kind, .. } if d.trim() == task_id => {
+                match kind.as_deref().map(str::trim) {
+                    Some(EDGE_APPROVES) => {
+                        approvers.remove(&norm_actor(src));
+                    }
+                    Some(EDGE_REQUESTS_CHANGES) => {
+                        changes_by.remove(&norm_actor(src));
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok((approvers, changes_by))
+}
+
+async fn check_approver_controller_conflicts_async(
+    task_id: &str,
+    reviewer_raw: &str,
+    approver: &str,
+    meta: &TaskMeta,
+    impls: &BTreeSet<String>,
+    ops: &[CommitOp],
+    sf: &StateFn,
+) -> Result<(), String> {
+    let sf_opt = Some(sf.clone());
+    let mut cache = BTreeMap::new();
+    let Some(rev_ctrl) = cached_controller_state(&mut cache, &sf_opt, approver, ops).await? else {
+        return Ok(());
+    };
+    let groups: [(&str, BTreeSet<String>); 4] = [
+        ("task owner", meta.owners()),
+        ("task creator", meta.creators()),
+        ("dispatched implementer", meta.dispatched_workers()),
+        ("implementer (working_on/assigned_to)", impls.clone()),
+    ];
+    for (rel, actors) in groups {
+        for cand in actors {
+            let cc = cached_controller_state(&mut cache, &sf_opt, &cand, ops).await?;
+            check_controller_conflict(
+                task_id,
+                reviewer_raw,
+                Some(&rev_ctrl),
+                &cand,
+                cc.as_deref(),
+                rel,
+            )?;
+        }
+    }
+    let (approvers, changes_by) = projected_verdict_sets(task_id, ops, sf).await?;
+    for other in approvers {
+        if other == approver || changes_by.contains(&other) {
+            continue;
+        }
+        let oc = cached_controller_state(&mut cache, &sf_opt, &other, ops).await?;
+        check_controller_conflict(
+            task_id,
+            reviewer_raw,
+            Some(&rev_ctrl),
+            &other,
+            oc.as_deref(),
+            "existing approver",
+        )?;
     }
     Ok(())
 }

@@ -1,4 +1,4 @@
-// Active-scope <= 32-tool WebMCP projection, ui.inspect & TOCTOU-free ui.act (ui/SPEC.md §5.1).
+// Active-scope <= 32-tool WebMCP projection, ui.inspect & TOCTOU-free ui.act (ui/SPEC.md).
 
 import { type CommandSpec, type DispatchResult, type Dispatcher, type JsonSchema, defaultDispatcher, mintClientOpId, validateJsonSchema } from '../dispatch';
 import { type Capability, type CapabilityManifest, type DoorClass, FIRST_PARTY_MANIFEST, can, clampTaintedManifest, isAgentSource, isReadOnlyCapability } from '../doors';

@@ -1231,7 +1231,7 @@ final class ImpromptuIOSCoreTests: XCTestCase {
         )
     }
 
-    // MARK: - Demo Mode & Live UI Hot-Reload (§2.5–§2.6)
+    // MARK: - Demo Mode & Live UI Hot-Reload (specs/mobile-native.md)
 
     func testDemoAndUIBundleZoneAEnvelopes() throws {
         let decode: (String, [String: Any]) throws -> ZoneARequest = { op, args in

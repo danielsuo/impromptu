@@ -1,4 +1,4 @@
-// <imp-drawer> — RTL-logical start/end drawer (modal/non-modal/docked), 0-reparent slot & edge swipe (ui/SPEC.md §7.3 #91).
+// <imp-drawer> — RTL-logical start/end drawer (modal/non-modal/docked), 0-reparent slot & edge swipe (ui/SPEC.md).
 import { type DrivableHandle, attachDrivable } from '../core/drivable';
 import { isElementInert, pushFocusScope } from '../core/focus';
 import { attachDrag, projectSnap, rubberBand } from '../core/gesture';

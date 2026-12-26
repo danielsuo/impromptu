@@ -469,6 +469,7 @@ fn collect_federated_state_with_catalog(
             json!(disabled_set.into_iter().collect::<Vec<_>>()),
         );
     }
+    impromptu_store::redact_json_uri_passwords_in_place(&mut out);
     Ok(CollectedFederatedState { value: out, catalog: cat, observatory: obs })
 }
 

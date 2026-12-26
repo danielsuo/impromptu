@@ -296,16 +296,47 @@ function makeMiniIconBtn(
   return btn;
 }
 
-function makePageRow(doc: Document, page: WorkbenchPageDescriptor, buttons: readonly HTMLElement[]): ImpRow {
+function makeNavSection(doc: Document, part: string) {
+  const sec = makeEl(doc, 'section', 'imp-wb-nav-section');
+  const label = makeEl(doc, 'h3', 'imp-wb-nav-section-label');
+  const list = makeEl(doc, 'div', 'imp-wb-nav-list', part);
+  list.setAttribute('role', 'list');
+  sec.append(label, list);
+  return { sec, label, list };
+}
+
+function makePageRow(
+  doc: Document,
+  page: WorkbenchPageDescriptor,
+  buttons: readonly HTMLElement[],
+  active: boolean,
+  onOpen: () => void,
+  sig: AddEventListenerOptions,
+  iconSize: 'sm' | 'md' = 'sm',
+  ariaShortcuts = '',
+): HTMLDivElement {
+  const item = makeEl(doc, 'div', 'imp-wb-nav-item');
+  item.dataset['pageId'] = page.id;
+  item.setAttribute('role', 'listitem');
   const row = doc.createElement('imp-row') as ImpRow;
-  row.dataset['pageId'] = page.id;
-  row.setAttribute('role', 'listitem');
+  row.dataset['action'] = 'nav-open';
+  row.dataset['key'] = page.id;
   row.title = page.title;
-  const trail = makeEl(doc, 'div', 'imp-wb-nav-row-actions');
-  trail.dataset['slot'] = 'trailing';
-  trail.append(...buttons);
-  row.append(makeIcon(doc, page.icon, 'sm', 'leading'), trail);
-  return row;
+  row.interactive = true;
+  row.selected = active;
+  if (active) row.setAttribute('aria-current', 'page');
+  if (ariaShortcuts) row.setAttribute('aria-keyshortcuts', ariaShortcuts);
+  row.append(makeIcon(doc, page.icon, iconSize, 'leading'));
+  row.addEventListener('imp-action', (ev) => {
+    if (ev.target === row) onOpen();
+  }, sig);
+  item.append(row);
+  if (buttons.length > 0) {
+    const trail = makeEl(doc, 'div', 'imp-wb-nav-row-actions');
+    trail.append(...buttons);
+    item.append(trail);
+  }
+  return item;
 }
 
 function floorCount(n: number | undefined): number {
@@ -1803,6 +1834,13 @@ export function mountWorkbenchBottombar(
     return { host: el, isSheet, signal: ovAc.signal, close };
   };
 
+  const openOverlayView = (close: () => void, viewId: string): void => {
+    if (nav.dataset['dragging'] === 'true') return;
+    exitEditModeRef?.();
+    close();
+    opts.navigateView(viewId);
+  };
+
   const openCustomize = async (anchor?: HTMLElement | null): Promise<boolean> => {
     if (!navLayout || opts.signal.aborted || !doc.body) return false;
     const shell = await mountOverlayShell('customize', 'nav-customize-overlay', 'Customize navigation', 0.85, anchor);
@@ -1820,17 +1858,8 @@ export function mountWorkbenchBottombar(
       panel.append(head);
     }
 
-    const mkSection = (part: string) => {
-      const sec = makeEl(doc, 'section', 'imp-wb-nav-section');
-      const label = makeEl(doc, 'h3', 'imp-wb-nav-section-label');
-      const list = makeEl(doc, 'div', 'imp-wb-nav-list', part);
-      list.setAttribute('role', 'list');
-      sec.append(label, list);
-      return { sec, label, list };
-    };
-
-    const pinnedSec = mkSection('nav-customize-pinned');
-    const availSec = mkSection('nav-customize-available');
+    const pinnedSec = makeNavSection(doc, 'nav-customize-pinned');
+    const availSec = makeNavSection(doc, 'nav-customize-available');
     pinnedSec.list.addEventListener('keydown', (ev: KeyboardEvent) => {
       if (!ev.altKey || ev.ctrlKey || ev.metaKey || ev.shiftKey) return;
       if (ev.key !== 'ArrowUp' && ev.key !== 'ArrowDown') return;
@@ -1852,6 +1881,8 @@ export function mountWorkbenchBottombar(
     const stopRender = effect(() => {
       const curLayout = navLayout.layout.value;
       const resolved = resolveWorkbenchNav(opts.pages?.value ?? [], curLayout);
+      const activeView = opts.view.value;
+      const chords = opts.pageChords?.value;
       const activeEl = doc.activeElement instanceof HTMLElement && panel.contains(doc.activeElement)
         ? doc.activeElement
         : null;
@@ -1870,7 +1901,16 @@ export function mountWorkbenchBottombar(
         const unpin = makeMiniIconBtn(doc, 'pin-off', 'nav-unpin', unpinLbl, resolved.canUnpin ? unpinLbl : 'Keep at least one view pinned');
         unpin.disabled = !resolved.canUnpin;
         unpin.addEventListener('click', () => { navLayout.onSetPinned(page.id, false); }, sig);
-        return makePageRow(doc, page, [up, down, unpin]);
+        return makePageRow(
+          doc,
+          page,
+          [up, down, unpin],
+          page.id === activeView,
+          () => openOverlayView(shell.close, page.id),
+          sig,
+          'sm',
+          chords?.get(page.id)?.aria ?? '',
+        );
       }));
 
       availSec.label.textContent = `Available (${resolved.unpinned.length})`;
@@ -1880,16 +1920,16 @@ export function mountWorkbenchBottombar(
         availSec.list.replaceChildren(empty);
       } else {
         availSec.list.replaceChildren(...resolved.unpinned.map((page) => {
-          const pin = makeMiniIconBtn(doc, 'plus', 'nav-pin', `Pin ${page.title} to nav`);
+          const pin = makeMiniIconBtn(doc, 'pin', 'nav-pin', `Pin ${page.title} to nav`);
           pin.addEventListener('click', () => { navLayout.onSetPinned(page.id, true); }, sig);
-          return makePageRow(doc, page, [pin]);
+          return makePageRow(doc, page, [pin], page.id === activeView, () => openOverlayView(shell.close, page.id), sig);
         }));
       }
 
       resetBtn.disabled = !resolved.customized && curLayout === null;
       if (focusPid) {
         const nextRow = panel.querySelector<HTMLElement>(`[data-page-id="${focusPid}"]`);
-        const nextBtn = (focusAct ? nextRow?.querySelector<HTMLButtonElement>(`button[data-action="${focusAct}"]:not(:disabled)`) : null)
+        const nextBtn = (focusAct ? nextRow?.querySelector<HTMLElement>(`[data-action="${focusAct}"]:not([disabled])`) : null)
           ?? nextRow?.querySelector<HTMLButtonElement>('button:not(:disabled)')
           ?? doneBtn;
         nextBtn.focus({ preventScroll: true });
@@ -1914,11 +1954,24 @@ export function mountWorkbenchBottombar(
     const list = makeEl(doc, 'div', 'imp-wb-nav-list', 'nav-more-list');
     panel.append(list);
     if (navLayout) {
+      const availSec = makeNavSection(doc, 'nav-more-available');
       const actions = makeEl(doc, 'div', 'imp-wb-nav-panel-actions');
       const custBtn = makePanelBtn(doc, 'Customize navigation', 'open-nav-customize', 'secondary');
       custBtn.addEventListener('click', () => { void openCustomize(customize.button); }, sig);
       actions.append(custBtn);
-      panel.append(actions);
+      panel.append(availSec.sec, actions);
+      // Separate effect keeps unpinned row DOM stable across overflowed badge/indicator ticks.
+      const stopAvail = effect(() => {
+        const unpinned = resolveWorkbenchNav(opts.pages?.value ?? [], navLayout.layout.value).unpinned;
+        const activeView = opts.view.value;
+        availSec.sec.hidden = unpinned.length === 0;
+        availSec.label.textContent = `Available (${unpinned.length})`;
+        availSec.list.replaceChildren(...unpinned.map((page) =>
+          makePageRow(doc, page, [], page.id === activeView, () => openOverlayView(shell.close, page.id), sig, 'md'),
+        ));
+        if (!shell.isSheet && shell.host.isConnected) (shell.host as ImpPopover).updatePosition();
+      });
+      shell.signal.addEventListener('abort', stopAvail, { once: true });
     }
 
     const stopRender = effect(() => {
@@ -1964,9 +2017,11 @@ export function mountWorkbenchBottombar(
           row.append(bd);
         }
         row.addEventListener('imp-action', () => {
-          shell.close();
-          if (spec.action.kind === 'view') opts.navigateView(spec.action.viewId);
-          else void opts.dispatcher.dispatch(spec.action.commandId, undefined, { source: 'pointer', target: customize.button });
+          if (spec.action.kind === 'view') openOverlayView(shell.close, spec.action.viewId);
+          else {
+            shell.close();
+            void opts.dispatcher.dispatch(spec.action.commandId, undefined, { source: 'pointer', target: customize.button });
+          }
         }, sig);
         return row;
       }));

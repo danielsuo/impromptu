@@ -2562,8 +2562,9 @@ describe('M4-D real headless Chrome CDP suite (<imp-frame> & <imp-canvas-annotat
     for (const [key, code, vk, mod] of [
       ['F6', 'F6', 117, 0],
       ['F6', 'F6', 117, 8],
-      ['P', 'KeyP', 80, 10],
-      ['F', 'KeyF', 70, 10],
+      ['P', 'KeyP', 80, pMod | 8],
+      ['F', 'KeyF', 70, pMod | 8],
+      ['p', 'KeyP', 80, pMod],
       ['1', 'Digit1', 49, pMod],
       ['9', 'Digit9', 57, pMod],
     ] as const) {
@@ -2572,7 +2573,7 @@ describe('M4-D real headless Chrome CDP suite (<imp-frame> & <imp-canvas-annotat
       await cdp!.eval(`new Promise((r) => setTimeout(r, 30))`);
       assert.notEqual(await active(), 'iframe', `chord ${key} mod=${mod} must escape iframe`);
     }
-    assert.deepEqual(await cdp!.eval('window.__m1bChords'), ['Escape', 'F6', 'Shift+F6', 'Mod+Shift+p', 'Mod+Shift+f', 'Mod+1', 'Mod+9']);
+    assert.deepEqual(await cdp!.eval('window.__m1bChords'), ['Escape', 'F6', 'Shift+F6', 'Mod+Shift+p', 'Mod+Shift+f', 'Mod+p', 'Mod+1', 'Mod+9']);
     // Host-level isComposing guard when iframe itself holds focus.
     await cdp!.eval(`(() => {
       const fr = document.getElementById('c-frame').iframeElement;
@@ -2582,7 +2583,89 @@ describe('M4-D real headless Chrome CDP suite (<imp-frame> & <imp-canvas-annotat
       fr.dispatchEvent(new KeyboardEvent('keydown', { key: '2', ctrlKey: true, isComposing: true, bubbles: true, cancelable: true }));
     })()`);
     assert.equal(await active(), 'iframe');
-    assert.equal((await cdp!.eval<string[]>('window.__m1bChords')).length, 7);
+    assert.equal((await cdp!.eval<string[]>('window.__m1bChords')).length, 8);
+
+    // Platform-gated mac/other parity (macOS must NOT intercept Ctrl+Shift+{p,f} or Ctrl+p) + dynamic host.chords sync.
+    for (const plat of ['mac', 'other'] as const) {
+      const wantMod = plat === 'mac' ? 4 : 2;
+      const badMod = plat === 'mac' ? 2 : 4;
+      await cdp!.eval(`(async () => {
+        const app = document.getElementById('app');
+        app.replaceChildren();
+        window.__m1bChords = [];
+        let chords = ['Mod+Shift+p', 'Mod+Shift+f', 'Mod+p', 'Mod+1'];
+        let push = null;
+        window.__setFrameChords = (next) => { chords = next; push?.(next); };
+        const before = document.createElement('button'); before.id = 'c-before'; before.textContent = 'Before';
+        const cf = document.createElement('imp-frame'); cf.id = 'c-frame'; cf.title = 'Parity ${plat}';
+        cf.hostBridge = {
+          platform: '${plat}',
+          getEscapeChords: () => chords,
+          onEscapeChords: (fn) => { push = fn; },
+        };
+        cf.addEventListener('imp-frame-chord', (e) => window.__m1bChords.push(e.detail.chord));
+        cf.srcHtml = '<button id="gbtn" type="button">G</button>';
+        cf.srcModule = 'const b = await window.impFrame.ready; b.notifyReady();';
+        const after = document.createElement('button'); after.id = 'c-after'; after.textContent = 'After';
+        const r = new Promise((res) => cf.addEventListener('imp-ready', res, { once: true }));
+        app.append(before, cf, after);
+        await r;
+      })()`);
+      await focusGuest();
+      await cdp!.pressKey('P', 'KeyP', 80, badMod | 8);
+      await cdp!.pressKey('F', 'KeyF', 70, badMod | 8);
+      await cdp!.pressKey('p', 'KeyP', 80, badMod);
+      await cdp!.pressKey('1', 'Digit1', 49, badMod);
+      await cdp!.pressKey('2', 'Digit2', 50, wantMod); // excluded from host.init escapeChords
+      await cdp!.eval(`new Promise((r) => setTimeout(r, 30))`);
+      assert.equal(await active(), 'iframe', `${plat}: wrong-platform/excluded chords must stay inside iframe`);
+      assert.deepEqual(await cdp!.eval('window.__m1bChords'), [], `${plat}: 0 leaked chords`);
+      for (const [key, code, vk, mod] of [
+        ['P', 'KeyP', 80, wantMod | 8],
+        ['F', 'KeyF', 70, wantMod | 8],
+        ['p', 'KeyP', 80, wantMod],
+        ['1', 'Digit1', 49, wantMod],
+      ] as const) {
+        await focusGuest();
+        await cdp!.pressKey(key, code, vk, mod);
+        await cdp!.eval(`new Promise((r) => setTimeout(r, 30))`);
+        assert.notEqual(await active(), 'iframe', `${plat}: ${key} must escape`);
+      }
+      assert.deepEqual(await cdp!.eval('window.__m1bChords'), ['Mod+Shift+p', 'Mod+Shift+f', 'Mod+p', 'Mod+1']);
+
+      // Live host.chords update removes Mod+1 and enables remapped Alt+2 + Mod+Comma.
+      await cdp!.eval(`window.__m1bChords = []; window.__setFrameChords(['Alt+2', 'Mod+Comma']);`);
+      await cdp!.eval(`new Promise((r) => setTimeout(r, 30))`);
+      await focusGuest();
+      await cdp!.pressKey('1', 'Digit1', 49, wantMod);
+      await cdp!.pressKey('p', 'KeyP', 80, wantMod);
+      await cdp!.eval(`new Promise((r) => setTimeout(r, 30))`);
+      assert.deepEqual(await cdp!.eval('window.__m1bChords'), [], `${plat}: removed chords must stop escaping`);
+      await cdp!.pressKey('2', 'Digit2', 50, 1);
+      await cdp!.eval(`new Promise((r) => setTimeout(r, 30))`);
+      await focusGuest();
+      await cdp!.pressKey(',', 'Comma', 188, wantMod);
+      await cdp!.eval(`new Promise((r) => setTimeout(r, 30))`);
+      assert.deepEqual(await cdp!.eval('window.__m1bChords'), ['Alt+2', 'Mod+Comma'], `${plat}: dynamic host.chords`);
+
+      // Host-level <imp-frame> keydown parity when the iframe element itself holds focus.
+      const hostChords = await cdp!.eval<string[]>(`(() => {
+        window.__m1bChords = [];
+        window.__setFrameChords(['Mod+Shift+p', 'Mod+p']);
+        const fr = document.getElementById('c-frame').iframeElement;
+        const isMac = '${plat}' === 'mac';
+        const bad = isMac ? { ctrlKey: true } : { metaKey: true };
+        const ok = isMac ? { metaKey: true } : { ctrlKey: true };
+        fr.focus();
+        fr.dispatchEvent(new KeyboardEvent('keydown', { key: 'P', shiftKey: true, ...bad, bubbles: true, cancelable: true }));
+        fr.dispatchEvent(new KeyboardEvent('keydown', { key: 'p', ...bad, bubbles: true, cancelable: true }));
+        fr.dispatchEvent(new KeyboardEvent('keydown', { key: 'P', shiftKey: true, ...ok, bubbles: true, cancelable: true }));
+        fr.focus();
+        fr.dispatchEvent(new KeyboardEvent('keydown', { key: 'p', ...ok, bubbles: true, cancelable: true }));
+        return [...window.__m1bChords];
+      })()`);
+      assert.deepEqual(hostChords, ['Mod+Shift+p', 'Mod+p'], `${plat}: host-level frame keydown parity`);
+    }
     await cdp!.eval(`document.getElementById('app').replaceChildren(); delete window.__m1bChords;`);
   });
 });

@@ -1,4 +1,4 @@
-// Three-state CLEAN | CHECK | DIRTY push-pull signals, BoundaryOwner quarantine & reconcileKeyed (ui/SPEC.md §4.2).
+// Three-state CLEAN | CHECK | DIRTY push-pull signals, BoundaryOwner quarantine & reconcileKeyed (ui/SPEC.md).
 
 export interface ReadonlySignal<T> { readonly value: T; peek(): T; }
 export interface Signal<T> extends ReadonlySignal<T> { value: T; }

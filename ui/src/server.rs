@@ -80,6 +80,7 @@ pub(crate) struct AppState {
     pub(crate) settings_state: Arc<crate::api_settings::SettingsRuntimeState>,
     pub(crate) transcribe: Arc<impromptu_speech2text::Speech2TextService>,
     pub(crate) agents: Arc<crate::agents_rpc::AgentsHostState>,
+    pub(crate) setup_auth: Arc<impromptu_services::plugin_setup::SetupAuthManager>,
 }
 
 pub(crate) struct ApiErr(pub(crate) StatusCode, pub(crate) String);
@@ -627,7 +628,7 @@ fn spawn_ui_plugin_host(
     if let Some(ref versions) = cfg.plugin_versions {
         host.attach_versions(versions.0.clone());
     }
-    let agents = crate::agents_rpc::AgentsHostState::attach(&host);
+    let agents = crate::agents_rpc::AgentsHostState::attach(&host, Arc::new(act.store.clone()));
     let host_loop_task = host.spawn_loop(stop.clone());
     let mut active_rx = active.subscribe();
     let wake = host.wake_handle();
@@ -922,6 +923,9 @@ pub async fn start_server_with(
         cfg.config_path.as_deref(),
         transcribe_backend,
     ));
+    let setup_auth = Arc::new(impromptu_services::plugin_setup::SetupAuthManager::new(
+        stop.clone(),
+    ));
     let state = AppState {
         active,
         mounted,
@@ -949,6 +953,7 @@ pub async fn start_server_with(
         plugin_host: Arc::clone(&plugin_host),
         plugin_bridge: Arc::clone(&plugin_bridge),
         agents: agents_state,
+        setup_auth: Arc::clone(&setup_auth),
         presence: Arc::new(crate::api_presence::PresenceRegistry::default()),
         frames: Arc::clone(&frames),
         ui_drive: Arc::clone(&ui_drive),
@@ -977,6 +982,7 @@ pub async fn start_server_with(
         Arc::clone(&state.read_cache),
         stop.clone(),
     );
+    let agents_sync_task = crate::agents_rpc::spawn_auto_sync(state.clone(), stop.clone());
     let warm_state = state.clone();
     let warm_stop = stop.clone();
     tokio::spawn(async move {
@@ -1198,6 +1204,8 @@ pub async fn start_server_with(
             } => {}
         }
         task_stores.cancel_reconnects();
+        setup_auth.shutdown().await;
+        let _ = agents_sync_task.await;
         let _ = host_loop_task.await;
         plugin_host.shutdown().await;
     });

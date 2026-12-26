@@ -538,7 +538,7 @@ describe('Edge Case #1: webmcp/registry.ts <= 32-tool cap, priority/modal gating
     tainted = true;
     reg.refresh();
 
-    // Projected tools immediately drop every two-way and one-way tool; ui__act stays pinned with non-readonly hints (SPEC §5.1).
+    // Projected tools immediately drop every two-way and one-way tool; ui__act stays pinned with non-readonly hints (ui/SPEC.md).
     assert.deepEqual(reg.tools.value.map((t) => t.name), ['ui__inspect', 'ui__act', 'feed__read']);
     assert.ok(reg.tools.value.every((t) => t.annotations.door === 'read' && (t.name === 'ui__act' ? !t.annotations.readOnlyHint && !t.annotations.idempotentHint : t.annotations.readOnlyHint)));
     assert.equal(reg.inspect().surfaceTainted, true);

@@ -280,11 +280,36 @@ pub fn write_executable(path: &Path, body: &str) -> PathBuf {
     path.to_path_buf()
 }
 
+/// Stages an executable at `dst` without opening a writable fd in this process.
+///
+/// Copying a large debug binary in-process with `fs::copy` keeps an `O_WRONLY | O_CLOEXEC` fd
+/// open while sibling test threads `fork()`; under load, a child stalled before `execve()` can
+/// outlive [`retry_etxtbsy`] and fail with `ETXTBSY` (errno 26). Hard-linking a canonicalized,
+/// already-executable source avoids both the write fd and copying the binary; otherwise
+/// (cross-device, non-executable source, or restricted hard links), `cp` runs in a separate
+/// process whose write fd closes before `status()` returns. Callers must only execute `dst` or
+/// replace it via `rename`, never mutate it in place.
 pub fn copy_executable(src: &Path, dst: &Path) -> PathBuf {
     dst.parent().map(fs::create_dir_all).transpose().unwrap();
+    let resolved = fs::canonicalize(src).unwrap();
+    let meta = fs::metadata(&resolved).unwrap();
     let tmp = temp_sibling_path(dst);
-    fs::copy(src, &tmp).unwrap();
-    fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let already_exec = meta.is_file() && (meta.permissions().mode() & 0o100) != 0;
+    if !(already_exec && fs::hard_link(&resolved, &tmp).is_ok()) {
+        let status = Command::new("cp")
+            .arg("--")
+            .arg(&resolved)
+            .arg(&tmp)
+            .status()
+            .expect("spawn cp to stage executable");
+        assert!(
+            status.success(),
+            "cp {} -> {} failed with {status}",
+            resolved.display(),
+            tmp.display()
+        );
+        fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
     fs::rename(&tmp, dst).unwrap();
     dst.to_path_buf()
 }

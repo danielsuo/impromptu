@@ -189,6 +189,10 @@ fn sqlite_change_sig(store_path: &Path) -> u64 {
 }
 
 pub(crate) fn db_file_stamp(store_path: &Path) -> DbFileStamp {
+    let raw = store_path.to_string_lossy();
+    if impromptu_store::is_remote_store_target(&raw) || impromptu_store::is_memory_target(&raw) {
+        return None;
+    }
     let (db_len, db_mtime_ns) = file_len_mtime(store_path)?;
     let wal = PathBuf::from(format!("{}-wal", store_path.display()));
     let (wal_len, wal_mtime_ns) = file_len_mtime(&wal).unwrap_or((0, 0));
@@ -197,6 +201,10 @@ pub(crate) fn db_file_stamp(store_path: &Path) -> DbFileStamp {
 }
 
 pub(crate) fn telemetry_db_stamp(store_path: &Path) -> DbFileStamp {
+    let raw = store_path.to_string_lossy();
+    if impromptu_store::is_remote_store_target(&raw) || impromptu_store::is_memory_target(&raw) {
+        return None;
+    }
     let sib = impromptu_telemetry::telemetry_db_path_for_store(store_path);
     db_file_stamp(&sib)
 }

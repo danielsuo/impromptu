@@ -24,6 +24,7 @@ use impromptu_services::inbox::{
 };
 use impromptu_store::backend::DEFAULT_HUMAN_PRINCIPAL;
 use impromptu_store::{Caller, Node, Store};
+use impromptu_swarm::waiting::{is_human_wait_view, resolve_default_decision_wait_target};
 use impromptu_swarm::{
     canonical_actor_id, eval_actor_liveness, is_projected_untagged_waiting_goal,
     is_roster_visible_actor, list_active_waits, load_waiting_legacy_goals_as_tasks,
@@ -66,10 +67,58 @@ pub(crate) struct ViewerIdentity {
     handles: ViewerHandles,
     extra_handles: BTreeSet<String>,
     request_human: Option<String>,
+    multi_user: bool,
 }
 
 impl ViewerIdentity {
     pub(crate) fn from_request(cfg: &ServerConfig, headers: &HeaderMap) -> Self {
+        let tenancy = match impromptu_services::Rbac::from_config_path(cfg.config_path.as_deref()) {
+            Ok(r) => r.config.tenancy,
+            Err(e) => {
+                eprintln!("[ui] rbac config load failed; failing closed to empty viewer: {e}");
+                return Self {
+                    handles: ViewerHandles::empty(),
+                    extra_handles: BTreeSet::from(["mode:multi_user_err".to_string()]),
+                    request_human: None,
+                    multi_user: true,
+                };
+            }
+        };
+        if let Some(tenancy @ impromptu_services::TenancyMode::MultiUser { .. }) = tenancy {
+            let mut handles = ViewerHandles::empty();
+            let mut extra_handles = BTreeSet::from(["mode:multi_user".to_string()]);
+            let mut hdrs = headers.get_all("x-impromptu-principal").iter();
+            let raw_hdr = match (hdrs.next(), hdrs.next()) {
+                (Some(v), None) => v.to_str().ok().map(str::trim).unwrap_or(""),
+                _ => "",
+            };
+            if !raw_hdr.is_empty() && !raw_hdr.eq_ignore_ascii_case("human") {
+                if let Ok(caller) = resolve_http_caller(headers) {
+                    if let Some(id) = caller.principal.strip_prefix("human:") {
+                        let lc = id.trim().to_ascii_lowercase();
+                        if !lc.is_empty() && !lc.contains(':') && lc != "human" {
+                            let canon = format!("human:{lc}");
+                            handles.insert(&lc);
+                            extra_handles.insert(canon.clone());
+                            let role = tenancy.role_for(&caller.principal)
+                                .max(tenancy.role_for(&canon))
+                                .max(tenancy.role_for(&lc));
+                            if let Some(r) = match role {
+                                impromptu_services::PrincipalRole::Owner => Some("owner"),
+                                impromptu_services::PrincipalRole::Admin => Some("admin"),
+                                _ => None,
+                            } {
+                                handles.insert_role(r);
+                                extra_handles.insert(format!("role:{r}"));
+                            }
+                        }
+                    } else {
+                        extra_handles.insert(caller.principal);
+                    }
+                }
+            }
+            return Self { handles, extra_handles, request_human: None, multi_user: true };
+        }
         let mut handles = ViewerHandles::default();
         let mut extra_handles = BTreeSet::new();
         let mut request_human = None;
@@ -94,7 +143,11 @@ impl ViewerIdentity {
                 }
             }
         }
-        Self { handles, extra_handles, request_human }
+        Self { handles, extra_handles, request_human, multi_user: false }
+    }
+
+    pub(crate) fn is_multi_user(&self) -> bool {
+        self.multi_user
     }
 
     pub(crate) fn cache_key(&self) -> (Vec<String>, Option<String>) {
@@ -102,7 +155,19 @@ impl ViewerIdentity {
     }
 
     pub(crate) fn matches_wait(&self, w: &WaitTargetView) -> bool {
-        w.kind == WaitTargetKind::Human && self.handles.matches_human_id(&w.id)
+        match w.kind {
+            WaitTargetKind::Human => self.handles.matches_human_id(&w.id),
+            WaitTargetKind::Role => self.handles.matches_role(&w.id),
+            WaitTargetKind::Agent | WaitTargetKind::External => false,
+        }
+    }
+
+    pub(crate) fn matches_approval_node(&self, node: &Node) -> bool {
+        if !self.multi_user { return true; }
+        if self.handles.handles().is_empty() { return false; }
+        let waits = project_waiting_on(&node.tags);
+        waits.iter().any(|w| self.matches_wait(w))
+            || (!waits.iter().any(is_human_wait_view) && self.handles.matches_role("owner"))
     }
 
     pub(crate) fn matches_principal(&self, raw: &str) -> bool {
@@ -128,8 +193,11 @@ pub(crate) fn append_waiting_legacy_goals(
     let goals = load_waiting_legacy_goals_as_tasks(store, &snap, include_superseded, |w| {
         viewer.matches_wait(w)
     })?;
+    let allow_untagged = !viewer.is_multi_user() || viewer.matches_principal("role:owner");
     for g in goals {
-        if !tasks.iter().any(|n| n.id == g.id) {
+        if (allow_untagged || !is_projected_untagged_waiting_goal(&g))
+            && !tasks.iter().any(|n| n.id == g.id)
+        {
             tasks.push(g);
         }
     }
@@ -392,7 +460,7 @@ impl TaskProjectionCtx {
             for node in raw_approvals {
                 record_watched_if_prefixed(&mut watched_node_ids, &node.id);
                 record_future_expiry(&mut next_expiry_ms, deferred_until_ms_of(&node), now_ms);
-                if is_snoozed(&node, None, now_ms) {
+                if is_snoozed(&node, None, now_ms) || !viewer.matches_approval_node(&node) {
                     continue;
                 }
                 let summary = summarize_tool_access_node(store, &node, &mut resolver);
@@ -445,46 +513,42 @@ impl TaskProjectionCtx {
                 ..Default::default()
             };
             for w in &waits {
-                match w.kind {
-                    WaitTargetKind::Human => {
-                        if viewer.matches_wait(w) {
-                            sig.has_viewer_wait = true;
-                            if let Some(ts) = w.since_ms {
-                                sig.viewer_wait_since_ms =
-                                    Some(sig.viewer_wait_since_ms.map_or(ts, |c| c.min(ts)));
-                                sig.latest_escalation_ms =
-                                    Some(sig.latest_escalation_ms.map_or(ts, |c| c.max(ts)));
-                            }
-                            let key = (n.id.clone(), w.wait_target.to_string());
-                            if let Some((ts, reason)) = hints.wait_reason.get(&key) {
-                                if reason.eq_ignore_ascii_case(WAIT_REASON_REVIEW_REQUESTED) {
-                                    sig.viewer_review_requested = true;
-                                }
-                                if sig.viewer_wait_reason.is_none()
-                                    && !matches!(
-                                        reason.as_str(),
-                                        WAIT_REASON_THREAD_ASK | WAIT_REASON_GOAL_WAITING
-                                    )
-                                {
-                                    sig.viewer_wait_reason = Some(reason.clone());
-                                }
-                                sig.latest_escalation_ms =
-                                    Some(sig.latest_escalation_ms.map_or(*ts, |c| c.max(*ts)));
-                            }
-                        } else {
-                            sig.has_other_human_wait = true;
-                        }
-                    }
-                    WaitTargetKind::Agent | WaitTargetKind::Role => {
-                        sig.has_autonomous_wait = true;
-                    }
-                    WaitTargetKind::External => {
-                        sig.has_external_wait = true;
+                if is_human_wait_view(w) {
+                    if viewer.matches_wait(w) {
+                        sig.has_viewer_wait = true;
                         if let Some(ts) = w.since_ms {
-                            sig.external_wait_since_ms =
-                                Some(sig.external_wait_since_ms.map_or(ts, |c| c.min(ts)));
+                            sig.viewer_wait_since_ms =
+                                Some(sig.viewer_wait_since_ms.map_or(ts, |c| c.min(ts)));
+                            sig.latest_escalation_ms =
+                                Some(sig.latest_escalation_ms.map_or(ts, |c| c.max(ts)));
                         }
+                        let key = (n.id.clone(), w.wait_target.to_string());
+                        if let Some((ts, reason)) = hints.wait_reason.get(&key) {
+                            if reason.eq_ignore_ascii_case(WAIT_REASON_REVIEW_REQUESTED) {
+                                sig.viewer_review_requested = true;
+                            }
+                            if sig.viewer_wait_reason.is_none()
+                                && !matches!(
+                                    reason.as_str(),
+                                    WAIT_REASON_THREAD_ASK | WAIT_REASON_GOAL_WAITING
+                                )
+                            {
+                                sig.viewer_wait_reason = Some(reason.clone());
+                            }
+                            sig.latest_escalation_ms =
+                                Some(sig.latest_escalation_ms.map_or(*ts, |c| c.max(*ts)));
+                        }
+                    } else {
+                        sig.has_other_human_wait = true;
                     }
+                } else if w.kind == WaitTargetKind::External {
+                    sig.has_external_wait = true;
+                    if let Some(ts) = w.since_ms {
+                        sig.external_wait_since_ms =
+                            Some(sig.external_wait_since_ms.map_or(ts, |c| c.min(ts)));
+                    }
+                } else {
+                    sig.has_autonomous_wait = true;
                 }
             }
             if let Some((since, q)) = msg_asks.by_task.get(&n.id) {
@@ -500,6 +564,7 @@ impl TaskProjectionCtx {
             if !sig.has_viewer_wait
                 && !sig.has_other_human_wait
                 && is_projected_untagged_waiting_goal(n)
+                && (!viewer.is_multi_user() || viewer.matches_principal("role:owner"))
             {
                 sig.has_viewer_wait = true;
             }
@@ -512,7 +577,12 @@ impl TaskProjectionCtx {
             if graph
                 .review_by
                 .get(&n.id)
-                .is_some_and(|rs| rs.iter().any(|r| r.starts_with("human:") && viewer.matches_principal(r)))
+                .is_some_and(|rs| {
+                    rs.iter().any(|r| {
+                        (r.starts_with("human:") || r.starts_with("role:"))
+                            && viewer.matches_principal(r)
+                    })
+                })
             {
                 sig.viewer_review_requested = true;
             }
@@ -974,7 +1044,10 @@ pub(crate) fn open_decision_wait(
     decider: Option<&str>,
     raw_reason: Option<&str>,
 ) -> Result<(), ApiErr> {
-    let target = parse_decision_wait_target(decider)?;
+    let target = match decider.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => parse_decision_wait_target(Some(raw))?,
+        None => resolve_default_decision_wait_target(store, task_id).map_err(ApiErr::bad)?,
+    };
     let reason = raw_reason.and_then(|r| flatten_single_line_bytes(r, MAX_WAIT_REASON_LEN));
     set_waiting_on_typed(
         store,

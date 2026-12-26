@@ -954,11 +954,12 @@ describe('M4-E CEM 2.1.0, /llms.txt, doctor.sh #10h, boot budget & dev gallery g
     );
   });
 
-  it('enforces <= 30 KiB packed boot and <= 30 KiB true transitive static-import <imp-shell> boot closure via _js_minify.py', () => {
+  it('enforces <= 30 KiB packed boot and <= 30 KiB true transitive static-import <imp-shell> boot closure via _js_minify.py', async () => {
     const gz = (buf: string | Buffer): number =>
       gzipSync(buf, {level: 9}).byteLength;
 
-    // 1. Packed critical boot assets produced by build_frontend.sh (theme.css + boot.css + boot.js).
+    // 1. Packed critical boot assets produced by build_frontend.sh (theme.css + boot.css + boot.js
+    //    facade and its full transitive static-import closure).
     const themeCssGz = gz(readFileSync(join(UI_DIR, 'dist', 'theme.css')));
     const bootCssGz = gz(readFileSync(join(UI_DIR, 'dist', 'boot.css')));
     const bootJsGz = gz(readFileSync(join(UI_DIR, 'dist', 'boot.js')));
@@ -975,10 +976,101 @@ describe('M4-E CEM 2.1.0, /llms.txt, doctor.sh #10h, boot budget & dev gallery g
       criticalPackGz <= CRITICAL_BOOT_GZ_BUDGET,
       `critical boot pack (theme.css + boot.css + boot.js) ${criticalPackGz}B > ${CRITICAL_BOOT_GZ_BUDGET}B`,
     );
+    const {
+      staticClosure: bootFacadeClosure,
+      deferredImports: bootFacadeDeferred,
+    } = collectStaticAndDeferredJsClosure(['ui/boot.js']);
+    assert.deepEqual(bootFacadeClosure, [
+      'ui/boot.js',
+      'ui/core/queue.js',
+      'ui/core/reactive.js',
+      'ui/theme/index.js',
+      'ui/theme/theme.js',
+    ]);
+    assert.deepEqual(bootFacadeDeferred, []);
+    const bootClosureBlobs = bootFacadeClosure.map((rel) =>
+      readFileSync(resolveCompiledJs(rel)),
+    );
+    const bootClosurePerFileGz =
+      themeCssGz +
+      bootCssGz +
+      bootClosureBlobs.reduce((sum, b) => sum + gz(b), 0);
+    const bootClosureConcatGz =
+      themeCssGz +
+      bootCssGz +
+      gz(bootClosureBlobs.map((b) => b.toString('utf8')).join('\n'));
+    assert.ok(
+      bootClosurePerFileGz <= CRITICAL_BOOT_GZ_BUDGET &&
+        bootClosureConcatGz <= CRITICAL_BOOT_GZ_BUDGET,
+      `ui/boot.js closure (${bootClosurePerFileGz}B per-file / ${bootClosureConcatGz}B concat gz) > ${CRITICAL_BOOT_GZ_BUDGET}B`,
+    );
+    // Stage the logical /assets/<sha16>/ui/* tree to verify ui/boot.js shares
+    // canonical module instances and never leaks sibling union-chunk exports.
+    const bootStage = makeTempDir('imp-boot-facade-');
+    try {
+      const unionDir = join(bootStage, 'union');
+      for (const rel of bootFacadeClosure) {
+        const sub = rel.slice('ui/'.length);
+        const src = readFileSync(resolveCompiledJs(rel), 'utf8');
+        for (const [base, extra] of [
+          [bootStage, ''],
+          [unionDir, rel === 'ui/boot.js' ? '' : '\nexport const __IMP_UNION_LEAK = 1;\n'],
+        ] as const) {
+          const dst = join(base, sub);
+          mkdirSync(dirname(dst), {recursive: true});
+          writeFileSync(dst, src + extra);
+        }
+      }
+      type Ns = Record<string, unknown>;
+      type BootMod = {
+        theme: Ns;
+        core: Record<string, Ns>;
+        modules: Record<string, Ns>;
+      };
+      const bootMod = (await import(
+        pathToFileURL(join(bootStage, 'boot.js')).href
+      )) as BootMod;
+      const unionMod = (await import(
+        pathToFileURL(join(unionDir, 'boot.js')).href
+      )) as BootMod;
+      assert.deepEqual(Object.keys(bootMod).sort(), ['core', 'modules', 'theme']);
+      assert.equal(Object.isFrozen(bootMod.theme), true);
+      assert.equal(Object.isFrozen(bootMod.core), true);
+      assert.equal(Object.isFrozen(bootMod.modules), true);
+      assert.deepEqual(Object.keys(bootMod.core), ['queue', 'reactive']);
+      const expectedMods = [
+        'theme/theme.js',
+        'theme/index.js',
+        'core/reactive.js',
+        'core/queue.js',
+      ] as const;
+      assert.deepEqual(Object.keys(bootMod.modules), [...expectedMods]);
+      for (const mid of expectedMods) {
+        const canon = (await import(
+          pathToFileURL(join(bootStage, mid)).href
+        )) as Ns;
+        const projected = bootMod.modules[mid];
+        const unionProjected = unionMod.modules[mid];
+        assert.ok(projected && unionProjected, `missing boot namespace ${mid}`);
+        assert.equal(Object.isFrozen(projected), true);
+        const canonKeys = Object.keys(canon).sort();
+        assert.deepEqual(Object.keys(projected), canonKeys);
+        assert.deepEqual(Object.keys(unionProjected), canonKeys);
+        assert.equal('__IMP_UNION_LEAK' in unionProjected, false);
+        for (const k of canonKeys) {
+          assert.equal(projected[k], canon[k], `${mid}.${k} must share instance`);
+        }
+      }
+      assert.equal(bootMod.theme, bootMod.modules['theme/index.js']);
+      assert.equal(bootMod.core['reactive'], bootMod.modules['core/reactive.js']);
+      assert.equal(bootMod.core['queue'], bootMod.modules['core/queue.js']);
+    } finally {
+      rmSync(bootStage, {recursive: true, force: true});
+    }
 
     // 2. True BFS transitive static-import <imp-shell> boot closure (exact parity with
     //    verifiers/doctor.sh #10h via verifiers/_js_minify.{tokenize_js,minify_css,minify_js_bytes},
-    //    gzip -9 mtime=0) strictly <= 30,720 B (30 KiB) both per-file and concatenated (ui/SPEC.md §§1.2, 9).
+    //    gzip -9 mtime=0) strictly <= 30,720 B (30 KiB) both per-file and concatenated (ui/SPEC.md).
     const {
       staticClosure: shellJsClosure,
       deferredImports: shellDeferredImports,
@@ -1412,7 +1504,7 @@ describe('M4-E CEM 2.1.0, /llms.txt, doctor.sh #10h, boot budget & dev gallery g
         /missing dev gallery fixture ui\/gallery\/fixtures\/button\.fixture\.ts/,
       );
 
-      // (d) Restore clean docs/manifest/fixture, then inject all 3 <imp-shell> #10h regressions in
+      // (d) Restore clean docs, manifest, and fixture, then inject all 3 <imp-shell> #10h regressions in
       //     one run: (1) static `import '../core/layout.js'` pushing the true BFS static-import closure
       //     past 30,720 B, (2) fake-lazy dynamic `import(...)` inside `connectedCallback` + a top-level
       //     timer callback, and (3) an unresolved deferred `import('../core/no_such_mod.js')`.

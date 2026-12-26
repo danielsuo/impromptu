@@ -629,7 +629,7 @@ async fn six_layer_provenance_cli_env_lock_409_and_atomic_batch_rollback() {
     }
     assert_eq!(fs::read_to_string(&cfg_path).unwrap(), user_seed);
 
-    // `op: "unset"` on a shadowed user value under CLI lock IS permitted (§3.3.1), removing the
+    // `op: "unset"` on a shadowed user value under CLI lock IS permitted, removing the
     // shadowed `port = 7740` line while effective `ui.port` stays locked at CLI `7799`.
     let (st_un, _, un_json) = http_json(
         addr,
@@ -4048,6 +4048,169 @@ when = "pane.kind == 'repo_card.preview'"
     );
     let events = store.events_since(0, Some(64)).unwrap();
     assert!(events.iter().any(|e| e.kind == "config.updated"));
+    base = mig_res["file"]["baseHash"].as_str().unwrap().to_string();
+
+    // 9. Wholesale `switch_slot` unbind (native `""`/`[]`/platform-scoped, same-batch, table-level,
+    //    or legacy `layout.switch_view = ""`) blocks default-pruning of `views.switch_slot_1 = Mod+1`
+    //    until unset, while legacy-bound default-unbound `views.switch_slot_10 = ""` is preserved.
+    let patch_ok = |b: &str, ops: Value| {
+        let cur = b.to_string();
+        async move {
+            let (st, _, body) = http_json(
+                addr,
+                "PATCH",
+                "/api/settings",
+                &[],
+                Some(json!({ "baseHash": cur, "ops": ops })),
+            )
+            .await;
+            assert_eq!(st, 200, "ops={ops} body={body}");
+            body
+        }
+    };
+    let r = patch_ok(
+        &base,
+        json!([{ "op": "set", "path": "ui.shortcuts.plugins.views", "value": { "views.switch_slot": "" } }]),
+    )
+    .await;
+    base = r["file"]["baseHash"].as_str().unwrap().to_string();
+
+    // 9a/9b: Leaf set of default `mod+1` is kept & canonicalized; default-unbound slot 10 `""` still prunes.
+    let r = patch_ok(
+        &base,
+        json!([
+            { "op": "set", "path": "ui.shortcuts.plugins.views.\"views.switch_slot_1\"", "value": "mod+1" },
+            { "op": "set", "path": "ui.shortcuts.plugins.views.\"views.switch_slot_10\"", "value": "" }
+        ]),
+    )
+    .await;
+    base = r["file"]["baseHash"].as_str().unwrap().to_string();
+    assert_eq!(
+        find_field(&r, "ui.shortcuts.plugins.views")["userValue"],
+        json!({ "views.switch_slot": "", "views.switch_slot_1": "Mod+1" })
+    );
+    assert!(fs::read_to_string(&cfg_path).unwrap().contains("views.switch_slot_1"));
+
+    // 9c: Same-batch unset of wholesale unbind (even after leaf set) resumes default-pruning.
+    let r = patch_ok(
+        &base,
+        json!([
+            { "op": "set", "path": "ui.shortcuts.plugins.views.\"views.switch_slot_1\"", "value": "Mod+1" },
+            { "op": "unset", "path": "ui.shortcuts.plugins.views.\"views.switch_slot\"" }
+        ]),
+    )
+    .await;
+    base = r["file"]["baseHash"].as_str().unwrap().to_string();
+    assert!(!fs::read_to_string(&cfg_path).unwrap().contains("views.switch_slot_1"));
+
+    // 9d: Same-batch leaf set before wholesale `[]` keeps `Mod+1` and normalizes `[]` -> `""`.
+    let r = patch_ok(
+        &base,
+        json!([
+            { "op": "set", "path": "ui.shortcuts.plugins.views.\"views.switch_slot_1\"", "value": "Mod+1" },
+            { "op": "set", "path": "ui.shortcuts.plugins.views.\"views.switch_slot\"", "value": [] }
+        ]),
+    )
+    .await;
+    base = r["file"]["baseHash"].as_str().unwrap().to_string();
+    assert_eq!(
+        find_field(&r, "ui.shortcuts.plugins.views")["userValue"],
+        json!({ "views.switch_slot": "", "views.switch_slot_1": "Mod+1" })
+    );
+
+    // 9e: Whole-table set (segs.len() == 4) keeps `Mod+1` with wholesale `[]`, prunes when dropped.
+    let r = patch_ok(
+        &base,
+        json!([{
+            "op": "set",
+            "path": "ui.shortcuts.plugins.views",
+            "value": { "views.switch_slot": [], "views.switch_slot_1": "mod+1" }
+        }]),
+    )
+    .await;
+    base = r["file"]["baseHash"].as_str().unwrap().to_string();
+    assert_eq!(
+        find_field(&r, "ui.shortcuts.plugins.views")["userValue"],
+        json!({ "views.switch_slot": "", "views.switch_slot_1": "Mod+1" })
+    );
+    let r = patch_ok(
+        &base,
+        json!([{
+            "op": "set",
+            "path": "ui.shortcuts.plugins.views",
+            "value": { "views.switch_slot_1": "Mod+1" }
+        }]),
+    )
+    .await;
+    base = r["file"]["baseHash"].as_str().unwrap().to_string();
+    assert!(!fs::read_to_string(&cfg_path).unwrap().contains("views.switch_slot_1"));
+
+    // 9f: Platform-scoped wholesale unbind also preserves explicit default `Mod+1`.
+    let r = patch_ok(
+        &base,
+        json!([
+            { "op": "set", "path": "ui.shortcuts.plugins.views.\"views.switch_slot\"", "value": { "chord": "", "platform": "mac" } },
+            { "op": "set", "path": "ui.shortcuts.plugins.views.\"views.switch_slot_1\"", "value": "Mod+1" }
+        ]),
+    )
+    .await;
+    base = r["file"]["baseHash"].as_str().unwrap().to_string();
+    assert_eq!(
+        find_field(&r, "ui.shortcuts.plugins.views")["userValue"]["views.switch_slot_1"],
+        json!("Mod+1")
+    );
+
+    // 9g: Legacy `layout.switch_view = ""` + `layout.switch_view_10 = "Alt+0"` preserve both
+    //     `views.switch_slot_1 = "Mod+1"` and `views.switch_slot_10 = ""` (leaf & table sets).
+    let r = patch_ok(
+        &base,
+        json!([
+            { "op": "unset", "path": "ui.shortcuts.plugins.views" },
+            { "op": "set", "path": "ui.shortcuts.bindings.\"layout.switch_view\"", "value": "" },
+            { "op": "set", "path": "ui.shortcuts.bindings.\"layout.switch_view_10\"", "value": "Alt+0" }
+        ]),
+    )
+    .await;
+    base = r["file"]["baseHash"].as_str().unwrap().to_string();
+    let r = patch_ok(
+        &base,
+        json!([
+            { "op": "set", "path": "ui.shortcuts.plugins.views.\"views.switch_slot_1\"", "value": "Mod+1" },
+            { "op": "set", "path": "ui.shortcuts.plugins.views.\"views.switch_slot_10\"", "value": "" }
+        ]),
+    )
+    .await;
+    base = r["file"]["baseHash"].as_str().unwrap().to_string();
+    assert_eq!(
+        find_field(&r, "ui.shortcuts.plugins.views")["userValue"],
+        json!({ "views.switch_slot_1": "Mod+1", "views.switch_slot_10": "" })
+    );
+    let r = patch_ok(
+        &base,
+        json!([{
+            "op": "set",
+            "path": "ui.shortcuts.plugins.views",
+            "value": { "views.switch_slot_1": "Mod+1", "views.switch_slot_10": "" }
+        }]),
+    )
+    .await;
+    base = r["file"]["baseHash"].as_str().unwrap().to_string();
+    assert_eq!(
+        find_field(&r, "ui.shortcuts.plugins.views")["userValue"],
+        json!({ "views.switch_slot_1": "Mod+1", "views.switch_slot_10": "" })
+    );
+    let r = patch_ok(
+        &base,
+        json!([
+            { "op": "unset", "path": "ui.shortcuts.bindings.\"layout.switch_view\"" },
+            { "op": "set", "path": "ui.shortcuts.plugins.views.\"views.switch_slot_1\"", "value": "Mod+1" }
+        ]),
+    )
+    .await;
+    assert_eq!(
+        find_field(&r, "ui.shortcuts.plugins.views")["userValue"],
+        json!({ "views.switch_slot_10": "" })
+    );
 
     srv.shutdown().await;
 }

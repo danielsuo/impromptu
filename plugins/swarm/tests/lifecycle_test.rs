@@ -3911,7 +3911,7 @@ fn watcher_cursor_persists_silently_without_emitting_events() {
     assert_eq!(watcher_cursor_get(&st, "w1").unwrap(), None);
 }
 
-async fn emit_synthetic_turn_error(
+pub(super) async fn emit_synthetic_turn_error(
     st: &impromptu_store::Store,
     principal: &str,
     role: Option<&str>,
@@ -4988,4 +4988,166 @@ async fn retired_stopped_paged_and_deleted_actors_resist_resurrection_until_auth
     assert!(!actor_upsert(&mem, &store_caller(), ActorUpsertReq { id: Some(wid.into()), ..Default::default() })
         .unwrap()
         .offline);
+}
+
+#[tokio::test]
+async fn error_escalation_targets_initiating_human_and_role_owner_on_multi_user_store() {
+    use impromptu_store::{in_memory_store, Handle, NodePutReq};
+    use impromptu_swarm::configure_swarm_store;
+    use relocated_store_domain::emit_synthetic_turn_error;
+
+    let st = in_memory_store();
+    configure_swarm_store(&st);
+    let bob = Caller::new("human:bob");
+    let alice = Caller::new("human:alice");
+    let lead = Caller::new("agent:lead");
+    for (c, id) in [(&alice, "human:alice"), (&bob, "human:bob")] {
+        st.node_put(
+            c,
+            NodePutReq {
+                id: Some(id.into()),
+                tags: vec!["actor".into(), "human".into()],
+                body: json!({ "id": id }),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    }
+    let bob_post = st
+        .node_put(
+            &bob,
+            NodePutReq {
+                id: Some("msg-bob-turn".into()),
+                tags: vec!["message".into(), "channel:main".into()],
+                body: json!({ "body": "@lead deploy?", "author": "human:bob", "channel": "main" }),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    let agent_post = st
+        .node_put(
+            &lead,
+            NodePutReq {
+                id: Some("msg-agent-turn".into()),
+                tags: vec!["message".into(), "channel:main".into()],
+                body: json!({ "body": "Cron wake with no human initiator", "channel": "main" }),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+
+    emit_synthetic_turn_error(
+        &st,
+        "lead",
+        Some("lead"),
+        json!({ "turn": 1, "source": format!("store:node:{}", bob_post.id) }),
+        "HTTP 503",
+    )
+    .await;
+    emit_synthetic_turn_error(
+        &st,
+        "lead",
+        Some("lead"),
+        json!({ "turn": 1, "source": format!("store:node:{}", agent_post.id) }),
+        "HTTP 502",
+    )
+    .await;
+
+    let bob_replies = st.edge_list(None, Some(&Handle::Node("msg-bob-turn".into()).as_str())).unwrap();
+    assert_eq!(bob_replies.len(), 1);
+    let bob_err = st.node_get(&bob_replies[0].src).unwrap().unwrap();
+    assert_eq!(bob_err.body["to"], json!(["human:bob"]));
+    assert!(bob_err.has_tag("waiting:human:bob"), "tags={:?}", bob_err.tags);
+    assert!(!bob_err.has_tag("waiting:human:owner"), "tags={:?}", bob_err.tags);
+
+    let ag_replies = st.edge_list(None, Some(&Handle::Node("msg-agent-turn".into()).as_str())).unwrap();
+    assert_eq!(ag_replies.len(), 1);
+    let ag_err = st.node_get(&ag_replies[0].src).unwrap().unwrap();
+    assert_eq!(ag_err.body["to"], json!(["role:owner"]));
+    assert!(ag_err.has_tag("waiting:role:owner"), "tags={:?}", ag_err.tags);
+    assert!(!ag_err.has_tag("waiting:human:owner"), "tags={:?}", ag_err.tags);
+
+    // Config-declared MultiUser (even with rbac.enabled = false and zero human actor nodes)
+    // also escalates uninitiated turns to `role:owner`, never `human:owner`.
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_path = tmp.path().join("mu.toml");
+    std::fs::write(
+        &cfg_path,
+        "[plugins.rbac]\nenabled = false\n[plugins.rbac.tenancy]\nmode = \"multi_user\"\nowners = [\"human:alice\"]\n",
+    )
+    .unwrap();
+    let cfg_st = in_memory_store();
+    configure_swarm_store(&cfg_st);
+    let cfg_post = cfg_st
+        .node_put(
+            &lead,
+            NodePutReq {
+                id: Some("msg-cfg-mu".into()),
+                tags: vec!["message".into(), "channel:main".into()],
+                body: json!({ "body": "Scheduled wake", "channel": "main" }),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    let mut cfg_ctx = Context::default();
+    cfg_ctx.set_trusted(
+        impromptu_core::config::TRUSTED_CONFIG_PATH,
+        json!(cfg_path.to_string_lossy().to_string()),
+    );
+    let _relay = attach_error_escalation(&mut cfg_ctx, Some(&cfg_st), Some("lead"), Some("lead"), None);
+    let done = Arc::new(tokio::sync::Notify::new());
+    let done_hook = Arc::clone(&done);
+    cfg_ctx.on("test-cfg-done", ["turn.done"], move |_, _| {
+        done_hook.notify_one();
+        async { Ok(impromptu_core::Output::default()) }
+    });
+    let cfg_pid = cfg_post.id.clone();
+    cfg_ctx.source(move |sink, _| {
+        let pid = cfg_pid.clone();
+        async move {
+            sink.push(Event::new("turn.start", json!({ "turn": 1, "source": format!("store:node:{pid}") })));
+            sink.push(Event::new("turn.error", json!({ "turn": 1, "error": "HTTP 504" })));
+            sink.push(Event::new("turn.done", json!({ "turn": 1, "status": "error", "final_text": "HTTP 504" })));
+        }
+    });
+    let cancel = cfg_ctx.cancel.clone();
+    let handle = tokio::spawn(async move { cfg_ctx.run().await });
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(3), done.notified()).await;
+    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    cancel.cancel();
+    let _ = handle.await;
+    let cfg_replies = cfg_st.edge_list(None, Some(&Handle::Node("msg-cfg-mu".into()).as_str())).unwrap();
+    assert_eq!(cfg_replies.len(), 1);
+    let cfg_err = cfg_st.node_get(&cfg_replies[0].src).unwrap().unwrap();
+    assert_eq!(cfg_err.body["to"], json!(["role:owner"]));
+    assert!(cfg_err.has_tag("waiting:role:owner"), "tags={:?}", cfg_err.tags);
+    assert!(!cfg_err.has_tag("waiting:human:owner"), "tags={:?}", cfg_err.tags);
+
+    // Unconfigured solo SingleUser store preserves `human:owner` fallback.
+    let solo_st = in_memory_store();
+    configure_swarm_store(&solo_st);
+    let solo_post = solo_st
+        .node_put(
+            &lead,
+            NodePutReq {
+                id: Some("msg-solo-turn".into()),
+                tags: vec!["message".into(), "channel:main".into()],
+                body: json!({ "body": "Solo cron wake", "channel": "main" }),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    emit_synthetic_turn_error(
+        &solo_st,
+        "lead",
+        Some("lead"),
+        json!({ "turn": 1, "source": format!("store:node:{}", solo_post.id) }),
+        "HTTP 500",
+    )
+    .await;
+    let solo_replies = solo_st.edge_list(None, Some(&Handle::Node("msg-solo-turn".into()).as_str())).unwrap();
+    assert_eq!(solo_replies.len(), 1);
+    let solo_err = solo_st.node_get(&solo_replies[0].src).unwrap().unwrap();
+    assert_eq!(solo_err.body["to"], json!(["human:owner"]));
+    assert!(solo_err.has_tag("waiting:human:owner"), "tags={:?}", solo_err.tags);
 }
