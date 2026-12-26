@@ -870,7 +870,7 @@ check_cmd = ["true"]
     .await;
     assert_valid_receipt(&paused, "two_way", "human:owner");
     let pause_node = store
-        .node_get("state:human:owner:swarm.task_dispatch.pause")
+        .node_get("policy:swarm.task_dispatch.pause")
         .unwrap()
         .unwrap();
     assert_eq!(pause_node.body["paused"], true);
@@ -892,7 +892,7 @@ check_cmd = ["true"]
     .await;
     assert_valid_receipt(&resumed, "two_way", "human:owner");
     let resume_node = store
-        .node_get("state:human:owner:swarm.task_dispatch.pause")
+        .node_get("policy:swarm.task_dispatch.pause")
         .unwrap()
         .unwrap();
     assert_eq!(resume_node.body["paused"], false);
@@ -914,7 +914,7 @@ check_cmd = ["true"]
     .await;
     assert_valid_receipt(&reset, "one_way", "human:owner");
     let reset_node = store
-        .node_get("state:human:owner:swarm.task_dispatch.pause")
+        .node_get("policy:swarm.task_dispatch.pause")
         .unwrap()
         .unwrap();
     assert_eq!(reset_node.body["paused"], false);

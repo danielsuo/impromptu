@@ -9,8 +9,8 @@ use crate::edges::{
 use impromptu_core::StateFn;
 use impromptu_store::backend::{
     canonical_caller_principal, is_human_principal, next_node_id, normalize_tag, opt_trimmed,
-    validate_id, Caller, CommitError, CommitOp, Edge, Handle, Node, NodeQuery, Precondition,
-    StoreEvent, DEFAULT_HUMAN_PRINCIPAL,
+    validate_id, validate_multi_user_principal, Caller, CommitError, CommitOp, Edge, Handle, Node,
+    NodeQuery, Precondition, StoreEvent, DEFAULT_HUMAN_PRINCIPAL,
 };
 use impromptu_store::{commit_fresh_numbered_result, Store, StoreError, TagPredicate};
 use impromptu_turn::JsonSchema;
@@ -789,7 +789,13 @@ pub fn reply_in_store_with_peers(
     req: ReplyReq,
     extra_allowed_peers: Option<&[String]>,
 ) -> Result<ReplyOutcome, StoreError> {
-    let actor = canonical_caller_principal(&c.principal).map_err(StoreError::BadRequest)?;
+    let actor = match validate_multi_user_principal("caller", &c.principal) {
+        Ok(canon) => canon,
+        Err(err) if s.is_multi_user().map_err(StoreError::Internal)? => {
+            return Err(StoreError::BadRequest(err.to_string()));
+        }
+        Err(_) => canonical_caller_principal(&c.principal).map_err(StoreError::BadRequest)?,
+    };
     let body = validate_message_body(&req.body)?;
     let source_view = req
         .source_view
@@ -1137,15 +1143,23 @@ pub fn reply_in_store_with_peers(
         });
     }
     // Replies inside an isolated branch with no explicit `to` target only `node:<branch_id>` so
-    // parent/human watchers do not wake on private branch activity.
-    let ev_target = to_strs.first().cloned().unwrap_or_else(|| {
-        if isolated_branch {
-            if let Some(ref tid) = thread_id {
-                return Handle::Node(tid.clone()).as_str();
-            }
+    // parent/human watchers do not wake on private branch activity. On `MultiUser` Stores, never
+    // fall back to `DEFAULT_HUMAN_PRINCIPAL` (`"human:owner"`).
+    let ev_target = if let Some(first) = to_strs.first() {
+        first.clone()
+    } else if let Some(tid) = thread_id.as_ref().filter(|_| isolated_branch) {
+        Handle::Node(tid.clone()).as_str()
+    } else if s.is_multi_user().map_err(StoreError::Internal)? {
+        if let Some(ref tid) = thread_id {
+            Handle::Node(tid.clone()).as_str()
+        } else if let Some(ref nid) = node_id {
+            Handle::Node(nid.clone()).as_str()
+        } else {
+            actor.clone()
         }
+    } else {
         DEFAULT_HUMAN_PRINCIPAL.to_string()
-    });
+    };
     let mut ev_handles = to_strs.clone();
     for h in edge_dsts.iter().map(Handle::as_str) {
         if !ev_handles.contains(&h) {
@@ -1647,7 +1661,13 @@ pub fn fork_node(
 /// with zero message duplication and strictly isolated wake handles.
 pub fn fork_conversation(s: &Store, c: &Caller, req: ForkReq) -> Result<ForkOutcome, StoreError> {
     s.isolate_edge_kind(EDGE_KIND_FORKED_FROM);
-    let actor = canonical_caller_principal(&c.principal).map_err(StoreError::BadRequest)?;
+    let actor = match validate_multi_user_principal("caller", &c.principal) {
+        Ok(canon) => canon,
+        Err(err) if s.is_multi_user().map_err(StoreError::Internal)? => {
+            return Err(StoreError::BadRequest(err.to_string()));
+        }
+        Err(_) => canonical_caller_principal(&c.principal).map_err(StoreError::BadRequest)?,
+    };
     let parent_id = require_existing_node(s, "parent_id", "parent node", Some(&req.parent_id))?
         .ok_or_else(|| StoreError::BadRequest("parent_id must not be empty".into()))?;
     let anchor_node = require_existing_node_full(

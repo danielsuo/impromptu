@@ -98,6 +98,10 @@ static NEXT_BOOT_SEQ: AtomicU64 = AtomicU64::new(1);
 pub const TASK_DISPATCH_NAME: &str = "task_dispatch";
 pub const STATE_TASK_DISPATCH_STATE: &str = "swarm.task_dispatch.state";
 pub const STATE_TASK_DISPATCH_PAUSE: &str = "swarm.task_dispatch.pause";
+/// Store-scoped dispatch pause policy node (`specs/multi-user.md` §5.4), writable by Store
+/// `Owner`/`Admin` without touching `"store"`-reserved `state:store:*` or `state:human:owner:*`.
+pub const POLICY_TASK_DISPATCH_PAUSE: &str = "policy:swarm.task_dispatch.pause";
+pub const TAG_KIND_POLICY: &str = "kind:policy";
 pub const TABLE_TASK_DISPATCH_ENTRIES: &str = "task_dispatch_entries";
 /// Hard UTF-8 JSON ceiling on `state:<owner>:swarm.task_dispatch.state` (compact breaker/cursor
 /// summary only; per-task and per-scope records live in [`TABLE_TASK_DISPATCH_ENTRIES`]).
@@ -3614,18 +3618,52 @@ fn format_worker_prompt(
     )
 }
 
-/// Canonical Store state node IDs checked for an external pause override (`{"paused": true}`)
-/// or one-shot internal circuit reset (`{"paused": false, "reset_circuit": true}`).
+/// Canonical Store control node IDs checked for an external pause override (`{"paused": true}`)
+/// or one-shot internal circuit reset (`{"paused": false, "reset_circuit": true}`), prioritizing
+/// [`POLICY_TASK_DISPATCH_PAUSE`] ahead of legacy `state:*:swarm.task_dispatch.pause` nodes.
 pub fn external_pause_state_ids(dispatcher_principal: &str) -> Vec<String> {
-    let mut ids = Vec::new();
-    for p in ["human:owner", dispatcher_principal] {
-        if let Ok(sid) = format_state_node_id(p, STATE_TASK_DISPATCH_PAUSE) {
-            if !ids.contains(&sid) {
-                ids.push(sid);
-            }
+    external_pause_state_ids_with_mode(dispatcher_principal, false)
+}
+
+/// Mode-aware variant of [`external_pause_state_ids`]: omits legacy `state:human:owner:*` on
+/// `MultiUser` Stores while preserving `SingleUser` transition fallback.
+pub fn external_pause_state_ids_with_mode(
+    dispatcher_principal: &str,
+    multi_user: bool,
+) -> Vec<String> {
+    let mut ids = vec![POLICY_TASK_DISPATCH_PAUSE.to_string()];
+    if !multi_user {
+        if let Ok(sid) = format_state_node_id("human:owner", STATE_TASK_DISPATCH_PAUSE) {
+            ids.push(sid);
+        }
+    }
+    if let Ok(sid) = format_state_node_id(dispatcher_principal, STATE_TASK_DISPATCH_PAUSE) {
+        if !ids.contains(&sid)
+            && (!multi_user || !dispatcher_principal.trim().eq_ignore_ascii_case("human:owner"))
+        {
+            ids.push(sid);
         }
     }
     ids
+}
+
+/// Returns the active external pause control node IDs for `store`, omitting legacy
+/// `state:human:owner:*` when `store.is_multi_user()` is true or when
+/// [`POLICY_TASK_DISPATCH_PAUSE`] is already materialized and live.
+pub(crate) fn effective_external_pause_ids(
+    store: &Store,
+    dispatcher_principal: &str,
+) -> Result<Vec<String>, String> {
+    let has_policy = store
+        .node_get(POLICY_TASK_DISPATCH_PAUSE)?
+        .is_some_and(|n| !n.deleted);
+    let mut ids = external_pause_state_ids_with_mode(dispatcher_principal, store.is_multi_user()?);
+    if has_policy {
+        if let Ok(legacy_owner) = format_state_node_id("human:owner", STATE_TASK_DISPATCH_PAUSE) {
+            ids.retain(|id| id != &legacy_owner);
+        }
+    }
+    Ok(ids)
 }
 
 fn is_relevant_dispatch_event(ev: &StoreEvent) -> bool {
@@ -5178,7 +5216,7 @@ impl TaskDispatcher {
     }
 
     fn has_active_external_pause(&self, dispatcher_principal: &str) -> Result<bool, String> {
-        for sid in external_pause_state_ids(dispatcher_principal) {
+        for sid in effective_external_pause_ids(&self.store, dispatcher_principal)? {
             if let Some(node) = self.store.node_get(&sid)? {
                 if !node.deleted && node.body.get("paused").and_then(Value::as_bool) == Some(true) {
                     return Ok(true);
@@ -5196,7 +5234,7 @@ impl TaskDispatcher {
         now_ms: i64,
     ) -> Result<bool, String> {
         let mut pending_resets: Vec<(String, (i64, u64))> = Vec::new();
-        for sid in external_pause_state_ids(&caller.principal) {
+        for sid in effective_external_pause_ids(&self.store, &caller.principal)? {
             if let Some(node) = self.store.node_get(&sid)? {
                 if node.deleted {
                     continue;

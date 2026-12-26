@@ -9,14 +9,15 @@ use crate::backend::{
     normalize_edge_kinds, normalize_filter_tags as normalize_tag_filter, normalize_tag,
     normalize_tags, opt_trimmed, resolve_op_status, table_event_payload, table_event_target,
     validate_boot_id, validate_client_op_id, validate_commit_inputs, validate_edge_kind,
-    validate_id, validate_noncore_table, validate_page_cursor, validate_request_hash,
-    validate_sibling_filename, validate_snapshot_reads, ClockFn, CommitError, CommitMeta, CommitOp,
-    CommitResult, Edge, Handle, IncomingSummary, IncomingTreeItem, IncomingTreeQuery,
-    IncomingTreeResult, Node, NodeTagEntry, OpCompletion, OpDedupeLimits, OpReserveResult,
-    OpStatusKind, OpStatusRecord, OutEdgeTargetFilter, Precondition, StoreBackend, StoreEvent,
-    StoreEventKind, StoreFileAction, StoreFileResult, StoreRead, StoreReadResult, StoreSnapshot,
-    StoreSyncMeta, TagCount, TagExclusion, TaggedPageItem, TaggedPageQuery, TaggedPageResult,
-    DEFAULT_HUMAN_PRINCIPAL, OMITTED_ACTOR, OP_DEDUPE_PRUNE_BATCH,
+    validate_id, validate_multi_user_commit, validate_noncore_table, validate_page_cursor,
+    validate_request_hash, validate_sibling_filename, validate_snapshot_reads, ClockFn,
+    CommitError, CommitMeta, CommitOp, CommitResult, Edge, Handle, IncomingSummary,
+    IncomingTreeItem, IncomingTreeQuery, IncomingTreeResult, Node, NodeTagEntry, OpCompletion,
+    OpDedupeLimits, OpReserveResult, OpStatusKind, OpStatusRecord, OutEdgeTargetFilter,
+    Precondition, StoreBackend, StoreEvent, StoreEventKind, StoreFileAction, StoreFileResult,
+    StoreRead, StoreReadResult, StoreSnapshot, StoreSyncMeta, TagCount, TagExclusion,
+    TaggedPageItem, TaggedPageQuery, TaggedPageResult, DEFAULT_HUMAN_PRINCIPAL, OMITTED_ACTOR,
+    OP_DEDUPE_PRUNE_BATCH, STORE_PRINCIPAL,
 };
 use crate::orm::{validate_sql_ident, DeletedRowRef, TableSchema, TableSpec};
 use crate::pubsub::{notify_events, PublishHub, StoreSubscription};
@@ -1850,6 +1851,32 @@ impl SqliteBackend {
         self.set_dedupe_limits(limits);
         self
     }
+    fn is_store_meta_multi_user_conn(conn: &Connection) -> Result<bool, String> {
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT body FROM nodes WHERE id = ?1 AND deleted = 0",
+                params![crate::policy::STORE_META_NODE_ID],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(sq("read store:meta"))?;
+        match raw {
+            Some(s) => {
+                let v: Value = serde_json::from_str(&s).map_err(|e| {
+                    format!("invalid {} JSON: {e}", crate::policy::STORE_META_NODE_ID)
+                })?;
+                Ok(crate::policy::is_multi_user_meta_body(&v))
+            }
+            None => Ok(false),
+        }
+    }
+    fn is_store_meta_multi_user(&self) -> Result<bool, CommitError> {
+        retry_sqlite_busy(|| {
+            let conn = lock_or_recover(&self.conn);
+            Self::is_store_meta_multi_user_conn(&conn)
+        })
+        .map_err(CommitError::Backend)
+    }
     pub fn set_dedupe_limits(&self, limits: OpDedupeLimits) {
         *rw_write(&self.dedupe_limits) = limits;
     }
@@ -2472,6 +2499,7 @@ struct ApplyCtx<'a> {
     now: i64,
     tables: &'a HashMap<String, TableSpec>,
     client_op_id: Option<&'a str>,
+    fallback_caller: &'a str,
 }
 fn apply_op(
     tx: &Transaction<'_>,
@@ -2496,7 +2524,7 @@ fn apply_op(
             let enc_tags =
                 serde_json::to_string(&norm_tags).map_err(|e| CommitError::Validation(e.to_string()))?;
             let insert_owner = if raw_owner.is_empty() || raw_owner == OMITTED_ACTOR {
-                DEFAULT_HUMAN_PRINCIPAL
+                ctx.fallback_caller
             } else {
                 raw_owner
             };
@@ -2564,7 +2592,7 @@ fn apply_op(
                     apply_json_merge_patch(&mut body, patch).map_err(CommitError::Validation)?;
                     let enc = enc_val(&body, "node body")?;
                     let insert_owner = if raw_actor.is_empty() || raw_actor == OMITTED_ACTOR {
-                        DEFAULT_HUMAN_PRINCIPAL
+                        ctx.fallback_caller
                     } else {
                         raw_actor
                     };
@@ -2806,7 +2834,15 @@ impl StoreBackend for SqliteBackend {
         Ok(())
     }
     fn commit(&self, pre: &[Precondition], ops: &[CommitOp]) -> Result<CommitResult, CommitError> {
-        self.commit_with_meta(DEFAULT_HUMAN_PRINCIPAL, pre, ops, &CommitMeta::default())
+        match validate_multi_user_commit(None, ops) {
+            Ok(()) => self.commit_with_meta(STORE_PRINCIPAL, pre, ops, &CommitMeta::default()),
+            Err(err) => self
+                .commit_with_meta(DEFAULT_HUMAN_PRINCIPAL, pre, ops, &CommitMeta::default())
+                .map_err(|e| match e {
+                    CommitError::PermissionDenied(_) => err,
+                    other => other,
+                }),
+        }
     }
     fn commit_with_meta(
         &self,
@@ -2816,20 +2852,35 @@ impl StoreBackend for SqliteBackend {
         meta: &CommitMeta,
     ) -> Result<CommitResult, CommitError> {
         self.check_writable("commit").map_err(CommitError::Backend)?;
-        let dedupe_key = match meta.client_op_id.as_deref() {
-            Some(raw_id) => {
-                let caller_clean =
-                    validate_id("caller", caller).map_err(CommitError::Validation)?;
-                let op_id = validate_client_op_id(raw_id).map_err(CommitError::Validation)?;
-                let req_hash = match meta.request_hash.as_deref() {
-                    Some(h) => validate_request_hash(h).map_err(CommitError::Validation)?,
-                    None => compute_commit_request_hash(pre, ops, None),
-                };
-                Some((caller_clean.to_owned(), op_id, req_hash))
+        let strict_err = validate_multi_user_commit(Some(caller), ops).err();
+        let dedupe_key = (|| {
+            let dk = match meta.client_op_id.as_deref() {
+                Some(raw_id) => {
+                    let caller_clean =
+                        validate_id("caller", caller).map_err(CommitError::Validation)?;
+                    let op_id = validate_client_op_id(raw_id).map_err(CommitError::Validation)?;
+                    let req_hash = match meta.request_hash.as_deref() {
+                        Some(h) => validate_request_hash(h).map_err(CommitError::Validation)?,
+                        None => compute_commit_request_hash(pre, ops, None),
+                    };
+                    Some((caller_clean.to_owned(), op_id, req_hash))
+                }
+                None => None,
+            };
+            validate_commit_inputs(pre, ops)?;
+            Ok(dk)
+        })();
+        let dedupe_key = match dedupe_key {
+            Ok(dk) => dk,
+            Err(val_err) => {
+                if let Some(err) = strict_err {
+                    if self.is_store_meta_multi_user()? {
+                        return Err(err);
+                    }
+                }
+                return Err(val_err);
             }
-            None => None,
         };
-        validate_commit_inputs(pre, ops)?;
         let tables = self.tables_snapshot();
         let limits = *rw_read(&self.dedupe_limits);
         let now = (self.clock)();
@@ -2839,6 +2890,11 @@ impl StoreBackend for SqliteBackend {
                 let tx = conn
                     .transaction_with_behavior(TransactionBehavior::Immediate)
                     .map_err(csq("tx"))?;
+                if let Some(ref err) = strict_err {
+                    if Self::is_store_meta_multi_user_conn(&tx).map_err(CommitError::Backend)? {
+                        return Err(err.clone());
+                    }
+                }
                 if let Some((ref c_id, ref op_id, ref req_hash)) = dedupe_key {
                     if let Some(existing) =
                         load_op_dedupe_row(&tx, c_id, op_id).map_err(CommitError::Backend)?
@@ -2854,6 +2910,7 @@ impl StoreBackend for SqliteBackend {
                     now,
                     tables: &tables,
                     client_op_id: dedupe_key.as_ref().map(|(_, op_id, _)| op_id.as_str()),
+                    fallback_caller: crate::backend::effective_fallback_caller(caller),
                 };
                 let mut r = CommitResult::default();
                 for op in ops {

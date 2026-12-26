@@ -28,10 +28,11 @@ fn is_generic_human_handle(handle: &str) -> bool {
     matches!(handle, "" | "human" | "owner" | "local" | "user" | "you")
 }
 
-/// Computes the canonical actor principals an authenticated HTTP caller may write/remove in
-/// `message_reactions`. Explicit `agent:*` or `human:<other>` callers stay strictly pinned to
-/// themselves; the default authenticated UI human session may also act under its resolved
-/// `human:<viewer>` handle (matching `<meta name="imp-user-name">`).
+fn is_multi_user_server(cfg: &ServerConfig) -> bool {
+    impromptu_services::Rbac::from_config_path(cfg.config_path.as_deref())
+        .map_or(true, |r| matches!(r.config.tenancy, Some(impromptu_services::TenancyMode::MultiUser { .. })))
+}
+
 pub(crate) fn allowed_reaction_actors(
     cfg: &ServerConfig,
     headers: &HeaderMap,
@@ -42,9 +43,8 @@ pub(crate) fn allowed_reaction_actors(
     if !rbac_caller.is_empty() && !out.iter().any(|a| a == rbac_caller) {
         out.push(rbac_caller.to_string());
     }
-    if caller.principal == DEFAULT_HUMAN_PRINCIPAL {
-        let viewer = crate::resolve_request_human_user(cfg, headers);
-        if let Some(clean) = crate::sanitize_human_user(&viewer) {
+    if caller.principal == DEFAULT_HUMAN_PRINCIPAL && !is_multi_user_server(cfg) {
+        if let Some(clean) = crate::sanitize_human_user(&crate::resolve_request_human_user(cfg, headers)) {
             if !is_generic_human_handle(&clean) {
                 let p = format!("human:{clean}");
                 if !out.iter().any(|a| a == &p) {
@@ -62,19 +62,14 @@ pub(crate) fn primary_reaction_actor(
     caller: &Caller,
     rbac_caller: &str,
 ) -> String {
-    if caller.principal == DEFAULT_HUMAN_PRINCIPAL {
-        let viewer = crate::resolve_request_human_user(cfg, headers);
-        if let Some(clean) = crate::sanitize_human_user(&viewer) {
+    if caller.principal == DEFAULT_HUMAN_PRINCIPAL && !is_multi_user_server(cfg) {
+        if let Some(clean) = crate::sanitize_human_user(&crate::resolve_request_human_user(cfg, headers)) {
             if !is_generic_human_handle(&clean) {
                 return format!("human:{clean}");
             }
         }
     }
-    if !rbac_caller.is_empty() {
-        rbac_caller.to_string()
-    } else {
-        caller.principal.clone()
-    }
+    if !rbac_caller.is_empty() { rbac_caller.to_string() } else { caller.principal.clone() }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -162,6 +157,14 @@ pub(crate) async fn handle_post_node_reaction(
     let (key, _) = validate_reaction_key(&body.reaction).map_err(ApiErr::bad)?;
 
     let target = resolve_target_store(&s, sid.as_deref())?;
+    if caller.principal.trim().eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL)
+        && (is_multi_user_server(&s.cfg) || target.store.is_multi_user().unwrap_or(true))
+    {
+        return Err(ApiErr(
+            StatusCode::FORBIDDEN,
+            "permission denied: explicit canonical principal is required on multi-user store".into(),
+        ));
+    }
     let (rbac, tctx) = resolve_ui_trusted_context(&s.cfg, untrusted, &caller)?;
     let rbac_caller = tctx.acting_principal().to_string();
     let actor = primary_reaction_actor(&s.cfg, &headers, &caller, &rbac_caller);
@@ -250,6 +253,14 @@ pub(crate) async fn handle_delete_node_reaction(
     let (key, _) = validate_reaction_key(&raw_reaction).map_err(ApiErr::bad)?;
 
     let target = resolve_target_store(&s, sid.as_deref())?;
+    if caller.principal.trim().eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL)
+        && (is_multi_user_server(&s.cfg) || target.store.is_multi_user().unwrap_or(true))
+    {
+        return Err(ApiErr(
+            StatusCode::FORBIDDEN,
+            "permission denied: explicit canonical principal is required on multi-user store".into(),
+        ));
+    }
     let (rbac, tctx) = resolve_ui_trusted_context(&s.cfg, untrusted, &caller)?;
     let rbac_caller = tctx.acting_principal().to_string();
     let actor = primary_reaction_actor(&s.cfg, &headers, &caller, &rbac_caller);

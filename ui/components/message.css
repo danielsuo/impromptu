@@ -75,6 +75,8 @@
       gap: var(--imp-space-2);
       min-inline-size: 0;
       line-height: var(--imp-lh-control);
+      -webkit-user-select: none;
+      user-select: none;
     }
 
     .imp-message-author {
@@ -511,6 +513,11 @@
     :scope imp-markdown :is(th, td) {
       padding-block: var(--imp-space-1);
       padding-inline: var(--imp-space-2);
+    }
+
+    :scope imp-code-block > .imp-cb-bar {
+      -webkit-user-select: none;
+      user-select: none;
     }
   }
 

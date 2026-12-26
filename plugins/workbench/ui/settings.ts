@@ -1104,16 +1104,67 @@ export function applyLiveSnapshotEffects(
 
 export const DEVICE_TOKENS_CAPABILITY = 'auth.device_tokens' as const;
 export const PAIRED_DEVICES_SECTION_ID = 'paired-devices' as const;
+export const REMOTE_ACCESS_SECTION_ALIASES: ReadonlySet<string> = new Set([
+  PAIRED_DEVICES_SECTION_ID,
+  'paired_devices',
+  'devices',
+  'remote-access',
+  'remote_access',
+  'tailscale',
+]);
 export const PAIR_POLL_INTERVAL_MS = 3000;
 const PAIR_URGENT_MS = 30_000;
 const PAIR_LABEL_MAX_CHARS = 128;
 const PAIR_URI_PREFIX = 'impromptu://pair?';
 const DEVICE_AUTH_PATH = 'ui.device_auth';
 const PAIRED_DEVICES_SEARCH_TEXT =
-  'paired devices pair device mobile companion token qr code revoke auth device_auth auth.device_tokens owner read_only';
+  'remote access tailscale serve funnel https connect phone pwa browser paired devices pair device mobile companion token qr code revoke auth device_auth auth.device_tokens owner read_only';
 
 export type DeviceScope = 'owner' | 'read_only';
 export type SettingsSyncPhase = 'live' | 'reconnecting' | 'offline';
+export type RemoteAccessState =
+  | 'off'
+  | 'not_installed'
+  | 'daemon_stopped'
+  | 'needs_login'
+  | 'needs_machine_auth'
+  | 'cert_pending'
+  | 'active'
+  | 'funnel_warning';
+
+export interface RemoteAccessStatus {
+  readonly ok: boolean;
+  readonly state: RemoteAccessState;
+  readonly https_url: string | null;
+  readonly public_url: string | null;
+  readonly dns_name: string | null;
+  readonly tailnet_name: string | null;
+  readonly device_auth: boolean;
+  readonly trusted_proxies_configured: boolean;
+  readonly allow_funnel: boolean;
+  readonly funnel_allow_paths: readonly string[];
+  readonly funnel_active: boolean;
+  readonly hints: readonly string[];
+}
+
+export interface RemoteAccessBadgeSpec {
+  readonly label: 'Off' | 'Needs sign-in' | 'Certificate pending' | 'Active' | 'Funnel warning';
+  readonly tone: 'neutral' | 'warn' | 'ok' | 'danger';
+  readonly discTone?: 'on' | 'off' | 'warn';
+  readonly detail: string;
+  readonly cliCmd: string;
+}
+
+const REMOTE_ACCESS_STATES: ReadonlySet<RemoteAccessState> = new Set([
+  'off',
+  'not_installed',
+  'daemon_stopped',
+  'needs_login',
+  'needs_machine_auth',
+  'cert_pending',
+  'active',
+  'funnel_warning',
+]);
 
 export interface ServerHelloInfo {
   readonly instance_id?: string;
@@ -1126,6 +1177,7 @@ export interface PairedDeviceSummary {
   readonly label: string;
   readonly platform: string | null;
   readonly app_version: string | null;
+  readonly tailscale_login?: string | null;
   readonly principal: string;
   readonly scopes: readonly DeviceScope[];
   readonly created_at_ms: number;
@@ -1147,6 +1199,7 @@ export interface PairStartOffer {
   readonly code: string;
   readonly qr_code: string;
   readonly qr_uri: string | null;
+  readonly web_pair_url?: string | null;
   readonly instance_id: string;
   readonly principal: string;
   readonly scopes: readonly DeviceScope[];
@@ -1164,6 +1217,7 @@ export interface RevokeDeviceResult {
 
 export interface WorkbenchDeviceAuthApi {
   getHello(signal?: AbortSignal): Promise<ServerHelloInfo>;
+  getRemoteAccess?(signal?: AbortSignal): Promise<RemoteAccessStatus | null>;
   listDevices(signal?: AbortSignal): Promise<readonly PairedDeviceSummary[]>;
   startPairing(req: PairStartRequest, signal?: AbortSignal): Promise<PairStartOffer>;
   revokeDevice(deviceId: string, signal?: AbortSignal): Promise<RevokeDeviceResult>;
@@ -1203,16 +1257,114 @@ function sanitizePairUri(raw: unknown): string | null {
   return raw;
 }
 
+function isLoopbackHostname(host: string): boolean {
+  const h = host.replace(/^\[|\]$/g, '').toLowerCase();
+  return h === 'localhost' || h === '::1' || h === '127.0.0.1' || h.startsWith('127.');
+}
+
+/** Validates a credential-free `https://` (or loopback `http://`) URL with no query/hash secrets. */
+function sanitizeRemoteHttpsUrl(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const s = raw.trim();
+  if (!s || s.length > 512 || LOGO_CTRL_RE.test(s) || /\s/.test(s)) return null;
+  try {
+    const u = new URL(s);
+    if (u.username || u.password || u.search || u.hash) return null;
+    if (u.protocol !== 'https:' && !(u.protocol === 'http:' && isLoopbackHostname(u.hostname))) return null;
+    const path = u.pathname === '/' ? '' : u.pathname.replace(/\/+$/, '');
+    return `${u.origin}${path}`;
+  } catch {
+    return null;
+  }
+}
+
+/** Validates an ephemeral unified `<base>/pair#code=<secret>` URL (https or loopback http, zero query params). */
+export function sanitizeWebPairUrl(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  if (!raw || raw.length > 512 || LOGO_CTRL_RE.test(raw) || /\s/.test(raw)) return null;
+  try {
+    const u = new URL(raw);
+    if (u.username || u.password || u.search) return null;
+    const okProto = u.protocol === 'https:' || (u.protocol === 'http:' && isLoopbackHostname(u.hostname));
+    if (!okProto) return null;
+    if (!u.pathname.endsWith('/pair')) return null;
+    if (!u.hash.startsWith('#code=') || u.hash.length <= '#code='.length) return null;
+    return raw;
+  } catch {
+    return null;
+  }
+}
+
+/** Maps any `RemoteAccessState` to its canonical status badge, tone, detail line, and non-mutating CLI command. */
+export function remoteAccessBadgeSpec(state: RemoteAccessState): RemoteAccessBadgeSpec {
+  switch (state) {
+    case 'active':
+      return { label: 'Active', tone: 'ok', discTone: 'on', detail: 'Private Tailscale HTTPS', cliCmd: 'imp setup tailscale --off' };
+    case 'funnel_warning':
+      return { label: 'Funnel warning', tone: 'danger', discTone: 'warn', detail: 'Public Tailscale Funnel detected', cliCmd: 'imp setup tailscale --off' };
+    case 'cert_pending':
+      return { label: 'Certificate pending', tone: 'warn', discTone: 'warn', detail: 'Waiting for Tailscale HTTPS certificate', cliCmd: 'imp setup tailscale --status' };
+    case 'needs_login':
+      return { label: 'Needs sign-in', tone: 'warn', discTone: 'warn', detail: 'Sign in to Tailscale on this host', cliCmd: 'imp setup tailscale' };
+    case 'needs_machine_auth':
+      return { label: 'Needs sign-in', tone: 'warn', discTone: 'warn', detail: 'Machine approval required in Tailscale admin', cliCmd: 'imp setup tailscale' };
+    case 'not_installed':
+      return { label: 'Off', tone: 'neutral', discTone: 'off', detail: 'Tailscale CLI not installed on host', cliCmd: 'imp setup tailscale' };
+    case 'daemon_stopped':
+      return { label: 'Off', tone: 'neutral', discTone: 'off', detail: 'Tailscale daemon is stopped', cliCmd: 'imp setup tailscale' };
+    case 'off':
+    default:
+      return { label: 'Off', tone: 'neutral', discTone: 'off', detail: 'Tailscale Serve is off', cliCmd: 'imp setup tailscale' };
+  }
+}
+
+/** Allowlist-sanitizes a `GET /api/auth/remote-access` payload (strictly secret-free). */
+export function sanitizeRemoteAccessStatus(raw: unknown): RemoteAccessStatus | null {
+  if (!isPlainRecord(raw)) return null;
+  const st = raw['state'];
+  if (typeof st !== 'string' || !REMOTE_ACCESS_STATES.has(st as RemoteAccessState)) return null;
+  const cleanList = (v: unknown, maxLen: number): readonly string[] => {
+    if (!Array.isArray(v)) return [];
+    const out: string[] = [];
+    for (const item of v) {
+      if (out.length >= 8) break;
+      const t = optTrimmedString(item);
+      if (t && t.length <= maxLen && !LOGO_CTRL_RE.test(t)) out.push(t);
+    }
+    return out;
+  };
+  const cleanHost = (v: unknown): string | null => {
+    const t = optTrimmedString(v);
+    return t && t.length <= 253 && !LOGO_CTRL_RE.test(t) ? t : null;
+  };
+  return {
+    ok: raw['ok'] !== false,
+    state: st as RemoteAccessState,
+    https_url: sanitizeRemoteHttpsUrl(raw['https_url']),
+    public_url: sanitizeRemoteHttpsUrl(raw['public_url']),
+    dns_name: cleanHost(raw['dns_name']),
+    tailnet_name: cleanHost(raw['tailnet_name']),
+    device_auth: raw['device_auth'] === true,
+    trusted_proxies_configured: raw['trusted_proxies_configured'] === true,
+    allow_funnel: raw['allow_funnel'] === true,
+    funnel_allow_paths: cleanList(raw['funnel_allow_paths'], 128),
+    funnel_active: raw['funnel_active'] === true,
+    hints: cleanList(raw['hints'], 280),
+  };
+}
+
 function parsePairedDevice(raw: unknown): PairedDeviceSummary | null {
   if (!isPlainRecord(raw)) return null;
   const deviceId = optTrimmedString(raw['device_id']);
   if (!deviceId) return null;
   const scopes = parseDeviceScopes(raw['scopes']);
+  const tsLogin = optTrimmedString(raw['tailscale_login']);
   return {
     device_id: deviceId,
     label: optTrimmedString(raw['label']) ?? deviceId,
     platform: optTrimmedString(raw['platform']),
     app_version: optTrimmedString(raw['app_version']),
+    ...(tsLogin && !LOGO_CTRL_RE.test(tsLogin) ? { tailscale_login: tsLogin } : {}),
     principal: optTrimmedString(raw['principal']) ?? '',
     scopes: scopes.length > 0 ? scopes : ['read_only'],
     created_at_ms: finiteNumberOr(raw['created_at_ms'], 0),
@@ -1227,6 +1379,7 @@ function parsePairedDevice(raw: unknown): PairedDeviceSummary | null {
 export interface PairedDevicesCacheSnapshot {
   readonly enabled: boolean;
   readonly devices: readonly PairedDeviceSummary[];
+  readonly remoteAccess?: RemoteAccessStatus | null;
 }
 
 export interface PairedDevicesCache {
@@ -1241,17 +1394,20 @@ export interface ProviderOnboardingModule {
   sanitizeProviderSetupForCache?(raw: unknown): ProviderSetupOverview | null;
 }
 
-/** Allowlist-sanitizes a Paired Devices summary for client caching (zero pairing codes, QR URIs, or tokens). */
+/** Allowlist-sanitizes a Paired Devices + Remote Access summary for client caching (zero pairing secrets). */
 export function sanitizePairedDevicesForCache(raw: unknown): PairedDevicesCacheSnapshot | null {
   if (!isPlainRecord(raw) || typeof raw['enabled'] !== 'boolean') return null;
-  if (!raw['enabled']) return { enabled: false, devices: [] };
+  const remoteAccess = sanitizeRemoteAccessStatus(raw['remoteAccess']);
+  if (!raw['enabled']) {
+    return remoteAccess ? { enabled: false, devices: [], remoteAccess } : { enabled: false, devices: [] };
+  }
   if (!Array.isArray(raw['devices'])) return null;
   const devices: PairedDeviceSummary[] = [];
   for (const item of raw['devices']) {
     const parsed = parsePairedDevice(item);
     if (parsed) devices.push(parsed);
   }
-  return { enabled: true, devices };
+  return remoteAccess ? { enabled: true, devices, remoteAccess } : { enabled: true, devices };
 }
 
 const deviceApiClients = new WeakMap<object, ImpClient>();
@@ -1289,6 +1445,14 @@ export function createHttpDeviceAuthApi(client: ImpClient): WorkbenchDeviceAuthA
         ...(modes !== undefined ? { auth_modes: modes } : {}),
         ...(caps !== undefined ? { capabilities: caps } : {}),
       };
+    },
+    async getRemoteAccess(signal?: AbortSignal): Promise<RemoteAccessStatus | null> {
+      const raw = await client.json<unknown>('/api/auth/remote-access', {
+        method: 'GET',
+        cache: 'no-store',
+        ...(signal ? { signal } : {}),
+      });
+      return sanitizeRemoteAccessStatus(raw);
     },
     async listDevices(signal?: AbortSignal): Promise<readonly PairedDeviceSummary[]> {
       const raw = await client.json<unknown>('/api/auth/devices', {
@@ -1329,6 +1493,7 @@ export function createHttpDeviceAuthApi(client: ImpClient): WorkbenchDeviceAuthA
         code,
         qr_code: optTrimmedString(raw['qr_code']) ?? '',
         qr_uri: sanitizePairUri(raw['qr_uri']),
+        web_pair_url: sanitizeWebPairUrl(raw['web_pair_url']),
         instance_id: optTrimmedString(raw['instance_id']) ?? '',
         principal: optTrimmedString(raw['principal']) ?? '',
         scopes: scopes.length > 0 ? scopes : [req.scope],
@@ -1392,32 +1557,40 @@ export function sortPairedDevices(devices: readonly PairedDeviceSummary[]): Pair
   });
 }
 
-/** Returns true when the Paired Devices section matches active Settings search/section filters. */
+/** Returns true when the Remote Access & Paired Devices section matches active Settings search/section filters. */
 export function matchesPairedDevicesFilter(
   query: string,
   modifiedOnly: boolean,
   sectionFilter = '',
   devices: readonly PairedDeviceSummary[] = [],
+  remoteAccess?: RemoteAccessStatus | null,
 ): boolean {
   if (modifiedOnly) return false;
   const secKey = sectionFilter.trim().toLowerCase();
-  if (
-    secKey &&
-    secKey !== PAIRED_DEVICES_SECTION_ID &&
-    secKey !== 'paired_devices' &&
-    secKey !== 'devices' &&
-    secKey !== 'general'
-  ) {
+  if (secKey && !REMOTE_ACCESS_SECTION_ALIASES.has(secKey) && secKey !== 'general') {
     return false;
   }
   const q = query.trim().toLowerCase();
   if (!q) return true;
   if (PAIRED_DEVICES_SEARCH_TEXT.includes(q)) return true;
+  if (remoteAccess) {
+    const spec = remoteAccessBadgeSpec(remoteAccess.state);
+    if (
+      remoteAccess.state.includes(q) ||
+      spec.label.toLowerCase().includes(q) ||
+      (remoteAccess.https_url?.toLowerCase().includes(q) ?? false) ||
+      (remoteAccess.tailnet_name?.toLowerCase().includes(q) ?? false) ||
+      (remoteAccess.dns_name?.toLowerCase().includes(q) ?? false)
+    ) {
+      return true;
+    }
+  }
   return devices.some(
     (d) =>
       d.label.toLowerCase().includes(q) ||
       d.device_id.toLowerCase().includes(q) ||
       (d.platform?.toLowerCase().includes(q) ?? false) ||
+      (d.tailscale_login?.toLowerCase().includes(q) ?? false) ||
       d.principal.toLowerCase().includes(q) ||
       d.scopes.some((s) => s.includes(q)),
   );
@@ -1453,12 +1626,19 @@ function formatPairingCode(raw: string): string {
 
 const PLATFORM_LABELS: Readonly<Record<string, string>> = Object.freeze({
   ios: 'iOS',
+  ios_pwa: 'iOS PWA',
+  ios_web: 'iOS Browser',
   ipados: 'iPadOS',
   android: 'Android',
+  android_pwa: 'Android PWA',
+  android_web: 'Android Browser',
   macos: 'macOS',
+  macos_web: 'macOS Browser',
   linux: 'Linux',
+  linux_web: 'Linux Browser',
   windows: 'Windows',
-  web: 'Web',
+  windows_web: 'Windows Browser',
+  web: 'Web Browser',
 });
 
 function formatDevicePlatform(platform: string | null, appVersion: string | null): string {
@@ -2214,14 +2394,14 @@ const PROVIDER_EXPLICIT_SECTIONS = new Set([
 const VERSIONS_EXCLUDED_SECTIONS = new Set([
   'appearance', 'ui',
   ...PROVIDER_EXPLICIT_SECTIONS,
-  PAIRED_DEVICES_SECTION_ID, 'paired_devices', 'devices',
+  ...REMOTE_ACCESS_SECTION_ALIASES,
   OFFLINE_SHELL_SECTION_ID, 'offline', 'storage',
 ]);
 const PROVIDER_EXCLUDED_SECTIONS = new Set([
   ...SETTINGS_CATEGORIES.filter((c) => c.id !== 'plugins' && c.id !== 'models').map((c) => c.id),
   'ui',
   ...VERSIONS_EXPLICIT_SECTIONS,
-  PAIRED_DEVICES_SECTION_ID, 'paired_devices', 'devices',
+  ...REMOTE_ACCESS_SECTION_ALIASES,
   OFFLINE_SHELL_SECTION_ID, 'offline', 'storage',
 ]);
 const DISC_KEY_DEVICES = 'cat:paired-devices';
@@ -2556,12 +2736,12 @@ export function buildSettingsSearchItems(
     }
   }
   if (opts.includePairedDevices) {
-    const category = 'Access \u203a Paired Devices';
+    const category = 'Access \u203a Remote Access';
     const devices = opts.devices ?? [];
     out.push({
       id: `settings-section:${PAIRED_DEVICES_SECTION_ID}`,
-      label: 'Paired Devices',
-      description: 'Pair or revoke mobile companion device tokens',
+      label: 'Remote Access & Paired Devices',
+      description: 'Tailscale HTTPS status, Connect Phone QR pairing, and revocable device tokens',
       category,
       ...(devices.length > 0 ? { badge: String(devices.length) } : {}),
       icon: 'lock',
@@ -2571,7 +2751,7 @@ export function buildSettingsSearchItems(
     for (const d of devices) {
       const scope = primaryDeviceScope(d.scopes);
       const badge = d.revoked_at_ms !== null ? 'Revoked' : d.current ? 'This device' : scope;
-      const desc = [d.platform, d.principal, scope, d.device_id].filter(Boolean).join(' \u00b7 ');
+      const desc = [d.platform, d.tailscale_login, d.principal, scope, d.device_id].filter(Boolean).join(' \u00b7 ');
       out.push({
         id: `settings-device:${d.device_id}`,
         label: d.label || d.device_id,
@@ -2579,7 +2759,14 @@ export function buildSettingsSearchItems(
         category,
         badge,
         icon: 'lock',
-        keywords: [d.device_id, d.principal, scope, ...(d.platform ? [d.platform] : []), badge],
+        keywords: [
+          d.device_id,
+          d.principal,
+          scope,
+          ...(d.platform ? [d.platform] : []),
+          ...(d.tailscale_login ? [d.tailscale_login] : []),
+          badge,
+        ],
         ...(opts.onSelectDevice ? { onSelect: () => opts.onSelectDevice!(d) } : {}),
       });
     }
@@ -2726,6 +2913,7 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
   };
 
   const devicesSection = doc.createElement('section');
+  devicesSection.id = PAIRED_DEVICES_SECTION_ID;
   devicesSection.className = 'imp-wb-settings-cat imp-wb-devices';
   devicesSection.dataset['part'] = 'paired-devices';
   devicesSection.dataset['sectionId'] = PAIRED_DEVICES_SECTION_ID;
@@ -2734,7 +2922,7 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
     host: devicesSection,
     key: DISC_KEY_DEVICES,
     level: 1,
-    title: 'Paired Devices',
+    title: 'Remote Access',
     onToggle: (next) => {
       setDiscOpen(DISC_KEY_DEVICES, next);
       renderDevices(false);
@@ -2751,10 +2939,10 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
   devicesHeadText.className = 'imp-wb-devices-head-text';
   const devicesTitle = doc.createElement('h3');
   devicesTitle.className = 'imp-wb-settings-sec-title';
-  devicesTitle.textContent = 'Paired Devices';
+  devicesTitle.textContent = 'Remote Access & Paired Devices';
   const devicesDesc = doc.createElement('p');
   devicesDesc.className = 'imp-wb-settings-sec-desc';
-  devicesDesc.textContent = 'Manage companion devices paired with revocable per-device tokens.';
+  devicesDesc.textContent = 'Private Tailscale HTTPS status and revocable per-device pairing.';
   devicesHeadText.append(devicesTitle, devicesDesc);
 
   const devicesActions = doc.createElement('div');
@@ -2769,9 +2957,65 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
   pairDeviceBtn.variant = 'primary';
   pairDeviceBtn.dataset['action'] = 'pair-device';
   pairDeviceBtn.hidden = true;
-  pairDeviceBtn.append(doc.createTextNode('Pair device'));
+  pairDeviceBtn.append(doc.createTextNode('Connect Phone'));
   devicesActions.append(refreshDevicesBtn, pairDeviceBtn);
   devicesHead.append(devicesHeadText, devicesActions);
+
+  const remoteAccessBox = doc.createElement('div');
+  remoteAccessBox.className = 'imp-wb-ra';
+  remoteAccessBox.dataset['part'] = 'remote-access';
+  remoteAccessBox.hidden = true;
+
+  const remoteAccessRow = doc.createElement('div');
+  remoteAccessRow.className = 'imp-wb-ra-row';
+  remoteAccessRow.dataset['part'] = 'remote-access-row';
+
+  const remoteAccessMain = doc.createElement('div');
+  remoteAccessMain.className = 'imp-wb-ra-main';
+  const remoteAccessBadge = doc.createElement('imp-badge') as ImpBadge;
+  remoteAccessBadge.size = 'sm';
+  remoteAccessBadge.dot = true;
+  remoteAccessBadge.dataset['part'] = 'remote-access-badge';
+  const remoteAccessUrlWrap = doc.createElement('span');
+  remoteAccessUrlWrap.className = 'imp-wb-ra-url-wrap';
+  remoteAccessUrlWrap.dataset['part'] = 'remote-access-url-wrap';
+  remoteAccessUrlWrap.hidden = true;
+  const remoteAccessUrlEl = doc.createElement('code');
+  remoteAccessUrlEl.className = 'imp-wb-ra-url';
+  remoteAccessUrlEl.dataset['part'] = 'remote-access-url';
+  const copyRemoteUrlBtn = doc.createElement('imp-button') as ImpButton;
+  copyRemoteUrlBtn.size = 'sm';
+  copyRemoteUrlBtn.variant = 'ghost';
+  copyRemoteUrlBtn.dataset['action'] = 'copy-remote-url';
+  copyRemoteUrlBtn.append(doc.createTextNode('Copy URL'));
+  remoteAccessUrlWrap.append(remoteAccessUrlEl, copyRemoteUrlBtn);
+  const remoteAccessDetail = doc.createElement('span');
+  remoteAccessDetail.className = 'imp-wb-ra-detail';
+  remoteAccessDetail.dataset['part'] = 'remote-access-detail';
+  remoteAccessMain.append(remoteAccessBadge, remoteAccessUrlWrap, remoteAccessDetail);
+
+  const remoteAccessCliWrap = doc.createElement('div');
+  remoteAccessCliWrap.className = 'imp-wb-ra-cli';
+  remoteAccessCliWrap.dataset['part'] = 'remote-access-cli-wrap';
+  const remoteAccessCliEl = doc.createElement('code');
+  remoteAccessCliEl.className = 'imp-wb-ra-cli-cmd';
+  remoteAccessCliEl.dataset['part'] = 'remote-access-cli';
+  const copyRemoteCliBtn = doc.createElement('imp-button') as ImpButton;
+  copyRemoteCliBtn.size = 'sm';
+  copyRemoteCliBtn.variant = 'ghost';
+  copyRemoteCliBtn.dataset['action'] = 'copy-remote-cli';
+  copyRemoteCliBtn.append(doc.createTextNode('Copy CLI'));
+  remoteAccessCliWrap.append(remoteAccessCliEl, copyRemoteCliBtn);
+  remoteAccessRow.append(remoteAccessMain, remoteAccessCliWrap);
+
+  const remoteAccessCallout = doc.createElement('imp-callout') as ImpCallout;
+  remoteAccessCallout.tone = 'warning';
+  remoteAccessCallout.dataset['part'] = 'remote-access-callout';
+  remoteAccessCallout.hidden = true;
+  const remoteAccessCalloutText = doc.createElement('span');
+  remoteAccessCallout.append(remoteAccessCalloutText);
+
+  remoteAccessBox.append(remoteAccessRow, remoteAccessCallout);
 
   const devicesNotice = doc.createElement('imp-callout') as ImpCallout;
   devicesNotice.tone = 'info';
@@ -2803,7 +3047,7 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
   devicesEmptyPairBtn.variant = 'primary';
   devicesEmptyPairBtn.dataset['action'] = 'pair-device-empty';
   devicesEmptyPairBtn.hidden = true;
-  devicesEmptyPairBtn.append(doc.createTextNode('Pair device'));
+  devicesEmptyPairBtn.append(doc.createTextNode('Connect Phone'));
   devicesStateActions.append(devicesRetryBtn, devicesEmptyPairBtn);
   devicesStateCard.append(devicesStateActions);
 
@@ -2812,7 +3056,7 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
   devicesList.dataset['part'] = 'devices-list';
   devicesList.hidden = true;
 
-  devicesSec.append(devicesHead, devicesNotice, devicesLoading, devicesStateCard, devicesList);
+  devicesSec.append(devicesHead, remoteAccessBox, devicesNotice, devicesLoading, devicesStateCard, devicesList);
   let devicesDomAttached = false;
   const ensureDevicesDom = (): void => {
     if (devicesDomAttached) return;
@@ -4737,10 +4981,21 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
     return row;
   };
 
-  // ── Paired Devices controller (gated on /api/hello auth.device_tokens, preserveDom) ──
+  // ── Remote Access & Paired Devices controller (gated on /api/hello auth.device_tokens, preserveDom) ──
 
   const hasDeviceApi =
     typeof opts.api.getHello === 'function' && typeof opts.api.listDevices === 'function';
+  const getRemoteAccessFn: ((signal?: AbortSignal) => Promise<RemoteAccessStatus | null>) | null =
+    typeof opts.api.getRemoteAccess === 'function'
+      ? (sig) => opts.api.getRemoteAccess!(sig)
+      : boundClient
+        ? async (sig) => sanitizeRemoteAccessStatus(await boundClient.json<unknown>('/api/auth/remote-access', {
+            method: 'GET',
+            cache: 'no-store',
+            ...(sig ? { signal: sig } : {}),
+          }))
+        : null;
+  const hasRemoteAccessApi = getRemoteAccessFn !== null;
 
   type HelloState = 'unknown' | 'enabled' | 'disabled' | 'error';
   interface DeviceRowNodes {
@@ -4751,6 +5006,7 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
     readonly currentBadge: ImpBadge;
     readonly revokedBadge: ImpBadge;
     readonly platformEl: HTMLSpanElement;
+    readonly tsLoginEl: HTMLSpanElement;
     readonly principalEl: HTMLSpanElement;
     readonly idEl: HTMLSpanElement;
     readonly createdTime: HTMLTimeElement;
@@ -4765,6 +5021,8 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
     readonly pairingId: string;
     readonly code: string;
     readonly qrUri: string | null;
+    readonly webPairUrl: string | null;
+    useNativeQr: boolean;
     readonly scope: DeviceScope;
     readonly principal: string;
     readonly deadlineMs: number;
@@ -4775,6 +5033,9 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
     readonly body: HTMLDivElement;
     readonly status: ImpCallout;
     readonly statusText: HTMLSpanElement;
+    readonly certGate: ImpCallout;
+    readonly certGateText: HTMLSpanElement;
+    readonly certRecheckBtn: ImpButton;
     readonly form: HTMLDivElement;
     readonly scopeSelect: ImpSelect;
     readonly labelInput: ImpInput;
@@ -4785,8 +5046,12 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
     readonly countdownEl: HTMLSpanElement;
     readonly qrWrap: HTMLDivElement;
     readonly qrFallbackHint: HTMLParagraphElement;
+    readonly modeRow: HTMLDivElement;
+    readonly nativeSwitch: ImpSwitch;
     readonly codeEl: HTMLElement;
     readonly uriRow: HTMLDivElement;
+    readonly uriLbl: HTMLSpanElement;
+    readonly copyUriBtn: ImpButton;
     readonly uriEl: HTMLElement;
     readonly checkBtn: ImpButton;
     readonly endedActions: HTMLDivElement;
@@ -4799,6 +5064,8 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
   let helloError: string | null = null;
   let helloOffline = false;
   let devices: PairedDeviceSummary[] = [];
+  let remoteAccessStatus: RemoteAccessStatus | null = null;
+  let remoteAccessBusy = false;
   let devicesLoaded = false;
   let devicesBusy = false;
   let devicesError: string | null = null;
@@ -4829,14 +5096,23 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
       }, LOADING_DELAY_MS);
     }
   };
-  const persistDevicesCache = (enabled: boolean, list: readonly PairedDeviceSummary[]): void => {
+  const persistDevicesCache = (
+    enabled: boolean,
+    list: readonly PairedDeviceSummary[],
+    ra: RemoteAccessStatus | null = remoteAccessStatus,
+  ): void => {
     if (!opts.devicesCache || opts.signal.aborted) return;
-    const clean = sanitizePairedDevicesForCache({ enabled, devices: list });
+    const clean = sanitizePairedDevicesForCache({
+      enabled,
+      devices: list,
+      ...(ra ? { remoteAccess: ra } : {}),
+    });
     if (clean) opts.devicesCache.save(clean);
   };
   if (hasDeviceApi && opts.devicesCache) {
     const seeded = sanitizePairedDevicesForCache(opts.devicesCache.peek());
     if (seeded) {
+      remoteAccessStatus = seeded.remoteAccess ?? null;
       if (seeded.enabled) {
         helloState = 'enabled';
         devices = [...seeded.devices];
@@ -4846,12 +5122,21 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
       }
     }
   }
+  const isDevicesHashTargeted = (): boolean => {
+    const raw = doc.defaultView?.location?.hash ?? '';
+    const slug = raw.replace(/^#/, '').trim().toLowerCase();
+    return slug.length > 0 && REMOTE_ACCESS_SECTION_ALIASES.has(slug);
+  };
+  if (isDevicesHashTargeted()) {
+    userOpen.set(DISC_KEY_DEVICES, true);
+  }
   let lastFilteredCount = -1;
   const revokingIds = new Set<string>();
   const deviceRows = new Map<string, DeviceRowNodes>();
 
   let pairDialog: ImpDialog | null = null;
   let pairUi: PairDialogNodes | null = null;
+  let pairTriggerEl: HTMLElement | null = null;
   let activePairing: ActivePairingSecret | null = null;
   let pairStartAc: AbortController | null = null;
   let pairReqGen = 0;
@@ -4877,7 +5162,10 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
       opts.modifiedOnly.peek(),
       opts.section.peek(),
       devices,
+      remoteAccessStatus,
     );
+
+  const isCertPendingGateActive = (): boolean => remoteAccessStatus?.state === 'cert_pending';
 
   const canStartPairingNow = (): boolean =>
     helloState === 'enabled' &&
@@ -4891,9 +5179,12 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
     if (el.textContent !== next) el.textContent = next;
   };
 
-  const syncTimeEl = (el: HTMLTimeElement, ms: number | null): void => {
+  const syncTimeEl = (el: HTMLTimeElement, ms: number | null, mode: 'date' | 'relative' = 'date'): void => {
     const valid = ms !== null && Number.isFinite(ms) && ms > 0 ? ms : null;
-    setTextIfChanged(el, formatDate(valid, { style: 'medium' }));
+    const text = valid === null
+      ? MISSING_VALUE
+      : (mode === 'relative' ? formatRelativeTime(valid, { style: 'short' }) : formatDate(valid, { style: 'medium' }));
+    setTextIfChanged(el, text);
     if (valid !== null) {
       const iso = formatDate(valid, { style: 'iso' });
       if (el.getAttribute('datetime') !== iso) el.setAttribute('datetime', iso);
@@ -4902,6 +5193,12 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
       el.removeAttribute('datetime');
       el.removeAttribute('title');
     }
+  };
+
+  const setOfflineGate = (btn: ImpButton, offline: boolean): void => {
+    btn.title = offline ? UNAVAILABLE_OFFLINE : '';
+    if (offline) btn.dataset['offlineCode'] = 'E_OFFLINE_ONE_WAY';
+    else delete btn.dataset['offlineCode'];
   };
 
   const setPairStatus = (
@@ -4939,6 +5236,9 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
       pairUi.codeEl.textContent = '';
       pairUi.uriEl.textContent = '';
       pairUi.uriRow.hidden = true;
+      pairUi.modeRow.hidden = true;
+      pairUi.nativeSwitch.checked = false;
+      delete pairUi.body.dataset['pairQrMode'];
       if (pairUi.qrPath) {
         pairUi.qrPath.setAttribute('d', '');
         pairUi.qrPath = null;
@@ -4958,14 +5258,18 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
   const teardownPairingDialog = (restoreFocus: boolean): void => {
     wipePairingSecret();
     const dlg = pairDialog;
+    const trigger = pairTriggerEl;
+    pairTriggerEl = null;
     if (!dlg) return;
     pairDialog = null;
     pairUi = null;
     dlg.remove();
     if (restoreFocus && !opts.signal.aborted) {
-      const target = !pairDeviceBtn.hidden && !pairDeviceBtn.disabled
-        ? pairDeviceBtn
-        : (!devicesEmptyPairBtn.hidden && !devicesEmptyPairBtn.disabled ? devicesEmptyPairBtn : null);
+      const target = trigger && trigger.isConnected && !trigger.hidden && !(trigger as ImpButton).disabled
+        ? trigger
+        : (!pairDeviceBtn.hidden && !pairDeviceBtn.disabled
+          ? pairDeviceBtn
+          : (!devicesEmptyPairBtn.hidden && !devicesEmptyPairBtn.disabled ? devicesEmptyPairBtn : null));
       target?.focus?.();
     }
   };
@@ -4988,15 +5292,27 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
     if (!pairUi) return;
     const offline = isOfflineNow();
     const canPair = canStartPairingNow();
-    pairUi.startBtn.disabled = pairUi.starting || offline || !canPair;
-    pairUi.startBtn.title = offline ? UNAVAILABLE_OFFLINE : '';
-    pairUi.scopeSelect.disabled = pairUi.starting;
-    pairUi.labelInput.disabled = pairUi.starting;
+    const certPending = isCertPendingGateActive();
+    pairUi.certGate.hidden = !certPending;
+    if (certPending) {
+      const hint = remoteAccessStatus?.hints[0] ?? 'Enable MagicDNS and HTTPS Certificates in Tailscale admin, then retry.';
+      setTextIfChanged(
+        pairUi.certGateText,
+        `${hint} HTTPS QR pairing is held until the Tailscale certificate is ready.`,
+      );
+    }
+    pairUi.certRecheckBtn.loading = remoteAccessBusy;
+    pairUi.certRecheckBtn.disabled = offline || remoteAccessBusy;
+    setOfflineGate(pairUi.certRecheckBtn, offline);
+    pairUi.startBtn.disabled = pairUi.starting || offline || !canPair || certPending;
+    setOfflineGate(pairUi.startBtn, offline);
+    pairUi.scopeSelect.disabled = pairUi.starting || certPending;
+    pairUi.labelInput.disabled = pairUi.starting || certPending;
     pairUi.checkBtn.disabled = offline || devicesBusy;
-    pairUi.checkBtn.title = offline ? UNAVAILABLE_OFFLINE : '';
+    setOfflineGate(pairUi.checkBtn, offline);
     pairUi.newCodeBtn.hidden = !canPair;
-    pairUi.newCodeBtn.disabled = offline || !canPair;
-    pairUi.newCodeBtn.title = offline ? UNAVAILABLE_OFFLINE : '';
+    pairUi.newCodeBtn.disabled = offline || !canPair || certPending;
+    setOfflineGate(pairUi.newCodeBtn, offline);
   };
 
   const finishPairingOffer = (
@@ -5067,9 +5383,69 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
     devicesRetryBtn.hidden = !spec.showRetry;
     devicesEmptyPairBtn.hidden = !spec.showPair;
     devicesEmptyPairBtn.disabled = spec.pairDisabled;
-    devicesEmptyPairBtn.title = isOfflineNow() ? UNAVAILABLE_OFFLINE : '';
+    setOfflineGate(devicesEmptyPairBtn, isOfflineNow());
     devicesStateActions.hidden = !spec.showRetry && !spec.showPair;
     devicesStateCard.hidden = false;
+  };
+
+  const renderRemoteAccessPanel = (): void => {
+    const ra = remoteAccessStatus;
+    if (!ra || isReadOnlyDeviceCaller(devices)) {
+      remoteAccessBox.hidden = true;
+      return;
+    }
+    const spec = remoteAccessBadgeSpec(ra.state);
+    remoteAccessBox.hidden = false;
+    remoteAccessBox.dataset['state'] = ra.state;
+    remoteAccessBadge.tone = spec.tone;
+    setTextIfChanged(remoteAccessBadge, spec.label);
+    const liveUrl = ra.https_url ?? ra.public_url;
+    const showUrl = Boolean(
+      liveUrl && (ra.state === 'active' || ra.state === 'cert_pending' || ra.state === 'funnel_warning'),
+    );
+    remoteAccessUrlWrap.hidden = !showUrl;
+    if (showUrl && liveUrl) {
+      setTextIfChanged(remoteAccessUrlEl, liveUrl);
+      remoteAccessDetail.hidden = true;
+    } else {
+      setTextIfChanged(remoteAccessUrlEl, '');
+      setTextIfChanged(remoteAccessDetail, spec.detail);
+      remoteAccessDetail.hidden = false;
+    }
+    setTextIfChanged(remoteAccessCliEl, spec.cliCmd);
+
+    if (ra.state === 'funnel_warning') {
+      remoteAccessCallout.tone = 'danger';
+      remoteAccessCallout.title = 'Public Tailscale Funnel detected';
+      const msg = ra.hints.length > 0
+        ? ra.hints.join(' ')
+        : 'Disable public Funnel exposure on this host with `tailscale funnel --https=443 off`.';
+      setTextIfChanged(remoteAccessCalloutText, msg);
+      remoteAccessCallout.hidden = false;
+    } else if (ra.state === 'cert_pending') {
+      remoteAccessCallout.tone = 'warning';
+      remoteAccessCallout.title = 'HTTPS certificate pending';
+      const msg = ra.hints.length > 0
+        ? ra.hints.join(' ')
+        : 'Enable MagicDNS and HTTPS Certificates in Tailscale admin before scanning a phone QR code.';
+      setTextIfChanged(remoteAccessCalloutText, msg);
+      remoteAccessCallout.hidden = false;
+    } else if (ra.state === 'needs_login' || ra.state === 'needs_machine_auth') {
+      remoteAccessCallout.tone = 'warning';
+      remoteAccessCallout.title = ra.state === 'needs_machine_auth'
+        ? 'Tailscale machine approval required'
+        : 'Tailscale sign-in required';
+      setTextIfChanged(remoteAccessCalloutText, ra.hints[0] ?? spec.detail);
+      remoteAccessCallout.hidden = false;
+    } else if (ra.state === 'active' && (!ra.device_auth || !ra.trusted_proxies_configured)) {
+      remoteAccessCallout.tone = 'warning';
+      remoteAccessCallout.title = 'Remote access configuration check';
+      setTextIfChanged(remoteAccessCalloutText, ra.hints.join(' ') || 'Re-run `imp setup tailscale` to verify security settings.');
+      remoteAccessCallout.hidden = false;
+    } else {
+      remoteAccessCallout.hidden = true;
+      setTextIfChanged(remoteAccessCalloutText, '');
+    }
   };
 
   const createDeviceRow = (initial: PairedDeviceSummary): DeviceRowNodes => {
@@ -5077,13 +5453,13 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
     row.className = 'imp-wb-device-row';
     row.dataset['deviceId'] = initial.device_id;
 
-    const info = doc.createElement('div');
-    info.className = 'imp-wb-setting-info';
+    const main = doc.createElement('div');
+    main.className = 'imp-wb-device-main';
 
-    const titleLine = doc.createElement('div');
-    titleLine.className = 'imp-wb-setting-title-line';
+    const primaryLine = doc.createElement('div');
+    primaryLine.className = 'imp-wb-device-primary';
     const labelEl = doc.createElement('span');
-    labelEl.className = 'imp-wb-setting-title';
+    labelEl.className = 'imp-wb-device-label';
     labelEl.dataset['part'] = 'device-label';
     const scopeBadge = doc.createElement('imp-badge') as ImpBadge;
     scopeBadge.size = 'sm';
@@ -5100,40 +5476,47 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
     revokedBadge.dataset['part'] = 'device-revoked';
     revokedBadge.textContent = 'Revoked';
     revokedBadge.hidden = true;
-    titleLine.append(labelEl, scopeBadge, currentBadge, revokedBadge);
+    primaryLine.append(labelEl, scopeBadge, currentBadge, revokedBadge);
 
     const metaEl = doc.createElement('div');
     metaEl.className = 'imp-wb-device-meta';
     metaEl.dataset['part'] = 'device-meta';
     const platformEl = doc.createElement('span');
+    platformEl.className = 'imp-wb-device-plat';
     platformEl.dataset['part'] = 'device-platform';
-    const principalEl = doc.createElement('span');
-    principalEl.dataset['part'] = 'device-principal';
-    const idEl = doc.createElement('span');
-    idEl.className = 'imp-wb-device-id';
-    idEl.dataset['part'] = 'device-id';
-    metaEl.append(platformEl, principalEl, idEl);
-
-    const timesEl = doc.createElement('div');
-    timesEl.className = 'imp-wb-device-times';
-    timesEl.dataset['part'] = 'device-times';
-    const createdWrap = doc.createElement('span');
-    createdWrap.dataset['part'] = 'device-created';
-    const createdTime = doc.createElement('time');
-    createdWrap.append(doc.createTextNode('Paired '), createdTime);
+    const tsLoginEl = doc.createElement('span');
+    tsLoginEl.className = 'imp-wb-device-ts';
+    tsLoginEl.dataset['part'] = 'device-tailscale-login';
+    tsLoginEl.hidden = true;
     const lastSeenWrap = doc.createElement('span');
+    lastSeenWrap.className = 'imp-wb-device-seen';
     lastSeenWrap.dataset['part'] = 'device-last-seen';
     const lastSeenTime = doc.createElement('time');
-    lastSeenWrap.append(doc.createTextNode('Last seen '), lastSeenTime);
+    lastSeenWrap.append(lastSeenTime);
     const revokedWrap = doc.createElement('span');
+    revokedWrap.className = 'imp-wb-device-revoked-meta';
     revokedWrap.dataset['part'] = 'device-revoked-at';
     revokedWrap.hidden = true;
     const revokedTime = doc.createElement('time');
     const revokedReasonText = doc.createTextNode('');
     revokedWrap.append(doc.createTextNode('Revoked '), revokedTime, revokedReasonText);
-    timesEl.append(createdWrap, lastSeenWrap, revokedWrap);
+    metaEl.append(platformEl, tsLoginEl, lastSeenWrap, revokedWrap);
 
-    info.append(titleLine, metaEl, timesEl);
+    const detailEl = doc.createElement('div');
+    detailEl.className = 'imp-wb-device-detail';
+    detailEl.hidden = true;
+    const principalEl = doc.createElement('span');
+    principalEl.dataset['part'] = 'device-principal';
+    const idEl = doc.createElement('span');
+    idEl.className = 'imp-wb-device-id';
+    idEl.dataset['part'] = 'device-id';
+    const createdWrap = doc.createElement('span');
+    createdWrap.dataset['part'] = 'device-created';
+    const createdTime = doc.createElement('time');
+    createdWrap.append(doc.createTextNode('Paired '), createdTime);
+    detailEl.append(principalEl, idEl, createdWrap);
+
+    main.append(primaryLine, metaEl, detailEl);
 
     const actions = doc.createElement('div');
     actions.className = 'imp-wb-device-actions';
@@ -5146,7 +5529,7 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
     revokeBtn.append(revokeBtnLabel);
     actions.append(revokeBtn);
 
-    row.append(info, actions);
+    row.append(main, actions);
 
     const entry: DeviceRowNodes = {
       device: initial,
@@ -5156,6 +5539,7 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
       currentBadge,
       revokedBadge,
       platformEl,
+      tsLoginEl,
       principalEl,
       idEl,
       createdTime,
@@ -5209,24 +5593,33 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
       const plat = formatDevicePlatform(d.platform, d.app_version);
       setTextIfChanged(entry.platformEl, plat);
       entry.platformEl.hidden = plat.length === 0;
+      const tsLogin = d.tailscale_login ?? '';
+      setTextIfChanged(entry.tsLoginEl, tsLogin);
+      entry.tsLoginEl.hidden = tsLogin.length === 0;
       setTextIfChanged(entry.principalEl, d.principal);
       entry.principalEl.hidden = d.principal.length === 0;
       setTextIfChanged(entry.idEl, d.device_id);
 
-      syncTimeEl(entry.createdTime, d.created_at_ms);
-      syncTimeEl(entry.lastSeenTime, d.last_seen_ms);
+      syncTimeEl(entry.createdTime, d.created_at_ms, 'date');
+      syncTimeEl(entry.lastSeenTime, d.last_seen_ms, 'relative');
       entry.revokedWrap.hidden = !isRevoked;
       if (isRevoked) {
-        syncTimeEl(entry.revokedTime, d.revoked_at_ms);
+        syncTimeEl(entry.revokedTime, d.revoked_at_ms, 'date');
         const reason = formatRevokeReason(d.revoke_reason);
         const suffix = reason ? ` (${reason})` : '';
         if (entry.revokedReasonText.data !== suffix) entry.revokedReasonText.data = suffix;
       }
+      const titleParts = [
+        d.device_id,
+        d.principal,
+        tsLogin ? `Tailscale: ${tsLogin}` : '',
+        d.created_at_ms > 0 ? `Paired ${formatDate(d.created_at_ms, { style: 'medium' })}` : '',
+      ].filter(Boolean);
+      entry.row.title = titleParts.join(' \u00b7 ');
 
       const canRevoke = hasRevokeApi && canRevokePairedDevice(d, callerReadOnly);
       const isRevoking = revokingIds.has(d.device_id);
-      const btnText = d.current ? 'Revoke this device' : 'Revoke';
-      if (entry.revokeBtnLabel.data !== btnText) entry.revokeBtnLabel.data = btnText;
+      if (entry.revokeBtnLabel.data !== 'Revoke') entry.revokeBtnLabel.data = 'Revoke';
       const aria = d.current ? 'Revoke this device' : `Revoke ${d.label}`;
       if (entry.revokeBtn.getAttribute('aria-label') !== aria) {
         entry.revokeBtn.setAttribute('aria-label', aria);
@@ -5234,7 +5627,7 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
       entry.revokeBtn.hidden = !canRevoke;
       entry.revokeBtn.loading = isRevoking;
       entry.revokeBtn.disabled = !canRevoke || isRevoking || offline || selfRevoked;
-      entry.revokeBtn.title = offline ? UNAVAILABLE_OFFLINE : '';
+      setOfflineGate(entry.revokeBtn, offline);
 
       const curAt = devicesList.children[i] ?? null;
       if (curAt !== entry.row) {
@@ -5247,7 +5640,13 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
     const prevVisible = !devicesSection.hidden;
     const visible = isDevicesSectionVisible();
     devicesSection.hidden = !visible;
-    devicesDisc.setCues(helloState === 'enabled' && devicesLoaded ? { count: devices.length } : {});
+    const raCue = remoteAccessStatus && !isReadOnlyDeviceCaller(devices)
+      ? remoteAccessBadgeSpec(remoteAccessStatus.state)
+      : null;
+    devicesDisc.setCues({
+      ...(raCue ? { status: raCue.label, ...(raCue.discTone ? { statusTone: raCue.discTone } : {}) } : {}),
+      ...(helloState === 'enabled' && devicesLoaded ? { count: devices.length } : {}),
+    });
     const open = visible && isDiscOpen(DISC_KEY_DEVICES);
     devicesDisc.setOpen(open);
     const offline = isOfflineNow();
@@ -5266,6 +5665,7 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
       return;
     }
     ensureDevicesDom();
+    renderRemoteAccessPanel();
 
     if (helloState !== 'enabled') {
       devicesActions.hidden = true;
@@ -5302,10 +5702,10 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
       refreshDevicesBtn.hidden = selfRevoked;
       refreshDevicesBtn.loading = devicesBusy;
       refreshDevicesBtn.disabled = devicesBusy || offline || selfRevoked;
-      refreshDevicesBtn.title = offline ? UNAVAILABLE_OFFLINE : '';
+      setOfflineGate(refreshDevicesBtn, offline);
       pairDeviceBtn.hidden = !canPair || (devicesLoaded && devices.length === 0);
       pairDeviceBtn.disabled = !canPair || offline;
-      pairDeviceBtn.title = offline ? UNAVAILABLE_OFFLINE : '';
+      setOfflineGate(pairDeviceBtn, offline);
 
       if (!devicesLoaded) {
         devicesList.hidden = true;
@@ -5412,6 +5812,34 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
     searchVersion.value = searchVersion.peek() + 1;
   };
 
+  const fetchRemoteAccessStatus = async (signal: AbortSignal, gen: number): Promise<void> => {
+    if (!getRemoteAccessFn || opts.signal.aborted || selfRevoked || isOfflineNow()) return;
+    remoteAccessBusy = true;
+    syncPairDialogControls();
+    try {
+      const raw = await getRemoteAccessFn(signal);
+      if (opts.signal.aborted || gen !== devicesReqGen) return;
+      remoteAccessStatus = sanitizeRemoteAccessStatus(raw);
+    } catch (err) {
+      if (opts.signal.aborted || gen !== devicesReqGen || isAbortError(err)) return;
+      const status = httpErrorStatus(err);
+      if (status === 403 || status === 404) {
+        remoteAccessStatus = null;
+      } else if (status === 401) {
+        remoteAccessStatus = null;
+        opts.devicesCache?.clear(status);
+      }
+    } finally {
+      if (gen === devicesReqGen) {
+        remoteAccessBusy = false;
+        if (!opts.signal.aborted) {
+          renderRemoteAccessPanel();
+          syncPairDialogControls();
+        }
+      }
+    }
+  };
+
   const refreshDevices = async (
     refreshOpts?: { readonly reprobe?: boolean; readonly silent?: boolean },
   ): Promise<void> => {
@@ -5453,10 +5881,11 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
           if (!hasDeviceAuthCapability(hello)) {
             helloState = 'disabled';
             devices = [];
+            remoteAccessStatus = null;
             devicesLoaded = false;
             devicesError = null;
             devicesErrorOffline = false;
-            persistDevicesCache(false, []);
+            persistDevicesCache(false, [], null);
             closePairingDialog(false);
             return;
           }
@@ -5477,13 +5906,17 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
       }
 
       if (!refreshOpts?.silent && !devicesLoaded) renderDevices();
+      const shouldProbeRa = hasRemoteAccessApi && (!refreshOpts?.silent || remoteAccessStatus === null || needProbe);
+      const raPromise = shouldProbeRa ? fetchRemoteAccessStatus(ac.signal, gen) : null;
       const next = await opts.api.listDevices!(ac.signal);
+      if (raPromise) await raPromise;
       if (opts.signal.aborted || gen !== devicesReqGen) return;
       devices = [...next];
       devicesLoaded = true;
       devicesError = null;
       devicesErrorOffline = false;
-      persistDevicesCache(true, devices);
+      if (isReadOnlyDeviceCaller(devices)) remoteAccessStatus = null;
+      persistDevicesCache(true, devices, remoteAccessStatus);
       const cur = devices.find((d) => d.current);
       if (cur?.scopes.includes('owner')) pairForbidden = false;
 
@@ -5512,15 +5945,17 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
       if (status === 404) {
         helloState = 'disabled';
         devices = [];
+        remoteAccessStatus = null;
         devicesLoaded = false;
         devicesError = null;
         devicesErrorOffline = false;
-        persistDevicesCache(false, []);
+        persistDevicesCache(false, [], null);
         closePairingDialog(false);
         return;
       }
       if (status === 401 || status === 403) {
         devices = [];
+        remoteAccessStatus = null;
         devicesLoaded = false;
         deviceRows.clear();
         devicesList.replaceChildren();
@@ -5565,8 +6000,15 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
     );
     if (!confirmed || opts.signal.aborted || isOfflineNow()) return;
 
+    const prevDevices = devices;
+    const optimisticNow = Date.now();
     revokingIds.add(device.device_id);
     devicesActionError = null;
+    devices = devices.map((d) =>
+      d.device_id === device.device_id && d.revoked_at_ms === null
+        ? { ...d, revoked_at_ms: optimisticNow, revoke_reason: 'revoked' }
+        : d,
+    );
     renderDevices();
     const wt = workingToasts.open(isSelf ? 'Revoking this device\u2026' : `Revoking ${device.label}\u2026`);
     try {
@@ -5575,20 +6017,15 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
         workingToasts.dismiss(wt);
         return;
       }
-      const now = Date.now();
-      devices = devices.map((d) =>
-        d.device_id === device.device_id && d.revoked_at_ms === null
-          ? { ...d, revoked_at_ms: now, revoke_reason: 'revoked' }
-          : d,
-      );
       if (isSelf) {
         selfRevoked = true;
+        remoteAccessStatus = null;
         opts.devicesCache?.clear();
         opts.providerCache?.clear();
         closePairingDialog(false);
         workingToasts.settle(wt, { title: 'Revoked this device', tone: 'warn', durationMs: 2600 });
       } else {
-        persistDevicesCache(true, devices);
+        persistDevicesCache(true, devices, remoteAccessStatus);
         workingToasts.settle(wt, {
           title: res.already_revoked ? 'Device was already revoked' : `Revoked ${device.label}`,
           tone: 'neutral',
@@ -5598,9 +6035,11 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
       }
     } catch (err) {
       if (opts.signal.aborted || isAbortError(err)) {
+        devices = prevDevices;
         workingToasts.dismiss(wt);
         return;
       }
+      devices = prevDevices;
       const status = httpErrorStatus(err);
       if (status === 404) {
         devicesActionError = 'Device was not found; refreshing paired devices.';
@@ -5619,21 +6058,27 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
     }
   };
 
-  const renderPairingQr = (ui: PairDialogNodes, qrUri: string | null): void => {
+  const activePairingQrPayload = (pair: ActivePairingSecret): { readonly url: string | null; readonly mode: 'web' | 'native' } => {
+    if (pair.useNativeQr && pair.qrUri) return { url: pair.qrUri, mode: 'native' };
+    if (pair.webPairUrl) return { url: pair.webPairUrl, mode: 'web' };
+    return { url: pair.qrUri, mode: 'native' };
+  };
+
+  const renderPairingQr = (ui: PairDialogNodes, qrPayload: string | null): void => {
     ui.qrWrap.replaceChildren();
     ui.qrPath = null;
-    if (!qrUri) {
+    if (!qrPayload) {
       ui.qrWrap.hidden = true;
       ui.qrFallbackHint.textContent =
-        'No pairing URI was returned by the server. Enter the server URL and 8-character code manually.';
+        'No pairing link was returned by the server. Enter the server URL and 8-character code manually.';
       ui.qrFallbackHint.hidden = false;
       return;
     }
-    const qr = encodeQrMatrix(qrUri);
+    const qr = encodeQrMatrix(qrPayload);
     if (!qr) {
       ui.qrWrap.hidden = true;
       ui.qrFallbackHint.textContent =
-        'Pairing URI is too long for a QR code. Copy the URI or enter the 8-character code below.';
+        'Pairing link is too long for a QR code. Copy the link or enter the 8-character code below.';
       ui.qrFallbackHint.hidden = false;
       return;
     }
@@ -5659,11 +6104,34 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
     ui.qrFallbackHint.hidden = true;
   };
 
+  const syncActivePairingQr = (ui: PairDialogNodes): void => {
+    if (!activePairing) return;
+    const { url, mode } = activePairingQrPayload(activePairing);
+    ui.body.dataset['pairQrMode'] = mode;
+    const hasBoth = Boolean(activePairing.webPairUrl && activePairing.qrUri);
+    ui.modeRow.hidden = !hasBoth;
+    ui.nativeSwitch.checked = hasBoth && mode === 'native';
+    setTextIfChanged(ui.uriLbl, mode === 'web' ? 'Pairing link' : 'Native pairing URI');
+    setTextIfChanged(ui.copyUriBtn, mode === 'web' ? 'Copy link' : 'Copy URI');
+    if (url) {
+      ui.uriEl.textContent = url;
+      ui.uriRow.hidden = false;
+    } else {
+      ui.uriEl.textContent = '';
+      ui.uriRow.hidden = true;
+    }
+    renderPairingQr(ui, url);
+  };
+
   const submitStartPairing = async (): Promise<void> => {
     const ui = pairUi;
     if (!ui || ui.starting || opts.signal.aborted || typeof opts.api.startPairing !== 'function') return;
     if (isOfflineNow()) {
       setPairStatus(ui, 'warning', 'Offline', 'Reconnect to generate a pairing code.');
+      return;
+    }
+    if (isCertPendingGateActive()) {
+      syncPairDialogControls();
       return;
     }
     if (!canStartPairingNow()) {
@@ -5719,6 +6187,7 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
       const offerScope = offer.scopes.length > 0 ? primaryDeviceScope(offer.scopes) : scope;
       const code = formatPairingCode(offer.code);
       const qrUri = sanitizePairUri(offer.qr_uri);
+      const webPairUrl = sanitizeWebPairUrl(offer.web_pair_url);
       const serverStartedAtMs =
         Number.isFinite(offer.expires_at_ms) && Number.isFinite(offer.expires_in)
           ? offer.expires_at_ms - Math.round(offer.expires_in * 1000)
@@ -5727,6 +6196,8 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
         pairingId: offer.pairing_id,
         code,
         qrUri,
+        webPairUrl,
+        useNativeQr: !webPairUrl,
         scope: offerScope,
         principal: offer.principal,
         deadlineMs,
@@ -5740,14 +6211,7 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
       ui.offerLabelEl.textContent = shownLabel ?? '';
       ui.offerLabelEl.hidden = !shownLabel;
       ui.codeEl.textContent = code;
-      if (qrUri) {
-        ui.uriEl.textContent = qrUri;
-        ui.uriRow.hidden = false;
-      } else {
-        ui.uriEl.textContent = '';
-        ui.uriRow.hidden = true;
-      }
-      renderPairingQr(ui, qrUri);
+      syncActivePairingQr(ui);
 
       ui.form.hidden = true;
       ui.endedActions.hidden = true;
@@ -5787,12 +6251,13 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
     }
   };
 
-  const openPairingDialog = (): void => {
+  const openPairingDialog = (trigger?: HTMLElement | null): void => {
     if (opts.signal.aborted || pairDialog?.open || !canStartPairingNow() || isOfflineNow()) return;
+    pairTriggerEl = trigger ?? (doc.activeElement instanceof HTMLElement ? doc.activeElement : null);
     const dlg = doc.createElement('imp-dialog') as ImpDialog;
     dlg.id = 'workbench-settings-pair-dialog';
-    dlg.title = 'Pair a device';
-    dlg.description = 'Generate a single-use pairing code and QR URI. Secrets are never stored in this browser.';
+    dlg.title = 'Connect Phone';
+    dlg.description = 'Scan with your phone camera for browser/PWA or the Impromptu app. Secrets are never stored in this browser.';
     dlg.size = 'md';
 
     const pairBody = doc.createElement('div');
@@ -5806,6 +6271,23 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
     status.hidden = true;
     const statusText = doc.createElement('span');
     status.append(statusText);
+
+    const certGate = doc.createElement('imp-callout') as ImpCallout;
+    certGate.tone = 'warning';
+    certGate.title = 'HTTPS certificate pending';
+    certGate.dataset['part'] = 'pair-cert-gate';
+    certGate.hidden = true;
+    const certGateText = doc.createElement('span');
+    const certRecheckBtn = doc.createElement('imp-button') as ImpButton;
+    certRecheckBtn.size = 'sm';
+    certRecheckBtn.variant = 'secondary';
+    certRecheckBtn.dataset['action'] = 'pair-recheck-cert';
+    certRecheckBtn.dataset['slot'] = 'actions';
+    certRecheckBtn.append(doc.createTextNode('Recheck status'));
+    certRecheckBtn.addEventListener('click', () => {
+      void refreshDevices();
+    });
+    certGate.append(certGateText, certRecheckBtn);
 
     const form = doc.createElement('div');
     form.className = 'imp-wb-pair-form';
@@ -5902,6 +6384,22 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
     qrFallbackHint.dataset['part'] = 'pair-qr-unavailable';
     qrFallbackHint.hidden = true;
 
+    const modeRow = doc.createElement('div');
+    modeRow.className = 'imp-wb-pair-mode';
+    modeRow.dataset['part'] = 'pair-mode-row';
+    modeRow.hidden = true;
+    const nativeSwitch = doc.createElement('imp-switch') as ImpSwitch;
+    nativeSwitch.size = 'sm';
+    nativeSwitch.dataset['part'] = 'pair-native-switch';
+    nativeSwitch.setAttribute('aria-label', 'Use native app QR');
+    nativeSwitch.append(doc.createTextNode('Native app QR (impromptu://)'));
+    nativeSwitch.addEventListener('imp-change', () => {
+      if (!activePairing || !pairUi) return;
+      activePairing.useNativeQr = Boolean(nativeSwitch.checked);
+      syncActivePairingQr(pairUi);
+    });
+    modeRow.append(nativeSwitch);
+
     const codeRow = doc.createElement('div');
     codeRow.className = 'imp-wb-pair-code-row';
     const codeField = doc.createElement('div');
@@ -5937,18 +6435,18 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
     uriHead.className = 'imp-wb-pair-uri-head';
     const uriLbl = doc.createElement('span');
     uriLbl.className = 'imp-wb-pair-label';
-    uriLbl.textContent = 'Pairing URI';
+    uriLbl.textContent = 'Pairing link';
     const copyUriBtn = doc.createElement('imp-button') as ImpButton;
     copyUriBtn.size = 'sm';
     copyUriBtn.variant = 'ghost';
     copyUriBtn.dataset['action'] = 'copy-pair-uri';
-    copyUriBtn.append(doc.createTextNode('Copy URI'));
+    copyUriBtn.append(doc.createTextNode('Copy link'));
     copyUriBtn.addEventListener('click', () => {
-      const val = activePairing?.qrUri;
+      const val = activePairing ? activePairingQrPayload(activePairing).url : null;
       if (!val) return;
       void copyText(val).then((ok) => {
         if (ok && !opts.signal.aborted) {
-          toast({ title: 'Copied pairing URI', tone: 'neutral', durationMs: 1800, document: doc });
+          toast({ title: 'Copied pairing link', tone: 'neutral', durationMs: 1800, document: doc });
         }
       });
     });
@@ -5958,7 +6456,7 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
     uriEl.dataset['part'] = 'pair-uri';
     uriRow.append(uriHead, uriEl);
 
-    secretBox.append(qrWrap, qrFallbackHint, codeRow, uriRow);
+    secretBox.append(qrWrap, qrFallbackHint, modeRow, codeRow, uriRow);
 
     const offerHint = doc.createElement('p');
     offerHint.className = 'imp-wb-pair-hint';
@@ -6006,7 +6504,7 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
     endedCloseBtn.addEventListener('click', () => { closePairingDialog(true); });
     endedActions.append(newCodeBtn, endedCloseBtn);
 
-    pairBody.append(status, form, offer, endedActions);
+    pairBody.append(status, certGate, form, offer, endedActions);
     dlg.append(pairBody);
     doc.body.append(dlg);
 
@@ -6015,6 +6513,9 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
       body: pairBody,
       status,
       statusText,
+      certGate,
+      certGateText,
+      certRecheckBtn,
       form,
       scopeSelect,
       labelInput,
@@ -6025,8 +6526,12 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
       countdownEl,
       qrWrap,
       qrFallbackHint,
+      modeRow,
+      nativeSwitch,
       codeEl,
       uriRow,
+      uriLbl,
+      copyUriBtn,
       uriEl,
       checkBtn,
       endedActions,
@@ -6041,6 +6546,24 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
     dlg.show();
   };
 
+  copyRemoteUrlBtn.addEventListener('click', () => {
+    const val = remoteAccessStatus?.https_url ?? remoteAccessStatus?.public_url;
+    if (!val) return;
+    void copyText(val).then((ok) => {
+      if (ok && !opts.signal.aborted) {
+        toast({ title: 'Copied Tailscale URL', tone: 'neutral', durationMs: 1800, document: doc });
+      }
+    });
+  }, { signal: opts.signal });
+  copyRemoteCliBtn.addEventListener('click', () => {
+    const cmd = remoteAccessStatus ? remoteAccessBadgeSpec(remoteAccessStatus.state).cliCmd : '';
+    if (!cmd) return;
+    void copyText(cmd).then((ok) => {
+      if (ok && !opts.signal.aborted) {
+        toast({ title: `Copied ${cmd}`, tone: 'neutral', durationMs: 1800, document: doc });
+      }
+    });
+  }, { signal: opts.signal });
   refreshDevicesBtn.addEventListener('click', () => {
     devicesActionError = null;
     void refreshDevices();
@@ -6049,8 +6572,8 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
     devicesActionError = null;
     void refreshDevices({ reprobe: helloState !== 'enabled' });
   }, { signal: opts.signal });
-  pairDeviceBtn.addEventListener('click', openPairingDialog, { signal: opts.signal });
-  devicesEmptyPairBtn.addEventListener('click', openPairingDialog, { signal: opts.signal });
+  pairDeviceBtn.addEventListener('click', () => { openPairingDialog(pairDeviceBtn); }, { signal: opts.signal });
+  devicesEmptyPairBtn.addEventListener('click', () => { openPairingDialog(devicesEmptyPairBtn); }, { signal: opts.signal });
 
   // ── Lazy category/section/chunk mounting & in-place reconciliation (S6a) ──
 
@@ -8793,6 +9316,9 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
     helloError = null;
     helloOffline = false;
     devices = [];
+    remoteAccessStatus = null;
+    remoteAccessBusy = false;
+    remoteAccessBox.hidden = true;
     devicesLoaded = false;
     devicesBusy = false;
     devicesError = null;
@@ -8891,6 +9417,14 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
 
   const win = doc.defaultView;
   if (win && typeof win.addEventListener === 'function') {
+    win.addEventListener('hashchange', () => {
+      if (opts.signal.aborted || !isDevicesHashTargeted()) return;
+      userOpen.set(DISC_KEY_DEVICES, true);
+      renderDevices(false);
+      if (devicesSection.isConnected && typeof devicesSection.scrollIntoView === 'function') {
+        devicesSection.scrollIntoView({ block: 'start' });
+      }
+    }, { signal: opts.signal });
     win.addEventListener('offline', () => { render(); }, { signal: opts.signal });
     win.addEventListener('online', () => {
       if (opts.signal.aborted) return;

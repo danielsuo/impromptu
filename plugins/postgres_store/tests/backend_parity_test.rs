@@ -1662,3 +1662,211 @@ fn node_deleted_stamps_pre_delete_tags_and_supports_watch_filter_across_recreate
     };
     assert!(inc.matches_event_with_backend(backend.as_ref(), &legacy, &[]));
 }
+
+#[test]
+fn m0_2_postgres_multi_user_rejects_omitted_bare_human_and_owner_zero_owner_rows() {
+    use impromptu_store::{DEFAULT_HUMAN_PRINCIPAL, OMITTED_ACTOR, STORE_PRINCIPAL};
+
+    let driver = Arc::new(FakePgDriver::new());
+    let (_s0, pg) = open_fake_store(driver.clone(), "postgres://localhost/imp?scope=mu_pg_root");
+    let scoped = pg.with_scope("mu-pg-tenant").unwrap();
+    scoped.migrate().unwrap();
+
+    let scoped = Arc::new(scoped);
+    let store = Store::from_backend_unhooked(scoped.clone())
+        .with_multi_user(true)
+        .unwrap();
+    assert!(store.is_multi_user().unwrap());
+    let alice = Caller::human("alice").unwrap();
+    let bob = Caller::human("bob").unwrap();
+
+    // 1. Omitted actor, bare "human", and "human:owner" fail closed.
+    let err_omitted = store
+        .commit(
+            &[],
+            &[CommitOp::PutNode {
+                id: Some("pg-omitted".into()),
+                tags: vec!["note".into()],
+                owner: OMITTED_ACTOR.into(),
+                body: json!({}),
+            }],
+        )
+        .unwrap_err();
+    assert!(matches!(err_omitted, CommitError::PermissionDenied(_)), "{err_omitted:?}");
+
+    for bad in [OMITTED_ACTOR, "", "human", DEFAULT_HUMAN_PRINCIPAL] {
+        let err = store
+            .commit_as(
+                &Caller::raw(bad),
+                &[],
+                &[CommitOp::PutNode {
+                    id: Some("pg-bad".into()),
+                    tags: vec!["note".into()],
+                    owner: OMITTED_ACTOR.into(),
+                    body: json!({}),
+                }],
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, CommitError::PermissionDenied(_)),
+            "expected PermissionDenied for '{bad}', got {err:?}"
+        );
+    }
+
+    // 2. Internal "store" + canonical human:alice / human:bob commits succeed with zero human:owner.
+    store
+        .commit_as(
+            &Caller::store(),
+            &[],
+            &[CommitOp::PutNode {
+                id: Some("state:store:pg.boot".into()),
+                tags: vec!["state".into()],
+                owner: STORE_PRINCIPAL.into(),
+                body: json!({ "ok": true }),
+            }],
+        )
+        .unwrap();
+    store
+        .node_put(
+            &alice,
+            NodePutReq {
+                id: Some("pg-doc-1".into()),
+                tags: vec!["note".into()],
+                body: json!({ "v": 1 }),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    store
+        .commit_as(
+            &bob,
+            &[Precondition::NodeVersion {
+                id: "pg-doc-patch".into(),
+                expected: 0,
+            }],
+            &[
+                CommitOp::PutNode {
+                    id: Some("pg-doc-1".into()),
+                    tags: vec!["note".into()],
+                    owner: OMITTED_ACTOR.into(),
+                    body: json!({ "v": 2 }),
+                },
+                CommitOp::PatchNode {
+                    id: "pg-doc-patch".into(),
+                    patch: json!({ "patched": true }),
+                    actor: OMITTED_ACTOR.into(),
+                },
+            ],
+        )
+        .unwrap();
+    assert_eq!(store.node_get("pg-doc-1").unwrap().unwrap().owner, "human:alice");
+    assert_eq!(store.node_get("pg-doc-patch").unwrap().unwrap().owner, "human:bob");
+
+    for n in store.node_query(NodeQuery::default()).unwrap() {
+        assert_ne!(n.owner, DEFAULT_HUMAN_PRINCIPAL, "unexpected human:owner node: {n:?}");
+    }
+    for ev in store.events_since(0, None).unwrap() {
+        assert_ne!(ev.actor, DEFAULT_HUMAN_PRINCIPAL, "unexpected human:owner event: {ev:?}");
+    }
+
+    // 3. Fault-injection: canonical commit performs zero store:meta reads, while a store:meta
+    //    read failure fails closed on omitted / human:owner commits (never falling back to
+    //    SingleUser) and on set_multi_user (never clobbering existing store:meta).
+    let meta_select = "SELECT id, tags, owner, body, version, updated_at, deleted \
+                       FROM \"public\".\"nodes\" WHERE scope = $1 AND id = $2 AND NOT deleted";
+    // 5 failures exhaust `0..=MAX_PG_SERIALIZATION_RETRIES` (4 retries) on the single
+    // `store:meta` read; arm before Alice's canonical commit to prove it never queries it.
+    driver.fail_next_statements_matching(meta_select, 5, "simulated store:meta read error");
+    store
+        .commit_as(
+            &alice,
+            &[],
+            &[CommitOp::PutNode {
+                id: Some("pg-canon-no-meta-read".into()),
+                tags: vec!["note".into()],
+                owner: OMITTED_ACTOR.into(),
+                body: json!({ "ok": true }),
+            }],
+        )
+        .expect("canonical commit must succeed without reading store:meta");
+    let fault_omitted = scoped
+        .commit(
+            &[],
+            &[CommitOp::PutNode {
+                id: Some("pg-fault-omitted".into()),
+                tags: vec!["note".into()],
+                owner: OMITTED_ACTOR.into(),
+                body: json!({}),
+            }],
+        )
+        .unwrap_err();
+    assert!(
+        matches!(fault_omitted, CommitError::Backend(ref m) if m.contains("simulated store:meta read error")),
+        "expected fail-closed Backend error on omitted commit, got {fault_omitted:?}"
+    );
+    assert!(store.node_get("pg-fault-omitted").unwrap().is_none());
+
+    driver.fail_next_statements_matching(meta_select, 5, "simulated store:meta owner read error");
+    let fault_owner = store
+        .commit_as(
+            &Caller::raw(DEFAULT_HUMAN_PRINCIPAL),
+            &[],
+            &[CommitOp::PutNode {
+                id: Some("pg-fault-owner".into()),
+                tags: vec!["note".into()],
+                owner: DEFAULT_HUMAN_PRINCIPAL.into(),
+                body: json!({}),
+            }],
+        )
+        .unwrap_err();
+    assert!(
+        matches!(fault_owner, CommitError::Backend(ref m) if m.contains("simulated store:meta owner read error")),
+        "expected fail-closed Backend error on human:owner commit, got {fault_owner:?}"
+    );
+    assert!(store.node_get("pg-fault-owner").unwrap().is_none());
+
+    driver.fail_next_statements_matching(meta_select, 5, "simulated store:meta set read error");
+    let fault_set = store.set_multi_user(false).unwrap_err();
+    assert!(
+        matches!(fault_set, CommitError::Backend(ref m) if m.contains("simulated store:meta set read error")),
+        "expected fail-closed Backend error on set_multi_user, got {fault_set:?}"
+    );
+    assert!(store.is_multi_user().unwrap());
+
+    // 4. SingleUser parity on PostgresBackend (including empty/OMITTED_ACTOR commit_with_meta).
+    let (single_store, pg_single) = open_fake_store(
+        Arc::new(FakePgDriver::new()),
+        "postgres://localhost/imp?scope=su_pg_root",
+    );
+    assert!(!single_store.is_multi_user().unwrap());
+    pg_single.migrate().unwrap();
+    pg_single
+        .commit(
+            &[],
+            &[CommitOp::PutNode {
+                id: Some("pg-solo".into()),
+                tags: vec!["note".into()],
+                owner: OMITTED_ACTOR.into(),
+                body: json!({ "solo": true }),
+            }],
+        )
+        .unwrap();
+    assert_eq!(single_store.node_get("pg-solo").unwrap().unwrap().owner, DEFAULT_HUMAN_PRINCIPAL);
+    for (idx, empty_caller) in ["", OMITTED_ACTOR].into_iter().enumerate() {
+        let id = format!("pg-solo-meta-{idx}");
+        pg_single
+            .commit_with_meta(
+                empty_caller,
+                &[],
+                &[CommitOp::PutNode {
+                    id: Some(id.clone()),
+                    tags: vec!["note".into()],
+                    owner: OMITTED_ACTOR.into(),
+                    body: json!({}),
+                }],
+                &CommitMeta::default(),
+            )
+            .unwrap();
+        assert_eq!(single_store.node_get(&id).unwrap().unwrap().owner, DEFAULT_HUMAN_PRINCIPAL);
+    }
+}

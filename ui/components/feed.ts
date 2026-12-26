@@ -10,7 +10,7 @@ import { defineIcon } from './icon';
 import { type ImpMessage, type MessageStatus, type MessageTimestamp, defineMessage } from './message';
 import { emitImp, isImeComposing, makeEl, makeIcon, upgradeProps } from './omnibox';
 import { BOTTOM_THRESHOLD_PX, type ImpScroll, type ScrollPin, type ScrollRefreshHandler, defineScroll } from './scroll';
-import { type VisibleResizeObserver, createVisibleResizeObserver, isInInactivePane, syncKeyboardScroll } from './scroll_helpers';
+import { type VisibleResizeObserver, computeAlignedScrollTop, createVisibleResizeObserver, hasScrollIntent, isInInactivePane, isPinLayoutClamp, noteScrollBaseline, onScrollBaseline, syncKeyboardScroll } from './scroll_helpers';
 
 export type FeedPin = ScrollPin;
 export type FeedKeyResolver<T = unknown> = string | ((item: T, index: number) => string);
@@ -119,14 +119,13 @@ export class ImpFeed<T = FeedDefaultItem> extends HTMLElement {
     if (!(idx >= 0 && idx < this._items.length)) return false;
     const align = opts?.align ?? 'start', key = this._keys[idx]!, lead = isInInactivePane(this) ? 0 : this._lead();
     if (opts?.focus) { this._focusedKey = key; virt.setPinnedKey(key); }
-    this._restored = null; this._setPinned(false); if (this._checkHidden()) { this._saved = { pinned: false, anchors: [{ key, index: idx, relTop: 0 }], top: virt.offsetOf(idx) }; this._drivable?.bumpEpoch(); return true; } this._hidden = false;
+    this._restored = null; if (this._checkHidden()) { this._setPinned(false); this._saved = { pinned: false, anchors: [{ key, index: idx, relTop: 0 }], top: virt.offsetOf(idx) }; this._drivable?.bumpEpoch(); return true; } this._hidden = false; if (sc.pin !== 'none') sc.pin = 'none';
     for (let pass = 0; pass < 3; pass++) {
-      virt.setViewport(Math.max(0, sc.scrollTop - lead), this._viewH());
-      const target = virt.scrollToIndex(idx, { align });
-      virt.setViewport(target, this._viewH()); this._renderWindow(false); this._setTop(target + lead);
-      if (!this._mounted.has(key)) break;
+      virt.setViewport(Math.max(0, sc.scrollTop - lead), this._viewH()); const target = virt.scrollToIndex(idx, { align });
+      virt.setViewport(target, this._viewH()); this._renderWindow(false);
+      const hit = this._mounted.get(key); if (!hit) { this._setTop(target + lead); break; }
       this._measureEntries(Array.from(this._mounted.values()), false);
-      const refined = virt.scrollToIndex(idx, { align }) + lead;
+      const refined = computeAlignedScrollTop(sc, this._log, hit.wrap, align, virt.scrollToIndex(idx, { align }) + lead);
       if (Math.abs(refined - sc.scrollTop) <= 0.5) break;
       this._setTop(refined);
     }
@@ -154,7 +153,7 @@ export class ImpFeed<T = FeedDefaultItem> extends HTMLElement {
     return (this._olderRun = Promise.resolve().then(() => fn()).finally(() => {
       this._olderRun = null; this._olderSig.value = false; if (!this._ac) return;
       this._syncBusy(); const vis = !this._checkHidden() && !this._hidden;
-      if (this._streamGen === gen && anchors.length && vis) { const hit = this._pickAnchor(anchors); if (hit) this._restoreAnchor(hit); }
+      if (this._streamGen === gen && anchors.length) { if (this._shouldStick()) { if (vis) this._flushBottom(); else this._scroller?.scrollToBottom(); } else if (vis && !this._pinnedSig.peek()) { const hit = this._pickAnchor(anchors); if (hit) this._restoreAnchor(hit); } }
       if (this._isAtBottom() || (wasPinned && !anchors.length && this.pin === 'bottom')) this._pinAtBottom();
       if (vis) this._recordScroll(); this._drivable?.bumpEpoch();
     }));
@@ -197,8 +196,8 @@ export class ImpFeed<T = FeedDefaultItem> extends HTMLElement {
   attributeChangedCallback(name: string, oldVal: string | null, newVal: string | null): void {
     if (oldVal === newVal || !this._ac) return;
     if (name === 'pin') { const b = this.pin === 'bottom'; this._setPinned(b); if (b) this.jumpToLatest(); else if (this._isAtBottom()) this._setUnread(0); }
-    else if (name === 'streaming') { this._syncBusy(); if (this.streaming && this._shouldStick()) this._flushBottom(); }
-    else if (name === 'unread-after-key') this._renderWindow(false);
+    else if (name === 'streaming') { this._syncBusy(); if (this.streaming && this._shouldStick()) { if (!this._hidden && !this._checkHidden()) this._syncPin(); if (this._shouldStick()) this._flushBottom(); } }
+    else if (name === 'unread-after-key') { const vis = !this._hidden && !this._checkHidden(); if (vis) this._syncPin(); this._renderWindow(false); if (vis && this._shouldStick()) this._flushBottom(); }
     else if (name === 'has-more') { this._hasMoreSet = true; this._syncLoadMore(); }
     this._drivable?.bumpEpoch();
   }
@@ -229,9 +228,9 @@ export class ImpFeed<T = FeedDefaultItem> extends HTMLElement {
       this.append(sc, wrap);
     }
     this._scroller!.onRefresh = this._onRefresh; this._syncLoadMore(); this._log!.setAttribute('aria-label', this.getAttribute('aria-label') ?? 'Messages');
-    presence(this._jumpBtn!, this._jumpOpen, { keepAlive: true, effect, signal: sig });
+    presence(this._jumpBtn!, this._jumpOpen, { keepAlive: true, effect: (fn, o) => effect(fn, { ...o, lane: 'P0' }), signal: sig });
     attachPress(this._jumpBtn!, { signal: sig, onPress: () => this.jumpToLatest() });
-    this._scroller!.addEventListener('imp-pin-change', (ev) => ev.stopPropagation(), { signal: sig });
+    this._scroller!.addEventListener('imp-pin-change', (ev) => ev.stopPropagation(), { signal: sig }); onScrollBaseline(this._scroller!, (t, c) => { if (c > 0 && !this._hidden) { this._lastTop = t; this._lastCh = c; } }, sig);
     this._scroller!.addEventListener('scroll', () => this._onScroll(), { passive: true, signal: sig });
     this._scroller!.addEventListener('scrollend', () => this._recordScroll(), { passive: true, signal: sig });
     this.addEventListener('keydown', (ev: KeyboardEvent) => this._onKeyDown(ev), { signal: sig });
@@ -260,7 +259,7 @@ export class ImpFeed<T = FeedDefaultItem> extends HTMLElement {
     const i0 = v.indexAtOffset(Math.max(0, fast.top - fast.base)), out: FeedScrollAnchor[] = [];
     for (let i = i0; i < Math.min(this._keys.length, i0 + 4); i++) out.push({ key: this._keys[i]!, index: i, relTop: fast.base + v.offsetOf(i) - fast.top }); this._saved = { pinned: false, anchors: out, top: fast.top };
   }
-  private _syncPin(): void { const s = this._scroller; if (!s || this._checkHidden() || this._hidden) return; if (s.clientHeight !== this._lastCh && syncKeyboardScroll(s)) { this._lastTop = s.scrollTop; this._lastCh = s.clientHeight; } if (this._distBottom() <= BOTTOM_THRESHOLD_PX) this._pinAtBottom(); else if (this._pinnedSig.peek() && this._movedUp(s.scrollTop, s.clientHeight)) this._setPinned(false); }
+  private _syncPin(): void { const s = this._scroller; if (!s || this._checkHidden() || this._hidden) return; if (s.clientHeight !== this._lastCh && syncKeyboardScroll(s)) { this._lastTop = s.scrollTop; this._lastCh = s.clientHeight; } const top = s.scrollTop, ch = s.clientHeight, sh = s.scrollHeight, dist = Math.max(0, sh - ch - top); if (dist <= BOTTOM_THRESHOLD_PX) { this._pinAtBottom(top, ch); if (dist <= 1) noteScrollBaseline(s, top, ch, sh); } else if (this._pinnedSig.peek() && this._movedUp(top, ch) && !isPinLayoutClamp(s)) this._setPinned(false, dist); }
   private _lead(): number { const l = this._log, prev = l?.previousElementSibling as HTMLElement | null; return l && !l.hidden && prev && !prev.hidden ? prev.offsetHeight : 0; }
   private _setTop(top: number): void { const s = this._scroller; if (!s || this._checkHidden()) return; this._writingTop = true; try { s.scrollToOffset(Math.max(0, top)); this._lastTop = s.scrollTop; this._lastCh = s.clientHeight; } finally { this._writingTop = false; } }
   private _setPinned(next: boolean, dist?: number): void {
@@ -279,9 +278,9 @@ export class ImpFeed<T = FeedDefaultItem> extends HTMLElement {
   }
   private _syncJump(dist?: number): void {
     const s = !this._pinnedSig.peek() && this._unreadSig.peek() > 0 && !(dist !== undefined ? dist <= BOTTOM_THRESHOLD_PX : this._isAtBottom());
-    if (!s && this._jumpBtn && !this._jumpBtn.hidden) this._jumpBtn.hidden = true;
+    if (!s && this._jumpBtn && !this._jumpBtn.hidden) this._jumpBtn.hidden = this._jumpBtn.inert = true;
     this._jumpOpen.value = s;
-    if (s && this._jumpBtn && this._jumpBtn.hidden) this._jumpBtn.hidden = false;
+    if (s && this._jumpBtn && (this._jumpBtn.hidden || this._jumpBtn.inert)) this._jumpBtn.hidden = this._jumpBtn.inert = false;
   }
   private _syncBusy(): void { this._log?.setAttribute('aria-busy', String(this.streaming || this._olderSig.peek())); }
   private _syncEmpty(): void {
@@ -350,9 +349,9 @@ export class ImpFeed<T = FeedDefaultItem> extends HTMLElement {
     for (let pass = 0; pass < (hidden ? 1 : 3); pass++) {
       const vh = this._viewH(); virt.setViewport(Math.max(0, virt.totalSize - vh), vh); const fresh = this._renderWindow(false);
       const ch = !hidden && (pass === 0 ? this._measureEntries(Array.from(this._mounted.values()), false) : (fresh.length > 0 && this._measureEntries(fresh, false)));
-      this._writingTop = true; try { sc.scrollToBottom(); this._lastTop = hidden ? 0 : sc.scrollTop; this._lastCh = hidden ? 0 : sc.clientHeight; } finally { this._writingTop = false; }
       if (!ch) break;
     }
+    this._writingTop = true; try { sc.scrollToBottom(); this._lastTop = hidden ? 0 : sc.scrollTop; this._lastCh = hidden ? 0 : sc.clientHeight; } finally { this._writingTop = false; }
     if (!hidden) { this._lastCw = sc.clientWidth; this._syncPad(sc); } this._saved = { pinned: true, anchors: [], top: hidden ? 0 : sc.scrollTop };
   }
   private _cancelWin(): void { if (this._winRaf !== null && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(this._winRaf); this._winRaf = null; }
@@ -362,7 +361,7 @@ export class ImpFeed<T = FeedDefaultItem> extends HTMLElement {
     this._winRaf = requestAnimationFrame(() => {
       this._winRaf = null; const sc = this._scroller; const v = this._virt;
       if (!this._ac || !sc || !v || this._checkHidden() || this._hidden) return;
-      if (this._shouldStick()) { this._flushBottom(); return; }
+      if (this._shouldStick()) { this._syncPin(); if (this._shouldStick()) { this._flushBottom(); return; } }
       v.setViewport(Math.max(0, sc.scrollTop - this._lead()), sc.clientHeight);
       const r = v.range();
       if (r.startIndex !== this._winStart || r.endIndex !== this._winEnd) this._renderWindow(false, r);
@@ -373,9 +372,9 @@ export class ImpFeed<T = FeedDefaultItem> extends HTMLElement {
     if (this._hidden) { const t0 = sc.scrollTop; const d0 = this._distBottom(); if ((t0 === 0 || Math.abs(t0 - this._lastTop) <= 1 || (d0 <= 1 && this._lastTop > t0) || (this._shouldStick() && d0 <= BOTTOM_THRESHOLD_PX)) && this.restoreScroll()) return; this._hidden = false; }
     if (sc.clientHeight !== this._lastCh && syncKeyboardScroll(sc)) { this._lastTop = sc.scrollTop; this._lastCh = sc.clientHeight; }
     // Batch all geometry reads before pin/attribute/DOM writes to avoid forced synchronous layout.
-    const top = sc.scrollTop; const ch = sc.clientHeight; const dist = Math.max(0, sc.scrollHeight - ch - top); const lead = this._lead(); const base = lead + this._logPad; const up = this._movedUp(top, ch);
-    if (Math.abs(top - this._lastTop) > 1) this._restored = null;
-    if (Math.abs(top - this._lastTop) > 1 || ch !== this._lastCh || dist <= BOTTOM_THRESHOLD_PX) { this._lastTop = top; this._lastCh = ch; }
+    const top = sc.scrollTop; const ch = sc.clientHeight; const dist = Math.max(0, sc.scrollHeight - ch - top); const lead = this._lead(); const base = lead + this._logPad; const up = this._movedUp(top, ch) && dist > 1;
+    if (this._shouldStick() && !hasScrollIntent(sc) && dist > 1 && ((up && isPinLayoutClamp(sc)) || (!up && (dist > BOTTOM_THRESHOLD_PX || isPinLayoutClamp(sc))))) { this._flushBottom(); return; }
+    if (Math.abs(top - this._lastTop) > 1) this._restored = null; if (Math.abs(top - this._lastTop) > 1 || ch !== this._lastCh || dist <= BOTTOM_THRESHOLD_PX) { this._lastTop = top; this._lastCh = ch; }
     if (up && dist > BOTTOM_THRESHOLD_PX) this._setPinned(false, dist); else if (dist <= BOTTOM_THRESHOLD_PX) this._pinAtBottom(top, ch);
     virt.setViewport(Math.max(0, top - lead), ch);
     const r = virt.range();
@@ -400,8 +399,9 @@ export class ImpFeed<T = FeedDefaultItem> extends HTMLElement {
     }
     const wCh = scCh && this._lastCw > 0 && cw !== this._lastCw; this._lastCw = cw;
     if (!scCh && !itemCh && !logCh) return;
-    const dist = Math.max(0, sh - ch - top); const spCh = itemCh && this._syncSpacers();
-    if (this._shouldStick() && (itemCh || scCh || (logCh && dist > 1.5))) this._flushBottom();
+    const dist = Math.max(0, sh - ch - top); const spCh = itemCh && this._syncSpacers(); const userUp = dist > 1 && (hasScrollIntent(sc) || !sc.atBottom.peek()) && this._movedUp(top, ch);
+    if (this._shouldStick() && userUp && dist > BOTTOM_THRESHOLD_PX) this._setPinned(false, dist);
+    if (this._shouldStick()) { if (!userUp && (itemCh || scCh || (logCh && dist > 1))) this._flushBottom(); else if (logCh && dist <= 1) { this._lastTop = top; this._lastCh = ch; noteScrollBaseline(sc, top, ch, sh); } }
     else if (!this._shouldStick()) {
       const still = Math.abs(top - this._lastTop) <= 1 || dist <= 1; if (!still) this._restored = null; const rHit = itemCh && this._restored ? this._pickAnchor([this._restored]) : null;
       const wHit = rHit ?? (wCh && itemCh && still && this._saved && !this._saved.pinned ? this._pickAnchor(this._saved.anchors) : null);

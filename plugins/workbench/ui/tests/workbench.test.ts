@@ -6563,7 +6563,7 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
 
   it('28. Mobile M1.3a: mountWorkbenchSettings Paired Devices gating, preserveDom, read_only, revoke gate, pairing secret wipe & offline/error states (task-131)', async (t) => {
     const { signal } = await import('@imp/core/reactive');
-    const { formatDate } = await import('@imp/core/format');
+    const { formatDate, formatRelativeTime } = await import('@imp/core/format');
     type Dev = import('../index.ts').PairedDeviceSummary;
     type Offer = import('../index.ts').PairStartOffer;
     type Listener = (ev: unknown) => void;
@@ -7043,7 +7043,7 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
       assert.equal(byPart(root, 'paired-devices'), sec);
       assert.equal(listEl.children[0], curRow);
       assert.equal(byAction(curRow, 'revoke-device'), curRevokeBtn);
-      assert.equal(byPart(curRow, 'device-last-seen')!.children[0]!.textContent, formatDate(baseNow + 2_000, { style: 'medium' }));
+      assert.equal(byPart(curRow, 'device-last-seen')!.children[0]!.textContent, formatRelativeTime(baseNow + 2_000, { style: 'short' }));
       assert.equal(dlg.open, true);
 
       // Tick 1s -> countdown decrements; tick 4s -> TTL expires and wipes code/URI/QR.

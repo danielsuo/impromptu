@@ -923,3 +923,251 @@ fn store_migrate_edge_cases_quiet_filter_cli_and_hook_blocked_kind_tag() {
     assert_eq!(mfl.body["created_at"].as_i64(), Some(1_700_000_000_000));
     assert!(!mfl.has_tag("attention:triage"));
 }
+
+#[test]
+fn m0_2_multi_user_swarm_migrations_conversation_read_markers_and_pause_zero_owner_artifacts() {
+    use impromptu_store::{
+        CommitError, NodeQuery, SqlVal, DEFAULT_HUMAN_PRINCIPAL,
+    };
+    use impromptu_swarm::read_markers::validate_read_marker_before_commit_with_mode;
+    use impromptu_swarm::task_dispatch::{
+        external_pause_state_ids_with_mode, POLICY_TASK_DISPATCH_PAUSE,
+    };
+    use impromptu_swarm::{
+        commit_with_monotonic_read_markers, consolidate_main_channel, ensure_read_marker_table,
+        read_marker_row_pk, reply_in_store, run_store_migrate_cli, ReplyReq,
+        STATE_TASK_DISPATCH_PAUSE, TABLE_UI_READ_MARKERS,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_mu = tmp.path().join("mu_config.toml");
+    std::fs::write(
+        &cfg_mu,
+        r#"[plugins.rbac]
+enabled = true
+
+[plugins.rbac.tenancy]
+mode = "multi_user"
+owners = ["human:alice"]
+
+[plugins.rbac.tenancy.members]
+"human:bob" = "member"
+"#,
+    )
+    .unwrap();
+
+    // 1. CLI migration requires --principal or [identity].principal on MultiUser config and rejects human:owner.
+    let err_missing = run_store_migrate_cli(&[
+        "--store".into(),
+        "memory".into(),
+        "--config".into(),
+        cfg_mu.display().to_string(),
+    ])
+    .unwrap_err();
+    assert!(
+        err_missing.contains("--principal") && err_missing.contains("permission denied"),
+        "expected missing --principal rejection, got: {err_missing}"
+    );
+    let err_owner = run_store_migrate_cli(&[
+        "--store".into(),
+        "memory".into(),
+        "--config".into(),
+        cfg_mu.display().to_string(),
+        "--principal".into(),
+        DEFAULT_HUMAN_PRINCIPAL.into(),
+    ])
+    .unwrap_err();
+    assert!(
+        err_owner.contains("permission denied") && err_owner.contains(DEFAULT_HUMAN_PRINCIPAL),
+        "expected human:owner rejection, got: {err_owner}"
+    );
+
+    let err_mixed_human = run_store_migrate_cli(&[
+        "--store".into(),
+        "memory".into(),
+        "--config".into(),
+        cfg_mu.display().to_string(),
+        "--principal".into(),
+        "Human".into(),
+    ])
+    .unwrap_err();
+    assert!(
+        err_mixed_human.contains("permission denied") && err_mixed_human.contains("bare 'human'"),
+        "expected bare 'Human' rejection, got: {err_mixed_human}"
+    );
+
+    // Explicit --principal human:alice succeeds (use hermetic in-process `noop` target for sandboxed/hermetic test runners).
+    let ok_cli = run_store_migrate_cli(&[
+        "--store".into(),
+        "noop".into(),
+        "--config".into(),
+        cfg_mu.display().to_string(),
+        "--principal".into(),
+        "human:alice".into(),
+    ])
+    .expect("explicit --principal human:alice should succeed");
+    assert!(ok_cli.contains("\"dry_run\": true"), "{ok_cli}");
+
+    // [identity].principal in config.toml satisfies the requirement without --principal.
+    let cfg_ident = tmp.path().join("mu_identity.toml");
+    std::fs::write(
+        &cfg_ident,
+        r#"[identity]
+principal = "human:alice"
+
+[plugins.rbac]
+enabled = true
+
+[plugins.rbac.tenancy]
+mode = "multi_user"
+owners = ["human:alice"]
+"#,
+    )
+    .unwrap();
+    let ok_ident = run_store_migrate_cli(&[
+        "--store".into(),
+        "noop".into(),
+        "--config".into(),
+        cfg_ident.display().to_string(),
+    ])
+    .expect("[identity].principal should satisfy MultiUser migrate CLI");
+    assert!(ok_ident.contains("\"dry_run\": true"), "{ok_ident}");
+
+    // 2. MultiUser Store: consolidate_main_channel, reply_in_store, read_markers, and pause IDs.
+    let store = in_memory_store().with_multi_user(true).unwrap();
+    let alice = Caller::human("alice").unwrap();
+    let bob = Caller::human("bob").unwrap();
+
+    // Unbound MultiUser store rejects consolidate_main_channel without explicit caller.
+    let cons_err = consolidate_main_channel(&store).unwrap_err();
+    assert!(matches!(cons_err, CommitError::PermissionDenied(_)), "{cons_err:?}");
+
+    put(
+        &store,
+        &alice,
+        "post-mu-1",
+        &["message", "channel:general"],
+        json!({ "body": "hello from alice", "channel": "general", "created_at": 1_700_000_000_000i64 }),
+    );
+    let rep = consolidate_main_channel(&store.clone().with_caller(alice.clone())).unwrap();
+    assert!(rep.migrated_messages >= 1);
+
+    // reply_in_store with no explicit `to` must NOT emit event target "human:owner" on MultiUser.
+    let r_alice = reply_in_store(
+        &store,
+        &alice,
+        ReplyReq {
+            body: "Alice thread reply".into(),
+            thread_id: Some("post-mu-1".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let r_bob = reply_in_store(
+        &store,
+        &bob,
+        ReplyReq {
+            body: "Bob thread reply".into(),
+            thread_id: Some("post-mu-1".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_ne!(r_alice.message.id, r_bob.message.id);
+    // reply_in_store rejects human:owner on MultiUser store.
+    assert!(reply_in_store(
+        &store,
+        &Caller::raw(DEFAULT_HUMAN_PRINCIPAL),
+        ReplyReq { body: "forbidden".into(), ..Default::default() },
+    )
+    .is_err());
+
+    // Read markers in MultiUser mode reject human:owner widening and accept canonical alice/bob.
+    let mk_rm_op = |principal: &str, actor: &str, seq: i64| {
+        let mut values = std::collections::BTreeMap::new();
+        values.insert("id".into(), SqlVal::Text(read_marker_row_pk(principal, "ch:main")));
+        values.insert("principal".into(), SqlVal::Text(principal.into()));
+        values.insert("scope_key".into(), SqlVal::Text("ch:main".into()));
+        values.insert("last_read_seq".into(), SqlVal::Int(seq));
+        CommitOp::TablePut {
+            table: TABLE_UI_READ_MARKERS.into(),
+            pk: SqlVal::Text(read_marker_row_pk(principal, "ch:main")),
+            values,
+            actor: actor.into(),
+            silent: true,
+        }
+    };
+    let owner_rm_err = validate_read_marker_before_commit_with_mode(
+        DEFAULT_HUMAN_PRINCIPAL,
+        &[mk_rm_op("human:alice", DEFAULT_HUMAN_PRINCIPAL, 5)],
+        true,
+    )
+    .unwrap_err();
+    assert!(matches!(owner_rm_err, CommitError::PermissionDenied(_)), "{owner_rm_err:?}");
+    let spoof_rm_err = validate_read_marker_before_commit_with_mode(
+        "human:alice",
+        &[mk_rm_op("human:bob", "human:alice", 5)],
+        true,
+    )
+    .unwrap_err();
+    assert!(matches!(spoof_rm_err, CommitError::PermissionDenied(_)), "{spoof_rm_err:?}");
+    ensure_read_marker_table(&store).unwrap();
+    commit_with_monotonic_read_markers(
+        &store,
+        &alice,
+        &[],
+        &[mk_rm_op("human:alice", "human:alice", 10)],
+        impromptu_store::CommitMeta::default(),
+    )
+    .unwrap();
+    commit_with_monotonic_read_markers(
+        &store,
+        &bob,
+        &[],
+        &[mk_rm_op("human:bob", "human:bob", 12)],
+        impromptu_store::CommitMeta::default(),
+    )
+    .unwrap();
+
+    // Pause control IDs prioritize policy:swarm.task_dispatch.pause and omit state:human:owner:* in MultiUser.
+    let mu_pause_ids = external_pause_state_ids_with_mode("agent:lead", true);
+    assert_eq!(mu_pause_ids[0], POLICY_TASK_DISPATCH_PAUSE);
+    assert!(
+        !mu_pause_ids.iter().any(|id| id.contains(DEFAULT_HUMAN_PRINCIPAL)),
+        "MultiUser pause IDs must omit state:human:owner:*: {mu_pause_ids:?}"
+    );
+    let su_pause_ids = external_pause_state_ids_with_mode("agent:lead", false);
+    assert_eq!(su_pause_ids[0], POLICY_TASK_DISPATCH_PAUSE);
+    assert!(
+        su_pause_ids
+            .iter()
+            .any(|id| id == &format!("state:{DEFAULT_HUMAN_PRINCIPAL}:{STATE_TASK_DISPATCH_PAUSE}")),
+        "SingleUser pause IDs must keep legacy fallback: {su_pause_ids:?}"
+    );
+
+    // Full zero-human:owner artifact audit across nodes, tags, edges, and events.
+    for n in store.node_query(NodeQuery::default()).unwrap() {
+        assert!(
+            !n.id.contains(DEFAULT_HUMAN_PRINCIPAL) && n.owner != DEFAULT_HUMAN_PRINCIPAL,
+            "unexpected human:owner node: {n:?}"
+        );
+        assert!(
+            !n.tags.iter().any(|t| t.contains(DEFAULT_HUMAN_PRINCIPAL)),
+            "unexpected human:owner tag on {}",
+            n.id
+        );
+    }
+    for e in store.edge_list(None, None).unwrap() {
+        assert!(
+            !e.src.contains(DEFAULT_HUMAN_PRINCIPAL)
+                && !e.dst.as_str().contains(DEFAULT_HUMAN_PRINCIPAL),
+            "unexpected human:owner edge: {e:?}"
+        );
+    }
+    for ev in store.events_since(0, None).unwrap() {
+        assert!(
+            ev.actor != DEFAULT_HUMAN_PRINCIPAL && ev.target != DEFAULT_HUMAN_PRINCIPAL,
+            "unexpected human:owner event: {ev:?}"
+        );
+    }
+}

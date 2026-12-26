@@ -514,9 +514,11 @@ export function projectStoreGraph(
     });
   }
 
-  // Synthesize optimistic rows for queued/inflight/failed outbox entries not yet reflected in `nodes` (deduped by clientOpId & id).
+  // Synthesize optimistic rows for queued/inflight/failed outbox entries (plus acked entries with
+  // `ackSeq` retained by `createState` until SSE echo) not yet reflected in `nodes`.
   for (const entry of outbox) {
-    if (entry.status === 'acked' || confirmedOpIds.has(entry.clientOpId)) continue;
+    const isAcked = entry.status === 'acked';
+    if ((isAcked && typeof entry.ackSeq !== 'number') || confirmedOpIds.has(entry.clientOpId)) continue;
     for (const op of entry.ops) {
       if (!('PutNode' in op)) continue;
       const pn = op.PutNode;
@@ -526,7 +528,7 @@ export function projectStoreGraph(
       if (confirmedOpIds.has(opId)) {
         // Confirmed server node with a different server-assigned ID already arrived — suppress optimistic copy.
         const existing = drafts.get(id);
-        if (existing && (existing.pending || existing.status === 'failed')) drafts.delete(id);
+        if (existing && existing.isOptimisticOnly) drafts.delete(id);
         continue;
       }
       if (drafts.has(id) || deletedVersions.has(id)) continue;
@@ -582,11 +584,11 @@ export function projectStoreGraph(
         about,
         cites,
         attachments,
-        status: isFailed ? 'failed' : 'sending',
-        pending: !isFailed,
-        pendingStatus: entry.status,
+        status: isFailed ? 'failed' : isAcked ? 'sent' : 'sending',
+        pending: !isFailed && !isAcked,
+        pendingStatus: isAcked ? undefined : entry.status,
         clientOpId: opId,
-        errorMessage: entry.error?.message ?? entry.conflict?.reason ?? '',
+        errorMessage: isAcked ? '' : (entry.error?.message ?? entry.conflict?.reason ?? ''),
         tainted: false,
         isAudit: false,
       });
@@ -695,7 +697,7 @@ export function projectStoreGraph(
         const sId = summary.lastReplyId;
         for (const r of replies) {
           if (r.isOptimisticOnly) {
-            newerLive += 1;
+            if (r.id !== sId) newerLive += 1;
           } else if (sTs !== null && r.id !== sId) {
             // `version === 1` `updatedAt` matches the server commit timestamp stored on the reply
             // edge; edited replies fall back to `createdAt` so edits never inflate `replyCount`.

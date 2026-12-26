@@ -10,7 +10,7 @@
 
 use impromptu_store::backend::{
     canonical_caller_principal, compute_commit_request_hash, is_human_principal,
-    stamp_ops_for_caller, validate_id, DEFAULT_HUMAN_PRINCIPAL,
+    stamp_ops_for_caller, validate_id, validate_multi_user_principal, DEFAULT_HUMAN_PRINCIPAL,
 };
 use impromptu_store::{
     is_store_principal, store_table, Caller, CommitError, CommitMeta, CommitOp, CommitResult,
@@ -299,10 +299,24 @@ pub fn validate_read_marker_before_commit(
     caller: &str,
     ops: &[CommitOp],
 ) -> Result<(), CommitError> {
+    validate_read_marker_before_commit_with_mode(caller, ops, false)
+}
+
+/// Mode-aware variant of [`validate_read_marker_before_commit`] that disables the legacy
+/// `SingleUser` `DEFAULT_HUMAN_PRINCIPAL` widening when `multi_user` is `true`.
+pub fn validate_read_marker_before_commit_with_mode(
+    caller: &str,
+    ops: &[CommitOp],
+    multi_user: bool,
+) -> Result<(), CommitError> {
     if !ops_touch_read_markers(ops) {
         return Ok(());
     }
-    let caller_norm = canonical_caller_principal(caller).map_err(CommitError::PermissionDenied)?;
+    let caller_norm = if multi_user {
+        validate_multi_user_principal("caller", caller)?
+    } else {
+        canonical_caller_principal(caller).map_err(CommitError::PermissionDenied)?
+    };
     let is_allowed = |candidate: &str| {
         let Ok(norm) = canonical_caller_principal(candidate) else {
             return false;
@@ -310,10 +324,13 @@ pub fn validate_read_marker_before_commit(
         if is_store_principal(&norm) {
             return false;
         }
+        if multi_user && norm.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL) {
+            return false;
+        }
         if is_store_principal(&caller_norm) {
             true
-        } else if caller_norm == DEFAULT_HUMAN_PRINCIPAL {
-            // Default UI human session may write its resolved `human:<viewer>` alias
+        } else if !multi_user && caller_norm == DEFAULT_HUMAN_PRINCIPAL {
+            // Single-user default UI human session may write its resolved `human:<viewer>` alias
             // (narrowed further by HTTP `allowed_principals` in `/api/commit`).
             is_human_principal(&norm)
         } else {
@@ -404,6 +421,11 @@ pub fn commit_with_monotonic_read_markers(
     ops: &[CommitOp],
     mut meta: CommitMeta,
 ) -> Result<CommitResult, CommitError> {
+    if let Err(err) = validate_read_marker_before_commit_with_mode(&caller.principal, ops, true) {
+        if store.is_multi_user().map_err(CommitError::Backend)? {
+            return Err(err);
+        }
+    }
     if meta.client_op_id.is_some() && meta.request_hash.is_none() {
         let caller_canon =
             canonical_caller_principal(&caller.principal).map_err(CommitError::Validation)?;

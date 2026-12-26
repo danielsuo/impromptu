@@ -5222,5 +5222,322 @@ describe(
       assert.deepEqual(errors, [], `page/console errors: ${JSON.stringify(errors)}`);
       await cdp!.send('Page.navigate', { url: 'about:blank' });
     });
+
+    it('task-470: confines Select All strictly to a single message across Chat, Thread, and split Chat+Thread (1440x900, 443x862, 375x812, LTR & RTL)', async () => {
+      errors.length = 0;
+      const waitUntil = async (expr: string, label: string, timeoutMs = 12_000): Promise<void> => {
+        const deadline = Date.now() + timeoutMs;
+        while (Date.now() < deadline) {
+          if (await cdp!.eval<boolean>(expr).catch(() => false)) return;
+          await new Promise((r) => setTimeout(r, 40));
+        }
+        throw new Error(`timed out waiting for ${label}`);
+      };
+      const waitMounted = () => waitUntil(
+        `Boolean(window.__t6342 && document.querySelector('#pane-chat [data-message-id="msg-many"] .swarm-reply-bar'))`,
+        'task-470 workbench feed mount',
+      );
+      const runHardwareCtrlA = async (): Promise<void> => {
+        await cdp!.send('Input.dispatchKeyEvent', {
+          type: 'rawKeyDown',
+          key: 'a',
+          code: 'KeyA',
+          modifiers: 2, // Ctrl on Linux
+          windowsVirtualKeyCode: 65,
+          nativeVirtualKeyCode: 65,
+          commands: ['selectAll'],
+        });
+        await cdp!.send('Input.dispatchKeyEvent', {
+          type: 'keyUp',
+          key: 'a',
+          code: 'KeyA',
+          modifiers: 2,
+          windowsVirtualKeyCode: 65,
+          nativeVirtualKeyCode: 65,
+        });
+        await waitFrames(cdp!, 2);
+      };
+
+      const assertSingleMsgSelection = (got: string, wantSubstr: string, forbidden: RegExp, label: string): void => {
+        assert.ok(got.includes(wantSubstr), `${label}: expected "${wantSubstr}" in ${JSON.stringify(got)}`);
+        assert.doesNotMatch(got, forbidden, `${label}: leaked cross-message/chrome text: ${JSON.stringify(got)}`);
+      };
+
+      // Navigate to live Workbench Chat + Thread harness and seed rich/system/first/middle/last/sole messages.
+      await setViewport(cdp!, 1440, 900, false);
+      await cdp!.send('Page.navigate', { url: `${origin}/` });
+      await waitMounted();
+      await cdp!.eval(`(async () => {
+        const { transport, pageAc } = window.__t6342;
+        const t0 = Date.UTC(2026, 11, 20, 6, 0, 0);
+        const fence = String.fromCharCode(96, 96, 96);
+        await transport.commit({
+          storeId: 'default',
+          clientOpId: 't470-seed',
+          preconditions: [],
+          ops: [
+            { PutNode: { id: 'msg-t470-code', tags: ['message'], body: { author: 'agent:worker1', text: 'Check code:\\n\\n' + fence + 'ts\\nexport const ok = 1;\\n' + fence, seq: 901, created_at: t0 } } },
+            { PutNode: { id: 'msg-t470-audit', tags: ['message', 'audit'], body: { author: 'system', kind: 'audit', text: 'System notice alpha', seq: 902, created_at: t0 + 1000 } } },
+            { PutNode: { id: 'msg-t470-tail', tags: ['message'], body: { author: 'alex', text: 'Final tail message body', seq: 903, created_at: t0 + 2000 } } },
+            { PutNode: { id: 'msg-t470-solo-root', tags: ['message'], body: { author: 'jdoe', text: 'Sole thread root only', seq: 904, created_at: t0 + 3000 } } },
+          ],
+        }, pageAc.signal);
+      })()`);
+      await waitUntil(
+        `Boolean(document.querySelector('#pane-chat [data-message-id="msg-t470-tail"]') && document.querySelector('#pane-chat [data-message-id="msg-t470-code"] imp-code-block [data-part="line"]'))`,
+        't470 seeded rows mounted',
+      );
+
+      for (const dir of ['ltr', 'rtl'] as const) {
+        await cdp!.eval(`document.documentElement.dir = ${JSON.stringify(dir)};`);
+        await waitFrames(cdp!, 3);
+
+        // --- A. Desktop 1440x900 split Chat + Thread ---
+        await setViewport(cdp!, 1440, 900, false);
+        // Open msg-one thread so desktop split Chat + Thread are both visible simultaneously.
+        await cdp!.eval(`window.__t6342.wb.setParams({ view: 'chat', thread: 'msg-one' })`);
+        await waitUntil(
+          `Boolean(document.querySelector('#pane-chat-detail .swarm-thread[data-open="true"] [data-message-id="msg-one"]') && document.querySelector('#pane-chat-detail [data-message-id="reply-1-of-one"]'))`,
+          `split Chat+Thread ready (${dir})`,
+        );
+        await waitFrames(cdp!, 3);
+
+        // A1. Caret & partial selection in first Chat message -> single & repeated Ctrl+A + native execCommand('selectAll').
+        await cdp!.eval(`(() => {
+          const feed = document.querySelector('#pane-chat imp-feed');
+          feed.scrollToItem('msg-long-zero', { align: 'start' });
+        })()`);
+        await waitUntil(`Boolean(document.querySelector('#pane-chat [data-message-id="msg-long-zero"] imp-markdown p'))`, `first chat msg visible (${dir})`);
+        await cdp!.eval(`(() => {
+          document.activeElement?.blur?.();
+          const p = document.querySelector('#pane-chat [data-message-id="msg-long-zero"] imp-markdown p');
+          const sel = window.getSelection();
+          sel.collapse(p.firstChild, 2);
+        })()`);
+        await runHardwareCtrlA();
+        const firstCtrlA = await cdp!.eval<string>(`window.getSelection().toString()`);
+        assertSingleMsgSelection(firstCtrlA, 'detailed status update.', /Follow-up note|Final tail message|Thread|1 reply|Testing\?|alex/i, `${dir} desktop first Ctrl+A`);
+        await runHardwareCtrlA();
+        assert.equal(await cdp!.eval<string>(`window.getSelection().toString()`), firstCtrlA, `${dir} desktop repeated Ctrl+A stays confined`);
+
+        await cdp!.eval(`(() => {
+          const p = document.querySelector('#pane-chat [data-message-id="msg-long-zero"] imp-markdown p');
+          window.getSelection().setBaseAndExtent(p.firstChild, 0, p.firstChild, 6);
+          document.execCommand('selectAll');
+        })()`);
+        await waitFrames(cdp!, 2);
+        assertSingleMsgSelection(
+          await cdp!.eval<string>(`window.getSelection().toString()`),
+          'detailed status update.',
+          /Follow-up note|Final tail message|Thread|1 reply|Testing\?|alex/i,
+          `${dir} desktop first native selectAll`,
+        );
+
+        // A2. Compact row gutter click -> Ctrl+A & native selectAll confine strictly to compact body.
+        await cdp!.eval(`(() => {
+          const row = document.querySelector('#pane-chat [data-message-id="msg-compact-one"]');
+          const gutter = row.querySelector('.swarm-compact-time');
+          gutter.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, pointerType: 'mouse', button: 0, clientX: 4, clientY: 4 }));
+          window.getSelection().removeAllRanges();
+          gutter.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, pointerType: 'mouse', button: 0, clientX: 4, clientY: 4 }));
+          document.activeElement?.blur?.();
+        })()`);
+        await runHardwareCtrlA();
+        assert.equal(
+          await cdp!.eval<string>(`window.getSelection().toString().trim()`),
+          'Follow-up note in the same 5-minute window.',
+          `${dir} desktop compact gutter Ctrl+A`,
+        );
+
+        // A3. Message header click on rich code-block message -> Ctrl+A selects strictly that message body (no Copy / author / siblings).
+        await cdp!.eval(`(() => {
+          document.querySelector('#pane-chat imp-feed').jumpToLatest();
+        })()`);
+        await waitUntil(`Boolean(document.querySelector('#pane-chat [data-message-id="msg-t470-code"] .imp-message-header'))`, `code row visible (${dir})`);
+        await cdp!.eval(`(() => {
+          const head = document.querySelector('#pane-chat [data-message-id="msg-t470-code"] .imp-message-header');
+          head.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, pointerType: 'mouse', button: 0, clientX: 6, clientY: 6 }));
+          window.getSelection().removeAllRanges();
+          head.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, pointerType: 'mouse', button: 0, clientX: 6, clientY: 6 }));
+          document.activeElement?.blur?.();
+        })()`);
+        await runHardwareCtrlA();
+        const codeSel = await cdp!.eval<string>(`window.getSelection().toString()`);
+        assertSingleMsgSelection(codeSel, 'export const ok = 1;', /Final tail message|System notice alpha|worker1|Copy|Thread/i, `${dir} desktop code-block message header Ctrl+A`);
+
+        // A4. System/audit row -> Ctrl+A selects strictly the audit text (not timestamp or sibling messages).
+        await cdp!.eval(`(() => {
+          const row = document.querySelector('#pane-chat [data-message-id="msg-t470-audit"]');
+          row.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, pointerType: 'mouse', button: 0, clientX: 8, clientY: 8 }));
+          window.getSelection().removeAllRanges();
+          row.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, pointerType: 'mouse', button: 0, clientX: 8, clientY: 8 }));
+          document.activeElement?.blur?.();
+        })()`);
+        await runHardwareCtrlA();
+        assert.equal(
+          await cdp!.eval<string>(`window.getSelection().toString().trim()`),
+          'System notice alpha',
+          `${dir} desktop audit row Ctrl+A`,
+        );
+
+        // A5. Split-pane Thread: native selectAll on thread root (first) and last reply (last) + right-click contextmenu + container focusin.
+        await cdp!.eval(`(() => {
+          const rootTxt = document.querySelector('#pane-chat-detail [data-message-id="msg-one"] imp-markdown p').firstChild;
+          const sel = window.getSelection();
+          sel.setBaseAndExtent(rootTxt, 0, rootTxt, 4);
+          document.execCommand('selectAll');
+        })()`);
+        await waitFrames(cdp!, 2);
+        assert.equal(
+          await cdp!.eval<string>(`window.getSelection().toString().trim()`),
+          'Testing?',
+          `${dir} desktop split Thread root native selectAll`,
+        );
+
+        await cdp!.eval(`(() => {
+          const th = document.querySelector('#pane-chat-detail .swarm-thread');
+          const rTxt = document.querySelector('#pane-chat-detail [data-message-id="reply-1-of-one"] imp-markdown p').firstChild;
+          rTxt.parentElement.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, pointerType: 'mouse', button: 2, clientX: 12, clientY: 12 }));
+          window.getSelection().setBaseAndExtent(rTxt, 0, rTxt, 3);
+          rTxt.parentElement.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+          th.focus();
+          document.execCommand('selectAll');
+        })()`);
+        await waitFrames(cdp!, 2);
+        const replyNativeSel = await cdp!.eval<string>(`window.getSelection().toString().trim()`);
+        assert.equal(replyNativeSel, 'First reply on msg-one', `${dir} desktop split Thread last reply native selectAll`);
+
+        // A6. Escape clears active message selection WITHOUT closing the open split Thread on first press!
+        await sendKey(cdp!, 'Escape', 'Escape', 27);
+        await waitFrames(cdp!, 2);
+        assert.equal(await cdp!.eval<string>(`window.getSelection().toString()`), '', `${dir} Escape clears message selection`);
+        assert.equal(await cdp!.eval<string>(`window.__t6342.wb.params.peek().thread`), 'msg-one', `${dir} first Escape must only clear selection, keeping Thread open`);
+
+        // A7. Switching to sole-message Thread & focusing pane/feed/body:
+        //     (i) pane/feed/body focus with no targeted message suppresses whole-page Ctrl+A and native selectAll.
+        //     (ii) sole message body selection + native selectAll confines strictly to sole message body.
+        await cdp!.eval(`window.__t6342.wb.setParams({ view: 'chat', thread: 'msg-t470-solo-root' })`);
+        await waitUntil(`Boolean(document.querySelector('#pane-chat-detail [data-message-id="msg-t470-solo-root"] imp-markdown p'))`, `sole thread ready (${dir})`);
+        await cdp!.eval(`(() => {
+          const sec = document.querySelector('#pane-chat .swarm-feed');
+          sec.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, pointerType: 'mouse', button: 0, clientX: 2, clientY: 2 }));
+          window.getSelection().removeAllRanges();
+          sec.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, pointerType: 'mouse', button: 0, clientX: 2, clientY: 2 }));
+          document.querySelector('#pane-chat-detail .swarm-thread').focus();
+        })()`);
+        await runHardwareCtrlA();
+        assert.equal(await cdp!.eval<string>(`window.getSelection().toString()`), '', `${dir} Ctrl+A with empty thread pane focused must select nothing`);
+        await cdp!.eval(`document.activeElement?.blur?.(); document.body.focus();`);
+        await runHardwareCtrlA();
+        assert.equal(await cdp!.eval<string>(`window.getSelection().toString()`), '', `${dir} Ctrl+A with document.body focused must select nothing`);
+
+        await cdp!.eval(`(() => {
+          const p = document.querySelector('#pane-chat-detail [data-message-id="msg-t470-solo-root"] imp-markdown p');
+          window.getSelection().collapse(p.firstChild, 2);
+          document.execCommand('selectAll');
+        })()`);
+        await waitFrames(cdp!, 2);
+        assert.equal(
+          await cdp!.eval<string>(`window.getSelection().toString().trim()`),
+          'Sole thread root only',
+          `${dir} sole message native selectAll`,
+        );
+
+        // A8. Omnibox & FilterBox Select All remain 100% native.
+        await cdp!.eval(`(() => {
+          const inp = window.__t6342.wb.omnibox.element.inputElement;
+          window.__t6342.wb.omnibox.element.value = 'My omnibox draft';
+          inp.focus();
+        })()`);
+        await runHardwareCtrlA();
+        assert.equal(await cdp!.eval<string>(`window.getSelection().toString().trim()`), 'My omnibox draft', `${dir} omnibox Ctrl+A untouched`);
+        await cdp!.eval(`window.__t6342.wb.omnibox.element.value = ''; window.__t6342.wb.omnibox.element.inputElement.blur();`);
+
+        await cdp!.eval(`(() => {
+          const bar = document.querySelector('#pane-chat .swarm-feed-bar');
+          const fb = document.querySelector('#pane-chat imp-filter-box');
+          if (bar) { bar.dataset.t470WasHidden = String(bar.hidden); bar.hidden = false; }
+          if (fb) {
+            fb.dataset.t470WasHidden = String(fb.hidden);
+            fb.hidden = false;
+            fb.open = true;
+            fb.value = 'alpha filter';
+            fb.inputElement.focus();
+            fb.inputElement.setSelectionRange(0, 0);
+          }
+        })()`);
+        await runHardwareCtrlA();
+        const fbSel = await cdp!.eval<string>(`(() => {
+          const fb = document.querySelector('#pane-chat imp-filter-box');
+          const inp = fb?.inputElement;
+          return inp ? inp.value.slice(inp.selectionStart, inp.selectionEnd) : '';
+        })()`);
+        assert.equal(fbSel, 'alpha filter', `${dir} filter-box Ctrl+A untouched`);
+        await cdp!.eval(`(() => {
+          const bar = document.querySelector('#pane-chat .swarm-feed-bar');
+          const fb = document.querySelector('#pane-chat imp-filter-box');
+          if (fb) {
+            fb.value = '';
+            fb.open = false;
+            if (fb.dataset.t470WasHidden === 'true') { fb.hidden = true; delete fb.dataset.t470WasHidden; }
+            fb.inputElement?.blur();
+          }
+          if (bar && bar.dataset.t470WasHidden === 'true') { bar.hidden = true; delete bar.dataset.t470WasHidden; }
+        })()`);
+
+        // --- B. Mobile coarse touch viewports (443x862 & 375x812) ---
+        for (const [mw, mh] of [[443, 862], [375, 812]] as const) {
+          await setViewport(cdp!, mw, mh, true);
+          await cdp!.eval(`window.__t6342.wb.setParams({ view: 'chat', thread: '' })`);
+          await waitUntil(`Boolean(document.querySelector('#pane-chat [data-message-id="msg-t470-tail"] imp-markdown p'))`, `mobile ${mw}x${mh} chat ready (${dir})`);
+          // Simulate mobile touch long-press word selection -> OS touch-callout Select All on last message in Chat.
+          await cdp!.eval(`(() => {
+            const p = document.querySelector('#pane-chat [data-message-id="msg-t470-tail"] imp-markdown p');
+            p.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, pointerType: 'touch', isPrimary: true, button: 0, clientX: 40, clientY: 40 }));
+            window.getSelection().setBaseAndExtent(p.firstChild, 0, p.firstChild, 5);
+            p.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, pointerType: 'touch', isPrimary: true, button: 0, clientX: 40, clientY: 40 }));
+            document.execCommand('selectAll');
+          })()`);
+          await waitFrames(cdp!, 2);
+          assert.equal(
+            await cdp!.eval<string>(`window.getSelection().toString().trim()`),
+            'Final tail message body',
+            `${dir} mobile ${mw}x${mh} last-message touch-callout selectAll`,
+          );
+
+          // Tap outside clears selection on mobile.
+          await cdp!.eval(`(() => {
+            const top = document.querySelector('#pane-topbar');
+            top.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, pointerType: 'touch', isPrimary: true, button: 0, clientX: 10, clientY: 10 }));
+            top.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, pointerType: 'touch', isPrimary: true, button: 0, clientX: 10, clientY: 10 }));
+          })()`);
+          await waitFrames(cdp!, 2);
+          assert.equal(await cdp!.eval<string>(`window.getSelection().toString()`), '', `${dir} mobile ${mw}x${mh} tap outside clears selection`);
+
+          // Mobile Thread view: sole/first message touch-callout selectAll stays strictly bounded.
+          await cdp!.eval(`window.__t6342.wb.setParams({ view: 'chat', thread: 'msg-one' })`);
+          await waitUntil(`Boolean(document.querySelector('#pane-chat-detail .swarm-thread[data-open="true"] [data-message-id="msg-one"] imp-markdown p'))`, `mobile ${mw}x${mh} thread ready (${dir})`);
+          await cdp!.eval(`(() => {
+            const p = document.querySelector('#pane-chat-detail [data-message-id="msg-one"] imp-markdown p');
+            p.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, pointerType: 'touch', isPrimary: true, button: 0, clientX: 30, clientY: 30 }));
+            window.getSelection().setBaseAndExtent(p.firstChild, 0, p.firstChild, 4);
+            p.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, pointerType: 'touch', isPrimary: true, button: 0, clientX: 30, clientY: 30 }));
+            document.execCommand('selectAll');
+          })()`);
+          await waitFrames(cdp!, 2);
+          assert.equal(
+            await cdp!.eval<string>(`window.getSelection().toString().trim()`),
+            'Testing?',
+            `${dir} mobile ${mw}x${mh} Thread touch-callout selectAll`,
+          );
+        }
+      }
+
+      await cdp!.eval(`document.documentElement.dir = 'ltr';`);
+      await setViewport(cdp!, 1440, 900, false);
+      assert.deepEqual(await cdp!.eval<string[]>('window.__t6342.widgetErrors'), []);
+      assert.deepEqual(errors, [], `page/console errors: ${JSON.stringify(errors)}`);
+      await cdp!.send('Page.navigate', { url: 'about:blank' });
+    });
   },
 );

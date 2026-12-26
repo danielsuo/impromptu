@@ -133,6 +133,9 @@ async fn build_authoritative_store_inner(
     if let Some(hooks) = auth.preinstalled_hooks().cloned() {
         let store = Store::from_backend_unhooked(backend).with_hooks(hooks);
         if !read_only {
+            if auth.is_multi_user() {
+                auth::ensure_store_multi_user(&store).await.map_err(|e| e.message)?;
+            }
             store.replay_after_cursor().await?;
             store.start_periodic_cron_tick(auth.cron_tick_interval(), auth.shutdown().cloned());
         }
@@ -189,6 +192,9 @@ async fn build_authoritative_store_inner(
             s.ensure_hooks(store_key.clone())?
         }
     };
+    if !read_only && auth.is_multi_user() {
+        auth::ensure_store_multi_user(&store).await.map_err(|e| e.message)?;
+    }
     if !disable_protected_writes {
         if let (Some(init), Some(hooks)) = (auth.store_initializer(), store.hooks()) {
             hooks.run_initializer_once(|| init(&store, pw_cfg_path))?;
@@ -1132,11 +1138,6 @@ async fn handle_tool_call(
         ));
     }
     let state = oop_state.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let eff_caller = if tool_door != DoorClass::Read {
-        session.authorize_tool_caller(&state.caller)?
-    } else {
-        state.caller.clone()
-    };
     let mut entries = table.snapshot().await?;
     if entries.is_empty() {
         if let Some(target) = state.store_target {
@@ -1176,6 +1177,18 @@ async fn handle_tool_call(
             format!("store '{resolved_alias}' is read-only"),
         ));
     }
+    let eff_caller = if tool_door != DoorClass::Read {
+        let target_store = entries
+            .iter()
+            .find(|(id, _, _)| id == resolved_alias)
+            .map(|(_, st, _)| st);
+        session
+            .authorize_commit_for_store(target_store, Some(&state.caller.principal), &[], &[])
+            .await?
+            .0
+    } else {
+        state.caller.clone()
+    };
     let allowed_siblings = session.server().allowed_siblings();
     let slots = entries
         .into_iter()
@@ -1431,6 +1444,12 @@ fn register_open_close(
                 };
                 RpcError::new(code, e)
             })?;
+            let head_seq = if !read_only && session.server().is_multi_user() {
+                let b = store.backend().clone();
+                run_blocking(move || head_seq_sync(b.as_ref())).await?
+            } else {
+                head_seq
+            };
             let isolated_edge_kinds = store.backend().isolated_edge_kinds();
             let store_id = t.insert(None, store, read_only).await;
             Ok(StoreOpenResult {
@@ -1502,8 +1521,19 @@ fn register_open_close(
                     .with_hooks(shared),
                 None => Store::from_backend(sib_backend).with_protected_writes(live_pw),
             };
-            let isolated_edge_kinds = sib_store.backend().isolated_edge_kinds();
             let read_only = primary_ro || unauth;
+            let head_seq = if !read_only {
+                auth::propagate_sibling_multi_user(
+                    &primary_store,
+                    &sib_store,
+                    s.server().is_multi_user(),
+                    head_seq,
+                )
+                .await?
+            } else {
+                head_seq
+            };
+            let isolated_edge_kinds = sib_store.backend().isolated_edge_kinds();
             let store_id = t.insert(None, sib_store, read_only).await;
             Ok(StoreOpenSiblingResult {
                 opened: Some(StoreOpenResult {
@@ -1649,14 +1679,25 @@ fn register_rw_methods(
         let (t, s) = (t_commit.clone(), s_commit.clone());
         async move {
             s.require_method_auth(METHOD_STORE_COMMIT)?;
+            let (store, read_only) = t.get_store_with_ro(&p.store_id).await?;
             let (caller, allowed_roles) = s
-                .authorize_commit(p.caller.as_deref(), &p.ops, &p.delegated_tags)
-                .map_err(commit_error_to_rpc)?;
+                .authorize_commit_for_store(
+                    Some(&store),
+                    p.caller.as_deref(),
+                    &p.ops,
+                    &p.delegated_tags,
+                )
+                .await?;
+            if read_only {
+                return Err(RpcError::new(
+                    RpcErrorCode::Forbidden,
+                    format!("store '{}' is read-only", p.store_id),
+                ));
+            }
             let policy = s.read_policy();
             policy
                 .authorize_commit_tables(&p.preconditions, &p.ops)
                 .map_err(commit_error_to_rpc)?;
-            let store = t.get_writable_store(&p.store_id).await?;
             if !matches!(policy, SessionReadPolicy::AllowAll) {
                 let b = store.backend().clone();
                 let pre = p.preconditions.clone();
@@ -1694,9 +1735,17 @@ fn register_rw_methods(
         let (t, s) = (t_res_op.clone(), s_res_op.clone());
         async move {
             s.require_method_auth(METHOD_STORE_RESERVE_OP)?;
-            let (caller, _) =
-                s.authorize_commit(Some(&p.caller), &[], &[]).map_err(commit_error_to_rpc)?;
-            let b = t.get_writable(&p.store_id).await?;
+            let (store, read_only) = t.get_store_with_ro(&p.store_id).await?;
+            let (caller, _) = s
+                .authorize_commit_for_store(Some(&store), Some(&p.caller), &[], &[])
+                .await?;
+            if read_only {
+                return Err(RpcError::new(
+                    RpcErrorCode::Forbidden,
+                    format!("store '{}' is read-only", p.store_id),
+                ));
+            }
+            let b = store.backend().clone();
             run_blocking(move || {
                 b.reserve_op(&caller.principal, &p.client_op_id, &p.boot_id, &p.request_hash)
                     .map_err(commit_error_to_rpc)
@@ -1710,9 +1759,17 @@ fn register_rw_methods(
         let (t, s) = (t_cmp_op.clone(), s_cmp_op.clone());
         async move {
             s.require_method_auth(METHOD_STORE_COMPLETE_OP)?;
-            let (caller, _) =
-                s.authorize_commit(Some(&p.caller), &[], &[]).map_err(commit_error_to_rpc)?;
-            let b = t.get_writable(&p.store_id).await?;
+            let (store, read_only) = t.get_store_with_ro(&p.store_id).await?;
+            let (caller, _) = s
+                .authorize_commit_for_store(Some(&store), Some(&p.caller), &[], &[])
+                .await?;
+            if read_only {
+                return Err(RpcError::new(
+                    RpcErrorCode::Forbidden,
+                    format!("store '{}' is read-only", p.store_id),
+                ));
+            }
+            let b = store.backend().clone();
             run_blocking(move || {
                 b.complete_op(&caller.principal, &p.client_op_id, &p.boot_id, p.completion)
                     .map_err(commit_error_to_rpc)
@@ -1726,9 +1783,17 @@ fn register_rw_methods(
         let (t, s) = (t_unk_op.clone(), s_unk_op.clone());
         async move {
             s.require_method_auth(METHOD_STORE_FAIL_OP_UNKNOWN)?;
-            let (caller, _) =
-                s.authorize_commit(Some(&p.caller), &[], &[]).map_err(commit_error_to_rpc)?;
-            let b = t.get_writable(&p.store_id).await?;
+            let (store, read_only) = t.get_store_with_ro(&p.store_id).await?;
+            let (caller, _) = s
+                .authorize_commit_for_store(Some(&store), Some(&p.caller), &[], &[])
+                .await?;
+            if read_only {
+                return Err(RpcError::new(
+                    RpcErrorCode::Forbidden,
+                    format!("store '{}' is read-only", p.store_id),
+                ));
+            }
+            let b = store.backend().clone();
             run_blocking(move || {
                 b.fail_op_unknown(&caller.principal, &p.client_op_id, &p.boot_id)
                     .map(|record| StoreOpStatusResult { record, commit: None })
@@ -1743,9 +1808,11 @@ fn register_rw_methods(
         let (t, s) = (t_stat_op.clone(), s_stat_op.clone());
         async move {
             s.require_method_auth(METHOD_STORE_OP_STATUS)?;
-            let (caller, _) =
-                s.authorize_commit(Some(&p.caller), &[], &[]).map_err(commit_error_to_rpc)?;
-            let b = t.get(&p.store_id).await?;
+            let (store, _) = t.get_store_with_ro(&p.store_id).await?;
+            let (caller, _) = s
+                .authorize_commit_for_store(Some(&store), Some(&p.caller), &[], &[])
+                .await?;
+            let b = store.backend().clone();
             run_blocking(move || match p.expected_request_hash {
                 Some(req_hash) => b
                     .lookup_commit_dedupe(&caller.principal, &p.client_op_id, &req_hash)

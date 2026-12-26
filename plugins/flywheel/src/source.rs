@@ -145,6 +145,7 @@ pub fn build_source_with_owner(
 pub struct StoreChannelSource {
     cfg: FlywheelSourceConfig,
     channel: String,
+    instance_owner: Option<String>,
     trusted_authors: Vec<String>,
 }
 
@@ -165,12 +166,18 @@ impl StoreChannelSource {
         Self {
             cfg,
             channel,
+            instance_owner: instance_owner.map(str::to_string),
             trusted_authors,
         }
     }
 
-    fn is_trusted(&self, author: &str) -> bool {
-        author_matches_trusted(author, &self.trusted_authors)
+    fn trusted_authors_for_mode(&self, multi_user: bool) -> Vec<String> {
+        if multi_user {
+            self.cfg
+                .effective_trusted_authors_with_mode(self.instance_owner.as_deref(), true)
+        } else {
+            self.trusted_authors.clone()
+        }
     }
 }
 
@@ -231,6 +238,8 @@ impl FlywheelSource for StoreChannelSource {
                 return Ok(Vec::new());
             }
 
+            let multi_user = store.is_multi_user()?;
+            let effective_trusted = self.trusted_authors_for_mode(multi_user);
             let links = collect_task_feedback_links(store)?;
             let mut items = Vec::new();
             let mut seen_ids = HashSet::new();
@@ -251,11 +260,13 @@ impl FlywheelSource for StoreChannelSource {
                         continue;
                     }
                 }
-                if let Some(item) =
-                    node_to_store_source_item(&self.cfg.id, &self.channel, &node, |a| {
-                        self.is_trusted(a)
-                    })
-                {
+                if let Some(item) = node_to_store_source_item(
+                    &self.cfg.id,
+                    &self.channel,
+                    &node,
+                    multi_user,
+                    |a| author_matches_trusted(a, &effective_trusted),
+                ) {
                     if seen_ids.insert(item.source_item_id.clone()) {
                         items.push(item);
                     }
@@ -659,6 +670,7 @@ fn node_to_store_source_item(
     source_name: &str,
     channel: &str,
     node: &Node,
+    multi_user: bool,
     is_trusted: impl Fn(&str) -> bool,
 ) -> Option<SourceItem> {
     let body = node
@@ -703,7 +715,7 @@ fn node_to_store_source_item(
     // `TrustedOwners`. Single-user local UI sessions (`human:owner` / `human:local`) may carry a
     // UI-resolved human `body.author` (`human:<viewer>`); non-owner or non-human `body.author`
     // values remain fail-closed even when `human:owner` is trusted.
-    let (author, trusted_author) = if is_single_user_ui_principal(&node.owner) {
+    let (author, trusted_author) = if !multi_user && is_single_user_ui_principal(&node.owner) {
         match body_author {
             Some(candidate) if is_display_human_author(candidate) => {
                 (candidate.to_string(), is_trusted(candidate))
@@ -711,11 +723,13 @@ fn node_to_store_source_item(
             Some(other) => (other.to_string(), false),
             None => (node.owner.clone(), is_trusted(&node.owner)),
         }
-    } else if is_human_principal_ci(&node.owner) {
+    } else if is_human_principal_ci(&node.owner)
+        && (!multi_user || !is_single_user_ui_principal(&node.owner))
+    {
         (node.owner.clone(), is_trusted(&node.owner))
     } else {
-        // Never ingest or auto-accept agent-authored, `store`-authored, or non-human nodes as
-        // trusted feedback; keep `trusted_author = false` unconditionally.
+        // Never ingest or auto-accept agent-authored, `store`-authored, or non-human nodes
+        // (nor `human:owner`/`human:local` on `MultiUser` Stores) as trusted feedback.
         (node.owner.clone(), false)
     };
     let file_scopes = node

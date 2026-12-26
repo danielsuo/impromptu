@@ -13,6 +13,7 @@ import type { ImpBadge } from '@imp/components/badge.js';
 import type { ImpButton } from '@imp/components/button.js';
 import { type FeedScrollState, type ImpFeed, defineFeed } from '@imp/components/feed.js';
 import type { FrameHostBridge } from '@imp/components/frame.js';
+import { attachMessageSelectScope } from '@imp/components/message_helpers.js';
 import { filterLiveOptimisticWakes } from './outbox.js';
 import { BOTTOM_THRESHOLD_PX } from '@imp/components/scroll.js';
 import { type ImpStateCard, defineStateCard } from '@imp/components/state_card.js';
@@ -109,6 +110,7 @@ import {
   acquireActivityPreviewStore,
   applyRowActivityWhenConnected,
   createThreadActivityBar,
+  preserveFeedBottom,
   projectLiveActivity,
   resolveThreadPreview,
   scheduleActivityExpiry,
@@ -231,7 +233,9 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
     wrap.tabIndex = -1;
     wrap.setAttribute('autofocus', '');
     wrap.dataset['surface'] = SWARM_THREAD_KIND;
+    wrap.dataset['impSelectSurface'] = '';
     wrap.dataset['open'] = 'false';
+    attachMessageSelectScope(doc, sig);
     wrap.hidden = true;
     wrap.setAttribute('aria-hidden', 'true');
     wrap.setAttribute('aria-label', 'Thread');
@@ -442,11 +446,11 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
     };
 
     preserveBottomOnBarChange = (mutate: () => boolean): void => {
-      const wasAtBottom = !pendingInitialPosition && isPaneVisible() && isScrollerAtBottom();
-      const layoutChanged = mutate();
-      if (wasAtBottom && layoutChanged) {
-        feed.jumpToLatest();
-      }
+      preserveFeedBottom(feed, mutate, {
+        visible: !pendingInitialPosition && isPaneVisible(),
+        rebase: true,
+        bottomPx: BOTTOM_THRESHOLD_PX,
+      });
     };
 
     const setUnreadDivider = (key: string | null): void => {
@@ -1067,10 +1071,11 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
             lastRowsRef = rows;
             searchDirty = true;
             applyFeedItemsPreservingFocus(doc, feed, rows);
-            if (latestActivityByMessage.size > 0) {
-              syncMountedFeedActivity(feed, latestActivityByMessage, latestActivityByMessage, agentLinks);
-            }
-            prov.resync();
+            preserveFeedBottom(feed, () => {
+              const a = latestActivityByMessage.size > 0
+                && syncMountedFeedActivity(feed, latestActivityByMessage, latestActivityByMessage, agentLinks);
+              return prov.resync() || a;
+            }, { visible: !threadChanged && !pendingInitialPosition && isPaneVisible() });
           }
           if (threadChanged) {
             positionOnOpen(boundary?.firstUnreadKey ?? null);
@@ -1155,20 +1160,23 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
       clearActivityTimer();
       const clearMounted = (): void => {
         let changed = false;
-        if (latestActivityByMessage.size > 0) {
-          const prev = latestActivityByMessage;
-          latestActivityByMessage = new Map();
-          if (syncMountedFeedActivity(feed, prev, latestActivityByMessage, agentLinks)) changed = true;
-        }
-        latestActivityByThread = new Map();
-        if (!activityBar.el.hidden) {
+        const hasAct = latestActivityByMessage.size > 0;
+        const wasBar = !activityBar.el.hidden;
+        if (hasAct || wasBar) {
           preserveBottomOnBarChange(() => {
+            let layout = wasBar;
+            if (hasAct) {
+              const prev = latestActivityByMessage;
+              latestActivityByMessage = new Map();
+              if (syncMountedFeedActivity(feed, prev, latestActivityByMessage, agentLinks)) { changed = true; layout = true; }
+            }
             if (activityBar.clear()) changed = true;
-            return true;
+            return layout;
           });
         } else if (activityBar.clear()) {
           changed = true;
         }
+        latestActivityByThread = new Map();
         if (changed) drv.bumpEpoch();
       };
       if (!threadIdSig.value) {
@@ -1223,8 +1231,6 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
       const prev = latestActivityByMessage;
       latestActivityByMessage = byMessage;
       latestActivityByThread = byThread;
-      let changed = syncMountedFeedActivity(feed, prev, byMessage, agentLinks);
-
       const previewModel = feed.hidden
         ? null
         : resolveThreadPreview({
@@ -1236,10 +1242,12 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
             getTrace: previewStore.getTrace,
             lookupTaskActiveForm,
           });
+      let changed = false;
       preserveBottomOnBarChange(() => {
+        const rowChanged = syncMountedFeedActivity(feed, prev, byMessage, agentLinks);
         const upd = activityBar.update(vm.rootId, previewModel, nowMs);
-        if (upd.changed) changed = true;
-        return upd.layoutChanged;
+        changed = rowChanged || upd.changed;
+        return rowChanged || upd.layoutChanged;
       });
       if (changed) drv.bumpEpoch();
 

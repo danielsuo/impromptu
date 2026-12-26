@@ -369,13 +369,15 @@ Checked directly against the repository on `2026-12-22`:
         (issuing a 30-day revocable `imp_ui_device` cookie), and `LOGIN_HTML`
         accepts 8-character pairing codes (`K7M4-P9Q2`) when
         `device_auth = true`.
-    4.  *`imp pair` CLI (shipped in M1) & Workbench Remote Access panel
-        (`[planned: M2]`):* `POST /api/auth/pair/start`, read-only
+    4.  *`imp pair` CLI (shipped in M1) & Workbench Remote Access panel (shipped
+        in M2):* `POST /api/auth/pair/start`, read-only
         `GET /api/auth/remote-access`, zero-dep ISO/IEC 18004 QR helpers
         (`encode_qr`, `render_qr_terminal`), offline `DeviceAuthStore` helpers,
         and `imp pair {list, revoke}` ship across `ui/src/{tailscale,
         device_auth}.rs` and `imp/src/cli/pair.rs`; Workbench *Settings ->
-        Remote Access* `[planned: M2]` remains to wire on top.
+        Remote Access* (`plugins/workbench/ui/settings.{ts,css}`) wires the
+        read-only status row, unified `/pair#code=` Connect Phone QR dialog,
+        and compact Paired Devices list on top.
     5.  *Mobile Tailscale classification & retry (shipped in M2):*
         `mobile/src/{discovery,pairing,controller,app}.ts` and
         `ServerURL.swift` now classify `fd7a:115c:a1e0::/48` and
@@ -786,18 +788,28 @@ funnel_allow_paths = []                         # shipped; scoped paths only
     `funnel_active`, and CLI remediation `hints` (never `auth_token`, `AuthURL`,
     or pairing secrets).
 
-**Workbench UI surface (`Settings -> Remote Access`, `[planned: M2]`):**
+**Workbench UI surface (`Settings -> Remote Access`, shipped in M2):**
 
--   Calm single-section card displaying: Tailscale Serve status badge (`Off`,
+-   Unified single-section disclosure in
+    `plugins/workbench/ui/settings.{ts,css}` (preserving `#paired-devices` /
+    `PAIRED_DEVICES_SECTION_ID` deep-links and `cat:paired-devices` selectors,
+    lazy chunk only) hydrating `GET /api/auth/remote-access` (secret-free SWR,
+    `preserveDom`, sign-out/`401` wipe, offline-safe, graceful omission on
+    `403`/`404`). Displays the Tailscale Serve status badge (`Off`,
     `Needs sign-in`, `Certificate pending`, `Active`, or `Funnel warning`),
-    copyable `https://<host>.<tailnet>.ts.net` URL, **Connect Phone** button
-    (calls `POST /api/auth/pair/start`, renders the unified QR + 8-char code +
-    live expiry timer, and offers an optional *Get Mobile App* link clearly
-    separated from the pairing QR), and the **Paired Devices** table (label,
-    platform, scope, optional advisory Tailscale login, last seen, one-click
-    **Revoke**). Changing transport settings remains a local CLI action
-    (`imp setup tailscale` / `--off`) so a remote browser session cannot mutate
-    host `tailscaled` configuration.
+    copyable `https://<host>.<tailnet>.ts.net` URL, copyable non-mutating CLI
+    command (`imp setup tailscale` / `--off`), prominent `funnel_warning` and
+    `cert_pending` callouts, **Connect Phone** `<imp-dialog>` (defaulting the
+    ISO/IEC 18004 QR to `offer.web_pair_url` `/pair#code=...` with an optional
+    native `impromptu://` switch, `cert_pending` QR gate, 8-char code + Copy,
+    scope picker, live countdown, and auto-transition to `Device paired`), and
+    compact **Paired Devices** rows (`<= 40 px` desktop / `<= 56 px` mobile,
+    label, browser/PWA & native platform, scope badge, optional advisory
+    `tailscale_login`, relative last-seen with em-dash fallback, and
+    `<imp-confirm-gate>`-guarded **Revoke** with `0 ms` optimistic toast morph,
+    rollback on error, and `E_OFFLINE_ONE_WAY` offline disablement). Changing
+    transport settings remains a local CLI action (`imp setup tailscale` /
+    `--off`) so a remote browser session cannot mutate host `tailscaled`.
 
 --------------------------------------------------------------------------------
 
@@ -867,9 +879,14 @@ funnel_allow_paths = []                         # shipped; scoped paths only
     foreign-port checks, `:443` conflict checks, Funnel audit, `--set-path`
     subpath preservation, cert-readiness gate, `--https-port`, `--pair`,
     `--force`, `--status`, and `--off`.
--   **M2 — Workbench Remote Access panel & native companion polish:** *Settings
-    -> Remote Access* card (status, *Connect Phone* QR/code, *Paired Devices*
-    revoke, Funnel warning) `[planned: M2]`; shipped mobile companion slice:
+-   **M2 — Workbench Remote Access panel & native companion polish (shipped):**
+    *Settings -> Remote Access* section in
+    `plugins/workbench/ui/settings.{ts,css}` (read-only status badge, copyable
+    HTTPS URL and non-mutating CLI command, Funnel/`cert_pending` callouts,
+    unified `/pair#code=` *Connect Phone* QR dialog with optional native
+    `impromptu://` switch and `cert_pending` gate, and compact *Paired Devices*
+    rows with advisory `tailscale_login`, relative last-seen, and
+    `<imp-confirm-gate>` revoke); mobile companion slice:
     `mobile/src/discovery.ts` (and `ServerURL.swift`) Tailscale ULA and
     `*.beta.tailscale.net` classification, dual-format QR parsing, and inline
     Tailscale-unreachable retry card holding unconsumed codes.

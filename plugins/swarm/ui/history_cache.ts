@@ -43,6 +43,7 @@ import {
   singleFlightGet,
   watchSwarmCacheScope,
 } from './channel_mute.js';
+import { type FeedBottomHost, preserveFeedBottom } from './activity_preview.js';
 import type { WidgetContext } from '@imp/core/widgets.js';
 import type { GraphMessage, ReplySummary, ReplySummaryEntry } from './graph.js';
 import type { DerivedWorkRef, OriginMessageRef } from './provenance.js';
@@ -926,7 +927,21 @@ export function syncInlineOutboxBar(doc: Document, article: HTMLElement, msg: Gr
     try { void ob.sync.value; } catch { /* ignore */ }
     if (first) { first = false; return; }
     if (w.hooks.signal.aborted || (armed && article.isConnected === false)) { dispose(); return; }
-    untrack(() => renderInlineOutboxBar(doc, article, w.msg, w.hooks));
+    untrack(() => {
+      const sel = ':scope > [data-part="outbox-bar"], :scope > [data-part="fail-bar"]';
+      const feed = article.isConnected
+        ? article.closest?.('imp-feed') as (HTMLElement & Partial<FeedBottomHost>) | null
+        : null;
+      if (feed?.pinned && feed.jumpToLatest && feed.scrollerElement !== undefined) {
+        preserveFeedBottom(feed as FeedBottomHost, () => {
+          const prev = article.querySelector(sel);
+          renderInlineOutboxBar(doc, article, w.msg, w.hooks);
+          return article.querySelector(sel) !== prev;
+        });
+      } else {
+        renderInlineOutboxBar(doc, article, w.msg, w.hooks);
+      }
+    });
   }, { signal: hooks.signal });
 }
 
@@ -937,6 +952,7 @@ function renderInlineOutboxBar(doc: Document, article: HTMLElement, msg: GraphMe
   const list = ob ? peekInlineOutbox(ob) : [];
   const entry = msg.clientOpId ? list.find((e) => e.clientOpId === msg.clientOpId) : undefined;
   const st: PendingStatus = entry?.status ?? msg.pendingStatus ?? (msg.status === 'failed' ? 'failed' : 'queued');
+  if (st === 'acked' && msg.status !== 'failed') { prev?.remove(); return; }
   const isFail = msg.status === 'failed';
   const off = ob ? isSwarmSyncOffline(ob.sync.peek()) : false;
   const unsent = Boolean(entry && entry.status === 'queued' && entry.attempts === 0 && !entry.needsProbe);

@@ -1063,8 +1063,24 @@ async fn cleanup_prunes_all_ephemeral_prefixes_and_guards_attempts_markers_fds_a
     let fresh_log = fresh_nested.join("impromptu/telemetry.jsonl");
     fs::write(&fresh_log, "old\n").unwrap();
 
-    tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
+    // Backdate every fixture entry instead of sleeping against a 1s grace
+    // window, which expires mid-test when three /proc scans run under load.
+    fn backdate_tree(path: &std::path::Path, when: std::time::SystemTime) {
+        if path.is_dir() {
+            for entry in fs::read_dir(path).unwrap() {
+                backdate_tree(&entry.unwrap().path(), when);
+            }
+        }
+        fs::File::open(path).unwrap().set_modified(when).unwrap();
+    }
+    let stale_mtime = std::time::SystemTime::now() - std::time::Duration::from_secs(3_600);
+    backdate_tree(&agents_root, stale_mtime);
     fs::write(&fresh_log, "fresh\n").unwrap();
+    assert!(
+        fs::metadata(&fresh_nested).unwrap().modified().unwrap()
+            <= stale_mtime + std::time::Duration::from_secs(1),
+        "top-level dir mtime must stay stale while nested file is fresh"
+    );
 
     let store = impromptu_store::in_memory_store();
     let caller = Caller::new("lead");
@@ -1082,7 +1098,7 @@ async fn cleanup_prunes_all_ephemeral_prefixes_and_guards_attempts_markers_fds_a
 
     let mut cfg = FlywheelConfig::default();
     cfg.cleanup.agent_state_root = Some(agents_root.to_string_lossy().into_owned());
-    cfg.cleanup.tmp_grace_secs = 1;
+    cfg.cleanup.tmp_grace_secs = 300;
     cfg.cleanup.prune_tmp_dirs = false;
     cfg.cleanup.remove_clean_workspaces = false;
 
@@ -14392,9 +14408,8 @@ fn r2_train_merge_preserves_refailed_culprit_and_backoff_non_owner_operators_and
         assert_eq!(resp.receipt.actor, "human:ops");
     }
 
-    // --- P1-4c: Soft-deleted state nodes (`deleted = true`, `version >= 2`) do not wedge CAS. ---
-    let pause_state_id =
-        format_state_node_id("human:owner", "swarm.task_dispatch.pause").unwrap();
+    // --- P1-4c: Soft-deleted state/policy nodes (`deleted = true`, `version >= 2`) do not wedge CAS. ---
+    let pause_state_id = "policy:swarm.task_dispatch.pause".to_string();
     let mt_state_id = format_state_node_id("human:owner", STATE_MERGE_TRAIN_KEY).unwrap();
     let pt_state_id = format_state_node_id("human:owner", STATE_PROMOTE_TRAIN_KEY).unwrap();
     for sid in [&pause_state_id, &mt_state_id, &pt_state_id] {
@@ -15801,5 +15816,113 @@ async fn owner_scoped_feedback_auto_accepts_only_authenticated_owner_and_scopes_
     for held in ["fb-a", "fb-s", "fb-anon2", "fb-other2"] {
         assert!(matches!(auto_by_sid[held].triage_state, TriageState::Pending { .. }), "{held}");
     }
+}
+
+#[tokio::test]
+async fn m0_2_multi_user_flywheel_trusted_authors_and_dispatch_pause_policy_transition() {
+    use impromptu_flywheel::control::{
+        handle_control_rpc, ControlReq, POLICY_TASK_DISPATCH_PAUSE_ID,
+    };
+    use impromptu_flywheel::source::{FlywheelSource, StoreChannelSource};
+    use impromptu_flywheel::FlywheelSourceConfig;
+    use impromptu_store::{format_state_node_id, NodeQuery, DEFAULT_HUMAN_PRINCIPAL};
+
+    // 1. `effective_trusted_authors_with_mode` omits `human:owner` in MultiUser mode.
+    let src_cfg: FlywheelSourceConfig = serde_json::from_value(json!({
+        "id": "fb",
+        "kind": "store_channel",
+        "channel": "imp::flywheel",
+        "triage": "auto"
+    }))
+    .unwrap();
+    let mu_none = src_cfg.effective_trusted_authors_with_mode(None, true);
+    assert!(mu_none.is_empty(), "MultiUser without instance_owner must not synthesize human:owner: {mu_none:?}");
+    let mu_alice = src_cfg.effective_trusted_authors_with_mode(Some("human:alice"), true);
+    assert_eq!(mu_alice, vec!["human:alice".to_string()]);
+
+    // StoreChannelSource on a MultiUser store trusts human:alice (instance_owner), not human:bob.
+    let mu_store = impromptu_store::in_memory_store().with_multi_user(true).unwrap();
+    let alice = Caller::human("alice").unwrap();
+    let bob = Caller::human("bob").unwrap();
+    mu_store
+        .node_put(
+            &alice,
+            NodePutReq {
+                id: Some("fb-mu-alice".into()),
+                tags: vec!["feedback".into(), "status:open".into(), "channel:imp::flywheel".into()],
+                body: json!({ "title": "Alice item", "body": "trusted" }),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    mu_store
+        .node_put(
+            &bob,
+            NodePutReq {
+                id: Some("fb-mu-bob".into()),
+                tags: vec!["feedback".into(), "status:open".into(), "channel:imp::flywheel".into()],
+                body: json!({ "title": "Bob item", "body": "untrusted" }),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    let source = StoreChannelSource::with_instance_owner(src_cfg, Some("human:alice"));
+    let polled = source.poll(&mu_store).await.unwrap();
+    let by_id: BTreeMap<String, _> = polled
+        .into_iter()
+        .map(|it| (it.source_item_id.clone(), it))
+        .collect();
+    assert!(by_id["fb-mu-alice"].trusted_author);
+    assert!(!by_id["fb-mu-bob"].trusted_author);
+
+    // 2. Dispatch pause in MultiUser writes `policy:swarm.task_dispatch.pause` under alice with zero human:owner.
+    let cfg = FlywheelConfig::default();
+    let empty_ledger = BTreeMap::new();
+    let pause_req: ControlReq =
+        serde_json::from_value(json!({ "action": "pause_dispatch", "reason": "multi-user hold" }))
+            .unwrap();
+    let paused =
+        handle_control_rpc(&mu_store, &alice, false, &cfg, &pause_req, &empty_ledger).unwrap();
+    assert!(paused.0.changed);
+    assert_eq!(paused.0.receipt.actor, "human:alice");
+    let pnode = mu_store.node_get(POLICY_TASK_DISPATCH_PAUSE_ID).unwrap().unwrap();
+    assert_eq!(pnode.owner, "human:alice");
+    assert_eq!(pnode.body["paused"], true);
+    assert!(pnode.has_tag("kind:policy"));
+    for n in mu_store.node_query(NodeQuery::default()).unwrap() {
+        assert!(
+            !n.id.contains(DEFAULT_HUMAN_PRINCIPAL) && n.owner != DEFAULT_HUMAN_PRINCIPAL,
+            "unexpected human:owner node: {n:?}"
+        );
+    }
+
+    // 3. SingleUser legacy transition: existing `state:human:owner:swarm.task_dispatch.pause` is
+    //    observed and cleaned up when transitioning via `policy:swarm.task_dispatch.pause`.
+    let su_store = impromptu_store::in_memory_store();
+    let legacy_id =
+        format_state_node_id(DEFAULT_HUMAN_PRINCIPAL, "swarm.task_dispatch.pause").unwrap();
+    su_store
+        .node_put(
+            &human_caller(),
+            NodePutReq {
+                id: Some(legacy_id.clone()),
+                tags: vec!["state".into()],
+                body: json!({ "paused": true, "reason": "legacy pause" }),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    let resume_req: ControlReq =
+        serde_json::from_value(json!({ "action": "resume_dispatch" })).unwrap();
+    let resumed =
+        handle_control_rpc(&su_store, &human_caller(), false, &cfg, &resume_req, &empty_ledger)
+            .unwrap();
+    assert!(resumed.0.changed, "resuming legacy active pause must report changed=true");
+    let migrated = su_store.node_get(POLICY_TASK_DISPATCH_PAUSE_ID).unwrap().unwrap();
+    assert_eq!(migrated.body["paused"], false);
+    assert!(
+        su_store.node_get(&legacy_id).unwrap().is_none_or(|n| n.deleted),
+        "legacy state:human:owner:swarm.task_dispatch.pause must be cleaned up on transition"
+    );
 }
 

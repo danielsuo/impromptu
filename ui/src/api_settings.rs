@@ -1567,6 +1567,7 @@ pub(crate) async fn handle_get_settings_raw(
     if let Err(e) = crate::api::require_ui_roster_admin(&s.cfg, &act.store, false, &caller) {
         if e.0 != StatusCode::FORBIDDEN
             && caller.principal.trim() == DEFAULT_HUMAN_PRINCIPAL
+            && !act.store.is_multi_user().unwrap_or(true)
             && is_direct_human_caller(&caller, &headers)
         {
             if let Some(syntax_err) = probe_user_config_syntax_error(&s.cfg) {
@@ -1691,6 +1692,7 @@ pub(crate) async fn handle_patch_settings(
     if let Err(e) = crate::api::require_ui_roster_admin(&s.cfg, &act.store, untrusted, &caller) {
         if e.0 != StatusCode::FORBIDDEN
             && caller.principal.trim() == DEFAULT_HUMAN_PRINCIPAL
+            && !act.store.is_multi_user().unwrap_or(true)
             && allow_secret_writes
         {
             if let Some(syntax_err) = probe_user_config_syntax_error(&s.cfg) {

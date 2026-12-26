@@ -5911,3 +5911,152 @@ fn multi_user_viewer_handles_strict_isolation_and_single_user_parity() {
     assert!(!strict_owner.matches_role("owner"));
     assert!(!strict_owner.matches_principal("human:bob"));
 }
+
+#[test]
+fn m0_2_multi_user_tasks_migrate_cli_and_engine_zero_owner_artifacts() {
+    use impromptu_store::{NodeQuery, DEFAULT_HUMAN_PRINCIPAL};
+    use impromptu_tasks::run_migrate_cli;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_mu = tmp.path().join("mu_tasks.toml");
+    std::fs::write(
+        &cfg_mu,
+        r#"[plugins.rbac]
+enabled = true
+
+[plugins.rbac.tenancy]
+mode = "multi_user"
+owners = ["human:alice"]
+"#,
+    )
+    .unwrap();
+
+    // 1. Missing --principal and human:owner are rejected on MultiUser config.
+    let err_missing = run_migrate_cli(&[
+        "--store".into(),
+        "memory".into(),
+        "--config".into(),
+        cfg_mu.display().to_string(),
+    ])
+    .unwrap_err();
+    assert!(err_missing.contains("--principal") && err_missing.contains("permission denied"), "{err_missing}");
+
+    let err_owner = run_migrate_cli(&[
+        "--store".into(),
+        "memory".into(),
+        "--config".into(),
+        cfg_mu.display().to_string(),
+        "--principal".into(),
+        DEFAULT_HUMAN_PRINCIPAL.into(),
+    ])
+    .unwrap_err();
+    assert!(err_owner.contains("permission denied") && err_owner.contains(DEFAULT_HUMAN_PRINCIPAL), "{err_owner}");
+
+    let err_mixed_human = run_migrate_cli(&[
+        "--store".into(),
+        "memory".into(),
+        "--config".into(),
+        cfg_mu.display().to_string(),
+        "--principal".into(),
+        "Human".into(),
+    ])
+    .unwrap_err();
+    assert!(
+        err_mixed_human.contains("permission denied") && err_mixed_human.contains("bare 'human'"),
+        "{err_mixed_human}"
+    );
+
+    // Explicit --principal human:alice succeeds.
+    let ok_cli = run_migrate_cli(&[
+        "--store".into(),
+        "memory".into(),
+        "--config".into(),
+        cfg_mu.display().to_string(),
+        "--principal".into(),
+        "human:alice".into(),
+    ])
+    .expect("explicit --principal human:alice must succeed");
+    assert!(ok_cli.contains("\"dry_run\": true"), "{ok_cli}");
+
+    // [identity].principal satisfies MultiUser migrate CLI without --principal.
+    let cfg_ident = tmp.path().join("mu_tasks_ident.toml");
+    std::fs::write(
+        &cfg_ident,
+        r#"[identity]
+principal = "human:alice"
+
+[plugins.rbac]
+enabled = true
+
+[plugins.rbac.tenancy]
+mode = "multi_user"
+owners = ["human:alice"]
+"#,
+    )
+    .unwrap();
+    let ok_ident = run_migrate_cli(&[
+        "--store".into(),
+        "memory".into(),
+        "--config".into(),
+        cfg_ident.display().to_string(),
+    ])
+    .expect("[identity].principal must satisfy MultiUser task migrate CLI");
+    assert!(ok_ident.contains("\"dry_run\": true"), "{ok_ident}");
+
+    // 2. TaskEngine create/update/list lifecycle under human:alice + human:bob on MultiUser store
+    //    produces zero human:owner nodes, tags, edges, or events.
+    let store = Arc::new(in_memory_store().with_multi_user(true).unwrap());
+    let alice = Caller::human("alice").unwrap();
+    let bob = Caller::human("bob").unwrap();
+    let cfg = TasksConfig::default();
+    let eng = TaskEngine::new(store.clone());
+    let created = eng
+        .create(
+            &alice,
+            TaskCreateReq {
+                title: "Multi-user task".into(),
+                description: Some("Verify zero human:owner artifacts".into()),
+                allow_unbound: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    eng.update(
+        &bob,
+        &cfg,
+        TaskUpdateReq {
+            task_id: created.task.id.clone(),
+            status: Some(TaskStatus::InProgress),
+            expected_version: Some(created.task.version),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let listed = eng.list(TaskListReq::default()).unwrap();
+    assert_eq!(listed.tasks.len(), 1);
+
+    for n in store.node_query(NodeQuery::default()).unwrap() {
+        assert!(
+            !n.id.contains(DEFAULT_HUMAN_PRINCIPAL) && n.owner != DEFAULT_HUMAN_PRINCIPAL,
+            "unexpected human:owner node: {n:?}"
+        );
+        assert!(
+            !n.tags.iter().any(|t| t.contains(DEFAULT_HUMAN_PRINCIPAL)),
+            "unexpected human:owner tag on {}",
+            n.id
+        );
+    }
+    for e in store.edge_list(None, None).unwrap() {
+        assert!(
+            !e.src.contains(DEFAULT_HUMAN_PRINCIPAL)
+                && !e.dst.as_str().contains(DEFAULT_HUMAN_PRINCIPAL),
+            "unexpected human:owner edge: {e:?}"
+        );
+    }
+    for ev in store.events_since(0, None).unwrap() {
+        assert!(
+            ev.actor != DEFAULT_HUMAN_PRINCIPAL && ev.target != DEFAULT_HUMAN_PRINCIPAL,
+            "unexpected human:owner event: {ev:?}"
+        );
+    }
+}

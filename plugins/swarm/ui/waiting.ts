@@ -1162,6 +1162,7 @@ export function bindFeedWaiting(opts: PaneWaitingOptions, linkOpts: AgentLinkOpt
       taskQ: NodeItemsSig, msgQ: NodeItemsSig,
       projection: ReadonlySignal<{ readonly graph: { readonly messagesById: ReadonlyMap<string, GraphMessage>; readonly replySummaries?: ReadonlyMap<string, ReplySummary> }; readonly selfId?: string }>,
       hist: ReadonlySignal<HistLike>, provSig: ReadonlySignal<ProvLike>, onChange: () => void,
+      preserveBottom?: (mutate: () => boolean) => boolean,
     ): void {
       pane.watch(msgQ, taskQ);
       const blocked = computed(() => isSwarmAuthBlocked(opts.ctx.state.sync?.value));
@@ -1172,7 +1173,11 @@ export function bindFeedWaiting(opts: PaneWaitingOptions, linkOpts: AgentLinkOpt
       });
       ref.value = ws;
       opts.ctx.signal.addEventListener('abort', () => { if (ref.peek() === ws) ref.value = null; }, { once: true });
-      effect(() => { if (pane.sync(ws.value.byThread)) onChange(); }, { signal: opts.ctx.signal, owner: opts.ctx.owner });
+      effect(() => {
+        const next = ws.value.byThread;
+        const run = (): boolean => pane.sync(next);
+        if (preserveBottom ? preserveBottom(run) : run()) onChange();
+      }, { signal: opts.ctx.signal, owner: opts.ctx.owner });
     },
   };
 }
@@ -1234,8 +1239,13 @@ export function bindThreadWaiting(
         if (!same && rw?.length) rows.set(vm.rootId, rw);
         for (const r of vm.replies) { const l = proj.byMessage.get(r.id); if (l?.length) rows.set(r.id, l); }
         let c = false;
-        preserveBottom(() => { const was = barEl.hidden; if (syncBar(tw)) c = true; return was !== barEl.hidden; });
-        if (pane.sync(rows)) c = true;
+        preserveBottom(() => {
+          const was = barEl.hidden;
+          const bc = syncBar(tw);
+          const rc = pane.sync(rows);
+          c = bc || rc;
+          return (bc && (!was || !barEl.hidden)) || rc;
+        });
         if (c) onChange();
       }, { signal: opts.ctx.signal, owner: opts.ctx.owner });
     },

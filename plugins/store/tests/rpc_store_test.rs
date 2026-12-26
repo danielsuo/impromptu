@@ -7066,3 +7066,358 @@ fn store_socket_backend_env_isolates_sqlite_and_armed_uri_anchor_matches_redacte
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn m0_2_rpc_server_auth_multi_user_rejects_omitted_bare_human_and_owner() {
+    use impromptu_store::rpc_server::{
+        build_store_registry_with_auth, SharedStoreOpener, SqliteStoreOpener, StoreServerAuth,
+    };
+    use impromptu_store::{
+        mint_store_auth_token, Caller, CommitError, CommitOp, NodeQuery, Store,
+        DEFAULT_HUMAN_PRINCIPAL, OMITTED_ACTOR,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("mu_rpc.db");
+    let sock_path = tmp.path().join("mu_rpc.sock");
+    let secret = [0x42u8; 32];
+    let scope = "mu-rpc-test";
+    let auth = StoreServerAuth::with_secret(secret, Some(scope.into()))
+        .with_primary_target(db_path.to_string_lossy().into_owned())
+        .with_multi_user(true);
+    let opener = Arc::new(SharedStoreOpener::new(SqliteStoreOpener));
+    let shutdown = CancellationToken::new();
+    let listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
+    let sd_srv = shutdown.clone();
+    let srv_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                () = sd_srv.cancelled() => break,
+                acc = listener.accept() => {
+                    let Ok((stream, _)) = acc else { break };
+                    let conn_sd = sd_srv.child_token();
+                    let r = build_store_registry_with_auth(
+                        "store",
+                        Some("0.1.0"),
+                        opener.clone(),
+                        auth.clone(),
+                        conn_sd,
+                    )
+                    .unwrap();
+                    tokio::spawn(async move {
+                        let (sr, sw) = stream.into_split();
+                        RpcPeer::serve(BufReader::new(sr), sw, r, None).await;
+                    });
+                }
+            }
+        }
+    });
+
+    let open_p = || StoreOpenParams {
+        target: db_path.to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+
+    // 1. Admin session on MultiUser server rejects omitted caller, bare "human", and "human:owner".
+    let sock_a = sock_path.clone();
+    let admin_tok = hex::encode(secret);
+    let op_a = open_p();
+    let admin_backend = tokio::task::spawn_blocking(move || {
+        RpcStoreBackend::connect_unix_with_token(&sock_a, Some(admin_tok), op_a)
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    let admin_store = Store::from_backend_unhooked(Arc::new(admin_backend));
+    for bad in [OMITTED_ACTOR, "", "human", DEFAULT_HUMAN_PRINCIPAL] {
+        let err = admin_store
+            .commit_as(
+                &Caller::raw(bad),
+                &[],
+                &[CommitOp::PutNode {
+                    id: Some("mu-bad".into()),
+                    tags: vec!["note".into()],
+                    owner: OMITTED_ACTOR.into(),
+                    body: json!({}),
+                }],
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, CommitError::PermissionDenied(_)),
+            "admin MultiUser commit as '{bad}' must be PermissionDenied, got {err:?}"
+        );
+    }
+    // Admin session with explicit canonical human:alice succeeds.
+    let alice = Caller::human("alice").unwrap();
+    admin_store
+        .commit_as(
+            &alice,
+            &[],
+            &[CommitOp::PutNode {
+                id: Some("mu-alice-1".into()),
+                tags: vec!["note".into()],
+                owner: alice.principal.clone(),
+                body: json!({ "by": "alice" }),
+            }],
+        )
+        .unwrap();
+
+    // 2. Principal-bound token for "human:owner" is rejected on MultiUser server.
+    let owner_tok = mint_store_auth_token(&secret, Some(scope), DEFAULT_HUMAN_PRINCIPAL).unwrap();
+    let sock_o = sock_path.clone();
+    let op_o = open_p();
+    let owner_backend = tokio::task::spawn_blocking(move || {
+        RpcStoreBackend::connect_unix_with_token(&sock_o, Some(owner_tok), op_o)
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    let owner_store = Store::from_backend_unhooked(Arc::new(owner_backend));
+    let owner_err = owner_store
+        .commit_as(
+            &Caller::raw(DEFAULT_HUMAN_PRINCIPAL),
+            &[],
+            &[CommitOp::PutNode {
+                id: Some("mu-owner-nope".into()),
+                tags: vec!["note".into()],
+                owner: DEFAULT_HUMAN_PRINCIPAL.into(),
+                body: json!({}),
+            }],
+        )
+        .unwrap_err();
+    assert!(
+        matches!(owner_err, CommitError::PermissionDenied(_)),
+        "human:owner token must be rejected on MultiUser RPC server, got {owner_err:?}"
+    );
+
+    // 3. Principal-bound token for "human:bob" succeeds and creates zero human:owner artifacts.
+    let bob_tok = mint_store_auth_token(&secret, Some(scope), "human:bob").unwrap();
+    let sock_b = sock_path.clone();
+    let op_b = open_p();
+    let bob_backend = tokio::task::spawn_blocking(move || {
+        RpcStoreBackend::connect_unix_with_token(&sock_b, Some(bob_tok), op_b)
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    let bob_store = Store::from_backend_unhooked(Arc::new(bob_backend));
+    bob_store
+        .commit_as(
+            &Caller::human("bob").unwrap(),
+            &[],
+            &[CommitOp::PutNode {
+                id: Some("mu-bob-1".into()),
+                tags: vec!["note".into()],
+                owner: "human:bob".into(),
+                body: json!({ "by": "bob" }),
+            }],
+        )
+        .unwrap();
+    for n in admin_store.node_query(NodeQuery::default()).unwrap() {
+        assert_ne!(n.owner, DEFAULT_HUMAN_PRINCIPAL, "unexpected human:owner node: {n:?}");
+    }
+    for ev in admin_store.events_since(0, None).unwrap() {
+        assert_ne!(ev.actor, DEFAULT_HUMAN_PRINCIPAL, "unexpected human:owner event: {ev:?}");
+    }
+
+    // Remote RpcStoreBackend propagates set_multi_user commit failure instead of swallowing it.
+    let rpc_set_err = admin_store.set_multi_user(false).unwrap_err();
+    assert!(
+        matches!(rpc_set_err, CommitError::PermissionDenied(_)),
+        "remote set_multi_user must fail closed, got {rpc_set_err:?}"
+    );
+    assert!(admin_store.is_multi_user().unwrap());
+
+    drop((admin_store, owner_store, bob_store));
+    shutdown.cancel();
+    let _ = srv_task.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn m0_2_rpc_read_only_open_leaves_store_meta_untouched_and_writable_refreshes_head_seq() {
+    use impromptu_store::rpc::{
+        StoreOpenSiblingParams, StoreOpenSiblingResult, METHOD_STORE_OPEN_SIBLING,
+    };
+    use impromptu_store::rpc_server::{
+        build_authoritative_store, build_store_registry_with_auth, SharedStoreOpener,
+        SqliteStoreOpener, StoreServerAuth,
+    };
+    use impromptu_store::{open_sqlite_store, StoreServerOpener};
+
+    // 1. Preinstalled-hooks branch: read_only=true leaves store:meta untouched; read_only=false sets it.
+    let mem_backend: Arc<dyn StoreBackend> = Arc::new(MemoryBackend::new());
+    let pre_store = Store::from_backend(Arc::clone(&mem_backend));
+    let pre_hooks = pre_store.hooks().cloned().expect("hooked store");
+    let pre_auth = StoreServerAuth::unarmed()
+        .with_multi_user(true)
+        .with_preinstalled_hooks(pre_hooks);
+    let ro_pre = build_authoritative_store(
+        "mem-pre".into(),
+        Arc::clone(&mem_backend),
+        None,
+        &pre_auth,
+        None,
+        true,
+    )
+    .await
+    .unwrap();
+    assert!(ro_pre.node_get("store:meta").unwrap().is_none());
+    let rw_pre = build_authoritative_store(
+        "mem-pre".into(),
+        Arc::clone(&mem_backend),
+        None,
+        &pre_auth,
+        None,
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(rw_pre.is_multi_user().unwrap());
+
+    // 2. SharedStoreOpener with a cached writable primary backend + existing sibling DB:
+    //    read_only store/open and store/open_sibling must not commit store:meta.
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("primary.db");
+    let sib_path = tmp.path().join("telemetry.db");
+    drop(open_sqlite_store(&db_path).unwrap());
+    drop(open_sqlite_store(&sib_path).unwrap());
+    let target = db_path.to_string_lossy().into_owned();
+
+    let opener = Arc::new(SharedStoreOpener::new(SqliteStoreOpener));
+    let cached_rw = opener
+        .open(&StoreOpenParams {
+            target: target.clone(),
+            read_only: false,
+            ..Default::default()
+        })
+        .unwrap();
+    let cached_primary = Store::from_backend_unhooked(Arc::clone(&cached_rw.backend));
+    assert!(cached_primary.node_get("store:meta").unwrap().is_none());
+
+    let secret = [0x53u8; 32];
+    let admin_tok = hex::encode(secret);
+    let auth = StoreServerAuth::with_secret(secret, Some("mu-ro-test".into()))
+        .with_primary_target(target.clone())
+        .with_multi_user(true);
+    let shutdown = CancellationToken::new();
+    let reg = build_store_registry_with_auth(
+        "store",
+        Some("0.1.0"),
+        opener.clone(),
+        auth,
+        shutdown.child_token(),
+    )
+    .unwrap();
+    let (cw, sr) = tokio::io::duplex(64 * 1024);
+    let (sw, cr) = tokio::io::duplex(64 * 1024);
+    let srv = tokio::spawn(RpcPeer::serve(
+        BufReader::new(sr),
+        sw,
+        reg,
+        Some(shutdown.child_token()),
+    ));
+    let peer = RpcPeer::spawn(BufReader::new(cr), cw, RpcRegistry::new());
+    let timeout = Some(Duration::from_secs(5));
+
+    peer.call(
+        "plugin/hello",
+        json!({ "rpc_version": 1, "auth_token": admin_tok }),
+        timeout,
+        None,
+    )
+    .await
+    .unwrap();
+
+    // Read-only open reusing cached writable backend leaves primary store:meta absent.
+    let ro_open: StoreOpenResult = serde_json::from_value(
+        peer.call(
+            METHOD_STORE_OPEN,
+            serde_json::to_value(StoreOpenParams {
+                target: target.clone(),
+                read_only: true,
+                ..Default::default()
+            })
+            .unwrap(),
+            timeout,
+            None,
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(ro_open.head_seq, 0);
+    assert!(cached_primary.node_get("store:meta").unwrap().is_none());
+
+    // Writable open persists store:meta and returns the refreshed head_seq.
+    let rw_open: StoreOpenResult = serde_json::from_value(
+        peer.call(
+            METHOD_STORE_OPEN,
+            serde_json::to_value(StoreOpenParams {
+                target: target.clone(),
+                read_only: false,
+                ..Default::default()
+            })
+            .unwrap(),
+            timeout,
+            None,
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(cached_primary.is_multi_user().unwrap());
+    let primary_head = cached_primary.head_seq().unwrap();
+    assert!(primary_head >= 1);
+    assert_eq!(rw_open.head_seq, primary_head);
+
+    // Read-only sibling open (even after shared primary is multi-user) leaves sibling untouched.
+    let ro_sib: StoreOpenSiblingResult = serde_json::from_value(
+        peer.call(
+            METHOD_STORE_OPEN_SIBLING,
+            serde_json::to_value(StoreOpenSiblingParams {
+                store_id: ro_open.store_id.clone(),
+                filename: "telemetry.db".into(),
+            })
+            .unwrap(),
+            timeout,
+            None,
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(ro_sib.opened.unwrap().head_seq, 0);
+    let sib_check = open_sqlite_store(&sib_path).unwrap();
+    assert!(sib_check.node_get("store:meta").unwrap().is_none());
+    drop(sib_check);
+
+    // Writable sibling open persists store:meta and returns the refreshed head_seq.
+    let rw_sib: StoreOpenSiblingResult = serde_json::from_value(
+        peer.call(
+            METHOD_STORE_OPEN_SIBLING,
+            serde_json::to_value(StoreOpenSiblingParams {
+                store_id: rw_open.store_id.clone(),
+                filename: "telemetry.db".into(),
+            })
+            .unwrap(),
+            timeout,
+            None,
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let sib_after = open_sqlite_store(&sib_path).unwrap();
+    assert!(sib_after.is_multi_user().unwrap());
+    let sib_head = sib_after.head_seq().unwrap();
+    assert!(sib_head >= 1);
+    assert_eq!(rw_sib.opened.unwrap().head_seq, sib_head);
+
+    peer.close();
+    drop(peer);
+    shutdown.cancel();
+    tokio::time::timeout(Duration::from_secs(5), srv)
+        .await
+        .expect("rpc server must exit cleanly on shutdown")
+        .unwrap();
+}

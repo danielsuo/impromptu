@@ -1,0 +1,881 @@
+// Headless-Chrome CDP verification for Settings Remote Access & unified Connect Phone QR pairing
+// (task-433, Tailscale M2) across 1440x900, 443x862, and 375x812 in LTR & RTL with strict CSP.
+
+import assert from 'node:assert/strict';
+import { type ChildProcess, spawn } from 'node:child_process';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { dirname, extname, join, resolve } from 'node:path';
+import { after, before, describe, it } from 'node:test';
+import { fileURLToPath } from 'node:url';
+
+import { findChromeBin, resolveTmpParent } from '../../../../ui/tests/craft_tier_a.ts';
+
+const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../../..');
+const UI_DIR = join(REPO_ROOT, 'ui');
+const WB_UI_DIR = join(REPO_ROOT, 'plugins', 'workbench', 'ui');
+const WB_DIST_DIR = join(WB_UI_DIR, 'dist');
+const REQUIRE_CDP = process.env['IMP_REQUIRE_CDP'] === '1';
+const CHROME = findChromeBin();
+const SKIP_CDP = !CHROME && !REQUIRE_CDP ? 'Chrome binary unavailable (set IMP_REQUIRE_CDP=1 to fail closed)' : false;
+const NONCE = 'imp-cdp-nonce-remote-access';
+
+const MANIFEST = JSON.parse(readFileSync(join(UI_DIR, 'dist', 'asset_manifest.json'), 'utf8')) as {
+  asset_manifest_hash: string;
+  assets: Record<string, { mime: string }>;
+};
+const MH = MANIFEST.asset_manifest_hash;
+const MIME: Record<string, string> = {
+  '.js': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.json': 'application/json; charset=utf-8',
+};
+
+function resolveUiAsset(logical: string): string | null {
+  if (logical === 'ui/theme.css') return join(UI_DIR, 'dist', 'theme.css');
+  if (logical === 'ui/boot.css') return join(UI_DIR, 'dist', 'boot.css');
+  if (logical === 'ui/boot.js') return join(UI_DIR, 'dist', 'boot.js');
+  if (!logical.startsWith('ui/')) return null;
+  const rel = logical.slice(3);
+  if (rel.endsWith('.css')) {
+    const p = resolve(UI_DIR, rel);
+    return p.startsWith(`${UI_DIR}/`) && existsSync(p) ? p : null;
+  }
+  if (rel.endsWith('.js')) {
+    const parts = rel.split('/');
+    if (parts.length < 2) return null;
+    const p = resolve(UI_DIR, [parts[0]!, 'dist', ...parts.slice(1)].join('/'));
+    if (p.startsWith(`${UI_DIR}/`) && existsSync(p)) return p;
+    const slash = rel.lastIndexOf('/');
+    const alt = resolve(UI_DIR, `${rel.slice(0, slash)}/dist/${rel.slice(slash + 1)}`);
+    return alt.startsWith(`${UI_DIR}/`) && existsSync(alt) ? alt : null;
+  }
+  return null;
+}
+
+function buildHtml(origin: string): string {
+  const base = `${origin}/assets/${MH}/ui`;
+  const imports: Record<string, string> = {
+    '@imp/theme': `${base}/theme/index.js`,
+    '@imp/theme/': `${base}/theme/`,
+    '@imp/core/': `${base}/core/`,
+    '@imp/components/': `${base}/components/`,
+    '@plugin/workbench/': `${origin}/plugin-assets/workbench/`,
+  };
+  for (const k of Object.keys(MANIFEST.assets)) {
+    if (k.startsWith('ui/core/') && k.endsWith('.js')) {
+      const r = k.slice('ui/core/'.length);
+      imports[`@imp/core/${r}`] = `${base}/core/${r}`;
+      imports[`@imp/core/${r.slice(0, -3)}`] = `${base}/core/${r}`;
+    } else if (k.startsWith('ui/components/') && k.endsWith('.js')) {
+      const r = k.slice('ui/components/'.length);
+      imports[`@imp/components/${r}`] = `${base}/components/${r}`;
+      imports[`@imp/components/${r.slice(0, -3)}`] = `${base}/components/${r}`;
+    }
+  }
+  const compCss = Object.keys(MANIFEST.assets)
+    .filter((k) => k.startsWith('ui/components/') && k.endsWith('.css'))
+    .sort()
+    .map((k) => `<link rel="stylesheet" href="${base}/${k.slice(3)}">`)
+    .join('\n');
+  const wbCss = ['shell.css', 'topbar.css', 'bottombar.css', 'omnibox.css', 'feedback.css', 'settings.css']
+    .map((c) => `<link rel="stylesheet" href="${origin}/plugin-assets/workbench/${c}">`)
+    .join('\n');
+  return `<!doctype html>
+<html lang="en" data-theme="terminal-one-dark" data-scheme="dark" data-contrast="normal" dir="ltr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="imp-ui-build-id" content="1111222233334444">
+<meta name="imp-asset-manifest" content="1111222233334444">
+<link rel="stylesheet" href="${base}/theme.css">
+<link rel="stylesheet" href="${base}/theme/themes/terminal-one-dark.css">
+<link rel="stylesheet" href="${base}/boot.css">
+${compCss}
+${wbCss}
+<style nonce="${NONCE}">html, body, #host { margin: 0; inline-size: 100%; block-size: 100dvh; overflow: hidden; }</style>
+<script type="importmap" nonce="${NONCE}">${JSON.stringify({ imports }).replace(/</g, '\\u003c')}</script>
+</head>
+<body>
+<div id="host"></div>
+<script type="module" nonce="${NONCE}">
+import { signal } from '@imp/core/reactive.js';
+import { createImpClient } from '@imp/core/host/client.js';
+import * as settingsMod from '@plugin/workbench/settings.js';
+window.__cspViolations = [];
+window.__copiedTexts = [];
+document.addEventListener('securitypolicyviolation', (e) => {
+  window.__cspViolations.push(e.violatedDirective + ':' + e.blockedURI);
+});
+try {
+  Object.defineProperty(navigator, 'clipboard', {
+    configurable: true,
+    value: {
+      writeText: async (text) => { window.__copiedTexts.push(String(text)); },
+    },
+  });
+} catch {}
+window.__mod = { signal, createImpClient, settingsMod };
+window.__ready = true;
+</script>
+</body>
+</html>`;
+}
+
+function buildPairLandingHtml(origin: string): string {
+  return `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="referrer" content="no-referrer"><title>Pair Device</title></head>
+<body>
+<form id="pair-form">
+  <code id="pair-origin">${origin}</code>
+  <input id="device-label" value="iPhone Safari" />
+  <button type="submit" id="connect-btn">Connect This Browser</button>
+  <div id="err"></div>
+</form>
+<script nonce="${NONCE}">
+(function(){
+  var rawHash = location.hash || '';
+  try { history.replaceState(null, '', '/pair'); } catch (e) {}
+  var code = rawHash.indexOf('#code=') === 0 ? rawHash.slice(6) : '';
+  document.getElementById('pair-form').addEventListener('submit', async function(e) {
+    e.preventDefault();
+    var r = await fetch('/api/auth/pair/web', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ code: code, device_label: document.getElementById('device-label').value, platform: 'ios_pwa' }),
+    });
+    if (r.ok) {
+      document.body.dataset.paired = 'true';
+    } else {
+      document.getElementById('err').textContent = 'failed';
+    }
+  });
+})();
+</script></body></html>`;
+}
+
+interface Cdp {
+  send(method: string, params?: Record<string, unknown>): Promise<Record<string, unknown>>;
+  evalJs<T>(expr: string): Promise<T>;
+  close(): void;
+}
+
+const readBody = (req: IncomingMessage): Promise<string> =>
+  new Promise((res, rej) => {
+    let buf = '';
+    req.on('data', (c) => { buf += String(c); });
+    req.on('end', () => res(buf));
+    req.on('error', rej);
+  });
+
+const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
+
+const VIEWPORTS = [
+  { name: 'd1440', width: 1440, height: 900, mobile: false },
+  { name: 'm443', width: 443, height: 862, mobile: true },
+  { name: 'm375', width: 375, height: 812, mobile: true },
+] as const;
+
+describe('Settings Remote Access & unified Connect Phone QR pairing (CDP)', { skip: SKIP_CDP }, () => {
+  let srv: Server;
+  let origin = '';
+  let chr: ChildProcess;
+  let tmpDir = '';
+  let cdp: Cdp;
+  const pageErrors: string[] = [];
+  const consoleErrors: string[] = [];
+  const consoleLogs: string[] = [];
+
+  type RaState =
+    | 'off'
+    | 'not_installed'
+    | 'daemon_stopped'
+    | 'needs_login'
+    | 'needs_machine_auth'
+    | 'cert_pending'
+    | 'active'
+    | 'funnel_warning';
+
+  let raState: RaState = 'active';
+  let raHttpStatus = 200;
+  let revokeFailNext = false;
+  let activeOfferSecret = 'K7M4P9Q2abcdefghijkl12';
+  let activeOfferShort = 'K7M4-P9Q2';
+  let activeOfferScope: 'owner' | 'read_only' = 'owner';
+  let activeOfferLabel = 'Phone';
+
+  interface DevRec {
+    device_id: string;
+    label: string;
+    platform: string | null;
+    app_version: string | null;
+    tailscale_login?: string | null;
+    principal: string;
+    scopes: ('owner' | 'read_only')[];
+    created_at_ms: number;
+    last_seen_ms: number;
+    refresh_expires_at_ms: number;
+    revoked_at_ms: number | null;
+    revoke_reason: string | null;
+    current: boolean;
+  }
+
+  let devices: DevRec[] = [];
+
+  const resetFixture = (): void => {
+    const now = Date.now();
+    raState = 'active';
+    raHttpStatus = 200;
+    revokeFailNext = false;
+    devices = [
+      {
+        device_id: 'dev_desktop',
+        label: 'MacBook Pro',
+        platform: 'macos_web',
+        app_version: null,
+        tailscale_login: 'alice@example.com',
+        principal: 'human:owner',
+        scopes: ['owner'],
+        created_at_ms: now - 3_600_000,
+        last_seen_ms: now - 90_000,
+        refresh_expires_at_ms: now + 86_400_000,
+        revoked_at_ms: null,
+        revoke_reason: null,
+        current: true,
+      },
+      {
+        device_id: 'dev_tablet',
+        label: 'iPad Companion',
+        platform: 'ios',
+        app_version: '1.2.0',
+        tailscale_login: null,
+        principal: 'human:owner',
+        scopes: ['read_only'],
+        created_at_ms: now - 1_800_000,
+        last_seen_ms: 0,
+        refresh_expires_at_ms: now + 86_400_000,
+        revoked_at_ms: null,
+        revoke_reason: null,
+        current: false,
+      },
+    ];
+  };
+
+  const json = (res: ServerResponse, status: number, body: unknown): void => {
+    res.writeHead(status, { 'content-type': MIME['.json']!, 'cache-control': 'private, no-store' });
+    res.end(JSON.stringify(body));
+  };
+
+  before(async () => {
+    assert.ok(CHROME, 'Chrome binary required when IMP_REQUIRE_CDP=1');
+    resetFixture();
+    srv = createServer((req, res) => {
+      void (async () => {
+        const u = (req.url ?? '/').split('?')[0] ?? '/';
+        const m = req.method ?? 'GET';
+        if (u === '/') {
+          res.writeHead(200, {
+            'content-type': 'text/html; charset=utf-8',
+            'content-security-policy': `default-src 'self'; script-src 'self' 'nonce-${NONCE}'; style-src 'self' 'nonce-${NONCE}'; img-src 'self' data:;`,
+          });
+          res.end(buildHtml(origin));
+          return;
+        }
+        if (u === '/pair') {
+          res.writeHead(200, {
+            'content-type': 'text/html; charset=utf-8',
+            'cache-control': 'no-store',
+            'referrer-policy': 'no-referrer',
+            'content-security-policy': `default-src 'none'; script-src 'nonce-${NONCE}'; connect-src 'self';`,
+          });
+          res.end(buildPairLandingHtml(origin));
+          return;
+        }
+        if (u === '/favicon.ico') {
+          res.writeHead(204);
+          res.end();
+          return;
+        }
+        if (u === '/api/hello') {
+          json(res, 200, { ok: true, instance_id: 'inst_cdp', auth_modes: ['device_pair'], capabilities: ['auth.device_tokens'] });
+          return;
+        }
+        if (u === '/api/auth/remote-access') {
+          if (raHttpStatus !== 200) {
+            json(res, raHttpStatus, { ok: false, error: `status ${raHttpStatus}` });
+            return;
+          }
+          const serving = raState === 'active' || raState === 'cert_pending' || raState === 'funnel_warning';
+          json(res, 200, {
+            ok: true,
+            state: raState,
+            https_url: serving ? 'https://studio.tail1234.ts.net' : null,
+            public_url: serving ? 'https://studio.tail1234.ts.net' : null,
+            dns_name: 'studio.tail1234.ts.net',
+            tailnet_name: 'tail1234.ts.net',
+            device_auth: true,
+            trusted_proxies_configured: true,
+            allow_funnel: false,
+            funnel_allow_paths: [],
+            funnel_active: raState === 'funnel_warning',
+            hints: raState === 'funnel_warning'
+              ? ['Tailscale Funnel is enabled; disable public exposure with `tailscale funnel --https=443 off`.']
+              : raState === 'cert_pending'
+                ? ['Enable MagicDNS and HTTPS Certificates at https://login.tailscale.com/admin/dns.']
+                : ['Run `imp setup tailscale` on this host.'],
+          });
+          return;
+        }
+        if (u === '/api/auth/devices' && m === 'GET') {
+          json(res, 200, { ok: true, devices });
+          return;
+        }
+        if (u === '/api/auth/pair/start' && m === 'POST') {
+          const parsed = JSON.parse(await readBody(req)) as { scope?: 'owner' | 'read_only'; label?: string };
+          activeOfferScope = parsed.scope === 'read_only' ? 'read_only' : 'owner';
+          activeOfferLabel = parsed.label?.trim() || 'Phone';
+          const now = Date.now();
+          json(res, 200, {
+            pairing_id: 'pair_cdp_1',
+            code: activeOfferShort,
+            qr_code: activeOfferSecret,
+            qr_uri: `impromptu://pair?v=1&url=${encodeURIComponent(origin)}&code=${activeOfferSecret}&iid=inst_cdp`,
+            web_pair_url: `${origin}/pair#code=${activeOfferSecret}`,
+            instance_id: 'inst_cdp',
+            principal: 'human:owner',
+            scopes: [activeOfferScope],
+            label: activeOfferLabel,
+            expires_in: 300,
+            expires_at_ms: now + 300_000,
+          });
+          return;
+        }
+        if (u === '/api/auth/pair/web' && m === 'POST') {
+          const parsed = JSON.parse(await readBody(req)) as { code?: string; device_label?: string; platform?: string };
+          if (parsed.code !== activeOfferSecret && parsed.code !== activeOfferShort) {
+            json(res, 401, { ok: false, error: 'invalid code' });
+            return;
+          }
+          const now = Date.now();
+          devices.push({
+            device_id: `dev_web_${now}`,
+            label: parsed.device_label || activeOfferLabel,
+            platform: parsed.platform || 'ios_pwa',
+            app_version: null,
+            tailscale_login: 'phone@example.com',
+            principal: 'human:owner',
+            scopes: [activeOfferScope],
+            created_at_ms: now + 100,
+            last_seen_ms: now + 100,
+            refresh_expires_at_ms: now + 86_400_000,
+            revoked_at_ms: null,
+            revoke_reason: null,
+            current: false,
+          });
+          json(res, 200, { ok: true });
+          return;
+        }
+        if (u.startsWith('/api/auth/devices/') && m === 'DELETE') {
+          const devId = decodeURIComponent(u.slice('/api/auth/devices/'.length));
+          if (revokeFailNext) {
+            revokeFailNext = false;
+            json(res, 500, { ok: false, error: 'simulated revoke failure' });
+            return;
+          }
+          const now = Date.now();
+          devices = devices.map((d) =>
+            d.device_id === devId ? { ...d, revoked_at_ms: now, revoke_reason: 'revoked' } : d,
+          );
+          json(res, 200, { ok: true, device_id: devId, revoked: true, already_revoked: false });
+          return;
+        }
+        let fp: string | null = null;
+        if (u.startsWith(`/assets/${MH}/`)) {
+          fp = resolveUiAsset(u.slice(`/assets/${MH}/`.length));
+        } else if (u.startsWith('/plugin-assets/workbench/')) {
+          const rel = u.slice('/plugin-assets/workbench/'.length);
+          const dir = rel.endsWith('.css') ? WB_UI_DIR : WB_DIST_DIR;
+          const cand = resolve(dir, rel);
+          if (cand.startsWith(`${dir}/`) && existsSync(cand)) fp = cand;
+        }
+        if (fp && existsSync(fp)) {
+          res.writeHead(200, { 'content-type': MIME[extname(fp)] ?? 'application/octet-stream' });
+          res.end(readFileSync(fp));
+          return;
+        }
+        res.writeHead(404);
+        res.end('not found');
+      })();
+    });
+    await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r));
+    origin = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
+
+    tmpDir = mkdtempSync(join(resolveTmpParent(), 'imp-ra-cdp-'));
+    chr = spawn(
+      CHROME,
+      [
+        '--headless=new',
+        '--no-sandbox',
+        '--disable-gpu',
+        '--disable-dev-shm-usage',
+        '--no-first-run',
+        `--user-data-dir=${tmpDir}`,
+        '--remote-debugging-port=0',
+        'about:blank',
+      ],
+      { stdio: ['ignore', 'ignore', 'pipe'] },
+    );
+    const wsUrl = await new Promise<string>((res, rej) => {
+      let buf = '';
+      const t = setTimeout(() => rej(new Error(`Chrome startup timed out: ${buf}`)), 20_000);
+      chr.stderr?.on('data', (c) => {
+        buf += String(c);
+        const m = /DevTools listening on (ws:\/\/\S+)/.exec(buf);
+        if (m) { clearTimeout(t); res(m[1]!); }
+      });
+    });
+    const httpBase = wsUrl.replace(/^ws:/, 'http:').replace(/\/devtools\/.*$/, '');
+    const targets = (await (await fetch(`${httpBase}/json/list`)).json()) as Array<{ type: string; webSocketDebuggerUrl: string }>;
+    const page = targets.find((t) => t.type === 'page');
+    assert.ok(page, 'Chrome must expose a page target');
+    const ws = new WebSocket(page.webSocketDebuggerUrl);
+    await new Promise<void>((r, rej) => {
+      ws.addEventListener('open', () => r(), { once: true });
+      ws.addEventListener('error', rej, { once: true });
+    });
+    let seq = 0;
+    const pending = new Map<number, { res: (v: Record<string, unknown>) => void; rej: (e: Error) => void }>();
+    ws.addEventListener('message', (ev) => {
+      const m = JSON.parse(String(ev.data)) as {
+        id?: number;
+        method?: string;
+        params?: Record<string, unknown>;
+        result?: Record<string, unknown>;
+        error?: { message?: string };
+      };
+      if (m.id !== undefined) {
+        const p = pending.get(m.id);
+        if (!p) return;
+        pending.delete(m.id);
+        if (m.error) p.rej(new Error(m.error.message ?? 'CDP error'));
+        else p.res(m.result ?? {});
+      } else if (m.method === 'Runtime.exceptionThrown') {
+        pageErrors.push(JSON.stringify(m.params?.['exceptionDetails'] ?? m.params));
+      } else if (m.method === 'Runtime.consoleAPICalled') {
+        const txt = JSON.stringify(m.params?.['args']);
+        consoleLogs.push(txt);
+        if (m.params?.['type'] === 'error') consoleErrors.push(txt);
+      }
+    });
+    const send = (method: string, params: Record<string, unknown> = {}): Promise<Record<string, unknown>> =>
+      new Promise((res, rej) => {
+        const id = ++seq;
+        pending.set(id, { res, rej });
+        ws.send(JSON.stringify({ id, method, params }));
+      });
+    const evalJs = async <T>(expr: string): Promise<T> => {
+      const r = await send('Runtime.evaluate', { expression: expr, awaitPromise: true, returnByValue: true });
+      if (r['exceptionDetails']) throw new Error(JSON.stringify(r['exceptionDetails']));
+      return (r['result'] as { value: T }).value;
+    };
+    cdp = { send, evalJs, close: () => ws.close() };
+    await Promise.all([send('Page.enable'), send('Runtime.enable')]);
+  });
+
+  after(async () => {
+    cdp?.close();
+    if (chr && chr.exitCode === null) {
+      chr.kill('SIGTERM');
+      await Promise.race([new Promise((r) => chr.once('exit', r)), sleep(1500)]);
+      if (chr.exitCode === null) chr.kill('SIGKILL');
+    }
+    if (srv) await new Promise<void>((r) => srv.close(() => r()));
+    if (tmpDir) rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  async function waitFor(expr: string, label: string, timeoutMs = 6000): Promise<void> {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (await cdp.evalJs<boolean>(`Boolean(${expr})`)) return;
+      await sleep(30);
+    }
+    throw new Error(`Timed out waiting for: ${label}`);
+  }
+
+  async function trustedClick(selector: string): Promise<void> {
+    const box = await cdp.evalJs<{ x: number; y: number } | null>(`(() => {
+      const el = document.querySelector(${JSON.stringify(selector)});
+      if (!el) return null;
+      el.scrollIntoView({ block: 'center', behavior: 'instant' });
+      const r = el.getBoundingClientRect();
+      return r.width > 0 && r.height > 0 ? { x: r.left + r.width / 2, y: r.top + r.height / 2 } : null;
+    })()`);
+    assert.ok(box, `trustedClick target missing: ${selector}`);
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: box.x, y: box.y, button: 'none' });
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: box.x, y: box.y, button: 'left', clickCount: 1 });
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: box.x, y: box.y, button: 'left', clickCount: 1 });
+  }
+
+  async function loadAndMount(
+    vp: { width: number; height: number; mobile: boolean },
+    dir: 'ltr' | 'rtl',
+    hash = '',
+  ): Promise<void> {
+    await cdp.send('Emulation.setDeviceMetricsOverride', {
+      width: vp.width,
+      height: vp.height,
+      deviceScaleFactor: 1,
+      mobile: vp.mobile,
+    });
+    await cdp.send('Emulation.setTouchEmulationEnabled', {
+      enabled: vp.mobile,
+      maxTouchPoints: vp.mobile ? 5 : 1,
+    });
+    await cdp.send('Page.navigate', { url: `${origin}/${hash}` });
+    await waitFor('window.__ready === true', 'page ready');
+    await cdp.evalJs(`(async () => {
+      document.documentElement.dir = ${JSON.stringify(dir)};
+      const { signal, createImpClient, settingsMod } = window.__mod;
+      const client = createImpClient({ baseUrl: '' });
+      const snap = signal({
+        file: { path: '/tmp/config.toml', exists: true, writable: true, baseHash: 'h1', overrideCount: 0 },
+        pendingRestartKeys: [],
+        allowRestart: false,
+        unmodeledSections: [],
+        sections: [{
+          id: 'ui', category: 'general', title: 'UI', order: 1,
+          fields: [{
+            path: 'ui.device_auth', key: 'device_auth', title: 'Device Auth', description: 'Per-device auth',
+            owner: { kind: 'core', id: 'ui' }, control: 'boolean', schema: { type: 'boolean' },
+            defaultValue: false, effectiveValue: true, source: 'user', locked: false, modified: true,
+            reload: 'restart', pendingRestart: false, door: 'one-way',
+          }],
+        }],
+      });
+      const q = signal('');
+      const mod = signal(false);
+      const sec = signal('');
+      const syncPhase = signal('live');
+      const ac = new AbortController();
+      const cacheSaved = [];
+      const devApi = settingsMod.createHttpDeviceAuthApi(client);
+      const mounted = settingsMod.mountWorkbenchSettings(document.getElementById('host'), {
+        api: {
+          ...devApi,
+          getSettings: async () => snap.peek(),
+          getRawSettings: async () => ({ file: snap.peek().file, toml: '' }),
+          patchSettings: async () => ({ ok: true, changedPaths: [], wrote: false, snapshot: snap.peek() }),
+          requestRestart: async () => false,
+        },
+        snapshot: snap,
+        query: q,
+        modifiedOnly: mod,
+        section: sec,
+        syncPhase,
+        devicesCache: {
+          peek: () => null,
+          save: (v) => { cacheSaved.push(v); },
+          clear: () => { cacheSaved.length = 0; },
+        },
+        setQuery: (v) => { q.value = v; },
+        setModifiedOnly: (v) => { mod.value = v; },
+        setSection: (v) => { sec.value = v; },
+        onSnapshotCommitted: () => {},
+        signal: ac.signal,
+      });
+      window.__ra = { snap, q, mod, sec, syncPhase, ac, mounted, cacheSaved };
+    })()`);
+    await waitFor('document.querySelector(\'[data-part="paired-devices"]\') && !document.querySelector(\'[data-part="paired-devices"]\').hidden', 'paired-devices visible');
+  }
+
+  it('1. verifies all 8 Remote Access badges, Funnel warning, copy URL/CLI, density, coarse hits, and 0px overflow across 1440/443/375 in LTR & RTL', async () => {
+    resetFixture();
+    const stateExpectations: ReadonlyArray<readonly [RaState, string]> = [
+      ['off', 'Off'],
+      ['not_installed', 'Off'],
+      ['daemon_stopped', 'Off'],
+      ['needs_login', 'Needs sign-in'],
+      ['needs_machine_auth', 'Needs sign-in'],
+      ['cert_pending', 'Certificate pending'],
+      ['active', 'Active'],
+      ['funnel_warning', 'Funnel warning'],
+    ];
+
+    for (const dir of ['ltr', 'rtl'] as const) {
+      for (const vp of VIEWPORTS) {
+        raState = 'active';
+        await loadAndMount(vp, dir, '#paired-devices');
+        await waitFor('document.querySelectorAll("[data-device-id]").length === 2', `${vp.name}/${dir} devices rendered`);
+
+        // Verify #paired-devices auto-expanded & copy URL + copy CLI work.
+        const copyRes = await cdp.evalJs<{ copied: string[]; url: string; cli: string; hasToggle: boolean }>(`(async () => {
+          window.__copiedTexts.length = 0;
+          document.querySelector('[data-action="copy-remote-url"]')?.click();
+          document.querySelector('[data-action="copy-remote-cli"]')?.click();
+          await new Promise((r) => setTimeout(r, 40));
+          return {
+            copied: [...window.__copiedTexts],
+            url: document.querySelector('[data-part="remote-access-url"]')?.textContent ?? '',
+            cli: document.querySelector('[data-part="remote-access-cli"]')?.textContent ?? '',
+            hasToggle: Boolean(document.querySelector('[data-part="remote-access"] imp-switch')),
+          };
+        })()`);
+        assert.equal(copyRes.url, 'https://studio.tail1234.ts.net');
+        assert.equal(copyRes.cli, 'imp setup tailscale --off');
+        assert.equal(copyRes.hasToggle, false, 'must never expose a host-mutating Tailscale switch');
+        assert.deepEqual(copyRes.copied, ['https://studio.tail1234.ts.net', 'imp setup tailscale --off']);
+
+        // Measure device row density, coarse hit targets, and 0px horizontal overflow.
+        const geom = await cdp.evalJs<{
+          overflow: number;
+          rowHeights: number[];
+          coarseOk: boolean;
+          lastSeenTexts: string[];
+          tsLogins: string[];
+        }>(`(() => {
+          const pg = document.querySelector('.imp-wb-settings');
+          const overflow = Math.max(0, pg.scrollWidth - pg.clientWidth, document.documentElement.scrollWidth - window.innerWidth);
+          const rows = [...document.querySelectorAll('.imp-wb-device-row')];
+          const rowHeights = rows.map((r) => Math.round(r.getBoundingClientRect().height));
+          const btns = [...document.querySelectorAll('[data-part="paired-devices"] imp-button:not([hidden])')];
+          const coarseOk = btns.every((b) => {
+            const r = b.getBoundingClientRect();
+            return r.width >= 44 && r.height >= 44;
+          });
+          return {
+            overflow,
+            rowHeights,
+            coarseOk,
+            lastSeenTexts: rows.map((r) => r.querySelector('[data-part="device-last-seen"] time')?.textContent ?? ''),
+            tsLogins: rows.map((r) => r.querySelector('[data-part="device-tailscale-login"]')?.hidden ? '' : (r.querySelector('[data-part="device-tailscale-login"]')?.textContent ?? '')),
+          };
+        })()`);
+        assert.equal(geom.overflow, 0, `${vp.name}/${dir}: 0px horizontal overflow`);
+        const maxRowPx = vp.mobile ? 56 : 40;
+        for (const h of geom.rowHeights) {
+          assert.ok(h > 0 && h <= maxRowPx, `${vp.name}/${dir}: device row height ${h}px <= ${maxRowPx}px`);
+        }
+        if (vp.mobile) {
+          assert.equal(geom.coarseOk, true, `${vp.name}/${dir}: coarse hit targets >= 44x44px`);
+        }
+        assert.equal(geom.lastSeenTexts[1], '—', 'missing last_seen_ms renders em-dash');
+        assert.equal(geom.tsLogins[0], 'alice@example.com');
+        assert.equal(geom.tsLogins[1], '');
+
+        // Sweep all 8 states on desktop LTR & mobile RTL to verify badges, Funnel callout, and 0px overflow.
+        if ((dir === 'ltr' && vp.name === 'd1440') || (dir === 'rtl' && vp.name === 'm375')) {
+          for (const [st, expectedBadge] of stateExpectations) {
+            raState = st;
+            await cdp.evalJs('window.__ra.mounted.refreshDevices()');
+            await waitFor(`document.querySelector('[data-part="remote-access"]')?.dataset.state === ${JSON.stringify(st)}`, `state ${st}`);
+            const stInfo = await cdp.evalJs<{ badge: string; calloutHidden: boolean; calloutTone: string; overflow: number }>(`(() => {
+              const pg = document.querySelector('.imp-wb-settings');
+              const c = document.querySelector('[data-part="remote-access-callout"]');
+              return {
+                badge: document.querySelector('[data-part="remote-access-badge"]')?.textContent ?? '',
+                calloutHidden: Boolean(c?.hidden),
+                calloutTone: c?.tone ?? '',
+                overflow: Math.max(0, pg.scrollWidth - pg.clientWidth),
+              };
+            })()`);
+            assert.equal(stInfo.badge, expectedBadge, `${st} badge label`);
+            assert.equal(stInfo.overflow, 0, `${st} overflow`);
+            if (st === 'funnel_warning') {
+              assert.equal(stInfo.calloutHidden, false);
+              assert.equal(stInfo.calloutTone, 'danger');
+            }
+          }
+        }
+
+        // Settings search queries & section=paired-devices deep-link resolve directly.
+        if (dir === 'ltr' && vp.name === 'd1440') {
+          for (const q of ['tailscale', 'remote access', 'pair', 'qr', 'devices']) {
+            const visible = await cdp.evalJs<boolean>(`(() => {
+              window.__ra.q.value = ${JSON.stringify(q)};
+              return !document.querySelector('[data-part="paired-devices"]').hidden;
+            })()`);
+            assert.equal(visible, true, `search query "${q}" shows section`);
+          }
+          const secOk = await cdp.evalJs<boolean>(`(() => {
+            window.__ra.q.value = '';
+            window.__ra.sec.value = 'paired-devices';
+            return !document.querySelector('[data-part="paired-devices"]').hidden && document.querySelector('[data-part="sections"]').hidden;
+          })()`);
+          assert.equal(secOk, true, 'section=paired-devices resolves directly');
+        }
+      }
+    }
+    assert.deepEqual(pageErrors, []);
+    assert.deepEqual(consoleErrors, []);
+  });
+
+  it('2. verifies cert_pending QR gate, unified /pair#code= QR -> /pair web sign-in -> Device paired, symmetric modal lifecycle, revoke rollback/confirm, offline & read_only', async () => {
+    resetFixture();
+    raState = 'cert_pending';
+    await loadAndMount(VIEWPORTS[0], 'ltr', '#paired-devices');
+    await waitFor('document.querySelector(\'[data-part="remote-access"]\')?.dataset.state === "cert_pending"', 'cert_pending rendered');
+
+    // Open Connect Phone dialog while cert_pending -> QR generation withheld.
+    await trustedClick('[data-action="pair-device"]');
+    await waitFor('Boolean(document.querySelector("#workbench-settings-pair-dialog[open]"))', 'dialog opened');
+    const gated = await cdp.evalJs<{ gateVisible: boolean; genDisabled: boolean }>(`({
+      gateVisible: !document.querySelector('[data-part="pair-cert-gate"]').hidden,
+      genDisabled: Boolean(document.querySelector('[data-action="pair-generate"]').disabled),
+    })`);
+    assert.deepEqual(gated, { gateVisible: true, genDisabled: true });
+
+    // Symmetric close via Escape restores focus & leaves 0 stuck visible inert/scroll-lock.
+    await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+    await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+    await waitFor('!document.querySelector("#workbench-settings-pair-dialog[open]")', 'dialog closed via Escape');
+    const afterEsc = await cdp.evalJs<{ focusedAction: string | null; inertCount: number; hostInert: boolean; scrollLocked: boolean }>(`({
+      focusedAction: document.activeElement?.dataset?.action ?? null,
+      inertCount: document.querySelectorAll('[inert]:not([hidden])').length,
+      hostInert: Boolean(document.getElementById('host')?.hasAttribute('inert')),
+      scrollLocked: document.documentElement.hasAttribute('data-imp-scroll-lock') || document.body.style.overflow === 'hidden',
+    })`);
+    assert.equal(afterEsc.focusedAction, 'pair-device');
+    assert.equal(afterEsc.inertCount, 0);
+    assert.equal(afterEsc.hostInert, false);
+    assert.equal(afterEsc.scrollLocked, false);
+
+    // Reopen, test × close button and Cancel button, then reopen with active cert -> generate unified /pair#code= QR.
+    await trustedClick('[data-action="pair-device"]');
+    await waitFor('Boolean(document.querySelector("#workbench-settings-pair-dialog[open]"))', 'dialog reopened');
+    await trustedClick('#workbench-settings-pair-dialog .imp-dialog-close');
+    await waitFor('!document.querySelector("#workbench-settings-pair-dialog[open]")', 'dialog closed via ×');
+    assert.equal(await cdp.evalJs<string | null>('document.activeElement?.dataset?.action ?? null'), 'pair-device');
+
+    await trustedClick('[data-action="pair-device"]');
+    await waitFor('Boolean(document.querySelector("#workbench-settings-pair-dialog[open]"))', 'dialog reopened for Cancel');
+    await trustedClick('[data-action="pair-cancel"]');
+    await waitFor('!document.querySelector("#workbench-settings-pair-dialog[open]")', 'dialog closed via Cancel');
+    assert.equal(await cdp.evalJs<string | null>('document.activeElement?.dataset?.action ?? null'), 'pair-device');
+
+    raState = 'active';
+    await cdp.evalJs('window.__ra.mounted.refreshDevices()');
+    await waitFor('document.querySelector(\'[data-part="remote-access"]\')?.dataset.state === "active"', 'active rendered');
+
+    await trustedClick('[data-action="pair-device"]');
+    await waitFor('Boolean(document.querySelector("#workbench-settings-pair-dialog[open]"))', 'dialog open for active');
+    await trustedClick('[data-action="pair-generate"]');
+    await waitFor('document.querySelector(\'[data-part="pair-body"]\')?.dataset.pairState === "active"', 'pairing offer active');
+
+    const offerInfo = await cdp.evalJs<{
+      mode: string;
+      code: string;
+      uri: string;
+      hasQr: boolean;
+      cacheLeak: boolean;
+      lsLeak: boolean;
+      urlLeak: boolean;
+    }>(`(() => {
+      const uri = document.querySelector('[data-part="pair-uri"]')?.textContent ?? '';
+      const cacheStr = JSON.stringify(window.__ra.cacheSaved);
+      let lsStr = '';
+      try { for (let i = 0; i < localStorage.length; i++) lsStr += localStorage.getItem(localStorage.key(i)) || ''; } catch {}
+      return {
+        mode: document.querySelector('[data-part="pair-body"]')?.dataset.pairQrMode ?? '',
+        code: document.querySelector('[data-part="pair-code"]')?.textContent ?? '',
+        uri,
+        hasQr: Boolean(document.querySelector('[data-part="pair-qr"] svg path')?.getAttribute('d')),
+        cacheLeak: cacheStr.includes('#code=') || cacheStr.includes('K7M4'),
+        lsLeak: lsStr.includes('#code=') || lsStr.includes('K7M4'),
+        urlLeak: location.href.includes('#code=') || location.href.includes('K7M4'),
+      };
+    })()`);
+    assert.equal(offerInfo.mode, 'web');
+    assert.equal(offerInfo.code, 'K7M4-P9Q2');
+    assert.equal(offerInfo.uri, `${origin}/pair#code=${activeOfferSecret}`);
+    assert.equal(offerInfo.hasQr, true);
+    assert.equal(offerInfo.cacheLeak, false);
+    assert.equal(offerInfo.lsLeak, false);
+    assert.equal(offerInfo.urlLeak, false);
+
+    // Toggle optional native impromptu:// switch, then toggle back to unified web link.
+    await trustedClick('[data-part="pair-native-switch"] [data-part="control"]');
+    const nativeUri = await cdp.evalJs<string>('document.querySelector(\'[data-part="pair-uri"]\')?.textContent ?? ""');
+    assert.match(nativeUri, /^impromptu:\/\/pair\?v=1/);
+    await trustedClick('[data-part="pair-native-switch"] [data-part="control"]');
+    const webUri = await cdp.evalJs<string>('document.querySelector(\'[data-part="pair-uri"]\')?.textContent ?? ""');
+    assert.equal(webUri, `${origin}/pair#code=${activeOfferSecret}`);
+
+    // Simulate phone scanning the unified /pair#code=... QR via /pair landing page -> POST /api/auth/pair/web.
+    const pairResp = await fetch(webUri);
+    assert.equal(pairResp.status, 200);
+    const webRedeem = await fetch(`${origin}/api/auth/pair/web`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ code: activeOfferSecret, device_label: 'iPhone Home Screen', platform: 'ios_pwa' }),
+    });
+    assert.equal(webRedeem.status, 200);
+
+    // Check status -> Settings auto-transitions to 'Device paired' and wipes secrets.
+    await trustedClick('[data-action="pair-check"]');
+    await waitFor('document.querySelector(\'[data-part="pair-body"]\')?.dataset.pairState === "consumed"', 'consumed state');
+    const consumed = await cdp.evalJs<{ title: string; code: string; uri: string; qrKids: number; rows: number }>(`({
+      title: document.querySelector('[data-part="pair-status"]')?.title ?? '',
+      code: document.querySelector('[data-part="pair-code"]')?.textContent ?? '',
+      uri: document.querySelector('[data-part="pair-uri"]')?.textContent ?? '',
+      qrKids: document.querySelector('[data-part="pair-qr"]')?.children.length ?? 0,
+      rows: document.querySelectorAll('[data-device-id]').length,
+    })`);
+    assert.equal(consumed.title, 'Device paired');
+    assert.equal(consumed.code, '');
+    assert.equal(consumed.uri, '');
+    assert.equal(consumed.qrKids, 0);
+    assert.equal(consumed.rows, 3);
+
+    await trustedClick('[data-action="pair-close"]');
+    await waitFor('!document.querySelector("#workbench-settings-pair-dialog[open]")', 'closed after consumed');
+
+    // Revoke rollback on 500 error, then successful revoke through <imp-confirm-gate> with 0ms working toast morph.
+    revokeFailNext = true;
+    await trustedClick('[data-device-id="dev_tablet"] [data-action="revoke-device"]');
+    await waitFor('Boolean(document.querySelector("imp-confirm-gate[open] [data-part=\\"confirm\\"]"))', 'confirm gate open (fail test)');
+    await waitFor('document.querySelector("imp-confirm-gate[open] [data-part=\\"confirm\\"]")?.disabled === false', 'confirm guard elapsed');
+    await trustedClick('imp-confirm-gate[open] [data-part="confirm"]');
+    await waitFor('!document.querySelector("imp-confirm-gate[open]") && !document.getElementById("host")?.hasAttribute("inert")', 'gate closed and host interactive');
+    await waitFor('document.querySelector(\'[data-device-id="dev_tablet"]\')?.dataset.revoked === "false" && document.querySelector(\'[data-part="devices-notice"]\')?.hidden === false && document.querySelector(\'[data-device-id="dev_tablet"] [data-action="revoke-device"]\')?.disabled === false', 'rollback after 500');
+
+    await trustedClick('[data-device-id="dev_tablet"] [data-action="revoke-device"]');
+    await waitFor('Boolean(document.querySelector("imp-confirm-gate[open] [data-part=\\"confirm\\"]"))', 'confirm gate open 2');
+    await waitFor('document.querySelector("imp-confirm-gate[open] [data-part=\\"confirm\\"]")?.disabled === false', 'confirm guard elapsed 2');
+    await trustedClick('imp-confirm-gate[open] [data-part="confirm"]');
+    await waitFor('document.querySelector(\'[data-device-id="dev_tablet"]\')?.dataset.revoked === "true"', 'device revoked');
+
+    // Offline disables one-way controls with E_OFFLINE_ONE_WAY without flashing away loaded rows.
+    await cdp.evalJs('window.__ra.syncPhase.value = "offline"');
+    await waitFor('document.querySelector(\'[data-action="pair-device"]\')?.disabled === true', 'offline disabled');
+    const offInfo = await cdp.evalJs<{ rows: number; offlineCode: string | null }>(`({
+      rows: document.querySelectorAll('[data-device-id]').length,
+      offlineCode: document.querySelector('[data-device-id="dev_desktop"] [data-action="revoke-device"]')?.dataset.offlineCode ?? null,
+    })`);
+    assert.equal(offInfo.rows, 3);
+    assert.equal(offInfo.offlineCode, 'E_OFFLINE_ONE_WAY');
+
+    // read_only caller + 403 remote-access: omits remote-access card, hides Connect Phone, self-only revoke, zero crashes.
+    raHttpStatus = 403;
+    devices = [
+      { ...devices[0]!, scopes: ['read_only'], current: true },
+      { ...devices[1]!, revoked_at_ms: null, revoke_reason: null, scopes: ['owner'], current: false },
+    ];
+    await cdp.evalJs('window.__ra.syncPhase.value = "live"');
+    await waitFor('document.querySelector(\'[data-action="pair-device"]\')?.hidden === true', 'read_only hides Connect Phone');
+    const roInfo = await cdp.evalJs<{ raHidden: boolean; selfRevokeVisible: boolean; peerRevokeHidden: boolean }>(`({
+      raHidden: document.querySelector('[data-part="remote-access"]').hidden,
+      selfRevokeVisible: !document.querySelector('[data-device-id="dev_desktop"] [data-action="revoke-device"]').hidden,
+      peerRevokeHidden: document.querySelector('[data-device-id="dev_tablet"] [data-action="revoke-device"]').hidden,
+    })`);
+    assert.deepEqual(roInfo, { raHidden: true, selfRevokeVisible: true, peerRevokeHidden: true });
+
+    // Zero secret leakage in console output.
+    const allLogs = consoleLogs.join('\n');
+    assert.equal(allLogs.includes(activeOfferSecret), false, 'pairing secret must never appear in console logs');
+    assert.equal(allLogs.includes('#code='), false, 'pairing fragment must never appear in console logs');
+    assert.deepEqual(pageErrors, []);
+    assert.deepEqual(consoleErrors, []);
+  });
+});

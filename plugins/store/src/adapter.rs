@@ -124,6 +124,34 @@ pub fn resolve_store_schema_mode(cfg_path: Option<&Path>) -> Result<GraphSchemaM
     })
 }
 
+/// Reads optional `[identity].principal` from `cfg_path` (`specs/multi-user.md` §3.4 / §5.4).
+pub fn read_identity_principal(cfg_path: Option<&Path>) -> Result<Option<String>, String> {
+    let Some(path) = cfg_path.filter(|p| p.is_file()) else {
+        return Ok(None);
+    };
+    let root = impromptu_core::config::load_config_json(path)?;
+    let Some(ident) = root.get("identity").filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let obj = ident.as_object().ok_or_else(|| {
+        format!("invalid [identity] section in {}: expected table", path.display())
+    })?;
+    let Some(raw) = obj.get("principal").filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let s = raw.as_str().ok_or_else(|| {
+        format!("invalid [identity].principal in {}: expected string", path.display())
+    })?;
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return Err(format!(
+            "invalid [identity].principal in {}: must not be empty",
+            path.display()
+        ));
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct StoreConfig {

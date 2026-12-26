@@ -2385,7 +2385,6 @@ async fn rbac_protected_root_approvals_enforces_roles_origins_and_core_owner_onl
         )
         .expect("direct human Owner may delete policy node");
 }
-
 #[tokio::test]
 async fn m03_multi_user_handles_owned_by_and_approval_scoping() {
     use impromptu_services::inbox::{
@@ -3530,4 +3529,101 @@ async fn m03_multi_user_handles_owned_by_and_approval_scoping() {
     );
     resolve_decision_inbox_node(&store, &alice, &dec_id, Some("yes"), false)
         .expect("targeted human:alice resolves decision");
+}
+
+#[tokio::test]
+async fn m0_2_rbac_policy_dispatch_pause_allows_owner_and_admin_denies_member_guest_and_other_policies() {
+    use impromptu_services::{Rbac, RbacConfig};
+    use impromptu_store::{Caller, CommitOp, NodePutReq};
+
+    let mut members = BTreeMap::new();
+    members.insert("human:carol".to_string(), PrincipalRole::Admin);
+    members.insert("human:bob".to_string(), PrincipalRole::Member);
+    members.insert("human:dave".to_string(), PrincipalRole::Guest);
+    let tenancy = TenancyMode::multi_user(["human:alice"], members);
+
+    let store = impromptu_store::in_memory_store().with_multi_user(true).unwrap();
+    let rbac = Rbac::new(RbacConfig {
+        enabled: true,
+        tenancy: Some(tenancy),
+        ..RbacConfig::default()
+    });
+    store.install_hook_plugin(&rbac).unwrap();
+
+    let alice = Caller::human("alice").unwrap();
+    let carol = Caller::human("carol").unwrap();
+    let bob = Caller::human("bob").unwrap();
+    let dave = Caller::human("dave").unwrap();
+    let worker = Caller::agent("worker1").unwrap();
+
+    // Owner (alice) and Admin (carol) can write `policy:swarm.task_dispatch.pause` with `kind:policy`.
+    store
+        .node_put(
+            &alice,
+            NodePutReq {
+                id: Some("policy:swarm.task_dispatch.pause".into()),
+                tags: vec!["kind:policy".into()],
+                body: json!({ "paused": true, "updated_by": "human:alice" }),
+                expected_version: None,
+            },
+        )
+        .expect("Owner must be allowed to write policy:swarm.task_dispatch.pause");
+    store
+        .node_put(
+            &carol,
+            NodePutReq {
+                id: Some("policy:swarm.task_dispatch.pause".into()),
+                tags: vec!["kind:policy".into()],
+                body: json!({ "paused": false, "updated_by": "human:carol" }),
+                expected_version: None,
+            },
+        )
+        .expect("Admin must be allowed to write policy:swarm.task_dispatch.pause");
+
+    // Admin (carol) is still denied other policy/rbac nodes AND non-`kind:policy` tags on pause node.
+    for (bad_id, bad_tags) in [
+        ("policy:elevations", vec!["kind:policy"]),
+        ("policy:other", vec!["kind:policy"]),
+        ("rbac:rules", vec!["kind:rbac_policy"]),
+        ("policy:swarm.task_dispatch.pause", vec!["kind:policy", "kind:rbac_policy"]),
+        ("policy:swarm.task_dispatch.pause", vec!["kind:policy", "kind:plugin_policy"]),
+    ] {
+        let err = store
+            .commit_as(
+                &carol,
+                &[],
+                &[CommitOp::PutNode {
+                    id: Some(bad_id.into()),
+                    tags: bad_tags.into_iter().map(str::to_string).collect(),
+                    owner: carol.principal.clone(),
+                    body: json!({ "tamper": true }),
+                }],
+            )
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("permission denied"),
+            "Admin must be denied {bad_id}: {err:?}"
+        );
+    }
+
+    // Member (bob), Guest (dave), and Agent (worker1) are denied `policy:swarm.task_dispatch.pause`.
+    for denied in [&bob, &dave, &worker] {
+        let err = store
+            .commit_as(
+                denied,
+                &[],
+                &[CommitOp::PutNode {
+                    id: Some("policy:swarm.task_dispatch.pause".into()),
+                    tags: vec!["kind:policy".into()],
+                    owner: denied.principal.clone(),
+                    body: json!({ "paused": true }),
+                }],
+            )
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("permission denied"),
+            "{} must be denied policy:swarm.task_dispatch.pause: {err:?}",
+            denied.principal
+        );
+    }
 }

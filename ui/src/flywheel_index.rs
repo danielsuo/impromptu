@@ -2588,18 +2588,30 @@ pub(crate) struct LaneStateSummary {
 }
 
 fn overlay_external_dispatch_pause(store: &Store, dispatch: &mut DispatchSummary) -> u64 {
-    let Ok(pause_id) = impromptu_store::format_state_node_id(
-        impromptu_store::backend::DEFAULT_HUMAN_PRINCIPAL,
-        impromptu_swarm::task_dispatch::STATE_TASK_DISPATCH_PAUSE,
-    ) else {
-        return 0;
+    let policy_node = store
+        .node_get(impromptu_swarm::task_dispatch::POLICY_TASK_DISPATCH_PAUSE)
+        .ok()
+        .flatten()
+        .filter(|n| !n.deleted);
+    let pn = match policy_node {
+        Some(n) => n,
+        None if !store.is_multi_user().unwrap_or(true) => {
+            let Ok(legacy_id) = impromptu_store::format_state_node_id(
+                impromptu_store::backend::DEFAULT_HUMAN_PRINCIPAL,
+                impromptu_swarm::task_dispatch::STATE_TASK_DISPATCH_PAUSE,
+            ) else {
+                return 0;
+            };
+            let Ok(Some(ln)) = store.node_get(&legacy_id) else {
+                return 0;
+            };
+            if ln.deleted {
+                return 0;
+            }
+            ln
+        }
+        None => return 0,
     };
-    let Ok(Some(pn)) = store.node_get(&pause_id) else {
-        return 0;
-    };
-    if pn.deleted {
-        return 0;
-    }
     let pause_at = pn.body.get("updated_at_ms").and_then(Value::as_i64).unwrap_or(pn.updated_at);
     let disp_at = dispatch
         .circuit_opened_at_ms
@@ -3493,9 +3505,10 @@ pub(crate) fn load_tasks_pipeline_snapshot_bounded(
         snap.clean_suites_count = 0;
         snap.merge_train_events.clear();
     }
-    // Overlay direct operator pause state (`state:human:owner:swarm.task_dispatch.pause`) when the
-    // dispatcher loop has not yet folded it into `swarm.task_dispatch.state` (e.g. standalone UI or
-    // flywheel-disabled mode), keeping pause/resume/reset read-your-writes immediate.
+    // Overlay direct operator pause state (`policy:swarm.task_dispatch.pause`, with SingleUser
+    // legacy `state:human:owner:swarm.task_dispatch.pause` fallback) when the dispatcher loop has
+    // not yet folded it into `swarm.task_dispatch.state` (e.g. standalone UI or flywheel-disabled
+    // mode), keeping pause/resume/reset read-your-writes immediate.
     let _ = overlay_external_dispatch_pause(store, &mut snap.dispatch);
     // Reconcile `dispatch.parked_count` with the deduplicated union of active ledger-parked and
     // explicitly parked non-container/non-stopped tasks (`is_task_stopped_node` excluded).

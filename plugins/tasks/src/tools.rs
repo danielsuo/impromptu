@@ -1032,12 +1032,32 @@ pub async fn run_stdio_plugin() -> Result<(), String> {
     plugin_builder().serve_stdio().await
 }
 
+fn config_has_multi_user_tenancy(cfg_path: Option<&std::path::Path>) -> Result<bool, String> {
+    let Some(path) = cfg_path.filter(|p| p.exists()) else {
+        return Ok(false);
+    };
+    let root = impromptu_core::config::load_config_json(path)?;
+    let entry = impromptu_core::plugin::resolve_named_plugin_group(
+        root.as_object(),
+        "store",
+        "rbac",
+        true,
+        None,
+        None,
+    )?;
+    Ok(entry
+        .config
+        .pointer("/tenancy/mode")
+        .and_then(Value::as_str)
+        .is_some_and(|m| m.trim().eq_ignore_ascii_case("multi_user")))
+}
+
 /// Runs `impromptu-tasks migrate` against a Store target over `core::rpc` (defaults to
 /// `--dry-run`; pass `--apply` to mutate) and prints the JSON [`TaskMigrateResp`] to stdout.
 pub fn run_migrate_cli(args: &[String]) -> Result<String, String> {
     let mut store_target: Option<String> = None;
     let mut config_path: Option<PathBuf> = None;
-    let mut principal = impromptu_store::DEFAULT_HUMAN_PRINCIPAL.to_string();
+    let mut principal_arg: Option<String> = None;
     let mut dry_run = true;
     let mut backfill_prose_origins = false;
     let mut preserve_legacy_change_fields = false;
@@ -1053,7 +1073,7 @@ pub fn run_migrate_cli(args: &[String]) -> Result<String, String> {
         match args[i].as_str() {
             "--store" => store_target = Some(next_val(args, &mut i, "--store")?),
             "--config" => config_path = Some(PathBuf::from(next_val(args, &mut i, "--config")?)),
-            "--principal" => principal = next_val(args, &mut i, "--principal")?,
+            "--principal" => principal_arg = Some(next_val(args, &mut i, "--principal")?),
             "--apply" => dry_run = false,
             "--dry-run" => dry_run = true,
             "--backfill-prose-origins" => backfill_prose_origins = true,
@@ -1070,13 +1090,44 @@ pub fn run_migrate_cli(args: &[String]) -> Result<String, String> {
         }
         i += 1;
     }
-    let caller = Caller::from_external(&principal)?;
     let cfg_path = impromptu_core::config::resolve_config_path(config_path.as_deref());
     let target = store_target.unwrap_or_else(|| {
         impromptu_store::resolve_store_db_path(None).to_string_lossy().into_owned()
     });
-    let store =
-        impromptu_store::open_store_target(&target, cfg_path.as_deref())?.with_caller(caller.clone());
+    let identity_principal = impromptu_store::read_identity_principal(cfg_path.as_deref())?;
+    let is_cfg_multi_user = config_has_multi_user_tenancy(cfg_path.as_deref())?;
+    let explicit_principal = principal_arg.or(identity_principal);
+    if is_cfg_multi_user {
+        let Some(ref raw_p) = explicit_principal else {
+            return Err(
+                "permission denied: --principal (or [identity].principal in config.toml) is \
+                 required for shared/multi-user task migrations"
+                    .into(),
+            );
+        };
+        impromptu_store::validate_multi_user_principal("principal", raw_p)
+            .map_err(|e| e.to_string())?;
+        let _ = Caller::from_external(raw_p)?;
+    }
+    let store = impromptu_store::open_store_target(&target, cfg_path.as_deref())?;
+    let is_shared = is_cfg_multi_user || store.is_multi_user()?;
+    let principal = match explicit_principal {
+        Some(p) => p,
+        None if is_shared => {
+            return Err(
+                "permission denied: --principal (or [identity].principal in config.toml) is \
+                 required for shared/multi-user task migrations"
+                    .into(),
+            );
+        }
+        None => impromptu_store::DEFAULT_HUMAN_PRINCIPAL.to_string(),
+    };
+    if is_shared {
+        impromptu_store::validate_multi_user_principal("principal", &principal)
+            .map_err(|e| e.to_string())?;
+    }
+    let caller = Caller::from_external(&principal)?;
+    let store = store.with_caller(caller.clone());
     let resp = TaskMigrator::migrate(
         &store,
         &caller,

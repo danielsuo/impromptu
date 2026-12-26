@@ -59,8 +59,9 @@ const CONTROL_ENDPOINT: &str = "/api/flywheel/control";
 const COORDINATION_AXIOMS_SUITE_ID: &str = "coordination-axioms";
 const EVENT_DISPATCH_PAUSE: &str = "task_dispatch.pause";
 const EVENT_DISPATCH_RESUME: &str = "task_dispatch.resume";
-const TAG_STATE: &str = "state";
+const TAG_KIND_POLICY: &str = "kind:policy";
 const DEFAULT_DISPATCH_PAUSE_KEY: &str = "swarm.task_dispatch.pause";
+pub const POLICY_TASK_DISPATCH_PAUSE_ID: &str = "policy:swarm.task_dispatch.pause";
 const DEFAULT_DISPATCH_STATE_KEY: &str = "swarm.task_dispatch.state";
 
 const RETRY_RESET_BODY_KEYS: &[&str] = &[
@@ -475,28 +476,33 @@ fn exec_dispatch_control(
     ctx: &ExecCtx<'_>,
     req: &ControlReq,
 ) -> Result<(ControlResp, ControlFollowUp), ControlError> {
-    let state_id = format_state_node_id(OWNER_PRINCIPAL, DEFAULT_DISPATCH_PAUSE_KEY)
-        .map_err(ControlError::Internal)?;
-    let state_caller = if ctx.commit_caller.principal == OWNER_PRINCIPAL {
-        ctx.commit_caller.clone()
-    } else if ctx.host_caller.principal == OWNER_PRINCIPAL
-        || ctx.host_caller.principal == STORE_PRINCIPAL
-    {
-        ctx.host_caller.clone()
-    } else {
-        Caller::store()
-    };
+    let state_id = POLICY_TASK_DISPATCH_PAUSE_ID.to_string();
+    let state_caller = ctx.commit_caller.clone();
     let existing = ctx
         .store
         .node_get(&state_id)
         .map_err(ControlError::Internal)?;
-    let (prev_ver, prev_paused, prev_reason) = match &existing {
-        Some(n) if !n.deleted => (
+    let legacy_state_id = if !ctx.store.is_multi_user().map_err(ControlError::Internal)? {
+        format_state_node_id(OWNER_PRINCIPAL, DEFAULT_DISPATCH_PAUSE_KEY).ok()
+    } else {
+        None
+    };
+    let legacy_existing = match legacy_state_id.as_deref() {
+        Some(lid) => ctx.store.node_get(lid).map_err(ControlError::Internal)?,
+        None => None,
+    };
+    let (prev_ver, prev_paused, prev_reason) = match (&existing, &legacy_existing) {
+        (Some(n), _) if !n.deleted => (
             n.version,
             n.body.get("paused").and_then(Value::as_bool).unwrap_or(false),
             opt_trimmed_str(n.body.get("reason").and_then(Value::as_str)).map(str::to_string),
         ),
-        Some(_) | None => (0, false, None),
+        (_, Some(ln)) if !ln.deleted => (
+            0,
+            ln.body.get("paused").and_then(Value::as_bool).unwrap_or(false),
+            opt_trimmed_str(ln.body.get("reason").and_then(Value::as_str)).map(str::to_string),
+        ),
+        _ => (0, false, None),
     };
     if let Some(expected) = req.expected_version {
         if prev_ver != expected {
@@ -582,8 +588,8 @@ fn exec_dispatch_control(
     let mut ops = vec![
         CommitOp::PutNode {
             id: Some(state_id.clone()),
-            tags: vec![TAG_STATE.to_string()],
-            owner: OWNER_PRINCIPAL.to_string(),
+            tags: vec![TAG_KIND_POLICY.to_string()],
+            owner: impromptu_store::OMITTED_ACTOR.to_string(),
             body,
         },
         CommitOp::EmitEvent {
@@ -600,6 +606,23 @@ fn exec_dispatch_control(
             }),
         },
     ];
+    let mut legacy_cleanup: Option<(String, u64)> = None;
+    if let (Some(lid), Some(ln)) = (legacy_state_id.as_ref(), legacy_existing.as_ref()) {
+        if !ln.deleted {
+            if state_caller.principal == OWNER_PRINCIPAL {
+                preconds.push(Precondition::NodeVersion {
+                    id: lid.clone(),
+                    expected: ln.version,
+                });
+                ops.push(CommitOp::DeleteNode {
+                    id: lid.clone(),
+                    actor: state_caller.principal.clone(),
+                });
+            } else {
+                legacy_cleanup = Some((lid.clone(), ln.version));
+            }
+        }
+    }
     let mut touched = vec![state_id.clone()];
     let mut unparked_canary_ids = Vec::new();
     let mut any_approved = false;
@@ -670,6 +693,13 @@ fn exec_dispatch_control(
         .store
         .commit_as(&state_caller, &preconds, &ops)
         .map_err(|e| map_commit_err(e, None))?;
+    if let Some((lid, lver)) = legacy_cleanup {
+        let _ = ctx.store.commit_as(
+            &Caller::new(OWNER_PRINCIPAL),
+            &[Precondition::NodeVersion { id: lid.clone(), expected: lver }],
+            &[CommitOp::DeleteNode { id: lid, actor: OWNER_PRINCIPAL.to_string() }],
+        );
+    }
     let new_ver = committed
         .nodes
         .iter()

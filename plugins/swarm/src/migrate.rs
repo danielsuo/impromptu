@@ -27,7 +27,8 @@ use crate::waiting::{
     EDGE_KIND_AWAITS,
 };
 use impromptu_store::backend::{
-    canonical_caller_principal, epoch_now_ms, StoreRead, StoreReadResult, MAX_SNAPSHOT_READS,
+    canonical_caller_principal, epoch_now_ms, validate_multi_user_principal, StoreRead,
+    StoreReadResult, MAX_SNAPSHOT_READS,
 };
 use impromptu_store::{
     is_actor_principal, is_human_principal, is_store_principal, normalize_tag,
@@ -401,7 +402,11 @@ pub fn migrate_store_graph_with_registry(
     let preserve_legacy = req.preserve_legacy_change_fields.unwrap_or(false);
     let max_violations =
         req.max_violations.unwrap_or(DEFAULT_MAX_VIOLATIONS).clamp(1, MAX_VIOLATIONS_CAP);
-    let caller_principal = canonical_caller_principal(&caller.principal)?;
+    let caller_principal = match validate_multi_user_principal("caller", &caller.principal) {
+        Ok(canon) => canon,
+        Err(err) if store.is_multi_user()? => return Err(err.to_string()),
+        Err(_) => canonical_caller_principal(&caller.principal)?,
+    };
     let caller_norm = Caller::raw(caller_principal.clone());
     let mut preconditions =
         build_preconditions(store, &caller_principal, dry_run, preserve_legacy, &req.backup_path)?;
@@ -564,9 +569,9 @@ fn build_preconditions(
         is_store_principal(caller_principal) || is_human_principal(caller_principal);
     if !caller_privileged {
         notes.push(
-            "Caller is non-privileged; run as human:owner (with admin socket auth) to prune \
-             actor-subject orphan edges, remove store-owned goal tags via task_migrate, and \
-             patch message timestamps without triggering wakes."
+            "Caller is non-privileged; run as a human owner (--principal human:<id> with admin \
+             socket auth) to prune actor-subject orphan edges, remove store-owned goal tags via \
+             task_migrate, and patch message timestamps without triggering wakes."
                 .to_string(),
         );
     }
@@ -1680,7 +1685,7 @@ fn apply_node_fix(ctx: &mut ApplyCtx<'_>, fix: &PlannedNodeFix) -> Result<(), St
 pub fn run_store_migrate_cli(args: &[String]) -> Result<String, String> {
     let mut store_target: Option<String> = None;
     let mut config_path: Option<PathBuf> = None;
-    let mut principal = DEFAULT_HUMAN_PRINCIPAL.to_string();
+    let mut principal_arg: Option<String> = None;
     let mut dry_run = true;
     let mut backup_path: Option<String> = None;
     let mut preserve_legacy = false;
@@ -1699,7 +1704,7 @@ pub fn run_store_migrate_cli(args: &[String]) -> Result<String, String> {
         match args[i].as_str() {
             "--store" => store_target = Some(next_val(args, &mut i, "--store")?),
             "--config" => config_path = Some(PathBuf::from(next_val(args, &mut i, "--config")?)),
-            "--principal" => principal = next_val(args, &mut i, "--principal")?,
+            "--principal" => principal_arg = Some(next_val(args, &mut i, "--principal")?),
             "--apply" => dry_run = false,
             "--dry-run" => dry_run = true,
             "--backup-path" => backup_path = Some(next_val(args, &mut i, "--backup-path")?),
@@ -1728,13 +1733,42 @@ pub fn run_store_migrate_cli(args: &[String]) -> Result<String, String> {
         i += 1;
     }
 
-    let caller = Caller::from_external(&principal)?;
     let cfg_path = impromptu_core::config::resolve_config_path(config_path.as_deref());
     let target = store_target.unwrap_or_else(|| {
         impromptu_store::resolve_store_db_path(None).to_string_lossy().into_owned()
     });
-    let store =
-        impromptu_store::open_store_target(&target, cfg_path.as_deref())?.with_caller(caller.clone());
+    let identity_principal = impromptu_store::read_identity_principal(cfg_path.as_deref())?;
+    let is_cfg_multi_user = crate::waiting::is_multi_user_config_path(cfg_path.as_deref());
+    let explicit_principal = principal_arg.or(identity_principal);
+    if is_cfg_multi_user {
+        let Some(ref raw_p) = explicit_principal else {
+            return Err(
+                "permission denied: --principal (or [identity].principal in config.toml) is \
+                 required for shared/multi-user store migrations"
+                    .into(),
+            );
+        };
+        validate_multi_user_principal("principal", raw_p).map_err(|e| e.to_string())?;
+        let _ = Caller::from_external(raw_p)?;
+    }
+    let store = impromptu_store::open_store_target(&target, cfg_path.as_deref())?;
+    let is_shared = is_cfg_multi_user || store.is_multi_user()?;
+    let principal = match explicit_principal {
+        Some(p) => p,
+        None if is_shared => {
+            return Err(
+                "permission denied: --principal (or [identity].principal in config.toml) is \
+                 required for shared/multi-user store migrations"
+                    .into(),
+            );
+        }
+        None => DEFAULT_HUMAN_PRINCIPAL.to_string(),
+    };
+    if is_shared {
+        validate_multi_user_principal("principal", &principal).map_err(|e| e.to_string())?;
+    }
+    let caller = Caller::from_external(&principal)?;
+    let store = store.with_caller(caller.clone());
     let reg = default_audit_registry(&store);
     let (mut resp, timestamps) = migrate_store_graph_with_registry(
         &store,

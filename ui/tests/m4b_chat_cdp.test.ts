@@ -3536,11 +3536,18 @@ describe('Phase 2 M4-B — live Chromium CDP suite', { skip: !chromePath }, () =
       await settle();
       const nativeSolo = sel.toString();
 
-      // 7. Outside selection keeps full-page native selectAll.
+      // 7. Outside selection with active message on page suppresses whole-page selectAll;
+      //    when message pane is inactive (another view), full-page native selectAll works normally.
       stage.replaceChildren(top, solo.host, bot);
       await settle();
       top.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, pointerType: 'mouse', button: 0 }));
       top.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, pointerType: 'mouse', button: 0 }));
+      sel.collapse(top.firstChild, 1);
+      await settle();
+      document.execCommand('selectAll');
+      await settle();
+      const suppressedOutsideAll = sel.toString();
+      solo.host.setAttribute('data-pane-inactive', 'true');
       sel.collapse(top.firstChild, 1);
       await settle();
       document.execCommand('selectAll');
@@ -3555,7 +3562,7 @@ describe('Phase 2 M4-B — live Chromium CDP suite', { skip: !chromePath }, () =
       return {
         partial, nativeA, nativeACount, repeatA, nativeB,
         taPrevented, taSel, keyC, keyCPrevented, linkClicks,
-        nativeSolo, outsideAll, leaked: end.listeners - base.listeners,
+        nativeSolo, suppressedOutsideAll, outsideAll, leaked: end.listeners - base.listeners,
       };
     })()`);
     assert.equal(res['partial'], 'Alpha');
@@ -3569,7 +3576,187 @@ describe('Phase 2 M4-B — live Chromium CDP suite', { skip: !chromePath }, () =
     assert.equal(res['keyC'], 'Gamma three');
     assert.equal(res['linkClicks'], 1);
     assert.equal(res['nativeSolo'], 'Only message');
-    assert.match(String(res['outsideAll']), /Workbench Header[\s\S]*Only message[\s\S]*Workbench Footer/);
+    assert.equal(res['suppressedOutsideAll'], '');
+    assert.match(String(res['outsideAll']), /Workbench Header[\s\S]*Workbench Footer/);
+    assert.equal(res['leaked'], 0);
+  });
+
+  it('task-470: confines Mod+A & native selectAll to a single message across rich markdown, code blocks, header/padding, dialogs, composer/omnibox/filter-box, Escape & tap outside', async () => {
+    const res = await cdp!.eval<Record<string, unknown>>(`(async () => {
+      await import('/ui/components/filter_box.ts');
+      await import('/ui/components/dialog.ts');
+      const stage = document.getElementById('stage');
+      stage.replaceChildren();
+      const base = window.__leakSnapshot();
+      const settle = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const sel = window.getSelection();
+
+      const top = Object.assign(document.createElement('header'), { textContent: 'Top Chrome' });
+      const richMsg = document.createElement('imp-message');
+      richMsg.author = 'Ada';
+      richMsg.timestamp = Date.UTC(2026, 5, 1, 16, 24, 0);
+      richMsg.body = [
+        'Intro **bold** and [link](#x)',
+        '',
+        '- Item one',
+        '- Item two',
+        '',
+        '> Quoted line',
+        '',
+        '| ColA | ColB |',
+        '| --- | --- |',
+        '| v1 | v2 |',
+        '',
+        '\`\`\`ts',
+        'const answer = 42;',
+        '\`\`\`',
+      ].join('\\n');
+
+      const secondMsg = document.createElement('imp-message');
+      secondMsg.author = 'Linus';
+      secondMsg.timestamp = Date.UTC(2026, 5, 1, 16, 25, 0);
+      secondMsg.body = 'Second sibling message';
+
+      const omni = document.createElement('imp-omnibox');
+      omni.value = 'omnibox draft **bold**';
+      const composer = document.createElement('imp-composer');
+      composer.value = 'composer draft text';
+      const filterBox = document.createElement('imp-filter-box');
+      filterBox.open = true;
+      filterBox.value = 'filter query';
+      const dlg = document.createElement('imp-dialog');
+      dlg.title = 'Edit Note';
+      const dlgInput = Object.assign(document.createElement('input'), { type: 'text', value: 'dialog input value' });
+      dlg.appendChild(dlgInput);
+
+      stage.append(top, richMsg, secondMsg, omni, composer, filterBox, dlg);
+      await settle();
+
+      // 1. Click inside <imp-code-block> -> Ctrl+A selects strictly richMsg body (excludes header, Copy button, sibling message, chrome).
+      const cbLine = richMsg.querySelector('imp-code-block [data-part="line"]');
+      const cbSc = richMsg.querySelector('imp-code-block .imp-cb-scroll');
+      cbSc.focus();
+      sel.collapse(cbLine.firstChild, 2);
+      await settle();
+      const ctrlA = (target) => {
+        const ev = new KeyboardEvent('keydown', { key: 'a', code: 'KeyA', ctrlKey: true, bubbles: true, cancelable: true });
+        target.dispatchEvent(ev);
+        return ev.defaultPrevented;
+      };
+      const cbPrevented = ctrlA(cbSc);
+      const cbSel = sel.toString();
+      // Repeated Ctrl+A stays strictly confined to richMsg.
+      const cbRepeatPrevented = ctrlA(cbSc);
+      const cbRepeatSel = sel.toString();
+
+      // 2. Click message header / padding -> selection clears, then Ctrl+A selects richMsg body (not whole page).
+      const head = richMsg.querySelector('.imp-message-header');
+      head.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, pointerType: 'mouse', button: 0, clientX: 5, clientY: 5 }));
+      sel.removeAllRanges();
+      head.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, pointerType: 'mouse', button: 0, clientX: 5, clientY: 5 }));
+      document.body.focus();
+      await settle();
+      const headPrevented = ctrlA(document.body);
+      const headSel = sel.toString();
+
+      // 3. Escape clears active message selection cleanly.
+      const escEv = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
+      document.body.dispatchEvent(escEv);
+      const afterEscSel = sel.toString();
+
+      // 4. Tap outside active message selection clears selection cleanly.
+      sel.collapse(secondMsg.querySelector('.imp-message-body p').firstChild, 1);
+      await settle();
+      ctrlA(document.body);
+      const beforeTapOutside = sel.toString();
+      top.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, pointerType: 'touch', button: 0, clientX: 10, clientY: 10 }));
+      top.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, pointerType: 'touch', button: 0, clientX: 10, clientY: 10 }));
+      const afterTapOutside = sel.toString();
+
+      // 5. Native selectAll on richMsg (first) and secondMsg (last) clamps strictly to each message.
+      const rTxt = richMsg.querySelector('.imp-message-body p').firstChild;
+      sel.setBaseAndExtent(rTxt, 0, rTxt, 5);
+      await settle();
+      document.execCommand('selectAll');
+      await settle();
+      const nativeFirst = sel.toString();
+
+      const sTxt = secondMsg.querySelector('.imp-message-body p').firstChild;
+      sel.setBaseAndExtent(sTxt, 0, sTxt, 6);
+      await settle();
+      document.execCommand('selectAll');
+      await settle();
+      const nativeLast = sel.toString();
+
+      // 6. Editable inputs (<imp-omnibox>, <imp-composer>, <imp-filter-box>, open <imp-dialog> input) keep 100% native Select All.
+      omni.inputElement.focus();
+      await settle();
+      const omniPrevented = ctrlA(omni.inputElement);
+      document.execCommand('selectAll');
+      await settle();
+      const omniSel = sel.toString();
+
+      const compTa = composer.querySelector('textarea');
+      compTa.focus();
+      compTa.setSelectionRange(0, 0);
+      const compPrevented = ctrlA(compTa);
+      document.execCommand('selectAll');
+      const compSel = compTa.value.slice(compTa.selectionStart, compTa.selectionEnd);
+
+      const fbInp = filterBox.inputElement;
+      fbInp.focus();
+      fbInp.setSelectionRange(0, 0);
+      const fbPrevented = ctrlA(fbInp);
+      document.execCommand('selectAll');
+      const fbSel = fbInp.value.slice(fbInp.selectionStart, fbInp.selectionEnd);
+
+      dlg.show();
+      await settle();
+      dlgInput.focus();
+      dlgInput.setSelectionRange(0, 0);
+      const dlgPrevented = ctrlA(dlgInput);
+      document.execCommand('selectAll');
+      const dlgSel = dlgInput.value.slice(dlgInput.selectionStart, dlgInput.selectionEnd);
+      dlg.close();
+      await settle();
+
+      stage.replaceChildren();
+      sel.removeAllRanges();
+      await settle();
+      const end = window.__leakSnapshot();
+      return {
+        cbPrevented, cbSel, cbRepeatPrevented, cbRepeatSel,
+        headPrevented, headSel, escPrevented: escEv.defaultPrevented, afterEscSel,
+        beforeTapOutside, afterTapOutside, nativeFirst, nativeLast,
+        omniPrevented, omniSel, compPrevented, compSel, fbPrevented, fbSel, dlgPrevented, dlgSel,
+        leaked: end.listeners - base.listeners,
+      };
+    })()`);
+
+    assert.equal(res['cbPrevented'], true);
+    assert.equal(res['cbRepeatPrevented'], true);
+    assert.equal(res['cbRepeatSel'], res['cbSel']);
+    for (const s of [String(res['cbSel']), String(res['headSel']), String(res['nativeFirst'])]) {
+      assert.match(s, /Intro bold and link/);
+      assert.match(s, /Item one/);
+      assert.match(s, /Quoted line/);
+      assert.match(s, /const answer = 42;/);
+      assert.doesNotMatch(s, /Top Chrome|Ada|Linus|Second sibling message|omnibox draft|composer draft|filter query|Copy/);
+    }
+    assert.equal(res['headPrevented'], true);
+    assert.equal(res['escPrevented'], true);
+    assert.equal(res['afterEscSel'], '');
+    assert.equal(res['beforeTapOutside'], 'Second sibling message');
+    assert.equal(res['afterTapOutside'], '');
+    assert.equal(res['nativeLast'], 'Second sibling message');
+    assert.equal(res['omniPrevented'], false);
+    assert.match(String(res['omniSel']), /omnibox draft bold/);
+    assert.equal(res['compPrevented'], false);
+    assert.equal(res['compSel'], 'composer draft text');
+    assert.equal(res['fbPrevented'], false);
+    assert.equal(res['fbSel'], 'filter query');
+    assert.equal(res['dlgPrevented'], false);
+    assert.equal(res['dlgSel'], 'dialog input value');
     assert.equal(res['leaked'], 0);
   });
 

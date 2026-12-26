@@ -33,9 +33,9 @@ pub mod watcher;
 
 pub use adapter::{
     caller_for_store_ctx, format_store_uri, is_memory_target, is_remote_store_target,
-    parse_store_override, parse_store_uri_scheme, parse_stores_value,
-    redact_json_uri_passwords_in_place, redact_store_path,
-    redact_store_uri, redact_uri_passwords_in_text,
+    parse_store_override, parse_store_uri_scheme, parse_stores_value, read_identity_principal,
+    redact_json_uri_passwords_in_place, redact_store_path, redact_store_uri,
+    redact_uri_passwords_in_text,
     resolve_configured_store_path, resolve_configured_store_target, AttachedStore, CoreStoreSection,
     ResolvedStoreTarget, StoreAdapter, StoreAttachment, StoreAttachmentInfo, StoreBackendKind,
     GraphSchemaMode, StoreConfig, StoreHandle, StorePluginSection, resolve_store_schema_mode,
@@ -54,7 +54,8 @@ pub use backend::{
     opt_trimmed_str, resolve_op_status, resolve_put_node_owner, sha256_hex_json,
     stamp_ops_for_caller, table_event_payload, table_event_target, tags_match_query,
     validate_boot_id, validate_canonical_principal, validate_client_op_id, validate_commit_inputs,
-    validate_edge_kind, validate_id, validate_non_empty, validate_put_edge_kind,
+    validate_edge_kind, validate_id, validate_multi_user_commit, validate_multi_user_principal,
+    validate_non_empty, validate_put_edge_kind,
     validate_request_hash,
     validate_snapshot_reads, validate_store_relative_path, Caller, ClockFn, CommitError,
     CommitMeta, CommitOp, CommitResult, Edge, Handle, IncomingSummary, IncomingSummarySpec,

@@ -859,14 +859,32 @@ fn execute_local_dispatch_or_unpark(
 
     match action {
         "pause_dispatch" | "resume_dispatch" | "reset_breaker" => {
-            let state_id = format_state_node_id(DEFAULT_HUMAN_PRINCIPAL, STATE_TASK_DISPATCH_PAUSE)
-                .map_err(map_err)?;
+            let state_id = impromptu_swarm::task_dispatch::POLICY_TASK_DISPATCH_PAUSE.to_string();
             let existing = store.node_get(&state_id).map_err(map_err)?;
-            let (prev_ver, prev_paused, prev_reason) = match &existing {
-                Some(n) if !n.deleted => (
+            let legacy_state_id = if !store.is_multi_user().map_err(map_err)? {
+                format_state_node_id(DEFAULT_HUMAN_PRINCIPAL, STATE_TASK_DISPATCH_PAUSE).ok()
+            } else {
+                None
+            };
+            let legacy_existing = match legacy_state_id.as_deref() {
+                Some(lid) => store.node_get(lid).map_err(map_err)?,
+                None => None,
+            };
+            let (prev_ver, prev_paused, prev_reason) = match (&existing, &legacy_existing) {
+                (Some(n), _) if !n.deleted => (
                     n.version,
                     n.body.get("paused").and_then(Value::as_bool).unwrap_or(false),
                     n.body
+                        .get("reason")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string),
+                ),
+                (_, Some(ln)) if !ln.deleted => (
+                    0,
+                    ln.body.get("paused").and_then(Value::as_bool).unwrap_or(false),
+                    ln.body
                         .get("reason")
                         .and_then(Value::as_str)
                         .map(str::trim)
@@ -968,46 +986,61 @@ fn execute_local_dispatch_or_unpark(
                     store.commit_as(caller, &t_pre, &t_ops).map_err(map_commit_err)?;
                 }
             }
-            // `state:human:owner:*` requires the matching namespace owner under
-            // `check_state_namespace` (matching `server.rs` host principal `human_caller()` and
-            // `flywheel/control`); `caller` is already verified as owner/admin human and recorded
-            // verbatim in `updated_by`/`paused_by`/`resumed_by`/`reset_by`, event `actor`, and
-            // `receipt.actor`.
-            let state_caller = if caller.principal == DEFAULT_HUMAN_PRINCIPAL {
-                caller.clone()
-            } else {
-                impromptu_store::human_caller()
-            };
+            // Commit directly under the authenticated Owner/Admin `caller` onto Store-scoped
+            // `policy:swarm.task_dispatch.pause` (never `state:human:owner:*` or `"store"`-reserved
+            // `state:store:*`). Clean up any legacy `SingleUser` state node on transition.
+            let mut pause_pre = vec![Precondition::NodeVersion {
+                id: state_id.clone(),
+                expected: prev_ver,
+            }];
+            let mut pause_ops = vec![
+                CommitOp::PutNode {
+                    id: Some(state_id.clone()),
+                    tags: vec![impromptu_swarm::task_dispatch::TAG_KIND_POLICY.to_string()],
+                    owner: impromptu_store::OMITTED_ACTOR.to_string(),
+                    body,
+                },
+                CommitOp::EmitEvent {
+                    kind: ev_kind.to_string(),
+                    actor: caller.principal.clone(),
+                    target: state_id.clone(),
+                    payload: json!({
+                        "action": action,
+                        "paused": next_paused,
+                        "reset_circuit": reset_circuit,
+                        "reason": reason,
+                        "actor": actor,
+                        "at_ms": now_ms,
+                    }),
+                },
+            ];
+            let mut legacy_cleanup: Option<(String, u64)> = None;
+            if let (Some(lid), Some(ln)) = (legacy_state_id.as_ref(), legacy_existing.as_ref()) {
+                if !ln.deleted {
+                    if caller.principal == DEFAULT_HUMAN_PRINCIPAL {
+                        pause_pre.push(Precondition::NodeVersion {
+                            id: lid.clone(),
+                            expected: ln.version,
+                        });
+                        pause_ops.push(CommitOp::DeleteNode {
+                            id: lid.clone(),
+                            actor: caller.principal.clone(),
+                        });
+                    } else {
+                        legacy_cleanup = Some((lid.clone(), ln.version));
+                    }
+                }
+            }
             let committed = store
-                .commit_as(
-                    &state_caller,
-                    &[Precondition::NodeVersion {
-                        id: state_id.clone(),
-                        expected: prev_ver,
-                    }],
-                    &[
-                        CommitOp::PutNode {
-                            id: Some(state_id.clone()),
-                            tags: vec!["state".to_string()],
-                            owner: DEFAULT_HUMAN_PRINCIPAL.to_string(),
-                            body,
-                        },
-                        CommitOp::EmitEvent {
-                            kind: ev_kind.to_string(),
-                            actor: state_caller.principal.clone(),
-                            target: state_id.clone(),
-                            payload: json!({
-                                "action": action,
-                                "paused": next_paused,
-                                "reset_circuit": reset_circuit,
-                                "reason": reason,
-                                "actor": actor,
-                                "at_ms": now_ms,
-                            }),
-                        },
-                    ],
-                )
+                .commit_as(caller, &pause_pre, &pause_ops)
                 .map_err(map_commit_err)?;
+            if let Some((lid, lver)) = legacy_cleanup {
+                let _ = store.commit_as(
+                    &impromptu_store::human_caller(),
+                    &[Precondition::NodeVersion { id: lid.clone(), expected: lver }],
+                    &[CommitOp::DeleteNode { id: lid, actor: DEFAULT_HUMAN_PRINCIPAL.to_string() }],
+                );
+            }
             let new_ver = committed
                 .nodes
                 .iter()
@@ -1443,6 +1476,7 @@ pub(crate) async fn handle_post_tasks_pipeline_control(
         }))
     });
     let store_path = mounted.store_path.clone();
+    let store_id_for_rev = mounted.store_id.clone();
     let boot_id = s.boot_id.clone();
     let presence = std::sync::Arc::clone(&s.presence);
     let outcome =
@@ -1512,6 +1546,12 @@ pub(crate) async fn handle_post_tasks_pipeline_control(
                 s.read_cache.tasks.invalidate_store(&store_path);
                 invalidate_flywheel_store(&store_path);
                 invalidate_pipeline_cache(&store_path);
+                if let Some(tbl) = s.rev_hub.get(&store_id_for_rev) {
+                    tbl.bump_core_domains(&[
+                        crate::rev_table::CoreDomain::Flywheel,
+                        crate::rev_table::CoreDomain::Tasks,
+                    ]);
+                }
             }
             let (status, payload) = res.into_pair();
             Ok(no_store_json(status, payload))

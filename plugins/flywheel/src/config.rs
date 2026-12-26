@@ -735,6 +735,16 @@ impl FlywheelSourceConfig {
     /// allowlists (e.g. `["alice"]`) are preserved verbatim. Non-`store_channel` sources never
     /// synthesize implicit trusted authors.
     pub fn effective_trusted_authors(&self, instance_owner: Option<&str>) -> Vec<String> {
+        self.effective_trusted_authors_with_mode(instance_owner, false)
+    }
+
+    /// Mode-aware variant of [`Self::effective_trusted_authors`]: on `MultiUser` Stores, never
+    /// synthesizes an implicit `DEFAULT_HUMAN_PRINCIPAL` (`"human:owner"`) fallback.
+    pub fn effective_trusted_authors_with_mode(
+        &self,
+        instance_owner: Option<&str>,
+        multi_user: bool,
+    ) -> Vec<String> {
         let is_store_ch = self
             .effective_kind()
             .eq_ignore_ascii_case(SOURCE_KIND_STORE_CHANNEL);
@@ -747,13 +757,18 @@ impl FlywheelSourceConfig {
             return self.trusted_authors.clone();
         }
         let mut out = if self.trusted_authors.is_empty() {
-            vec![DEFAULT_HUMAN_PRINCIPAL.to_string()]
+            if multi_user {
+                normalize_instance_owner_principal(instance_owner).into_iter().collect()
+            } else {
+                vec![DEFAULT_HUMAN_PRINCIPAL.to_string()]
+            }
         } else {
             self.trusted_authors.clone()
         };
-        let includes_default_owner = out
-            .iter()
-            .any(|a| crate::triage::normalize_author(a) == "owner");
+        let includes_default_owner = !multi_user
+            && out
+                .iter()
+                .any(|a| crate::triage::normalize_author(a) == "owner");
         if includes_default_owner {
             if let Some(owner_principal) = normalize_instance_owner_principal(instance_owner) {
                 let norm = crate::triage::normalize_author(&owner_principal);

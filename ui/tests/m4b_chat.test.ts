@@ -1383,14 +1383,17 @@ describe('Phase 2 M4-B — pure ranking, trigger, frecency, draft, IME & timesta
     assert.equal(curRange?.endContainer, compactTxt);
     assert.equal(curRange?.endOffset, 'Compact reply'.length);
 
-    // Single-handle drag from m1 into middle of m2 stays unclamped; subsequent Mod+A stays native.
+    // Single-handle drag from m1 into middle of m2 stays unclamped; subsequent Mod+A clamps to anchor message (never whole page).
     sel.setBaseAndExtent(m1.bodyTxt, 0, m1.bodyTxt, 5);
     sel.setBaseAndExtent(m1.bodyTxt, 0, m2.bodyTxt, 4);
     assert.equal(curRange?.endContainer, m2.bodyTxt);
     assert.equal(curRange?.endOffset, 4);
     withPlatform('Linux x86_64', () => {
       const ev = doc.emit('keydown', { key: 'a', ctrlKey: true, metaKey: false, altKey: false, shiftKey: false, target: m1.wrap });
-      assert.equal(ev['defaultPrevented'], false);
+      assert.equal(ev['defaultPrevented'], true);
+      assert.equal(curRange?.startContainer, m1.bodyTxt);
+      assert.equal(curRange?.endContainer, m1.bodyTxt);
+      assert.equal(curRange?.endOffset, 'First body'.length);
     });
 
     // Mouse drag across entire document stays unclamped; Shift+click stays unclamped.
@@ -1401,7 +1404,7 @@ describe('Phase 2 M4-B — pure ranking, trigger, frecency, draft, IME & timesta
     assert.equal(curRange?.endContainer, compactTxt);
     doc.emit('pointerup', { pointerType: 'mouse', button: 0, clientX: 10, clientY: 10, target: compactTxt });
 
-    // Tabbing to m2's .imp-feed-item overrides stale caret in m1; focusing outside or omnibox preserves native Select All.
+    // Tabbing to m2's .imp-feed-item overrides stale caret in m1; focusing outside blocks whole-page Select All while omnibox stays native.
     sel.setBaseAndExtent(m1.bodyTxt, 2, m1.bodyTxt, 2);
     doc.activeElement = m2.wrap;
     doc.emit('focusin', { target: m2.wrap });
@@ -1414,7 +1417,7 @@ describe('Phase 2 M4-B — pure ranking, trigger, frecency, draft, IME & timesta
       doc.activeElement = outsideBtn;
       doc.emit('focusin', { target: outsideBtn });
       const outEv = doc.emit('keydown', { key: 'a', ctrlKey: true, metaKey: false, altKey: false, shiftKey: false, target: outsideBtn });
-      assert.equal(outEv['defaultPrevented'], false);
+      assert.equal(outEv['defaultPrevented'], true);
 
       doc.activeElement = omniCe;
       doc.emit('focusin', { target: omniCe });
@@ -1443,6 +1446,388 @@ describe('Phase 2 M4-B — pure ranking, trigger, frecency, draft, IME & timesta
     ac1.abort();
     assert.equal(doc.count(), baseDoc);
     ac2.abort();
+    assert.equal(doc.count(), 0);
+    assert.equal(doc.defaultView.count(), 0);
+  });
+
+  it('task-470: closes all Mod+A & native Select All escape paths (header/padding/gutter, pane/feed/body focus, split-pane edges, contextmenu/focusin, SSE rebuild, Escape & modals)', () => {
+    type Listener = (ev: Record<string, unknown>) => void;
+    const toAttr = (k: string): string => `data-${k.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`)}`;
+    class Emitter {
+      readonly listeners = new Map<string, Set<Listener>>();
+      addEventListener(type: string, fn: Listener, opts?: { signal?: AbortSignal }): void {
+        if (opts?.signal?.aborted) return;
+        let s = this.listeners.get(type);
+        if (!s) { s = new Set(); this.listeners.set(type, s); }
+        s.add(fn);
+        opts?.signal?.addEventListener('abort', () => { s!.delete(fn); if (!s!.size) this.listeners.delete(type); }, { once: true });
+      }
+      emit(type: string, init: Record<string, unknown> = {}): Record<string, unknown> {
+        const ev: Record<string, unknown> = {
+          type, defaultPrevented: false, immediateStopped: false,
+          preventDefault() { ev['defaultPrevented'] = true; },
+          stopPropagation() { ev['stopped'] = true; },
+          stopImmediatePropagation() { ev['immediateStopped'] = true; },
+          ...init,
+        };
+        for (const fn of [...(this.listeners.get(type) ?? [])]) {
+          fn(ev);
+          if (ev['immediateStopped']) break;
+        }
+        return ev;
+      }
+      count(): number {
+        let n = 0;
+        for (const s of this.listeners.values()) n += s.size;
+        return n;
+      }
+    }
+    class FNode {
+      readonly nodeType: number;
+      readonly tagName: string;
+      readonly ownerDocument: FDoc;
+      readonly childNodes: FNode[] = [];
+      readonly attrs = new Map<string, string>();
+      readonly style: Record<string, string> = {};
+      readonly dataset: Record<string, string>;
+      parentElement: FNode | null = null;
+      nodeValue: string | null;
+      className = '';
+      hidden = false;
+      inert = false;
+      disabled = false;
+      type = '';
+      constructor(doc: FDoc, nodeType: number, tag: string, text: string | null = null) {
+        this.ownerDocument = doc;
+        this.nodeType = nodeType;
+        this.tagName = tag.toUpperCase();
+        this.nodeValue = text;
+        const attrs = this.attrs;
+        this.dataset = new Proxy<Record<string, string>>({}, {
+          get: (_t, p) => (typeof p === 'string' ? attrs.get(toAttr(p)) : undefined),
+          set: (_t, p, v) => { if (typeof p === 'string') attrs.set(toAttr(p), String(v)); return true; },
+        });
+      }
+      get isConnected(): boolean { return this.ownerDocument.contains(this); }
+      get classList() { return { contains: (c: string) => this.className.split(/\s+/).includes(c) }; }
+      getAttribute(k: string): string | null { return this.attrs.get(k) ?? null; }
+      setAttribute(k: string, v: string): void { this.attrs.set(k, v); }
+      removeAttribute(k: string): void { this.attrs.delete(k); }
+      hasAttribute(k: string): boolean { return this.attrs.has(k); }
+      append<T extends FNode>(...kids: T[]): T {
+        for (const k of kids) { k.parentElement = this; this.childNodes.push(k); }
+        return kids[0]!;
+      }
+      replaceChildren(...kids: FNode[]): void {
+        for (const c of this.childNodes) c.parentElement = null;
+        this.childNodes.length = 0;
+        for (const k of kids) { k.parentElement = this; this.childNodes.push(k); }
+      }
+      remove(): void {
+        if (!this.parentElement) return;
+        const i = this.parentElement.childNodes.indexOf(this);
+        if (i >= 0) this.parentElement.childNodes.splice(i, 1);
+        this.parentElement = null;
+      }
+      contains(n: FNode | null): boolean {
+        for (let c = n; c; c = c.parentElement) if (c === this) return true;
+        return false;
+      }
+      matches(sel: string): boolean {
+        if (this.nodeType !== 1) return false;
+        return sel.split(',').some((raw) => {
+          const s = raw.trim();
+          if (!s) return false;
+          // Support simple compound selectors like tag[attr="val"], .cls, [attr], tag.
+          const parts = s.match(/(?:[a-zA-Z0-9_-]+|\.[a-zA-Z0-9_-]+|\[[^\]]+\])/g);
+          if (!parts || parts.join('') !== s) return false;
+          return parts.every((p) => {
+            if (p.startsWith('.')) return this.classList.contains(p.slice(1));
+            if (p.startsWith('[')) {
+              const inner = p.slice(1, -1);
+              const eq = inner.indexOf('=');
+              if (eq < 0) return this.attrs.has(inner);
+              const k = inner.slice(0, eq).trim();
+              const v = inner.slice(eq + 1).trim().replace(/^['"]|['"]$/g, '');
+              return this.attrs.get(k) === v;
+            }
+            return this.tagName === p.toUpperCase();
+          });
+        });
+      }
+      closest(sel: string): FNode | null {
+        for (let c: FNode | null = this; c; c = c.parentElement) if (c.matches(sel)) return c;
+        return null;
+      }
+      querySelectorAll(sel: string): FNode[] {
+        const out: FNode[] = [];
+        const walk = (n: FNode): void => {
+          for (const ch of n.childNodes) { if (ch.matches(sel)) out.push(ch); walk(ch); }
+        };
+        walk(this);
+        return out;
+      }
+      querySelector(sel: string): FNode | null { return this.querySelectorAll(sel)[0] ?? null; }
+    }
+    const pointPath = (n: FNode, off: number): number[] => {
+      const p: number[] = [];
+      for (let c: FNode = n; c.parentElement; c = c.parentElement) p.unshift(c.parentElement.childNodes.indexOf(c));
+      p.push(off);
+      return p;
+    };
+    const cmpPt = (an: FNode, ao: number, bn: FNode, bo: number): number => {
+      const a = pointPath(an, ao), b = pointPath(bn, bo);
+      const len = Math.min(a.length, b.length);
+      for (let i = 0; i < len; i++) if (a[i]! !== b[i]!) return a[i]! < b[i]! ? -1 : 1;
+      return a.length === b.length ? 0 : a.length < b.length ? -1 : 1;
+    };
+    class FRange {
+      startContainer!: FNode; startOffset = 0; endContainer!: FNode; endOffset = 0;
+      setStart(n: FNode, o: number): void { this.startContainer = n; this.startOffset = o; }
+      setEnd(n: FNode, o: number): void { this.endContainer = n; this.endOffset = o; }
+      setStartBefore(n: FNode): void { const p = n.parentElement!; this.setStart(p, p.childNodes.indexOf(n)); }
+      setEndAfter(n: FNode): void { const p = n.parentElement!; this.setEnd(p, p.childNodes.indexOf(n) + 1); }
+      comparePoint(n: FNode, o: number): number {
+        if (cmpPt(n, o, this.startContainer, this.startOffset) < 0) return -1;
+        if (cmpPt(n, o, this.endContainer, this.endOffset) > 0) return 1;
+        return 0;
+      }
+    }
+    class FDoc extends Emitter {
+      readonly body: FNode;
+      readonly documentElement: FNode;
+      readonly defaultView: Emitter & { getSelection: () => typeof sel; getComputedStyle: (el: FNode) => Record<string, string> };
+      activeElement: FNode | null;
+      constructor() {
+        super();
+        this.documentElement = new FNode(this, 1, 'html');
+        this.body = new FNode(this, 1, 'body');
+        this.documentElement.append(this.body);
+        this.activeElement = this.body;
+        this.defaultView = Object.assign(new Emitter(), {
+          getSelection: () => sel,
+          getComputedStyle: (el: FNode) => el.style,
+        });
+      }
+      el(tag: string, attrs: Record<string, string> = {}, style: Record<string, string> = {}, cls = ''): FNode {
+        const n = new FNode(this, 1, tag);
+        n.className = cls;
+        for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, v);
+        Object.assign(n.style, style);
+        return n;
+      }
+      txt(s: string): FNode { return new FNode(this, 3, '#text', s); }
+      contains(n: FNode | null): boolean { return this.body.contains(n); }
+      createRange(): FRange { return new FRange(); }
+      querySelectorAll(selStr: string): FNode[] { return this.body.querySelectorAll(selStr); }
+      querySelector(selStr: string): FNode | null { return this.body.querySelector(selStr); }
+    }
+
+    let curRange: FRange | null = null;
+    const sel = {
+      anchorNode: null as FNode | null, anchorOffset: 0,
+      focusNode: null as FNode | null, focusOffset: 0,
+      get rangeCount(): number { return curRange ? 1 : 0; },
+      get isCollapsed(): boolean { return !curRange || (curRange.startContainer === curRange.endContainer && curRange.startOffset === curRange.endOffset); },
+      getRangeAt: (_i: number): FRange => curRange!,
+      setBaseAndExtent(an: FNode, ao: number, fn: FNode, fo: number): void {
+        this.anchorNode = an; this.anchorOffset = ao; this.focusNode = fn; this.focusOffset = fo;
+        const r = new FRange();
+        if (cmpPt(an, ao, fn, fo) <= 0) { r.setStart(an, ao); r.setEnd(fn, fo); }
+        else { r.setStart(fn, fo); r.setEnd(an, ao); }
+        curRange = r;
+        doc.emit('selectionchange');
+      },
+      removeAllRanges(): void { curRange = null; this.anchorNode = null; this.focusNode = null; doc.emit('selectionchange'); },
+    };
+
+    const doc = new FDoc();
+    // Visually-hidden skip link & sr-only announcer (mirrors real <imp-shell> / focus.ts).
+    const skip = doc.el('a', { 'data-part': 'skip-link' }, { clipPath: 'inset(50%)' });
+    skip.append(doc.txt('Skip to main content'));
+    const topbar = doc.el('header');
+    const topTxt = topbar.append(doc.txt('Chat'));
+
+    // Desktop split Chat + Thread panes.
+    const chatPane = doc.el('imp-pane', { 'data-pane-id': 'pane-chat' });
+    const chatSec = doc.el('section', { 'data-imp-select-surface': '', 'data-surface': 'swarm.feed' }, {}, 'swarm-feed');
+    const chatFeed = doc.el('imp-feed');
+    chatSec.append(chatFeed);
+    chatPane.append(chatSec);
+
+    const threadPane = doc.el('imp-pane', { 'data-pane-id': 'pane-chat-detail' });
+    const threadSec = doc.el('aside', { 'data-imp-select-surface': '', 'data-surface': 'swarm.thread' }, {}, 'swarm-thread');
+    const threadHdr = doc.el('header');
+    const threadHdrTxt = threadHdr.append(doc.txt('Thread'));
+    const threadFeed = doc.el('imp-feed');
+    threadSec.append(threadHdr, threadFeed);
+    threadPane.append(threadSec);
+
+    const mkFullRow = (key: string, author: string, bodyText: string) => {
+      const wrap = doc.el('div', { 'data-key': key }, {}, 'imp-feed-item');
+      const art = doc.el('article', { 'data-imp-select-row': '', 'data-message-id': key }, { userSelect: 'none' }, 'swarm-entry');
+      const msg = doc.el('imp-message');
+      const head = doc.el('div', { 'data-imp-chrome': '', 'data-part': 'header' });
+      head.append(doc.txt(author));
+      const md = doc.el('imp-markdown', { 'data-imp-chrome': '', 'data-part': 'markdown' }, { userSelect: 'text' });
+      const bodyTxt = md.append(doc.txt(bodyText));
+      const prov = doc.el('div', { 'data-part': 'message-provenance' });
+      prov.append(doc.txt('task-1'));
+      msg.append(head, md);
+      art.append(msg, prov);
+      wrap.append(art);
+      return { wrap, art, msg, head, md, bodyTxt, prov };
+    };
+    const mkCompactRow = (key: string, bodyText: string) => {
+      const wrap = doc.el('div', { 'data-key': key }, {}, 'imp-feed-item');
+      const art = doc.el('article', { 'data-imp-select-row': '', 'data-compact': 'true', 'data-message-id': key }, { userSelect: 'none' }, 'swarm-entry');
+      const gutter = doc.el('time', {}, { userSelect: 'none' }, 'swarm-compact-time');
+      gutter.append(doc.txt('12:01'));
+      const body = doc.el('div', { 'data-imp-select-scope': '' }, {}, 'swarm-msg-body');
+      const md = doc.el('imp-markdown', {}, { userSelect: 'text' });
+      const bodyTxt = md.append(doc.txt(bodyText));
+      const pendingBadge = doc.el('imp-badge', { 'data-imp-chrome': '', 'data-part': 'pending-badge' });
+      pendingBadge.append(doc.txt('Queued'));
+      const rx = doc.el('div', {}, {}, 'swarm-reactions');
+      rx.append(doc.txt('👍 1'));
+      body.append(md, pendingBadge);
+      art.append(gutter, body, rx);
+      wrap.append(art);
+      return { wrap, art, gutter, body, md, bodyTxt, rx };
+    };
+
+    const c1 = mkFullRow('m-1', 'Alice', 'Chat first');
+    const c2 = mkCompactRow('m-2', 'Chat compact second');
+    chatFeed.append(c1.wrap, c2.wrap);
+
+    const t1 = mkFullRow('t-1', 'Bob', 'Thread root');
+    const t2 = mkFullRow('t-2', 'Cara', 'Thread last');
+    threadFeed.append(t1.wrap, t2.wrap);
+
+    const filterBox = doc.el('imp-filter-box');
+    const filterInput = doc.el('input');
+    filterBox.append(filterInput);
+    const liveSr = doc.el('div', { 'data-focus-live': 'polite' }, { clipPath: 'inset(50%)' });
+    liveSr.append(doc.txt('Announcement'));
+    doc.body.append(skip, topbar, chatPane, threadPane, filterBox, liveSr);
+
+    const withLinux = (fn: () => void): void => {
+      const prev = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+      Object.defineProperty(globalThis, 'navigator', { value: { platform: 'Linux x86_64', userAgent: 'Linux' }, configurable: true });
+      try { fn(); } finally {
+        if (prev) Object.defineProperty(globalThis, 'navigator', prev);
+        else delete (globalThis as Record<string, unknown>)['navigator'];
+      }
+    };
+
+    const ac = new AbortController();
+    attachMessageSelectScope(doc as unknown as Document, ac.signal);
+
+    withLinux(() => {
+      // 1. Clicking message padding/header/provenance or compact gutter clears selection, yet Mod+A selects strictly that message.
+      doc.activeElement = doc.body;
+      doc.emit('pointerdown', { pointerType: 'mouse', button: 0, clientX: 5, clientY: 5, target: c1.head });
+      sel.removeAllRanges(); // browser clears selection on user-select:none header click
+      doc.emit('pointerup', { pointerType: 'mouse', button: 0, clientX: 5, clientY: 5, target: c1.head });
+      const ev1 = doc.emit('keydown', { key: 'a', ctrlKey: true, metaKey: false, altKey: false, shiftKey: false, target: doc.body });
+      assert.equal(ev1['defaultPrevented'], true, 'Mod+A after clicking message header must clamp to message');
+      assert.equal(curRange?.startContainer, c1.bodyTxt);
+      assert.equal(curRange?.endContainer, c1.bodyTxt);
+
+      // Repeated Mod+A stays strictly on c1.
+      const ev1b = doc.emit('keydown', { key: 'a', ctrlKey: true, metaKey: false, altKey: false, shiftKey: false, target: doc.body });
+      assert.equal(ev1b['defaultPrevented'], true);
+      assert.equal(curRange?.startContainer, c1.bodyTxt);
+      assert.equal(curRange?.endContainer, c1.bodyTxt);
+
+      // Clicking compact row gutter/padding/reactions targets the compact row body.
+      doc.emit('pointerdown', { pointerType: 'mouse', button: 0, clientX: 5, clientY: 5, target: c2.gutter });
+      sel.removeAllRanges();
+      doc.emit('pointerup', { pointerType: 'mouse', button: 0, clientX: 5, clientY: 5, target: c2.gutter });
+      const ev2 = doc.emit('keydown', { key: 'a', ctrlKey: true, metaKey: false, altKey: false, shiftKey: false, target: doc.body });
+      assert.equal(ev2['defaultPrevented'], true, 'Mod+A after clicking compact gutter must select compact body');
+      assert.equal(curRange?.startContainer, c2.bodyTxt);
+      assert.equal(curRange?.endContainer, c2.bodyTxt);
+
+      // 2. Clicking empty Chat/Thread surface or focusing pane/feed/body suppresses whole-page Mod+A (never selects entire view).
+      doc.emit('pointerdown', { pointerType: 'mouse', button: 0, clientX: 2, clientY: 2, target: chatSec });
+      sel.removeAllRanges();
+      doc.emit('pointerup', { pointerType: 'mouse', button: 0, clientX: 2, clientY: 2, target: chatSec });
+      doc.activeElement = chatPane;
+      doc.emit('focusin', { target: chatPane });
+      const emptyPaneEv = doc.emit('keydown', { key: 'a', ctrlKey: true, metaKey: false, altKey: false, shiftKey: false, target: chatPane });
+      assert.equal(emptyPaneEv['defaultPrevented'], true, 'Mod+A with pane focused and no targeted message must suppress whole-page Select All');
+      assert.equal(sel.rangeCount, 0);
+
+      doc.activeElement = doc.body;
+      const bodyEv = doc.emit('keydown', { key: 'a', ctrlKey: true, metaKey: false, altKey: false, shiftKey: false, target: doc.body });
+      assert.equal(bodyEv['defaultPrevented'], true, 'Mod+A with document.body focused on active Chat view must suppress whole-page Select All');
+      assert.equal(sel.rangeCount, 0);
+
+      // 3. Container focusin + right-click contextmenu inside Thread pane never drops lastScope.
+      doc.activeElement = threadSec;
+      doc.emit('pointerdown', { pointerType: 'mouse', button: 2, clientX: 20, clientY: 20, target: t2.bodyTxt });
+      sel.setBaseAndExtent(t2.bodyTxt, 0, t2.bodyTxt, 6);
+      doc.emit('contextmenu', { target: t2.bodyTxt });
+      doc.emit('focusin', { target: threadSec }); // ancestor container focusin after contextmenu
+      // Native Select All expanding from topbar through t2 (last message, clipped skip-link & liveSr exist outside!).
+      sel.setBaseAndExtent(topTxt, 0, t2.bodyTxt, 'Thread last'.length);
+      assert.equal(curRange?.startContainer, t2.bodyTxt, 'native Select All on last split-pane message must clamp despite skip-link/sr-only chrome');
+      assert.equal(curRange?.endContainer, t2.bodyTxt);
+      assert.equal(curRange?.endOffset, 'Thread last'.length);
+
+      // 4. Native Select All scoped only to Thread pane (first message in Thread) clamps to t1.
+      sel.setBaseAndExtent(t1.bodyTxt, 1, t1.bodyTxt, 5);
+      sel.setBaseAndExtent(threadHdrTxt, 0, t2.bodyTxt, 'Thread last'.length);
+      assert.equal(curRange?.startContainer, t1.bodyTxt);
+      assert.equal(curRange?.endContainer, t1.bodyTxt);
+
+      // 5. SSE row rebuild inside same .imp-feed-item[data-key="t-1"] re-resolves lastScope cleanly.
+      const t1Rebuilt = mkFullRow('t-1', 'Bob', 'Thread root rebuilt');
+      t1.wrap.replaceChildren(t1Rebuilt.art);
+      const sseEv = doc.emit('keydown', { key: 'a', ctrlKey: true, metaKey: false, altKey: false, shiftKey: false, target: threadSec });
+      assert.equal(sseEv['defaultPrevented'], true, 'Mod+A after SSE row rebuild must re-resolve scope by feed item key');
+      assert.equal(curRange?.startContainer, t1Rebuilt.bodyTxt);
+      assert.equal(curRange?.endContainer, t1Rebuilt.bodyTxt);
+
+      // 6. Escape clears active message selection cleanly.
+      const escEv = doc.emit('keydown', { key: 'Escape', ctrlKey: false, metaKey: false, altKey: false, shiftKey: false, target: threadSec });
+      assert.equal(escEv['defaultPrevented'], true, 'Escape must clear active message selection');
+      assert.equal(sel.rangeCount, 0);
+
+      // 7. Native whole-page Select All (via selectionchange or body selectstart) with no targeted message clears instead of selecting entire Chat+Thread view.
+      doc.emit('pointerdown', { pointerType: 'mouse', button: 0, clientX: 1, clientY: 1, target: chatSec });
+      doc.emit('pointerup', { pointerType: 'mouse', button: 0, clientX: 1, clientY: 1, target: chatSec });
+      const ssEmpty = doc.emit('selectstart', { target: doc.body });
+      assert.equal(ssEmpty['defaultPrevented'], true, 'body selectstart with no message targeted must be suppressed');
+      sel.setBaseAndExtent(topTxt, 0, t2.bodyTxt, 'Thread last'.length);
+      assert.equal(sel.rangeCount, 0, 'native whole-page Select All with no message targeted must clear');
+
+      // 7b. Native body selectstart while a message is targeted (e.g. execCommand('selectAll') with trailing unfocused contenteditable) clamps directly, even under <imp-split data-detail-hidden="true">.
+      const split = doc.el('imp-split', { 'data-detail-hidden': 'true' });
+      doc.body.append(split);
+      split.append(chatPane);
+      sel.setBaseAndExtent(c1.bodyTxt, 0, c1.bodyTxt, 4);
+      const ssMsg = doc.emit('selectstart', { target: doc.body });
+      assert.equal(ssMsg['defaultPrevented'], true, 'body selectstart on active message under <imp-split data-detail-hidden> must clamp');
+      assert.equal(curRange?.startContainer, c1.bodyTxt);
+      assert.equal(curRange?.endOffset, 'Chat first'.length);
+
+      // 8. <imp-filter-box> / <input> remains 100% untouched.
+      doc.activeElement = filterInput;
+      doc.emit('focusin', { target: filterInput });
+      const fbEv = doc.emit('keydown', { key: 'a', ctrlKey: true, metaKey: false, altKey: false, shiftKey: false, target: filterInput });
+      assert.equal(fbEv['defaultPrevented'], false);
+
+      // 9. Inactive Chat/Thread panes (user navigated to non-message view) leave Mod+A 100% native.
+      chatPane.setAttribute('data-pane-inactive', 'true');
+      threadPane.setAttribute('data-pane-inactive', 'true');
+      doc.activeElement = doc.body;
+      const otherViewEv = doc.emit('keydown', { key: 'a', ctrlKey: true, metaKey: false, altKey: false, shiftKey: false, target: doc.body });
+      assert.equal(otherViewEv['defaultPrevented'], false, 'inactive message panes must not block Select All on other views');
+    });
+
+    ac.abort();
     assert.equal(doc.count(), 0);
     assert.equal(doc.defaultView.count(), 0);
   });

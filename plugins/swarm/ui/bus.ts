@@ -1482,8 +1482,12 @@ export function attachSwarmLiveStream(bus: SwarmSharedBus, subscribe: SwarmSubsc
         for (const [k, e] of [...edges]) if (e.src === op.src && (!op.dst || e.dst === op.dst) && (!op.edgeKind || e.kind === op.edgeKind)) { edges.delete(k); dE = true; }
       }
     }
-    buckets.forEach(([m, , , more, s], i) => { if (dirty[i]) s.value = buildLiveNodeQr(m, seq, more); });
-    if (dE) bus.liveEdges.value = edges.size ? Object.freeze([...edges.values()]) : NO_EDGES;
+    if (dE || dirty.some(Boolean)) {
+      batch(() => {
+        buckets.forEach(([m, , , more, s], i) => { if (dirty[i]) s.value = buildLiveNodeQr(m, seq, more); });
+        if (dE) bus.liveEdges.value = edges.size ? Object.freeze([...edges.values()]) : NO_EDGES;
+      });
+    }
   }, sig);
   const stop = (): void => { unsub(); bus.liveStreamActive.value = false; bus.liveStoreUid.value = ''; clearAll(0); };
   sig.addEventListener('abort', stop, { once: true });

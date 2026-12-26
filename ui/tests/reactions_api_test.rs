@@ -261,3 +261,115 @@ async fn reactions_http_api_catalog_feed_hydration_and_commit_guards() {
     assert_eq!(cat2_j["quick_provider"], "acme");
     assert_eq!(cat2_j["quick"][0], "custom:acme:lgtm");
 }
+
+#[tokio::test]
+async fn m0_2_multi_user_reactions_reject_default_owner_and_key_by_canonical_principal() {
+    use impromptu_store::{Caller, NodeQuery, StoreRead, StoreReadResult, TableQuery, DEFAULT_HUMAN_PRINCIPAL};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_path = tmp.path().join("mu_reactions.toml");
+    std::fs::write(
+        &cfg_path,
+        r#"[plugins.rbac]
+enabled = true
+
+[plugins.rbac.tenancy]
+mode = "multi_user"
+owners = ["human:alice"]
+
+[plugins.rbac.tenancy.members]
+"human:bob" = "member"
+"#,
+    )
+    .unwrap();
+
+    let cfg_p = cfg_path.clone();
+    let (u, _db, store) = Ui::start_seeded(
+        "reactions_mu.db",
+        |s, _| {
+            let alice = Caller::human("alice").unwrap();
+            s.commit_as(
+                &alice,
+                &[],
+                &[CommitOp::PutNode {
+                    id: Some("post_mu_rx".into()),
+                    tags: vec!["post".into(), "message".into()],
+                    owner: alice.principal.clone(),
+                    body: json!({
+                        "author": "human:alice",
+                        "channel": "general",
+                        "text": "Multi-user reactions!"
+                    }),
+                }],
+            )
+            .unwrap();
+        },
+        move |mut c| {
+            c.config_path = Some(cfg_p.clone());
+            c
+        },
+    )
+    .await;
+
+    // 1. Omitted header, bare "human", and "human:owner" fail closed with 403 on MultiUser.
+    for hdrs in [
+        vec![("content-type", "application/json")],
+        vec![("content-type", "application/json"), ("x-impromptu-principal", "human")],
+        vec![
+            ("content-type", "application/json"),
+            ("x-impromptu-principal", DEFAULT_HUMAN_PRINCIPAL),
+        ],
+    ] {
+        let r = raw_http(
+            u.addr,
+            "POST",
+            "/api/nodes/post_mu_rx/reactions",
+            &hdrs,
+            Some(r#"{"reaction":"👍"}"#),
+        )
+        .await;
+        assert_eq!(r.status, 403, "expected 403 for {hdrs:?}, got {}: {}", r.status, r.body());
+    }
+
+    // 2. Canonical human:alice and human:bob add & toggle reactions keyed strictly to themselves.
+    let r_alice = raw_http(
+        u.addr,
+        "POST",
+        "/api/nodes/post_mu_rx/reactions",
+        &[("content-type", "application/json"), ("x-impromptu-principal", "human:alice")],
+        Some(r#"{"reaction":"👍"}"#),
+    )
+    .await;
+    assert_eq!(r_alice.status, 200, "{}", r_alice.body());
+    let j_alice: Value = serde_json::from_str(r_alice.body()).unwrap();
+    assert_eq!(j_alice["actor"], "human:alice");
+
+    let r_bob = raw_http(
+        u.addr,
+        "POST",
+        "/api/nodes/post_mu_rx/reactions",
+        &[("content-type", "application/json"), ("x-impromptu-principal", "human:bob")],
+        Some(r#"{"reaction":"👍"}"#),
+    )
+    .await;
+    assert_eq!(r_bob.status, 200, "{}", r_bob.body());
+    let j_bob: Value = serde_json::from_str(r_bob.body()).unwrap();
+    assert_eq!(j_bob["actor"], "human:bob");
+    assert_eq!(j_bob["reactions"][0]["count"], 2);
+
+    // 3. Zero human:owner rows in message_reactions and zero human:owner nodes/events.
+    if let Ok(StoreReadResult::TableRows(rows)) = store.read(StoreRead::TableQuery {
+        table: "message_reactions".into(),
+        query: TableQuery::new(),
+    }) {
+        assert_eq!(rows.len(), 2);
+        for row in &rows {
+            let s = format!("{row:?}");
+            assert!(!s.contains(DEFAULT_HUMAN_PRINCIPAL), "found human:owner row: {s}");
+        }
+    }
+    for n in store.node_query(NodeQuery::default()).unwrap() {
+        assert_ne!(n.owner, DEFAULT_HUMAN_PRINCIPAL, "unexpected human:owner node: {n:?}");
+    }
+    u.end().await;
+}

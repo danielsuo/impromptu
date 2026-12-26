@@ -1441,7 +1441,17 @@ impl Rbac {
             }
         }
 
-        // 2. Policy / RBAC / plugin-config nodes: strictly owner-only (never delegable).
+        // 2. Policy / RBAC / plugin-config nodes: strictly owner-only (never delegable),
+        //    except `policy:swarm.task_dispatch.pause` (strictly `kind:policy` tag only) which
+        //    Store `Admin` humans may also update.
+        let is_dispatch_pause_policy = id == "policy:swarm.task_dispatch.pause"
+            && norm_tags.iter().all(|t| t == "kind:policy");
+        let is_human_admin = is_human
+            && self.config.tenancy.as_ref().is_some_and(|t| {
+                let bare = caller.strip_prefix("human:").unwrap_or(caller);
+                t.role_for(caller) >= PrincipalRole::Admin
+                    || t.role_for(bare) >= PrincipalRole::Admin
+            });
         let is_policy_node = id.starts_with("policy:")
             || id.starts_with("rbac:")
             || norm_tags.iter().any(|t| {
@@ -1450,7 +1460,7 @@ impl Rbac {
                     "kind:policy" | "kind:rbac_policy" | "kind:plugin_policy"
                 )
             });
-        if is_policy_node {
+        if is_policy_node && !(is_dispatch_pause_policy && is_human_admin) {
             return Err(rbac_deny(&format!(
                 "caller '{caller}' cannot modify policy node '{id}' (owner-only)"
             )));

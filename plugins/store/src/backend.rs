@@ -1704,6 +1704,137 @@ pub fn validate_commit_inputs(pre: &[Precondition], ops: &[CommitOp]) -> Result<
     Ok(())
 }
 
+/// Validates a caller or op actor/owner principal under strict multi-user caller rules
+/// (`specs/multi-user.md` §5.4): rejects empty/omitted (`OMITTED_ACTOR`), bare `"human"`, and
+/// `DEFAULT_HUMAN_PRINCIPAL` (`"human:owner"`), while allowing internal `"store"` and canonical
+/// `"human:<id>"` / `"agent:<id>"` principals.
+pub fn validate_multi_user_principal(field: &str, raw: &str) -> Result<String, CommitError> {
+    let t = raw.trim();
+    if t.is_empty() || t == OMITTED_ACTOR {
+        return Err(CommitError::PermissionDenied(format!(
+            "permission denied: {field} is required on multi-user store"
+        )));
+    }
+    if t.eq_ignore_ascii_case("human") {
+        return Err(CommitError::PermissionDenied(format!(
+            "permission denied: bare 'human' {field} is forbidden on multi-user store"
+        )));
+    }
+    if t.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL) {
+        return Err(CommitError::PermissionDenied(format!(
+            "permission denied: default '{DEFAULT_HUMAN_PRINCIPAL}' {field} is forbidden on multi-user store"
+        )));
+    }
+    canonical_caller_principal(t).map_err(CommitError::Validation)
+}
+
+/// Validates `caller` (when supplied) and every actor/owner field in `ops` under strict multi-user
+/// caller rules (`specs/multi-user.md` §5.4).
+///
+/// Permits `OMITTED_ACTOR` on `PutNode.owner` only when `id.is_some()` and an explicit valid
+/// `caller` was supplied (preserving `existing.owner` on collaborative updates without falling back
+/// to `"human:owner"`).
+pub fn validate_multi_user_commit(
+    caller: Option<&str>,
+    ops: &[CommitOp],
+) -> Result<(), CommitError> {
+    if let Some(c) = caller {
+        validate_multi_user_principal("caller", c)?;
+    }
+    for op in ops {
+        match op {
+            CommitOp::PutNode { id, owner, .. } => {
+                if owner == OMITTED_ACTOR {
+                    if caller.is_none() || id.is_none() {
+                        return Err(CommitError::PermissionDenied(
+                            "permission denied: omitted node owner is forbidden on multi-user store"
+                                .into(),
+                        ));
+                    }
+                } else {
+                    validate_multi_user_principal("owner", owner)?;
+                }
+            }
+            CommitOp::PatchNode { actor, .. }
+            | CommitOp::DeleteNode { actor, .. }
+            | CommitOp::AddTags { actor, .. }
+            | CommitOp::RemoveTags { actor, .. }
+            | CommitOp::PutEdge { actor, .. }
+            | CommitOp::DeleteEdge { actor, .. }
+            | CommitOp::EmitEvent { actor, .. }
+            | CommitOp::TablePut { actor, .. }
+            | CommitOp::TablePatch { actor, .. }
+            | CommitOp::TableDelete { actor, .. } => {
+                validate_multi_user_principal("actor", actor)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Returns `DEFAULT_HUMAN_PRINCIPAL` when `caller` is empty or `OMITTED_ACTOR` (used only after
+/// strict multi-user validation has already rejected omitted callers on `MultiUser` Stores).
+pub fn effective_fallback_caller(caller: &str) -> &str {
+    let t = caller.trim();
+    if t.is_empty() || t == OMITTED_ACTOR {
+        DEFAULT_HUMAN_PRINCIPAL
+    } else {
+        caller
+    }
+}
+
+/// `O(1)` lookup checking whether `backend` declares a live shared / `MultiUser` `store:meta`
+/// node, propagating read/decode errors as [`CommitError::Backend`] so callers fail closed.
+pub fn is_multi_user_backend(backend: &dyn StoreBackend) -> Result<bool, CommitError> {
+    match backend.read(StoreRead::Node {
+        id: crate::policy::STORE_META_NODE_ID.to_string(),
+    }) {
+        Ok(StoreReadResult::Node(n)) => Ok(n
+            .filter(|n| !n.deleted)
+            .is_some_and(|n| crate::policy::is_multi_user_meta_body(&n.body))),
+        Ok(other) => Err(CommitError::Backend(format!(
+            "unexpected {} read result: {other:?}",
+            crate::policy::STORE_META_NODE_ID
+        ))),
+        Err(e) => Err(CommitError::Backend(e)),
+    }
+}
+
+/// Resolves the effective commit caller and stamps `ops`, running strict multi-user validation
+/// first so canonical commits perform zero `store:meta` reads and only consulting `store:meta`
+/// (fail-closed) when strict validation fails or caller canonicalization differs by mode.
+pub(crate) fn prepare_commit_caller_and_ops(
+    backend: &dyn StoreBackend,
+    caller: &Caller,
+    ops: &[CommitOp],
+    has_client_op_id: bool,
+) -> Result<(String, Vec<CommitOp>), CommitError> {
+    if let Ok(canon) = validate_multi_user_principal("caller", &caller.principal) {
+        if has_client_op_id || canon == caller.principal {
+            let stamped = stamp_ops_for_caller(&canon, ops);
+            if let Err(err) = validate_multi_user_commit(Some(&canon), &stamped) {
+                if is_multi_user_backend(backend)? {
+                    return Err(err);
+                }
+            }
+            return Ok((canon, stamped));
+        }
+    }
+    let is_multi_user = is_multi_user_backend(backend)?;
+    let caller_canon = if is_multi_user {
+        validate_multi_user_principal("caller", &caller.principal)?
+    } else if has_client_op_id {
+        canonical_caller_principal(&caller.principal).map_err(CommitError::Validation)?
+    } else {
+        caller.principal.clone()
+    };
+    let stamped = stamp_ops_for_caller(&caller_canon, ops);
+    if is_multi_user {
+        validate_multi_user_commit(Some(&caller_canon), &stamped)?;
+    }
+    Ok((caller_canon, stamped))
+}
+
 /// Stamps omitted actors with `caller` while preserving `OMITTED_ACTOR` on `PutNode.owner`
 /// when `id` is `Some(_)` so collaborative updates retain `existing.owner` (and inserts
 /// default to `caller`).

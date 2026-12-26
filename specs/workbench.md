@@ -1527,7 +1527,10 @@ export interface SettingsPatchRequest {
     (shown only when `pendingRestartKeys.length > 0`, listing modified keys as
     jump links + `[Restart]` `one-way` action when `allowRestart`) and
     conditional conflict banner (always visible above all disclosures) +
-    standalone top-level sections (`Paired Devices`, `Versions & Updates`
+    standalone top-level sections (`Remote Access` / `#paired-devices`
+    [`section=paired-devices` / `remote-access`, hydrating read-only
+    `GET /api/auth/remote-access` status, unified `/pair#code=` *Connect Phone*
+    QR pairing, and compact *Paired Devices* rows], `Versions & Updates`
     [`section=versions`, immediately above `Providers`], `Providers`,
     `Offline & Storage`) and 5 schema categories (`Appearance & Workbench`,
     `General & Runtime`, `Models & Routing`, `Swarm & Agents`, `Plugins`).
@@ -1603,8 +1606,9 @@ export interface SettingsPatchRequest {
     `/?view=settings` boot, nav intent, and post-settle P2 idle (respecting
     offline, `saveData`, slow links, and `document.hidden`). On open/reload,
     Settings paints collapsed L1 headers and cached count cues from
-    `snap:settings` and `snap:settings_aux` (redacted Providers and
-    non-sensitive Paired Devices) synchronously via partitioned `peekPage` (with
+    `snap:settings` and `snap:settings_aux` (redacted Providers, non-sensitive
+    Paired Devices, and secret-free Remote Access status) synchronously via
+    partitioned `peekPage` (with
     bounded parallel IDB prime on reload) before silent `ETag`/`304` SWR against
     `GET /api/settings`; expanding or filter-matching `Providers` mounts cached
     cards synchronously on frame 0 (when `providerModule` is pre-warmed) and

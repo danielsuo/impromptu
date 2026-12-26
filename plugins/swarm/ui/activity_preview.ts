@@ -2,7 +2,14 @@
 // Separate from committed Store messages (Reply Boundary); zero network/storage I/O.
 
 import type { ImpMarkdown } from '@imp/components/markdown.js';
-import { attachKeyboardScrollAnchor } from '@imp/components/scroll_helpers.js';
+import {
+  BOTTOM_THRESHOLD_PX,
+  attachKeyboardScrollAnchor,
+  hasUserScrollUp,
+  isInInactivePane,
+  rebaseKeyboardScroll,
+  syncKeyboardScroll,
+} from '@imp/components/scroll_helpers.js';
 import { type ReadonlySignal, signal } from '@imp/core/reactive.js';
 import type { EdgeRecord, NodeRecord } from '@imp/core/state.js';
 import type { GraphMessage } from './graph.js';
@@ -1234,4 +1241,37 @@ export function syncMountedFeedActivity(
   for (const [id, act] of next) syncId(id, act);
   for (const id of prev.keys()) if (!next.has(id)) syncId(id, null);
   return changed;
+}
+
+export interface FeedBottomHost {
+  readonly pinned: { peek(): boolean };
+  readonly scrollerElement: HTMLElement | null;
+  jumpToLatest(): void;
+}
+
+/** Runs a feed-row or sibling-bar mutation, keeping pinned feeds flush at bottom and rebasing KB anchors. */
+export function preserveFeedBottom(
+  feed: FeedBottomHost,
+  mutate: () => boolean,
+  opts?: { readonly visible?: boolean; readonly rebase?: boolean; readonly bottomPx?: number },
+): boolean {
+  const sc = feed.scrollerElement;
+  const bp = opts?.bottomPx ?? BOTTOM_THRESHOLD_PX;
+  const rebase = Boolean(opts?.rebase);
+  const canAct = opts?.visible !== false && Boolean(sc && !isInInactivePane(sc));
+  const wasPinned = canAct && feed.pinned.peek() && !hasUserScrollUp(sc, bp);
+  let prevCh = 0;
+  let wasAtBot = wasPinned;
+  if (canAct && rebase && !wasPinned) {
+    syncKeyboardScroll(sc);
+    prevCh = sc!.clientHeight;
+    wasAtBot = prevCh > 0 && sc!.scrollHeight - prevCh - sc!.scrollTop <= bp;
+  }
+  const changed = mutate();
+  if (!changed || !canAct) return changed;
+  const nextCh = sc!.clientHeight;
+  if (nextCh <= 0) return changed;
+  if (wasAtBot) feed.jumpToLatest();
+  if (rebase && (wasPinned || nextCh !== prevCh)) rebaseKeyboardScroll(sc);
+  return true;
 }

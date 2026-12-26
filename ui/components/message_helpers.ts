@@ -1,5 +1,5 @@
 // Pure DOM hit-testing, scoped Select All & passive unoccupied-surface long-press helpers for message rows.
-import { getActiveModalRoot, isEditableElement, isElementInert } from '../core/focus';
+import { getActiveModalRoot, hasOpenOverlay, isEditableElement, isElementInert } from '../core/focus';
 import { detectPlatform, eventToStroke } from '../core/key';
 
 const DEFAULT_SURFACE_IGNORE_SELECTOR =
@@ -388,23 +388,23 @@ const GENERIC_HUMAN_AUTHOR_RE = /^(?:human|owner|local|user|you)$/i;
 export function displayMessageAuthor(doc: Document, raw: string): string {
   const s = (typeof raw === 'string' ? raw : '').trim();
   if (!s || /\s/.test(s)) return s;
-  const resolveFallback = (): string => {
-    const metaUser = (doc.querySelector('meta[name="imp-user-name"]')?.getAttribute('content') ?? '')
-      .trim().replace(/^@+/, '').split('@')[0]!.toLowerCase().replace(/[^a-z0-9._-]/g, '');
-    return metaUser && !GENERIC_HUMAN_AUTHOR_RE.test(metaUser) ? metaUser : 'user';
+  const clean = (v: string): string => v.trim().replace(/^@+/, '').split('@')[0]!.toLowerCase().replace(/[^a-z0-9._-]/g, '');
+  const fallback = (): string => {
+    const u = clean(doc.querySelector('meta[name="imp-user-name"]')?.getAttribute('content') ?? '');
+    return u && !GENERIC_HUMAN_AUTHOR_RE.test(u) ? u : 'user';
   };
   if (s.includes(':')) {
     if (/^human:/i.test(s)) {
-      const h = s.slice(6).trim().replace(/^@+/, '').split('@')[0]!.toLowerCase().replace(/[^a-z0-9._-]/g, '');
-      return !h || GENERIC_HUMAN_AUTHOR_RE.test(h) ? resolveFallback() : h;
+      const h = clean(s.slice(6));
+      return !h || GENERIC_HUMAN_AUTHOR_RE.test(h) ? fallback() : h;
     }
     if (/^(?:agent|system|store):/i.test(s)) return s.replace(/^(?:agent|system|store):/i, '') || s;
   }
   if (s.includes('@')) {
-    const h = s.replace(/^@+/, '').split('@')[0]!.toLowerCase().replace(/[^a-z0-9._-]/g, '');
-    return h ? (GENERIC_HUMAN_AUTHOR_RE.test(h) ? resolveFallback() : h) : s;
+    const h = clean(s);
+    return h ? (GENERIC_HUMAN_AUTHOR_RE.test(h) ? fallback() : h) : s;
   }
-  return GENERIC_HUMAN_AUTHOR_RE.test(s) ? resolveFallback() : s;
+  return GENERIC_HUMAN_AUTHOR_RE.test(s) ? fallback() : s;
 }
 
 const authorBoundSig = new WeakMap<HTMLElement, AbortSignal>();
@@ -484,9 +484,19 @@ export function syncMessageAuthor(
 }
 
 const SELECT_SCOPE_SEL = 'imp-message,[data-imp-select-scope]';
-const SKIP_BODY_SLOTS = new Set(['actions', 'attachments']);
-const SKIP_TEXT_TAGS = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'TEXTAREA', 'INPUT', 'SELECT', 'OPTION', 'IFRAME', 'SVG']);
-const SHIFT_NAV_KEYS = new Set(['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End', 'PageUp', 'PageDown']);
+const SELECT_ROW_SEL = '.imp-feed-item,[data-imp-select-row],article';
+const SELECT_SURFACE_SEL = 'imp-feed,[data-imp-select-surface]';
+const SELECT_CONTAINER_SEL =
+  `${SELECT_SURFACE_SEL},imp-pane,[data-pane-id],imp-split,.imp-wb-page-split,[data-slot="main"],main,imp-shell`;
+const SELECT_ACTIVE_SEL = `${SELECT_SCOPE_SEL},${SELECT_SURFACE_SEL}`;
+const SHARED_OVERLAY_SEL =
+  'dialog[open],imp-dialog[open],imp-drawer[open]:not([pin="docked"]),imp-sheet[open],imp-popover[open]';
+const DIALOG_OVERLAY_SEL = `${SHARED_OVERLAY_SEL},[role="dialog"],[role="alertdialog"]`;
+const OPEN_OVERLAY_SEL =
+  `${SHARED_OVERLAY_SEL},imp-confirm-gate[open],imp-menu[open],imp-select[open],imp-tooltip[open],` +
+  'imp-omnibox[open],imp-omnibox[data-page-search],imp-omnibox [data-part="input"][aria-expanded="true"]';
+const SKIP_TEXT_RE = /^(?:SCRIPT|STYLE|NOSCRIPT|TEMPLATE|TEXTAREA|INPUT|SELECT|OPTION|IFRAME|SVG|CANVAS|AUDIO|VIDEO|OBJECT)$/;
+const SHIFT_NAV_RE = /^(?:Arrow(?:Left|Right|Up|Down)|Home|End|Page(?:Up|Down))$/;
 
 interface BodyBounds {
   readonly outer: Range;
@@ -501,29 +511,57 @@ interface ScopeEntry { readonly ac: AbortController; readonly signals: Set<Abort
 const docSelectScopes = new WeakMap<Document, ScopeEntry>();
 const getDocSelection = (doc: Document): Selection | null => doc.defaultView?.getSelection?.() ?? doc.getSelection?.() ?? null;
 const inDoc = (doc: Document, n: Node): boolean => n === doc || (typeof doc.contains === 'function' ? doc.contains(n) : Boolean(n.isConnected));
-const scopeOfNode = (node: EventTarget | Node | null): HTMLElement | null => asSurfaceElement(node)?.closest<HTMLElement>(SELECT_SCOPE_SEL) ?? null;
+const rowKeyOf = (el: HTMLElement | null): string => el?.dataset['key'] ?? el?.dataset['messageId'] ?? '';
+const isSkipBodySlot = (el: HTMLElement): boolean => el.dataset['slot'] === 'actions' || el.dataset['slot'] === 'attachments';
+const isHiddenVis = (v: string | undefined): boolean => v === 'hidden' || v === 'collapse';
+const isDispNone = (s: CSSStyleDeclaration | null | undefined): boolean =>
+  Boolean(s && (s.display === 'none' || s.contentVisibility === 'hidden'));
+
+function findSingleScope(row: Element | null): HTMLElement | null {
+  if (!row || typeof row.querySelectorAll !== 'function') return null;
+  const found = row.querySelectorAll<HTMLElement>(SELECT_SCOPE_SEL);
+  return found.length === 1 ? found[0]! : null;
+}
+
+function scopeOfElement(el: Element | null): HTMLElement | null {
+  if (!el) return null;
+  return el.closest?.<HTMLElement>(SELECT_SCOPE_SEL)
+    ?? findSingleScope(el.classList?.contains('imp-feed-item') ? el : (el.closest?.<HTMLElement>(SELECT_ROW_SEL) ?? null));
+}
+
+const scopeOfNode = (node: EventTarget | Node | null): HTMLElement | null => scopeOfElement(asSurfaceElement(node));
 
 function isEditableTarget(node: EventTarget | Node | null): boolean {
   const el = asSurfaceElement(node);
   if (!el) return false;
-  if (isEditableElement(el) || el.closest?.('imp-composer,imp-omnibox')) return true;
+  if (isEditableElement(el)) return true;
   const ce = el.closest?.('[contenteditable]')?.getAttribute('contenteditable');
   return ce === '' || ce === 'true' || ce === 'plaintext-only';
 }
 
-function scopeOfFocus(el: Element | null): HTMLElement | null {
-  if (!el) return null;
-  const direct = el.closest<HTMLElement>(SELECT_SCOPE_SEL);
-  if (direct) return direct;
-  if (!el.classList?.contains('imp-feed-item')) return null;
-  const found = el.querySelectorAll<HTMLElement>(SELECT_SCOPE_SEL);
-  return found.length === 1 ? found[0]! : null;
+function isElementInactive(el: Element, tag = el.tagName.toUpperCase()): boolean {
+  const h = el as HTMLElement;
+  if (
+    h.hidden || el.hasAttribute('hidden') || h.inert || el.hasAttribute('inert')
+    || el.getAttribute('data-pane-inactive') === 'true'
+    || (tag !== 'IMP-SPLIT' && el.getAttribute('data-detail-hidden') === 'true')
+    || (tag === 'DIALOG' && !el.hasAttribute('open'))
+  ) return true;
+  if (!el.hasAttribute('popover')) return false;
+  try { return !el.matches(':popover-open'); } catch { return false; }
 }
 
 function isScopeUsable(scope: HTMLElement | null, doc: Document): scope is HTMLElement {
-  if (!scope || !scope.isConnected || !inDoc(doc, scope) || isElementInert(scope)) return false;
+  if (!scope || !scope.isConnected || !inDoc(doc, scope)) return false;
   const modal = getActiveModalRoot(doc);
-  return !modal || modal.contains(scope);
+  if (modal && !modal.contains(scope)) return false;
+  const win = doc.defaultView;
+  for (let cur: Element | null = scope; cur && cur !== doc.documentElement; cur = cur.parentElement) {
+    if (isElementInactive(cur)) return false;
+    const s = win?.getComputedStyle?.(cur);
+    if (isDispNone(s) || isHiddenVis(s?.visibility)) return false;
+  }
+  return true;
 }
 
 function selectionScope(sel: Selection): HTMLElement | null {
@@ -531,34 +569,69 @@ function selectionScope(sel: Selection): HTMLElement | null {
   return a && a === scopeOfNode(sel.focusNode) ? a : null;
 }
 
-function isAncestorSelectable(el: Element | null, win: Window | null): boolean {
+function ancestorFlags(el: Element | null, win: Window | null): [boolean, boolean] {
+  let sel: boolean | null = null;
+  let vis = true;
   for (let cur = el; cur; cur = cur.parentElement) {
     const s = win?.getComputedStyle?.(cur);
-    const us = s ? (s.userSelect || s.webkitUserSelect || 'auto') : 'auto';
-    if (us !== 'auto') return us !== 'none';
+    if (!s) continue;
+    if (sel === null) {
+      const us = s.userSelect || s.webkitUserSelect || 'auto';
+      if (us !== 'auto') sel = us !== 'none';
+    }
+    if (isHiddenVis(s.visibility)) vis = false;
   }
-  return true;
+  return [sel ?? true, vis];
 }
 
-function findEdgeText(node: Node, rev: boolean, parentSel: boolean, win: Window | null): Text | null {
-  if (node.nodeType === 3) return parentSel && /\S/.test(node.nodeValue ?? '') ? (node as Text) : null;
+function safeComparePoint(r: Range, n: Node, off: number): number {
+  try { return r.comparePoint(n, off); } catch { return Number.NaN; }
+}
+
+function findEdgeText(
+  node: Node,
+  rev: boolean,
+  parentSel: boolean,
+  parentVis: boolean,
+  win: Window | null,
+  inBody: boolean,
+): Text | null {
+  if (node.nodeType === 3) return parentSel && parentVis && /\S/.test(node.nodeValue ?? '') ? (node as Text) : null;
   if (node.nodeType !== 1) return null;
   const el = node as HTMLElement;
   const tag = el.tagName.toUpperCase();
-  if (SKIP_TEXT_TAGS.has(tag) || el.hidden || el.hasAttribute('hidden') || el.inert || el.hasAttribute('inert') || isEditableTarget(el)) return null;
+  if (SKIP_TEXT_RE.test(tag) || isElementInactive(el, tag) || isEditableTarget(el)) return null;
+  if (inBody) {
+    if (
+      el.hasAttribute('data-embed')
+      || (el.hasAttribute('data-imp-chrome') && el.dataset['part'] !== 'markdown')
+      || isSkipBodySlot(el)
+      || (el.dataset['part'] === 'header' && el.parentElement?.tagName === 'IMP-CODE-BLOCK')
+    ) return null;
+  } else if (
+    tag === 'IMP-OMNIBOX'
+    || tag === 'IMP-COMPOSER'
+    || el.hasAttribute('popover')
+    || el.hasAttribute('data-focus-live')
+    || el.hasAttribute('data-imp-toast-region')
+    || el.getAttribute('aria-hidden') === 'true'
+    || el.dataset['part'] === 'skip-link'
+  ) {
+    return null;
+  }
   const s = win?.getComputedStyle?.(el);
-  if (s && (s.display === 'none' || s.contentVisibility === 'hidden')) return null;
+  if (isDispNone(s) || (!inBody && s?.clipPath?.includes('inset(50%'))) return null;
   // Do not prune user-select:none subtrees; descendants may opt back in with user-select:text.
   const us = s ? (s.userSelect || s.webkitUserSelect || 'auto') : 'auto';
   const sel = us === 'none' ? false : us === 'auto' ? parentSel : true;
-  const vis = !s || (s.visibility !== 'hidden' && s.visibility !== 'collapse');
+  const vis = s?.visibility ? !isHiddenVis(s.visibility) : parentVis;
   const closedDetails = tag === 'DETAILS' && !el.hasAttribute('open');
   const kids = el.childNodes;
   for (let i = rev ? kids.length - 1 : 0; rev ? i >= 0 : i < kids.length; i += rev ? -1 : 1) {
     const ch = kids[i]!;
     if (closedDetails && (ch.nodeType !== 1 || (ch as Element).tagName !== 'SUMMARY')) continue;
     if (ch.nodeType === 3 && !vis) continue;
-    const hit = findEdgeText(ch, rev, sel, win);
+    const hit = findEdgeText(ch, rev, sel, vis, win, inBody);
     if (hit) return hit;
   }
   return null;
@@ -570,8 +643,7 @@ function resolveBodyBounds(scope: HTMLElement): BodyBounds | null {
   const isMsg = scope.tagName === 'IMP-MESSAGE';
   const nodes: Node[] = [];
   if (isMsg) {
-    for (let i = 0; i < scope.childNodes.length; i++) {
-      const n = scope.childNodes[i]!;
+    for (const n of scope.childNodes) {
       if (n.nodeType === 3) {
         if (/\S/.test(n.nodeValue ?? '')) nodes.push(n);
       } else if (n.nodeType === 1) {
@@ -579,7 +651,7 @@ function resolveBodyBounds(scope: HTMLElement): BodyBounds | null {
         if (el.hidden || el.hasAttribute('hidden')) continue;
         if (el.hasAttribute('data-imp-chrome')) {
           if (el.dataset['part'] === 'markdown') nodes.push(el);
-        } else if (!SKIP_BODY_SLOTS.has(el.dataset['slot'] ?? '')) {
+        } else if (!isSkipBodySlot(el)) {
           nodes.push(el);
         }
       }
@@ -589,12 +661,12 @@ function resolveBodyBounds(scope: HTMLElement): BodyBounds | null {
   }
   if (!nodes.length) return null;
   const win = doc.defaultView;
-  const parentSel = isAncestorSelectable(isMsg ? scope : scope.parentElement, win);
+  const [parentSel, parentVis] = ancestorFlags(isMsg ? scope : scope.parentElement, win);
   let first: Text | null = null;
   let last: Text | null = null;
-  for (let i = 0; i < nodes.length && !first; i++) first = findEdgeText(nodes[i]!, false, parentSel, win);
+  for (let i = 0; i < nodes.length && !first; i++) first = findEdgeText(nodes[i]!, false, parentSel, parentVis, win, true);
   if (!first) return null;
-  for (let i = nodes.length - 1; i >= 0 && !last; i--) last = findEdgeText(nodes[i]!, true, parentSel, win);
+  for (let i = nodes.length - 1; i >= 0 && !last; i--) last = findEdgeText(nodes[i]!, true, parentSel, parentVis, win, true);
   if (!last) return null;
   const outer = doc.createRange();
   outer.setStartBefore(nodes[0]!);
@@ -624,27 +696,57 @@ function applyBounds(doc: Document, sel: Selection, b: BodyBounds): RangeSnap | 
   return { sc: cur.startContainer, so: cur.startOffset, ec: cur.endContainer, eo: cur.endOffset };
 }
 
-function coversDocEdges(doc: Document, r: Range): boolean {
-  if (!doc.body) return false;
-  const win = doc.defaultView;
-  const first = findEdgeText(doc.body, false, true, win);
-  const last = first ? findEdgeText(doc.body, true, true, win) : null;
-  if (!first || !last) return false;
-  const fi = Math.max(0, (first.nodeValue ?? '').search(/\S/));
-  const li = (last.nodeValue ?? '').trimEnd().length;
-  return r.comparePoint(first, fi) >= 0 && r.comparePoint(last, li) <= 0;
+function coversContainerEdges(root: Element | null, r: Range, exclude?: BodyBounds): boolean {
+  if (!root) return false;
+  const win = root.ownerDocument?.defaultView ?? null;
+  const [parentSel, parentVis] = ancestorFlags(root.parentElement, win);
+  const first = findEdgeText(root, false, parentSel, parentVis, win, false);
+  const last = first ? findEdgeText(root, true, parentSel, parentVis, win, false) : null;
+  if (!first || !last || (exclude && first === exclude.first && last === exclude.last)) return false;
+  return safeComparePoint(r, first, Math.max(0, (first.nodeValue ?? '').search(/\S/))) === 0
+    && safeComparePoint(r, last, (last.nodeValue ?? '').trimEnd().length) === 0;
 }
 
-function escapesBothSides(doc: Document, el: HTMLElement, r: Range): boolean {
-  const box = doc.createRange();
-  box.setStartBefore(el);
-  box.setEndAfter(el);
-  return box.comparePoint(r.startContainer, r.startOffset) < 0 && box.comparePoint(r.endContainer, r.endOffset) > 0;
+function coversAnyScopeContainer(doc: Document, cand: HTMLElement, r: Range, b: BodyBounds): boolean {
+  for (let cur = cand.parentElement; cur && cur !== doc.body; cur = cur.parentElement) {
+    if (cur.matches?.(SELECT_CONTAINER_SEL) && coversContainerEdges(cur, r, b)) return true;
+  }
+  return coversContainerEdges(doc.body, r);
 }
 
 function isRangeInBody(scope: HTMLElement, r: Range): boolean {
   const b = resolveBodyBounds(scope);
-  return Boolean(b && b.outer.comparePoint(r.startContainer, r.startOffset) >= 0 && b.outer.comparePoint(r.endContainer, r.endOffset) <= 0);
+  return Boolean(
+    b
+    && safeComparePoint(b.outer, r.startContainer, r.startOffset) >= 0
+    && safeComparePoint(b.outer, r.endContainer, r.endOffset) <= 0,
+  );
+}
+
+function hasActiveMessageSurface(doc: Document, ae: Element | null, target: EventTarget | Node | null): boolean {
+  const ov = ae?.closest?.<HTMLElement>(DIALOG_OVERLAY_SEL)
+    ?? asSurfaceElement(target)?.closest?.<HTMLElement>(DIALOG_OVERLAY_SEL)
+    ?? null;
+  const root = ov ?? getActiveModalRoot(doc) ?? doc.body;
+  if (!root || typeof root.querySelectorAll !== 'function') return false;
+  for (const n of root.querySelectorAll<HTMLElement>(SELECT_ACTIVE_SEL)) {
+    if (isScopeUsable(n, doc)) return true;
+  }
+  return false;
+}
+
+function hasBlockingEscapeOverlay(doc: Document): boolean {
+  if (hasOpenOverlay(doc)) return true;
+  if (typeof doc.querySelector !== 'function') return false;
+  try { return Boolean(doc.querySelector(OPEN_OVERLAY_SEL)); } catch { return false; }
+}
+
+function isModA(ev: KeyboardEvent): boolean {
+  const mac = detectPlatform() === 'mac';
+  return eventToStroke(ev, mac ? 'mac' : 'other') === (mac ? 'Meta+a' : 'Ctrl+a')
+    || (!ev.isComposing && ev.keyCode !== 229 && !ev.altKey && !ev.shiftKey
+      && ev.code === 'KeyA' && !/^[a-z]$/i.test(ev.key ?? '')
+      && (mac ? ev.metaKey && !ev.ctrlKey : ev.ctrlKey && !ev.metaKey));
 }
 
 /** Selects strictly the rendered selectable body text of an `<imp-message>` or `[data-imp-select-scope]`. */
@@ -671,134 +773,234 @@ export function attachMessageSelectScope(doc: Document, signal: AbortSignal): vo
     entry = { ac, signals: new Set() };
     docSelectScopes.set(doc, entry);
 
-    let lastScope: HTMLElement | null = isEditableTarget(doc.activeElement) ? null : scopeOfFocus(doc.activeElement);
-    let prevInBody = false;
+    let lastScope: HTMLElement | null = null;
+    let lastRow: HTMLElement | null = null;
+    let lastKey = '';
+    let lastFeed: HTMLElement | null = null;
     let lastApplied: RangeSnap | null = null;
     let applying = false;
     let pointerDown = false;
     let mouseDown = false;
     let downX = 0;
     let downY = 0;
+    let downSelScope: HTMLElement | null = null;
+    let downTargetScope: HTMLElement | null = null;
     let manualUntil = 0;
+
+    const usable = (s: HTMLElement | null): HTMLElement | null => (isScopeUsable(s, doc) ? s : null);
+    const setLastScope = (scope: HTMLElement | null): void => {
+      lastScope = scope;
+      const row = scope?.closest?.<HTMLElement>(SELECT_ROW_SEL) ?? null;
+      lastRow = row;
+      lastKey = scope ? (rowKeyOf(row) || scope.dataset['key'] || '') : '';
+      lastFeed = scope?.closest?.<HTMLElement>('imp-feed') ?? null;
+    };
+
+    if (!isEditableTarget(doc.activeElement)) setLastScope(scopeOfElement(doc.activeElement));
+
+    const resolveActiveLastScope = (): HTMLElement | null => {
+      if (isScopeUsable(lastScope, doc)) return lastScope;
+      let rebuilt: HTMLElement | null = null;
+      if (lastRow?.isConnected && inDoc(doc, lastRow) && !isElementInert(lastRow) && (!lastKey || rowKeyOf(lastRow) === lastKey)) {
+        rebuilt = usable(findSingleScope(lastRow));
+      }
+      if (!rebuilt && lastKey && isScopeUsable(lastFeed, doc) && typeof lastFeed.querySelectorAll === 'function') {
+        for (const row of lastFeed.querySelectorAll<HTMLElement>('[data-key],[data-message-id]')) {
+          if (rowKeyOf(row) === lastKey && (rebuilt = usable(findSingleScope(row)))) break;
+        }
+      }
+      if (rebuilt) setLastScope(rebuilt);
+      return rebuilt;
+    };
+
+    const clearSelection = (sel: Selection): void => {
+      applying = true;
+      try { sel.removeAllRanges(); } finally { applying = false; }
+      lastApplied = null;
+    };
 
     const clampTo = (sel: Selection, scope: HTMLElement, b: BodyBounds): void => {
       applying = true;
       try { lastApplied = applyBounds(doc, sel, b); } finally { applying = false; }
-      lastScope = scope;
-      prevInBody = true;
+      setLastScope(scope);
     };
 
     const endPointer = (ev?: Event): void => {
-      if (mouseDown && ev && ev.type === 'pointerup') {
+      if (ev?.type === 'pointerup') {
         const pe = ev as PointerEvent;
-        if (Math.hypot(pe.clientX - downX, pe.clientY - downY) > 4) manualUntil = surfaceNowMs() + 150;
+        const dist = Math.hypot(pe.clientX - downX, pe.clientY - downY);
+        if (mouseDown && dist > 4) manualUntil = surfaceNowMs() + 150;
+        // Tap/click outside an active message selection (e.g. user-select:none chrome or empty surface) clears selection cleanly.
+        if (downSelScope && downTargetScope !== downSelScope && dist <= 6 && !pe.shiftKey && pe.button <= 0 && !isEditableTarget(pe.target)) {
+          const sel = getDocSelection(doc);
+          if (sel && !sel.isCollapsed && selectionScope(sel) === downSelScope) clearSelection(sel);
+        }
       }
-      pointerDown = false;
-      mouseDown = false;
+      pointerDown = mouseDown = false;
+      downSelScope = downTargetScope = null;
     };
 
+    const on = (type: string, fn: (ev: Event) => void, opts: AddEventListenerOptions): void => {
+      doc.addEventListener(type, fn, opts);
+    };
     const capPassive: AddEventListenerOptions = { capture: true, passive: true, signal: sig };
-    doc.addEventListener('pointerdown', (raw: Event) => {
+    const cap: AddEventListenerOptions = { capture: true, signal: sig };
+
+    on('pointerdown', (raw) => {
       const ev = raw as PointerEvent;
       pointerDown = true;
-      if (ev.pointerType === 'mouse' && ev.button === 0) {
-        mouseDown = true;
-        downX = ev.clientX;
-        downY = ev.clientY;
-      }
-      if (isEditableTarget(ev.target)) { lastScope = null; prevInBody = false; return; }
+      downX = ev.clientX;
+      downY = ev.clientY;
+      if (ev.pointerType === 'mouse' && ev.button === 0) mouseDown = true;
+      const sel = getDocSelection(doc);
+      downSelScope = sel && !sel.isCollapsed ? selectionScope(sel) : null;
+      if (isEditableTarget(ev.target)) { downTargetScope = null; setLastScope(null); return; }
       const next = scopeOfNode(ev.target);
+      downTargetScope = next;
       if (ev.shiftKey) {
         manualUntil = surfaceNowMs() + 300;
-        if (next !== lastScope) { lastScope = null; prevInBody = false; }
+        if (next !== lastScope) setLastScope(null);
         return;
       }
-      if (next !== lastScope) { lastScope = next; prevInBody = false; }
+      if (next !== lastScope) { lastApplied = null; setLastScope(next); }
     }, capPassive);
-    doc.addEventListener('pointerup', endPointer, capPassive);
-    doc.addEventListener('pointercancel', endPointer, capPassive);
-    doc.addEventListener('contextmenu', endPointer, capPassive);
+    on('pointerup', endPointer, capPassive);
+    on('pointercancel', endPointer, capPassive);
+    on('contextmenu', (raw) => {
+      if (!isEditableTarget(raw.target)) {
+        const next = scopeOfNode(raw.target);
+        if (next && next !== lastScope) { lastApplied = null; setLastScope(next); }
+      }
+      endPointer(raw);
+    }, capPassive);
     doc.defaultView?.addEventListener?.('blur', endPointer, { passive: true, signal: sig });
 
-    doc.addEventListener('focusin', (ev: Event) => {
+    on('focusin', (ev) => {
       const el = asSurfaceElement(ev.target);
-      if (isEditableTarget(el)) { lastScope = null; prevInBody = false; return; }
-      const fs = scopeOfFocus(el);
-      if (fs) {
-        if (fs !== lastScope) { lastScope = fs; prevInBody = false; }
-      } else if (!(pointerDown && lastScope && el?.contains(lastScope))) {
-        lastScope = null;
-        prevInBody = false;
-      }
+      if (isEditableTarget(el)) { setLastScope(null); return; }
+      const fs = scopeOfElement(el);
+      if (fs) { if (fs !== lastScope) setLastScope(fs); return; }
+      const active = resolveActiveLastScope();
+      if (!(active && el && (el === doc.body || el === doc.documentElement || el.contains(active)))) setLastScope(null);
     }, capPassive);
 
-    doc.addEventListener('keydown', (raw: Event) => {
+    // Clear active message selection on plain Escape before view/thread Escape handlers unwind panes.
+    on('keydown', (raw) => {
       const ev = raw as KeyboardEvent;
-      if (ev.shiftKey && SHIFT_NAV_KEYS.has(ev.key)) { manualUntil = surfaceNowMs() + 300; return; }
-      if (ev.defaultPrevented) return;
-      const plat = detectPlatform();
-      if (eventToStroke(ev, plat) !== (plat === 'mac' ? 'Meta+a' : 'Ctrl+a')) return;
+      if (ev.key !== 'Escape' || ev.defaultPrevented || ev.isComposing || ev.keyCode === 229 || ev.ctrlKey || ev.metaKey || ev.altKey || ev.shiftKey) return;
+      const ae = doc.activeElement;
+      if (isEditableTarget(ev.target) || isEditableTarget(ae) || hasBlockingEscapeOverlay(doc)) return;
+      const sel = getDocSelection(doc);
+      if (!sel || sel.rangeCount <= 0 || sel.isCollapsed) return;
+      const selSc = selectionScope(sel);
+      const active = selSc ?? resolveActiveLastScope();
+      if (!active || (!selSc && !isRangeInBody(active, sel.getRangeAt(0)))) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      clearSelection(sel);
+    }, cap);
+
+    const handleSelectAll = (ev: Event): void => {
       const ae = doc.activeElement;
       if (isEditableTarget(ev.target) || isEditableTarget(ae)) return;
       const sel = getDocSelection(doc);
       if (!sel) return;
       const hasSel = sel.rangeCount > 0;
       if (hasSel && isEditableTarget(sel.anchorNode) && isEditableTarget(sel.focusNode)) return;
-      const focusScope = scopeOfFocus(ae);
-      const selScope = hasSel ? selectionScope(sel) : null;
-      if (hasSel && !sel.isCollapsed && !selScope && (!focusScope || lastScope !== focusScope)) return;
-      const cand = (selScope && lastScope === selScope ? selScope : null)
-        ?? focusScope
-        ?? (selScope && (!ae || ae.contains(selScope)) ? selScope : null);
-      if (!isScopeUsable(cand, doc)) return;
-      const b = resolveBodyBounds(cand);
-      if (!b) return;
+
+      const focusScope = usable(scopeOfElement(ae));
+      const selScope = hasSel ? usable(selectionScope(sel)) : null;
+      const activeLast = resolveActiveLastScope();
+      const loose = !ae || ae === doc.body || ae === doc.documentElement || Boolean(ae.closest?.(SELECT_CONTAINER_SEL));
+      const ok = (s: HTMLElement | null): HTMLElement | null => (s && (loose || ae!.contains(s)) ? s : null);
+      const cand = (selScope && activeLast === selScope ? selScope : null) ?? focusScope ?? ok(selScope) ?? ok(activeLast);
+
+      // Never allow Select All to select an entire Chat/Thread/message view or page chrome when no message is targeted.
+      const hasSurf = !cand && hasActiveMessageSurface(doc, ae, ev.target);
+      if (!cand && !hasSurf) return;
       ev.preventDefault();
-      clampTo(sel, cand, b);
+      const target = cand ?? (hasSel && !sel.isCollapsed ? usable(scopeOfNode(sel.anchorNode)) : null);
+      const b = target ? resolveBodyBounds(target) : null;
+      if (target && b) clampTo(sel, target, b);
+      else if (hasSel && (!cand || !sel.isCollapsed)) clearSelection(sel);
+    };
+
+    // Intercept native document-level Select All (Edit -> Select All, context menu, execCommand('selectAll'),
+    // and OS touch-callout Select All) before Chromium collapses/expands across unfocused contenteditable inputs.
+    on('selectstart', (ev) => {
+      if (applying || ev.defaultPrevented || pointerDown || mouseDown || surfaceNowMs() < manualUntil) return;
+      if (ev.target === doc.body || ev.target === doc.documentElement) handleSelectAll(ev);
+    }, cap);
+
+    on('keydown', (raw) => {
+      const ev = raw as KeyboardEvent;
+      if (ev.shiftKey && SHIFT_NAV_RE.test(ev.key)) { manualUntil = surfaceNowMs() + 300; return; }
+      if (!ev.defaultPrevented && isModA(ev)) handleSelectAll(ev);
     }, { signal: sig });
 
-    doc.addEventListener('selectionchange', () => {
+    on('selectionchange', () => {
       if (applying) return;
       const sel = getDocSelection(doc);
       const ae = doc.activeElement;
       if (!sel || sel.rangeCount <= 0) {
         lastApplied = null;
-        lastScope = isEditableTarget(ae) ? null : scopeOfFocus(ae);
-        prevInBody = false;
+        if (isEditableTarget(ae)) setLastScope(null);
+        else {
+          const fs = scopeOfElement(ae);
+          if (fs) setLastScope(fs);
+          else if (!resolveActiveLastScope()) setLastScope(null);
+        }
         return;
       }
       if (isEditableTarget(ae) || (isEditableTarget(sel.anchorNode) && isEditableTarget(sel.focusNode))) {
         lastApplied = null;
-        lastScope = null;
-        prevInBody = false;
+        setLastScope(null);
         return;
       }
       const r = sel.getRangeAt(0);
       if (!inDoc(doc, r.startContainer) || !inDoc(doc, r.endContainer)) return;
-      if (lastApplied && r.startContainer === lastApplied.sc && r.startOffset === lastApplied.so && r.endContainer === lastApplied.ec && r.endOffset === lastApplied.eo) return;
+      if (
+        lastApplied
+        && r.startContainer === lastApplied.sc && r.startOffset === lastApplied.so
+        && r.endContainer === lastApplied.ec && r.endOffset === lastApplied.eo
+      ) return;
       lastApplied = null;
 
       const selScope = selectionScope(sel);
       if (sel.isCollapsed) {
-        lastScope = selScope;
-        prevInBody = Boolean(selScope && isRangeInBody(selScope, r));
+        if (selScope || !pointerDown) setLastScope(selScope);
         return;
       }
-      const cand = isScopeUsable(lastScope, doc) ? lastScope : null;
-      if (cand && !mouseDown && surfaceNowMs() >= manualUntil) {
-        const b = resolveBodyBounds(cand);
-        if (b) {
-          const before = b.outer.comparePoint(r.startContainer, r.startOffset) < 0;
-          const after = b.outer.comparePoint(r.endContainer, r.endOffset) > 0;
-          if (!before && !after) { lastScope = cand; prevInBody = true; return; }
-          if (r.comparePoint(b.first, b.firstIdx) >= 0 && r.comparePoint(b.last, b.lastIdx) <= 0) {
-            const bothOutside = prevInBody ? before && after : escapesBothSides(doc, cand, r);
-            if (bothOutside || coversDocEdges(doc, r)) { clampTo(sel, cand, b); return; }
+
+      const cand = usable(resolveActiveLastScope() ?? scopeOfElement(ae));
+      if (!mouseDown && surfaceNowMs() >= manualUntil) {
+        if (cand) {
+          const b = resolveBodyBounds(cand);
+          if (b) {
+            const before = safeComparePoint(b.outer, r.startContainer, r.startOffset) < 0;
+            const after = safeComparePoint(b.outer, r.endContainer, r.endOffset) > 0;
+            if (!before && !after) { setLastScope(cand); return; }
+            if (
+              safeComparePoint(r, b.first, b.firstIdx) === 0
+              && safeComparePoint(r, b.last, b.lastIdx) === 0
+              && ((before && after) || coversAnyScopeContainer(doc, cand, r, b))
+            ) {
+              clampTo(sel, cand, b);
+              return;
+            }
+          } else if (coversContainerEdges(doc.body, r)) {
+            clearSelection(sel);
+            return;
+          }
+        } else if (hasActiveMessageSurface(doc, ae, r.startContainer)) {
+          const c = asSurfaceElement(r.startContainer)?.closest?.<HTMLElement>(SELECT_CONTAINER_SEL) ?? null;
+          if (coversContainerEdges(doc.body, r) || coversContainerEdges(c, r)) {
+            clearSelection(sel);
+            return;
           }
         }
       }
-      lastScope = selScope;
-      prevInBody = Boolean(selScope && isRangeInBody(selScope, r));
+      setLastScope(selScope);
     }, { passive: true, signal: sig });
   }
 

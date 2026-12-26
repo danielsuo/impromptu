@@ -4,7 +4,7 @@
 
 use crate::backend::{
     extend_unique, normalize_filter_tags, normalize_tag, opt_trimmed,
-    stamp_ops_for_caller, validate_commit_inputs, validate_edge_kind, Caller, CommitError,
+    validate_commit_inputs, validate_edge_kind, Caller, CommitError,
     CommitOp, CommitResult, Edge, Handle, Node, Precondition, StoreBackend, StoreEvent, StoreRead,
     StoreReadResult, OMITTED_ACTOR, STORE_PRINCIPAL,
 };
@@ -695,13 +695,12 @@ impl StoreHooks {
             return Err(CommitError::DepthExceeded { depth: meta.depth, max: max_depth });
         }
 
-        let dedupe_caller = if meta.client_op_id.is_some() {
-            crate::backend::canonical_caller_principal(&caller.principal)
-                .map_err(CommitError::Validation)?
-        } else {
-            caller.principal.clone()
-        };
-        let stamped = stamp_ops_for_caller(&dedupe_caller, ops);
+        let (dedupe_caller, stamped) = crate::backend::prepare_commit_caller_and_ops(
+            backend.as_ref(),
+            caller,
+            ops,
+            meta.client_op_id.is_some(),
+        )?;
         let dedupe_meta = match meta.client_op_id.as_deref() {
             Some(raw_id) => {
                 let op_id = crate::backend::validate_client_op_id(raw_id)
@@ -763,7 +762,7 @@ impl StoreHooks {
                     )
                     .await?;
                 let merged_ops = finalize_merged_ops(
-                    &caller.principal,
+                    &dedupe_caller,
                     &stamped,
                     &step1.known_nodes,
                     &step1.recorded_state_versions,

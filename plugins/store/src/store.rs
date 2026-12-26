@@ -3,7 +3,8 @@
 use crate::backend::{
     canonical_caller_principal, epoch_now_ms, is_actor_principal, next_node_id, normalize_tag,
     normalize_tags, opt_trimmed, resolve_put_node_owner, stamp_ops_for_caller, validate_commit_inputs,
-    validate_edge_kind, validate_id, validate_put_edge_kind, validate_snapshot_reads, Caller,
+    validate_edge_kind, validate_id, validate_put_edge_kind,
+    validate_snapshot_reads, Caller,
     ClockFn, CommitError, CommitMeta, CommitOp, CommitResult, Edge, Handle, IncomingTreeQuery,
     IncomingTreeResult, Node, NodePutReq, NodeQuery, NodeTagEntry, OpCompletion, OpReserveResult,
     OpStatusRecord, Precondition, StoreBackend, StoreEvent, StoreFileAction, StoreFileResult,
@@ -487,6 +488,91 @@ impl Store {
     pub fn has_explicit_caller(&self) -> bool {
         self.explicit_caller
     }
+    /// Returns `true` when this Store enforces strict multi-user canonical callers
+    /// (rejecting omitted actors, bare `"human"`, and `DEFAULT_HUMAN_PRINCIPAL`),
+    /// driven by the persisted `store:meta` node (`specs/multi-user.md` §3.1, §5.4).
+    /// Propagates backend read/decode errors so callers fail closed.
+    pub fn is_multi_user(&self) -> Result<bool, String> {
+        crate::policy::is_multi_user_store(self)
+    }
+    /// Marks or clears `store:meta` multi-user tenancy (`profile = "shared"` vs `"personal"`),
+    /// returning `Ok(true)` when `store:meta` was updated and `Ok(false)` when already matching.
+    ///
+    /// Commits `store:meta` as internal `"store"` with a `Precondition::NodeVersion` CAS (retrying
+    /// up to 4 times on concurrent modification) so both unhooked and hooked Stores share a single
+    /// durable source of truth across restarts, sibling handles, and wrappers without expanding
+    /// the `StoreBackend` trait. Propagates read/commit errors and preserves unrelated `store:meta`
+    /// object fields and tags on transition.
+    pub fn set_multi_user(&self, multi_user: bool) -> Result<bool, CommitError> {
+        const MAX_CAS_ATTEMPTS: usize = 4;
+        let meta_id = crate::policy::STORE_META_NODE_ID;
+        let mut last_conflict = None;
+        for _ in 0..MAX_CAS_ATTEMPTS {
+            let existing = self
+                .node_get(meta_id)
+                .map_err(CommitError::Backend)?
+                .filter(|n| !n.deleted);
+            let currently = existing
+                .as_ref()
+                .is_some_and(|n| crate::policy::is_multi_user_meta_body(&n.body));
+            if currently == multi_user {
+                return Ok(false);
+            }
+            let mut map = match existing.as_ref() {
+                Some(n) => n.body.as_object().cloned().ok_or_else(|| {
+                    CommitError::Backend(format!("invalid '{meta_id}' body: expected JSON object"))
+                })?,
+                None => serde_json::Map::new(),
+            };
+            let profile = if multi_user { "shared" } else { "personal" };
+            let mode = if multi_user { "multi_user" } else { "single_user" };
+            map.insert("profile".to_string(), serde_json::Value::String(profile.to_string()));
+            if !multi_user {
+                map.remove("multi_user");
+            } else if map.contains_key("multi_user") {
+                map.insert("multi_user".to_string(), serde_json::Value::Bool(true));
+            }
+            match map.get_mut("tenancy") {
+                Some(serde_json::Value::Object(t)) => {
+                    t.insert("mode".to_string(), serde_json::Value::String(mode.into()));
+                }
+                Some(serde_json::Value::String(s)) if multi_user => {
+                    *s = mode.to_string();
+                }
+                Some(_) if !multi_user => {
+                    map.remove("tenancy");
+                }
+                _ => {}
+            }
+            let tags = match existing.as_ref() {
+                Some(n) if !n.tags.is_empty() => n.tags.clone(),
+                _ => vec!["kind:policy".to_string()],
+            };
+            let expected = existing.as_ref().map_or(0, |n| n.version);
+            match self.commit_as(
+                &Caller::store(),
+                &[Precondition::NodeVersion { id: meta_id.to_string(), expected }],
+                &[CommitOp::PutNode {
+                    id: Some(meta_id.to_string()),
+                    tags,
+                    owner: STORE_PRINCIPAL.to_string(),
+                    body: serde_json::Value::Object(map),
+                }],
+            ) {
+                Ok(_) => return Ok(true),
+                Err(e @ CommitError::PreconditionFailed(_)) => last_conflict = Some(e),
+                Err(e) => return Err(e),
+            }
+        }
+        Err(last_conflict.unwrap_or_else(|| {
+            CommitError::PreconditionFailed(format!("{meta_id} CAS retries exhausted"))
+        }))
+    }
+    /// Builder variant of [`Self::set_multi_user`].
+    pub fn with_multi_user(self, multi_user: bool) -> Result<Self, CommitError> {
+        self.set_multi_user(multi_user)?;
+        Ok(self)
+    }
     fn actor(&self, c: &Caller) -> Result<String, String> {
         canonical_caller_principal(&c.principal)
     }
@@ -499,10 +585,17 @@ impl Store {
     fn act_id(&self, c: &Caller, l: &str, id: &str) -> Result<(String, String), String> {
         Ok((self.actor(c)?, validate_id(l, id)?.into()))
     }
-    fn infer_default_caller(&self, ops: &[CommitOp]) -> Caller {
+    fn infer_default_caller(&self, ops: &[CommitOp]) -> Result<Caller, CommitError> {
         if self.explicit_caller {
-            return self.default_caller.clone();
+            return Ok(self.default_caller.clone());
         }
+        let fallback = || -> Result<Caller, CommitError> {
+            if self.is_multi_user().map_err(CommitError::Backend)? {
+                Ok(Caller::raw(OMITTED_ACTOR))
+            } else {
+                Ok(self.default_caller.clone())
+            }
+        };
         let mut seen: Option<String> = None;
         for op in ops {
             let raw = match op {
@@ -519,7 +612,7 @@ impl Store {
                 | CommitOp::TableDelete { actor, .. } => actor.as_str(),
             };
             if raw == OMITTED_ACTOR {
-                return self.default_caller.clone();
+                return fallback();
             }
             // Never auto-infer internal `"store"` or bare `"human"` — only explicit
             // `commit_as(&Caller::store())` may authenticate as `"store"`.
@@ -534,15 +627,15 @@ impl Store {
             {
                 format!("agent:{t}")
             } else {
-                return self.default_caller.clone();
+                return fallback();
             };
             match &seen {
                 None => seen = Some(canonical),
                 Some(prev) if prev == &canonical => {}
-                Some(_) => return self.default_caller.clone(),
+                Some(_) => return fallback(),
             }
         }
-        seen.map(Caller::raw).unwrap_or_else(|| self.default_caller.clone())
+        seen.map(|p| Ok(Caller::raw(p))).unwrap_or_else(fallback)
     }
     /// Pre-flight caller-scoped `op_dedupe` lookup using the exact canonical commit request hash
     /// (allowing HTTP/RPC policy gates to replay an already-committed idempotent retry verbatim
@@ -572,12 +665,12 @@ impl Store {
         if self.backend.is_remote_rpc() {
             return self.backend.commit_with_meta(&caller.principal, pre, ops, meta);
         }
-        let caller_canon = if meta.client_op_id.is_some() {
-            canonical_caller_principal(&caller.principal).map_err(CommitError::Validation)?
-        } else {
-            caller.principal.clone()
-        };
-        let stamped = stamp_ops_for_caller(&caller_canon, ops);
+        let (caller_canon, stamped) = crate::backend::prepare_commit_caller_and_ops(
+            self.backend.as_ref(),
+            caller,
+            ops,
+            meta.client_op_id.is_some(),
+        )?;
         let pre_owner_hash = if meta.client_op_id.is_some() && meta.request_hash.is_none() {
             Some(crate::backend::compute_commit_request_hash(pre, &stamped, None))
         } else {
@@ -659,7 +752,7 @@ impl Store {
         preconditions: &[Precondition],
         ops: &[CommitOp],
     ) -> Result<CommitResult, CommitError> {
-        let caller = self.infer_default_caller(ops);
+        let caller = self.infer_default_caller(ops)?;
         self.commit_async_as(&caller, preconditions, ops).await
     }
     /// Synchronous commit bound to `caller`. Direct zero-runtime call when unhooked (including
@@ -702,7 +795,7 @@ impl Store {
         )
     }
     pub fn commit(&self, p: &[Precondition], o: &[CommitOp]) -> Result<CommitResult, CommitError> {
-        let caller = self.infer_default_caller(o);
+        let caller = self.infer_default_caller(o)?;
         self.commit_as(&caller, p, o)
     }
     pub fn read(&self, req: StoreRead) -> Result<StoreReadResult, String> {
@@ -1486,6 +1579,7 @@ impl Store {
         let mut by_owner: std::collections::BTreeMap<String, Vec<CommitOp>> =
             std::collections::BTreeMap::new();
         let mut seen = std::collections::BTreeSet::new();
+        let mut multi_user: Option<bool> = None;
         for n in self
             .node_query(NodeQuery {
                 tags: vec![norm_tag.clone()],
@@ -1499,7 +1593,19 @@ impl Store {
             if seen.insert(n.id.clone()) {
                 let actor =
                     if n.owner.trim().is_empty() || crate::backend::is_store_principal(&n.owner) {
-                        DEFAULT_HUMAN_PRINCIPAL.to_string()
+                        let is_mu = match multi_user {
+                            Some(v) => v,
+                            None => *multi_user.insert(self.is_multi_user()?),
+                        };
+                        if is_mu {
+                            if self.explicit_caller {
+                                self.default_caller.principal.clone()
+                            } else {
+                                STORE_PRINCIPAL.to_string()
+                            }
+                        } else {
+                            DEFAULT_HUMAN_PRINCIPAL.to_string()
+                        }
                     } else {
                         Caller::new(&n.owner).principal
                     };

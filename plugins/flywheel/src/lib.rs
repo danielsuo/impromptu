@@ -377,11 +377,57 @@ fn is_privileged_caller(caller: &Caller) -> bool {
     caller.is_human() || caller.is_store()
 }
 
+fn config_is_multi_user(cfg_path: Option<&std::path::Path>) -> Result<bool, String> {
+    let Some(path) = cfg_path.filter(|p| p.exists()) else {
+        return Ok(false);
+    };
+    let root = impromptu_core::config::load_config_json(path)?;
+    let entry = impromptu_core::plugin::resolve_named_plugin_group(
+        root.as_object(),
+        "store",
+        "rbac",
+        true,
+        None,
+        None,
+    )?;
+    Ok(entry
+        .config
+        .pointer("/tenancy/mode")
+        .and_then(Value::as_str)
+        .is_some_and(|m| m.trim().eq_ignore_ascii_case("multi_user")))
+}
+
+fn resolve_default_host_caller(
+    multi_user: bool,
+    cfg_path: Option<&std::path::Path>,
+    cfg: &FlywheelConfig,
+) -> Result<Caller, String> {
+    if !multi_user {
+        return Ok(human_caller());
+    }
+    if let Some(raw) = impromptu_store::read_identity_principal(cfg_path)? {
+        impromptu_store::validate_multi_user_principal("identity.principal", &raw)
+            .map_err(|e| e.to_string())?;
+        return Caller::from_external(&raw);
+    }
+    if let Some(owner) = cfg.instance_owner.as_deref() {
+        if impromptu_store::validate_multi_user_principal("instance_owner", owner).is_ok() {
+            if let Ok(caller) = Caller::from_external(owner) {
+                return Ok(caller);
+            }
+        }
+    }
+    Ok(Caller::raw(impromptu_store::OMITTED_ACTOR))
+}
+
 #[derive(Clone, Default)]
 struct PendingStoreSpec {
     preconfigured: bool,
     is_store_host: bool,
     is_ui_host: bool,
+    uses_default_host_caller: bool,
+    cfg_multi_user: bool,
+    store_multi_user: Option<bool>,
     target: Option<StoreTarget>,
     cfg_path: Option<PathBuf>,
     config: FlywheelConfig,
@@ -416,6 +462,9 @@ impl StoreSlot {
                     preconfigured: true,
                     is_store_host: false,
                     is_ui_host: false,
+                    uses_default_host_caller: false,
+                    cfg_multi_user: false,
+                    store_multi_user: None,
                     target: None,
                     cfg_path: None,
                     config,
@@ -576,18 +625,11 @@ impl StoreSlot {
         // gate, never escalating an `agent:*`-bound session).
         let is_store_host =
             principal_raw.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(STORE_PRINCIPAL));
+        let explicit_is_human = explicit_principal
+            .as_deref()
+            .is_some_and(|p| impromptu_store::is_human_principal(&p.to_ascii_lowercase()));
         let is_ui_host = params.agent_id.trim() == "ui-plugin-host"
-            && explicit_principal
-                .as_deref()
-                .is_none_or(|p| p.eq_ignore_ascii_case(impromptu_store::DEFAULT_HUMAN_PRINCIPAL));
-        let caller = if is_store_host || is_ui_host {
-            human_caller()
-        } else {
-            match principal_raw.as_deref() {
-                Some(raw) => Caller::from_external(raw)?,
-                None => Caller::agent(PLUGIN_NAME)?,
-            }
-        };
+            && (explicit_principal.is_none() || explicit_is_human);
         let raw_target = params
             .host
             .store_target
@@ -601,9 +643,38 @@ impl StoreSlot {
             .config_path
             .clone()
             .or_else(|| self.env_var("IMP_CONFIG_PATH").map(PathBuf::from));
+        // Preserve `human_caller()` on `SingleUser` Stores so durable
+        // `state:human:owner:flywheel.*` train state and bootstrap RBAC `Owner` status stay
+        // intact. Keep explicit `principal` precedence for `ui-plugin-host`. On `MultiUser`
+        // Stores, resolve `[identity].principal` ahead of `cfg.instance_owner` and fail closed
+        // to `OMITTED_ACTOR` (never `human:owner`) when absent.
+        let uses_default_host_caller =
+            is_store_host || (is_ui_host && explicit_principal.is_none());
+        let (cfg_multi_user, store_multi_user, caller) = if uses_default_host_caller {
+            let cfg_mu = config_is_multi_user(cfg_path.as_deref())?;
+            let store_mu = match self.existing_store() {
+                Some(st) => Some(st.is_multi_user()?),
+                None => None,
+            };
+            let caller = resolve_default_host_caller(
+                cfg_mu || store_mu == Some(true),
+                cfg_path.as_deref(),
+                &cfg,
+            )?;
+            (cfg_mu, store_mu, caller)
+        } else {
+            let caller = match principal_raw.as_deref() {
+                Some(raw) => Caller::from_external(raw)?,
+                None => Caller::agent(PLUGIN_NAME)?,
+            };
+            (false, None, caller)
+        };
         let mut g = lock_or_recover(&self.inner);
         g.1.is_store_host = is_store_host;
         g.1.is_ui_host = is_ui_host;
+        g.1.uses_default_host_caller = uses_default_host_caller;
+        g.1.cfg_multi_user = cfg_multi_user;
+        g.1.store_multi_user = store_multi_user;
         g.1.target = target;
         g.1.cfg_path = cfg_path;
         g.1.config = cfg;
@@ -611,13 +682,49 @@ impl StoreSlot {
         Ok(())
     }
 
-    fn update_config(&self, cfg: FlywheelConfig) {
-        lock_or_recover(&self.inner).1.config = cfg;
+    fn update_config(&self, cfg: FlywheelConfig) -> Result<(), String> {
+        let (uses_default, cfg_path, store_mu) = {
+            let g = lock_or_recover(&self.inner);
+            (g.1.uses_default_host_caller, g.1.cfg_path.clone(), g.1.store_multi_user)
+        };
+        let refreshed = if uses_default {
+            let cfg_mu = config_is_multi_user(cfg_path.as_deref())?;
+            let caller = resolve_default_host_caller(
+                cfg_mu || store_mu == Some(true),
+                cfg_path.as_deref(),
+                &cfg,
+            )?;
+            Some((cfg_mu, caller))
+        } else {
+            None
+        };
+        let mut g = lock_or_recover(&self.inner);
+        g.1.config = cfg;
+        if let Some((cfg_mu, caller)) = refreshed {
+            if g.1.uses_default_host_caller {
+                g.1.cfg_multi_user = cfg_mu;
+                g.1.caller = caller;
+            }
+        }
+        Ok(())
     }
 
     fn current_config_and_caller(&self) -> (FlywheelConfig, Caller) {
         let g = lock_or_recover(&self.inner);
         (g.1.config.clone(), g.1.caller.clone())
+    }
+
+    fn config_and_caller_for_store(&self, store: &Store) -> Result<(FlywheelConfig, Caller), String> {
+        let spec = lock_or_recover(&self.inner).1.clone();
+        if spec.uses_default_host_caller
+            && !spec.cfg_multi_user
+            && spec.store_multi_user != Some(true)
+            && store.is_multi_user()?
+        {
+            let caller = resolve_default_host_caller(true, spec.cfg_path.as_deref(), &spec.config)?;
+            return Ok((spec.config, caller));
+        }
+        Ok((spec.config, spec.caller))
     }
 
     fn get_or_open(&self) -> Result<Store, String> {
@@ -661,25 +768,51 @@ impl StoreSlot {
             .map_err(|e| format!("flywheel store open '{raw}': {e}"))
     }
     fn get_or_open_inner(&self, require_shared_socket_for_store_host: bool) -> Result<Store, String> {
-        let spec = {
+        let (existing, spec) = {
             let g = lock_or_recover(&self.inner);
             if let Some(ref st) = g.0 {
-                return Ok(st.clone());
+                if !g.1.uses_default_host_caller || g.1.store_multi_user.is_some() {
+                    return Ok(st.clone());
+                }
             }
-            g.1.clone()
+            (g.0.clone(), g.1.clone())
         };
-        let target = spec
-            .target
-            .as_ref()
-            .ok_or_else(|| "flywheel: no Store target configured".to_string())?
-            .clone();
-        let store = self.open_target_with_socket(
-            &spec,
-            &target,
-            true,
-            require_shared_socket_for_store_host,
-        )?;
+        let store = match existing {
+            Some(st) => st,
+            None => {
+                let target = spec
+                    .target
+                    .as_ref()
+                    .ok_or_else(|| "flywheel: no Store target configured".to_string())?
+                    .clone();
+                self.open_target_with_socket(
+                    &spec,
+                    &target,
+                    true,
+                    require_shared_socket_for_store_host,
+                )?
+            }
+        };
+        let resolved_mu = if spec.uses_default_host_caller {
+            let store_mu = store.is_multi_user()?;
+            let caller = resolve_default_host_caller(
+                spec.cfg_multi_user || store_mu,
+                spec.cfg_path.as_deref(),
+                &spec.config,
+            )?;
+            Some((store_mu, caller))
+        } else {
+            None
+        };
         let mut g = lock_or_recover(&self.inner);
+        if let Some((store_mu, caller)) = resolved_mu {
+            if g.1.uses_default_host_caller {
+                g.1.store_multi_user = Some(store_mu);
+                if !g.1.cfg_multi_user || spec.cfg_multi_user || store_mu {
+                    g.1.caller = caller;
+                }
+            }
+        }
         g.0 = Some(store.clone());
         Ok(store)
     }
@@ -1233,7 +1366,11 @@ fn sync_promote_train_lifecycle(
             return;
         }
         if let Some(store) = slot.existing_store() {
-            let train = PromoteTrain::new(store, caller, Arc::clone(cfg_slot));
+            let (_, caller_now) = slot.current_config_and_caller();
+            if !is_privileged_caller(&caller_now) {
+                return;
+            }
+            let train = PromoteTrain::new(store, caller_now, Arc::clone(cfg_slot));
             let stop = tokio_util::sync::CancellationToken::new();
             train.clone().spawn_loop(stop.clone());
             *guard = Some((train, stop.drop_guard()));
@@ -1319,9 +1456,13 @@ fn sync_source_pipeline_lifecycle(
         return;
     }
     if let Some(store) = slot.existing_store() {
+        let (_, caller_now) = slot.current_config_and_caller();
+        if !is_privileged_caller(&caller_now) {
+            return;
+        }
         let mut guard = lock_or_recover(pipeline_slot);
         if guard.is_none() {
-            let pipe = FlywheelPipeline::new(store, caller, Arc::clone(cfg_slot));
+            let pipe = FlywheelPipeline::new(store, caller_now, Arc::clone(cfg_slot));
             let stop = tokio_util::sync::CancellationToken::new();
             pipe.clone().spawn_loop(stop.clone());
             *guard = Some((pipe, stop.drop_guard()));
@@ -1415,9 +1556,20 @@ fn sync_media_poller_lifecycle(
         let _ = guard.take();
     }
     if let Some(store) = slot.existing_store() {
+        let (_, caller_now) = slot.current_config_and_caller();
+        if !is_privileged_caller(&caller_now) {
+            return;
+        }
         let stop = tokio_util::sync::CancellationToken::new();
         let repo_root = resolve_media_repo_root(&cfg);
-        spawn_media_poller_loop(store, caller, cfg.media, repo_root, peer.clone(), stop.clone());
+        spawn_media_poller_loop(
+            store,
+            caller_now,
+            cfg.media,
+            repo_root,
+            peer.clone(),
+            stop.clone(),
+        );
         *guard = Some(stop.drop_guard());
     }
 }
@@ -1589,7 +1741,9 @@ fn build_plugin_from_slot(slot: StoreSlot) -> PluginBuilder {
             *lock_or_recover(&path_hello) = (cfg_path, params.host.clone());
             *cfg_hello.write().unwrap_or_else(|e| e.into_inner()) = cfg.clone();
             if slot_hello.is_preconfigured() {
-                slot_hello.update_config(cfg);
+                slot_hello
+                    .update_config(cfg)
+                    .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))?;
                 sync_promote_train_lifecycle(
                     &train_hello,
                     &booting_hello,
@@ -1663,6 +1817,9 @@ fn build_plugin_from_slot(slot: StoreSlot) -> PluginBuilder {
                                     let flags_sync = Arc::clone(&flags_bg);
                                     let _ = tokio::task::spawn_blocking(move || {
                                         let (mut cfg, caller) = slot_sync.current_config_and_caller();
+                                        if !is_privileged_caller(&caller) {
+                                            return;
+                                        }
                                         cfg.enabled = cfg.enabled
                                             && lock_or_recover(&flags_sync).channel_enabled;
                                         if let Err(e) = sync_store_channel(
@@ -1745,7 +1902,9 @@ fn build_plugin_from_slot(slot: StoreSlot) -> PluginBuilder {
                 let has_train = cfg.has_promote_train_commands();
                 *lock_or_recover(&flags_reload) = flags;
                 *cfg_reload.write().unwrap_or_else(|e| e.into_inner()) = cfg.clone();
-                slot_reload.update_config(cfg.clone());
+                slot_reload
+                    .update_config(cfg.clone())
+                    .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))?;
                 sync_promote_train_lifecycle(
                     &train_reload,
                     &booting_reload,
@@ -1955,7 +2114,9 @@ fn build_plugin_from_slot(slot: StoreSlot) -> PluginBuilder {
                     let store = slot
                         .open_store_for_triage(store_path_opt.as_deref())
                         .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))?;
-                    let (cfg, caller) = slot.current_config_and_caller();
+                    let (cfg, caller) = slot
+                        .config_and_caller_for_store(&store)
+                        .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e))?;
                     Ok::<_, RpcError>((store, cfg, caller, slot.is_trusted_triage_host()))
                 })
                 .await
@@ -2159,7 +2320,9 @@ fn build_plugin_from_slot(slot: StoreSlot) -> PluginBuilder {
                     let store = slot
                         .open_store_for_triage(store_path_opt.as_deref())
                         .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))?;
-                    let (cfg, caller) = slot.current_config_and_caller();
+                    let (cfg, caller) = slot
+                        .config_and_caller_for_store(&store)
+                        .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e))?;
                     Ok::<_, RpcError>((store, cfg, caller, slot.is_trusted_triage_host()))
                 })
                 .await
@@ -2254,7 +2417,9 @@ fn build_plugin_from_slot(slot: StoreSlot) -> PluginBuilder {
                             let store = slot
                                 .open_store_for_triage(store_path_opt.as_deref())
                                 .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))?;
-                            let (cfg, caller) = slot.current_config_and_caller();
+                            let (cfg, caller) = slot
+                                .config_and_caller_for_store(&store)
+                                .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e))?;
                             Ok::<_, RpcError>((store, cfg, caller, slot.is_trusted_triage_host()))
                         })
                         .await
@@ -2394,7 +2559,7 @@ fn build_plugin_from_slot(slot: StoreSlot) -> PluginBuilder {
         .rpc_method(METHOD_FLYWHEEL_HEALTH_RUN, move |req: HealthRunReq| {
             let slot = slot_hrun_rpc.clone();
             async move {
-                let (cfg, caller) = slot.current_config_and_caller();
+                let (_, caller) = slot.current_config_and_caller();
                 if !is_privileged_caller(&caller) {
                     return Err(RpcError::new(
                         RpcErrorCode::Forbidden,
@@ -2414,6 +2579,15 @@ fn build_plugin_from_slot(slot: StoreSlot) -> PluginBuilder {
                         .get_or_open()
                         .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))?,
                 };
+                let (cfg, caller) = slot
+                    .config_and_caller_for_store(&store)
+                    .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e))?;
+                if !is_privileged_caller(&caller) {
+                    return Err(RpcError::new(
+                        RpcErrorCode::Forbidden,
+                        "permission denied: explicit human principal is required to invoke flywheel/health_run",
+                    ));
+                }
                 let now_ms = impromptu_store::epoch_now_ms();
                 let mut report = run_health_suites(&store, &caller, &cfg, &req, now_ms)
                     .await
@@ -3078,5 +3252,164 @@ mod tests {
         ] {
             assert!(should_wake_promote_train(&woken), "should wake {woken}");
         }
+    }
+
+    #[test]
+    fn m0_2_configure_from_hello_preserves_single_user_owner_and_gates_multi_user() {
+        use impromptu_store::{DEFAULT_HUMAN_PRINCIPAL, OMITTED_ACTOR};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let hello_for = |agent_id: &str, principal: Option<&str>, cfg_path: &std::path::Path| {
+            HelloParams {
+                rpc_version: CORE_PLUGIN_RPC_VERSION,
+                agent_id: agent_id.to_string(),
+                host: HostContext {
+                    principal: principal.map(str::to_string),
+                    config_path: Some(cfg_path.to_path_buf()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+        };
+        let resolve_cfg = |slot: &StoreSlot, params: &HelloParams| {
+            let fallback_owner = slot.env_var("USER").or_else(|| slot.env_var("LOGNAME"));
+            resolve_flywheel_config(
+                params.host.config_path.as_deref(),
+                None,
+                fallback_owner.as_deref(),
+                &params.host,
+                &params.config,
+                &params.group_configs,
+            )
+            .unwrap()
+        };
+
+        let alice_env = BTreeMap::from([
+            ("USER".to_string(), "alice".to_string()),
+            ("LOGNAME".to_string(), "alice".to_string()),
+        ]);
+
+        // 1. Unconfigured and explicit SingleUser Stores keep `human:owner` even when
+        //    USER/LOGNAME and [ui].user_name resolve cfg.instance_owner to `human:alice`.
+        let su_default = tmp.path().join("su_default.toml");
+        std::fs::write(&su_default, "[ui]\nuser_name = \"alice\"\n").unwrap();
+        let su_explicit = tmp.path().join("su_explicit.toml");
+        std::fs::write(
+            &su_explicit,
+            "[ui]\nuser_name = \"alice\"\n[plugins.rbac.tenancy]\nmode = \"single_user\"\nowner = \"human:owner\"\n",
+        )
+        .unwrap();
+        for cfg_path in [&su_default, &su_explicit] {
+            for (agent_id, principal) in [
+                ("store", Some(STORE_PRINCIPAL)),
+                ("ui-plugin-host", None),
+            ] {
+                let slot = StoreSlot::with_env(&alice_env);
+                let params = hello_for(agent_id, principal, cfg_path);
+                let cfg = resolve_cfg(&slot, &params);
+                assert_eq!(cfg.instance_owner.as_deref(), Some("human:alice"));
+                slot.configure_from_hello(&params, cfg).unwrap();
+                assert_eq!(
+                    slot.current_config_and_caller().1.principal,
+                    DEFAULT_HUMAN_PRINCIPAL,
+                    "SingleUser ({agent_id}, {principal:?}) must stay human:owner"
+                );
+                // Opening a SingleUser Store preserves human:owner.
+                lock_or_recover(&slot.inner).0 = Some(in_memory_store());
+                slot.get_or_open().unwrap();
+                assert_eq!(
+                    slot.current_config_and_caller().1.principal,
+                    DEFAULT_HUMAN_PRINCIPAL
+                );
+            }
+        }
+
+        // 2. MultiUser config prefers [identity].principal ahead of [ui].user_name and USER/LOGNAME.
+        let mu_ident = tmp.path().join("mu_ident.toml");
+        std::fs::write(
+            &mu_ident,
+            "[identity]\nprincipal = \"human:carol\"\n[ui]\nuser_name = \"alice\"\n[plugins.rbac.tenancy]\nmode = \"multi_user\"\nowners = [\"human:carol\"]\n",
+        )
+        .unwrap();
+        let slot = StoreSlot::with_env(&alice_env);
+        let params = hello_for("store", Some(STORE_PRINCIPAL), &mu_ident);
+        let cfg = resolve_cfg(&slot, &params);
+        slot.configure_from_hello(&params, cfg).unwrap();
+        assert_eq!(slot.current_config_and_caller().1.principal, "human:carol");
+
+        // 3. MultiUser config without [identity].principal uses configured instance_owner, and
+        //    fails closed to OMITTED_ACTOR (never human:owner) when absent (e.g. USER=root).
+        let mu_bare = tmp.path().join("mu_bare.toml");
+        std::fs::write(
+            &mu_bare,
+            "[plugins.rbac.tenancy]\nmode = \"multi_user\"\nowners = [\"human:alice\"]\n",
+        )
+        .unwrap();
+        let slot_alice = StoreSlot::with_env(&alice_env);
+        let params_alice = hello_for("store", Some(STORE_PRINCIPAL), &mu_bare);
+        let cfg_alice = resolve_cfg(&slot_alice, &params_alice);
+        slot_alice.configure_from_hello(&params_alice, cfg_alice).unwrap();
+        assert_eq!(slot_alice.current_config_and_caller().1.principal, "human:alice");
+
+        let root_env = BTreeMap::from([
+            ("USER".to_string(), "root".to_string()),
+            ("LOGNAME".to_string(), "nobody".to_string()),
+        ]);
+        for (agent_id, principal) in [("store", Some(STORE_PRINCIPAL)), ("ui-plugin-host", None)] {
+            let slot_root = StoreSlot::with_env(&root_env);
+            let params_root = hello_for(agent_id, principal, &mu_bare);
+            let cfg_root = resolve_cfg(&slot_root, &params_root);
+            assert!(cfg_root.instance_owner.is_none());
+            slot_root.configure_from_hello(&params_root, cfg_root).unwrap();
+            let caller = slot_root.current_config_and_caller().1;
+            assert_eq!(caller.principal, OMITTED_ACTOR);
+            assert!(!is_privileged_caller(&caller));
+        }
+
+        // 4. MultiUser config rejects invalid [identity].principal ("human:owner", "Human").
+        for bad in [DEFAULT_HUMAN_PRINCIPAL, "Human"] {
+            let mu_bad = tmp.path().join(format!("mu_bad_{}.toml", bad.replace(':', "_")));
+            std::fs::write(
+                &mu_bad,
+                format!("[identity]\nprincipal = \"{bad}\"\n[plugins.rbac.tenancy]\nmode = \"multi_user\"\nowners = [\"human:alice\"]\n"),
+            )
+            .unwrap();
+            let slot_bad = StoreSlot::with_env(&alice_env);
+            let params_bad = hello_for("store", Some(STORE_PRINCIPAL), &mu_bad);
+            let cfg_bad = resolve_cfg(&slot_bad, &params_bad);
+            assert!(slot_bad.configure_from_hello(&params_bad, cfg_bad).is_err());
+        }
+
+        // 5. Explicit principal on ui-plugin-host keeps precedence.
+        for explicit in [DEFAULT_HUMAN_PRINCIPAL, "human:ops"] {
+            let slot_ui = StoreSlot::with_env(&root_env);
+            let params_ui = hello_for("ui-plugin-host", Some(explicit), &mu_bare);
+            let cfg_ui = resolve_cfg(&slot_ui, &params_ui);
+            slot_ui.configure_from_hello(&params_ui, cfg_ui).unwrap();
+            assert_eq!(slot_ui.current_config_and_caller().1.principal, explicit);
+        }
+
+        // 6. Store-level `store:meta` MultiUser (without MultiUser in config.toml) switches away
+        //    from human:owner once opened (and never falls back to human:owner when owner is None).
+        let empty_cfg = tmp.path().join("empty.toml");
+        std::fs::write(&empty_cfg, "").unwrap();
+        let mu_store = in_memory_store().with_multi_user(true).unwrap();
+        let slot_lazy = StoreSlot::with_env(&root_env);
+        let params_lazy = hello_for("store", Some(STORE_PRINCIPAL), &empty_cfg);
+        let cfg_lazy = resolve_cfg(&slot_lazy, &params_lazy);
+        slot_lazy.configure_from_hello(&params_lazy, cfg_lazy).unwrap();
+        assert_eq!(slot_lazy.current_config_and_caller().1.principal, DEFAULT_HUMAN_PRINCIPAL);
+        lock_or_recover(&slot_lazy.inner).0 = Some(mu_store.clone());
+        slot_lazy.get_or_open().unwrap();
+        assert_eq!(slot_lazy.current_config_and_caller().1.principal, OMITTED_ACTOR);
+
+        let ident_only = tmp.path().join("ident_only.toml");
+        std::fs::write(&ident_only, "[identity]\nprincipal = \"human:carol\"\n").unwrap();
+        let slot_open = StoreSlot::with_env(&alice_env);
+        lock_or_recover(&slot_open.inner).0 = Some(mu_store);
+        let params_open = hello_for("store", Some(STORE_PRINCIPAL), &ident_only);
+        let cfg_open = resolve_cfg(&slot_open, &params_open);
+        slot_open.configure_from_hello(&params_open, cfg_open).unwrap();
+        assert_eq!(slot_open.current_config_and_caller().1.principal, "human:carol");
     }
 }

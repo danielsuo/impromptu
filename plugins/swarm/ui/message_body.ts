@@ -364,6 +364,7 @@ export function renderRichBody(doc: Document, msg: GraphMessage, hooks: MessageR
   if (extraCites.length > 0 || aboutRefs.length > 0) {
     const refs = doc.createElement('div');
     refs.className = 'swarm-msg-refs';
+    refs.dataset['impChrome'] = '';
     for (const cid of extraCites) {
       const scheme: 'aux' | 'artifact' = /^[0-9a-f]{64}$/i.test(cid) ? 'artifact' : 'aux';
       refs.appendChild(makeAuxChip(doc, resolveAuxRef(scheme, cid, kn), undefined, hooks));
@@ -388,6 +389,7 @@ export function renderRichBody(doc: Document, msg: GraphMessage, hooks: MessageR
   if (msg.attachments.length > 0) {
     const grid = doc.createElement('div');
     grid.className = 'swarm-msg-attachments';
+    grid.dataset['impChrome'] = '';
     for (const att of msg.attachments) {
       if (att.mime.startsWith('image/')) {
         const btn = doc.createElement('button');
@@ -653,6 +655,7 @@ export function attachFeedThreadUnread(opts: {
   readonly includeRoot?: boolean;
   readonly now: () => number;
   readonly onChange: () => void;
+  readonly preserveBottom?: (mutate: () => boolean) => boolean;
 }): FeedThreadUnreadHandle {
   const { ctx, feed, projection, activeChannel, registered, getSeedWatermark, now, onChange } = opts;
   const incRoot = Boolean(opts.includeRoot);
@@ -721,7 +724,8 @@ export function attachFeedThreadUnread(opts: {
       ? computeFeedThreadUnread(graph, store, seedWm, pinned, selfId, (r) => filterRepliesForRoot(ch, r, reg), ch, wp.viewerIds)
       : EMPTY_THREAD_UNREAD;
     if (!sameAttentionCounts(prev, latest)) counts.value = latest;
-    if (runRows(graph, selfId, ch, seedWm, wp)) onChange();
+    const sync = (): boolean => runRows(graph, selfId, ch, seedWm, wp);
+    if (opts.preserveBottom ? opts.preserveBottom(sync) : sync()) onChange();
   }, { signal: ctx.signal, owner: ctx.owner });
 
   const markAll = (): { readonly undo: () => void; readonly redo: () => void } => {
@@ -953,7 +957,10 @@ export function renderStreamRow(
     const msg = isCluster ? row.messages[row.messages.length - 1]! : row.message;
     const el = doc.createElement('div');
     el.className = isCluster ? 'swarm-audit-row swarm-audit-cluster' : 'swarm-audit-row';
+    el.dataset['impSelectRow'] = '';
     const txt = Object.assign(doc.createElement('span'), { className: 'swarm-audit-text' });
+    txt.dataset['impSelectScope'] = '';
+    attachMessageSelectScope(doc, hooks.signal);
     setMentionText(txt, isCluster ? `${row.messages.length} system updates — ${msg.body}` : msg.body, hooks);
     if (isCluster) {
       el.dataset['auditCluster'] = row.key;
@@ -1014,6 +1021,7 @@ export function renderStreamRow(
 
   const article = doc.createElement('article');
   article.className = 'swarm-entry';
+  article.dataset['impSelectRow'] = '';
   article.dataset['messageId'] = msg.id;
   article.dataset['author'] = msg.author;
   article.dataset['authorKind'] = msg.authorKind;
@@ -1084,7 +1092,7 @@ export function renderStreamRow(
     if (msg.pending) {
       const bi = formatPendingBadge(msg.pendingStatus);
       const pb = doc.createElement('imp-badge') as ImpBadge;
-      pb.variant = 'soft'; pb.size = 'sm'; pb.tone = bi.tone; pb.dataset['part'] = 'pending-badge';
+      pb.variant = 'soft'; pb.size = 'sm'; pb.tone = bi.tone; pb.dataset['part'] = 'pending-badge'; pb.dataset['impChrome'] = '';
       pb.textContent = bi.label;
       body.appendChild(pb);
     }

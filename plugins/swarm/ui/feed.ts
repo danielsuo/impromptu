@@ -13,6 +13,7 @@ import { type ImpButton, defineButton } from '@imp/components/button.js';
 import { FEED_UNREAD_START_KEY, type FeedScrollState, type ImpFeed, defineFeed } from '@imp/components/feed.js';
 import type { FrameHostBridge } from '@imp/components/frame.js';
 import { defineIcon } from '@imp/components/icon.js';
+import { attachMessageSelectScope } from '@imp/components/message_helpers.js';
 import type { OmniboxItem, OmniboxProvider } from '@imp/components/omnibox.js';
 import { type ImpStateCard, defineStateCard } from '@imp/components/state_card.js';
 import { showToast } from '@imp/components/toast.js';
@@ -122,6 +123,7 @@ import {
   type ActivityPreviewStore,
   acquireActivityPreviewStore,
   applyRowActivityWhenConnected,
+  preserveFeedBottom,
   projectLiveActivity,
   recordLiveOptimisticSend,
   scheduleActivityExpiry,
@@ -368,7 +370,9 @@ export function createSwarmFeedFactory(mountOpts: SwarmFeedMountOptions = {}): W
     const wrap = doc.createElement('section');
     wrap.className = 'swarm-feed';
     wrap.dataset['surface'] = SWARM_FEED_KIND;
+    wrap.dataset['impSelectSurface'] = '';
     wrap.setAttribute('aria-label', 'Chat');
+    attachMessageSelectScope(doc, sig);
 
     const feedBar = doc.createElement('div');
     feedBar.className = 'swarm-feed-bar';
@@ -529,7 +533,7 @@ export function createSwarmFeedFactory(mountOpts: SwarmFeedMountOptions = {}): W
       if (sig.aborted || provSig.peek()) return;
       untrack(() => paneScope.run(() => {
         const p = api.bindFeedProvenance(provOpts);
-        if (provStartArgs) { p.start(...provStartArgs); p.resync(); }
+        if (provStartArgs) { p.start(...provStartArgs); preserveFeedBottom(feed, () => p.resync()); }
         provSig.value = p;
       }));
     };
@@ -673,7 +677,7 @@ export function createSwarmFeedFactory(mountOpts: SwarmFeedMountOptions = {}): W
     const feedUnread = (rootCount = readCtrl.unreadCount(), chId?: string): number =>
       countFeedChannelUnread(rootCount, latestChannelMsgs, threadUnread?.counts.peek(), bus, chId);
     const syncUnreadPill = (rootCount = readCtrl.unreadCount()): void => {
-      threadUnread?.syncRows();
+      preserveFeedBottom(feed, () => threadUnread?.syncRows() ?? false);
       const chId = readActiveCh();
       const u = feedUnread(rootCount, chId);
       const m = u > 0 ? countFeedChannelMentions(readCtrl.unreadMentionCount(), latestChannelMsgs, threadUnread?.counts.peek(), bus, chId) : 0;
@@ -979,6 +983,7 @@ export function createSwarmFeedFactory(mountOpts: SwarmFeedMountOptions = {}): W
       includeRoot: true,
       now: nowFn,
       onChange: () => drv.bumpEpoch(),
+      preserveBottom: (fn) => preserveFeedBottom(feed, fn),
     });
     const pfWakeAc = new AbortController();
     let pfStarted = false;
@@ -1023,7 +1028,7 @@ export function createSwarmFeedFactory(mountOpts: SwarmFeedMountOptions = {}): W
       if (latestGraph) syncUnreadPill();
     }, { signal: sig, owner: ctx.owner });
 
-    prov.start(taskQuery, msgQuery, projection, historyDataSig, () => drv.bumpEpoch());
+    prov.start(taskQuery, msgQuery, projection, historyDataSig, () => drv.bumpEpoch(), (fn) => preserveFeedBottom(feed, fn));
     ch.start((track) => (track ? projection.value.graph.messagesById : latestMessagesById));
     fc.start((needUnread) => {
       const vm = rowsModel.value;
@@ -1154,10 +1159,11 @@ export function createSwarmFeedFactory(mountOpts: SwarmFeedMountOptions = {}): W
           if (lastRowsRef === vm.built.rows) return;
           lastRowsRef = vm.built.rows;
           applyFeedItemsPreservingFocus(doc, feed, vm.built.rows);
-          if (latestActivityByThread.size > 0) {
-            syncMountedFeedActivity(feed, latestActivityByThread, latestActivityByThread, agentLinks);
-          }
-          prov.resync();
+          preserveFeedBottom(feed, () => {
+            const a = latestActivityByThread.size > 0
+              && syncMountedFeedActivity(feed, latestActivityByThread, latestActivityByThread, agentLinks);
+            return prov.resync() || a;
+          });
         },
         restoreScroll: () => {
           const saved = preFilterScroll;
@@ -1189,7 +1195,7 @@ export function createSwarmFeedFactory(mountOpts: SwarmFeedMountOptions = {}): W
           const prev = latestActivityByThread;
           latestActivityByThread = new Map();
           fc.setActiveThreads(latestActivityByThread);
-          if (syncMountedFeedActivity(feed, prev, latestActivityByThread, agentLinks)) drv.bumpEpoch();
+          if (preserveFeedBottom(feed, () => syncMountedFeedActivity(feed, prev, latestActivityByThread, agentLinks))) drv.bumpEpoch();
         }
         return;
       }
@@ -1214,7 +1220,7 @@ export function createSwarmFeedFactory(mountOpts: SwarmFeedMountOptions = {}): W
       const prev = latestActivityByThread;
       latestActivityByThread = byThread;
       fc.setActiveThreads(byThread);
-      if (syncMountedFeedActivity(feed, prev, byThread, agentLinks)) drv.bumpEpoch();
+      if (preserveFeedBottom(feed, () => syncMountedFeedActivity(feed, prev, byThread, agentLinks))) drv.bumpEpoch();
 
       if (!live && res.unresolvedRefs.length > 0 && !taskQueryStarted && !sig.aborted) {
         taskQueryStarted = true;

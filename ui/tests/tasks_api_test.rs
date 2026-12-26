@@ -3582,3 +3582,169 @@ preset = "needs_you"
     assert_eq!(task_ids(&solo_ny), vec!["t-cfg", "t-owner"]);
     u_solo.end().await;
 }
+
+#[tokio::test]
+async fn m0_2_multi_user_pipeline_pause_policy_rbac_and_single_user_legacy_transition() {
+    use impromptu_store::{format_state_node_id, NodeQuery, DEFAULT_HUMAN_PRINCIPAL};
+
+    // --- Part 1: MultiUser (`human:alice` owner, `human:carol` admin, `human:bob` member, `human:dave` guest) ---
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_path = tmp.path().join("mu_pipeline.toml");
+    std::fs::write(
+        &cfg_path,
+        r#"[plugins.tasks]
+enabled = true
+default_tab = "pipeline"
+
+[plugins.flywheel]
+enabled = false
+
+[plugins.rbac]
+enabled = true
+
+[plugins.rbac.tenancy]
+mode = "multi_user"
+owners = ["human:alice"]
+
+[plugins.rbac.tenancy.members]
+"human:carol" = "admin"
+"human:bob" = "member"
+"human:dave" = "guest"
+"#,
+    )
+    .unwrap();
+
+    let cfg_p = cfg_path.clone();
+    let (u, _db, store) = Ui::start_seeded(
+        "tasks_pipe_mu_m02.db",
+        |_, _| {},
+        move |mut c| {
+            c.config_path = Some(cfg_p.clone());
+            c.auth_token = Some("mu-pipe-secret".into());
+            c
+        },
+    )
+    .await;
+
+    let pause_req = json!({ "action": "pause_dispatch", "reason": "team maintenance" });
+    let resume_req = json!({ "action": "resume_dispatch" });
+
+    // Member, Guest, anonymous, bare "human", and "human:owner" all fail closed with 403.
+    for denied in ["human:bob", "human:dave", "human", DEFAULT_HUMAN_PRINCIPAL] {
+        let hdrs = [("Authorization", "Bearer mu-pipe-secret"), ("x-impromptu-principal", denied)];
+        http_json(u.addr, "POST", "/api/tasks/pipeline/control", &hdrs, Some(&pause_req), 403).await;
+    }
+    http_json(
+        u.addr,
+        "POST",
+        "/api/tasks/pipeline/control",
+        &[("Authorization", "Bearer mu-pipe-secret")],
+        Some(&pause_req),
+        403,
+    )
+    .await;
+
+    // Owner (human:alice) pauses via policy:swarm.task_dispatch.pause.
+    let alice_hdrs = [("Authorization", "Bearer mu-pipe-secret"), ("x-impromptu-principal", "human:alice")];
+    let carol_hdrs = [("Authorization", "Bearer mu-pipe-secret"), ("x-impromptu-principal", "human:carol")];
+    let p_alice = http_json(
+        u.addr,
+        "POST",
+        "/api/tasks/pipeline/control",
+        &alice_hdrs,
+        Some(&pause_req),
+        200,
+    )
+    .await;
+    assert_eq!(p_alice["receipt"]["actor"], "human:alice");
+    let pnode = store
+        .node_get("policy:swarm.task_dispatch.pause")
+        .unwrap()
+        .expect("policy:swarm.task_dispatch.pause must exist");
+    assert_eq!(pnode.body["paused"], true);
+    assert_eq!(pnode.owner, "human:alice");
+    assert!(pnode.has_tag("kind:policy"));
+    assert!(store.node_get("state:human:owner:swarm.task_dispatch.pause").unwrap().is_none());
+
+    let pipe_paused = http_json(u.addr, "GET", "/api/tasks/pipeline?window=24h", &alice_hdrs, None, 200).await;
+    assert_eq!(pipe_paused["lane_health"]["circuit_breaker"]["external_pause_active"], true);
+
+    // Admin (human:carol) resumes via policy:swarm.task_dispatch.pause.
+    let r_carol = http_json(
+        u.addr,
+        "POST",
+        "/api/tasks/pipeline/control",
+        &carol_hdrs,
+        Some(&resume_req),
+        200,
+    )
+    .await;
+    assert_eq!(r_carol["receipt"]["actor"], "human:carol");
+    let rnode = store.node_get("policy:swarm.task_dispatch.pause").unwrap().unwrap();
+    assert_eq!(rnode.body["paused"], false);
+
+    // Zero human:owner artifacts across nodes, tags, edges, and events.
+    for n in store.node_query(NodeQuery::default()).unwrap() {
+        assert!(
+            !n.id.contains(DEFAULT_HUMAN_PRINCIPAL) && n.owner != DEFAULT_HUMAN_PRINCIPAL,
+            "unexpected human:owner node: {n:?}"
+        );
+        assert!(
+            !n.tags.iter().any(|t| t.contains(DEFAULT_HUMAN_PRINCIPAL)),
+            "unexpected human:owner tag on {}",
+            n.id
+        );
+    }
+    for ev in store.events_since(0, None).unwrap() {
+        assert!(
+            ev.actor != DEFAULT_HUMAN_PRINCIPAL && ev.target != DEFAULT_HUMAN_PRINCIPAL,
+            "unexpected human:owner event: {ev:?}"
+        );
+    }
+    u.end().await;
+
+    // --- Part 2: SingleUser legacy pause state node transition preserves active pause ---
+    let legacy_id =
+        format_state_node_id(DEFAULT_HUMAN_PRINCIPAL, "swarm.task_dispatch.pause").unwrap();
+    let legacy_id_seed = legacy_id.clone();
+    let (u_su, _db_su, store_su) = Ui::start_seeded(
+        "tasks_pipe_su_m02.db",
+        move |s, _| {
+            s.node_put(
+                &Caller::new(DEFAULT_HUMAN_PRINCIPAL),
+                NodePutReq {
+                    id: Some(legacy_id_seed.clone()),
+                    tags: vec!["state".into()],
+                    body: json!({ "paused": true, "reason": "legacy solo pause" }),
+                    expected_version: None,
+                },
+            )
+            .unwrap();
+        },
+        |c| c,
+    )
+    .await;
+
+    let pipe_su = http_json(u_su.addr, "GET", "/api/tasks/pipeline?window=24h", &[], None, 200).await;
+    assert_eq!(
+        pipe_su["lane_health"]["circuit_breaker"]["external_pause_active"], true,
+        "SingleUser legacy pause must remain active before migration"
+    );
+    let res_su = http_json(
+        u_su.addr,
+        "POST",
+        "/api/tasks/pipeline/control",
+        &[],
+        Some(&resume_req),
+        200,
+    )
+    .await;
+    assert_eq!(res_su["changed"], true);
+    let migrated = store_su.node_get("policy:swarm.task_dispatch.pause").unwrap().unwrap();
+    assert_eq!(migrated.body["paused"], false);
+    assert!(
+        store_su.node_get(&legacy_id).unwrap().is_none_or(|n| n.deleted),
+        "legacy pause state node must be cleaned up on transition"
+    );
+    u_su.end().await;
+}

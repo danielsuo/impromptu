@@ -605,19 +605,39 @@ export function computeFeedThreadUnread(
   return next ?? EMPTY_FEED_UNREAD;
 }
 
-/** Scrolls an opened `swarm.thread` feed to `firstUnreadKey` (with divider peek) or bottom; returns `false` if unsized. */
+const readReserveTop = (sc: HTMLElement, doc = sc.ownerDocument): number => {
+  const cs = doc?.defaultView?.getComputedStyle?.(sc);
+  const pt = Number.parseFloat(cs?.paddingTop ?? '');
+  const sp = Number.parseFloat(cs?.scrollPaddingTop ?? '');
+  return Math.max(0, Number.isFinite(pt) ? pt : 0, Number.isFinite(sp) ? sp : 0);
+};
+
+/** Scrolls an opened feed to bottom when the `New` divider fits, else to `firstUnreadKey`; `false` if unsized. */
 export function positionThreadOnOpen(
-  feed: Pick<FeedReadHost, 'scrollerElement' | 'scrollToItem' | 'jumpToLatest'>,
+  feed: Pick<FeedReadHost, 'scrollerElement' | 'scrollToItem' | 'jumpToLatest'> & Partial<Pick<FeedReadHost, 'pinned' | 'querySelector'>>,
   firstUnreadKey: string | null,
   bottomPx: number,
+  peekPx = THREAD_DIVIDER_PEEK_PX,
+  doc?: Document,
 ): boolean {
   const sc = feed.scrollerElement;
   if (!sc || sc.clientHeight <= 0 || sc.clientWidth <= 0) return false;
-  if (firstUnreadKey && feed.scrollToItem(firstUnreadKey, { align: 'start' })) {
-    const dist = sc.scrollHeight - sc.clientHeight - sc.scrollTop;
-    if (dist > bottomPx && sc.scrollTop > 0) sc.scrollTop = Math.max(0, sc.scrollTop - THREAD_DIVIDER_PEEK_PX);
-    else if (dist <= bottomPx) feed.jumpToLatest();
-  } else {
+  feed.jumpToLatest();
+  if (!firstUnreadKey || sc.scrollTop <= 0) return true;
+  const sr = sc.getBoundingClientRect();
+  const topEdge = sr.top + readReserveTop(sc, doc);
+  const divAtBot = feed.querySelector?.<HTMLElement>('.imp-feed-unread');
+  if (divAtBot && sr.height > 0 && divAtBot.getBoundingClientRect().top >= topEdge + DIVIDER_TOP_PAD_PX) return true;
+  if (!feed.scrollToItem(firstUnreadKey, { align: 'start' })) { feed.jumpToLatest(); return true; }
+  const div = feed.querySelector?.<HTMLElement>('.imp-feed-unread');
+  const dist = distBottom(sc);
+  const delta = div && sr.height > 0 ? (div.getBoundingClientRect().top - topEdge) - DIVIDER_TOP_PAD_PX : (dist > bottomPx ? -peekPx : 0);
+  if (delta < -1 && sc.scrollTop > 0) {
+    sc.scrollTop = Math.max(0, sc.scrollTop + delta);
+    if (feed.pinned?.peek() && distBottom(sc) > bottomPx) {
+      sc.dispatchEvent(new Event('scroll')); // Unpin `<imp-feed>` synchronously before ResizeObserver.
+    }
+  } else if (dist <= bottomPx) {
     feed.jumpToLatest();
   }
   return true;
@@ -875,10 +895,7 @@ export function attachFeedChannelRead(opts: {
     const sc = feed.scrollerElement;
     return surfVis() && !feed.hidden && Boolean(sc && sc.clientHeight > 0 && sc.clientWidth > 0);
   };
-  const reserveTop = (sc: HTMLElement): number => {
-    const pt = Number.parseFloat(doc.defaultView?.getComputedStyle?.(sc).paddingTop ?? '');
-    return Number.isFinite(pt) && pt > 0 ? pt : 0;
-  };
+  const reserveTop = (sc: HTMLElement): number => readReserveTop(sc, doc);
   const reserveBot = (): number => {
     const log = feed.querySelector<HTMLElement>('.imp-feed-log');
     const pb = log ? Number.parseFloat(doc.defaultView?.getComputedStyle?.(log).paddingBottom ?? '') : 0;
@@ -940,24 +957,8 @@ export function attachFeedChannelRead(opts: {
     pendingKey = null;
     wasVis = true;
     runProg(() => {
-      // Flush to bottom first (clearing any stale stream jump pill). When the `New` bar and
-      // entire unread tail already fit inside the bottom viewport, stay pinned without clipping
-      // the latest message; unreads remain gated until a downward scroll/overscroll or mark-read.
-      feed.jumpToLatest();
-      if (!firstKey || sc.scrollTop <= 0) return;
-      const sr = sc.getBoundingClientRect();
-      const topEdge = sr.top + reserveTop(sc);
-      const divAtBot = feed.querySelector<HTMLElement>('.imp-feed-unread');
-      if (divAtBot && sr.height > 0 && divAtBot.getBoundingClientRect().top >= topEdge + DIVIDER_TOP_PAD_PX) return;
-      if (!feed.scrollToItem(firstKey, { align: 'start' })) { feed.jumpToLatest(); return; }
-      const div = feed.querySelector<HTMLElement>('.imp-feed-unread');
-      const delta = div && sr.height > 0 ? (div.getBoundingClientRect().top - topEdge) - DIVIDER_TOP_PAD_PX : -DIVIDER_PEEK_PX;
-      if (delta < -1 && sc.scrollTop > 0) {
-        sc.scrollTop = Math.max(0, sc.scrollTop + delta);
-        if (feed.pinned.peek() && distBottom(sc) > READ_BOTTOM_PX) {
-          sc.dispatchEvent(new Event('scroll')); // Unpin `<imp-feed>` synchronously before ResizeObserver.
-        }
-      }
+      // Stay pinned at bottom when the `New` bar and unread tail fit; unreads remain scroll-gated.
+      positionThreadOnOpen(feed, firstKey, READ_BOTTOM_PX, DIVIDER_PEEK_PX, doc);
     });
   };
 

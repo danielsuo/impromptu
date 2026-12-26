@@ -1380,6 +1380,7 @@ export function bindFeedProvenance(opts: PaneProvenanceOptions) {
       }>,
       historyData: ReadonlySignal<ProvenanceHistorySlice>,
       onChange: () => void,
+      preserveBottom?: (mutate: () => boolean) => boolean,
     ) => {
       pane.setTasks(taskQuery);
       const provSig = computed<ProvenanceProjection>(() => {
@@ -1405,9 +1406,10 @@ export function bindFeedProvenance(opts: PaneProvenanceOptions) {
       effect(() => {
         const next = provSig.value;
         pane.setLatest(next);
-        if (pane.ctrl.sync(feed, next.byThread)) onChange();
+        const run = (): boolean => pane.ctrl.sync(feed, next.byThread);
+        if (preserveBottom ? preserveBottom(run) : run()) onChange();
       }, { signal: ctx.signal, owner: ctx.owner });
-      wait.start(taskQuery, msgQuery, projection, historyData, provSig, onChange);
+      wait.start(taskQuery, msgQuery, projection, historyData, provSig, onChange, preserveBottom);
     },
   };
 }
@@ -1538,10 +1540,11 @@ export function bindThreadProvenance(opts: PaneProvenanceOptions) {
         let changed = false;
         preserveBottom(() => {
           const wasHidden = bar.el.hidden;
-          if (bar.update(threadItems, bo ? [bo, ...origins] : origins, sides)) changed = true;
-          return wasHidden !== bar.el.hidden;
+          const bc = bar.update(threadItems, bo ? [bo, ...origins] : origins, sides);
+          const rc = pane.ctrl.sync(feed, rowMap);
+          changed = bc || rc;
+          return (bc && (!wasHidden || !bar.el.hidden)) || rc;
         });
-        if (pane.ctrl.sync(feed, rowMap)) changed = true;
         if (changed) onChange();
       }, { signal: ctx.signal, owner: ctx.owner });
       wait.start(taskQuery, viewModel, source, historyData, provSig, preserveBottom, onChange);

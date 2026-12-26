@@ -1,5 +1,5 @@
 {
-  "asset_manifest_hash": "4e8e563157175e05",
+  "asset_manifest_hash": "82afb2ce74f96844",
   "assets": {
     "ui/boot.css": {
       "bytes": 8717,
@@ -233,11 +233,11 @@
       "sha256": "353c729a65c0dffbf4024a33cc3fcde160ab07f1f7d51cb13a0598746e38a38a"
     },
     "ui/components/feed.js": {
-      "bytes": 29576,
-      "gzip_bytes": 8642,
+      "bytes": 30642,
+      "gzip_bytes": 8961,
       "mime": "text/javascript; charset=utf-8",
-      "sha16": "4f61d37d86c26c21",
-      "sha256": "4f61d37d86c26c21ae86859ccf4fbf519be4f800bd2cb335d04d330ec28a1be6"
+      "sha16": "9e9cdc90868e11be",
+      "sha256": "9e9cdc90868e11be8a5e6efcda216e4b24ab37bf6827d2e63384cc23184e93b8"
     },
     "ui/components/field.css": {
       "bytes": 3909,
@@ -408,11 +408,11 @@
       "sha256": "258dd8db611f978c060823195e7dad74813530ff21b2815e056dcb9d0d2c837d"
     },
     "ui/components/message.css": {
-      "bytes": 14944,
-      "gzip_bytes": 2661,
+      "bytes": 15109,
+      "gzip_bytes": 2679,
       "mime": "text/css; charset=utf-8",
-      "sha16": "df403b32d671b336",
-      "sha256": "df403b32d671b33662a7239250804eb010779b58021a544d93d085930e131127"
+      "sha16": "9823ee18bcd52182",
+      "sha256": "9823ee18bcd52182ae8e6087ea7bee633b02bc17597720b5d9aae19525bb438c"
     },
     "ui/components/message.js": {
       "bytes": 8549,
@@ -422,11 +422,11 @@
       "sha256": "c32e2cd4d33e22764947796b628f820570c73eef87f9170c9b0e2a6f8a56a9f4"
     },
     "ui/components/message_helpers.js": {
-      "bytes": 19790,
-      "gzip_bytes": 7070,
+      "bytes": 23584,
+      "gzip_bytes": 8522,
       "mime": "text/javascript; charset=utf-8",
-      "sha16": "f19c4e6f6fbf61ee",
-      "sha256": "f19c4e6f6fbf61ee2be5a0ecd5d1115a757fd71c32f4e09337f035101ea43129"
+      "sha16": "3b0d3a054c6b3471",
+      "sha256": "3b0d3a054c6b347135af25d071ae4ffb46c80b9e2708282aab9d6545111ebd2c"
     },
     "ui/components/meter.css": {
       "bytes": 3032,
@@ -576,18 +576,18 @@
       "sha256": "88ed6a4d7937d163d47bfec6dbdb8fa92b09fe8b9a19f4ae4a4713870025ad8b"
     },
     "ui/components/scroll.js": {
-      "bytes": 23512,
-      "gzip_bytes": 6423,
+      "bytes": 26067,
+      "gzip_bytes": 7037,
       "mime": "text/javascript; charset=utf-8",
-      "sha16": "da087eb471c98675",
-      "sha256": "da087eb471c986755cfb74bf8d29564318de2b40b4315a181744f76603501909"
+      "sha16": "2b1123193af79ea2",
+      "sha256": "2b1123193af79ea23a588a138164a6d2ac5da151bc1e537792ecf6f923c2654e"
     },
     "ui/components/scroll_helpers.js": {
-      "bytes": 28108,
-      "gzip_bytes": 9594,
+      "bytes": 34322,
+      "gzip_bytes": 11523,
       "mime": "text/javascript; charset=utf-8",
-      "sha16": "135bc9caea8baa51",
-      "sha256": "135bc9caea8baa51355ef2183be92fe1123605b0e8b2fe8a0a3627a463411e77"
+      "sha16": "a70fdc8508a9b836",
+      "sha256": "a70fdc8508a9b8361a84acac24194cd468d9025303c2c331fd6f8906ac00c067"
     },
     "ui/components/section.css": {
       "bytes": 5551,
@@ -1182,5 +1182,5 @@
   },
   "schema_version": 1,
   "theme_bootstrap": "(()=>{try{const r=document.documentElement;let s=null;try{s=localStorage.getItem(\"imp:theme\");}catch{}\nconst t=s?s.trim():'',d=!t?{}:t==='light'||t==='dark'?{theme:'default',scheme:t}:JSON.parse(t);if(!d||typeof d!=='object')return;\nconst id=typeof d.theme==='string'?d.theme:d.id,domTh=r.getAttribute('data-theme');if(typeof id==='string'&&/^[a-z][a-z0-9-]{1,31}$/.test(id))r.setAttribute('data-theme',id);else if(!t&&!domTh)r.setAttribute('data-theme','terminal-one-dark');\nconst sc=d.scheme??d.colorScheme,domSc=r.getAttribute('data-scheme');if(sc==='light'||sc==='dark'){r.setAttribute('data-scheme',sc);r.style.colorScheme=sc;}else if(t){r.removeAttribute('data-scheme');r.style.colorScheme='light dark';}else if(domSc==='light'||domSc==='dark'){r.style.colorScheme=domSc;}else if(!domTh){r.setAttribute('data-scheme','dark');r.style.colorScheme='dark';}\nif(d.contrast==='more'||d.contrast==='normal')r.setAttribute('data-contrast',d.contrast);\nconst cl=(v,a,b)=>Math.round(Math.min(b,Math.max(a,v))*1e3)/1e3;\nif(typeof d.density==='number'&&Number.isFinite(d.density))r.style.setProperty('--imp-density',String(cl(d.density,0.8,1.25)));\nif(typeof d.textScale==='number'&&Number.isFinite(d.textScale))r.style.setProperty('--imp-text-scale',String(cl(d.textScale,0.85,2)));\nconst m=typeof d.motionScale==='number'&&Number.isFinite(d.motionScale)?cl(d.motionScale,0,10):d.reducedMotion===true?0:d.reducedMotion===false?1:null;\nif(m!==null){r.setAttribute('data-motion',m===0?'reduce':'full');r.style.setProperty('--imp-motion-scale',String(m));}\nconst b={more:['#ffffff','#050607'],default:['#fbfbfa','#101012'],'warm-paper':['#f7f3ed','#17130f'],terminal:['#f2f5f4','#0c1110'],'terminal-one-dark':['#f3f4f6','#282c34']},k=r.getAttribute('data-theme')||'terminal-one-dark',th=Object.hasOwn(b,k)?k:'default',rs=r.getAttribute('data-scheme'),dk=sc==='dark'||(sc!=='light'&&rs==='dark')||(sc!=='light'&&rs!=='light'&&typeof matchMedia==='function'&&matchMedia('(prefers-color-scheme:dark)').matches),hc=d.contrast==='more'||(d.contrast!=='normal'&&typeof matchMedia==='function'&&matchMedia('(prefers-contrast:more)').matches),hex=(hc?b.more:b[th])[dk?1:0],cs=sc==='light'||sc==='dark'?sc:rs==='light'||rs==='dark'?rs:'light dark';if(typeof document.querySelectorAll==='function'){const ms=document.querySelectorAll('meta[name=\"theme-color\"]');if(ms.length){ms[0].removeAttribute?.('media');ms[0].setAttribute('content',hex);for(let i=1;i<ms.length;i++)ms[i].remove?.();}}if(typeof document.querySelector==='function'){const cm=document.querySelector('meta[name=\"color-scheme\"]'),ml=document.querySelector('link[rel=\"manifest\"]');if(cm)cm.setAttribute('content',cs);if(ml)ml.setAttribute('href','/manifest.webmanifest?theme='+th+'&scheme='+(dk?'dark':'light')+'&contrast='+(hc?'more':'normal'));}if(t&&typeof document.cookie==='string')document.cookie='imp_theme='+th+'.'+(sc==='light'||sc==='dark'?sc:'system')+'.'+(d.contrast==='normal'||d.contrast==='more'?d.contrast:'system')+'.'+(dk?'d':'l')+';path=/;max-age=31536000;SameSite=Lax';\n}catch{}})();",
-  "ui_version": "4e8e563157175e05"
+  "ui_version": "82afb2ce74f96844"
 }

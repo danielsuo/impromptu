@@ -3,6 +3,7 @@ import { getActiveModalRoot, isEditableElement, isElementInert } from '../core/f
 import { type SpringController, isHydrating, isReducedMotion, spring } from '../core/motion';
 import type { VirtualRange, Virtualizer } from '../core/virtual';
 
+export const BOTTOM_THRESHOLD_PX = 24;
 export const KB_INSET_THRESHOLD_PX = 80;
 export const LAYOUT_KB_THRESHOLD_PX = 120;
 const MOBILE_MAX_WIDTH_PX = 768;
@@ -64,6 +65,13 @@ export interface KeyboardScrollAnchorHandle {
 }
 
 const syncRegistry = new WeakMap<HTMLElement, () => boolean>();
+const rebaseRegistry = new WeakMap<HTMLElement, () => void>();
+const baseSubs = new WeakMap<HTMLElement, Set<(top: number, ch: number, sh: number) => void>>();
+const pinGuards = new WeakMap<HTMLElement, BottomPinGuard>();
+const INTENT_MS = 800;
+const FLING_MS = 1200;
+const LAYOUT_ATTRS = ['style', 'class', 'hidden'];
+const UP_KEYS = new Set(['ArrowUp', 'PageUp', 'Home']);
 
 interface DocTouchTracker {
   refs: number;
@@ -222,6 +230,17 @@ export class KeyboardScrollAnchor {
     this._pendingTop = null;
     this._lastTarget = null;
     if (resetDeficit) this._deficit = 0;
+  }
+
+  /** Accepts a non-keyboard container height change (e.g. sibling bar) without altering keyboard shrink state. */
+  rebase(clientHeight: number, clientWidth: number, scrollTop: number): void {
+    if (clientHeight <= 0) { this.markHidden(); return; }
+    if (this._lastCh <= 0 || this._hidden) return;
+    this._lastCh = clientHeight;
+    if (clientWidth > 0) this._lastCw = clientWidth;
+    this._lastTop = scrollTop;
+    this._pendingTop = null;
+    this._lastTarget = null;
   }
 
   commitApplied(actualTop: number): void {
@@ -396,6 +415,11 @@ function keepFocusedEditableVisible(
 export function syncKeyboardScroll(el: HTMLElement | null | undefined): boolean {
   return el ? (syncRegistry.get(el)?.() ?? false) : false;
 }
+
+/** Rebases a scroller's keyboard-anchor baseline after a non-keyboard sibling bar/chrome resize. */
+export function rebaseKeyboardScroll(el: HTMLElement | null | undefined): void {
+  if (el) rebaseRegistry.get(el)?.();
+}
 /** Attaches mobile virtual-keyboard bottom-edge scroll anchoring to `el`. */
 export function attachKeyboardScrollAnchor(
   el: HTMLElement,
@@ -492,6 +516,14 @@ export function attachKeyboardScrollAnchor(
     return anchor.onScroll(el.scrollTop);
   };
 
+  const rebase = (): void => {
+    if (ac.signal.aborted) return;
+    if (isInInactivePane(el)) { lastSeenCh = 0; anchor.markHidden(); return; }
+    const ch = el.clientHeight || 0;
+    lastSeenCh = ch;
+    anchor.rebase(ch, el.clientWidth || 0, el.scrollTop || 0);
+  };
+
   const cleanup = (): void => {
     vvAc?.abort();
     vvAc = null;
@@ -501,6 +533,7 @@ export function attachKeyboardScrollAnchor(
     touch?.release();
     touch = null;
     if (syncRegistry.get(el) === sync) syncRegistry.delete(el);
+    if (rebaseRegistry.get(el) === rebase) rebaseRegistry.delete(el);
   };
 
   const dispose = (): void => {
@@ -510,6 +543,7 @@ export function attachKeyboardScrollAnchor(
 
   if (!ac.signal.aborted) {
     syncRegistry.set(el, sync);
+    rebaseRegistry.set(el, rebase);
     touch = acquireTouchTracker(doc, win);
     const lopt = { passive: true, signal: ac.signal } as const;
     win?.addEventListener?.('resize', () => { sync(); }, lopt);
@@ -539,6 +573,275 @@ export function attachKeyboardScrollAnchor(
     },
     dispose,
   };
+}
+
+export interface BottomPinGuardOptions {
+  readonly signal: AbortSignal;
+  readonly isAuto: () => boolean;
+  readonly isIgnored?: (target: Node) => boolean;
+  readonly onLayout: () => void;
+  readonly isUserUp?: (bottomPx: number) => boolean;
+}
+
+export interface BottomPinGuard {
+  setActive(active: boolean): void;
+  hasIntent(): boolean;
+  markIntent(): void;
+  isClamp(): boolean;
+  drain(clearIntent?: boolean): void;
+  isUserUp(bottomPx: number): boolean;
+  dispose(): void;
+}
+
+/** Subscribes to programmatic/layout scroll-baseline updates shared between `<imp-scroll>` and its host. */
+export function onScrollBaseline(
+  el: HTMLElement,
+  cb: (top: number, ch: number, sh: number) => void,
+  signal: AbortSignal,
+): void {
+  if (signal.aborted) return;
+  let set = baseSubs.get(el);
+  if (!set) { set = new Set(); baseSubs.set(el, set); }
+  set.add(cb);
+  signal.addEventListener('abort', () => {
+    set!.delete(cb);
+    if (!set!.size) baseSubs.delete(el);
+  }, { once: true });
+}
+
+/** Broadcasts a programmatic or layout-clamped scroll baseline without mutating user-scroll deltas. */
+export function noteScrollBaseline(el: HTMLElement, top: number, ch: number, sh: number): void {
+  const set = baseSubs.get(el);
+  if (set) for (const cb of set) cb(top, ch, sh);
+}
+
+export const hasScrollIntent = (el: HTMLElement | null | undefined): boolean =>
+  Boolean(el && pinGuards.get(el)?.hasIntent());
+
+export const isPinLayoutClamp = (el: HTMLElement | null | undefined): boolean =>
+  Boolean(el && pinGuards.get(el)?.isClamp());
+
+export const hasUserScrollUp = (el: HTMLElement | null | undefined, bottomPx: number): boolean =>
+  Boolean(el && pinGuards.get(el)?.isUserUp(bottomPx));
+
+/** Distinguishes user/explicit upward scrolls from same-tick layout shrink-clamp-grow while pinned. */
+export function attachBottomPinGuard(el: HTMLElement, opts: BottomPinGuardOptions): BottomPinGuard {
+  const ac = new AbortController();
+  let actAc: AbortController | null = null;
+  let holdAc: AbortController | null = null;
+  let active = false, dirty = 0, queued = false, held = false;
+  let touchMoved = false, touchY: number | null = null, until = 0, disposed = false;
+  let slots: Element[] = [];
+  const hasIntent = (): boolean => held || (until > 0 && Date.now() < until);
+  const markIntent = (ms = INTENT_MS): void => { until = Date.now() + ms; };
+  const isEl = (n: Node): boolean => n.nodeType === 1;
+  const hasNode = (ns: NodeList | undefined, fn: (n: Node) => boolean): boolean => {
+    for (let i = 0; i < (ns?.length ?? 0); i++) if (fn(ns![i]!)) return true;
+    return false;
+  };
+  // Bit 1: content mutation inside `el` (already flushed by host MO); bit 2: needs `onLayout()`.
+  const classify = (recs: readonly MutationRecord[]): number => {
+    let kind = 0;
+    for (const r of recs) {
+      const t = r.target;
+      if (t.isConnected === false || opts.isIgnored?.(t)) continue;
+      if (r.type === 'attributes') { kind |= 2; continue; }
+      if (el.contains(t)) {
+        const ign = opts.isIgnored;
+        if (r.type === 'childList' && t === el && ign && (r.addedNodes?.length || r.removedNodes?.length)
+          && !hasNode(r.addedNodes, (n) => !ign(n)) && !hasNode(r.removedNodes, (n) => !ign(n))) continue;
+        kind |= 1;
+      } else if (slots.some((s) => s.contains(t)) && (hasNode(r.addedNodes, isEl) || hasNode(r.removedNodes, isEl))) {
+        kind |= 2;
+      }
+    }
+    return kind;
+  };
+  const flush = (): void => {
+    queued = false;
+    const d = dirty;
+    dirty = 0;
+    if (!disposed && active && (d & 2) && !isInInactivePane(el)) opts.onLayout();
+  };
+  const mo = typeof MutationObserver === 'function' ? new MutationObserver((recs) => {
+    if (disposed || !active) return;
+    const k = classify(recs);
+    if (k & 2) { dirty |= k; flush(); }
+  }) : null;
+  const observe = (): void => {
+    slots = [];
+    if (!mo) return;
+    mo.observe(el, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: LAYOUT_ATTRS });
+    for (let p = el.parentElement; p; p = p.parentElement) {
+      mo.observe(p, { attributes: true, attributeFilter: LAYOUT_ATTRS });
+    }
+    const sh = el.closest?.('imp-shell');
+    // In-flow bottombar (e.g. non-iOS mobile) can clear/reflow/restore blocks or auto-grow
+    // in one tick (clamping scrollTop without firing RO); skip characterData/text-only edits.
+    const bot = sh?.querySelector?.(':scope > [data-slot="bottombar"]');
+    if (bot) { slots.push(bot); mo.observe(bot, { childList: true, subtree: true, attributes: true, attributeFilter: LAYOUT_ATTRS }); }
+    const top = sh?.querySelector?.(':scope > [data-slot="topbar"]');
+    if (top) { slots.push(top); mo.observe(top, { childList: true, attributes: true, attributeFilter: LAYOUT_ATTRS }); }
+  };
+  const endHold = (fling: boolean): void => {
+    held = false; touchY = null; touchMoved = false;
+    if (holdAc) { const h = holdAc; holdAc = null; h.abort(); }
+    if (fling) markIntent(FLING_MS);
+  };
+  const armHold = (isTouch: boolean, y: number | null): void => {
+    endHold(false);
+    held = true; touchY = y;
+    const h = (holdAc = new AbortController());
+    const ho = { passive: true, capture: true, signal: h.signal } as const;
+    const tgt = el.ownerDocument ?? el;
+    if (isTouch) {
+      tgt.addEventListener('touchmove', (ev) => {
+        const t = (ev as TouchEvent).touches?.[0];
+        if (!touchMoved && t && touchY !== null && Math.abs(t.clientY - touchY) > TOUCH_SLOP_PX) touchMoved = true;
+      }, ho);
+      tgt.addEventListener('touchend', () => endHold(touchMoved), ho);
+      tgt.addEventListener('touchcancel', () => endHold(false), ho);
+    } else {
+      tgt.addEventListener('pointerup', () => endHold(true), ho);
+      tgt.addEventListener('pointercancel', () => endHold(false), ho);
+    }
+    el.ownerDocument?.defaultView?.addEventListener?.('blur', () => endHold(false), { passive: true, signal: h.signal });
+  };
+
+  let wrappedTop = false;
+  const wrappedFns: Array<'scrollTo' | 'scrollBy'> = [];
+  if (!opts.signal.aborted) {
+    if (!Object.prototype.hasOwnProperty.call(el, 'scrollTop')) {
+      let desc: PropertyDescriptor | undefined;
+      for (let p = Object.getPrototypeOf(el); p && !desc; p = Object.getPrototypeOf(p)) {
+        desc = Object.getOwnPropertyDescriptor(p, 'scrollTop');
+      }
+      if (desc?.get && desc.set) {
+        const g = desc.get, s = desc.set;
+        Object.defineProperty(el, 'scrollTop', {
+          configurable: true,
+          enumerable: desc.enumerable ?? true,
+          get() { return g.call(this) as number; },
+          set(v: number) {
+            if (active && !opts.isAuto()) {
+              const cur = g.call(this) as number, n = Number(v);
+              if (cur > 0 && (Number.isFinite(n) ? n : 0) < cur - 0.5) markIntent();
+            }
+            s.call(this, v);
+          },
+        });
+        wrappedTop = true;
+      }
+    }
+    for (const k of ['scrollTo', 'scrollBy'] as const) {
+      const orig = el[k];
+      if (typeof orig === 'function' && !Object.prototype.hasOwnProperty.call(el, k)) {
+        Object.defineProperty(el, k, {
+          configurable: true,
+          writable: true,
+          value(...args: unknown[]) {
+            if (active && !opts.isAuto()) {
+              const a = args[0], raw = typeof a === 'object' && a !== null ? (a as ScrollToOptions).top : args[1];
+              if (raw !== undefined) {
+                const n = Number(raw), y = Number.isFinite(n) ? n : 0;
+                if (k === 'scrollBy') { if (y < -0.5 && el.scrollTop > 0) markIntent(); }
+                else { const cur = el.scrollTop; if (cur > 0 && y < cur - 0.5) markIntent(); }
+              }
+            }
+            return (orig as (...a: unknown[]) => unknown).apply(this, args);
+          },
+        });
+        wrappedFns.push(k);
+      }
+    }
+  }
+  const bindIntent = (): void => {
+    actAc?.abort();
+    const a = (actAc = new AbortController());
+    const lo = { passive: true, signal: a.signal } as const;
+    el.addEventListener('wheel', (ev) => { const w = ev as WheelEvent; if (w.deltaY < 0 && !w.ctrlKey) markIntent(); }, lo);
+    el.addEventListener('touchstart', (ev) => { const t = (ev as TouchEvent).touches?.[0]; if (t) armHold(true, t.clientY); }, lo);
+    el.addEventListener('pointerdown', (ev) => { const p = ev as PointerEvent; if (p.target === el || p.button === 1) armHold(false, null); }, lo);
+    el.addEventListener('scrollend', () => { if (!held) until = 0; }, lo);
+    el.ownerDocument?.addEventListener?.('keydown', (ev) => {
+      const k = ev as KeyboardEvent;
+      if ((UP_KEYS.has(k.key) || (k.key === ' ' && k.shiftKey)) && !isEditableElement(k.target as Element | null)) markIntent();
+    }, { passive: true, capture: true, signal: a.signal });
+  };
+
+  const dispose = (): void => {
+    if (disposed) return;
+    disposed = true; active = false; dirty = 0; until = 0; slots = [];
+    actAc?.abort(); actAc = null;
+    endHold(false);
+    mo?.disconnect();
+    if (wrappedTop) delete (el as { scrollTop?: number }).scrollTop;
+    for (const k of wrappedFns) delete (el as unknown as Record<string, unknown>)[k];
+    if (pinGuards.get(el) === guard) pinGuards.delete(el);
+    ac.abort();
+  };
+  const guard: BottomPinGuard = {
+    setActive(next) {
+      if (disposed || next === active) return;
+      active = next; dirty = 0;
+      if (next) { bindIntent(); observe(); }
+      else { actAc?.abort(); actAc = null; until = 0; if (held) endHold(touchY === null || touchMoved); slots = []; mo?.disconnect(); }
+    },
+    hasIntent,
+    markIntent: () => markIntent(),
+    isClamp() {
+      if (disposed || !active || hasIntent()) return false;
+      if (!dirty && mo) {
+        const recs = mo.takeRecords();
+        const k = recs.length ? classify(recs) : 0;
+        if (k) {
+          dirty = k;
+          if (!queued) { queued = true; queueMicrotask(flush); }
+        }
+      }
+      return dirty !== 0;
+    },
+    drain(clearIntent = false) {
+      dirty = 0;
+      if (active) mo?.takeRecords();
+      if (clearIntent) until = 0;
+    },
+    isUserUp: (bp) => Boolean(opts.isUserUp?.(bp)),
+    dispose,
+  };
+  if (opts.signal.aborted) dispose();
+  else {
+    pinGuards.set(el, guard);
+    opts.signal.addEventListener('abort', dispose, { once: true, signal: ac.signal });
+  }
+  return guard;
+}
+
+/** Computes a padded scrollTop for a mounted feed row (accounting for log padding, reserve & dividers). */
+export function computeAlignedScrollTop(
+  sc: HTMLElement,
+  log: HTMLElement | null,
+  el: HTMLElement,
+  align: 'start' | 'center' | 'end' | 'nearest',
+  fallback: number,
+): number {
+  const sr = sc.getBoundingClientRect();
+  if (sr.height <= 0) return fallback;
+  const er = el.getBoundingClientRect();
+  const win = sc.ownerDocument?.defaultView;
+  const cs = log && typeof win?.getComputedStyle === 'function' ? win.getComputedStyle(log) : null;
+  const pt = cs ? parsePx(cs.paddingTop) : 0;
+  const pb = cs ? parsePx(cs.paddingBottom) : 0;
+  const ch = sc.clientHeight, top = sc.scrollTop;
+  const st = top + (er.top - sr.top), en = st + er.height;
+  const avail = Math.max(0, ch - pt - pb), startTop = st - pt, endTop = en + pb - ch;
+  const want = align === 'start' ? startTop
+    : align === 'end' ? endTop
+    : align === 'center' ? startTop - (avail - er.height) * 0.5
+    : er.top < sr.top + pt ? startTop
+    : er.bottom > sr.top + ch - pb ? (er.height >= avail ? startTop : endTop)
+    : top;
+  return Math.max(0, Math.min(Math.max(0, sc.scrollHeight - ch), want));
 }
 
 export const KB_DISMISS_SLOP_PX = 16;

@@ -831,3 +831,76 @@ fn since_timestamp_cas_node_version_divergence_tombstones_and_gap_pruning() {
         .unwrap_err();
     assert!(bad_since.contains("invalid 'since'"), "err={bad_since}");
 }
+
+#[test]
+fn m0_2_multi_user_knowledge_owner_check_and_zero_owner_artifacts() {
+    use impromptu_store::{NodePutReq, NodeQuery, DEFAULT_HUMAN_PRINCIPAL};
+
+    let store = Arc::new(in_memory_store().with_multi_user(true).unwrap());
+    let alice = Caller::human("alice").unwrap();
+    let bob = Caller::human("bob").unwrap();
+
+    // 1. Even with zero provisioned owners in Store, `human:owner` is NEVER treated as owner on MultiUser.
+    let eng_default = KnowledgeEngine::with_caller(
+        store.clone(),
+        KnowledgeConfig::default(),
+        Caller::raw(DEFAULT_HUMAN_PRINCIPAL),
+    );
+    assert!(!eng_default.is_owner_caller().unwrap());
+
+    // Provision `human:alice` with `role:owner` (and `human:bob` without).
+    store
+        .node_put(
+            &alice,
+            NodePutReq {
+                id: Some("human:alice".into()),
+                tags: vec!["human".into(), "role:owner".into()],
+                body: json!({ "name": "Alice" }),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    let eng_alice =
+        KnowledgeEngine::with_caller(store.clone(), KnowledgeConfig::default(), alice.clone());
+    let eng_bob =
+        KnowledgeEngine::with_caller(store.clone(), KnowledgeConfig::default(), bob.clone());
+    assert!(eng_alice.is_owner_caller().unwrap());
+    assert!(!eng_bob.is_owner_caller().unwrap());
+
+    // Alice writes an owner_only knowledge item and a shared note; Bob writes a shared note.
+    let secret = eng_alice
+        .create(CreateKnowledgeReq {
+            title: "Alice Private Decision".into(),
+            kind: Some("decision".into()),
+            body: Some("confidential".into()),
+            tags: vec!["visibility:owner_only".into()],
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(eng_bob.read(ReadKnowledgeReq { id: secret.header.id.clone(), ..Default::default() }).is_err());
+    assert_eq!(
+        eng_alice.read(ReadKnowledgeReq { id: secret.header.id.clone(), ..Default::default() }).unwrap().body,
+        "confidential"
+    );
+    eng_bob
+        .create(CreateKnowledgeReq {
+            title: "Bob Shared Note".into(),
+            kind: Some("note".into()),
+            body: Some("team note".into()),
+            ..Default::default()
+        })
+        .unwrap();
+
+    for n in store.node_query(NodeQuery::default()).unwrap() {
+        assert!(
+            !n.id.contains(DEFAULT_HUMAN_PRINCIPAL) && n.owner != DEFAULT_HUMAN_PRINCIPAL,
+            "unexpected human:owner node: {n:?}"
+        );
+    }
+    for ev in store.events_since(0, None).unwrap() {
+        assert!(
+            ev.actor != DEFAULT_HUMAN_PRINCIPAL && ev.target != DEFAULT_HUMAN_PRINCIPAL,
+            "unexpected human:owner event: {ev:?}"
+        );
+    }
+}

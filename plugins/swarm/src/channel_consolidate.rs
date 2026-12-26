@@ -13,7 +13,9 @@ use crate::edges::{
     is_non_post_node, EDGE_KIND_SUBSCRIBES, MAIN_CHANNEL, MAIN_CHANNEL_TAG, TAG_GOAL,
     TAG_TASK,
 };
-use impromptu_store::backend::{normalize_tags, DEFAULT_HUMAN_PRINCIPAL};
+use impromptu_store::backend::{
+    is_store_principal, normalize_tags, validate_multi_user_principal,
+};
 use impromptu_store::{
     human_caller, list_tag_summaries, Caller, CommitError, CommitOp, Handle, Node, Precondition,
     Store, StoreRead, StoreReadResult, MAX_SNAPSHOT_READS,
@@ -174,10 +176,41 @@ pub(crate) fn commit_chunked_node_ops(
 pub fn consolidate_main_channel(
     store: &Store,
 ) -> Result<ConsolidateMainChannelReport, CommitError> {
+    let caller = if store.is_multi_user().map_err(CommitError::Backend)? {
+        if !store.has_explicit_caller() {
+            return Err(CommitError::PermissionDenied(
+                "permission denied: consolidate_main_channel requires an explicit canonical caller \
+                 on multi-user store"
+                    .into(),
+            ));
+        }
+        let canon = validate_multi_user_principal("caller", &store.default_caller().principal)?;
+        Caller::raw(canon)
+    } else if store.has_explicit_caller()
+        && (store.default_caller().is_human()
+            || is_store_principal(&store.default_caller().principal))
+    {
+        store.default_caller().clone()
+    } else {
+        human_caller()
+    };
+    consolidate_main_channel_as(store, &caller)
+}
+
+/// Caller-explicit variant of [`consolidate_main_channel`] for multi-user/shared Stores.
+pub fn consolidate_main_channel_as(
+    store: &Store,
+    caller: &Caller,
+) -> Result<ConsolidateMainChannelReport, CommitError> {
+    let effective = if store.is_multi_user().map_err(CommitError::Backend)? {
+        Caller::raw(validate_multi_user_principal("caller", &caller.principal)?)
+    } else {
+        caller.clone()
+    };
     let mut last_err = None;
     for _ in 0..4 {
         let mut pass_report = ConsolidateMainChannelReport::default();
-        match consolidate_main_channel_pass(store, &mut pass_report) {
+        match consolidate_main_channel_pass(store, &effective, &mut pass_report) {
             Ok(()) => return Ok(pass_report),
             Err(e @ CommitError::PreconditionFailed(_)) => {
                 last_err = Some(e);
@@ -190,6 +223,7 @@ pub fn consolidate_main_channel(
 
 fn consolidate_main_channel_pass(
     store: &Store,
+    human: &Caller,
     report: &mut ConsolidateMainChannelReport,
 ) -> Result<(), CommitError> {
     let summaries = list_tag_summaries(store, None).map_err(CommitError::Backend)?;
@@ -208,8 +242,6 @@ fn consolidate_main_channel_pass(
     for tag in &candidate_tags {
         collect_nodes_with_tag(store, tag, &mut nodes)?;
     }
-
-    let human = human_caller();
 
     // Phase 1: Preserve valid plugin-contributed `channel:imp::<plugin>` and user-created
     // `user_channel` directory nodes, and soft-delete all legacy `channel` directory nodes
@@ -231,7 +263,7 @@ fn consolidate_main_channel_pass(
         if is_channel_metadata_node(node) {
             channel_deletes.push((
                 Precondition::NodeVersion { id: node.id.clone(), expected: node.version },
-                CommitOp::DeleteNode { id: node.id.clone(), actor: DEFAULT_HUMAN_PRINCIPAL.into() },
+                CommitOp::DeleteNode { id: node.id.clone(), actor: human.principal.clone() },
             ));
         }
     }
@@ -246,7 +278,7 @@ fn consolidate_main_channel_pass(
     };
     if !channel_deletes.is_empty() {
         let deleted_count = channel_deletes.len();
-        commit_chunked_node_ops(store, &human, channel_deletes)?;
+        commit_chunked_node_ops(store, human, channel_deletes)?;
         report.deleted_channel_nodes += deleted_count;
     }
 
@@ -318,7 +350,7 @@ fn consolidate_main_channel_pass(
                     obj.insert("_consolidated_at_version".into(), json!(node.version + 1));
                 }
                 node_updates.push((
-                    DEFAULT_HUMAN_PRINCIPAL.to_string(),
+                    human.principal.clone(),
                     Precondition::NodeVersion { id: node.id.clone(), expected: node.version },
                     CommitOp::PutNode {
                         id: Some(node.id.clone()),
@@ -363,7 +395,7 @@ fn consolidate_main_channel_pass(
                     obj.insert("_consolidated_at_version".into(), json!(node.version + 1));
                 }
                 node_updates.push((
-                    DEFAULT_HUMAN_PRINCIPAL.to_string(),
+                    human.principal.clone(),
                     Precondition::NodeVersion { id: node.id.clone(), expected: node.version },
                     CommitOp::PutNode {
                         id: Some(node.id.clone()),
@@ -459,7 +491,7 @@ fn consolidate_main_channel_pass(
                 if let Some(tag) = deferred_tag {
                     deferred_actor_updates.push((pre, put_op, node.id.clone(), tag));
                 } else {
-                    node_updates.push((DEFAULT_HUMAN_PRINCIPAL.to_string(), pre, put_op));
+                    node_updates.push((human.principal.clone(), pre, put_op));
                 }
                 pending_actors += 1;
             }
@@ -471,10 +503,10 @@ fn consolidate_main_channel_pass(
         by_actor.entry(actor).or_default().push((pre, op));
     }
     for (actor, batch) in by_actor {
-        commit_chunked_node_ops(store, &Caller::new(&actor), batch)?;
+        commit_chunked_node_ops(store, &Caller::raw(actor), batch)?;
     }
     for (pre, put_op, actor_id, tag) in deferred_actor_updates {
-        store.commit_as(&human, &[pre], &[put_op])?;
+        store.commit_as(human, &[pre], &[put_op])?;
         let self_op = CommitOp::AddTags {
             id: actor_id.clone(),
             tags: vec![tag.clone()],
@@ -484,13 +516,13 @@ fn consolidate_main_channel_pass(
             Ok(_) => {}
             Err(CommitError::PermissionDenied(_)) => {
                 // Protected actors (e.g. `disabled`/`pinned`/`status:suspended`) reject agent
-                // writes; fall back to `human:owner` so the migration stays complete.
+                // writes; fall back to the migration caller so the migration stays complete.
                 let human_op = CommitOp::AddTags {
                     id: actor_id,
                     tags: vec![tag],
-                    actor: DEFAULT_HUMAN_PRINCIPAL.into(),
+                    actor: human.principal.clone(),
                 };
-                store.commit_as(&human, &[], &[human_op])?;
+                store.commit_as(human, &[], &[human_op])?;
             }
             Err(err) => return Err(err),
         }

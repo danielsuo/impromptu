@@ -1220,6 +1220,7 @@ impl KnowledgeEngine {
         if self.config.provenance_mode.is_some()
             || caller_node.is_some()
             || p != DEFAULT_HUMAN_PRINCIPAL
+            || self.store.is_multi_user()?
         {
             return Ok(false);
         }

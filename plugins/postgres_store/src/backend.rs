@@ -40,13 +40,13 @@ use impromptu_store::{
     node_put_event_payload, node_tags_delta_payload, normalize_filter_tags, normalize_tags,
     opt_trimmed, opt_trimmed_str, resolve_op_status, resolve_put_node_owner, validate_boot_id,
     validate_client_op_id, validate_commit_inputs, validate_edge_kind, validate_id,
-    validate_request_hash, validate_snapshot_reads, validate_store_relative_path, ClockFn,
-    CommitError, CommitMeta, CommitOp, CommitResult, Edge, Handle, Node, NodeTagEntry,
-    OpCompletion, OpDedupeLimits, OpReserveResult, OpStatusKind, OpStatusRecord, Precondition,
-    Store, StoreBackend, StoreEvent, StoreEventKind, StoreFileAction, StoreFileResult, StoreRead,
-    StoreReadResult, StoreSnapshot, StoreSubscription, StoreSyncMeta, TableRowResult, TableSchema,
-    TableSpec, TagCount, DEFAULT_HUMAN_PRINCIPAL, MAX_STORE_FILE_ACTION_BYTES, OMITTED_ACTOR,
-    OP_DEDUPE_PRUNE_BATCH,
+    validate_multi_user_commit, validate_request_hash, validate_snapshot_reads,
+    validate_store_relative_path, ClockFn, CommitError, CommitMeta, CommitOp, CommitResult, Edge,
+    Handle, Node, NodeTagEntry, OpCompletion, OpDedupeLimits, OpReserveResult, OpStatusKind,
+    OpStatusRecord, Precondition, Store, StoreBackend, StoreEvent, StoreEventKind, StoreFileAction,
+    StoreFileResult, StoreRead, StoreReadResult, StoreSnapshot, StoreSubscription, StoreSyncMeta,
+    TableRowResult, TableSchema, TableSpec, TagCount, DEFAULT_HUMAN_PRINCIPAL,
+    MAX_STORE_FILE_ACTION_BYTES, OMITTED_ACTOR, OP_DEDUPE_PRUNE_BATCH, STORE_PRINCIPAL,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -502,12 +502,16 @@ impl StoreBackend for PostgresBackend {
         preconditions: &[Precondition],
         ops: &[CommitOp],
     ) -> Result<CommitResult, CommitError> {
-        self.commit_with_meta(
-            DEFAULT_HUMAN_PRINCIPAL,
-            preconditions,
-            ops,
-            &CommitMeta::default(),
-        )
+        let meta = CommitMeta::default();
+        match validate_multi_user_commit(None, ops) {
+            Ok(()) => self.commit_with_meta(STORE_PRINCIPAL, preconditions, ops, &meta),
+            Err(err) => self
+                .commit_with_meta(DEFAULT_HUMAN_PRINCIPAL, preconditions, ops, &meta)
+                .map_err(|e| match e {
+                    CommitError::PermissionDenied(_) => err,
+                    other => other,
+                }),
+        }
     }
 
     fn commit_with_meta(
@@ -517,20 +521,35 @@ impl StoreBackend for PostgresBackend {
         ops: &[CommitOp],
         meta: &CommitMeta,
     ) -> Result<CommitResult, CommitError> {
-        let dedupe_key = match meta.client_op_id.as_deref() {
-            Some(raw_id) => {
-                let c_id = validate_id("caller", caller).map_err(CommitError::Validation)?;
-                let op_id = validate_client_op_id(raw_id).map_err(CommitError::Validation)?;
-                let req_hash = match meta.request_hash.as_deref() {
-                    Some(h) => validate_request_hash(h).map_err(CommitError::Validation)?,
-                    None => compute_commit_request_hash(preconditions, ops, None),
-                };
-                Some((c_id.to_owned(), op_id, req_hash))
+        let strict_err = validate_multi_user_commit(Some(caller), ops).err();
+        let prep = (|| {
+            let dk = match meta.client_op_id.as_deref() {
+                Some(raw_id) => {
+                    let c_id = validate_id("caller", caller).map_err(CommitError::Validation)?;
+                    let op_id = validate_client_op_id(raw_id).map_err(CommitError::Validation)?;
+                    let req_hash = match meta.request_hash.as_deref() {
+                        Some(h) => validate_request_hash(h).map_err(CommitError::Validation)?,
+                        None => compute_commit_request_hash(preconditions, ops, None),
+                    };
+                    Some((c_id.to_owned(), op_id, req_hash))
+                }
+                None => None,
+            };
+            validate_commit_inputs(preconditions, ops)?;
+            validate_pg_commit_strings(ops)?;
+            Ok(dk)
+        })();
+        let dedupe_key = match prep {
+            Ok(dk) => dk,
+            Err(val_err) => {
+                if let Some(err) = strict_err {
+                    if impromptu_store::backend::is_multi_user_backend(self)? {
+                        return Err(err);
+                    }
+                }
+                return Err(val_err);
             }
-            None => None,
         };
-        validate_commit_inputs(preconditions, ops)?;
-        validate_pg_commit_strings(ops)?;
 
         let drv = Arc::clone(&self.inner.driver);
         let listen = Arc::clone(&self.inner.listen);
@@ -543,6 +562,7 @@ impl StoreBackend for PostgresBackend {
         let notify_on_commit = !channel.is_empty();
         let pre = preconditions.to_vec();
         let ops_owned = ops.to_vec();
+        let fallback_caller = impromptu_store::backend::effective_fallback_caller(caller).to_string();
         let now = self.inner.now_ms();
         let limits = self.inner.dedupe_limits();
 
@@ -553,6 +573,8 @@ impl StoreBackend for PostgresBackend {
                 notify_channel: notify_on_commit.then_some(channel.as_str()),
                 pre: &pre,
                 ops: &ops_owned,
+                fallback_caller: &fallback_caller,
+                strict_err: strict_err.as_ref(),
                 dedupe_key,
                 limits,
                 now_ms: now,
@@ -1279,6 +1301,8 @@ struct CommitTxReq<'a> {
     notify_channel: Option<&'a str>,
     pre: &'a [Precondition],
     ops: &'a [CommitOp],
+    fallback_caller: &'a str,
+    strict_err: Option<&'a CommitError>,
     dedupe_key: Option<(String, String, String)>,
     limits: OpDedupeLimits,
     now_ms: i64,
@@ -1344,6 +1368,27 @@ async fn commit_tx_once(
 
     let pg_schema = req.pg_schema;
     let scope = req.scope;
+    if let Some(err) = req.strict_err {
+        let meta_read = StoreRead::Node {
+            id: impromptu_store::policy::STORE_META_NODE_ID.to_string(),
+        };
+        let is_mu = match read_single_tx(tx.as_mut(), pg_schema, scope, meta_read).await {
+            Ok(StoreReadResult::Node(n)) => n
+                .filter(|n| !n.deleted)
+                .is_some_and(|n| impromptu_store::policy::is_multi_user_meta_body(&n.body)),
+            Ok(other) => {
+                return Err(CommitError::Backend(format!(
+                    "unexpected store:meta read result: {other:?}"
+                ))
+                .into());
+            }
+            Err(ReadTxFailure::Retryable(e)) => return Err(CommitTxFailure::Retryable(e)),
+            Err(ReadTxFailure::Fatal(e)) => return Err(CommitError::Backend(e).into()),
+        };
+        if is_mu {
+            return Err(err.clone().into());
+        }
+    }
     let dedupe_tbl = qualify_table(pg_schema, "op_dedupe").map_err(CommitError::Validation)?;
 
     if let Some((ref c_id, ref op_id, ref req_hash)) = req.dedupe_key {
@@ -1401,6 +1446,7 @@ async fn commit_tx_once(
         pg_schema,
         scope,
         pre: req.pre,
+        fallback_caller: req.fallback_caller,
         now_ms: req.now_ms,
     };
 
@@ -1622,6 +1668,7 @@ struct ApplyOpCtx<'a> {
     pg_schema: &'a str,
     scope: &'a str,
     pre: &'a [Precondition],
+    fallback_caller: &'a str,
     now_ms: i64,
 }
 
@@ -1666,7 +1713,7 @@ async fn apply_op_tx(
                     let eo = if !p.deleted {
                         p.owner.clone()
                     } else if raw_owner.is_empty() || raw_owner == OMITTED_ACTOR {
-                        DEFAULT_HUMAN_PRINCIPAL.to_string()
+                        ctx.fallback_caller.to_string()
                     } else {
                         raw_owner.to_string()
                     };
@@ -1678,7 +1725,7 @@ async fn apply_op_tx(
                     (nt, eo, act, p.deleted.then_some(p.version))
                 }
                 None => {
-                    let eo = resolve_put_node_owner(raw_owner, DEFAULT_HUMAN_PRINCIPAL, None)
+                    let eo = resolve_put_node_owner(raw_owner, ctx.fallback_caller, None)
                         .to_string();
                     let act = if raw_owner == OMITTED_ACTOR {
                         eo.clone()
@@ -1756,7 +1803,7 @@ async fn apply_op_tx(
                     let mut body = json!({});
                     apply_json_merge_patch(&mut body, patch).map_err(CommitError::Validation)?;
                     let eff_owner = if raw_actor.is_empty() || raw_actor == OMITTED_ACTOR {
-                        DEFAULT_HUMAN_PRINCIPAL.to_string()
+                        ctx.fallback_caller.to_string()
                     } else {
                         raw_actor.to_string()
                     };
