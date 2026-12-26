@@ -1028,4 +1028,245 @@ describe('task-447: shared <imp-scroll> & <imp-feed> bottom-pin invariants', () 
       sc.disconnectedCallback();
     });
   });
+
+  it('task-487: active touch pull-down inside <=24px never snaps back on RO/MO/append/update/divider/streaming, touch pointercancel keeps hold, and plain tap reconciles', async () => {
+    await withFakeDom(async ({ doc, ros, emitMo, flushMo, flushRaf, helpers, ImpScroll, ImpFeed }) => {
+      const hasIntent = helpers['hasScrollIntent'] as (el: FakeEl) => boolean;
+      const shell = new FakeEl(doc, 'IMP-SHELL');
+      const main = new FakeEl(doc, 'DIV');
+      shell.appendChild(main);
+      doc.body.appendChild(shell);
+
+      // 1. Standalone <imp-scroll pin="bottom">: touchstart + touch pointerdown/pointercancel + pull-down inside <=24px
+      //    with concurrent childList growth, attribute change, and imp-safe-rect-change never snaps scrollTop back!
+      const sc0 = new ImpScroll() as FakeEl & {
+        atBottom: { peek(): boolean };
+        scrollToBottom(): void;
+        disconnectedCallback(): void;
+      };
+      sc0.tagName = 'IMP-SCROLL';
+      sc0.setAttribute('pin', 'bottom');
+      sc0._ch = 400; sc0._sh = 1400;
+      const inner0 = new FakeEl(doc, 'DIV');
+      sc0.appendChild(inner0);
+      main.appendChild(sc0);
+      assert.equal(sc0._top, 1000);
+
+      // Browser sequence when tapping scroller padding directly: touchstart -> pointerdown(touch) -> touchmove -> pointercancel!
+      sc0.dispatchEvent({ type: 'touchstart', touches: [{ clientX: 180, clientY: 360 }], bubbles: true } as unknown as { type: string });
+      sc0.dispatchEvent({ type: 'pointerdown', pointerType: 'touch', button: 0, target: sc0, bubbles: true } as unknown as { type: string });
+      doc.emitLocal({ type: 'touchmove', touches: [{ clientX: 180, clientY: 368 }], target: sc0 } as unknown as { type: string });
+      doc.emitLocal({ type: 'pointercancel', pointerType: 'touch', target: sc0 } as unknown as { type: string });
+      assert.equal(hasIntent(sc0), true, 'touch pointercancel must not clear active touch hold');
+
+      // Pull down 1px then 4px (still <= 24px!) while content grows +40px and safe-rect fires.
+      sc0._top = 999; sc0.dispatchEvent({ type: 'scroll' });
+      sc0._top = 996; sc0.dispatchEvent({ type: 'scroll' });
+      sc0._sh = 1440;
+      emitMo({ type: 'childList', target: inner0, addedNodes: [new FakeEl(doc, 'DIV')] });
+      flushMo();
+      shell.dispatchEvent({ type: 'imp-safe-rect-change', bubbles: true });
+      flushRaf();
+      assert.equal(sc0._top, 996, 'ImpScroll must not snap back to bottom on childList/safe-rect growth during active pull-down');
+      // Continue past 24px -> unpins cleanly with 0 snap-back.
+      sc0._top = 960; sc0.dispatchEvent({ type: 'scroll' });
+      doc.emitLocal({ type: 'touchend', touches: [] } as unknown as { type: string });
+      assert.equal(sc0._top, 960);
+      assert.equal(sc0.atBottom.peek(), false);
+
+      // Pure tap (no drag) while content grows defers during finger-down and reconciles to bottom on touchend.
+      sc0.scrollToBottom();
+      assert.equal(sc0._top, 1040);
+      sc0.dispatchEvent({ type: 'touchstart', touches: [{ clientX: 180, clientY: 360 }], bubbles: true } as unknown as { type: string });
+      sc0._sh = 1480;
+      emitMo({ type: 'childList', target: inner0, addedNodes: [new FakeEl(doc, 'DIV')] });
+      flushMo();
+      assert.equal(sc0._top, 1040, 'no snap while finger is resting down');
+      doc.emitLocal({ type: 'touchend', touches: [] } as unknown as { type: string });
+      flushRaf();
+      assert.equal(sc0._top, 1080, 'plain tap without drag must reconcile deferred pinned growth on touchend');
+      sc0.disconnectedCallback();
+      sc0.remove();
+
+      // 2. <imp-feed>: active pull-down inside <=24px with concurrent RO row growth, reserve change,
+      //    items append, updateItem, unreadAfterKey, streaming, and _schedWindow rAF never snaps back.
+      type Item = { id: string; h: number };
+      const feed = new ImpFeed() as FakeEl & {
+        items: Item[];
+        streaming: boolean;
+        unreadAfterKey: string | null;
+        renderItem: (it: Item) => FakeEl;
+        updateItem(k: string, it: Item): boolean;
+        pinned: { peek(): boolean };
+        unreadCount: { peek(): number };
+        scrollerElement: FakeEl & { atBottom: { peek(): boolean }; disconnectedCallback(): void };
+        jumpToLatest(): void;
+        disconnectedCallback(): void;
+      };
+      feed.tagName = 'IMP-FEED';
+      feed.renderItem = (it) => { const el = new FakeEl(doc, 'ARTICLE'); el._rectH = it.h; return el; };
+      main.appendChild(feed);
+      const sc = feed.scrollerElement;
+      const log = sc.children.find((c) => c.dataset['part'] === 'log')!;
+      sc._ch = 500;
+      sc._autoRect = () => ({ top: 0, bottom: sc._ch, height: sc._ch, width: 375, left: 0, right: 375 });
+      log._padTop = 4; log._padBot = 8;
+      const childH = (c: FakeEl): number => {
+        if (c.dataset['part'] === 'spacer-top' || c.dataset['part'] === 'spacer-bottom') {
+          return Number.parseFloat(c.style['blockSize'] ?? '0') || 0;
+        }
+        if (c.dataset['part'] === 'unread-divider') return 24;
+        return c.children[0]?._rectH ?? 72;
+      };
+      sc._autoSh = () => log._padTop + log._padBot + log.children.reduce((s, c) => s + childH(c), 0);
+      const origInsert = log.insertBefore.bind(log);
+      log.insertBefore = (n: FakeEl, ref: FakeEl | null) => {
+        n._autoRect = () => {
+          let y = log._padTop;
+          for (const c of log.children) { if (c === n) break; y += childH(c); }
+          const h = childH(n);
+          return { top: y - sc._top, bottom: y + h - sc._top, height: h, width: 375, left: 0, right: 375 };
+        };
+        return origInsert(n, ref);
+      };
+      const fireFeedRo = (targets: FakeEl[]): void => {
+        for (const ro of [...ros]) {
+          const hits = targets.filter((t) => ro.targets.has(t));
+          if (!hits.length) continue;
+          ro.cb(hits.map((t) => ({
+            target: t,
+            borderBoxSize: [{ inlineSize: 375, blockSize: t === log ? sc._rawSh() : t === sc ? sc._ch : childH(t) }],
+            contentBoxSize: [{ inlineSize: 375, blockSize: t === sc ? sc._ch : 100 }],
+          })));
+        }
+      };
+
+      // Setup with top visible row ~8px clipped so a 10px pull crosses startIndex (28 -> 27) WHILE dist <= 24px!
+      feed.items = Array.from({ length: 40 }, (_, i) => ({
+        id: `m${i}`,
+        h: i < 29 ? 300 : i === 32 ? 24 : 68,
+      }));
+      const topStart = sc._top;
+      assert.equal(sc._rawSh() - sc._ch - sc._top, 0);
+
+      // Start touch drag on bottom row and pull down by 1px, 5px, 9px, 13px (crossing window boundary at ~10px!).
+      const lastWrap = log.children.find((c) => c.dataset['key'] === 'm39')!;
+      lastWrap.dispatchEvent({ type: 'touchstart', touches: [{ clientX: 180, clientY: 420 }], bubbles: true } as unknown as { type: string });
+      doc.emitLocal({ type: 'touchmove', touches: [{ clientX: 180, clientY: 426 }], target: lastWrap } as unknown as { type: string });
+
+      // Sub-1px/1px steps must not let RO snap back on last-row growth or log reserve change.
+      sc._top = topStart - 1; sc.dispatchEvent({ type: 'scroll' });
+      sc._top = topStart - 5; sc.dispatchEvent({ type: 'scroll' });
+      const lastArt = lastWrap.children[0]!;
+      lastArt._rectH = 84; // +16px row height mutation (e.g. reaction/activity/status)
+      fireFeedRo([lastWrap, log]);
+      assert.equal(sc._top, topStart - 5, 'RO row growth during active pull-down inside <=24px must not snap scrollTop back to bottom');
+      log._padBot = 92; // +84px --imp-reserve-bottom change
+      fireFeedRo([log]);
+      assert.equal(sc._top, topStart - 5, 'RO reserve-bottom growth during active pull-down inside <=24px must not snap scrollTop back');
+      log._padBot = 8;
+      lastArt._rectH = 68;
+      fireFeedRo([lastWrap, log]);
+
+      // Now cross the virtualizer upper-window boundary at dist=13px (STILL <= 24px!) mounting unmeasured m27 (300px vs 72px est -> adj=+228px).
+      sc._top = topStart - 13;
+      const lastYBeforeCross = lastWrap.getBoundingClientRect().top;
+      sc.dispatchEvent({ type: 'scroll' });
+      const m27Wrap = log.children.find((c) => c.dataset['key'] === 'm27');
+      assert.ok(m27Wrap, 'm27 must mount when crossing upper boundary at dist=13px');
+      fireFeedRo([m27Wrap!, log]);
+      const lastYAfterMeasure = lastWrap.getBoundingClientRect().top;
+      assert.ok(
+        Math.abs(lastYAfterMeasure - lastYBeforeCross) <= 1,
+        `upper-window mount inside <=24px must compensate via adj instead of _flushBottom (lastY ${lastYBeforeCross} -> ${lastYAfterMeasure}, dist=${sc._rawSh() - sc._ch - sc._top})`,
+      );
+      assert.ok(
+        sc._rawSh() - sc._ch - sc._top >= 12,
+        `upper-window mount inside <=24px must preserve pulled-down dist (~13px), got ${sc._rawSh() - sc._ch - sc._top}`,
+      );
+
+      // Concurrent items append, updateItem, unreadAfterKey, streaming=true during active upward drag must NOT snap back.
+      const topBeforeMut = sc._top;
+      feed.streaming = true;
+      feed.unreadAfterKey = 'm38';
+      feed.updateItem('m39', { id: 'm39', h: 90 });
+      feed.items = [...feed.items, { id: 'm40', h: 72 }];
+      flushRaf();
+      assert.equal(sc._top, topBeforeMut, 'streaming/divider/updateItem/append during active pull-down must not snap scrollTop toward bottom');
+
+      // touchcancel after an upward drag preserves upward fling hold instead of snapping back to bottom.
+      doc.emitLocal({ type: 'touchcancel', touches: [] } as unknown as { type: string });
+      feed.items = [...feed.items, { id: 'm41', h: 72 }];
+      flushRaf();
+      assert.equal(sc._top, topBeforeMut, 'touchcancel after upward drag must keep fling hold and not snap scrollTop back');
+
+      // Wheel scroll-up inside <=24px followed by concurrent items append must also hold instead of snapping back.
+      feed.jumpToLatest();
+      const topWheelBase = sc._top;
+      sc.dispatchEvent({ type: 'wheel', deltaY: -8, ctrlKey: false } as unknown as { type: string });
+      sc._top = topWheelBase - 8;
+      sc.dispatchEvent({ type: 'scroll' });
+      feed.items = [...feed.items, { id: 'm42', h: 72 }];
+      flushRaf();
+      assert.equal(sc._top, topWheelBase - 8, 'wheel scroll-up inside <=24px must hold across concurrent items append');
+
+      feed.disconnectedCallback();
+      sc.disconnectedCallback();
+    });
+  });
+
+  it('task-487: KeyboardScrollAnchor skips onPinnedResize during active touch drag so KB dismiss mid-pull-down never snaps back', async () => {
+    await withFakeDom(({ doc, win, helpers }) => {
+      const attach = helpers['attachKeyboardScrollAnchor'] as (el: FakeEl, opts: Record<string, unknown>) => { dispose(): void };
+      const sync = helpers['syncKeyboardScroll'] as (el: FakeEl) => boolean;
+      win.innerWidth = 375;
+      win.innerHeight = 812;
+      const vv = Object.assign(new FakeTarget(), { height: 532, offsetTop: 0, scale: 1, width: 375 });
+      win.visualViewport = vv;
+      const inp = new FakeEl(doc, 'TEXTAREA');
+      doc.activeElement = inp;
+
+      const sc = new FakeEl(doc, 'DIV');
+      sc._ch = 416; sc._sh = 3004; sc._top = 2588;
+      const row = new FakeEl(doc, 'ARTICLE');
+      sc.appendChild(row);
+      doc.body.appendChild(sc);
+
+      let pinnedResizes = 0;
+      const ac = new AbortController();
+      attach(sc, {
+        signal: ac.signal,
+        manual: true,
+        isPinned: () => true,
+        onPinnedResize: () => {
+          pinnedResizes++;
+          sc.scrollTop = Math.max(0, sc._sh - sc._ch);
+        },
+      });
+
+      // User starts pulling down on row; keyboard blurs and dismisses (ch 416 -> 696 -> 648).
+      doc.emitLocal({ type: 'touchstart', touches: [{ clientX: 180, clientY: 380 }], target: row } as unknown as { type: string });
+      doc.emitLocal({ type: 'touchmove', touches: [{ clientX: 180, clientY: 392 }], target: row } as unknown as { type: string });
+      sc._top = 2305; // browser clamped + user pulled up 3px (dist = 3px)
+      doc.activeElement = null;
+      vv.height = 812;
+      sc._ch = 648; // bottombar restored, ch shrunk 696 -> 648 while still dragging
+      sync(sc);
+      assert.equal(pinnedResizes, 0, 'onPinnedResize must not fire during active touch drag');
+      assert.equal(sc._top, 2305, 'scrollTop must not snap forward to 2356 during active touch drag');
+
+      // Post-release upward fling must still hold off onPinnedResize until scrollend settles.
+      doc.emitLocal({ type: 'touchend', touches: [] } as unknown as { type: string });
+      sc._ch = 630;
+      sync(sc);
+      assert.equal(pinnedResizes, 0, 'onPinnedResize must remain held during post-release upward fling');
+
+      // Once scrollend settles, idle pinned resize still fires onPinnedResize.
+      doc.emitLocal({ type: 'scrollend', target: sc } as unknown as { type: string });
+      sc._ch = 600;
+      sync(sc);
+      assert.equal(pinnedResizes, 1, 'idle pinned resize after scrollend must still fire onPinnedResize');
+      ac.abort();
+    });
+  });
 });

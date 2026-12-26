@@ -18,11 +18,13 @@ import {
   type FeedCursor,
   type HistoryLruEntry,
   type HistoryPageResult,
+  type HistoryPeekHit,
   type HistoryScope,
   type SwarmHistoryApiClient,
   type SwarmOfflineCacheLike,
   applyPeekedPage,
   canRunInitialBackfill,
+  consumeFeedCursorPrefetch,
   createHttpHistoryApi,
   ensureProvenanceParsers,
   getSharedOfflineCache,
@@ -34,6 +36,7 @@ import {
   isOfflineUncachedErr,
   mergeRevalidatedEdges,
   mergeRevalidatedNodes,
+  refreshFeedNodeRevs,
   sameReplySummary,
   shouldAutoReadCachedHistory,
 } from './history_cache.js';
@@ -50,53 +53,82 @@ import {
 } from './message_status.js';
 import type { DerivedWorkRef, OriginMessageRef } from './provenance.js';
 import {
+  type FeedThreadSeed,
+  type SwarmReadCacheLike,
+  type SwarmReadCachePeek,
   addUnreadMessage,
+  SWARM_PREFETCH_THREAD_LIMIT,
   addUnreadReplies,
   addWaitingCount,
+  bindBusReadCache,
   clearHydratedThreads,
   consumeFreshWarmThread,
+  joinInflightWarmThread,
   countUnreadSummaryEntries,
   cursorCovers as coversSeq,
+  getBusReadCache,
   getRawUnreadCount,
   getUnreadMentions,
   hasCountData,
   isCommittedMsg as isCommittedReply,
+  isFeedThreadSeedFresh,
+  lookupFeedThreadSeed,
   lookupHydratedNode,
   lookupHydratedThreadChannel,
   peekWarmThread,
+  recordFeedThreadSeed,
   recordHydratedThread,
+  registerFeedSeedSource,
+  resolveFeedSeedPartKey,
   retainWarmThreadLru,
 } from './mentions.js';
 import { normalizeUserHandle } from './tokens.js';
 import type { WaitingProjection, WaitingStoreState } from './waiting.js';
 
 export {
+  type FeedThreadSeed,
+  type SwarmReadCacheLike,
+  type SwarmReadCachePeek,
+  bindBusReadCache,
   clearHydratedThreads,
+  getBusReadCache,
+  isFeedThreadSeedFresh,
+  lookupFeedThreadSeed,
   lookupHydratedNode,
   lookupHydratedThreadChannel,
+  recordFeedThreadSeed,
   recordHydratedThread,
+  registerFeedSeedSource,
+  resolveFeedSeedPartKey,
 };
 
 export {
   type BindClientImageOptions,
   type FeedCursor,
+  type FeedNodeRev,
   type HistoryPageRequest,
   type HistoryPageResult,
   type HistoryPeekHit,
   type HistoryScope,
+  type HydratedNodeBody,
   SWARM_BLOB_IO_ROOT_MARGIN,
   type SwarmHistoryApiClient,
   type SwarmOfflineCacheLike,
+  applyHydratedNodeBody,
   bindClientImage,
   bindHistoryScopeGuard,
+  buildFeedThreadSeed,
   canShowWarmChannel,
   createHttpHistoryApi,
   createOfflineOlderNote,
   getSharedOfflineCache,
   historyScopeKey,
+  isNodeBodyTruncated,
   loadOlderHistory,
   markAttachmentOffline,
+  markNodeBodyTruncated,
   parseReplySummaries,
+  readFeedNodeRev,
   scheduleHistoryBackfill,
   setThreadMissingCard,
   shouldAutoReadCachedHistory,
@@ -125,6 +157,7 @@ export interface HistoryPagerOptions {
   readonly client?: ImpClient;
   readonly api?: SwarmHistoryApiClient;
   readonly cache?: SwarmOfflineCacheLike | null;
+  readonly getReadCache?: () => SwarmReadCacheLike | null;
   readonly isOnline?: () => boolean;
   readonly pageSize?: number;
   /** Max sequential pages fetched in one `loadMore()` call while bridging already-loaded live items. */
@@ -304,9 +337,10 @@ export function resolveFeedHydration(inp: FeedHydrationInput): FeedHydrationStat
   const complete = completeness === 'complete';
   const isOffline = syncPhase === 'offline' || completeness === 'stale-offline';
   const stalled = isOffline || syncPhase === 'error' || syncPhase === 'paused_auth';
+  const netPaused = !stalled && syncPhase !== 'live' && Boolean(snap?.offlineUncached);
   const resolvingChannel = inp.channelResolving && !stalled;
   const short = channelCount < DEFAULT_HISTORY_PAGE_SIZE;
-  const wantBackfill = !resolvingChannel && short && (
+  const wantBackfill = !resolvingChannel && short && !netPaused && (
     shouldAutoFetchHistory(snap, inp.queryHasMore, inp.queryNextCursor, complete, stalled)
     || shouldAutoReadCachedHistory(snap, isOffline, inp.hasCache)
   );
@@ -317,7 +351,7 @@ export function resolveFeedHydration(inp: FeedHydrationInput): FeedHydrationStat
     && rowCount === 0
     && (!hasHist || channelCount === 0);
   const knownEmptyScope = Boolean(snap?.fetched && snap.hasMore === false && channelCount === 0);
-  const pendingQuery = !stalled && !knownEmptyScope && !hasHist && !complete && rowCount === 0;
+  const pendingQuery = !stalled && !knownEmptyScope && !hasHist && (!complete || netPaused) && rowCount === 0;
   const isHydrating = resolvingChannel || pendingQuery || pagingInit;
   const retainRendered = isHydrating && !resolvingChannel && !hasFilter && !freshChannel && inp.hasRenderedRows;
   const isOfflineEmpty = !isHydrating && channelCount === 0 && !knownEmptyScope && isOffline;
@@ -395,6 +429,7 @@ export function createHistoryPager(opts: HistoryPagerOptions): HistoryPager {
   const api = opts.api ?? createHttpHistoryApi({
     ...(opts.client ? { client: opts.client } : {}),
     ...(opts.cache !== undefined ? { cache: opts.cache } : {}),
+    ...(opts.cache !== null && opts.getReadCache ? { getReadCache: opts.getReadCache } : {}),
     ...(opts.isOnline ? { isOnline: opts.isOnline } : {}),
     ...(opts.getPartition ? { getPartition: opts.getPartition } : {}),
   });
@@ -425,7 +460,10 @@ export function createHistoryPager(opts: HistoryPagerOptions): HistoryPager {
       || (c.partition && (c.partition.instanceId !== part.instanceId || c.partition.principalHash !== part.principalHash)))) {
       return null;
     }
-    const hit = api.peekPage({ scope: sc, cursor, limit: pageSize });
+    const hit = api.peekPage({ scope: sc, cursor, limit: pageSize })
+      ?? (sc.kind === 'thread' && cursor === null && pageSize !== SWARM_PREFETCH_THREAD_LIMIT
+        ? api.peekPage({ scope: sc, cursor: null, limit: SWARM_PREFETCH_THREAD_LIMIT })
+        : null);
     return hit && !hit.page.notFound && !isMismatchedChannelPage(sc, hit.page) ? hit : null;
   };
   const emitRx = (p: HistoryPageResult, sq = 0): void =>
@@ -458,18 +496,18 @@ export function createHistoryPager(opts: HistoryPagerOptions): HistoryPager {
   const saveLru = (sc: HistoryScope, key: string, snap: HistorySnapshot, hit?: { readonly cacheKey: string; readonly payloadRef: object } | null): void => {
     if (opts.signal.aborted || isBlocked() || !snap.fetched || snap.notFound || snap.error) return;
     const { c, part, v } = partOf(sc);
-    const meta = hit ?? peekFor(sc, null);
+    const meta = hit === undefined ? peekFor(sc, null) : hit;
     const clean = snap.loading ? Object.freeze({ ...snap, loading: false }) : snap;
     lru.set(key, { snap: clean, ...(meta ? { cacheKey: meta.cacheKey, payloadRef: meta.payloadRef } : {}) }, part, v, c);
   };
-  const seedWarm = (sc: HistoryScope, key: string): HistorySnapshot | null => {
+  const seedWarm = (sc: HistoryScope, key: string): { readonly snap: HistorySnapshot; readonly hit: HistoryPeekHit | null } | null => {
     if (opts.signal.aborted || isBlocked()) return null;
     const { c, part, v } = partOf(sc);
     const cached = lru.get(key, part, v, c);
     const warm = peekFor(sc, null);
     if (cached) {
       if (cached.cacheKey && !warm) { lru.delete(key); return null; }
-      if ((!warm && !cached.cacheKey) || (warm && cached.payloadRef === warm.payloadRef)) return cached.snap;
+      if ((!warm && !cached.cacheKey) || (warm && cached.payloadRef === warm.payloadRef)) return { snap: cached.snap, hit: warm };
     }
     const busWarm = !warm && sc.kind === 'thread' ? peekWarmThread(opts.warmBus, key, part, v, c, warm) : null;
     const page = warm?.page ?? busWarm?.page;
@@ -486,7 +524,7 @@ export function createHistoryPager(opts: HistoryPagerOptions): HistoryPager {
         if (fresh) applyRevalidated(myGen, sc, key, fresh.page, 0);
       }, () => undefined);
     }
-    return snap;
+    return { snap, hit: warm };
   };
   const seedPage = (sc: HistoryScope, page: HistoryPageResult): void => {
     const key = historyScopeKey(sc);
@@ -513,7 +551,7 @@ export function createHistoryPager(opts: HistoryPagerOptions): HistoryPager {
     seededEmpty.clear();
     if (reseed && scope && scopeKey) {
       const warm = seedWarm(scope, scopeKey);
-      if (warm) { state.value = warm; queueReval(gen); return; }
+      if (warm) { state.value = warm.snap; queueReval(gen); return; }
     }
     clearState();
   };
@@ -535,13 +573,17 @@ export function createHistoryPager(opts: HistoryPagerOptions): HistoryPager {
       state.value = emptySnapshot(scopeKey, true);
       return;
     }
-    const warm = scope && scopeKey ? seedWarm(scope, scopeKey) : null;
-    state.value = warm ?? emptySnapshot(scopeKey);
-    if (warm && scope) {
+    const seeded = scope && scopeKey ? seedWarm(scope, scopeKey) : null;
+    state.value = seeded?.snap ?? emptySnapshot(scopeKey);
+    if (seeded && scope) {
       let skip = false;
-      if (opts.warmBus && scope.kind === 'thread') {
-        const { c, part, v } = partOf(scope);
-        skip = consumeFreshWarmThread(opts.warmBus, scopeKey, part, v, c, opts.getSeq?.(), peekFor(scope, null));
+      if (scope.kind === 'thread') {
+        const hit = seeded.hit;
+        if (opts.warmBus) {
+          const { c, part, v } = partOf(scope);
+          skip = consumeFreshWarmThread(opts.warmBus, scopeKey, part, v, c, opts.getSeq?.(), hit);
+        }
+        if (!skip && hit?.fresh === true) skip = true;
       }
       if (!skip) queueReval(gen);
     }
@@ -571,6 +613,7 @@ export function createHistoryPager(opts: HistoryPagerOptions): HistoryPager {
       : page.items;
     emitRx(page, reqSeq);
     const nextNodes = mergeRevalidatedNodes(cur.nodes, incoming, opts.getKnownNodes?.());
+    if (myScope.kind === 'channel') refreshFeedNodeRevs(nextNodes, incoming);
     const nextEdges = mergeRevalidatedEdges(cur.edges, page.edges);
     let sums = cur.replySummaries;
     if (page.replySummaries) {
@@ -616,18 +659,24 @@ export function createHistoryPager(opts: HistoryPagerOptions): HistoryPager {
 
   const revalidate = (rOpts?: { readonly force?: boolean }): Promise<boolean> => {
     const force = rOpts?.force === true;
-    if (opts.signal.aborted || !scope || (!needsReval && !force) || !isOnline() || isBlocked()) return Promise.resolve(false);
+    if (opts.signal.aborted || !scope || !isOnline() || isBlocked()) return Promise.resolve(false);
+    const cur = state.peek();
+    if (!cur.fetched && cur.error && !cur.loading) return loadMore().catch(() => false);
+    if (!needsReval && !force) return Promise.resolve(false);
     if (revalInflight && !force) return revalInflight;
     needsReval = false;
     const myGen = gen, myScope = scope, myKey = scopeKey, ac = scopeAc, reqSeq = opts.getStartSeq?.() ?? 0;
-    const run = Promise.resolve().then(() => api.fetchPage({
+    const joined = !force && myScope.kind === 'thread' && opts.warmBus
+      ? (() => { const { part, v } = partOf(myScope); return joinInflightWarmThread(opts.warmBus, myKey, part, v); })()
+      : null;
+    const run = (joined ?? Promise.resolve().then(() => api.fetchPage({
       scope: myScope,
       cursor: null,
       limit: pageSize,
       signal: ac.signal,
       ...(force ? { bypassCache: true } : {}),
       onRevalidated: (fresh) => { applyRevalidated(myGen, myScope, myKey, fresh, reqSeq); },
-    })).then(
+    }))).then(
       (page) => applyRevalidated(myGen, myScope, myKey, page, reqSeq),
       () => false,
     ).finally(() => { if (revalInflight === run) revalInflight = null; });
@@ -650,13 +699,14 @@ export function createHistoryPager(opts: HistoryPagerOptions): HistoryPager {
       const warmCur = snap.cursor;
       const warm = peekFor(myScope, warmCur);
       if (!warm) break;
+      if (warmCur !== null) consumeFeedCursorPrefetch(api, myScope, warmCur, pageSize, partOf(myScope).part.storeId);
       const r = applyPeekedPage(snap, warm.page, opts.getKnownNodes?.() ?? EMPTY_NODES);
       emitRx(warm.page, 0);
       warmPages.push(warm.page);
       snap = r.snap;
       added += r.added;
       hop += 1;
-      if (!cacheOnly && isOnline() && (warmCur === null || warm.stale)) {
+      if (!cacheOnly && isOnline() && (warmCur === null || warm.stale) && !(myScope.kind === 'thread' && warm.fresh === true)) {
         if (warmCur === null) needsReval = false;
         void Promise.resolve().then(() => api.fetchPage({
           scope: myScope, cursor: warmCur, limit: pageSize, signal: ac.signal, onRevalidated,
@@ -673,6 +723,7 @@ export function createHistoryPager(opts: HistoryPagerOptions): HistoryPager {
       if (added > 0 || snap.hasMore === false || hop >= maxBridge) return Promise.resolve(added > 0);
     }
 
+    if (snap.offlineUncached && (cacheOnly || !isOnline())) return Promise.resolve(false);
     state.value = Object.freeze({ ...snap, loading: true, error: false, offlineUncached: false });
 
     const run = (async (): Promise<boolean> => {
@@ -682,8 +733,14 @@ export function createHistoryPager(opts: HistoryPagerOptions): HistoryPager {
         const metaPages: HistoryPageResult[] = [];
         for (; hop < maxBridge; hop++) {
           const reqSeq = opts.getStartSeq?.() ?? Number.POSITIVE_INFINITY;
+          const joined = !cacheOnly && acc.cursor === null && myScope.kind === 'thread' && opts.warmBus
+            ? (() => { const { part, v } = partOf(myScope); return joinInflightWarmThread(opts.warmBus, myKey, part, v); })()
+            : null;
+          if (!cacheOnly && acc.cursor !== null) {
+            consumeFeedCursorPrefetch(api, myScope, acc.cursor, pageSize, partOf(myScope).part.storeId);
+          }
           const page = await awaitWithAbort(
-            Promise.resolve().then(() => api.fetchPage({
+            joined ?? Promise.resolve().then(() => api.fetchPage({
               scope: myScope,
               cursor: acc.cursor,
               limit: pageSize,
@@ -719,10 +776,16 @@ export function createHistoryPager(opts: HistoryPagerOptions): HistoryPager {
         if (!skipLru) saveLru(myScope, myKey, acc);
         return added > 0;
       } catch (err) {
-        if (myGen !== gen || ac.signal.aborted || opts.signal.aborted || isAbortError(err)) return false;
+        if (myGen !== gen || ac.signal.aborted || opts.signal.aborted) return false;
         const cur = state.peek();
+        if (isAbortError(err)) {
+          state.value = Object.freeze({ ...cur, loading: false, error: true });
+          return false;
+        }
         if (isOfflineUncachedErr(err)) {
-          state.value = Object.freeze({ ...cur, loading: false, error: false, offlineUncached: true });
+          // A TypeError while live must latch error (retried on reconnect), not spin offlineUncached.
+          const netErr = !cacheOnly && isOnline();
+          state.value = Object.freeze({ ...cur, loading: false, error: netErr, offlineUncached: !netErr });
           return false;
         }
         state.value = Object.freeze({ ...cur, loading: false, error: true });

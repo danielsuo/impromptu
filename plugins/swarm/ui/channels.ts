@@ -27,6 +27,8 @@ import {
   acquireChannelMuteStore,
   formatUnreadCount,
   isolateChannelMenuTrigger,
+  emitBusIdleWarmHint,
+  getSharedPrefetch,
   normalizeChannelParam,
   sumUnmutedUnread,
 } from './channel_mute.js';
@@ -605,6 +607,32 @@ export function resolveHiddenChannelFallback(
   };
 }
 
+/** Canonical channel head-page URL shared with Workbench nav/idleWarm prefetch keys. */
+export function channelHeadPrefetchUrl(channel: string, storeId?: string): string {
+  const ch = channel.trim() || MAIN_CHANNEL;
+  const sid = storeId?.trim() || 'default';
+  return `/api/feed?channel=${encodeURIComponent(ch)}&limit=75${sid === 'default' ? '' : `&store_id=${encodeURIComponent(sid)}`}`;
+}
+
+/** Picks the single highest-priority unread non-active, unmuted channel (mentions first, then count). */
+export function pickTopUnreadChannel(
+  channels: readonly Pick<ChatChannelItem, 'id'>[],
+  unread: ReadonlyMap<string, number>,
+  activeChannel: string,
+  muted?: ReadonlySet<string>,
+): string {
+  const mentions = getUnreadMentions(unread);
+  let best = '', bestM = -1, bestU = 0;
+  for (const c of channels) {
+    if (!c.id || c.id === activeChannel || muted?.has(c.id)) continue;
+    const u = unread.get(c.id) ?? 0;
+    if (u <= 0) continue;
+    const m = mentions.get(c.id) ?? 0;
+    if (m > bestM || (m === bestM && u > bestU)) { best = c.id; bestM = m; bestU = u; }
+  }
+  return best;
+}
+
 /** Handle for updating or inspecting the slide-over `<imp-drawer>` channel panel and its host trigger. */
 export interface ChannelListController {
   update(
@@ -918,6 +946,10 @@ export function createChannelListController(
       if (suppressSelect || opts.signal.aborted) return;
       const next = row.dataset['channel'] ?? '';
       if (!next) return;
+      if (next !== lastActive) {
+        const pf = getSharedPrefetch();
+        if (pf) void pf.consume(channelHeadPrefetchUrl(next, pf.scope.storeId));
+      }
       closeDrawer();
       if (next === lastActive) return;
       lastActive = next;
@@ -1090,9 +1122,52 @@ export function createChannelListController(
         signal: opts.signal,
       });
 
+      let chPfKey = '', chPfPromoted = '';
+      const chPfCancel = (force = false): void => {
+        const pf = getSharedPrefetch();
+        if (pf && chPfKey && (force || chPfKey !== chPfPromoted)) pf.cancel(chPfKey);
+        chPfKey = '';
+        if (force && chPfPromoted) { pf?.cancel(chPfPromoted); chPfPromoted = ''; }
+      };
+      const chIdOf = (t: EventTarget | null): string =>
+        (t as Partial<Element> | null)?.closest?.<HTMLElement>('.swarm-channel-row')?.dataset['channel']?.trim() ?? '';
+      const chPfArm = (id: string, source: 'hover' | 'keyboard' | 'pointerdown'): void => {
+        if (!id || id === lastActive) { chPfCancel(); return; }
+        const pf = getSharedPrefetch();
+        if (!pf) return;
+        const key = channelHeadPrefetchUrl(id, pf.scope.storeId);
+        if (source === 'pointerdown') {
+          if (chPfKey && chPfKey !== key) chPfCancel();
+          chPfPromoted = key; chPfKey = '';
+        } else {
+          if (chPfKey === key) return;
+          chPfCancel();
+        }
+        if (pf.intent(key, (c) => c.fetch(key), { source, domain: `feed:${id}` }) && source !== 'pointerdown') chPfKey = key;
+      };
+      const pfLo = { passive: true, signal: opts.signal };
+      listNav.addEventListener('pointerover', (ev) => {
+        if ((ev as Partial<PointerEvent>).pointerType !== 'touch') chPfArm(chIdOf(ev.target), 'hover');
+      }, pfLo);
+      listNav.addEventListener('pointerout', (ev) => {
+        const id = chIdOf(ev.target);
+        if (id && chIdOf((ev as PointerEvent).relatedTarget) !== id) chPfCancel();
+      }, pfLo);
+      listNav.addEventListener('pointerleave', () => chPfCancel(), pfLo);
+      listNav.addEventListener('focusin', (ev) => chPfArm(chIdOf(ev.target), 'keyboard'), pfLo);
+      listNav.addEventListener('focusout', (ev) => {
+        const id = chIdOf(ev.target);
+        if (id && chIdOf((ev as FocusEvent).relatedTarget) !== id) chPfCancel();
+      }, pfLo);
+      listNav.addEventListener('pointerdown', (ev) => {
+        const btn = (ev as Partial<PointerEvent>).button;
+        if (btn === undefined || btn === 0) chPfArm(chIdOf(ev.target), 'pointerdown');
+      }, pfLo);
+      opts.signal.addEventListener('abort', () => chPfCancel(true), { once: true });
+
       d.addEventListener('imp-open-change', (ev: Event) => {
         const isOpen = Boolean((ev as CustomEvent<{ open?: boolean }>).detail?.open);
-        if (!isOpen) opts.onClose?.();
+        if (!isOpen) { chPfCancel(true); opts.onClose?.(); }
         syncTrigger();
         if (isOpen) {
           clearTranslate();
@@ -1284,7 +1359,10 @@ export function createChannelListController(
     const act = lastActivity!;
     const hasWm = typeof act.watermark === 'number' && Number.isFinite(act.watermark);
     if (!act.complete && !hasWm && !unreadPublished) return;
-    if (opts.bus) setBusChannelUnread(opts.bus, lastUnread);
+    if (opts.bus) {
+      setBusChannelUnread(opts.bus, lastUnread);
+      emitBusIdleWarmHint(opts.bus, 'unread_channel', pickTopUnreadChannel(lastChannels, lastUnread, lastActive, mutes?.muted.peek()) || null);
+    }
     if (crumbEnabled && !lastHasOpenThread && !(opts.bus && threadCrumbOpen.has(opts.bus))) syncCrumb(lastActive, lastChannels);
     const count = sumUnread();
     const mentions = sumMentions();

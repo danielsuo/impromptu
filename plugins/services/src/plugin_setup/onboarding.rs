@@ -5,14 +5,15 @@
 //! find/update instructions, format hints, and `last_verified` stamp live strictly in
 //! `plugin.toml [setup]`. This module holds zero provider-specific copy or URLs.
 
-use super::{AuthSetupStatus, BinarySetupStatus, PluginSetupState};
+use super::{AuthSetupStatus, BinaryProbeOutcome, BinarySetupStatus, PluginSetupState, SetupProbe};
 use crate::secrets::{PluginSecretStatus, SecretBackend};
 use crate::settings::CONTRACT_AGENT_RUNTIME;
 use impromptu_core::plugin::{
     check_no_secret_refs, is_strict_https_url, is_valid_plugin_ident, validate_manifest_setup,
-    ManifestSetup, PluginSpec, SetupAuthDecl, SetupSecretDecl, SetupStepDecl, SetupStepKind,
-    SetupValidateKind,
+    ManifestSetup, PluginSpec, SetupAuthDecl, SetupBinaryDecl, SetupSecretDecl, SetupStepDecl,
+    SetupStepKind, SetupValidateKind,
 };
+use impromptu_core::redact::redact_secrets;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -366,6 +367,173 @@ pub(super) fn auth_alt_keys_satisfied(
             .any(|sk| secrets.iter().any(|s| s.key == *sk && s.present))
 }
 
+fn is_ascii_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn matches_identity_alt(output: &str, alt: &str) -> bool {
+    let mut rest = alt;
+    let anchor_start = rest.strip_prefix('^').map(|r| rest = r).is_some();
+    let anchor_end = rest.strip_suffix('$').map(|r| rest = r).is_some();
+    let word_start = rest.strip_prefix(r"\b").map(|r| rest = r).is_some();
+    let word_end = rest.strip_suffix(r"\b").map(|r| rest = r).is_some();
+    if rest.is_empty() {
+        return false;
+    }
+    // Preserve exact literal substring matching for banners/fixtures containing literal anchor
+    // characters (e.g. `imp/tests/inproc_builtins_test.rs` echoing raw `identity_match`).
+    if output.contains(alt) {
+        return true;
+    }
+    let check_bounds = |line: &str, start: usize| {
+        let bytes = line.as_bytes();
+        let end = start + rest.len();
+        if word_start {
+            let prev = start > 0 && is_ascii_word_byte(bytes[start - 1]);
+            let cur = is_ascii_word_byte(bytes[start]);
+            if prev == cur {
+                return false;
+            }
+        }
+        if word_end {
+            let last = is_ascii_word_byte(bytes[end - 1]);
+            let next = end < bytes.len() && is_ascii_word_byte(bytes[end]);
+            if last == next {
+                return false;
+            }
+        }
+        true
+    };
+    output.lines().any(|line| match (anchor_start, anchor_end) {
+        (true, true) => line == rest && check_bounds(line, 0),
+        (true, false) => line.starts_with(rest) && check_bounds(line, 0),
+        (false, true) => line.ends_with(rest) && check_bounds(line, line.len() - rest.len()),
+        (false, false) => line.match_indices(rest).any(|(pos, _)| check_bounds(line, pos)),
+    })
+}
+
+/// Zero-ReDoS matcher for `[[setup.requires_binaries]].identity_match` supporting `|`
+/// alternatives, line anchors (`^`, `$`), and leading/trailing ASCII word boundaries (`\b`).
+pub(super) fn matches_identity_pattern(output: &str, pattern: &str) -> bool {
+    pattern
+        .split('|')
+        .map(str::trim)
+        .filter(|alt| !alt.is_empty())
+        .any(|alt| matches_identity_alt(output, alt))
+}
+
+/// Failure returned by [`verify_auth_binary_identity`] before executing an auth command.
+pub(super) enum AuthBinaryIdentityError {
+    Missing { binary: String, prog: String, recovery: String },
+    Failed { message: String, recovery: String },
+}
+
+impl AuthBinaryIdentityError {
+    pub(super) fn into_action_error(self) -> String {
+        match self {
+            Self::Missing { binary, .. } => {
+                format!("binary '{binary}' failed identity check: binary not found on PATH")
+            }
+            Self::Failed { message, .. } => message,
+        }
+    }
+}
+
+/// Guards `[setup.auth]` command execution (`probe_cmd`, `login_cmd`, `device_login_cmd`,
+/// `logout_cmd`) against PATH-colliding or missing binaries when the matching
+/// `[[setup.requires_binaries]]` entry declares `identity_match`. Returns `Ok(())` when no
+/// `identity_match` is declared.
+pub(super) fn verify_auth_binary_identity(
+    raw_prog: Option<&str>,
+    spec: &PluginSpec,
+    requires_binaries: &[SetupBinaryDecl],
+    probe: &dyn SetupProbe,
+) -> Result<(), AuthBinaryIdentityError> {
+    let Some(prog) = raw_prog else {
+        return Ok(());
+    };
+    let Some(decl) = requires_binaries
+        .iter()
+        .find(|b| b.effective_binary() == prog && b.identity_match.is_some())
+    else {
+        return Ok(());
+    };
+    let id_pat = decl.identity_match.as_deref().unwrap_or("");
+    let bin = decl.effective_binary();
+    let recovery = match decl.config_key.as_deref() {
+        Some(key) => format!(
+            "Install the official {} (`{bin}`) or set `[plugins.{}].{key}` to its path, then retry.",
+            decl.name, spec.name
+        ),
+        None => format!("Install the official {} (`{bin}`) on PATH, then retry.", decl.name),
+    };
+    let override_path = decl
+        .config_key
+        .as_deref()
+        .and_then(|k| super::lookup_config_string(spec, k))
+        .filter(|c| super::is_valid_binary_override(c));
+    match probe.probe_binary(decl, override_path) {
+        BinaryProbeOutcome::Found { path, version_output } => {
+            if matches_identity_pattern(&version_output, id_pat) {
+                Ok(())
+            } else {
+                Err(AuthBinaryIdentityError::Failed {
+                    message: format!(
+                        "binary '{bin}' at '{path}' failed identity check (output did not match expected tool)"
+                    ),
+                    recovery,
+                })
+            }
+        }
+        BinaryProbeOutcome::Error(err) => Err(AuthBinaryIdentityError::Failed {
+            message: format!("binary '{bin}' failed identity check: {}", redact_secrets(&err)),
+            recovery,
+        }),
+        BinaryProbeOutcome::Missing => Err(AuthBinaryIdentityError::Missing {
+            binary: bin.to_string(),
+            prog: redact_secrets(override_path.unwrap_or(bin)),
+            recovery,
+        }),
+    }
+}
+
+/// Returns a `NeedsSecret` gate when `credential_mode = "api_key"` is active and no declared API
+/// key (or `satisfies_secrets` entry) is configured, even if all declared secrets are `optional`
+/// or a CLI login is active.
+pub(super) fn api_key_mode_missing_secret_gate(
+    plugin: &str,
+    credential_mode: CredentialMode,
+    auth_decl: Option<&SetupAuthDecl>,
+    secrets: &[PluginSecretStatus],
+) -> Option<(PluginSetupState, String, String)> {
+    if credential_mode != CredentialMode::ApiKey {
+        return None;
+    }
+    let keys: Vec<&str> = match auth_decl {
+        Some(a) if !a.satisfies_secrets.is_empty() => {
+            if auth_alt_keys_satisfied(a, secrets) {
+                return None;
+            }
+            a.satisfies_secrets.iter().map(String::as_str).collect()
+        }
+        _ => {
+            if secrets.is_empty() || secrets.iter().any(|s| s.present) {
+                return None;
+            }
+            secrets.iter().map(|s| s.key.as_str()).collect()
+        }
+    };
+    let first = keys.first().copied().unwrap_or("API_KEY");
+    Some((
+        PluginSetupState::NeedsSecret,
+        format!(
+            "Plugin '{plugin}' requires a configured API key ({}) for credential_mode = 'api_key'",
+            keys.join(", ")
+        ),
+        format!("Run `imp secret set {first} --plugin {plugin}`"),
+    ))
+}
+
 /// Freshness classification of `[setup].last_verified`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -567,6 +735,7 @@ pub(super) struct OnboardingInputs<'a> {
     pub binaries: &'a [BinarySetupStatus],
     pub auth: Option<&'a AuthSetupStatus>,
     pub secrets: &'a [PluginSecretStatus],
+    pub credential_mode: CredentialMode,
     pub checked_at_ms: i64,
 }
 
@@ -580,11 +749,13 @@ pub(super) fn has_onboarding_metadata(setup: &ManifestSetup) -> bool {
 pub(super) fn annotate_secret_auth_flags(
     secrets: &mut [PluginSecretStatus],
     auth: Option<&AuthSetupStatus>,
+    allow_auth_satisfaction: bool,
 ) {
     for s in secrets {
-        let sat_by_auth = auth.is_some_and(|a| {
-            a.authenticated && a.satisfies_secrets.iter().any(|k| k == &s.key)
-        });
+        let sat_by_auth = allow_auth_satisfaction
+            && auth.is_some_and(|a| {
+                a.authenticated && a.satisfies_secrets.iter().any(|k| k == &s.key)
+            });
         s.satisfied_by_auth = sat_by_auth;
         s.can_override = s.present || sat_by_auth;
     }
@@ -620,17 +791,37 @@ pub(super) fn build_onboarding_report(
     }
     sources.sort();
 
-    let auth_ok = inp.auth.is_none_or(|a| a.authenticated || a.satisfied_by_secret);
+    let allow_secret_for_auth = !matches!(
+        inp.credential_mode,
+        CredentialMode::CliLogin | CredentialMode::Subscription
+    );
+    let allow_auth_for_secret = inp.credential_mode != CredentialMode::ApiKey;
+    let auth_ok = inp.auth.is_none_or(|a| {
+        (!allow_auth_for_secret && !a.satisfies_secrets.is_empty())
+            || a.authenticated
+            || (allow_secret_for_auth && a.satisfied_by_secret)
+    });
     let required_secrets_ok = inp.secrets.iter().all(|s| {
         s.optional
             || s.present
+            || s.satisfied_by_auth
             || inp.auth.is_some_and(|a| {
-                (a.authenticated || a.satisfied_by_secret)
+                ((allow_auth_for_secret && a.authenticated)
+                    || (allow_secret_for_auth && a.satisfied_by_secret))
                     && a.satisfies_secrets.iter().any(|k| k == &s.key)
             })
     });
+    let api_key_missing = api_key_mode_missing_secret_gate(
+        "",
+        inp.credential_mode,
+        inp.setup.auth.as_ref(),
+        inp.secrets,
+    )
+    .is_some();
+    let has_eligible_cred = (allow_auth_for_secret && cli_auth)
+        || (allow_secret_for_auth && !detected_secret_keys.is_empty());
     let already_authenticated =
-        (cli_auth || !detected_secret_keys.is_empty()) && auth_ok && required_secrets_ok;
+        has_eligible_cred && auth_ok && required_secrets_ok && !api_key_missing;
     let can_override_key = !inp.setup.secrets.is_empty()
         && (already_authenticated || !detected_secret_keys.is_empty());
     let auto_detected = SetupAutoDetect {
@@ -646,7 +837,7 @@ pub(super) fn build_onboarding_report(
         .setup
         .steps
         .iter()
-        .map(|st| evaluate_step(st, inp, &auto_detected, required_secrets_ok))
+        .map(|st| evaluate_step(st, inp, &auto_detected, required_secrets_ok, api_key_missing))
         .collect();
 
     Some(SetupOnboardingReport {
@@ -666,7 +857,13 @@ fn evaluate_step(
     inp: &OnboardingInputs<'_>,
     auto: &SetupAutoDetect,
     required_secrets_ok: bool,
+    api_key_missing: bool,
 ) -> SetupStepView {
+    let allow_secret_for_auth = !matches!(
+        inp.credential_mode,
+        CredentialMode::CliLogin | CredentialMode::Subscription
+    );
+    let allow_auth_for_secret = inp.credential_mode != CredentialMode::ApiKey;
     let (status, detail) = match st.kind {
         SetupStepKind::Detect => {
             if inp.state == PluginSetupState::Error {
@@ -699,22 +896,33 @@ fn evaluate_step(
         }
         SetupStepKind::Auth => match inp.auth {
             Some(a) if a.authenticated => {
-                (SetupStepStatus::Complete, Some("Active CLI sign-in detected".into()))
+                let note = if !allow_auth_for_secret && !a.satisfies_secrets.is_empty() {
+                    "Active CLI sign-in detected (unused while credential_mode = 'api_key')"
+                } else {
+                    "Active CLI sign-in detected"
+                };
+                (SetupStepStatus::Complete, Some(note.into()))
             }
-            Some(a) if a.satisfied_by_secret => (
+            Some(a) if allow_secret_for_auth && a.satisfied_by_secret => (
                 SetupStepStatus::Skipped,
                 Some("Satisfied by configured API key (CLI sign-in still available)".into()),
+            ),
+            Some(a) if !allow_auth_for_secret && !a.satisfies_secrets.is_empty() => (
+                SetupStepStatus::Optional,
+                Some("Not required while credential_mode = 'api_key'".into()),
             ),
             Some(_) if !inp.binaries_ready => {
                 (SetupStepStatus::Pending, Some("Install required CLI first".into()))
             }
-            Some(_) if st.optional => (SetupStepStatus::Optional, None),
+            Some(_) if st.optional && allow_secret_for_auth => (SetupStepStatus::Optional, None),
             Some(_) => (SetupStepStatus::ActionRequired, None),
             None if auto.already_authenticated => (SetupStepStatus::Skipped, None),
             None if st.optional => (SetupStepStatus::Optional, None),
             None => (SetupStepStatus::Pending, None),
         },
-        SetupStepKind::Secret => evaluate_secret_step(st, inp, required_secrets_ok),
+        SetupStepKind::Secret => {
+            evaluate_secret_step(st, inp, required_secrets_ok, api_key_missing)
+        }
         SetupStepKind::Verify => match inp.state {
             PluginSetupState::Ready => (SetupStepStatus::Complete, Some("Provider is ready".into())),
             PluginSetupState::Error => (SetupStepStatus::ActionRequired, None),
@@ -751,7 +959,13 @@ fn evaluate_secret_step(
     st: &SetupStepDecl,
     inp: &OnboardingInputs<'_>,
     required_secrets_ok: bool,
+    api_key_missing: bool,
 ) -> (SetupStepStatus, Option<String>) {
+    let allow_secret_for_auth = !matches!(
+        inp.credential_mode,
+        CredentialMode::CliLogin | CredentialMode::Subscription
+    );
+    let allow_auth_for_secret = inp.credential_mode != CredentialMode::ApiKey;
     if let Some(ref key) = st.secret_key {
         let sec = inp.secrets.iter().find(|s| &s.key == key);
         if let Some(s) = sec.filter(|s| s.present) {
@@ -759,18 +973,33 @@ fn evaluate_secret_step(
             return (SetupStepStatus::Complete, Some(format!("Configured via {tier} ({key})")));
         }
         if let Some(a) = inp.auth.filter(|a| a.satisfies_secrets.iter().any(|k| k == key)) {
-            if a.authenticated {
+            if sec.is_some_and(|s| s.satisfied_by_auth)
+                || (allow_auth_for_secret && a.authenticated)
+            {
                 return (
                     SetupStepStatus::Skipped,
                     Some("Satisfied by active CLI sign-in".into()),
                 );
             }
-            if a.satisfied_by_secret {
+            if allow_secret_for_auth && a.satisfied_by_secret {
                 return (
                     SetupStepStatus::Skipped,
                     Some("Satisfied by another configured API key".into()),
                 );
             }
+        }
+        let required_by_mode = api_key_missing
+            && match inp.setup.auth.as_ref() {
+                Some(a) if !a.satisfies_secrets.is_empty() => {
+                    a.satisfies_secrets.iter().any(|k| k == key)
+                }
+                _ => true,
+            };
+        if required_by_mode {
+            return (
+                SetupStepStatus::ActionRequired,
+                Some("Required for credential_mode = 'api_key'".into()),
+            );
         }
         let is_opt = st.optional || sec.is_some_and(|s| s.optional);
         return if is_opt {
@@ -782,11 +1011,17 @@ fn evaluate_secret_step(
 
     let present: Vec<&str> =
         inp.secrets.iter().filter(|s| s.present).map(|s| s.key.as_str()).collect();
-    if !present.is_empty() && required_secrets_ok {
+    if !present.is_empty() && required_secrets_ok && !api_key_missing {
         return (SetupStepStatus::Complete, Some(format!("Configured: {}", present.join(", "))));
     }
-    if inp.auth.is_some_and(|a| a.authenticated) && required_secrets_ok {
+    if allow_auth_for_secret && inp.auth.is_some_and(|a| a.authenticated) && required_secrets_ok {
         return (SetupStepStatus::Skipped, Some("Satisfied by active CLI sign-in".into()));
+    }
+    if api_key_missing {
+        return (
+            SetupStepStatus::ActionRequired,
+            Some("Required for credential_mode = 'api_key'".into()),
+        );
     }
     if st.optional || (!inp.secrets.is_empty() && inp.secrets.iter().all(|s| s.optional)) {
         (SetupStepStatus::Optional, None)

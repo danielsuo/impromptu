@@ -1307,6 +1307,272 @@ fn loop_breaker_does_not_false_trip_on_normal_dev_loops_or_auth_test_output() {
     );
 }
 
+#[test]
+fn loop_breaker_strips_preambles_and_workspace_roots_while_catching_real_loops() {
+    use impromptu_shell::{LoopBreaker, LoopBreakerState};
+    use impromptu_turn::{ToolCall, ToolResult};
+    use std::path::Path;
+
+    let cfg = LoopBreaker::default().max_streak(3);
+    let ws = Path::new("/work/ws-123/repo");
+    let done_payload = |id: &str, name: &str, out: Result<&str, &str>| {
+        let ok = out.is_ok();
+        let tr = ToolResult {
+            id: id.into(),
+            name: name.into(),
+            output: out.map(str::to_owned).map_err(str::to_owned),
+            parts: vec![],
+        };
+        json!({ "ok": ok, "result": tr })
+    };
+    let shell_call = |id: &str, cmd: &str| ToolCall {
+        id: id.into(),
+        name: "run_shell_command".into(),
+        args: json!({ "command": cmd }),
+        signature: None,
+    };
+
+    // 1. Distinct failing commands sharing `$(...)`, `eval "$(...)"`, `source`, `export`, quoted
+    //    env assignments, `#` comments, `cd <ws> &&`, `for` headers, repo-root flags, `2>/dev/null`,
+    //    and heredocs must produce distinct signatures and never false-trip.
+    let groups: &[(&str, &[&str])] = &[
+        (
+            "leading cmd-subst preamble",
+            &[
+                "$(./scripts/toolchain.sh) cargo test a",
+                "$(./scripts/toolchain.sh) cargo test b",
+                "$(./scripts/toolchain.sh) node test_c.ts",
+                "$(./scripts/toolchain.sh) ./verify.sh --case d",
+            ],
+        ),
+        (
+            "eval cmd-subst preamble (including mid-chain and nested quotes)",
+            &[
+                r#"eval "$(./scripts/toolchain.sh --root "$(pwd)")" && ASSETS_ROOT="$(pwd)" node tests/a.ts"#,
+                r#"eval "$(./scripts/toolchain.sh --root "$(pwd)")" && ASSETS_ROOT="$(pwd)" node tests/b.ts"#,
+                r#"./scripts/build.sh && eval "$(./scripts/toolchain.sh --root "$(pwd)")" && node tests/c.ts"#,
+                r#"eval "$(bash scripts/toolchain.sh --root .)" && cargo test d"#,
+            ],
+        ),
+        (
+            "cd workspace root, line continuation, and source preamble",
+            &[
+                "cd /work/ws-123/repo && \\\nsource ./scripts/toolchain.sh && cargo test a 2>/dev/null",
+                "cd /work/ws-123/repo && . ./scripts/toolchain.sh && cargo test b &>/dev/null",
+                "(cd /work/ws-123/repo && source ./scripts/toolchain.sh && node tests/c.ts)",
+                "cd /work/ws-123/repo && ls /work/ws-123/repo",
+            ],
+        ),
+        (
+            "comment, export, quoted/unquoted env assignment, and for-loop header",
+            &[
+                "# check ./scripts/audit.sh\nexport NODE_BIN=/opt/toolchain/bin/node\ncargo test a",
+                "# check ./scripts/audit.sh\nexport NODE_BIN=/opt/toolchain/bin/node\ncargo test b",
+                "# check ./scripts/audit.sh\nexport NODE_BIN=/opt/toolchain/bin/node\ncargo test c",
+                "NODE_BIN=\"$(./scripts/toolchain.sh --root . | awk -F= '/^NODE_BIN=/{print $2}')\"\nnode tests/a.ts",
+                "NODE_BIN=$(cd .. && pwd)/bin/node && node tests/b.ts",
+                "for p in /usr/bin/node \"$HOME\"/.nvm/versions/node/*/bin/node; do test -x \"$p\"; done && cargo test c",
+                "for p in /usr/bin/node \"$HOME\"/.nvm/versions/node/*/bin/node; do test -x \"$p\"; done && cargo test d",
+                "for p in /usr/bin/node \"$HOME\"/.nvm/versions/node/*/bin/node; do test -x \"$p\"; done && cargo test e",
+            ],
+        ),
+        (
+            "repo-root CLI flags and heredoc/inline code",
+            &[
+                "jj -R /work/ws-123/repo diff",
+                "jj -R /work/ws-123/repo log",
+                "git -C /work/ws-123/repo status",
+                "./scripts/doctor.sh --root /work/ws-123/repo --strict",
+                "python3 - <<'PY'\nfrom pathlib import Path\np = Path('src/shared.rs')\nPY\ncargo test a",
+                "python3 - <<'PY'\nfrom pathlib import Path\np = Path('src/shared.rs')\nPY\ncargo test b",
+                "python3 -c 'import pathlib; pathlib.Path(\"src/shared.rs\")' && cargo test c",
+            ],
+        ),
+    ];
+    for (label, cmds) in groups {
+        let mut st = LoopBreakerState::default();
+        let mut sigs = std::collections::BTreeSet::new();
+        for (i, cmd) in cmds.iter().enumerate() {
+            let id = format!("g{i}");
+            st.on_tool_call(&cfg, &shell_call(&id, cmd));
+            // Use an identical timeout error to prove distinct commands stay distinct by signature
+            // and target even when they fail with the same exit output.
+            let out = "exit_code: 124\nstdout:\n\nstderr:\nCommand timed out after 120s.\n";
+            st.on_tool_done(&cfg, &done_payload(&id, "run_shell_command", Ok(out)), None);
+            sigs.insert(st.last_sig.clone().unwrap());
+            assert!(
+                st.on_step_start().is_ok(),
+                "{label} falsely tripped at step {i}: {:?} (streaks={:?})",
+                st.reason,
+                st.target_fail_streaks
+            );
+        }
+        assert_eq!(sigs.len(), cmds.len(), "{label} should yield distinct failure signatures");
+        for key in st.target_fail_streaks.keys() {
+            assert!(
+                !key.contains("toolchain")
+                    && !key.contains("audit.sh")
+                    && !key.contains("NODE_BIN")
+                    && !key.contains("ws-123")
+                    && !key.contains("shared.rs")
+                    && !key.contains("dev/null")
+                    && key != ".",
+                "{label} leaked preamble/workspace target key: {key:?}"
+            );
+        }
+    }
+
+    // 2. Explicit workspace_root drops bare-root targets (even without `cd`) and normalizes
+    //    in-workspace paths (without mis-stripping sibling prefix `/work/ws-123/repo-other`).
+    let mut st_ws = LoopBreakerState::default();
+    for (i, (name, args)) in [
+        ("grep", json!({"path": "/work/ws-123/repo", "pattern": "alpha"})),
+        ("grep", json!({"path": ".", "pattern": "beta"})),
+        ("run_shell_command", json!({"command": "ls /work/ws-123/repo/"})),
+        ("run_shell_command", json!({"command": "cat /work/ws-123/repo/src/a.rs"})),
+        ("run_shell_command", json!({"command": "cat /work/ws-123/repo/src/b.rs"})),
+        ("run_shell_command", json!({"command": "cat /work/ws-123/repo-other/src/a.rs"})),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = format!("w{i}");
+        st_ws.on_tool_call_in(
+            &cfg,
+            &ToolCall { id: id.clone(), name: name.into(), args, signature: None },
+            Some(ws),
+        );
+        let out = format!("exit_code: 2\nstderr:\nerr {i}\n");
+        let res = if name == "run_shell_command" { Ok(out.as_str()) } else { Err(out.as_str()) };
+        st_ws.on_tool_done(&cfg, &done_payload(&id, name, res), None);
+    }
+    assert!(st_ws.on_step_start().is_ok(), "unexpected trip: {:?}", st_ws.reason);
+    assert_eq!(st_ws.target_fail_streaks.get("src/a.rs"), Some(&1));
+    assert_eq!(st_ws.target_fail_streaks.get("src/b.rs"), Some(&1));
+    assert_eq!(st_ws.target_fail_streaks.get("/work/ws-123/repo-other/src/a.rs"), Some(&1));
+    assert!(!st_ws.target_fail_streaks.contains_key("/work/ws-123/repo"));
+    assert!(!st_ws.target_fail_streaks.contains_key("."));
+
+    // 3. True repeated identical failing command still trips, including trivial whitespace and
+    //    outer subshell wrappers; quoted whitespace stays distinct.
+    let mut st_same = LoopBreakerState::default();
+    for (i, cmd) in [
+        "eval \"$(./scripts/toolchain.sh)\" && cargo test broken",
+        "  eval \"$(./scripts/toolchain.sh)\"   &&   cargo test broken  \n",
+        "( eval \"$(./scripts/toolchain.sh)\" && cargo test broken )",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = format!("s{i}");
+        st_same.on_tool_call(&cfg, &shell_call(&id, cmd));
+        st_same.on_tool_done(
+            &cfg,
+            &done_payload(&id, "run_shell_command", Ok("exit_code: 101\nstderr:\nboom\n")),
+            None,
+        );
+        if i < 2 {
+            assert!(st_same.on_step_start().is_ok());
+        }
+    }
+    let same_err = st_same.on_step_start().unwrap_err();
+    assert!(same_err.contains("failed 3 consecutive times"), "got: {same_err}");
+
+    let mut st_quoted = LoopBreakerState::default();
+    for (i, cmd) in ["echo 'a b'", "echo 'a  b'", "echo 'a   b'"].into_iter().enumerate() {
+        let id = format!("q{i}");
+        st_quoted.on_tool_call(&cfg, &shell_call(&id, cmd));
+        st_quoted.on_tool_done(
+            &cfg,
+            &done_payload(&id, "run_shell_command", Ok("exit_code: 1\nstderr:\nboom\n")),
+            None,
+        );
+    }
+    assert!(st_quoted.on_step_start().is_ok(), "quoted whitespace must remain distinct");
+
+    // 4. Genuine cross-tool repeated failures on the same file (including workspace-normalized
+    //    `.env`, `source .env`, `bash -c`, `eval`, standalone `cd`, and URLs inside `eval $(...)`)
+    //    still trip at `max_streak`.
+    let mut st_env = LoopBreakerState::default();
+    for (id, name, args, out) in [
+        ("e1", "read_file", json!({"file_path": "/work/ws-123/repo/.env"}), Err("missing")),
+        ("e2", "run_shell_command", json!({"command": "cd /work/ws-123/repo && source .env && true"}), Ok("exit_code: 1\n")),
+        ("e3", "run_shell_command", json!({"command": "bash -c 'cat .env'"}), Ok("exit_code: 2\n")),
+    ] {
+        st_env.on_tool_call_in(
+            &cfg,
+            &ToolCall { id: id.into(), name: name.into(), args, signature: None },
+            Some(ws),
+        );
+        st_env.on_tool_done(&cfg, &done_payload(id, name, out), None);
+    }
+    let env_err = st_env.on_step_start().unwrap_err();
+    assert!(
+        env_err.contains("cross-tool repeated failure targeting '.env'"),
+        "got: {env_err}"
+    );
+
+    let mut st_secret = LoopBreakerState::default();
+    for (id, cmd) in [
+        ("x1", "cd /etc/secret_dir"),
+        ("x2", "eval \"cat /etc/secret_dir\""),
+        ("x3", "$(which ls) /etc/secret_dir"),
+    ] {
+        st_secret.on_tool_call(&cfg, &shell_call(id, cmd));
+        st_secret.on_tool_done(
+            &cfg,
+            &done_payload(id, "run_shell_command", Ok("exit_code: 2\nstderr:\nno such file\n")),
+            None,
+        );
+    }
+    assert!(
+        st_secret
+            .on_step_start()
+            .unwrap_err()
+            .contains("cross-tool repeated failure targeting '/etc/secret_dir'")
+    );
+
+    let mut st_url = LoopBreakerState::default();
+    st_url.on_tool_call(
+        &cfg,
+        &shell_call("u1", r#"eval "$(curl https://example.com/install.sh)""#),
+    );
+    assert_eq!(
+        st_url.pending["u1"].targets,
+        vec!["https://example.com/install.sh".to_string()]
+    );
+    st_url.on_tool_call(&cfg, &shell_call("u1b", "eval cat /etc/secret_dir"));
+    assert_eq!(st_url.pending["u1b"].targets, vec!["/etc/secret_dir".to_string()]);
+    st_url.on_tool_call(&cfg, &shell_call("u1c", "exec -c /bin/cat /etc/secret_dir"));
+    assert_eq!(st_url.pending["u1c"].targets, vec!["/etc/secret_dir".to_string()]);
+    st_url.on_tool_call(
+        &cfg,
+        &shell_call("u1d", "cat <<EOF>/tmp/out\nhi\nEOF\ncat /etc/shadow"),
+    );
+    assert_eq!(
+        st_url.pending["u1d"].targets,
+        vec!["/tmp/out".to_string(), "/etc/shadow".to_string()]
+    );
+    st_url.on_tool_call(&cfg, &shell_call("u1e", r#"cat "$(pwd)/.env""#));
+    assert_eq!(st_url.pending["u1e"].targets, vec![".env".to_string()]);
+    st_url.on_tool_call(&cfg, &shell_call("u1f", "source .env.local && true"));
+    assert_eq!(st_url.pending["u1f"].targets, vec![".env.local".to_string()]);
+    let deep_a = format!("{}false{}", "( ".repeat(64), " )".repeat(64));
+    let deep_b = format!("{}false{}", "( ".repeat(65), " )".repeat(65));
+    st_url.on_tool_call(&cfg, &shell_call("u1g", &deep_a));
+    st_url.on_tool_call(&cfg, &shell_call("u1h", &deep_b));
+    assert_ne!(st_url.pending["u1g"].args_hash, st_url.pending["u1h"].args_hash);
+
+    // 5. UTF-8 paths survive tokenization and unquoting cleanly.
+    let mut st_utf8 = LoopBreakerState::default();
+    st_utf8.on_tool_call_in(
+        &cfg,
+        &shell_call("u2", r#"cd /work/ws-123/repo && cat "/work/ws-123/repo/docs/café.md""#),
+        Some(ws),
+    );
+    assert_eq!(st_utf8.pending["u2"].targets, vec!["docs/café.md".to_string()]);
+}
+
 #[tokio::test]
 async fn sandbox_ring3b_network_namespace_default_opt_out_fallback_and_require() {
     use impromptu_shell::{

@@ -1097,3 +1097,58 @@ fn thread_reply_wake_carries_root_thread_id_and_prefix_fork_lifecycle_clears_cle
     let snap_done = collect_activity_snapshot(&st, clk.load(Ordering::SeqCst) + 10, Default::default()).unwrap();
     assert!(snap_done.by_thread.is_empty(), "all activity must clear: {snap_done:?}");
 }
+
+#[test]
+fn fork_consumed_seqs_prunes_below_floor_before_evicting_out_of_order() {
+    let (st, _clk) = clocked_store(false, 0, true);
+    register_agent(&st, "lead", &["lead"], &[]);
+
+    // Seed 512 entries (`1..=512`) with contiguous `consumed_wake_seq = 100`.
+    let initial: Vec<u64> = (1..=512).collect();
+    actor_patch_meta(
+        &st,
+        &agent("lead"),
+        "lead",
+        [
+            (META_CONSUMED_WAKE_SEQ.into(), Some(json!(100))),
+            (META_FORK_CONSUMED_SEQS.into(), Some(json!(initial))),
+        ],
+        None,
+    )
+    .unwrap();
+
+    // Adding `513` crosses the 512 cap: entries `<= 100` are pruned first, preserving `101..=513`.
+    record_fork_consumed_wake(&st, "lead", 513, &json!({})).unwrap();
+    let read_seqs = || -> Vec<u64> {
+        actor_get(&st, "lead")
+            .unwrap()
+            .unwrap()
+            .meta
+            .get(META_FORK_CONSUMED_SEQS)
+            .and_then(Value::as_array)
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_u64)
+            .collect()
+    };
+    let expected_after_prune: Vec<u64> = (101..=513).collect();
+    assert_eq!(read_seqs(), expected_after_prune);
+
+    // Fill to 512 out-of-order entries (`101..=612`); a stale `source_seq = 50` (<= 100) must be
+    // pruned without evicting `101`, while `613` FIFO-evicts `101`.
+    let full_ooo: Vec<u64> = (101..=612).collect();
+    actor_patch_meta(
+        &st,
+        &agent("lead"),
+        "lead",
+        [(META_FORK_CONSUMED_SEQS.into(), Some(json!(full_ooo)))],
+        None,
+    )
+    .unwrap();
+    record_fork_consumed_wake(&st, "lead", 50, &json!({"source_seq": 42})).unwrap();
+    assert_eq!(read_seqs(), full_ooo);
+
+    record_fork_consumed_wake(&st, "lead", 613, &json!({})).unwrap();
+    let expected_evicted: Vec<u64> = (102..=613).collect();
+    assert_eq!(read_seqs(), expected_evicted);
+}

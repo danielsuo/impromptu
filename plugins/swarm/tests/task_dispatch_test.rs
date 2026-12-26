@@ -4045,7 +4045,7 @@ async fn gc_stale_workspaces_only_removes_clean_terminal_or_superseded_and_never
         }),
         ..TaskDispatchConfig::default()
     };
-    let dispatcher = TaskDispatcher::new(store.clone(), spawn.handle(), cfg).unwrap();
+    let dispatcher = TaskDispatcher::new(store.clone(), spawn.handle(), cfg.clone()).unwrap();
 
     let rep1 = dispatcher.run_once().await.unwrap();
     let mut removed = rep1.gc_removed_workspaces.clone();
@@ -4063,11 +4063,232 @@ async fn gc_stale_workspaces_only_removes_clean_terminal_or_superseded_and_never
     assert!(!called_ids.contains("dev-t-active-a2"));
     assert!(!called_ids.contains("dev-t-done-running-a1"));
 
-    // Second immediate sweep: cleaned IDs are persisted and dirty ID is on cooldown -> 0 new calls.
+    // Second immediate sweep: cleaned IDs and dirty quarantine are persisted -> 0 new calls.
     let rep2 = dispatcher.run_once().await.unwrap();
     assert!(rep2.gc_removed_workspaces.is_empty());
     assert!(rep2.gc_skipped_dirty.is_empty());
     assert_eq!(gc_calls.lock().unwrap().len(), calls1.len());
+
+    // Simulated restart well past the 24h max cooldown: dirty workspace remains quarantined.
+    let restarted = TaskDispatcher::new(store.clone(), spawn.handle(), cfg).unwrap();
+    let rep3 = restarted
+        .run_once_at(store.now_ms().saturating_add(200_000_000))
+        .await
+        .unwrap();
+    assert!(rep3.gc_removed_workspaces.is_empty());
+    assert!(rep3.gc_skipped_dirty.is_empty());
+    assert_eq!(gc_calls.lock().unwrap().len(), calls1.len());
+}
+
+#[tokio::test]
+async fn workspace_gc_quarantines_dirty_err_backs_off_transient_and_pauses_while_host_busy() {
+    use impromptu_core::{Func, Output};
+    use impromptu_swarm::{
+        actor_upsert, record_turn_end, ActorUpsertReq, TaskDispatchRecord, META_ACTIVE_TURN,
+    };
+    use impromptu_turn::{ContextToolExt, DoorClass, FuncToolExt};
+
+    let root = TempDir::new().unwrap();
+    let store = open_memory_store_with_swarm();
+    let (spawn, _bridge, _remote, mut ctx) = build_supervisor(store.clone(), &root, false);
+
+    let gc_calls: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let gc_calls_c = Arc::clone(&gc_calls);
+    ctx.tool(
+        Func::tool(
+            json!({"name": "workspace_gc", "description": "gc", "parameters": {"type": "object"}}),
+            move |inp| {
+                let gc_calls = Arc::clone(&gc_calls_c);
+                async move {
+                    let id = inp.event.payload["id"].as_str().unwrap_or("").to_string();
+                    assert_eq!(inp.event.payload["force"], json!(false));
+                    gc_calls.lock().unwrap().push(id.clone());
+                    if id == "dev-t-dirty-err-a1" {
+                        return Err(format!("workspace '{id}' is dirty; pass force: true"));
+                    }
+                    if id == "dev-t-transient-a1" {
+                        return Err("rpc temporarily unavailable".into());
+                    }
+                    Ok(Output::text(json!({"removed": [id], "skipped_dirty": []}).to_string()))
+                }
+            },
+        )
+        .with_door(DoorClass::OneWay),
+    );
+    spawn.handle().sync_context(&ctx);
+
+    put_task(&store, "t-dirty-err", "done", 1, &["ui"], json!({}));
+    put_task(&store, "t-transient", "done", 1, &["ui"], json!({}));
+    let mut ledger = DispatchLedger::default();
+    ledger.tasks.insert(
+        "t-dirty-err".into(),
+        TaskDispatchRecord {
+            last_workspace_id: Some("dev-t-dirty-err-a1".into()),
+            ..Default::default()
+        },
+    );
+    ledger.tasks.insert(
+        "t-transient".into(),
+        TaskDispatchRecord {
+            last_workspace_id: Some("dev-t-transient-a1".into()),
+            ..Default::default()
+        },
+    );
+    let ledger_id = format_state_node_id("agent:lead", STATE_TASK_DISPATCH_STATE).unwrap();
+    store
+        .node_put(
+            &Caller::new("lead"),
+            NodePutReq {
+                id: Some(ledger_id.clone()),
+                tags: vec!["state".into()],
+                body: serde_json::to_value(&ledger).unwrap(),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+
+    let cfg = TaskDispatchConfig {
+        enabled: true,
+        worker_target_scheme: "mock".into(),
+        dev_workspace: None,
+        poll_interval_secs: 1,
+        ..TaskDispatchConfig::default()
+    };
+    let dispatcher = TaskDispatcher::new(store.clone(), spawn.handle(), cfg.clone()).unwrap();
+    let t0 = 1_700_000_000_000_i64;
+    let r0 = dispatcher.run_once_at(t0).await.unwrap();
+    assert_eq!(r0.gc_skipped_dirty, vec!["dev-t-dirty-err-a1"]);
+    assert_eq!(gc_calls.lock().unwrap().len(), 2);
+
+    // Transient error backs off exponentially: 10m -> 20m -> 40m; dirty error is never retried.
+    let count_for = |target: &str| {
+        gc_calls.lock().unwrap().iter().filter(|s| s.as_str() == target).count()
+    };
+    dispatcher.run_once_at(t0 + 599_999).await.unwrap();
+    assert_eq!(count_for("dev-t-transient-a1"), 1);
+    let t1 = t0 + 600_000;
+    dispatcher.run_once_at(t1).await.unwrap();
+    assert_eq!(count_for("dev-t-transient-a1"), 2);
+    dispatcher.run_once_at(t1 + 1_199_999).await.unwrap();
+    assert_eq!(count_for("dev-t-transient-a1"), 2);
+    let t2 = t1 + 1_200_000;
+    dispatcher.run_once_at(t2).await.unwrap();
+    assert_eq!(count_for("dev-t-transient-a1"), 3);
+    dispatcher.run_once_at(t2 + 2_399_999).await.unwrap();
+    assert_eq!(count_for("dev-t-transient-a1"), 3);
+    dispatcher.run_once_at(t2 + 2_400_000).await.unwrap();
+    assert_eq!(count_for("dev-t-transient-a1"), 4);
+    assert_eq!(count_for("dev-t-dirty-err-a1"), 1);
+
+    // Fresh dispatcher after restart (48h later) still skips the quarantined dirty workspace.
+    let restarted = TaskDispatcher::new(store.clone(), spawn.handle(), cfg.clone()).unwrap();
+    restarted.run_once_at(t2 + 172_800_000).await.unwrap();
+    assert_eq!(count_for("dev-t-dirty-err-a1"), 1);
+
+    // Background `run_loop` pauses GC while `lead` has an active turn, then runs newest-first
+    // capped at 2 workspaces per sweep once `lead` goes idle.
+    let root2 = TempDir::new().unwrap();
+    let store2 = open_memory_store_with_swarm();
+    let (spawn2, _bridge2, _remote2, mut ctx2) = build_supervisor(store2.clone(), &root2, false);
+    let bg_calls: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let bg_calls_c = Arc::clone(&bg_calls);
+    ctx2.tool(
+        Func::tool(
+            json!({"name": "workspace_gc", "description": "gc", "parameters": {"type": "object"}}),
+            move |inp| {
+                let bg_calls = Arc::clone(&bg_calls_c);
+                async move {
+                    let id = inp.event.payload["id"].as_str().unwrap_or("").to_string();
+                    bg_calls.lock().unwrap().push(id.clone());
+                    Ok(Output::text(json!({"removed": [id], "skipped_dirty": []}).to_string()))
+                }
+            },
+        )
+        .with_door(DoorClass::OneWay),
+    );
+    spawn2.handle().sync_context(&ctx2);
+
+    actor_upsert(
+        &store2,
+        &Caller::raw("human:admin"),
+        ActorUpsertReq {
+            id: Some("lead".into()),
+            handles: vec!["agent:lead".into(), "role:lead".into()],
+            meta: Some(json!({ META_ACTIVE_TURN: true })),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let mut ledger2 = DispatchLedger::default();
+    for (tid, ws, ts) in [
+        ("t-old", "dev-t-old-a1", 100_i64),
+        ("t-mid", "dev-t-mid-a1", 200_i64),
+        ("t-new", "dev-t-new-a1", 300_i64),
+    ] {
+        put_task(&store2, tid, "done", 1, &["ui"], json!({}));
+        ledger2.tasks.insert(
+            tid.into(),
+            TaskDispatchRecord {
+                last_workspace_id: Some(ws.into()),
+                last_dispatched_ms: Some(ts),
+                ..Default::default()
+            },
+        );
+    }
+    store2
+        .node_put(
+            &Caller::new("lead"),
+            NodePutReq {
+                id: Some(ledger_id),
+                tags: vec!["state".into()],
+                body: serde_json::to_value(&ledger2).unwrap(),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+
+    let d2 = TaskDispatcher::new(store2.clone(), spawn2.handle(), cfg).unwrap();
+    let stop = impromptu_core::CancellationToken::new();
+    let d2_loop = d2.clone();
+    let stop_loop = stop.clone();
+    let handle = tokio::spawn(async move { d2_loop.run_loop(stop_loop).await });
+
+    // Confirm a full sweep ran while `lead` is busy (a `todo` task dispatches), yet 0 GC calls ran.
+    put_task(&store2, "t-probe", "todo", 1, &["store"], json!({}));
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if store2.node_get("t-probe").unwrap().unwrap().body["status"] == json!("in_progress") {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "probe task did not dispatch");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        bg_calls.lock().unwrap().is_empty(),
+        "background workspace_gc must pause while lead is mid-turn: {:?}",
+        bg_calls.lock().unwrap()
+    );
+
+    // Once `lead` finishes its turn, background GC cleans the 2 newest workspaces and stops.
+    record_turn_end(&store2, "lead", None).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if bg_calls.lock().unwrap().len() >= 2 {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "background GC did not resume after idle");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        *bg_calls.lock().unwrap(),
+        vec!["dev-t-new-a1".to_string(), "dev-t-mid-a1".to_string()]
+    );
+
+    stop.cancel();
+    tokio::time::timeout(Duration::from_secs(5), handle).await.unwrap().unwrap();
 }
 
 #[tokio::test]
@@ -8425,6 +8646,7 @@ async fn legacy_megabyte_dispatch_ledger_migrates_idempotently_bounds_history_an
             last_workspace_path: Some(format!("/tmp/impromptu/workspaces/ws-{tid}-r2")),
             prior_workspace_ids: vec![format!("ws-{tid}-r1"), format!("ws-{tid}-r2")],
             gc_cleaned_workspaces: gc_cleaned,
+            gc_dirty_workspaces: BTreeSet::new(),
             collided_workspace_ids: BTreeSet::new(),
             pending_cl: if active { Some(format!("cl/{idx}")) } else { None },
             submitted_cl: if !active && !parked { Some(900_000 + idx as u64) } else { None },
@@ -9002,4 +9224,1449 @@ async fn typed_tags_only_scope_locking_and_worker_actor_forwarding_ignore_freefo
         assert!(!spawned[0].tags.iter().any(|t| t == forbidden), "spec leaked {forbidden}: {:?}", spawned[0].tags);
         assert!(!actor.has_tag(forbidden), "actor leaked {forbidden}: {:?}", actor.tags);
     }
+}
+
+#[tokio::test]
+async fn submitted_change_unlock_requires_promoted_and_human_wait_gating() {
+    use impromptu_swarm::{node_readiness, status_of, PARKED_STAGE_STOPPED, TAG_PARKED};
+
+    let root = TempDir::new().unwrap();
+    let store = open_memory_store_with_swarm();
+    let lead = Caller::new("lead");
+    let add_dep = |dep: &str, prereq: &str| {
+        store
+            .commit_as(
+                &lead,
+                &[],
+                &[CommitOp::PutEdge {
+                    actor: lead.principal.clone(),
+                    src: dep.into(),
+                    dst: Handle::Node(prereq.into()),
+                    kind: Some(EDGE_KIND_DEPENDS_ON.into()),
+                }],
+            )
+            .unwrap();
+    };
+
+    put_task(&store, "t-a", "approved", 1, &[], json!({ "file_scopes": ["plugins/a/**"] }));
+    put_task(&store, "t-b", "todo", 1, &[], json!({ "file_scopes": ["plugins/b/**"] }));
+    put_task(
+        &store,
+        "t-c",
+        "todo",
+        1,
+        &["requires:promoted"],
+        json!({ "file_scopes": ["plugins/c/**"] }),
+    );
+    put_task(
+        &store,
+        "t-b-wait",
+        "todo",
+        1,
+        &["waiting:human:alice"],
+        json!({ "file_scopes": ["plugins/d/**"] }),
+    );
+    put_task(
+        &store,
+        "t-b-manual",
+        "todo",
+        1,
+        &["manual"],
+        json!({ "file_scopes": ["plugins/e/**"] }),
+    );
+    put_task(
+        &store,
+        "t-b-overlap",
+        "todo",
+        1,
+        &[],
+        json!({ "file_scopes": ["plugins/a/sub.rs"] }),
+    );
+    put_task(
+        &store,
+        "t-b-blk",
+        "blocked",
+        2,
+        &[],
+        json!({
+            "blocked_kind": "dependency",
+            "blocked_reason": "waiting on t-a",
+            "file_scopes": ["plugins/f/**"],
+        }),
+    );
+    put_task(
+        &store,
+        "t-c-blk",
+        "blocked",
+        2,
+        &["requires:promoted"],
+        json!({
+            "blocked_kind": "dependency",
+            "blocked_reason": "waiting on t-a",
+            "file_scopes": ["plugins/g/**"],
+        }),
+    );
+    put_task(
+        &store,
+        "t-b-blk-wait",
+        "blocked",
+        2,
+        &["waiting:human:alice"],
+        json!({
+            "blocked_kind": "dependency",
+            "blocked_reason": "waiting on t-a",
+            "file_scopes": ["plugins/h/**"],
+        }),
+    );
+    put_task(
+        &store,
+        "t-b-stopped",
+        "blocked",
+        2,
+        &[],
+        json!({
+            "blocked_kind": "dependency",
+            "parked_stage": PARKED_STAGE_STOPPED,
+            "file_scopes": ["plugins/i/**"],
+        }),
+    );
+    for dep in [
+        "t-b",
+        "t-c",
+        "t-b-wait",
+        "t-b-manual",
+        "t-b-overlap",
+        "t-b-blk",
+        "t-c-blk",
+        "t-b-blk-wait",
+        "t-b-stopped",
+    ] {
+        add_dep(dep, "t-a");
+    }
+
+    let cfg = TaskDispatchConfig {
+        enabled: true,
+        max_concurrent_tasks: 8,
+        worker_target_scheme: "mock".into(),
+        dev_workspace: None,
+        auto_promote_approved: false,
+        ..TaskDispatchConfig::default()
+    };
+    let plan_now = || {
+        let nodes = store
+            .node_query(impromptu_store::NodeQuery {
+                tags: vec!["task".into()],
+                ..Default::default()
+            })
+            .unwrap();
+        let edges = store.edge_list_kind(None, None, Some(EDGE_KIND_DEPENDS_ON)).unwrap();
+        plan_dispatch_cycle(
+            10_000,
+            &cfg,
+            &nodes,
+            &LockIndex::default(),
+            &edges,
+            &HashSet::new(),
+            &DispatchLedger::default(),
+        )
+    };
+
+    // Approved without submitted_change blocks both t-b and t-c.
+    assert!(!node_readiness(&store, "t-b").unwrap().ready);
+    assert!(!node_readiness(&store, "t-c").unwrap().ready);
+    let p0 = plan_now();
+    assert!(p0.dispatches.is_empty(), "{p0:?}");
+    assert!(p0.deferred_blocked.contains(&"t-b".to_string()));
+    assert!(p0.deferred_blocked.contains(&"t-c".to_string()));
+
+    // Record submitted_change on approved t-a.
+    put_task(
+        &store,
+        "t-a",
+        "approved",
+        1,
+        &[],
+        json!({ "file_scopes": ["plugins/a/**"], "submitted_change": 9001 }),
+    );
+    assert!(node_readiness(&store, "t-b").unwrap().ready);
+    assert!(!node_readiness(&store, "t-c").unwrap().ready);
+    let p1 = plan_now();
+    let ids1: Vec<&str> = p1.dispatches.iter().map(|d| d.task_id.as_str()).collect();
+    assert_eq!(ids1, vec!["t-b"], "only t-b should plan (skipping human wait/manual/promoted/lock)");
+    assert_eq!(p1.deferred_blocked, vec!["t-c".to_string()]);
+    assert_eq!(p1.deferred_lock_conflicts, vec!["t-b-overlap".to_string()]);
+
+    // Parked or blocked rollback re-blocks t-b cleanly.
+    put_task(
+        &store,
+        "t-a",
+        "approved",
+        1,
+        &[TAG_PARKED],
+        json!({ "file_scopes": ["plugins/a/**"], "submitted_change": 9001 }),
+    );
+    assert!(!node_readiness(&store, "t-b").unwrap().ready);
+    assert!(plan_now().dispatches.is_empty());
+    put_task(
+        &store,
+        "t-a",
+        "blocked",
+        1,
+        &[],
+        json!({
+            "file_scopes": ["plugins/a/**"],
+            "submitted_change": 9001,
+            "required_approvals": 0,
+        }),
+    );
+    assert!(!node_readiness(&store, "t-b").unwrap().ready);
+    assert!(plan_now().dispatches.is_empty());
+
+    // Restore approved + submitted_change and run boot sweep: auto-unblocks t-b-blk & dispatches
+    // t-b + t-b-blk, retains waiting:human:alice without dispatching t-b-blk-wait, holds t-c-blk
+    // and user-stopped t-b-stopped in blocked.
+    put_task(
+        &store,
+        "t-a",
+        "approved",
+        1,
+        &[],
+        json!({ "file_scopes": ["plugins/a/**"], "submitted_change": 9001 }),
+    );
+    let (spawn, _bridge, _remote, _ctx) = build_supervisor(store.clone(), &root, false);
+    let dispatcher = TaskDispatcher::new(store.clone(), spawn.handle(), cfg).unwrap();
+    let rep = dispatcher.run_once_at(10_000).await.unwrap();
+    let mut got: Vec<&str> = rep.dispatched.iter().map(|d| d.task_id.as_str()).collect();
+    got.sort();
+    assert_eq!(got, vec!["t-b", "t-b-blk"], "rep={rep:?}");
+    let c_blk = store.node_get("t-c-blk").unwrap().unwrap();
+    assert_eq!(status_of(&c_blk.tags, &c_blk.body).as_deref(), Some("blocked"));
+    let stopped = store.node_get("t-b-stopped").unwrap().unwrap();
+    assert_eq!(status_of(&stopped.tags, &stopped.body).as_deref(), Some("blocked"));
+    let blk_wait = store.node_get("t-b-blk-wait").unwrap().unwrap();
+    assert_eq!(status_of(&blk_wait.tags, &blk_wait.body).as_deref(), Some("todo"));
+    assert!(blk_wait.has_tag("waiting:human:alice"));
+    // Valid depends_on edges are never deleted when auto-unblocking.
+    assert_eq!(
+        store.edge_list_kind(Some("t-b-blk"), None, Some(EDGE_KIND_DEPENDS_ON)).unwrap().len(),
+        1
+    );
+    // Strict task-prereq predicate rejects archived tasks even for code dependents.
+    put_task(&store, "t-arch", "archived", 1, &[], json!({ "submitted_change": 9002 }));
+    let arch_node = store.node_get("t-arch").unwrap().unwrap();
+    assert!(!impromptu_swarm::is_task_prereq_resolved(&arch_node, false));
+    spawn.handle().shutdown_all().await;
+}
+
+struct MutableResourceProbe {
+    snap: Mutex<impromptu_swarm::ResourceSnapshot>,
+}
+
+impl MutableResourceProbe {
+    fn healthy() -> Arc<Self> {
+        let gib = 1_024 * 1_024 * 1_024;
+        Arc::new(Self {
+            snap: Mutex::new(impromptu_swarm::ResourceSnapshot {
+                free_disk_bytes: Some(8 * gib),
+                free_mem_bytes: Some(8 * gib),
+                probe_error: None,
+            }),
+        })
+    }
+
+    fn set(&self, disk_mib: Option<u64>, mem_mib: Option<u64>, probe_error: Option<&str>) {
+        let mib = 1_024 * 1_024;
+        *self.snap.lock().unwrap() = impromptu_swarm::ResourceSnapshot {
+            free_disk_bytes: disk_mib.map(|v| v * mib),
+            free_mem_bytes: mem_mib.map(|v| v * mib),
+            probe_error: probe_error.map(str::to_string),
+        };
+    }
+}
+
+impl impromptu_swarm::ResourceProbe for MutableResourceProbe {
+    fn sample(&self, _state_dir: Option<&std::path::Path>) -> impromptu_swarm::ResourceSnapshot {
+        self.snap.lock().unwrap().clone()
+    }
+}
+
+fn add_depends_on_edge(store: &Store, caller: &Caller, dep: &str, prereq: &str) {
+    store
+        .commit_as(
+            caller,
+            &[],
+            &[CommitOp::PutEdge {
+                actor: caller.principal.clone(),
+                src: dep.into(),
+                dst: Handle::Node(prereq.into()),
+                kind: Some(EDGE_KIND_DEPENDS_ON.into()),
+            }],
+        )
+        .unwrap();
+}
+
+fn dag_reconcile_events(store: &Store) -> Vec<impromptu_store::StoreEvent> {
+    let mut out = Vec::new();
+    let mut cursor = 0u64;
+    loop {
+        let batch = store.events_since(cursor, Some(512)).unwrap();
+        if batch.is_empty() {
+            break;
+        }
+        for ev in &batch {
+            cursor = cursor.max(ev.seq);
+            if ev.kind == impromptu_swarm::EVENT_DAG_RECONCILE {
+                out.push(ev.clone());
+            }
+        }
+        if batch.len() < 512 {
+            break;
+        }
+    }
+    out
+}
+
+#[tokio::test]
+async fn dag_reconcile_boot_restart_recovers_orphans_and_waits_for_persisted_children() {
+    use impromptu_swarm::{
+        actor_upsert_host_spawn, status_of, ActorUpsertReq, DagReconcileConfig,
+        DagReconcileReason, PoolBinding, RoleLifecycle, RolePoolConfig,
+    };
+
+    // Part A: Fresh supervisor restart recovers interrupted + workerless `in_progress` and
+    // orphaned `in_review` tasks, auto-unblocks satisfied `blocked_kind == "dependency"` leaves,
+    // and leaves external/owner/needs_decision holds untouched.
+    let root = TempDir::new().unwrap();
+    let store = open_memory_store_with_swarm();
+    let lead = Caller::new("lead");
+    let probe = MutableResourceProbe::healthy();
+    let mut cfg = TaskDispatchConfig {
+        enabled: true,
+        max_concurrent_tasks: 8,
+        max_consecutive_failures: 1,
+        worker_target_scheme: "mock".into(),
+        dev_workspace: None,
+        auto_promote_approved: false,
+        ..TaskDispatchConfig::default()
+    };
+    cfg.pools.insert(
+        "reviewer".into(),
+        RolePoolConfig {
+            lifecycle: RoleLifecycle::Scoped,
+            binding: PoolBinding::TaskReview,
+            max_concurrent: Some(4),
+            ..RolePoolConfig::default()
+        },
+    );
+
+    put_task(&store, "t-ip", "todo", 1, &[], json!({ "file_scopes": ["plugins/ip/**"] }));
+    put_task(
+        &store,
+        "t-ir-active",
+        "in_review",
+        1,
+        &[],
+        json!({ "file_scopes": ["plugins/ir1/**"], "pending_change": "101" }),
+    );
+    let (spawn1, _bridge1, _remote1, _ctx1) = build_supervisor(store.clone(), &root, false);
+    let d1 = TaskDispatcher::new(store.clone(), spawn1.handle(), cfg.clone())
+        .unwrap()
+        .with_resource_probe(probe.clone());
+    let r1 = d1.run_once_at(1_000).await.unwrap();
+    assert_eq!(r1.dispatched.len(), 1);
+    assert!(r1.role_dispatched.iter().any(|d| d.scope_id == "t-ir-active"));
+    spawn1.handle().shutdown_all().await;
+
+    // Seed offline-created workerless orphan, unassigned in_review, satisfied dep-blocked leaf,
+    // and non-dependency holds before restarting.
+    put_task(
+        &store,
+        "t-ip-workerless",
+        "in_progress",
+        1,
+        &[],
+        json!({ "auto_dispatched": true, "file_scopes": ["plugins/ip2/**"] }),
+    );
+    put_task(
+        &store,
+        "t-ir-new",
+        "in_review",
+        1,
+        &[],
+        json!({ "file_scopes": ["plugins/ir2/**"], "pending_change": "102" }),
+    );
+    put_task(
+        &store,
+        "t-up",
+        "approved",
+        1,
+        &[],
+        json!({ "file_scopes": ["plugins/up/**"], "submitted_change": "abc123" }),
+    );
+    put_task(
+        &store,
+        "t-dep-ok",
+        "blocked",
+        1,
+        &[],
+        json!({ "blocked_kind": "dependency", "file_scopes": ["plugins/dep/**"] }),
+    );
+    add_depends_on_edge(&store, &lead, "t-dep-ok", "t-up");
+    put_task(
+        &store,
+        "t-ext",
+        "blocked",
+        1,
+        &[],
+        json!({ "blocked_kind": "external", "file_scopes": ["plugins/ext/**"] }),
+    );
+    put_task(
+        &store,
+        "t-owner",
+        "blocked",
+        1,
+        &[],
+        json!({ "blocked_kind": "owner", "file_scopes": ["plugins/own/**"] }),
+    );
+    put_task(
+        &store,
+        "t-dec",
+        "needs_decision",
+        1,
+        &[],
+        json!({ "file_scopes": ["plugins/dec/**"] }),
+    );
+
+    let (spawn2, _bridge2, _remote2, _ctx2) = build_supervisor(store.clone(), &root, false);
+    let d2 = TaskDispatcher::new(store.clone(), spawn2.handle(), cfg)
+        .unwrap()
+        .with_resource_probe(probe);
+    let r2 = d2.run_once_at(2_000).await.unwrap();
+    assert!(r2.failed.is_empty() && r2.circuit_opened.is_empty(), "r2={r2:?}");
+    let mut disp_ids: Vec<&str> = r2.dispatched.iter().map(|d| d.task_id.as_str()).collect();
+    disp_ids.sort();
+    assert_eq!(disp_ids, vec!["t-dep-ok", "t-ip", "t-ip-workerless"], "r2={r2:?}");
+    let sum = r2.dag_reconcile.clone().expect("boot reconcile summary");
+    assert_eq!(sum.trigger, DagReconcileReason::Boot);
+    assert_eq!(sum.unblocked, vec!["t-dep-ok"]);
+    assert_eq!(sum.recovered_in_progress, vec!["t-ip", "t-ip-workerless"]);
+    assert_eq!(sum.recovered_in_review, vec!["t-ir-active", "t-ir-new"]);
+    assert!(!sum.wake_emitted, "clean DAG must not wake lead: {sum:?}");
+    assert_eq!(d2.last_dag_reconcile_summary(), Some(sum));
+    for (id, want) in [("t-ext", "blocked"), ("t-owner", "blocked"), ("t-dec", "needs_decision")] {
+        let n = store.node_get(id).unwrap().unwrap();
+        assert_eq!(status_of(&n.tags, &n.body).as_deref(), Some(want), "{id}");
+    }
+    spawn2.handle().shutdown_all().await;
+
+    // Part B: ActorBridge waits for `reconcile_persisted_children_on_boot` before launching
+    // `TaskDispatcher`'s immediate boot sweep.
+    struct GatedStandingRemote {
+        entered: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+        order: Mutex<Vec<String>>,
+    }
+    #[async_trait]
+    impl RemoteTransport for GatedStandingRemote {
+        fn schemes(&self) -> &[&str] {
+            &["mock"]
+        }
+        async fn spawn(&self, _parent: &str, spec: &ChildSpec) -> Result<RemoteHandle, String> {
+            if spec.principal == "perm-keeper" {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+            self.order.lock().unwrap().push(spec.principal.clone());
+            Ok(RemoteHandle { endpoint: format!("mock://{}", spec.principal), metadata: json!({}) })
+        }
+        async fn send(&self, _: &str, _: &RemoteHandle, _: Event) -> Result<(), String> {
+            Ok(())
+        }
+        async fn stop(&self, _: &str, _: &RemoteHandle, _: Duration) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    let root_b = TempDir::new().unwrap();
+    let store_b = open_memory_store_with_swarm();
+    actor_upsert_host_spawn(
+        &store_b,
+        &Caller::new("perm-keeper"),
+        ActorUpsertReq {
+            id: Some("perm-keeper".into()),
+            tags: vec!["standing".into()],
+            spec: Some(json!({ "role": "worker", "keep_alive": true, "target_scheme": "mock" })),
+            meta: Some(json!({ "parent_agent_id": "agent:lead" })),
+            ..Default::default()
+        },
+        &["role:worker".into()],
+    )
+    .unwrap();
+    put_task(&store_b, "t-boot-up", "done", 1, &[], json!({ "file_scopes": ["a.rs"] }));
+    put_task(
+        &store_b,
+        "t-boot-blk",
+        "blocked",
+        1,
+        &[],
+        json!({ "blocked_kind": "dependency", "file_scopes": ["b.rs"] }),
+    );
+    add_depends_on_edge(&store_b, &lead, "t-boot-blk", "t-boot-up");
+
+    let gated = Arc::new(GatedStandingRemote {
+        entered: tokio::sync::Notify::new(),
+        release: tokio::sync::Notify::new(),
+        order: Mutex::new(Vec::new()),
+    });
+    let entered_fut = gated.entered.notified();
+    let spawn_b = Spawn::new(SpawnConfig {
+        self_principal: "lead".into(),
+        is_lead: true,
+        persistent: true,
+        cwd: root_b.path().to_path_buf(),
+        default_scheme: "mock".into(),
+        state_dir: Some(root_b.path().join("spawn_state")),
+        remotes: vec![gated.clone()],
+        ..SpawnConfig::default()
+    });
+    let mut ab_cfg = ActorBridgeConfig::new(store_b.clone(), spawn_b.handle());
+    ab_cfg.poll_control_events = true;
+    let td_cfg = TaskDispatchConfig {
+        enabled: true,
+        max_concurrent_tasks: 2,
+        poll_interval_secs: 60,
+        worker_target_scheme: "mock".into(),
+        dev_workspace: None,
+        auto_promote_approved: false,
+        dag_reconcile: DagReconcileConfig {
+            interval_secs: 300,
+            min_free_disk_mib: 0,
+            min_free_mem_mib: 0,
+            ..DagReconcileConfig::default()
+        },
+        ..TaskDispatchConfig::default()
+    };
+    let bridge_b = ActorBridge::new(ab_cfg).with_task_dispatcher(td_cfg);
+    let mut ctx_b = Context::default();
+    ctx_b.install(&spawn_b).unwrap();
+    ctx_b.install(&bridge_b).unwrap();
+    let stop_b = ctx_b.cancel.child_token();
+    let inbox_b = impromptu_core::EventQueue::default();
+    let mut bg_b = tokio::task::JoinSet::new();
+    ctx_b.spawn_sources(&inbox_b, &stop_b, &mut bg_b);
+
+    tokio::time::timeout(Duration::from_secs(5), entered_fut)
+        .await
+        .expect("persisted standing child restart started");
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let mid = store_b.node_get("t-boot-blk").unwrap().unwrap();
+    assert_eq!(
+        status_of(&mid.tags, &mid.body).as_deref(),
+        Some("blocked"),
+        "dispatcher boot sweep must wait for persisted-child reconcile"
+    );
+    gated.release.notify_one();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let cur = store_b.node_get("t-boot-blk").unwrap().unwrap();
+        // The claim commit marks `t-boot-blk` `in_progress` before `RemoteTransport::spawn` runs,
+        // so wait for both the claim and the worker spawn call before inspecting `order`.
+        if status_of(&cur.tags, &cur.body).as_deref() == Some("in_progress")
+            && gated.order.lock().unwrap().len() >= 2
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out awaiting boot DAG dispatch: status={:?} order={:?}",
+            status_of(&cur.tags, &cur.body),
+            gated.order.lock().unwrap().clone(),
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let order = gated.order.lock().unwrap().clone();
+    assert_eq!(order.first().map(String::as_str), Some("perm-keeper"), "order={order:?}");
+    assert_eq!(order.len(), 2, "order={order:?}");
+    stop_b.cancel();
+    bg_b.abort_all();
+    spawn_b.handle().shutdown_all().await;
+}
+
+#[tokio::test]
+async fn dag_reconcile_pause_circuit_pool_and_multi_user_recovery() {
+    use impromptu_store::{NodeQuery, DEFAULT_HUMAN_PRINCIPAL};
+    use impromptu_swarm::role_pool::{
+        RolePoolControlState, RolePoolStopEntry, STATE_ROLE_POOL_STOPPED_NODE_ID,
+    };
+    use impromptu_swarm::task_dispatch::{POLICY_TASK_DISPATCH_PAUSE, TAG_KIND_POLICY};
+    use impromptu_swarm::{status_of, DagReconcileReason};
+    use std::collections::BTreeMap;
+
+    // MultiUser Store: pause via policy:swarm.task_dispatch.pause, resume, canary circuit trip +
+    // reset, and full zero-`human:owner` audit.
+    let root = TempDir::new().unwrap();
+    let store = in_memory_store().with_multi_user(true).unwrap();
+    store.install_hook_plugin(&Swarm::default()).unwrap();
+    let alice = Caller::human("alice").unwrap();
+    let lead = Caller::new("agent:lead");
+    let probe = MutableResourceProbe::healthy();
+    let set_pause = |body: Value| {
+        store
+            .node_put(
+                &alice,
+                NodePutReq {
+                    id: Some(POLICY_TASK_DISPATCH_PAUSE.into()),
+                    tags: vec![TAG_KIND_POLICY.into()],
+                    body,
+                    expected_version: None,
+                },
+            )
+            .unwrap();
+    };
+
+    put_task(&store, "t-up", "done", 1, &[], json!({ "file_scopes": ["up.rs"] }));
+    put_task(
+        &store,
+        "t-blk",
+        "blocked",
+        1,
+        &[],
+        json!({ "blocked_kind": "dependency", "file_scopes": ["b1.rs"] }),
+    );
+    add_depends_on_edge(&store, &lead, "t-blk", "t-up");
+    // Already-submitted blocked card must NOT be bounced to todo; it surfaces as a bottleneck.
+    put_task(
+        &store,
+        "t-landed",
+        "blocked",
+        1,
+        &[],
+        json!({
+            "blocked_kind": "dependency",
+            "submitted_change": 777,
+            "file_scopes": ["landed.rs"],
+        }),
+    );
+    put_task(
+        &store,
+        "t-alice-wait",
+        "todo",
+        1,
+        &["waiting:human:alice"],
+        json!({ "file_scopes": ["wait.rs"] }),
+    );
+    set_pause(json!({ "paused": true, "reason": "maintenance" }));
+
+    let cfg = TaskDispatchConfig {
+        enabled: true,
+        max_concurrent_tasks: 4,
+        worker_target_scheme: "mock".into(),
+        dev_workspace: None,
+        auto_promote_approved: false,
+        ..TaskDispatchConfig::default()
+    };
+    let (spawn, _bridge, _remote, _ctx) = build_supervisor(store.clone(), &root, false);
+    let disp = TaskDispatcher::new(store.clone(), spawn.handle(), cfg.clone())
+        .unwrap()
+        .with_resource_probe(probe.clone());
+
+    // 1. Boot while paused: 0 unblocks, 0 dispatches, 0 wakes.
+    let r_paused = disp.run_once_at(1_000).await.unwrap();
+    assert!(r_paused.dispatched.is_empty());
+    let s_paused = r_paused.dag_reconcile.unwrap();
+    assert_eq!(s_paused.trigger, DagReconcileReason::Boot);
+    assert!(s_paused.unblocked.is_empty());
+    assert!(!s_paused.wake_emitted);
+    assert_eq!(s_paused.wake_suppressed_reason.as_deref(), Some("paused"));
+    assert_eq!(
+        status_of(&store.node_get("t-blk").unwrap().unwrap().tags, &json!({})).as_deref(),
+        Some("blocked")
+    );
+
+    // 2. Clear pause 500ms later (well before 300s interval): immediate PauseRecovery.
+    set_pause(json!({ "paused": false }));
+    let r_resume = disp.run_once_at(1_500).await.unwrap();
+    let s_resume = r_resume.dag_reconcile.unwrap();
+    assert_eq!(s_resume.trigger, DagReconcileReason::PauseRecovery);
+    assert_eq!(s_resume.unblocked, vec!["t-blk"]);
+    assert_eq!(r_resume.dispatched.len(), 1);
+    assert_eq!(r_resume.dispatched[0].task_id, "t-blk");
+    assert!(s_resume.wake_emitted);
+    assert_eq!(s_resume.bottlenecks_by_kind.get("blocked_submitted"), Some(&1));
+    assert_eq!(
+        status_of(&store.node_get("t-landed").unwrap().unwrap().tags, &json!({})).as_deref(),
+        Some("blocked")
+    );
+    assert_eq!(dag_reconcile_events(&store).len(), 1);
+
+    // 3. Open internal canary circuit breaker: holds non-P0 t-p1 and suppresses wakes.
+    let sid = format_state_node_id("agent:lead", STATE_TASK_DISPATCH_STATE).unwrap();
+    let mut led = disp.load_ledger().unwrap();
+    led.circuit_open = true;
+    led.circuit_opened_by_external_pause = false;
+    led.external_pause_active = false;
+    led.circuit_reason = Some("canary failed".into());
+    led.circuit_opened_at_ms = Some(2_000);
+    store
+        .node_put(
+            &lead,
+            NodePutReq {
+                id: Some(sid),
+                tags: vec!["state".into()],
+                body: serde_json::to_value(&led).unwrap(),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    put_task(
+        &store,
+        "t-p1",
+        "blocked",
+        1,
+        &[],
+        json!({ "blocked_kind": "dependency", "file_scopes": ["p1.rs"] }),
+    );
+    add_depends_on_edge(&store, &lead, "t-p1", "t-up");
+    let r_open = disp.run_once_at(302_000).await.unwrap();
+    assert!(r_open.dispatched.is_empty());
+    let s_open = r_open.dag_reconcile.unwrap();
+    assert!(s_open.unblocked.is_empty());
+    assert!(!s_open.wake_emitted);
+    assert_eq!(s_open.wake_suppressed_reason.as_deref(), Some("circuit_open"));
+
+    // 4. Reset circuit breaker: immediate CircuitRecovery (even inside 3600s cooldown).
+    set_pause(json!({ "paused": false, "reset_circuit": true }));
+    let r_closed = disp.run_once_at(303_000).await.unwrap();
+    let s_closed = r_closed.dag_reconcile.unwrap();
+    assert_eq!(s_closed.trigger, DagReconcileReason::CircuitRecovery);
+    assert_eq!(s_closed.unblocked, vec!["t-p1"]);
+    assert_eq!(r_closed.dispatched.len(), 1);
+    assert_eq!(r_closed.dispatched[0].task_id, "t-p1");
+    assert!(s_closed.wake_emitted);
+    assert_eq!(dag_reconcile_events(&store).len(), 2);
+
+    // Zero `human:owner` artifacts on the MultiUser Store.
+    for n in store.node_query(NodeQuery::default()).unwrap() {
+        assert!(!n.id.contains(DEFAULT_HUMAN_PRINCIPAL) && n.owner != DEFAULT_HUMAN_PRINCIPAL, "{n:?}");
+        assert!(!n.tags.iter().any(|t| t.contains(DEFAULT_HUMAN_PRINCIPAL)), "{n:?}");
+    }
+    for e in store.edge_list(None, None).unwrap() {
+        assert!(!e.src.contains(DEFAULT_HUMAN_PRINCIPAL) && !e.dst.contains(DEFAULT_HUMAN_PRINCIPAL));
+    }
+    for ev in store.events_since(0, Some(512)).unwrap() {
+        assert_ne!(ev.actor, DEFAULT_HUMAN_PRINCIPAL, "{ev:?}");
+        assert!(!ev.target.contains(DEFAULT_HUMAN_PRINCIPAL), "{ev:?}");
+    }
+    spawn.handle().shutdown_all().await;
+
+    // 5. Pool stop -> resume triggers PoolRecovery on SingleUser Store.
+    let root_p = TempDir::new().unwrap();
+    let store_p = open_memory_store_with_swarm();
+    let owner = Caller::human("owner").unwrap();
+    let ctrl = RolePoolControlState {
+        stopped: BTreeMap::from([(
+            "worker".into(),
+            RolePoolStopEntry { reason: Some("drain".into()), stopped_at_ms: 100, stopped_by: None },
+        )]),
+        ..Default::default()
+    };
+    store_p
+        .node_put(
+            &owner,
+            NodePutReq {
+                id: Some(STATE_ROLE_POOL_STOPPED_NODE_ID.into()),
+                tags: vec!["state".into()],
+                body: serde_json::to_value(&ctrl).unwrap(),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    put_task(&store_p, "t-pool", "todo", 1, &[], json!({ "file_scopes": ["pool.rs"] }));
+    let (spawn_p, _bp, _rp, _cp) = build_supervisor(store_p.clone(), &root_p, false);
+    let dp = TaskDispatcher::new(store_p.clone(), spawn_p.handle(), cfg)
+        .unwrap()
+        .with_resource_probe(probe);
+    let rp1 = dp.run_once_at(1_000).await.unwrap();
+    assert!(rp1.dispatched.is_empty());
+    assert_eq!(rp1.dag_reconcile.unwrap().wake_suppressed_reason.as_deref(), Some("saturated"));
+    store_p.node_delete(&owner, STATE_ROLE_POOL_STOPPED_NODE_ID, None).unwrap();
+    let rp2 = dp.run_once_at(2_000).await.unwrap();
+    assert_eq!(rp2.dag_reconcile.unwrap().trigger, DagReconcileReason::PoolRecovery);
+    assert_eq!(rp2.dispatched.len(), 1);
+    spawn_p.handle().shutdown_all().await;
+}
+
+#[tokio::test]
+async fn dag_reconcile_enospc_memory_and_quota_recovery_and_admission_caps() {
+    use impromptu_swarm::{
+        status_of, BucketScaleEntry, DagReconcileReason, PoolBinding, QuotaScalePhase,
+        QuotaScaleState, RoleLifecycle, RolePoolConfig,
+    };
+    use std::collections::BTreeMap;
+
+    // 1. Low disk/memory probe blocks admission; run_loop wakes immediately once headroom returns.
+    let root = TempDir::new().unwrap();
+    let store = open_memory_store_with_swarm();
+    let lead = Caller::new("lead");
+    let probe = MutableResourceProbe::healthy();
+    probe.set(Some(64), Some(128), None);
+    put_task(&store, "t-done", "done", 1, &[], json!({ "file_scopes": ["d.rs"] }));
+    put_task(&store, "t-ready", "todo", 1, &[], json!({ "file_scopes": ["r.rs"] }));
+    put_task(
+        &store,
+        "t-blk",
+        "blocked",
+        1,
+        &[],
+        json!({ "blocked_kind": "dependency", "file_scopes": ["b.rs"] }),
+    );
+    add_depends_on_edge(&store, &lead, "t-blk", "t-done");
+    put_task(
+        &store,
+        "t-stuck",
+        "blocked",
+        2,
+        &[],
+        json!({ "blocked_kind": "external", "submitted_change": 555, "file_scopes": ["s.rs"] }),
+    );
+
+    let (spawn, _bridge, _remote, _ctx) = build_supervisor(store.clone(), &root, false);
+    let cfg = TaskDispatchConfig {
+        enabled: true,
+        max_concurrent_tasks: 4,
+        poll_interval_secs: 60,
+        worker_target_scheme: "mock".into(),
+        dev_workspace: None,
+        auto_promote_approved: false,
+        ..TaskDispatchConfig::default()
+    };
+    let disp = TaskDispatcher::new(store.clone(), spawn.handle(), cfg)
+        .unwrap()
+        .with_resource_probe(probe.clone());
+    let stop = tokio_util::sync::CancellationToken::new();
+    let d_bg = disp.clone();
+    let stop_bg = stop.clone();
+    let loop_h = tokio::spawn(async move { d_bg.run_loop(stop_bg).await });
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while disp.last_dag_reconcile_summary().is_none() {
+        assert!(tokio::time::Instant::now() < deadline, "timed out waiting for boot sweep");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let boot_sum = disp.last_dag_reconcile_summary().unwrap();
+    assert_eq!(boot_sum.wake_suppressed_reason.as_deref(), Some("resource_blocked"));
+    assert!(boot_sum.unblocked.is_empty() && boot_sum.dispatched_count == 0);
+    assert!(dag_reconcile_events(&store).is_empty());
+    assert_eq!(
+        status_of(&store.node_get("t-blk").unwrap().unwrap().tags, &json!({})).as_deref(),
+        Some("blocked")
+    );
+
+    // Restore disk & memory: run_loop recovers immediately without waiting 60s poll_interval_secs.
+    probe.set(Some(4_096), Some(4_096), None);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        if disp
+            .last_dag_reconcile_summary()
+            .is_some_and(|s| s.trigger == DagReconcileReason::ResourceRecovery)
+        {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "timed out waiting for ResourceRecovery");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    stop.cancel();
+    loop_h.await.unwrap();
+    let rec_sum = disp.last_dag_reconcile_summary().unwrap();
+    assert_eq!(rec_sum.unblocked, vec!["t-blk"]);
+    assert_eq!(rec_sum.dispatched_count, 2);
+    assert!(rec_sum.wake_emitted);
+    assert_eq!(dag_reconcile_events(&store).len(), 1);
+    spawn.handle().shutdown_all().await;
+
+    // 2. Spawn-time ENOSPC defers without failure/circuit/spin and triggers ResourceRecovery.
+    let store2 = open_memory_store_with_swarm();
+    put_task(&store2, "t-eno", "todo", 1, &[], json!({ "file_scopes": ["eno.rs"] }));
+    put_task(
+        &store2,
+        "t-eno-hold",
+        "blocked",
+        2,
+        &[],
+        json!({ "blocked_kind": "external", "submitted_change": 556, "file_scopes": ["h.rs"] }),
+    );
+    let remote2 = Arc::new(VetoingRemote {
+        fail_err: Mutex::new(Some("No space left on device (os error 28)".into())),
+        spawn_calls: AtomicUsize::new(0),
+    });
+    let spawn2 = Spawn::new(SpawnConfig {
+        self_principal: "lead".into(),
+        is_lead: true,
+        default_scheme: "mock".into(),
+        remotes: vec![remote2.clone()],
+        ..SpawnConfig::default()
+    });
+    let mut ctx2 = Context::default();
+    ctx2.install(&spawn2).unwrap();
+    ctx2.install(&ActorBridge::new(ActorBridgeConfig::new(store2.clone(), spawn2.handle())))
+        .unwrap();
+    let d2 = TaskDispatcher::new(
+        store2.clone(),
+        spawn2.handle(),
+        TaskDispatchConfig {
+            enabled: true,
+            max_concurrent_tasks: 3,
+            max_consecutive_failures: 1,
+            poll_interval_secs: 60,
+            worker_target_scheme: "mock".into(),
+            dev_workspace: None,
+            auto_promote_approved: false,
+            ..TaskDispatchConfig::default()
+        },
+    )
+    .unwrap()
+    .with_resource_probe(MutableResourceProbe::healthy());
+    let stop2 = tokio_util::sync::CancellationToken::new();
+    let d2_bg = d2.clone();
+    let stop2_bg = stop2.clone();
+    let h2 = tokio::spawn(async move { d2_bg.run_loop(stop2_bg).await });
+    let deadline2 = tokio::time::Instant::now() + Duration::from_secs(5);
+    while remote2.spawn_calls.load(Ordering::SeqCst) == 0 {
+        assert!(tokio::time::Instant::now() < deadline2, "timed out waiting for ENOSPC spawn");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    stop2.cancel();
+    h2.await.unwrap();
+    assert_eq!(remote2.spawn_calls.load(Ordering::SeqCst), 1, "no ENOSPC rollback spin");
+    assert_eq!(
+        d2.load_ledger().unwrap().tasks.get("t-eno").map_or(0, |r| r.consecutive_failures),
+        0
+    );
+    assert!(dag_reconcile_events(&store2).is_empty());
+
+    *remote2.fail_err.lock().unwrap() = None;
+    let r_eno_ok = d2.run_once().await.unwrap();
+    assert_eq!(r_eno_ok.dispatched.len(), 1);
+    assert_eq!(r_eno_ok.dispatched[0].task_id, "t-eno");
+    let s_eno = r_eno_ok.dag_reconcile.unwrap();
+    assert_eq!(s_eno.trigger, DagReconcileReason::ResourceRecovery);
+    assert!(s_eno.wake_emitted);
+    spawn2.handle().shutdown_all().await;
+
+    // 2b. Non-claim Role pool stops after the first ENOSPC/ENOMEM spawn veto in a sweep.
+    let store2b = open_memory_store_with_swarm();
+    put_task(&store2b, "t-r1", "in_progress", 1, &[], json!({ "roles": ["prover"] }));
+    put_task(&store2b, "t-r2", "in_progress", 2, &[], json!({ "roles": ["prover"] }));
+    let remote2b = Arc::new(VetoingRemote {
+        fail_err: Mutex::new(Some("fork failed: ENOMEM".into())),
+        spawn_calls: AtomicUsize::new(0),
+    });
+    let spawn2b = Spawn::new(SpawnConfig {
+        self_principal: "lead".into(),
+        is_lead: true,
+        default_scheme: "mock".into(),
+        remotes: vec![remote2b.clone()],
+        ..SpawnConfig::default()
+    });
+    let mut ctx2b = Context::default();
+    ctx2b.install(&spawn2b).unwrap();
+    ctx2b
+        .install(&ActorBridge::new(ActorBridgeConfig::new(store2b.clone(), spawn2b.handle())))
+        .unwrap();
+    let mut cfg2b = TaskDispatchConfig {
+        enabled: true,
+        max_concurrent_tasks: 4,
+        worker_target_scheme: "mock".into(),
+        dev_workspace: None,
+        auto_promote_approved: false,
+        ..TaskDispatchConfig::default()
+    };
+    cfg2b.pools.insert(
+        "prover".into(),
+        RolePoolConfig {
+            lifecycle: RoleLifecycle::Scoped,
+            binding: PoolBinding::Role,
+            on_status: Some("in_progress".into()),
+            max_concurrent: Some(4),
+            ..RolePoolConfig::default()
+        },
+    );
+    let d2b = TaskDispatcher::new(store2b.clone(), spawn2b.handle(), cfg2b)
+        .unwrap()
+        .with_resource_probe(MutableResourceProbe::healthy());
+    let r2b = d2b.run_once_at(50_000).await.unwrap();
+    assert_eq!(remote2b.spawn_calls.load(Ordering::SeqCst), 1, "stop after first ENOMEM veto");
+    assert_eq!(r2b.deferred_resource.len(), 1);
+    assert_eq!(
+        r2b.dag_reconcile.unwrap().wake_suppressed_reason.as_deref(),
+        Some("resource_blocked")
+    );
+    spawn2b.handle().shutdown_all().await;
+
+    // 3. Quota cooldown, quota-scale overlay (even with quota_scale_disabled), pool max_concurrent,
+    //    and file_scopes overlap locks.
+    let root3 = TempDir::new().unwrap();
+    let store3 = open_memory_store_with_swarm();
+    let now_ms = 1_000_000i64;
+    let mark_sid = format_state_node_id("agent:lead", "quota.mark.model-q").unwrap();
+    let clr_sid = format_state_node_id("agent:lead", "quota.cleared.model-q").unwrap();
+    store3
+        .node_put(
+            &lead,
+            NodePutReq {
+                id: Some(mark_sid),
+                tags: vec!["state".into()],
+                body: json!({ "until_ms": now_ms + 600_000, "marked_at_ms": now_ms }),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    put_task(&store3, "t-q1", "todo", 1, &[], json!({ "file_scopes": ["plugins/q1/**"] }));
+    put_task(&store3, "t-q2", "todo", 2, &[], json!({ "file_scopes": ["plugins/q2/**"] }));
+    put_task(&store3, "t-q-ov", "todo", 3, &[], json!({ "file_scopes": ["plugins/q1/a.rs"] }));
+    put_task(
+        &store3,
+        "t-q-hold",
+        "blocked",
+        3,
+        &[],
+        json!({ "blocked_kind": "external", "submitted_change": 557, "file_scopes": ["qh.rs"] }),
+    );
+    let mut cfg3 = TaskDispatchConfig {
+        enabled: true,
+        max_concurrent_tasks: 6,
+        default_worker_model: Some("model-q".into()),
+        worker_target_scheme: "mock".into(),
+        dev_workspace: None,
+        auto_promote_approved: false,
+        quota_scale_disabled: true,
+        ..TaskDispatchConfig::default()
+    };
+    cfg3.pools.insert(
+        "worker".into(),
+        RolePoolConfig {
+            lifecycle: RoleLifecycle::Scoped,
+            binding: PoolBinding::TaskClaim,
+            max_concurrent: Some(3),
+            ..RolePoolConfig::default()
+        },
+    );
+    let (spawn3, _b3, _r3, _c3) = build_supervisor(store3.clone(), &root3, false);
+    let d3 = TaskDispatcher::new(store3.clone(), spawn3.handle(), cfg3)
+        .unwrap()
+        .with_resource_probe(MutableResourceProbe::healthy());
+
+    // Cooldown active -> 0 dispatches, 0 wakes.
+    let rq1 = d3.run_once_at(now_ms).await.unwrap();
+    assert!(rq1.dispatched.is_empty());
+    assert_eq!(rq1.deferred_cooldown.len(), 3);
+    assert_eq!(rq1.dag_reconcile.unwrap().wake_suppressed_reason.as_deref(), Some("quota_cooldown"));
+
+    // Clear cooldown while installing a strict quota-scale overlay capping pool (3) down to 1.
+    store3
+        .node_put(
+            &lead,
+            NodePutReq {
+                id: Some(clr_sid),
+                tags: vec!["state".into()],
+                body: json!({ "cleared_at_ms": now_ms + 1_000 }),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    let overlay_id = format!("{}ext_cap", QuotaScaleState::OVERLAY_NODE_ID_PREFIX);
+    let overlay = QuotaScaleState {
+        updated_at_ms: now_ms + 1_000,
+        buckets: BTreeMap::from([(
+            "bucket:q".into(),
+            BucketScaleEntry {
+                bucket_key: "bucket:q".into(),
+                bucket_id: "q".into(),
+                models: vec!["model-q".into()],
+                phase: QuotaScalePhase::ScaledDown,
+                step: 1,
+                steps: 5,
+                scale_bps: 2_000,
+                min_concurrent: 1,
+                headroom_bps: 8_000,
+                signal: "ext.q".into(),
+                reason: "slot cap".into(),
+                ..Default::default()
+            },
+        )]),
+        ..Default::default()
+    };
+    store3
+        .node_put(
+            &Caller::store(),
+            NodePutReq {
+                id: Some(overlay_id.clone()),
+                tags: vec!["state".into()],
+                body: serde_json::to_value(&overlay).unwrap(),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    let rq2 = d3.run_once_at(now_ms + 2_000).await.unwrap();
+    assert_eq!(rq2.dispatched.len(), 1);
+    assert_eq!(rq2.dispatched[0].task_id, "t-q1");
+    assert_eq!(rq2.deferred_wip_cap, vec!["t-q2"]);
+    assert_eq!(rq2.deferred_lock_conflicts, vec!["t-q-ov"]);
+    let sq2 = rq2.dag_reconcile.unwrap();
+    assert_eq!(sq2.trigger, DagReconcileReason::QuotaRecovery);
+    assert_eq!(sq2.effective_claim_cap, 1);
+    assert_eq!(sq2.idle_claim_slots, 0);
+    assert!(!sq2.wake_emitted);
+    assert_eq!(sq2.wake_suppressed_reason.as_deref(), Some("saturated"));
+
+    // Remove overlay -> immediate QuotaRecovery restores pool cap 3, dispatches t-q2, still holds
+    // overlapping t-q-ov, and emits 1 wake with 1/3 idle slot.
+    store3.node_delete(&Caller::store(), &overlay_id, None).unwrap();
+    let rq3 = d3.run_once_at(now_ms + 3_000).await.unwrap();
+    assert_eq!(rq3.dispatched.len(), 1);
+    assert_eq!(rq3.dispatched[0].task_id, "t-q2");
+    assert_eq!(rq3.deferred_lock_conflicts, vec!["t-q-ov"]);
+    let sq3 = rq3.dag_reconcile.unwrap();
+    assert_eq!(sq3.trigger, DagReconcileReason::QuotaRecovery);
+    assert_eq!(sq3.effective_claim_cap, 3);
+    assert_eq!(sq3.idle_claim_slots, 1);
+    assert!(sq3.wake_emitted);
+    assert_eq!(dag_reconcile_events(&store3).len(), 1);
+    spawn3.handle().shutdown_all().await;
+}
+
+#[tokio::test]
+async fn dag_reconcile_bottleneck_digest_dedupe_cooldown_saturation_and_wake_router() {
+    use impromptu_swarm::{
+        actor_upsert, ActorUpsertReq, AttentionCap, DagReconcileConfig, DagReconcileReason,
+        EVENT_WAKE_DELIVER, PARKED_STAGE_STOPPED, TAG_CIRCUIT_OPEN, TAG_PARKED,
+    };
+
+    let root = TempDir::new().unwrap();
+    let store = in_memory_store();
+    store
+        .install_hook_plugin(&Swarm {
+            attention_cap: AttentionCap {
+                enabled: true,
+                window_ms: 0,
+                deliver_leading_edge: true,
+            },
+            ..Swarm::default()
+        })
+        .unwrap();
+    let lead = Caller::new("agent:lead");
+    actor_upsert(
+        &store,
+        &Caller::human("alice").unwrap(),
+        ActorUpsertReq {
+            id: Some("lead".into()),
+            handles: vec!["agent:lead".into(), "role:lead".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // Active upstream task (manual owner, no auto_dispatched) plus all 4 bottleneck classes.
+    put_task(&store, "t-up", "in_progress", 1, &[], json!({ "file_scopes": ["plugins/up/**"] }));
+    put_task(
+        &store,
+        "t-sub",
+        "blocked",
+        1,
+        &[],
+        json!({ "blocked_kind": "external", "submitted_change": 888, "file_scopes": ["sub.rs"] }),
+    );
+    put_task(
+        &store,
+        "t-err",
+        "blocked",
+        1,
+        &[TAG_PARKED, TAG_CIRCUIT_OPEN],
+        json!({
+            "blocked_kind": "parked",
+            "parked_stage": "dispatch",
+            "last_dispatch_error": "ENOSPC: disk full",
+            "file_scopes": ["err.rs"],
+        }),
+    );
+    put_task(
+        &store,
+        "t-peel",
+        "in_progress",
+        1,
+        &[],
+        json!({ "file_scopes": ["peel.rs"], "conflict_files": ["peel.rs"] }),
+    );
+    for _ in 0..2 {
+        store
+            .emit_event(
+                &Caller::store(),
+                "flywheel.batch.peeled",
+                "node:t-peel",
+                Some(json!({ "task_id": "t-peel" })),
+            )
+            .unwrap();
+    }
+    put_task(
+        &store,
+        "t-xl",
+        "blocked",
+        2,
+        &["size:xl", TAG_PARKED],
+        json!({ "blocked_kind": "parked", "file_scopes": ["xl.rs"] }),
+    );
+    put_task(
+        &store,
+        "t-disjoint",
+        "todo",
+        2,
+        &[],
+        json!({ "file_scopes": ["plugins/other/**"] }),
+    );
+    add_depends_on_edge(&store, &lead, "t-disjoint", "t-up");
+
+    // Negative controls (must NOT appear in the bottleneck digest).
+    put_task(
+        &store,
+        "t-overlap",
+        "todo",
+        2,
+        &[],
+        json!({ "file_scopes": ["plugins/up/x.rs"] }),
+    );
+    add_depends_on_edge(&store, &lead, "t-overlap", "t-up");
+    put_task(
+        &store,
+        "t-prom",
+        "todo",
+        2,
+        &["requires:promoted"],
+        json!({ "file_scopes": ["plugins/prom/**"] }),
+    );
+    add_depends_on_edge(&store, &lead, "t-prom", "t-up");
+    put_task(&store, "t-unscoped", "todo", 2, &[], json!({}));
+    add_depends_on_edge(&store, &lead, "t-unscoped", "t-up");
+    put_task(
+        &store,
+        "t-one-peel",
+        "in_progress",
+        2,
+        &[],
+        json!({ "peel_count": 1, "conflict_files": ["one.rs"], "file_scopes": ["one.rs"] }),
+    );
+    put_task(
+        &store,
+        "t-manual",
+        "blocked",
+        2,
+        &["manual"],
+        json!({ "submitted_change": 991 }),
+    );
+    put_task(
+        &store,
+        "t-wait",
+        "blocked",
+        2,
+        &["waiting:human:alice"],
+        json!({ "submitted_change": 992 }),
+    );
+    put_task(
+        &store,
+        "t-owner",
+        "blocked",
+        2,
+        &[],
+        json!({ "blocked_kind": "owner", "submitted_change": 993 }),
+    );
+    put_task(
+        &store,
+        "t-stopped",
+        "blocked",
+        2,
+        &[TAG_PARKED],
+        json!({ "parked_stage": PARKED_STAGE_STOPPED, "last_dispatch_error": "ENOSPC" }),
+    );
+    put_task(
+        &store,
+        "t-dec",
+        "needs_decision",
+        2,
+        &[],
+        json!({ "last_dispatch_error": "ENOSPC" }),
+    );
+    put_task(
+        &store,
+        "t-app-sub-peel",
+        "approved",
+        1,
+        &["size:xl"],
+        json!({
+            "submitted_change": 994,
+            "peel_count": 3,
+            "conflict_files": ["landed.rs"],
+            "dispatch_attempts": 3,
+            "last_submit_error": "prior merge conflict",
+            "file_scopes": ["landed.rs"],
+        }),
+    );
+
+    let (spawn, _bridge, _remote, _ctx) = build_supervisor(store.clone(), &root, false);
+    let probe = MutableResourceProbe::healthy();
+
+    // Saturated (3 in_progress, max_concurrent_tasks = 3) -> 0 wakes.
+    let d_sat = TaskDispatcher::new(
+        store.clone(),
+        spawn.handle(),
+        TaskDispatchConfig {
+            enabled: true,
+            max_concurrent_tasks: 3,
+            worker_target_scheme: "mock".into(),
+            dev_workspace: None,
+            auto_promote_approved: false,
+            ..TaskDispatchConfig::default()
+        },
+    )
+    .unwrap()
+    .with_resource_probe(probe.clone());
+    let r_sat = d_sat.run_once_at(10_000).await.unwrap();
+    let s_sat = r_sat.dag_reconcile.unwrap();
+    assert!(!s_sat.wake_emitted);
+    assert_eq!(s_sat.wake_suppressed_reason.as_deref(), Some("saturated"));
+    assert!(dag_reconcile_events(&store).is_empty());
+
+    // Idle capacity (3/6 used): boot emits 1 consolidated wake, delivered to agent:lead.
+    let cfg_path = root.path().join("dispatch.toml");
+    std::fs::write(
+        &cfg_path,
+        r#"
+[swarm.task_dispatch]
+enabled = true
+max_concurrent_tasks = 6
+worker_target_scheme = "mock"
+auto_promote_approved = false
+
+[swarm.task_dispatch.dag_reconcile]
+enabled = true
+interval_secs = 60
+wake_cooldown_secs = 600
+min_free_disk_mib = 256
+min_free_mem_mib = 256
+"#,
+    )
+    .unwrap();
+    let mut cfg = TaskDispatchConfig::from_config_path(Some(&cfg_path)).unwrap();
+    cfg.dev_workspace = None;
+    assert_eq!(
+        cfg.dag_reconcile,
+        DagReconcileConfig {
+            enabled: true,
+            interval_secs: 60,
+            wake_cooldown_secs: 600,
+            min_free_disk_mib: 256,
+            min_free_mem_mib: 256,
+        }
+    );
+    let d = TaskDispatcher::new(store.clone(), spawn.handle(), cfg)
+        .unwrap()
+        .with_config_path(Some(cfg_path.clone()))
+        .with_resource_probe(probe.clone());
+
+    let seq_before = store.head_seq().unwrap();
+    let r1 = d.run_once_at(100_000).await.unwrap();
+    let s1 = r1.dag_reconcile.unwrap();
+    assert_eq!(s1.trigger, DagReconcileReason::Boot);
+    assert!(s1.wake_emitted);
+    assert_eq!(s1.wake_target.as_deref(), Some("role:lead"));
+    assert_eq!(s1.bottleneck_count, 5);
+    assert_eq!(s1.bottlenecks_by_kind.get("blocked_submitted"), Some(&1));
+    assert_eq!(s1.bottlenecks_by_kind.get("error_hold"), Some(&1));
+    assert_eq!(s1.bottlenecks_by_kind.get("conflict_or_oversized"), Some(&2));
+    assert_eq!(s1.bottlenecks_by_kind.get("disjoint_serial_dep"), Some(&1));
+    let fp1 = s1.fingerprint.clone().unwrap();
+
+    let evs = dag_reconcile_events(&store);
+    assert_eq!(evs.len(), 1);
+    assert_eq!(evs[0].actor, STORE_PRINCIPAL);
+    assert_eq!(evs[0].target, "role:lead");
+    assert!(evs[0].payload.get("task_id").is_none());
+    let mut listed: Vec<&str> = evs[0].payload["task_ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    listed.sort();
+    assert_eq!(listed, vec!["t-disjoint", "t-err", "t-peel", "t-sub", "t-xl"]);
+    let delivered = store.events_since(seq_before, Some(256)).unwrap().into_iter().any(|ev| {
+        ev.kind == EVENT_WAKE_DELIVER
+            && (ev.target == "agent:lead" || ev.payload["target"] == "agent:lead")
+    });
+    assert!(delivered, "WakeRouter must deliver dag_reconcile to agent:lead without self-drop");
+
+    // Before interval_secs: skipped completely, zero Store writes.
+    let seq_idle = store.head_seq().unwrap();
+    let r_skip = d.run_once_at(130_000).await.unwrap();
+    assert!(r_skip.dag_reconcile.is_none());
+    assert_eq!(store.head_seq().unwrap(), seq_idle);
+
+    // At +60s (unchanged, inside 600s cooldown): suppressed, zero Store writes.
+    let r_same = d.run_once_at(160_000).await.unwrap();
+    let s_same = r_same.dag_reconcile.unwrap();
+    assert_eq!(s_same.trigger, DagReconcileReason::Periodic);
+    assert!(!s_same.wake_emitted);
+    assert_eq!(s_same.wake_suppressed_reason.as_deref(), Some("unchanged_cooldown"));
+    assert_eq!(s_same.fingerprint.as_deref(), Some(fp1.as_str()));
+    assert_eq!(store.head_seq().unwrap(), seq_idle);
+
+    // At +120s (state changed: cancel t-xl): emits immediately with a new fingerprint.
+    put_task(&store, "t-xl", "cancelled", 2, &[], json!({}));
+    let r_chg = d.run_once_at(220_000).await.unwrap();
+    let s_chg = r_chg.dag_reconcile.unwrap();
+    assert!(s_chg.wake_emitted);
+    let fp2 = s_chg.fingerprint.clone().unwrap();
+    assert_ne!(fp2, fp1);
+    assert_eq!(dag_reconcile_events(&store).len(), 2);
+
+    // At +720s (600s cooldown elapsed since 220_000, unchanged): emits again.
+    let r_cd = d.run_once_at(820_000).await.unwrap();
+    let s_cd = r_cd.dag_reconcile.unwrap();
+    assert!(s_cd.wake_emitted);
+    assert_eq!(s_cd.fingerprint.as_deref(), Some(fp2.as_str()));
+    assert_eq!(dag_reconcile_events(&store).len(), 3);
+
+    // Clear remaining bottlenecks -> clean, zero new wakes/writes.
+    for id in ["t-sub", "t-err", "t-peel", "t-disjoint"] {
+        put_task(&store, id, "cancelled", 2, &[], json!({}));
+    }
+    let seq_clean = store.head_seq().unwrap();
+    let r_clean = d.run_once_at(880_000).await.unwrap();
+    let s_clean = r_clean.dag_reconcile.unwrap();
+    assert!(!s_clean.wake_emitted);
+    assert_eq!(s_clean.wake_suppressed_reason.as_deref(), Some("clean"));
+    assert_eq!(store.head_seq().unwrap(), seq_clean);
+
+    // Hot-reload `dag_reconcile.enabled = false`: skips reconcile and ignores low-disk probe.
+    std::fs::write(
+        &cfg_path,
+        r#"
+[swarm.task_dispatch]
+enabled = true
+max_concurrent_tasks = 6
+worker_target_scheme = "mock"
+auto_promote_approved = false
+
+[swarm.task_dispatch.dag_reconcile]
+enabled = false
+"#,
+    )
+    .unwrap();
+    probe.set(Some(0), Some(0), Some("ENOSPC"));
+    put_task(&store, "t-free", "todo", 1, &[], json!({ "file_scopes": ["free.rs"] }));
+    let r_off = d.run_once_at(1_000_000).await.unwrap();
+    assert!(r_off.dag_reconcile.is_none());
+    assert_eq!(r_off.dispatched.len(), 1);
+    assert_eq!(r_off.dispatched[0].task_id, "t-free");
+    spawn.handle().shutdown_all().await;
 }

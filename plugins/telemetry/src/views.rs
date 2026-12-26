@@ -21,7 +21,10 @@ use crate::rollups_store::{
     rollup_backfill_pending_frontier, RollupTier, UsageRollup1dRecord, UsageRollupRow,
     CONTEXT_IN_HIST_EDGES, HIST_BINS, ROLLUP_1H_RETENTION_MS, ROLLUP_1M_RETENTION_MS,
 };
-use crate::usage_cursors::{is_internal_system_cursor, UsageSourceCursor};
+use crate::usage_cursors::{
+    is_internal_system_cursor, UsageSourceCursor, ROLLUP_BACKFILL_CURSOR_KEY,
+    ROLLUP_BACKFILL_CURSOR_SOURCE_ID,
+};
 use crate::usage_events_store::{
     query_usage_events_filtered, telemetry_store, UsageEventQuery, MAX_USAGE_QUERY_LIMIT,
     USAGE_EVENT_RETENTION_MS,
@@ -1784,16 +1787,19 @@ fn assemble_usage_summary(
 }
 
 fn read_cursor_watermark(ev_store: &Store) -> Option<i64> {
-    let Ok(rows) = ev_store.table_query::<UsageSourceCursor>(TableQuery::default()) else {
+    let query = TableQuery::new()
+        .filter(Filter::gt("max_ts_ms", 0i64))
+        .filter(Filter::ne("key", ROLLUP_BACKFILL_CURSOR_KEY))
+        .filter(Filter::ne("source_id", ROLLUP_BACKFILL_CURSOR_SOURCE_ID))
+        .order_by(OrderBy::desc("max_ts_ms"))
+        .order_by(OrderBy::desc("key"))
+        .limit(8);
+    let Ok(rows) = ev_store.try_table_query::<UsageSourceCursor>(query) else {
         return None;
     };
-    let mut watermark: Option<i64> = None;
-    for c in rows {
-        if !is_internal_system_cursor(&c) && c.max_ts_ms > 0 {
-            watermark = Some(watermark.map_or(c.max_ts_ms, |w| w.max(c.max_ts_ms)));
-        }
-    }
-    watermark
+    rows.into_iter()
+        .find(|c| !is_internal_system_cursor(c) && c.max_ts_ms > 0)
+        .map(|c| c.max_ts_ms)
 }
 
 fn pick_query_source(q: &UsageQuery<'_>, end_ms: i64, needs_event_fields: bool) -> Option<RollupTier> {

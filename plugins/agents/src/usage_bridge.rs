@@ -13,6 +13,7 @@ use impromptu_core::redact::redact_json;
 use impromptu_store::hmac_sha256;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
@@ -148,6 +149,21 @@ pub const fn select_effective_credential(
             }
         },
     }
+}
+
+/// Shared deterministic per-host fallback salt for [`compute_key_fp8`] when a runtime plugin is
+/// not given an explicit `host_salt`, so peer runtimes (in-process and OOP stdio) derive identical
+/// `key_fp8` quota buckets for the same shared API key.
+pub fn default_key_fp8_host_salt() -> Vec<u8> {
+    let mut h = Sha256::new();
+    h.update(b"impromptu:key_fp8_host_salt:v1");
+    for var in ["HOSTNAME", "USER", "HOME"] {
+        h.update(b"\0");
+        if let Ok(val) = std::env::var(var) {
+            h.update(val.as_bytes());
+        }
+    }
+    h.finalize().to_vec()
 }
 
 /// Computes an irreversible 8-lowercase-hex HMAC-SHA256 `key_fp8`; raw secret is never stored.

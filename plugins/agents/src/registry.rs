@@ -175,6 +175,54 @@ impl AgentRegistry {
         Ok(true)
     }
 
+    /// Unregisters a removed/disabled RPC runtime while deferring any enabled `[agents.<id>]`
+    /// profiles or `default_agent` pointing at it so sibling runtimes stay active and the stale
+    /// runtime never remains registered in limbo.
+    pub(crate) fn unregister_runtime_deferring_dependents(
+        &self,
+        runtime_id: &str,
+    ) -> Result<Vec<String>, ConfigError> {
+        let mut g = self.wr();
+        let Some(removed) = g.runtimes.get(runtime_id).cloned() else {
+            return Ok(Vec::new());
+        };
+        let removed_preset = removed.descriptor().default_preset.agent_id.clone();
+        let mut next_rts = g.runtimes.clone();
+        next_rts.remove(runtime_id);
+        let mut next_cfg = g.config.clone();
+        let mut deferred = Vec::new();
+        next_cfg.agents.retain(|aid, prof| {
+            if prof.enabled && prof.runtime == runtime_id {
+                deferred.push(aid.clone());
+                false
+            } else {
+                true
+            }
+        });
+        let mut warnings: Vec<String> = deferred
+            .iter()
+            .map(|aid| {
+                format!(
+                    "agents.{aid}.runtime: deferred because runtime '{runtime_id}' is no longer registered"
+                )
+            })
+            .collect();
+        if let Some(def) = next_cfg.coordinator.default_agent.clone() {
+            let hits_deferred = deferred.iter().any(|aid| aid == &def);
+            let hits_preset = def == removed_preset && !next_cfg.agents.contains_key(&def);
+            if hits_deferred || hits_preset {
+                warnings.push(format!(
+                    "plugins.agents.default_agent: deferred '{def}' because runtime '{runtime_id}' is no longer registered"
+                ));
+                next_cfg.coordinator.default_agent = None;
+            }
+        }
+        g.profiles = recompute(&next_rts, &next_cfg)?;
+        g.runtimes = next_rts;
+        g.config = next_cfg;
+        Ok(warnings)
+    }
+
     pub fn apply_config(&self, mut cfg: AgentsConfigSet) -> Result<(), ConfigError> {
         cfg.coordinator = cfg.coordinator.validated()?;
         let mut g = self.wr();

@@ -677,3 +677,35 @@ door = "one_way"
 target = "flywheel/media_ingest"
 aliases = ["media", "/media"]
 
+[[ui.shortcuts]]
+command = "flywheel.cursor.next"
+chord = "j"
+when = "view.id == 'flywheel' && !focus.editable && !focus.capture && !overlay.open"
+title = "Flywheel: Next row"
+description = "Move cursor to the next visible Flywheel row."
+door = "read"
+
+[[ui.shortcuts]]
+command = "flywheel.cursor.prev"
+chord = "k"
+when = "view.id == 'flywheel' && !focus.editable && !focus.capture && !overlay.open"
+title = "Flywheel: Previous row"
+description = "Move cursor to the previous visible Flywheel row."
+door = "read"
+
+[[ui.shortcuts]]
+command = "flywheel.run_or_refresh"
+chord = "r"
+when = "view.id == 'flywheel' && !focus.editable && !focus.capture && !overlay.open"
+title = "Flywheel: Run or refresh"
+description = "Re-run the focused health suite or refresh Flywheel."
+door = "two-way"
+
+[[ui.shortcuts]]
+command = "flywheel.search"
+chord = "/"
+when = "view.id == 'flywheel' && !focus.editable && !focus.capture && !overlay.open"
+title = "Flywheel: Search"
+description = "Open page-scoped Flywheel search."
+door = "read"
+

@@ -3089,3 +3089,201 @@ async fn r1_review_regressions_edges_always_allow_manifest_and_guards() {
         vec!["gated-rsid-1".to_string()]
     );
 }
+
+#[tokio::test]
+async fn rpc_disconnect_sentinel_and_sync_unregister_with_dependent_profiles() {
+    use impromptu_agents::wire::{
+        AckResult, AgentEventEnvelope, TurnFailure, METHOD_RUNTIME_DESCRIBE,
+        METHOD_RUNTIME_SESSION_CLOSE, METHOD_RUNTIME_SESSION_OPEN, METHOD_RUNTIME_TURN_START,
+    };
+    use impromptu_agents::RpcAgentRuntimeCaller;
+
+    struct StubRpcCaller;
+
+    #[async_trait]
+    impl RpcAgentRuntimeCaller for StubRpcCaller {
+        async fn call_runtime_rpc(
+            &self,
+            plugin_id: &str,
+            method: &str,
+            params: Value,
+        ) -> Result<Value, String> {
+            match method {
+                METHOD_RUNTIME_DESCRIBE => {
+                    let rt = MockAgentRuntime::full_caps(plugin_id);
+                    Ok(serde_json::to_value(rt.descriptor()).unwrap())
+                }
+                METHOD_RUNTIME_SESSION_OPEN => {
+                    let sid = params["session_id"].as_str().unwrap_or("s");
+                    Ok(serde_json::to_value(RuntimeSessionHandle {
+                        runtime_session_id: format!("{plugin_id}-{sid}"),
+                        resolved_model: None,
+                        resolved_account_id: None,
+                        initial_checkpoint: None,
+                    })
+                    .unwrap())
+                }
+                METHOD_RUNTIME_TURN_START | METHOD_RUNTIME_SESSION_CLOSE => {
+                    Ok(serde_json::to_value(AckResult { ok: true }).unwrap())
+                }
+                other => Err(format!("unexpected rpc method {other}")),
+            }
+        }
+    }
+
+    let store = new_schema_store();
+    let coord = Arc::new(
+        AgentCoordinator::new(store, Caller::agent("agents").unwrap()).expect("coordinator"),
+    );
+    let caller: Arc<dyn RpcAgentRuntimeCaller> = Arc::new(StubRpcCaller);
+    let warns = coord
+        .sync_rpc_runtimes(&["alpha".into(), "beta".into()], Arc::clone(&caller))
+        .await;
+    assert!(warns.is_empty(), "{warns:?}");
+
+    // 1. OOP disconnect sentinel (`turn_id: "disconnect"`, `stop_reason: "disconnected"`,
+    //    `TurnFailureCode::Disconnected`) must fail the active turn, mark session Disconnected,
+    //    and unbind the router (instead of being dropped by `on_turn_done`).
+    let sess = coord
+        .create_session(CreateSessionRequest::new("alpha", "/tmp/rpc-disc"))
+        .await
+        .unwrap();
+    let handle = coord
+        .start_turn(&sess.session_id, TurnInput::new("t-live-1", "hi"))
+        .await
+        .unwrap();
+    let delivered = coord
+        .event_router()
+        .dispatch(AgentEventEnvelope {
+            seq: 1,
+            session_id: sess.session_id.clone(),
+            runtime_id: "alpha".into(),
+            origin: agent_origin("alpha"),
+            turn_id: None,
+            ts_ms: 1_000,
+            event: AgentEvent::TurnCompleted {
+                turn_id: "disconnect".into(),
+                status: TurnCompletionStatus::Failed,
+                message: None,
+                stop_reason: Some("disconnected".into()),
+                error: Some(TurnFailure::new(
+                    TurnFailureCode::Disconnected,
+                    "child exited unexpectedly",
+                )),
+                usage: None,
+                checkpoint: None,
+            },
+        })
+        .await
+        .unwrap();
+    assert!(delivered);
+    let outcome = tokio::time::timeout(Duration::from_secs(2), handle.wait())
+        .await
+        .expect("disconnect sentinel must unblock active turn")
+        .unwrap();
+    assert_eq!(
+        outcome.error.as_ref().map(|e| e.code),
+        Some(TurnFailureCode::Disconnected)
+    );
+    assert_eq!(
+        coord.get_session(&sess.session_id).unwrap().unwrap().status,
+        SessionStatus::Disconnected
+    );
+    // Subsequent events for the disconnected session are no longer routed.
+    let after = coord
+        .event_router()
+        .dispatch(AgentEventEnvelope {
+            seq: 2,
+            session_id: sess.session_id.clone(),
+            runtime_id: "alpha".into(),
+            origin: agent_origin("alpha"),
+            turn_id: None,
+            ts_ms: 1_001,
+            event: AgentEvent::MessageDelta {
+                role: MessageRole::Assistant,
+                delta: "stale".into(),
+                item_id: None,
+            },
+        })
+        .await
+        .unwrap();
+    assert!(!after, "router must unbind session on disconnect");
+
+    // 2. Disabling `alpha` while an enabled `[agents.my-alpha]` profile and `default_agent`
+    //    reference it must still unregister `alpha` cleanly and keep sibling `beta` intact.
+    let cfg = AgentsConfigSet::from_root_value(&json!({
+        "plugins": {
+            "agents": { "default_agent": "my-alpha" },
+            "alpha": { "enabled": true },
+            "beta": { "enabled": true }
+        },
+        "agents": {
+            "my-alpha": { "runtime": "alpha" },
+            "my-beta": { "runtime": "beta" }
+        }
+    }))
+    .unwrap();
+    coord.apply_config(cfg).unwrap();
+    let disable_warns = coord
+        .sync_rpc_runtimes(&["beta".into()], Arc::clone(&caller))
+        .await;
+    assert!(
+        coord.registry().runtime("alpha").is_none(),
+        "disabled runtime 'alpha' must be unregistered even with dependent profile/default_agent"
+    );
+    assert!(coord.registry().profile("my-alpha").is_none());
+    assert!(coord.registry().profile("my-beta").is_some());
+    assert!(coord.registry().coordinator_config().default_agent.is_none());
+    assert!(!disable_warns.is_empty(), "expected deferral warnings");
+
+    // 3. `config/reload` defers `default_agent` naming a disabled auto-registered preset while
+    //    still rejecting unknown agent IDs fail-closed.
+    let disabled_cfg = AgentsConfigSet::from_root_value(&json!({
+        "plugins": {
+            "alpha": { "enabled": false },
+            "beta": { "enabled": true }
+        }
+    }))
+    .unwrap();
+    coord.apply_config(disabled_cfg).unwrap();
+    let (cli_io, srv_io) = tokio::io::duplex(32 * 1024);
+    let (srv_r, srv_w) = tokio::io::split(srv_io);
+    let (cli_r, mut cli_w) = tokio::io::split(cli_io);
+    let mut lines = BufReader::new(cli_r).lines();
+    let builder = plugin_builder_with(Arc::clone(&coord));
+    let srv = tokio::spawn(async move { builder.serve_io(srv_r, srv_w).await });
+    for (id, method, params, expect_ok) in [
+        (1, METHOD_PLUGIN_HELLO, json!({ "rpc_version": 1 }), true),
+        (
+            2,
+            METHOD_CONFIG_RELOAD,
+            json!({ "config": { "default_agent": "alpha", "max_spawn_depth": 3 } }),
+            true,
+        ),
+        (
+            3,
+            METHOD_CONFIG_RELOAD,
+            json!({ "config": { "default_agent": "does-not-exist" } }),
+            false,
+        ),
+    ] {
+        let line = format!(
+            "{}\n",
+            json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params })
+        );
+        cli_w.write_all(line.as_bytes()).await.unwrap();
+        cli_w.flush().await.unwrap();
+        let resp: Value =
+            serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        if expect_ok {
+            assert!(resp.get("result").is_some(), "id={id} failed: {resp}");
+        } else {
+            assert!(resp.get("error").is_some(), "id={id} should fail closed: {resp}");
+        }
+    }
+    assert!(coord.registry().coordinator_config().default_agent.is_none());
+    assert_eq!(coord.registry().coordinator_config().max_spawn_depth, 3);
+    drop(cli_w);
+    drop(lines);
+    srv.await.unwrap().unwrap();
+}

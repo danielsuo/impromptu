@@ -1009,6 +1009,7 @@ pub fn actor_delete_with_report(
     if cur.deleted || !cur.has_tag(TAG_ACTOR) {
         return Ok(ActorDeleteReport::default());
     }
+    let was_ephemeral = is_ephemeral_actor(&Actor::from_node(&cur, None));
     let actor_str = canonical_caller_principal(&caller.principal)?;
     let is_store = is_store_principal(&actor_str);
     let is_human = is_human_principal(&actor_str);
@@ -1065,7 +1066,7 @@ pub fn actor_delete_with_report(
     store
         .commit_as(
             caller,
-            &[Precondition::NodeVersion { id: actor_id, expected: cur.version }],
+            &[Precondition::NodeVersion { id: actor_id.clone(), expected: cur.version }],
             &ops,
         )
         .map_err(String::from)?;
@@ -1077,6 +1078,13 @@ pub fn actor_delete_with_report(
             // the actor node and non-actor-subject edges are already deleted above.
             Err(CommitError::PermissionDenied(_)) => {}
             Err(e) => return Err(String::from(e)),
+        }
+    }
+    if was_ephemeral {
+        if let Err(err) =
+            crate::actor_bridge::watchdog::prune_agent_skills_for_actor(store, caller, &actor_id)
+        {
+            eprintln!("[actors] failed to prune agent_skills for deleted '{actor_id}': {err}");
         }
     }
     Ok(ActorDeleteReport { deleted: true, cleaned_edges })
@@ -2355,18 +2363,24 @@ pub fn mark_actor_retired_as(
                 actor: caller_principal.clone(),
             });
         }
-        if ops.is_empty() {
-            return Ok(true);
+        let prune_caller = Caller::raw(caller_principal.clone());
+        if !ops.is_empty() {
+            match store.commit_as(
+                &prune_caller,
+                &[Precondition::NodeVersion { id: aid.clone(), expected: cur.version }],
+                &ops,
+            ) {
+                Ok(_) => {}
+                Err(CommitError::PreconditionFailed(_)) => continue,
+                Err(e) => return Err(e.to_string()),
+            }
         }
-        match store.commit_as(
-            &Caller::raw(caller_principal.clone()),
-            &[Precondition::NodeVersion { id: aid.clone(), expected: cur.version }],
-            &ops,
-        ) {
-            Ok(_) => return Ok(true),
-            Err(CommitError::PreconditionFailed(_)) => continue,
-            Err(e) => return Err(e.to_string()),
+        if let Err(err) =
+            crate::actor_bridge::watchdog::prune_agent_skills_for_actor(store, &prune_caller, &aid)
+        {
+            eprintln!("[actors] failed to prune agent_skills for retired '{aid}': {err}");
         }
+        return Ok(true);
     }
     Err(format!("mark_actor_retired_as CAS contention exceeded for '{aid}'"))
 }

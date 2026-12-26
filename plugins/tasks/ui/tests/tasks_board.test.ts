@@ -1,5 +1,6 @@
 // Unit + Light-DOM interaction tests for `tasks.board` & `tasks.detail` (`specs/tasks.md`).
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { registerHooks } from 'node:module';
 import { dirname, extname, resolve } from 'node:path';
@@ -476,12 +477,55 @@ Object.assign(globalThis, {
   },
 });
 
-const [reactive, widgetsMod, tasksMod, boardMod] = await Promise.all([
+const [keyMod, reactive, widgetsMod, tasksMod, boardMod] = await Promise.all([
+  import('@imp/core/key'),
   import('@imp/core/reactive'),
   import('@imp/core/widgets'),
   import('../index.ts'),
   import('../tasks_board.ts'),
 ]);
+
+const TASKS_SHORTCUTS = JSON.parse(
+  execFileSync(
+    'python3',
+    ['-c', 'import json,sys,tomllib; print(json.dumps(tomllib.loads(open(sys.argv[1]).read()).get("ui",{}).get("shortcuts",[])))', resolve(REPO_ROOT, 'plugins/tasks/plugin.toml')],
+    { encoding: 'utf8' },
+  ),
+) as Array<{ command: string; chord: string; when?: string }>;
+
+function makeKeyHost(sig: AbortSignal) {
+  const cmds = new Map<string, import('@imp/core/dispatch').CommandSpec>();
+  const keyEngine = keyMod.createKeyEngine({
+    preset: 'minimal',
+    target: currentFakeDoc as unknown as EventTarget,
+    signal: sig,
+    getDoor: (id) => cmds.get(id)?.door ?? 'read',
+    onDispatch: (req) => {
+      void cmds.get(req.command)?.run(
+        (req.args ?? {}) as Record<string, unknown>,
+        { source: 'keyboard', target: req.target } as import('@imp/core/dispatch').CommandContext,
+      );
+    },
+  });
+  keyEngine.setContext('view.id', 'tasks');
+  keyEngine.register(
+    TASKS_SHORTCUTS.filter((s) => s.chord).map((s) => ({
+      chord: s.chord,
+      command: s.command,
+      ...(s.when ? { when: s.when } : {}),
+      layer: 'plugin' as const,
+    })),
+    { signal: sig },
+  );
+  const registerCommand = (raw: unknown, cmdSig?: AbortSignal): (() => void) => {
+    const spec = raw as import('@imp/core/dispatch').CommandSpec;
+    cmds.set(spec.id, spec);
+    const off = () => { if (cmds.get(spec.id) === spec) cmds.delete(spec.id); };
+    cmdSig?.addEventListener('abort', off, { once: true });
+    return off;
+  };
+  return { keyEngine, registerCommand };
+}
 
 function makeCtx(initParams: Record<string, unknown> = {}) {
   const ac = new AbortController();
@@ -5736,6 +5780,7 @@ describe('plugins/tasks/ui M2.2 board & detail', () => {
           navs.push(next);
           bCtx.paramsSig.value = { ...bCtx.paramsSig.value, ...next };
         },
+        ...makeKeyHost(bCtx.ac.signal),
       });
       await new Promise((r) => setTimeout(r, 30));
 
@@ -6175,7 +6220,10 @@ describe('plugins/tasks/ui M2.2 board & detail', () => {
 
   it('S7b: canTasksPrefetch & createTasksDetailPrefetcher enforce gates, 2-way P2 idle, preemption, TTL/seq freshness & sync abort/no-leak wipes', async () => {
     const { purgeInstance } = await import('@imp/core/idb');
-    const flushMicro = async (n = 8) => { for (let i = 0; i < n; i += 1) await Promise.resolve(); };
+    const flushMicro = async () => {
+      await new Promise<void>((r) => setImmediate(r));
+      await new Promise<void>((r) => setImmediate(r));
+    };
     const mkDetailJson = (id: string, version = 1, storeId = 'default') => ({
       ok: true, store_id: storeId, children: [], ancestors: [], origins: [], prerequisites: [],
       task: { id, title: `Task ${id}`, description: `Body ${id} v${version}`, status: 'in_progress', priority: 1, version, updated_at: 1_000, tags: [] },
@@ -6235,56 +6283,27 @@ describe('plugins/tasks/ui M2.2 board & detail', () => {
       return { doc, win };
     };
 
-    // 1) Exhaustive canTasksPrefetch gate matrix.
-    const liveBase: import('../tasks_offline.js').TasksPrefetchGateInput = {
-      doc: { hidden: false, visibilityState: 'visible' },
-      nav: { onLine: true, connection: { saveData: false, effectiveType: '4g' } },
-      sync: { phase: 'live', authRequired: false },
-      el: { isConnected: true, hidden: false, getAttribute: () => null, hasAttribute: () => false },
-    };
-    assert.equal(tasksMod.canTasksPrefetch(liveBase), true);
-    const blockedCases: Array<[string, Partial<import('../tasks_offline.js').TasksPrefetchGateInput>]> = [
-      ['online:false', { online: false }],
-      ['nav.onLine:false', { nav: { onLine: false, connection: { saveData: false, effectiveType: '4g' } } }],
-      ['saveData', { nav: { onLine: true, connection: { saveData: true, effectiveType: '4g' } } }],
-      ['slow-2g', { nav: { onLine: true, connection: { effectiveType: 'slow-2g' } } }],
-      ['2g', { nav: { onLine: true, connection: { effectiveType: '2g' } } }],
-      ['3g', { nav: { onLine: true, connection: { effectiveType: '3g' } } }],
-      ['3G-upper', { nav: { onLine: true, connection: { effectiveType: ' 3G ' } } }],
-      ['type:none', { nav: { onLine: true, connection: { type: 'none' } } }],
-      ['metered', { nav: { onLine: true, connection: { metered: true } } }],
-      ['expensive', { nav: { onLine: true, connection: { expensive: true } } }],
-      ['isExpensive', { nav: { onLine: true, connection: { isExpensive: true } } }],
-      ['isConstrained', { nav: { onLine: true, connection: { isConstrained: true } } }],
-      ['doc.hidden', { doc: { hidden: true, visibilityState: 'visible' } }],
-      ['visibilityState:hidden', { doc: { hidden: false, visibilityState: 'hidden' } }],
-      ['el.disconnected', { el: { isConnected: false } }],
-      ['el.hidden', { el: { isConnected: true, hidden: true } }],
-      ['el.pane-hidden', { el: { isConnected: true, getAttribute: (k) => (k === 'data-pane-hidden' ? 'true' : null) } }],
-      ['el.pane-inactive', { el: { isConnected: true, getAttribute: (k) => (k === 'data-pane-inactive' ? 'true' : null) } }],
-      ['ancestor.pane-hidden', { el: { isConnected: true, parentElement: { getAttribute: (k) => (k === 'data-pane-hidden' ? 'true' : null) } } }],
-      ['sync:hydrating', { sync: { phase: 'hydrating' } }],
-      ['sync:reconnecting', { sync: { phase: 'reconnecting' } }],
-      ['sync:offline', { sync: { phase: 'offline' } }],
-      ['sync:paused_auth', { sync: { phase: 'paused_auth' } }],
-      ['sync:undefined-phase', { sync: { phase: undefined } }],
-      ['sync:authRequired', { sync: { phase: 'live', authRequired: true } }],
-      ['authBlocked', { authBlocked: true }],
-      ['disabled', { disabled: true }],
-      ['paused', { paused: true }],
-    ];
-    for (const [label, patch] of blockedCases) {
-      assert.equal(tasksMod.canTasksPrefetch({ ...liveBase, ...patch }), false, `${label} must block prefetch`);
-    }
+    // 1) M2.2: legacy S7b canTasksPrefetch/ad-hoc pool removed; shared @imp/core/prefetch governs gates & budget.
+    assert.equal('canTasksPrefetch' in tasksMod, false);
+    const { createPrefetchScheduler } = await import('@imp/core/prefetch.js');
+    const prevNavDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+    const conn = mkConn();
+    const nav = { onLine: true, connection: conn };
+    Object.defineProperty(globalThis, 'navigator', { value: nav, configurable: true });
 
-    // 2) Bounded 2-way P2 idle top-5, offline_cache persistence, no creep, preemption, TTL/seq/304 & defer/yield.
+    // 2) @imp/core/prefetch-governed detail + linked-thread prefetch, offline_cache persistence, preemption, TTL/seq/304.
     interface ReqRec { url: string; priority?: string; inm: string | null; signal?: AbortSignal; aborted: boolean; resolve: (r: Response) => void }
     const mkMockClient = () => {
       const reqs: ReqRec[] = [];
+      const threadReqs: string[] = [];
       let cur = 0;
       let maxInFlight = 0;
       const client = {
         fetch(url: string, init?: RequestInit) {
+          if (url.startsWith('/api/feed?')) {
+            threadReqs.push(url);
+            return Promise.resolve(mkRes({ ok: true, items: [] }));
+          }
           cur += 1;
           if (cur > maxInFlight) maxInFlight = cur;
           let done = false;
@@ -6303,22 +6322,18 @@ describe('plugins/tasks/ui M2.2 board & detail', () => {
           });
         },
       };
-      return { client, reqs, get maxInFlight() { return maxInFlight; } };
+      return { client, reqs, threadReqs, get maxInFlight() { return maxInFlight; } };
     };
 
     const mock = mkMockClient();
     const oc = mkCache('inst-s7b-1');
-    const { doc, win } = mkDocWin();
+    const { doc } = mkDocWin();
     const pane = doc.createElement('div');
     doc.body.appendChild(pane);
-    const conn = mkConn();
-    const nav = { onLine: true, connection: conn };
     const sync = reactive.signal<import('../tasks_offline.js').TasksSyncSnapshot>({ storeId: 'default', phase: 'live', storeEpoch: 1, authRequired: false });
     const rowMeta = new Map<string, { readonly version: number }>();
     let clock = 100_000;
     let activeId = 't-open';
-    let primaryLoading = false;
-    let busy = false;
     let disabled = false;
     const ac = new AbortController();
     const hostAc = new AbortController();
@@ -6334,77 +6349,60 @@ describe('plugins/tasks/ui M2.2 board & detail', () => {
       getCache: () => oc.cache,
       getScope: (cache, storeId) => tasksMod.resolveTasksCacheScope({ client: mock.client, cache, ...(storeId ? { storeId } : {}), viewer: 'alice' }),
       getActiveTaskId: () => activeId,
-      isPrimaryLoading: () => primaryLoading,
-      isBusy: () => busy || primaryLoading,
       isDisabled: () => disabled,
       getRowMeta: (id) => rowMeta.get(id) ?? null,
-      getNavigator: () => nav,
-      maxConcurrency: 5, // must clamp to <= 2
-      dwellMs: 40,
       freshMs: 1_000,
-      navYieldMs: 40,
-      idleFallbackMs: 15,
-      idleTimeoutMs: 40,
       now: () => clock,
     });
-
-    // Gate suppression issues 0 GETs across dwell/prefetchNow/scheduleIdle.
+    const sibAc = new AbortController();
+    const h2Sched = createPrefetchScheduler({ client: mock.client, http2Loopback: true, now: () => clock, minFreshMs: 1_000 });
+    try {
+    // Gate suppression issues 0 GETs across dwell/prefetchNow (M2.1 gates offline/saveData/slow-2g/2g).
     for (const [apply, restore] of [
       [() => { nav.onLine = false; }, () => { nav.onLine = true; }],
       [() => { conn.saveData = true; }, () => { conn.saveData = false; }],
       [() => { conn.effectiveType = 'slow-2g'; }, () => { conn.effectiveType = '4g'; }],
       [() => { conn.effectiveType = '2g'; }, () => { conn.effectiveType = '4g'; }],
-      [() => { conn.effectiveType = '3g'; }, () => { conn.effectiveType = '4g'; }],
       [() => { doc.hidden = true; }, () => { doc.hidden = false; }],
       [() => { pane.dataset['paneHidden'] = 'true'; }, () => { delete pane.dataset['paneHidden']; }],
+      [() => { pane.dataset['paneInactive'] = 'true'; }, () => { delete pane.dataset['paneInactive']; }],
       [() => { disabled = true; }, () => { disabled = false; }],
+      [() => { sync.value = { ...sync.peek(), phase: 'hydrating' }; }, () => { sync.value = { ...sync.peek(), phase: 'live' }; }],
+      [() => { sync.value = { ...sync.peek(), phase: 'reconnecting' }; }, () => { sync.value = { ...sync.peek(), phase: 'live' }; }],
+      [() => { sync.value = { ...sync.peek(), phase: 'offline' }; }, () => { sync.value = { ...sync.peek(), phase: 'live' }; }],
+      [() => { sync.value = { ...sync.peek(), phase: 'paused_auth' }; }, () => { sync.value = { ...sync.peek(), phase: 'live' }; }],
     ] as const) {
       apply();
       pf.dwell('t-1');
       assert.equal(pf.prefetchNow('t-1'), false);
-      pf.scheduleIdle(['t-1', 't-2']);
-      assert.equal(pf.pendingDwellCount, 0);
-      assert.equal(pf.queuedCount, 0);
+      assert.equal(pf.scheduler.stats().inFlight, 0);
+      assert.equal(pf.scheduler.stats().queued, 0);
       restore();
     }
     assert.equal(mock.reqs.length, 0, 'all blocked gates issue 0 GETs');
+    assert.equal(pf.prefetchNow('t-open'), false, 'active open task skipped');
 
-    // Busy defers idle; once clear, top-5 unopened out of 8 warm with maxInFlight <= 2 and priority: 'low'.
-    busy = true;
-    pf.scheduleIdle(['t-open', 't-1', 't-2', 't-3', 't-4', 't-5', 't-6', 't-7']);
-    await new Promise((r) => setTimeout(r, 30));
-    assert.equal(mock.reqs.length, 0, 'busy defers P2 idle prefetch');
-    busy = false;
-    const waitReqs = async (count: number) => {
-      const dl = Date.now() + 2_000;
-      while (mock.reqs.length < count && Date.now() < dl) await new Promise((r) => setTimeout(r, 10));
-      assert.equal(mock.reqs.length, count, `expected ${count} reqs, got ${mock.reqs.map((r) => r.url).join(',')}`);
-    };
-    await waitReqs(2);
-    assert.deepEqual(mock.reqs.map((r) => r.url), ['/api/tasks/t-1', '/api/tasks/t-2']);
-    assert.ok(mock.reqs.every((r) => r.priority === 'low'));
-    assert.equal(pf.activeCount, 2);
-    assert.equal(pf.queuedCount, 3);
+    // Warm t-1 and t-2 at priority: 'low' (HTTP/1.1 cap = 1) and persist to offline_cache.
+    assert.equal(pf.prefetchNow('t-1'), true);
+    assert.equal(mock.reqs.length, 1);
+    assert.equal(mock.reqs[0]!.url, '/api/tasks/t-1');
+    assert.equal(mock.reqs[0]!.priority, 'low');
     mock.reqs[0]!.resolve(mkRes(mkDetailJson('t-1'), 200, 'W/"u1:10:alice:0001"'));
-    mock.reqs[1]!.resolve(mkRes(mkDetailJson('t-2'), 200, 'W/"u1:12:alice:0002"')); // serverSeq ahead of syncSeq 10
-    await waitReqs(4);
-    mock.reqs[2]!.resolve(mkRes(mkDetailJson('t-3'), 200, 'W/"u1:10:alice:0003"'));
-    mock.reqs[3]!.resolve(mkRes(mkDetailJson('t-4'), 200, 'W/"u1:10:alice:0004"'));
-    await waitReqs(5);
-    mock.reqs[4]!.resolve(mkRes(mkDetailJson('t-5'), 200, 'W/"u1:10:alice:0005"'));
     await flushMicro();
-    await new Promise((r) => setTimeout(r, 40));
-    assert.equal(mock.maxInFlight, 2, 'maxConcurrency strictly clamped to 2');
-    assert.deepEqual(mock.reqs.map((r) => r.url), ['/api/tasks/t-1', '/api/tasks/t-2', '/api/tasks/t-3', '/api/tasks/t-4', '/api/tasks/t-5']);
+    assert.equal(pf.prefetchNow('t-2'), true);
+    assert.equal(mock.reqs[1]!.url, '/api/tasks/t-2');
+    assert.equal(mock.reqs[1]!.priority, 'low');
+    mock.reqs[1]!.resolve(mkRes(mkDetailJson('t-2'), 200, 'W/"u1:12:alice:0002"')); // serverSeq ahead of syncSeq 10
+    await flushMicro();
+    assert.equal(mock.maxInFlight, 1, 'HTTP/1.1 shared scheduler caps concurrency at 1');
     assert.equal(oc.pages.get('tasks:detail:t-1')?.kind, 'tasks');
     assert.equal(oc.pages.get('tasks:detail:t-1')?.scopeKey, 'tasks:detail');
-    assert.equal(oc.puts, 5);
-
-    // Re-scheduling top-5 skips fresh L1 and never creeps to t-6/t-7.
-    pf.scheduleIdle(['t-open', 't-1', 't-2', 't-3', 't-4', 't-5', 't-6', 't-7']);
-    assert.equal(pf.queuedCount, 0);
+    assert.equal(oc.puts, 2);
     assert.equal(pf.prefetchNow('t-1'), false, 'fresh L1 entry skipped');
-    assert.equal(mock.reqs.length, 5);
+    assert.deepEqual(mock.threadReqs, [
+      '/api/feed?thread_root_id=th-t-1&limit=30',
+      '/api/feed?thread_root_id=th-t-2&limit=30',
+    ], 'linked thread (<= 30 replies) warmed via lookahead after task detail');
 
     // consumePrefetch returns freshPrefetch once at matching seq; serverSeq=12 covers <=12 and rejects >12.
     assert.equal(tasksMod.resolveInitialTaskDetail(mock.client, scopeA, 't-1', oc.cache, 'default', { curSeq: 11, nowMs: clock, freshMs: 1_000 })?.freshPrefetch, undefined);
@@ -6412,70 +6410,60 @@ describe('plugins/tasks/ui M2.2 board & detail', () => {
     assert.equal(tasksMod.resolveInitialTaskDetail(mock.client, scopeA, 't-2', oc.cache, 'default', { curSeq: 12, nowMs: clock, freshMs: 1_000 })?.freshPrefetch, true);
     assert.equal(tasksMod.resolveInitialTaskDetail(mock.client, scopeA, 't-1', oc.cache, 'default', { curSeq: 10, nowMs: clock, freshMs: 1_000, consumePrefetch: true })?.freshPrefetch, true);
     assert.equal(tasksMod.resolveInitialTaskDetail(mock.client, scopeA, 't-1', oc.cache, 'default', { curSeq: 10, nowMs: clock, freshMs: 1_000, consumePrefetch: true })?.freshPrefetch, undefined);
+    pf.consume('t-1');
+    pf.consume('t-2');
     assert.equal(pf.prefetchNow('t-1'), false, 'consumed L1 entry stays fresh against duplicate prefetch');
 
     // TTL expiry revalidates with If-None-Match; 304 avoids duplicate offline_cache putPage.
     clock += 1_001;
     assert.equal(pf.prefetchNow('t-1'), true);
-    assert.equal(mock.reqs[5]!.inm, 'W/"u1:10:alice:0001"');
-    mock.reqs[5]!.resolve(mkRes(null, 304, 'W/"u1:10:alice:0001"'));
+    assert.equal(mock.reqs[2]!.inm, 'W/"u1:10:alice:0001"');
+    mock.reqs[2]!.resolve(mkRes(null, 304, 'W/"u1:10:alice:0001"'));
     await flushMicro();
-    assert.equal(oc.puts, 5, '304 on already-persisted detail skips redundant putPage');
-    // Scoped row version advance invalidates freshness (t-1 v1 -> v2; raw sync.lastSeq is hidden from plugins).
+    assert.equal(oc.puts, 2, '304 on already-persisted detail skips redundant putPage');
+    // Scoped row version advance + fresh window revalidates with If-None-Match (t-1 v1 -> v2).
     rowMeta.set('t-1', { version: 2 });
+    clock += 1_001;
     assert.equal(pf.prefetchNow('t-1'), true);
-    assert.equal(mock.reqs[6]!.inm, 'W/"u1:10:alice:0001"');
-    mock.reqs[6]!.resolve(mkRes(null, 304, 'W/"u1:11:alice:0001"'));
+    assert.equal(mock.reqs[3]!.inm, 'W/"u1:10:alice:0001"');
+    mock.reqs[3]!.resolve(mkRes(null, 304, 'W/"u1:11:alice:0001"'));
     await flushMicro();
     rowMeta.delete('t-1');
     // Mutation generation invalidates freshness + drops ETag.
     tasksMod.invalidateTasksClientEtags(mock.client);
+    clock += 1_001;
     assert.equal(pf.prefetchNow('t-1'), true);
-    assert.equal(mock.reqs[7]!.inm, null, 'invalidated ETag not resurrected from offline_cache');
-    mock.reqs[7]!.resolve(mkRes(mkDetailJson('t-1', 2), 200, 'W/"u1:11:alice:0009"'));
+    assert.equal(mock.reqs[4]!.inm, null, 'invalidated ETag not resurrected from offline_cache');
+    mock.reqs[4]!.resolve(mkRes(mkDetailJson('t-1', 2), 200, 'W/"u1:11:alice:0009"'));
     await flushMicro();
 
-    // 0ms prefetchNow preempts queued & in-flight idle work when at maxConcurrency = 2; yieldToNavigation keeps keepKey.
-    pf.scheduleIdle(['t-6', 't-7', 't-8']);
-    await waitReqs(10);
+    // 0ms prefetchNow preempts in-flight hover work; yieldToNavigation consumes & keeps keepKey.
+    pf.dwell('t-bg', 'pointer');
+    await new Promise((r) => setTimeout(r, 100));
+    const bgReq = mock.reqs.at(-1)!;
+    assert.equal(bgReq.url, '/api/tasks/t-bg');
     assert.equal(pf.prefetchNow('t-urgent'), true);
-    assert.equal(mock.reqs.length, 11);
-    assert.equal(mock.reqs[10]!.url, '/api/tasks/t-urgent');
-    assert.equal(mock.reqs[9]!.aborted, true, 'newest idle slot preempted for 0ms pointerdown');
-    assert.equal(mock.maxInFlight, 2);
-    pf.yieldToNavigation({ keepKey: 't-urgent', ms: 40 });
-    assert.equal(mock.reqs[8]!.aborted, true, 'unrelated in-flight prefetch aborted on navigation');
-    assert.equal(mock.reqs[10]!.aborted, false, 'keepKey stays alive across navigation');
-    mock.reqs[10]!.resolve(mkRes(mkDetailJson('t-urgent'), 200, 'W/"u1:11:alice:000a"'));
+    const urgentReq = mock.reqs.at(-1)!;
+    assert.equal(urgentReq.url, '/api/tasks/t-urgent');
+    assert.equal(bgReq.aborted, true, 'hover slot preempted for 0ms pointerdown');
+    pf.yieldToNavigation({ keepKey: 't-urgent' });
+    assert.equal(urgentReq.aborted, false, 'keepKey stays alive across navigation');
+    assert.ok(pf.scheduler.stats().hits >= 1, 'yieldToNavigation records consume() hit');
+    urgentReq.resolve(mkRes(mkDetailJson('t-urgent'), 200, 'W/"u1:11:alice:000a"'));
     await flushMicro();
     pf.cancelAll();
-    clock += 50;
 
-    // Primary board load defers dwell intentQ; leaving drops queued item; resume() launches remaining item.
-    primaryLoading = true;
-    pf.dwell('t-drop', 'pointer');
-    pf.dwell('t-keep', 'focus');
-    await new Promise((r) => setTimeout(r, 65));
-    assert.equal(mock.reqs.length, 11, 'dwell deferred during primary board load');
-    assert.equal(pf.queuedCount, 2);
-    pf.cancelDwell('pointer', 't-drop');
-    assert.equal(pf.queuedCount, 1);
-    primaryLoading = false;
-    pf.resume();
-    assert.equal(mock.reqs.length, 12);
-    assert.equal(mock.reqs[11]!.url, '/api/tasks/t-keep');
-    pf.cancelAll();
-
-    // 3) Transition aborts + late-response no-leak checks (connection, visibility, offline, pagehide, sync, store, principal, 401, BC, plugin disable, unmount).
+    // 3) Transition aborts + late-response no-leak checks (connection, visibility, sync, store, principal, 401, BC, plugin disable, unmount).
     const assertAbortNoLeak = async (id: string, trigger: () => void | Promise<void>, restore?: () => void | Promise<void>) => {
       const putsBefore = oc.puts;
       assert.equal(pf.prefetchNow(id), true, `expected ${id} prefetch to start`);
       const rec = mock.reqs.at(-1)!;
+      assert.equal(rec.url, `/api/tasks/${id}`);
       assert.equal(rec.aborted, false);
       await trigger();
       assert.equal(rec.aborted, true, `${id} must abort on transition`);
-      assert.equal(pf.activeCount, 0);
-      assert.equal(pf.queuedCount, 0);
+      assert.equal(pf.scheduler.stats().inFlight, 0);
+      assert.equal(pf.scheduler.stats().queued, 0);
       rec.resolve(mkRes(mkDetailJson(id, 9), 200, 'W/"u1:11:alice:9999"'));
       await flushMicro();
       assert.equal(tasksMod.getTasksDetailLruKeys(mock.client).includes(id), false, `${id} late response must not leak to L1`);
@@ -6485,10 +6473,7 @@ describe('plugins/tasks/ui M2.2 board & detail', () => {
 
     await assertAbortNoLeak('t-ab-sd', () => { conn.saveData = true; conn.emit(); }, () => { conn.saveData = false; });
     await assertAbortNoLeak('t-ab-2g', () => { conn.effectiveType = '2g'; conn.emit(); }, () => { conn.effectiveType = '4g'; });
-    await assertAbortNoLeak('t-ab-3g', () => { conn.effectiveType = '3g'; conn.emit(); }, () => { conn.effectiveType = '4g'; });
     await assertAbortNoLeak('t-ab-vis', () => { doc.hidden = true; doc.dispatchEvent(new FakeEvent('visibilitychange')); }, () => { doc.hidden = false; });
-    await assertAbortNoLeak('t-ab-off', () => { win.emit('offline'); });
-    await assertAbortNoLeak('t-ab-ph', () => { win.emit('pagehide'); });
     await assertAbortNoLeak('t-ab-sync-off', () => { sync.value = { storeId: 'default', phase: 'offline', lastSeq: 11, authRequired: false }; }, () => { sync.value = { storeId: 'default', phase: 'live', lastSeq: 11, authRequired: false }; });
     await assertAbortNoLeak('t-ab-store', () => { sync.value = { storeId: 'sec', phase: 'live', lastSeq: 1, authRequired: false }; }, () => { sync.value = { storeId: 'default', phase: 'live', lastSeq: 11, authRequired: false }; });
     await assertAbortNoLeak('t-ab-prin', () => {
@@ -6504,23 +6489,21 @@ describe('plugins/tasks/ui M2.2 board & detail', () => {
     });
     assert.ok(oc.authWipes >= 1, 'authRequired wiped host offlineCache');
 
-    // HTTP 401 on one prefetch aborts sibling prefetch, wipes L1 + offlineCache, blocks further prefetch until foreground 200.
+    // HTTP 401 on one prefetch cancels queued/sibling prefetch, wipes L1 + offlineCache, blocks until foreground 200.
     const wipesBefore401 = oc.authWipes;
     const putsBefore401 = oc.puts;
     assert.equal(pf.prefetchNow('t-401-a'), true);
     assert.equal(pf.prefetchNow('t-401-b'), true);
-    const r401a = mock.reqs.at(-2)!;
-    const r401b = mock.reqs.at(-1)!;
+    const r401a = mock.reqs.at(-1)!;
+    assert.equal(r401a.url, '/api/tasks/t-401-a');
     r401a.resolve(mkRes({ error: 'expired' }, 401));
     await flushMicro();
-    assert.equal(r401b.aborted, true, '401 aborts sibling in-flight prefetch');
+    assert.equal(mock.reqs.some((r) => r.url === '/api/tasks/t-401-b'), false, '401 purges queued sibling prefetch');
     assert.equal(oc.authWipes, wipesBefore401 + 1);
     assert.equal(pf.prefetchNow('t-after-401'), false, '401 blocks subsequent prefetches');
-    r401b.resolve(mkRes(mkDetailJson('t-401-b', 1), 200));
-    await flushMicro();
     assert.deepEqual(tasksMod.getTasksDetailLruKeys(mock.client), []);
     assert.equal(oc.puts, putsBefore401);
-    // Foreground 200 clears auth block after re-auth.
+    // Foreground 200 clears auth block after re-auth (including owned scheduler auth state).
     const fgP = tasksMod.singleFlightTasksGet(mock.client, '/api/tasks/summary', { scope: scopeA });
     mock.reqs.at(-1)!.resolve(mkRes({ ok: true }));
     await fgP;
@@ -6529,41 +6512,56 @@ describe('plugins/tasks/ui M2.2 board & detail', () => {
     // purgeInstance + BroadcastChannel (imp-ui-v2:purge & imp-ui-v2:cache-purge) abort matching instance only.
     const sibClient = mkMockClient();
     const sibScope = tasksMod.resolveTasksCacheScope({ client: sibClient.client, scope: { instanceId: 'inst-s7b-sib', principalHash: 'ph-alice', storeId: 'default' }, viewer: 'alice' });
-    const sibAc = new AbortController();
+    const sibSched = createPrefetchScheduler({ client: sibClient.client, http2Loopback: true, now: () => clock });
     const sibPf = tasksMod.createTasksDetailPrefetcher({
       client: sibClient.client, signal: sibAc.signal, doc: doc as unknown as Document,
-      getScope: () => sibScope, getNavigator: () => nav,
+      getScope: () => sibScope, prefetch: sibSched,
+    });
+    const pfH2Ac = new AbortController();
+    const pfH2 = tasksMod.createTasksDetailPrefetcher({
+      client: mock.client, signal: pfH2Ac.signal, doc: doc as unknown as Document,
+      getCache: () => oc.cache, getScope: () => scopeA, prefetch: h2Sched,
     });
     assert.equal(sibPf.prefetchNow('t-sib'), true);
     const sibReq = sibClient.reqs[0]!;
 
-    await assertAbortNoLeak('t-ab-purge', () => {
-      void purgeInstance('inst-s7b-1', { indexedDB: null, localStorage: null, sessionStorage: null });
-    });
+    assert.equal(pfH2.prefetchNow('t-ab-purge'), true);
+    const purgeReq = mock.reqs.at(-1)!;
+    void purgeInstance('inst-s7b-1', { indexedDB: null, localStorage: null, sessionStorage: null });
+    assert.equal(purgeReq.aborted, true, 'matching purgeInstance aborts in-flight prefetch');
     assert.equal(sibReq.aborted, false, 'sibling instance untouched by purgeInstance');
 
     for (const [id, chan, msg] of [
       ['t-ab-bc-purge', 'imp-ui-v2:purge', { instanceId: 'inst-s7b-1' }],
       ['t-ab-bc-cache', 'imp-ui-v2:cache-purge', { dbName: oc.partition.dbName, instanceId: 'inst-s7b-1' }],
     ] as const) {
-      await assertAbortNoLeak(id, async () => {
-        const bc = new BroadcastChannel(chan);
-        bc.postMessage(msg);
-        bc.close();
-        const dl = Date.now() + 1_000;
-        while (pf.activeCount > 0 && Date.now() < dl) await new Promise((r) => setTimeout(r, 5));
-      });
+      assert.equal(pfH2.prefetchNow(id), true);
+      const bcReq = mock.reqs.at(-1)!;
+      const bc = new BroadcastChannel(chan);
+      bc.postMessage(msg);
+      bc.close();
+      const dl = Date.now() + 1_000;
+      while (!bcReq.aborted && Date.now() < dl) await new Promise((r) => setTimeout(r, 5));
+      assert.equal(bcReq.aborted, true, `${id} aborted by ${chan}`);
       assert.equal(sibReq.aborted, false, `sibling instance untouched by ${chan}`);
     }
+    pfH2Ac.abort();
+    sibAc.abort();
+    sibSched.dispose();
+    assert.equal(sibReq.aborted, true, 'AbortSignal unmount aborts in-flight prefetch');
 
-    // Plugin disable (hostSignal) & AbortSignal unmount synchronously abort.
+    // Plugin disable (hostSignal) synchronously aborts (and proves owned scheduler recovered from 401).
     await assertAbortNoLeak('t-ab-disable', () => { hostAc.abort(); });
     assert.equal(pf.prefetchNow('t-post-disable'), false);
-    sibAc.abort();
-    assert.equal(sibReq.aborted, true, 'AbortSignal unmount aborts in-flight prefetch');
-    activeId = '';
-    ac.abort();
-    relLease();
+    } finally {
+      h2Sched.dispose();
+      sibAc.abort();
+      activeId = '';
+      ac.abort();
+      relLease();
+      if (prevNavDesc) Object.defineProperty(globalThis, 'navigator', prevNavDesc);
+      else delete (globalThis as Record<string, unknown>)['navigator'];
+    }
   });
 
   it('S7b: mounted board & detail handle 10+ row virtualized sweep, 80ms dwell, action exclusion, 0ms pointerdown coalescing & P2 idle needs_you', async (t) => {
@@ -6655,6 +6653,7 @@ describe('plugins/tasks/ui M2.2 board & detail', () => {
     const pluginAc = new AbortController();
     const board = tasksMod.mountTasksBoard(bSlot as unknown as HTMLElement, bCtx.ctx, {
       client, signal: pluginAc.signal, state: { sync } as never, offlineCache: cache, navigate,
+      ...makeKeyHost(bCtx.ac.signal),
     });
     const detail = tasksMod.mountTasksDetail(dSlot as unknown as HTMLElement, dCtx.ctx, {
       client, signal: pluginAc.signal, state: { sync } as never, offlineCache: cache, navigate,
@@ -6729,11 +6728,11 @@ describe('plugins/tasks/ui M2.2 board & detail', () => {
       assert.equal(detReqs.filter((r) => r.id === hoverId).length, 1, '0 duplicate GET on prefetched click');
       t.mock.timers.tick(250); // clear nav yield window
 
-      // >= 80ms j/k dwell -> 1 GET -> Enter opens on frame 0 with 0 duplicate GET.
+      // >= 120ms j/k keyboard dwell (via @imp/core/prefetch) -> 1 GET -> Enter opens on frame 0 with 0 duplicate GET.
       currentFakeDoc.dispatchEvent(new FakeEvent('keydown', { key: 'j', code: 'KeyJ', bubbles: true, cancelable: true }));
       const jkId = currentFakeDoc.activeElement!.dataset['taskId']!;
       assert.notEqual(jkId, hoverId);
-      t.mock.timers.tick(79);
+      t.mock.timers.tick(119);
       assert.equal(detReqs.filter((r) => r.id === jkId).length, 0);
       t.mock.timers.tick(1);
       assert.equal(detReqs.filter((r) => r.id === jkId).length, 1);
@@ -6841,46 +6840,32 @@ describe('plugins/tasks/ui M2.2 board & detail', () => {
       }
       assert.equal(nyReqs.length, 0, 'inline Accept/Defer/menu/triage controls fire 0 prefetches & scroll defers idle');
 
-      // Keydown burst continues deferring P2 idle.
-      for (let i = 0; i < 3; i += 1) {
-        currentFakeDoc.dispatchEvent(new FakeEvent('keydown', { key: 'Shift', bubbles: true }));
-        t.mock.timers.tick(150);
-      }
-      assert.equal(nyReqs.length, 0, 'keydown burst defers P2 idle');
-
-      // Let idle settle (200ms defer, then nested 250ms P2 fallback): warms top-5 with maxInFlight <= 2.
-      t.mock.timers.tick(200);
-      t.mock.timers.tick(300);
-      assert.equal(nyReqs.length, 2);
-      nyReqs[0]!.resolve(jsonRes(mkDetail(nyReqs[0]!.id)));
-      nyReqs[1]!.resolve(jsonRes(mkDetail(nyReqs[1]!.id)));
+      // M2.2: no competing ad-hoc top-5 idle warmer inside Tasks (Workbench owns top-3 idleWarm).
+      t.mock.timers.tick(3_000);
       await flushMicro();
-      t.mock.timers.tick(300);
-      assert.equal(nyReqs.length, 4);
-      // Switching away to chat sets data-pane-hidden='true' and synchronously aborts in-flight + queued idle work.
+      assert.equal(nyReqs.length, 0, 'Tasks does not run a competing ad-hoc top-5 idle warmer');
+
+      // Hovering ny-1 warms it; switching away to chat sets data-pane-hidden='true' and synchronously aborts.
+      nyCard1.dispatchEvent(new FakeEvent('pointerover', { bubbles: true, pointerType: 'mouse' }));
+      t.mock.timers.tick(80);
+      assert.equal(nyReqs.length, 1);
+      assert.equal(nyReqs[0]!.id, 'ny-1');
+      assert.equal(nyReqs[0]!.priority, 'low');
       nyCtx.paramsSig.value = { view: 'chat', selfId: 'alice' };
       assert.equal(nyHost.querySelector('.imp-tasks-shell')!.dataset['paneHidden'], 'true');
-      assert.equal(nyReqs[2]!.aborted, true);
-      assert.equal(nyReqs[3]!.aborted, true);
+      assert.equal(nyReqs[0]!.aborted, true);
+      nyCard1.dispatchEvent(new FakeEvent('pointerdown', { bubbles: true, button: 0 }));
       t.mock.timers.tick(600);
-      assert.equal(nyReqs.length, 4, '0 prefetches while pane is hidden');
-      assert.equal(nyMax, 2);
+      assert.equal(nyReqs.length, 1, '0 prefetches while pane is hidden');
+      assert.equal(nyMax, 1);
 
-      // Return to tasks, finish remaining 3 of top-5 (total unique = 5, never 6 or 7).
+      // Return to tasks: intent prefetch resumes cleanly.
       nyCtx.paramsSig.value = { view: 'tasks', tab: 'global', selfId: 'alice' };
-      t.mock.timers.tick(200);
-      t.mock.timers.tick(300);
-      assert.equal(nyReqs.length, 6);
-      nyReqs[4]!.resolve(jsonRes(mkDetail(nyReqs[4]!.id)));
-      nyReqs[5]!.resolve(jsonRes(mkDetail(nyReqs[5]!.id)));
+      nyCard1.dispatchEvent(new FakeEvent('pointerdown', { bubbles: true, button: 0 }));
+      assert.equal(nyReqs.length, 2);
+      nyReqs[1]!.resolve(jsonRes(mkDetail(nyReqs[1]!.id)));
       await flushMicro();
-      t.mock.timers.tick(300);
-      assert.equal(nyReqs.length, 7);
-      nyReqs[6]!.resolve(jsonRes(mkDetail(nyReqs[6]!.id)));
-      await flushMicro();
-      t.mock.timers.tick(500);
-      assert.equal(new Set(nyReqs.map((r) => r.id)).size, 5, 'only top-5 needs_you tasks warmed');
-      assert.equal(nyMax, 2);
+      assert.equal(nyMax, 1);
 
       // 0ms optimistic dismiss on unprefetched ny-7 Accept still works with 0 detail GET.
       const nyCard7 = nyHost.querySelector('[data-task-id="ny-7"]')!;
@@ -7585,6 +7570,7 @@ describe('plugins/tasks/ui M2.2 board & detail', () => {
           }), { status: 200, headers: { 'content-type': 'application/json' } });
         },
       },
+      ...makeKeyHost(ac.signal),
     });
     const sendKey = (key: string, code: string) =>
       currentFakeDoc.dispatchEvent(new FakeEvent('keydown', { key, code, bubbles: true, cancelable: true }));

@@ -5123,12 +5123,25 @@ fn quota_scale_config_monotonicity_hysteresis_cooldown_and_solo_preset() {
         ]
     );
 
-    // Hysteresis prevents oscillation at the 25% boundary (24% <-> 25% <-> 27.99%).
+    // High headroom (50%, 75%, 75.3%) stays at full target concurrency with zero scale-downs.
+    for bps in [7_530, 7_500, 5_000] {
+        let (entry, tr) = evaluate_bucket_scale(&cfg, None, mk_in(bps, 5_000, None, None));
+        assert!(entry.is_none(), "headroom {bps} bps must not scale down");
+        assert!(tr.is_none(), "headroom {bps} bps must not emit transition");
+        assert_eq!(
+            EffectiveQuotaCap::from_entry(20, entry.as_ref(), QuotaAdmissionClass::Background)
+                .effective_cap,
+            20
+        );
+    }
+
+    // Hysteresis (default 5%) prevents oscillation at the 25% boundary (24% <-> 25% <-> 29.99%).
     let (mut e, tr) = evaluate_bucket_scale(&cfg, None, mk_in(2_400, 10_000, None, None));
     assert_eq!(tr.unwrap().step, 4);
     for (bps, now_ms, want_hold) in [
         (2_500, 80_000, Some(ScaleHold::Hysteresis)),
-        (2_799, 90_000, Some(ScaleHold::Hysteresis)),
+        (2_800, 90_000, Some(ScaleHold::Hysteresis)),
+        (2_999, 95_000, Some(ScaleHold::Hysteresis)),
         (2_400, 100_000, None),
         (2_600, 110_000, Some(ScaleHold::Hysteresis)),
     ] {
@@ -5150,14 +5163,20 @@ fn quota_scale_config_monotonicity_hysteresis_cooldown_and_solo_preset() {
     let (e_drop, tr_drop) =
         evaluate_bucket_scale(&cfg, e_cd.as_ref(), mk_in(1_200, 69_999, None, None));
     assert_eq!(tr_drop.unwrap().step, 2);
-    // Partial recovery respects hysteresis (20% - 3% = 17% -> step 3, held vs raw step 4).
+    // Partial recovery respects 5% hysteresis: 19.99% - 5% = 14.99% stays at step 2;
+    // 20% - 5% = 15% moves to step 3 (held vs raw step 4).
+    let (e_hold2, tr_hold2) =
+        evaluate_bucket_scale(&cfg, e_drop.as_ref(), mk_in(1_999, 130_000, None, None));
+    assert!(tr_hold2.is_none());
+    assert_eq!(e_hold2.as_ref().unwrap().step, 2);
+    assert_eq!(e_hold2.as_ref().unwrap().hold, Some(ScaleHold::Hysteresis));
     let (e_part, tr_part) =
         evaluate_bucket_scale(&cfg, e_drop.as_ref(), mk_in(2_000, 130_000, None, None));
     assert_eq!(tr_part.unwrap().step, 3);
     assert_eq!(e_part.as_ref().unwrap().hold, Some(ScaleHold::Hysteresis));
-    // Full recovery at exactly 28% once cooldown elapses.
+    // Full recovery at exactly 30% once cooldown elapses (29.99% remains held).
     let (e_full, tr_full) =
-        evaluate_bucket_scale(&cfg, e_part.as_ref(), mk_in(2_800, 190_000, None, None));
+        evaluate_bucket_scale(&cfg, e_part.as_ref(), mk_in(3_000, 190_000, None, None));
     assert!(e_full.is_none());
     assert_eq!(tr_full.unwrap().phase, QuotaScalePhase::Full);
 
@@ -5831,6 +5850,61 @@ model = "beta-high"
     let (sgh, sgb) = soft_guardrail_row.effective_headroom_and_block(t0);
     assert_eq!(sgb, None);
     assert_eq!(sgh.expect("soft guardrail headroom").bps, 500);
+
+    // `meta.metrics5m` mirrors `GuardrailAxis::effective_ceiling`: an explicit null or
+    // lagging-zero `pool` denominator while usage > 0 must not clamp 75.3% headroom to 0%.
+    for bad_pool in [json!(0.0), json!(null), json!(-1.0)] {
+        let lag_row = SpareQuotaProfileRow {
+            constraints: json!([]),
+            meta: json!({
+                "utilizationPct15m": 24.7,
+                "metrics5m": [{
+                    "id": "input_tps",
+                    "accountMine": 150_000.0,
+                    "pool": bad_pool,
+                    "shareLimit": 0.25,
+                    "minFloor": 25_000.0,
+                    "level": 25_000.0,
+                    "tsMs": t0,
+                }],
+            }),
+            ..guardrail_row.clone()
+        };
+        let (lh, lb) = lag_row.effective_headroom_and_block(t0);
+        assert_eq!(lb, None);
+        let lh = lh.expect("utilizationPct15m preserved");
+        assert_eq!(lh.bps, 7_530, "bad pool {bad_pool} must not fake 0% headroom");
+        assert_eq!(lh.source, "utilizationPct15m");
+    }
+    // Idle zero-pool (usage == 0) still reports 100%, explicit zero-limit still blocks at 0%,
+    // and a real positive pool denominator under pressure still scales down to 15%.
+    for (metric, want_bps) in [
+        (
+            json!({ "id": "idle", "accountMine": 0.0, "pool": 0.0, "shareLimit": 0.25, "tsMs": t0 }),
+            10_000,
+        ),
+        (
+            json!({ "id": "blocked", "accountMine": 10.0, "pool": 0.0, "shareLimit": 0.0, "level": 0.0, "tsMs": t0 }),
+            0,
+        ),
+        (
+            json!({ "id": "tight", "accountMine": 85.0, "pool": 400.0, "shareLimit": 0.25, "level": 100.0, "tsMs": t0 }),
+            1_500,
+        ),
+        (
+            json!({ "id": "abs", "accountMine": 96.0, "level": 100.0, "tsMs": t0 }),
+            400,
+        ),
+    ] {
+        let row = SpareQuotaProfileRow {
+            constraints: json!([]),
+            meta: json!({ "metrics5m": [metric] }),
+            ..guardrail_row.clone()
+        };
+        let (h, b) = row.effective_headroom_and_block(t0);
+        assert_eq!(b, None);
+        assert_eq!(h.expect("metrics5m headroom").bps, want_bps);
+    }
 
     // `LocalCapacity`: concurrency-only saturation (8/8 -> 0 bps) and tighter concurrency (7/8 =
     // 1250 bps) with loose KV cache (20% used = 8000 bps).

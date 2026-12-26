@@ -82,12 +82,14 @@ const FLYWHEEL_BINDING_PREFIX: &str = "flywheel_binding:";
 const TAG_SOURCE_HUMAN_FEEDBACK: &str = "source:human_feedback";
 const SOURCE_AUTO_AUDIT: &str = "auto_audit";
 const NODE_QUERY_MAX_LIMIT: usize = 500;
+const TAG_FLYWHEEL_SOURCE_REPLY: &str = "flywheel_source_reply";
 const NON_HUMAN_POST_TAGS: &[&str] = &[
     "channel",
     "task",
     "goal",
     "idea",
     "review",
+    TAG_FLYWHEEL_SOURCE_REPLY,
     BRANCH_TAG,
     DIFF_COMMENT_TAG,
     DIFF_REVIEW_TAG,
@@ -1800,16 +1802,43 @@ fn is_human_post_node(node: &Node, text: &str, event_version: u64) -> bool {
     {
         return false;
     }
+    if node
+        .body
+        .get("source")
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.trim().eq_ignore_ascii_case(TAG_FLYWHEEL_SOURCE_REPLY))
+    {
+        return false;
+    }
+    let is_feedback = has_tag(&node.tags, TAG_FEEDBACK);
+    if node
+        .body
+        .get("author")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some_and(|a| {
+            crate::role_fork::is_non_human_author(
+                a,
+                is_feedback,
+                crate::role_fork::node_bridged(node),
+            )
+        })
+    {
+        return false;
+    }
     // Standalone `feedback` records rely on `trace.feedback_promoted`; channel-posted `feedback`
     // messages wake the channel lead strictly once on initial creation (`version == 1`) so later
     // async hook/triage/resolution `node.put` writes never re-wake.
-    if has_tag(&node.tags, TAG_FEEDBACK)
+    if is_feedback
         && (!has_tag(&node.tags, MESSAGE_TAG) || event_version != 1 || is_auto_audit_feedback(node))
     {
         return false;
     }
     let trimmed = text.trim_start();
-    !trimmed.starts_with("[task] ") && !trimmed.starts_with("[goal] ")
+    !trimmed.starts_with("[task] ")
+        && !trimmed.starts_with("[goal] ")
+        && !trimmed.starts_with("[flywheel] ")
 }
 
 fn is_human_feedback_task(node: &Node) -> bool {

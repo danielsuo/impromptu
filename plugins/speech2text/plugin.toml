@@ -144,3 +144,10 @@ title = "Dictate"
 description = "Toggle Speech-to-Text dictation in the Omnibox."
 door = "two-way"
 aliases = ["dictate", "/dictate", "voice", "/voice"]
+
+[[ui.shortcuts]]
+command = "speech2text.toggle"
+chord = ""
+title = "Dictate"
+description = "Toggle Speech-to-Text dictation in the Omnibox."
+door = "two-way"

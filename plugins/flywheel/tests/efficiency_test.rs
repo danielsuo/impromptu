@@ -2948,3 +2948,887 @@ fn eff_land_01_tracks_node_put_holds_and_task_lifecycle_events() {
         .expect("node.put in_review must attribute 100m to review");
     assert!(rev_v.detail.contains("task-np-stages (100.0m)"), "detail={}", rev_v.detail);
 }
+
+store_table! {
+    #[derive(Default, Serialize, Deserialize)]
+    #[serde(default)]
+    struct TestRollup1hRow {
+        table: "usage_rollup_1h",
+        pk: row_key,
+        versioned: false,
+        columns: {
+            row_key: Text,
+            bucket_ts_ms: Int,
+            provider: Text,
+            bucket_key: Text,
+            model: Text,
+            agent_id: Text,
+            role: Option<Text>,
+            http_attempts: Int,
+            completed_turns: Int,
+            errors_429: Int,
+            requests_429_tracked: Int,
+            input_uncached: Int,
+            cache_read: Int,
+            cache_write_5m: Int,
+            cache_write_1h: Int,
+            cache_write_other: Int,
+            input_tool_use: Int,
+            output_visible: Int,
+            output_thought: Int,
+        },
+        indexes: [idx_usage_rollup_1h_ts(bucket_ts_ms, row_key)],
+    }
+}
+
+store_table! {
+    #[derive(Default, Serialize, Deserialize)]
+    #[serde(default)]
+    struct TestRollup1mRow {
+        table: "usage_rollup_1m",
+        pk: row_key,
+        versioned: false,
+        columns: {
+            row_key: Text,
+            bucket_ts_ms: Int,
+            provider: Text,
+            bucket_key: Text,
+            model: Text,
+            agent_id: Text,
+            role: Option<Text>,
+            http_attempts: Int,
+            completed_turns: Int,
+            errors_429: Int,
+            requests_429_tracked: Int,
+            input_uncached: Int,
+            cache_read: Int,
+            cache_write_5m: Int,
+            cache_write_1h: Int,
+            cache_write_other: Int,
+            input_tool_use: Int,
+            output_visible: Int,
+            output_thought: Int,
+        },
+        indexes: [idx_usage_rollup_1m_ts(bucket_ts_ms, row_key)],
+    }
+}
+
+store_table! {
+    #[derive(Default, Serialize, Deserialize)]
+    #[serde(default)]
+    struct TestSourceCursorRow {
+        table: "usage_source_cursors",
+        pk: key,
+        versioned: false,
+        columns: {
+            key: Text,
+            path: Text,
+        },
+        indexes: [],
+    }
+}
+
+fn set_rollup_cursor(tel: &Store, caller: &Caller, path: &str) {
+    tel.ensure_record_table::<TestSourceCursorRow>().unwrap();
+    tel.table_put(
+        caller,
+        &TestSourceCursorRow {
+            key: "__system:usage_rollup_backfill_v1".into(),
+            path: path.into(),
+        },
+        None,
+        true,
+    )
+    .unwrap();
+}
+
+fn materialize_test_rollups(tel: &Store, caller: &Caller, rows: &[TestUsageRow]) {
+    use std::collections::BTreeMap;
+    tel.ensure_record_table::<TestRollup1hRow>().unwrap();
+    tel.ensure_record_table::<TestRollup1mRow>().unwrap();
+    let mut agg_1h: BTreeMap<String, TestRollup1hRow> = BTreeMap::new();
+    let mut agg_1m: BTreeMap<String, TestRollup1mRow> = BTreeMap::new();
+    for r in rows {
+        let role = r
+            .payload
+            .pointer("/provenance/role")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        let b_1h = r.ts_ms.div_euclid(3_600_000) * 3_600_000;
+        let k_1h = format!(
+            "{b_1h}|{}|{}|{}|{}|{}",
+            r.provider,
+            r.bucket_key,
+            r.model,
+            r.agent_id,
+            role.as_deref().unwrap_or("")
+        );
+        let h = agg_1h.entry(k_1h.clone()).or_insert_with(|| TestRollup1hRow {
+            row_key: k_1h,
+            bucket_ts_ms: b_1h,
+            provider: r.provider.clone(),
+            bucket_key: r.bucket_key.clone(),
+            model: r.model.clone(),
+            agent_id: r.agent_id.clone(),
+            role: role.clone(),
+            ..Default::default()
+        });
+        h.http_attempts += r.http_attempts;
+        h.completed_turns += r.completed_turns;
+        h.errors_429 += r.errors_429;
+        h.requests_429_tracked += r.requests_429_tracked;
+        h.input_uncached += r.input_uncached.unwrap_or(0);
+        h.cache_read += r.cache_read.unwrap_or(0);
+        h.cache_write_5m += r.cache_write_total.unwrap_or(0);
+        h.input_tool_use += r.input_tool_use.unwrap_or(0);
+        h.output_visible += r.output_visible.unwrap_or(0);
+        h.output_thought += r.output_thought.unwrap_or(0);
+
+        let b_1m = r.ts_ms.div_euclid(60_000) * 60_000;
+        let k_1m = format!(
+            "{b_1m}|{}|{}|{}|{}|{}",
+            r.provider,
+            r.bucket_key,
+            r.model,
+            r.agent_id,
+            role.as_deref().unwrap_or("")
+        );
+        let m = agg_1m.entry(k_1m.clone()).or_insert_with(|| TestRollup1mRow {
+            row_key: k_1m,
+            bucket_ts_ms: b_1m,
+            provider: r.provider.clone(),
+            bucket_key: r.bucket_key.clone(),
+            model: r.model.clone(),
+            agent_id: r.agent_id.clone(),
+            role,
+            ..Default::default()
+        });
+        m.http_attempts += r.http_attempts;
+        m.completed_turns += r.completed_turns;
+        m.errors_429 += r.errors_429;
+        m.requests_429_tracked += r.requests_429_tracked;
+        m.input_uncached += r.input_uncached.unwrap_or(0);
+        m.cache_read += r.cache_read.unwrap_or(0);
+        m.cache_write_5m += r.cache_write_total.unwrap_or(0);
+        m.input_tool_use += r.input_tool_use.unwrap_or(0);
+        m.output_visible += r.output_visible.unwrap_or(0);
+        m.output_thought += r.output_thought.unwrap_or(0);
+    }
+    for row in agg_1h.values() {
+        tel.table_put(caller, row, None, true).unwrap();
+    }
+    for row in agg_1m.values() {
+        tel.table_put(caller, row, None, true).unwrap();
+    }
+}
+
+fn find_metric(rep: &impromptu_flywheel::HealthReport, id: &str) -> Option<f64> {
+    rep.metrics.iter().find(|m| m.id == id).map(|m| m.value)
+}
+
+#[test]
+fn rollup_path_matches_raw_across_partial_boundaries_and_missing_cache_read() {
+    const HOUR: i64 = 3_600_000;
+    const MIN: i64 = 60_000;
+    // Non-aligned `now_ms` exercises leading/trailing partial minutes, partial hours, and 23
+    // full interior hours in both prior and current windows.
+    let now = 500_000 * HOUR + 23 * MIN + 30_000;
+    let cur_start = now - 24 * HOUR;
+    let prior_start = now - 48 * HOUR;
+
+    let mut rows = Vec::new();
+    let timestamps = [
+        // Just outside prior window (same minute as prior_start — must be excluded!).
+        prior_start - 5_000,
+        // Prior window: partial start minute, partial start hour, interior hours, partial end min.
+        prior_start + 5_000,
+        prior_start + 10 * MIN,
+        prior_start + 5 * HOUR,
+        prior_start + 12 * HOUR,
+        cur_start - 5_000,
+        // Current window: partial start minute, partial start hour, interior hours, partial end
+        // hour, partial end minute, and exact `now`.
+        cur_start,
+        cur_start + 10_000,
+        cur_start + 15 * MIN,
+        cur_start + 2 * HOUR,
+        cur_start + 2 * HOUR + 60_000,
+        cur_start + 6 * HOUR,
+        cur_start + 10 * HOUR,
+        cur_start + 14 * HOUR,
+        cur_start + 18 * HOUR,
+        now - 10 * MIN,
+        now - 10_000,
+        now,
+        // Just past `now` (same minute — must be excluded!).
+        now + 5_000,
+    ];
+    for (i, &ts) in timestamps.iter().enumerate() {
+        let model = if i % 4 == 0 { "model-b" } else { "model-a" };
+        let is_cold = i == 10;
+        rows.push(TestUsageRow {
+            event_id: format!("ev-{i:03}"),
+            ts_ms: ts,
+            agent_id: "worker-task-1".into(),
+            session_id: Some("sess-1".into()),
+            provider: "acme_provider".into(),
+            bucket_key: "acme:main".into(),
+            model: model.into(),
+            http_attempts: 1,
+            completed_turns: 1,
+            errors_429: i64::from(i == 12),
+            requests_429_tracked: 1,
+            input_uncached: Some(if is_cold { 40_000 } else { 2_000 }),
+            cache_read: Some(if is_cold { 0 } else { 98_000 }),
+            cache_write_total: Some(500),
+            input_tool_use: Some(0),
+            output_visible: Some(1_000),
+            output_thought: Some(1_500),
+            ttft_ms: Some(if is_cold { 900 } else { 200 }),
+            payload: json!({"provenance": {"role": "worker"}}),
+            ..Default::default()
+        });
+    }
+    // Add a non-cache-capable model (`cache_read = None`, `input_uncached > 0`) in the interior
+    // hour so its rollup row has `cache_read = 0`; it must NOT deflate `cache_hit_rate_pct`.
+    for i in 0..3 {
+        rows.push(TestUsageRow {
+            event_id: format!("ev-nocache-{i}"),
+            ts_ms: cur_start + 8 * HOUR + i * 1_000,
+            agent_id: "worker-task-2".into(),
+            session_id: Some("sess-nc".into()),
+            provider: "acme_provider".into(),
+            bucket_key: "acme:nc".into(),
+            model: "model-nocache".into(),
+            http_attempts: 1,
+            completed_turns: 1,
+            requests_429_tracked: 1,
+            input_uncached: Some(500_000),
+            cache_read: None,
+            output_visible: Some(200),
+            output_thought: Some(100),
+            payload: json!({"provenance": {"role": "worker"}}),
+            ..Default::default()
+        });
+    }
+
+    let (store, caller) = mem_store();
+    let tel = store.open_sibling("telemetry.db").unwrap().unwrap();
+    for r in &rows {
+        put_usage(&tel, &caller, r.clone());
+    }
+    let opts = EfficiencyAuditOptions {
+        window_hours: 24,
+        min_samples: 5,
+        min_task_samples: 1,
+        now_ms: Some(now),
+    };
+    let raw_rep = evaluate_runtime_efficiency(&store, &opts).unwrap();
+
+    materialize_test_rollups(&tel, &caller, &rows);
+    set_rollup_cursor(&tel, &caller, "complete");
+    let rollup_rep = evaluate_runtime_efficiency(&store, &opts).unwrap();
+
+    assert_eq!(find_metric(&raw_rep, "samples_usage_events"), Some(15.0));
+    for id in [
+        "samples_usage_events",
+        "cache_hit_rate_pct",
+        "thought_to_output_ratio",
+        "rate_429_pct",
+        "retry_amplification",
+        "provider_concentration_pct",
+        "failover_hop_waste_pct",
+    ] {
+        assert_eq!(
+            find_metric(&rollup_rep, id),
+            find_metric(&raw_rep, id),
+            "metric {id} diverged between rollup and raw"
+        );
+    }
+    assert!(
+        find_metric(&rollup_rep, "cache_hit_rate_pct").unwrap() > 90.0,
+        "non-cache-capable model must not deflate hit rate: {:?}",
+        find_metric(&rollup_rep, "cache_hit_rate_pct")
+    );
+    assert_eq!(rollup_rep.status, raw_rep.status);
+}
+
+#[test]
+fn rollup_fallbacks_and_empty_store_produce_no_false_red() {
+    const HOUR: i64 = 3_600_000;
+    let now = 500_000 * HOUR;
+    let opts = EfficiencyAuditOptions {
+        window_hours: 24,
+        min_samples: 5,
+        min_task_samples: 1,
+        now_ms: Some(now),
+    };
+
+    // 1. Brand-new empty store and empty store with `complete` cursor + empty rollup tables.
+    let (empty, caller) = mem_store();
+    let rep0 = evaluate_runtime_efficiency(&empty, &opts).unwrap();
+    assert_eq!(rep0.status, HealthStatus::Pass);
+    assert!(rep0.violations.is_empty());
+    let empty_tel = empty.open_sibling("telemetry.db").unwrap().unwrap();
+    empty_tel.ensure_record_table::<TestRollup1hRow>().unwrap();
+    empty_tel.ensure_record_table::<TestRollup1mRow>().unwrap();
+    set_rollup_cursor(&empty_tel, &caller, "complete");
+    let rep1 = evaluate_runtime_efficiency(&empty, &opts).unwrap();
+    assert_eq!(rep1.status, HealthStatus::Pass);
+    assert!(rep1.violations.is_empty());
+    assert_eq!(find_metric(&rep1, "samples_usage_events"), Some(0.0));
+
+    // 2. `pending` cursor, `complete` with missing rollup tables, and `complete` with empty
+    //    rollup rows must all fall back cleanly to raw `usage_events`.
+    for (cursor, create_empty_tables) in [
+        ("pending", true),
+        ("complete", false),
+        ("complete", true),
+    ] {
+        let (store, c) = mem_store();
+        let tel = store.open_sibling("telemetry.db").unwrap().unwrap();
+        for i in 0..8 {
+            put_usage(
+                &tel,
+                &c,
+                TestUsageRow {
+                    event_id: format!("fb-{i}"),
+                    ts_ms: now - 12 * HOUR + i * 60_000,
+                    agent_id: "worker-1".into(),
+                    bucket_key: "acme:main".into(),
+                    model: "model-a".into(),
+                    http_attempts: 1,
+                    completed_turns: 1,
+                    requests_429_tracked: 1,
+                    input_uncached: Some(2_000),
+                    cache_read: Some(98_000),
+                    output_visible: Some(500),
+                    output_thought: Some(500),
+                    ..Default::default()
+                },
+            );
+        }
+        if create_empty_tables {
+            tel.ensure_record_table::<TestRollup1hRow>().unwrap();
+            tel.ensure_record_table::<TestRollup1mRow>().unwrap();
+        }
+        set_rollup_cursor(&tel, &c, cursor);
+        let rep = evaluate_runtime_efficiency(&store, &opts).unwrap();
+        assert_eq!(
+            find_metric(&rep, "samples_usage_events"),
+            Some(8.0),
+            "cursor={cursor} tables={create_empty_tables}"
+        );
+        assert_eq!(find_metric(&rep, "cache_hit_rate_pct"), Some(98.0));
+        assert_eq!(rep.status, HealthStatus::Pass);
+    }
+}
+
+#[test]
+fn same_timestamp_tie_break_drains_past_page_limit() {
+    use impromptu_store::CommitOp;
+    let now = 500_000 * 3_600_000_i64;
+    let shared_ts = now - 3_600_000;
+    let (store, caller) = mem_store();
+    let tel = store.open_sibling("telemetry.db").unwrap().unwrap();
+    tel.ensure_record_table::<TestUsageRow>().unwrap();
+    let mk = |id: String, ts_ms: i64| {
+        let row = TestUsageRow {
+            event_id: id,
+            ts_ms,
+            source_kind: "live_turn".into(),
+            source_id: "live".into(),
+            precedence: 3,
+            host: "local".into(),
+            agent_id: "worker-1".into(),
+            session_id: Some("sess-1".into()),
+            provider: "acme_provider".into(),
+            endpoint: "acme_provider".into(),
+            bucket_key: "acme:main".into(),
+            model: "model-a".into(),
+            context_tier: "standard".into(),
+            http_attempts: 1,
+            completed_turns: 1,
+            requests_429_tracked: 1,
+            input_uncached: Some(1_000),
+            cache_read: Some(99_000),
+            payload: json!({}),
+            ..Default::default()
+        };
+        CommitOp::table_put(&caller.principal, &row, true).unwrap()
+    };
+    let mut ops = Vec::with_capacity(2_052);
+    ops.push(mk("ev-before".into(), shared_ts - 1));
+    for i in 0..2_050 {
+        ops.push(mk(format!("ev-tie-{i:04}"), shared_ts));
+    }
+    ops.push(mk("ev-after".into(), shared_ts + 1));
+    for chunk in ops.chunks(500) {
+        tel.commit(&[], chunk).unwrap();
+    }
+    let rep = evaluate_runtime_efficiency(
+        &store,
+        &EfficiencyAuditOptions {
+            window_hours: 24,
+            min_samples: 10,
+            min_task_samples: 1,
+            now_ms: Some(now),
+        },
+    )
+    .unwrap();
+    assert_eq!(find_metric(&rep, "samples_usage_events"), Some(2_052.0));
+}
+
+#[test]
+fn scale_413k_usage_95k_snapshots_500k_events_stays_strictly_bounded() {
+    use impromptu_store::{
+        CommitError, CommitOp, CommitResult, FilterOp, Handle, Precondition, RowData, SqlVal,
+        StoreEvent, StoreEventKind, StoreRead, StoreReadResult, StoreSubscription, TableQuery,
+        TableSchema, TableSpec,
+    };
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    const HOUR: i64 = 3_600_000;
+    const TOTAL_USAGE: usize = 413_597;
+    const PRIOR_USAGE: usize = 206_798;
+    const CUR_USAGE: usize = TOTAL_USAGE - PRIOR_USAGE; // 206,799
+    const TOTAL_SNAPSHOTS: usize = 95_000;
+    const TOTAL_EVENTS: u64 = 500_000;
+    const NOW_MS: i64 = 500_000 * HOUR - 1; // exact 24h boundary [cur_start, NOW_MS]
+    const CUR_START_MS: i64 = NOW_MS - 24 * HOUR;
+    const PRIOR_START_MS: i64 = NOW_MS - 48 * HOUR;
+
+    #[derive(Default)]
+    struct Counts {
+        usage_queries: AtomicUsize,
+        usage_rows: AtomicUsize,
+        usage_payload_queries: AtomicUsize,
+        rollup_queries: AtomicUsize,
+        snapshot_queries: AtomicUsize,
+        snapshot_rows: AtomicUsize,
+        events_since_calls: AtomicUsize,
+        events_since_max_limit: AtomicUsize,
+        events_query_calls: AtomicUsize,
+        events_returned: AtomicUsize,
+        all_omit_body: AtomicBool,
+    }
+
+    struct VirtualScaleBackend {
+        inner: MemoryBackend,
+        rollups_complete: bool,
+        counts: Arc<Counts>,
+        /// Four rare cold-TTFT misses placed near the start of stratum 0 (outside its trailing 2k).
+        cold_ts: [i64; 4],
+    }
+
+    impl VirtualScaleBackend {
+        fn usage_ts(idx: usize) -> i64 {
+            // Strictly monotonic across [PRIOR_START_MS + 1, NOW_MS] (step ~417ms).
+            let span = (NOW_MS - (PRIOR_START_MS + 1)) as i128;
+            PRIOR_START_MS + 1 + ((idx as i128 * span) / (TOTAL_USAGE as i128)) as i64
+        }
+
+        fn make_usage_row(spec: &TableSpec, idx: usize, ts: i64, cold: bool) -> RowData {
+            let mut cols = BTreeMap::new();
+            let put = |cols: &mut BTreeMap<String, SqlVal>, k: &str, v: SqlVal| {
+                if spec.find_col(k).is_some() {
+                    cols.insert(k.into(), v);
+                }
+            };
+            put(&mut cols, "event_id", SqlVal::Text(format!("u-{idx:06}")));
+            put(&mut cols, "ts_ms", SqlVal::Int(ts));
+            put(&mut cols, "agent_id", SqlVal::Text("worker-1".into()));
+            put(&mut cols, "session_id", SqlVal::Text("sess-1".into()));
+            put(&mut cols, "provider", SqlVal::Text("acme_provider".into()));
+            put(&mut cols, "bucket_key", SqlVal::Text("acme:main".into()));
+            put(&mut cols, "model", SqlVal::Text("model-a".into()));
+            put(&mut cols, "http_attempts", SqlVal::Int(1));
+            put(&mut cols, "completed_turns", SqlVal::Int(1));
+            put(&mut cols, "errors_429", SqlVal::Int(0));
+            put(&mut cols, "requests_429_tracked", SqlVal::Int(1));
+            put(
+                &mut cols,
+                "input_uncached",
+                SqlVal::Int(if cold { 100_000 } else { 2_000 }),
+            );
+            put(
+                &mut cols,
+                "cache_read",
+                SqlVal::Int(if cold { 0 } else { 98_000 }),
+            );
+            put(&mut cols, "cache_write_total", SqlVal::Int(0));
+            put(&mut cols, "input_tool_use", SqlVal::Int(0));
+            put(&mut cols, "output_visible", SqlVal::Int(500));
+            put(&mut cols, "output_thought", SqlVal::Int(500));
+            put(
+                &mut cols,
+                "ttft_ms",
+                SqlVal::Int(if cold { 1_000 } else { 200 }),
+            );
+            put(&mut cols, "payload", SqlVal::Json(json!({})));
+            RowData { columns: cols, version: None, updated_at: None }
+        }
+
+        fn ts_bounds(q: &TableQuery, col: &str) -> (i64, i64) {
+            let (mut lo, mut hi) = (i64::MIN, i64::MAX);
+            for f in &q.filters {
+                if f.column != col {
+                    continue;
+                }
+                match &f.op {
+                    FilterOp::Gte(SqlVal::Int(v)) => lo = lo.max(*v),
+                    FilterOp::Lte(SqlVal::Int(v)) => hi = hi.min(*v),
+                    FilterOp::Eq(SqlVal::Int(v)) => {
+                        lo = lo.max(*v);
+                        hi = hi.min(*v);
+                    }
+                    _ => {}
+                }
+            }
+            (lo, hi)
+        }
+
+        fn event_at(seq: u64) -> StoreEvent {
+            let start = NOW_MS - 6 * 24 * HOUR;
+            let ts = start + ((seq as i64) * (6 * 24 * HOUR)) / (TOTAL_EVENTS as i64);
+            let is_task_ev = seq.is_multiple_of(50_000);
+            StoreEvent {
+                seq,
+                kind: if is_task_ev {
+                    "task.promoted".into()
+                } else {
+                    StoreEventKind::NodePut.as_str().into()
+                },
+                actor: "agent:worker-1".into(),
+                target: if is_task_ev {
+                    format!("task-{seq}")
+                } else {
+                    format!("noise-{seq}")
+                },
+                payload: if is_task_ev {
+                    json!({"task_id": format!("task-{seq}"), "batch_id": format!("b-{seq}")})
+                } else {
+                    json!({"tags": ["message"], "body": {"blob": "ignored"}})
+                },
+                created_at: ts,
+                client_op_id: None,
+            }
+        }
+    }
+
+    impl StoreBackend for VirtualScaleBackend {
+        fn ensure_table(&self, schema: &TableSchema) -> Result<(), String> {
+            self.inner.ensure_table(schema)
+        }
+        fn commit(
+            &self,
+            pre: &[Precondition],
+            ops: &[CommitOp],
+        ) -> Result<CommitResult, CommitError> {
+            self.inner.commit(pre, ops)
+        }
+        fn read(&self, req: StoreRead) -> Result<StoreReadResult, String> {
+            match req {
+                StoreRead::HeadSeq => Ok(StoreReadResult::HeadSeq(TOTAL_EVENTS)),
+                StoreRead::EventsSince { since_seq, limit } => {
+                    let lim = limit.unwrap_or(500).clamp(1, 5000);
+                    self.counts.events_since_calls.fetch_add(1, Ordering::SeqCst);
+                    self.counts.events_since_max_limit.fetch_max(lim, Ordering::SeqCst);
+                    let mut out = Vec::new();
+                    for seq in (since_seq + 1)..=TOTAL_EVENTS {
+                        out.push(Self::event_at(seq));
+                        if out.len() >= lim {
+                            break;
+                        }
+                    }
+                    self.counts.events_returned.fetch_add(out.len(), Ordering::SeqCst);
+                    Ok(StoreReadResult::Events(out))
+                }
+                StoreRead::EventsQuery { query } => {
+                    query.validate()?;
+                    self.counts.events_query_calls.fetch_add(1, Ordering::SeqCst);
+                    if !query.omit_payload_body {
+                        self.counts.all_omit_body.store(false, Ordering::SeqCst);
+                    }
+                    let mut matched: Vec<StoreEvent> = (1..=10)
+                        .map(|k| Self::event_at(k * 50_000))
+                        .filter(|ev| query.matches(ev))
+                        .map(|mut ev| {
+                            query.project(&mut ev);
+                            ev
+                        })
+                        .collect();
+                    if query.descending {
+                        matched.reverse();
+                    }
+                    matched.truncate(query.clamped_limit());
+                    self.counts.events_returned.fetch_add(matched.len(), Ordering::SeqCst);
+                    Ok(StoreReadResult::Events(matched))
+                }
+                other => self.inner.read(other),
+            }
+        }
+        fn try_read_table_spec(
+            &self,
+            spec: &TableSpec,
+            req: StoreRead,
+        ) -> Result<Option<StoreReadResult>, String> {
+            match (spec.name.as_str(), req) {
+                ("usage_source_cursors", StoreRead::TableGet { pk, .. }) => {
+                    if self.rollups_complete
+                        && pk == SqlVal::Text("__system:usage_rollup_backfill_v1".into())
+                    {
+                        let mut cols = BTreeMap::new();
+                        cols.insert("key".into(), pk);
+                        cols.insert("path".into(), SqlVal::Text("complete".into()));
+                        Ok(Some(StoreReadResult::TableRow(Some(RowData {
+                            columns: cols,
+                            version: None,
+                            updated_at: None,
+                        }))))
+                    } else {
+                        Ok(Some(StoreReadResult::TableRow(None)))
+                    }
+                }
+                ("usage_rollup_1h", StoreRead::TableQuery { query, .. }) => {
+                    self.counts.rollup_queries.fetch_add(1, Ordering::SeqCst);
+                    let (lo, hi) = Self::ts_bounds(&query, "bucket_ts_ms");
+                    let cur_h0 = CUR_START_MS + 1;
+                    let prior_h0 = PRIOR_START_MS + 1;
+                    let mut rows = Vec::new();
+                    for h in 0..48_i64 {
+                        let b = prior_h0 + h * HOUR;
+                        if b < lo || b > hi {
+                            continue;
+                        }
+                        let (total, slot) = if b >= cur_h0 {
+                            (CUR_USAGE, (h - 24) as usize)
+                        } else {
+                            (PRIOR_USAGE, h as usize)
+                        };
+                        let n = (total / 24 + usize::from(slot < total % 24)) as i64;
+                        let mut cols = BTreeMap::new();
+                        cols.insert("row_key".into(), SqlVal::Text(format!("h-{b}")));
+                        cols.insert("bucket_ts_ms".into(), SqlVal::Int(b));
+                        cols.insert("provider".into(), SqlVal::Text("acme_provider".into()));
+                        cols.insert("bucket_key".into(), SqlVal::Text("acme:main".into()));
+                        cols.insert("model".into(), SqlVal::Text("model-a".into()));
+                        cols.insert("agent_id".into(), SqlVal::Text("worker-1".into()));
+                        cols.insert("role".into(), SqlVal::Text("worker".into()));
+                        cols.insert("http_attempts".into(), SqlVal::Int(n));
+                        cols.insert("completed_turns".into(), SqlVal::Int(n));
+                        cols.insert("errors_429".into(), SqlVal::Int(0));
+                        cols.insert("requests_429_tracked".into(), SqlVal::Int(n));
+                        cols.insert("input_uncached".into(), SqlVal::Int(n * 2_000));
+                        cols.insert("cache_read".into(), SqlVal::Int(n * 98_000));
+                        cols.insert("cache_write_5m".into(), SqlVal::Int(0));
+                        cols.insert("cache_write_1h".into(), SqlVal::Int(0));
+                        cols.insert("cache_write_other".into(), SqlVal::Int(0));
+                        cols.insert("input_tool_use".into(), SqlVal::Int(0));
+                        cols.insert("output_visible".into(), SqlVal::Int(n * 500));
+                        cols.insert("output_thought".into(), SqlVal::Int(n * 500));
+                        rows.push(RowData { columns: cols, version: None, updated_at: None });
+                    }
+                    Ok(Some(StoreReadResult::TableRows(rows)))
+                }
+                ("usage_rollup_1m", StoreRead::TableQuery { .. }) => {
+                    self.counts.rollup_queries.fetch_add(1, Ordering::SeqCst);
+                    Ok(Some(StoreReadResult::TableRows(Vec::new())))
+                }
+                ("usage_events", StoreRead::TableQuery { query, .. }) => {
+                    self.counts.usage_queries.fetch_add(1, Ordering::SeqCst);
+                    if spec.find_col("payload").is_some() {
+                        self.counts.usage_payload_queries.fetch_add(1, Ordering::SeqCst);
+                    }
+                    let (lo, hi) = Self::ts_bounds(&query, "ts_ms");
+                    let lim = query.limit.unwrap_or(500).clamp(1, 5000);
+                    let mut cr_max = i64::MAX;
+                    let mut cr_min = i64::MIN;
+                    let mut unc_min = i64::MIN;
+                    for f in &query.filters {
+                        match (f.column.as_str(), &f.op) {
+                            ("cache_read", FilterOp::Lte(SqlVal::Int(v))) => {
+                                cr_max = cr_max.min(*v);
+                            }
+                            ("cache_read", FilterOp::Gt(SqlVal::Int(v))) => {
+                                cr_min = cr_min.max(*v + 1);
+                            }
+                            ("input_uncached", FilterOp::Gte(SqlVal::Int(v))) => {
+                                unc_min = unc_min.max(*v);
+                            }
+                            _ => {}
+                        }
+                    }
+                    let mut rows = Vec::new();
+                    if cr_max < 98_000 {
+                        if cr_min <= 0 && unc_min <= 100_000 {
+                            for (i, &ts) in self.cold_ts.iter().enumerate().rev() {
+                                if ts >= lo && ts <= hi {
+                                    rows.push(Self::make_usage_row(
+                                        spec,
+                                        TOTAL_USAGE + i,
+                                        ts,
+                                        true,
+                                    ));
+                                }
+                            }
+                        }
+                    } else if cr_min <= 98_000 && unc_min <= 2_000 {
+                        // Binary-search index range inside 413,597 virtual rows.
+                        let (mut l, mut r) = (0usize, TOTAL_USAGE);
+                        while l < r {
+                            let m = (l + r) / 2;
+                            if Self::usage_ts(m) < lo { l = m + 1; } else { r = m; }
+                        }
+                        let start = l;
+                        let (mut l, mut r) = (start, TOTAL_USAGE);
+                        while l < r {
+                            let m = (l + r) / 2;
+                            if Self::usage_ts(m) <= hi { l = m + 1; } else { r = m; }
+                        }
+                        let end = l;
+                        let desc = query.order_by.first().is_some_and(|o| o.desc);
+                        if desc {
+                            for idx in (start..end).rev().take(lim) {
+                                rows.push(Self::make_usage_row(
+                                    spec,
+                                    idx,
+                                    Self::usage_ts(idx),
+                                    false,
+                                ));
+                            }
+                        } else {
+                            for idx in (start..end).take(lim) {
+                                rows.push(Self::make_usage_row(
+                                    spec,
+                                    idx,
+                                    Self::usage_ts(idx),
+                                    false,
+                                ));
+                            }
+                        }
+                    }
+                    self.counts.usage_rows.fetch_add(rows.len(), Ordering::SeqCst);
+                    Ok(Some(StoreReadResult::TableRows(rows)))
+                }
+                ("quota_snapshots", StoreRead::TableQuery { query, .. }) => {
+                    self.counts.snapshot_queries.fetch_add(1, Ordering::SeqCst);
+                    let lim = query.limit.unwrap_or(500).min(TOTAL_SNAPSHOTS);
+                    let rows: Vec<RowData> = (0..lim)
+                        .map(|i| {
+                            let mut cols = BTreeMap::new();
+                            cols.insert("id".into(), SqlVal::Text(format!("qs-{i:06}")));
+                            cols.insert("bucket_key".into(), SqlVal::Text("acme:main".into()));
+                            cols.insert("constraint_id".into(), SqlVal::Text("rpm".into()));
+                            cols.insert("ts_ms".into(), SqlVal::Int(NOW_MS - i as i64));
+                            cols.insert("remaining_fraction".into(), SqlVal::Real(0.9));
+                            RowData { columns: cols, version: None, updated_at: None }
+                        })
+                        .collect();
+                    self.counts.snapshot_rows.fetch_add(rows.len(), Ordering::SeqCst);
+                    Ok(Some(StoreReadResult::TableRows(rows)))
+                }
+                _ => Ok(None),
+            }
+        }
+        fn subscribe(&self, handles: &[Handle]) -> StoreSubscription {
+            self.inner.subscribe(handles)
+        }
+        fn subscribe_all(&self) -> StoreSubscription {
+            self.inner.subscribe_all()
+        }
+        fn open_sibling(&self, _filename: &str) -> Result<Option<Arc<dyn StoreBackend>>, String> {
+            Ok(Some(Arc::new(VirtualScaleBackend {
+                inner: MemoryBackend::new(),
+                rollups_complete: self.rollups_complete,
+                counts: Arc::clone(&self.counts),
+                cold_ts: self.cold_ts,
+            })))
+        }
+    }
+
+    let cold_ts = [
+        CUR_START_MS + 10_000,
+        CUR_START_MS + 20_000,
+        CUR_START_MS + 30_000,
+        CUR_START_MS + 40_000,
+    ];
+    let opts = EfficiencyAuditOptions {
+        window_hours: 24,
+        min_samples: 20,
+        min_task_samples: 1,
+        now_ms: Some(NOW_MS),
+    };
+
+    // 1. Rollups complete: 413,597 usage_events + 95,000 quota_snapshots + 500,000 events.
+    let counts = Arc::new(Counts {
+        all_omit_body: AtomicBool::new(true),
+        ..Default::default()
+    });
+    let store = Store::from_backend_unhooked(Arc::new(VirtualScaleBackend {
+        inner: MemoryBackend::new(),
+        rollups_complete: true,
+        counts: Arc::clone(&counts),
+        cold_ts,
+    }));
+    let rep = evaluate_runtime_efficiency(&store, &opts).unwrap();
+    assert_eq!(find_metric(&rep, "samples_usage_events"), Some(CUR_USAGE as f64));
+    assert_eq!(find_metric(&rep, "cache_hit_rate_pct"), Some(98.0));
+    assert_eq!(find_metric(&rep, "ttft_miss_penalty_ratio"), Some(5.0));
+    assert!(
+        rep.violations
+            .iter()
+            .any(|v| v.fingerprint == "eff:prov:ttft_miss_penalty:model-a"),
+        "cold-TTFT supplement must detect rare cold misses outside sampled strata"
+    );
+    assert!(
+        counts.usage_queries.load(Ordering::SeqCst) <= 15,
+        "usage_queries={}",
+        counts.usage_queries.load(Ordering::SeqCst)
+    );
+    assert!(
+        counts.usage_rows.load(Ordering::SeqCst) <= 17_000,
+        "usage_rows={}",
+        counts.usage_rows.load(Ordering::SeqCst)
+    );
+    // Only the <= 4 partial-minute boundary queries may include `payload`; the 8 strata and 2
+    // cold-TTFT queries must stay payload-free.
+    assert!(
+        counts.usage_payload_queries.load(Ordering::SeqCst) <= 4,
+        "usage_payload_queries={}",
+        counts.usage_payload_queries.load(Ordering::SeqCst)
+    );
+    assert!(counts.rollup_queries.load(Ordering::SeqCst) <= 6);
+    assert_eq!(counts.snapshot_queries.load(Ordering::SeqCst), 1);
+    assert_eq!(counts.snapshot_rows.load(Ordering::SeqCst), 500);
+    assert!(counts.events_query_calls.load(Ordering::SeqCst) <= 4);
+    assert!(counts.events_since_calls.load(Ordering::SeqCst) <= 65);
+    assert_eq!(counts.events_since_max_limit.load(Ordering::SeqCst), 1);
+    assert!(counts.events_returned.load(Ordering::SeqCst) <= 100);
+    assert!(counts.all_omit_body.load(Ordering::SeqCst));
+
+    // 2. Rollups missing on the same 413,597-row store: raw fallback stays strictly bounded.
+    let fb_counts = Arc::new(Counts {
+        all_omit_body: AtomicBool::new(true),
+        ..Default::default()
+    });
+    let fb_store = Store::from_backend_unhooked(Arc::new(VirtualScaleBackend {
+        inner: MemoryBackend::new(),
+        rollups_complete: false,
+        counts: Arc::clone(&fb_counts),
+        cold_ts,
+    }));
+    let fb_rep = evaluate_runtime_efficiency(&fb_store, &opts).unwrap();
+    assert_eq!(find_metric(&fb_rep, "samples_usage_events"), Some(16_000.0));
+    assert!(
+        fb_counts.usage_queries.load(Ordering::SeqCst) <= 25,
+        "fb usage_queries={}",
+        fb_counts.usage_queries.load(Ordering::SeqCst)
+    );
+    assert!(
+        fb_counts.usage_rows.load(Ordering::SeqCst) <= 33_000,
+        "fb usage_rows={}",
+        fb_counts.usage_rows.load(Ordering::SeqCst)
+    );
+}

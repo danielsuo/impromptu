@@ -616,6 +616,31 @@ impl DeclarativeVirtualModel {
     }
 }
 
+/// Loads and validates `[[models.virtual]]` declarations from `config_path`.
+///
+/// Returns an empty map when `config_path` does not exist or omits `[models]`, and propagates
+/// read, parse, and validation errors without silently falling back to defaults.
+pub fn load_declarative_virtual_models(
+    config_path: &std::path::Path,
+) -> Result<BTreeMap<String, DeclarativeVirtualModel>, String> {
+    #[derive(Default, Deserialize)]
+    #[serde(default)]
+    struct ModelsVirtualSection {
+        #[serde(default, rename = "virtual")]
+        virtual_models: Vec<DeclarativeVirtualModel>,
+    }
+    let section: ModelsVirtualSection =
+        impromptu_core::config::try_load_config_section(config_path, "models")?;
+    let mut out = BTreeMap::new();
+    for mut vm in section.virtual_models {
+        vm.validate()?;
+        let id = vm.id.trim().to_string();
+        vm.id = id.clone();
+        out.insert(id, vm);
+    }
+    Ok(out)
+}
+
 /// Reads `BranchVirtualState` for `scope` from `StateFn`.
 pub async fn load_branch_virtual_state(
     state: &Option<StateFn>,

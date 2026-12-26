@@ -1750,7 +1750,7 @@ describe('plugins/workbench — S4d instant loads (task-345)', () => {
         `);
       const coldBadges = await readBadges();
       assert.equal(coldBadges['tasks']?.pri, '1', `cold tasks badge: ${JSON.stringify(coldBadges)}`);
-      assert.equal(coldBadges['tasks']?.sec, '1', `cold tasks secondary (1 approval): ${JSON.stringify(coldBadges)}`);
+      assert.equal(coldBadges['tasks']?.sec, '2', `cold tasks secondary (1 blocked + 1 approval): ${JSON.stringify(coldBadges)}`);
       assert.equal(coldBadges['flywheel']?.pri, '1', `cold flywheel_needs_you badge: ${JSON.stringify(coldBadges)}`);
       assert.equal(coldBadges['quota']?.pri, '', `cold quota_top must not render a count badge: ${JSON.stringify(coldBadges)}`);
       assert.equal(coldBadges['quota']?.gaugePct, '82%', `cold quota_top gauge readout: ${JSON.stringify(coldBadges)}`);

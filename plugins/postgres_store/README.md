@@ -20,13 +20,23 @@ APIs.
   `Precondition::{NodeVersion, EdgeExists, TableVersion}` with atomic
   `UPDATE ... WHERE ... AND version = $expected RETURNING version`, per-scope
   monotonic `events.seq`, idempotent `client_op_id` deduplication, two-phase
-  operation leasing, `blobs` `file_action`, and full `GraphSchemaRegistry` +
+  operation leasing, `blobs` `file_action`, native indexed `RepeatableRead`
+  `query_tagged_page` and `query_incoming_tree` (`src/queries.rs`, using
+  `idx_node_tag_index_feed` / `idx_edges_incoming_chrono` with `COLLATE "C"`
+  tie-breaks and bounded `LATERAL` BFS), and full `GraphSchemaRegistry` +
   `ProtectedWrites` compatibility.
 - **Live `LISTEN/NOTIFY` push & pooler safety (`src/listen.rs`,
-  `src/tokio_driver.rs`):** Same-transaction `pg_notify` (including from
-  transaction-pooled writers) paired with a dedicated listener connection (or
-  `direct_url`), exponential-backoff reconnect, immediate post-reconnect
-  sequence catch-up, and single-`Sync` unnamed-statement execution
+  `src/tokio_driver.rs`):** Same-transaction `{ scope, seq }` `pg_notify`
+  (strictly `< 8,000` bytes, including from transaction-pooled writers) paired
+  with one multiplexed listener connection (or `direct_url`) per effective
+  `(endpoint/db/credentials/options/TLS, notify_channel)` across
+  `PostgresBackend::with_scope` and `PostgresStoreOpener` (dispatched by
+  `scope`, kept alive until the last attached scope drops or cancels),
+  exponential-backoff reconnect with subscriber-gated catch-up polling during
+  backoff (`250 ms` when `poll_ms` is defaulted; explicit `poll_ms` including
+  `0` honored), immediate post-reconnect sequence catch-up,
+  `events_floor_seq` compaction-gap wakeups, and single-`Sync`
+  unnamed-statement execution
   (`query_typed` / `query_typed_raw`, zero named `PREPARE`) when
   `statement_cache_capacity = 0` for scale-to-zero and pooled deployments (Neon,
   Supabase Session/Transaction

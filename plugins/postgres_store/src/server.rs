@@ -11,6 +11,7 @@ use crate::config::{
     ENV_POSTGRES_DATABASE, ENV_POSTGRES_DIRECT_URL, ENV_POSTGRES_SCHEMA, ENV_POSTGRES_SCOPE,
     ENV_POSTGRES_TARGET, ENV_POSTGRES_URL,
 };
+use crate::listen::{with_scoped_listen_mux, ListenMux};
 use crate::schema::validate_pg_schema;
 use impromptu_core::config::try_load_config_section;
 use impromptu_core::lock_or_recover;
@@ -391,13 +392,19 @@ fn config_disables_protected_writes(cfg_path: Option<&Path>) -> bool {
         })
 }
 
-fn default_backend_factory() -> PostgresBackendFactory {
-    Arc::new(|cfg| PostgresBackend::open(cfg).map(|b| Arc::new(b) as Arc<dyn StoreBackend>))
+fn default_backend_factory(listen_mux: Arc<ListenMux>) -> PostgresBackendFactory {
+    Arc::new(move |cfg| {
+        PostgresBackend::open_with_mux(cfg, Arc::clone(&listen_mux))
+            .map(|b| Arc::new(b) as Arc<dyn StoreBackend>)
+    })
 }
 
-fn backend_factory_for_options(opts: &PostgresStoreOptions) -> PostgresBackendFactory {
+fn backend_factory_for_options(
+    opts: &PostgresStoreOptions,
+    listen_mux: Arc<ListenMux>,
+) -> PostgresBackendFactory {
     if !opts.oop_driver_fallback || crate::HAS_POSTGRES_CLIENT {
-        return default_backend_factory();
+        return default_backend_factory(listen_mux);
     }
     let cfg_path = opts.config_path.clone();
     Arc::new(move |cfg| {
@@ -413,11 +420,16 @@ fn backend_factory_for_options(opts: &PostgresStoreOptions) -> PostgresBackendFa
                 .is_some_and(|cur| std::fs::canonicalize(&program).ok().as_ref() == Some(&cur));
             if !same_exe {
                 let drv = crate::oop_driver::OopPgDriver::new(program, args, cfg.clone())?;
-                return PostgresBackend::from_driver(Arc::new(drv), cfg)
-                    .map(|b| Arc::new(b) as Arc<dyn StoreBackend>);
+                return PostgresBackend::from_driver_with_mux(
+                    Arc::new(drv),
+                    cfg,
+                    Arc::clone(&listen_mux),
+                )
+                .map(|b| Arc::new(b) as Arc<dyn StoreBackend>);
             }
         }
-        PostgresBackend::open(cfg).map(|b| Arc::new(b) as Arc<dyn StoreBackend>)
+        PostgresBackend::open_with_mux(cfg, Arc::clone(&listen_mux))
+            .map(|b| Arc::new(b) as Arc<dyn StoreBackend>)
     })
 }
 
@@ -428,12 +440,14 @@ fn backend_factory_for_options(opts: &PostgresStoreOptions) -> PostgresBackendFa
 /// (including `scope`, `pg_schema`, credentials, TLS/pooler settings, and `poll_ms`), so concurrent
 /// same-tenant opens share one pool and hook hub while distinct `scope` / `schema` / `poll_ms`
 /// opens — including `store/open { target: "default", scope: "a" }` vs `scope: "b"` — remain
-/// strictly isolated.
+/// strictly isolated while multiplexing one `LISTEN` connection per effective
+/// `(endpoint/db/credentials/TLS, notify_channel)`.
 #[derive(Clone)]
 pub struct PostgresStoreOpener {
     opts: PostgresStoreOptions,
     factory: PostgresBackendFactory,
     cache: Arc<OpenerCache>,
+    listen_mux: Arc<ListenMux>,
 }
 
 impl Default for PostgresStoreOpener {
@@ -452,8 +466,14 @@ impl std::fmt::Debug for PostgresStoreOpener {
 
 impl PostgresStoreOpener {
     pub fn new(opts: PostgresStoreOptions) -> Self {
-        let factory = backend_factory_for_options(&opts);
-        Self::with_factory(opts, factory)
+        let listen_mux = Arc::new(ListenMux::default());
+        let factory = backend_factory_for_options(&opts, Arc::clone(&listen_mux));
+        Self {
+            opts,
+            factory,
+            cache: Arc::new(Mutex::new(HashMap::new())),
+            listen_mux,
+        }
     }
 
     /// Constructs an opener with a custom [`PostgresBackendFactory`] (used in hermetic RPC tests to
@@ -463,6 +483,7 @@ impl PostgresStoreOpener {
             opts,
             factory,
             cache: Arc::new(Mutex::new(HashMap::new())),
+            listen_mux: Arc::new(ListenMux::default()),
         }
     }
 
@@ -511,12 +532,13 @@ impl PostgresStoreOpener {
             }
         }
 
-        let backend = (self.factory)(cfg).map_err(|e| {
-            RpcError::new(
-                RpcErrorCode::InternalError,
-                redact_uri_passwords_in_text(&e),
-            )
-        })?;
+        let backend = with_scoped_listen_mux(Arc::clone(&self.listen_mux), || (self.factory)(cfg))
+            .map_err(|e| {
+                RpcError::new(
+                    RpcErrorCode::InternalError,
+                    redact_uri_passwords_in_text(&e),
+                )
+            })?;
 
         let mut guard = lock_or_recover(&self.cache);
         guard.retain(|_, (wb, _)| wb.strong_count() > 0);

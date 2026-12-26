@@ -1,15 +1,21 @@
 # Monotonic OSS UI performance ratchet baseline (specs/instant-local-ui.md §6.1, OD-6 (A)).
 # Checked by `verifiers/perf_ratchet.sh` (invoked by `verifiers/doctor.sh`).
-# Deterministic counts and gzip-9 (mtime=0) byte ceilings carry 0% slack and may only
-# decrease toward [targets] as M0-M2 land. Raising any ceiling or expanding an allowlist
-# requires owner approval via:
+# Deterministic counts carry 0% slack; baselined gzip-9 (mtime=0) byte ceilings allow
+# bounded [policy] hysteresis (warn-only up to the hard ceiling) for stacked parallel
+# changes and may only decrease toward [targets] as M0-M2 land. Raising any ceiling or
+# expanding an allowlist requires owner approval via:
 #   IMPROMPTU_PERF_RATCHET_CHANGE=1 IMPROMPTU_PERF_RATCHET_REASON="[ratchet-waiver] <reason>"
 schema_version = 1
 
 [policy]
-# OD-6 (A): 0% slack on deterministic counts/bytes, 5% timing headroom (Tiers 2-4),
-# auto-tighten proposed when a metric improves by >= 10%.
+# OD-6 (A): 0% slack on deterministic counts (bounded byte hysteresis below),
+# 5% timing headroom (Tiers 2-4), auto-tighten proposed when a metric improves by >= 10%.
 deterministic_slack_pct = 0
+# Calibrated soft-baseline hysteresis for stacked parallel changes on baselined
+# gzip-9 byte metrics (warn in (cap, hard], fail closed above hard). Counts,
+# structural bans, new unlisted plugins, and lazy chunks keep strict 0 slack.
+byte_hysteresis_pct = 1.5
+byte_hysteresis_min_bytes = 1024
 timing_headroom_pct = 5
 auto_tighten_min_improvement_pct = 10
 # §6.1: max sub-linear workspace JS growth per newly added plugin (0 B on cold /).

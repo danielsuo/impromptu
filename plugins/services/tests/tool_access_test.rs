@@ -2884,4 +2884,173 @@ async fn request_tool_access_net_one_shot_observer_interactive_tty_and_cas_migra
     assert!(reopened.table_get::<ToolGrant>(fresh.id.as_str()).unwrap().unwrap().one_shot);
 }
 
+#[test]
+fn filter_tool_names_batches_catalog_reads_loads_grants_once_and_fails_closed() {
+    use impromptu_services::policy::ToolPolicy;
+    use impromptu_services::tool_access::{
+        ToolAccessPolicy, ToolAccessRuntime, DISABLED_TAG, TOOL_GRANTS_TABLE,
+    };
+    use impromptu_store::{
+        CommitError, CommitOp, CommitResult, Handle, Precondition, Store, StoreBackend, StoreRead,
+        StoreReadResult, StoreSubscription, TableSchema, TableSpec, MAX_SNAPSHOT_READS,
+    };
+    use impromptu_turn::{ToolAuthorizer, TurnState};
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    #[derive(Default)]
+    struct Counts {
+        snapshots: AtomicUsize,
+        nodes: AtomicUsize,
+        tag_entries: AtomicUsize,
+        grant_queries: AtomicUsize,
+        fail_grants: AtomicBool,
+        fail_snapshots: AtomicBool,
+    }
+
+    struct CountingBackend {
+        inner: Arc<dyn StoreBackend>,
+        counts: Arc<Counts>,
+    }
+
+    impl StoreBackend for CountingBackend {
+        fn read(&self, req: StoreRead) -> Result<StoreReadResult, String> {
+            match &req {
+                StoreRead::Snapshot { .. } => {
+                    self.counts.snapshots.fetch_add(1, Ordering::Relaxed);
+                    if self.counts.fail_snapshots.load(Ordering::Relaxed) {
+                        return Err("injected snapshot failure".into());
+                    }
+                }
+                StoreRead::Node { .. } => {
+                    self.counts.nodes.fetch_add(1, Ordering::Relaxed);
+                }
+                StoreRead::NodeTagEntries { .. } => {
+                    self.counts.tag_entries.fetch_add(1, Ordering::Relaxed);
+                }
+                _ => {}
+            }
+            self.inner.read(req)
+        }
+        fn try_read_table_spec(
+            &self,
+            spec: &TableSpec,
+            req: StoreRead,
+        ) -> Result<Option<StoreReadResult>, String> {
+            if spec.name == TOOL_GRANTS_TABLE {
+                self.counts.grant_queries.fetch_add(1, Ordering::Relaxed);
+                if self.counts.fail_grants.load(Ordering::Relaxed) {
+                    return Err("injected tool_grants failure".into());
+                }
+            }
+            self.inner.try_read_table_spec(spec, req)
+        }
+        fn commit(
+            &self,
+            pre: &[Precondition],
+            ops: &[CommitOp],
+        ) -> Result<CommitResult, CommitError> {
+            self.inner.commit(pre, ops)
+        }
+        fn ensure_table(&self, schema: &TableSchema) -> Result<(), String> {
+            self.inner.ensure_table(schema)
+        }
+        fn ensure_table_spec(&self, spec: &TableSpec) -> Result<(), String> {
+            self.inner.ensure_table_spec(spec)
+        }
+        fn subscribe(&self, handles: &[Handle]) -> StoreSubscription {
+            self.inner.subscribe(handles)
+        }
+        fn subscribe_all(&self) -> StoreSubscription {
+            self.inner.subscribe_all()
+        }
+    }
+
+    let base = impromptu_store::in_memory_store();
+    let counts = Arc::new(Counts::default());
+    let store = Store::from_backend(Arc::new(CountingBackend {
+        inner: Arc::clone(base.backend()),
+        counts: Arc::clone(&counts),
+    }));
+
+    let mut specs = Vec::new();
+    let mut doors = BTreeMap::new();
+    for i in 0..98 {
+        let name = format!("tool_{i:03}");
+        let mut spec = ToolProjectionSpec {
+            name: name.clone(),
+            description: "test".into(),
+            door_floor: DoorClass::Read,
+            plugin: Some("test".into()),
+            capabilities: Vec::new(),
+            default_roles: Vec::new(),
+            tier3_owner_only: false,
+            schema: None,
+        };
+        if i == 10 {
+            spec.tier3_owner_only = true;
+        }
+        specs.push(spec);
+        doors.insert(name, DoorClass::Read);
+    }
+    sync_tools_into_store(&store, &store_caller(), &specs).unwrap();
+    store
+        .node_add_tags(&human_caller(), &tool_node_id("tool_020"), vec![DISABLED_TAG.into()], None)
+        .unwrap();
+    grant_tool_access(
+        &store,
+        &human_caller(),
+        GrantToolAccessReq {
+            principal: "worker_batch".into(),
+            scope: "tool:tool_030".into(),
+            effect: Some(ToolGrantEffect::Deny),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    // Add 1 unprojected tool and 1 roster-admin Tier-3 tool (total = 100 candidates).
+    doors.insert("unprojected_read".into(), DoorClass::Read);
+    doors.insert("agent_spawn".into(), DoorClass::OneWay);
+
+    let rt = ToolAccessRuntime::with_store(store, "worker_batch")
+        .with_role("worker")
+        .with_rbac_enabled(true);
+    let auth = ToolAccessPolicy::new(ToolPolicy::default(), rt);
+    let state = TurnState::default();
+
+    counts.snapshots.store(0, Ordering::Relaxed);
+    counts.nodes.store(0, Ordering::Relaxed);
+    counts.tag_entries.store(0, Ordering::Relaxed);
+    counts.grant_queries.store(0, Ordering::Relaxed);
+
+    let allowed = auth.filter_tool_names(&state, &doors).expect("filtered");
+    let expected_snapshots = doors.len().div_ceil((MAX_SNAPSHOT_READS / 2).max(1));
+    assert_eq!(counts.snapshots.load(Ordering::Relaxed), expected_snapshots);
+    assert_eq!(counts.nodes.load(Ordering::Relaxed), 0);
+    assert_eq!(counts.tag_entries.load(Ordering::Relaxed), 0);
+    assert_eq!(counts.grant_queries.load(Ordering::Relaxed), 2);
+    assert!(allowed.iter().any(|n| n == "tool_000"));
+    assert!(allowed.iter().any(|n| n == "unprojected_read"));
+    for blocked in ["tool_010", "tool_020", "tool_030", "agent_spawn"] {
+        assert!(!allowed.iter().any(|n| n == blocked), "{blocked} must be filtered out");
+    }
+    assert_eq!(allowed.len(), 96);
+
+    // Snapshot failure falls back to per-tool reads with identical filtering.
+    counts.fail_snapshots.store(true, Ordering::Relaxed);
+    counts.grant_queries.store(0, Ordering::Relaxed);
+    let fallback_allowed = auth.filter_tool_names(&state, &doors).expect("fallback filtered");
+    assert_eq!(fallback_allowed, allowed);
+    assert_eq!(counts.grant_queries.load(Ordering::Relaxed), 2);
+    counts.fail_snapshots.store(false, Ordering::Relaxed);
+
+    // Grant query failure fails closed for every tool without retrying per tool.
+    counts.fail_grants.store(true, Ordering::Relaxed);
+    counts.grant_queries.store(0, Ordering::Relaxed);
+    let denied_all = auth.filter_tool_names(&state, &doors).expect("fail-closed");
+    assert!(denied_all.is_empty(), "expected fail-closed empty list, got {denied_all:?}");
+    assert_eq!(counts.grant_queries.load(Ordering::Relaxed), 1);
+}
+
 

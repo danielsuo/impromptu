@@ -675,6 +675,12 @@ unpin, add, or reset views with `0 ms` apply + `Undo` (`createWorkingToasts` +
 drag/edit mode (`attachDrag` + `attachLongPress`, compositor `translate3d`,
 `0 ms` reduced motion, `<= 20 px` OS edge guard, `Escape`/`pointercancel`
 restore, post-drop click suppression, `80 ms` hover-prefetch preserved),
+including drag-off-bar-and-hold removal in customize/edit mode (mobile and rail)
+and direct desktop/tablet rail pointer drag (perpendicular pull `>= 56 px` past
+the bar edge with `36 px` hysteresis + `450 ms` hold arms a floating top-layer
+`Remove` cue, haptic tick, announcement, and gap collapse; release commits
+non-destructive unpin + exact-slot `Undo`, sliding back or cancelling disarms,
+and `!canUnpin` shows protected feedback and snaps back),
 RTL-aware focused `Alt+Arrow`, lazy `<imp-menu>` (preserving `Shift+right-click`
 native menus), the always-reachable trailing `#imp-wb-nav-customize` button
 (`data-part="nav-customize"`, no `data-slot-id`, own `Tab` stop after the view

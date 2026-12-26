@@ -516,7 +516,7 @@ fn ctx_trusted_str(inp: &Input, key: &str) -> Option<String> {
     })
 }
 
-fn ctx_trusted_path(inp: &Input, key: &str) -> Option<PathBuf> {
+pub(crate) fn ctx_trusted_path(inp: &Input, key: &str) -> Option<PathBuf> {
     ctx_trusted_str(inp, key).map(PathBuf::from)
 }
 

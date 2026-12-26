@@ -132,7 +132,11 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
                 await self.instanceManager.handleConnectivityChanged(online: online)
             }
         }
+        networkMonitor.onConstraintsChanged = { [weak self] constraints in
+            self?.syncHostConstraints(constraints)
+        }
         networkMonitor.start()
+        syncHostConstraints(networkMonitor.currentConstraints())
         Task { @MainActor [weak self] in
             guard let self else { return }
             await self.liveActivityManager.reconcileOnLaunch()
@@ -311,6 +315,37 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         updateZoneAInsets(insets)
     }
 
+    private func syncHostConstraints(_ constraints: HostConstraints) {
+        instanceManager.updateConstraints(constraints)
+        demoController.updateConstraints(constraints)
+        updateZoneAConstraints(constraints)
+        if zoneAReady {
+            emitZoneAEvent(.hostConstraints(constraints))
+        }
+    }
+
+    private func updateZoneAConstraints(_ constraints: HostConstraints) {
+        guard let zoneAWebView, zoneAWebView.url != nil else { return }
+        let script = """
+        const root = document.documentElement;
+        if (root) {
+          if (lowPower) root.setAttribute('data-low-power', 'true');
+          else root.removeAttribute('data-low-power');
+          if (lowData) root.setAttribute('data-low-data', 'true');
+          else root.removeAttribute('data-low-data');
+        }
+        """
+        zoneAWebView.callAsyncJavaScript(
+            script,
+            arguments: [
+                "lowData": constraints.lowData,
+                "lowPower": constraints.lowPower,
+            ],
+            in: nil,
+            in: .page
+        ) { _ in }
+    }
+
     private func updateZoneAInsets(_ insets: SafeInsets) {
         guard let zoneAWebView, zoneAWebView.url != nil else { return }
         let script = """
@@ -445,7 +480,10 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
     }
 
     func handleSceneDidBecomeActive() {
-        guard isViewLoaded, let started = backgroundedAtMs else { return }
+        guard isViewLoaded else { return }
+        // Re-sync even after resign-active without backgrounding (e.g. Control Center toggle).
+        syncHostConstraints(networkMonitor.currentConstraints())
+        guard let started = backgroundedAtMs else { return }
         backgroundedAtMs = nil
         let hiddenMs = max(0, EpochClock.nowMs() - started)
         Task { @MainActor [weak self] in
@@ -1328,6 +1366,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         instanceManager.deactivateActiveSlot(endLiveActivity: true)
         activeZoneBStatusBar = nil
         demoController.updateInsets(currentSafeInsets())
+        demoController.updateConstraints(networkMonitor.currentConstraints())
         let reply = await demoController.open(initialDeepLink: initialDeepLink)
         if reply.objectValue?["state"]?.stringValue == "opened" {
             activeZoneBStatusBar = demoController.statusBarAppearance
@@ -1388,11 +1427,15 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
 
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
         updateZoneAInsets(currentSafeInsets())
+        updateZoneAConstraints(networkMonitor.currentConstraints())
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         zoneAReady = true
         updateZoneAInsets(currentSafeInsets())
+        let constraints = networkMonitor.currentConstraints()
+        updateZoneAConstraints(constraints)
+        emitZoneAEvent(.hostConstraints(constraints))
         let queuedEvents = pendingZoneAEvents
         pendingZoneAEvents.removeAll()
         for event in queuedEvents {

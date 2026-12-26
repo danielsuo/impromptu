@@ -296,6 +296,7 @@ impl DeferredWatcherCursor {
         if let Some(safe) = target {
             let persisted = self.persist_monotonic(store, principal, safe)?;
             self.observe_persisted(persisted);
+            let _ = crate::activity::advance_consumed_wake_seq(store, principal, persisted);
         }
         Ok(())
     }
@@ -1910,7 +1911,9 @@ async fn handle_presence_lifecycle(
             return Ok(Output::default());
         }
     } else if kind == "tool.call" {
-        if !turn_active.load(Ordering::Acquire) {
+        // Ignore background housekeeping calls (`turn == 0`, i.e. `inp.seq == 0`, e.g.
+        // `workspace_gc`) so they never overwrite the host actor's interactive `active_tool`.
+        if inp.seq == 0 || !turn_active.load(Ordering::Acquire) {
             return Ok(Output::default());
         }
         tool_name = payload
@@ -2446,6 +2449,73 @@ fn tracks_mid_turn_trunk_thread(
     }
 }
 
+/// Returns `true` on startup catch-up when `ev` is a non-urgent, non-human wake whose items are
+/// all stale automated `[flywheel]` echoes or `task_*`/`task.`/`mention` wakes targeting an
+/// already-terminal (or deleted) `task` node. Never returns `true` for real human/external wakes,
+/// urgent wakes, fork recovery/follow-up wakes, or non-terminal task wakes (e.g. `task_approved`).
+fn is_stale_automated_boot_wake(store: &Store, ev: &StoreEvent) -> bool {
+    use crate::role_fork::{
+        is_flywheel_source_reply_item, is_prioritized_human_wake, is_urgent_wake_event,
+        node_bridged, FORK_FOLLOWUP_SOURCE, FORK_RECOVERY_SOURCE,
+    };
+    if ev.seq == 0
+        || ev.kind != crate::attention_cap::EVENT_WAKE_DELIVER
+        || is_urgent_wake_event(ev)
+        || matches!(
+            ev.payload.get("source").and_then(Value::as_str),
+            Some(FORK_RECOVERY_SOURCE | FORK_FOLLOWUP_SOURCE)
+        )
+        || is_prioritized_human_wake(store, ev)
+    {
+        return false;
+    }
+    let is_fw_author = |raw: &str| {
+        let low = raw.trim().to_ascii_lowercase();
+        matches!(low.as_str(), "flywheel" | "agent:flywheel")
+    };
+    let is_stale_item = |v: &Value| {
+        let node = v
+            .get("node_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|id| store.node_get(id).ok().flatten());
+        if is_flywheel_source_reply_item(v, node.as_ref())
+            || v.get("author").and_then(Value::as_str).is_some_and(is_fw_author)
+        {
+            return true;
+        }
+        let Some(ref n) = node else { return false };
+        if !node_bridged(n) {
+            let fw_body_author =
+                n.body.get("author").and_then(Value::as_str).is_some_and(is_fw_author);
+            let fw_prefix = n
+                .body
+                .get("body")
+                .or_else(|| n.body.get("content"))
+                .and_then(Value::as_str)
+                .is_some_and(|b| b.trim_start().starts_with("[flywheel] "));
+            if fw_body_author || fw_prefix {
+                return true;
+            }
+        }
+        let is_task_or_mention = v.get("reason").and_then(Value::as_str).is_some_and(|r| {
+            let low = r.trim().to_ascii_lowercase();
+            let s = low.strip_prefix("event:").unwrap_or(&low);
+            s.starts_with("task_") || s.starts_with("task.") || s == "mention"
+        });
+        is_task_or_mention
+            && n.has_tag("task")
+            && (n.deleted || super::watchdog::is_terminal_node(n))
+    };
+    if let Some(items) =
+        ev.payload.get("items").and_then(Value::as_array).filter(|a| !a.is_empty())
+    {
+        return items.iter().all(is_stale_item);
+    }
+    is_stale_item(&ev.payload)
+}
+
 async fn classify_wake_replay_and_priority(
     store: &Store,
     principal: &str,
@@ -2477,7 +2547,10 @@ async fn classify_wake_replay_and_priority(
                 return None;
             }
         }
-        if is_boot_replay && crate::role_fork::is_already_answered_human_wake(&st, &sc, &ev_c) {
+        if is_boot_replay
+            && (crate::role_fork::is_already_answered_human_wake(&st, &sc, &ev_c)
+                || is_stale_automated_boot_wake(&st, &ev_c))
+        {
             let _ = crate::activity::record_fork_consumed_wake(&st, &p, ev_c.seq, &ev_c.payload);
             return None;
         }
@@ -3576,5 +3649,86 @@ mod tests {
         std::fs::write(gate.join("release"), "go").unwrap();
         handle.shutdown_all().await;
         fail_handle.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn turn_zero_tool_call_ignored_and_ack_seq_advances_consumed_wake_seq() {
+        let turn_active = Arc::new(AtomicBool::new(true));
+        let progress = Arc::new(Mutex::new(PresenceTurnProgress::default()));
+        let cursors: Arc<CursorMap> = Arc::new(BTreeMap::new());
+
+        // Background housekeeping `tool.call` (`turn == 0`) must not promote phase or set tool.
+        handle_presence_lifecycle(
+            Vec::new(),
+            Arc::clone(&cursors),
+            Arc::clone(&turn_active),
+            Arc::clone(&progress),
+            Input::new("presence", Event::new("tool.call", json!({ "name": "workspace_gc" })), 0),
+        )
+        .await
+        .unwrap();
+        {
+            let p = lock_or_recover(&progress);
+            assert!(!p.phase_promoted);
+            assert_eq!(p.last_tool, None);
+        }
+
+        // Interactive `tool.call` (`turn == 1`) promotes and records `read_file`.
+        handle_presence_lifecycle(
+            Vec::new(),
+            Arc::clone(&cursors),
+            Arc::clone(&turn_active),
+            Arc::clone(&progress),
+            Input::new("presence", Event::new("tool.call", json!({ "name": "read_file" })), 1),
+        )
+        .await
+        .unwrap();
+        {
+            let mut p = lock_or_recover(&progress);
+            assert!(p.phase_promoted);
+            assert_eq!(p.last_tool.as_deref(), Some("read_file"));
+            // Expire the throttle window and confirm `turn == 0` still cannot overwrite it.
+            p.last_tool_at = None;
+        }
+        handle_presence_lifecycle(
+            Vec::new(),
+            cursors,
+            turn_active,
+            Arc::clone(&progress),
+            Input::new("presence", Event::new("tool.call", json!({ "name": "workspace_gc" })), 0),
+        )
+        .await
+        .unwrap();
+        assert_eq!(lock_or_recover(&progress).last_tool.as_deref(), Some("read_file"));
+
+        // `ack_seq` advances `consumed_wake_seq` only up to the contiguous unacked floor.
+        let store = impromptu_store::in_memory_store();
+        crate::configure_swarm_store(&store);
+        crate::actors::actor_upsert(
+            &store,
+            &Caller::raw("human:admin"),
+            crate::actors::ActorUpsertReq {
+                id: Some("lead".into()),
+                handles: vec!["agent:lead".into(), "role:lead".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let cursor = DeferredWatcherCursor::default();
+        cursor.advance(&store, "agent:lead", 20, &[10, 15]).unwrap();
+        cursor.ack_seq(&store, "agent:lead", 15).unwrap();
+        let after_ooo = actor_get(&store, "lead").unwrap().unwrap();
+        assert_eq!(
+            after_ooo.meta.get(crate::activity::META_CONSUMED_WAKE_SEQ).and_then(Value::as_u64),
+            Some(9),
+            "must not jump past older unacked seq 10"
+        );
+        cursor.ack_seq(&store, "agent:lead", 10).unwrap();
+        let after_all = actor_get(&store, "lead").unwrap().unwrap();
+        assert_eq!(
+            after_all.meta.get(crate::activity::META_CONSUMED_WAKE_SEQ).and_then(Value::as_u64),
+            Some(20),
+            "must catch up to staged_head once all unacked seqs are acked"
+        );
     }
 }

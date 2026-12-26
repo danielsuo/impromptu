@@ -55,12 +55,10 @@ import {
 } from './mention_mask.js';
 import { ROLE_POOL_KEY_PREFIX } from './mood.js';
 import {
-  type SwarmNetworkConnectionLike,
+  type SwarmPrefetchBinding,
   type SwarmPrefetchTask,
-  type SwarmPrefetcher,
   bindIntentPrefetch,
-  createSwarmPrefetcher,
-  getSwarmPrefetchPool,
+  bindSwarmPrefetchScope,
 } from './embed_pool.js';
 import { SWARM_PREFETCH_FRESH_MS } from './mentions.js';
 import {
@@ -1082,11 +1080,10 @@ export function attachAgentDetailPrefetch(opts: {
   readonly getCache?: () => SwarmOfflineCacheLike | null;
   readonly getRoute: () => { readonly inAgents: boolean; readonly detailKey: string };
   readonly getSnapshot: () => AgentPrefetchSnapshot;
+  readonly prefetch?: import('@imp/core/prefetch.js').PrefetchScheduler;
   readonly now?: () => number;
-  readonly navYieldMs?: number;
-  readonly getConnection?: () => SwarmNetworkConnectionLike | null | undefined;
-}): SwarmPrefetcher {
-  const { doc, wrap, list, ctx, bus, cache, api } = opts;
+}): SwarmPrefetchBinding {
+  const { doc, wrap, list, ctx, cache, api } = opts;
   const sig = ctx.signal;
   const autoLoad = opts.autoLoad !== false && Boolean(api);
   const now = opts.now ?? (() => Date.now());
@@ -1104,6 +1101,7 @@ export function attachAgentDetailPrefetch(opts: {
   const isInactive = (): boolean =>
     !untrack(opts.getRoute).inAgents || Boolean(wrap.hidden || list.hidden || wrap.closest?.(AGENT_INACTIVE_SEL));
 
+  const agentPfKey = (key: string): string => `swarm:agent:${key}`;
   let catWarmed = false;
   const makeTask = (key: string): SwarmPrefetchTask | null => {
     if (!key || key === untrack(opts.getRoute).detailKey) return null;
@@ -1119,10 +1117,15 @@ export function attachAgentDetailPrefetch(opts: {
       if (autoLoad && ((api?.getRolePools && !s.rolePoolsLoaded) || needCat)) return false;
       return cache.hasFresh(key, { isPool: Boolean(row.isPool), rev: revOf(row), nowMs: now() });
     };
+    const pfKey = agentPfKey(key);
     return {
-      key,
+      key: pfKey,
+      domain: 'agents',
       isFresh,
-      async run(reqSig) {
+      async run(pCtx, hasFetch) {
+        const reqSig = pCtx.signal;
+        const pfFetch = hasFetch ? pCtx.fetch : undefined;
+        const onPromote = pfFetch ? () => { pf.consume(pfKey); } : undefined;
         const before = scopeOf();
         const myEpoch = getSwarmWipeEpoch();
         const stillValid = (): boolean => {
@@ -1137,14 +1140,14 @@ export function attachAgentDetailPrefetch(opts: {
         let remoteOk = true;
         if (autoLoad && api) {
           if (api.getRolePools && !s.rolePoolsLoaded) {
-            const r = await api.getRolePools(reqSig);
+            const r = await api.getRolePools(reqSig, pfFetch, onPromote);
             if (!stillValid()) return;
             if (r.ok) opts.onRolePools?.(r.data);
             else remoteOk = false;
             s = untrack(opts.getSnapshot);
           }
           if (!s.catalogLoaded && !catWarmed && !api.peekModelCatalog?.()?.loaded) {
-            const r = await api.getModelCatalog(reqSig);
+            const r = await api.getModelCatalog(reqSig, pfFetch, onPromote);
             if (!stillValid()) return;
             if (r.ok) catWarmed = true;
             else remoteOk = false;
@@ -1201,7 +1204,7 @@ export function attachAgentDetailPrefetch(opts: {
     };
   };
 
-  const pf = createSwarmPrefetcher({
+  const pf = bindSwarmPrefetchScope({
     doc,
     sync: ctx.state.sync,
     getStoreId: opts.getStoreId,
@@ -1209,10 +1212,8 @@ export function attachAgentDetailPrefetch(opts: {
     ...(opts.getPartition ? { getPartition: opts.getPartition } : {}),
     getCache: cacheOf,
     isPaused: isInactive,
-    pool: getSwarmPrefetchPool(bus),
+    ...(opts.prefetch ? { prefetch: opts.prefetch } : {}),
     now,
-    ...(opts.navYieldMs !== undefined ? { navYieldMs: opts.navYieldMs } : {}),
-    ...(opts.getConnection ? { getConnection: opts.getConnection } : {}),
     signal: sig,
     ...(ctx.owner !== undefined ? { owner: ctx.owner } : {}),
     onWipe: () => { catWarmed = false; },
@@ -1220,7 +1221,7 @@ export function attachAgentDetailPrefetch(opts: {
 
   bindIntentPrefetch({
     host: list,
-    prefetcher: pf,
+    binding: pf,
     resolve: (t) => resolveAgentPrefetchTarget(t),
     makeTask,
     signal: sig,
@@ -1231,12 +1232,13 @@ export function attachAgentDetailPrefetch(opts: {
   effect(() => {
     const { inAgents, detailKey } = opts.getRoute();
     const changed = prevIn !== null && (prevIn !== inAgents || prevKey !== detailKey);
-    const keepKey = prevIn !== null && inAgents && detailKey && detailKey !== prevKey ? detailKey : undefined;
+    const keepKey = prevIn !== null && inAgents && detailKey && detailKey !== prevKey ? agentPfKey(detailKey) : undefined;
     prevIn = inAgents;
     prevKey = detailKey;
     untrack(() => {
-      if (!inAgents) { pf.cancelAll(); return; }
-      if (changed) pf.yieldToNavigation(keepKey ? { keepKey } : undefined);
+      if (!inAgents) { pf.cancel(); return; }
+      if (keepKey) pf.consume(keepKey);
+      if (changed) pf.cancel();
     });
   }, { signal: sig, ...(ctx.owner !== undefined ? { owner: ctx.owner } : {}) });
 

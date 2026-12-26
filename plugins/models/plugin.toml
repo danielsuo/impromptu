@@ -436,6 +436,27 @@ description = "Update the active default completion model (models.default)."
 door = "two-way"
 aliases = ["model", "/model"]
 
+[[ui.shortcuts]]
+command = "models.quota.open"
+chord = ""
+title = "Open Quota"
+description = "Open the shared-slot Quota view."
+door = "read"
+
+[[ui.shortcuts]]
+command = "models.guardrails.open"
+chord = ""
+title = "Open Slots"
+description = "Open shared-slot pools, guardrails, and telemetry."
+door = "read"
+
+[[ui.shortcuts]]
+command = "models.refresh"
+chord = ""
+title = "Refresh model quota"
+description = "Refresh model catalog and live quota telemetry."
+door = "two-way"
+
 [[commands]]
 id = "models.switch"
 title = "Models"

@@ -6060,3 +6060,683 @@ owners = ["human:alice"]
         );
     }
 }
+
+#[tokio::test]
+async fn approved_submitted_change_unlocks_dependents_except_requires_promoted_and_reblocks_on_rollback()
+{
+    use impromptu_tasks::query::{
+        assemble_tasks_summary, build_enriched_task_json, build_task_unblock_nudge_body,
+        SummaryAssembleInput, TaskEnrichInput, TaskNudgeBodyInput,
+    };
+    use impromptu_tasks::{
+        build_prereq_entry, compute_task_readiness, project_workstreams, TaskEdgeGraph,
+    };
+    use std::collections::BTreeSet;
+
+    let (eng, store, backend, hooks) = open_engine_with_hooks();
+    let cfg = TasksConfig::default();
+    let lead = Caller::new("agent:lead");
+    let mk = |req: TaskCreateReq| eng.create(&lead, req).unwrap().task;
+
+    mk(TaskCreateReq {
+        id: Some("task-a".into()),
+        title: "Upstream change".into(),
+        allow_unbound: Some(true),
+        ..Default::default()
+    });
+    mk(TaskCreateReq {
+        id: Some("task-b".into()),
+        title: "Code dependent (blocked)".into(),
+        status: Some(TaskStatus::Blocked),
+        blocked_kind: Some(BlockedKind::Dependency),
+        blocked_reason: Some("waiting on task-a".into()),
+        depends_on: vec!["task-a".into()],
+        allow_unbound: Some(true),
+        ..Default::default()
+    });
+    mk(TaskCreateReq {
+        id: Some("task-c".into()),
+        title: "Live cutover (requires promoted)".into(),
+        status: Some(TaskStatus::Blocked),
+        blocked_kind: Some(BlockedKind::Dependency),
+        blocked_reason: Some("waiting on task-a".into()),
+        depends_on: vec!["task-a".into()],
+        tags: vec!["requires:promoted".into()],
+        allow_unbound: Some(true),
+        ..Default::default()
+    });
+    mk(TaskCreateReq {
+        id: Some("task-d".into()),
+        title: "Code dependent (todo)".into(),
+        depends_on: vec!["task-a".into()],
+        allow_unbound: Some(true),
+        ..Default::default()
+    });
+    mk(TaskCreateReq {
+        id: Some("task-e".into()),
+        title: "Dependent container".into(),
+        depends_on: vec!["task-a".into()],
+        allow_unbound: Some(true),
+        ..Default::default()
+    });
+    mk(TaskCreateReq {
+        id: Some("task-e1".into()),
+        title: "Container code leaf".into(),
+        parent_id: Some("task-e".into()),
+        allow_unbound: Some(true),
+        ..Default::default()
+    });
+    mk(TaskCreateReq {
+        id: Some("task-e2".into()),
+        title: "Container promoted leaf".into(),
+        parent_id: Some("task-e".into()),
+        tags: vec!["requires:promoted".into()],
+        allow_unbound: Some(true),
+        ..Default::default()
+    });
+    mk(TaskCreateReq {
+        id: Some("task-p".into()),
+        title: "Promoted-gated container".into(),
+        depends_on: vec!["task-a".into()],
+        tags: vec!["requires:promoted".into()],
+        allow_unbound: Some(true),
+        ..Default::default()
+    });
+    mk(TaskCreateReq {
+        id: Some("task-p1".into()),
+        title: "Leaf under promoted container".into(),
+        parent_id: Some("task-p".into()),
+        allow_unbound: Some(true),
+        ..Default::default()
+    });
+    mk(TaskCreateReq {
+        id: Some("task-c-todo".into()),
+        title: "Todo cutover (requires promoted)".into(),
+        depends_on: vec!["task-a".into()],
+        tags: vec!["requires:promoted".into()],
+        allow_unbound: Some(true),
+        ..Default::default()
+    });
+    flush_hooks(&hooks, &backend).await;
+
+    let set_status = |id: &str, st: TaskStatus| {
+        eng.update(
+            &lead,
+            &cfg,
+            TaskUpdateReq { task_id: id.into(), status: Some(st), ..Default::default() },
+        )
+    };
+    let patch_a = |patch: Value| {
+        let cur = store.node_get("task-a").unwrap().unwrap();
+        store
+            .commit_as(
+                &lead,
+                &[Precondition::NodeVersion { id: "task-a".into(), expected: cur.version }],
+                &[CommitOp::PatchNode {
+                    id: "task-a".into(),
+                    patch,
+                    actor: lead.principal.clone(),
+                }],
+            )
+            .unwrap();
+    };
+    let todo_ready_for = |ids: &[&str]| {
+        let graph = TaskEdgeGraph::load(&store).unwrap();
+        let nodes: Vec<_> = ids.iter().map(|id| store.node_get(id).unwrap().unwrap()).collect();
+        let done: Vec<_> =
+            nodes.iter().filter(|n| status_of_node(n) == TaskStatus::Done).cloned().collect();
+        let live_ids: BTreeSet<String> = nodes.iter().map(|n| n.id.clone()).collect();
+        assemble_tasks_summary(SummaryAssembleInput {
+            store_id: "default".into(),
+            tasks_cfg: &cfg,
+            tasks: &nodes,
+            done_slice: &done,
+            proposals: &[],
+            graph: &graph,
+            live_ids: &live_ids,
+            attentions: &BTreeMap::new(),
+            peer_decision_count: 0,
+            peer_review_count: 0,
+            peer_triage_count: 0,
+            merge_train: None,
+            truncated: false,
+            now_ms: now_unix_ms(),
+        })
+        .todo_ready_count
+    };
+
+    // 1. Approved WITHOUT submitted_change still blocks every dependent.
+    set_status("task-a", TaskStatus::Approved).unwrap();
+    flush_hooks(&hooks, &backend).await;
+    for id in ["task-b", "task-c", "task-d", "task-e1", "task-e2", "task-p1", "task-c-todo"] {
+        assert!(!compute_task_readiness(&store, id).unwrap().ready, "{id} must stay blocked");
+    }
+    assert!(set_status("task-d", TaskStatus::InProgress).is_err());
+    assert_eq!(status_of_node(&store.node_get("task-b").unwrap().unwrap()), TaskStatus::Blocked);
+    assert_eq!(status_of_node(&store.node_get("task-c").unwrap().unwrap()), TaskStatus::Blocked);
+    assert_eq!(todo_ready_for(&["task-a", "task-b", "task-c", "task-d", "task-c-todo"]), 0);
+
+    // 2. Empty/zero/malformed submitted_change (including masking stale submitted_cl) stays blocked.
+    for bad in [
+        json!({ "submitted_change": "", "submitted_cl": null }),
+        json!({ "submitted_change": "   ", "submitted_cl": null }),
+        json!({ "submitted_change": 0, "submitted_cl": 999 }),
+        json!({ "submitted_change": "0", "submitted_cl": 999 }),
+        json!({ "submitted_change": "cl/0", "submitted_cl": 999 }),
+        json!({ "submitted_change": {}, "submitted_cl": 999 }),
+        json!({ "submitted_change": false, "submitted_cl": 999 }),
+    ] {
+        patch_a(bad.clone());
+        flush_hooks(&hooks, &backend).await;
+        assert!(
+            !compute_task_readiness(&store, "task-b").unwrap().ready,
+            "bad submitted_change {bad} must not unlock task-b"
+        );
+        assert_eq!(
+            status_of_node(&store.node_get("task-b").unwrap().unwrap()),
+            TaskStatus::Blocked
+        );
+    }
+
+    // 3. Verified submitted_change patched onto approved task-a unlocks code dependents only.
+    patch_a(json!({ "submitted_change": 1_052_001, "submitted_cl": 1_052_001 }));
+    flush_hooks(&hooks, &backend).await;
+    for id in ["task-b", "task-d", "task-e1"] {
+        assert!(compute_task_readiness(&store, id).unwrap().ready, "{id} must unlock");
+    }
+    for id in ["task-c", "task-e2", "task-p1", "task-c-todo"] {
+        assert!(
+            !compute_task_readiness(&store, id).unwrap().ready,
+            "{id} (requires:promoted) must stay blocked until done"
+        );
+    }
+    let b_node = store.node_get("task-b").unwrap().unwrap();
+    assert_eq!(status_of_node(&b_node), TaskStatus::Todo);
+    assert!(b_node.body.get("blocked_kind").is_none());
+    assert!(b_node.body.get("blocked_reason").is_none());
+    let c_node = store.node_get("task-c").unwrap().unwrap();
+    assert_eq!(status_of_node(&c_node), TaskStatus::Blocked);
+    assert!(store.events_since(0, None).unwrap().iter().any(|ev| {
+        ev.kind == EVENT_TASK_UNBLOCKED && ev.payload["task_id"] == "task-b"
+    }));
+    assert!(!store.events_since(0, None).unwrap().iter().any(|ev| {
+        ev.kind == EVENT_TASK_UNBLOCKED && ev.payload["task_id"] == "task-c"
+    }));
+
+    // Summary counts task-b and task-d as ready, excluding task-c-todo (requires:promoted).
+    assert_eq!(todo_ready_for(&["task-a", "task-b", "task-c", "task-d", "task-c-todo"]), 2);
+
+    // Enriched JSON, nudge body, and workstream critical_blocker agree on submitted vs promoted.
+    let graph = TaskEdgeGraph::load(&store).unwrap();
+    let a_node = store.node_get("task-a").unwrap().unwrap();
+    let nodes_map = BTreeMap::from([("task-a".to_string(), a_node.clone())]);
+    let enrich = |node: &impromptu_store::Node| {
+        build_enriched_task_json(TaskEnrichInput {
+            node,
+            graph: &graph,
+            nodes_map: &nodes_map,
+            attention: None,
+            auto_handling: None,
+            review: None,
+            change: None,
+            unblocks_count: 0,
+            waiting_on: json!([]),
+            wait_refs: &[],
+            extra_blocking_ids: &[],
+            include_blocker_detail: false,
+            descendant_waiting: json!([]),
+        })
+        .unwrap()
+    };
+    let b_json = enrich(&b_node);
+    assert_eq!(b_json["prerequisites"][0]["state"], "submitted");
+    assert_eq!(b_json["prerequisites"][0]["resolved"], true);
+    let c_json = enrich(&c_node);
+    assert_eq!(c_json["prerequisites"][0]["state"], "unresolved");
+    assert_eq!(c_json["prerequisites"][0]["resolved"], false);
+    assert!(c_json.get("blocker").is_some());
+
+    let nudge_b = build_task_unblock_nudge_body(
+        &store,
+        &TaskNudgeBodyInput {
+            task: &b_node,
+            graph: &graph,
+            attention: None,
+            change: None,
+            wait_refs: &[],
+            waiting_on: &[],
+            unblocks_count: 0,
+            requested_by: "human:alice",
+        },
+    )
+    .unwrap();
+    let nudge_c = build_task_unblock_nudge_body(
+        &store,
+        &TaskNudgeBodyInput {
+            task: &c_node,
+            graph: &graph,
+            attention: None,
+            change: None,
+            wait_refs: &[],
+            waiting_on: &[],
+            unblocks_count: 0,
+            requested_by: "human:alice",
+        },
+    )
+    .unwrap();
+    assert!(!nudge_b.contains("task-a"), "nudge_b should omit satisfied task-a: {nudge_b}");
+    assert!(nudge_c.contains("task-a"), "nudge_c should retain unresolved task-a: {nudge_c}");
+
+    let (ws_b, _) = project_workstreams(
+        std::slice::from_ref(&b_node),
+        &nodes_map,
+        &graph,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+    );
+    assert!(
+        ws_b.iter().all(|w| w.critical_blocker.as_ref().map(|cb| cb.task_id.as_str()) != Some("task-a")),
+        "submitted external task-a must not be critical_blocker for task-b: {ws_b:?}"
+    );
+    let c_todo_node = store.node_get("task-c-todo").unwrap().unwrap();
+    let (ws_c, _) = project_workstreams(
+        std::slice::from_ref(&c_todo_node),
+        &nodes_map,
+        &graph,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+    );
+    assert!(
+        ws_c.iter().any(|w| w.critical_blocker.as_ref().map(|cb| cb.task_id.as_str()) == Some("task-a")),
+        "submitted external task-a must stay critical_blocker for requires:promoted: {ws_c:?}"
+    );
+
+    // TaskDag premature-start gate allows task-d, vetoes task-c, task-e2, and task-p1.
+    assert!(set_status("task-d", TaskStatus::InProgress).is_ok());
+    assert!(set_status("task-c", TaskStatus::InProgress).is_err());
+    assert!(set_status("task-e2", TaskStatus::InProgress).is_err());
+    assert!(set_status("task-p1", TaskStatus::InProgress).is_err());
+
+    // 4. Parking approved+submitted task-a re-blocks unstarted task-b; unparking unlocks again.
+    let a_cur = store.node_get("task-a").unwrap().unwrap();
+    store
+        .commit_as(
+            &lead,
+            &[Precondition::NodeVersion { id: "task-a".into(), expected: a_cur.version }],
+            &[CommitOp::AddTags {
+                id: "task-a".into(),
+                tags: vec![TAG_PARKED.into()],
+                actor: lead.principal.clone(),
+            }],
+        )
+        .unwrap();
+    assert!(!compute_task_readiness(&store, "task-b").unwrap().ready);
+    assert!(set_status("task-b", TaskStatus::InProgress).is_err());
+    let a_cur = store.node_get("task-a").unwrap().unwrap();
+    store
+        .commit_as(
+            &lead,
+            &[Precondition::NodeVersion { id: "task-a".into(), expected: a_cur.version }],
+            &[CommitOp::RemoveTags {
+                id: "task-a".into(),
+                tags: vec![TAG_PARKED.into()],
+                actor: lead.principal.clone(),
+            }],
+        )
+        .unwrap();
+    assert!(compute_task_readiness(&store, "task-b").unwrap().ready);
+
+    // 5. Promotion rollback (approved -> blocked keeping submitted_change) re-blocks unstarted B.
+    set_status("task-a", TaskStatus::Blocked).unwrap();
+    flush_hooks(&hooks, &backend).await;
+    assert!(!compute_task_readiness(&store, "task-b").unwrap().ready);
+    assert!(set_status("task-b", TaskStatus::InProgress).is_err());
+    assert_eq!(todo_ready_for(&["task-a", "task-b", "task-c-todo"]), 0);
+    let rb_map = BTreeMap::from([("task-a".to_string(), store.node_get("task-a").unwrap().unwrap())]);
+    let rb_entry = build_prereq_entry("task-a", &rb_map);
+    assert_eq!(rb_entry["state"], "unresolved");
+    assert_eq!(rb_entry["resolved"], false);
+
+    // Dual-tag status:approved + status:blocked on an unhooked node also fails closed.
+    let mut dual = a_node.clone();
+    dual.tags.push("status:blocked".into());
+    let dual_entry = build_prereq_entry("task-a", &BTreeMap::from([("task-a".into(), dual)]));
+    assert_eq!(dual_entry["state"], "unresolved");
+    assert_eq!(dual_entry["resolved"], false);
+
+    // Clearing submitted_change while returning to approved keeps B blocked; OSS SHA unlocks B.
+    set_status("task-a", TaskStatus::Approved).unwrap();
+    patch_a(json!({ "submitted_change": null, "submitted_cl": null }));
+    assert!(!compute_task_readiness(&store, "task-b").unwrap().ready);
+    patch_a(json!({ "submitted_change": "deadbeef12" }));
+    assert!(compute_task_readiness(&store, "task-b").unwrap().ready);
+    assert!(!compute_task_readiness(&store, "task-c").unwrap().ready);
+
+    // 6. Full promotion to status:done auto-unblocks requires:promoted task-c and unlocks e2/p1.
+    set_status("task-a", TaskStatus::Done).unwrap();
+    flush_hooks(&hooks, &backend).await;
+    assert_eq!(status_of_node(&store.node_get("task-c").unwrap().unwrap()), TaskStatus::Todo);
+    for id in ["task-b", "task-c", "task-e2", "task-p1", "task-c-todo"] {
+        assert!(compute_task_readiness(&store, id).unwrap().ready, "{id} must unlock on done");
+    }
+    assert!(set_status("task-c", TaskStatus::InProgress).is_ok());
+    assert!(set_status("task-p1", TaskStatus::InProgress).is_ok());
+}
+
+#[tokio::test]
+async fn removing_requires_promoted_auto_unblocks_submitted_dependents_via_remove_tags_and_update()
+{
+    let (eng, store, backend, hooks) = open_engine_with_hooks();
+    let cfg = TasksConfig::default();
+    let lead = Caller::new("agent:lead");
+    let mk = |req: TaskCreateReq| eng.create(&lead, req).unwrap().task;
+    let status_of = |id: &str| status_of_node(&store.node_get(id).unwrap().unwrap());
+    let unblocked_event = |id: &str| {
+        store
+            .events_since(0, None)
+            .unwrap()
+            .into_iter()
+            .any(|ev| ev.kind == EVENT_TASK_UNBLOCKED && ev.payload["task_id"] == id)
+    };
+    let remove_tags_op = |id: &str, tags: &[&str]| {
+        let cur = store.node_get(id).unwrap().unwrap();
+        store
+            .commit_as(
+                &lead,
+                &[Precondition::NodeVersion { id: id.into(), expected: cur.version }],
+                &[CommitOp::RemoveTags {
+                    id: id.into(),
+                    tags: tags.iter().map(|t| (*t).to_string()).collect(),
+                    actor: lead.principal.clone(),
+                }],
+            )
+            .unwrap();
+    };
+
+    // Upstream prerequisite is approved with a verified submitted_change (not yet done).
+    mk(TaskCreateReq {
+        id: Some("task-a".into()),
+        title: "Upstream submitted".into(),
+        allow_unbound: Some(true),
+        ..Default::default()
+    });
+    eng.update(
+        &lead,
+        &cfg,
+        TaskUpdateReq {
+            task_id: "task-a".into(),
+            status: Some(TaskStatus::Approved),
+            submitted_change: Some(json!("deadbeef42")),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // Leaves gated by requires:promoted (RemoveTags, task_update, and legacy raw PutNode).
+    mk(TaskCreateReq {
+        id: Some("task-rm-op".into()),
+        title: "Leaf unlocked via RemoveTags".into(),
+        status: Some(TaskStatus::Blocked),
+        blocked_kind: Some(BlockedKind::Dependency),
+        blocked_reason: Some("waiting on task-a".into()),
+        depends_on: vec!["task-a".into()],
+        tags: vec!["requires:promoted".into(), "area:ops".into()],
+        allow_unbound: Some(true),
+        ..Default::default()
+    });
+    mk(TaskCreateReq {
+        id: Some("task-rm-upd".into()),
+        title: "Leaf unlocked via task_update".into(),
+        status: Some(TaskStatus::Blocked),
+        blocked_kind: Some(BlockedKind::Dependency),
+        blocked_reason: Some("waiting on task-a".into()),
+        depends_on: vec!["task-a".into()],
+        tags: vec!["requires:promoted".into()],
+        allow_unbound: Some(true),
+        ..Default::default()
+    });
+    store
+        .node_put(
+            &lead,
+            NodePutReq {
+                id: Some("task-rm-raw".into()),
+                tags: vec![TAG_TASK.into(), "status:blocked".into(), "requires:promoted".into()],
+                body: json!({ "title": "Legacy raw blocked leaf", "status": "blocked" }),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    eng.link(
+        &lead,
+        TaskLinkReq {
+            task_id: "task-rm-raw".into(),
+            add_depends_on: vec!["task-a".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // All-blocked parent container unlocked via CommitOp::RemoveTags.
+    mk(TaskCreateReq {
+        id: Some("task-cp-op".into()),
+        title: "Container unlocked via RemoveTags".into(),
+        depends_on: vec!["task-a".into()],
+        tags: vec!["requires:promoted".into()],
+        allow_unbound: Some(true),
+        ..Default::default()
+    });
+    mk(TaskCreateReq {
+        id: Some("task-cp-op-1".into()),
+        title: "Inherited blocked child (RemoveTags)".into(),
+        parent_id: Some("task-cp-op".into()),
+        status: Some(TaskStatus::Blocked),
+        blocked_kind: Some(BlockedKind::Dependency),
+        blocked_reason: Some("waiting on task-a".into()),
+        allow_unbound: Some(true),
+        ..Default::default()
+    });
+
+    // Mixed parent container (status:todo, rollup.leaf_counts.blocked > 0) unlocked via task_update.
+    mk(TaskCreateReq {
+        id: Some("task-cp-upd".into()),
+        title: "Mixed container unlocked via task_update".into(),
+        depends_on: vec!["task-a".into()],
+        tags: vec!["requires:promoted".into()],
+        allow_unbound: Some(true),
+        ..Default::default()
+    });
+    mk(TaskCreateReq {
+        id: Some("task-cp-upd-todo".into()),
+        title: "Todo sibling".into(),
+        parent_id: Some("task-cp-upd".into()),
+        allow_unbound: Some(true),
+        ..Default::default()
+    });
+    mk(TaskCreateReq {
+        id: Some("task-cp-upd-blk".into()),
+        title: "Inherited blocked child (task_update)".into(),
+        parent_id: Some("task-cp-upd".into()),
+        status: Some(TaskStatus::Blocked),
+        blocked_kind: Some(BlockedKind::Dependency),
+        blocked_reason: Some("waiting on task-a".into()),
+        allow_unbound: Some(true),
+        ..Default::default()
+    });
+    mk(TaskCreateReq {
+        id: Some("task-cp-upd-keep".into()),
+        title: "Child keeping own requires:promoted".into(),
+        parent_id: Some("task-cp-upd".into()),
+        status: Some(TaskStatus::Blocked),
+        blocked_kind: Some(BlockedKind::Dependency),
+        tags: vec!["requires:promoted".into()],
+        allow_unbound: Some(true),
+        ..Default::default()
+    });
+    mk(TaskCreateReq {
+        id: Some("task-cp-upd-own".into()),
+        title: "Owner-blocked child".into(),
+        parent_id: Some("task-cp-upd".into()),
+        status: Some(TaskStatus::Blocked),
+        blocked_kind: Some(BlockedKind::Owner),
+        allow_unbound: Some(true),
+        ..Default::default()
+    });
+    flush_hooks(&hooks, &backend).await;
+
+    for id in [
+        "task-rm-op",
+        "task-rm-upd",
+        "task-rm-raw",
+        "task-cp-op",
+        "task-cp-op-1",
+        "task-cp-upd-blk",
+        "task-cp-upd-keep",
+        "task-cp-upd-own",
+    ] {
+        assert_eq!(status_of(id), TaskStatus::Blocked, "{id} must start blocked");
+    }
+    assert_eq!(status_of("task-cp-upd"), TaskStatus::Todo);
+    assert_eq!(
+        store.node_get("task-cp-upd").unwrap().unwrap().body["rollup"]["leaf_counts"]["blocked"],
+        json!(3)
+    );
+
+    // 1. Removing an unrelated tag keeps requires:promoted leaf blocked.
+    remove_tags_op("task-rm-op", &["area:ops"]);
+    flush_hooks(&hooks, &backend).await;
+    assert_eq!(status_of("task-rm-op"), TaskStatus::Blocked);
+    assert!(!unblocked_event("task-rm-op"));
+
+    // 2. Removing requires:promoted via CommitOp::RemoveTags inspects payload["delta"] and unblocks.
+    remove_tags_op("task-rm-op", &["requires:promoted"]);
+    flush_hooks(&hooks, &backend).await;
+    let rm_op = store.node_get("task-rm-op").unwrap().unwrap();
+    assert_eq!(status_of_node(&rm_op), TaskStatus::Todo);
+    assert!(rm_op.body.get("blocked_kind").is_none());
+    assert!(rm_op.body.get("blocked_reason").is_none());
+    assert!(unblocked_event("task-rm-op"));
+
+    // 3. Removing requires:promoted via task_update (NodePut) unblocks immediately.
+    eng.update(
+        &lead,
+        &cfg,
+        TaskUpdateReq {
+            task_id: "task-rm-upd".into(),
+            remove_tags: vec!["requires:promoted".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    flush_hooks(&hooks, &backend).await;
+    let rm_upd = store.node_get("task-rm-upd").unwrap().unwrap();
+    assert_eq!(status_of_node(&rm_upd), TaskStatus::Todo);
+    assert!(rm_upd.body.get("blocked_kind").is_none());
+    assert!(rm_upd.body.get("blocked_reason").is_none());
+    assert!(unblocked_event("task-rm-upd"));
+
+    // 4. Raw PutNode dropping requires:promoted on a legacy blocked_kind=None leaf unblocks.
+    let raw_cur = store.node_get("task-rm-raw").unwrap().unwrap();
+    store
+        .node_put(
+            &lead,
+            NodePutReq {
+                id: Some("task-rm-raw".into()),
+                tags: vec![TAG_TASK.into(), "status:blocked".into()],
+                body: raw_cur.body,
+                expected_version: Some(raw_cur.version),
+            },
+        )
+        .unwrap();
+    flush_hooks(&hooks, &backend).await;
+    assert_eq!(status_of("task-rm-raw"), TaskStatus::Todo);
+    assert!(unblocked_event("task-rm-raw"));
+
+    // 5. Removing requires:promoted on a parent container via RemoveTags unblocks leaf & rolls up.
+    remove_tags_op("task-cp-op", &["requires:promoted"]);
+    flush_hooks(&hooks, &backend).await;
+    assert_eq!(status_of("task-cp-op-1"), TaskStatus::Todo);
+    assert_eq!(status_of("task-cp-op"), TaskStatus::Todo);
+    assert!(unblocked_event("task-cp-op-1"));
+
+    // 6. Removing requires:promoted on a mixed parent container via task_update unblocks only
+    //    the eligible dependency-blocked leaf without its own requires:promoted tag.
+    eng.update(
+        &lead,
+        &cfg,
+        TaskUpdateReq {
+            task_id: "task-cp-upd".into(),
+            remove_tags: vec!["requires:promoted".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    flush_hooks(&hooks, &backend).await;
+    assert_eq!(status_of("task-cp-upd-blk"), TaskStatus::Todo);
+    assert!(unblocked_event("task-cp-upd-blk"));
+    assert_eq!(status_of("task-cp-upd-keep"), TaskStatus::Blocked);
+    assert_eq!(status_of("task-cp-upd-own"), TaskStatus::Blocked);
+
+    // 7. NodePut safety: a dependency-blocked leaf with zero edges yet (before linking) and a
+    //    promotion-failed blocked leaf (no blocked_kind/parked, submitted_change or
+    //    last_promote_error) stay blocked even when prerequisites are satisfied.
+    mk(TaskCreateReq {
+        id: Some("task-no-edge".into()),
+        title: "Blocked before linking".into(),
+        status: Some(TaskStatus::Blocked),
+        blocked_kind: Some(BlockedKind::Dependency),
+        allow_unbound: Some(true),
+        ..Default::default()
+    });
+    for (id, submitted, err_msg) in [
+        ("task-rb-sub", Some(json!("cafe999")), "canary failed"),
+        ("task-rb-err", None, "canary failed"),
+    ] {
+        mk(TaskCreateReq {
+            id: Some(id.into()),
+            title: format!("Promote rollback {id}"),
+            depends_on: vec!["task-a".into()],
+            allow_unbound: Some(true),
+            ..Default::default()
+        });
+        eng.update(
+            &lead,
+            &cfg,
+            TaskUpdateReq {
+                task_id: id.into(),
+                status: Some(TaskStatus::Approved),
+                submitted_change: submitted,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let cur = store.node_get(id).unwrap().unwrap();
+        store
+            .commit_as(
+                &lead,
+                &[Precondition::NodeVersion { id: id.into(), expected: cur.version }],
+                &[
+                    CommitOp::RemoveTags {
+                        id: id.into(),
+                        tags: vec!["status:approved".into()],
+                        actor: lead.principal.clone(),
+                    },
+                    CommitOp::AddTags {
+                        id: id.into(),
+                        tags: vec!["status:blocked".into()],
+                        actor: lead.principal.clone(),
+                    },
+                    CommitOp::PatchNode {
+                        id: id.into(),
+                        patch: json!({ "status": "blocked", "last_promote_error": err_msg }),
+                        actor: lead.principal.clone(),
+                    },
+                ],
+            )
+            .unwrap();
+    }
+    flush_hooks(&hooks, &backend).await;
+    for id in ["task-no-edge", "task-rb-sub", "task-rb-err"] {
+        assert_eq!(status_of(id), TaskStatus::Blocked, "{id} must not auto-unblock on NodePut");
+        assert!(!unblocked_event(id), "{id} must not emit task.unblocked");
+    }
+}

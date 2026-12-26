@@ -4,12 +4,13 @@
 
 use crate::registry::{AgentEventSink, AgentRuntime};
 use crate::wire::{
-    AckResult, AgentEventEnvelope, AgentRuntimeDescriptor, AgentSessionSpec, CancelReason,
-    EmptyParams, InteractionDecision, RuntimeSessionCall, RuntimeSessionHandle,
-    RuntimeSessionIdParams, RuntimeUsageSnapshot, SessionCheckpoint, SteerInput, TurnInput,
-    METHOD_RUNTIME_DESCRIBE, METHOD_RUNTIME_INTERACTION_REPLY, METHOD_RUNTIME_SESSION_CLOSE,
-    METHOD_RUNTIME_SESSION_OPEN, METHOD_RUNTIME_SESSION_REVERT, METHOD_RUNTIME_TURN_CANCEL,
-    METHOD_RUNTIME_TURN_START, METHOD_RUNTIME_TURN_STEER, METHOD_RUNTIME_USAGE_SNAPSHOT,
+    AckResult, AgentEvent, AgentEventEnvelope, AgentRuntimeDescriptor, AgentSessionSpec,
+    CancelReason, EmptyParams, InteractionDecision, RuntimeSessionCall, RuntimeSessionHandle,
+    RuntimeSessionIdParams, RuntimeUsageSnapshot, SessionCheckpoint, SteerInput,
+    TurnCompletionStatus, TurnFailure, TurnFailureCode, TurnInput, METHOD_RUNTIME_DESCRIBE,
+    METHOD_RUNTIME_INTERACTION_REPLY, METHOD_RUNTIME_SESSION_CLOSE, METHOD_RUNTIME_SESSION_OPEN,
+    METHOD_RUNTIME_SESSION_REVERT, METHOD_RUNTIME_TURN_CANCEL, METHOD_RUNTIME_TURN_START,
+    METHOD_RUNTIME_TURN_STEER, METHOD_RUNTIME_USAGE_SNAPSHOT,
 };
 use async_trait::async_trait;
 use impromptu_core::lock_or_recover;
@@ -17,11 +18,51 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub const CONTRACT_AGENT_RUNTIME: &str = "agent_runtime";
 pub const CONTRACT_AGENT_RUNTIME_VERSION: u32 = 1;
 pub const METHOD_RUNTIME_AUTH_STATUS: &str = "agent_runtime/auth_status";
+pub const DISCONNECT_EVENT_TURN_ID: &str = "disconnect";
+pub const DISCONNECT_EVENT_STOP_REASON: &str = "disconnected";
+
+/// Builds the canonical `agent.event` payload used by `core::rpc` v1 runtime plugins to forward
+/// [`AgentEventSink::notify_disconnected`] (emitted with `envelope.turn_id = None`) without
+/// changing the `AgentEvent` wire enum.
+pub fn disconnect_sentinel_event(reason: impl Into<String>) -> AgentEvent {
+    AgentEvent::TurnCompleted {
+        turn_id: DISCONNECT_EVENT_TURN_ID.into(),
+        status: TurnCompletionStatus::Failed,
+        message: None,
+        stop_reason: Some(DISCONNECT_EVENT_STOP_REASON.into()),
+        error: Some(TurnFailure::new(TurnFailureCode::Disconnected, reason)),
+        usage: None,
+        checkpoint: None,
+    }
+}
+
+/// Extracts the disconnect reason when `envelope` carries a [`disconnect_sentinel_event`].
+pub fn extract_disconnect_reason(envelope: &AgentEventEnvelope) -> Option<&str> {
+    if envelope.turn_id.is_some() {
+        return None;
+    }
+    match &envelope.event {
+        AgentEvent::TurnCompleted {
+            turn_id,
+            status: TurnCompletionStatus::Failed,
+            stop_reason: Some(sr),
+            error: Some(err),
+            ..
+        } if turn_id == DISCONNECT_EVENT_TURN_ID
+            && sr == DISCONNECT_EVENT_STOP_REASON
+            && err.code == TurnFailureCode::Disconnected =>
+        {
+            Some(err.message.as_str())
+        }
+        _ => None,
+    }
+}
 
 /// Host-provided transport for invoking `agent_runtime/*` JSON-RPC methods on a contract plugin.
 #[async_trait]
@@ -34,12 +75,20 @@ pub trait RpcAgentRuntimeCaller: Send + Sync {
     ) -> Result<Value, String>;
 }
 
+#[derive(Clone)]
+struct BoundSink {
+    token: u64,
+    runtime_id: String,
+    sink: AgentEventSink,
+}
+
 /// Routes incoming `agent.event` (`NOTIFY_AGENT_EVENT`) notifications from any `agent_runtime = 1`
 /// plugin to the owning session's [`AgentEventSink`], rejecting cross-runtime `runtime_id`
 /// mismatches so one runtime plugin cannot inject events into another runtime's session.
 #[derive(Clone, Default)]
 pub struct AgentEventRouter {
-    sinks: Arc<Mutex<BTreeMap<String, (String, AgentEventSink)>>>,
+    next_token: Arc<AtomicU64>,
+    sinks: Arc<Mutex<BTreeMap<String, BoundSink>>>,
 }
 
 impl AgentEventRouter {
@@ -48,11 +97,30 @@ impl AgentEventRouter {
     }
 
     pub fn bind(&self, session_id: String, runtime_id: String, sink: AgentEventSink) {
-        lock_or_recover(&self.sinks).insert(session_id, (runtime_id, sink));
+        let token = self.next_token.fetch_add(1, Ordering::Relaxed) + 1;
+        lock_or_recover(&self.sinks).insert(
+            session_id,
+            BoundSink {
+                token,
+                runtime_id,
+                sink,
+            },
+        );
     }
 
     pub fn unbind(&self, session_id: &str) {
         lock_or_recover(&self.sinks).remove(session_id);
+    }
+
+    fn unbind_if_token(&self, session_id: &str, token: u64) {
+        let mut g = lock_or_recover(&self.sinks);
+        if g.get(session_id).is_some_and(|b| b.token == token) {
+            g.remove(session_id);
+        }
+    }
+
+    fn is_bound(&self, session_id: &str) -> bool {
+        lock_or_recover(&self.sinks).contains_key(session_id)
     }
 
     pub async fn dispatch_value(&self, params: Value) -> Result<bool, String> {
@@ -65,16 +133,23 @@ impl AgentEventRouter {
         let entry = lock_or_recover(&self.sinks)
             .get(&envelope.session_id)
             .cloned();
-        let Some((owner_runtime_id, sink)) = entry else {
+        let Some(bound) = entry else {
             return Ok(false);
         };
-        if envelope.runtime_id != owner_runtime_id {
+        if envelope.runtime_id != bound.runtime_id {
             return Err(format!(
-                "rejected agent.event for session '{}': runtime_id '{}' does not match owning runtime '{owner_runtime_id}'",
-                envelope.session_id, envelope.runtime_id
+                "rejected agent.event for session '{}': runtime_id '{}' does not match owning runtime '{}'",
+                envelope.session_id, envelope.runtime_id, bound.runtime_id
             ));
         }
-        sink.emit(envelope.turn_id.as_deref(), envelope.event)
+        if let Some(reason) = extract_disconnect_reason(&envelope) {
+            self.unbind_if_token(&envelope.session_id, bound.token);
+            bound.sink.notify_disconnected(reason.to_string()).await;
+            return Ok(true);
+        }
+        bound
+            .sink
+            .emit(envelope.turn_id.as_deref(), envelope.event)
             .await?;
         Ok(true)
     }
@@ -174,8 +249,9 @@ impl AgentRuntime for RpcAgentRuntime {
             .await
         {
             Ok(handle) => {
-                lock_or_recover(&self.runtime_to_session)
-                    .insert(handle.runtime_session_id.clone(), sid);
+                let mut map = lock_or_recover(&self.runtime_to_session);
+                map.retain(|_, existing_sid| self.router.is_bound(existing_sid));
+                map.insert(handle.runtime_session_id.clone(), sid);
                 Ok(handle)
             }
             Err(err) => {

@@ -1031,6 +1031,14 @@ fn validate_store_read(
         | StoreRead::NodeTagEntries { limit, .. } => {
             grammar::check_query_limit(*limit, require_limit, &format!("{path}.limit"), diags);
         }
+        StoreRead::EventsQuery { query } => {
+            grammar::check_query_limit(
+                query.limit,
+                require_limit,
+                &format!("{path}.query.limit"),
+                diags,
+            );
+        }
         StoreRead::Snapshot { reads } => {
             if reads.len() > impromptu_store::MAX_SNAPSHOT_READS {
                 diags.push(VerifyDiagnostic::new(

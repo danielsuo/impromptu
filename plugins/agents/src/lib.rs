@@ -30,7 +30,7 @@ use impromptu_core::contracts::{
     ContextContractExt, EntityScope, PluginContractMeta, PluginGroupKind,
 };
 use impromptu_core::plugin::{
-    ConfigReloadParams, ConfigReloadResult, GroupConfigEntry, HelloParams,
+    ConfigReloadParams, ConfigReloadResult, GroupConfigEntry, HelloParams, PLUGIN_POLICY_KEYS,
 };
 use impromptu_core::rpc::{RpcError, RpcErrorCode};
 use impromptu_core::{Context, Plugin};
@@ -422,7 +422,9 @@ fn apply_rpc_coordinator_config(
             Some(Value::Object(obj)) => {
                 saw_layer = true;
                 for (k, v) in obj {
-                    merged.insert(k.clone(), v.clone());
+                    if !PLUGIN_POLICY_KEYS.contains(&k.as_str()) {
+                        merged.insert(k.clone(), v.clone());
+                    }
                 }
             }
             Some(_) => {
@@ -467,8 +469,10 @@ fn apply_rpc_coordinator_config(
                 .map_err(|e| rerr(RpcErrorCode::InvalidParams, e.to_string()))?
                 .validated()
                 .map_err(|e| rerr(RpcErrorCode::InvalidParams, e.to_string()))?;
+        let mut next = coord.registry().config();
         // Defer `default_agent` until `agents/sync_runtimes` binds peer runtimes and profiles so
-        // registering runtimes one by one (e.g. `acp` before `claude`) does not fail mid-sync.
+        // registering runtimes one by one (e.g. `acp` before `claude`) or reloading while a preset
+        // runtime is disabled does not fail mid-sync.
         if let Some(def) = coordinator.default_agent.as_deref() {
             let no_runtimes = coord.registry().list_runtimes().is_empty();
             let pending_profile = agent_tables.contains_key(def)
@@ -477,11 +481,14 @@ fn apply_rpc_coordinator_config(
                     .list_profiles()
                     .iter()
                     .any(|p| p.agent_id == def);
-            if no_runtimes || pending_profile {
+            let disabled_preset = coordinator.auto_register_default_presets
+                && !agent_tables.contains_key(def)
+                && !next.agents.contains_key(def)
+                && next.plugin_enabled.get(def).copied() == Some(false);
+            if no_runtimes || pending_profile || disabled_preset {
                 coordinator.default_agent = None;
             }
         }
-        let mut next = coord.registry().config();
         next.coordinator = coordinator;
         coord
             .apply_config(next)
@@ -911,8 +918,12 @@ pub fn plugin_builder_with_standing(
                         Ok(mut cfg) => {
                             let reg = c.registry();
                             let mut deferred = Vec::new();
+                            let plugin_enabled = &cfg.plugin_enabled;
                             cfg.agents.retain(|aid, prof| {
-                                if !prof.enabled || reg.runtime(&prof.runtime).is_some() {
+                                let rt_enabled =
+                                    plugin_enabled.get(&prof.runtime).copied().unwrap_or(true);
+                                if !prof.enabled || (rt_enabled && reg.runtime(&prof.runtime).is_some())
+                                {
                                     true
                                 } else {
                                     deferred.push((aid.clone(), prof.runtime.clone()));
@@ -926,11 +937,14 @@ pub fn plugin_builder_with_standing(
                             }
                             if let Some(def) = cfg.coordinator.default_agent.as_deref() {
                                 let deferred_profile = deferred.iter().any(|(aid, _)| aid == def);
+                                let disabled_preset =
+                                    cfg.plugin_enabled.get(def).copied() == Some(false);
                                 let deferred_preset =
                                     cfg.coordinator.auto_register_default_presets
                                         && !cfg.agents.contains_key(def)
-                                        && p.plugin_ids.iter().any(|id| id.trim() == def)
-                                        && reg.runtime(def).is_none();
+                                        && (disabled_preset
+                                            || (p.plugin_ids.iter().any(|id| id.trim() == def)
+                                                && reg.runtime(def).is_none()));
                                 if deferred_profile || deferred_preset {
                                     warnings.push(format!(
                                         "plugins.agents.default_agent: deferred '{def}' until its runtime is registered"

@@ -28,13 +28,16 @@ use impromptu_agents::wire::{
     METHOD_RUNTIME_SESSION_REVERT, METHOD_RUNTIME_TURN_CANCEL, METHOD_RUNTIME_TURN_START,
     METHOD_RUNTIME_TURN_STEER, METHOD_RUNTIME_USAGE_SNAPSHOT, NOTIFY_AGENT_EVENT,
 };
-use impromptu_agents::{AgentCoordinator, AgentEventSink, AgentRuntime};
+use impromptu_agents::{
+    disconnect_sentinel_event, AgentCoordinator, AgentEventSink, AgentRuntime,
+};
 use impromptu_core::contracts::{
     ContextContractExt, EntityScope, PluginContractMeta, PluginGroupKind,
 };
 use impromptu_core::lock_or_recover;
 use impromptu_core::plugin::{
     ConfigReloadParams, ConfigReloadResult, GroupConfigEntry, HelloParams, PluginPeerSlot,
+    PLUGIN_POLICY_KEYS,
 };
 use impromptu_core::rpc::{RpcError, RpcErrorCode};
 use impromptu_core::{Context, Plugin};
@@ -137,7 +140,9 @@ fn apply_rpc_runtime_config(
             Some(Value::Object(obj)) => {
                 saw_layer = true;
                 for (k, v) in obj {
-                    merged.insert(k.clone(), v.clone());
+                    if !PLUGIN_POLICY_KEYS.contains(&k.as_str()) {
+                        merged.insert(k.clone(), v.clone());
+                    }
                 }
             }
             Some(_) => {
@@ -164,16 +169,19 @@ fn make_rpc_event_sink(
     session_id: String,
 ) -> AgentEventSink {
     let seq = Arc::new(AtomicU64::new(0));
+    let seq_for_events = Arc::clone(&seq);
     let origin = agent_origin(PLUGIN_NAME);
+    let origin_for_events = origin.clone();
+    let sid_for_events = session_id.clone();
     let slot_for_events = Arc::clone(&peer_slot);
     let on_event = Arc::new(move |turn_id: Option<String>, event: AgentEvent| {
         let slot = lock_or_recover(&slot_for_events).clone();
-        let next_seq = seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let next_seq = seq_for_events.fetch_add(1, Ordering::Relaxed) + 1;
         let env = AgentEventEnvelope {
             seq: next_seq,
-            session_id: session_id.clone(),
+            session_id: sid_for_events.clone(),
             runtime_id: PLUGIN_NAME.to_string(),
-            origin: origin.clone(),
+            origin: origin_for_events.clone(),
             turn_id,
             ts_ms: epoch_now_ms(),
             event,
@@ -191,8 +199,28 @@ fn make_rpc_event_sink(
                 .map_err(|e| e.message)
         }) as impromptu_core::BoxFut<Result<(), String>>
     });
-    let on_disconnect =
-        Arc::new(|_reason: String| Box::pin(async move {}) as impromptu_core::BoxFut<()>);
+    let on_disconnect = Arc::new(move |reason: String| {
+        let slot = lock_or_recover(&peer_slot).clone();
+        let next_seq = seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let env = AgentEventEnvelope {
+            seq: next_seq,
+            session_id: session_id.clone(),
+            runtime_id: PLUGIN_NAME.to_string(),
+            origin: origin.clone(),
+            turn_id: None,
+            ts_ms: epoch_now_ms(),
+            event: disconnect_sentinel_event(reason),
+        };
+        Box::pin(async move {
+            if let Some(slot) = slot {
+                if let (Some(peer), Ok(payload)) =
+                    (slot.wait().await, serde_json::to_value(&env))
+                {
+                    let _ = peer.notify(NOTIFY_AGENT_EVENT, payload).await;
+                }
+            }
+        }) as impromptu_core::BoxFut<()>
+    });
     AgentEventSink::new(on_event, on_disconnect)
 }
 
@@ -271,7 +299,8 @@ pub fn plugin_builder_with(runtime: Arc<ClaudeRuntime>) -> PluginBuilder {
         .rpc_method(METHOD_RUNTIME_SCAN_USAGE, move |p: ScanUsageParams| {
             let rt = Arc::clone(&rt_scan);
             async move {
-                rt.scan_transcripts(&p.cursors, p.account_id.as_deref(), p.limit)
+                rt.scan_transcripts_async(&p.cursors, p.account_id.as_deref(), p.limit)
+                    .await
                     .map_err(|e| rerr(RpcErrorCode::InvalidParams, e))
             }
         })
@@ -415,5 +444,10 @@ where
 }
 
 pub async fn run_stdio_plugin() -> Result<(), String> {
-    plugin_builder()?.serve_stdio().await
+    let runtime = Arc::new(ClaudeRuntime::with_defaults()?);
+    let res = plugin_builder_with(Arc::clone(&runtime))
+        .serve_stdio()
+        .await;
+    runtime.close_all_sessions().await;
+    res
 }

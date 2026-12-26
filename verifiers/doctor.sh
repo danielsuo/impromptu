@@ -108,7 +108,7 @@ else
 
   # Scan production src/ directories for forbidden test doubles (Mock* / MOCK_).
   SRC_DIRS=()
-  for d in "${ROOT}/core/src" "${ROOT}/imp/src" "${ROOT}/eval/src" "${ROOT}/ui/src" "${ROOT}/mobile/src"; do
+  for d in "${ROOT}/core/src" "${ROOT}/imp/src" "${ROOT}/eval/src" "${ROOT}/ui/src" "${ROOT}/mobile/src" "${ROOT}/push-relay/src"; do
     [[ -d "${d}" ]] && SRC_DIRS+=("${d}")
   done
   for d in "${ROOT}"/plugins/*/src; do
@@ -119,7 +119,7 @@ else
     grep -rnE "Mock[A-Za-z0-9_]*|MOCK_" "${SRC_DIRS[@]}" >&2
     exit 1
   fi
-  echo "  ✓ Zero Mock*/MOCK_ test doubles in production {core,imp,plugins/*,eval,ui,mobile}/src"
+  echo "  ✓ Zero Mock*/MOCK_ test doubles in production {core,imp,plugins/*,eval,ui,mobile,push-relay}/src"
 fi
 
 "${PYTHON_BIN}" - "${ROOT}" "${VERBOSE}" "${STRICT_ARCH}" "${SCRIPT_DIR}" "${UI_ONLY}" "${SKIP_BUILD_FE}" <<'PY'
@@ -384,6 +384,7 @@ store_dir = plugins_dir / "store"
 ui_dir = root / "ui"
 eval_dir = root / "eval"
 mobile_dir = root / "mobile"
+push_relay_dir = root / "push-relay"
 
 errors: list[str] = []
 arch_findings: list[tuple[str, str, str]] = []
@@ -638,7 +639,7 @@ def walk_files(tops: tuple[Path, ...], exts: tuple[str, ...]):
                     yield p, p.relative_to(root).as_posix()
 
 
-oss_tops = (core_dir, imp_dir, plugins_dir, eval_dir, ui_dir, mobile_dir)
+oss_tops = (core_dir, imp_dir, plugins_dir, eval_dir, ui_dir, mobile_dir, push_relay_dir)
 
 # Write-protection gate for deterministic UI invariant suites (runs in both full and --ui-only modes).
 UI_INVARIANT_FILE_RE = re.compile(r"^ui/tests/invariants[^/]*\.test\.ts$")
@@ -657,7 +658,7 @@ def _find_nearest_vcs_root(start: Path) -> tuple[Path | None, bool, bool]:
 
 _OSS_RESERVED_TOP_DIRS = frozenset({
     "agents", "core", "dist", "docs", "eval", "imp", "mobile", "node_modules",
-    "plugins", "scripts", "skills", "specs", "target", "todo", "ui", "verifiers",
+    "plugins", "push-relay", "scripts", "skills", "specs", "target", "todo", "ui", "verifiers",
 })
 
 
@@ -1681,7 +1682,7 @@ if not ui_only:
         _root_ct = root / "Cargo.toml"
         _oss_manifests = ([_root_ct] if _root_ct.is_file() else []) + [
             mp for _, (mp, _) in sorted(crate_graph.items())
-            if mp.relative_to(root).parts and mp.relative_to(root).parts[0] in ("core", "imp", "plugins", "ui", "eval", "mobile")
+            if mp.relative_to(root).parts and mp.relative_to(root).parts[0] in ("core", "imp", "plugins", "ui", "eval", "mobile", "push-relay")
         ]
         for _omp in _oss_manifests:
             _orel = _omp.relative_to(root).as_posix()
@@ -1695,7 +1696,7 @@ if not ui_only:
                 add_finding("boundary-oss-downstream", _orel, f"OSS crate must not depend on downstream stack crate(s) {_bad_sdeps}")
             if _stack_path_re.search(_otxt):
                 add_finding("boundary-oss-downstream", _orel, "OSS Cargo.toml must not reference a downstream stack path")
-        for _otop in (core_dir, imp_dir, plugins_dir, ui_dir, eval_dir, mobile_dir):
+        for _otop in (core_dir, imp_dir, plugins_dir, ui_dir, eval_dir, mobile_dir, push_relay_dir):
             if not _otop.is_dir():
                 continue
             for _obf in sorted(_otop.rglob("BUILD")):
@@ -1704,7 +1705,7 @@ if not ui_only:
                 _obtxt = _obf.read_text(encoding="utf-8", errors="ignore")
                 if any(sn in _obtxt for sn in _stack_names) and _stack_build_re.search(_obtxt):
                     add_finding("boundary-oss-downstream", _obf.relative_to(root).as_posix(), "OSS BUILD must not depend on a downstream stack target")
-        for _orp, _orrel in walk_files((core_dir, imp_dir, plugins_dir, ui_dir, eval_dir), (".rs",)):
+        for _orp, _orrel in walk_files((core_dir, imp_dir, plugins_dir, ui_dir, eval_dir, push_relay_dir), (".rs",)):
             _ortxt = _orp.read_text(encoding="utf-8", errors="ignore")
             if not any(sn in _ortxt or sn.replace("-", "_") in _ortxt for sn in _stack_names):
                 continue
@@ -2033,6 +2034,146 @@ if not ui_only:
     _root_cargo_p = root / "Cargo.toml"
     if _root_cargo_p.is_file() and re.search(r'(?m)^\s*"mobile(?:/[^"]*)?",?\s*$', _root_cargo_p.read_text(encoding="utf-8", errors="ignore")):
         add_finding("mobile-boundary", "Cargo.toml", "mobile/ must remain outside the Cargo workspace")
+
+# 10b-push-relay: push-relay/ is a standalone Cargo workspace outside root Cargo.toml;
+# core/, imp/, plugins/, and ui/ must never import it, and it must not depend on them.
+_PUSH_RELAY_SPEC_RE = re.compile(r"^(?:(?:\.\./)+push-relay(?:/|$)|push-relay/|@imp/push-relay(?:/|$))")
+_PUSH_RELAY_RS_IMPORT_RE = re.compile(
+    r"""\b(?:use|extern\s+crate)\s+impromptu_push_relay\b"""
+    r"""|\bimpromptu_push_relay::"""
+    r"""|\binclude(?:_str|_bytes)?!\s*\(\s*["'](?:\.\./)+push-relay/"""
+    r"""|#\[\s*path\s*=\s*["'](?:\.\./)+push-relay/"""
+)
+_PUSH_RELAY_TOML_DEP_RE = re.compile(
+    r"""\bimpromptu_push_relay\b|path\s*=\s*["'](?:\.\./)*push-relay(?:/|["'])"""
+)
+_PUSH_RELAY_BUILD_DEP_RE = re.compile(r"""impromptu/push-relay[:/"']|["'](?:\.\./)+push-relay/""")
+_PUSH_RELAY_REV_BUILD_RE = re.compile(
+    r"""impromptu/(?:core|imp|plugins|ui|eval|mobile)[:/"']|["'](?:\.\./)+(?:core|imp|plugins|ui|eval|mobile)/"""
+)
+_PUSH_RELAY_REV_RS_RE = re.compile(
+    r"""\binclude(?:_str|_bytes)?!\s*\(\s*["'](?:\.\./)+(?:core|imp|plugins|ui|eval|mobile)/"""
+    r"""|#\[\s*path\s*=\s*["'](?:\.\./)+(?:core|imp|plugins|ui|eval|mobile)/"""
+)
+_AUDITED_PUSH_RELAY_CRATES = frozenset({
+    "async-trait", "axum", "base64", "bytes", "chacha20poly1305", "clap", "hex",
+    "hmac", "http-body-util", "hyper", "hyper-util", "ipnet", "p256", "rand_core",
+    "reqwest", "rsa", "serde", "serde_json", "sha2", "subtle", "tempfile",
+    "tokio", "tower", "url", "zeroize",
+})
+for _mp, _mrel in _mobile_guard_fe_files:
+    _mtxt = _mp.read_text(encoding="utf-8", errors="ignore")
+    if "push-relay" not in _mtxt:
+        continue
+    for _mln, _mline in enumerate(_mtxt.splitlines(), 1):
+        if "push-relay" not in _mline:
+            continue
+        _mcode = strip_line_comment(_mline)
+        for _mm in _MOBILE_JS_IMPORT_RE.finditer(_mcode):
+            _mspec = _mm.group(1)
+            if _PUSH_RELAY_SPEC_RE.search(_mspec):
+                add_finding("push-relay-boundary", f"{_mrel}:{_mln}", f"core/imp/plugins/ui must not import from push-relay/ (`{_mspec}`)")
+if not ui_only:
+    for _mp, _mrel in walk_files(_mobile_guard_tops, (".rs", ".toml")):
+        _mtxt = _mp.read_text(encoding="utf-8", errors="ignore")
+        if "push-relay" not in _mtxt and "push_relay" not in _mtxt:
+            continue
+        _mrx = _PUSH_RELAY_RS_IMPORT_RE if _mrel.endswith(".rs") else _PUSH_RELAY_TOML_DEP_RE
+        for _mln, _mline in enumerate(_mtxt.splitlines(), 1):
+            _mcode = strip_line_comment(_mline) if _mrel.endswith(".rs") else _mline.split("#", 1)[0]
+            if _mrx.search(_mcode):
+                add_finding("push-relay-boundary", f"{_mrel}:{_mln}", "core/imp/plugins/ui must not import or depend on push-relay/")
+    for _mtop in _mobile_guard_tops:
+        if not _mtop.is_dir():
+            continue
+        for _mbf in sorted(_mtop.rglob("BUILD")):
+            if any(part in ("target", "node_modules", ".git") for part in _mbf.parts):
+                continue
+            _mbtxt = _mbf.read_text(encoding="utf-8", errors="ignore")
+            if "push-relay" in _mbtxt and _PUSH_RELAY_BUILD_DEP_RE.search(_mbtxt):
+                add_finding("push-relay-boundary", _mbf.relative_to(root).as_posix(), "core/imp/plugins/ui BUILD must not depend on push-relay/")
+    _root_cargo_p = root / "Cargo.toml"
+    if _root_cargo_p.is_file():
+        _rc_txt = _root_cargo_p.read_text(encoding="utf-8", errors="ignore")
+        _rc_has_pr = bool(_PUSH_RELAY_TOML_DEP_RE.search(_rc_txt))
+        if tomllib is not None:
+            try:
+                _rc_ws = tomllib.loads(_rc_txt).get("workspace", {})
+            except Exception:
+                _rc_ws = {}
+            if isinstance(_rc_ws, dict):
+                for _mkey in ("members", "default-members"):
+                    _mlist = _rc_ws.get(_mkey, [])
+                    if isinstance(_mlist, list):
+                        for _ment in _mlist:
+                            if isinstance(_ment, str):
+                                _mn = _ment.strip().strip("/")
+                                if _mn == "push-relay" or _mn.startswith("push-relay/"):
+                                    _rc_has_pr = True
+                                elif any(
+                                    _g.relative_to(root).parts[:1] == ("push-relay",)
+                                    for _g in root.glob(_ment)
+                                ):
+                                    _rc_has_pr = True
+        elif re.search(r'"push-relay(?:/[^"]*)?"', _rc_txt):
+            _rc_has_pr = True
+        if _rc_has_pr:
+            add_finding("push-relay-boundary", "Cargo.toml", "push-relay/ must remain outside the root Cargo workspace")
+    _pr_cargo = push_relay_dir / "Cargo.toml"
+    if _pr_cargo.is_file() and tomllib is not None:
+        try:
+            _pr_data = tomllib.loads(_pr_cargo.read_text(encoding="utf-8"))
+        except Exception as exc:
+            add_finding("push-relay-boundary", "push-relay/Cargo.toml", f"failed to parse Cargo.toml: {exc}")
+            _pr_data = None
+        if isinstance(_pr_data, dict):
+            _pr_ws = _pr_data.get("workspace")
+            if not isinstance(_pr_ws, dict):
+                add_finding("push-relay-boundary", "push-relay/Cargo.toml", "push-relay/Cargo.toml must declare a standalone [workspace] table")
+            else:
+                _pr_ws_deps = _pr_ws.get("dependencies", {})
+                if isinstance(_pr_ws_deps, dict):
+                    for _dk, _dv in sorted(_pr_ws_deps.items()):
+                        _pkg = _dk
+                        if isinstance(_dv, dict):
+                            if "path" in _dv:
+                                add_finding("push-relay-boundary", "push-relay/Cargo.toml", f"standalone push-relay must not use path dependency `{_dk}`")
+                            if "git" in _dv:
+                                add_finding("push-relay-boundary", "push-relay/Cargo.toml", f"push-relay dependency `{_dk}` must not use a `git` source")
+                            if _dv.get("version") == "*":
+                                add_finding("push-relay-boundary", "push-relay/Cargo.toml", f"push-relay dependency `{_dk}` must not use wildcard version `*`")
+                            if isinstance(_dv.get("package"), str) and _dv["package"]:
+                                _pkg = _dv["package"]
+                        elif isinstance(_dv, str) and _dv.strip() == "*":
+                            add_finding("push-relay-boundary", "push-relay/Cargo.toml", f"push-relay dependency `{_dk}` must not use wildcard version `*`")
+                        if _pkg not in _AUDITED_PUSH_RELAY_CRATES:
+                            add_finding("push-relay-boundary", "push-relay/Cargo.toml", f"unaudited push-relay dependency `{_pkg}`")
+            _pr_dep_containers: list[tuple[str, dict]] = [("", _pr_data)]
+            _pr_targets = _pr_data.get("target")
+            if isinstance(_pr_targets, dict):
+                for _tname, _ttbl in sorted(_pr_targets.items()):
+                    if isinstance(_ttbl, dict):
+                        _pr_dep_containers.append((f"target.{_tname}.", _ttbl))
+            for _prefix, _cont in _pr_dep_containers:
+                for _sec in ("dependencies", "build-dependencies", "dev-dependencies"):
+                    _stbl = _cont.get(_sec)
+                    if isinstance(_stbl, dict):
+                        for _dk, _dv in sorted(_stbl.items()):
+                            if isinstance(_dv, dict) and "path" in _dv:
+                                add_finding("push-relay-boundary", "push-relay/Cargo.toml", f"standalone push-relay must not use path dependency `{_dk}` in [{_prefix}{_sec}]")
+    if push_relay_dir.is_dir():
+        for _pr_bf in sorted(push_relay_dir.rglob("BUILD")):
+            if any(part in ("target", "node_modules", ".git") for part in _pr_bf.parts):
+                continue
+            if _PUSH_RELAY_REV_BUILD_RE.search(_pr_bf.read_text(encoding="utf-8", errors="ignore")):
+                add_finding("push-relay-boundary", _pr_bf.relative_to(root).as_posix(), "push-relay/ BUILD must not depend on core/imp/plugins/ui/eval/mobile")
+        for _pr_rs, _pr_rel in walk_files((push_relay_dir,), (".rs",)):
+            _pr_txt = _pr_rs.read_text(encoding="utf-8", errors="ignore")
+            if "../" not in _pr_txt:
+                continue
+            for _pln, _pline in enumerate(_pr_txt.splitlines(), 1):
+                if _PUSH_RELAY_REV_RS_RE.search(strip_line_comment(_pline)):
+                    add_finding("push-relay-boundary", f"{_pr_rel}:{_pln}", "push-relay/ must not include files from core/imp/plugins/ui/eval/mobile")
 
 # 10d: token-and-primitive-purity (zero rogue tablists, zero !important, zero raw #hex in ESM slices + plugins/*/ui + mobile/src)
 TABLIST_ALLOW_FILES = frozenset({"ui/components/tabs.ts"})
@@ -5373,6 +5514,689 @@ for _ch_p, _ch_rel in _ch_ts_candidates:
                     "forbidden in `plugins/*/ui/`; use `ctx.subscribeScopedDelta` or `ctx.chromeSummary`",
                 )
 
+# 10h-shortcuts: ui-shortcut-ownership (single Workbench KeyEngine, Tier-2-only
+# document/window keydown listeners in plugins/*/ui/, and fast [[ui.shortcuts]]
+# namespace/sacred/bare-one-way/collision checks complementing Rust G8).
+_SO_TIER2_KEYS = frozenset({
+    "Escape", "Tab", "Enter", " ", "Space", "Spacebar",
+    "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight",
+    "Home", "End", "PageUp", "PageDown", "ContextMenu",
+})
+_SO_SAFE_EV_CALLS = frozenset({"isEsc", "isPlainEscape", "isImeComposing"})
+_SO_TIER2_EV_CALLS = frozenset({"isEsc", "isPlainEscape"})
+_SO_SAFE_EV_METHODS = frozenset({"has", "add", "delete"})
+_SO_DOC_WIN_NAMES = frozenset({
+    "doc", "document", "win", "window", "globalThis", "self",
+    "ownerDocument", "defaultView", "rootDoc", "targetDoc",
+})
+_SO_CREATE_KE_RE = re.compile(r"\bcreateKeyEngine\b")
+_SO_ADD_LISTENER_RE = re.compile(r"\??\.\s*addEventListener\s*(?:\?\.\s*)?\(")
+_SO_ONKEY_RE = re.compile(r"\??\.\s*onkey(?:down|press)\s*=(?!=)")
+_SO_KEY_EV_LIT_RE = re.compile(r"""^\s*(['"`])key(?:down|press)\1\s*$""")
+_SO_STR_LIT_RE = re.compile(r"""^\s*(['"])([^'"\\]*)\1""")
+_SO_IDENT_RE = re.compile(r"^[A-Za-z_$][A-Za-z0-9_$]*$")
+_SO_RECORDER_FILE = "plugins/workbench/ui/settings.ts"
+
+
+def _so_owner_hint(rel: str) -> str:
+    parts = rel.split("/")
+    if len(parts) >= 3 and parts[0] == "plugins":
+        return f"plugins/{parts[1]}/plugin.toml"
+    return "the owning plugin.toml"
+
+
+def _so_is_doc_win_recv(ncs: str, dot_idx: int) -> bool:
+    i = dot_idx - 1
+    while i >= 0 and ncs[i].isspace():
+        i -= 1
+    if i < 0:
+        return False
+    if ncs[i] == ")":
+        depth = 0
+        j = i
+        while j >= 0:
+            if ncs[j] == ")":
+                depth += 1
+            elif ncs[j] == "(":
+                depth -= 1
+                if depth == 0:
+                    break
+            j -= 1
+        if j < 0:
+            return False
+        k = j - 1
+        while k >= 0 and ncs[k].isspace():
+            k -= 1
+        if k >= 0 and (ncs[k].isalnum() or ncs[k] in "_$"):
+            return False
+        inner = ncs[j + 1:i]
+        return any(
+            _so_is_doc_win_recv(part, len(part))
+            for part in re.split(r"\?\?|\|\|", inner)
+        )
+    while i >= 0 and ncs[i] == "!":
+        i -= 1
+    j = i
+    while j >= 0 and (ncs[j].isalnum() or ncs[j] in "_$"):
+        j -= 1
+    return ncs[j + 1:i + 1] in _SO_DOC_WIN_NAMES
+
+
+def _so_split_args(ncs: str, start: int, end: int) -> list[tuple[int, int]]:
+    out: list[tuple[int, int]] = []
+    depth = 0
+    cur = start
+    for idx in range(start, end):
+        ch = ncs[idx]
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        elif ch == "," and depth == 0:
+            out.append((cur, idx))
+            cur = idx + 1
+    if cur < end:
+        out.append((cur, end))
+    return out
+
+
+def _so_parse_first_param(params_ncs: str) -> tuple[bool, str | None]:
+    s = params_ncs.strip()
+    if not s:
+        return True, None
+    parts = _so_split_args(s, 0, len(s))
+    first = s[parts[0][0]:parts[0][1]].strip()
+    if first.startswith("this:") and len(parts) > 1:
+        first = s[parts[1][0]:parts[1][1]].strip()
+    m = re.match(r"^([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:\?|:|=|$)", first)
+    if not m:
+        return False, None
+    return True, m.group(1)
+
+
+def _so_extract_fn_at(ncs: str, pos: int, limit: int) -> tuple[str | None, int, int] | None:
+    i = pos
+    while i < limit and ncs[i].isspace():
+        i += 1
+    if i >= limit:
+        return None
+    if ncs.startswith("async", i) and i + 5 < limit and not (ncs[i + 5].isalnum() or ncs[i + 5] in "_$"):
+        i += 5
+        while i < limit and ncs[i].isspace():
+            i += 1
+    if ncs.startswith("function", i) and i + 8 < limit and not (ncs[i + 8].isalnum() or ncs[i + 8] in "_$"):
+        op = ncs.find("(", i + 8, limit)
+        if op == -1:
+            return None
+        cp = _ch_find_matching(ncs, op, "(", ")")
+        if cp == -1:
+            return None
+        ok, param = _so_parse_first_param(ncs[op + 1:cp])
+        if not ok:
+            return None
+        ob = ncs.find("{", cp + 1, limit)
+        if ob == -1 or ";" in ncs[cp + 1:ob]:
+            return None
+        cb = _ch_find_matching(ncs, ob, "{", "}")
+        return None if cb == -1 else (param, ob + 1, cb)
+    if ncs[i] == "(":
+        cp = _ch_find_matching(ncs, i, "(", ")")
+        if cp == -1:
+            return None
+        ok, param = _so_parse_first_param(ncs[i + 1:cp])
+        if not ok:
+            return None
+        arrow = ncs.find("=>", cp + 1, limit)
+        if arrow == -1 or ";" in ncs[cp + 1:arrow]:
+            return None
+        bstart = arrow + 2
+    else:
+        m = re.match(r"([A-Za-z_$][A-Za-z0-9_$]*)\s*=>", ncs[i:limit])
+        if not m:
+            return None
+        param = m.group(1)
+        bstart = i + m.end()
+    while bstart < limit and ncs[bstart].isspace():
+        bstart += 1
+    if bstart < limit and ncs[bstart] == "{":
+        cb = _ch_find_matching(ncs, bstart, "{", "}")
+        return None if cb == -1 else (param, bstart + 1, cb)
+    depth = 0
+    bend = bstart
+    while bend < limit:
+        ch = ncs[bend]
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            if depth == 0:
+                break
+            depth -= 1
+        elif ch in ";," and depth == 0:
+            break
+        bend += 1
+    return (param, bstart, bend)
+
+
+def _so_find_named_fn(ncs: str, name: str, ref_pos: int) -> tuple[str | None, int, int] | None:
+    pat = re.compile(
+        rf"(?:\b(?:const|let|var)\s+{re.escape(name)}\s*(?::[^=;]+)?=\s*"
+        rf"|\b(?:async\s+)?function\s+{re.escape(name)}\b)"
+    )
+    best = None
+    for m in pat.finditer(ncs):
+        if re.search(r"\bdeclare\s+$", ncs[max(0, m.start() - 16):m.start()]):
+            continue
+        if m.start() <= ref_pos:
+            best = m
+        elif best is None:
+            best = m
+            break
+    if best is None:
+        return None
+    if best.group(0).lstrip().startswith(("const", "let", "var")):
+        return _so_extract_fn_at(ncs, best.end(), len(ncs))
+    return _so_extract_fn_at(ncs, best.start(), len(ncs))
+
+
+def _so_check_switch_cases(nc: str, ncs: str, ob: int, cb: int) -> str | None:
+    depth = 0
+    i = ob + 1
+    while i < cb:
+        ch = ncs[i]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+        elif depth == 0 and ncs.startswith("case", i):
+            prev_ok = i == 0 or not (ncs[i - 1].isalnum() or ncs[i - 1] in "_$")
+            next_ok = i + 4 < cb and not (ncs[i + 4].isalnum() or ncs[i + 4] in "_$")
+            if prev_ok and next_ok:
+                lm = _SO_STR_LIT_RE.match(nc[i + 4:cb])
+                if not lm or not re.match(r"^\s*:", ncs[i + 4 + lm.end():cb]):
+                    return "non-literal `switch (ev.key)` case"
+                if lm.group(2) not in _SO_TIER2_KEYS:
+                    return f"non-Tier-2 key `{lm.group(2)}` in `switch (ev.key)`"
+        i += 1
+    return None
+
+
+def _so_check_handler(
+    rel: str,
+    nc: str,
+    ncs: str,
+    fn: tuple[str | None, int, int],
+    seen: frozenset[str],
+    depth: int = 0,
+) -> tuple[str | None, bool]:
+    param, bs, be = fn
+    if param is None:
+        return None, True
+    if depth > 4:
+        return "nested keydown helper exceeds inspection depth", False
+    bnc = nc[bs:be]
+    bncs = ncs[bs:be]
+    if rel == _SO_RECORDER_FILE and re.search(r"\bscEventToPortable\s*\(", bncs):
+        return None, True
+    aliases = {param}
+    alias_skip: set[int] = set()
+    for am in re.finditer(
+        rf"\b(?:const|let)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*({re.escape(param)})\s+as\b",
+        bncs,
+    ):
+        aliases.add(am.group(1))
+        alias_skip.add(am.start(1))
+        alias_skip.add(am.start(2))
+    saw_tier2 = False
+    are = re.compile(r"\b(" + "|".join(re.escape(a) for a in sorted(aliases)) + r")\b")
+    for m in are.finditer(bncs):
+        s, e = m.start(), m.end()
+        if s in alias_skip:
+            continue
+        p = s - 1
+        while p >= 0 and bncs[p].isspace():
+            p -= 1
+        if p >= 0 and bncs[p] == ".":
+            continue
+        after = bncs[e:]
+        if re.match(r"^\s*(?:\?\.)?\s*\[", after):
+            return "dynamic bracket access on KeyboardEvent", False
+        pm = re.match(r"^\s*\??\.\s*([A-Za-z_$][A-Za-z0-9_$]*)", after)
+        if pm:
+            prop = pm.group(1)
+            pe = e + pm.end()
+            if prop in ("code", "which"):
+                return f"reads `ev.{prop}`", False
+            if prop == "keyCode":
+                if not re.match(r"^\s*(?:===|!==|==|!=)\s*(?:229|27)\b", bncs[pe:]):
+                    return "reads `ev.keyCode` outside IME (229) / Escape (27)", False
+                continue
+            if prop == "key":
+                cm = re.match(r"^\s*(?:===|!==|==|!=)", bncs[pe:])
+                if cm:
+                    lm = _SO_STR_LIT_RE.match(bnc[pe + cm.end():])
+                    if lm and lm.group(2) in _SO_TIER2_KEYS:
+                        saw_tier2 = True
+                        continue
+                    bad_k = lm.group(2) if lm else "non-literal"
+                    return f"checks non-Tier-2 key `{bad_k}`", False
+                lbm = re.search(r"""(['"])([^'"\\]*)\1\s*(?:===|!==|==|!=)\s*$""", bnc[:s])
+                if lbm:
+                    if lbm.group(2) in _SO_TIER2_KEYS:
+                        saw_tier2 = True
+                        continue
+                    return f"checks non-Tier-2 key `{lbm.group(2)}`", False
+                if re.search(r"\bswitch\s*\(\s*$", bncs[:s]) and re.match(r"^\s*\)\s*\{", bncs[pe:]):
+                    ob = bncs.find("{", pe)
+                    cb = _ch_find_matching(bncs, ob, "{", "}")
+                    if cb == -1:
+                        return "unterminated `switch (ev.key)`", False
+                    serr = _so_check_switch_cases(bnc, bncs, ob, cb)
+                    if serr:
+                        return serr, False
+                    saw_tier2 = True
+                    continue
+                return "unrestricted `ev.key` lookup/dispatch", False
+            continue
+        # Standalone event reference: allow only safe call arguments or local Tier-2 helpers.
+        cm = re.search(r"(\.\s*)?([A-Za-z_$][A-Za-z0-9_$]*)\s*\(\s*$", bncs[:s])
+        if cm and re.match(r"^\s*[,)]", after):
+            is_method = cm.group(1) is not None
+            callee = cm.group(2)
+            if is_method and callee in _SO_SAFE_EV_METHODS:
+                continue
+            if not is_method and callee not in seen:
+                hfn = _so_find_named_fn(ncs, callee, bs + s)
+                if hfn is not None:
+                    herr, ht2 = _so_check_handler(rel, nc, ncs, hfn, seen | {callee}, depth + 1)
+                    if herr:
+                        return f"delegates to `{callee}()` ({herr})", False
+                    saw_tier2 = saw_tier2 or ht2
+                    continue
+            if not is_method and callee in _SO_SAFE_EV_CALLS:
+                if callee in _SO_TIER2_EV_CALLS:
+                    saw_tier2 = True
+                continue
+            return f"passes KeyboardEvent to opaque `{callee}()`", False
+        return "forwards or destructures KeyboardEvent outside Tier-2 checks", False
+    if depth == 0 and not saw_tier2 and re.search(r"\b(?:preventDefault|stopPropagation|stopImmediatePropagation)\s*\(", bncs):
+        return "intercepts keydown without a Tier-2 key guard", False
+    return None, saw_tier2
+
+
+def _so_check_ui_shortcut_ownership() -> None:
+    mask_fn = None
+    mask_checked = False
+    for p, rel in _ch_ts_candidates:
+        if (
+            "/dist/" in f"/{rel}"
+            or "/tests/" in f"/{rel}"
+            or rel.startswith("ui/gallery/fixtures/")
+            or rel.endswith((".test.ts", ".spec.ts", ".d.ts"))
+        ):
+            continue
+        is_plugin_ui = rel.startswith("plugins/") and "/ui/" in rel
+        check_ke = rel != "ui/core/key.ts" and not rel.startswith("plugins/workbench/ui/")
+        raw = p.read_text(encoding="utf-8", errors="ignore")
+        has_ke = check_ke and "createKeyEngine" in raw
+        has_kd = is_plugin_ui and (
+            ("onkeydown" in raw or "onkeypress" in raw)
+            or (
+                ("keydown" in raw or "keypress" in raw)
+                and "addEventListener" in raw
+                and any(
+                    _so_is_doc_win_recv(raw, m.start())
+                    or raw[max(0, m.start() - 64):m.start()].rstrip().endswith("*/")
+                    for m in _SO_ADD_LISTENER_RE.finditer(raw)
+                )
+            )
+        )
+        if not (has_ke or has_kd):
+            continue
+        if not mask_checked:
+            mask_fn = _ch_load_mask_ts()
+            mask_checked = True
+        if mask_fn is None:
+            add_finding(
+                "ui-shortcut-ownership",
+                "verifiers/_path_guards.py",
+                "missing `_path_guards.mask_ts` required to run ui-shortcut-ownership fail-closed",
+            )
+            return
+        nc, ncs = mask_fn(raw)
+        hint = _so_owner_hint(rel)
+        if has_ke:
+            seen_ln: set[int] = set()
+            for m in _SO_CREATE_KE_RE.finditer(ncs):
+                ln = _ch_line_of(raw, m.start())
+                if ln in seen_ln:
+                    continue
+                seen_ln.add(ln)
+                add_finding(
+                    "ui-shortcut-ownership",
+                    f"{rel}:{ln}",
+                    f"private `createKeyEngine` is forbidden outside `plugins/workbench/ui/`; "
+                    f"declare shortcuts in `[[ui.shortcuts]]` in `{hint}` and register a `CommandSpec`",
+                )
+        if not has_kd:
+            continue
+        for m in _SO_ONKEY_RE.finditer(ncs):
+            if _so_is_doc_win_recv(ncs, m.start()):
+                ln = _ch_line_of(raw, m.start())
+                add_finding(
+                    "ui-shortcut-ownership",
+                    f"{rel}:{ln}",
+                    f"document/window `onkeydown`/`onkeypress` assignment is forbidden; "
+                    f"declare shortcuts in `[[ui.shortcuts]]` in `{hint}`",
+                )
+        for m in _SO_ADD_LISTENER_RE.finditer(ncs):
+            if not _so_is_doc_win_recv(ncs, m.start()):
+                continue
+            op = m.end() - 1
+            cp = _ch_find_matching(ncs, op, "(", ")")
+            if cp == -1:
+                continue
+            args = _so_split_args(ncs, op + 1, cp)
+            if len(args) < 2 or not _SO_KEY_EV_LIT_RE.match(nc[args[0][0]:args[0][1]]):
+                continue
+            hs, he = args[1]
+            htxt = ncs[hs:he].strip()
+            hbare = re.sub(r"\s+as\s+[A-Za-z0-9_$.<>\[\]\s|&]+$", "", htxt).strip()
+            if _SO_IDENT_RE.match(hbare):
+                fn = _so_find_named_fn(ncs, hbare, m.start())
+                seen0 = frozenset({hbare})
+            else:
+                fn = _so_extract_fn_at(ncs, hs, he)
+                seen0 = frozenset()
+            if fn is None:
+                reason: str | None = "unresolvable document/window keydown handler"
+            else:
+                reason, _ = _so_check_handler(rel, nc, ncs, fn, seen0)
+            if reason:
+                ln = _ch_line_of(raw, m.start())
+                add_finding(
+                    "ui-shortcut-ownership",
+                    f"{rel}:{ln}",
+                    f"unregistered document/window keydown handler ({reason}); "
+                    f"declare remappable shortcuts in `[[ui.shortcuts]]` in `{hint}` "
+                    "(only Tier-2 WAI-ARIA/Escape handlers may attach to document/window)",
+                )
+
+    # Fast [[ui.shortcuts]] manifest parity check (namespace, sacred, bare one-way, collisions).
+    if tomllib is None or not (root / "plugins").is_dir():
+        return
+    allowed_keys = {"command", "chord", "when", "args", "title", "description", "platform", "presets", "door"}
+    all_presets = ("minimal", "standard", "vim", "emacs")
+    mod_alias = {
+        "mod": "Mod", "ctrl": "Ctrl", "control": "Ctrl", "alt": "Alt", "option": "Alt", "opt": "Alt",
+        "shift": "Shift", "meta": "Meta", "cmd": "Meta", "command": "Meta", "super": "Meta", "win": "Meta",
+    }
+    punct = {
+        "Period": ".", "Comma": ",", "Slash": "/", "Backslash": "\\", "Semicolon": ";", "Quote": "'",
+        "Backquote": "`", "Minus": "-", "Equal": "=", "BracketLeft": "[", "BracketRight": "]",
+    }
+    keys_map = {
+        "escape": "Escape", "esc": "Escape", "enter": "Enter", "return": "Enter", "tab": "Tab",
+        "space": "Space", " ": "Space", "backspace": "Backspace", "delete": "Delete", "del": "Delete",
+        "insert": "Insert", "home": "Home", "end": "End", "pageup": "PageUp", "pagedown": "PageDown",
+        "arrowup": "ArrowUp", "up": "ArrowUp", "arrowdown": "ArrowDown", "down": "ArrowDown",
+        "arrowleft": "ArrowLeft", "left": "ArrowLeft", "arrowright": "ArrowRight", "right": "ArrowRight",
+        "plus": "+",
+    }
+    for pk, pv in punct.items():
+        keys_map[pk.lower()] = pk
+        keys_map[pv] = pk
+    spunct = set('?!@#$%^&*()_+{}|:"<>~')
+    cmd_re = re.compile(r"^[a-z][a-z0-9_-]{0,62}(?:\.[a-z][a-z0-9_-]{0,62})+$")
+    door_rank = {"read": 0, "two-way": 1, "two_way": 1, "one-way": 2, "one_way": 2}
+
+    def _parse_stroke(raw_s: str) -> tuple[frozenset[str], str] | None:
+        s = raw_s.strip()
+        if not s:
+            return None
+        ps = ["+"] if s == "+" else ([*s[:-2].split("+"), "+"] if s.endswith("++") else s.split("+"))
+        if any(not x for x in ps):
+            return None
+        mods: set[str] = set()
+        for mp in ps[:-1]:
+            ma = mod_alias.get(mp.lower())
+            if not ma or ma in mods:
+                return None
+            mods.add(ma)
+        leaf = ps[-1]
+        if len(ps) == 1 and len(leaf) == 1 and "A" <= leaf <= "Z":
+            mods.add("Shift")
+        if len(leaf) == 1 and (("a" <= leaf.lower() <= "z") or ("0" <= leaf <= "9") or leaf in spunct):
+            k: str | None = leaf.lower()
+        elif leaf.lower() in keys_map:
+            k = keys_map[leaf.lower()]
+        elif re.fullmatch(r"f([1-9]|1\d|2[0-4])", leaf, re.I):
+            k = f"F{leaf[1:]}"
+        else:
+            k = None
+        if not k:
+            return None
+        if k in spunct:
+            mods.discard("Shift")
+        return frozenset(mods), k
+
+    def _expand(st: tuple[frozenset[str], str], plat: str) -> str:
+        ms = {("Meta" if plat == "mac" else "Ctrl") if x == "Mod" else x for x in st[0]}
+        return "+".join([*(m for m in ("Ctrl", "Alt", "Shift", "Meta") if m in ms), st[1]])
+
+    sacred_raw = (
+        [f"Mod+{k}" for k in "c x v a w t n r l q h m + = - 0 Tab".split()]
+        + [f"Mod+Shift+{k}" for k in "t n r i j c Escape".split()]
+        + [f"Ctrl+{k}" for k in "w t n Tab Shift+Tab PageUp PageDown".split()]
+        + [f"Alt+{k}" for k in "Tab F4 ArrowLeft ArrowRight Space Escape".split()]
+        + ["F5", "F11", "F12", "Tab", "Shift+Tab"]
+    )
+    def _exp_set(chords: list[str] | tuple[str, ...], pl: str) -> set[str]:
+        return {_expand(st, pl) for c in chords if (st := _parse_stroke(c)) is not None}
+
+    sacred = {pl: _exp_set(sacred_raw, pl) for pl in ("mac", "other")}
+    undo_keys = {
+        "mac": _exp_set(("Mod+z", "Mod+Shift+z"), "mac"),
+        "other": _exp_set(("Mod+z", "Mod+Shift+z", "Ctrl+y"), "other"),
+    }
+
+    def _split_top_op(expr: str, op: str) -> list[str]:
+        out, depth, q, cur, i = [], 0, "", 0, 0
+        while i < len(expr):
+            ch = expr[i]
+            if q:
+                if ch == "\\":
+                    i += 2
+                    continue
+                if ch == q:
+                    q = ""
+            elif ch in "'\"":
+                q = ch
+            elif ch in "([":
+                depth += 1
+            elif ch in ")]":
+                depth -= 1
+            elif depth == 0 and expr.startswith(op, i):
+                out.append(expr[cur:i].strip())
+                cur = i + len(op)
+                i = cur
+                continue
+            i += 1
+        out.append(expr[cur:].strip())
+        return out
+
+    def _when_clauses(expr: str) -> list[tuple[dict[str, set[str]], dict[str, set[str]], dict[str, bool]]]:
+        s = expr.strip()
+        if not s:
+            return [({}, {}, {})]
+        clauses = []
+        for branch in _split_top_op(s, "||"):
+            eq: dict[str, set[str]] = {}
+            ne: dict[str, set[str]] = {}
+            bl: dict[str, bool] = {}
+            for atom in _split_top_op(branch, "&&"):
+                a = atom.strip()
+                while a.startswith("(") and a.endswith(")") and _ch_find_matching(a, 0, "(", ")") == len(a) - 1:
+                    a = a[1:-1].strip()
+                em = re.fullmatch(r"""([A-Za-z_][\w.-]*)\s*(==|!=)\s*(['"])([^'"]*)\3""", a)
+                if em:
+                    if em.group(2) == "==":
+                        eq[em.group(1)] = (eq[em.group(1)] & {em.group(4)}) if em.group(1) in eq else {em.group(4)}
+                    else:
+                        ne.setdefault(em.group(1), set()).add(em.group(4))
+                    continue
+                im = re.fullmatch(r"([A-Za-z_][\w.-]*)\s+in\s+\[(.*)\]", a)
+                if im:
+                    vals = {vm.group(2) for vm in re.finditer(r"""(['"])([^'"]*)\1""", im.group(2))}
+                    if vals:
+                        eq[im.group(1)] = (eq[im.group(1)] & vals) if im.group(1) in eq else vals
+                    continue
+                bm = re.fullmatch(r"(!)?\s*([A-Za-z_][\w.-]*)", a)
+                if bm:
+                    bl[bm.group(2)] = bm.group(1) is None
+            clauses.append((eq, ne, bl))
+        return clauses
+
+    def _when_overlaps(wa: str, wb: str) -> bool:
+        for eq1, ne1, b1 in _when_clauses(wa):
+            for eq2, ne2, b2 in _when_clauses(wb):
+                ok = True
+                for k in set(b1) & set(b2):
+                    if b1[k] != b2[k]:
+                        ok = False
+                        break
+                if ok:
+                    for k in set(eq1) | set(eq2):
+                        vals = (eq1[k] & eq2[k]) if (k in eq1 and k in eq2) else (eq1.get(k) or eq2.get(k) or set())
+                        vals = vals - ne1.get(k, set()) - ne2.get(k, set())
+                        if not vals:
+                            ok = False
+                            break
+                if ok:
+                    return True
+        return False
+
+    claimed: list[tuple[str, str, str, list[tuple[frozenset[str], str]], str, tuple[str, ...], tuple[str, ...]]] = []
+    manifests = sorted(
+        (root / "plugins").glob("*/plugin.toml"),
+        key=lambda mp: (0 if mp.parent.name == "workbench" else 1, mp.parent.name),
+    )
+    for mp in manifests:
+        mraw = mp.read_text(encoding="utf-8", errors="ignore")
+        if "shortcuts" not in mraw:
+            continue
+        mrel = mp.relative_to(root).as_posix()
+        try:
+            data = tomllib.loads(mraw)
+        except Exception as exc:
+            add_finding("ui-shortcut-ownership", mrel, f"invalid TOML while checking `[[ui.shortcuts]]`: {exc}")
+            continue
+        ui_tbl = data.get("ui")
+        if not isinstance(ui_tbl, dict) or "shortcuts" not in ui_tbl:
+            continue
+        plugin = data.get("name") if isinstance(data.get("name"), str) else mp.parent.name
+        snake = plugin.replace("-", "_")
+        items = ui_tbl["shortcuts"]
+        if not isinstance(items, list):
+            add_finding("ui-shortcut-ownership", mrel, "`[[ui.shortcuts]]` must be an array of tables")
+            continue
+        if len(items) > 32:
+            add_finding("ui-shortcut-ownership", mrel, f"plugin `{plugin}` declares {len(items)} `[[ui.shortcuts]]` entries (max 32)")
+        cmd_doors: dict[str, int] = {}
+        for ci in ui_tbl.get("commands") if isinstance(ui_tbl.get("commands"), list) else ():
+            if isinstance(ci, dict) and isinstance(ci.get("id"), str) and ci.get("door") in door_rank:
+                cmd_doors[ci["id"].strip()] = max(cmd_doors.get(ci["id"].strip(), 0), door_rank[ci["door"]])
+        for idx, it in enumerate(items):
+            if not isinstance(it, dict):
+                add_finding("ui-shortcut-ownership", mrel, f"`[[ui.shortcuts]][{idx}]` must be a TOML table")
+                continue
+            extra = sorted(set(it) - allowed_keys)
+            if extra:
+                add_finding("ui-shortcut-ownership", mrel, f"`[[ui.shortcuts]][{idx}]` unknown key(s): {extra}")
+                continue
+            cmd = it.get("command")
+            chord = it.get("chord")
+            if not isinstance(cmd, str) or len(cmd.encode("utf-8")) > 128 or not cmd_re.fullmatch(cmd) or cmd.split(".", 1)[0] not in (plugin, snake):
+                add_finding("ui-shortcut-ownership", mrel, f"`[[ui.shortcuts]][{idx}]` command `{cmd}` violates plugin `{plugin}` namespace (expected `{plugin}.*`)")
+                continue
+            if not isinstance(chord, str):
+                add_finding("ui-shortcut-ownership", mrel, f"`[[ui.shortcuts]][{idx}]` `chord` must be a string")
+                continue
+            when = it.get("when", "")
+            if not isinstance(when, str):
+                add_finding("ui-shortcut-ownership", mrel, f"`[[ui.shortcuts]][{idx}]` `when` must be a string")
+                continue
+            when_nostr = re.sub(r"'[^']*'|\"[^\"]*\"", " ", when)
+            bad_ctx = [
+                km.group(0)
+                for km in re.finditer(r"\bplugin\.([\w-]+)(?:\.[\w-]+)+", when_nostr, re.I)
+                if km.group(1) not in (plugin, snake)
+            ]
+            if bad_ctx:
+                add_finding("ui-shortcut-ownership", mrel, f"`[[ui.shortcuts]][{idx}]` context key `{bad_ctx[0]}` violates plugin `{plugin}` namespace")
+                continue
+            plat_raw = it.get("platform", "all")
+            if plat_raw not in ("all", "mac", "other"):
+                add_finding("ui-shortcut-ownership", mrel, f"`[[ui.shortcuts]][{idx}]` invalid platform `{plat_raw}`")
+                continue
+            plats = ("mac", "other") if plat_raw == "all" else (plat_raw,)
+            pr_raw = it.get("presets")
+            if pr_raw is None:
+                presets: tuple[str, ...] = all_presets
+            elif isinstance(pr_raw, list) and pr_raw and all(x in all_presets for x in pr_raw) and len(set(pr_raw)) == len(pr_raw):
+                presets = tuple(pr_raw)
+            else:
+                add_finding("ui-shortcut-ownership", mrel, f"`[[ui.shortcuts]][{idx}]` invalid `presets` `{pr_raw}`")
+                continue
+            dr = cmd_doors.get(cmd, 0)
+            if "door" in it:
+                if it["door"] not in door_rank:
+                    add_finding("ui-shortcut-ownership", mrel, f"`[[ui.shortcuts]][{idx}]` invalid `door` `{it['door']}`")
+                    continue
+                dr = max(dr, door_rank[it["door"]])
+            if chord == "":
+                continue
+            parts = chord.strip().split()
+            parsed = [_parse_stroke(x) for x in parts] if 1 <= len(parts) <= 4 else []
+            if not parsed or any(x is None for x in parsed):
+                add_finding("ui-shortcut-ownership", mrel, f"`[[ui.shortcuts]][{idx}]` invalid chord `{chord}`")
+                continue
+            strokes = [x for x in parsed if x is not None]
+            sacred_hit = next(
+                (pl for pl in plats if _expand(strokes[0], pl) in sacred[pl] or (_expand(strokes[0], pl) in undo_keys[pl] and _when_overlaps(when, "focus.editable"))),
+                None,
+            )
+            if sacred_hit:
+                add_finding("ui-shortcut-ownership", mrel, f"`[[ui.shortcuts]][{idx}]` chord `{chord}` is a sacred shortcut on `{sacred_hit}`")
+                continue
+            fmods, fkey = strokes[0]
+            is_bare = (not fmods) or (fmods == {"Shift"} and (len(fkey) == 1 or fkey in punct))
+            if len(strokes) == 1 and is_bare and dr == 2:
+                add_finding("ui-shortcut-ownership", mrel, f"`[[ui.shortcuts]][{idx}]` bare chord `{chord}` cannot bind one-way command `{cmd}`")
+                continue
+            collided = False
+            for pl in plats:
+                seq = [_expand(st, pl) for st in strokes]
+                for cp_plug, cp_cmd, cp_chord, cp_st, cp_when, cp_plats, cp_presets in claimed:
+                    if pl not in cp_plats or not (set(presets) & set(cp_presets)):
+                        continue
+                    pseq = [_expand(st, pl) for st in cp_st]
+                    n = min(len(seq), len(pseq))
+                    if seq[:n] == pseq[:n] and _when_overlaps(when, cp_when):
+                        add_finding(
+                            "ui-shortcut-ownership",
+                            mrel,
+                            f"`[[ui.shortcuts]][{idx}]` chord `{chord}` for `{cmd}` conflicts with `{cp_chord}` for `{cp_cmd}` (owned by `{cp_plug}`) on `{pl}`",
+                        )
+                        collided = True
+                        break
+                if collided:
+                    break
+            if not collided:
+                claimed.append((plugin, cmd, chord, strokes, when, plats, presets))
+
+
+_so_check_ui_shortcut_ownership()
+
 # 10h (v2 CEM 2.1.0, /llms.txt, dev fixture parity, 0 prod gallery leaks & <= 30 KiB gz critical boot; ui/SPEC.md §§1.2, 8.4):
 v2_css_stems = sorted(p.stem for p in (ui_dir / "components").glob("*.css")) if (ui_dir / "components").is_dir() else []
 if has_v2_theme and v2_css_stems:
@@ -7113,7 +7937,7 @@ if not ui_only:
                     add_finding("security-door-class", f"{rel_sh}:{idx}", "networked package install forbidden in build/verifier scripts (use internal packages)")
 
     # 11h: docs-skill-paths (all repo-relative paths cited in plugins/flywheel/skills/flywheel and ui/skills/**/*.md exist on disk; 0 dead refs)
-    SKILL_PATH_ROOTS = ("core", "host", "imp", "plugins", "ui", "eval", "mobile", "skills", "specs", "verifiers")
+    SKILL_PATH_ROOTS = ("core", "host", "imp", "plugins", "ui", "eval", "mobile", "push-relay", "skills", "specs", "verifiers")
     dead_skill_refs = ("plugins/agent", "plugins/config", "impromptu_config", "impromptu_host")
     for legacy_dev_skill in ("developing-impromptu", "developing-impromptu-ui"):
         if (root / "skills" / legacy_dev_skill).exists():
@@ -7715,6 +8539,7 @@ if not ui_only:
         r"^specs/adr/[a-z0-9][a-z0-9_-]*\.md$",
         r"^(?:core|imp|eval|ui|plugins|skills|agents|verifiers)/(?:README|SPEC)\.md$",
         r"^mobile/(?:ios/)?README\.md$",
+        r"^push-relay/README\.md$",
         r"^plugins/[a-z0-9_-]+/(?:README|SPEC)\.md$",
         r"^plugins/[a-z0-9_-]+/ui/README\.md$",
         r"^ui/(?:components|core|theme|gallery|embedded_assets)/README\.md$",
@@ -7895,7 +8720,7 @@ if not ui_only:
     _SPEC_REF_RE = re.compile(r"(?<![A-Za-z0-9_./:-])specs/([A-Za-z0-9_/-]+\.md)\b")
     _MD_LINK_RE = re.compile(r'\[[^\]]*\]\(([^)\s]+)(?:\s+"[^"]*")?\)')
     _MD_INLINE_CODE_RE = re.compile(r"(`+)[^`]*?\1")
-    _REPO_PATH_ROOTS = ("core", "imp", "plugins", "ui", "eval", "mobile", "skills", "specs", "agents", "verifiers")
+    _REPO_PATH_ROOTS = ("core", "imp", "plugins", "ui", "eval", "mobile", "push-relay", "skills", "specs", "agents", "verifiers")
     _BT_REPO_PATH_RE = re.compile(r"`((?:" + "|".join(_REPO_PATH_ROOTS) + r")/[A-Za-z0-9_./-]+)`")
     _EXTLESS_REPO_FILES = frozenset({"BUILD", "LICENSE", "OWNERS", "METADATA"})
     _OPTIONAL_LAZY_DIRS = frozenset({"specs/adr", "mobile/dist", "mobile/www"})
@@ -11955,7 +12780,7 @@ else:
     _pg_tops = (
         [ui_dir, mobile_dir] + plugin_ui_dirs
         if ui_only
-        else [root / "core", root / "imp", root / "plugins", ui_dir, mobile_dir, root / "eval"]
+        else [root / "core", root / "imp", root / "plugins", ui_dir, mobile_dir, push_relay_dir, root / "eval"]
     )
     for _pg_cat, _pg_loc, _pg_msg in scan_path_encoded_files(
         root,
@@ -12036,6 +12861,7 @@ else:
             eval_dir,
             ui_dir,
             mobile_dir,
+            push_relay_dir,
             root / "scripts",
             root / "skills",
             root / "verifiers",
@@ -14990,6 +15816,7 @@ if not ui_only:
         root / "ui/tests",
         root / "eval/tests",
         root / "mobile/rust/tests",
+        root / "push-relay/tests",
     ]
     if plugins_dir.is_dir():
         for _ent in sorted(plugins_dir.iterdir()):
@@ -15101,6 +15928,7 @@ _HARD_FAIL_CATEGORIES = frozenset({
     "provider-onboarding",
     "store-contract-parity",
     "ui-connection-hygiene",
+    "ui-shortcut-ownership",
     "ui-scroll-contract",
     "ui-skills-inventory-sync",
     "ui-primitive-drift",
@@ -15141,6 +15969,8 @@ if [[ "${UI_ONLY}" == "0" && -f "${ROOT}/verifiers/arch_ratchet.toml" && -f "${R
     local src
     for src in \
       "${ROOT}"/plugins/services/src/contracts/arch*.rs \
+      "${ROOT}/plugins/services/src/shortcuts.rs" \
+      "${ROOT}"/plugins/services/src/shortcuts/*.rs \
       "${ROOT}/imp/src/cli/inspect.rs" \
       "${ROOT}/plugins/services/Cargo.toml"; do
       if [[ -f "${src}" && "${src}" -nt "${bin}" ]]; then

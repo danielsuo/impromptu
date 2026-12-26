@@ -396,4 +396,86 @@ describe('task-447: Swarm Chat & Thread scroll-pin & continuity', () => {
     assert.equal(removed, true, 'acked outbox entry must remove stale inline outbox bar');
     ac.abort();
   });
+
+  it('task-487: preserveFeedBottom never snaps back via jumpToLatest during active upward touch/wheel gesture inside <=24px', () => {
+    const preserve = actMod['preserveFeedBottom'] as (
+      feed: { pinned: { peek(): boolean }; scrollerElement: HTMLElement | null; jumpToLatest(): void },
+      mutate: () => boolean,
+      opts?: { visible?: boolean; rebase?: boolean; bottomPx?: number },
+    ) => boolean;
+    const pinned = signal(true);
+    let jumps = 0;
+    const listeners = new Map<string, Set<(ev: unknown) => void>>();
+    const docListeners = new Map<string, Set<(ev: unknown) => void>>();
+    const mkAdd = (m: Map<string, Set<(ev: unknown) => void>>) =>
+      (type: string, fn: (ev: unknown) => void, opts?: AddEventListenerOptions) => {
+        if (opts?.signal?.aborted) return;
+        let s = m.get(type); if (!s) { s = new Set(); m.set(type, s); }
+        s.add(fn);
+        opts?.signal?.addEventListener('abort', () => s?.delete(fn), { once: true });
+      };
+    const emit = (m: Map<string, Set<(ev: unknown) => void>>, type: string, ev: Record<string, unknown>) => {
+      for (const fn of [...(m.get(type) ?? [])]) fn(ev);
+    };
+    const doc = {
+      activeElement: null,
+      documentElement: { clientWidth: 375, clientHeight: 812 },
+      defaultView: {
+        innerWidth: 375,
+        innerHeight: 812,
+        visualViewport: null,
+        getComputedStyle: () => ({ getPropertyValue: () => '' }),
+        matchMedia: () => ({ matches: true }),
+        addEventListener() {},
+        removeEventListener() {},
+      },
+      addEventListener: mkAdd(docListeners),
+      removeEventListener() {},
+    };
+    const sc = {
+      hidden: false,
+      parentElement: null,
+      clientHeight: 700,
+      clientWidth: 375,
+      _sh: 2400,
+      scrollTop: 1692, // dist = 8px (<= 24px) during active pull-down!
+      ownerDocument: doc,
+      get scrollHeight() { return this._sh; },
+      hasAttribute: () => false,
+      getAttribute: () => null,
+      contains: () => false,
+      closest: () => null,
+      addEventListener: mkAdd(listeners),
+      removeEventListener() {},
+    };
+    const ac = new AbortController();
+    const guard = scrollHelpers.attachBottomPinGuard(sc as unknown as HTMLElement, {
+      signal: ac.signal,
+      isAuto: () => false,
+      onLayout: () => {},
+      isUserUp: (bp) => sc._sh - sc.clientHeight - sc.scrollTop > bp,
+    });
+    guard.setActive(true);
+    const feed = {
+      pinned,
+      scrollerElement: sc as unknown as HTMLElement,
+      jumpToLatest() { jumps++; sc.scrollTop = Math.max(0, sc._sh - sc.clientHeight); pinned.value = true; },
+    };
+
+    // Active touch pull-down at dist=8px (<= 24px): preserveFeedBottom MUST NOT snap back!
+    emit(listeners, 'touchstart', { touches: [{ clientX: 180, clientY: 620 }], target: sc });
+    emit(docListeners, 'touchmove', { touches: [{ clientX: 180, clientY: 632 }], target: sc });
+    assert.equal(preserve(feed, () => { sc._sh = 2440; return true; }, { rebase: true }), true);
+    assert.equal(jumps, 0, 'preserveFeedBottom must not call jumpToLatest during active touch drag inside <=24px');
+    assert.equal(sc.scrollTop, 1692);
+
+    // End touch and reset to bottom with no active gesture -> idle preserveFeedBottom still flushes.
+    emit(docListeners, 'touchend', { touches: [] });
+    guard.drain(true);
+    sc.scrollTop = sc._sh - sc.clientHeight;
+    assert.equal(preserve(feed, () => { sc._sh = 2480; return true; }, { rebase: true }), true);
+    assert.equal(jumps, 1, 'idle pinned preserveFeedBottom must still call jumpToLatest');
+    assert.equal(sc.scrollTop, 1780);
+    ac.abort();
+  });
 });

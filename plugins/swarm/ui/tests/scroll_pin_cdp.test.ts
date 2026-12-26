@@ -1263,4 +1263,359 @@ describe('task-447: Chat & Thread bottom-scroll pin CDP regression', { skip: SKI
     assert.equal(core.omniShReads, 0, `P2-2 omniShReads: ${diag}`);
     assert.ok(!sbDrag.fp && sbDrag.dist > 100, `scrollbar drag: ${diag}`);
   });
+
+  // task-487: Frame-sampled touch pull-down regression across 375x812, 443x862, and 1440x900
+  // covering Chat and Thread: tap near bottom / above omnibox, slow & fast pull-down across
+  // 0..24..120px with (a) concurrent DOM mutations/SSE/activity/read-marker/reserve updates,
+  // (b) unmeasured variable-height tall/short upper rows entering the virtual window, and
+  // (c) focused/unfocused omnibox keyboard transition, asserting 0 backward snap frames,
+  // clean unpin, and intact bottom re-pin when scrolling back down.
+  for (const vp of [
+    { label: '375x812 mobile', w: 375, h: 812, mobile: true, qs: '?dir=ltr&motion=full&ios=1' },
+    { label: '443x862 mobile', w: 443, h: 862, mobile: true, qs: '?dir=ltr&motion=full' },
+    { label: '1440x900 desktop', w: 1440, h: 900, mobile: false, qs: '?dir=ltr&motion=full' },
+  ] as const) {
+    it(`task-487: monotonic pull-down from bottom with concurrent mutations, variable upper rows & KB transition (${vp.label})`, async () => {
+      await boot(vp.w, vp.h, vp.mobile, 2, vp.qs);
+      // Enable touch emulation even on 1440x900 so touch pull-down & wheel paths both run cleanly.
+      await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: true });
+
+      const runSurface = async (surface: 'chat' | 'thread'): Promise<void> => {
+        const feedSel = surface === 'chat' ? '#pane-chat imp-feed' : '#pane-chat-detail imp-feed';
+
+        // Seed variable-height tall/short older messages so pulling down crosses unmeasured upper rows.
+        const geo = await cdp.ev<{
+          x: number;
+          yRow: number;
+          yPad: number;
+          top0: number;
+          maxTop0: number;
+          pinned0: boolean;
+        }>(`(async () => {
+          const raf = () => new Promise((r) => requestAnimationFrame(r));
+          const settle = async () => { for (let i = 0; i < 4; i++) await raf(); await new Promise((r) => setTimeout(r, 20)); };
+          const { wb, baseTransport, pageAc } = window.__t447;
+          const now = Date.now();
+          if ('${surface}' === 'thread') {
+            await wb.dispatcher.dispatch('swarm.thread.open', { threadId: 'msg-30' });
+            await settle();
+          }
+          const ops = [];
+          for (let i = 1; i <= 18; i++) {
+            const tall = i % 2 === 1;
+            const id = '${surface}-t487-' + i;
+            const body = tall
+              ? ('Tall upper row ' + i + '\\n\\n' + Array.from({ length: 7 }, (_, j) => '- Line ' + j + ' with variable markdown height and \`code_' + i + '_' + j + '\`.').join('\\n'))
+              : ('Short ' + i);
+            ops.push({
+              PutNode: {
+                id,
+                tags: ['message', 'channel:main'],
+                body: {
+                  author: i % 3 === 0 ? 'agent:lead' : 'human:alice',
+                  body,
+                  created_at: now - 300_000 + i * 500,
+                  channel: 'main',
+                  ...('${surface}' === 'thread' ? { thread_id: 'msg-30' } : {}),
+                },
+              },
+            });
+            if ('${surface}' === 'thread') {
+              ops.push({ PutEdge: { src: id, kind: 'replies_to', dst: 'node:msg-30' } });
+            }
+          }
+          // Add 6 bottom messages so the variable-height rows sit above the initial bottom viewport window.
+          for (let i = 1; i <= 6; i++) {
+            const id = '${surface}-t487-tail-' + i;
+            const body = 'Tail message ' + i + ' near bottom of feed above omnibox.';
+            ops.push({
+              PutNode: {
+                id,
+                tags: ['message', 'channel:main'],
+                body: {
+                  author: 'agent:lead',
+                  body,
+                  created_at: now - 5_000 + i * 50,
+                  channel: 'main',
+                  ...('${surface}' === 'thread' ? { thread_id: 'msg-30' } : {}),
+                },
+              },
+            });
+            if ('${surface}' === 'thread') {
+              ops.push({ PutEdge: { src: id, kind: 'replies_to', dst: 'node:msg-30' } });
+            }
+          }
+          await baseTransport.commit({ storeId: 'default', clientOpId: 't487-seed-${surface}-' + now, preconditions: [], ops }, pageAc.signal);
+          await settle();
+          const f = document.querySelector('${feedSel}');
+          f.jumpToLatest();
+          await settle();
+          const sc = f.scrollerElement;
+          const sr = sc.getBoundingClientRect();
+          const bb = document.querySelector('imp-shell > [data-slot="bottombar"]')?.getBoundingClientRect();
+          const usableBottom = bb && bb.height > 0 ? Math.min(sr.bottom, bb.top) : sr.bottom;
+          const items = Array.from(f.querySelectorAll('.imp-feed-item'));
+          const lastItem = items[items.length - 1];
+          const lr = lastItem ? lastItem.getBoundingClientRect() : sr;
+          const x = Math.round(sr.left + sr.width * 0.5);
+          const yRow = Math.round(Math.max(sr.top + 40, Math.min(usableBottom - 18, lr.top + Math.min(lr.height * 0.5, 24))));
+          const yPad = Math.round(Math.max(sr.top + 40, Math.min(usableBottom - 6, sr.bottom - 10)));
+          return {
+            x,
+            yRow,
+            yPad,
+            top0: +(sc.scrollTop).toFixed(2),
+            maxTop0: +(sc.scrollHeight - sc.clientHeight).toFixed(2),
+            pinned0: f.pinned.peek(),
+          };
+        })()`);
+        assert.equal(geo.pinned0, true, `${vp.label} ${surface}: must start pinned`);
+        assert.ok(geo.maxTop0 > 200, `${vp.label} ${surface}: must overflow (maxTop=${geo.maxTop0})`);
+
+        // Helper to start/stop frame-sampled monitor + concurrent mutation storm.
+        const startMonitor = (mode: 'storm' | 'varrows' | 'kb') => cdp.ev(`(async () => {
+          const raf = () => new Promise((r) => requestAnimationFrame(r));
+          const f = document.querySelector('${feedSel}');
+          const sc = f.scrollerElement;
+          const main = document.querySelector('[data-slot="main"]');
+          f.jumpToLatest();
+          for (let i = 0; i < 4; i++) await raf();
+
+          const lastEl = () => {
+            const rows = f.querySelectorAll('.imp-feed-item');
+            return rows[rows.length - 1] ?? null;
+          };
+          const anchorKey = lastEl()?.dataset.key ?? '';
+          const anchorY = () => {
+            const el = anchorKey ? f.querySelector('.imp-feed-item[data-key="' + anchorKey + '"]') : null;
+            return el ? +(el.getBoundingClientRect().top).toFixed(2) : null;
+          };
+
+          const samples = [];
+          let stop = false;
+          let touchStarted = false;
+          let tickN = 0;
+          let sseSeq = 0;
+          const record = (src) => {
+            if (!touchStarted) return;
+            samples.push({
+              src,
+              top: +(sc.scrollTop).toFixed(2),
+              sh: sc.scrollHeight,
+              ch: sc.clientHeight,
+              dist: +(sc.scrollHeight - sc.clientHeight - sc.scrollTop).toFixed(2),
+              pinned: f.pinned.peek(),
+              ay: anchorY(),
+            });
+          };
+          const onTouchStart = () => { touchStarted = true; record('touchstart'); };
+          const onScroll = () => record('scroll');
+          document.addEventListener('touchstart', onTouchStart, { capture: true, passive: true });
+          sc.addEventListener('scroll', onScroll, { passive: true });
+          const origReserve = main.style.getPropertyValue('--imp-reserve-bottom');
+          const injectedPills = [];
+
+          const step = () => {
+            if (stop) return;
+            if (!touchStarted) { requestAnimationFrame(step); return; }
+            tickN++;
+            record('raf');
+            if ('${mode}' === 'storm' && tickN % 2 === 0) {
+              // Concurrent row height growth (reaction/status), reserve-bottom update, activity trace, and SSE append.
+              const art = f.querySelector('.imp-feed-item[data-key="' + anchorKey + '"] article');
+              if (art && injectedPills.length < 3) {
+                const p = document.createElement('div');
+                p.style.cssText = 'block-size:12px;';
+                p.textContent = 'status-' + tickN;
+                art.appendChild(p);
+                injectedPills.push(p);
+              }
+              main.style.setProperty('--imp-reserve-bottom', (72 + (tickN % 3) * 14) + 'px');
+              if (tickN === 4 || tickN === 8) {
+                sseSeq++;
+                const nid = '${surface}-t487-live-' + Date.now() + '-' + sseSeq;
+                const t = Date.now() + sseSeq;
+                const ops = [{
+                  PutNode: {
+                    id: nid,
+                    tags: ['message', 'channel:main'],
+                    body: {
+                      author: 'agent:lead',
+                      body: 'Concurrent SSE reply ' + sseSeq,
+                      created_at: t,
+                      channel: 'main',
+                      ...('${surface}' === 'thread' ? { thread_id: 'msg-30' } : {}),
+                    },
+                  },
+                }];
+                if ('${surface}' === 'thread') ops.push({ PutEdge: { src: nid, kind: 'replies_to', dst: 'node:msg-30' } });
+                void window.__t447.baseTransport.commit({ storeId: 'default', clientOpId: 't487-live-' + nid, preconditions: [], ops }, window.__t447.pageAc.signal);
+              }
+              if ('${surface}' === 'thread' && tickN === 6) {
+                document.dispatchEvent(new CustomEvent('imp-trace-progress', { detail: { agentId: 'lead', turn: 91, step: 1, seq: 910, kind: 'model.thought', text: 'Working while user pulls down...', createdAt: Date.now() } }));
+              }
+            }
+            requestAnimationFrame(step);
+          };
+          requestAnimationFrame(step);
+          window.__t487Stop = () => {
+            stop = true;
+            document.removeEventListener('touchstart', onTouchStart, { capture: true });
+            sc.removeEventListener('scroll', onScroll);
+            for (const p of injectedPills) p.remove();
+            if (origReserve) main.style.setProperty('--imp-reserve-bottom', origReserve);
+            else main.style.removeProperty('--imp-reserve-bottom');
+            if ('${surface}' === 'thread') {
+              document.dispatchEvent(new CustomEvent('imp-trace-progress', { detail: { agentId: 'lead', turn: 91, step: 1, seq: 911, kind: 'turn.done', status: 'ok', createdAt: Date.now() } }));
+            }
+            return {
+              samples,
+              finalTop: +(sc.scrollTop).toFixed(2),
+              finalDist: +(sc.scrollHeight - sc.clientHeight - sc.scrollTop).toFixed(2),
+              finalPinned: f.pinned.peek(),
+              finalScPinned: sc.atBottom.peek(),
+            };
+          };
+        })()`);
+
+        const stopMonitor = () => cdp.ev<{
+          samples: Array<{ src: string; top: number; sh: number; ch: number; dist: number; pinned: boolean; ay: number | null }>;
+          finalTop: number;
+          finalDist: number;
+          finalPinned: boolean;
+          finalScPinned: boolean;
+        }>(`(async () => {
+          for (let i = 0; i < 4; i++) await new Promise((r) => requestAnimationFrame(r));
+          const res = window.__t487Stop();
+          delete window.__t487Stop;
+          return res;
+        })()`);
+
+        const assertMonotonicPull = (
+          res: {
+            samples: Array<{ src: string; top: number; sh: number; ch: number; dist: number; pinned: boolean; ay: number | null }>;
+            finalTop: number;
+            finalDist: number;
+            finalPinned: boolean;
+          },
+          tag: string,
+          allowAdj: boolean,
+        ): void => {
+          let backwardScrollFrames = 0;
+          let backwardAnchorFrames = 0;
+          let snapToBottomAfterMove = 0;
+          let movedUp = false;
+          for (let i = 1; i < res.samples.length; i++) {
+            const prev = res.samples[i - 1]!;
+            const cur = res.samples[i]!;
+            if (cur.dist > 3 && cur.top < res.samples[0]!.top - 1) movedUp = true;
+            if (movedUp && cur.dist <= 1 && cur.top > prev.top + 1) snapToBottomAfterMove++;
+            if (!allowAdj && cur.top > prev.top + 1) backwardScrollFrames++;
+            // When pulling down (scrolling up), a visible bottom-anchor row moves DOWN on screen (ay increases).
+            // A backward snap-to-bottom jumps ay UP (decreases by > 2px).
+            if (prev.ay !== null && cur.ay !== null && cur.ay < prev.ay - 2) backwardAnchorFrames++;
+          }
+          const diag = JSON.stringify({
+            tag,
+            backwardScrollFrames,
+            backwardAnchorFrames,
+            snapToBottomAfterMove,
+            finalDist: res.finalDist,
+            finalPinned: res.finalPinned,
+            sampleCount: res.samples.length,
+            head: res.samples.slice(0, 12),
+            tail: res.samples.slice(-8),
+          });
+          assert.equal(snapToBottomAfterMove, 0, `${tag}: snapped back to bottom mid-pull: ${diag}`);
+          if (!allowAdj) assert.equal(backwardScrollFrames, 0, `${tag}: scrollTop moved backward during pull-down: ${diag}`);
+          assert.equal(backwardAnchorFrames, 0, `${tag}: visible anchor jumped backward (oscillation): ${diag}`);
+          assert.equal(res.finalPinned, false, `${tag}: must be unpinned after >24px pull-down: ${diag}`);
+          assert.ok(res.finalDist > 40, `${tag}: expected finalDist > 40px, got ${res.finalDist}: ${diag}`);
+        };
+
+        // (a) Slow pull-down from bottom padding/row across 0..24..120px with concurrent DOM/SSE/activity/reserve storm.
+        await startMonitor('storm');
+        const y0a = Math.min(geo.yPad, vp.h - 160);
+        await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: geo.x, y: y0a }] });
+        for (let step = 1; step <= 18; step++) {
+          await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: geo.x, y: y0a + step * 8 }] });
+          await new Promise((r) => setTimeout(r, 24));
+        }
+        await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+        await new Promise((r) => setTimeout(r, 120));
+        const stormRes = await stopMonitor();
+        assertMonotonicPull(stormRes, `${vp.label} ${surface} (a) slow pull + concurrent storm`, false);
+
+        // (b) Fast pull-down crossing unmeasured variable-height tall/short upper rows entering virtual window.
+        await startMonitor('varrows');
+        const y0b = Math.min(geo.yRow, vp.h - 260);
+        await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: geo.x, y: y0b }] });
+        for (let step = 1; step <= 14; step++) {
+          await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: geo.x, y: y0b + step * 18 }] });
+          await new Promise((r) => setTimeout(r, 16));
+        }
+        await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+        await new Promise((r) => setTimeout(r, 160));
+        const varRes = await stopMonitor();
+        assertMonotonicPull(varRes, `${vp.label} ${surface} (b) fast pull + variable upper rows`, true);
+
+        // (c) Focused omnibox -> tap near bottom & pull down (triggers attachKeyboardScrollDismiss + KB resize)
+        //     without bouncing scrollTop back toward bottom, then scroll back down to bottom to verify re-pin.
+        await cdp.ev(`(async () => {
+          const raf = () => new Promise((r) => requestAnimationFrame(r));
+          const f = document.querySelector('${feedSel}');
+          f.jumpToLatest();
+          const inp = document.querySelector('imp-omnibox textarea, imp-omnibox input, imp-composer textarea');
+          if (inp) inp.focus();
+          const shell = document.querySelector('imp-shell');
+          if (shell && ${vp.mobile ? 'true' : 'false'}) {
+            shell.setAttribute('data-kb-open', '');
+            document.documentElement.style.setProperty('--imp-inset-kb', '220px');
+          }
+          for (let i = 0; i < 4; i++) await raf();
+        })()`);
+        await startMonitor('kb');
+        const y0c = Math.min(geo.yRow, Math.round(vp.h * 0.45));
+        await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: geo.x, y: y0c }] });
+        for (let step = 1; step <= 14; step++) {
+          await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: geo.x, y: y0c + step * 10 }] });
+          if (step === 3 && vp.mobile) {
+            await cdp.ev(`(() => {
+              const shell = document.querySelector('imp-shell');
+              shell?.removeAttribute('data-kb-open');
+              document.documentElement.style.removeProperty('--imp-inset-kb');
+            })()`);
+          }
+          await new Promise((r) => setTimeout(r, 20));
+        }
+        await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+        await new Promise((r) => setTimeout(r, 120));
+        const kbRes = await stopMonitor();
+        await cdp.ev(`(() => {
+          document.querySelector('imp-shell')?.removeAttribute('data-kb-open');
+          document.documentElement.style.removeProperty('--imp-inset-kb');
+        })()`);
+        assertMonotonicPull(kbRes, `${vp.label} ${surface} (c) focused omnibox KB dismiss pull-down`, true);
+
+        // (d) Scroll back down to bottom via touch swipe-up (pull finger up) -> re-pins cleanly!
+        const y0d = Math.min(geo.yRow, vp.h - 140);
+        await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: geo.x, y: y0d }] });
+        for (let step = 1; step <= 16; step++) {
+          await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: geo.x, y: Math.max(40, y0d - step * 24) }] });
+          await new Promise((r) => setTimeout(r, 16));
+        }
+        await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+        await new Promise((r) => setTimeout(r, 160));
+        const repin = await cdp.ev<{ dist: number; fp: boolean; sp: boolean }>(`(async () => {
+          for (let i = 0; i < 5; i++) await new Promise((r) => requestAnimationFrame(r));
+          const f = document.querySelector('${feedSel}'), s = f.scrollerElement;
+          return { dist: +(s.scrollHeight - s.clientHeight - s.scrollTop).toFixed(1), fp: f.pinned.peek(), sp: s.atBottom.peek() };
+        })()`);
+        assert.ok(repin.dist <= 24 && repin.fp && repin.sp, `${vp.label} ${surface}: scrolling back down must re-pin: ${JSON.stringify(repin)}`);
+      };
+
+      await runSurface('chat');
+      await runSurface('thread');
+    });
+  }
 });

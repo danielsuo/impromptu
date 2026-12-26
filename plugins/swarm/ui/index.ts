@@ -49,8 +49,10 @@ import {
 import {
   FEED_LAST_READ_STORAGE_KEY,
   type SwarmHistoryApiClient,
+  type SwarmReadCacheLike,
   acquireChannelReadStore,
   acquireFeedUnreadOwners,
+  bindBusReadCache,
   clearBusUnreadCache,
   createHttpHistoryApi,
   lookupHydratedNode,
@@ -83,6 +85,7 @@ import {
   type WaitingSubscribeStoreDelta,
   acquireChannelMuteStore,
   registerWaitingStoreDelta,
+  setBusIdleWarmHint,
   sumUnmutedUnread,
 } from './channel_mute.js';
 import {
@@ -230,6 +233,8 @@ export interface SwarmPluginWidgetHost {
   readonly state?: AnyUiState;
   readonly subscribeStoreDelta?: WaitingSubscribeStoreDelta;
   readonly client?: ImpClient;
+  readonly prefetch?: import('@imp/core/prefetch.js').PrefetchScheduler;
+  readonly setIdleWarmHint?: (kind: 'unread_channel' | 'needs_you', value: string | null) => void;
   readonly frameBridge?: FrameHostBridge;
   readonly getEdges?: () => readonly EdgeRecord[];
   readonly getViewerUserName?: () => string;
@@ -265,6 +270,7 @@ export interface SwarmWorkbenchHost {
   readonly document?: Document;
   readonly state?: { readonly sync?: ReadonlySignal<{ readonly phase?: string }> };
   readonly params?: ReadonlySignal<Readonly<Record<string, string>>>;
+  readonly readCache?: SwarmReadCacheLike | null;
   readonly navigateView: (view: string, extra?: Readonly<Record<string, string>>) => void;
   readonly openDetail?: (value: string, opts?: { readonly pageId?: string; readonly focusOmnibox?: boolean }) => boolean;
   readonly closeDetail?: (pageId?: string) => boolean;
@@ -541,6 +547,9 @@ function attachBackgroundUnreadPublisher(opts: {
  */
 export function registerWidgets(registry: WidgetRegistry, host?: SwarmPluginWidgetHost): void {
   const bgDoc = host?.document ?? (typeof document !== 'undefined' ? document : null);
+  if (host?.setIdleWarmHint && host.signal && bgDoc) {
+    setBusIdleWarmHint(acquireSwarmBus(bgDoc, host.signal), host.setIdleWarmHint, host.signal);
+  }
   if (host?.state && host.signal && host.subscribeStoreDelta && bgDoc) {
     const wBus = acquireSwarmBus(bgDoc, host.signal);
     registerWaitingStoreDelta(wBus, host.subscribeStoreDelta, host.signal);
@@ -777,6 +786,7 @@ export function registerWorkbenchPlugin(wb: SwarmWorkbenchHost): () => void {
   const ac = new AbortController();
   const doc = wb.document ?? (typeof document !== 'undefined' ? document : null);
   const wbBus = doc ? acquireSwarmBus(doc, ac.signal) : null;
+  if (wbBus && wb.readCache) bindBusReadCache(wbBus, wb.readCache, ac.signal);
   const unwindChat: NonNullable<SwarmWorkbenchPageHook['onUnwindDetail']> = (p, c) => {
     const tid = (p['thread'] ?? '').trim();
     if (!tid || !wbBus) return null;

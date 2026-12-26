@@ -1,6 +1,6 @@
 // Headless Chrome CDP test for the Tasks-owned Pipeline tab (`/?view=tasks&tab=pipeline`).
 import assert from 'node:assert/strict';
-import { type ChildProcess, spawn } from 'node:child_process';
+import { type ChildProcess, execFileSync, spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { dirname, extname, resolve } from 'node:path';
@@ -14,6 +14,13 @@ import {
 } from '../../../../ui/tests/interaction_roundtrip.ts';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', '..', '..');
+const TASKS_SHORTCUTS = JSON.parse(
+  execFileSync(
+    'python3',
+    ['-c', 'import json,sys,tomllib; print(json.dumps(tomllib.loads(open(sys.argv[1]).read()).get("ui",{}).get("shortcuts",[])))', resolve(REPO_ROOT, 'plugins/tasks/plugin.toml')],
+    { encoding: 'utf8' },
+  ),
+) as Array<Record<string, unknown>>;
 const REQUIRE_CDP = process.env['IMP_REQUIRE_CDP'] === '1';
 const CHROME = [process.env['IMP_CHROME_BIN'], process.env['CHROME_BIN'], '/usr/bin/google-chrome', '/usr/bin/chromium']
   .find((c): c is string => Boolean(c && existsSync(c))) ?? null;
@@ -95,6 +102,7 @@ const HTML = `<!doctype html><html lang="en"><head>
   </div>
 </div>
 <script type="module">
+import { createKeyEngine } from '/core/key.js';
 import * as reactive from '/core/reactive.js';
 import * as theme from '/theme/theme.js';
 import { registerPageSearchHost, findPageSearch } from '/components/omnibox_helpers.js';
@@ -214,6 +222,24 @@ function syncDetail() {
   }
 }
 
+const hostCmds = new Map();
+const keyEngine = createKeyEngine({
+  preset: 'minimal',
+  target: document,
+  signal: ac.signal,
+  getDoor: (id) => hostCmds.get(id)?.door ?? 'read',
+  onDispatch: (req) => { hostCmds.get(req.command)?.run(req.args ?? {}, { source: 'keyboard', target: req.target }); },
+});
+keyEngine.setContext('view.id', params.view || 'tasks');
+keyEngine.register(${JSON.stringify(TASKS_SHORTCUTS)}.filter((s) => s.chord).map((s) => ({
+  chord: s.chord, command: s.command, when: s.when, layer: 'plugin',
+})), { signal: ac.signal });
+const registerCommand = (spec, sig) => {
+  hostCmds.set(spec.id, spec);
+  const off = () => { if (hostCmds.get(spec.id) === spec) hostCmds.delete(spec.id); };
+  sig?.addEventListener('abort', off, { once: true });
+  return off;
+};
 const board = tasksPlugin.mountTasksBoard(boardSlot, mkCtx('pane:tasks', ac.signal), {
   client,
   offlineCache,
@@ -225,6 +251,8 @@ const board = tasksPlugin.mountTasksBoard(boardSlot, mkCtx('pane:tasks', ac.sign
     return () => deltaSubs.delete(fn);
   },
   navigate,
+  keyEngine,
+  registerCommand,
 });
 syncDetail();
 window.__tp = {

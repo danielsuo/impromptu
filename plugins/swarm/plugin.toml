@@ -27,7 +27,11 @@ emits = [
     "trace.quota_scale_changed",
     "trace.spare_quota_dream",
 ]
-lifecycle_emits = ["wait.opened", "wait.resolved"]
+lifecycle_emits = [
+    "wait.opened",
+    "wait.resolved",
+    "task_dispatch.dag_reconcile",
+]
 requires = ["store"]
 owns_tags = ["waiting:", "attention:"]
 reads_tags = ["view:"]
@@ -62,6 +66,59 @@ dispatch_tasks = { type = ["boolean", "null"], title = "Dispatch tasks", descrip
 watchdog = { type = ["boolean", "null"], title = "Capacity watchdog", description = "Run SwarmCapacityWatchdog on persistent agents (defaults to true for lead, false otherwise)." }
 can_spawn = { type = ["boolean", "null"], title = "Can spawn children", description = "Grant supervisor spawn capability and retain supervisor tools in child role checks (defaults to true for lead, false otherwise)." }
 control_handle = { type = ["string", "null"], title = "Control handle", description = "Shared supervisor:<target> control-event handle (empty string disables shared handle; defaults to supervisor:role:lead for lead)." }
+
+[[config_schema."x-sections"]]
+type = "object"
+additionalProperties = false
+"x-section" = "swarm.task_dispatch.dag_reconcile"
+"x-category" = "swarm"
+"x-title" = "DAG Unlock Reconciler"
+"x-description" = "Boot, recovery, and periodic DAG unlock sweep settings."
+"x-order" = 44
+"x-reload" = "hot"
+
+[config_schema."x-sections".properties.enabled]
+type = "boolean"
+default = true
+title = "Enable DAG reconciler"
+description = "Run boot, recovery, and periodic DAG unlock sweeps."
+"x-reload" = "hot"
+
+[config_schema."x-sections".properties.interval_secs]
+type = "integer"
+minimum = 1
+maximum = 86400
+default = 300
+title = "Reconcile interval (s)"
+description = "Seconds between periodic zero-token DAG unlock sweeps."
+"x-reload" = "hot"
+
+[config_schema."x-sections".properties.wake_cooldown_secs]
+type = "integer"
+minimum = 1
+maximum = 604800
+default = 3600
+title = "Digest wake cooldown (s)"
+description = "Cooldown before repeating an unchanged bottleneck digest."
+"x-reload" = "hot"
+
+[config_schema."x-sections".properties.min_free_disk_mib]
+type = "integer"
+minimum = 0
+maximum = 1048576
+default = 256
+title = "Min free disk (MiB)"
+description = "Free disk floor required to admit workers (0 disables)."
+"x-reload" = "hot"
+
+[config_schema."x-sections".properties.min_free_mem_mib]
+type = "integer"
+minimum = 0
+maximum = 1048576
+default = 256
+title = "Min free memory (MiB)"
+description = "Available RAM floor required to admit workers (0 disables)."
+"x-reload" = "hot"
 
 [[config_schema."x-sections"]]
 type = "object"
@@ -225,6 +282,7 @@ emit_allow = [
     "trace.wake_coalesced",
     "trace.quota_scale_changed",
     "trace.spare_quota_dream",
+    "task_dispatch.dag_reconcile",
     "store.commit.apply",
 ]
 
@@ -379,7 +437,7 @@ description = "Smooth, hysteresis- and cooldown-guarded concurrency scale-down b
 enabled = { type = "boolean", default = true, description = "Enable smooth concurrency scale-down when quota headroom drops below start_pct." }
 start_pct = { type = "integer", minimum = 1, maximum = 100, default = 25, description = "Headroom percentage (<= min_remaining_pct) below which background pool concurrency scales down." }
 floor_pct = { type = "integer", minimum = 0, maximum = 99, default = 5, description = "Headroom percentage (< start_pct) at or below which background pool concurrency reaches min_concurrent." }
-hysteresis_pct = { type = "integer", minimum = 0, maximum = 100, default = 3, description = "Extra headroom percentage above a step threshold required before scaling back up." }
+hysteresis_pct = { type = "integer", minimum = 0, maximum = 100, default = 5, description = "Extra headroom percentage above a step threshold required before scaling back up." }
 cooldown_ms = { type = "integer", minimum = 0, default = 60000, description = "Minimum dwell time in ms after a scale transition before scaling back up (0 disables)." }
 min_concurrent = { type = "integer", minimum = 1, default = 1, description = "Minimum concurrent background workers preserved while scaled down before QuotaGuard hard-stop." }
 steps = { type = "integer", minimum = 1, maximum = 20, default = 5, description = "Discrete scale steps from 0 (floor) to steps (full)." }
@@ -1235,6 +1293,28 @@ paradigm = "imp.module@1"
 block = "swarm.agents_pet"
 size_slot = "sm"
 max_rows = 5
+
+[[ui.shortcuts]]
+command = "swarm.thread.close"
+chord = ""
+when = "view.id == 'chat'"
+title = "Close thread"
+description = "Close the active reply thread pane."
+door = "two-way"
+
+[[ui.shortcuts]]
+command = "swarm.chat.find"
+chord = ""
+title = "Find in Chat"
+description = "Filter Omni-Chat messages by text, @agent, or tag."
+door = "two-way"
+
+[[ui.shortcuts]]
+command = "swarm.chat.mark_read"
+chord = ""
+title = "Mark Chat as read"
+description = "Clear the unread Chat indicator."
+door = "two-way"
 
 [[commands]]
 id = "swarm.open_chat"

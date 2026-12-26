@@ -49,9 +49,9 @@ export interface FlywheelQueuedTriageEntry {
 export type FlywheelSuiteDrawerTab = 'findings' | 'checks' | 'runs';
 
 /** Number of findings rendered per page inside the Suite Detail drawer. */
-export const FLYWHEEL_HEALTH_FINDINGS_PAGE_SIZE = 12;
+const FLYWHEEL_HEALTH_FINDINGS_PAGE_SIZE = 12;
 /** Maximum number of recent suite execution rows rendered in the Runs tab. */
-export const FLYWHEEL_HEALTH_RUNS_LIMIT = 12;
+const FLYWHEEL_HEALTH_RUNS_LIMIT = 12;
 const DEFAULT_HEALTH_SUITE_SLOTS = 5;
 const MAX_HEALTH_SUITE_SLOTS = 12;
 const MINUTE_MS = 60_000;
@@ -414,7 +414,7 @@ const QUICK_FILTERS: readonly { readonly id: HealthQuickFilter; readonly label: 
   { id: 'passing', label: 'Passing' },
 ]);
 
-export function hEl<K extends keyof HTMLElementTagNameMap>(
+function hEl<K extends keyof HTMLElementTagNameMap>(
   doc: Document,
   tag: K,
   className?: string,
@@ -438,7 +438,7 @@ function hChip(doc: Document, text: string, tone?: HealthTone, className = 'fw-c
 }
 
 /** Creates a small `<imp-icon>` element shared across Flywheel renderers. */
-export function hIcon(doc: Document, name?: string, hidden = false): HTMLElement {
+function hIcon(doc: Document, name?: string, hidden = false): HTMLElement {
   const ic = doc.createElement('imp-icon');
   if (name) ic.setAttribute('name', name);
   ic.setAttribute('size', 'sm');
@@ -447,7 +447,7 @@ export function hIcon(doc: Document, name?: string, hidden = false): HTMLElement
 }
 
 /** Syncs offline reason/queueable dataset attributes and tooltip text on a button. */
-export function setOfflineHint(
+function setOfflineHint(
   btn: HTMLButtonElement,
   offline: boolean,
   queueable = false,
@@ -542,11 +542,11 @@ export function normalizeTriageCounts(
   };
 }
 
-export function isHealthSuiteConfigured(suite: Pick<FlywheelHealthSuite, 'configured'>): boolean {
+function isHealthSuiteConfigured(suite: Pick<FlywheelHealthSuite, 'configured'>): boolean {
   return suite.configured !== false;
 }
 
-export function isHealthSuiteActive(
+function isHealthSuiteActive(
   suite: Pick<FlywheelHealthSuite, 'enabled' | 'configured'>,
 ): boolean {
   return suite.configured !== false && suite.enabled !== false;
@@ -636,7 +636,7 @@ export function classifyHealthMetric(metric: FlywheelHealthMetric): ClassifiedHe
   };
 }
 
-export function describeHealthSuite(suite: FlywheelHealthSuite): HealthSuiteDescriptor {
+function describeHealthSuite(suite: FlywheelHealthSuite): HealthSuiteDescriptor {
   const gate = normalizeGate(suite.gate);
   const gateTag =
     gate === 'blocking' ? 'Blocks landing' : gate === 'advisory' ? 'Advisory' : 'Triage';
@@ -1002,7 +1002,7 @@ function buildSuiteOneLine(
   return parts.join(' · ');
 }
 
-export function extractTaskRefs(text: string): readonly string[] {
+function extractTaskRefs(text: string): readonly string[] {
   const out: string[] = [];
   for (const m of text.matchAll(TASK_REF_RE)) {
     const id = m[0].toLowerCase();
@@ -1921,7 +1921,7 @@ export class FlywheelHealthRenderer {
 }
 
 /** Renders the inline dry-run `sync_dag_edges` diff card and apply action. */
-export function renderInlineDagPreview(
+function renderInlineDagPreview(
   doc: Document,
   dag: FlywheelSuiteDrawerDagPreview,
   offline: boolean,
@@ -2068,6 +2068,7 @@ function appendBoundSuiteActions(
     const tid = res.task_id;
     const b = hBtn(doc, 'fw-btn', `View ${tid}`);
     b.dataset['findingAction'] = 'view-task';
+    b.dataset['taskId'] = tid;
     b.addEventListener('click', () => inp.onSelectTask(tid, b));
     bar.append(b);
   }
@@ -2122,6 +2123,7 @@ function appendSuiteFindingRow(
     for (const tid of pv.taskRefs) {
       const tb = hBtn(doc, 'fw-link-chip', tid);
       tb.dataset['findingAction'] = 'inspect-task-ref';
+      tb.dataset['taskId'] = tid;
       tb.addEventListener('click', () => inp.onSelectTask(tid, tb));
       meta.append(tb);
     }
@@ -2227,7 +2229,7 @@ export function buildSuiteDrawerSubline(
 }
 
 /** Pure DOM renderer for the 3-tab (`Findings | Checks | Runs`) Suite inspection drawer (`specs/flywheel.md` §4.2). */
-export function renderSuiteDrawerContent(inp: FlywheelSuiteDrawerInput): void {
+function renderSuiteDrawerContent(inp: FlywheelSuiteDrawerInput): void {
   const { doc, body, suite } = inp;
   const configured = isHealthSuiteConfigured(suite);
   const active = isHealthSuiteActive(suite);
@@ -2587,7 +2589,7 @@ export function isFlywheelExternalExecutor(executor: string | null | undefined):
 }
 /** Viewport width (px) strictly below which Flywheel activates mobile layout and `<imp-sheet>`. */
 export const FLYWHEEL_MOBILE_BREAKPOINT_PX = 768;
-export const FLYWHEEL_NEEDS_YOU_CAP = 5;
+const FLYWHEEL_NEEDS_YOU_CAP = 5;
 /** Maximum `Needs You` cards shown before expanding on mobile (`specs/flywheel.md` §4.3 #2). */
 export const FLYWHEEL_MOBILE_NEEDS_YOU_CAP = 3;
 /** Default reversible snooze duration (24 h) for mobile swipe-to-snooze and quick Snooze CTA. */
@@ -2713,7 +2715,7 @@ export function computeProseMissingDeps(
 }
 
 /** Canonical dismissal reason options shown in the Triage Finding drawer. */
-export const FLYWHEEL_DISMISS_REASONS: ReadonlyArray<{ readonly id: string; readonly label: string }> =
+const FLYWHEEL_DISMISS_REASONS: ReadonlyArray<{ readonly id: string; readonly label: string }> =
   Object.freeze([
     { id: 'wont_fix', label: "Won't fix" },
     { id: 'false_positive', label: 'False positive' },
@@ -3297,7 +3299,7 @@ export interface FlywheelViewStatePatch {
 }
 
 /** Canonical short display labels for Flywheel attention item kinds. */
-export const ATTENTION_KIND_LABELS: Readonly<Record<FlywheelAttentionKind, string>> = Object.freeze({
+const ATTENTION_KIND_LABELS: Readonly<Record<FlywheelAttentionKind, string>> = Object.freeze({
   breaker: 'Breaker',
   train: 'Train',
   parked: 'Parked',
@@ -3999,7 +4001,7 @@ function attentionPipelineFocus(it: FlywheelAttentionItem): string | null {
   return null;
 }
 
-export function attentionDrawerTarget(it: FlywheelAttentionItem): FlywheelDrawerTarget | null {
+function attentionDrawerTarget(it: FlywheelAttentionItem): FlywheelDrawerTarget | null {
   if (it.binding_id) return { kind: 'triage', id: it.binding_id };
   if (it.suite_id) return { kind: 'suite', id: it.suite_id };
   if (attentionPipelineFocus(it)) return null;
@@ -8286,16 +8288,16 @@ const syncChildren = syncKids;
 const KIND_LABELS = ATTENTION_KIND_LABELS;
 
 
-export const FLYWHEEL_GLANCE_PARADIGM = 'imp.view@1' as const;
-export const FLYWHEEL_GLANCE_BLOCK_KIND = 'flywheel.dashboard' as const;
+const FLYWHEEL_GLANCE_PARADIGM = 'imp.view@1' as const;
+const FLYWHEEL_GLANCE_BLOCK_KIND = 'flywheel.dashboard' as const;
 export const FLYWHEEL_GLANCE_SPEC_ID = 'flywheel-dashboard-glance' as const;
-export const FLYWHEEL_GLANCE_SPEC_REF = 'ui/glance.view.json' as const;
-export const FLYWHEEL_GLANCE_OFFLINE_MODE = 'snapshot' as const;
-export const FLYWHEEL_GLANCE_PRIVACY_REDACTED = 'redact_locked' as const;
-export const FLYWHEEL_GLANCE_REDACTED_LABEL = 'Unlock to view item' as const;
-export const FLYWHEEL_GLANCE_REDACTED_SUMMARY = 'Unlock to view items' as const;
-export const FLYWHEEL_GLANCE_MAX_ITEMS_MD = 3;
-export const IMP_FLYWHEEL_GLANCE_TAG = 'imp-flywheel-glance' as const;
+const FLYWHEEL_GLANCE_SPEC_REF = 'ui/glance.view.json' as const;
+const FLYWHEEL_GLANCE_OFFLINE_MODE = 'snapshot' as const;
+const FLYWHEEL_GLANCE_PRIVACY_REDACTED = 'redact_locked' as const;
+const FLYWHEEL_GLANCE_REDACTED_LABEL = 'Unlock to view item' as const;
+const FLYWHEEL_GLANCE_REDACTED_SUMMARY = 'Unlock to view items' as const;
+const FLYWHEEL_GLANCE_MAX_ITEMS_MD = 3;
+const IMP_FLYWHEEL_GLANCE_TAG = 'imp-flywheel-glance' as const;
 
 export type FlywheelGlanceDisplayMode = 'inline' | 'glance';
 export type FlywheelGlanceSizeSlot = 'sm' | 'md';
@@ -8405,7 +8407,7 @@ function summarizeHealthSuites(
 }
 
 /** Builds a canonical `/?view=flywheel` deep link (with optional `focus=` drawer/sheet target). */
-export function buildFlywheelDeepLink(focus?: string | null): string {
+function buildFlywheelDeepLink(focus?: string | null): string {
   const clean = typeof focus === 'string' ? focus.trim() : '';
   if (!clean) return '/?view=flywheel';
   return `/?view=flywheel&focus=${encodeURIComponent(clean)}`;
@@ -8594,7 +8596,7 @@ export function buildFlywheelGlanceViewSpec(
 }
 
 /** Renders a `FlywheelGlanceSummary` card synchronously using pure `textContent` DOM nodes. */
-export function renderFlywheelGlance(
+function renderFlywheelGlance(
   root: HTMLElement,
   summary: FlywheelGlanceSummary,
   opts?: { readonly onNavigate?: (url: string) => void; readonly nowMs?: number },

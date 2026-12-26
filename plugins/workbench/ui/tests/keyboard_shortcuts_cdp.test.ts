@@ -117,6 +117,8 @@ describe('Unified Settings Keyboard Shortcuts & views-owned Mod+1..9 CDP (task-4
   let srv: ChildProcess | null = null;
   let chr: ChildProcess | null = null;
   let cdp: CdpConn;
+  let browserCdp: CdpConn | null = null;
+  let k3FetchHandler: ((p: Record<string, unknown>) => boolean) | null = null;
   let allowSettings4xx = false;
   let allowSettings500 = false;
   const pageErrors: string[] = [];
@@ -157,11 +159,18 @@ describe('Unified Settings Keyboard Shortcuts & views-owned Mod+1..9 CDP (task-4
 
   const tapSel = async (sel: string, modality: 'mouse' | 'touch' = 'mouse'): Promise<void> => {
     const pt = await ev<{ x: number; y: number }>(`
-      const el = document.querySelector(${JSON.stringify(sel)});
-      if (!el) throw new Error('missing ' + ${JSON.stringify(sel)});
+      const q = ${JSON.stringify(sel)};
+      let el = document.querySelector(q);
+      if (!el) throw new Error('missing ' + q);
       el.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });
       await new Promise((r) => requestAnimationFrame(r));
-      const r = el.getBoundingClientRect();
+      el = document.querySelector(q);
+      if (!el) throw new Error('missing after rAF ' + q);
+      let r = el.getBoundingClientRect();
+      if (!r.width || !r.height) {
+        el.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });
+        r = el.getBoundingClientRect();
+      }
       return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
     `);
     await dispatchPointerTap(cdp, pt, modality);
@@ -358,6 +367,24 @@ describe('Unified Settings Keyboard Shortcuts & views-owned Mod+1..9 CDP (task-4
     await cdp.send('Page.enable');
     await cdp.send('Runtime.enable');
     await cdp.send('Network.enable');
+    // Attach browser-level Fetch interception before the first navigation spawns sse_worker.js
+    // so SharedWorker-coalesced /api/diff/* GETs are intercepted in test 4 after tests 1-3 run.
+    const ver = (await (await fetch(`http://127.0.0.1:${cPort}/json/version`)).json()) as { webSocketDebuggerUrl?: string };
+    browserCdp = ver.webSocketDebuggerUrl ? await openCdp(ver.webSocketDebuggerUrl) : null;
+    if (browserCdp) {
+      const bcdp = browserCdp;
+      bcdp.on('Fetch.requestPaused', (p) => {
+        if (!k3FetchHandler || !k3FetchHandler(p)) {
+          void bcdp.send('Fetch.continueRequest', { requestId: String(p['requestId']) }).catch(() => undefined);
+        }
+      });
+      await bcdp.send('Fetch.enable', {
+        patterns: [
+          { urlPattern: '*/api/diff/*', requestStage: 'Request' },
+          { urlPattern: '*/api/models/refresh*', requestStage: 'Request' },
+        ],
+      });
+    }
     cdp.on('Runtime.exceptionThrown', (p) => {
       const d = p['exceptionDetails'] as { text?: string; exception?: { description?: string } } | undefined;
       pageErrors.push(d?.exception?.description ?? d?.text ?? 'exception');
@@ -381,6 +408,7 @@ describe('Unified Settings Keyboard Shortcuts & views-owned Mod+1..9 CDP (task-4
   });
 
   after(async () => {
+    try { browserCdp?.close(); } catch { /* ignore */ }
     try { cdp?.close(); } catch { /* ignore */ }
     if (chr && chr.exitCode === null) chr.kill('SIGKILL');
     if (srv && srv.exitCode === null) srv.kill('SIGTERM');
@@ -449,11 +477,20 @@ describe('Unified Settings Keyboard Shortcuts & views-owned Mod+1..9 CDP (task-4
         oopCmds,
       };
     `);
-    assert.deepEqual(panel.groups.map((g) => [g.plugin, g.count]), [
+    const expectedGroups: Array<[string, number]> = [
       ['workbench', 5],
+      ['agents', 1],
+      ['diff', 17],
+      ['flywheel', 4],
+      ['models', 3],
+      ['speech2text', 1],
+      ['swarm', 3],
+      ['tasks', 6],
       ['views', 10],
       ['oop_keys', 2],
-    ]);
+    ];
+    const expectedTotal = expectedGroups.reduce((sum, [, n]) => sum + n, 0);
+    assert.deepEqual(panel.groups.map((g) => [g.plugin, g.count]), expectedGroups);
     assert.equal(panel.rawControls, 0, 'raw record_map/legacy chord editors must be removed');
     assert.equal(panel.slot10Unbound, true);
     assert.match(panel.slot10Title, /Still available via Omnibox \//);
@@ -482,7 +519,7 @@ describe('Unified Settings Keyboard Shortcuts & views-owned Mod+1..9 CDP (task-4
           val: document.querySelector('[data-part="shortcuts-filter"]')?.value || '',
         };
       `),
-      { view: 'settings', count: 17, val: '' },
+      { view: 'settings', count: expectedTotal, val: '' },
     );
 
     // Plugin Settings cards expose a jump link (0 duplicated shortcut editors) and focus the owning group.
@@ -1216,6 +1253,482 @@ describe('Unified Settings Keyboard Shortcuts & views-owned Mod+1..9 CDP (task-4
     await tapSel('[data-shortcut-reset="workbench.view.settings"]');
     await waitSettledRow('workbench.view.settings', false);
     assert.equal(readFileSync(cfgPath, 'utf8'), initialToml, 'config.toml must return byte-for-byte identical after Reset');
+
+    assert.deepEqual(pageErrors, [], `pageErrors: ${pageErrors.join(' | ')}`);
+    assert.deepEqual(consoleErrors, [], `consoleErrors: ${consoleErrors.join(' | ')}`);
+    assert.deepEqual(badHttp, [], `badHttp: ${JSON.stringify(badHttp)}`);
+  });
+
+  it('4. K3: migrates tasks, diff, flywheel, swarm, models, agents & speech2text shortcuts live (1440x900 & 443x862, rebind/swap/unbind/reset, guards, disable/re-enable)', async () => {
+    pageErrors.length = 0;
+    consoleErrors.length = 0;
+    badHttp.length = 0;
+    await setVp(1440, 900, false);
+
+    // Seed two real tasks so Tasks j/k/n traversal operates on real rendered rows.
+    for (const title of ['K3 shortcut task alpha', 'K3 shortcut task beta']) {
+      const r = await fetch(`${baseUrl}/api/tasks`, {
+        method: 'POST',
+        headers: { Origin: baseUrl, 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify({ title, status: 'in_progress' }),
+      });
+      assert.ok(r.ok, `seed task failed: ${r.status}`);
+    }
+
+    // Intercept /api/diff/* with deterministic picker + 2-hunk snapshot data (and /api/models/refresh to avoid collector wait).
+    const diffRef = 'review:acme:k3';
+    const diffSnap = {
+      schema_version: 1, change_ref: diffRef, change_key: 'ck-k3', provider: 'acme',
+      title: 'K3 shortcut diff', description: '', state: 'pending', mutable: true,
+      rev: { rev_id: '1', ordinal: 1, snapshot_hash: 'sh-k3' },
+      revisions: [{ rev_id: '1', ordinal: 1, snapshot_hash: 'sh-k3', label: '1' }],
+      stats: { files: 1, added: 2, deleted: 0, hunks: 2, file_only: 0 },
+      caps: { context: true },
+      files: [{ path: 'src/k3.rs', status: 'modified', category: 'source', added: 2, deleted: 0, file_hash: 'fh-k3', is_file_only: false, hunk_ids: ['kh1', 'kh2'] }],
+    };
+    assert.ok(browserCdp, 'browser-level CDP target required to intercept SharedWorker GETs');
+    const fetchCdp = browserCdp;
+    const fulfill = (requestId: string, payload: Record<string, unknown>): void => {
+      void fetchCdp.send('Fetch.fulfillRequest', {
+        requestId,
+        responseCode: 200,
+        responseHeaders: [{ name: 'content-type', value: 'application/json' }],
+        body: Buffer.from(JSON.stringify(payload)).toString('base64'),
+      });
+    };
+    let modelsRefreshHits = 0;
+    k3FetchHandler = (p) => {
+      const req = p['request'] as { url?: string; method?: string } | undefined;
+      const rid = String(p['requestId']);
+      const u = new URL(req?.url ?? baseUrl);
+      if (u.pathname === '/api/models/refresh' && req?.method === 'POST') {
+        modelsRefreshHits += 1;
+        fulfill(rid, { ok: true });
+        return true;
+      }
+      if (u.pathname === '/api/diff/changes') {
+        fulfill(rid, {
+          schema_version: 1,
+          providers: [{ id: 'acme', schemes: ['review:acme'], display_name: 'Acme' }],
+          review_providers: [],
+          page: {
+            schema_version: 1,
+            items: [
+              { change_ref: diffRef, change_key: 'ck-k3', provider: 'acme', title: 'K3 one', state: 'pending', author: 'Alice', latest_rev: '1', unresolved_count: 0, stats: { files: 1, added: 2, deleted: 0 }, updated_at_ms: Date.now() },
+              { change_ref: 'review:acme:k3b', change_key: 'ck-k3b', provider: 'acme', title: 'K3 two', state: 'pending', author: 'Bob', latest_rev: '1', unresolved_count: 0, stats: { files: 1, added: 1, deleted: 0 }, updated_at_ms: Date.now() },
+            ],
+          },
+        });
+        return true;
+      }
+      if (u.pathname === '/api/diff/snapshot') { fulfill(rid, diffSnap); return true; }
+      if (u.pathname === '/api/diff/tour') {
+        fulfill(rid, {
+          tour_id: 'tour-k3', change_key: 'ck-k3', snapshot_hash: 'sh-k3', schema_version: 1,
+          source: 'deterministic', ordering: 'dependency', overview: 'K3.',
+          slices: [{ slice_id: 'sk1', title: 'Core', role: 'core', rationale: 'K3', hunk_refs: ['kh1', 'kh2'], file_only_refs: [], default_expanded: true }],
+          coverage: { total_hunks: 2, covered_hunks: 2, remaining_hunks: 0, generated_hunks: 0, total_file_only: 0, covered_file_only: 0, total_changed_lines: 2, covered_changed_lines: 2, verified: true },
+        });
+        return true;
+      }
+      if (u.pathname === '/api/diff/file') {
+        fulfill(rid, {
+          schema_version: 1, change_ref: diffRef, snapshot_hash: 'sh-k3', path: 'src/k3.rs', language: 'rust',
+          hunks: [
+            { hunk_id: 'kh1', old_start: 1, old_count: 0, new_start: 1, new_count: 1, content_hash: 'ck1', context_before_hash: 'b', context_after_hash: 'a', lines: [{ kind: 'add', new_line: 1, text: 'let a = 1;' }] },
+            { hunk_id: 'kh2', old_start: 20, old_count: 0, new_start: 20, new_count: 1, content_hash: 'ck2', context_before_hash: 'b', context_after_hash: 'a', lines: [{ kind: 'add', new_line: 20, text: 'let b = 2;' }] },
+          ],
+        });
+        return true;
+      }
+      if (u.pathname === '/api/diff/review') {
+        fulfill(rid, {
+          schema_version: 1, change_ref: diffRef, change_key: 'ck-k3',
+          review: { id: 'rv-k3', version: 1, change_key: 'ck-k3', status: 'open', synced_at_ms: Date.now(), review: { change_ref: diffRef, provider: 'acme', state: 'pending', latest_rev: '1', caps: { list_changes: true }, participants: [], requirements: [], checks: [] } },
+          comments: [],
+          progress: { reviewed_hashes: [] },
+        });
+        return true;
+      }
+      return false;
+    };
+
+    const recordAndSave = async (cmd: string, key: string, code: string, vk: number, mods: number, want: string): Promise<void> => {
+      await tapSel(`[data-shortcut-record="${cmd}"]`);
+      await sendKey(key, code, vk, mods);
+      await waitFor(
+        `document.querySelector('[data-part="shortcut-recorder"]')?.dataset.chord === ${JSON.stringify(want)} && !document.querySelector('[data-shortcut-save="${cmd}"]')?.disabled`,
+        `record ${cmd}=${want}`,
+      );
+      await tapSel(`[data-shortcut-save="${cmd}"]`);
+      await waitSettledRow(cmd, true);
+    };
+
+    try {
+      // 4a. Cold-boot directly to `/?view=tasks` -> initial `view.id` context works with 0 prior navigation.
+      const loaded = new Promise<void>((res) => {
+        const off = cdp.on('Page.loadEventFired', () => { off(); res(); });
+      });
+      await cdp.send('Page.navigate', { url: `${baseUrl}/?view=tasks` });
+      await loaded;
+      await waitFor(
+        `Boolean(window.__impWorkbench?.pluginsSettled.peek()) && document.querySelectorAll('.imp-tasks-shell [data-nav-key]').length >= 2`,
+        'cold-boot tasks rows ready',
+      );
+      const coldTasks = await ev<{ viewOk: boolean; first: string; second: string; kbds: string[] }>(`
+        window.__k3NoReload = 'alive';
+        window.__k3Dispatched = [];
+        const d = window.__impWorkbench.dispatcher;
+        const orig = d.dispatch.bind(d);
+        d.dispatch = (id, args, ctx) => { window.__k3Dispatched.push(id); return orig(id, args, ctx); };
+        document.activeElement?.blur?.();
+        const viewOk = window.__impWorkbench.keyEngine.evaluateWhen("view.id == 'tasks'");
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'j', code: 'KeyJ', bubbles: true, cancelable: true }));
+        const first = document.querySelector('.imp-tasks-shell [data-cursor="true"]')?.dataset.navKey || '';
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'j', code: 'KeyJ', bubbles: true, cancelable: true }));
+        const second = document.querySelector('.imp-tasks-shell [data-cursor="true"]')?.dataset.navKey || '';
+        const kbds = [...document.querySelectorAll('.imp-tasks-solo-tab imp-kbd')].map((k) => k.getAttribute('chord') || '');
+        return { viewOk, first, second, kbds };
+      `);
+      assert.equal(coldTasks.viewOk, true, 'cold boot initializes keyEngine view.id');
+      assert.ok(coldTasks.first && coldTasks.second && coldTasks.first !== coldTasks.second, `cold j steps tasks: ${JSON.stringify(coldTasks)}`);
+      assert.deepEqual(coldTasks.kbds, ['1', '2', '3'], 'Tasks solo tabs render live <imp-kbd>');
+
+      // 4b. Rebind tasks.cursor.next j->n, swap tasks.tab.global<->explore, unbind tasks.search (/),
+      //     bind default-unbound speech2text.toggle (Alt+d) & models.refresh (Alt+u) from Settings (0 reload).
+      await openShortcutsPanel();
+      await recordAndSave('tasks.cursor.next', 'n', 'KeyN', 78, 0, 'n');
+      await tapSel('[data-shortcut-record="tasks.tab.global"]');
+      await sendKey('2', 'Digit2', 50, 0);
+      await waitFor(`document.querySelector('[data-shortcut-swap="tasks.tab.explore"]')`, 'tasks tab swap button');
+      await tapSel('[data-shortcut-swap="tasks.tab.explore"]');
+      await waitSettledRow('tasks.tab.global', true);
+      await waitSettledRow('tasks.tab.explore', true);
+      await tapSel('[data-shortcut-unbind="tasks.search"]');
+      await waitSettledRow('tasks.search', true);
+      await recordAndSave('speech2text.toggle', 'd', 'KeyD', 68, 1, 'Alt+d');
+      await recordAndSave('models.refresh', 'u', 'KeyU', 85, 1, 'Alt+u');
+
+      // Verify Tasks: `n` moves cursor (including on focused row), `j` & `/` stop firing, solo-tab <imp-kbd>
+      // reflects swap, editable/<imp-filter-box>/IME/data-focus-capture/modal never hijack, and Omnibox `/`
+      // still exposes unbound `tasks.search` (0 <imp-kbd>) and rebound `tasks.cursor.next` (`n`).
+      await ev(`window.__impWorkbench.navigateView('tasks');`);
+      await waitFor(`document.querySelectorAll('.imp-tasks-shell [data-nav-key]').length >= 2`, 'tasks visible');
+      const tasksCheck = await ev<{
+        kbds: string[];
+        jPrev: boolean;
+        nPrev: boolean;
+        slashPrev: boolean;
+        afterJ: string;
+        afterN: string;
+        guarded: boolean[];
+        tabAfter1: string;
+        tabAfter2: string;
+        omniSearchFound: boolean;
+        omniSearchKbd: number;
+        omniNextKbd: string;
+      }>(`
+        const fire = (k, init = {}, target = document) => {
+          const e = new KeyboardEvent('keydown', { key: k, bubbles: true, cancelable: true, ...init });
+          target.dispatchEvent(e);
+          return e.defaultPrevented;
+        };
+        const cur = () => document.querySelector('.imp-tasks-shell [data-cursor="true"]')?.dataset.navKey || '';
+        document.activeElement?.blur?.();
+        fire('k');
+        const base = cur();
+        const jPrev = fire('j');
+        const afterJ = cur();
+        const slashPrev = fire('/');
+        const nPrev = fire('n');
+        const afterN = cur();
+
+        // Guards: input, <imp-filter-box>, IME isComposing/229, data-focus-capture, open modal.
+        const om = document.querySelector('[data-widget="workbench.omnibox"] imp-omnibox');
+        const inp = om.inputElement;
+        inp.focus();
+        const gInput = fire('n', {}, inp);
+        inp.blur();
+        const fb = document.querySelector('.imp-tasks-filter');
+        const fbInp = fb?.querySelector('input');
+        const gFilter = fbInp ? fire('n', {}, fbInp) : true;
+        const gIme1 = fire('n', { isComposing: true });
+        const gIme2 = fire('n', { keyCode: 229 });
+        const cap = document.createElement('div');
+        cap.tabIndex = 0;
+        cap.setAttribute('data-focus-capture', 'true');
+        document.body.append(cap);
+        cap.focus();
+        const gCap = fire('n', {}, cap);
+        cap.remove();
+        const dlg = document.createElement('imp-dialog');
+        document.body.append(dlg);
+        dlg.show?.();
+        dlg.open = true;
+        await new Promise((r) => requestAnimationFrame(r));
+        const beforeModal = cur();
+        fire('k');
+        const gModal = cur() !== beforeModal;
+        dlg.close?.();
+        dlg.remove();
+        await new Promise((r) => requestAnimationFrame(r));
+
+        document.activeElement?.blur?.();
+        fire('1');
+        const tabAfter1 = window.__impWorkbench.params.peek().tab || 'global';
+        fire('2');
+        const tabAfter2 = window.__impWorkbench.params.peek().tab || 'global';
+
+        om.openBrowse('/', 'Tasks: Search');
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const sOpt = om.querySelector('[data-item-id="cmd:tasks.search"]');
+        const omniSearchFound = Boolean(sOpt);
+        const omniSearchKbd = sOpt ? sOpt.querySelectorAll('imp-kbd').length : -1;
+        om.openBrowse('/', 'Tasks: Next row');
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const nOpt = om.querySelector('[data-item-id="cmd:tasks.cursor.next"]');
+        const omniNextKbd = nOpt?.querySelector('imp-kbd')?.getAttribute('chord') || '';
+        om.closeModal?.();
+        inp.value = '';
+        inp.dispatchEvent(new Event('input', { bubbles: true }));
+        inp.blur();
+        return {
+          kbds: [...document.querySelectorAll('.imp-tasks-solo-tab imp-kbd')].map((k) => k.getAttribute('chord') || ''),
+          jPrev, nPrev, slashPrev,
+          afterJ: afterJ === base ? 'same' : 'moved',
+          afterN: afterN !== base ? 'moved' : 'same',
+          guarded: [gInput, gFilter, gIme1, gIme2, gCap, gModal],
+          tabAfter1, tabAfter2, omniSearchFound, omniSearchKbd, omniNextKbd,
+        };
+      `);
+      assert.deepEqual(tasksCheck.kbds, ['2', '1', '3'], 'Tasks solo-tab <imp-kbd> updates live');
+      assert.equal(tasksCheck.jPrev, false);
+      assert.equal(tasksCheck.afterJ, 'same');
+      assert.equal(tasksCheck.slashPrev, false);
+      assert.equal(tasksCheck.nPrev, true);
+      assert.equal(tasksCheck.afterN, 'moved');
+      assert.deepEqual(tasksCheck.guarded, [false, false, false, false, false, false], 'all input/IME/capture/modal guards hold');
+      assert.equal(tasksCheck.tabAfter1, 'explore');
+      assert.equal(tasksCheck.tabAfter2, 'global');
+      assert.equal(tasksCheck.omniSearchFound, true);
+      assert.equal(tasksCheck.omniSearchKbd, 0);
+      assert.equal(tasksCheck.omniNextKbd, 'n');
+
+      // 4c. Cross-view isolation: Diff picker & Flywheel still use `j` (not `n`) while Tasks is `n`.
+      await ev(`window.__impWorkbench.navigateView('diff');`);
+      await waitFor(`document.querySelectorAll('imp-diff-page .df-picker-row').length === 2`, 'diff picker ready');
+      const diffIso = await ev<{ nPrev: boolean; jRef: string; j2Ref: string }>(`
+        document.activeElement?.blur?.();
+        const en = new KeyboardEvent('keydown', { key: 'n', bubbles: true, cancelable: true });
+        document.dispatchEvent(en);
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'j', bubbles: true, cancelable: true }));
+        const jRef = document.activeElement?.getAttribute('data-change-ref') || '';
+        document.activeElement?.dispatchEvent(new KeyboardEvent('keydown', { key: 'j', bubbles: true, cancelable: true }));
+        const j2Ref = document.activeElement?.getAttribute('data-change-ref') || '';
+        return { nPrev: en.defaultPrevented, jRef, j2Ref };
+      `);
+      assert.deepEqual(diffIso, { nPrev: false, jRef: diffRef, j2Ref: 'review:acme:k3b' });
+
+      await ev(`window.__impWorkbench.navigateView('flywheel');`);
+      await waitFor(`Boolean(document.querySelector('imp-flywheel-view'))`, 'flywheel ready');
+      const fwIso = await ev<{ nPrev: boolean; jPrev: boolean; dispatched: string[]; tip: string }>(`
+        const v = document.querySelector('imp-flywheel-view');
+        const now = Date.now();
+        v.setState({
+          health: {
+            enabled: true, now_ms: now, ratchet_warn_pct: 80, open_triage_count: 0,
+            suites: ['s-a', 's-b'].map((id) => ({
+              suite_id: id, label: id, kind: 'static', gate: 'blocking', enabled: true, configured: true,
+              last_run_at_ms: now - 1000, last_status: 'fail', ratchet_ok: false, display_status: 'failing',
+              freshness: { state: 'current', label: 'now', detail: 'now', fix_promoted_since_run: false },
+              counts: {}, metrics: [], open_violations: [], history: [],
+            })),
+          },
+        });
+        window.__k3Dispatched.length = 0;
+        document.activeElement?.blur?.();
+        const en = new KeyboardEvent('keydown', { key: 'n', bubbles: true, cancelable: true });
+        document.dispatchEvent(en);
+        const ej = new KeyboardEvent('keydown', { key: 'j', bubbles: true, cancelable: true });
+        document.dispatchEvent(ej);
+        const tip = v.querySelector('button[data-action="refresh"]')?.getAttribute('title') || '';
+        return { nPrev: en.defaultPrevented, jPrev: ej.defaultPrevented, dispatched: [...window.__k3Dispatched], tip };
+      `);
+      assert.equal(fwIso.nPrev, false);
+      assert.equal(fwIso.jPrev, true);
+      assert.ok(fwIso.dispatched.includes('flywheel.cursor.next'));
+      assert.match(fwIso.tip, /Refresh Flywheel/);
+
+      // 4d. Rebind diff.hunk.next j->n, unbind diff.comment.open (c), rebind flywheel.cursor.next j->n & flywheel.run_or_refresh r->y,
+      //     and verify live at 1440x900 & 443x862 (mobile + attached hardware keyboard).
+      await openShortcutsPanel();
+      assert.equal(
+        await ev<string>(`return window.__impWorkbench.params.peek().q || '';`),
+        '',
+        'returning to hibernated Settings keeps filter query empty',
+      );
+      await recordAndSave('diff.hunk.next', 'n', 'KeyN', 78, 0, 'n');
+      await tapSel('[data-shortcut-unbind="diff.comment.open"]');
+      await waitSettledRow('diff.comment.open', true);
+      await recordAndSave('flywheel.cursor.next', 'n', 'KeyN', 78, 0, 'n');
+      await recordAndSave('flywheel.run_or_refresh', 'y', 'KeyY', 89, 0, 'y');
+      await tapSel('[data-shortcut-unbind="flywheel.search"]');
+      await waitSettledRow('flywheel.search', true);
+
+      // Verify Diff picker & snapshot: focused picker row ignores old `j` and moves on `n`; snapshot ignores `c`,
+      // dispatches `Shift+c` / `Shift+j` / `n`, and keeps `diff.comment.open` reachable in Omnibox `/`.
+      await ev(`window.__impWorkbench.navigateView('diff');`);
+      await waitFor(`document.querySelectorAll('imp-diff-page .df-picker-row').length === 2`, 'diff picker back');
+      const diffPickerRebound = await ev<{ afterJ: string; afterN: string }>(`
+        const first = document.querySelector('imp-diff-page .df-picker-row');
+        first.focus();
+        first.dispatchEvent(new KeyboardEvent('keydown', { key: 'j', bubbles: true, cancelable: true }));
+        const afterJ = document.activeElement?.getAttribute('data-change-ref') || '';
+        first.dispatchEvent(new KeyboardEvent('keydown', { key: 'n', bubbles: true, cancelable: true }));
+        const afterN = document.activeElement?.getAttribute('data-change-ref') || '';
+        return { afterJ, afterN };
+      `);
+      assert.deepEqual(diffPickerRebound, { afterJ: diffRef, afterN: 'review:acme:k3b' });
+
+      await ev(`window.__impWorkbench.navigateView('diff', { change: ${JSON.stringify(diffRef)}, tab: 'files' });`);
+      await waitFor(`Boolean(document.querySelector('imp-diff-page imp-diff-view'))`, 'diff snapshot ready');
+      const diffSnapCheck = await ev<{ cPrev: boolean; jPrev: boolean; rowCPrev: boolean; rowJPrev: boolean; modeTip: string; dispatched: string[]; omniCFound: boolean; omniCKbd: number; openedViaOmni: boolean }>(`
+        window.__k3Dispatched.length = 0;
+        document.activeElement?.blur?.();
+        const fire = (k, init = {}, target = document) => {
+          const e = new KeyboardEvent('keydown', { key: k, bubbles: true, cancelable: true, ...init });
+          target.dispatchEvent(e);
+          return e.defaultPrevented;
+        };
+        const cPrev = fire('c');
+        const jPrev = fire('j');
+        const dvTarget = document.querySelector('imp-diff-view [data-action="select-line"]') || document.querySelector('imp-diff-view');
+        dvTarget?.focus?.();
+        const rowCPrev = fire('c', {}, dvTarget);
+        const rowJPrev = fire('j', {}, dvTarget);
+        fire('n', {}, dvTarget);
+        fire('J', { shiftKey: true });
+        fire('C', { shiftKey: true });
+        const modeTip = document.querySelector('imp-diff-page [data-action="toggle-mode"]')?.getAttribute('title') || '';
+        const om = document.querySelector('[data-widget="workbench.omnibox"] imp-omnibox');
+        om.openBrowse('/', 'Diff: Comment');
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const cOpt = om.querySelector('[data-item-id="cmd:diff.comment.open"]');
+        const omniCFound = Boolean(cOpt);
+        const omniCKbd = cOpt ? cOpt.querySelectorAll('imp-kbd').length : -1;
+        cOpt?.click();
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const openedViaOmni = Boolean(document.querySelector('[data-part="comment-composer"]'));
+        return { cPrev, jPrev, rowCPrev, rowJPrev, modeTip, dispatched: [...window.__k3Dispatched], omniCFound, omniCKbd, openedViaOmni };
+      `);
+      assert.equal(diffSnapCheck.cPrev, false);
+      assert.equal(diffSnapCheck.jPrev, false);
+      assert.equal(diffSnapCheck.rowCPrev, false, 'focused imp-diff-view ignores unbound c');
+      assert.equal(diffSnapCheck.rowJPrev, false, 'focused imp-diff-view ignores rebound old j');
+      assert.equal(diffSnapCheck.modeTip, 'Toggle split mode (s)');
+      assert.ok(diffSnapCheck.dispatched.includes('diff.hunk.next'));
+      assert.ok(diffSnapCheck.dispatched.includes('diff.comment.next'));
+      assert.ok(diffSnapCheck.dispatched.includes('diff.multihunk.toggle'));
+      assert.equal(diffSnapCheck.omniCFound, true);
+      assert.equal(diffSnapCheck.omniCKbd, 0);
+      assert.equal(diffSnapCheck.openedViaOmni, true);
+
+      // Verify Flywheel rebound `n` (and `j` inert) + live refresh tooltip + default-unbound `speech2text.toggle` (Alt+d)
+      // and `models.refresh` (Alt+u) at 443x862 coarse touch with 0px overflow.
+      await setVp(443, 862, true);
+      await ev(`window.__impWorkbench.navigateView('flywheel');`);
+      await waitFor(`Boolean(document.querySelector('imp-flywheel-view'))`, 'flywheel mobile ready');
+      const mobileCheck = await ev<{ jPrev: boolean; nPrev: boolean; rPrev: boolean; slashPrev: boolean; tip: string; ov: number }>(`
+        document.activeElement?.blur?.();
+        const fire = (k, init = {}) => {
+          const e = new KeyboardEvent('keydown', { key: k, bubbles: true, cancelable: true, ...init });
+          document.dispatchEvent(e);
+          return e.defaultPrevented;
+        };
+        const jPrev = fire('j');
+        const nPrev = fire('n');
+        const rPrev = fire('r');
+        const slashPrev = fire('/');
+        const tip = document.querySelector('imp-flywheel-view button[data-action="refresh"]')?.getAttribute('title') || '';
+        return { jPrev, nPrev, rPrev, slashPrev, tip, ov: document.documentElement.scrollWidth - document.documentElement.clientWidth };
+      `);
+      assert.equal(mobileCheck.jPrev, false);
+      assert.equal(mobileCheck.nPrev, true);
+      assert.equal(mobileCheck.rPrev, false);
+      assert.equal(mobileCheck.slashPrev, false);
+      assert.equal(mobileCheck.tip, 'Refresh Flywheel (y)');
+      assert.ok(mobileCheck.ov <= 0, `443x862 flywheel overflow ${mobileCheck.ov}px`);
+
+      await ev(`
+        window.__k3Dispatched.length = 0;
+        window.__impWorkbench.navigateView('chat');
+        document.activeElement?.blur?.();
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'u', altKey: true, bubbles: true, cancelable: true }));
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'd', altKey: true, bubbles: true, cancelable: true }));
+      `);
+      await waitFor(
+        `window.__k3Dispatched.includes('models.refresh') && window.__k3Dispatched.includes('speech2text.toggle')`,
+        'models.refresh & speech2text.toggle dispatched via Alt+u / Alt+d',
+      );
+      for (let i = 0; i < 40 && modelsRefreshHits === 0; i++) await sleep(25);
+      assert.ok(modelsRefreshHits >= 1, 'Alt+u triggered POST /api/models/refresh');
+      // Cancel any active dictation cleanly if started, and check live mic tooltip.
+      const micTitle = await ev<string>(`
+        const mic = document.querySelector('.imp-s2t-mic');
+        if (mic?.dataset.recording === 'true') {
+          window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+        }
+        return mic?.getAttribute('title') || '';
+      `);
+      assert.ok(micTitle.length > 0, 'speech2text mic button present');
+
+      // 4e. Disable/re-enable `tasks` & `diff` -> shortcuts + commands disappear, overrides stay inert in config.toml,
+      //     re-enable restores them; then reset all modified plugins -> byte-identical config.toml & 0 reloads.
+      await openShortcutsPanel();
+      assert.ok(
+        (await ev<number>(`return document.documentElement.scrollWidth - document.documentElement.clientWidth;`)) <= 0,
+        '443x862 settings overflow',
+      );
+      await setVp(1440, 900, false);
+      await apiPatch([
+        { op: 'set', path: 'plugins.tasks.enabled', value: false },
+        { op: 'set', path: 'plugins.diff.enabled', value: false },
+      ]);
+      await waitFor(
+        `!document.querySelector('[data-shortcut-group="tasks"]') && !document.querySelector('[data-shortcut-group="diff"]') && window.__impWorkbench.keyEngine.chordsFor('tasks.cursor.next').length === 0 && window.__impWorkbench.keyEngine.chordsFor('diff.hunk.next').length === 0 && !window.__impWorkbench.dispatcher.listCommands().some((c) => c.id.startsWith('tasks.') || c.id.startsWith('diff.'))`,
+        'tasks & diff disabled cleanly',
+      );
+      const cfgWhileDisabled = readFileSync(cfgPath, 'utf8');
+      assert.match(cfgWhileDisabled, /\[ui\.shortcuts\.plugins\.tasks\]/);
+      assert.match(cfgWhileDisabled, /\[ui\.shortcuts\.plugins\.diff\]/);
+      await apiPatch([
+        { op: 'set', path: 'plugins.tasks.enabled', value: true },
+        { op: 'set', path: 'plugins.diff.enabled', value: true },
+      ]);
+      await waitFor(
+        `Boolean(document.querySelector('[data-shortcut-group="tasks"]')) && Boolean(document.querySelector('[data-shortcut-group="diff"]')) && window.__impWorkbench.keyEngine.chordsFor('tasks.cursor.next')[0] === 'n' && window.__impWorkbench.keyEngine.chordsFor('diff.hunk.next')[0] === 'n'`,
+        'tasks & diff re-enabled with overrides restored',
+      );
+
+      for (const [plugin, probe] of [
+        ['tasks', 'tasks.cursor.next'],
+        ['diff', 'diff.hunk.next'],
+        ['flywheel', 'flywheel.cursor.next'],
+        ['speech2text', 'speech2text.toggle'],
+        ['models', 'models.refresh'],
+      ] as const) {
+        await tapSel(`[data-shortcut-reset-plugin="${plugin}"]`);
+        await waitSettledRow(probe, false);
+      }
+      assert.equal(await ev<string>(`return window.__k3NoReload;`), 'alive', '0 page reloads across live rebind/unbind/reset');
+      assert.deepEqual(
+        await ev<string[][]>(`return ['tasks.cursor.next', 'tasks.search', 'diff.hunk.next', 'diff.comment.open', 'flywheel.cursor.next', 'flywheel.search', 'speech2text.toggle', 'models.refresh'].map((c) => [...window.__impWorkbench.keyEngine.chordsFor(c)]);`),
+        [['j'], ['Slash'], ['j'], ['c'], ['j'], ['Slash'], [], []],
+      );
+      assert.equal(readFileSync(cfgPath, 'utf8'), initialToml, 'config.toml returns byte-identical after K3 Reset');
+    } finally {
+      k3FetchHandler = null;
+    }
 
     assert.deepEqual(pageErrors, [], `pageErrors: ${pageErrors.join(' | ')}`);
     assert.deepEqual(consoleErrors, [], `consoleErrors: ${consoleErrors.join(' | ')}`);

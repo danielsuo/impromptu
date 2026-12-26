@@ -992,7 +992,7 @@ export class DiffPickerDom {
         if (v === 'incoming' || v === 'authored' || v === 'cc' || v === 'recent') cb.onPickerScope(v as DiffPickerScope);
       });
       this._x = el(doc, 'div', 'df-picker-list');
-      this._x.addEventListener('keydown', (ev) => { handleListNavKey(ev, this._x!, '.df-picker-row', true); });
+      this._x.addEventListener('keydown', (ev) => { handleListNavKey(ev, this._x!, '.df-picker-row'); });
       this._u = tabs;
       this._v = inp;
       wrap.append(hd, tabs, this._x);

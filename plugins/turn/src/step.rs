@@ -530,19 +530,35 @@ fn step_budget_notice(s: StepBudgetSnapshot) -> Option<String> {
     let remaining = max.saturating_sub(s.step);
     let final_window_start = max.saturating_mul(9).div_ceil(10).max(max.saturating_sub(10));
     if s.step >= final_window_start {
+        let guidance = match remaining {
+            0 => {
+                "final model step; do not call tools (any tool call aborts the turn at the step \
+                 cap after running) — reply with a concise checkpoint summary of completed work, \
+                 saved state, and next steps"
+            }
+            1 => {
+                "last step for tool calls; checkpoint in-flight work and record status/handoff \
+                 now, then finish with a text-only reply on the final step"
+            }
+            _ => {
+                "stop opening new exploration; checkpoint in-flight work, verify minimally, and \
+                 finish cleanly"
+            }
+        };
         return Some(format!(
-            "[turn step budget: step {}/{max} ({remaining} remaining before hard abort) — \
-             stop opening new exploration; save in-flight work, verify minimally, and finish cleanly]",
+            "[turn step budget: step {}/{max} ({remaining} remaining before hard abort) — {guidance}]",
             s.step
         ));
     }
     let half_step = max.div_ceil(2);
     let three_quarter_step = max.saturating_mul(3).div_ceil(4);
-    let quarter = (max / 4).max(4);
-    let drift_stride = (quarter / 2).max(2);
+    // Cap the non-write drift threshold at 25 steps so raising max_steps_per_turn does not delay
+    // early nudges on long read-only streaks.
+    let drift_interval = (max / 4).clamp(4, 25);
+    let drift_stride = (drift_interval / 2).max(2);
     let since_write = u64::from(s.steps_since_write);
-    let read_drift = since_write >= quarter
-        && (since_write == quarter || (since_write - quarter) % drift_stride == 0);
+    let read_drift = since_write >= drift_interval
+        && (since_write == drift_interval || (since_write - drift_interval) % drift_stride == 0);
     let no_edit_half = s.has_file_write_tool && s.file_writes_in_turn == 0 && s.step >= half_step;
     if no_edit_half
         && (s.step == half_step

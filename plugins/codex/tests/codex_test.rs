@@ -2171,6 +2171,7 @@ async fn codex_inproc_scoped_secrets_inject_override_env_isolate_and_redact() {
     let cwd = tmp.path().join("ws");
     fs::create_dir_all(&cwd).unwrap();
     let env_file = tmp.path().join("codex_env.txt");
+    let home_file = tmp.path().join("codex_home.txt");
     let argv_file = tmp.path().join("codex_argv.txt");
     let fail_flag = tmp.path().join("codex_fail");
     let fake_codex = tmp.path().join("fake-codex-scoped");
@@ -2178,6 +2179,7 @@ async fn codex_inproc_scoped_secrets_inject_override_env_isolate_and_redact() {
         r#"#!/usr/bin/env bash
 set -euo pipefail
 printf '%s\n' "$@" > "{argv}"
+printf '%s\n' "${{CODEX_HOME-<UNSET>}}" > "{homef}"
 printf 'OPENAI=%s\nANTHROPIC=%s\nGEMINI=%s\n' \
   "${{OPENAI_API_KEY-<UNSET>}}" \
   "${{ANTHROPIC_API_KEY-<UNSET>}}" \
@@ -2200,6 +2202,7 @@ while IFS= read -r line; do
 done
 "#,
         argv = argv_file.display(),
+        homef = home_file.display(),
         envf = env_file.display(),
         fail = fail_flag.display(),
     );
@@ -2277,8 +2280,26 @@ done
     let stale_env = "opaque-codex-stale-env-secret-0012";
     let sibling_claude = "opaque-claude-sibling-secret-3317";
 
+    let read_ephemeral_root = || -> PathBuf {
+        let raw = fs::read_to_string(&home_file).expect("read codex_home.txt");
+        let home = PathBuf::from(raw.trim());
+        assert_ne!(home.as_os_str(), "<UNSET>", "api_key CODEX_HOME must be set");
+        let root = home
+            .ancestors()
+            .nth(2)
+            .expect("CODEX_HOME is <root>/codex-apikey/<slot>-<fp8>")
+            .to_path_buf();
+        assert_eq!(root.parent(), Some(std::env::temp_dir().as_path()));
+        let name = root.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        assert!(
+            name.starts_with("impromptu-codex-"),
+            "unexpected ephemeral root name: {name}"
+        );
+        root
+    };
+
     // (a) Vault-only (OPENAI_API_KEY unset), undeclared sibling secret ignored, zero argv/Debug leak.
-    {
+    let root_a = {
         let _g1 = EnvGuard::set("OPENAI_API_KEY", None);
         let _g2 = EnvGuard::set("ANTHROPIC_API_KEY", Some(sibling_claude));
         let scoped = vec![
@@ -2307,7 +2328,14 @@ done
         let argv = fs::read_to_string(&argv_file).unwrap();
         assert!(!argv.contains(vault_only), "secret leaked in argv: {argv}");
         assert!(!argv.contains(sibling_claude));
-    }
+        let root = read_ephemeral_root();
+        assert!(
+            !root.exists(),
+            "ephemeral codex runtime root leaked after shutdown: {}",
+            root.display()
+        );
+        root
+    };
 
     // (b) Vault key overrides existing OPENAI_API_KEY in process env; empty scoped_secrets clears it.
     {
@@ -2325,6 +2353,13 @@ done
         assert_eq!(
             fs::read_to_string(&env_file).unwrap(),
             format!("OPENAI={vault_override}\nANTHROPIC=<UNSET>\nGEMINI=<UNSET>\n")
+        );
+        let root_b = read_ephemeral_root();
+        assert_ne!(root_b, root_a, "each runtime must get its own ephemeral root");
+        assert!(
+            !root_b.exists(),
+            "ephemeral codex runtime root leaked after shutdown: {}",
+            root_b.display()
         );
         let stale_creds = CodexCredentials::from_scoped_secrets(&[ScopedSecretEnv::new(
             "env:codex/OPENAI_API_KEY",
@@ -2351,6 +2386,7 @@ done
             fs::read_to_string(&env_file).unwrap(),
             "OPENAI=<UNSET>\nANTHROPIC=<UNSET>\nGEMINI=<UNSET>\n"
         );
+        assert_eq!(fs::read_to_string(&home_file).unwrap().trim(), "<UNSET>");
     }
 
     // (c) Crash echoing the opaque vault secret on stderr never leaks the raw key in RPC errors.
@@ -2370,6 +2406,86 @@ done
             "raw secret leaked in codex RPC error: {}",
             err.message
         );
+        let root_c = read_ephemeral_root();
+        assert!(
+            !root_c.exists(),
+            "ephemeral codex runtime root leaked after failed spawn: {}",
+            root_c.display()
+        );
+    }
+
+    // (d) Concurrent ephemeral runtimes are isolated (0700), cleaned on shutdown and on Drop
+    // without shutdown, while a caller-supplied runtime_root is preserved across shutdown.
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let cfg = CodexRuntimeConfig::from_json_value(&json!({
+            "binary_path": fake_codex.to_string_lossy(),
+            "credential_mode": "api_key",
+            "request_timeout_ms": 3000,
+            "max_restart_attempts": 0,
+        }))
+        .unwrap();
+        let creds = CodexCredentials::from_scoped_secrets(&[ScopedSecretEnv::new(
+            "plugins/codex/OPENAI_API_KEY",
+            "OPENAI_API_KEY",
+            vault_override,
+        )
+        .unwrap()]);
+        let noop_sink = || {
+            impromptu_agents::AgentEventSink::new(
+                Arc::new(|_, _| Box::pin(async { Ok(()) })),
+                Arc::new(|_| Box::pin(async {})),
+            )
+        };
+        let rt_1 = CodexRuntime::with_credentials(cfg.clone(), creds.clone(), None).unwrap();
+        let rt_2 = CodexRuntime::with_credentials(cfg.clone(), creds.clone(), None).unwrap();
+        let _ = rt_1
+            .open_session(
+                bare_session_spec("s-eph-1", "ag", cwd.to_string_lossy().into()),
+                noop_sink(),
+            )
+            .await
+            .expect_err("fail_flag forces exit 1");
+        let root_1 = read_ephemeral_root();
+        let _ = rt_2
+            .open_session(
+                bare_session_spec("s-eph-2", "ag", cwd.to_string_lossy().into()),
+                noop_sink(),
+            )
+            .await
+            .expect_err("fail_flag forces exit 1");
+        let root_2 = read_ephemeral_root();
+        assert_ne!(root_1, root_2);
+        assert_eq!(fs::metadata(&root_1).unwrap().permissions().mode() & 0o777, 0o700);
+        assert!(root_2.exists());
+
+        rt_1.shutdown().await;
+        assert!(!root_1.exists(), "rt_1 root must be removed on shutdown");
+        assert!(root_2.exists(), "rt_1 shutdown must not remove rt_2 root");
+
+        drop(rt_2);
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while root_2.exists() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            !root_2.exists(),
+            "rt_2 root must be removed on Drop without shutdown: {}",
+            root_2.display()
+        );
+
+        let ext_root = tmp.path().join("external-rt-root");
+        let rt_ext = CodexRuntime::with_credentials(cfg, creds, Some(ext_root.clone())).unwrap();
+        let _ = rt_ext
+            .open_session(
+                bare_session_spec("s-ext", "ag", cwd.to_string_lossy().into()),
+                noop_sink(),
+            )
+            .await
+            .expect_err("fail_flag forces exit 1");
+        rt_ext.shutdown().await;
+        drop(rt_ext);
+        assert!(ext_root.exists(), "caller-owned runtime_root must be preserved");
     }
 }
 
@@ -2759,14 +2875,20 @@ done
         .call_typed(
             METHOD_CONFIG_RELOAD,
             &ConfigReloadParams {
-                config: json!({ "binary_path": fake_codex.to_string_lossy(), "credential_mode": "cli_login" }),
+                config: json!({
+                    "binary_path": fake_codex.to_string_lossy(),
+                    "credential_mode": "cli_login",
+                    "enabled": true,
+                    "allow_in_subagent": false,
+                    "grant_manifest": true
+                }),
                 ..Default::default()
             },
             None,
             None,
         )
         .await
-        .unwrap();
+        .expect("config/reload must strip host PLUGIN_POLICY_KEYS");
     assert!(ok.ok);
     let auth_after: Value = peer
         .call_typed(
@@ -2785,4 +2907,247 @@ done
     peer.close();
     drop(peer);
     srv.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn loopback_mcp_token_file_attaches_per_thread_header_on_pooled_server() {
+    use impromptu_agents::wire::SessionBridgeRefs;
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().unwrap();
+    let rt_root = tmp.path().join("rt");
+    let tok_a = "opaque-codex-loopback-alpha-1111111111";
+    let tok_b = "opaque-codex-loopback-beta-2222222222";
+    let tok_a_path = tmp.path().join("tok_a");
+    let tok_b_path = tmp.path().join("tok_b");
+    for (p, v) in [(&tok_a_path, tok_a), (&tok_b_path, tok_b)] {
+        fs::write(p, v).unwrap();
+        fs::set_permissions(p, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    assert_eq!(impromptu_core::redact::redact_secrets(tok_a), tok_a);
+
+    let mock = MockCodexHarness::new(
+        tmp.path(),
+        json!({
+            "account": { "account": { "type": "chatgpt", "email": "dev@example.com", "planType": "plus" } },
+            "record_env_values": true,
+        }),
+    );
+    let cfg = mock_runtime_config(&mock);
+    let (_store, _coord, runtime) =
+        new_coordinator_with_codex(cfg, CodexCredentials::default(), &rt_root);
+
+    let make_spec = |sid: &str, tok_path: &std::path::Path| {
+        let mut spec = bare_session_spec(sid, "codex", tmp.path().to_string_lossy().into_owned());
+        spec.mcp_mounts = vec![McpMountSpec {
+            name: "impromptu".into(),
+            transport: McpMountTransport::StreamableHttp {
+                url: "http://127.0.0.1:18765/mcp".into(),
+            },
+            capabilities: vec!["store".into()],
+            has_bearer_auth: true,
+        }];
+        spec.bridges = Some(SessionBridgeRefs {
+            mcp_mount_name: Some("impromptu".into()),
+            mcp_token_file: Some(tok_path.to_string_lossy().into_owned()),
+            ..Default::default()
+        });
+        spec
+    };
+    let noop_sink = || {
+        impromptu_agents::AgentEventSink::new(
+            Arc::new(|_, _| Box::pin(async { Ok(()) })),
+            Arc::new(|_| Box::pin(async {})),
+        )
+    };
+
+    let ha = runtime
+        .open_session(make_spec("sess-a", &tok_a_path), noop_sink())
+        .await
+        .expect("open sess-a");
+    let mut spec_b = make_spec("sess-b", &tok_b_path);
+    spec_b.mcp_mounts.push(McpMountSpec {
+        name: "external".into(),
+        transport: McpMountTransport::StreamableHttp {
+            url: "https://example.com/mcp".into(),
+        },
+        capabilities: vec![],
+        has_bearer_auth: true,
+    });
+    spec_b.mcp_mounts.push(McpMountSpec {
+        name: "helper".into(),
+        transport: McpMountTransport::Stdio {
+            command: "/usr/local/bin/helper-mcp".into(),
+            args: vec!["--stdio".into()],
+        },
+        capabilities: vec![],
+        has_bearer_auth: false,
+    });
+    let hb = runtime
+        .open_session(spec_b, noop_sink())
+        .await
+        .expect("open sess-b");
+
+    // Compatible sessions stay multiplexed on one pooled app-server with zero bearer leakage
+    // into argv or the shared child process environment.
+    let spawns = mock.read_spawns();
+    assert_eq!(
+        spawns.len(),
+        1,
+        "per-thread http_headers must preserve app-server pooling: {spawns:?}"
+    );
+    let spawn_env_tok = &spawns[0]["env"]["IMPROMPTU_MCP_BEARER_TOKEN"];
+    assert!(
+        spawn_env_tok.is_null() || spawn_env_tok == "<UNSET>",
+        "loopback token must not enter shared child env: {spawn_env_tok}"
+    );
+    let argv = spawns[0]["argv"].as_str().unwrap();
+    assert!(!argv.contains(tok_a) && !argv.contains(tok_b));
+    assert!(!impromptu_core::redact::redact_secrets(tok_a).contains(tok_a));
+    assert!(!impromptu_core::redact::redact_secrets(tok_b).contains(tok_b));
+
+    let starts: Vec<Value> = mock
+        .read_log()
+        .into_iter()
+        .filter(|v| v["method"] == "thread/start")
+        .collect();
+    assert_eq!(starts.len(), 2, "{starts:?}");
+    let imp_a = &starts[0]["params"]["config"]["mcp_servers"]["impromptu"];
+    let imp_b = &starts[1]["params"]["config"]["mcp_servers"]["impromptu"];
+    assert_eq!(
+        imp_a["http_headers"]["Authorization"],
+        json!(format!("Bearer {tok_a}"))
+    );
+    assert_eq!(
+        imp_b["http_headers"]["Authorization"],
+        json!(format!("Bearer {tok_b}"))
+    );
+    for imp in [imp_a, imp_b] {
+        assert!(imp.get("bearer_token_env_var").is_none(), "{imp}");
+        assert!(imp.get("type").is_none(), "strict Codex config forbids type: {imp}");
+    }
+    let ext_b = &starts[1]["params"]["config"]["mcp_servers"]["external"];
+    assert!(ext_b.get("http_headers").is_none(), "must not leak token to sibling: {ext_b}");
+    assert_eq!(ext_b["bearer_token_env_var"], json!("IMPROMPTU_MCP_BEARER_TOKEN"));
+    assert!(ext_b.get("type").is_none(), "{ext_b}");
+    let helper_b = &starts[1]["params"]["config"]["mcp_servers"]["helper"];
+    assert!(helper_b.get("type").is_none(), "{helper_b}");
+    assert_eq!(helper_b["command"], json!("/usr/local/bin/helper-mcp"));
+
+    // Case-insensitive mount-name collision with the bearer-bound loopback mount fails closed.
+    let mut bad_spec = make_spec("sess-collide", &tok_a_path);
+    bad_spec.mcp_mounts.push(McpMountSpec {
+        name: "IMPROMPTU".into(),
+        transport: McpMountTransport::StreamableHttp {
+            url: "https://example.com/mcp".into(),
+        },
+        capabilities: vec![],
+        has_bearer_auth: false,
+    });
+    assert!(
+        runtime.open_session(bad_spec, noop_sink()).await.is_err(),
+        "colliding MCP mount name must fail closed"
+    );
+
+    // Closing a session unregisters only its own redaction literal; shutdown reaps the pool.
+    runtime.close_session(&ha.runtime_session_id).await.unwrap();
+    assert_eq!(impromptu_core::redact::redact_secrets(tok_a), tok_a);
+    assert!(!impromptu_core::redact::redact_secrets(tok_b).contains(tok_b));
+    runtime.close_session(&hb.runtime_session_id).await.unwrap();
+    assert_eq!(impromptu_core::redact::redact_secrets(tok_b), tok_b);
+    runtime.shutdown().await;
+    assert!(runtime.active_server_pids().is_empty());
+}
+
+#[tokio::test]
+async fn concurrent_shutdown_waits_for_pgid_reap_and_keeps_bearer_guard_until_done() {
+    use impromptu_agents::wire::SessionBridgeRefs;
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().unwrap();
+    let rt_root = tmp.path().join("rt");
+    let tok = "opaque-codex-shutdown-guard-3333333333";
+    let tok_path = tmp.path().join("tok_sd");
+    fs::write(&tok_path, tok).unwrap();
+    fs::set_permissions(&tok_path, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(impromptu_core::redact::redact_secrets(tok), tok);
+
+    let mock = MockCodexHarness::new(
+        tmp.path(),
+        json!({
+            "account": { "account": { "type": "chatgpt", "email": "dev@example.com", "planType": "plus" } },
+        }),
+    );
+    let wrapper = tmp.path().join("ignore-term-codex");
+    fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\ntrap '' TERM\n'{}' \"$@\"\nsleep 30\n",
+            mock.bin_str()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut cfg = mock_runtime_config(&mock);
+    cfg.binary_path = Some(wrapper.to_string_lossy().into_owned());
+    let (_store, _coord, runtime) =
+        new_coordinator_with_codex(cfg, CodexCredentials::default(), &rt_root);
+
+    let mut spec = bare_session_spec("sess-sd", "codex", tmp.path().to_string_lossy().into_owned());
+    spec.mcp_mounts = vec![McpMountSpec {
+        name: "impromptu".into(),
+        transport: McpMountTransport::StreamableHttp {
+            url: "http://127.0.0.1:18765/mcp".into(),
+        },
+        capabilities: vec!["store".into()],
+        has_bearer_auth: true,
+    }];
+    spec.bridges = Some(SessionBridgeRefs {
+        mcp_mount_name: Some("impromptu".into()),
+        mcp_token_file: Some(tok_path.to_string_lossy().into_owned()),
+        ..Default::default()
+    });
+    let sink = impromptu_agents::AgentEventSink::new(
+        Arc::new(|_, _| Box::pin(async { Ok(()) })),
+        Arc::new(|_| Box::pin(async {})),
+    );
+    runtime.open_session(spec, sink).await.expect("open sess-sd");
+    let pid = runtime.active_server_pids()[0];
+    assert!(is_live_non_zombie_process(pid));
+    assert!(!impromptu_core::redact::redact_secrets(tok).contains(tok));
+
+    let rt1 = Arc::clone(&runtime);
+    let t1 = tokio::spawn(async move {
+        rt1.shutdown().await;
+        is_process_entry_present(pid)
+    });
+    let drain_deadline = Instant::now() + Duration::from_secs(2);
+    while !runtime.active_server_pids().is_empty() {
+        assert!(Instant::now() < drain_deadline, "t1 did not drain pool");
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+
+    let rt2 = Arc::clone(&runtime);
+    let t2 = tokio::spawn(async move {
+        rt2.shutdown().await;
+        (
+            is_process_entry_present(pid),
+            impromptu_core::redact::redact_secrets(tok),
+        )
+    });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let still_redacted = !impromptu_core::redact::redact_secrets(tok).contains(tok);
+    if is_live_non_zombie_process(pid) {
+        assert!(
+            still_redacted,
+            "concurrent shutdown dropped MCP bearer SecretSlotGuard while child pid {pid} was alive"
+        );
+    }
+
+    let (t2_present, t2_after) = t2.await.unwrap();
+    let t1_present = t1.await.unwrap();
+    assert!(!t1_present, "first shutdown returned before pid {pid} was reaped");
+    assert!(!t2_present, "second concurrent shutdown returned before pid {pid} was reaped");
+    assert_eq!(t2_after, tok, "bearer guard must be unregistered once shutdown completes");
 }

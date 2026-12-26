@@ -1,6 +1,7 @@
 import { type ImpClient, getDefaultImpClient } from '@imp/core/host/client';
 import { type CommandSpec, type Dispatcher } from '@imp/core/dispatch';
 import { hasOpenOverlay, isElementInert } from '@imp/core/focus';
+import type { KeyEngine } from '@imp/core/key';
 import { attachPress } from '@imp/core/press';
 import { type ReadonlySignal, effect } from '@imp/core/reactive';
 import { type ImpIcon, defineIcon } from '@imp/components/icon';
@@ -31,6 +32,7 @@ export interface Speech2TextWorkbenchLike {
     readonly root?: HTMLElement;
   };
   readonly dispatcher: Dispatcher;
+  readonly keyEngine?: Pick<KeyEngine, 'chordsFor' | 'formatChord'>;
   readonly settingsSnapshot: ReadonlySignal<unknown>;
   readonly disabledPlugins?: ReadonlySignal<readonly string[]>;
   readonly syncPhase?: ReadonlySignal<string>;
@@ -63,6 +65,7 @@ export interface Speech2TextSurfaceOptions {
   readonly statusFallback?: HTMLElement;
   readonly onError?: (message: string) => void;
   readonly onBeforeStart?: () => void;
+  readonly getShortcutHint?: () => string;
 }
 
 export interface Speech2TextSurfaceHandle extends Speech2TextMountHandle {
@@ -249,6 +252,7 @@ export function attachSpeech2TextSurface(
   };
   let lastToastErrorId = 0;
   let lastActive = false;
+  let lastHint = '';
 
   const applyUiState = (st: DictationUiState): void => {
     lastUi = st;
@@ -273,8 +277,11 @@ export function attachSpeech2TextSurface(
             ? 'Speech recognition unavailable'
             : 'Dictate',
     );
+    const hint = opts.getShortcutHint?.() ?? '';
+    lastHint = hint;
+    const withHint = (base: string): string => (hint ? `${base} (${hint})` : base);
     micBtn.title = isRec
-      ? 'Stop dictation'
+      ? withHint('Stop dictation')
       : isOff
         ? 'Unavailable offline'
         : !st.supported
@@ -283,7 +290,7 @@ export function attachSpeech2TextSurface(
             ? 'Transcribing audio…'
             : isErr && st.message
               ? st.message
-              : 'Dictate voice input';
+              : withHint('Dictate voice input');
     micIcon.name = isRec ? 'square' : st.supported && !isOff ? 'mic' : 'mic-off';
 
     if (isErr && st.errorId > lastToastErrorId) {
@@ -435,6 +442,12 @@ export function attachSpeech2TextSurface(
     });
   }
   win?.addEventListener('pagehide', () => ctrl.stopOnSend(), { signal: ac.signal });
+  if (opts.getShortcutHint) {
+    const getHint = opts.getShortcutHint;
+    doc.addEventListener('imp-workbench-keymap', () => {
+      if (getHint() !== lastHint) applyUiState(lastUi);
+    }, { signal: ac.signal });
+  }
 
   // Stop-on-Send / Command / Close: capture synchronously on the target root itself
   // (ignoring nested popovers/buttons) before draft clears or route switches.
@@ -542,6 +555,14 @@ export function mountSpeech2Text(wb: Speech2TextWorkbenchLike): Speech2TextMount
       env: { isOffline: () => readOffline(false) },
       ...(statusFallback ? { statusFallback } : {}),
       onError: notifyError,
+      ...(wb.keyEngine
+        ? {
+            getShortcutHint: () => {
+              const c = wb.keyEngine!.chordsFor('speech2text.toggle')[0] ?? '';
+              return c ? wb.keyEngine!.formatChord(c) : '';
+            },
+          }
+        : {}),
       onBeforeStart: () => {
         for (const other of surfaces) {
           if (other !== handle && (other.controller.isActive() || other.controller.isFlushing())) {

@@ -553,6 +553,62 @@ pub fn hook_model(
     }
 }
 
+/// Default readiness timeout for `store-ui listening on http://<addr>` in subprocess UI tests.
+pub const UI_LISTEN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Waits for `store-ui listening on http://<addr>` on `child`'s stdout while draining both stdout
+/// and stderr to EOF on background threads (avoiding `BrokenPipe` panics on later writes and
+/// surfacing captured stderr/exit status on failure).
+pub fn wait_for_ui_url(child: &mut ChildProcessGroup, label: &str) -> String {
+    use std::io::{BufRead, BufReader, Read};
+    use std::sync::Mutex;
+
+    let (_, stdout, stderr) = child.take_std_pipes();
+    let stdout = stdout.expect("piped ui stdout");
+    let stderr_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+    if let Some(mut stderr) = stderr {
+        let buf = Arc::clone(&stderr_buf);
+        std::thread::spawn(move || {
+            let mut chunk = [0u8; 4096];
+            while let Ok(n) = stderr.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                let mut guard = buf.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.len() < 64 * 1024 {
+                    let take = n.min(64 * 1024 - guard.len());
+                    guard.extend_from_slice(&chunk[..take]);
+                }
+            }
+        });
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut sent = false;
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if !sent {
+                if let Some(rest) = line.strip_prefix("store-ui listening on http://") {
+                    let _ = tx.send(rest.trim().to_string());
+                    sent = true;
+                }
+            }
+        }
+    });
+    match rx.recv_timeout(UI_LISTEN_TIMEOUT) {
+        Ok(addr) => addr,
+        Err(err) => {
+            let status = child.try_wait().ok().flatten();
+            let err_text = {
+                let guard = stderr_buf.lock().unwrap_or_else(|e| e.into_inner());
+                String::from_utf8_lossy(&guard).into_owned()
+            };
+            panic!(
+                "{label}: {err} after {UI_LISTEN_TIMEOUT:?} (status={status:?}, stderr={err_text:?})"
+            );
+        }
+    }
+}
+
 pub struct EnvGuard(Vec<(&'static str, Option<String>)>);
 
 impl EnvGuard {

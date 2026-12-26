@@ -588,7 +588,8 @@ fn mcp_mount_to_codex_value(mount: &McpMountSpec) -> Result<Value, String> {
     match &mount.transport {
         McpMountTransport::StreamableHttp { url } => {
             let clean = validate_non_secret_endpoint("url", url)?;
-            obj.insert("type".into(), json!("http"));
+            // Codex `RawMcpServerConfig` (`deny_unknown_fields` under strict config) infers
+            // transport from `url` vs `command` and has no `type` field.
             obj.insert("url".into(), json!(clean));
             if mount.has_bearer_auth {
                 obj.insert("bearer_token_env_var".into(), json!(MCP_BEARER_TOKEN_ENV));
@@ -600,7 +601,6 @@ fn mcp_mount_to_codex_value(mount: &McpMountSpec) -> Result<Value, String> {
             for arg in args {
                 clean_args.push(validate_non_secret_endpoint("args[]", arg)?);
             }
-            obj.insert("type".into(), json!("stdio"));
             obj.insert("command".into(), json!(clean_cmd));
             obj.insert("args".into(), json!(clean_args));
         }

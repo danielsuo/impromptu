@@ -24,7 +24,7 @@ use crate::spawn::{
 };
 use crate::task_dispatch::{
     advance_cursor_past_shutdown, resume_dispatched_worker, stop_dispatched_worker,
-    WorkerLifecycleCtx, DEFAULT_STAGE_CLEANUP_TIMEOUT_SECS,
+    wait_for_store_wake, WorkerLifecycleCtx, DEFAULT_STAGE_CLEANUP_TIMEOUT_SECS,
 };
 use impromptu_core::{Context, Event};
 use impromptu_store::{
@@ -1398,23 +1398,40 @@ impl ActorBridge {
         }
     }
 
-    pub(super) fn spawn_control_loop(&self, start_seq: u64, shutdown: CancellationToken) {
+    pub(super) fn spawn_control_loop(
+        &self,
+        start_seq: u64,
+        shutdown: CancellationToken,
+    ) -> tokio::sync::oneshot::Receiver<()> {
+        let (boot_ready_tx, boot_ready_rx) = tokio::sync::oneshot::channel();
         let this = self.clone();
         tokio::spawn(async move {
             this.reconcile_persisted_children_on_boot(&shutdown).await;
+            let _ = boot_ready_tx.send(());
             let mut cursor = start_seq;
+            let mut sub = this.cfg.store.subscribe_all().ok();
+            let is_remote_rpc = this.cfg.store.backend().is_remote_rpc();
+            let min_interval = Duration::from_millis(50);
+            let rpc_idle_fallback = Duration::from_secs(1);
+            const CONTROL_BATCH_LIMIT: usize = 128;
             loop {
                 if shutdown.is_cancelled() {
                     return;
                 }
+                if let Some(rx) = sub.as_mut() {
+                    while rx.try_recv().is_some() {}
+                }
+                let poll_started = tokio::time::Instant::now();
                 let st = this.cfg.store.clone();
                 let since = cursor;
-                let batch =
-                    tokio::task::spawn_blocking(move || st.events_since(since, Some(128)).ok())
-                        .await
-                        .ok()
-                        .flatten()
-                        .unwrap_or_default();
+                let batch = tokio::task::spawn_blocking(move || {
+                    st.events_since(since, Some(CONTROL_BATCH_LIMIT)).ok()
+                })
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+                let full_batch = batch.len() >= CONTROL_BATCH_LIMIT;
                 for ev in batch {
                     if ev.seq > cursor {
                         cursor = ev.seq;
@@ -1436,12 +1453,36 @@ impl ActorBridge {
                     }
                 }
                 let _ = this.retry_pending_page_ins(epoch_now_ms()).await;
+                if full_batch {
+                    tokio::task::yield_now().await;
+                    continue;
+                }
+                let has_pending_retry = this
+                    .runtime
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .page_in_retries
+                    .values()
+                    .any(|e| !e.escalated);
+                let fallback = if is_remote_rpc && sub.is_some() && !has_pending_retry {
+                    rpc_idle_fallback
+                } else {
+                    min_interval
+                };
                 tokio::select! {
                     _ = shutdown.cancelled() => return,
-                    _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                    _ = wait_for_store_wake(&mut sub, cursor, fallback) => {}
+                }
+                let rem = min_interval.saturating_sub(poll_started.elapsed());
+                if !rem.is_zero() {
+                    tokio::select! {
+                        _ = shutdown.cancelled() => return,
+                        _ = tokio::time::sleep(rem) => {}
+                    }
                 }
             }
         });
+        boot_ready_rx
     }
 }
 
@@ -1528,4 +1569,92 @@ async fn mark_actor_retired_clean(store: &Store, extra_stores: &[Store], bare: &
         }
     })
     .await;
+}
+
+#[cfg(test)]
+mod control_loop_perf_tests {
+    use super::*;
+    use crate::actor_bridge::ActorBridgeConfig;
+    use crate::spawn::{Spawn, SpawnConfig};
+    use impromptu_store::{
+        in_memory_store, CommitError, CommitOp, CommitResult, Handle, Precondition, StoreBackend,
+        StoreRead, StoreReadResult, StoreSubscription, TableSchema,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct RemoteCountingBackend {
+        inner: Arc<dyn StoreBackend>,
+        events_since: Arc<AtomicUsize>,
+    }
+
+    impl StoreBackend for RemoteCountingBackend {
+        fn is_remote_rpc(&self) -> bool {
+            true
+        }
+        fn read(&self, req: StoreRead) -> Result<StoreReadResult, String> {
+            if matches!(req, StoreRead::EventsSince { .. }) {
+                self.events_since.fetch_add(1, Ordering::Relaxed);
+            }
+            self.inner.read(req)
+        }
+        fn commit(
+            &self,
+            pre: &[Precondition],
+            ops: &[CommitOp],
+        ) -> Result<CommitResult, CommitError> {
+            self.inner.commit(pre, ops)
+        }
+        fn ensure_table(&self, schema: &TableSchema) -> Result<(), String> {
+            self.inner.ensure_table(schema)
+        }
+        fn subscribe(&self, handles: &[Handle]) -> StoreSubscription {
+            self.inner.subscribe(handles)
+        }
+        fn subscribe_all(&self) -> StoreSubscription {
+            self.inner.subscribe_all()
+        }
+    }
+
+    #[tokio::test]
+    async fn control_loop_remote_rpc_waits_on_subscription_instead_of_50ms_blind_poll() {
+        let base = in_memory_store();
+        let events_since = Arc::new(AtomicUsize::new(0));
+        let store = Store::from_backend(Arc::new(RemoteCountingBackend {
+            inner: Arc::clone(base.backend()),
+            events_since: Arc::clone(&events_since),
+        }));
+        let spawn = Spawn::new(SpawnConfig {
+            self_principal: "worker-test".into(),
+            persistent: false,
+            ..SpawnConfig::default()
+        });
+        let bridge = ActorBridge::new(ActorBridgeConfig::new(store.clone(), spawn.handle()));
+        let shutdown = CancellationToken::new();
+        bridge.spawn_control_loop(0, shutdown.clone());
+
+        let start_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while events_since.load(Ordering::Relaxed) == 0
+            && tokio::time::Instant::now() < start_deadline
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(events_since.load(Ordering::Relaxed), 1, "expected initial control-loop poll");
+
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let idle_polls = events_since.load(Ordering::Relaxed);
+        assert_eq!(idle_polls, 1, "idle remote-RPC control loop must not blind-poll every 50ms");
+
+        store.emit_event(&Caller::new("lead"), "test.ctrl", "supervisor:worker-test", None).unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+        while events_since.load(Ordering::Relaxed) <= idle_polls
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            events_since.load(Ordering::Relaxed) > idle_polls,
+            "store notification must wake control loop before the 1s idle fallback"
+        );
+        shutdown.cancel();
+    }
 }

@@ -9147,6 +9147,410 @@ export function createWorkbenchPageSearch(opts: WorkbenchPageSearchOptions): Wor
   };
 }
 
+const ATT_JSON = 'application/json';
+const ATT_OCTET = 'application/octet-stream';
+const asAttRec = (v: unknown): Record<string, unknown> =>
+  v !== null && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : {};
+const readAttObj = async (res: Response): Promise<Record<string, unknown>> =>
+  asAttRec(await res.json().catch(() => ({})));
+const attStr = (v: unknown, fb = ''): string => typeof v === 'string' ? v : fb;
+const attTrim = (v: unknown): string => typeof v === 'string' ? v.trim() : '';
+const attSrcUrl = (s: { readonly plugin: string; readonly id: string }, tail: string): string =>
+  `/api/attachments/sources/${encodeURIComponent(s.plugin)}/${encodeURIComponent(s.id)}/${tail}`;
+const toAtt = (obj: Record<string, unknown>, blobId: string, name: string, mime: string, size: number): OmniboxAttachment =>
+  Object.freeze({
+    blobId,
+    name: attStr(obj['filename'], name),
+    mime: attStr(obj['mime_type'], mime),
+    size: typeof obj['size_bytes'] === 'number' ? obj['size_bytes'] : size,
+  });
+
+function attSrcErr(status: number, obj: Record<string, unknown>, fallback: string): AttachmentSourceError {
+  const code = attTrim(obj['code']);
+  const reason = attTrim(obj['reason']);
+  return new AttachmentSourceError(attTrim(obj['error']) || fallback, {
+    status, ...(code ? { code } : {}), ...(reason ? { reason } : {}),
+  });
+}
+
+async function postSrcAtt(
+  fetchImpl: (path: string, init?: RequestInit) => Promise<Response>,
+  source: { readonly plugin: string; readonly id: string },
+  tail: string,
+  ct: string,
+  body: BodyInit,
+  sig: AbortSignal | undefined,
+  label: string,
+  name: string,
+  mime: string,
+  size: number,
+): Promise<OmniboxAttachment> {
+  const res = await fetchImpl(attSrcUrl(source, tail), {
+    method: 'POST',
+    headers: { 'content-type': ct, accept: ATT_JSON },
+    body,
+    ...(sig ? { signal: sig } : {}),
+  });
+  const obj = await readAttObj(res);
+  const blobId = attStr(obj['id'], attStr(obj['blobId']));
+  if (!res.ok || !blobId) throw attSrcErr(res.status, obj, `${label} (${res.status}).`);
+  return toAtt(obj, blobId, name, mime, size);
+}
+
+export async function listAttachmentSourceItemsHttp(
+  fetchImpl: (path: string, init?: RequestInit) => Promise<Response>,
+  source: { readonly plugin: string; readonly id: string },
+  query: { readonly path: string; readonly query: string; readonly limit: number; readonly signal?: AbortSignal },
+): Promise<AttachmentSourceListResult> {
+  const qs = new URLSearchParams();
+  if (query.path) qs.set('path', query.path);
+  if (query.query) qs.set('q', query.query);
+  if (query.limit > 0) qs.set('limit', String(query.limit));
+  const res = await fetchImpl(attSrcUrl(source, qs.size > 0 ? `items?${qs}` : 'items'), {
+    method: 'GET',
+    headers: { accept: ATT_JSON },
+    ...(query.signal ? { signal: query.signal } : {}),
+  });
+  const obj = await readAttObj(res);
+  if (!res.ok || obj['ok'] === false) throw attSrcErr(res.status, obj, `Could not list items (${res.status}).`);
+  const fin = (v: unknown): number | undefined => typeof v === 'number' && Number.isFinite(v) ? v : undefined;
+  const items: AttachmentSourceItem[] = Array.isArray(obj['items'])
+    ? obj['items'].flatMap((raw) => {
+        const it = asAttRec(raw);
+        const id = attStr(it['id']);
+        const kind = it['kind'] === 'dir' ? 'dir' : (it['kind'] === 'file' ? 'file' : null);
+        if (!id || !kind) return [];
+        const subtitle = attStr(it['subtitle']);
+        const sizeBytes = fin(it['size_bytes']) ?? fin(it['sizeBytes']);
+        const mimeType = attStr(it['mime_type']) || attStr(it['mimeType']);
+        return [Object.freeze({
+          id,
+          label: attStr(it['label'], id),
+          ...(subtitle ? { subtitle } : {}),
+          kind,
+          ...(sizeBytes !== undefined ? { sizeBytes } : {}),
+          ...(mimeType ? { mimeType } : {}),
+        })];
+      })
+    : [];
+  const pp = typeof obj['parentPath'] === 'string' ? obj['parentPath'] : (typeof obj['parent_path'] === 'string' ? obj['parent_path'] : null);
+  return Object.freeze({ path: attStr(obj['path']), parentPath: pp, items: Object.freeze(items), truncated: obj['truncated'] === true });
+}
+
+export const attachSourceItemHttp = (
+  fetchImpl: (path: string, init?: RequestInit) => Promise<Response>,
+  source: { readonly plugin: string; readonly id: string },
+  itemId: string,
+  sig?: AbortSignal,
+): Promise<OmniboxAttachment> =>
+  postSrcAtt(fetchImpl, source, 'attach', ATT_JSON, JSON.stringify({ item_id: itemId }), sig, 'Could not attach item', itemId.split('/').pop() || 'attachment', ATT_OCTET, 0);
+
+export async function uploadSourceAttachmentHttp(
+  fetchImpl: (path: string, init?: RequestInit) => Promise<Response>,
+  source: { readonly plugin: string; readonly id: string },
+  file: File,
+  sig?: AbortSignal,
+): Promise<OmniboxAttachment> {
+  if (file.size > MAX_SOURCE_ATTACHMENT_BYTES) {
+    throw new AttachmentSourceError(`${file.name || 'File'} exceeds 2 MiB attachment limit.`, {
+      status: 413, code: 'too_large', reason: 'too_large',
+    });
+  }
+  const name = file.name || 'attachment';
+  const mime = file.type || ATT_OCTET;
+  return postSrcAtt(fetchImpl, source, `upload?${new URLSearchParams({ filename: name })}`, mime, file, sig, 'Upload failed', name, mime, file.size);
+}
+
+function attBlobPath(blobId: string, storeId?: string): string {
+  const sid = storeId?.trim();
+  return sid && sid !== 'default' ? `/api/blobs/${blobId}?${new URLSearchParams({ store_id: sid })}` : `/api/blobs/${blobId}`;
+}
+
+export async function uploadBlobHttp(
+  fetchImpl: (path: string, init?: RequestInit) => Promise<Response>,
+  file: File,
+  parseRetryAfter: (raw: string | null) => number | undefined,
+  sig?: AbortSignal,
+): Promise<OmniboxAttachment> {
+  if (file.size > MAX_ATTACHMENT_BYTES) throw new Error(`${file.name} exceeds 8 MiB attachment limit.`);
+  const name = file.name || 'attachment';
+  const mime = file.type || ATT_OCTET;
+  const res = await fetchImpl(`/api/blobs?${new URLSearchParams({ filename: name })}`, {
+    method: 'POST', headers: { 'content-type': mime }, body: file, ...(sig ? { signal: sig } : {}),
+  });
+  const obj = await readAttObj(res);
+  if (!res.ok || typeof obj['id'] !== 'string') {
+    const retryAfterMs = parseRetryAfter(res.headers.get('retry-after'));
+    throw Object.assign(new Error(attStr(obj['error'], `Upload failed (${res.status})`)), {
+      status: res.status, ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+    });
+  }
+  return toAtt(obj, obj['id'], name, mime, file.size);
+}
+
+export async function fetchRecentAttachmentsHttp(
+  fetchImpl: (path: string, init?: RequestInit) => Promise<Response>,
+  opts?: { readonly limit?: number; readonly storeId?: string; readonly priority?: RequestPriority; readonly signal?: AbortSignal },
+): Promise<readonly OmniboxRecentAttachment[]> {
+  const limit = opts?.limit && opts.limit > 0 ? Math.floor(opts.limit) : MAX_RECENT_ATTACHMENTS;
+  const qs = new URLSearchParams({ limit: String(limit) });
+  const sid = opts?.storeId?.trim();
+  if (sid && sid !== 'default') qs.set('store_id', sid);
+  const res = await fetchImpl(`/api/attachments/recent?${qs}`, {
+    method: 'GET', headers: { accept: ATT_JSON }, cache: 'no-cache',
+    ...(opts?.priority ? { priority: opts.priority } : {}),
+    ...(opts?.signal ? { signal: opts.signal } : {}),
+  });
+  const obj = await readAttObj(res);
+  if (!res.ok || !Array.isArray(obj['items'])) {
+    throw attSrcErr(res.status, obj, `Failed to load recent attachments (${res.status}).`);
+  }
+  return Object.freeze(obj['items'].flatMap((raw) => {
+    const parsed = parseRecentAttachment(raw);
+    return parsed ? [parsed] : [];
+  }));
+}
+
+export async function checkBlobExistsHttp(
+  fetchImpl: (path: string, init?: RequestInit) => Promise<Response>,
+  blobId: string,
+  sig?: AbortSignal,
+  storeId?: string,
+): Promise<boolean> {
+  if (!BLOB_ID_RE.test(blobId)) return false;
+  const res = await fetchImpl(attBlobPath(blobId, storeId), {
+    method: 'HEAD',
+    cache: 'no-store',
+    ...(sig ? { signal: sig } : {}),
+  });
+  if (res.status === 404 || res.status === 410) return false;
+  if (!res.ok) {
+    throw new AttachmentSourceError(`Could not verify attachment (${res.status}).`, {
+      status: res.status,
+      code: 'unavailable',
+    });
+  }
+  return true;
+}
+
+export async function verifyRecentAttachmentLazy(ctx: {
+  readonly item: OmniboxRecentAttachment;
+  readonly draftKey: string;
+  readonly sig?: AbortSignal | undefined;
+  readonly storeId: string;
+  readonly cacheMatched: boolean;
+  readonly cache: Pick<OfflineCache, 'getBlobMeta' | 'getBlob' | 'addBlobPin'>;
+  readonly sameEpoch: () => boolean;
+  readonly isOffline: () => boolean;
+  readonly offlineErr: () => AttachmentSourceError;
+  readonly checkExists?: ((blobId: string, sig?: AbortSignal, storeId?: string) => Promise<boolean>) | undefined;
+  readonly onAuthErr: (err: unknown) => void;
+}): Promise<OmniboxAttachment> {
+  const { item, draftKey, sig, storeId, cacheMatched, cache, sameEpoch } = ctx;
+  const missingErr = () => new AttachmentSourceError(`'${item.name}' is no longer available.`, {
+    status: 404,
+    code: 'not_found',
+    reason: 'blob_missing',
+  });
+  if (!BLOB_ID_RE.test(item.blobId)) throw missingErr();
+  const localMeta = cacheMatched ? await cache.getBlobMeta(item.blobId).catch(() => null) : null;
+  if (sig?.aborted || !sameEpoch()) throw new DOMException('Aborted', 'AbortError');
+  const att: OmniboxAttachment = Object.freeze({
+    blobId: item.blobId,
+    name: item.name,
+    mime: item.mime,
+    size: item.size,
+  });
+  const pin = () => cache.addBlobPin(item.blobId, draftBlobPinRef(draftKey)).catch(() => false);
+  if (ctx.isOffline()) {
+    if (!localMeta) throw ctx.offlineErr();
+    const local = await cache.getBlob(item.blobId).catch(() => null);
+    if (sig?.aborted || !sameEpoch()) throw new DOMException('Aborted', 'AbortError');
+    if (!local) throw ctx.offlineErr();
+    await pin();
+    return att;
+  }
+  if (localMeta?.state === 'staged') {
+    await pin();
+    return att;
+  }
+  if (ctx.checkExists) {
+    let exists: boolean;
+    try {
+      exists = storeId !== 'default'
+        ? await ctx.checkExists(item.blobId, sig, storeId)
+        : await ctx.checkExists(item.blobId, sig);
+    } catch (err) {
+      if (sameEpoch()) ctx.onAuthErr(err);
+      throw err;
+    }
+    if (sig?.aborted || !sameEpoch()) throw new DOMException('Aborted', 'AbortError');
+    if (!exists) throw missingErr();
+  }
+  if (localMeta && cacheMatched) await pin();
+  return att;
+}
+
+async function readBoundedVideoBlob(
+  res: Response,
+  safeMime: string,
+  maxBytes: number,
+  isStopped: () => boolean,
+): Promise<Blob | null> {
+  const rawLen = res.headers.get('content-length');
+  if (rawLen !== null) {
+    const parsedLen = Number(rawLen);
+    if (Number.isFinite(parsedLen) && parsedLen > maxBytes) {
+      void res.body?.cancel().catch(() => undefined);
+      return null;
+    }
+  }
+  if (!res.body || typeof res.body.getReader !== 'function') {
+    const blob = await res.blob();
+    return blob.size <= maxBytes ? blob : null;
+  }
+  const reader = res.body.getReader();
+  const chunks: Uint8Array<ArrayBuffer>[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      if (isStopped()) {
+        void reader.cancel().catch(() => undefined);
+        return null;
+      }
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        void reader.cancel().catch(() => undefined);
+        return null;
+      }
+      const copy = new Uint8Array(value.byteLength);
+      copy.set(value);
+      chunks.push(copy);
+    }
+  } finally {
+    try { reader.releaseLock(); } catch { /* ignore */ }
+  }
+  return new Blob(chunks, { type: safeMime });
+}
+
+const videoLimiters = new WeakMap<Map<string, () => void>, ReturnType<typeof createConcurrencyLimiter>>();
+
+export async function acquireAttachmentPreviewLazy(ctx: {
+  readonly item: AttachmentPreviewItem;
+  readonly sig?: AbortSignal | undefined;
+  readonly opts?: AttachmentPreviewOptions | undefined;
+  readonly storeId: string;
+  readonly cache: Pick<OfflineCache, 'hasBlob' | 'getBlob' | 'putBlob' | 'acquireBlobUrl'>;
+  readonly fetchImpl: (path: string, init?: RequestInit) => Promise<Response>;
+  readonly activeVideos: Map<string, () => void>;
+  readonly isStale: () => boolean;
+  readonly sameEpoch: () => boolean;
+  readonly isCacheMatched: () => boolean;
+  readonly isOffline: () => boolean;
+  readonly offlineErr: () => AttachmentSourceError;
+  readonly canPrefetch: () => boolean;
+  readonly onAuthErr: (err: unknown) => void;
+}): Promise<AttachmentPreviewLease | null> {
+  const { item, sig, opts: pOpts, storeId, cache, isStale } = ctx;
+  const kind = classifyAttachmentPreviewKind(item.mime);
+  if (!kind) return null;
+  if (kind === 'image') {
+    const off = ctx.isOffline();
+    if (off) {
+      const hasCachedImg = await cache.hasBlob(item.blobId).catch(() => false);
+      if (isStale()) return null;
+      if (!hasCachedImg) throw ctx.offlineErr();
+    }
+    const requestedThumb = pOpts?.thumbWidth ?? RECENT_PREVIEW_THUMB_WIDTH;
+    const useThumb = item.thumbUrl !== undefined || item.width === undefined || item.width > requestedThumb;
+    const lease = await cache.acquireBlobUrl(item.blobId, {
+      ...(sig ? { signal: sig } : {}),
+      filename: item.name,
+      storeId,
+      ...(useThumb ? { thumbWidth: requestedThumb } : {}),
+      ...(off ? { cacheOnly: true } : {}),
+      ...(pOpts?.prefetch ? { priority: 'low' as const } : {}),
+      ...(pOpts?.visible !== undefined ? { visible: pOpts.visible } : {}),
+      ...(pOpts?.onRevoke ? { onRevoke: pOpts.onRevoke } : {}),
+    });
+    if (!lease.safeInline || lease.revoked || isStale()) {
+      lease.release();
+      return null;
+    }
+    return {
+      url: lease.url,
+      kind: 'image',
+      get revoked() { return lease.revoked; },
+      setVisible: (visible) => lease.setVisible(visible),
+      release: () => lease.release(),
+    };
+  }
+  if (pOpts?.prefetch || typeof URL?.createObjectURL !== 'function') return null;
+  const safeMime = item.mime.split(';')[0]?.trim().toLowerCase() ?? '';
+  const hasCached = await cache.hasBlob(item.blobId).catch(() => false);
+  if (isStale()) return null;
+  const cached = hasCached ? await cache.getBlob(item.blobId).catch(() => null) : null;
+  if (isStale()) return null;
+  let data: Blob;
+  if (cached) {
+    data = cached.data;
+  } else {
+    if (ctx.isOffline()) throw ctx.offlineErr();
+    if (!ctx.canPrefetch()) return null;
+    if (typeof item.size === 'number' && item.size > MAX_UNCACHED_VIDEO_PREVIEW_BYTES) return null;
+    let lim = videoLimiters.get(ctx.activeVideos);
+    if (!lim) { lim = createConcurrencyLimiter(1); videoLimiters.set(ctx.activeVideos, lim); }
+    const fetched = await lim.run(async () => {
+      if (isStale()) return null;
+      const res = await ctx.fetchImpl(attBlobPath(item.blobId, storeId), {
+        method: 'GET',
+        priority: 'low',
+        ...(sig ? { signal: sig } : {}),
+      });
+      if (!res.ok) {
+        const err = Object.assign(new Error(`Blob fetch failed (${res.status})`), { status: res.status });
+        if (ctx.sameEpoch()) ctx.onAuthErr(err);
+        throw err;
+      }
+      return readBoundedVideoBlob(res, safeMime, MAX_UNCACHED_VIDEO_PREVIEW_BYTES, isStale);
+    }, sig);
+    if (!fetched || isStale()) return null;
+    data = fetched;
+    if (data.size > 0 && data.size <= MAX_ATTACHMENT_BYTES && ctx.isCacheMatched()) {
+      void cache.putBlob(item.blobId, data, {
+        mime: safeMime,
+        filename: item.name,
+        state: 'cached',
+        pinned: 0,
+      }).catch(() => false);
+    }
+  }
+  const typed = data.type === safeMime ? data : new Blob([data], { type: safeMime });
+  const url = URL.createObjectURL(typed);
+  let released = false;
+  const teardown = (notify: boolean): void => {
+    if (released) return;
+    released = true;
+    sig?.removeEventListener('abort', release);
+    ctx.activeVideos.delete(url);
+    try { URL.revokeObjectURL(url); } catch { /* ignore */ }
+    if (notify && pOpts?.onRevoke) {
+      try { pOpts.onRevoke(); } catch { /* isolate callback failure */ }
+    }
+  };
+  const release = (): void => teardown(false);
+  ctx.activeVideos.set(url, () => teardown(true));
+  if (isStale()) {
+    release();
+    return null;
+  }
+  sig?.addEventListener('abort', release, { once: true });
+  return { url, kind: 'video', get revoked() { return released; }, release };
+}
+
 registerOmniboxModule({
   mountWorkbenchOmnibox,
   createWorkbenchPageSearch,
@@ -9167,4 +9571,12 @@ registerOmniboxModule({
   removeStagedDraftAttachment,
   releaseDraftAttachmentPins,
   prepareStagedAttachmentsForSend,
+  listAttachmentSourceItemsHttp,
+  attachSourceItemHttp,
+  uploadSourceAttachmentHttp,
+  uploadBlobHttp,
+  fetchRecentAttachmentsHttp,
+  checkBlobExistsHttp,
+  verifyRecentAttachmentLazy,
+  acquireAttachmentPreviewLazy,
 });

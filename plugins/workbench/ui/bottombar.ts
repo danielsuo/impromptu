@@ -57,14 +57,72 @@ export const RAIL_TOGGLE_BUTTON_ID = 'imp-wb-rail-toggle';
 /** DOM ID of the trailing Customize navigation / mobile More overflow button. */
 export const NAV_CUSTOMIZE_BUTTON_ID = 'imp-wb-nav-customize';
 
+/** Perpendicular distance (px) past the nav bar edge required to enter the drag-off removal zone. */
+export const NAV_REMOVE_DISTANCE_PX = 56;
+
+/** Hysteresis distance (px) below which an active drag-off disarms and resumes live slot reorder. */
+export const NAV_REMOVE_HYSTERESIS_PX = 36;
+
+/** Hold duration (ms) in the off-bar zone required to arm navigation icon removal. */
+export const NAV_REMOVE_HOLD_MS = 450;
+
 const RAIL_NAV_ID = 'imp-wb-nav';
 const TIP_SUPPRESSED_ATTR = 'data-wb-tip-suppressed';
 const MOBILE_OVERFLOW_MAX_PX = 768;
 const MOBILE_BAR_INLINE_PAD_PX = 16;
 const NAV_LONG_PRESS_MS = 420;
 const TOUCH_CTX_SUPPRESS_MS = 800;
+const NAV_DETACH_PREVIEW_PX = 8;
 
 const BUILTIN_NAV_IDS: ReadonlySet<string> = new Set(['back', SETTINGS_PAGE_ID]);
+
+export interface NavOffBarRect {
+  readonly left: number;
+  readonly right: number;
+  readonly top: number;
+  readonly bottom: number;
+}
+
+export interface NavOffBarInput {
+  readonly vertical: boolean;
+  readonly rtl: boolean;
+  readonly barRect: NavOffBarRect;
+  readonly clientX: number;
+  readonly clientY: number;
+}
+
+export function computeNavOffBarDistance(input: NavOffBarInput): number {
+  const { vertical, rtl, barRect: b, clientX: x, clientY: y } = input;
+  if (![x, y, b.left, b.right, b.top, b.bottom].every(Number.isFinite)) return 0;
+  return Math.max(0, vertical ? (rtl ? b.left - x : x - b.right) : b.top - y);
+}
+
+/** Evaluates hysteresis-stabilized off-bar removal zone membership. */
+export function nextNavRemoveZone(
+  prevInZone: boolean,
+  distancePx: number,
+  armThresholdPx = NAV_REMOVE_DISTANCE_PX,
+  disarmThresholdPx = NAV_REMOVE_HYSTERESIS_PX,
+): boolean {
+  return Number.isFinite(distancePx) && distancePx >= (prevInZone ? disarmThresholdPx : armThresholdPx);
+}
+
+export interface NavDragStartInput {
+  readonly vertical: boolean;
+  readonly editing: boolean;
+  readonly pointerType: string;
+  readonly offX: number;
+  readonly offY: number;
+  readonly rtl?: boolean;
+}
+
+/** Returns `true` when pointer motion may start a nav reorder or perpendicular drag-off gesture. */
+export function canStartNavDragOff(input: NavDragStartInput): boolean {
+  const { vertical, editing, pointerType, offX: x, offY: y, rtl = false } = input;
+  if (pointerType === 'touch') return true;
+  if (vertical) return Math.abs(x) <= Math.abs(y) * 2 || (rtl ? x < 0 : x > 0);
+  return Math.abs(y) <= Math.abs(x) * 2 || (editing && y < 0);
+}
 
 /** Resolves whether the vertical navigation rail renders expanded for the given viewport width and preferences. */
 export function resolveRailExpanded(
@@ -630,14 +688,11 @@ export function mountWorkbenchBottombar(
   };
 
   const doc = root.ownerDocument;
-  const bar = doc.createElement('div');
-  bar.className = 'imp-wb-bottombar';
+  const bar = makeEl(doc, 'div', 'imp-wb-bottombar');
   bar.dataset['widget'] = 'workbench.bottombar';
 
-  const nav = doc.createElement('nav');
+  const nav = makeEl(doc, 'nav', 'imp-wb-nav', 'nav');
   nav.id = RAIL_NAV_ID;
-  nav.className = 'imp-wb-nav';
-  nav.dataset['part'] = 'nav';
   nav.dataset['widget'] = 'workbench.nav';
   nav.setAttribute('aria-label', 'Navigation');
 
@@ -655,17 +710,13 @@ export function mountWorkbenchBottombar(
   let railToggle: HTMLButtonElement | null = null;
   let railToggleTip: ImpTooltip | null = null;
   if (opts.railRoot) {
-    railHeader = doc.createElement('div');
-    railHeader.className = 'imp-wb-rail-header';
-    railHeader.dataset['part'] = 'rail-header';
+    railHeader = makeEl(doc, 'div', 'imp-wb-rail-header', 'rail-header');
     // Scope resolveSafeWorkRect() so the toggle tooltip anchors beside the hamburger, not clamped into main.
     railHeader.setAttribute('data-safe-work-rect', '');
 
-    railToggle = doc.createElement('button');
+    railToggle = makeEl(doc, 'button', 'imp-wb-icon-btn imp-wb-rail-toggle', 'rail-toggle');
     railToggle.type = 'button';
     railToggle.id = RAIL_TOGGLE_BUTTON_ID;
-    railToggle.className = 'imp-wb-icon-btn imp-wb-rail-toggle';
-    railToggle.dataset['part'] = 'rail-toggle';
     railToggle.setAttribute('aria-controls', RAIL_NAV_ID);
     railToggle.setAttribute('aria-expanded', 'true');
     railToggle.setAttribute('aria-label', 'Collapse navigation');
@@ -687,8 +738,7 @@ export function mountWorkbenchBottombar(
     opts.railRoot.append(railHeader);
   }
 
-  const omniboxHost = doc.createElement('div');
-  omniboxHost.dataset['part'] = 'omnibox-host';
+  const omniboxHost = makeEl(doc, 'div', '', 'omnibox-host');
 
   bar.append(omniboxHost);
   root.replaceChildren(bar);
@@ -941,25 +991,26 @@ export function mountWorkbenchBottombar(
         } else {
           const deltaW = prevRailW - opts.railRoot.offsetWidth;
           if (deltaW > 0) {
-            const wrap = doc.createElement('div');
+            const wrap = makeEl(doc, 'div', '', 'rail-slide-veil');
             const veil = doc.createElement('div');
-            wrap.dataset['part'] = 'rail-slide-veil';
             wrap.setAttribute('aria-hidden', 'true');
             wrap.inert = true;
-            const ws = wrap.style;
-            ws.position = 'absolute';
-            ws.insetBlock = '0';
-            ws.insetInlineStart = '100%';
-            ws.inlineSize = `${deltaW}px`;
-            ws.overflow = 'clip';
-            ws.pointerEvents = 'none';
-            const vs = veil.style;
-            vs.inlineSize = '100%';
-            vs.blockSize = '100%';
-            vs.boxSizing = 'border-box';
-            vs.background = 'var(--imp-surface-1)';
-            vs.borderInlineEnd = 'var(--imp-border-width) solid var(--imp-border-subtle)';
-            vs.pointerEvents = 'none';
+            Object.assign(wrap.style, {
+              position: 'absolute',
+              insetBlock: '0',
+              insetInlineStart: '100%',
+              inlineSize: `${deltaW}px`,
+              overflow: 'clip',
+              pointerEvents: 'none',
+            });
+            Object.assign(veil.style, {
+              inlineSize: '100%',
+              blockSize: '100%',
+              boxSizing: 'border-box',
+              background: 'var(--imp-surface-1)',
+              borderInlineEnd: 'var(--imp-border-width) solid var(--imp-border-subtle)',
+              pointerEvents: 'none',
+            });
             wrap.appendChild(veil);
             opts.railRoot.appendChild(wrap);
             railVeilWrap = wrap;
@@ -978,17 +1029,19 @@ export function mountWorkbenchBottombar(
       }
     }
 
-    if (bar.dataset['navMode'] !== nextMode) bar.dataset['navMode'] = nextMode;
-    if (bar.dataset['kbOpen'] !== kbAttr) bar.dataset['kbOpen'] = kbAttr;
+    syncData(bar, 'navMode', nextMode);
+    syncData(bar, 'kbOpen', kbAttr);
+    syncData(root, 'kbOpen', kbAttr);
     const collapseIcons = kbOpen && nextMode === 'bottom' && vw < RAIL_BREAKPOINT_PX;
     const collapseChanged = collapseIcons !== currentCollapseIcons;
     currentCollapseIcons = collapseIcons;
-    const kbHiddenAttr = collapseIcons ? 'true' : 'false';
-    if (nav.dataset['kbHidden'] !== kbHiddenAttr) nav.dataset['kbHidden'] = kbHiddenAttr;
+    syncData(nav, 'kbHidden', collapseIcons ? 'true' : 'false');
     if (collapseIcons && editBarEl) exitEditModeRef?.();
-    if (modeChanged || expandedChanged || collapseChanged) dirtyDropRef?.();
-    if (modeChanged) {
+    if (modeChanged || expandedChanged || collapseChanged) {
+      dirtyDropRef?.();
       cancelDragRef?.();
+    }
+    if (modeChanged) {
       closeOverlaysRef?.();
       placeEditBar(nextMode);
     }
@@ -1070,20 +1123,17 @@ export function mountWorkbenchBottombar(
       if (slot.navWidget) host.dataset['navWidget'] = slot.navWidget;
 
       // Zero-shift declarative fallback button shown only until the widget attaches its own button.
-      const fallbackBtn = doc.createElement('button');
+      const fallbackBtn = makeEl(doc, 'button', 'imp-wb-icon-btn');
       fallbackBtn.type = 'button';
-      fallbackBtn.className = 'imp-wb-icon-btn';
-      fallbackBtn.dataset['slotId'] = slot.id;
-      fallbackBtn.dataset['plugin'] = slot.plugin;
-      if (slot.navWidget) fallbackBtn.dataset['navWidget'] = slot.navWidget;
-      fallbackBtn.dataset['icon'] = slot.icon;
-      fallbackBtn.dataset['navFallback'] = 'true';
+      Object.assign(fallbackBtn.dataset, {
+        slotId: slot.id,
+        plugin: slot.plugin,
+        icon: slot.icon,
+        navFallback: 'true',
+        ...(slot.navWidget ? { navWidget: slot.navWidget } : {}),
+      });
       fallbackBtn.setAttribute('aria-label', slot.ariaLabel);
-      const fbIcon = doc.createElement('imp-icon') as ImpIcon;
-      fbIcon.name = slot.icon;
-      fbIcon.size = 'md';
-      fbIcon.setAttribute('aria-hidden', 'true');
-      fallbackBtn.append(fbIcon);
+      fallbackBtn.append(makeIcon(doc, slot.icon));
       fallbackBtn.addEventListener('click', (ev) => {
         ev.preventDefault();
         if (slot.action.kind === 'view') opts.navigateView(slot.action.viewId);
@@ -1106,9 +1156,9 @@ export function mountWorkbenchBottombar(
         }
         const btn = widgetBtn ?? (fallbackBtn.isConnected ? fallbackBtn : null);
         if (btn instanceof HTMLButtonElement) {
-          if (btn.dataset['slotId'] !== slot.id) btn.dataset['slotId'] = slot.id;
-          if (btn.dataset['plugin'] !== slot.plugin) btn.dataset['plugin'] = slot.plugin;
-          if (slot.navWidget && btn.dataset['navWidget'] !== slot.navWidget) btn.dataset['navWidget'] = slot.navWidget;
+          syncData(btn, 'slotId', slot.id);
+          syncData(btn, 'plugin', slot.plugin);
+          if (slot.navWidget) syncData(btn, 'navWidget', slot.navWidget);
           return btn;
         }
         return null;
@@ -1249,15 +1299,16 @@ export function mountWorkbenchBottombar(
       };
     }
 
-    const btn = doc.createElement('button');
+    const btn = makeEl(doc, 'button', 'imp-wb-icon-btn');
     btn.type = 'button';
     btn.id = `imp-wb-nav-${slot.id.replace(/[^a-z0-9_-]/gi, '-')}`;
-    btn.className = 'imp-wb-icon-btn';
-    btn.dataset['slotId'] = slot.id;
-    btn.dataset['plugin'] = slot.plugin;
-    if (slot.isPage) btn.dataset['navPage'] = 'true';
-    if (slot.navWidget) btn.dataset['navWidget'] = slot.navWidget;
-    btn.dataset['icon'] = slot.icon;
+    Object.assign(btn.dataset, {
+      slotId: slot.id,
+      plugin: slot.plugin,
+      icon: slot.icon,
+      ...(slot.isPage ? { navPage: 'true' } : {}),
+      ...(slot.navWidget ? { navWidget: slot.navWidget } : {}),
+    });
     btn.setAttribute('aria-label', slot.ariaLabel);
     btn.inert = currentCollapseIcons;
 
@@ -2159,6 +2210,8 @@ export function mountWorkbenchBottombar(
     }
   };
 
+  const say = (msg: string): void => { if (doc.body) announce(msg, 'polite', doc); };
+
   const exitEditMode = (): void => {
     if (!editing) return;
     editing = false;
@@ -2177,14 +2230,11 @@ export function mountWorkbenchBottombar(
     editing = true;
     nav.dataset['editing'] = 'true';
     if (nav.style) nav.style.touchAction = 'none';
-    const strip = doc.createElement('div');
-    strip.className = 'imp-wb-nav-edit-bar';
-    strip.dataset['part'] = 'nav-edit-bar';
+    const strip = makeEl(doc, 'div', 'imp-wb-nav-edit-bar', 'nav-edit-bar');
     strip.setAttribute('role', 'toolbar');
     strip.setAttribute('aria-label', 'Edit navigation');
-    const hint = doc.createElement('span');
-    hint.className = 'imp-wb-nav-edit-hint';
-    hint.textContent = 'Drag to reorder, tap for options';
+    const hint = makeEl(doc, 'span', 'imp-wb-nav-edit-hint');
+    hint.textContent = 'Drag to reorder, pull off to remove';
     const custBtn = makePanelBtn(doc, 'Customize', 'nav-edit-customize', 'ghost');
     custBtn.addEventListener('click', () => { void openCustomize(customize.button); }, { signal: opts.signal });
     const doneBtn = makePanelBtn(doc, 'Done', 'nav-edit-done', 'primary');
@@ -2199,7 +2249,7 @@ export function mountWorkbenchBottombar(
       ev.stopPropagation();
       exitEditMode();
     }, { signal: escAc.signal });
-    if (doc.body) announce('Editing navigation. Drag to reorder or activate an item for options.', 'polite', doc);
+    say('Editing navigation. Drag to reorder, pull off bar and hold to remove, or activate an item for options.');
     opts.onModeChange?.(modeNow());
   };
 
@@ -2220,10 +2270,7 @@ export function mountWorkbenchBottombar(
         const idx = visibleItems.findIndex((v) => v.id === item.id);
         const btn = idx >= 0 ? visibleItems[idx]!.getButton() : (customizeMounted ? customize.button : null);
         if (btn && doc.activeElement !== btn) btn.focus({ preventScroll: true });
-        if (doc.body) {
-          const msg = idx >= 0 ? `Moved ${prevLbl} to position ${idx + 1}` : `Moved ${prevLbl} into More`;
-          announce(msg, 'polite', doc);
-        }
+        say(idx >= 0 ? `Moved ${prevLbl} to position ${idx + 1}` : `Moved ${prevLbl} into More`);
       }
     }, { signal: opts.signal });
 
@@ -2283,14 +2330,30 @@ export function mountWorkbenchBottombar(
       }
       interface ActiveDrag {
         readonly vertical: boolean;
+        readonly rtl: boolean;
+        readonly touch: boolean;
+        readonly allowRemove: boolean;
+        readonly canUnpin: boolean;
         readonly boxes: readonly SlotBox[];
         readonly fromIdx: number;
+        readonly barRect: NavOffBarRect;
         readonly lockOffset: number;
+        readonly lockX: number;
+        readonly lockY: number;
         readonly minDelta: number;
         readonly maxDelta: number;
+        readonly title: string;
+        readonly iconName: string;
         readonly escAc: AbortController;
         toIdx: number;
         delta: number;
+        detached: boolean;
+        inZone: boolean;
+        armed: boolean;
+        protSaid: boolean;
+        timer: ReturnType<typeof setTimeout> | null;
+        ghost: HTMLElement | null;
+        cue: HTMLElement | null;
       }
 
       let pending: PendingDrag | null = null;
@@ -2308,28 +2371,33 @@ export function mountWorkbenchBottombar(
         p?.ac.abort();
       };
 
+      const stopTimer = (d: ActiveDrag): void => {
+        if (d.timer !== null) { clearTimeout(d.timer); d.timer = null; }
+      };
+
+      const dropGhost = (d: ActiveDrag): void => {
+        const g = d.ghost;
+        d.ghost = d.cue = null;
+        if (!g) return;
+        try { if (g.matches(':popover-open')) g.hidePopover?.(); } catch { /* noop */ }
+        g.remove();
+      };
+
       const resetDragStyles = (boxes: readonly SlotBox[], skipEl?: HTMLElement): void => {
         delete nav.dataset['dragging'];
+        delete nav.dataset['dragRemove'];
         const toRestore: HTMLElement[] = [];
         for (const b of boxes) {
           const el = b.item.rootEl;
-          delete el.dataset['dragging'];
-          delete el.dataset['dragShift'];
+          for (const k of ['dragging', 'dragShift', 'dragDetached', 'removeArmed']) delete el.dataset[k];
           if (el === skipEl) continue;
           el.style.transition = 'none';
           el.style.transform = '';
           toRestore.push(el);
         }
         const raf = doc.defaultView?.requestAnimationFrame;
-        if (typeof raf === 'function') {
-          raf(() => {
-            for (const el of toRestore) {
-              if (el.style.transition === 'none') el.style.transition = '';
-            }
-          });
-        } else {
-          for (const el of toRestore) el.style.transition = '';
-        }
+        const clear = (): void => { for (const el of toRestore) if (el.style.transition === 'none') el.style.transition = ''; };
+        if (typeof raf === 'function') raf(clear); else clear();
       };
 
       const measureBoxes = (items: readonly VisibleNavItem[], vertical: boolean): SlotBox[] =>
@@ -2348,83 +2416,174 @@ export function mountWorkbenchBottombar(
         const d = activeDrag;
         if (!d) return;
         activeDrag = null;
+        stopTimer(d);
+        dropGhost(d);
         d.escAc.abort();
         resetDragStyles(d.boxes);
         armClickSuppress();
       };
       cancelDragRef = cancelDrag;
 
-      const applyDragDelta = (d: ActiveDrag, rawDelta: number): void => {
-        const delta = Math.max(d.minDelta, Math.min(d.maxDelta, rawDelta));
-        d.delta = delta;
-        const fromBox = d.boxes[d.fromIdx]!;
-        const rtlHoriz = isRtlBoxes(d.vertical, d.boxes);
-        const nextTo = resolveNavDropSlot(d.boxes, fromBox.center + delta, rtlHoriz, d.fromIdx).index;
-        if (nextTo !== d.toIdx) {
-          d.toIdx = nextTo;
-          hapticTick('selection');
+      const getGhost = (d: ActiveDrag): HTMLElement | null => {
+        if (d.ghost || !doc.body) return d.ghost;
+        const g = makeEl(doc, 'div', 'imp-wb-nav-drag-ghost', 'nav-drag-preview');
+        Object.assign(g.dataset, { dragging: 'true', hud: 'true' });
+        g.setAttribute('popover', 'manual');
+        g.setAttribute('aria-hidden', 'true');
+        g.inert = true;
+        const lbl = makeEl(doc, 'span', 'imp-wb-nav-drag-label');
+        lbl.textContent = d.title;
+        const cue = makeEl(doc, 'span', 'imp-wb-nav-drag-cue', 'nav-remove-cue');
+        cue.append(makeIcon(doc, 'pin-off', 'sm'), doc.createElement('span'));
+        cue.hidden = true;
+        g.append(makeIcon(doc, d.iconName, 'sm'), lbl, cue);
+        d.ghost = g; d.cue = cue;
+        doc.body.appendChild(g);
+        try { g.showPopover?.(); } catch { /* noop */ }
+        return g;
+      };
+
+      const setCue = (d: ActiveDrag, state: string, icon?: string, text?: string): void => {
+        syncData(nav, 'dragRemove', state);
+        const g = state ? getGhost(d) : d.ghost;
+        if (g) syncData(g, 'removeState', state);
+        if (d.cue) {
+          d.cue.hidden = !(icon && text);
+          if (icon && text) {
+            (d.cue.firstChild as ImpIcon).name = icon;
+            (d.cue.lastChild as HTMLElement).textContent = text;
+          }
         }
-        fromBox.item.rootEl.style.transform = fmtTf(d.vertical, delta);
-        const stepSpan = d.boxes.length > 1
-          ? Math.abs(d.boxes[1]!.center - d.boxes[0]!.center)
-          : fromBox.size;
-        const dirSign = rtlHoriz ? -1 : 1;
+      };
+
+      const shiftNeighbors = (d: ActiveDrag, collapseGap: boolean): void => {
+        const fromBox = d.boxes[d.fromIdx]!;
+        const span = d.boxes.length > 1 ? Math.abs(d.boxes[1]!.center - d.boxes[0]!.center) : fromBox.size;
+        const sgn = isRtlBoxes(d.vertical, d.boxes) ? -1 : 1;
         for (let i = 0; i < d.boxes.length; i += 1) {
           if (i === d.fromIdx) continue;
-          let shift = 0;
-          if (d.fromIdx < nextTo && i > d.fromIdx && i <= nextTo) shift = -stepSpan * dirSign;
-          else if (d.fromIdx > nextTo && i >= nextTo && i < d.fromIdx) shift = stepSpan * dirSign;
+          const shift = collapseGap
+            ? (i > d.fromIdx ? -span * sgn : 0)
+            : d.fromIdx < d.toIdx && i > d.fromIdx && i <= d.toIdx ? -span * sgn
+            : d.fromIdx > d.toIdx && i >= d.toIdx && i < d.fromIdx ? span * sgn
+            : 0;
           d.boxes[i]!.item.rootEl.style.transform = shift === 0 ? '' : fmtTf(d.vertical, shift);
         }
       };
 
+      const clamp = (v: number, lo: number, hi: number): number => Math.max(lo, Math.min(hi, v));
+
+      const applyDragFrame = (d: ActiveDrag, rawDelta: number, cx: number, cy: number): void => {
+        const fromBox = d.boxes[d.fromIdx]!;
+        const fromEl = fromBox.item.rootEl;
+        const offDist = d.allowRemove ? computeNavOffBarDistance({ vertical: d.vertical, rtl: d.rtl, barRect: d.barRect, clientX: cx, clientY: cy }) : 0;
+        const nextZone = d.allowRemove && nextNavRemoveZone(d.inZone, offDist);
+        if (d.allowRemove && (nextZone || offDist >= NAV_DETACH_PREVIEW_PX)) {
+          if (!d.detached) {
+            d.detached = true;
+            fromEl.dataset['dragDetached'] = 'true';
+            fromEl.style.transform = '';
+          }
+          const g = getGhost(d);
+          if (g) {
+            const vw = doc.documentElement?.clientWidth || readViewportWidth() || 375;
+            const vh = doc.documentElement?.clientHeight || doc.defaultView?.innerHeight || 812;
+            const gw = g.offsetWidth || 140, gh = g.offsetHeight || 36;
+            const tx = clamp(Math.round(cx - gw * 0.5), 8, Math.max(8, vw - gw - 8));
+            const ty = clamp(Math.round(cy - (d.touch ? 48 : gh * 0.5)), 8, Math.max(8, vh - gh - 8));
+            g.style.transform = `translate3d(${d.rtl ? -(vw - tx - gw) : tx}px, ${ty}px, 0)`;
+          }
+        } else if (d.detached) {
+          d.detached = false;
+          delete fromEl.dataset['dragDetached'];
+          dropGhost(d);
+        }
+
+        if (nextZone && !d.inZone) {
+          d.inZone = true;
+          if (!d.canUnpin) {
+            setCue(d, 'protected', 'lock', 'Keep 1');
+            hapticTick('selection');
+            if (!d.protSaid) { d.protSaid = true; say('Keep at least one view pinned in navigation.'); }
+          } else {
+            setCue(d, 'holding');
+            stopTimer(d);
+            d.timer = setTimeout(() => {
+              d.timer = null;
+              if (activeDrag !== d || !d.inZone || d.armed) return;
+              d.armed = true;
+              fromEl.dataset['removeArmed'] = 'true';
+              setCue(d, 'armed', 'pin-off', 'Remove');
+              shiftNeighbors(d, true);
+              hapticTick('threshold');
+              say(`Release to remove ${d.title} from navigation`);
+            }, NAV_REMOVE_HOLD_MS);
+          }
+        } else if (!nextZone && d.inZone) {
+          stopTimer(d);
+          const wasArmed = d.armed;
+          d.armed = false; d.inZone = false;
+          delete fromEl.dataset['removeArmed'];
+          setCue(d, '');
+          if (wasArmed) say('Removal cancelled');
+        }
+
+        if (d.armed) { shiftNeighbors(d, true); return; }
+        if (d.inZone) { d.toIdx = d.fromIdx; d.delta = 0; shiftNeighbors(d, false); return; }
+
+        const delta = clamp(rawDelta, d.minDelta, d.maxDelta);
+        d.delta = delta;
+        const nextTo = resolveNavDropSlot(d.boxes, fromBox.center + delta, isRtlBoxes(d.vertical, d.boxes), d.fromIdx).index;
+        if (nextTo !== d.toIdx) { d.toIdx = nextTo; hapticTick('selection'); }
+        if (!d.detached) fromEl.style.transform = fmtTf(d.vertical, delta);
+        shiftNeighbors(d, false);
+      };
+
       const startDrag = (p: PendingDrag, offX: number, offY: number): boolean => {
         const vertical = modeNow() === 'rail';
-        if (p.pointerType !== 'touch' && (vertical ? Math.abs(offX) > Math.abs(offY) * 2 : Math.abs(offY) > Math.abs(offX) * 2)) {
-          return false;
-        }
+        const rtl = isNavRtl();
+        if (!canStartNavDragOff({ vertical, editing, pointerType: p.pointerType, offX, offY, rtl })) return false;
         const pageItems = visibleItems.filter((it) => it.isPage);
         const fromIdx = pageItems.findIndex((it) => it.id === p.item.id);
-        if (pageItems.length < 2 || fromIdx < 0) return false;
+        const allowRemove = vertical || editing;
+        if (fromIdx < 0 || (!allowRemove && pageItems.length < 2)) return false;
         clearDropSpring();
-        // Read all slot boxes in one pass before mutating attributes or styles.
         const boxes = measureBoxes(pageItems, vertical);
         const fromBox = boxes[fromIdx]!;
-        let minStart = fromBox.start;
-        let maxEnd = fromBox.end;
-        for (const b of boxes) {
-          if (b.start < minStart) minStart = b.start;
-          if (b.end > maxEnd) maxEnd = b.end;
-        }
+        const barRect = (vertical && opts.railRoot ? opts.railRoot : nav).getBoundingClientRect();
+        const canUnpin = opts.pages ? resolveWorkbenchNav(opts.pages.peek(), navLayout.layout.peek()).canUnpin : pageItems.length > 1;
+        const btn = p.item.getButton();
+        const title = btn?.querySelector('.imp-wb-nav-label')?.textContent?.trim() || btn?.getAttribute('aria-label')?.trim() || p.item.id;
+        let minStart = fromBox.start, maxEnd = fromBox.end;
+        for (const b of boxes) { if (b.start < minStart) minStart = b.start; if (b.end > maxEnd) maxEnd = b.end; }
         closeContextMenu();
         dismissNavAux();
         nav.dataset['dragging'] = 'true';
         for (let i = 0; i < boxes.length; i += 1) {
-          const el = boxes[i]!.item.rootEl;
-          if (i === fromIdx) el.dataset['dragging'] = 'true';
-          else el.dataset['dragShift'] = 'true';
+          boxes[i]!.item.rootEl.dataset[i === fromIdx ? 'dragging' : 'dragShift'] = 'true';
         }
         const escAc = new AbortController();
         doc.addEventListener('keydown', (ev: KeyboardEvent) => {
           if (ev.key !== 'Escape') return;
-          ev.preventDefault();
-          ev.stopImmediatePropagation();
-          cancelDrag();
+          ev.preventDefault(); ev.stopImmediatePropagation(); cancelDrag();
         }, { capture: true, signal: escAc.signal });
+        doc.defaultView?.addEventListener('blur', cancelDrag, { passive: true, signal: escAc.signal });
+        doc.addEventListener('visibilitychange', () => { if (doc.hidden) cancelDrag(); }, { passive: true, signal: escAc.signal });
         const lockOffset = vertical ? offY : offX;
         activeDrag = {
-          vertical,
-          boxes,
-          fromIdx,
-          lockOffset,
-          minDelta: minStart - fromBox.start,
-          maxDelta: maxEnd - fromBox.end,
-          escAc,
-          toIdx: fromIdx,
-          delta: 0,
+          vertical, rtl, touch: p.pointerType === 'touch', allowRemove, canUnpin, boxes, fromIdx, barRect,
+          lockOffset, lockX: p.lastX, lockY: p.lastY,
+          minDelta: minStart - fromBox.start, maxDelta: maxEnd - fromBox.end,
+          title, iconName: btn?.dataset['icon'] || 'file', escAc,
+          toIdx: fromIdx, delta: 0, detached: false, inZone: false, armed: false, protSaid: false,
+          timer: null, ghost: null, cue: null,
         };
-        applyDragDelta(activeDrag, lockOffset);
+        applyDragFrame(activeDrag, lockOffset, p.lastX, p.lastY);
         return true;
+      };
+
+      const stepDrag = (d: ActiveDrag, dx: number, dy: number): void => {
+        applyDragFrame(d, d.lockOffset + (d.vertical ? dy : dx), d.lockX + dx, d.lockY + dy);
       };
 
       // Seed pan-y so attachDrag('sortable') preserves idle vertical rail scroll and horizontal touch drag.
@@ -2460,10 +2619,7 @@ export function mountWorkbenchBottombar(
           }, { passive: true, signal: pac.signal });
           const endP = (me: Event): void => {
             if ((me as PointerEvent).pointerId === p.pointerId && !activeDrag) {
-              if (p.longPressed) {
-                suppressTouchCtxUntil = Date.now() + TOUCH_CTX_SUPPRESS_MS;
-                armClickSuppress();
-              }
+              if (p.longPressed) { suppressTouchCtxUntil = Date.now() + TOUCH_CTX_SUPPRESS_MS; armClickSuppress(); }
               clearPending();
             }
           };
@@ -2483,37 +2639,37 @@ export function mountWorkbenchBottombar(
             return;
           }
           if (f.phase === 'move') {
-            if (!activeDrag) return;
-            applyDragDelta(activeDrag, activeDrag.lockOffset + (activeDrag.vertical ? f.dy : f.dx));
+            if (activeDrag) stepDrag(activeDrag, f.dx, f.dy);
             return;
           }
-          if (f.phase === 'cancel') {
-            cancelDrag();
-            clearPending();
-            return;
-          }
-          // phase === 'end'
+          if (f.phase === 'cancel') { cancelDrag(); clearPending(); return; }
           const d = activeDrag;
-          if (!d) {
-            clearPending();
-            return;
-          }
-          applyDragDelta(d, d.lockOffset + (d.vertical ? f.dy : f.dx));
+          if (!d) { clearPending(); return; }
+          stepDrag(d, f.dx, f.dy);
+          const shouldRemove = d.armed && d.canUnpin;
+          const wasOff = d.inZone;
+          stopTimer(d);
+          dropGhost(d);
           activeDrag = null;
           d.escAc.abort();
           clearPending();
           armClickSuppress();
           const fromBox = d.boxes[d.fromIdx]!;
+          if (shouldRemove) {
+            resetDragStyles(d.boxes);
+            if (navLayout.onSetPinned(fromBox.item.id, false)) say(`Removed ${d.title} from navigation. Undo available.`);
+            return;
+          }
           const toBox = d.boxes[d.toIdx]!;
           let committed = false;
-          if (d.toIdx !== d.fromIdx) {
+          if (!wasOff && d.toIdx !== d.fromIdx) {
             const nextOrder = d.boxes.map((b) => b.item.id);
             nextOrder.splice(d.fromIdx, 1);
             nextOrder.splice(d.toIdx, 0, fromBox.item.id);
             committed = navLayout.onReorder(nextOrder);
           }
           const targetStart = committed ? toBox.start : fromBox.start;
-          const residual = (fromBox.start + d.delta) - targetStart;
+          const residual = wasOff ? 0 : (fromBox.start + d.delta) - targetStart;
           const dragEl = fromBox.item.rootEl;
           const animateDrop = !isHydrating() && !isReducedMotion(nav) && Math.abs(residual) > 1 && typeof dragEl.animate === 'function';
           resetDragStyles(d.boxes, animateDrop ? dragEl : undefined);
@@ -2528,9 +2684,7 @@ export function mountWorkbenchBottombar(
               onUpdate: (v) => { dragEl.style.transform = v === 0 ? '' : fmtTf(d.vertical, v); },
               effects: [{ element: dragEl, transform: (v) => fmtTf(d.vertical, v) }],
             }));
-            void sp.retarget(0, { durationMs: PANE_ENTER_MS }).then(() => {
-              if (dropSpring === sp) clearDropSpring();
-            });
+            void sp.retarget(0, { durationMs: PANE_ENTER_MS }).then(() => { if (dropSpring === sp) clearDropSpring(); });
           }
         },
       });
@@ -2628,9 +2782,9 @@ export function mountWorkbenchBottombar(
                 : hit.slot >= n ? trail(boxes[n - 1]!) + (v ? 2 : 0)
                 : (trail(boxes[hit.slot - 1]!) + lead(boxes[hit.slot]!)) * 0.5;
               const max = Math.max(0, (v ? s.sh : nr.width) - 2);
-              const pos = v ? Math.max(0, Math.min(max, edge - nr.top + s.st - 1))
-                : rtl ? Math.max(-max, Math.min(0, edge - nr.right + 1))
-                : Math.max(0, Math.min(max, edge - nr.left - 1));
+              const pos = v ? clamp(edge - nr.top + s.st - 1, 0, max)
+                : rtl ? clamp(edge - nr.right + 1, -max, 0)
+                : clamp(edge - nr.left - 1, 0, max);
               ind.dataset['slot'] = String(hit.slot);
               ind.style.transform = fmtTf(v, pos);
               if (ind.parentNode !== nav) nav.append(ind);

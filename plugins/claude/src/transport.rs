@@ -34,8 +34,9 @@ use impromptu_agents::wire::{
     TurnInput,
 };
 use impromptu_agents::{
-    read_loopback_mcp_bearer_token, shell_single_quote, validate_private_bridge_file,
-    AgentEventSink, AgentRuntime, ApiKeySource, EffectiveCredentialMode, HookEventKind,
+    default_key_fp8_host_salt, resolve_loopback_mcp_bearer_mount, shell_single_quote,
+    validate_private_bridge_file, AgentEventSink, AgentRuntime, ApiKeySource,
+    EffectiveCredentialMode, HookEventKind,
 };
 use impromptu_core::child::{
     inject_scoped_std_child_env, scrub_std_child_env, ChildProcessGroup, ScopedSecretEnv,
@@ -54,7 +55,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex};
 
 const STDIN_QUEUE_CAPACITY: usize = 256;
 const DEFAULT_REWIND_TIMEOUT_MS: u64 = 5_000;
@@ -108,22 +109,12 @@ fn mcp_bearer_slot_for_session(handle_id: &str) -> String {
 fn resolve_mcp_bearer_env(
     spec: &AgentSessionSpec,
 ) -> Result<Option<(String, ZeroizingSecret)>, String> {
-    let mut found: Option<(usize, String, String, ZeroizingSecret)> = None;
-    for (idx, mount) in spec.mcp_mounts.iter().enumerate() {
-        if let Some(token) = read_loopback_mcp_bearer_token(mount, spec.bridges.as_ref())? {
-            let name = mount.name.trim().to_string();
-            if found.is_some() {
-                return Err(format!(
-                    "duplicate MCP mount '{name}' matches loopback mcp_token_file"
-                ));
-            }
-            let suffix = sanitize_env_suffix(&name);
-            found = Some((idx, name, suffix, token));
-        }
-    }
-    let Some((bound_idx, bound_name, bound_suffix, token)) = found else {
+    let Some((bound_idx, bound_name, token)) =
+        resolve_loopback_mcp_bearer_mount(&spec.mcp_mounts, spec.bridges.as_ref())?
+    else {
         return Ok(None);
     };
+    let bound_suffix = sanitize_env_suffix(&bound_name);
     let var = format!("IMP_MCP_BEARER_{bound_suffix}");
     let var_ref_prefix = format!("${{{var}");
     let contains_var_ref = |s: &str| {
@@ -138,9 +129,7 @@ fn resolve_mcp_bearer_env(
             continue;
         }
         let name = mount.name.trim();
-        if name.eq_ignore_ascii_case(&bound_name)
-            || (mount.has_bearer_auth && sanitize_env_suffix(name) == bound_suffix)
-        {
+        if mount.has_bearer_auth && sanitize_env_suffix(name) == bound_suffix {
             return Err(format!(
                 "MCP mount '{name}' collides with bearer-bound loopback mount '{bound_name}' ({var})"
             ));
@@ -182,7 +171,7 @@ impl Default for ClaudeRuntimeOptions {
     fn default() -> Self {
         Self {
             config: ClaudeRuntimeConfig::default(),
-            host_salt: default_host_salt(),
+            host_salt: default_key_fp8_host_salt(),
             secret_lookup: Arc::new(|key| {
                 if key == ANTHROPIC_API_KEY_ENV {
                     std::env::var(ANTHROPIC_API_KEY_ENV)
@@ -203,23 +192,6 @@ impl Default for ClaudeRuntimeOptions {
             rewind_timeout_ms: DEFAULT_REWIND_TIMEOUT_MS,
         }
     }
-}
-
-fn default_host_salt() -> Vec<u8> {
-    let mut h = Sha256::new();
-    h.update(b"impromptu:claude:host_salt:v1:");
-    if let Ok(host) = std::env::var("HOSTNAME") {
-        h.update(host.as_bytes());
-    }
-    if let Ok(user) = std::env::var("USER") {
-        h.update(b":");
-        h.update(user.as_bytes());
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        h.update(b":");
-        h.update(home.as_bytes());
-    }
-    h.finalize().to_vec()
 }
 
 fn generate_session_uuid(seed_tag: &str) -> String {
@@ -783,6 +755,7 @@ struct SessionInner {
     observed_checkpoint_refs: BTreeSet<String>,
     transcript_cursors: Vec<TranscriptCursor>,
     last_activity_ms: i64,
+    disconnected: bool,
     closing: bool,
 }
 
@@ -831,6 +804,7 @@ pub struct ClaudeRuntime {
     opts: Arc<ClaudeRuntimeOptions>,
     scoped_secrets: Option<Arc<[ScopedSecretEnv]>>,
     sessions: Arc<Mutex<BTreeMap<String, Arc<Mutex<SessionInner>>>>>,
+    shutdown_gate: Arc<AsyncMutex<()>>,
     live_dedup_keys: Arc<Mutex<BoundedDedupSet>>,
     usage: UsageBridge,
 }
@@ -856,6 +830,7 @@ impl ClaudeRuntime {
             opts: Arc::new(opts),
             scoped_secrets: None,
             sessions: Arc::new(Mutex::new(BTreeMap::new())),
+            shutdown_gate: Arc::new(AsyncMutex::new(())),
             live_dedup_keys: Arc::new(Mutex::new(BoundedDedupSet::default())),
             usage: UsageBridge::new(),
         })
@@ -921,6 +896,7 @@ impl ClaudeRuntime {
 
     /// Closes all currently open sessions (invoked on OOP RPC shutdown).
     pub async fn close_all_sessions(&self) {
+        let _shutdown = self.shutdown_gate.lock().await;
         let ids: Vec<String> = lock_or_recover(&self.sessions).keys().cloned().collect();
         for id in ids {
             let _ = self.close_session(&id).await;
@@ -1107,8 +1083,42 @@ impl ClaudeRuntime {
             });
         };
         let cred = self.resolve_transcript_credential(account_id)?;
+        self.scan_transcripts_with_credential(&projects_dir, cursors, &cred, limit)
+    }
+
+    /// Async counterpart to [`Self::scan_transcripts`] that honors `credential_mode = "auto"`
+    /// precedence (stored key > active CLI login > ambient env key) by probing CLI login when
+    /// only an ambient `Environment` API key is present.
+    pub async fn scan_transcripts_async(
+        &self,
+        cursors: &[TranscriptCursor],
+        account_id: Option<&str>,
+        limit: Option<usize>,
+    ) -> Result<TranscriptScanResult, String> {
+        let Some(projects_dir) = self.effective_projects_dir() else {
+            return Ok(TranscriptScanResult {
+                cursors: cursors.to_vec(),
+                ..Default::default()
+            });
+        };
+        let cfg = self.config();
+        let cred = if cfg.credential_mode == ClaudeCredentialMode::Auto {
+            self.resolve_session_auth_for_open(&cfg, account_id).await?.1
+        } else {
+            self.resolve_transcript_credential(account_id)?
+        };
+        self.scan_transcripts_with_credential(&projects_dir, cursors, &cred, limit)
+    }
+
+    fn scan_transcripts_with_credential(
+        &self,
+        projects_dir: &Path,
+        cursors: &[TranscriptCursor],
+        cred: &CredentialBinding,
+        limit: Option<usize>,
+    ) -> Result<TranscriptScanResult, String> {
         let ctx = TranscriptScanContext {
-            credential: &cred,
+            credential: cred,
             agent_id: PLUGIN_NAME,
             session_id_override: None,
             task_id: None,
@@ -1116,7 +1126,7 @@ impl ClaudeRuntime {
             fallback_ts_ms: epoch_now_ms(),
             is_subagent: false,
         };
-        let mut scanned = scan_projects_dir(&projects_dir, cursors, None, &ctx, limit)?;
+        let mut scanned = scan_projects_dir(projects_dir, cursors, None, &ctx, limit)?;
         {
             let accounted = lock_or_recover(&self.live_dedup_keys);
             scanned
@@ -1343,6 +1353,9 @@ impl ClaudeRuntime {
                     } else {
                         None
                     };
+                    if disconnect_msg.is_some() {
+                        s.disconnected = true;
+                    }
                     (eof_ev, disconnect_msg)
                 };
 
@@ -1369,6 +1382,7 @@ impl ClaudeRuntime {
             drop(stdin_tx);
             return Err(format!("session '{}' closed during spawn", s.handle_id));
         }
+        s.disconnected = false;
         s.child = Some(LiveChild {
             generation,
             pid,
@@ -1682,8 +1696,29 @@ impl AgentRuntime for ClaudeRuntime {
             SessionOpenMode::Resume { runtime_session_id } => {
                 let id =
                     validate_runtime_session_id("resume.runtime_session_id", runtime_session_id)?;
-                if lock_or_recover(&self.sessions).contains_key(&id) {
-                    return Err(format!("Claude runtime session '{id}' is already attached"));
+                let evicted = {
+                    let mut sessions = lock_or_recover(&self.sessions);
+                    if let Some(existing) = sessions.get(&id).cloned() {
+                        let dead = {
+                            let mut s = lock_or_recover(&existing);
+                            if s.disconnected && s.child.is_none() {
+                                s.closing = true;
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if !dead {
+                            return Err(format!("Claude runtime session '{id}' is already attached"));
+                        }
+                        sessions.remove(&id)
+                    } else {
+                        None
+                    }
+                };
+                if evicted.is_some() {
+                    unregister_secret_literal(&secret_slot_for_session(&id));
+                    unregister_secret_literal(&mcp_bearer_slot_for_session(&id));
                 }
                 (id.clone(), id.clone(), SpawnMode::Resume { session_id: id })
             }
@@ -1772,6 +1807,7 @@ impl AgentRuntime for ClaudeRuntime {
             observed_checkpoint_refs: BTreeSet::new(),
             transcript_cursors: Vec::new(),
             last_activity_ms: epoch_now_ms(),
+            disconnected: false,
             closing: false,
         }));
 

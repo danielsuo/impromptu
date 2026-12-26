@@ -33,8 +33,9 @@ pub use verify::{
     MAX_VERIFY_TIMEOUT,
 };
 use onboarding::{
-    annotate_secret_auth_flags, auth_alt_keys_satisfied, build_dual_track_projection,
-    build_onboarding_report, OnboardingInputs,
+    annotate_secret_auth_flags, api_key_mode_missing_secret_gate, auth_alt_keys_satisfied,
+    build_dual_track_projection, build_onboarding_report, matches_identity_pattern,
+    OnboardingInputs,
 };
 
 use crate::inbox::{
@@ -330,16 +331,23 @@ impl SetupProbe for HostSetupProbe {
         let resolved = match override_path.map(str::trim).filter(|s| !s.is_empty()) {
             Some(custom) => {
                 let p = PathBuf::from(custom);
-                if fs::symlink_metadata(&p).is_err() {
-                    return BinaryProbeOutcome::Missing;
+                if p.components().count() > 1 {
+                    if fs::symlink_metadata(&p).is_err() {
+                        return BinaryProbeOutcome::Missing;
+                    }
+                    if !is_executable_file(&p) {
+                        return BinaryProbeOutcome::Error(format!(
+                            "configured binary path '{}' is not an executable file",
+                            redact_secrets(custom)
+                        ));
+                    }
+                    p
+                } else {
+                    match find_on_path(custom) {
+                        Some(found) => found,
+                        None => return BinaryProbeOutcome::Missing,
+                    }
                 }
-                if !is_executable_file(&p) {
-                    return BinaryProbeOutcome::Error(format!(
-                        "configured binary path '{}' is not an executable file",
-                        redact_secrets(custom)
-                    ));
-                }
-                p
             }
             None => match find_on_path(decl.effective_binary()) {
                 Some(p) => p,
@@ -816,10 +824,14 @@ pub fn evaluate_plugin_setup(
         }
     };
 
+    let allow_secret_for_auth =
+        !matches!(credential_mode, CredentialMode::CliLogin | CredentialMode::Subscription);
+    let allow_auth_for_secret = credential_mode != CredentialMode::ApiKey;
+
     if let Some((bin_state, summary, next)) = binary_gate {
         let auth = setup.auth.as_ref().map(|a| {
             let resolved = resolve_auth_decl(a, spec, &setup.requires_binaries);
-            unprobed_auth_status(&resolved, &secrets)
+            unprobed_auth_status(&resolved, &secrets, allow_secret_for_auth)
         });
         return build_report(
             meta(false),
@@ -835,17 +847,20 @@ pub fn evaluate_plugin_setup(
     let mut auth_satisfied_keys: BTreeSet<&str> = BTreeSet::new();
     let mut auth_status: Option<AuthSetupStatus> = None;
     if let Some(ref auth_decl) = setup.auth {
-        let alt_keys_satisfied = auth_alt_keys_satisfied(auth_decl, &secrets);
+        let alt_keys_satisfied =
+            allow_secret_for_auth && auth_alt_keys_satisfied(auth_decl, &secrets);
         let resolved_auth = resolve_auth_decl(auth_decl, spec, &setup.requires_binaries);
 
         let (ast, gate_err) = evaluate_auth(&spec.name, &resolved_auth, alt_keys_satisfied, probe);
-        if ast.authenticated || ast.satisfied_by_secret {
+        if (allow_auth_for_secret && ast.authenticated) || ast.satisfied_by_secret {
             for sk in &auth_decl.satisfies_secrets {
                 auth_satisfied_keys.insert(sk.as_str());
             }
         }
         auth_status = Some(ast);
-        if let Some((st, summary, next)) = gate_err {
+        let defer_to_api_key =
+            !allow_auth_for_secret && !auth_decl.satisfies_secrets.is_empty();
+        if let Some((st, summary, next)) = gate_err.filter(|_| !defer_to_api_key) {
             return build_report(
                 meta(true),
                 st,
@@ -880,6 +895,15 @@ pub fn evaluate_plugin_setup(
             auth_status,
             secrets,
         );
+    }
+
+    if let Some((st, summary, next)) = api_key_mode_missing_secret_gate(
+        &spec.name,
+        credential_mode,
+        setup.auth.as_ref(),
+        &secrets,
+    ) {
+        return build_report(meta(true), st, summary, Some(next), binaries, auth_status, secrets);
     }
 
     build_report(
@@ -947,7 +971,11 @@ fn build_report(
     auth: Option<AuthSetupStatus>,
     mut secrets: Vec<PluginSecretStatus>,
 ) -> PluginSetupReport {
-    annotate_secret_auth_flags(&mut secrets, auth.as_ref());
+    annotate_secret_auth_flags(
+        &mut secrets,
+        auth.as_ref(),
+        meta.credential_mode != CredentialMode::ApiKey,
+    );
     let dual = build_dual_track_projection(
         meta.setup,
         auth.as_ref(),
@@ -963,6 +991,7 @@ fn build_report(
         binaries: &binaries,
         auth: auth.as_ref(),
         secrets: &secrets,
+        credential_mode: meta.credential_mode,
         checked_at_ms: meta.checked_at_ms,
     });
     PluginSetupReport {
@@ -1028,7 +1057,7 @@ pub(super) fn lookup_config_value<'a>(spec: &'a PluginSpec, key: &str) -> Option
         .or_else(|| spec.group_configs.values().find_map(|g| g.config.get(key)))
 }
 
-fn lookup_config_string<'a>(spec: &'a PluginSpec, key: &str) -> Option<&'a str> {
+pub(super) fn lookup_config_string<'a>(spec: &'a PluginSpec, key: &str) -> Option<&'a str> {
     lookup_config_value(spec, key)
         .and_then(Value::as_str)
         .map(str::trim)
@@ -1103,12 +1132,7 @@ fn check_found_binary(
     version_output: &str,
 ) -> (PluginSetupState, Option<String>, Option<String>, Option<String>) {
     if let Some(ref id_pat) = decl.identity_match {
-        let matched = id_pat
-            .split('|')
-            .map(str::trim)
-            .filter(|alt| !alt.is_empty())
-            .any(|alt| version_output.contains(alt));
-        if !matched {
+        if !matches_identity_pattern(version_output, id_pat) {
             return (
                 PluginSetupState::Error,
                 Some(path.clone()),
@@ -1407,8 +1431,12 @@ fn evaluate_any_of_group(
     ))
 }
 
-fn unprobed_auth_status(decl: &SetupAuthDecl, secrets: &[PluginSecretStatus]) -> AuthSetupStatus {
-    let sat = auth_alt_keys_satisfied(decl, secrets);
+fn unprobed_auth_status(
+    decl: &SetupAuthDecl,
+    secrets: &[PluginSecretStatus],
+    allow_secret_for_auth: bool,
+) -> AuthSetupStatus {
+    let sat = allow_secret_for_auth && auth_alt_keys_satisfied(decl, secrets);
     AuthSetupStatus {
         label: decl.label.clone(),
         authenticated: false,

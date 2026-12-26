@@ -1395,6 +1395,9 @@ describe('M1.2 unified 3-tier client cache (L1/L2/L3), /api/boot hydration & SSE
     let taskTitle = 'initial-task';
     let channelUnread = 0;
     let waitingCount = 2;
+    let bootSeq = 20;
+    let bootEtagSalt = '';
+    let bootChromeOverride: Record<string, unknown> | null = null;
     let authStatus = 200;
     const apiHits: string[] = [];
     const assetHits: string[] = [];
@@ -1442,9 +1445,14 @@ window.__sw = sw;
 window.__h = wb.mountWorkbench(document.getElementById('imp-root'), {
   connectEvents: true,
   loadPlugins: false,
-  initialPages: [{ id: 'chat', plugin: 'swarm', title: 'Chat', icon: 'message', layout: 'single', widget: 'm12.chat', defaultPriority: 10, navOrder: 10 }],
+  initialPages: [
+    { id: 'chat', plugin: 'swarm', title: 'Chat', icon: 'message-circle', nav: 'primary', layout: 'pane', widget: 'swarm.chat', defaultPriority: 10, navOrder: 10 },
+    { id: 'tasks', plugin: 'tasks', title: 'Tasks', icon: 'check-square', nav: 'primary', layout: 'pane', widget: 'tasks.board', navOrder: 20 },
+    { id: 'flywheel', plugin: 'flywheel', title: 'Flywheel', icon: 'pinwheel', nav: 'primary', layout: 'pane', widget: 'flywheel.dashboard', navOrder: 30 },
+    { id: 'quota', plugin: 'models', title: 'Quota', icon: 'gauge', nav: 'primary', layout: 'pane', widget: 'models.quota', navOrder: 40 },
+  ],
 });
-window.__h.registerWidget('m12.chat', (host) => { const d = document.createElement('div'); d.textContent = 'chat-ready'; host.append(d); });
+window.__h.registerWidget('swarm.chat', (host) => { const d = document.createElement('div'); d.textContent = 'chat-ready'; host.append(d); });
 window.__ready = true;
 </script></body></html>`;
 
@@ -1540,14 +1548,29 @@ window.__ready = true;
         const inm = typeof req.headers['if-none-match'] === 'string' ? ':inm' : '';
         apiHits.push(`GET /api/boot${inm}`);
         const view = u.searchParams.get('view') ?? 'chat';
-        const et = makeWeakEtag('boot', uid, vs, 20, vrevs['channels']!, view, JSON.stringify(revs), JSON.stringify(vrevs));
+        const et = makeWeakEtag('boot', uid, vs, 20, vrevs['channels']!, view, JSON.stringify(revs), JSON.stringify(vrevs), bootEtagSalt);
         sendEtagJson(req, res, et, {
-          as_of_seq: 20,
+          as_of_seq: bootSeq,
           store_uid: uid,
           schema_version: 9,
           domain_revs: { ...revs },
           viewer_revs: { ...vrevs },
-          chrome_summary: { seq: 20, store_id: 'default', waiting_count: waitingCount, waiting_for_me_count: waitingCount, open_approvals: 0, active_tasks: 1, tasks: null },
+          chrome_summary: bootChromeOverride ?? {
+            seq: 20,
+            store_id: 'default',
+            waiting_count: waitingCount,
+            waiting_for_me_count: waitingCount,
+            open_approvals: 0,
+            active_tasks: 1,
+            tasks: {
+              count: 12, cap: 99, preset: 'in_progress', tone: 'accent',
+              aria_label: 'Tasks · 12 in progress', blocked_count: 1, pending_tool_access_count: 0,
+            },
+            flywheel_needs_you: 5,
+            quota_top: { pct: 11, window: '5m', health: 'ok' },
+            agents_counts: { working: 2, idle: 1, online: 3 },
+            diff_attention: 0,
+          },
           active_seed: view === 'chat'
             ? {
                 view: 'chat',
@@ -1788,6 +1811,135 @@ window.__ready = true;
       assert.equal(warm304.boot304, 1, 'unchanged warm reload must hit 304 Not Modified on /api/boot');
       assert.ok(warm304.l2Hits >= 2);
       assert.deepEqual(apiHits, [], 'warm 304 reload serves L2 routes with 0 HTTP requests');
+
+      // 4c. task-6973: /api/boot chrome_summary preserves top-level rail extras, reads tasks.blocked_count
+      //     (matching tasks plugin aria-label/preset/hidden), rejects stale seq < lastChromeSeq (even after
+      //     an equal-payload higher-seq SSE frame), allows equal-seq refreshes, and causes 0 badge DOM
+      //     mutations across stale /api/boot + SSE reconnect; cursor_ahead resync resets the seq watermark.
+      const readNavBadges = () => evalAsync<Record<string, { pri: string; sec: string; secTone: string; aria: string }>>(`
+        const out = {};
+        for (const id of ['tasks', 'flywheel', 'quota']) {
+          const btn = document.querySelector('[data-slot-id="' + id + '"], [data-chrome-id="' + id + '"]');
+          const p = btn?.querySelector('imp-badge[data-part="count"]');
+          const s = btn?.querySelector('imp-badge[data-part="secondary-count"]');
+          out[id] = {
+            pri: p && !p.hidden ? (p.textContent || '').trim() : '',
+            sec: s && !s.hidden ? (s.textContent || '').trim() : '',
+            secTone: s && !s.hidden ? (s.getAttribute('data-tone') || '') : '',
+            aria: btn?.getAttribute('aria-label') || '',
+          };
+        }
+        return out;
+      `);
+      const mkCs = (
+        seq: number,
+        tasks: Record<string, unknown> | null,
+        fw: number,
+        pct: number,
+      ): Record<string, unknown> => ({
+        seq,
+        store_id: 'default',
+        waiting_count: waitingCount,
+        waiting_for_me_count: waitingCount,
+        open_approvals: 0,
+        active_tasks: 1,
+        tasks,
+        flywheel_needs_you: fw,
+        quota_top: { pct, window: '5m', health: 'ok' },
+        agents_counts: { working: 2, idle: 1, online: 3 },
+        diff_attention: 0,
+      });
+      const pushSse = (event: string, data: unknown): void => {
+        const frame = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+        for (const s of sseClients) s.write(frame);
+      };
+      const bootBadges = await readNavBadges();
+      assert.deepEqual(bootBadges['tasks'], {
+        pri: '12', sec: '1', secTone: 'danger', aria: 'Tasks · 12 in progress, 1 task blocked',
+      }, `boot tasks badge must render blocked_count: ${JSON.stringify(bootBadges)}`);
+      assert.equal(bootBadges['flywheel']?.pri, '5', `boot must keep top-level flywheel_needs_you: ${JSON.stringify(bootBadges)}`);
+      assert.match(bootBadges['quota']?.aria ?? '', /11% used \(5m\)/, `boot must keep top-level quota_top: ${JSON.stringify(bootBadges)}`);
+
+      const tasks14 = {
+        count: 14, cap: 99, preset: 'in_progress', tone: 'accent',
+        aria_label: 'Tasks · 14 in progress', blocked_count: 2, pending_tool_access_count: 0,
+      };
+      pushSse('chrome_summary', mkCs(30, tasks14, 6, 15));
+      await waitUntil(async () => (await readNavBadges())['tasks']?.pri === '14', 'SSE seq=30 tasks=14');
+      assert.deepEqual((await readNavBadges())['tasks'], {
+        pri: '14', sec: '2', secTone: 'danger', aria: 'Tasks · 14 in progress, 2 tasks blocked',
+      });
+      // Advance seq watermark to 35 with identical payload (no chromeSummary signal re-emit).
+      pushSse('chrome_summary', mkCs(35, tasks14, 6, 15));
+      await new Promise((r) => setTimeout(r, 50));
+      await evalAsync<void>(`
+        window.__badgeMuts = [];
+        const mo = new MutationObserver((list) => {
+          for (const m of list) {
+            if (m.type === 'attributes' && m.oldValue === m.target.getAttribute(m.attributeName)) continue;
+            const el = m.target.nodeType === 1 ? m.target : m.target.parentElement;
+            window.__badgeMuts.push([m.type, el?.id || el?.tagName, m.attributeName, m.oldValue]);
+          }
+        });
+        for (const id of ['tasks', 'flywheel', 'quota']) {
+          const btn = document.querySelector('[data-slot-id="' + id + '"], [data-chrome-id="' + id + '"]');
+          if (btn) mo.observe(btn, { subtree: true, childList: true, attributes: true, attributeOldValue: true, characterData: true, characterDataOldValue: true });
+        }
+        window.__badgeMo = mo;
+      `);
+      // Stale slow /api/boot at seq=32 (between 30 and 35) must be ignored with 0 DOM mutations.
+      bootSeq = 32;
+      bootEtagSalt = 'stale-32';
+      bootChromeOverride = mkCs(32, {
+        count: 9, cap: 99, preset: 'in_progress', tone: 'accent',
+        aria_label: 'Tasks · 9 in progress', blocked_count: 0, pending_tool_access_count: 0,
+      }, 1, 4);
+      const staleRes = await evalAsync<{ ok: boolean; status: number }>(
+        `const r = await window.__h.readCache.fetchBoot({ view: 'none', channel: 'main' }); return { ok: r.ok, status: r.status };`,
+      );
+      assert.equal(staleRes.status, 200);
+      assert.deepEqual(await evalAsync<unknown[]>(`return window.__badgeMuts;`), [], 'stale /api/boot seq=32 must cause 0 badge mutations');
+
+      // SSE drop -> reconnect /api/boot at seq=35 with identical top-level extras must cause 0 wipe/restore flicker.
+      apiHits.length = 0;
+      bootSeq = 35;
+      bootEtagSalt = 'reconn-35';
+      bootChromeOverride = mkCs(35, tasks14, 6, 15);
+      for (const s of [...sseClients]) s.end();
+      await waitUntil(
+        () => Promise.resolve(apiHits.some((h) => h.startsWith('GET /api/boot')) && sseClients.size === 1),
+        'SSE reconnect /api/boot seq=35',
+      );
+      await new Promise((r) => setTimeout(r, 80));
+      assert.deepEqual(await evalAsync<unknown[]>(`return window.__badgeMuts;`), [], 'reconnect /api/boot must not blink rail badges');
+      await evalAsync<void>(`window.__badgeMo?.disconnect();`);
+
+      // Equal-seq refresh (e.g. quota telemetry tick) still applies.
+      pushSse('chrome_summary', mkCs(35, tasks14, 6, 18));
+      await waitUntil(async () => /18% used/.test((await readNavBadges())['quota']?.aria ?? ''), 'equal-seq quota=18%');
+
+      // preset='none' hides both badges; hidden=true hides primary while keeping blocked secondary.
+      pushSse('chrome_summary', mkCs(36, { count: 5, cap: 99, preset: 'none', blocked_count: 1 }, 6, 18));
+      await waitUntil(async () => {
+        const tb = (await readNavBadges())['tasks'];
+        return tb?.pri === '' && tb?.sec === '';
+      }, 'preset=none hides tasks badges');
+      pushSse('chrome_summary', mkCs(37, { count: 5, cap: 99, preset: 'in_progress', hidden: true, blocked_count: 1 }, 6, 18));
+      await waitUntil(async () => (await readNavBadges())['tasks']?.sec === '1', 'hidden=true keeps blocked secondary');
+      assert.deepEqual((await readNavBadges())['tasks'], {
+        pri: '', sec: '1', secTone: 'danger', aria: 'Tasks · 1 task blocked',
+      });
+
+      // cursor_ahead resync resets lastChromeSeq so lower seq=5 is accepted.
+      bootSeq = 5;
+      bootEtagSalt = 'reset-5';
+      bootChromeOverride = mkCs(5, { count: 3, cap: 99, preset: 'in_progress', tone: 'accent', aria_label: 'Tasks · 3 in progress', blocked_count: 0 }, 2, 7);
+      pushSse('resync', { store_id: 'default', store_uid: uid, schema_version: 9, reason: 'cursor_ahead', head_seq: 5 });
+      pushSse('chrome_summary', bootChromeOverride);
+      await waitUntil(async () => {
+        const b = await readNavBadges();
+        return b['tasks']?.pri === '3' && b['flywheel']?.pri === '2';
+      }, 'cursor_ahead resets chrome_summary seq watermark');
 
       // 5. Real L3 Service Worker: immutableOnly dev caching (0-net hashed asset, 0 cached shell) + prod shell logout purge.
       assetHits.length = 0;

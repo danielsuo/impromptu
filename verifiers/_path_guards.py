@@ -197,6 +197,7 @@ _STD_NET_REF_RE = re.compile(r"\bstd\s*::\s*net(?:\s*::\s*([A-Za-z_]\w*))?\b")
 _ROOT_ALIAS_CRATES = frozenset({"std", "tokio", "nix", "reqwest", "ignore"})
 _BOUNDED_QUERY_STRUCTS = frozenset({"NodeQuery", "Nodes", "NodeTagEntries"})
 _EVENTS_SINCE_CALL_RE = re.compile(r"\bevents_since\s*\(")
+_EVENTS_QUERY_CALL_RE = re.compile(r"\bevents_query\s*\(")
 _TAG_ENTRIES_CALL_RE = re.compile(r"\btag_entries_page\s*\(")
 _TABLE_QUERY_RE = re.compile(r"\bTableQuery\s*::\s*(?:new|default)\s*\(\s*\)")
 _LOOP_RE = re.compile(r"\b(?:while|loop|for)\b")
@@ -599,7 +600,11 @@ def scan_rust_hot(rel: str, text: str) -> list[tuple[str, str, str]]:
         query_aliases["NodeTagEntries"] = "NodeTagEntries"
         query_aliases["Edges"] = "Edges"
       leaf = full.rsplit("::", 1)[-1]
-      if leaf in _BOUNDED_QUERY_STRUCTS or leaf in ("Edges", "EventsSince"):
+      if leaf in _BOUNDED_QUERY_STRUCTS or leaf in (
+          "Edges",
+          "EventsSince",
+          "EventQuery",
+      ):
         query_aliases[alias or leaf] = leaf
 
   # Also catch `extern crate std as s;`.
@@ -688,8 +693,12 @@ def scan_rust_hot(rel: str, text: str) -> list[tuple[str, str, str]]:
     return tail.startswith(("=>", "|", "if "))
 
   ev_names = sorted(
-      {k for k, v in query_aliases.items() if v == "EventsSince"}
-      | {"EventsSince"}
+      {
+          k
+          for k, v in query_aliases.items()
+          if v in ("EventsSince", "EventQuery")
+      }
+      | {"EventsSince", "EventQuery"}
   )
   ev_re = re.compile(
       r"\b(?:StoreRead\s*::\s*)?(?:"
@@ -786,7 +795,12 @@ def scan_rust_hot(rel: str, text: str) -> list[tuple[str, str, str]]:
     if cb == -1:
       continue
     body = clean[ob + 1 : cb]
-    if _EVENTS_SINCE_CALL_RE.search(body) or ev_re.search(body):
+    if (
+        _EVENTS_SINCE_CALL_RE.search(body)
+        or _EVENTS_QUERY_CALL_RE.search(body)
+        or re.search(r"\bEventsQuery\b", body)
+        or ev_re.search(body)
+    ):
       emit(
           m.start(),
           "event-paging loop (`events_since`/`EventsSince`) forbidden in"

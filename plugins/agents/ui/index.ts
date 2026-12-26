@@ -2,7 +2,7 @@
 // `@imp/core/widgets`, lazily mounts `agents_panel.js`, and re-exports typed models.
 
 import type { ImpClient } from '@imp/core/host/client';
-import type { JsonSchema } from '@imp/core/dispatch';
+import type { CommandSpec, JsonSchema } from '@imp/core/dispatch';
 import type { Capability, CapabilityManifest } from '@imp/core/doors';
 import type { WidgetContext, WidgetManifest, WidgetRegistry } from '@imp/core/widgets';
 import type { AgentsTransport } from './agents_model';
@@ -55,6 +55,8 @@ export interface RegisterAgentsWidgetsOptions {
 export interface AgentsPluginWidgetHost {
   readonly client?: ImpClient;
   readonly signal?: AbortSignal;
+  readonly navigate?: (params: Readonly<Record<string, unknown>>, opts?: { readonly replace?: boolean }) => void;
+  readonly registerCommand?: (spec: CommandSpec, signal?: AbortSignal) => (() => void) | void;
 }
 
 let cachedPanel: typeof import('./agents_panel.js') | null = null;
@@ -81,4 +83,19 @@ export function registerAgentsWidgets(
 
 export function registerWidgets(registry: WidgetRegistry, host?: AgentsPluginWidgetHost): void {
   registerAgentsWidgets(registry, host);
+  if (typeof host?.registerCommand === 'function') {
+    host.registerCommand({
+      id: 'agents.runtimes.open',
+      title: 'Agent Runtimes',
+      description: 'Open peer Agent Runtimes sessions, approvals, and checkpoints.',
+      category: 'Agents',
+      icon: 'terminal',
+      door: 'read',
+      capabilities: ['ui.navigate'],
+      run: () => {
+        host.navigate?.({ view: 'runtimes' });
+        return { view: 'runtimes' };
+      },
+    }, host.signal);
+  }
 }

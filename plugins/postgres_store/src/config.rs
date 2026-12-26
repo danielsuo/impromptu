@@ -309,6 +309,7 @@ pub struct PostgresConfig {
     pub listen_reconnect_base: Duration,
     pub listen_reconnect_max: Duration,
     pub catchup_poll_interval: Option<Duration>,
+    pub(crate) poll_ms_explicit: bool,
 }
 
 impl fmt::Debug for PostgresConfig {
@@ -599,15 +600,15 @@ impl PostgresConfig {
         } else {
             DEFAULT_TX_POOLER_POLL_MS
         };
-        let catchup_poll_interval = match p.params.remove("poll_ms") {
+        let (catchup_poll_interval, poll_ms_explicit) = match p.params.remove("poll_ms") {
             Some(v) => {
                 let ms: u64 = v
                     .trim()
                     .parse()
                     .map_err(|_| format!("invalid postgres poll_ms '{v}'"))?;
-                parse_poll_interval(ms)?
+                (parse_poll_interval(ms)?, true)
             }
-            None => Some(Duration::from_millis(default_poll_ms)),
+            None => (Some(Duration::from_millis(default_poll_ms)), false),
         };
 
         if let Some((unknown, _)) = p.params.into_iter().next() {
@@ -640,6 +641,7 @@ impl PostgresConfig {
             listen_reconnect_base: Duration::from_millis(DEFAULT_LISTEN_RECONNECT_BASE_MS),
             listen_reconnect_max: Duration::from_millis(DEFAULT_LISTEN_RECONNECT_MAX_MS),
             catchup_poll_interval,
+            poll_ms_explicit,
         })
     }
 
@@ -777,7 +779,30 @@ impl PostgresConfig {
 
     pub fn with_poll_ms(mut self, poll_ms: u64) -> Result<Self, String> {
         self.catchup_poll_interval = parse_poll_interval(poll_ms)?;
+        self.poll_ms_explicit = true;
         Ok(self)
+    }
+
+    /// Returns the catch-up poll interval used while `LISTEN` is disconnected in reconnect
+    /// backoff. Uses [`DEFAULT_TX_POOLER_POLL_MS`] when `poll_ms` remained at its topology default,
+    /// while honoring explicit `poll_ms` (including `0` = disabled) and direct mutations of
+    /// [`Self::catchup_poll_interval`].
+    pub(crate) fn backoff_poll_interval(&self) -> Option<Duration> {
+        if self.poll_ms_explicit {
+            return self.catchup_poll_interval;
+        }
+        let default_ms = if self.listen_enabled {
+            DEFAULT_LISTEN_CATCHUP_POLL_MS
+        } else {
+            DEFAULT_TX_POOLER_POLL_MS
+        };
+        if self.catchup_poll_interval == Some(Duration::from_millis(default_ms))
+            || self.catchup_poll_interval == Some(Duration::from_millis(DEFAULT_TX_POOLER_POLL_MS))
+        {
+            Some(Duration::from_millis(DEFAULT_TX_POOLER_POLL_MS))
+        } else {
+            self.catchup_poll_interval
+        }
     }
 
     /// Resolves the effective configuration used for the dedicated `LISTEN` socket

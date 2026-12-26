@@ -862,14 +862,22 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
     await setViewport(cdp, 1440, 900, false);
     await navigateMvp(cdp, `${srv.baseUrl}/`);
 
-    // Verify activeBindings('builtin') includes Workbench's 3 chords plus `views`-owned Mod+1..9 iff `views` is enabled,
-    // AND dispatch every forbidden default shortcut outside inputs (0 workbench commands may trigger)!
-    const mvpPlugins = (await (await fetch(`${srv.baseUrl}/api/mvp/plugins`)).json()) as { enabled?: Array<{ name?: string }> };
+    // Verify activeBindings('builtin') equals exactly the enabled plugins' declared `minimal` [[ui.shortcuts]]
+    // (global chords = Workbench's 3 + `views`-owned Mod+1..9 iff `views` is enabled; sibling chords view-scoped),
+    // AND dispatch every forbidden default shortcut outside inputs on Chat (0 workbench commands may trigger)!
+    type MvpScPlugin = { name?: string; shortcuts?: Array<{ chord?: string; when?: string; presets?: string[]; platform?: string }> };
+    const mvpPlugins = (await (await fetch(`${srv.baseUrl}/api/mvp/plugins`)).json()) as { enabled?: MvpScPlugin[] };
     const hasViews = Boolean(mvpPlugins.enabled?.some((p) => p.name === 'views'));
-    const expectedBuiltins = [
+    const activeMinimal = (mvpPlugins.enabled ?? []).flatMap((p) =>
+      (p.shortcuts ?? []).filter((s) => s.chord && (!s.presets || s.presets.includes('minimal')) && (!s.platform || s.platform === 'all' || s.platform === 'other')),
+    );
+    const expectedGlobal = [
       ...(hasViews ? ['Mod+1', 'Mod+2', 'Mod+3', 'Mod+4', 'Mod+5', 'Mod+6', 'Mod+7', 'Mod+8', 'Mod+9'] : []),
       'Mod+Shift+f', 'Mod+Shift+p', 'Mod+p',
     ];
+    const globalBuiltins = [...new Set(activeMinimal.filter((s) => !s.when?.includes('view.id ==')).map((s) => s.chord!))].sort();
+    assert.deepEqual(globalBuiltins, expectedGlobal, 'only Workbench + views declare global default chords');
+    const expectedBuiltins = [...new Set(activeMinimal.map((s) => s.chord!))].sort();
     const builtinList = await evalJs<string[]>(cdp, `[...window.__impWorkbench.activeBindings('builtin')].sort()`);
     assert.deepEqual(builtinList, expectedBuiltins);
     const inspectedBuiltins = await evalJs<string[]>(cdp, `[...window.__impWorkbench.inspect().builtinBindings].sort()`);
@@ -1305,7 +1313,7 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
             if (ev.defaultPrevented) anyPrevented = true;
           }
           return {
-            builtins: [...window.__impWorkbench.activeBindings('builtin')].sort(),
+            builtins: [...window.__impWorkbench.activeBindings('builtin')].filter((c) => /^(Mod|Ctrl|Alt|Meta)\+/.test(c)).sort(),
             hints: document.querySelectorAll('#imp-wb-nav button[data-slot-id][aria-keyshortcuts]').length,
             anyPrevented,
             view: window.__impWorkbench.view.peek(),

@@ -250,6 +250,9 @@ impl From<WireConfig> for PostgresConfig {
             listen_reconnect_base: Duration::from_millis(w.listen_reconnect_base_ms),
             listen_reconnect_max: Duration::from_millis(w.listen_reconnect_max_ms),
             catchup_poll_interval: w.catchup_poll_ms.map(Duration::from_millis),
+            // Kept off WireConfig to preserve driver-bridge wire JSON compatibility;
+            // ListenState runs in-process inside the host.
+            poll_ms_explicit: false,
         }
     }
 }

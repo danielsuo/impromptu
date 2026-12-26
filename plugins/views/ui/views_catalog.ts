@@ -11,9 +11,16 @@ import { announce, isEditableElement } from '@imp/core/focus';
 import { formatCount } from '@imp/core/format';
 import { attachDrag, attachLongPress } from '@imp/core/gesture';
 import { hapticTick } from '@imp/core/motion';
+import {
+  createPrefetchScheduler,
+  type PrefetchClient,
+  type PrefetchIntentSource,
+  type PrefetchLoader,
+  type PrefetchScheduler,
+} from '@imp/core/prefetch';
 import { effect, signal, untrack } from '@imp/core/reactive';
 import type { WidgetContext } from '@imp/core/widgets';
-import { acquireViewsHub, promoteViewToNav, scheduleViewsCatalogWarm } from './views_api.js';
+import { acquireViewsHub, promoteViewToNav, scheduleViewsCatalogWarm, viewsClassDetailUrl } from './views_api.js';
 
 export { scheduleViewsCatalogWarm as warm };
 
@@ -290,12 +297,49 @@ export function mountViewsCatalog(root: HTMLElement, ctx: WidgetContext, host?: 
     render();
   }, { signal: ctx.signal });
 
-  const prefetch = (loader: () => Promise<unknown>): void => {
-    if (!hub.isOffline()) void loader().catch(() => undefined);
+  const sharedPf = host?.prefetch ?? ((globalThis as Record<symbol, unknown>)[Symbol.for('imp.prefetch.v1')] as PrefetchScheduler | undefined);
+  const pfClient = typeof (host?.client as { fetch?: unknown } | undefined)?.fetch === 'function'
+    ? (host!.client as unknown as PrefetchClient)
+    : undefined;
+  const pf = sharedPf ?? createPrefetchScheduler({ client: pfClient, scope: { storeId: hub.getStoreId() } });
+  const hasPfFetch = Boolean(sharedPf || pfClient);
+  const pfKeys = new Set<string>();
+  let pfPromoted = '';
+  const pfIntent = (key: string, loader: PrefetchLoader, source: PrefetchIntentSource, domain?: string): void => {
+    if (hub.isOffline() || ctx.signal.aborted) return;
+    if (source === 'pointerdown') pfPromoted = key;
+    if (pf.intent(key, loader, { source, domain })) pfKeys.add(key);
+  };
+  const pfCancel = (key: string): void => {
+    if (key !== pfPromoted) { pf.cancel(key); pfKeys.delete(key); }
+  };
+  const pfCancelAll = (): void => {
+    const keys = [...pfKeys].reverse();
+    pfKeys.clear();
+    pfPromoted = '';
+    for (const k of keys) pf.cancel(k);
+  };
+  const pfConsume = (key: string): void => {
+    void pf.consume(key);
+    pfKeys.delete(key);
+    if (pfPromoted === key) pfPromoted = '';
+  };
+  ctx.signal.addEventListener('abort', () => { pfCancelAll(); if (!sharedPf) pf.dispose(); }, { once: true });
+  const classPfKey = (id: string): string => viewsClassDetailUrl(id, hub.getStoreId());
+  const prefetchClass = (id: string, source: PrefetchIntentSource): void => {
+    if (!id || (id === selectedId && hostModP)) return;
+    const cached = Boolean(hub.getCachedDetail(id));
+    if (hostModP && (cached || !hasPfFetch)) return;
+    const key = classPfKey(id);
+    pfIntent(key, (c) => Promise.all([
+      loadHost(),
+      hasPfFetch && !hub.getCachedDetail(id) ? hub.fetchDetail(id, c.signal, { fetch: c.fetch }) : undefined,
+    ]), source, 'views');
   };
   let openingDialog = false;
   const withDialogs = (fn: (mod: typeof import('./views_dialogs.js')) => void): void => {
     if (ctx.signal.aborted) return;
+    pfConsume('views:dialogs');
     const report = (err: unknown): void => {
       if (!ctx.signal.aborted) runner.toasts.emit({ tone: 'danger', message: formatErrorMessage(err), durationMs: 5000 });
     };
@@ -330,12 +374,16 @@ export function mountViewsCatalog(root: HTMLElement, ctx: WidgetContext, host?: 
     }));
   };
 
-  tabs.addEventListener('pointerdown', (ev) => {
-    const t = (ev.target as Element | null)?.closest?.('[role="tab"]');
-    if (t && t.getAttribute('data-tab-id') === 'dashboard') {
-      prefetch(loadDashboard);
-    }
-  }, { signal: ctx.signal });
+  const isDashTab = (t: EventTarget | null): boolean =>
+    (t as Element | null)?.closest?.('[role="tab"]')?.getAttribute('data-tab-id') === 'dashboard';
+  const warmDash = (src: PrefetchIntentSource): void => {
+    if (tab !== 'dashboard' && !dashPanel) pfIntent('views:dashboard', () => loadDashboard(), src);
+  };
+  tabs.addEventListener('pointerover', (ev) => { if (isDashTab(ev.target)) warmDash('hover'); }, { signal: ctx.signal });
+  tabs.addEventListener('pointerout', (ev) => { if (isDashTab(ev.target) && !isDashTab((ev as PointerEvent).relatedTarget)) pfCancel('views:dashboard'); }, { signal: ctx.signal });
+  tabs.addEventListener('focusin', (ev) => { if (isDashTab(ev.target)) warmDash('keyboard'); }, { signal: ctx.signal });
+  tabs.addEventListener('focusout', (ev) => { if (isDashTab(ev.target)) pfCancel('views:dashboard'); }, { signal: ctx.signal });
+  tabs.addEventListener('pointerdown', (ev) => { if (isDashTab(ev.target)) warmDash('pointerdown'); }, { signal: ctx.signal });
 
   const newBtn: ImpButton = mkButton(doc, '', {
     variant: 'primary',
@@ -346,9 +394,16 @@ export function mountViewsCatalog(root: HTMLElement, ctx: WidgetContext, host?: 
     title: 'New view',
     onAction: () => openNewClass(newBtn),
   });
-  const prefetchDialogs = (): void => prefetch(loadDialogs);
+  const warmDialogs = (src: PrefetchIntentSource): void => {
+    if (!dialogsMod) pfIntent('views:dialogs', () => loadDialogs(), src);
+  };
+  const prefetchDialogs = (): void => warmDialogs('pointerdown');
   const refreshViews = (): void => { void hub.refresh({ force: true }); };
   setAttr(newBtn, 'aria-haspopup', 'dialog');
+  newBtn.addEventListener('pointerenter', () => warmDialogs('hover'), { signal: ctx.signal });
+  newBtn.addEventListener('pointerleave', () => pfCancel('views:dialogs'), { signal: ctx.signal });
+  newBtn.addEventListener('focusin', () => warmDialogs('keyboard'), { signal: ctx.signal });
+  newBtn.addEventListener('focusout', () => pfCancel('views:dialogs'), { signal: ctx.signal });
   newBtn.addEventListener('pointerdown', prefetchDialogs, { signal: ctx.signal });
   const refreshBtn = mkButton(doc, '', {
     variant: 'ghost',
@@ -807,8 +862,12 @@ export function mountViewsCatalog(root: HTMLElement, ctx: WidgetContext, host?: 
     const row = el(doc, 'div', 'vw-row'), mainBtn = Object.assign(el(doc, 'button', 'vw-row-main'), { type: 'button' as const });
     row.setAttribute('role', 'listitem'); row.dataset['classId'] = rec.class.id; mainBtn.dataset['action'] = 'select-class';
     const sig = { signal: ctx.signal };
-    mainBtn.addEventListener('pointerdown', () => prefetch(loadHost), sig);
-    mainBtn.addEventListener('click', () => navigate({ view: 'views', view_id: entry.rec.class.id }), sig);
+    mainBtn.addEventListener('pointerenter', () => prefetchClass(entry.rec.class.id, 'hover'), sig);
+    mainBtn.addEventListener('pointerleave', () => pfCancel(classPfKey(entry.rec.class.id)), sig);
+    mainBtn.addEventListener('focusin', () => prefetchClass(entry.rec.class.id, 'keyboard'), sig);
+    mainBtn.addEventListener('focusout', () => pfCancel(classPfKey(entry.rec.class.id)), sig);
+    mainBtn.addEventListener('pointerdown', () => prefetchClass(entry.rec.class.id, 'pointerdown'), sig);
+    mainBtn.addEventListener('click', () => { pfConsume(classPfKey(entry.rec.class.id)); navigate({ view: 'views', view_id: entry.rec.class.id }); }, sig);
     const iconWrap = el(doc, 'span', 'vw-row-icon'), textCol = el(doc, 'span', 'vw-row-text');
     const titleEl = el(doc, 'span', 'vw-row-title'), metaEl = el(doc, 'span', 'vw-row-meta');
     const statusEl = mkBadge(doc, ''); statusEl.className = 'vw-row-status'; statusEl.hidden = true;
@@ -835,7 +894,7 @@ export function mountViewsCatalog(root: HTMLElement, ctx: WidgetContext, host?: 
         },
       })),
     });
-    delBtn.addEventListener('pointerdown', () => prefetch(loadDialogs), sig);
+    delBtn.addEventListener('pointerdown', prefetchDialogs, sig);
     const restoreBtn = mkButton(doc, 'Restore', {
       action: 'restore-class',
       onAction: () => {
@@ -857,6 +916,7 @@ export function mountViewsCatalog(root: HTMLElement, ctx: WidgetContext, host?: 
   };
 
   const ensureDashboard = (): void => {
+    pfConsume('views:dashboard');
     if (dashPanel) { dashPanel.setSelectedId(selectedId); dashPanel.setWorkbenchId(workbenchId); return; }
     if (dashLoading) return;
     dashLoading = true;
@@ -982,7 +1042,7 @@ export function mountViewsCatalog(root: HTMLElement, ctx: WidgetContext, host?: 
           ])]);
         } else {
           const b: ImpButton = mkButton(doc, 'New view', { variant: 'primary', action: 'empty-new-class', disabled: snap.offline, onAction: () => openNewClass(b) });
-          b.addEventListener('pointerdown', () => prefetch(loadDialogs), { signal: ctx.signal });
+          b.addEventListener('pointerdown', prefetchDialogs, { signal: ctx.signal });
           syncChildren(emptyEl, [mkStateCard(doc, 'empty', 'No views yet', 'Create a view to get started.', [b])]);
         }
       }
@@ -1119,6 +1179,8 @@ export function mountViewsCatalog(root: HTMLElement, ctx: WidgetContext, host?: 
       untrack(() => { if (filterBox.value !== query) filterBox.value = query; });
     }
     selectedId = typeof p['view_id'] === 'string' ? p['view_id'].trim() : '';
+    if (selectedId && selectedId !== prevSel) pfConsume(classPfKey(selectedId));
+    if (!inViews) pfCancelAll();
     workbenchId = typeof p['workbench'] === 'string' ? (p['workbench'].trim() || DEFAULT_WORKBENCH_ID) : DEFAULT_WORKBENCH_ID;
     render();
     // Restore focus to the previously selected catalog row when detail closes.

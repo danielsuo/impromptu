@@ -675,21 +675,37 @@ pub(crate) fn quota_snapshot_marker_from_row(r: &QuotaSnapshotRecord) -> (i64, S
     (r.ts_ms, r.id.clone(), h.finish())
 }
 
-pub(crate) fn query_quota_snapshots_marker(store: &Store) -> Option<(i64, String, u64)> {
+/// Latest-row `quota_snapshots` query with an explicit `id DESC` tie-breaker so the SQLite ORM
+/// does not append `id ASC` and defeat the backward `idx_quota_snapshots_ts(ts_ms, id)` scan.
+pub(crate) fn latest_quota_snapshot_query() -> impromptu_store::TableQuery {
     use impromptu_store::{OrderBy, TableQuery};
+    TableQuery::new()
+        .order_by(OrderBy::desc("ts_ms"))
+        .order_by(OrderBy::desc("id"))
+        .limit(1)
+}
 
+/// Latest-row `usage_events` query with an explicit `event_id DESC` tie-breaker so the SQLite ORM
+/// does not append `event_id ASC` and defeat the backward `idx_usage_events_ts(ts_ms, event_id)`
+/// scan.
+pub(crate) fn latest_usage_event_query() -> impromptu_store::TableQuery {
+    use impromptu_store::{OrderBy, TableQuery};
+    TableQuery::new()
+        .order_by(OrderBy::desc("ts_ms"))
+        .order_by(OrderBy::desc("event_id"))
+        .limit(1)
+}
+
+pub(crate) fn query_quota_snapshots_marker(store: &Store) -> Option<(i64, String, u64)> {
     let sample_target =
         impromptu_telemetry::telemetry_store(store).unwrap_or_else(|_| store.clone());
     sample_target
-        .try_table_query::<QuotaSnapshotRecord>(
-            TableQuery::new().order_by(OrderBy::desc("ts_ms")).limit(1),
-        )
+        .try_table_query::<QuotaSnapshotRecord>(latest_quota_snapshot_query())
         .ok()
         .and_then(|rows| rows.first().map(quota_snapshot_marker_from_row))
 }
 
 pub(crate) fn query_silent_usage_marker(store: &Store) -> SilentTableMarker {
-    use impromptu_store::{OrderBy, TableQuery};
     use impromptu_telemetry::UsageEventRecord;
     use std::hash::{Hash, Hasher};
 
@@ -698,7 +714,7 @@ pub(crate) fn query_silent_usage_marker(store: &Store) -> SilentTableMarker {
     // in-place upserts sharing the same `(ts_ms, event_id)`.
     let usage_target = impromptu_telemetry::telemetry_store(store).unwrap_or_else(|_| store.clone());
     let latest_usage = usage_target
-        .table_query::<UsageEventRecord>(TableQuery::new().order_by(OrderBy::desc("ts_ms")).limit(1))
+        .try_table_query::<UsageEventRecord>(latest_usage_event_query())
         .ok()
         .and_then(|rows| {
             rows.into_iter().next().map(|r| {
@@ -729,6 +745,270 @@ pub(crate) fn query_silent_usage_marker(store: &Store) -> SilentTableMarker {
         });
     let latest_sample = query_quota_snapshots_marker(store);
     (latest_usage, latest_sample)
+}
+
+const VIRTUAL_POOL_USAGE_LOOKBACK_MS: i64 = 86_400_000;
+const MAX_VIRTUAL_MODEL_CACHE_ENTRIES: usize = 32;
+
+type VirtualModelMap = BTreeMap<String, impromptu_models::DeclarativeVirtualModel>;
+
+#[derive(Default)]
+struct CachedVirtualModels {
+    models: VirtualModelMap,
+    /// Configured `[models].default` / `[swarm].model` when it names a `[[models.virtual]]` pool
+    /// (since `pick_default_model` only matches physical rows in the `models` table).
+    virtual_default: Option<String>,
+}
+
+type VirtualModelCacheEntry = (Option<(u64, u128)>, Arc<CachedVirtualModels>);
+
+fn load_cached_virtual_models(
+    cfg: &crate::ServerConfig,
+    path: &Path,
+) -> Result<Arc<CachedVirtualModels>, String> {
+    static CACHE: std::sync::OnceLock<StdMutex<HashMap<PathBuf, VirtualModelCacheEntry>>> =
+        std::sync::OnceLock::new();
+    let stamp = match std::fs::metadata(path) {
+        Ok(m) => m
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| (m.len(), d.as_nanos())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(Arc::new(CachedVirtualModels::default()));
+        }
+        Err(e) => return Err(format!("failed to stat {}: {e}", path.display())),
+    };
+    let cache = CACHE.get_or_init(|| StdMutex::new(HashMap::new()));
+    if stamp.is_some() {
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((cached_stamp, entry)) = guard.get(path) {
+            if *cached_stamp == stamp {
+                return Ok(Arc::clone(entry));
+            }
+        }
+    }
+    let models = impromptu_models::load_declarative_virtual_models(path)?;
+    let virtual_default = if models.is_empty() {
+        None
+    } else {
+        crate::resolve_ui_preferred_default_model(cfg)?
+            .filter(|d| models.contains_key(d.trim()))
+    };
+    let loaded = Arc::new(CachedVirtualModels { models, virtual_default });
+    if stamp.is_some() {
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= MAX_VIRTUAL_MODEL_CACHE_ENTRIES && !guard.contains_key(path) {
+            guard.clear();
+        }
+        guard.insert(path.to_path_buf(), (stamp, Arc::clone(&loaded)));
+    }
+    Ok(loaded)
+}
+
+fn trimmed_val_str(v: Option<&Value>) -> Option<&str> {
+    v.and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn first_agent_model_spec<'a>(agent: &'a Value, default_model: Option<&'a str>) -> Option<&'a str> {
+    let meta = agent.get("meta");
+    let spec = agent.get("spec");
+    let tag_model = agent
+        .get("tags")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.iter().filter_map(Value::as_str).find_map(|t| t.strip_prefix("model:")))
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let raw = [
+        trimmed_val_str(meta.and_then(|m| m.get("resolved_model"))),
+        trimmed_val_str(agent.get("resolved_model")),
+        trimmed_val_str(meta.and_then(|m| m.get("runtime_model"))),
+        trimmed_val_str(agent.get("runtime_model")),
+        trimmed_val_str(meta.and_then(|m| m.get("active_model"))),
+        trimmed_val_str(agent.get("active_model")),
+        trimmed_val_str(agent.get("model")),
+        trimmed_val_str(meta.and_then(|m| m.get("model"))),
+        trimmed_val_str(spec.and_then(|s| s.get("model"))),
+        tag_model,
+        trimmed_val_str(meta.and_then(|m| m.get("last_model"))),
+    ]
+    .into_iter()
+    .flatten()
+    .next()?;
+    if raw.eq_ignore_ascii_case("default") {
+        default_model.map(str::trim).filter(|s| !s.is_empty()).or(Some(raw))
+    } else {
+        Some(raw)
+    }
+}
+
+fn latest_store_local_agent_model(
+    tel_store: &Store,
+    agent_id: &str,
+    since_ms: i64,
+    virtual_models: &VirtualModelMap,
+) -> Option<String> {
+    use impromptu_store::{Filter, OrderBy, TableQuery};
+    use impromptu_telemetry::UsageRollup1mRecord;
+    let query = TableQuery::new()
+        .filter(Filter::eq("agent_id", agent_id))
+        .filter(Filter::gte("bucket_ts_ms", since_ms))
+        .filter(Filter::gt("store_local_requests", 0i64))
+        .order_by(OrderBy::desc("bucket_ts_ms"))
+        .order_by(OrderBy::desc("row_key"))
+        .limit(16);
+    let rows = tel_store.try_table_query::<UsageRollup1mRecord>(query).ok()?;
+    rows.into_iter()
+        .filter(|r| {
+            let m = r.model.trim();
+            r.store_local_requests > 0 && !m.is_empty() && !virtual_models.contains_key(m)
+        })
+        .max_by_key(|r| (r.last_ts_ms.max(r.bucket_ts_ms), r.bucket_ts_ms, r.row_key.clone()))
+        .map(|r| r.model.trim().to_string())
+}
+
+fn fallback_virtual_candidate(
+    vm_id: &str,
+    agent_id: &str,
+    virtual_models: &VirtualModelMap,
+    unavailable_models: &HashSet<&str>,
+) -> Option<String> {
+    let scope = impromptu_models::BranchScope::root(agent_id);
+    let mut cur_id = vm_id.to_string();
+    let mut visited = HashSet::new();
+    for _ in 0..4 {
+        if !visited.insert(cur_id.clone()) {
+            break;
+        }
+        let vm = virtual_models.get(&cur_id)?;
+        let ordered = vm.ordered_candidates_for_scope(&scope);
+        let mut first_concrete: Option<String> = None;
+        let mut next_virtual: Option<String> = None;
+        for cand in ordered {
+            let c = cand.trim();
+            if c.is_empty() {
+                continue;
+            }
+            if virtual_models.contains_key(c) {
+                if next_virtual.is_none() && !visited.contains(c) {
+                    next_virtual = Some(c.to_string());
+                }
+                continue;
+            }
+            if !unavailable_models.contains(c) {
+                return Some(c.to_string());
+            }
+            if first_concrete.is_none() {
+                first_concrete = Some(c.to_string());
+            }
+        }
+        if let Some(nv) = next_virtual {
+            cur_id = nv;
+            continue;
+        }
+        return first_concrete;
+    }
+    None
+}
+
+/// Resolves agents configured on a declarative `[[models.virtual]]` pool to a concrete physical
+/// model for quota-bucket `assigned_agents` / `active_agents` / `working_agents` attribution.
+///
+/// Prefers the agent's latest same-store (`store_local_requests > 0`) concrete model in
+/// `usage_rollup_1m` over the trailing 24h (using `idx_usage_rollup_1m_agent_ts`), falling back to
+/// `DeclarativeVirtualModel::ordered_candidates_for_scope` before the agent's first turn.
+/// Returns `Cow::Borrowed` with zero queries when no `[[models.virtual]]` pool is referenced.
+pub(crate) fn resolve_virtual_pool_agents<'a>(
+    cfg: &crate::ServerConfig,
+    store: &Store,
+    agents: &'a [Value],
+    models: &[Value],
+    default_model: Option<&str>,
+    now_ms: i64,
+) -> Result<std::borrow::Cow<'a, [Value]>, String> {
+    use std::borrow::Cow;
+    if agents.is_empty() {
+        return Ok(Cow::Borrowed(agents));
+    }
+    let Some(cfg_path) = cfg.config_path.as_deref() else {
+        return Ok(Cow::Borrowed(agents));
+    };
+    let cached_vm = load_cached_virtual_models(cfg, cfg_path)?;
+    let virtual_models = &cached_vm.models;
+    if virtual_models.is_empty() {
+        return Ok(Cow::Borrowed(agents));
+    }
+    let effective_default = cached_vm.virtual_default.as_deref().or(default_model);
+    let mut targets: Vec<(usize, String, String)> = Vec::new();
+    for (idx, agent) in agents.iter().enumerate() {
+        let is_retired = agent
+            .get("meta")
+            .and_then(|m| m.get("retired"))
+            .and_then(Value::as_bool)
+            == Some(true)
+            || agent
+                .get("tags")
+                .and_then(Value::as_array)
+                .is_some_and(|ts| ts.iter().any(|t| t.as_str() == Some("retired")));
+        if is_retired {
+            continue;
+        }
+        let Some(spec) = first_agent_model_spec(agent, effective_default) else {
+            continue;
+        };
+        if !virtual_models.contains_key(spec) {
+            continue;
+        }
+        let clean_id = trimmed_val_str(agent.get("id"))
+            .or_else(|| trimmed_val_str(agent.get("name")))
+            .map(|s| s.strip_prefix("agent:").unwrap_or(s))
+            .unwrap_or(impromptu_models::DEFAULT_SESSION_ID);
+        targets.push((idx, clean_id.to_string(), spec.to_string()));
+    }
+    if targets.is_empty() {
+        return Ok(Cow::Borrowed(agents));
+    }
+    let unavailable_models: HashSet<&str> = models
+        .iter()
+        .filter(|m| m.get("available").and_then(Value::as_bool) == Some(false))
+        .filter_map(|m| trimmed_val_str(m.get("id")))
+        .collect();
+    let tel_store = impromptu_telemetry::telemetry_store(store).unwrap_or_else(|_| store.clone());
+    let since_ms = now_ms.saturating_sub(VIRTUAL_POOL_USAGE_LOOKBACK_MS).max(0);
+    let mut resolved_by_agent: HashMap<(String, String), Option<String>> = HashMap::new();
+    let mut owned: Option<Vec<Value>> = None;
+    for (idx, clean_id, vm_id) in targets {
+        let key = (clean_id.clone(), vm_id.clone());
+        let concrete = resolved_by_agent
+            .entry(key)
+            .or_insert_with(|| {
+                latest_store_local_agent_model(&tel_store, &clean_id, since_ms, virtual_models)
+                    .or_else(|| {
+                        fallback_virtual_candidate(
+                            &vm_id,
+                            &clean_id,
+                            virtual_models,
+                            &unavailable_models,
+                        )
+                    })
+            })
+            .clone();
+        let Some(concrete) = concrete else {
+            continue;
+        };
+        let buf = owned.get_or_insert_with(|| agents.to_vec());
+        if let Some(obj) = buf[idx].as_object_mut() {
+            if let Some(meta_obj) = obj.get_mut("meta").and_then(Value::as_object_mut) {
+                if trimmed_val_str(meta_obj.get("resolved_model"))
+                    .is_some_and(|s| s.eq_ignore_ascii_case("default") || virtual_models.contains_key(s))
+                {
+                    meta_obj.insert("resolved_model".into(), Value::String(concrete.clone()));
+                }
+            }
+            obj.insert("resolved_model".into(), Value::String(concrete));
+        }
+    }
+    Ok(owned.map_or(Cow::Borrowed(agents), Cow::Owned))
 }
 
 #[derive(Clone)]
@@ -4611,5 +4891,98 @@ mod read_cache_tests {
         snap.sections[0].title = "Look & Feel".into();
         let h_sec = project_settings_schema(&snap).unwrap()["schemaHash"].clone();
         assert_ne!(h_sec, h_enum);
+    }
+
+    #[test]
+    fn silent_usage_and_quota_marker_queries_use_desc_pk_tie_breakers() {
+        use impromptu_store::Caller;
+        use impromptu_telemetry::{
+            ensure_usage_events_tables, ingest_quota, ingest_usage, CallOutcome, ModelTargetRef,
+            ObservationProvenance, QuotaSnapshot, SourceKind, TokenUsage, UsageEvent,
+        };
+
+        let uq = latest_usage_event_query();
+        assert_eq!(uq.limit, Some(1));
+        assert_eq!(
+            uq.order_by.iter().map(|o| (o.column.as_str(), o.desc)).collect::<Vec<_>>(),
+            vec![("ts_ms", true), ("event_id", true)]
+        );
+        let qq = latest_quota_snapshot_query();
+        assert_eq!(qq.limit, Some(1));
+        assert_eq!(
+            qq.order_by.iter().map(|o| (o.column.as_str(), o.desc)).collect::<Vec<_>>(),
+            vec![("ts_ms", true), ("id", true)]
+        );
+
+        let store = impromptu_store::in_memory_store();
+        // Read-only `try_table_query` returns `(None, None)` before telemetry tables exist.
+        assert_eq!(query_silent_usage_marker(&store), (None, None));
+
+        ensure_usage_events_tables(&store).unwrap();
+        let caller = Caller::new("tester");
+        let ts = 1_800_000_000_000_i64;
+        let mk_ev = |event_id: &str| UsageEvent {
+            event_id: event_id.into(),
+            ts_ms: ts,
+            provenance: ObservationProvenance {
+                source_kind: SourceKind::LiveTurn,
+                source_id: "impromptu".into(),
+                precedence: SourceKind::LiveTurn.default_precedence(),
+                agent_id: "worker-1".into(),
+                ..Default::default()
+            },
+            target: ModelTargetRef {
+                provider: "prov".into(),
+                endpoint: "prov:prod".into(),
+                bucket_key: "prov:prod:shared".into(),
+                model: "pool-a-high".into(),
+                ..Default::default()
+            },
+            tokens: Some(TokenUsage { input_uncached: Some(10), ..Default::default() }),
+            outcome: CallOutcome { http_attempts: 1, completed_turns: 1, ..Default::default() },
+            ..Default::default()
+        };
+        ingest_usage(&store, &caller, &[mk_ev("ev-a"), mk_ev("ev-z")]).unwrap();
+        let mk_snap = |name: &str| {
+            let bucket_key = format!("slot:{name}");
+            QuotaSnapshot {
+                id: QuotaSnapshot::canonical_id(&bucket_key, "shared_guardrail", ts),
+                bucket_key,
+                constraint_id: "shared_guardrail".into(),
+                ts_ms: ts,
+                remaining_fraction: None,
+                pool_total: None,
+                local_mine: Some(1.0),
+                ..Default::default()
+            }
+            .normalized()
+            .unwrap()
+        };
+        let snap_a = mk_snap("snap-a");
+        let snap_z = mk_snap("snap-z");
+        let expected_snap_id = snap_z.id.clone();
+        ingest_quota(&store, &caller, &[], &[snap_a, snap_z]).unwrap();
+
+        let (u_mark, q_mark) = query_silent_usage_marker(&store);
+        // Must pick the lexicographically largest PK (`DESC, DESC`), proving the ORM did not
+        // append an index-defeating `ASC` PK tie-breaker.
+        assert_eq!(u_mark.unwrap().1, "ev-z");
+        assert_eq!(q_mark.unwrap().1, expected_snap_id);
+    }
+
+    #[test]
+    fn resolve_virtual_pool_agents_borrows_when_unused_and_errors_on_bad_config() {
+        let store = impromptu_store::in_memory_store();
+        let agents = vec![serde_json::json!({"id": "agent:w1", "model": "pool-a-high"})];
+        let cfg = crate::ServerConfig::new("/tmp/nonexistent-store.db");
+        let res = resolve_virtual_pool_agents(&cfg, &store, &agents, &[], None, 1_000).unwrap();
+        assert!(matches!(res, std::borrow::Cow::Borrowed(_)));
+
+        let dir = tempfile::tempdir().unwrap();
+        let bad = dir.path().join("bad.toml");
+        std::fs::write(&bad, "[[models.virtual]]\nid = \"pool-worker\"\ncandidates = []\n")
+            .unwrap();
+        let bad_cfg = crate::ServerConfig::new(dir.path().join("store.db")).with_config_path(&bad);
+        assert!(resolve_virtual_pool_agents(&bad_cfg, &store, &agents, &[], None, 1_000).is_err());
     }
 }

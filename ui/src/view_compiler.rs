@@ -1400,7 +1400,7 @@ impl<'a> Compiler<'a> {
                 order_by: Vec::new(),
                 limit: Some(1),
             })),
-            StoreRead::EventsSince { .. } | StoreRead::Edges { .. } | StoreRead::TagCounts { .. }
+            StoreRead::EventsSince { .. } | StoreRead::EventsQuery { .. } | StoreRead::Edges { .. } | StoreRead::TagCounts { .. }
             | StoreRead::HeadSeq | StoreRead::AfterCursor | StoreRead::SyncMeta | StoreRead::Snapshot { .. } => Ok(None),
         }
     }

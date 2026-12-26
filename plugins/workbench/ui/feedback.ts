@@ -1704,6 +1704,12 @@ async function rasterizeSnapshotForeignObject(
   }
   const matchRoot = cloneDoc !== doc ? cloneDoc : null;
   const inlined = collectInlinedStyles(doc, win, vpW, vpH, matchRoot);
+  // Detach `clone` from `cloneDoc` before appending `<style>` nodes: `createHTMLDocument('')`
+  // inherits the parent document's strict nonced `style-src` CSP, so inserting `<style>` into a
+  // connected node triggers blocked-inline CSP violations even though the tree is only serialized.
+  if (cloneDoc !== doc && clone.parentNode === cloneDoc) {
+    cloneDoc.removeChild(clone);
+  }
   if (inlined) {
     const styleEl = cloneDoc.createElement('style');
     styleEl.textContent = inlined;
@@ -4880,6 +4886,14 @@ export function createWorkbenchFeedback(opts: WorkbenchFeedbackOptions): Workben
         spaceHeld = false;
         delete stage.dataset['spacePan'];
       }
+    }, { signal: dialogAc.signal });
+    // Dismiss cleanly on browser/mobile Back (`popstate`) so history navigation never leaves
+    // an open feedback dialog or stale `inert`/scroll-lock over the previous route.
+    doc.defaultView?.addEventListener('popstate', () => {
+      if (!dlg.open || !dlg.dismissible || submitting || retaking) return;
+      if (zoomPopover.open) zoomPopover.hide();
+      dictationReg?.cancelActive();
+      dlg.close('escape');
     }, { signal: dialogAc.signal });
 
     dlg.addEventListener('imp-close', (ev: Event) => {

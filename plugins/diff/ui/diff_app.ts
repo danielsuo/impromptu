@@ -6,6 +6,7 @@ import type { DiffViewBlameSpan, DiffViewCommentOpenDetail, DiffViewContextExpan
 import { hasPageSearchHost, recoverFilterFocus, registerPageSearch } from '@imp/components/omnibox_search';
 import { createWorkingToasts } from '@imp/components/toast';
 import { getDefaultImpClient } from '@imp/core/host/client';
+import type { CommandSpec } from '@imp/core/dispatch';
 import type { DrivableHandle } from '@imp/core/drivable';
 import { announce } from '@imp/core/focus';
 import { signal } from '@imp/core/reactive';
@@ -28,7 +29,6 @@ import {
   createDiffReviewOverlay,
   createDraftStore,
   focusPickerRow,
-  handleListNavKey,
   loadDiffViewComponent,
   makeComposerState,
   openActiveComment,
@@ -36,6 +36,7 @@ import {
   reviewRespSig,
   scrollToSliceCard,
   seedSnapshotFocus,
+  stepListNav,
   toggleMultiHunkSpan,
 } from './diff_dom.js';
 import {
@@ -847,10 +848,18 @@ export function mountDiffView(root: HTMLElement, ctx: WidgetContext, host?: Diff
   page.bind(cb);
   bindSplitPref(page.getSplit(), splitPref, ctx.signal);
   bindStepperSwipe(page.getStepper(), page, ctx.signal, () => viewportWidth, (d) => cb.onStepUnit(d));
+  const registerDiffCmd = typeof host?.registerCommand === 'function'
+    ? (spec: CommandSpec, sig: AbortSignal) => { host.registerCommand!(spec, sig); }
+    : typeof ctx.registerCommand === 'function'
+      ? (spec: CommandSpec) => { ctx.registerCommand(spec); }
+      : undefined;
   bindDiffKeys(doc, ctx.signal, cb, {
     isActive: isViewActive,
     hasSnapshot: () => Boolean(route.change && snapshot),
-    onPickerKey: (ev) => { if (!route.change) handleListNavKey(ev, page, '.df-picker-row', true); },
+    onPickerStep: (d) => !route.change && stepListNav(page, '.df-picker-row', d),
+    page,
+    ...(host?.keyEngine?.handleKeyDown ? { forwardKeyDown: (ev: KeyboardEvent) => host.keyEngine!.handleKeyDown!(ev) } : {}),
+    ...(registerDiffCmd ? { registerCommand: registerDiffCmd } : {}),
     onEscape: (opts) => {
       if (composer) { cb.onComposerCancel(); return true; }
       if (replyOpenId) { cb.onToggleReply(null); return true; }
@@ -882,6 +891,24 @@ export function mountDiffView(root: HTMLElement, ctx: WidgetContext, host?: Diff
         page.findDiffView(tab, activePath, activeHunkId, activeSliceId), cb, (a) => openComposer(a));
     },
   });
+  if (host?.keyEngine) {
+    const ke = host.keyEngine;
+    const syncDiffHints = (): void => {
+      for (const [act, label, cmd] of [
+        ['toggle-mode', 'Toggle split mode', 'diff.mode.toggle'],
+        ['toggle-wrap', 'Toggle line wrap', 'diff.wrap.toggle'],
+        ['toggle-blame', 'Toggle blame', 'diff.blame.toggle'],
+      ] as const) {
+        const btn = page.querySelector?.<HTMLElement>(`[data-action="${act}"]`);
+        if (!btn) continue;
+        const chord = ke.chordsFor(cmd)[0] ?? '';
+        const next = chord ? `${label} (${ke.formatChord(chord)})` : label;
+        if (btn.title !== next) btn.title = next;
+      }
+    };
+    syncDiffHints();
+    doc.addEventListener('imp-workbench-keymap', syncDiffHints, { signal: ctx.signal });
+  }
 
   registerPageSearch(page, {
     id: 'diff.view',

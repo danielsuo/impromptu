@@ -47,14 +47,18 @@ import {
   type ReadSeedGate,
   type SwarmHistoryApiClient,
   bindHistoryScopeGuard,
+  buildFeedThreadSeed,
   canShowWarmChannel,
   clearBusUnreadCache,
   clearHydratedThreads,
   createHistoryPager,
+  getBusReadCache,
   lookupHydratedNode,
   mergeHistoryEdges,
   mergeHistoryNodes,
   pauseBusReadSeedGate,
+  recordFeedThreadSeed,
+  registerFeedSeedSource,
   resolveFeedHydration,
   resolveHistoryStoreId,
   resolveReadSeedGate,
@@ -473,13 +477,7 @@ export function createSwarmFeedFactory(mountOpts: SwarmFeedMountOptions = {}): W
     let lastFocusedParam = '';
 
     const handleFrameChord = ({ chord, event }: FrameChordDetail): void => {
-      if (chord === 'Mod+Shift+p') {
-        void ctx.dispatch('workbench.omnibox.focus').then((r) => {
-          if (!r.ok && r.code === 'E_NOT_FOUND') void ctx.dispatch('omnibox.focus');
-        });
-      } else if (chord === 'Mod+Shift+f') {
-        void ctx.dispatch('workbench.feedback.open');
-      } else if (chord === 'Escape') {
+      if (chord === 'Escape') {
         if (overlays.close()) { event?.preventDefault(); return; }
         if (prov.close()) { event?.preventDefault(); return; }
         const openTid = readRouteParam(paramsSig.peek(), bus.route.peek(), 'thread', '');
@@ -601,6 +599,7 @@ export function createSwarmFeedFactory(mountOpts: SwarmFeedMountOptions = {}): W
           feed.restoreScroll(snap);
         }
       };
+      recordFeedThreadSeed(bus, rootId);
       bus.threadOpenIntent.value = intent;
       bus.restoreFocusTo.value = null;
       navigateSwarm(doc, bus, ctx, { view: 'chat', thread: rootId }, {
@@ -656,6 +655,7 @@ export function createSwarmFeedFactory(mountOpts: SwarmFeedMountOptions = {}): W
     const history = createHistoryPager({
       ...clientOpt,
       ...(mountOpts.historyApi ? { api: mountOpts.historyApi } : {}),
+      getReadCache: () => getBusReadCache(bus),
       isOnline: () => (ctx.state.sync?.peek().phase ?? 'live') === 'live' && !isSwarmAuthBlocked(ctx.state.sync?.peek()),
       isAuthBlocked: () => isSwarmAuthBlocked(ctx.state.sync?.peek()),
       getPartition: () => ({ storeId: getStoreId() || ctx.state.sync?.peek().storeId || 'default' }),
@@ -665,7 +665,7 @@ export function createSwarmFeedFactory(mountOpts: SwarmFeedMountOptions = {}): W
       onPageMeta: readMeta.onPageMeta,
       signal: sig,
     });
-    liveHist.watchResync(() => { if (history.state.peek().fetched) void history.revalidate({ force: true }); });
+    liveHist.watchResync(() => { const s = history.state.peek(); if (s.fetched || s.error) void history.revalidate({ force: true }); });
     if (taskLazy) effect(() => { if (fc.hasFilterSig.value) taskLazy.ensure(); }, { signal: sig, owner: ctx.owner });
     feed.onLoadOlder = () => fc.hasFilterSig.peek()
       ? Promise.resolve()
@@ -877,6 +877,25 @@ export function createSwarmFeedFactory(mountOpts: SwarmFeedMountOptions = {}): W
       };
     });
 
+    registerFeedSeedSource(bus, (id) => {
+      const hd = historyDataSig.peek();
+      const s = ctx.state.sync?.peek();
+      return buildFeedThreadSeed({
+        id,
+        messagesById: projection.peek().graph.messagesById,
+        pagedNodes: hd.nodes,
+        liveNodes: msgQuery.peek().items,
+        pagedEdges: hd.edges,
+        replySummaries: hd.replySummaries,
+        derivedGoals: hd.derivedGoals,
+        channel: hd.channel || ch.active.peek(),
+        storeId: getStoreId() || s?.storeId || 'default',
+        viewer: selfIdSig.peek(),
+        resyncGen: bus.liveResyncGen.peek(),
+        blocked: isSwarmAuthBlocked(s),
+      });
+    }, sig);
+
     const rowStabilizer = createStreamRowStabilizer();
 
     const rowsModel = computed(() => {
@@ -1006,7 +1025,6 @@ export function createSwarmFeedFactory(mountOpts: SwarmFeedMountOptions = {}): W
         paneScope.run(() => m.attachFeedThreadPrefetch({
           doc, wrap, feed, ctx, bus, history, inChatSig, activeThreadSig,
           activeChannelSig: ch.active,
-          unreadCounts: threadUnread!.counts,
           getStoreId: () => resolveHistoryStoreId(mountOpts.getStoreId, paramsSig.value),
           getViewer: () => selfIdSig.value,
           getSnapshot: () => rowsModel.value,

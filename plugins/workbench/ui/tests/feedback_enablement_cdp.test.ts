@@ -178,9 +178,15 @@ describe('channel-only feedback button visibility and submit (task-191)', { skip
     }
     assert.ok(wsUrl, 'Chrome DevTools WS URL missing');
     cdp = await openCdp(wsUrl);
-    await Promise.all([cdp.send('Page.enable'), cdp.send('Runtime.enable'), cdp.send('Network.enable')]);
+    await Promise.all([cdp.send('Page.enable'), cdp.send('Runtime.enable'), cdp.send('Network.enable'), cdp.send('Log.enable')]);
     cdp.on('Runtime.exceptionThrown', (p) => errors.push(`pageerror: ${JSON.stringify(p['exceptionDetails'])}`));
     cdp.on('Runtime.consoleAPICalled', (p) => { if (p['type'] === 'error') errors.push(`console.error: ${JSON.stringify(p['args'])}`); });
+    cdp.on('Log.entryAdded', (p) => {
+      const e = p['entry'] as { source?: string; level?: string; text?: string; url?: string } | undefined;
+      if (e && (e.source === 'security' || e.level === 'error')) {
+        errors.push(`log(${e.source}/${e.level}): ${e.text ?? ''} ${e.url ?? ''}`.trim());
+      }
+    });
     cdp.on('Network.responseReceived', (p) => {
       const r = p['response'] as { status?: number; url?: string } | undefined;
       if (r && (r.status ?? 0) >= 400) errors.push(`http ${r.status}: ${r.url}`);
@@ -200,8 +206,9 @@ describe('channel-only feedback button visibility and submit (task-191)', { skip
   });
 
   it('renders across all views & viewports, submits screenshot to channel, and hides when channel is unset', async () => {
-    const mvp = (await (await fetch(`${baseUrl}/api/mvp/plugins`)).json()) as { disabled: string[] };
+    const mvp = (await (await fetch(`${baseUrl}/api/mvp/plugins`)).json()) as { disabled: string[]; feedback_destination?: boolean };
     assert.ok(mvp.disabled.includes('feedback'), `expected feedback disabled: ${JSON.stringify(mvp.disabled)}`);
+    assert.equal(mvp.feedback_destination, true, 'expected SSR/API manifest to report feedback_destination=true');
     const state = (await (await fetch(`${baseUrl}/api/state`)).json()) as { feedback: { feedback_configured: boolean; hook_configured: boolean } };
     assert.equal(state.feedback.feedback_configured, true);
     assert.equal(state.feedback.hook_configured, false);
@@ -218,11 +225,26 @@ describe('channel-only feedback button visibility and submit (task-191)', { skip
 
     await setVp(443, 862, 2, true);
     await cdp.send('Page.navigate', { url: `${baseUrl}/` });
+    // Cold first load with empty localStorage: `#imp-wb-feedback-btn` must render immediately
+    // from SSR `#imp-mvp-plugins` (`feedback_destination: true`) without waiting for `/api/settings`.
+    const coldFrame0 = await ev<{ hasBtn: boolean; reserved: string | null }>(`
+      for (let i = 0; i < 150; i++) {
+        if (window.__impWorkbench) break;
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      return {
+        hasBtn: Boolean(document.querySelector('#imp-wb-feedback-btn')),
+        reserved: document.querySelector('.imp-wb-topbar-right')?.dataset?.feedbackReserved ?? null,
+      };
+    `);
+    assert.equal(coldFrame0.hasBtn, true, 'cold load must mount #imp-wb-feedback-btn immediately from SSR manifest');
+    assert.equal(coldFrame0.reserved, null, 'must not leave empty reserved slot when SSR confirms feedback destination');
     await waitSettings();
 
     const routes: Array<{ view: string; extra?: Record<string, string>; label: string }> = [
       { view: 'chat', label: 'chat' },
       { view: 'chat', extra: { thread: threadId }, label: 'chat-thread' },
+      { view: 'views', label: 'views' },
       { view: 'tasks', label: 'tasks' },
       { view: 'tasks', extra: { task: taskId }, label: 'task-detail' },
       { view: 'agents', label: 'agents' },
@@ -237,50 +259,58 @@ describe('channel-only feedback button visibility and submit (task-191)', { skip
       { w: 1440, h: 900, dpr: 1, mobile: false },
     ]) {
       await setVp(vp.w, vp.h, vp.dpr, vp.mobile);
-      for (const route of routes) {
-        const m = await ev<Record<string, unknown>>(`
-          window.__impWorkbench.navigateView(${JSON.stringify(route.view)}, ${JSON.stringify(route.extra ?? {})});
-          await new Promise((r) => setTimeout(r, 80));
-          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
-          const bar = document.querySelector('#pane-topbar .imp-wb-topbar');
-          const right = bar?.querySelector('.imp-wb-topbar-right');
-          const btn = right?.querySelector('#imp-wb-feedback-btn');
-          if (!bar || !right || !btn) return { present: false };
-          const br = bar.getBoundingClientRect();
-          const r = btn.getBoundingClientRect();
-          const svg = btn.querySelector('svg.imp-wb-fb-bug-svg')?.getBoundingClientRect();
-          const cs = getComputedStyle(btn);
-          const sibs = [...right.querySelectorAll('button')].filter((b) => b !== btn && !b.hidden && getComputedStyle(b).display !== 'none' && b.getBoundingClientRect().width > 0);
-          const maxSibRight = sibs.reduce((acc, b) => Math.max(acc, b.getBoundingClientRect().right), 0);
-          const lastSib = sibs[sibs.length - 1]?.getBoundingClientRect();
-          return {
-            present: true,
-            display: cs.display,
-            visibility: cs.visibility,
-            ariaLabel: btn.getAttribute('aria-label'),
-            isLast: right.lastElementChild === btn,
-            w: r.width, h: r.height, left: r.left, right: r.right,
-            barRight: br.right, innerW: innerWidth,
-            svgW: svg?.width ?? 0, svgH: svg?.height ?? 0,
-            noOverlap: r.left >= maxSibRight - 0.5,
-            alignedY: !lastSib || Math.abs((r.top + r.height / 2) - (lastSib.top + lastSib.height / 2)) <= 1,
-            overflow: document.documentElement.scrollWidth - innerWidth,
-          };
-        `);
-        const tag = `${vp.w}x${vp.h} ${route.label}`;
-        assert.equal(m['present'], true, `missing #imp-wb-feedback-btn on ${tag}`);
-        assert.notEqual(m['display'], 'none', tag);
-        assert.equal(m['visibility'], 'visible', tag);
-        assert.equal(m['ariaLabel'], 'Send feedback', tag);
-        assert.equal(m['isLast'], true, `not rightmost on ${tag}`);
-        assert.ok(Number(m['svgW']) > 0 && Number(m['svgH']) > 0, `empty bug SVG on ${tag}: ${JSON.stringify(m)}`);
-        assert.ok(Number(m['w']) >= (vp.mobile ? 44 : 28) && Number(m['h']) >= (vp.mobile ? 44 : 28), `small target on ${tag}: ${JSON.stringify(m)}`);
-        assert.ok(Number(m['left']) >= 0 && Number(m['right']) <= Number(m['barRight']) + 0.5 && Number(m['right']) <= Number(m['innerW']) + 0.5, `clipped on ${tag}: ${JSON.stringify(m)}`);
-        assert.equal(m['noOverlap'], true, `overlaps sibling on ${tag}`);
-        assert.equal(m['alignedY'], true, `misaligned with sibling on ${tag}`);
-        assert.ok(Number(m['overflow']) <= 0, `horizontal overflow on ${tag}: ${m['overflow']}`);
+      for (const dir of ['ltr', 'rtl'] as const) {
+        await ev(`document.documentElement.dir = ${JSON.stringify(dir)};`);
+        for (const route of routes) {
+          const m = await ev<Record<string, unknown>>(`
+            window.__impWorkbench.navigateView(${JSON.stringify(route.view)}, ${JSON.stringify(route.extra ?? {})});
+            await new Promise((r) => setTimeout(r, 60));
+            await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+            const bar = document.querySelector('#pane-topbar .imp-wb-topbar');
+            const right = bar?.querySelector('.imp-wb-topbar-right');
+            const btn = right?.querySelector('#imp-wb-feedback-btn');
+            if (!bar || !right || !btn) return { present: false };
+            const br = bar.getBoundingClientRect();
+            const r = btn.getBoundingClientRect();
+            const svg = btn.querySelector('svg.imp-wb-fb-bug-svg')?.getBoundingClientRect();
+            const cs = getComputedStyle(btn);
+            const sibs = [...right.querySelectorAll('button')].filter((b) => b !== btn && !b.hidden && getComputedStyle(b).display !== 'none' && b.getBoundingClientRect().width > 0);
+            const isRtl = getComputedStyle(bar).direction === 'rtl';
+            const noOverlap = sibs.every((b) => {
+              const sr = b.getBoundingClientRect();
+              return isRtl ? r.right <= sr.left + 0.5 : r.left >= sr.right - 0.5;
+            });
+            const lastSib = sibs[sibs.length - 1]?.getBoundingClientRect();
+            return {
+              present: true,
+              display: cs.display,
+              visibility: cs.visibility,
+              ariaLabel: btn.getAttribute('aria-label'),
+              isLast: right.lastElementChild === btn,
+              w: r.width, h: r.height, left: r.left, right: r.right,
+              barLeft: br.left, barRight: br.right, innerW: innerWidth,
+              svgW: svg?.width ?? 0, svgH: svg?.height ?? 0,
+              noOverlap,
+              alignedY: !lastSib || Math.abs((r.top + r.height / 2) - (lastSib.top + lastSib.height / 2)) <= 1,
+              overflow: document.documentElement.scrollWidth - innerWidth,
+            };
+          `);
+          const tag = `${vp.w}x${vp.h} ${dir} ${route.label}`;
+          assert.equal(m['present'], true, `missing #imp-wb-feedback-btn on ${tag}`);
+          assert.notEqual(m['display'], 'none', tag);
+          assert.equal(m['visibility'], 'visible', tag);
+          assert.equal(m['ariaLabel'], 'Send feedback', tag);
+          assert.equal(m['isLast'], true, `not trailing on ${tag}`);
+          assert.ok(Number(m['svgW']) > 0 && Number(m['svgH']) > 0, `empty bug SVG on ${tag}: ${JSON.stringify(m)}`);
+          assert.ok(Number(m['w']) >= (vp.mobile ? 44 : 28) && Number(m['h']) >= (vp.mobile ? 44 : 28), `small target on ${tag}: ${JSON.stringify(m)}`);
+          assert.ok(Number(m['left']) >= Number(m['barLeft']) - 0.5 && Number(m['left']) >= -0.5 && Number(m['right']) <= Number(m['barRight']) + 0.5 && Number(m['right']) <= Number(m['innerW']) + 0.5, `clipped on ${tag}: ${JSON.stringify(m)}`);
+          assert.equal(m['noOverlap'], true, `overlaps sibling on ${tag}`);
+          assert.equal(m['alignedY'], true, `misaligned with sibling on ${tag}`);
+          assert.ok(Number(m['overflow']) <= 0, `horizontal overflow on ${tag}: ${m['overflow']}`);
+        }
       }
     }
+    await ev(`document.documentElement.dir = 'ltr';`);
 
     // Verify :focus-visible ring via keyboard Tab from sibling reload button, plus cached hint across reload.
     await ev(`window.__impWorkbench.navigateView('chat'); await new Promise((r) => requestAnimationFrame(r)); document.querySelector('#pane-topbar [data-action="reload-ui"]').focus();`);
@@ -312,31 +342,131 @@ describe('channel-only feedback button visibility and submit (task-191)', { skip
     await waitSettings();
     assert.equal(await ev<string | null>(`return localStorage.getItem('imp.wb.feedback_script.v1');`), null);
 
+    // Symmetric close audit on mobile: × button, Cancel, Escape (restoring focus), and mobile Back (popstate).
+    const symRes = await ev<{
+      cspViolations: string[];
+      afterEsc: { open: boolean; inert: number; scrollLocked: boolean; activeId: string };
+      afterCloseBtn: { open: boolean; inert: number; scrollLocked: boolean };
+      afterCancel: { open: boolean; inert: number; scrollLocked: boolean };
+      afterBack: { open: boolean; inert: number; scrollLocked: boolean };
+      draftRecovered: string;
+    }>(`
+      const cspViolations = [];
+      document.addEventListener('securitypolicyviolation', (e) => {
+        cspViolations.push(e.effectiveDirective + ':' + e.blockedURI);
+      });
+      const baselineInert = document.querySelectorAll('[inert]').length;
+      const waitClosed = async () => {
+        for (let i = 0; i < 80; i++) {
+          if (!document.querySelector('imp-dialog[data-widget="workbench.feedback"]')) break;
+          await new Promise((r) => setTimeout(r, 25));
+        }
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const btn = document.querySelector('#imp-wb-feedback-btn');
+        return {
+          open: Boolean(document.querySelector('imp-dialog[data-widget="workbench.feedback"]')),
+          inert: Math.max(0, document.querySelectorAll('[inert]').length - baselineInert) + (btn?.closest('[inert]') ? 1 : 0),
+          scrollLocked: document.documentElement.hasAttribute('data-imp-scroll-lock'),
+          activeId: document.activeElement?.id ?? '',
+        };
+      };
+      const openViaBtn = async () => {
+        const b = document.querySelector('#imp-wb-feedback-btn');
+        b.focus();
+        b.click();
+        for (let i = 0; i < 80; i++) {
+          const d = document.querySelector('#workbench-feedback-dialog');
+          if (d?.open && d.dialogElement?.open) return d;
+          await new Promise((r) => setTimeout(r, 25));
+        }
+        throw new Error('feedback modal did not open');
+      };
+      // 1. Escape closes and restores focus + saves draft when text entered.
+      let dlg = await openViaBtn();
+      const sInp = dlg.querySelector('imp-input[aria-label="Summary"]');
+      sInp.value = 'Draft across escape';
+      sInp.dispatchEvent(new Event('input', { bubbles: true }));
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+      const afterEsc = await waitClosed();
+      // Reopen via toast Reopen action to verify draft recovery.
+      const reopenBtn = [...document.querySelectorAll('[data-imp-toast-region] button')].find((b) => b.textContent?.trim() === 'Reopen');
+      if (reopenBtn) {
+        reopenBtn.click();
+        for (let i = 0; i < 80; i++) {
+          dlg = document.querySelector('#workbench-feedback-dialog');
+          if (dlg?.open) break;
+          await new Promise((r) => setTimeout(r, 25));
+        }
+      } else {
+        dlg = await openViaBtn();
+      }
+      const draftRecovered = dlg?.querySelector('imp-input[aria-label="Summary"]')?.value ?? '';
+      // 2. × close button dismisses cleanly.
+      dlg.querySelector('.imp-dialog-close').click();
+      const afterCloseBtn = await waitClosed();
+      // 3. Cancel button dismisses cleanly.
+      dlg = await openViaBtn();
+      dlg.querySelector('[data-action="cancel"]')?.dispatchEvent(new CustomEvent('imp-action', { bubbles: true }));
+      const afterCancel = await waitClosed();
+      // 4. Mobile browser Back (popstate) dismisses cleanly with 0 stuck inert/scroll-lock.
+      history.pushState(null, '', '/?view=tasks');
+      dlg = await openViaBtn();
+      history.back();
+      const afterBack = await waitClosed();
+      return { cspViolations, afterEsc, afterCloseBtn, afterCancel, afterBack, draftRecovered };
+    `);
+    assert.deepEqual(symRes.cspViolations, [], 'zero CSP violations during feedback open/capture/close');
+    assert.equal(symRes.afterEsc.open, false);
+    assert.equal(symRes.afterEsc.inert, 0);
+    assert.equal(symRes.afterEsc.scrollLocked, false);
+    assert.equal(symRes.afterEsc.activeId, 'imp-wb-feedback-btn', 'Escape must restore focus to #imp-wb-feedback-btn');
+    assert.equal(symRes.draftRecovered, 'Draft across escape', 'draft must recover cleanly');
+    assert.equal(symRes.afterCloseBtn.open, false);
+    assert.equal(symRes.afterCloseBtn.inert, 0);
+    assert.equal(symRes.afterCancel.open, false);
+    assert.equal(symRes.afterCancel.inert, 0);
+    assert.equal(symRes.afterBack.open, false, 'mobile Back (popstate) must close feedback modal');
+    assert.equal(symRes.afterBack.inert, 0);
+    assert.equal(symRes.afterBack.scrollLocked, false);
+
+    // Annotate (box + redact) & submit end-to-end on mobile 443x862.
     const pt = await ev<{ x: number; y: number }>(`const r = document.querySelector('#imp-wb-feedback-btn').getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 };`);
     await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: pt.x, y: pt.y, id: 1 }] });
     await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
-    const modal = await ev<{ open: boolean; hasPng: boolean; annotW: number }>(`
+    const modal = await ev<{ open: boolean; hasPng: boolean; annotW: number; shapes: number }>(`
       let d = null;
       for (let i = 0; i < 150; i++) {
         d = document.querySelector('#workbench-feedback-dialog');
         if (d?.open && d.dialogElement?.open) break;
         await new Promise((r) => setTimeout(r, 40));
       }
-      if (!d?.open) return { open: false, hasPng: false, annotW: 0 };
+      if (!d?.open) return { open: false, hasPng: false, annotW: 0, shapes: 0 };
       const t = d.querySelector('[data-action="toggle-screenshot"]');
       if (t && t.getAttribute('aria-expanded') !== 'true') t.click();
+      let annot = null;
       let annotW = 0;
       for (let i = 0; i < 120; i++) {
-        annotW = d.querySelector('imp-canvas-annotator')?.naturalWidth ?? 0;
+        annot = d.querySelector('imp-canvas-annotator');
+        annotW = annot?.naturalWidth ?? 0;
         if (annotW > 0) break;
         await new Promise((r) => setTimeout(r, 40));
       }
+      if (annot && annotW > 0) {
+        annot.addShape({ kind: 'box', x: 16, y: 16, w: 80, h: 48 });
+        annot.addShape({ kind: 'redact', x: 24, y: 80, w: 96, h: 32 });
+      }
       const cap = window.__impWorkbench.feedback.lastCapture.peek();
-      return { open: true, hasPng: typeof cap?.dataUrl === 'string' && cap.dataUrl.startsWith('data:image/png;base64,'), annotW };
+      return {
+        open: true,
+        hasPng: typeof cap?.dataUrl === 'string' && cap.dataUrl.startsWith('data:image/png;base64,'),
+        annotW,
+        shapes: annot?.annotations?.length ?? 0,
+      };
     `);
     assert.equal(modal.open, true, 'tapping #imp-wb-feedback-btn must open feedback modal');
     assert.equal(modal.hasPng, true, 'feedback modal must capture viewport PNG');
     assert.ok(modal.annotW > 0, 'annotator must load captured viewport screenshot');
+    assert.equal(modal.shapes, 2, 'annotator must accept box + redact annotations');
     if (SHOT_DIR) {
       mkdirSync(SHOT_DIR, { recursive: true });
       const shot = await cdp.send('Page.captureScreenshot', { format: 'png' });
@@ -385,6 +515,17 @@ describe('channel-only feedback button visibility and submit (task-191)', { skip
     await reloadFresh();
     await waitSettings();
     assert.equal(await ev<boolean>(`return !document.querySelector('#imp-wb-feedback-btn');`), true);
+
+    // Re-enabling [plugins.feedback].enabled = true (with channel still unset) restores the button & submit path.
+    const snap2 = (await (await fetch(`${baseUrl}/api/settings`)).json()) as { file: { baseHash: string } };
+    await postJson('/api/settings', {
+      clientOpId: 'op-enable-fb-plugin-1',
+      baseHash: snap2.file.baseHash,
+      ops: [{ op: 'set', path: 'plugins.feedback.enabled', value: true }],
+    }, 'PATCH');
+    await reloadFresh();
+    await waitSettings();
+    assert.equal(await ev<boolean>(`return Boolean(document.querySelector('#imp-wb-feedback-btn'));`), true, 'button must render when [plugins.feedback].enabled = true');
     assert.deepEqual(errors, []);
   });
 });

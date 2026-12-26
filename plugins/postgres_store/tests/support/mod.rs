@@ -9,6 +9,8 @@
 //! listener connect failures).
 #![allow(dead_code)]
 
+#[allow(unused_imports)]
+use super::*;
 use async_trait::async_trait;
 use impromptu_postgres_store::{
     PgDriver, PgError, PgIsolation, PgListener, PgNotification, PgRow, PgTx, PgValue,
@@ -134,8 +136,11 @@ pub struct FakePgDriver {
     mid_tx_faults: Arc<Mutex<Vec<MidTxFault>>>,
     enforce_close: Arc<AtomicBool>,
     closed: Arc<AtomicBool>,
+    event_queries: Arc<Mutex<BTreeMap<(String, String), u64>>>,
+    recorded_notifies: Arc<Mutex<Vec<PgNotification>>>,
     pub close_calls: Arc<AtomicU64>,
     pub listener_connects: Arc<AtomicU64>,
+    pub query_count: Arc<AtomicU64>,
     pub rollbacks: Arc<AtomicU64>,
     pub commits: Arc<AtomicU64>,
 }
@@ -159,11 +164,24 @@ impl FakePgDriver {
             mid_tx_faults: Arc::new(Mutex::new(Vec::new())),
             enforce_close: Arc::new(AtomicBool::new(false)),
             closed: Arc::new(AtomicBool::new(false)),
+            event_queries: Arc::new(Mutex::new(BTreeMap::new())),
+            recorded_notifies: Arc::new(Mutex::new(Vec::new())),
             close_calls: Arc::new(AtomicU64::new(0)),
             listener_connects: Arc::new(AtomicU64::new(0)),
+            query_count: Arc::new(AtomicU64::new(0)),
             rollbacks: Arc::new(AtomicU64::new(0)),
             commits: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    /// Returns a handle sharing the same database state, listener bus, and counters, but with its
+    /// own independent `closed` / `close_calls` state (simulating a separate pool to the same DB).
+    pub fn fork_pool(&self) -> Self {
+        let mut forked = self.clone();
+        forked.enforce_close = Arc::new(AtomicBool::new(true));
+        forked.closed = Arc::new(AtomicBool::new(false));
+        forked.close_calls = Arc::new(AtomicU64::new(0));
+        forked
     }
 
     /// Injects `n` transient PostgreSQL `40001` (`serialization_failure`) errors on upcoming
@@ -245,10 +263,56 @@ impl FakePgDriver {
             .unwrap_or_default()
     }
 
+    pub fn event_query_count(&self, pg_schema: &str, scope: &str) -> u64 {
+        self.event_queries
+            .lock()
+            .unwrap()
+            .get(&(pg_schema.to_string(), scope.to_string()))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub fn recorded_notifications(&self) -> Vec<PgNotification> {
+        self.recorded_notifies.lock().unwrap().clone()
+    }
+
+    /// Broadcasts an arbitrary raw `NOTIFY` payload (including malformed/manual payloads).
+    pub fn send_raw_notify(&self, channel: &str, payload: &str) {
+        self.deliver_notifications(vec![PgNotification {
+            channel: channel.to_string(),
+            payload: payload.to_string(),
+        }]);
+    }
+
+    fn record_query(&self, raw_sql: &str, params: &[PgValue]) {
+        self.query_count.fetch_add(1, AtomicOrdering::SeqCst);
+        let sql = raw_sql.trim();
+        if sql.starts_with("SELECT seq, kind, actor, target, payload, created_at, client_op_id ")
+            && sql.contains("AND seq > $2")
+        {
+            if let Some((schema, table, _)) = parse_qualified_after(sql, "FROM ") {
+                if table == "events" {
+                    if let Some(PgValue::Text(Some(scope))) = params.first() {
+                        *self
+                            .event_queries
+                            .lock()
+                            .unwrap()
+                            .entry((schema, scope.clone()))
+                            .or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+    }
+
     fn deliver_notifications(&self, notes: Vec<PgNotification>) {
         if notes.is_empty() {
             return;
         }
+        self.recorded_notifies
+            .lock()
+            .unwrap()
+            .extend(notes.iter().cloned());
         let mut guard = self.listeners.lock().unwrap();
         guard.retain(|l| !l.tx.is_closed());
         for note in notes {
@@ -400,6 +464,11 @@ impl PgDriver for FakePgDriver {
     }
 
     async fn listen(&self, channel: &str) -> Result<Box<dyn PgListener>, PgError> {
+        if self.enforce_close.load(AtomicOrdering::Acquire)
+            && self.closed.load(AtomicOrdering::Acquire)
+        {
+            return Err(PgError::ConnectionClosed("postgres pool is closed".into()));
+        }
         self.listener_connects.fetch_add(1, AtomicOrdering::SeqCst);
         if take_counter(&self.inject_listener_connect_failures) {
             return Err(PgError::ConnectionClosed(
@@ -429,6 +498,7 @@ impl PgDriver for FakePgDriver {
 #[async_trait]
 impl PgTx for FakeTx {
     async fn query(&mut self, sql: &str, params: &[PgValue]) -> Result<Vec<PgRow>, PgError> {
+        self.driver.record_query(sql, params);
         if let Some(err) = self.driver.take_mid_tx_fault(sql) {
             return Err(err);
         }
@@ -957,9 +1027,13 @@ fn exec_query(
         return Ok(vec![PgRow::new(vec![PgValue::Text(None)])]);
     }
     if sql == "SELECT pg_notify($1, $2)" {
+        let payload = p_text(params, 2);
+        if payload.len() >= 8_000 {
+            return Err(PgError::Query("payload string too long".into()));
+        }
         notifies.push(PgNotification {
             channel: p_text(params, 1),
-            payload: p_text(params, 2),
+            payload,
         });
         return Ok(vec![PgRow::new(vec![PgValue::Text(None)])]);
     }
@@ -1016,6 +1090,23 @@ fn exec_query(
         let (schema, table, _) = parse_qualified_after(sql, "INSERT INTO ").unwrap();
         let sd = db.schemas.entry(schema).or_default();
         return exec_insert_returning(sd, &table, sql, params);
+    }
+
+    // Batched `unnest` incoming-edge probe and bounded LATERAL BFS frontier queries.
+    if sql.starts_with("SELECT f.dst FROM unnest($2::TEXT[]) AS f(dst)") {
+        let (schema, _, _) = parse_qualified_after(sql, "SELECT 1 FROM ")
+            .ok_or_else(|| PgError::Query(format!("fake driver unhandled probe: {sql}")))?;
+        let sd = db.schemas.entry(schema).or_default();
+        return query_incoming_roots_probe(sd, params);
+    }
+    if sql.starts_with(
+        "SELECT f.ord, e.src, e.dst, e.kind, e.created_at, e.owner \
+         FROM unnest($2::TEXT[]) WITH ORDINALITY AS f(dst, ord)",
+    ) {
+        let (schema, _, _) = parse_qualified_after(sql, "n.owner FROM ")
+            .ok_or_else(|| PgError::Query(format!("fake driver unhandled frontier: {sql}")))?;
+        let sd = db.schemas.entry(schema).or_default();
+        return query_incoming_frontier(sd, sql, params);
     }
 
     // Standard SELECT FROM "<schema>"."<table>" ...
@@ -1216,9 +1307,11 @@ fn query_nodes(sd: &SchemaData, sql: &str, params: &[PgValue]) -> Result<Vec<PgR
     }
     if sql.contains("AND id = ANY($2)") {
         let ids: BTreeSet<String> = p_text_arr(params, 2).into_iter().collect();
+        let require_live = sql.contains("AND NOT deleted");
         return Ok(ids
             .into_iter()
             .filter_map(|id| sd.nodes.get(&(scope.clone(), id)))
+            .filter(|n| !require_live || !n.deleted)
             .map(node_to_pg_row)
             .collect());
     }
@@ -1357,6 +1450,37 @@ fn query_node_tag_index(
             .get(&(scope.clone(), nid.to_string()))
             .is_some_and(|n| !n.deleted)
     };
+    if sql.starts_with(
+        "SELECT n.id, n.tags, n.owner, n.body, n.version, n.updated_at, n.deleted, i.created_at ",
+    ) {
+        return query_tagged_page_rows(sd, sql, params);
+    }
+    if sql.contains("AND i.node_id = ANY($2)") {
+        let ids: BTreeSet<String> = p_text_arr(params, 2).into_iter().collect();
+        let mut items: Vec<(&String, &String, &TagIdxRec)> = sd
+            .tag_index
+            .iter()
+            .filter(|((s, _, nid), _)| s == &scope && ids.contains(nid) && is_live(nid))
+            .map(|((_, tag, nid), rec)| (tag, nid, rec))
+            .collect();
+        items.sort_by(|a, b| {
+            b.2.created_at
+                .cmp(&a.2.created_at)
+                .then_with(|| b.1.cmp(a.1))
+                .then_with(|| a.0.cmp(b.0))
+        });
+        return Ok(items
+            .into_iter()
+            .map(|(tag, nid, rec)| {
+                PgRow::new(vec![
+                    PgValue::text(tag.clone()),
+                    PgValue::text(nid.clone()),
+                    PgValue::text(rec.source.clone()),
+                    PgValue::int64(rec.created_at),
+                ])
+            })
+            .collect());
+    }
     if sql.contains("GROUP BY i.tag") {
         let pfx = parse_param_after(sql, "starts_with(i.tag, $").map(|i| p_text(params, i));
         let mut agg: BTreeMap<String, (i64, i64)> = BTreeMap::new();
@@ -1441,6 +1565,255 @@ fn query_node_tag_index(
         .collect())
 }
 
+fn parse_param_before(sql: &str, suffix: &str) -> Option<usize> {
+    let pos = sql.find(suffix)?;
+    let prefix = &sql[..pos];
+    let dollar = prefix.rfind('$')?;
+    prefix[dollar + 1..].parse().ok()
+}
+
+struct ParsedTagExclusion {
+    excl: Option<Vec<String>>,
+    cond: Option<(String, Vec<String>)>,
+}
+
+impl ParsedTagExclusion {
+    fn allows(&self, node: &NodeRec) -> bool {
+        if self
+            .excl
+            .as_ref()
+            .is_some_and(|xs| xs.iter().any(|t| node.tags.contains(t)))
+        {
+            return false;
+        }
+        if let Some((unless, cond)) = &self.cond {
+            if !node.tags.iter().any(|t| t == unless) && cond.iter().any(|t| node.tags.contains(t))
+            {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+fn parse_node_tag_exclusion(sql: &str, params: &[PgValue]) -> ParsedTagExclusion {
+    let excl = parse_param_after(sql, "AND NOT (n.tags && $").map(|i| p_text_arr(params, i));
+    let cond = parse_param_before(sql, "::TEXT = ANY(n.tags) OR NOT (n.tags && $").map(|u_idx| {
+        let c_idx = parse_param_after(sql, "OR NOT (n.tags && $")
+            .expect("conditional exclude tags param after unless tag");
+        (p_text(params, u_idx), p_text_arr(params, c_idx))
+    });
+    ParsedTagExclusion { excl, cond }
+}
+
+fn query_tagged_page_rows(
+    sd: &SchemaData,
+    sql: &str,
+    params: &[PgValue],
+) -> Result<Vec<PgRow>, PgError> {
+    check_no_nul_params(params)?;
+    let scope = p_text(params, 1);
+    let tag = p_text(params, 2);
+    let bts_keyset = parse_param_after(sql, "AND i.created_at <= $").map(|i| p_i64(params, i));
+    let bid_keyset =
+        parse_param_after(sql, "OR i.node_id COLLATE \"C\" < $").map(|i| p_text(params, i));
+    let bts_only = parse_param_after(sql, "AND i.created_at < $").map(|i| p_i64(params, i));
+    let req_tags = parse_param_after(sql, "AND n.tags @> $").map(|i| p_text_arr(params, i));
+    let tag_excl = parse_node_tag_exclusion(sql, params);
+    let excl_kinds = parse_param_after(sql, "ek.kind = ANY($").map(|i| p_text_arr(params, i));
+    let mut excl_tagged = Vec::new();
+    let mut idx = 0usize;
+    while let Some(kp) = parse_param_after(sql, &format!("et{idx}.kind = ANY($")) {
+        let ap = parse_param_after(sql, &format!("AND pt{idx}.tags && $"))
+            .expect("target_any_tags param for out-edge filter");
+        let ep = parse_param_after(sql, &format!("NOT (pt{idx}.tags && $"));
+        excl_tagged.push((
+            p_text_arr(params, kp),
+            p_text_arr(params, ap),
+            ep.map(|i| p_text_arr(params, i)).unwrap_or_default(),
+        ));
+        idx += 1;
+    }
+    let limit = parse_param_after(sql, "LIMIT $")
+        .map(|i| p_i64(params, i).max(0) as usize)
+        .unwrap_or(usize::MAX);
+
+    let mut matched: Vec<(i64, &NodeRec)> = sd
+        .tag_index
+        .iter()
+        .filter_map(|((s, t, nid), rec)| {
+            if s != &scope || t != &tag {
+                return None;
+            }
+            if let (Some(ts), Some(ref bid)) = (bts_keyset, &bid_keyset) {
+                if !(rec.created_at <= ts && (rec.created_at < ts || nid.as_str() < bid.as_str())) {
+                    return None;
+                }
+            } else if let Some(ts) = bts_only {
+                if rec.created_at >= ts {
+                    return None;
+                }
+            }
+            let node = sd.nodes.get(&(scope.clone(), nid.clone()))?;
+            if node.deleted {
+                return None;
+            }
+            if req_tags
+                .as_ref()
+                .is_some_and(|rt| !rt.iter().all(|x| node.tags.contains(x)))
+            {
+                return None;
+            }
+            if !tag_excl.allows(node) {
+                return None;
+            }
+            if excl_kinds.is_some() || !excl_tagged.is_empty() {
+                let blocked = sd.edges.keys().any(|(es, src, dst, kind)| {
+                    if es != &scope || src != &node.id {
+                        return false;
+                    }
+                    let Some(tid) = dst.strip_prefix("node:") else {
+                        return false;
+                    };
+                    if tid.is_empty() || tid == node.id {
+                        return false;
+                    }
+                    let Some(target) = sd.nodes.get(&(scope.clone(), tid.to_string())) else {
+                        return false;
+                    };
+                    if target.deleted {
+                        return false;
+                    }
+                    if excl_kinds.as_ref().is_some_and(|ks| ks.contains(kind)) {
+                        return true;
+                    }
+                    excl_tagged.iter().any(|(ks, any_t, excl_t)| {
+                        ks.contains(kind)
+                            && any_t.iter().any(|x| target.tags.contains(x))
+                            && !excl_t.iter().any(|x| target.tags.contains(x))
+                    })
+                });
+                if blocked {
+                    return None;
+                }
+            }
+            Some((rec.created_at, node))
+        })
+        .collect();
+    matched.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.id.cmp(&a.1.id)));
+    matched.truncate(limit);
+    Ok(matched
+        .into_iter()
+        .map(|(ts, n)| {
+            PgRow::new(vec![
+                PgValue::text(n.id.clone()),
+                PgValue::text_array(n.tags.clone()),
+                PgValue::text(n.owner.clone()),
+                PgValue::jsonb(n.body.clone()),
+                PgValue::int64(n.version),
+                PgValue::int64(n.updated_at),
+                PgValue::bool(n.deleted),
+                PgValue::int64(ts),
+            ])
+        })
+        .collect())
+}
+
+fn query_incoming_roots_probe(sd: &SchemaData, params: &[PgValue]) -> Result<Vec<PgRow>, PgError> {
+    check_no_nul_params(params)?;
+    let scope = p_text(params, 1);
+    let dsts = p_text_arr(params, 2);
+    let kinds: BTreeSet<String> = p_text_arr(params, 3).into_iter().collect();
+    let mut out = Vec::new();
+    for dst in dsts {
+        let hit = sd.edges.keys().any(|(s, src, edst, kind)| {
+            s == &scope
+                && edst == &dst
+                && kinds.contains(kind)
+                && edst.strip_prefix("node:") != Some(src.as_str())
+        });
+        if hit {
+            out.push(PgRow::new(vec![PgValue::text(dst)]));
+        }
+    }
+    Ok(out)
+}
+
+fn query_incoming_frontier(
+    sd: &SchemaData,
+    sql: &str,
+    params: &[PgValue],
+) -> Result<Vec<PgRow>, PgError> {
+    check_no_nul_params(params)?;
+    let scope = p_text(params, 1);
+    let dsts = p_text_arr(params, 2);
+    let kinds: BTreeSet<String> = p_text_arr(params, 3).into_iter().collect();
+    let visited: BTreeSet<String> = p_text_arr(params, 4).into_iter().collect();
+    let tag_excl = parse_node_tag_exclusion(sql, params);
+    let dedup_kinds = sql.contains("ep.src = e.src");
+    let (inner_sql, outer_sql) = sql
+        .split_once(") e ORDER BY ")
+        .ok_or_else(|| PgError::Query(format!("malformed frontier SQL: {sql}")))?;
+    let inner_limit = parse_param_after(inner_sql, "LIMIT $")
+        .map(|i| p_i64(params, i).max(0) as usize)
+        .unwrap_or(usize::MAX);
+    let outer_limit = parse_param_after(outer_sql, "LIMIT $")
+        .map(|i| p_i64(params, i).max(0) as usize)
+        .unwrap_or(usize::MAX);
+
+    let mut out = Vec::new();
+    for (idx, dst) in dsts.iter().enumerate() {
+        if out.len() >= outer_limit {
+            break;
+        }
+        let ord = (idx + 1) as i64;
+        let mut per_dst: Vec<(&String, &String, i64, &String)> = sd
+            .edges
+            .iter()
+            .filter_map(|((s, src, edst, kind), ts)| {
+                if s != &scope
+                    || edst != dst
+                    || !kinds.contains(kind)
+                    || visited.contains(src)
+                    || edst.strip_prefix("node:") == Some(src.as_str())
+                {
+                    return None;
+                }
+                let node = sd.nodes.get(&(scope.clone(), src.clone()))?;
+                if node.deleted || !tag_excl.allows(node) {
+                    return None;
+                }
+                Some((src, kind, *ts, &node.owner))
+            })
+            .collect();
+        per_dst.sort_by(|a, b| {
+            a.2.cmp(&b.2)
+                .then_with(|| a.0.cmp(b.0))
+                .then_with(|| a.1.cmp(b.1))
+        });
+        let mut seen_src = BTreeSet::new();
+        let mut taken = 0usize;
+        for (src, kind, ts, owner) in per_dst {
+            if dedup_kinds && !seen_src.insert(src.as_str()) {
+                continue;
+            }
+            out.push(PgRow::new(vec![
+                PgValue::int64(ord),
+                PgValue::text(src.clone()),
+                PgValue::text(dst.clone()),
+                PgValue::text(kind.clone()),
+                PgValue::int64(ts),
+                PgValue::text(owner.clone()),
+            ]));
+            taken += 1;
+            if taken >= inner_limit || out.len() >= outer_limit {
+                break;
+            }
+        }
+    }
+    Ok(out)
+}
+
 fn query_edges(sd: &SchemaData, sql: &str, params: &[PgValue]) -> Result<Vec<PgRow>, PgError> {
     let scope = p_text(params, 1);
     if sql.starts_with("SELECT COUNT(*)") {
@@ -1485,6 +1858,8 @@ fn query_edges(sd: &SchemaData, sql: &str, params: &[PgValue]) -> Result<Vec<PgR
             .into_iter()
             .collect());
     }
+    let src_any: Option<BTreeSet<String>> = parse_param_after(sql, "AND src = ANY($")
+        .map(|i| p_text_arr(params, i).into_iter().collect());
     let src_f = parse_param_after(sql, "AND src = $").map(|i| p_text(params, i));
     let dst_f = parse_param_after(sql, "AND dst = $").map(|i| p_text(params, i));
     let kind_f = parse_param_after(sql, "AND kind = $").map(|i| p_text(params, i));
@@ -1493,6 +1868,7 @@ fn query_edges(sd: &SchemaData, sql: &str, params: &[PgValue]) -> Result<Vec<PgR
         .iter()
         .filter(|((s, src, dst, k), _)| {
             s == &scope
+                && src_any.as_ref().is_none_or(|set| set.contains(src))
                 && src_f.as_ref().is_none_or(|f| f == src)
                 && dst_f.as_ref().is_none_or(|f| f == dst)
                 && kind_f.as_ref().is_none_or(|f| f == k)
@@ -1565,12 +1941,19 @@ fn query_events(sd: &SchemaData, sql: &str, params: &[PgValue]) -> Result<Vec<Pg
     let limit = parse_param_after(sql, "LIMIT $")
         .map(|i| p_i64(params, i).max(0) as usize)
         .unwrap_or(usize::MAX);
-    Ok(sd
+    let mut matched: Vec<&EventRec> = sd
         .events
         .iter()
         .filter(|((s, seq), _)| s == &scope && *seq > since && through.is_none_or(|hi| *seq <= hi))
+        .map(|(_, ev)| ev)
+        .collect();
+    if sql.contains("ORDER BY seq DESC") {
+        matched.reverse();
+    }
+    Ok(matched
+        .into_iter()
         .take(limit)
-        .map(|(_, ev)| {
+        .map(|ev| {
             PgRow::new(vec![
                 PgValue::int64(ev.seq),
                 PgValue::text(ev.kind.clone()),
@@ -1606,6 +1989,13 @@ fn eval_proj_expr(row: &BTreeMap<String, PgValue>, expr: &str) -> PgValue {
     }
     if let Some((lit, pg_ty)) = e.split_once("::") {
         return default_value_for_literal(pg_ty.trim(), lit.trim());
+    }
+    match e {
+        "''" => return PgValue::text(""),
+        "0" => return PgValue::int64(0),
+        "0.0" => return PgValue::float64(0.0),
+        "FALSE" => return PgValue::bool(false),
+        _ => {}
     }
     row.get(&unquote(e)).cloned().unwrap_or(PgValue::Text(None))
 }
@@ -1714,41 +2104,48 @@ fn query_dynamic(
         .map(|(_, row)| row)
         .collect();
 
-    let order_clauses: Vec<(&str, bool)> = split_top_level_commas(order_part)
+    // Parse `(expr, desc, nulls_first)` matching PostgreSQL defaults:
+    // `ASC` -> `NULLS LAST`, `DESC` -> `NULLS FIRST`.
+    let order_clauses: Vec<(&str, bool, bool)> = split_top_level_commas(order_part)
         .into_iter()
         .map(|c| {
             let ct = c.trim();
             if let Some(expr) = ct.strip_suffix(" DESC NULLS LAST") {
-                (expr.trim(), true)
+                (expr.trim(), true, false)
+            } else if let Some(expr) = ct.strip_suffix(" DESC NULLS FIRST") {
+                (expr.trim(), true, true)
             } else if let Some(expr) = ct.strip_suffix(" ASC NULLS FIRST") {
-                (expr.trim(), false)
+                (expr.trim(), false, true)
+            } else if let Some(expr) = ct.strip_suffix(" ASC NULLS LAST") {
+                (expr.trim(), false, false)
+            } else if let Some(expr) = ct.strip_suffix(" DESC") {
+                (expr.trim(), true, true)
             } else if let Some(expr) = ct.strip_suffix(" ASC") {
-                (expr.trim(), false)
+                (expr.trim(), false, false)
             } else {
-                (ct, false)
+                (ct, false, false)
             }
         })
         .collect();
 
     rows.sort_by(|a, b| {
-        for (expr, desc) in &order_clauses {
+        for (expr, desc, nulls_first) in &order_clauses {
             let va = eval_proj_expr(a, expr);
             let vb = eval_proj_expr(b, expr);
             let ord = match (pg_is_null(&va), pg_is_null(&vb)) {
                 (true, true) => Ordering::Equal,
-                // ASC NULLS FIRST / DESC NULLS LAST
                 (true, false) => {
-                    if *desc {
-                        Ordering::Greater
-                    } else {
+                    if *nulls_first {
                         Ordering::Less
+                    } else {
+                        Ordering::Greater
                     }
                 }
                 (false, true) => {
-                    if *desc {
-                        Ordering::Less
-                    } else {
+                    if *nulls_first {
                         Ordering::Greater
+                    } else {
+                        Ordering::Less
                     }
                 }
                 (false, false) => {

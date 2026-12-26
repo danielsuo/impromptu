@@ -934,7 +934,7 @@ fn read_quota_profiles_and_snapshots_marker(
         },
         StoreRead::TableQuery {
             table: QuotaSnapshotRecord::SCHEMA.name.to_string(),
-            query: TableQuery::new().order_by(OrderBy::desc("ts_ms")).limit(1),
+            query: crate::services::latest_quota_snapshot_query(),
         },
     ]) {
         if let [StoreReadResult::TableRows(profile_raw), StoreReadResult::TableRows(snapshot_raw)] =
@@ -1321,9 +1321,10 @@ fn build_observatory_snapshot(
         false,
         now_ms,
     )?;
+    let count_agents = crate::services::resolve_virtual_pool_agents(cfg, store, &agents, &cat.models, cat.default_model.as_deref(), now_ms)?;
     let quota_profiles = enrich_sorted_quota_profiles(
         &profile_rows,
-        &agents,
+        &count_agents,
         &cat.models,
         cat.default_model.as_deref(),
         now_ms,
@@ -1795,8 +1796,9 @@ fn collect_quota_summary_inner(
         prefer_derived,
         now_ms,
     )?;
+    let count_agents = crate::services::resolve_virtual_pool_agents(cfg, &m.store, &agents, &models, default_model.as_deref(), now_ms)?;
     let counts =
-        count_bucket_agents(&agents, &models, &all_profile_rows, default_model.as_deref());
+        count_bucket_agents(&count_agents, &models, &all_profile_rows, default_model.as_deref());
 
     let mut ranked: Vec<(usize, f64, String, Value)> = filtered_rows
         .iter()

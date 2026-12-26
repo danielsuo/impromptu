@@ -1,6 +1,7 @@
 //! Fail-closed `task_dag` Store policy (`store.commit.before` + `store.commit.after`) and
 //! readiness / wait-for graph algorithms (`specs/tasks.md` §3.4, §3.5, §9.1).
 
+use crate::blocker::summarize_node_failure;
 use crate::config::caller_can_force_with_roles;
 use crate::engine::now_unix_ms;
 use crate::pulse::decision_pulse_signal_for_node;
@@ -26,6 +27,110 @@ use impromptu_store::{
 };
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+/// Explicit namespaced tag gating a dependent task (and its `subtask_of` descendants) on full
+/// live-promoted `status:done` prerequisites instead of `status:approved` + `submitted_change`.
+pub const TAG_REQUIRES_PROMOTED: &str = "requires:promoted";
+
+const CHANGE_OBJECT_KEYS: &[&str] = &[
+    "id",
+    "cl",
+    "change_id",
+    "number",
+    "change_ref",
+    "revision",
+    "rev_id",
+    "rev",
+    "commit",
+    "ref",
+];
+
+fn is_empty_change_value(val: &Value) -> bool {
+    matches!(val, Value::Null) || matches!(val, Value::String(s) if s.trim().is_empty())
+}
+
+fn has_scalar_change_token(val: &Value) -> bool {
+    match val {
+        Value::Number(n) => n.as_u64().is_some_and(|v| v > 0),
+        Value::String(s) => {
+            let t = s.trim();
+            if t.is_empty() || t.bytes().all(|b| b == b'0') || t.contains('\0') {
+                return false;
+            }
+            let low = t.to_ascii_lowercase();
+            if let Some(rest) = low.strip_prefix("cl/").or_else(|| low.strip_prefix('#')) {
+                let r = rest.trim();
+                if r.is_empty() || r.bytes().all(|b| b == b'0') {
+                    return false;
+                }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Returns `true` when `body` carries a non-empty submitted change token, preferring canonical
+/// `submitted_change` over legacy `submitted_cl` so a malformed canonical value never silently
+/// falls back to a stale legacy key.
+pub fn has_verified_submitted_change(body: &Value) -> bool {
+    let Some(val) = ["submitted_change", "submitted_cl"]
+        .into_iter()
+        .find_map(|key| body.get(key).filter(|v| !is_empty_change_value(v)))
+    else {
+        return false;
+    };
+    match val {
+        Value::Object(obj) => CHANGE_OBJECT_KEYS
+            .iter()
+            .find_map(|k| obj.get(*k).filter(|v| !is_empty_change_value(v)))
+            .is_some_and(has_scalar_change_token),
+        other => has_scalar_change_token(other),
+    }
+}
+
+/// Returns `true` when `tags` includes [`TAG_REQUIRES_PROMOTED`].
+pub fn requires_promoted_prereqs(tags: &[String]) -> bool {
+    has_tag(tags, TAG_REQUIRES_PROMOTED)
+}
+
+/// Returns `true` when a prerequisite task is strictly `status:approved` (no conflicting
+/// `status:blocked` or multi-status tag), unparked, and carries a non-empty `submitted_change`.
+pub fn is_prereq_verified_submitted_raw(tags: &[String], body: &Value) -> bool {
+    if has_tag(tags, TAG_PARKED)
+        || body.get("parked").and_then(Value::as_bool) == Some(true)
+        || body
+            .get("blocked_kind")
+            .and_then(Value::as_str)
+            .and_then(BlockedKind::parse)
+            == Some(BlockedKind::Parked)
+    {
+        return false;
+    }
+    let statuses = status_tags_in(tags);
+    if !statuses.is_empty() {
+        if statuses.len() != 1 || !statuses.contains(TaskStatus::Approved.as_str()) {
+            return false;
+        }
+    } else if status_of_raw(tags, body) != Some(TaskStatus::Approved) {
+        return false;
+    }
+    has_verified_submitted_change(body)
+}
+
+/// Returns `true` when a task prerequisite satisfies a dependent's `depends_on` gate:
+/// always on `status:done`, or on verified-submitted `status:approved` when `!requires_promoted`.
+pub fn is_prereq_satisfied_raw(tags: &[String], body: &Value, requires_promoted: bool) -> bool {
+    status_of_raw(tags, body) == Some(TaskStatus::Done)
+        || (!requires_promoted && is_prereq_verified_submitted_raw(tags, body))
+}
+
+/// Returns `true` when `node` is a live `task` satisfying a dependent's `depends_on` gate.
+pub fn is_prereq_satisfied(node: &Node, requires_promoted: bool) -> bool {
+    !node.deleted
+        && has_tag(&node.tags, TAG_TASK)
+        && is_prereq_satisfied_raw(&node.tags, &node.body, requires_promoted)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TaskDag {
@@ -777,7 +882,7 @@ impl TaskDag {
         }
 
         // 4. Validate premature start on affected leaves (status in in_progress | in_review | approved
-        //    while any own or ancestor depends_on prerequisite is missing or not done).
+        //    while any own or ancestor depends_on prerequisite is missing or unsatisfied).
         let mut leaf_candidates: BTreeSet<String> = overlay.projected.keys().cloned().collect();
         for (dep, _) in &overlay.added_deps {
             if let Ok((sub, _)) = overlay.subtree_nodes_and_max_depth(sf, dep).await {
@@ -815,8 +920,14 @@ impl TaskDag {
             if !st.requires_prerequisites_done() {
                 continue;
             }
+            let mut requires_promoted = requires_promoted_prereqs(&tags);
             let mut prereqs = overlay.effective_prereqs(sf, &gid).await?;
             for a in overlay.ancestors(sf, &gid).await? {
+                if !requires_promoted {
+                    if let Some((atags, _)) = overlay.read_effective_node(sf, &a).await? {
+                        requires_promoted = requires_promoted_prereqs(&atags);
+                    }
+                }
                 prereqs.extend(overlay.effective_prereqs(sf, &a).await?);
             }
             for rid in prereqs {
@@ -831,9 +942,14 @@ impl TaskDag {
                     ));
                 }
                 let rst = status_of_raw(&rtags, &rbody).unwrap_or(TaskStatus::Todo);
-                if rst != TaskStatus::Done {
+                if !is_prereq_satisfied_raw(&rtags, &rbody, requires_promoted) {
+                    let req = if requires_promoted {
+                        format!("must be done; tagged {TAG_REQUIRES_PROMOTED}")
+                    } else {
+                        "must be done or approved with submitted_change".to_string()
+                    };
                     return Err(format!(
-                        "task '{gid}' cannot enter '{st}' while prerequisite '{rid}' is '{rst}' (must be done)"
+                        "task '{gid}' cannot enter '{st}' while prerequisite '{rid}' is '{rst}' ({req})"
                     ));
                 }
             }
@@ -980,6 +1096,7 @@ impl TaskDag {
         let mut start_parents: BTreeSet<String> = BTreeSet::new();
         let mut unblock_leaf_candidates: BTreeSet<String> = BTreeSet::new();
         let mut deleted_dep_candidates: BTreeSet<String> = BTreeSet::new();
+        let mut node_put_unblock_candidates: BTreeSet<String> = BTreeSet::new();
 
         match StoreEventKind::parse(&ev.kind) {
             Some(ev_kind @ (StoreEventKind::EdgePut | StoreEventKind::EdgeDeleted)) => {
@@ -1044,11 +1161,59 @@ impl TaskDag {
                                     out = out.with_emit(sig);
                                 }
                             }
+                            // `node_tags_delta_payload` stores removed tags in `delta` and the
+                            // remaining post-removal set in `tags`.
+                            let removed_requires_promoted = ev_kind
+                                == StoreEventKind::NodeTagsRemoved
+                                && ev
+                                    .payload
+                                    .get("delta")
+                                    .and_then(Value::as_array)
+                                    .is_some_and(|arr| {
+                                        arr.iter().any(|v| {
+                                            v.as_str().is_some_and(|t| {
+                                                t.eq_ignore_ascii_case(TAG_REQUIRES_PROMOTED)
+                                            })
+                                        })
+                                    });
+                            if removed_requires_promoted {
+                                if is_live_container {
+                                    collect_leaf_descendants_state(
+                                        sf,
+                                        nid,
+                                        &mut unblock_leaf_candidates,
+                                    )
+                                    .await?;
+                                } else {
+                                    unblock_leaf_candidates.insert(nid.to_string());
+                                }
+                            } else if ev_kind == StoreEventKind::NodePut
+                                && !requires_promoted_prereqs(&node.tags)
+                            {
+                                // `task_update(remove_tags = ["requires:promoted"])` commits a
+                                // `PutNode` (`NodePut`), not `NodeTagsRemoved`.
+                                if is_live_container {
+                                    if status_of_node(&node) == TaskStatus::Blocked
+                                        || rollup_blocked_leaf_count(&node) > 0
+                                    {
+                                        collect_leaf_descendants_state(
+                                            sf,
+                                            nid,
+                                            &mut node_put_unblock_candidates,
+                                        )
+                                        .await?;
+                                    }
+                                } else if status_of_node(&node) == TaskStatus::Blocked
+                                    && matches!(
+                                        blocked_kind_of(&node),
+                                        Some(BlockedKind::Dependency) | None
+                                    )
+                                {
+                                    node_put_unblock_candidates.insert(nid.to_string());
+                                }
+                            }
                         }
-                        if !node.deleted
-                            && has_tag(&node.tags, TAG_TASK)
-                            && status_of_node(&node) == TaskStatus::Done
-                        {
+                        if is_prereq_satisfied(&node, false) {
                             let dep_edges = state_read_edges(
                                 sf,
                                 &format!("edges?dst=node:{nid}&kind={EDGE_KIND_DEPENDS_ON}"),
@@ -1085,14 +1250,18 @@ impl TaskDag {
         }
 
         // 1. Auto-unblock eligible dependency-blocked leaf dependents (never needs_decision/parked/circuit-open).
-        for dep_id in &deleted_dep_candidates {
-            unblock_leaf_candidates.insert(dep_id.clone());
+        let mut candidates: BTreeMap<String, UnblockTrigger> = BTreeMap::new();
+        for dep_id in node_put_unblock_candidates {
+            candidates.insert(dep_id, UnblockTrigger::NodePut);
         }
         for dep_id in unblock_leaf_candidates {
-            let from_dep_delete = deleted_dep_candidates.contains(&dep_id);
-            if let Some(apply) =
-                try_build_unblock_commit(sf, &dep_id, ev.seq, from_dep_delete).await?
-            {
+            candidates.insert(dep_id, UnblockTrigger::Standard);
+        }
+        for dep_id in deleted_dep_candidates {
+            candidates.insert(dep_id, UnblockTrigger::DepDeleted);
+        }
+        for (dep_id, trigger) in candidates {
+            if let Some(apply) = try_build_unblock_commit(sf, &dep_id, ev.seq, trigger).await? {
                 out = out.with_emit(apply.into_event());
             }
         }
@@ -1154,9 +1323,10 @@ async fn collect_leaf_descendants_state(
 async fn collect_all_prereqs_state(
     sf: &StateFn,
     task_id: &str,
-) -> Result<Vec<(String, Option<String>)>, String> {
+) -> Result<(Vec<(String, Option<String>)>, bool), String> {
     let mut out = Vec::new();
     let mut seen = BTreeSet::new();
+    let mut anc_requires_promoted = false;
     for e in state_read_edges(sf, &format!("edges?src={task_id}&kind={EDGE_KIND_DEPENDS_ON}")).await?
     {
         if let Some(rid) = parse_node_handle(&e.dst) {
@@ -1175,6 +1345,13 @@ async fn collect_all_prereqs_state(
         if !visited.insert(anc.clone()) {
             break;
         }
+        if !anc_requires_promoted {
+            if let Some(an) = state_read_node(sf, &anc).await? {
+                if !an.deleted && has_tag(&an.tags, TAG_TASK) {
+                    anc_requires_promoted = requires_promoted_prereqs(&an.tags);
+                }
+            }
+        }
         for e in
             state_read_edges(sf, &format!("edges?src={anc}&kind={EDGE_KIND_DEPENDS_ON}")).await?
         {
@@ -1187,14 +1364,30 @@ async fn collect_all_prereqs_state(
         }
         cur = anc;
     }
-    Ok(out)
+    Ok((out, anc_requires_promoted))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UnblockTrigger {
+    Standard,
+    DepDeleted,
+    NodePut,
+}
+
+fn rollup_blocked_leaf_count(node: &Node) -> u64 {
+    node.body
+        .get("rollup")
+        .and_then(|r| r.get("leaf_counts"))
+        .and_then(|c| c.get(TaskStatus::Blocked.as_str()))
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
 }
 
 async fn try_build_unblock_commit(
     sf: &StateFn,
     dep_id: &str,
     source_seq: u64,
-    from_dep_delete: bool,
+    trigger: UnblockTrigger,
 ) -> Result<Option<StoreAfterCommit>, String> {
     let Some(dep) = state_read_node(sf, dep_id).await? else {
         return Ok(None);
@@ -1206,11 +1399,29 @@ async fn try_build_unblock_commit(
     if st != TaskStatus::Blocked || has_open_decision(&dep.body) {
         return Ok(None);
     }
-    if has_tag(&dep.tags, TAG_PARKED) || has_tag(&dep.tags, TAG_CIRCUIT_OPEN) {
+    if has_tag(&dep.tags, TAG_PARKED)
+        || has_tag(&dep.tags, TAG_CIRCUIT_OPEN)
+        || dep.body.get("parked").and_then(Value::as_bool) == Some(true)
+        || dep.body.get("circuit_open").and_then(Value::as_bool) == Some(true)
+        || has_verified_submitted_change(&dep.body)
+    {
         return Ok(None);
     }
     let bkind = blocked_kind_of(&dep);
     if !matches!(bkind, Some(BlockedKind::Dependency) | None) {
+        return Ok(None);
+    }
+    // Never treat an untyped blocked task carrying an unrecognized `blocked_kind` or a recorded
+    // failure (e.g. a promotion rollback patched without `blocked_kind`/`parked`) as a pure
+    // dependency hold.
+    if bkind.is_none()
+        && (dep
+            .body
+            .get("blocked_kind")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+            || summarize_node_failure(&dep, trigger == UnblockTrigger::NodePut, 64).is_some())
+    {
         return Ok(None);
     }
     // Check zero live children (leaf only).
@@ -1227,7 +1438,8 @@ async fn try_build_unblock_commit(
         }
     }
 
-    let mut prereqs = collect_all_prereqs_state(sf, dep_id).await?;
+    let (mut prereqs, anc_requires_promoted) = collect_all_prereqs_state(sf, dep_id).await?;
+    let requires_promoted = requires_promoted_prereqs(&dep.tags) || anc_requires_promoted;
     for be in state_read_edges(sf, &format!("edges?dst=node:{dep_id}&kind={EDGE_KIND_BLOCKS}")).await?
     {
         let blocker = be.src.trim();
@@ -1235,14 +1447,17 @@ async fn try_build_unblock_commit(
             prereqs.push((blocker.to_string(), None));
         }
     }
-    if bkind.is_none() && prereqs.is_empty() && !from_dep_delete {
+    if prereqs.is_empty()
+        && (trigger == UnblockTrigger::NodePut
+            || (bkind.is_none() && trigger != UnblockTrigger::DepDeleted))
+    {
         return Ok(None);
     }
     for (rid, _) in &prereqs {
         let Some(rn) = state_read_node(sf, rid).await? else {
             return Ok(None);
         };
-        if rn.deleted || !has_tag(&rn.tags, TAG_TASK) || status_of_node(&rn) != TaskStatus::Done {
+        if !is_prereq_satisfied(&rn, requires_promoted) {
             return Ok(None);
         }
     }
@@ -1673,6 +1888,7 @@ pub fn compute_task_readiness(store: &Store, task_id: &str) -> Result<TaskReadin
             }
         }
     }
+    let mut requires_promoted = requires_promoted_prereqs(&root.tags);
     let mut cur = id.to_string();
     let mut anc_seen = BTreeSet::from([cur.clone()]);
     for _ in 0..=MAX_TASK_DEPTH {
@@ -1685,6 +1901,13 @@ pub fn compute_task_readiness(store: &Store, task_id: &str) -> Result<TaskReadin
         };
         if !anc_seen.insert(anc.clone()) {
             break;
+        }
+        if !requires_promoted {
+            if let Some(an) = store.node_get(&anc)? {
+                if !an.deleted && has_tag(&an.tags, TAG_TASK) {
+                    requires_promoted = requires_promoted_prereqs(&an.tags);
+                }
+            }
         }
         for e in store.edge_list_kind(Some(&anc), None, Some(EDGE_KIND_DEPENDS_ON))? {
             if let Some(rid) = parse_node_handle(&e.dst) {
@@ -1701,7 +1924,7 @@ pub fn compute_task_readiness(store: &Store, task_id: &str) -> Result<TaskReadin
     for (rid, via_ancestor) in prereq_entries {
         match store.node_get(&rid)? {
             Some(rn) if !rn.deleted && has_tag(&rn.tags, TAG_TASK) => {
-                if status_of_node(&rn) != TaskStatus::Done {
+                if !is_prereq_satisfied(&rn, requires_promoted) {
                     blocking.push(BlockingDep {
                         node_id: rid,
                         via_edge: EDGE_KIND_DEPENDS_ON.to_string(),

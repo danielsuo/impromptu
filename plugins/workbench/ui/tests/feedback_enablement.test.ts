@@ -345,4 +345,24 @@ describe('workbench feedback enablement parity (task-191)', () => {
     assert.equal(findFb(), undefined);
     ac.abort();
   });
+
+  it('round-trips manifest feedback_destination and guards capture CSP and popstate dismiss', () => {
+    const withDest = wb.parseWorkbenchPluginManifest({ enabled: [], disabled: ['feedback'], feedback_destination: true });
+    assert.equal(withDest.feedbackDestination, true);
+    const cachedTrue = wb.serializePluginManifestForCache(withDest);
+    assert.equal(wb.parseWorkbenchPluginManifest(cachedTrue).feedbackDestination, true);
+
+    const withoutDest = wb.parseWorkbenchPluginManifest({ enabled: [], disabled: ['feedback'], feedback_destination: false });
+    assert.equal(withoutDest.feedbackDestination, false);
+    assert.equal(wb.parseWorkbenchPluginManifest(wb.serializePluginManifestForCache(withoutDest)).feedbackDestination, false);
+
+    const omitted = wb.parseWorkbenchPluginManifest({ enabled: [], disabled: ['feedback'] });
+    assert.equal(omitted.feedbackDestination, undefined);
+
+    const fbSrc = readFileSync(resolve(WB_UI, 'feedback.ts'), 'utf8');
+    const detachIdx = fbSrc.indexOf('cloneDoc.removeChild(clone)');
+    const styleIdx = fbSrc.indexOf("cloneDoc.createElement('style')");
+    assert.ok(detachIdx > 0 && styleIdx > detachIdx, 'clone must detach from cloneDoc before appending <style> (zero CSP violations)');
+    assert.ok(fbSrc.includes("addEventListener('popstate'"), 'feedback modal must dismiss cleanly on mobile/browser Back popstate');
+  });
 });

@@ -495,6 +495,7 @@ public enum ZoneANativeEvent: Equatable, Sendable {
     case deepLink(instanceId: String, route: InstanceRoute)
     case demoExited
     case uiBundleUpdated(status: UIBundleStatus)
+    case hostConstraints(HostConstraints)
 
     public func toJSONValue() -> JSONValue {
         switch self {
@@ -530,6 +531,12 @@ public enum ZoneANativeEvent: Equatable, Sendable {
             return .object([
                 "type": .string("ui_bundle_updated"),
                 "status": status.toJSONValue(),
+            ])
+        case let .hostConstraints(constraints):
+            return .object([
+                "type": .string("host_constraints"),
+                "lowData": .bool(constraints.lowData),
+                "lowPower": .bool(constraints.lowPower),
             ])
         }
     }
@@ -921,6 +928,7 @@ public struct ImpHostGate: Sendable {
 /// subresource-error `WKUserScript` sources (`.atDocumentStart`, `forMainFrameOnly: true`).
 public enum ImpHostScripts {
     private static let liveActivityHostSlot = "/* __IMP_HOST_LIVE_ACTIVITY__ */"
+    private static let initialConstraintsSlot = "/* __IMP_HOST_INITIAL_CONSTRAINTS__ */ null"
 
     public static func makeBootstrapScript(
         pairedServer: NormalizedServerURL,
@@ -930,7 +938,8 @@ public enum ImpHostScripts {
         enableOfflineBootGuard: Bool,
         bootGeneration: UInt64? = nil,
         capabilities: [String] = ImpromptuConstants.impHostCapabilities,
-        isDemoContext: Bool = false
+        isDemoContext: Bool = false,
+        initialConstraints: HostConstraints = .none
     ) -> String {
         let base = makeBaseBootstrapScript(
             pairedServer: pairedServer,
@@ -941,6 +950,9 @@ public enum ImpHostScripts {
             bootGeneration: bootGeneration,
             capabilities: capabilities,
             isDemoContext: isDemoContext
+        ).replacingOccurrences(
+            of: initialConstraintsSlot,
+            with: jsonLiteral(initialConstraints.toJSONValue())
         )
         guard capabilities.contains(LiveActivityBridgeContract.capability) else {
             return base
@@ -1141,6 +1153,7 @@ public enum ImpHostScripts {
             deepLink: new Set(),
             memoryWarning: new Set(),
             insets: new Set(),
+            constraints: new Set(),
             share: new Set(),
           };
           const pendingDeepLinks = [];
@@ -1286,7 +1299,52 @@ public enum ImpHostScripts {
             }
             sendStatusBar(hex ? { style, backgroundColor: hex } : { style });
           }
+          const PREFETCH_HINT_SYM = typeof Symbol === 'function' && typeof Symbol.for === 'function'
+            ? Symbol.for('imp.prefetch.hint.v1')
+            : null;
+          const PREFETCH_SYM = typeof Symbol === 'function' && typeof Symbol.for === 'function'
+            ? Symbol.for('imp.prefetch.v1')
+            : null;
+          function normalizeConstraints(raw) {
+            return freeze({
+              lowData: Boolean(raw && raw.lowData === true),
+              lowPower: Boolean(raw && raw.lowPower === true),
+            });
+          }
+          let currentConstraints = capSet.has('constraints.v1')
+            ? normalizeConstraints(/* __IMP_HOST_INITIAL_CONSTRAINTS__ */ null)
+            : normalizeConstraints(null);
+          function setBoolAttr(root, name, on) {
+            if (on) {
+              if (typeof root.setAttribute === 'function' && (typeof root.getAttribute !== 'function' || root.getAttribute(name) !== 'true')) {
+                root.setAttribute(name, 'true');
+              }
+            } else if (typeof root.removeAttribute === 'function' && (typeof root.hasAttribute !== 'function' || root.hasAttribute(name))) {
+              root.removeAttribute(name);
+            }
+          }
+          function applyConstraintState(c) {
+            if (!capSet.has('constraints.v1')) return;
+            const root = document && document.documentElement;
+            if (root) {
+              setBoolAttr(root, 'data-low-power', c.lowPower);
+              setBoolAttr(root, 'data-low-data', c.lowData);
+            }
+            const g = typeof window !== 'undefined' && window ? window : globalThis;
+            if (PREFETCH_HINT_SYM) {
+              try { g[PREFETCH_HINT_SYM] = c; } catch (_) {}
+            }
+            if (PREFETCH_SYM) {
+              try {
+                const pf = g[PREFETCH_SYM];
+                if (pf && typeof pf.setHostConstraintHint === 'function') {
+                  pf.setHostConstraintHint(c);
+                }
+              } catch (_) {}
+            }
+          }
           applyInsetVars(currentInsets);
+          applyConstraintState(currentConstraints);
           if (document) {
             let docObserved = false;
             let headObserved = false;
@@ -1302,6 +1360,7 @@ public enum ImpHostScripts {
               if (root && !rootObserved) {
                 rootObserved = true;
                 applyInsetVars(currentInsets);
+                applyConstraintState(currentConstraints);
                 try {
                   themeObserver.observe(root, { attributes: true, attributeFilter: ['data-scheme', 'data-theme', 'data-contrast'], childList: true });
                 } catch (_) {}
@@ -1334,6 +1393,7 @@ public enum ImpHostScripts {
             }
             addListener.call(document, 'DOMContentLoaded', () => {
               applyInsetVars(currentInsets);
+              applyConstraintState(currentConstraints);
               attachThemeObserver();
               syncStatusBarFromDom();
             }, { once: true });
@@ -1450,6 +1510,10 @@ public enum ImpHostScripts {
               currentInsets = normalizeInsets(payload);
               applyInsetVars(currentInsets);
               emit(listeners.insets, currentInsets, true);
+            } else if (kind === 'constraints' && capSet.has('constraints.v1') && payload && typeof payload === 'object') {
+              currentConstraints = normalizeConstraints(payload);
+              applyConstraintState(currentConstraints);
+              emit(listeners.constraints, currentConstraints, true);
             } else if (kind === 'share' && payload && typeof payload === 'object') {
               emit(listeners.share, freeze(Object.assign({}, payload)), true);
             } else if (kind === 'memoryWarning') {
@@ -1733,6 +1797,10 @@ public enum ImpHostScripts {
             insets: freeze({
               get: () => currentInsets,
               onChange: (fn) => subscribe(listeners.insets, fn, false),
+            }),
+            constraints: freeze({
+              get: () => currentConstraints,
+              onChange: (fn) => subscribe(listeners.constraints, fn, false),
             }),
             offline: freeze({
               getWarmPolicy: () => call('offline.getWarmPolicy', {}).then((r) => freeze({

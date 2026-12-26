@@ -9,7 +9,7 @@ use crate::elevations::{
 };
 use crate::rbac::{InstructionProvenance, TrustedContext};
 use crate::tool_access::tool_access_aod::{
-    check_explicit_deny_tool_grant, is_tool_tier3_in_store,
+    active_grants_for_principal, check_explicit_deny_in_grants, check_explicit_deny_tool_grant,
 };
 use impromptu_core::lock_or_recover;
 use crate::inspect::door_class_label;
@@ -20,7 +20,8 @@ use impromptu_turn::{DoorClass, ToolCall, TurnState as State};
 use impromptu_store::{
     is_human_principal, is_store_principal, next_numbered_id, store_table, validate_id,
     validate_non_empty, Caller, CommitError, CommitOp, Filter, Node, NodeQuery, NodeTagEntry,
-    OrderBy, Precondition, SqlVal, Store, TableQuery, VersionedRow, STORE_PRINCIPAL,
+    OrderBy, Precondition, SqlVal, Store, StoreRead, StoreReadResult, TableQuery, VersionedRow,
+    MAX_SNAPSHOT_READS, STORE_PRINCIPAL,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -1227,17 +1228,26 @@ impl ToolAccessPolicy {
         call: &ToolCall,
         caller_door: DoorClass,
     ) -> (DoorClass, Option<PreflightVerdict>) {
-        let required_power_group = PowerGroup::required_for_tool(&call.name);
         let nid = tool_node_id(&call.name);
         let store = self.runtime.store.as_ref();
-
         let store_node = store.and_then(|s| s.node_get(&nid).ok().flatten());
         let tags: Vec<NodeTagEntry> = store
             .and_then(|s| s.tag_entries(Some(nid.as_str()), None, None).ok())
             .unwrap_or_default();
+        self.evaluate_catalog_gate_with(call, caller_door, store_node.as_ref(), &tags)
+    }
+
+    fn evaluate_catalog_gate_with(
+        &self,
+        call: &ToolCall,
+        caller_door: DoorClass,
+        store_node: Option<&Node>,
+        tags: &[NodeTagEntry],
+    ) -> (DoorClass, Option<PreflightVerdict>) {
+        let required_power_group = PowerGroup::required_for_tool(&call.name);
 
         let spec = self.runtime.tool_specs.get(&call.name).cloned().or_else(|| {
-            store_node.as_ref().map(|node| {
+            store_node.map(|node| {
                 let door_floor = node.body["door_floor"]
                     .as_str()
                     .and_then(|s| crate::policy::parse_door_class_strict(s).ok())
@@ -1261,14 +1271,13 @@ impl ToolAccessPolicy {
         let roster_bypass = self.runtime.rbac_disabled && roster_tier3;
 
         let Some(spec) = spec else {
+            // `store_node` is guaranteed `None` here, so no persisted `tool:<name>` node exists.
             if !self.runtime.is_owner_human()
                 && !roster_bypass
                 && !roster_elev_active
-                && (roster_tier3 || store.is_some_and(|s| is_tool_tier3_in_store(s, &call.name)))
+                && roster_tier3
             {
-                let eff_door = if roster_tier3
-                    && door_rank(DoorClass::OneWay) > door_rank(caller_door)
-                {
+                let eff_door = if door_rank(DoorClass::OneWay) > door_rank(caller_door) {
                     DoorClass::OneWay
                 } else {
                     caller_door
@@ -1290,7 +1299,7 @@ impl ToolAccessPolicy {
             return (caller_door, None);
         };
 
-        let eff = compile_tool_access(&spec, &tags);
+        let eff = compile_tool_access(&spec, tags);
         let effective_door = if door_rank(eff.effective_door) > door_rank(caller_door) {
             eff.effective_door
         } else {
@@ -1422,6 +1431,10 @@ impl impromptu_turn::ToolAuthorizer for ToolAccessPolicy {
                 candidate_doors.entry(name.to_string()).or_default();
             }
         }
+        let store = self.runtime.store.as_ref();
+        let prefetched = store.map(|s| prefetch_tool_catalog(s, candidate_doors.keys()));
+        let principal = self.runtime.effective_principal();
+        let mut active_grants: Option<Result<Vec<VersionedRow<ToolGrant>>, String>> = None;
         let mut effective_doors = BTreeMap::new();
         for (name, caller_door) in candidate_doors {
             let call = ToolCall {
@@ -1430,7 +1443,15 @@ impl impromptu_turn::ToolAuthorizer for ToolAccessPolicy {
                 args: Value::Null,
                 signature: None,
             };
-            let (effective_door, catalog_refusal) = self.evaluate_catalog_gate(&call, caller_door);
+            let (effective_door, catalog_refusal) = match prefetched
+                .as_ref()
+                .and_then(|map| map.get(&tool_node_id(&name)))
+            {
+                Some((node, tags)) => {
+                    self.evaluate_catalog_gate_with(&call, caller_door, node.as_ref(), tags)
+                }
+                None => self.evaluate_catalog_gate(&call, caller_door),
+            };
             if catalog_refusal.is_some() {
                 continue;
             }
@@ -1440,21 +1461,21 @@ impl impromptu_turn::ToolAuthorizer for ToolAccessPolicy {
             {
                 continue;
             }
-            if let Some(store) = self.runtime.store.as_ref() {
+            if let Some(store) = store {
                 let q = RuntimeGrantQuery {
                     app: state,
                     call: &call,
                     door: effective_door,
                     resource: None,
                 };
-                if check_explicit_deny_tool_grant(
-                    store,
-                    self.runtime.effective_principal(),
-                    &q,
-                    self.runtime.effective_now_ms(),
-                )
-                .is_some()
-                {
+                let grants = active_grants.get_or_insert_with(|| {
+                    active_grants_for_principal(store, principal, self.runtime.effective_now_ms())
+                });
+                let denied = match grants {
+                    Ok(rows) => check_explicit_deny_in_grants(rows, principal, &q).is_some(),
+                    Err(_) => true,
+                };
+                if denied {
                     continue;
                 }
             }
@@ -1508,6 +1529,46 @@ impl impromptu_turn::ToolAuthorizer for ToolAccessPolicy {
             }
         })
     }
+}
+
+fn prefetch_tool_catalog<'a>(
+    store: &Store,
+    names: impl Iterator<Item = &'a String>,
+) -> BTreeMap<String, (Option<Node>, Vec<NodeTagEntry>)> {
+    let unique: BTreeSet<String> = names.map(|n| tool_node_id(n)).collect();
+    let nids: Vec<String> = unique.into_iter().collect();
+    let mut out = BTreeMap::new();
+    let per_chunk = (MAX_SNAPSHOT_READS / 2).max(1);
+    for chunk in nids.chunks(per_chunk) {
+        let mut reads = Vec::with_capacity(chunk.len() * 2);
+        for nid in chunk {
+            reads.push(StoreRead::Node { id: nid.clone() });
+            reads.push(StoreRead::NodeTagEntries {
+                id: Some(nid.clone()),
+                tag: None,
+                before_ts: None,
+                before_id: None,
+                limit: None,
+            });
+        }
+        let Ok(snap) = store.read_snapshot(reads) else {
+            continue;
+        };
+        if snap.results.len() != chunk.len() * 2 {
+            continue;
+        }
+        let mut iter = snap.results.into_iter();
+        for nid in chunk {
+            if let (
+                Some(StoreReadResult::Node(node)),
+                Some(StoreReadResult::NodeTagEntries(tags)),
+            ) = (iter.next(), iter.next())
+            {
+                out.insert(nid.clone(), (node, tags));
+            }
+        }
+    }
+    out
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

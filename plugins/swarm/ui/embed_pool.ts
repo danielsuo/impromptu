@@ -6,16 +6,25 @@ import type {ImpButton} from '@imp/components/button.js';
 import type {FrameHostBridge, ImpFrame} from '@imp/components/frame.js';
 import {DEFAULT_FRAME_CAPABILITIES} from '@imp/components/frame.js';
 import type {IconName, ImpIcon} from '@imp/components/icon.js';
-import {type IdleDeadlineLike, type Queue, createQueue} from '@imp/core/queue.js';
+import {
+  createPrefetchScheduler,
+  type LookaheadOptions,
+  type PrefetchClient,
+  type PrefetchContext,
+  type PrefetchIntentSource,
+  type PrefetchScheduler,
+} from '@imp/core/prefetch.js';
 import {type ReadonlySignal, computed, effect, untrack} from '@imp/core/reactive.js';
 import type {WidgetContext} from '@imp/core/widgets.js';
 
 import {
   type SwarmCachePartition,
   type SwarmOfflineCacheLike,
+  type SwarmScopeWipeReason,
   cacheMatchesStore,
   formatSwarmPartitionKey,
   getSharedOfflineCache,
+  getSharedPrefetch,
   getSwarmWipeEpoch,
   isSwarmAuthBlocked,
   registerEmbedPoolApi,
@@ -32,20 +41,18 @@ import {
   historyScopeKey,
   shouldAutoFetchHistory,
 } from './history.js';
+import {buildFeedPageUrl} from './history_cache.js';
 import {
-  SWARM_PREFETCH_DWELL_MS,
   SWARM_PREFETCH_FRESH_MS,
-  SWARM_PREFETCH_IDLE_TOP_N,
-  SWARM_PREFETCH_MAX_CONCURRENCY,
-  SWARM_PREFETCH_NAV_YIELD_MS,
+  SWARM_PREFETCH_THREAD_LIMIT,
   type SwarmPrefetchDwellSource,
   clearHydratedThreads,
   peekWarmThread,
-  pickTopUnreadThreads,
   recordHydratedThread,
   recordWarmThread,
   resolveThreadPrefetchTarget,
   retainWarmThreadLru,
+  trackInflightWarmThread,
   warmThreadLruSize,
 } from './mentions.js';
 import {
@@ -66,9 +73,9 @@ const THREAD_CONTEXT_EVENT = 'swarm:thread-context';
 /** Supported sandboxed HTML embed tag kinds rendered inside chat messages and `aux://` overlays. */
 export type EmbedKind = 'html-inline' | 'html-widget';
 
-/** Escape or global-shortcut chord forwarded out of a sandboxed `<imp-frame>` to the host shell. */
+/** Escape chord forwarded out of a sandboxed `<imp-frame>` (global shortcuts bubble to Workbench). */
 export interface FrameChordDetail {
-  readonly chord: 'Mod+Shift+p' | 'Mod+Shift+f' | 'Escape';
+  readonly chord: 'Escape';
   readonly frame: ImpFrame;
   readonly event?: Event;
 }
@@ -626,7 +633,7 @@ export function createSandboxedEmbedFrame(
     frame.addEventListener('imp-frame-chord', (ev) => {
       if (hooks.signal.aborted) return;
       const chord = (ev as CustomEvent<{ readonly chord?: unknown }>).detail?.chord;
-      if (chord === 'Mod+Shift+p' || chord === 'Mod+Shift+f' || chord === 'Escape') {
+      if (chord === 'Escape') {
         hooks.onFrameChord({ chord, frame, event: ev });
       }
     });
@@ -637,595 +644,237 @@ export function createSandboxedEmbedFrame(
   return frame;
 }
 
-// Bounded 2-way low-priority intent (80 ms dwell / 0 ms pointerdown) & P2 idle prefetcher.
-
-const MAX_INTENT_QUEUE = 8;
-const MAX_COOLDOWN_KEYS = 64;
-const SLOW_EFFECTIVE_TYPES = new Set(['slow-2g', '2g', '3g']);
+// Swarm speculative prefetch wiring backed by the shared `@imp/core/prefetch` governor.
 
 type EffectOwner = NonNullable<Parameters<typeof effect>[1]>['owner'];
 
-/** Minimal Network Information API shape inspected for `saveData` and slow-link gating. */
-export interface SwarmNetworkConnectionLike {
-  readonly saveData?: boolean;
-  readonly effectiveType?: string;
-  addEventListener?(type: string, fn: () => void, opts?: { readonly signal?: AbortSignal }): void;
-  removeEventListener?(type: string, fn: () => void): void;
-}
-
-/** Shared concurrency pool capping speculative prefetches across sibling Swarm widgets on one bus. */
-export interface SwarmPrefetchPool {
-  readonly max: number;
-  active: number;
-  readonly waiters: Set<() => void>;
-}
-
-const poolsByBus = new WeakMap<object, SwarmPrefetchPool>();
-
-/** Returns the shared 2-way prefetch concurrency pool for `bus`. */
-export function getSwarmPrefetchPool(bus: object): SwarmPrefetchPool {
-  let p = poolsByBus.get(bus);
-  if (!p) {
-    p = { max: SWARM_PREFETCH_MAX_CONCURRENCY, active: 0, waiters: new Set() };
-    poolsByBus.set(bus, p);
-  }
-  return p;
-}
-
-/** Minimal environment inputs checked by `canSwarmPrefetch`. */
-export interface SwarmPrefetchGateInput {
-  readonly doc?: Pick<Document, 'hidden' | 'visibilityState'> | null | undefined;
-  readonly hidden?: boolean | undefined;
-  readonly online?: boolean | undefined;
-  readonly sync?: { readonly phase?: string; readonly authRequired?: boolean } | null | undefined;
-  readonly authBlocked?: boolean | undefined;
-  readonly paused?: boolean | undefined;
-  readonly connection?: SwarmNetworkConnectionLike | null | undefined;
-}
-
-/** Returns true strictly when online, visible, unconstrained (no `saveData` / `<= 3g`), live, and unblocked. */
-export function canSwarmPrefetch(inp: SwarmPrefetchGateInput = {}): boolean {
-  if (inp.paused || inp.authBlocked || inp.online === false) return false;
-  if (globalThis.navigator?.onLine === false) return false;
-  const d = 'doc' in inp ? inp.doc : (typeof document !== 'undefined' ? document : null);
-  const hidden = inp.hidden !== undefined
-    ? inp.hidden
-    : Boolean(d && (d.hidden === true || d.visibilityState === 'hidden'));
-  if (hidden) return false;
-  const s = inp.sync;
-  if (s && (isSwarmAuthBlocked(s) || (s.phase !== undefined && s.phase !== 'live'))) return false;
-  const conn = 'connection' in inp
-    ? inp.connection
-    : (globalThis.navigator as { readonly connection?: SwarmNetworkConnectionLike } | undefined)?.connection;
-  if (conn) {
-    if (conn.saveData === true) return false;
-    const et = typeof conn.effectiveType === 'string' ? conn.effectiveType.trim().toLowerCase() : '';
-    if (SLOW_EFFECTIVE_TYPES.has(et)) return false;
-  }
-  return true;
-}
-
-/** Single speculative prefetch unit scheduled on a `SwarmPrefetcher`. */
+/** Single speculative prefetch unit routed through `@imp/core/prefetch`. */
 export interface SwarmPrefetchTask {
   readonly key: string;
+  readonly domain?: string;
   readonly isFresh?: () => boolean;
-  readonly run: (signal: AbortSignal) => Promise<boolean | void> | boolean | void;
+  readonly run: (ctx: PrefetchContext, hasFetch: boolean) => Promise<unknown> | unknown;
 }
 
-/** Options configuring `createSwarmPrefetcher`. */
-export interface SwarmPrefetcherOptions {
-  readonly doc?: Document | null;
+/** Options configuring a widget-scoped `@imp/core/prefetch` binding. */
+export interface SwarmPrefetchScopeOptions {
+  readonly doc?: Pick<Document, 'hidden' | 'visibilityState'> & Partial<Pick<EventTarget, 'addEventListener'>>;
   readonly sync?: ReadonlySignal<{
     readonly storeId?: string;
     readonly phase?: string;
     readonly storeEpoch?: number;
     readonly authRequired?: boolean;
   }> | undefined;
-  readonly getStoreId?: () => string;
+  readonly getStoreId: () => string;
   readonly getViewer?: () => string;
   readonly getPartition?: () => Partial<SwarmCachePartition> | undefined;
   readonly getCache?: () => SwarmOfflineCacheLike | null;
-  readonly isOnline?: () => boolean;
-  readonly isAuthBlocked?: () => boolean;
   readonly isPaused?: () => boolean;
-  readonly isBusy?: () => boolean;
-  readonly isHidden?: () => boolean;
-  readonly getConnection?: () => SwarmNetworkConnectionLike | null | undefined;
-  readonly isInputPending?: () => boolean;
-  readonly maxConcurrency?: number;
-  readonly maxIdle?: number;
-  readonly dwellMs?: number;
-  readonly navYieldMs?: number;
-  readonly idleFallbackMs?: number;
-  readonly idleTimeoutMs?: number;
-  readonly cooldownMs?: number;
+  readonly prefetch?: PrefetchScheduler;
+  readonly client?: PrefetchClient;
   readonly now?: () => number;
-  readonly pool?: SwarmPrefetchPool;
   readonly signal: AbortSignal;
   readonly owner?: EffectOwner;
-  readonly onWipe?: () => void;
+  readonly onWipe?: (reason: SwarmScopeWipeReason) => void;
 }
 
-/** Bounded 2-way speculative prefetcher with dwell/pointerdown intent, P2 idle, and sync scope/auth cancel. */
-export interface SwarmPrefetcher {
-  readonly activeCount: number;
-  readonly queuedCount: number;
-  readonly pendingDwellCount: number;
+/** Widget-scoped handle over the shared `@imp/core/prefetch` scheduler (cancels only its own keys). */
+export interface SwarmPrefetchBinding {
+  readonly scheduler: PrefetchScheduler;
+  readonly hasFetch: boolean;
   canPrefetch(): boolean;
-  syncScope(): boolean;
-  dwell(task: SwarmPrefetchTask, source?: SwarmPrefetchDwellSource): void;
-  cancelDwell(source?: SwarmPrefetchDwellSource, key?: string): void;
-  prefetchNow(task: SwarmPrefetchTask): boolean;
-  scheduleIdle(tasks: readonly SwarmPrefetchTask[]): void;
-  deferIdle(ms?: number): void;
-  yieldToNavigation(opts?: { readonly keepKey?: string; readonly ms?: number }): void;
-  setPaused(paused: boolean): void;
-  cancelAll(clearCooldown?: boolean): void;
+  intent(task: SwarmPrefetchTask, source: PrefetchIntentSource): boolean;
+  lookahead(task: SwarmPrefetchTask, opts?: Omit<LookaheadOptions, 'domain'>): boolean;
+  cancelSource(source?: SwarmPrefetchDwellSource, key?: string): void;
+  cancel(key?: string): void;
+  consume(key: string): void;
   dispose(): void;
 }
 
-interface ActivePrefetch {
-  readonly ac: AbortController;
-  readonly idle: boolean;
-  released: boolean;
-}
-
-type IdleWin = {
-  readonly requestIdleCallback?: (cb: (d: IdleDeadlineLike) => void, o?: { readonly timeout: number }) => number;
-  readonly cancelIdleCallback?: (id: number) => void;
-};
-
-/** Creates a tenant-fenced, network-gated, bounded 2-way intent & P2 idle prefetcher. */
-export function createSwarmPrefetcher(opts: SwarmPrefetcherOptions): SwarmPrefetcher {
-  const ac = new AbortController();
-  const sig = ac.signal;
-  const doc = opts.doc !== undefined ? opts.doc : (typeof document !== 'undefined' ? document : null);
-  const win = doc?.defaultView ?? null;
-  const now = opts.now ?? (() => Date.now());
-  const maxIdle = Math.max(0, Math.trunc(opts.maxIdle ?? SWARM_PREFETCH_IDLE_TOP_N));
-  const dwellMs = Math.max(0, Math.trunc(opts.dwellMs ?? SWARM_PREFETCH_DWELL_MS));
-  const navYieldMs = Math.max(0, Math.trunc(opts.navYieldMs ?? SWARM_PREFETCH_NAV_YIELD_MS));
-  const idleFb = Math.max(0, Math.trunc(opts.idleFallbackMs ?? 250));
-  const idleTo = Math.max(idleFb, Math.trunc(opts.idleTimeoutMs ?? 1_500));
-  const cooldownMs = Math.max(0, Math.trunc(opts.cooldownMs ?? SWARM_PREFETCH_FRESH_MS));
-  const pool: SwarmPrefetchPool = opts.pool ?? {
-    max: Math.max(1, Math.trunc(opts.maxConcurrency ?? SWARM_PREFETCH_MAX_CONCURRENCY)),
-    active: 0,
-    waiters: new Set(),
-  };
-
-  const dwells = new Map<SwarmPrefetchDwellSource, { readonly key: string; readonly t: ReturnType<typeof setTimeout> }>();
-  const inflight = new Map<string, ActivePrefetch>();
-  const cooldown = new Map<string, number>();
-  let intentQ: SwarmPrefetchTask[] = [];
-  let idlePending: SwarmPrefetchTask[] = [];
-  let idleQ: Queue | null = null;
-  let idleDelayT: ReturnType<typeof setTimeout> | null = null;
-  let yieldT: ReturnType<typeof setTimeout> | null = null;
-  let yieldUntil = 0;
-  let paused = false;
-  let disposed = false;
-  let curScopeKey: string | null = null;
-  let curCache: object | null = null;
-  let boundConn: SwarmNetworkConnectionLike | null | undefined;
-
-  const cacheOf = (): SwarmOfflineCacheLike | null =>
-    opts.getCache ? opts.getCache() : getSharedOfflineCache();
+/** Binds a Swarm widget to the host `@imp/core/prefetch` scheduler (or an owned standalone fallback). */
+export function bindSwarmPrefetchScope(opts: SwarmPrefetchScopeOptions): SwarmPrefetchBinding {
+  const { doc, sync, signal: sig } = opts;
+  const shared = opts.prefetch ?? getSharedPrefetch();
   const readScope = () => untrack(() => {
-    const c = cacheOf();
-    const sid = opts.getStoreId?.().trim() || opts.sync?.peek().storeId?.trim() || 'default';
+    const c = opts.getCache ? opts.getCache() : null;
+    const sid = opts.getStoreId().trim() || sync?.peek().storeId?.trim() || 'default';
     const part = resolveSwarmPartition(c, sid, opts.getPartition?.());
-    return { c, key: formatSwarmPartitionKey(part, opts.getViewer?.()) };
+    const viewer = opts.getViewer?.() ?? '';
+    return { instanceId: part.instanceId, principal: part.principalHash || viewer, storeId: part.storeId };
   });
-  const getConn = (): SwarmNetworkConnectionLike | null | undefined =>
-    opts.getConnection
-      ? opts.getConnection()
-      : (globalThis.navigator as { readonly connection?: SwarmNetworkConnectionLike } | undefined)?.connection;
-
-  const isAllowed = (): boolean => !disposed && !sig.aborted && canSwarmPrefetch({
-    doc,
-    ...(opts.isHidden ? { hidden: opts.isHidden() } : {}),
-    ...(opts.isOnline ? { online: opts.isOnline() } : {}),
-    sync: opts.sync?.peek(),
-    authBlocked: opts.isAuthBlocked?.() === true,
-    paused: paused || opts.isPaused?.() === true,
-    connection: getConn(),
+  const scheduler = shared ?? createPrefetchScheduler({
+    client: opts.client,
+    ...(opts.now ? { now: opts.now } : {}),
+    scope: readScope(),
   });
+  const hasFetch = Boolean(shared || opts.client);
+  const ownedKeys = new Set<string>();
+  const bySource = new Map<SwarmPrefetchDwellSource, string>();
+  let promoted = '';
+  let disposed = false;
 
-  const cancelDwell = (source?: SwarmPrefetchDwellSource, key?: string): void => {
-    if (source) {
-      const d = dwells.get(source);
-      if (d && (!key || d.key === key)) { clearTimeout(d.t); dwells.delete(source); }
+  const isAllowed = (): boolean => {
+    if (disposed || sig.aborted || opts.isPaused?.()) return false;
+    if (doc && (doc.hidden || doc.visibilityState === 'hidden')) return false;
+    const s = sync?.peek();
+    return !isSwarmAuthBlocked(s) && (s?.phase ?? 'live') === 'live';
+  };
+  const cancel = (key?: string): void => {
+    if (key !== undefined) {
+      ownedKeys.delete(key);
+      if (promoted === key) promoted = '';
+      for (const [src, k] of bySource) if (k === key) bySource.delete(src);
+      scheduler.cancel(key);
       return;
     }
-    for (const [src, d] of [...dwells]) {
-      if (!key || d.key === key) { clearTimeout(d.t); dwells.delete(src); }
-    }
+    const keys = [...ownedKeys].reverse();
+    ownedKeys.clear();
+    bySource.clear();
+    promoted = '';
+    for (const k of keys) scheduler.cancel(k);
   };
-
-  const stopIdle = (): void => {
-    if (idleDelayT !== null) { clearTimeout(idleDelayT); idleDelayT = null; }
-    if (idleQ) { const q = idleQ; idleQ = null; q.dispose(); }
-  };
-
-  const stopYield = (): void => {
-    if (yieldT !== null) { clearTimeout(yieldT); yieldT = null; }
-  };
-
-  const notifyPool = (): void => {
-    for (const w of [...pool.waiters]) {
-      if (pool.active >= pool.max) break;
-      w();
-    }
-  };
-
-  const releaseSlot = (key: string, ent: ActivePrefetch, abort: boolean): void => {
-    if (ent.released) return;
-    ent.released = true;
-    if (inflight.get(key) === ent) inflight.delete(key);
-    pool.active = Math.max(0, pool.active - 1);
-    if (abort) ent.ac.abort();
-  };
-
-  const cancelAll = (clearCooldown = false): void => {
-    cancelDwell();
-    stopIdle();
-    stopYield();
-    yieldUntil = 0;
-    intentQ = [];
-    idlePending = [];
-    if (clearCooldown) cooldown.clear();
-    const had = inflight.size > 0;
-    for (const [k, ent] of [...inflight]) releaseSlot(k, ent, true);
-    if (had) notifyPool();
-  };
-
-  const syncScope = (): boolean => {
-    if (disposed) return false;
-    const next = readScope();
-    const changed = curScopeKey !== null && (curScopeKey !== next.key || (curCache !== null && next.c !== curCache));
-    curScopeKey = next.key;
-    curCache = next.c;
-    if (changed) { cancelAll(true); opts.onWipe?.(); }
-    return changed;
-  };
-
-  const inCooldown = (key: string): boolean => {
-    const exp = cooldown.get(key);
-    if (exp === undefined) return false;
-    if (now() < exp) return true;
-    cooldown.delete(key);
-    return false;
-  };
-
-  const markCooldown = (key: string): void => {
-    if (cooldownMs <= 0) return;
-    cooldown.delete(key);
-    cooldown.set(key, now() + cooldownMs);
-    while (cooldown.size > MAX_COOLDOWN_KEYS) {
-      const first = cooldown.keys().next().value;
-      if (first === undefined) break;
-      cooldown.delete(first);
-    }
-  };
-
-  const skipTask = (task: SwarmPrefetchTask): boolean =>
-    !task.key || inflight.has(task.key) || inCooldown(task.key) || task.isFresh?.() === true;
-
-  const armYield = (): void => {
-    if (disposed || yieldT !== null || (intentQ.length === 0 && idlePending.length === 0)) return;
-    const rem = yieldUntil - now();
-    if (rem <= 0) return;
-    yieldT = setTimeout(() => {
-      yieldT = null;
-      if (disposed || !isAllowed()) return;
-      pump(false);
-      armIdle();
-    }, rem);
-  };
-
-  const armIdle = (): void => {
-    if (disposed || idlePending.length === 0 || idleQ || idleDelayT !== null || pool.active >= pool.max) return;
-    if (!isAllowed()) { cancelAll(); return; }
-    if (now() < yieldUntil) { armYield(); return; }
-    if (opts.isBusy?.()) {
-      idleDelayT = setTimeout(() => { idleDelayT = null; armIdle(); }, navYieldMs || 50);
-      return;
-    }
-    const iw = (win ?? globalThis) as IdleWin;
-    const ric = typeof iw.requestIdleCallback === 'function' ? iw.requestIdleCallback.bind(iw) : undefined;
-    const cic = typeof iw.cancelIdleCallback === 'function' ? iw.cancelIdleCallback.bind(iw) : undefined;
-    const q = createQueue({
-      idleFallbackMs: idleFb,
-      idleTimeoutMs: idleTo,
-      onError: () => undefined,
-      host: {
-        now,
-        requestIdleCallback: ric,
-        cancelIdleCallback: cic,
-        isHidden: () => opts.isHidden ? opts.isHidden() : Boolean(doc && (doc.hidden === true || doc.visibilityState === 'hidden')),
-        onVisibilityChange: () => () => {},
-        ...(opts.isInputPending ? { isInputPending: opts.isInputPending } : {}),
-      },
-    });
-    idleQ = q;
-    q.schedule('P2', () => {
-      if (idleQ === q) { idleQ = null; q.dispose(); }
-      if (disposed || syncScope()) return;
-      if (!isAllowed()) { cancelAll(); return; }
-      if (now() < yieldUntil || opts.isBusy?.()) { armIdle(); return; }
-      pump(true);
-    }, { key: 'idle', droppable: true, signal: sig });
-  };
-
-  const launch = (task: SwarmPrefetchTask, idle: boolean): boolean => {
-    if (skipTask(task)) return false;
-    const ent: ActivePrefetch = { ac: new AbortController(), idle, released: false };
-    const myEpoch = getSwarmWipeEpoch();
-    const myScope = curScopeKey;
-    inflight.set(task.key, ent);
-    pool.active += 1;
-    let res: Promise<boolean | void> | boolean | void;
-    try {
-      res = task.run(ent.ac.signal);
-    } catch (err) {
-      res = Promise.reject(err);
-    }
-    Promise.resolve(res).then(
-      (ok) => {
-        if (ok === false && !ent.ac.signal.aborted && getSwarmWipeEpoch() === myEpoch && curScopeKey === myScope) {
-          markCooldown(task.key);
-        }
-      },
-      (err: unknown) => {
-        const aborted = ent.ac.signal.aborted
-          || (Boolean(err) && typeof err === 'object' && (err as { name?: unknown }).name === 'AbortError');
-        if (!aborted && getSwarmWipeEpoch() === myEpoch && curScopeKey === myScope) markCooldown(task.key);
-      },
-    ).finally(() => {
-      if (ent.released) return;
-      releaseSlot(task.key, ent, false);
-      if (!disposed) {
-        if (intentQ.length > 0) pump(false);
-        else if (idlePending.length > 0) armIdle();
-      }
-      notifyPool();
-    });
-    return true;
-  };
-
-  const pump = (allowIdle: boolean): void => {
-    if (disposed) return;
-    syncScope();
-    if (!isAllowed()) {
-      if (inflight.size || intentQ.length || idlePending.length || dwells.size || idleQ) cancelAll();
-      return;
-    }
-    if (now() < yieldUntil) { armYield(); return; }
-    while (pool.active < pool.max && intentQ.length > 0) {
-      launch(intentQ.shift()!, false);
-    }
-    if (allowIdle && !opts.isBusy?.()) {
-      while (pool.active < pool.max && idlePending.length > 0) {
-        if (opts.isInputPending?.()) break;
-        launch(idlePending.shift()!, true);
+  const cancelSource = (source?: SwarmPrefetchDwellSource, key?: string): void => {
+    const srcs: readonly SwarmPrefetchDwellSource[] = source ? [source] : ['pointer', 'focus'];
+    for (const src of srcs) {
+      const k = bySource.get(src);
+      if (!k || (key !== undefined && k !== key)) continue;
+      bySource.delete(src);
+      if (k !== promoted && ![...bySource.values()].includes(k)) {
+        ownedKeys.delete(k);
+        scheduler.cancel(k);
       }
     }
-    if (pool.active < pool.max && idlePending.length > 0) armIdle();
   };
-
-  const enqueueIntent = (task: SwarmPrefetchTask, front: boolean): boolean => {
-    if (skipTask(task)) return false;
-    intentQ = intentQ.filter((t) => t.key !== task.key);
-    idlePending = idlePending.filter((t) => t.key !== task.key);
-    if (front) intentQ.unshift(task);
-    else intentQ.push(task);
-    if (intentQ.length > MAX_INTENT_QUEUE) {
-      if (front) intentQ.pop();
-      else intentQ.shift();
-    }
-    if (front && pool.active >= pool.max) {
-      let victim: [string, ActivePrefetch] | null = null;
-      for (const pair of inflight) if (pair[1].idle) victim = pair;
-      if (victim) releaseSlot(victim[0], victim[1], true);
-    }
-    pump(false);
-    return true;
+  const consume = (key: string): void => {
+    if (!key) return;
+    void scheduler.consume(key);
+    ownedKeys.delete(key);
+    if (promoted === key) promoted = '';
+    for (const [src, k] of bySource) if (k === key) bySource.delete(src);
   };
-
-  const deferIdle = (ms = navYieldMs): void => {
-    if (disposed || (idlePending.length === 0 && !idleQ && idleDelayT === null)) return;
-    stopIdle();
-    if (idlePending.length === 0 || !isAllowed()) return;
-    idleDelayT = setTimeout(() => { idleDelayT = null; armIdle(); }, Math.max(0, Math.trunc(ms)));
+  const wrapRun = (task: SwarmPrefetchTask) => (pCtx: PrefetchContext): Promise<unknown> | undefined => {
+    if (!ownedKeys.has(task.key) || !isAllowed() || task.isFresh?.()) { ownedKeys.delete(task.key); return undefined; }
+    return Promise.resolve(task.run(pCtx, hasFetch)).finally(() => {
+      ownedKeys.delete(task.key);
+      if (promoted === task.key) promoted = '';
+    });
   };
-
-  const onGate = (): void => { if (!isAllowed()) cancelAll(); };
-  const onPoolFree = (): void => {
-    if (disposed || !isAllowed()) return;
-    if (intentQ.length > 0) pump(false);
-    else if (idlePending.length > 0) armIdle();
-  };
-
   const dispose = (): void => {
     if (disposed) return;
     disposed = true;
-    pool.waiters.delete(onPoolFree);
-    boundConn?.removeEventListener?.('change', onGate);
-    boundConn = null;
-    cancelAll(true);
-    opts.signal.removeEventListener('abort', dispose);
-    ac.abort();
+    cancel();
+    if (!shared) scheduler.dispose();
   };
 
-  if (opts.signal.aborted) {
-    disposed = true;
-    ac.abort();
-  } else {
-    const init = readScope();
-    curScopeKey = init.key;
-    curCache = init.c;
-    pool.waiters.add(onPoolFree);
-    opts.signal.addEventListener('abort', dispose, { once: true });
-    doc?.addEventListener?.('visibilitychange', onGate, { signal: sig });
-    win?.addEventListener?.('offline', () => cancelAll(), { signal: sig });
-    win?.addEventListener?.('pagehide', () => cancelAll(), { signal: sig });
-    boundConn = getConn();
-    boundConn?.addEventListener?.('change', onGate, { signal: sig });
-    watchSwarmCacheScope({
-      sync: opts.sync,
-      getStoreId: opts.getStoreId ?? (() => ''),
-      ...(opts.getViewer ? { getViewer: opts.getViewer } : {}),
-      ...(opts.getPartition ? { getPartition: opts.getPartition } : {}),
-      getCache: cacheOf,
-      signal: sig,
-      ...(opts.owner !== undefined ? { owner: opts.owner } : {}),
-      onWipe: (reason) => {
-        const next = readScope();
-        curScopeKey = next.key;
-        curCache = next.c;
-        cancelAll(true);
-        if (reason !== 'unmount') opts.onWipe?.();
-      },
-    });
-    if (opts.sync) {
-      effect(() => {
-        const s = opts.sync!.value;
-        const auth = isSwarmAuthBlocked(s);
-        if (auth || (s.phase !== undefined && s.phase !== 'live')) {
-          untrack(() => cancelAll(auth));
+  watchSwarmCacheScope({
+    sync,
+    getStoreId: opts.getStoreId,
+    ...(opts.getViewer ? { getViewer: opts.getViewer } : {}),
+    ...(opts.getPartition ? { getPartition: opts.getPartition } : {}),
+    ...(opts.getCache ? { getCache: opts.getCache } : {}),
+    signal: sig,
+    ...(opts.owner !== undefined ? { owner: opts.owner } : {}),
+    onWipe: (reason) => {
+      cancel();
+      if (!shared && !disposed) {
+        if (reason === 'auth') scheduler.setAuthState('expired');
+        else if (reason !== 'unmount') {
+          if (!scheduler.setScope(readScope())) {
+            scheduler.setAuthState('unverified');
+            scheduler.setAuthState('authenticated');
+          }
         }
-      }, { signal: sig, ...(opts.owner !== undefined ? { owner: opts.owner } : {}) });
-    }
-  }
+      }
+      opts.onWipe?.(reason);
+    },
+    onLive: () => {
+      if (!shared && !disposed && !isSwarmAuthBlocked(sync?.peek())) {
+        scheduler.setAuthState('authenticated');
+      }
+    },
+  });
+  doc?.addEventListener?.('visibilitychange', () => {
+    if (doc.hidden || doc.visibilityState === 'hidden') cancel();
+  }, { signal: sig });
+  if (sig.aborted) dispose();
+  else sig.addEventListener('abort', dispose, { once: true });
 
   return {
-    get activeCount() { return inflight.size; },
-    get queuedCount() { return intentQ.length + idlePending.length; },
-    get pendingDwellCount() { return dwells.size; },
+    scheduler,
+    hasFetch,
     canPrefetch: isAllowed,
-    syncScope,
-    dwell(task, source = 'pointer') {
-      if (disposed || !task.key) { cancelDwell(source); return; }
-      syncScope();
-      if (!isAllowed() || skipTask(task)) { cancelDwell(source); return; }
-      const cur = dwells.get(source);
-      if (cur?.key === task.key) return;
-      if (cur) clearTimeout(cur.t);
-      const t = setTimeout(() => {
-        const active = dwells.get(source);
-        if (active?.t === t) dwells.delete(source);
-        if (disposed || syncScope()) return;
-        if (!isAllowed()) { cancelAll(); return; }
-        enqueueIntent(task, false);
-      }, dwellMs);
-      dwells.set(source, { key: task.key, t });
-    },
-    cancelDwell,
-    prefetchNow(task) {
-      if (disposed || !task.key) return false;
-      syncScope();
-      cancelDwell(undefined, task.key);
-      if (!isAllowed()) { cancelAll(); return false; }
-      stopYield();
-      yieldUntil = 0;
-      const ok = enqueueIntent(task, true);
-      if (idlePending.length > 0 || idleQ) deferIdle();
+    intent(task, source) {
+      if (!isAllowed() || task.isFresh?.()) return false;
+      const src: SwarmPrefetchDwellSource | null = source === 'hover' ? 'pointer' : source === 'keyboard' ? 'focus' : null;
+      if (src) {
+        const prev = bySource.get(src);
+        if (prev && prev !== task.key) cancelSource(src);
+        if (prev === task.key && ownedKeys.has(task.key)) return true;
+      } else {
+        promoted = task.key;
+      }
+      const had = ownedKeys.has(task.key);
+      ownedKeys.add(task.key);
+      const ok = scheduler.intent(task.key, wrapRun(task), { source, domain: task.domain });
+      if (ok) {
+        if (src) bySource.set(src, task.key);
+      } else {
+        if (!had) ownedKeys.delete(task.key);
+        if (!src && promoted === task.key) promoted = '';
+      }
       return ok;
     },
-    scheduleIdle(tasks) {
-      if (disposed) return;
-      syncScope();
-      stopIdle();
-      idlePending = [];
-      if (!isAllowed() || maxIdle <= 0) return;
-      const seen = new Set<string>();
-      for (const task of tasks) {
-        if (seen.size >= maxIdle) break;
-        if (!task.key || seen.has(task.key)) continue;
-        seen.add(task.key);
-        if (intentQ.some((q) => q.key === task.key) || skipTask(task)) continue;
-        idlePending.push(task);
-      }
-      if (idlePending.length > 0) armIdle();
+    lookahead(task, lo) {
+      if (!isAllowed() || task.isFresh?.()) return false;
+      const had = ownedKeys.has(task.key);
+      ownedKeys.add(task.key);
+      const ok = scheduler.lookahead(task.key, wrapRun(task), { ...lo, domain: task.domain });
+      if (!ok && !had) ownedKeys.delete(task.key);
+      return ok;
     },
-    deferIdle,
-    yieldToNavigation(yOpts) {
-      if (disposed) return;
-      const keep = yOpts?.keepKey;
-      cancelDwell();
-      stopIdle();
-      stopYield();
-      intentQ = [];
-      if (keep) idlePending = idlePending.filter((t) => t.key !== keep);
-      let freed = false;
-      for (const [k, ent] of [...inflight]) {
-        if (k !== keep) { releaseSlot(k, ent, true); freed = true; }
-      }
-      const ms = Math.max(0, Math.trunc(yOpts?.ms ?? navYieldMs));
-      yieldUntil = ms > 0 ? now() + ms : 0;
-      if (yieldUntil > 0) armYield();
-      if (freed) notifyPool();
-    },
-    setPaused(next) {
-      if (disposed || paused === next) return;
-      paused = next;
-      if (paused) {
-        cancelDwell();
-        stopIdle();
-        stopYield();
-        let freed = false;
-        for (const [k, ent] of [...inflight]) {
-          if (ent.idle) { releaseSlot(k, ent, true); freed = true; }
-        }
-        if (freed) notifyPool();
-      } else if (isAllowed()) {
-        pump(false);
-        armIdle();
-      }
-    },
-    cancelAll,
+    cancelSource,
+    cancel,
+    consume,
     dispose,
   };
 }
 
-/** Binds delegated `80 ms` hover/focus dwell and `0 ms` primary `pointerdown` intent listeners onto `host`. */
+/** Binds delegated hover/keyboard dwell and `0 ms` primary `pointerdown` intent listeners onto `host`. */
 export function bindIntentPrefetch(opts: {
   readonly host: EventTarget;
-  readonly prefetcher: SwarmPrefetcher;
+  readonly binding: SwarmPrefetchBinding;
   readonly resolve: (target: EventTarget | null, kind: SwarmPrefetchDwellSource) => string;
   readonly makeTask: (key: string) => SwarmPrefetchTask | null;
   readonly signal: AbortSignal;
 }): void {
-  const { host, prefetcher: pf, resolve, makeTask, signal: sig } = opts;
+  const { host, binding, resolve, makeTask, signal: sig } = opts;
   if (sig.aborted) return;
   const lo = { passive: true, signal: sig };
   const arm = (target: EventTarget | null, kind: SwarmPrefetchDwellSource): void => {
     const k = resolve(target, kind);
     const t = k ? makeTask(k) : null;
-    if (t) pf.dwell(t, kind);
-    else pf.cancelDwell(kind);
+    if (t) binding.intent(t, kind === 'pointer' ? 'hover' : 'keyboard');
+    else binding.cancelSource(kind);
   };
   const leave = (ev: Event, kind: SwarmPrefetchDwellSource): void => {
     const k = resolve(ev.target, kind);
     if (!k) return;
     const rel = (ev as { readonly relatedTarget?: EventTarget | null }).relatedTarget ?? null;
-    if (resolve(rel, kind) !== k) pf.cancelDwell(kind, k);
+    if (resolve(rel, kind) !== k) binding.cancelSource(kind);
   };
   host.addEventListener('pointerover', (ev) => {
     if ((ev as Partial<PointerEvent>).pointerType === 'touch') return;
     arm(ev.target, 'pointer');
   }, lo);
   host.addEventListener('pointerout', (ev) => leave(ev, 'pointer'), lo);
-  host.addEventListener('pointerleave', () => pf.cancelDwell('pointer'), lo);
+  host.addEventListener('pointerleave', () => binding.cancelSource('pointer'), lo);
   host.addEventListener('pointerdown', (ev) => {
     const btn = (ev as Partial<PointerEvent>).button;
     if (btn !== undefined && btn !== 0) return;
     const k = resolve(ev.target, 'pointer');
     if (!k) return;
-    pf.cancelDwell(undefined, k);
     const t = makeTask(k);
-    if (t) pf.prefetchNow(t);
+    if (t) binding.intent(t, 'pointerdown');
   }, lo);
   host.addEventListener('focusin', (ev) => arm(ev.target, 'focus'), lo);
   host.addEventListener('focusout', (ev) => leave(ev, 'focus'), lo);
@@ -1249,7 +898,7 @@ export function threadPrefetchRev(snap: FeedPrefetchSnapshot, rootId: string): s
   return m ? `${m.replyCount}:${m.lastReplyAt ?? ''}:${m.version}` : '';
 }
 
-/** Creates a partition-fenced thread-history prefetch task factory warming L1 LRU + `offline_cache` `pages`. */
+/** Creates a partition-fenced thread-history prefetch task factory (`<= 30` replies) warming L1 LRU + `offline_cache`. */
 export function createThreadPrefetchTaskFactory(opts: {
   readonly bus: object;
   readonly api: SwarmHistoryApiClient;
@@ -1265,8 +914,10 @@ export function createThreadPrefetchTaskFactory(opts: {
   readonly getActiveThread: () => string;
   readonly getSnapshot: () => FeedPrefetchSnapshot;
   readonly canFetch?: () => boolean;
+  readonly onConsume?: (key: string) => void;
 }): (rootId: string) => SwarmPrefetchTask | null {
-  const { bus, api, limit, signal: sig, now } = opts;
+  const { bus, api, signal: sig, now } = opts;
+  const limit = Math.max(1, Math.min(SWARM_PREFETCH_THREAD_LIMIT, Math.trunc(opts.limit)));
   const envOf = () => untrack(() => {
     const raw = opts.getCache();
     const scSid = opts.getStoreId().trim();
@@ -1296,8 +947,13 @@ export function createThreadPrefetchTaskFactory(opts: {
 
   return (rootId: string): SwarmPrefetchTask | null => {
     if (!canFetchThread(untrack(opts.getSnapshot), rootId)) return null;
+    const env0 = envOf();
+    const rawSid = env0.scSid || env0.part.storeId;
+    const urlSid = rawSid && rawSid !== 'default' ? rawSid : '';
+    const key = buildFeedPageUrl({ kind: 'thread', threadRootId: rootId, ...(urlSid ? { storeId: urlSid } : {}) }, null, limit);
     return {
-      key: rootId,
+      key,
+      domain: `thread:${rootId}`,
       isFresh: () => {
         const cur = untrack(opts.getSnapshot);
         if (!canFetchThread(cur, rootId)) return true;
@@ -1315,12 +971,22 @@ export function createThreadPrefetchTaskFactory(opts: {
         }
         return false;
       },
-      async run(reqSig) {
+      async run(pCtx, hasFetch) {
+        const reqSig = pCtx.signal;
         const before = envOf();
         const myEpoch = getSwarmWipeEpoch();
         const rev = threadPrefetchRev(untrack(opts.getSnapshot), rootId);
         const scope: HistoryScope = { kind: 'thread', threadRootId: rootId, ...(before.scSid ? { storeId: before.scSid } : {}) };
-        const page = await api.fetchPage({ scope, cursor: null, limit, signal: reqSig, priority: 'low' });
+        const onPromote = (): void => {
+          if (opts.onConsume) opts.onConsume(key);
+          else void getSharedPrefetch()?.consume(key);
+        };
+        const pageP = api.fetchPage({
+          scope, cursor: null, limit, signal: reqSig, priority: 'low',
+          ...(hasFetch ? { fetch: pCtx.fetch, onPromote } : {}),
+        });
+        trackInflightWarmThread(bus, before.pKey, historyScopeKey(scope), pageP, onPromote);
+        const page = await pageP;
         if (reqSig.aborted || sig.aborted || getSwarmWipeEpoch() !== myEpoch || isSwarmAuthBlocked(opts.getSync())) return;
         const after = envOf();
         if (after.pKey !== before.pKey || (before.raw !== null && after.raw !== before.raw)) return;
@@ -1352,19 +1018,15 @@ export function createThreadPrefetchTaskFactory(opts: {
 }
 
 export {
-  SWARM_PREFETCH_DWELL_MS,
   SWARM_PREFETCH_FRESH_MS,
-  SWARM_PREFETCH_IDLE_TOP_N,
-  SWARM_PREFETCH_MAX_CONCURRENCY,
-  SWARM_PREFETCH_NAV_YIELD_MS,
-  pickTopUnreadThreads,
+  SWARM_PREFETCH_THREAD_LIMIT,
   resolveThreadPrefetchTarget,
   warmThreadLruSize,
 };
 
 const INACTIVE_PANE_SEL = '[hidden],[data-pane-inactive="true"],[data-detail-hidden="true"]';
 
-/** Wires `80 ms` hover/focus/`j,k` dwell, `0 ms` `pointerdown`, and P2 idle top-5 unread thread prefetch on `swarm.feed`. */
+/** Wires `@imp/core/prefetch` thread-root intent (`<= 30` replies) and feed-tail lookahead on `swarm.feed`. */
 export function attachFeedThreadPrefetch(opts: {
   readonly doc: Document;
   readonly wrap: HTMLElement;
@@ -1375,7 +1037,6 @@ export function attachFeedThreadPrefetch(opts: {
   readonly inChatSig: ReadonlySignal<boolean>;
   readonly activeThreadSig: ReadonlySignal<string>;
   readonly activeChannelSig: ReadonlySignal<string>;
-  readonly unreadCounts: ReadonlySignal<ReadonlyMap<string, number>>;
   readonly getStoreId: () => string;
   readonly getViewer: () => string;
   readonly getPartition?: () => Partial<SwarmCachePartition> | undefined;
@@ -1383,14 +1044,12 @@ export function attachFeedThreadPrefetch(opts: {
   readonly getSnapshot: () => FeedPrefetchSnapshot;
   readonly canFetch?: () => boolean;
   readonly pageSize?: number;
+  readonly prefetch?: PrefetchScheduler;
   readonly now?: () => number;
-  readonly idleFallbackMs?: number;
-  readonly navYieldMs?: number;
-  readonly getConnection?: () => SwarmNetworkConnectionLike | null | undefined;
-}): SwarmPrefetcher {
-  const { doc, wrap, feed, ctx, bus, history, inChatSig, activeThreadSig, activeChannelSig, unreadCounts } = opts;
+}): SwarmPrefetchBinding {
+  const { doc, wrap, feed, ctx, bus, history, inChatSig, activeThreadSig, activeChannelSig } = opts;
   const sig = ctx.signal;
-  const limit = Math.max(1, Math.min(100, Math.trunc(opts.pageSize ?? DEFAULT_HISTORY_PAGE_SIZE)));
+  const limit = Math.max(1, Math.min(SWARM_PREFETCH_THREAD_LIMIT, Math.trunc(opts.pageSize ?? SWARM_PREFETCH_THREAD_LIMIT)));
   const now = opts.now ?? (() => Date.now());
   const cacheOf = (): SwarmOfflineCacheLike | null =>
     opts.getCache ? opts.getCache() : (history.hasCache === false ? null : getSharedOfflineCache());
@@ -1398,6 +1057,31 @@ export function attachFeedThreadPrefetch(opts: {
 
   const isInactive = (): boolean =>
     !inChatSig.peek() || Boolean(wrap.hidden || wrap.closest?.(INACTIVE_PANE_SEL));
+  const urlSidOf = (): string => untrack(() => {
+    const sid = opts.getStoreId().trim() || ctx.state.sync?.peek().storeId?.trim() || 'default';
+    return sid !== 'default' ? sid : '';
+  });
+  const threadKeyOf = (rootId: string): string => {
+    const sid = urlSidOf();
+    return buildFeedPageUrl({ kind: 'thread', threadRootId: rootId, ...(sid ? { storeId: sid } : {}) }, null, limit);
+  };
+
+  const pf = bindSwarmPrefetchScope({
+    doc,
+    sync: ctx.state.sync,
+    getStoreId: opts.getStoreId,
+    getViewer: opts.getViewer,
+    ...(opts.getPartition ? { getPartition: opts.getPartition } : {}),
+    getCache: cacheOf,
+    isPaused: isInactive,
+    ...(opts.prefetch ? { prefetch: opts.prefetch } : {}),
+    ...(history.api.client ? { client: history.api.client } : {}),
+    now,
+    signal: sig,
+    ...(ctx.owner !== undefined ? { owner: ctx.owner } : {}),
+    onWipe: () => { clearHydratedThreads(bus); },
+  });
+
   const makeTask = createThreadPrefetchTaskFactory({
     bus,
     api: history.api,
@@ -1413,31 +1097,12 @@ export function attachFeedThreadPrefetch(opts: {
     getActiveThread: () => activeThreadSig.peek().trim(),
     getSnapshot: opts.getSnapshot,
     ...(opts.canFetch ? { canFetch: opts.canFetch } : {}),
-  });
-
-  let lastIdleSig = '';
-  const pf = createSwarmPrefetcher({
-    doc,
-    sync: ctx.state.sync,
-    getStoreId: opts.getStoreId,
-    getViewer: opts.getViewer,
-    ...(opts.getPartition ? { getPartition: opts.getPartition } : {}),
-    getCache: cacheOf,
-    isPaused: isInactive,
-    isBusy: () => history.state.peek().loading,
-    pool: getSwarmPrefetchPool(bus),
-    now,
-    ...(opts.idleFallbackMs !== undefined ? { idleFallbackMs: opts.idleFallbackMs } : {}),
-    ...(opts.navYieldMs !== undefined ? { navYieldMs: opts.navYieldMs } : {}),
-    ...(opts.getConnection ? { getConnection: opts.getConnection } : {}),
-    signal: sig,
-    ...(ctx.owner !== undefined ? { owner: ctx.owner } : {}),
-    onWipe: () => { lastIdleSig = ''; clearHydratedThreads(bus); },
+    onConsume: (k) => pf.consume(k),
   });
 
   bindIntentPrefetch({
     host: feed,
-    prefetcher: pf,
+    binding: pf,
     resolve: (t, kind) => resolveThreadPrefetchTarget(t, kind, untrack(opts.getSnapshot).graph.messagesById),
     makeTask,
     signal: sig,
@@ -1449,35 +1114,52 @@ export function attachFeedThreadPrefetch(opts: {
     const rootId = m ? (m.rootId || m.id) : '';
     const root = rootId ? (msgs.get(rootId) ?? m) : undefined;
     const task = root && root.replyCount > 0 ? makeTask(rootId) : null;
-    if (task) pf.dwell(task, 'focus');
-    else pf.cancelDwell('focus');
+    if (task) pf.intent(task, 'keyboard');
+    else pf.cancelSource('focus');
   }, { signal: sig });
-  const defer = (): void => pf.deferIdle();
-  feed.addEventListener('scroll', defer, { capture: true, passive: true, signal: sig });
-  feed.addEventListener('wheel', defer, { passive: true, signal: sig });
-  feed.addEventListener('keydown', defer, { passive: true, signal: sig });
 
-  const scheduleTop = (force = false): void => {
-    if (sig.aborted || !pf.canPrefetch()) { lastIdleSig = ''; return; }
-    const snap = untrack(opts.getSnapshot);
-    const ch = activeChannelSig.peek();
-    const open = activeThreadSig.peek().trim();
-    const top = pickTopUnreadThreads(snap.channelMessages, unreadCounts.peek(), open, SWARM_PREFETCH_IDLE_TOP_N);
-    const tasks: SwarmPrefetchTask[] = [];
-    const parts: string[] = [];
-    for (const id of top) {
-      const t = makeTask(id);
-      if (t) { tasks.push(t); parts.push(`${id}@${threadPrefetchRev(snap, id)}`); }
+  // Feed-tail lookahead (within 1.5 viewports of the older-history top edge), deferred to rAF.
+  let tailRaf = 0;
+  let tailTarget: EventTarget | null = null;
+  let lastTailKey = '';
+  const win = doc.defaultView;
+  const checkTailLookahead = (): void => {
+    tailRaf = 0;
+    const el = tailTarget as Partial<HTMLElement> | null;
+    tailTarget = null;
+    if (sig.aborted || !el || typeof el.scrollTop !== 'number' || typeof el.clientHeight !== 'number') return;
+    const hs = history.state.peek();
+    if (!hs.hasMore || !hs.cursor || hs.loading) return;
+    const ch = activeChannelSig.peek() || MAIN_CHANNEL;
+    const scSid = untrack(() => opts.getStoreId().trim());
+    const scope: HistoryScope = { kind: 'channel', channel: ch, ...(scSid ? { storeId: scSid } : {}) };
+    const sid = urlSidOf();
+    const key = buildFeedPageUrl({ kind: 'channel', channel: ch, ...(sid ? { storeId: sid } : {}) }, hs.cursor, DEFAULT_HISTORY_PAGE_SIZE);
+    if (key === lastTailKey) return;
+    const cursor = hs.cursor;
+    if (pf.lookahead({
+      key,
+      domain: `feed:${ch}`,
+      isFresh: () => Boolean(history.api.peekPage?.({ scope, cursor, limit: DEFAULT_HISTORY_PAGE_SIZE })),
+      run: (pCtx, hasFetch) => history.api.fetchPage({
+        scope, cursor, limit: DEFAULT_HISTORY_PAGE_SIZE, signal: pCtx.signal, priority: 'low',
+        ...(hasFetch ? { fetch: pCtx.fetch, onPromote: () => pf.consume(key) } : {}),
+      }),
+    }, { remaining: el.scrollTop, viewport: el.clientHeight })) {
+      lastTailKey = key;
     }
-    const nextSig = `${ch}\0${parts.join(',')}`;
-    if (!force && nextSig === lastIdleSig) return;
-    lastIdleSig = nextSig;
-    pf.scheduleIdle(tasks);
   };
+  feed.addEventListener('scroll', (ev) => {
+    pf.cancelSource('pointer');
+    if (!history.state.peek().hasMore || tailRaf) return;
+    tailTarget = ev.target;
+    if (win?.requestAnimationFrame) tailRaf = win.requestAnimationFrame(checkTailLookahead);
+  }, { capture: true, passive: true, signal: sig });
+  sig.addEventListener('abort', () => { if (tailRaf && win?.cancelAnimationFrame) win.cancelAnimationFrame(tailRaf); }, { once: true });
 
-  const syncGateSig = computed<'live' | 'auth' | 'off'>(() => {
+  const syncGateSig = computed<'live' | 'off'>(() => {
     const s = ctx.state.sync?.value;
-    return isSwarmAuthBlocked(s) ? 'auth' : ((s?.phase ?? 'live') === 'live' ? 'live' : 'off');
+    return !isSwarmAuthBlocked(s) && (s?.phase ?? 'live') === 'live' ? 'live' : 'off';
   });
   let prevInChat: boolean | null = null;
   let prevCh: string | null = null;
@@ -1486,34 +1168,23 @@ export function attachFeedThreadPrefetch(opts: {
     const inChat = inChatSig.value;
     const ch = activeChannelSig.value;
     const th = activeThreadSig.value.trim();
-    const counts = unreadCounts.value;
-    const snap = opts.getSnapshot();
     const gate = syncGateSig.value;
-    void counts;
-    void snap.completeness;
-    void snap.queryHasMore;
-    void snap.queryNextCursor;
     const navChanged = prevInChat !== null && (prevInChat !== inChat || prevCh !== ch || prevThread !== th);
-    const keepKey = prevInChat !== null && inChat && prevCh === ch && th && th !== prevThread ? th : undefined;
+    const openedThread = prevInChat !== null && inChat && prevCh === ch && th && th !== prevThread ? th : '';
+    const changedCh = prevCh !== null && ch !== prevCh;
     prevInChat = inChat;
     prevCh = ch;
     prevThread = th;
     untrack(() => {
-      if (!inChat || gate !== 'live') {
-        lastIdleSig = '';
-        pf.cancelAll(gate === 'auth');
-        return;
-      }
-      if (navChanged) pf.yieldToNavigation(keepKey ? { keepKey } : undefined);
-      scheduleTop(navChanged);
+      if (!inChat || gate !== 'live') { pf.cancel(); return; }
+      if (openedThread) pf.consume(threadKeyOf(openedThread));
+      if (changedCh) lastTailKey = '';
+      if (navChanged) pf.cancel();
     });
   }, { signal: sig, ...(ctx.owner !== undefined ? { owner: ctx.owner } : {}) });
-
-  doc.addEventListener?.('visibilitychange', () => {
-    if (!doc.hidden && doc.visibilityState !== 'hidden') scheduleTop(true);
-  }, { signal: sig });
 
   return pf;
 }
 
 registerEmbedPoolApi({ createPooledChatEmbed, createSandboxedEmbedFrame });
+

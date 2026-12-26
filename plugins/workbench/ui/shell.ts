@@ -24,6 +24,15 @@ import {
 import { type ViewportTier, resolveViewportTier } from '@imp/core/layout';
 import { isHydrating, withHydrating } from '@imp/core/motion';
 import {
+  createPrefetchScheduler,
+  type HostConstraintHint,
+  type PrefetchContext,
+  type PrefetchIntentSource,
+  type PrefetchLoader,
+  type PrefetchScheduler,
+  type PrefetchStats,
+} from '@imp/core/prefetch';
+import {
   type ChromeSummarySnapshot,
   type EdgeItem,
   type JsonObject,
@@ -137,8 +146,11 @@ import {
 } from './approvals';
 import {
   MAX_THUMB_BLOBS_BYTES,
+  PREFETCH_SYMBOL,
   createReadCache,
   resolveBootViewName,
+  resolveChannelHeadUrl,
+  resolveViewProjectionUrl,
   wrapImpClientWithReadCache,
   type BootResponsePayload,
   type DomainInvalidationEvent,
@@ -247,7 +259,6 @@ import type {
   AttachmentPreviewItem,
   AttachmentPreviewLease,
   AttachmentPreviewOptions,
-  AttachmentSourceItem,
   AttachmentSourceListResult,
   CommitReplyOutcome,
   DraftChangeReason,
@@ -277,12 +288,9 @@ import {
   type LazyOmniboxModule,
   MAX_ATTACHMENT_BYTES,
   MAX_RECENT_ATTACHMENTS,
-  MAX_SOURCE_ATTACHMENT_BYTES,
-  MAX_UNCACHED_VIDEO_PREVIEW_BYTES,
   PAGE_SEARCH_PROVIDER_ID,
   PAGE_TAGS_PROVIDER_ID,
   RECENT_ATTACHMENTS_SNAP_KEY,
-  RECENT_PREVIEW_THUMB_WIDTH,
   canPrefetchRecentAttachments,
   draftBlobPinRef,
   formatThreadShortId,
@@ -442,12 +450,10 @@ const TRACE_PROGRESS_KINDS = new Set<string>([
 export function projectTraceProgressDetail(raw: JsonObject): Record<string, unknown> | null {
   const kind = typeof raw['kind'] === 'string' ? raw['kind'] : '';
   if (!TRACE_PROGRESS_KINDS.has(kind)) return null;
-  const rawAgent = typeof raw['agent_id'] === 'string' ? raw['agent_id'].trim() : '';
+  const rawAgent = trimStr(raw['agent_id']);
   const agentId = rawAgent.startsWith('agent:') ? rawAgent.slice(6).trim() : rawAgent;
   if (!agentId) return null;
-  const pl = raw['payload'] && typeof raw['payload'] === 'object' && !Array.isArray(raw['payload'])
-    ? (raw['payload'] as Record<string, unknown>)
-    : {};
+  const pl = isRecord(raw['payload']) ? raw['payload'] : {};
   const detail: Record<string, unknown> = {
     seq: typeof raw['seq'] === 'number' && Number.isSafeInteger(raw['seq']) && raw['seq'] >= 0 ? raw['seq'] : 0,
     agentId,
@@ -719,7 +725,9 @@ const ownsScCmd = (plugin: string, cmd: string): boolean => {
 };
 const safeScArgs = (v: unknown): Readonly<Record<string, unknown>> | undefined =>
   isRecord(v) && !hasProtoKey(v, 3) ? Object.freeze({ ...v }) : undefined;
-const optStr = (v: unknown): string | undefined => (typeof v === 'string' && v.trim() ? v.trim() : undefined);
+const trimStr = (v: unknown): string => (typeof v === 'string' ? v.trim() : '');
+const optStr = (v: unknown): string | undefined => trimStr(v) || undefined;
+const errStr = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 const isScPlat = (v: unknown): v is KeyPlatform => v === 'mac' || v === 'other';
 const isScDoor = (v: unknown): v is ShortcutDoor => v === 'read' || v === 'two-way' || v === 'one-way';
 
@@ -901,13 +909,13 @@ export function parseWorkbenchPluginManifest(
         const layouts: readonly WorkbenchPluginLayoutDecl[] | undefined =
           Array.isArray(p['layouts'])
             ? p['layouts'].filter(isRecord).flatMap((l) => {
-                const id = typeof l['id'] === 'string' ? l['id'].trim() : '';
+                const id = trimStr(l['id']);
                 if (!id) return [];
-                const title = typeof l['title'] === 'string' && l['title'].trim() ? l['title'].trim() : undefined;
-                const description = typeof l['description'] === 'string' && l['description'].trim() ? l['description'].trim() : undefined;
-                const command = typeof l['command'] === 'string' && l['command'].trim() ? l['command'].trim() : undefined;
+                const title = optStr(l['title']);
+                const description = optStr(l['description']);
+                const command = optStr(l['command']);
                 const args = isRecord(l['args']) ? { ...l['args'] } : undefined;
-                const icon = typeof l['icon'] === 'string' && l['icon'].trim() ? l['icon'].trim() : undefined;
+                const icon = optStr(l['icon']);
                 return [{
                   id,
                   ...(title ? { title } : {}),
@@ -939,11 +947,7 @@ export function parseWorkbenchPluginManifest(
   const disabled = Array.isArray(json['disabled'])
     ? json['disabled'].filter((x): x is string => typeof x === 'string')
     : [];
-  const userName = typeof json['user_name'] === 'string' && json['user_name'].trim()
-    ? json['user_name'].trim()
-    : (isRecord(json['viewer']) && typeof json['viewer']['user_name'] === 'string'
-      ? json['viewer']['user_name'].trim()
-      : undefined);
+  const userName = optStr(json['user_name']) ?? (isRecord(json['viewer']) && typeof json['viewer']['user_name'] === 'string' ? json['viewer']['user_name'].trim() : undefined);
   const attachmentSources: readonly OmniboxAttachmentSource[] | undefined = Array.isArray(json['attachmentSources'])
     ? Object.freeze(
         json['attachmentSources'].flatMap((raw) => {
@@ -952,17 +956,13 @@ export function parseWorkbenchPluginManifest(
         }),
       )
     : undefined;
-  const uiVersion = typeof json['ui_version'] === 'string' && json['ui_version'].trim()
-    ? json['ui_version'].trim()
-    : undefined;
-  const assetManifestHash = typeof json['asset_manifest_hash'] === 'string' && json['asset_manifest_hash'].trim()
-    ? json['asset_manifest_hash'].trim()
-    : undefined;
-  const shellUrl = typeof json['shell_url'] === 'string' && json['shell_url'].trim()
-    ? json['shell_url'].trim()
-    : undefined;
+  const uiVersion = optStr(json['ui_version']);
+  const assetManifestHash = optStr(json['asset_manifest_hash']);
+  const shellUrl = optStr(json['shell_url']);
   const uiAssets = strArr(json['ui_assets']);
   const authRequired = typeof json['auth_required'] === 'boolean' ? json['auth_required'] : undefined;
+  const feedbackDestination =
+    typeof json['feedback_destination'] === 'boolean' ? json['feedback_destination'] : undefined;
   return {
     enabled,
     disabled,
@@ -973,6 +973,7 @@ export function parseWorkbenchPluginManifest(
     ...(shellUrl ? { shellUrl } : {}),
     ...(uiAssets ? { uiAssets } : {}),
     ...(authRequired !== undefined ? { authRequired } : {}),
+    ...(feedbackDestination !== undefined ? { feedbackDestination } : {}),
   };
 }
 
@@ -1020,6 +1021,7 @@ export function serializePluginManifestForCache(mf: WorkbenchPluginManifest, bas
     ...(mf.shellUrl ? { shell_url: mf.shellUrl } : {}),
     ...(mf.uiAssets ? { ui_assets: [...mf.uiAssets] } : {}),
     ...(mf.authRequired !== undefined ? { auth_required: mf.authRequired } : {}),
+    ...(mf.feedbackDestination !== undefined ? { feedback_destination: mf.feedbackDestination } : {}),
   } as unknown as JsonValue;
 }
 
@@ -1054,6 +1056,7 @@ export interface WorkbenchPluginManifest {
   readonly shellUrl?: string;
   readonly uiAssets?: readonly string[];
   readonly authRequired?: boolean;
+  readonly feedbackDestination?: boolean;
   readonly ok?: boolean;
 }
 
@@ -1297,6 +1300,19 @@ export function resolveWorkbenchKeymap(
 
   const builtins: string[] = [], users: string[] = [], firstByCmd = new Map<string, string>();
   let needsSingleKeyPrefix = preset !== 'minimal';
+  const pushReg = (
+    chord: string,
+    command: string,
+    layer: 'plugin' | 'user',
+    when: string | undefined,
+    args: Readonly<Record<string, unknown>> | undefined,
+    out: string[],
+  ): void => {
+    if (!chordHasPrimaryMod(chord)) needsSingleKeyPrefix = true;
+    out.push(chord);
+    if (!firstByCmd.has(command)) firstByCmd.set(command, chord);
+    regs.push({ chord, command, layer, ...(when ? { when } : {}), ...(args ? { args } : {}) });
+  };
   for (const d of activeDecls) {
     const ov = userOv.get(d.command);
     if (!d.chord || !scPlatOk(d.platform, platform) || (ov && isShortcutDefaultMuted(d, ov, platform))) continue;
@@ -1309,28 +1325,21 @@ export function resolveWorkbenchKeymap(
       return seq.length !== u.seq.length || !u.when || u.when === defWhen || !safeWhenOverlap(defWhen, `!(${u.when})`);
     });
     if (displaced) continue;
-    if (!chordHasPrimaryMod(d.chord)) needsSingleKeyPrefix = true;
-    builtins.push(d.chord);
-    if (!firstByCmd.has(d.command)) firstByCmd.set(d.command, d.chord);
-    regs.push({ chord: d.chord, command: d.command, layer: 'plugin', ...(defWhen ? { when: defWhen } : {}), ...(d.args ? { args: d.args } : {}) });
+    pushReg(d.chord, d.command, 'plugin', defWhen, d.args, builtins);
     if (ov) {
       for (const e of ov) {
         if (!e.chord && e.when && scEntryTargets(e, d, platform) && safeWhenOverlap(defWhen, e.when)) {
-          regs.push({ chord: d.chord, command: null, layer: 'user', when: e.when });
+          regs.push({ chord: d.chord, command: null, layer: 'user', when: defWhen ? `(${defWhen}) && (${e.when})` : e.when });
         }
       }
     }
   }
-  for (const u of userRows) {
-    if (!chordHasPrimaryMod(u.chord)) needsSingleKeyPrefix = true;
-    users.push(u.chord);
-    if (!firstByCmd.has(u.command)) firstByCmd.set(u.command, u.chord);
-    regs.push({ chord: u.chord, command: u.command, layer: 'user', ...(u.when ? { when: u.when } : {}), ...(u.args ? { args: u.args } : {}) });
-  }
+  for (const u of userRows) pushReg(u.chord, u.command, 'user', u.when, u.args, users);
 
-  const builtinChords = Object.freeze([...new Set(builtins)].sort());
-  const userChords = Object.freeze([...new Set(users)].sort());
-  const allChords = Object.freeze([...new Set([...builtinChords, ...userChords])].sort());
+  const uniqSort = (xs: string[]): readonly string[] => Object.freeze([...new Set(xs)].sort());
+  const builtinChords = uniqSort(builtins);
+  const userChords = uniqSort(users);
+  const allChords = uniqSort([...builtinChords, ...userChords]);
   return Object.freeze({
     preset,
     focusOmniChord: firstByCmd.get(OMNI_FOCUS_CMD) ?? '',
@@ -1465,6 +1474,7 @@ export interface WorkbenchInspectSnapshot {
   readonly queue: QueueStats;
   readonly viewLifecycle: WorkbenchViewLifecycleSnapshot;
   readonly readCache: ReadCacheStats | null;
+  readonly prefetch: PrefetchStats;
 }
 
 /** Store sync delta or resync event broadcast to workbench plugin subscribers. */
@@ -1703,6 +1713,7 @@ export interface WorkbenchHandle {
   subscribeStoreEvents(listener: (ev: WorkbenchStoreEventDetail) => void, signal?: AbortSignal): () => void;
   readonly offlineCache: OfflineCache | null;
   readonly readCache: ReadCache | null;
+  readonly prefetch: PrefetchScheduler;
   hydrateSettings(): Promise<SettingsSnapshot | null>;
   signOut(opts?: { readonly disconnect?: boolean; readonly navigate?: boolean }): Promise<void>;
   inspect(): WorkbenchInspectSnapshot;
@@ -1731,9 +1742,9 @@ export function formatQuotaSummaryIndicator(q: unknown, t: string): ChromeIndica
 }
 
 function toAttachmentSourceError(status: number, obj: Record<string, unknown>, fallback: string): AttachmentSourceError {
-  const message = typeof obj['error'] === 'string' && obj['error'].trim() ? obj['error'].trim() : fallback;
-  const code = typeof obj['code'] === 'string' && obj['code'].trim() ? obj['code'].trim() : undefined;
-  const reason = typeof obj['reason'] === 'string' && obj['reason'].trim() ? obj['reason'].trim() : undefined;
+  const message = optStr(obj['error']) ?? fallback;
+  const code = optStr(obj['code']);
+  const reason = optStr(obj['reason']);
   return new AttachmentSourceError(message, {
     status,
     ...(code ? { code } : {}),
@@ -1782,10 +1793,7 @@ function formatSettingsSectionLabel(sectionId: string, snap: SettingsSnapshot | 
   return clean.replace(/[-_]+/g, ' ').replace(/\b[a-z]/g, (c) => c.toUpperCase());
 }
 
-const optTrimStr = (raw: Record<string, unknown>, k: string): string | undefined => {
-  const v = raw[k];
-  return typeof v === 'string' && v.trim() ? v.trim() : undefined;
-};
+const optTrimStr = (raw: Record<string, unknown>, k: string): string | undefined => optStr(raw[k]);
 const optBool = (raw: Record<string, unknown>, k: string): boolean | undefined =>
   typeof raw[k] === 'boolean' ? (raw[k] as boolean) : undefined;
 const optFloorInt = (v: unknown, min = 1): number | undefined =>
@@ -1928,19 +1936,17 @@ export function parseWorkbenchViewActions(raw: unknown): WorkbenchViewToolbar | 
     if (!isRecord(rawTabs) || typeof rawTabs['onChange'] !== 'function' || !Array.isArray(rawTabs['items'])) {
       return null;
     }
-    const ariaLabel = typeof rawTabs['ariaLabel'] === 'string' && rawTabs['ariaLabel'].trim()
-      ? rawTabs['ariaLabel'].trim()
-      : 'View sections';
+    const ariaLabel = optStr(rawTabs['ariaLabel']) ?? 'View sections';
     const value = typeof rawTabs['value'] === 'string' ? rawTabs['value'] : '';
     const items: TopbarViewTabItem[] = [];
     const seenTabs = new Set<string>();
     for (const t of rawTabs['items']) {
       if (!isRecord(t)) continue;
-      const id = typeof t['id'] === 'string' && t['id'].trim() ? t['id'].trim() : '';
-      const label = typeof t['label'] === 'string' && t['label'].trim() ? t['label'].trim() : '';
+      const id = trimStr(t['id']);
+      const label = trimStr(t['label']);
       if (!id || !label || seenTabs.has(id)) continue;
       seenTabs.add(id);
-      const count = typeof t['count'] === 'string' && t['count'].trim() ? t['count'].trim() : undefined;
+      const count = optStr(t['count']);
       items.push(Object.freeze({ id, label, ...(count !== undefined ? { count } : {}) }));
     }
     if (items.length > 0) {
@@ -2258,7 +2264,7 @@ export function buildWorkbenchBreadcrumbs(
   const mapTail = (segs: readonly WorkbenchDetailBreadcrumbSegment[]): readonly BreadcrumbSegment[] =>
     segs.map((seg, idx) => {
       const badge = typeof seg.badge === 'number' && Number.isFinite(seg.badge) && seg.badge >= 1 ? Math.floor(seg.badge) : undefined;
-      const badgeIcon = typeof seg.badgeIcon === 'string' && seg.badgeIcon.trim() ? seg.badgeIcon.trim() : undefined;
+      const badgeIcon = optStr(seg.badgeIcon);
       const rawM = typeof seg.mentionBadge === 'number' && Number.isFinite(seg.mentionBadge) && seg.mentionBadge >= 1
         ? Math.floor(seg.mentionBadge)
         : undefined;
@@ -3739,7 +3745,7 @@ function parsePersistedViewFilters(raw: unknown, reg: WorkbenchPageRegistry): Ma
     }
     const entry = rawScopes[scopeKey];
     if (!isRecord(entry) || !isRecord(entry['b'])) continue;
-    const rawUid = typeof entry['u'] === 'string' ? entry['u'].trim() : '';
+    const rawUid = trimStr(entry['u']);
     const storeUid = rawUid.length <= MAX_VIEW_FILTER_STORE_UID_LEN ? rawUid : '';
     const buckets = new Map<string, WorkbenchViewFilterPatch>();
     const rawBuckets = entry['b'];
@@ -5621,7 +5627,6 @@ export function observeServiceWorkerUpdates(opts: ObserveServiceWorkerUpdatesOpt
 type LazyFeedbackModule = typeof import('./feedback');
 type LazySettingsModule = typeof import('./settings');
 type LazyProviderOnboardingModule = typeof import('./provider_onboarding');
-type LazyDraftsModule = typeof import('./drafts');
 type LazyAuxViewsModule = typeof import('./aux_views');
 type LazyIosShellWarmModule = typeof import('./ios_shell_warm');
 
@@ -5629,94 +5634,38 @@ const SHELL_WARM_CAPABILITY = 'offline.shell_warm_v1';
 const AUTH_SESSION_CAPABILITY = 'auth.session_v1';
 const SWITCHER_CAPABILITY = 'switcher.v1';
 
-let lazyFeedbackModulePromise: Promise<LazyFeedbackModule> | null = null;
 let loadedFeedbackModule: LazyFeedbackModule | null = null;
-let lazySettingsModulePromise: Promise<LazySettingsModule> | null = null;
 let loadedSettingsModule: LazySettingsModule | null = null;
-let lazyProviderModulePromise: Promise<LazyProviderOnboardingModule> | null = null;
 let loadedProviderModule: LazyProviderOnboardingModule | null = null;
-let lazyDraftsModulePromise: Promise<LazyDraftsModule> | null = null;
 let auxModP: Promise<LazyAuxViewsModule> | null = null;
 let auxMod: LazyAuxViewsModule | null = null;
-let iosWarmModP: Promise<LazyIosShellWarmModule> | null = null;
 let iosWarmMod: LazyIosShellWarmModule | null = null;
 
-function loadIosShellWarmModule(): Promise<LazyIosShellWarmModule> {
-  if (!iosWarmModP) {
-    const p = import('./ios_shell_warm').then(
-      (m) => { iosWarmMod = m; return m; },
-      (err: unknown) => { if (iosWarmModP === p) iosWarmModP = null; throw err; },
-    );
-    iosWarmModP = p;
-  }
-  return iosWarmModP;
+function mkLazy<T>(load: () => Promise<T>, onLoad?: (m: T) => void): () => Promise<T> {
+  let cur: Promise<T> | null = null;
+  return () => {
+    if (!cur) {
+      const p = load().then(
+        (m) => { onLoad?.(m); return m; },
+        (e: unknown) => { if (cur === p) cur = null; throw e; },
+      );
+      cur = p;
+    }
+    return cur;
+  };
 }
 
-function loadDraftsModule(): Promise<LazyDraftsModule> {
-  if (!lazyDraftsModulePromise) {
-    const p = import('./drafts').catch((err: unknown) => {
-      if (lazyDraftsModulePromise === p) lazyDraftsModulePromise = null;
-      throw err;
-    });
-    lazyDraftsModulePromise = p;
-  }
-  return lazyDraftsModulePromise;
-}
-
-function loadFeedbackModule(): Promise<LazyFeedbackModule> {
-  if (!lazyFeedbackModulePromise) {
-    const pending = import('./feedback').then(
-      (mod) => {
-        loadedFeedbackModule = mod;
-        return mod;
-      },
-      (err: unknown) => {
-        if (lazyFeedbackModulePromise === pending) lazyFeedbackModulePromise = null;
-        throw err;
-      },
-    );
-    lazyFeedbackModulePromise = pending;
-  }
-  return lazyFeedbackModulePromise;
-}
-
-function loadSettingsModule(): Promise<LazySettingsModule> {
-  if (!lazySettingsModulePromise) {
-    const pending = Promise.all([
-      import('./settings'),
-      import('./versions').catch(() => null),
-    ]).then(
-      ([mod, verMod]) => {
-        if (verMod) mod.bindVersionsModule(verMod);
-        loadedSettingsModule = mod;
-        return mod;
-      },
-      (err: unknown) => {
-        if (lazySettingsModulePromise === pending) lazySettingsModulePromise = null;
-        throw err;
-      },
-    );
-    lazySettingsModulePromise = pending;
-  }
-  return lazySettingsModulePromise;
-}
-
-function loadProviderOnboardingModule(): Promise<LazyProviderOnboardingModule> {
-  if (!lazyProviderModulePromise) {
-    const pending = import('./provider_onboarding').then(
-      (mod) => {
-        loadedProviderModule = mod;
-        return mod;
-      },
-      (err: unknown) => {
-        if (lazyProviderModulePromise === pending) lazyProviderModulePromise = null;
-        throw err;
-      },
-    );
-    lazyProviderModulePromise = pending;
-  }
-  return lazyProviderModulePromise;
-}
+const loadIosShellWarmModule = mkLazy(() => import('./ios_shell_warm'), (m) => { iosWarmMod = m; });
+const loadDraftsModule = mkLazy(() => import('./drafts'));
+const loadFeedbackModule = mkLazy(() => import('./feedback'), (m) => { loadedFeedbackModule = m; });
+const loadSettingsModule = mkLazy(
+  () => Promise.all([import('./settings'), import('./versions').catch(() => null)]).then(([m, v]) => {
+    if (v) m.bindVersionsModule(v);
+    return m;
+  }),
+  (m) => { loadedSettingsModule = m; },
+);
+const loadProviderOnboardingModule = mkLazy(() => import('./provider_onboarding'), (m) => { loadedProviderModule = m; });
 
 function createLazyDraftStore(cfg: {
   readonly custom?: DraftPersistence;
@@ -5954,7 +5903,7 @@ function createLazyWorkbenchPageSearch(
       const fb = sc.filterBox !== undefined ? sc.filterBox : (sc.root?.querySelector?.('imp-filter-box') ?? null);
       if (!fb && !src?.clearFilter && !src?.applyFilter) continue;
       const fromSrc = src?.getFilter?.();
-      const q = typeof fromSrc === 'string' ? fromSrc.trim() : '';
+      const q = trimStr(fromSrc);
       const fbLabel = sc.fallbackFilterLabel?.().trim() || '';
       const summary = q || fbLabel;
       if (!summary && !src?.filterActive?.value) continue;
@@ -6298,7 +6247,7 @@ export function extractShellShortcutOverrides(snapshot: SettingsSnapshot): Short
     return undefined;
   };
   const rawPreset = findSettingField(snapshot, 'ui.shortcuts.preset')?.effectiveValue;
-  const trimmedPreset = typeof rawPreset === 'string' ? rawPreset.trim() : '';
+  const trimmedPreset = trimStr(rawPreset);
   const preset = (KEYMAP_PRESET_IDS as readonly string[]).includes(trimmedPreset)
     ? (trimmedPreset as KeymapPresetId)
     : undefined;
@@ -6468,6 +6417,28 @@ export function canPrefetchNavChunk(env: NavChunkPrefetchEnv = {}): boolean {
     if (eff && EXPENSIVE_NAV_EFFECTIVE_TYPES.has(eff)) return false;
   }
   return true;
+}
+
+export interface IdleWarmTargetInput {
+  readonly activeView: string;
+  readonly activeChannel: string;
+  readonly mruRouteKey?: string | null | undefined;
+  readonly topUnreadChannel?: string | null | undefined;
+  readonly topNeedsYouUrl?: string | null | undefined;
+  readonly storeId?: string | undefined;
+}
+
+/** Selects at most 3 post-boot idleWarm keys: MRU secondary route, top unread channel, top needs_you item. */
+export function selectIdleWarmTargets(i: IdleWarmTargetInput): string[] {
+  const out: string[] = [];
+  const add = (k: string): void => { if (k && !out.includes(k) && out.length < 3) out.push(k); };
+  const mru = i.mruRouteKey?.trim() ?? '';
+  if (mru && mru !== `view:${i.activeView.trim().toLowerCase()}`) add(mru);
+  const ch = i.topUnreadChannel?.trim().toLowerCase() ?? '';
+  if (ch && ch !== (i.activeChannel.trim().toLowerCase() || 'main')) add(resolveChannelHeadUrl(ch, i.storeId));
+  const ny = i.topNeedsYouUrl?.trim() ?? '';
+  if (/^\/api\/(?!\/)[^\s\\]+$/.test(ny) && !/\/(log|sign)-?out(\/|\?|$)/i.test(ny)) add(ny);
+  return out;
 }
 
 export interface VersionMissReloadGuard {
@@ -6756,7 +6727,7 @@ const GENERIC_HUMAN_AUTHORS: ReadonlySet<string> = new Set([
 ]);
 
 function resolveViewerAuthorFallback(viewerUserName?: string): string {
-  const trimmed = typeof viewerUserName === 'string' ? viewerUserName.trim() : '';
+  const trimmed = trimStr(viewerUserName);
   if (!trimmed || /^(?:agent|role|system|store|node):/i.test(trimmed)) return 'user';
   const noPrefix = trimmed.replace(/^human:/i, '').trim().replace(/^@+/, '').trim();
   const handle = (noPrefix.includes('@') ? (noPrefix.split('@')[0] ?? '') : noPrefix).trim();
@@ -6864,12 +6835,7 @@ export function parseFeedMessage(raw: unknown, viewerUserName?: string): FeedMes
     (typeof body['thread_id'] === 'string' && body['thread_id']) ||
     replyTo ||
     '';
-  const rawAuthor =
-    (typeof body['from'] === 'string' && body['from'].trim()) ||
-    (typeof body['author'] === 'string' && body['author'].trim()) ||
-    (typeof raw['created_by'] === 'string' && raw['created_by'].trim()) ||
-    (typeof raw['owner'] === 'string' && raw['owner'].trim()) ||
-    'user';
+  const rawAuthor = trimStr(body['from']) || trimStr(body['author']) || trimStr(raw['created_by']) || trimStr(raw['owner']) || 'user';
   const createdMs =
     typeof raw['created_at'] === 'number'
       ? raw['created_at']
@@ -6914,86 +6880,95 @@ export function createHttpWorkbenchBackend(
   const fetchImpl = client.fetch.bind(client);
   const deviceAuth = createInlineHttpDeviceAuthApi(client);
   httpBackendClients.set(deviceAuth.getHello, client);
+  const JSON_CT = 'application/json';
+  const readObj = async (res: Response): Promise<Record<string, unknown>> => {
+    const j: unknown = await res.json().catch(() => ({}));
+    return isRecord(j) ? j : {};
+  };
+  const isSnap = (j: unknown): j is SettingsSnapshot => isRecord(j) && isRecord(j['file']) && Array.isArray(j['sections']);
+  const toSnap = (j: unknown): SettingsSnapshot => {
+    if (isSnap(j)) return j;
+    throw new Error('Settings unavailable.');
+  };
+  const getSettingsJson = async (url: string, noCache = true): Promise<unknown> => {
+    const res = await fetchImpl(url, {
+      method: 'GET',
+      ...(noCache ? { cache: 'no-cache' as const } : {}),
+      headers: { accept: JSON_CT },
+    });
+    const j: unknown = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      const err = new Error(isRecord(j) && typeof j['error'] === 'string' ? j['error'] : `HTTP ${res.status}`);
+      throw noCache ? Object.assign(err, { status: res.status }) : err;
+    }
+    return j;
+  };
+  const postIdem = async <T>(
+    url: string,
+    opId: string,
+    body: unknown,
+    pending: string,
+    fail: (s: number) => string,
+    onOk: (obj: Record<string, unknown>, meta: { seq?: number; deduped?: boolean }) => T,
+    seqOf: (obj: Record<string, unknown>) => unknown = (o) => o['seq'],
+  ) => {
+    try {
+      const res = await fetchImpl(url, {
+        method: 'POST',
+        headers: { 'content-type': JSON_CT, 'idempotency-key': opId },
+        body: JSON.stringify(body),
+      });
+      const obj = await readObj(res);
+      const retryAfterMs = parseRetryAfterMs(res.headers.get('retry-after'));
+      const ra = retryAfterMs !== undefined ? { retryAfterMs } : {};
+      if (res.status === 202) return { ok: false as const, retryable: true, status: 202, message: pending, ...ra };
+      if (res.ok) {
+        const rs = seqOf(obj);
+        return onOk(obj, {
+          ...(typeof rs === 'number' && Number.isSafeInteger(rs) ? { seq: rs } : {}),
+          ...(typeof obj['deduped'] === 'boolean' ? { deduped: obj['deduped'] } : {}),
+        });
+      }
+      const code = typeof obj['code'] === 'string' ? obj['code'] : undefined;
+      return {
+        ok: false as const,
+        retryable: res.status === 408 || res.status === 429 || res.status >= 500,
+        status: res.status,
+        message: typeof obj['error'] === 'string' ? obj['error'] : fail(res.status),
+        ...(code ? { code } : {}),
+        ...ra,
+      };
+    } catch (err) {
+      return { ok: false as const, retryable: isNetworkError(err), status: 0, message: errStr(err) };
+    }
+  };
   const settings: WorkbenchSettingsApi = {
     ...deviceAuth,
-    async getSettings(): Promise<SettingsSnapshot> {
-      const res = await fetchImpl('/api/settings', {
-        method: 'GET',
-        cache: 'no-cache',
-        headers: { accept: 'application/json' },
-      });
-      const json: unknown = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        const msg = isRecord(json) && typeof json['error'] === 'string' ? json['error'] : `HTTP ${res.status}`;
-        throw Object.assign(new Error(msg), { status: res.status });
-      }
-      if (!isRecord(json) || !isRecord(json['file']) || !Array.isArray(json['sections'])) {
-        throw new Error('Settings unavailable.');
-      }
-      return json as unknown as SettingsSnapshot;
-    },
+    getSettings: async (): Promise<SettingsSnapshot> => toSnap(await getSettingsJson('/api/settings')),
     async getSettingsValues(): Promise<SettingsValuesResponse | SettingsSnapshot> {
-      const res = await fetchImpl('/api/settings?view=values', {
-        method: 'GET',
-        cache: 'no-cache',
-        headers: { accept: 'application/json' },
-      });
-      const json: unknown = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        const msg = isRecord(json) && typeof json['error'] === 'string' ? json['error'] : `HTTP ${res.status}`;
-        throw Object.assign(new Error(msg), { status: res.status });
-      }
-      if (isRecord(json) && json['view'] === 'values' && typeof json['schemaHash'] === 'string' && isRecord(json['file']) && isRecord(json['values'])) {
-        return json as unknown as SettingsValuesResponse;
-      }
-      if (isRecord(json) && isRecord(json['file']) && Array.isArray(json['sections'])) {
-        return json as unknown as SettingsSnapshot;
-      }
-      throw new Error('Settings unavailable.');
+      const j = await getSettingsJson('/api/settings?view=values');
+      return isRecord(j) && j['view'] === 'values' && typeof j['schemaHash'] === 'string' && isRecord(j['file']) && isRecord(j['values'])
+        ? j as unknown as SettingsValuesResponse
+        : toSnap(j);
     },
     async getSettingsSchema(): Promise<SettingsSchemaResponse | SettingsSnapshot> {
-      const res = await fetchImpl('/api/settings?view=schema', {
-        method: 'GET',
-        cache: 'no-cache',
-        headers: { accept: 'application/json' },
-      });
-      const json: unknown = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        const msg = isRecord(json) && typeof json['error'] === 'string' ? json['error'] : `HTTP ${res.status}`;
-        throw Object.assign(new Error(msg), { status: res.status });
-      }
-      if (isRecord(json) && json['view'] === 'schema' && typeof json['schemaHash'] === 'string' && Array.isArray(json['sections'])) {
-        return json as unknown as SettingsSchemaResponse;
-      }
-      if (isRecord(json) && isRecord(json['file']) && Array.isArray(json['sections'])) {
-        return json as unknown as SettingsSnapshot;
-      }
-      throw new Error('Settings unavailable.');
+      const j = await getSettingsJson('/api/settings?view=schema');
+      return isRecord(j) && j['view'] === 'schema' && typeof j['schemaHash'] === 'string' && Array.isArray(j['sections'])
+        ? j as unknown as SettingsSchemaResponse
+        : toSnap(j);
     },
-    async getRawSettings(): Promise<RawSettingsResponse> {
-      const res = await fetchImpl('/api/settings/raw', {
-        method: 'GET',
-        headers: { accept: 'application/json' },
-      });
-      const json: unknown = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        const msg = isRecord(json) && typeof json['error'] === 'string' ? json['error'] : `HTTP ${res.status}`;
-        throw new Error(msg);
-      }
-      return json as RawSettingsResponse;
-    },
+    getRawSettings: async (): Promise<RawSettingsResponse> => (await getSettingsJson('/api/settings/raw', false)) as RawSettingsResponse,
     async patchSettings(baseHash: string, ops: readonly SettingsPatchOp[], patchOpts?: SettingsPatchOptions): Promise<SettingsPatchOutcome> {
       const res = await fetchImpl('/api/settings', {
         method: 'PATCH',
-        headers: { 'content-type': 'application/json', accept: 'application/json' },
+        headers: { 'content-type': JSON_CT, accept: JSON_CT },
         body: JSON.stringify({ clientOpId: mintClientOpId(), baseHash, ops, ...(patchOpts?.validateOnly ? { validateOnly: true } : {}) }),
         ...(patchOpts?.signal ? { signal: patchOpts.signal } : {}),
       });
-      const json: unknown = await res.json().catch(() => ({}));
-      const obj = isRecord(json) ? json : {};
+      const obj = await readObj(res);
       if (res.ok && obj['ok'] !== false) {
         const snap = isRecord(obj['snapshot']) ? obj['snapshot'] : obj;
-        if (isRecord(snap['file']) && Array.isArray(snap['sections'])) {
+        if (isSnap(snap)) {
           return {
             ok: true,
             changedPaths: Array.isArray(obj['changedPaths'])
@@ -7077,140 +7052,28 @@ export function createHttpWorkbenchBackend(
         payload['node_id'] = input.target.taskId;
         if (input.target.threadId) payload['thread_id'] = input.target.threadId;
       }
-      try {
-        const res = await fetchImpl('/api/reply', {
-          method: 'POST',
-          headers: {
-            'content-type': 'application/json',
-            'idempotency-key': input.clientOpId,
-          },
-          body: JSON.stringify(payload),
-        });
-        const json: unknown = await res.json().catch(() => ({}));
-        const obj = isRecord(json) ? json : {};
-        const retryAfterMs = parseRetryAfterMs(res.headers.get('retry-after'));
-        if (res.status === 202) {
-          return {
-            ok: false,
-            retryable: true,
-            status: 202,
-            message: 'Reply pending',
-            ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
-          };
-        }
-        if (res.ok) {
+      return postIdem(
+        '/api/reply',
+        input.clientOpId,
+        payload,
+        'Reply pending',
+        (s) => `HTTP ${s}`,
+        (obj, meta) => {
           const msgObj = isRecord(obj['message']) ? obj['message'] : {};
-          const evObj = isRecord(obj['event']) ? obj['event'] : {};
-          const messageId = typeof msgObj['id'] === 'string' ? msgObj['id'] : input.clientOpId;
-          const rawSeq = typeof obj['seq'] === 'number' ? obj['seq'] : evObj['seq'];
-          const seq = typeof rawSeq === 'number' && Number.isSafeInteger(rawSeq) ? rawSeq : undefined;
-          return {
-            ok: true,
-            messageId,
-            ...(seq !== undefined ? { seq } : {}),
-            ...(typeof obj['deduped'] === 'boolean' ? { deduped: obj['deduped'] } : {}),
-          };
-        }
-        const message = typeof obj['error'] === 'string' ? obj['error'] : `HTTP ${res.status}`;
-        const code = typeof obj['code'] === 'string' ? obj['code'] : undefined;
-        const retryable = res.status === 408 || res.status === 429 || res.status >= 500;
-        return {
-          ok: false,
-          retryable,
-          status: res.status,
-          message,
-          ...(code ? { code } : {}),
-          ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
-        };
-      } catch (err) {
-        return {
-          ok: false,
-          retryable: isNetworkError(err),
-          status: 0,
-          message: err instanceof Error ? err.message : String(err),
-        };
-      }
-    },
-    async uploadBlob(file: File, sig?: AbortSignal): Promise<OmniboxAttachment> {
-      if (file.size > MAX_ATTACHMENT_BYTES) {
-        throw new Error(`${file.name} exceeds 8 MiB attachment limit.`);
-      }
-      const qs = new URLSearchParams({ filename: file.name || 'attachment' });
-      const res = await fetchImpl(`/api/blobs?${qs.toString()}`, {
-        method: 'POST',
-        headers: { 'content-type': file.type || 'application/octet-stream' },
-        body: file,
-        ...(sig ? { signal: sig } : {}),
-      });
-      const json: unknown = await res.json().catch(() => ({}));
-      const obj = isRecord(json) ? json : {};
-      if (!res.ok || typeof obj['id'] !== 'string') {
-        const msg = typeof obj['error'] === 'string' ? obj['error'] : `Upload failed (${res.status})`;
-        const retryAfterMs = parseRetryAfterMs(res.headers.get('retry-after'));
-        throw Object.assign(new Error(msg), {
-          status: res.status,
-          ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
-        });
-      }
-      return Object.freeze({
-        blobId: obj['id'],
-        name: typeof obj['filename'] === 'string' ? obj['filename'] : (file.name || 'attachment'),
-        mime: typeof obj['mime_type'] === 'string' ? obj['mime_type'] : (file.type || 'application/octet-stream'),
-        size: typeof obj['size_bytes'] === 'number' ? obj['size_bytes'] : file.size,
-      });
-    },
-    async fetchRecentAttachments(opts): Promise<readonly OmniboxRecentAttachment[]> {
-      const limit = opts?.limit && opts.limit > 0 ? Math.floor(opts.limit) : MAX_RECENT_ATTACHMENTS;
-      const qs = new URLSearchParams({ limit: String(limit) });
-      const sid = opts?.storeId?.trim();
-      if (sid && sid !== 'default') qs.set('store_id', sid);
-      const res = await fetchImpl(`/api/attachments/recent?${qs.toString()}`, {
-        method: 'GET',
-        headers: { accept: 'application/json' },
-        cache: 'no-cache',
-        ...(opts?.priority ? { priority: opts.priority } : {}),
-        ...(opts?.signal ? { signal: opts.signal } : {}),
-      });
-      const json: unknown = await res.json().catch(() => ({}));
-      const obj = isRecord(json) ? json : {};
-      if (!res.ok || !Array.isArray(obj['items'])) {
-        throw toAttachmentSourceError(res.status, obj, `Failed to load recent attachments (${res.status}).`);
-      }
-      const om = await loadOmniboxModule();
-      return Object.freeze(
-        obj['items'].flatMap((raw) => {
-          const parsed = om.parseRecentAttachment(raw);
-          return parsed ? [parsed] : [];
-        }),
+          return { ok: true as const, messageId: typeof msgObj['id'] === 'string' ? msgObj['id'] : input.clientOpId, ...meta };
+        },
+        (obj) => (typeof obj['seq'] === 'number' ? obj['seq'] : (isRecord(obj['event']) ? obj['event']['seq'] : undefined)),
       );
     },
-    async checkBlobExists(blobId: string, sig?: AbortSignal, storeId?: string): Promise<boolean> {
-      if (!BLOB_ID_RE.test(blobId)) return false;
-      const sid = storeId?.trim();
-      const path = sid && sid !== 'default'
-        ? `/api/blobs/${blobId}?${new URLSearchParams({ store_id: sid }).toString()}`
-        : `/api/blobs/${blobId}`;
-      const res = await fetchImpl(path, {
-        method: 'HEAD',
-        cache: 'no-store',
-        ...(sig ? { signal: sig } : {}),
-      });
-      if (res.status === 404 || res.status === 410) return false;
-      if (!res.ok) {
-        throw new AttachmentSourceError(`Could not verify attachment (${res.status}).`, {
-          status: res.status,
-          code: 'unavailable',
-        });
-      }
-      return true;
-    },
+    uploadBlob: async (f, sig) => (await loadOmniboxModule()).uploadBlobHttp(fetchImpl, f, parseRetryAfterMs, sig),
+    fetchRecentAttachments: async (o) => (await loadOmniboxModule()).fetchRecentAttachmentsHttp(fetchImpl, o),
+    checkBlobExists: async (id, sig, sid) => (await loadOmniboxModule()).checkBlobExistsHttp(fetchImpl, id, sig, sid),
     async fetchAttachmentSources(): Promise<readonly OmniboxAttachmentSource[]> {
       const res = await fetchImpl('/api/attachments/sources', {
         method: 'GET',
         headers: { accept: 'application/json' },
       });
-      const json: unknown = await res.json().catch(() => ({}));
-      const obj = isRecord(json) ? json : {};
+      const obj = await readObj(res);
       if (!res.ok || !Array.isArray(obj['sources'])) {
         throw toAttachmentSourceError(res.status, obj, `Failed to load attachment sources (${res.status}).`);
       }
@@ -7221,169 +7084,27 @@ export function createHttpWorkbenchBackend(
         }),
       );
     },
-    async listAttachmentSourceItems(source, query): Promise<AttachmentSourceListResult> {
-      const qs = new URLSearchParams();
-      if (query.path) qs.set('path', query.path);
-      if (query.query) qs.set('q', query.query);
-      if (query.limit > 0) qs.set('limit', String(query.limit));
-      const base = `/api/attachments/sources/${encodeURIComponent(source.plugin)}/${encodeURIComponent(source.id)}/items`;
-      const url = qs.size > 0 ? `${base}?${qs.toString()}` : base;
-      const res = await fetchImpl(url, {
-        method: 'GET',
-        headers: { accept: 'application/json' },
-        ...(query.signal ? { signal: query.signal } : {}),
-      });
-      const json: unknown = await res.json().catch(() => ({}));
-      const obj = isRecord(json) ? json : {};
-      if (!res.ok || obj['ok'] === false) {
-        throw toAttachmentSourceError(res.status, obj, `Could not list items (${res.status}).`);
-      }
-      const items: AttachmentSourceItem[] = Array.isArray(obj['items'])
-        ? obj['items'].filter(isRecord).flatMap((it) => {
-            const id = typeof it['id'] === 'string' ? it['id'] : '';
-            const label = typeof it['label'] === 'string' ? it['label'] : id;
-            const kind = it['kind'] === 'dir' ? 'dir' : (it['kind'] === 'file' ? 'file' : null);
-            if (!id || !kind) return [];
-            const subtitle = typeof it['subtitle'] === 'string' && it['subtitle'] ? it['subtitle'] : undefined;
-            const sizeBytes = typeof it['size_bytes'] === 'number' && Number.isFinite(it['size_bytes'])
-              ? it['size_bytes']
-              : (typeof it['sizeBytes'] === 'number' && Number.isFinite(it['sizeBytes']) ? it['sizeBytes'] : undefined);
-            const mimeType = typeof it['mime_type'] === 'string' && it['mime_type']
-              ? it['mime_type']
-              : (typeof it['mimeType'] === 'string' && it['mimeType'] ? it['mimeType'] : undefined);
-            return [Object.freeze({
-              id,
-              label,
-              ...(subtitle ? { subtitle } : {}),
-              kind,
-              ...(sizeBytes !== undefined ? { sizeBytes } : {}),
-              ...(mimeType ? { mimeType } : {}),
-            })];
-          })
-        : [];
-      const parentPath = typeof obj['parentPath'] === 'string'
-        ? obj['parentPath']
-        : (typeof obj['parent_path'] === 'string' ? obj['parent_path'] : null);
-      return Object.freeze({
-        path: typeof obj['path'] === 'string' ? obj['path'] : '',
-        parentPath,
-        items: Object.freeze(items),
-        truncated: obj['truncated'] === true,
-      });
-    },
-    async attachSourceItem(source, itemId, sig): Promise<OmniboxAttachment> {
-      const url = `/api/attachments/sources/${encodeURIComponent(source.plugin)}/${encodeURIComponent(source.id)}/attach`;
-      const res = await fetchImpl(url, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json', accept: 'application/json' },
-        body: JSON.stringify({ item_id: itemId }),
-        ...(sig ? { signal: sig } : {}),
-      });
-      const json: unknown = await res.json().catch(() => ({}));
-      const obj = isRecord(json) ? json : {};
-      const blobId = typeof obj['id'] === 'string' ? obj['id'] : (typeof obj['blobId'] === 'string' ? obj['blobId'] : '');
-      if (!res.ok || !blobId) {
-        throw toAttachmentSourceError(res.status, obj, `Could not attach item (${res.status}).`);
-      }
-      return Object.freeze({
-        blobId,
-        name: typeof obj['filename'] === 'string' ? obj['filename'] : (itemId.split('/').pop() || 'attachment'),
-        mime: typeof obj['mime_type'] === 'string' ? obj['mime_type'] : 'application/octet-stream',
-        size: typeof obj['size_bytes'] === 'number' ? obj['size_bytes'] : 0,
-      });
-    },
-    async uploadSourceAttachment(source, file, sig): Promise<OmniboxAttachment> {
-      if (file.size > MAX_SOURCE_ATTACHMENT_BYTES) {
-        throw new AttachmentSourceError(`${file.name || 'File'} exceeds 2 MiB attachment limit.`, {
-          status: 413,
-          code: 'too_large',
-          reason: 'too_large',
-        });
-      }
-      const qs = new URLSearchParams({ filename: file.name || 'attachment' });
-      const url = `/api/attachments/sources/${encodeURIComponent(source.plugin)}/${encodeURIComponent(source.id)}/upload?${qs.toString()}`;
-      const res = await fetchImpl(url, {
-        method: 'POST',
-        headers: {
-          'content-type': file.type || 'application/octet-stream',
-          accept: 'application/json',
+    listAttachmentSourceItems: async (s, q) => (await loadOmniboxModule()).listAttachmentSourceItemsHttp(fetchImpl, s, q),
+    attachSourceItem: async (s, id, sig) => (await loadOmniboxModule()).attachSourceItemHttp(fetchImpl, s, id, sig),
+    uploadSourceAttachment: async (s, f, sig) => (await loadOmniboxModule()).uploadSourceAttachmentHttp(fetchImpl, s, f, sig),
+    submitFeedback: (req: FeedbackSubmitRequest): Promise<FeedbackSubmitOutcome> =>
+      postIdem(
+        '/api/feedback',
+        req.clientOpId,
+        {
+          title: req.title,
+          body: req.body,
+          images: req.images,
+          client_op_id: req.clientOpId,
+          ...(req.context !== null ? { context: req.context } : {}),
         },
-        body: file,
-        ...(sig ? { signal: sig } : {}),
-      });
-      const json: unknown = await res.json().catch(() => ({}));
-      const obj = isRecord(json) ? json : {};
-      const blobId = typeof obj['id'] === 'string' ? obj['id'] : (typeof obj['blobId'] === 'string' ? obj['blobId'] : '');
-      if (!res.ok || !blobId) {
-        throw toAttachmentSourceError(res.status, obj, `Upload failed (${res.status}).`);
-      }
-      return Object.freeze({
-        blobId,
-        name: typeof obj['filename'] === 'string' ? obj['filename'] : (file.name || 'attachment'),
-        mime: typeof obj['mime_type'] === 'string' ? obj['mime_type'] : (file.type || 'application/octet-stream'),
-        size: typeof obj['size_bytes'] === 'number' ? obj['size_bytes'] : file.size,
-      });
-    },
-    async submitFeedback(req: FeedbackSubmitRequest): Promise<FeedbackSubmitOutcome> {
-      try {
-        const res = await fetchImpl('/api/feedback', {
-          method: 'POST',
-          headers: {
-            'content-type': 'application/json',
-            'idempotency-key': req.clientOpId,
-          },
-          body: JSON.stringify({
-            title: req.title,
-            body: req.body,
-            images: req.images,
-            client_op_id: req.clientOpId,
-            ...(req.context !== null ? { context: req.context } : {}),
-          }),
-        });
-        const json: unknown = await res.json().catch(() => ({}));
-        const obj = isRecord(json) ? json : {};
-        const retryAfterMs = parseRetryAfterMs(res.headers.get('retry-after'));
-        if (res.status === 202) {
-          return {
-            ok: false,
-            retryable: true,
-            status: 202,
-            message: 'Feedback pending',
-            ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
-          };
-        }
-        if (res.ok) {
-          const id = typeof obj['id'] === 'string' ? obj['id'] : 'saved';
+        'Feedback pending',
+        (s) => `Feedback failed (${s})`,
+        (obj, meta) => {
           const taskId = typeof obj['task_id'] === 'string' ? obj['task_id'] : undefined;
-          const seq = typeof obj['seq'] === 'number' && Number.isSafeInteger(obj['seq']) ? obj['seq'] : undefined;
-          return {
-            ok: true,
-            id,
-            ...(taskId ? { taskId } : {}),
-            ...(seq !== undefined ? { seq } : {}),
-            ...(typeof obj['deduped'] === 'boolean' ? { deduped: obj['deduped'] } : {}),
-          };
-        }
-        const message = typeof obj['error'] === 'string' ? obj['error'] : `Feedback failed (${res.status})`;
-        const code = typeof obj['code'] === 'string' ? obj['code'] : undefined;
-        const retryable = res.status === 408 || res.status === 429 || res.status >= 500;
-        return {
-          ok: false,
-          retryable,
-          status: res.status,
-          message,
-          ...(code ? { code } : {}),
-          ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
-        };
-      } catch (err) {
-        return {
-          ok: false,
-          retryable: isNetworkError(err),
-          status: 0,
-          message: err instanceof Error ? err.message : String(err),
-        };
-      }
-    },
+          return { ok: true as const, id: typeof obj['id'] === 'string' ? obj['id'] : 'saved', ...(taskId ? { taskId } : {}), ...meta };
+        },
+      ),
     async fetchBootstrap(bootOpts) {
       const includeMessages = bootOpts?.includeMessages !== false;
       const reads: Record<string, unknown>[] = [{ Nodes: { tags: ['actor', 'agent'] } }];
@@ -7399,8 +7120,8 @@ export function createHttpWorkbenchBackend(
       if (!res.ok) return { mentions: [], messages: [] };
       const seqHdr = res.headers.get('x-imp-store-seq')?.trim() ?? '';
       const lastSeq = /^\d+$/.test(seqHdr) && Number.isSafeInteger(Number(seqHdr)) ? Number(seqHdr) : undefined;
-      const json: unknown = await res.json().catch(() => ({}));
-      const snap = isRecord(json) && isRecord(json['Snapshot']) ? json['Snapshot'] : null;
+      const json = await readObj(res);
+      const snap = isRecord(json['Snapshot']) ? json['Snapshot'] : null;
       const results = snap && Array.isArray(snap['results']) ? snap['results'] : [];
 
       const rawMentions: MentionCandidate[] = [];
@@ -7489,7 +7210,7 @@ export function createHttpWorkbenchBackend(
       }
       const rc = isRecord(data['next_cursor']) ? data['next_cursor'] : null;
       const bts = rc && typeof rc['before_ts'] === 'number' && Number.isFinite(rc['before_ts']) ? Math.trunc(rc['before_ts']) : null;
-      const bid = rc && typeof rc['before_id'] === 'string' && rc['before_id'].trim() ? rc['before_id'].trim() : '';
+      const bid = rc && trimStr(rc['before_id']);
       const nextCursor = bts !== null && bid ? Object.freeze({ beforeTs: bts, beforeId: bid }) : null;
       const hasMore = data['has_more'] === true && nextCursor !== null;
       return { messages, hasMore, nextCursor: hasMore ? nextCursor : null };
@@ -8011,10 +7732,12 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
   const summaryBadges: Record<string, (s: ChromeSummarySnapshot | null, t: string, la: number | null) => ChromeIndicator | null> = {
     tasks: (s, t, la) => {
       const k = s?.tasks ?? null;
-      const count = asNum(k ? k['count'] : s?.activeTasks);
+      const pr = String(k?.['preset'] ?? '');
+      if (pr === 'none') return null;
+      const count = asNum(k ? (k['hidden'] === true ? 0 : k['count']) : s?.activeTasks);
       const cap = asNum(k?.['cap']) || 99;
-      const blk = k && isRecord(k['by_status']) ? asNum(k['by_status']['blocked']) : 0;
-      const inc = /^(needs_(you|decision)|waiting_on_me|attention)$/.test(String(k?.['preset'] ?? ''));
+      const blk = asNum(k?.['blocked_count']);
+      const inc = /^(needs_(you|decision)|waiting_on_me|attention)$/.test(pr);
       const ap = inc ? 0 : (la ?? (asNum(k?.['pending_tool_access_count']) || asNum(s?.openApprovals)));
       const sec = blk + ap;
       if (!count && !sec) return null;
@@ -8022,7 +7745,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       const tone = (/^(neutral|accent|ok|warn|danger)$/.test(rt) ? rt : (count ? 'accent' : 'neutral')) as ChromeIndicatorTone;
       const ra = typeof k?.['aria_label'] === 'string' ? k['aria_label'].trim() : '';
       let lb = count ? (ra || `${t} · ${count} active`) : t;
-      if (blk) lb += `${count ? ', ' : ' · '}${blk} blocked`;
+      if (blk) lb += `${count ? ', ' : ' · '}${blk} task${blk === 1 ? '' : 's'} blocked`;
       if (ap) lb += `${count || blk ? ', ' : ' · '}${ap} awaiting approval`;
       return { tone, count, cap, ...(sec ? { secondary: { tone: blk ? 'danger' : 'warn', count: sec, cap } } : {}), tooltip: lb, ariaLabel: lb };
     },
@@ -8249,8 +7972,18 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
   let authRequired = inlinePluginManifest?.authRequired ?? bootSession?.authRequired ?? false;
   const authRequiredSig = signal<boolean>(authRequired);
   const setAuthRequired = (next: boolean): void => {
+    const changed = authRequired !== next;
     authRequired = next;
-    if (next) cancelNavIntentPrefetch?.();
+    if (changed && prefetch.setScope({ principal: computePrincipalHash(viewerUserName.peek(), next) })) {
+      resetPrefetchHints();
+      mruRoute = '';
+    }
+    if (next && !sseLive) {
+      cancelNavIntentPrefetch?.();
+      prefetch.setAuthState('unverified');
+    } else if (!next && changed && !signedOut && !edgeAuthPaused && state.sync.peek().authRequired !== true) {
+      prefetch.setAuthState('authenticated');
+    }
     if (authRequiredSig.peek() !== next) authRequiredSig.value = next;
   };
   const swShellState = signal<WorkbenchSwShellState>(
@@ -8282,13 +8015,50 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
   const principalHash = isStaticShell && !userNameMetaEl && !inlinePluginManifest?.userName && bootSession?.principalHash
     ? bootSession.principalHash
     : computePrincipalHash(initialUserNameMeta, authRequired);
+  const gSym = globalThis as Record<symbol, unknown>;
+  const prefetch = createPrefetchScheduler({
+    client,
+    cache: readCache ?? undefined,
+    scope: { instanceId, principal: principalHash, storeId },
+    authState: authRequired ? 'unverified' : 'authenticated',
+    hostConstraints: gSym[Symbol.for('imp.prefetch.hint.v1')] as HostConstraintHint | undefined,
+    bootQuiescent: false,
+  });
+  gSym[PREFETCH_SYMBOL] = prefetch;
+  doc.addEventListener('pointermove', (ev: PointerEvent) => {
+    if (ev.pointerType !== 'touch') prefetch.recordPointer(ev.clientX, ev.clientY);
+  }, { passive: true, signal: ac.signal });
+  const mruKey = (): string => `imp-ui-v2:mru:${instanceId}:${prefetch.scope.principal}:${prefetch.scope.storeId}`;
+  const idleHints = { unread_channel: '', needs_you: '' };
+  let mruRoute = '', lastIdleWarmSig = '', bootQuiescentDone = false;
+  const bootFetchDone = signal<boolean>(true);
+  let scheduleIdleWarm: (() => void) | null = null;
+  if (enableReadCache) {
+    try {
+      const raw = safeLocalStorage?.getItem(mruKey())?.trim().toLowerCase() ?? '';
+      if (/^[a-z0-9][a-z0-9_-]{0,47}$/.test(raw)) mruRoute = raw;
+    } catch { /* ignore */ }
+  }
+  const resetPrefetchHints = (): void => { idleHints.unread_channel = idleHints.needs_you = lastIdleWarmSig = ''; };
+  const pfExpire = (out?: boolean): void => {
+    cancelNavIntentPrefetch?.();
+    resetPrefetchHints();
+    if (out) prefetch.setScope({ principal: '', storeId: '' });
+    prefetch.setAuthState('expired');
+  };
+  const pfAuth = (): void => { if (!signedOut) { prefetch.setAuthState('authenticated'); scheduleIdleWarm?.(); } };
+  const setIdleWarmHint = (kind: 'unread_channel' | 'needs_you', value: string | null): void => {
+    const v = (value ?? '').trim();
+    if (idleHints[kind] !== v) { idleHints[kind] = v; scheduleIdleWarm?.(); }
+  };
   let bottombarRef: MountedWorkbenchBottombar | null = null;
   let badgeCacheDisabled = false;
   const badgeCacheKey = `imp-ui-v2:badges:${instanceId}:${principalHash}:${storeId}`;
   const clearBadgeCache = (clearOpts?: { readonly disable?: boolean }): void => {
     if (clearOpts?.disable) badgeCacheDisabled = true;
     bottombarRef?.clearSeededBadges(clearOpts);
-    try { safeLocalStorage?.removeItem(badgeCacheKey); } catch { /* ignore */ }
+    mruRoute = '';
+    try { safeLocalStorage?.removeItem(badgeCacheKey); safeLocalStorage?.removeItem(mruKey()); } catch { /* ignore */ }
   };
   let knownSchemaVersion = initialSchemaMeta ?? bootSession?.schemaVersion ?? 1;
   let coldUnboundSchema = initialSchemaMeta === undefined && bootSession?.schemaVersion === undefined;
@@ -8334,11 +8104,27 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
   const hasCheckedFeedbackDestination = (): boolean => {
     try { return getWebStorage('local', win ?? null)?.getItem(FEEDBACK_CHECKED_STORAGE_KEY) === '1'; } catch { return false; }
   };
-  let feedbackPluginEnabled = !initialDisabledMeta.includes('feedback');
-  if (!feedbackPluginEnabled) feedbackEnabled.value = readCachedFeedbackDestination();
+  const writeCachedFeedbackDestination = (hasDestination: boolean): void => {
+    try {
+      const ls = getWebStorage('local', win ?? null);
+      if (hasDestination) ls?.setItem(FEEDBACK_DESTINATION_STORAGE_KEY, '1');
+      else ls?.removeItem(FEEDBACK_DESTINATION_STORAGE_KEY);
+      ls?.setItem(FEEDBACK_CHECKED_STORAGE_KEY, '1');
+      ls?.removeItem('imp.wb.feedback_script.v1');
+    } catch { /* storage unavailable */ }
+  };
+  let feedbackPluginEnabled = inlinePluginManifest
+    ? !inlinePluginManifest.disabled.includes('feedback')
+    : !initialDisabledMeta.includes('feedback');
+  let manifestFeedbackDestination: boolean | undefined = inlinePluginManifest?.feedbackDestination;
+  const resolvePreSettingsFeedbackDestination = (): boolean =>
+    manifestFeedbackDestination !== undefined ? manifestFeedbackDestination : readCachedFeedbackDestination();
+  if (!feedbackPluginEnabled) feedbackEnabled.value = resolvePreSettingsFeedbackDestination();
   const feedbackSlotReserved = signal<boolean>(
     options.connectEvents !== false && options.backend === undefined
-    && !feedbackEnabled.peek() && !hasCheckedFeedbackDestination(),
+    && !feedbackEnabled.peek()
+    && manifestFeedbackDestination === undefined
+    && !hasCheckedFeedbackDestination(),
   );
   const syncPhase = signal<'live' | 'reconnecting' | 'offline'>(
     win?.navigator && win.navigator.onLine === false ? 'offline' : 'live',
@@ -8392,7 +8178,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
         latestAssetManifestHash = manifestHash;
         latestManifestBuildId = id;
       }
-      const cssId = typeof d['css_build_id'] === 'string' ? d['css_build_id'].trim() : '';
+      const cssId = trimStr(d['css_build_id']);
       return {
         uiBuildId: id,
         ...(cssId ? { cssBuildId: cssId } : {}),
@@ -8470,7 +8256,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
           const r = await client.fetch('/api/version', { cache: 'no-store', signal: ac.signal });
           if (r.ok) {
             const d: unknown = await r.json().catch(() => null);
-            const srv = isRecord(d) && typeof d['ui_build_id'] === 'string' ? d['ui_build_id'].trim() : '';
+            const srv = isRecord(d) && trimStr(d['ui_build_id']);
             if (srv && srv !== hotReload.loadedBuildId()) newerUnstaged = true;
           } else {
             offlineNow = true;
@@ -8562,8 +8348,6 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     }
   };
   let isPluginLoadedRef: ((pluginName: string) => boolean) | null = null;
-  let warmPluginForView: ((viewId: string) => void) | null = null;
-  let warmPluginForCommand: ((commandId: string) => void) | null = null;
   let cancelNavIntentPrefetch: (() => void) | null = null;
   let promotePluginForCommand: ((commandId: string) => Promise<boolean> | null) | null = null;
   let ensureSettingsHydratedRef: (() => Promise<SettingsSnapshot | null>) | null = null;
@@ -8692,7 +8476,6 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
   };
 
   // Global P0/P1/P2 frame scheduler & 3-state view lifecycle (specs/instant-local-ui.md M1.4).
-  const errStr = (e: unknown): string => (e instanceof Error ? e.message : String(e));
   const sw = win as (Window & {
     requestIdleCallback?: (cb: (d: IdleDeadlineLike) => void, opts?: { readonly timeout: number }) => number;
     cancelIdleCallback?: (id: number) => void;
@@ -9069,6 +8852,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
   };
   const chromeSummary = signal<ChromeSummarySnapshot | null>(null);
   let hasChromeSummary = false;
+  let lastChromeSeq = -1;
   let lastChromeApprovals: number | null = null;
   let lastChromeTasksJson = '';
   let lastChromeExtrasJson = '';
@@ -9085,6 +8869,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     clearApprovalsFallbackTimer();
     approvalsInitialRefreshSent = false;
     hasChromeSummary = false;
+    lastChromeSeq = -1;
     lastChromeApprovals = null;
     lastChromeTasksJson = '';
     lastChromeExtrasJson = '';
@@ -9741,13 +9526,14 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
         edgeAuthPaused = false;
         storeTransport?.resumeAuth();
         state.resumeAuth();
+        pfAuth();
         if (edgePendingScopes.size > 0) scheduleEdgeScopeFlush();
       },
       onReconnecting: () => { sseLive = false; syncPhase.value = 'reconnecting'; },
       onAuthExpired: async () => {
         sseLive = false;
         edgeAuthPaused = true;
-        cancelNavIntentPrefetch?.();
+        pfExpire();
         resetChromeSummary();
         approvals?.reset();
         storeTransport?.pauseAuth();
@@ -9834,15 +9620,25 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       if (isRecord(cs)) {
         const w = cs['waiting_count'], a = cs['open_approvals'], t = cs['active_tasks'];
         if (typeof w === 'number' && typeof a === 'number' && typeof t === 'number') {
+          // Match sse_worker.ts: splice_chrome_summary_frame emits rail extras at top level.
+          const ex: Record<string, unknown> = {};
+          let hx = false;
+          for (const k of Object.keys(cs)) {
+            if (!isProtoKey(k) && !/^(seq|store_id|waiting_(for_me_)?count|open_approvals|active_tasks|tasks)$/.test(k)) {
+              ex[k] = cs[k];
+              hx = true;
+            }
+          }
+          const sq = cs['seq'];
           applyChromeSummaryRef?.({
-            seq: typeof cs['seq'] === 'number' ? cs['seq'] : payload.as_of_seq,
+            seq: typeof sq === 'number' && Number.isFinite(sq) && sq >= 0 ? sq : payload.as_of_seq,
             storeId: typeof cs['store_id'] === 'string' && cs['store_id'] ? cs['store_id'] : sid,
             waitingCount: w,
             waitingForMeCount: typeof cs['waiting_for_me_count'] === 'number' ? cs['waiting_for_me_count'] : 0,
             openApprovals: a,
             activeTasks: t,
             tasks: isRecord(cs['tasks']) ? cs['tasks'] : null,
-            ...(isRecord(cs['extras']) ? { extras: cs['extras'] } : {}),
+            ...(hx ? { extras: ex } : {}),
           });
         }
       }
@@ -9862,7 +9658,13 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
         readCache?.applyDomainRevEvent(delta);
       },
       onConnectionState: (connState) => {
-        if (ac.signal.aborted || signedOut || !readCache) return;
+        if (ac.signal.aborted || signedOut) return;
+        if (connState === 'auth_required') pfExpire();
+        else if (connState === 'live' && !edgeAuthPaused) {
+          if (!forcedOffline) sseLive = true;
+          pfAuth();
+        }
+        if (!readCache) return;
         const activeSid = state.sync.peek().storeId || storeId;
         if (connState === 'reconnecting' || connState === 'offline') {
           sawSseDrop = true;
@@ -9901,13 +9703,17 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
         if (curSync.authRequired === true || (curSync.phase as string) === 'paused_auth') return;
         const activeSid = curSync.storeId || storeId;
         if (sum.storeId && sum.storeId !== activeSid) return;
+        const prev = chromeSummary.peek();
+        const sameStore = Boolean(prev && prev.storeId === sum.storeId);
+        // Drop stale slow /api/boot frames while allowing equal-seq telemetry refreshes.
+        if (sameStore && sum.seq < lastChromeSeq) return;
+        lastChromeSeq = sameStore ? Math.max(lastChromeSeq, sum.seq) : sum.seq;
         hasChromeSummary = true;
         clearApprovalsFallbackTimer();
         const tasksObj = sum.tasks ? (sum.tasks as JsonObject) : null;
         const tasksJson = tasksObj ? JSON.stringify(tasksObj) : '';
         const extrasObj = sum.extras ? (sum.extras as JsonObject) : null;
         const extrasJson = extrasObj ? JSON.stringify(extrasObj) : '';
-        const prev = chromeSummary.peek();
         if (
           !prev ||
           prev.storeId !== sum.storeId ||
@@ -10722,6 +10528,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     if (signedOut || ac.signal.aborted) return;
     signedOut = true;
     clearBadgeCache({ disable: true });
+    pfExpire(true);
     wipeEdgeCache();
     resetSettingsRemoteStateRef?.(true);
     onClearFilters?.(false);
@@ -10931,6 +10738,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     if (!isClientOffline()) {
       const initViewRaw = explicitSettingsBoot ? 'settings' : ((initialSearch.get('view') ?? '').trim() || 'chat');
       const initChannel = (initialSearch.get('channel') ?? '').trim() || 'main';
+      bootFetchDone.value = false;
       void readCache.fetchBoot({
         storeId,
         view: resolveBootViewName(initViewRaw),
@@ -10954,7 +10762,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
             signal: ac.signal,
           }).catch(() => undefined);
         }
-      }).catch(() => undefined);
+      }).catch(() => undefined).finally(() => { bootFetchDone.value = true; });
     }
   }
   let bootPageWarm: Promise<void> | null = null;
@@ -11306,6 +11114,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     },
   });
   keyEngineRef = keyEngine;
+  keyEngine.setContext('view.id', params.peek().view);
 
   const filterInstanceId =
     client.instanceId
@@ -11338,7 +11147,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       try {
         mw.setParams(viewFilters.projectWidgetParams(p, mw.kind, viewer));
       } catch (err) {
-        pushError(`widget ${mw.kind} params: ${err instanceof Error ? err.message : String(err)}`);
+        pushError(`widget ${mw.kind} params: ${errStr(err)}`);
       }
     };
     // Deliver inactive widgets first inside one batch so the active view wins any shared route bus.
@@ -11461,6 +11270,11 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       navToasts.clear();
       navLayouts.clear({ persist: true });
       cancelNavIntentPrefetch?.();
+      resetPrefetchHints();
+      prefetch.setAuthState('unverified');
+      if (!signedOut && !edgeAuthPaused && state.sync.peek().authRequired !== true && (!authRequired || sseLive)) {
+        prefetch.setAuthState('authenticated');
+      }
       resetAttachmentRecentsRef?.();
       recentIdlePrefetched = false;
       if (cleanUid && uidRotated) {
@@ -11831,9 +11645,22 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     }
     const mode = opts?.history ?? 'push';
     const prevEntry = mode === 'push' ? captureNavEntry(prev) : null;
+    const pfSid = state.sync.peek().storeId || storeId;
     if (next.view !== prev.view) {
+      void prefetch.consume(`view:${next.view}`);
+      const np = resolveViewProjectionUrl(next.view, { channel: next.channel || 'main', storeId: pfSid });
+      if (np) void prefetch.consume(np);
+      cancelNavIntentPrefetch?.();
+      const defId = resolveActiveRoutePage(pageRegistry.peek(), '', configuredDefaultView.peek())?.id;
+      if (next.view && next.view !== defId) {
+        mruRoute = next.view;
+        if (!badgeCacheDisabled) try { safeLocalStorage?.setItem(mruKey(), mruRoute); } catch { /* ignore */ }
+      }
       lastActiveParamsByPage.set(prev.view, prev);
       omniboxRef?.element.closeModal();
+    }
+    if ((next.channel ?? '') !== (prev.channel ?? '')) {
+      void prefetch.consume(resolveChannelHeadUrl(next.channel || 'main', pfSid));
     }
     if (didDraftContextChange(prev, next)) {
       omniboxRef?.flushActiveDraft();
@@ -12376,7 +12203,6 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       navigator: (win?.navigator ?? null) as PrefetchNetworkEnv['navigator'],
     });
   const activeVideoPreviews = new Map<string, () => void>();
-  let videoPreviewLimiter: { run<T>(fn: () => Promise<T>, signal?: AbortSignal): Promise<T> } | null = null;
   const revokeAllVideoPreviews = (): void => {
     for (const revoke of [...activeVideoPreviews.values()]) {
       try { revoke(); } catch { /* ignore */ }
@@ -12409,6 +12235,9 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     lastAttachmentStoreId = nextStoreId;
     untrack(() => {
       clearBadgeCache({ disable: true });
+      resetPrefetchHints();
+      mruRoute = '';
+      prefetch.setScope({ storeId: nextStoreId });
       clearDraftsMemory();
       resetAttachmentRecents();
       recentIdlePrefetched = false;
@@ -12426,7 +12255,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       ? (err as { status: number }).status
       : 0;
     if (status === 401 && !ac.signal.aborted) {
-      cancelNavIntentPrefetch?.();
+      pfExpire();
       resetAttachmentRecents();
       void activeOfflineCache.handleAuthRequired().catch(() => undefined);
     }
@@ -12688,224 +12517,34 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     draftKey: string,
     sig?: AbortSignal,
   ): Promise<OmniboxAttachment> => {
-    const missingErr = () => new AttachmentSourceError(`'${item.name}' is no longer available.`, {
-      status: 404,
-      code: 'not_found',
-      reason: 'blob_missing',
-    });
-    if (!BLOB_ID_RE.test(item.blobId)) throw missingErr();
-    const myEpoch = recentScopeEpoch;
-    const targetStoreId = getActiveAttachmentStoreId();
-    const cacheMatched = isAttachmentCacheStoreMatched();
-    const localMeta = cacheMatched
-      ? await activeOfflineCache.getBlobMeta(item.blobId).catch(() => null)
-      : null;
-    if (sig?.aborted || myEpoch !== recentScopeEpoch) throw new DOMException('Aborted', 'AbortError');
-    const att: OmniboxAttachment = Object.freeze({
-      blobId: item.blobId,
-      name: item.name,
-      mime: item.mime,
-      size: item.size,
-    });
-    if (isAttachmentOffline()) {
-      if (!localMeta) throw makeOfflineAttachmentError();
-      const local = await activeOfflineCache.getBlob(item.blobId).catch(() => null);
-      if (sig?.aborted || myEpoch !== recentScopeEpoch) throw new DOMException('Aborted', 'AbortError');
-      if (!local) throw makeOfflineAttachmentError();
-      await activeOfflineCache.addBlobPin(item.blobId, draftBlobPinRef(draftKey)).catch(() => false);
-      return att;
-    }
-    if (localMeta?.state === 'staged') {
-      await activeOfflineCache.addBlobPin(item.blobId, draftBlobPinRef(draftKey)).catch(() => false);
-      return att;
-    }
+    const myEpoch = recentScopeEpoch, targetStoreId = getActiveAttachmentStoreId(), cacheMatched = isAttachmentCacheStoreMatched();
     const canCheck = canFetchRecentAttachments || typeof options.backend?.checkBlobExists === 'function';
-    if (canCheck && backend.checkBlobExists) {
-      let exists: boolean;
-      try {
-        exists = targetStoreId !== 'default'
-          ? await backend.checkBlobExists(item.blobId, sig, targetStoreId)
-          : await backend.checkBlobExists(item.blobId, sig);
-      } catch (err) {
-        if (myEpoch === recentScopeEpoch) handleAttachmentAuthError(err);
-        throw err;
-      }
-      if (sig?.aborted || myEpoch !== recentScopeEpoch) throw new DOMException('Aborted', 'AbortError');
-      if (!exists) throw missingErr();
-    }
-    if (localMeta && cacheMatched) {
-      await activeOfflineCache.addBlobPin(item.blobId, draftBlobPinRef(draftKey)).catch(() => false);
-    }
-    return att;
-  };
-  const readBoundedVideoBlob = async (
-    res: Response,
-    safeMime: string,
-    maxBytes: number,
-    sig?: AbortSignal,
-  ): Promise<Blob | null> => {
-    const rawLen = res.headers.get('content-length');
-    if (rawLen !== null) {
-      const parsedLen = Number(rawLen);
-      if (Number.isFinite(parsedLen) && parsedLen > maxBytes) {
-        void res.body?.cancel().catch(() => undefined);
-        return null;
-      }
-    }
-    if (!res.body || typeof res.body.getReader !== 'function') {
-      const blob = await res.blob();
-      return blob.size <= maxBytes ? blob : null;
-    }
-    const reader = res.body.getReader();
-    const chunks: Uint8Array<ArrayBuffer>[] = [];
-    let total = 0;
-    try {
-      while (true) {
-        if (sig?.aborted || ac.signal.aborted || signedOut) {
-          void reader.cancel().catch(() => undefined);
-          return null;
-        }
-        const { done, value } = await reader.read();
-        if (done) break;
-        if (!value || value.byteLength === 0) continue;
-        total += value.byteLength;
-        if (total > maxBytes) {
-          void reader.cancel().catch(() => undefined);
-          return null;
-        }
-        const copy = new Uint8Array(value.byteLength);
-        copy.set(value);
-        chunks.push(copy);
-      }
-    } finally {
-      try { reader.releaseLock(); } catch { /* ignore */ }
-    }
-    return new Blob(chunks, { type: safeMime });
+    return (await loadOmniboxModule()).verifyRecentAttachmentLazy({
+      item, draftKey, sig, storeId: targetStoreId, cacheMatched, cache: activeOfflineCache,
+      sameEpoch: () => myEpoch === recentScopeEpoch,
+      isOffline: isAttachmentOffline, offlineErr: makeOfflineAttachmentError,
+      checkExists: canCheck && backend.checkBlobExists ? (id, s, sid) => backend.checkBlobExists!(id, s, sid) : undefined,
+      onAuthErr: handleAttachmentAuthError,
+    });
   };
   const acquireAttachmentPreview = async (
     item: AttachmentPreviewItem,
     sig?: AbortSignal,
     pOpts?: AttachmentPreviewOptions,
   ): Promise<AttachmentPreviewLease | null> => {
-    if (!BLOB_ID_RE.test(item.blobId) || sig?.aborted || signedOut || ac.signal.aborted || !isAttachmentCacheStoreMatched()) {
-      return null;
-    }
-    const myEpoch = recentScopeEpoch;
-    const targetStoreId = getActiveAttachmentStoreId();
+    if (!BLOB_ID_RE.test(item.blobId) || sig?.aborted || signedOut || ac.signal.aborted || !isAttachmentCacheStoreMatched()) return null;
+    const myEpoch = recentScopeEpoch, targetStoreId = getActiveAttachmentStoreId();
+    const sameEpoch = () => myEpoch === recentScopeEpoch;
+    const isStale = () => Boolean(sig?.aborted || signedOut || ac.signal.aborted || !sameEpoch());
     const om = await loadOmniboxModule();
-    if (
-      sig?.aborted
-      || signedOut
-      || ac.signal.aborted
-      || myEpoch !== recentScopeEpoch
-      || getActiveAttachmentStoreId() !== targetStoreId
-      || !isAttachmentCacheStoreMatched()
-    ) {
-      return null;
-    }
-    const kind = om.classifyAttachmentPreviewKind(item.mime);
-    if (!kind) return null;
-    if (kind === 'image') {
-      const off = isAttachmentOffline();
-      if (off) {
-        const hasCachedImg = await activeOfflineCache.hasBlob(item.blobId).catch(() => false);
-        if (sig?.aborted || ac.signal.aborted || signedOut || myEpoch !== recentScopeEpoch) return null;
-        if (!hasCachedImg) throw makeOfflineAttachmentError();
-      }
-      const requestedThumb = pOpts?.thumbWidth ?? RECENT_PREVIEW_THUMB_WIDTH;
-      const useThumb = item.thumbUrl !== undefined || item.width === undefined || item.width > requestedThumb;
-      const lease = await activeOfflineCache.acquireBlobUrl(item.blobId, {
-        ...(sig ? { signal: sig } : {}),
-        filename: item.name,
-        storeId: targetStoreId,
-        ...(useThumb ? { thumbWidth: requestedThumb } : {}),
-        ...(off ? { cacheOnly: true } : {}),
-        ...(pOpts?.prefetch ? { priority: 'low' as const } : {}),
-        ...(pOpts?.visible !== undefined ? { visible: pOpts.visible } : {}),
-        ...(pOpts?.onRevoke ? { onRevoke: pOpts.onRevoke } : {}),
-      });
-      if (
-        !lease.safeInline
-        || lease.revoked
-        || sig?.aborted
-        || ac.signal.aborted
-        || signedOut
-        || myEpoch !== recentScopeEpoch
-      ) {
-        lease.release();
-        return null;
-      }
-      return {
-        url: lease.url,
-        kind: 'image',
-        get revoked() { return lease.revoked; },
-        setVisible: (visible) => lease.setVisible(visible),
-        release: () => lease.release(),
-      };
-    }
-    if (pOpts?.prefetch || typeof URL?.createObjectURL !== 'function') return null;
-    const safeMime = item.mime.split(';')[0]?.trim().toLowerCase() ?? '';
-    const hasCached = await activeOfflineCache.hasBlob(item.blobId).catch(() => false);
-    if (sig?.aborted || ac.signal.aborted || signedOut || myEpoch !== recentScopeEpoch) return null;
-    const cached = hasCached ? await activeOfflineCache.getBlob(item.blobId).catch(() => null) : null;
-    if (sig?.aborted || ac.signal.aborted || signedOut || myEpoch !== recentScopeEpoch) return null;
-    let data: Blob;
-    if (cached) {
-      data = cached.data;
-    } else {
-      if (isAttachmentOffline()) throw makeOfflineAttachmentError();
-      if (!canPrefetchAttachments()) return null;
-      if (typeof item.size === 'number' && item.size > MAX_UNCACHED_VIDEO_PREVIEW_BYTES) return null;
-      if (!videoPreviewLimiter) videoPreviewLimiter = om.createConcurrencyLimiter(1);
-      const fetched = await videoPreviewLimiter.run(async () => {
-        if (sig?.aborted || ac.signal.aborted || signedOut || myEpoch !== recentScopeEpoch) return null;
-        const path = targetStoreId !== 'default'
-          ? `/api/blobs/${item.blobId}?${new URLSearchParams({ store_id: targetStoreId }).toString()}`
-          : `/api/blobs/${item.blobId}`;
-        const res = await client.fetch(path, {
-          method: 'GET',
-          priority: 'low',
-          ...(sig ? { signal: sig } : {}),
-        });
-        if (!res.ok) {
-          const err = Object.assign(new Error(`Blob fetch failed (${res.status})`), { status: res.status });
-          if (myEpoch === recentScopeEpoch) handleAttachmentAuthError(err);
-          throw err;
-        }
-        return readBoundedVideoBlob(res, safeMime, MAX_UNCACHED_VIDEO_PREVIEW_BYTES, sig);
-      }, sig);
-      if (!fetched || sig?.aborted || ac.signal.aborted || signedOut || myEpoch !== recentScopeEpoch) return null;
-      data = fetched;
-      if (data.size > 0 && data.size <= MAX_ATTACHMENT_BYTES && isAttachmentCacheStoreMatched()) {
-        void activeOfflineCache.putBlob(item.blobId, data, {
-          mime: safeMime,
-          filename: item.name,
-          state: 'cached',
-          pinned: 0,
-        }).catch(() => false);
-      }
-    }
-    const typed = data.type === safeMime ? data : new Blob([data], { type: safeMime });
-    const url = URL.createObjectURL(typed);
-    let released = false;
-    const teardown = (notify: boolean): void => {
-      if (released) return;
-      released = true;
-      sig?.removeEventListener('abort', release);
-      activeVideoPreviews.delete(url);
-      try { URL.revokeObjectURL(url); } catch { /* ignore */ }
-      if (notify && pOpts?.onRevoke) {
-        try { pOpts.onRevoke(); } catch { /* isolate callback failure */ }
-      }
-    };
-    const release = (): void => teardown(false);
-    activeVideoPreviews.set(url, () => teardown(true));
-    if (sig?.aborted || ac.signal.aborted || signedOut || myEpoch !== recentScopeEpoch) {
-      release();
-      return null;
-    }
-    sig?.addEventListener('abort', release, { once: true });
-    return { url, kind: 'video', get revoked() { return released; }, release };
+    if (isStale() || getActiveAttachmentStoreId() !== targetStoreId || !isAttachmentCacheStoreMatched()) return null;
+    return om.acquireAttachmentPreviewLazy({
+      item, sig, opts: pOpts, storeId: targetStoreId, cache: activeOfflineCache,
+      fetchImpl: (p, i) => client.fetch(p, i), activeVideos: activeVideoPreviews,
+      isStale, sameEpoch, isCacheMatched: isAttachmentCacheStoreMatched,
+      isOffline: isAttachmentOffline, offlineErr: makeOfflineAttachmentError,
+      canPrefetch: canPrefetchAttachments, onAuthErr: handleAttachmentAuthError,
+    });
   };
   const uploadOrStageAttachment = async (
     file: File,
@@ -13283,18 +12922,19 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       serializeWorkbenchPageForCache(pg),
     ]);
 
+  const pageSplitCfg = (pg: WorkbenchPageDescriptor) => pg.split ?? {
+    ratios: [0.64, 0.36] as const,
+    minSizesPx: [360, 300] as const,
+    persistKey: `${pg.id}.split`,
+    allowSwapFloat: false,
+    drawerBelowPx: DRAWER_BREAKPOINT_PX,
+    stackBelowPx: MOBILE_BREAKPOINT_PX,
+  };
   const createPageDomEntry = (pg: WorkbenchPageDescriptor): PageDomEntry => {
     const pac = new AbortController();
     const primSlotId = pg.mode === 'frame' ? `frame:${pg.id}:primary` : (pg.widget ?? `page:${pg.id}`);
     if (pg.layout === 'split') {
-      const sp = pg.split ?? {
-        ratios: [0.64, 0.36] as const,
-        minSizesPx: [360, 300] as const,
-        persistKey: `${pg.id}.split`,
-        allowSwapFloat: false,
-        drawerBelowPx: DRAWER_BREAKPOINT_PX,
-        stackBelowPx: MOBILE_BREAKPOINT_PX,
-      };
+      const sp = pageSplitCfg(pg);
       const split = doc.createElement('imp-split') as ImpSplit;
       split.id = pg.id;
       split.className = 'imp-wb-page-split';
@@ -13512,6 +13152,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     void pageRegistry.value;
     const s = state.sync.value;
     if (s.authRequired === true || (s.phase as string) === 'paused_auth') {
+      pfExpire();
       resetChromeSummary();
       approvals?.reset();
     } else {
@@ -13610,6 +13251,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     return ctrl;
   };
   const ensureFeedbackController = (): Promise<WorkbenchFeedbackController | null> => {
+    void prefetch.consume('feedback');
     if (feedbackCtrl) return Promise.resolve(feedbackCtrl);
     if (ac.signal.aborted || signedOut) return Promise.resolve(null);
     if (loadedFeedbackModule) return Promise.resolve(instantiateFeedbackController(loadedFeedbackModule));
@@ -13622,7 +13264,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       (err: unknown) => {
         if (feedbackCtrlPromise === pending) feedbackCtrlPromise = null;
         if (!ac.signal.aborted) {
-          pushError(`feedback: ${err instanceof Error ? err.message : String(err)}`);
+          pushError(`feedback: ${errStr(err)}`);
         }
         return null;
       },
@@ -13757,14 +13399,12 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
         if (!isRecord(item) || typeof item['label'] !== 'string') continue;
         const label = item['label'].trim();
         if (!label) continue;
-        const title = typeof item['title'] === 'string' && item['title'].trim() ? item['title'].trim() : undefined;
-        const meta = typeof item['meta'] === 'string' && item['meta'].trim() ? item['meta'].trim() : undefined;
+        const title = optStr(item['title']);
+        const meta = optStr(item['meta']);
         const badge = typeof item['badge'] === 'number' && Number.isFinite(item['badge']) && item['badge'] >= 1
           ? Math.floor(item['badge'])
           : undefined;
-        const badgeIcon = typeof item['badgeIcon'] === 'string' && item['badgeIcon'].trim()
-          ? item['badgeIcon'].trim()
-          : undefined;
+        const badgeIcon = optStr(item['badgeIcon']);
         const rawMentionBadge = typeof item['mentionBadge'] === 'number'
           && Number.isFinite(item['mentionBadge'])
           && item['mentionBadge'] >= 1
@@ -13955,7 +13595,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       const raw = (ev as CustomEvent<unknown>).detail;
       if (!isRecord(raw)) return;
       const regSignal = raw['signal'] instanceof AbortSignal ? raw['signal'] : undefined;
-      const taskId = typeof raw['taskId'] === 'string' ? raw['taskId'].trim() : '';
+      const taskId = trimStr(raw['taskId']);
       if (!taskId) {
         if (regSignal && taskTargetReg && taskTargetReg.signal !== regSignal) return;
         clearTaskTargetReg();
@@ -13963,7 +13603,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
         return;
       }
       if (regSignal?.aborted) return;
-      const rawTid = typeof raw['threadId'] === 'string' ? raw['threadId'].trim() : '';
+      const rawTid = trimStr(raw['threadId']);
       const threadId = rawTid.length > 0 ? rawTid : null;
       const prev = activeTaskTarget.peek();
       if (!prev || prev.taskId !== taskId || prev.threadId !== threadId) {
@@ -14559,9 +14199,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       if (!mb) return false;
       body = typeof mb['body'] === 'string' ? mb['body'] : '';
       channel = normalizeChannelId(mb['channel']);
-      replyTo = (typeof mb['reply_to'] === 'string' && mb['reply_to'].trim())
-        || (typeof mb['thread_id'] === 'string' && mb['thread_id'].trim())
-        || '';
+      replyTo = trimStr(mb['reply_to']) || trimStr(mb['thread_id']);
       atts = extractOutboxAttachments(mb['attachments']);
     }
     const target: WorkbenchOmniboxTarget = taskId
@@ -14582,20 +14220,17 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     page: WorkbenchPageDescriptor,
   ) => ((host: HTMLElement, signal: AbortSignal) => void | (() => void)) | undefined = () => undefined;
 
-  let navPrefetchEpoch = 0;
-  let navDwellTimer: ReturnType<typeof setTimeout> | null = null;
   let navDwellKey = '';
+  let navPromotedKey = '';
   const warmedNavTargets = new Set<string>();
   const clearNavDwell = (): void => {
-    if (navDwellTimer !== null) {
-      clearTimeout(navDwellTimer);
-      navDwellTimer = null;
-    }
+    if (navDwellKey && navDwellKey !== navPromotedKey) prefetch.cancel(navDwellKey);
     navDwellKey = '';
   };
   const resetNavIntentPrefetch = (): void => {
-    navPrefetchEpoch++;
-    clearNavDwell();
+    if (navDwellKey) prefetch.cancel(navDwellKey);
+    if (navPromotedKey) prefetch.cancel(navPromotedKey);
+    navDwellKey = navPromotedKey = '';
   };
   cancelNavIntentPrefetch = resetNavIntentPrefetch;
   const isNavPrefetchAllowed = (): boolean => {
@@ -14605,122 +14240,122 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     return canPrefetchNavChunk({
       aborted: ac.signal.aborted,
       signedOut,
-      authRequired: authRequiredSig.peek(),
+      authRequired: (authRequiredSig.peek() && !sseLive) || state.sync.peek().authRequired === true || edgeAuthPaused,
       online: !isClientOffline() && (nav?.onLine ?? true),
       hidden: doc.hidden || doc.visibilityState === 'hidden',
       connection: nav?.connection ?? null,
     });
   };
-  const warmSettingsChunkOnce = (): void => {
-    if (disabledPlugins.peek().includes('workbench')) return;
-    void primeSettingsAuxRef?.();
-    if (!warmedNavTargets.has('chunk:settings')) {
-      warmedNavTargets.add('chunk:settings');
-      void loadSettingsModule().catch(() => { warmedNavTargets.delete('chunk:settings'); });
-    }
-    if (hasImplicitProviderSetup && !warmedNavTargets.has('chunk:providers')) {
-      warmedNavTargets.add('chunk:providers');
-      void loadProviderOnboardingModule().catch(() => { warmedNavTargets.delete('chunk:providers'); });
-    }
+  const warmChunk = (k: string, fn: () => Promise<unknown>): Promise<unknown> | undefined =>
+    warmedNavTargets.has(k) ? undefined : (warmedNavTargets.add(k), fn().catch((e: unknown) => { warmedNavTargets.delete(k); throw e; }));
+  const warmSettingsChunkOnce = (): Promise<unknown> =>
+    disabledPlugins.peek().includes('workbench')
+      ? Promise.resolve()
+      : (void primeSettingsAuxRef?.(), Promise.all([
+          warmChunk('s', loadSettingsModule),
+          hasImplicitProviderSetup ? warmChunk('p', loadProviderOnboardingModule) : undefined,
+        ]));
+  const findPage = (id: string) => {
+    const r = pageRegistry.peek();
+    return id ? (r.byId.get(id) ?? r.aliasById.get(id)?.page) : undefined;
   };
-  const warmFeedbackChunkOnce = (): void => {
-    if (!feedbackEnabled.peek()) return;
-    if (warmedNavTargets.has('chunk:feedback')) return;
-    warmedNavTargets.add('chunk:feedback');
-    void loadFeedbackModule().catch(() => { warmedNavTargets.delete('chunk:feedback'); });
+  const buildNavIntent = (t: string): [string, PrefetchLoader, (string | undefined)?] | null => {
+    if (!t) return null;
+    const sid = state.sync.peek().storeId || storeId;
+    const mk = (k: string, fn: PrefetchLoader, d?: string): [string, PrefetchLoader, (string | undefined)?] =>
+      [k, (c) => (isNavPrefetchAllowed() ? fn(c) : undefined), d];
+    if (t === 'feedback') {
+      return feedbackEnabled.peek() && !warmedNavTargets.has('f') ? mk(t, () => warmChunk('f', loadFeedbackModule)) : null;
+    }
+    if (t.startsWith('ch:')) {
+      const ch = t.slice(3);
+      if (!ch || !enableReadCache) return null;
+      const k = resolveChannelHeadUrl(ch, sid);
+      return mk(k, (c) => c.fetch(k), `feed:${ch}`);
+    }
+    if (t.startsWith('view:')) {
+      const pg = findPage(t.slice(5).trim().toLowerCase()), p = params.peek();
+      if (!pg || pg.mode !== 'module' || pg.id === p.view || disabledPlugins.peek().includes(pg.plugin)) return null;
+      const ch = (p.channel || 'main').trim();
+      const proj = enableReadCache ? resolveViewProjectionUrl(pg.id, { channel: ch, storeId: sid }) : '';
+      const dom = proj ? (proj.startsWith('/api/feed?') ? `feed:${ch}` : resolveBootViewName(pg.id)) : undefined;
+      const fp = (c: PrefetchContext) => (proj && !readCache?.peek(proj)?.fresh ? c.fetch(proj) : undefined);
+      const warm: (() => Promise<unknown> | undefined) | null =
+        pg.id === SETTINGS_PAGE_ID ? (warmedNavTargets.has('s') ? null : warmSettingsChunkOnce)
+        : pg.id === DRAFTS_PAGE_ID ? (warmedNavTargets.has('d') ? null : () => warmChunk('d', loadDraftsModule))
+        : pg.plugin === 'workbench' || isPluginLoadedRef?.(pg.plugin) ? null
+        : () => ensurePluginLoadedRef?.(pg.plugin);
+      if (warm) return mk(`view:${pg.id}`, (c) => Promise.all([warm(), fp(c)]), dom);
+      return proj && (pg.id === SETTINGS_PAGE_ID || pg.plugin !== 'workbench') ? mk(proj, (c) => c.fetch(proj), dom) : null;
+    }
+    if (t.startsWith('cmd:')) {
+      const cmd = t.slice(4).trim();
+      if (!cmd) return null;
+      if (cmd === 'workbench.feedback.open') return buildNavIntent('feedback');
+      if (cmd.startsWith(VIEW_CMD_PREFIX)) return buildNavIntent(`view:${cmd.slice(VIEW_CMD_PREFIX.length)}`);
+      return mk(`cmd:${cmd}`, () => promotePluginForCommand?.(cmd));
+    }
+    return null;
   };
-  const warmDraftsChunkOnce = (): void => {
-    if (disabledPlugins.peek().includes('workbench') || warmedNavTargets.has('chunk:drafts')) return;
-    warmedNavTargets.add('chunk:drafts');
-    void loadDraftsModule().catch(() => { warmedNavTargets.delete('chunk:drafts'); });
-  };
-  const executeNavIntentWarm = (target: string): void => {
-    if (!target || !isNavPrefetchAllowed()) return;
-    if (target === 'feedback') {
-      warmFeedbackChunkOnce();
-      return;
-    }
-    if (target.startsWith('view:')) {
-      const vid = target.slice('view:'.length).trim().toLowerCase();
-      if (!vid) return;
-      const reg = pageRegistry.peek();
-      const pg = reg.byId.get(vid) ?? reg.aliasById.get(vid)?.page;
-      if (!pg || pg.mode !== 'module') return;
-      if (pg.id === SETTINGS_PAGE_ID) {
-        warmSettingsChunkOnce();
-        return;
-      }
-      if (pg.id === DRAFTS_PAGE_ID) {
-        warmDraftsChunkOnce();
-        return;
-      }
-      if (pg.plugin === 'workbench' || disabledPlugins.peek().includes(pg.plugin)) return;
-      warmPluginForView?.(pg.id);
-      return;
-    }
-    if (target.startsWith('cmd:')) {
-      const cmd = target.slice('cmd:'.length).trim();
-      if (!cmd) return;
-      if (cmd === 'workbench.feedback.open') {
-        warmFeedbackChunkOnce();
-      } else if (cmd.startsWith(VIEW_CMD_PREFIX)) {
-        executeNavIntentWarm(`view:${cmd.slice(VIEW_CMD_PREFIX.length)}`);
-      } else {
-        warmPluginForCommand?.(cmd);
-      }
-    }
-  };
-  const scheduleNavIntentDwell = (target: string): void => {
-    if (!target) {
-      clearNavDwell();
-      return;
-    }
-    if (navDwellKey === target && navDwellTimer !== null) return;
-    clearNavDwell();
+  const scheduleNavIntentDwell = (target: string, source: PrefetchIntentSource = 'hover'): void => {
+    const sp = buildNavIntent(target);
+    if (!sp) { clearNavDwell(); return; }
+    if (source !== 'pointerdown' && navDwellKey === sp[0]) return;
+    if (navDwellKey !== sp[0]) clearNavDwell();
     if (!isNavPrefetchAllowed()) return;
-    const epoch = navPrefetchEpoch;
-    navDwellKey = target;
-    navDwellTimer = setTimeout(() => {
-      navDwellTimer = null;
-      navDwellKey = '';
-      if (epoch !== navPrefetchEpoch) return;
-      executeNavIntentWarm(target);
-    }, NAV_INTENT_DWELL_MS);
+    if (source === 'pointerdown') { navPromotedKey = sp[0]; navDwellKey = ''; }
+    if (prefetch.intent(sp[0], sp[1], { source, domain: sp[2] }) && source !== 'pointerdown') navDwellKey = sp[0];
   };
-  const triggerNavIntentNow = (target: string): void => {
-    clearNavDwell();
-    executeNavIntentWarm(target);
+  const triggerNavIntentNow = (target: string): void => scheduleNavIntentDwell(target, 'pointerdown');
+  scheduleIdleWarm = (): void => {
+    if (!enableReadCache || !bootQuiescentDone || !isNavPrefetchAllowed()) return;
+    const p = params.peek(), sid = state.sync.peek().storeId || storeId;
+    let nyUrl = idleHints.needs_you;
+    const s = nyUrl ? null : chromeSummary.peek();
+    if (s) {
+      const ex = s.extras, nc = s.tasks?.['needs_you_counts'], dis = disabledPlugins.peek(), byId = pageRegistry.peek().byId;
+      const ny = isRecord(nc) ? Object.values(nc).reduce<number>((a, b) => a + asNum(b), 0) : 0;
+      const hit = ([
+        ['waiting', s.waitingForMeCount], ['tasks', ny],
+        ['flywheel', asNum(ex?.['flywheel_needs_you'])], ['diff', asNum(ex?.['diff_attention'])],
+      ] as const).find(([id, n]) => { const q = byId.get(id); return n > 0 && !!q && q.id !== p.view && q.mode === 'module' && !dis.includes(q.plugin); });
+      if (hit) nyUrl = resolveViewProjectionUrl(hit[0], { storeId: sid });
+    }
+    const keys = selectIdleWarmTargets({
+      activeView: p.view,
+      activeChannel: p.channel || 'main',
+      mruRouteKey: mruRoute && mruRoute !== p.view ? buildNavIntent(`view:${mruRoute}`)?.[0] : '',
+      topUnreadChannel: idleHints.unread_channel,
+      topNeedsYouUrl: nyUrl,
+      storeId: sid,
+    });
+    const sig = keys.join('\0');
+    if (sig === lastIdleWarmSig) return;
+    const sf = prefetch.stats().skippedFresh;
+    const n = prefetch.idleWarm(keys, (c) => !isNavPrefetchAllowed() ? undefined : c.key.startsWith('view:') ? buildNavIntent(c.key)?.[1](c) : c.fetch(c.key));
+    if (!keys.length || n > 0 || prefetch.stats().skippedFresh > sf) lastIdleWarmSig = sig;
   };
   const resolveNavSlotIntentTarget = (slotId: string): string => {
     const clean = slotId.trim();
     if (!clean || clean === 'back') return '';
-    const lower = clean.toLowerCase();
-    const reg = pageRegistry.peek();
-    const pg = reg.byId.get(lower) ?? reg.aliasById.get(lower)?.page;
-    if (pg) {
-      return pg.mode === 'module' ? `view:${pg.id}` : '';
-    }
-    const slot = chromeSlots.peek().find((s) => s.id === clean);
-    if (!slot) return '';
-    if (slot.action.kind === 'view') return `view:${slot.action.viewId}`;
-    if (slot.action.kind === 'command') return `cmd:${slot.action.commandId}`;
-    return '';
+    const pg = findPage(clean.toLowerCase());
+    if (pg) return pg.mode === 'module' ? `view:${pg.id}` : '';
+    const a = chromeSlots.peek().find((s) => s.id === clean)?.action;
+    return a?.kind === 'view' ? `view:${a.viewId}` : a?.kind === 'command' ? `cmd:${a.commandId}` : '';
   };
   const resolveOmniboxGoOptionTarget = (opt: Element | null): string => {
     if (!opt || opt.getAttribute('aria-disabled') === 'true') return '';
     const id = (opt.getAttribute('data-item-id') ?? '').trim();
     if (id) {
-      if (id.startsWith('go:view:')) return `view:${id.slice('go:view:'.length)}`;
+      if (id.startsWith('go:view:')) return `view:${id.slice(8)}`;
       if (id.startsWith('go:settings:')) return `view:${SETTINGS_PAGE_ID}`;
+      const chm = /(?:^workbench\.target:|^go:|\.go:)channel:([a-z0-9](?:[a-z0-9_-]|::){0,63})$/i.exec(id);
+      if (chm) return `ch:${chm[1]!.toLowerCase()}`;
       if (id.startsWith('go:layout:')) {
-        const parts = id.slice('go:layout:'.length).split(':');
-        const plug = (parts[0] ?? '').trim();
-        const pid = (parts[1] ?? '').trim().toLowerCase();
-        if (pid) {
-          const reg = pageRegistry.peek();
-          const pg = reg.byId.get(pid) ?? reg.aliasById.get(pid)?.page;
-          if (pg) return pg.mode === 'module' ? `view:${pg.id}` : '';
-        }
+        const [p0 = '', p1 = ''] = id.slice(10).split(':');
+        const pg = findPage(p1.trim().toLowerCase());
+        if (pg) return pg.mode === 'module' ? `view:${pg.id}` : '';
+        const plug = p0.trim();
         return plug && plug !== 'workbench' ? `cmd:${plug}.open` : '';
       }
       const rawId = id.startsWith('go:') ? id.slice(3) : id;
@@ -14728,17 +14363,11 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       if (rawId.startsWith(VIEW_CMD_PREFIX)) return `view:${rawId.slice(VIEW_CMD_PREFIX.length)}`;
       if (rawId.includes('.')) return `cmd:${rawId}`;
     }
-    const labelEl = opt.querySelector('.imp-omnibox-option-label, .imp-omnibox-label, [data-omnibox-label]');
-    const label = (labelEl?.textContent ?? '').trim().toLowerCase();
+    const label = (opt.querySelector('.imp-omnibox-option-label, .imp-omnibox-label, [data-omnibox-label]')?.textContent ?? '').trim().toLowerCase();
     if (!label) return '';
-    const reg = pageRegistry.peek();
-    for (const pg of reg.pages) {
-      if (pg.title.trim().toLowerCase() === label || pg.id === label) {
+    for (const pg of pageRegistry.peek().pages) {
+      if (pg.id === label || pg.title.trim().toLowerCase() === label || pg.aliases.some((a) => (a.title || a.id).trim().toLowerCase() === label)) {
         return pg.mode === 'module' ? `view:${pg.id}` : '';
-      }
-      for (const alias of pg.aliases) {
-        const al = (alias.title || alias.id).trim().toLowerCase();
-        if (al === label) return pg.mode === 'module' ? `view:${pg.id}` : '';
       }
     }
     return '';
@@ -15187,108 +14816,67 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     }
     return entry.primaryPane;
   };
-  const findNavIntentButton = (target: EventTarget | null): HTMLButtonElement | null => {
-    if (!(target instanceof Element)) return null;
-    const btn = target.closest('button[data-slot-id]');
-    if (!(btn instanceof HTMLButtonElement) || !bottombar.navElement.contains(btn)) return null;
-    if (btn.disabled || btn.hidden || btn.getAttribute('aria-disabled') === 'true') return null;
-    return btn;
+  const navEl = bottombar.navElement, omniHost = bottombar.omniboxHost, navSig = { signal: ac.signal }, navCap = { capture: true, signal: ac.signal };
+  const inNode = (el: Node, r: EventTarget | null): boolean => r instanceof Node && el.contains(r);
+  const findNavBtn = (t: EventTarget | null): HTMLButtonElement | null => {
+    const b = t instanceof Element ? t.closest('button[data-slot-id]') : null;
+    return b instanceof HTMLButtonElement && navEl.contains(b) && !b.disabled && !b.hidden && b.getAttribute('aria-disabled') !== 'true' ? b : null;
   };
-  bottombar.navElement.addEventListener('pointerover', (ev: PointerEvent) => {
-    const btn = findNavIntentButton(ev.target);
-    if (!btn) {
-      clearNavDwell();
-      return;
-    }
-    if (ev.relatedTarget instanceof Node && btn.contains(ev.relatedTarget)) return;
-    scheduleNavIntentDwell(resolveNavSlotIntentTarget(btn.dataset['slotId'] ?? ''));
-  }, { signal: ac.signal });
-  bottombar.navElement.addEventListener('pointerout', (ev: PointerEvent) => {
-    const btn = findNavIntentButton(ev.target);
-    if (!btn) return;
-    if (ev.relatedTarget instanceof Node && btn.contains(ev.relatedTarget)) return;
-    clearNavDwell();
-  }, { signal: ac.signal });
-  bottombar.navElement.addEventListener('pointerleave', clearNavDwell, { signal: ac.signal });
-  bottombar.navElement.addEventListener('focusin', (ev: FocusEvent) => {
-    const btn = findNavIntentButton(ev.target);
-    if (!btn) return;
-    scheduleNavIntentDwell(resolveNavSlotIntentTarget(btn.dataset['slotId'] ?? ''));
-  }, { signal: ac.signal });
-  bottombar.navElement.addEventListener('focusout', (ev: FocusEvent) => {
-    const btn = findNavIntentButton(ev.target);
-    if (!btn) return;
-    if (ev.relatedTarget instanceof Node && btn.contains(ev.relatedTarget)) return;
-    clearNavDwell();
-  }, { signal: ac.signal });
-  bottombar.navElement.addEventListener('pointerdown', (ev: PointerEvent) => {
+  const navBtnTarget = (b: HTMLButtonElement): string => resolveNavSlotIntentTarget(b.dataset['slotId'] ?? '');
+  const onNavLeave = (ev: PointerEvent | FocusEvent): void => { const b = findNavBtn(ev.target); if (b && !inNode(b, ev.relatedTarget)) clearNavDwell(); };
+  navEl.addEventListener('pointerover', (ev: PointerEvent) => {
+    const b = findNavBtn(ev.target);
+    if (!b) clearNavDwell();
+    else if (!inNode(b, ev.relatedTarget)) scheduleNavIntentDwell(navBtnTarget(b));
+  }, navSig);
+  navEl.addEventListener('pointerout', onNavLeave, navSig);
+  navEl.addEventListener('pointerleave', clearNavDwell, navSig);
+  navEl.addEventListener('focusin', (ev: FocusEvent) => { const b = findNavBtn(ev.target); if (b) scheduleNavIntentDwell(navBtnTarget(b), 'keyboard'); }, navSig);
+  navEl.addEventListener('focusout', onNavLeave, navSig);
+  navEl.addEventListener('pointerdown', (ev: PointerEvent) => {
     if (ev.isPrimary === false || ev.button > 0) return;
-    const btn = findNavIntentButton(ev.target);
-    if (!btn) return;
-    const target = resolveNavSlotIntentTarget(btn.dataset['slotId'] ?? '');
-    if (target) triggerNavIntentNow(target);
-  }, { capture: true, signal: ac.signal });
-  const topbarFeedbackBtn = shell.querySelector<HTMLButtonElement>(`#${FEEDBACK_BUTTON_ID}`);
-  if (topbarFeedbackBtn) {
-    const canWarmFbBtn = (): boolean =>
-      !topbarFeedbackBtn.hidden && !topbarFeedbackBtn.disabled && feedbackEnabled.peek();
-    topbarFeedbackBtn.addEventListener('pointerenter', () => {
-      if (canWarmFbBtn()) scheduleNavIntentDwell('feedback');
-    }, { signal: ac.signal });
-    topbarFeedbackBtn.addEventListener('pointerleave', clearNavDwell, { signal: ac.signal });
-    topbarFeedbackBtn.addEventListener('focusin', () => {
-      if (canWarmFbBtn()) scheduleNavIntentDwell('feedback');
-    }, { signal: ac.signal });
-    topbarFeedbackBtn.addEventListener('focusout', clearNavDwell, { signal: ac.signal });
+    const b = findNavBtn(ev.target), t = b ? navBtnTarget(b) : '';
+    if (t) triggerNavIntentNow(t);
+  }, navCap);
+  const fbBtn = shell.querySelector<HTMLButtonElement>(`#${FEEDBACK_BUTTON_ID}`);
+  if (fbBtn) {
+    const armFb = (s: PrefetchIntentSource) => () => { if (!fbBtn.hidden && !fbBtn.disabled && feedbackEnabled.peek()) scheduleNavIntentDwell('feedback', s); };
+    fbBtn.addEventListener('pointerenter', armFb('hover'), navSig);
+    fbBtn.addEventListener('pointerleave', clearNavDwell, navSig);
+    fbBtn.addEventListener('focusin', armFb('keyboard'), navSig);
+    fbBtn.addEventListener('focusout', clearNavDwell, navSig);
   }
+  const omniGoOpen = (): boolean => { const b = omnibox.element; return b.popupOpen && (b.value ?? '').trimStart().startsWith('>'); };
   const syncOmniboxGoHighlightDwell = (): void => {
-    const boxEl = omnibox.element;
-    const inputEl = boxEl.inputElement;
-    if (!boxEl.popupOpen || !(boxEl.value ?? '').trimStart().startsWith('>')) {
-      if (navDwellKey) clearNavDwell();
-      return;
-    }
-    const activeDesc = inputEl?.getAttribute('aria-activedescendant') ?? '';
-    const activeOpt = (activeDesc ? doc.getElementById(activeDesc) : null)
-      ?? boxEl.querySelector('[role="option"][data-active], [role="option"][aria-selected="true"]');
-    const target = resolveOmniboxGoOptionTarget(activeOpt);
-    if (target) scheduleNavIntentDwell(target);
-    else clearNavDwell();
+    if (!omniGoOpen()) { if (navDwellKey) clearNavDwell(); return; }
+    const b = omnibox.element, ad = b.inputElement?.getAttribute('aria-activedescendant') ?? '';
+    const opt = (ad ? doc.getElementById(ad) : null) ?? b.querySelector('[role="option"][data-active], [role="option"][aria-selected="true"]');
+    scheduleNavIntentDwell(resolveOmniboxGoOptionTarget(opt), 'keyboard');
   };
-  let observedOmniInput: HTMLElement | null = null;
-  let omniMo: MutationObserver | null = null;
-  const attachOmniHighlightObserver = (): void => {
-    if (typeof MutationObserver !== 'function') return;
-    const inputEl = omnibox.element.inputElement;
-    if (!inputEl || inputEl === observedOmniInput) return;
-    omniMo?.disconnect();
-    observedOmniInput = inputEl;
-    omniMo = new MutationObserver(syncOmniboxGoHighlightDwell);
-    omniMo.observe(inputEl, { attributes: true, attributeFilter: ['aria-activedescendant', 'aria-expanded'] });
-  };
-  attachOmniHighlightObserver();
-  if (omniMo || typeof MutationObserver === 'function') {
-    bottombar.omniboxHost.addEventListener('focusin', attachOmniHighlightObserver, { signal: ac.signal });
-    bottombar.omniboxHost.addEventListener('input', attachOmniHighlightObserver, { signal: ac.signal });
+  let observedOmniInput: HTMLElement | null = null, omniMo: MutationObserver | null = null;
+  if (typeof MutationObserver === 'function') {
+    const attachOmni = (): void => {
+      const inp = omnibox.element.inputElement;
+      if (!inp || inp === observedOmniInput) return;
+      omniMo?.disconnect();
+      (omniMo = new MutationObserver(syncOmniboxGoHighlightDwell)).observe(observedOmniInput = inp, { attributes: true, attributeFilter: ['aria-activedescendant', 'aria-expanded'] });
+    };
+    attachOmni();
+    omniHost.addEventListener('focusin', attachOmni, navSig);
+    omniHost.addEventListener('input', attachOmni, navSig);
     ac.signal.addEventListener('abort', () => { omniMo?.disconnect(); omniMo = null; observedOmniInput = null; }, { once: true });
   }
-  bottombar.omniboxHost.addEventListener('pointerover', (ev: PointerEvent) => {
-    if (!(ev.target instanceof Element)) return;
-    const boxEl = omnibox.element;
-    if (!boxEl.popupOpen || !(boxEl.value ?? '').trimStart().startsWith('>')) return;
-    const opt = ev.target.closest('[role="option"]');
-    if (!opt || (ev.relatedTarget instanceof Node && opt.contains(ev.relatedTarget))) return;
-    const target = resolveOmniboxGoOptionTarget(opt);
-    if (target) scheduleNavIntentDwell(target);
-  }, { signal: ac.signal });
-  bottombar.omniboxHost.addEventListener('pointerdown', (ev: PointerEvent) => {
-    if (ev.isPrimary === false || ev.button > 0 || !(ev.target instanceof Element)) return;
-    const boxEl = omnibox.element;
-    if (!boxEl.popupOpen || !(boxEl.value ?? '').trimStart().startsWith('>')) return;
-    const target = resolveOmniboxGoOptionTarget(ev.target.closest('[role="option"]'));
-    if (target) triggerNavIntentNow(target);
-  }, { capture: true, signal: ac.signal });
-  bottombar.omniboxHost.addEventListener('imp-close', clearNavDwell, { signal: ac.signal });
+  const omniOpt = (t: EventTarget | null): Element | null => t instanceof Element && omniGoOpen() ? t.closest('[role="option"]') : null;
+  omniHost.addEventListener('pointerover', (ev: PointerEvent) => {
+    const o = omniOpt(ev.target), t = o && !inNode(o, ev.relatedTarget) ? resolveOmniboxGoOptionTarget(o) : '';
+    if (t) scheduleNavIntentDwell(t);
+  }, navSig);
+  omniHost.addEventListener('pointerdown', (ev: PointerEvent) => {
+    if (ev.isPrimary === false || ev.button > 0) return;
+    const t = resolveOmniboxGoOptionTarget(omniOpt(ev.target));
+    if (t) triggerNavIntentNow(t);
+  }, navCap);
+  omniHost.addEventListener('imp-close', clearNavDwell, navSig);
 
   const pageSearch = createLazyWorkbenchPageSearch({
     omnibox: omnibox.element,
@@ -15813,12 +15401,8 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       run: (args) => {
         const text = typeof args['text'] === 'string' ? args['text'] : '';
         const key = typeof args['key'] === 'string' ? args['key'] : '';
-        const replyTo = typeof args['replyTo'] === 'string' && args['replyTo'].trim()
-          ? args['replyTo'].trim()
-          : (key.startsWith('thread:') ? key.slice('thread:'.length).trim() : '');
-        const taskId = typeof args['taskId'] === 'string' && args['taskId'].trim()
-          ? args['taskId'].trim()
-          : (key.startsWith('task:') ? key.slice('task:'.length).trim() : '');
+        const replyTo = optStr(args['replyTo']) ?? (key.startsWith('thread:') ? key.slice(7).trim() : '');
+        const taskId = optStr(args['taskId']) ?? (key.startsWith('task:') ? key.slice(5).trim() : '');
         const attachments = Array.isArray(args['attachments'])
           ? (args['attachments'] as readonly OmniboxAttachment[])
           : [];
@@ -16229,8 +15813,9 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
   let bindingAbort: AbortController | null = null;
   let slotCmdAbort: AbortController | null = null;
   let lastSlotCmdSig = '';
+  let lastKeymapSig = '';
   let lastShortcutOverrides: ShortcutOverrides | undefined;
-  let currentKeymap: ResolvedWorkbenchKeymap = resolveWorkbenchKeymap(undefined, platform, pluginShortcuts.peek(), disabledPlugins.peek());
+  let currentKeymap!: ResolvedWorkbenchKeymap;
   const syncManifestSlotCommands = (decls: readonly WorkbenchPluginShortcutDecl[]): void => {
     const slots = decls.flatMap((d) => {
       const sl = shortcutNavSlot(d);
@@ -16269,9 +15854,8 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     keyEngine.setChordTimeout(overrides?.chordTimeoutMs ?? DEFAULT_CHORD_TIMEOUT_MS);
     keyEngine.setSingleKeyPrefixesEnabled(resolved.needsSingleKeyPrefix);
     keyEngine.register(resolved.registrations, { signal: bac.signal });
+    const arrDiff = (a: readonly string[], b: readonly string[]): boolean => a.length !== b.length || a.some((c, i) => c !== b[i]);
     const liveSlots = resolved.slotCommands.map((cmd) => (cmd ? (keyEngine.chordsFor(cmd)[0] ?? '') : ''));
-    const prevSlots = viewSlotChords.peek();
-    const slotsChanged = liveSlots.length !== prevSlots.length || liveSlots.some((c, i) => c !== prevSlots[i]);
     const escSet = new Set<string>();
     for (const cmd of [OMNI_FOCUS_CMD, OMNI_INPUT_CMD, FEEDBACK_OPEN_CMD, SETTINGS_VIEW_CMD, SHORTCUTS_HELP_CMD, ...resolved.slotCommands]) {
       if (!cmd) continue;
@@ -16280,22 +15864,22 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       }
     }
     const nextEsc = [...escSet].sort();
-    const prevEsc = frameEscapeChords.peek();
-    const escChanged = nextEsc.length !== prevEsc.length || nextEsc.some((c, i) => c !== prevEsc[i]);
     batch(() => {
       openFeedbackChord.value = keyEngine.chordsFor(FEEDBACK_OPEN_CMD)[0] ?? '';
-      if (slotsChanged) viewSlotChords.value = Object.freeze(liveSlots);
-      if (escChanged) frameEscapeChords.value = Object.freeze(nextEsc);
+      if (arrDiff(liveSlots, viewSlotChords.peek())) viewSlotChords.value = Object.freeze(liveSlots);
+      if (arrDiff(nextEsc, frameEscapeChords.peek())) frameEscapeChords.value = Object.freeze(nextEsc);
       userBindings.value = overrides?.bindings ?? Object.freeze({});
     });
+    const kmSig = JSON.stringify([resolved.preset, resolved.needsSingleKeyPrefix, resolved.registrations]);
+    if (kmSig !== lastKeymapSig) {
+      lastKeymapSig = kmSig;
+      try { doc.dispatchEvent(new CustomEvent('imp-workbench-keymap')); } catch { /* ignore */ }
+    }
   };
   applyShortcutOverrides();
 
-  const activeBindings = (layer: 'builtin' | 'user' | 'all' = 'all'): readonly string[] => {
-    if (layer === 'builtin') return currentKeymap.builtinChords;
-    if (layer === 'user') return currentKeymap.userChords;
-    return currentKeymap.allChords;
-  };
+  const activeBindings = (layer: 'builtin' | 'user' | 'all' = 'all'): readonly string[] =>
+    layer === 'builtin' ? currentKeymap.builtinChords : layer === 'user' ? currentKeymap.userChords : currentKeymap.allChords;
 
   const isNonEmptyEditable = (el: Element | null): el is HTMLElement => {
     if (!el || !isEditableElement(el)) return false;
@@ -16622,18 +16206,13 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     if (!snap) {
       return resolveFeedbackEnabled(null, {
         pluginEnabled,
-        cachedDestination: readCachedFeedbackDestination(),
+        cachedDestination: resolvePreSettingsFeedbackDestination(),
         ...(configEnabled !== undefined ? { configEnabled } : {}),
       });
     }
     const hasDestination = hasConfiguredFeedbackDestination(snap);
-    try {
-      const ls = getWebStorage('local', win ?? null);
-      if (hasDestination) ls?.setItem(FEEDBACK_DESTINATION_STORAGE_KEY, '1');
-      else ls?.removeItem(FEEDBACK_DESTINATION_STORAGE_KEY);
-      ls?.setItem(FEEDBACK_CHECKED_STORAGE_KEY, '1');
-      ls?.removeItem('imp.wb.feedback_script.v1');
-    } catch { /* storage unavailable */ }
+    manifestFeedbackDestination = hasDestination;
+    writeCachedFeedbackDestination(hasDestination);
     return resolveFeedbackEnabled(snap, {
       pluginEnabled,
       ...(configEnabled !== undefined ? { configEnabled } : {}),
@@ -16820,6 +16399,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
         doc.querySelector('meta[name="imp-user-name"]')?.setAttribute('content', nextUser);
         if (prevUser !== '' || !initialHydrate) {
           clearBadgeCache({ disable: true });
+          resetPrefetchHints();
           clearDraftsMemory();
           wipeEdgeCache({ keepActiveScopes: true, deletePersisted: true });
           if (readCache) {
@@ -16846,6 +16426,10 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
           resetAttachmentRecentsRef?.();
           void activeOfflineCache.deletePage(RECENT_ATTACHMENTS_SNAP_KEY).catch(() => undefined);
           resetKeepAliveDetailsRef?.(true);
+        }
+        if (prefetch.setScope({ principal: computePrincipalHash(nextUser, authRequired) })) {
+          resetPrefetchHints();
+          mruRoute = '';
         }
         const scopedParams = viewFilters.syncPrincipal(params.peek());
         if (scopedParams) applySilentParams(scopedParams);
@@ -16963,6 +16547,11 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       manifestAttachmentSources.value = Object.freeze([...inlinePluginManifest.attachmentSources]);
     }
     feedbackPluginEnabled = !inlinePluginManifest.disabled.includes('feedback');
+    if (inlinePluginManifest.feedbackDestination !== undefined) {
+      manifestFeedbackDestination = inlinePluginManifest.feedbackDestination;
+      writeCachedFeedbackDestination(inlinePluginManifest.feedbackDestination);
+      feedbackSlotReserved.value = false;
+    }
     feedbackEnabled.value = computeFeedbackAllowed(settingsSnapshot.peek());
   }
   const layoutOmniboxProvider: OmniboxProvider = {
@@ -17055,7 +16644,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       ? (err as { status: number }).status
       : 0;
     if (status === 401 && !ac.signal.aborted) {
-      cancelNavIntentPrefetch?.();
+      pfExpire();
       void activeOfflineCache.handleAuthRequired().catch(() => undefined);
       return true;
     }
@@ -17220,7 +16809,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     save: (val: unknown): void => { updateSettingsAux(field, val); },
     clear: (status?: number): void => {
       if (status === 401 && !ac.signal.aborted) {
-        cancelNavIntentPrefetch?.();
+        pfExpire();
         void activeOfflineCache.handleAuthRequired().catch(() => undefined);
         return;
       }
@@ -17375,7 +16964,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       for (const [leaf, effectiveValue] of Object.entries(group)) {
         const path = pref ? `${pref}.${leaf}` : leaf;
         seen.add(path);
-        const m = Object.prototype.hasOwnProperty.call(metaMap, path) ? metaMap[path] : undefined;
+        const m = Object.hasOwn(metaMap, path) ? metaMap[path] : undefined;
         const source = m?.source ?? 'user';
         fields.push({
           path,
@@ -17492,6 +17081,21 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     if (canStore()) settingsSchemaCache = schema;
     return merged;
   };
+  const seedCachedSettings = async (ep: number, liveEp: number): Promise<boolean> => {
+    if (settingsFullSnapshot.peek() === null && offlineCache) {
+      const cached = await readCachedSettings();
+      if (ac.signal.aborted || signedOut || liveEp !== settingsLiveEpoch) return false;
+      if (cached && ep === settingsScopeEpoch && settingsFullSnapshot.peek() === null) {
+        if (settingsSnapshot.peek() === null) {
+          settingsSnapshot.value = cached;
+          applySnapshot(cached, true);
+        } else {
+          settingsFullSnapshot.value = cached;
+        }
+      }
+    }
+    return true;
+  };
   const hydrateSettingsValues = (): Promise<SettingsSnapshot | null> => {
     const getVals = backend.settings.getSettingsValues;
     if (!getVals) return hydrateSettings(false);
@@ -17510,18 +17114,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     const commitGen = settingsCommitGen;
     const run = (async (): Promise<SettingsSnapshot | null> => {
       try {
-        if (settingsFullSnapshot.peek() === null && offlineCache) {
-          const cached = await readCachedSettings();
-          if (ac.signal.aborted || signedOut || liveEp !== settingsLiveEpoch) return null;
-          if (cached && ep === settingsScopeEpoch && settingsFullSnapshot.peek() === null) {
-            if (settingsSnapshot.peek() === null) {
-              settingsSnapshot.value = cached;
-              applySnapshot(cached, true);
-            } else {
-              settingsFullSnapshot.value = cached;
-            }
-          }
-        }
+        if (!(await seedCachedSettings(ep, liveEp))) return null;
         if (isClientOffline()) return settingsSnapshot.peek();
         const res = await getVals.call(backend.settings);
         if (ac.signal.aborted || signedOut || liveEp !== settingsLiveEpoch) return settingsSnapshot.peek();
@@ -17588,18 +17181,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     settingsInflightFresh = effFresh;
     const run = (async (): Promise<SettingsSnapshot | null> => {
       try {
-        if (settingsFullSnapshot.peek() === null && offlineCache) {
-          const cached = await readCachedSettings();
-          if (ac.signal.aborted || signedOut || liveEp !== settingsLiveEpoch) return null;
-          if (cached && ep === settingsScopeEpoch && settingsFullSnapshot.peek() === null) {
-            if (settingsSnapshot.peek() === null) {
-              settingsSnapshot.value = cached;
-              applySnapshot(cached, true);
-            } else {
-              settingsFullSnapshot.value = cached;
-            }
-          }
-        }
+        if (!(await seedCachedSettings(ep, liveEp))) return null;
         if (isClientOffline()) return settingsFullSnapshot.peek();
         const snap = await fetchFullSettings(forceFreshValues);
         if (ac.signal.aborted || signedOut || liveEp !== settingsLiveEpoch || settingsInflightGen !== g || !isRecord(snap) || !Array.isArray(snap['sections'])) {
@@ -17815,7 +17397,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       sig.value = Object.freeze([...sig.peek(), ...added]);
       offs.push(() => { sig.value = Object.freeze(sig.peek().filter((x) => !added.includes(x))); });
     };
-    const plugin = typeof c.plugin === 'string' ? c.plugin.trim() : '';
+    const plugin = trimStr(c.plugin);
     if (c.widgets) for (const [wid, fn] of Object.entries(c.widgets)) offs.push(registerWidget(wid, fn));
     if (c.chrome) for (const slot of c.chrome) offs.push(registerChromeSlot(slot));
     if (c.pageHooks?.length && plugin) pushAll(pageHookStacks, c.pageHooks.map((hook) => Object.freeze({ plugin, hook })));
@@ -17906,6 +17488,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
         if (sessionRefreshed || (hasNativeAuth && state.sync.peek().authRequired)) {
           storeTransport?.resumeAuth();
           state.resumeAuth();
+          pfAuth();
         } else {
           storeTransport?.reopen();
         }
@@ -18048,15 +17631,17 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       queue: frameQueue.stats(),
       viewLifecycle: viewLifecycle.inspect(),
       readCache: readCache ? readCache.stats(state.sync.peek().storeId || storeId) : null,
+      prefetch: prefetch.stats(),
     }),
     offlineCache,
     readCache,
+    prefetch,
     async signOut(soOpts) {
       if (signedOut) return;
       signedOut = true;
       clearBadgeCache({ disable: true });
       clearDraftsMemory();
-      cancelNavIntentPrefetch?.();
+      pfExpire(true);
       wipeEdgeCache();
       const wasOffline = isClientOffline();
       const idbFactory = getIdbFactory(win ?? null);
@@ -18135,6 +17720,8 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       swHandle = null;
       wipeEdgeCache();
       resetAttachmentRecents();
+      prefetch.dispose();
+      if (gSym[PREFETCH_SYMBOL] === prefetch) gSym[PREFETCH_SYMBOL] = undefined;
       readCache?.dispose();
       if (offlineCache) {
         offlineCache.revokeAllBlobUrls();
@@ -18439,8 +18026,17 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     if (fn) try { fn(state, detail); } catch (e) { pushError(`lifecycle ${pageId}: ${errStr(e)}`); }
   };
   const snapKey = (r: string, el: HTMLElement, i: number, field: boolean): string => {
+    const g = (e: Element | null, a: string): string | null => e?.getAttribute(a) ?? null;
     const p = field ? `${r}:${el.tagName.toLowerCase()}` : r;
-    const k = (field ? el.getAttribute('data-draft-key') : null) || el.id || el.getAttribute(field ? 'name' : 'data-key') || el.getAttribute('data-part');
+    const part = g(el, 'data-part'), pe = el.parentElement;
+    // Key custom-element inner [data-part="control"] fields (e.g. <imp-input>) by their host so
+    // hibernating Settings/views never replays one field's value into an empty sibling filter.
+    const h = field && part === 'control' && pe?.tagName.includes('-') ? pe : null;
+    const mk = g(h, 'data-setting-map-key'), mv = g(h, 'data-setting-map-value');
+    const k = (field && (g(el, 'data-draft-key') || g(h, 'data-draft-key')))
+      || el.id || h?.id || g(el, field ? 'name' : 'data-key')
+      || (h ? (g(h, 'name') || g(h, 'data-setting-input') || g(h, 'data-part')
+        || (mk ? `mk:${mk}` : mv ? `mv:${mv}` : g(h, 'aria-label'))) : part);
     return k ? `${p}:${k}` : `${p}#${i}`;
   };
   const okField = (el: Element): el is HTMLInputElement | HTMLTextAreaElement => {
@@ -18885,14 +18481,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
           }
           const needsResumeLayoutSync = Boolean(isActive && lcTransition?.active === pg.id && lcTransition.needsLayoutSync);
           if (needsResumeLayoutSync) entry.lastOpenSplitWidth = 0;
-          const sp = pg.split ?? {
-            ratios: [0.64, 0.36] as const,
-            minSizesPx: [360, 300] as const,
-            persistKey: `${pg.id}.split`,
-            allowSwapFloat: false,
-            drawerBelowPx: DRAWER_BREAKPOINT_PX,
-            stackBelowPx: MOBILE_BREAKPOINT_PX,
-          };
+          const sp = pageSplitCfg(pg);
           const layout = layouts[pg.id] ?? getSplitLayout(pg, false);
           const detailVal = pg.detailParam ? (p[pg.detailParam] ?? '') : '';
           const hasDetail = isSplitDetailOpen(pg, p, hooks);
@@ -19448,7 +19037,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
               if (settingsDisposed || sac.signal.aborted || ac.signal.aborted) return;
               mountedSlots.delete('workbench.settings');
               unregisterSlotPanes('workbench.settings');
-              pushError(`settings: ${err instanceof Error ? err.message : String(err)}`);
+              pushError(`settings: ${errStr(err)}`);
             },
           );
         }
@@ -19540,7 +19129,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
         if (ctx.signal.aborted || ac.signal.aborted) return;
         mountedSlots.delete('workbench.drafts');
         unregisterSlotPanes('workbench.drafts');
-        pushError(`drafts: ${err instanceof Error ? err.message : String(err)}`);
+        pushError(`drafts: ${errStr(err)}`);
       },
     );
   });
@@ -19615,7 +19204,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
             cancelSettingsIdleWarm = null;
             if (!isNavPrefetchAllowed() || settingsIdleWarmed) return;
             settingsIdleWarmed = true;
-            warmSettingsChunkOnce();
+            void warmSettingsChunkOnce().catch(() => undefined);
           }, 120, 2_000);
         }, 200);
         cancelSettingsIdleWarm = () => {
@@ -19626,6 +19215,17 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       });
     }, { signal: ac.signal });
   }
+  effect(() => {
+    const ready = activePluginsSettled.value && bootFetchDone.value;
+    const off = settingsOffline.value;
+    void chromeSummary.value;
+    void state.sync.value.storeId;
+    if (!ready || ac.signal.aborted || signedOut) return;
+    untrack(() => {
+      if (!bootQuiescentDone) { bootQuiescentDone = true; prefetch.setBootQuiescent(); }
+      if (!off) scheduleIdleWarm?.();
+    });
+  }, { signal: ac.signal });
   // Warm recent attachments + leading thumbnails once per scope at post-paint P2 idle when
   // attachment sources are visible, online, and not on a saveData/2g connection.
   if (canFetchRecentAttachments) {
@@ -19805,7 +19405,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
           mw.setParams(paramsToJsonObject(params.peek(), mw.kind));
         }
       }).catch((err: unknown) => {
-        pushError(`widget ${kind}: ${err instanceof Error ? err.message : String(err)}`);
+        pushError(`widget ${kind}: ${errStr(err)}`);
       });
       return () => {
         if (lastHost === slotHost) lastHost = null;
@@ -19857,6 +19457,10 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     sync: pluginSync,
   });
 
+  const onWidgetErr = (err: unknown, paneId: string, kind: string): void => pushError(`widget ${kind} (${paneId}): ${errStr(err)}`);
+  const isSurfaceTainted = (el: Element | null): boolean => drivables.isSurfaceTainted(el);
+  const getStoreId = (): string => state.sync.peek().storeId || storeId;
+  const declBase = { state: widgetUiState, dispatcher, webmcp, isOffline: isActionOffline, offlineSignal: settingsOffline, isSurfaceTainted, getStoreId, confirmTracker, confirm: requestSealedConfirm, executeAction: executeDeclarativeAction };
   const baseWidgets = createWidgetRegistry({
     state: widgetUiState,
     theme: themeSig,
@@ -19867,45 +19471,23 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     isSurfaceTainted: (el) => drivables.isSurfaceTainted(el),
     chromeSummary,
     subscribeScopedDelta: subscribeScopedDeltaForPane,
-    onError: (err, paneId, kind) => {
-      pushError(`widget ${kind} (${paneId}): ${err instanceof Error ? err.message : String(err)}`);
-    },
+    onError: onWidgetErr,
   });
   const v2Widgets = wrapWidgetRegistryWithDeclarativeHost(baseWidgets, {
-    state: widgetUiState,
-    dispatcher,
-    webmcp,
-    isOffline: isActionOffline,
-    offlineSignal: settingsOffline,
-    isSurfaceTainted: (el) => drivables.isSurfaceTainted(el),
-    getStoreId: () => state.sync.peek().storeId || storeId,
-    confirmTracker,
-    confirm: requestSealedConfirm,
-    executeAction: executeDeclarativeAction,
+    ...declBase,
     onDispatchFailure: ({ code, message }) => {
       const title = code === 'E_OFFLINE_ONE_WAY' ? UNAVAILABLE_OFFLINE : (message || code);
       toast({ title, tone: code === 'E_OFFLINE_ONE_WAY' ? 'warn' : 'danger', durationMs: 3000, document: doc });
     },
-    onError: (err, paneId, kind) => {
-      pushError(`widget ${kind} (${paneId}): ${err instanceof Error ? err.message : String(err)}`);
-    },
+    onError: onWidgetErr,
   });
   v2WidgetsRef = v2Widgets;
 
   const constructHost = createWorkbenchConstructHost({
     doc,
     container: viewsEl,
-    state: widgetUiState,
-    dispatcher,
-    webmcp,
+    ...declBase,
     signal: ac.signal,
-    isOffline: isActionOffline,
-    offlineSignal: settingsOffline,
-    isSurfaceTainted: (el) => drivables.isSurfaceTainted(el),
-    getStoreId: () => state.sync.peek().storeId || storeId,
-    confirmTracker,
-    confirm: requestSealedConfirm,
-    executeAction: executeDeclarativeAction,
     storage: options.connectEvents === false ? null : safeLocalStorage,
     dismissedStorageKey: wbStorageKey(instanceId, `constructDismissed:${storeId}`),
     onPersistSnapshot: (serialized) => {
@@ -19986,7 +19568,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       let mw: MountedWidget | null = null;
       void v2Widgets.mount({ kind, paneId, root, signal, params: paramsToJsonObject(params.peek(), paramKind) }).then(
         (m) => { if (signal.aborted) m.unmount(); else { mw = m; activeWidgetHandles.set(paneId, m); } },
-        (e: unknown) => pushError(`${tag} ${kind}: ${e instanceof Error ? e.message : String(e)}`),
+        (e: unknown) => pushError(`${tag} ${kind}: ${errStr(e)}`),
       );
       return () => { activeWidgetHandles.delete(paneId); mw?.unmount(); mw = null; };
     };
@@ -20064,6 +19646,8 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     client,
     state: pluginUiState,
     offlineCache: activeOfflineCache,
+    prefetch,
+    setIdleWarmHint,
     settingsVersion,
     routingVersion: settingsVersion,
     quotaVersion,
@@ -20075,6 +19659,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     getSetting: getSettingEffectiveValue,
     getViewerUserName: () => viewerUserName.peek(),
     frameBridge,
+    keyEngine: (({ chordsFor, formatChord, handleKeyDown }) => Object.freeze({ chordsFor, formatChord, handleKeyDown }))(keyEngine),
     nav: navController,
     mountAuxView,
     navigate(next: Readonly<Record<string, unknown>>, opts?: { readonly replace?: boolean }): void {
@@ -20111,7 +19696,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       const region: ChromeRegion = rr === 'bottom-nav' || rr === 'bottom-actions' || rr === 'top-status'
         ? rr
         : (rr === 'topbar.right' || rr === 'chrome' ? 'top-status' : 'bottom-nav');
-      const lbl = typeof d.label === 'string' ? d.label.trim() : '';
+      const lbl = trimStr(d.label);
       const remove = registerChromeSlot({
         id: kind as `${string}.${string}`,
         plugin: kind.slice(0, kind.indexOf('.')),
@@ -20160,6 +19745,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
 
   const origDispatch = dispatcher.dispatch.bind(dispatcher);
   (dispatcher as { dispatch: Dispatcher['dispatch'] }).dispatch = (id, args, ctx) => {
+    void prefetch.consume(`cmd:${id}`);
     const pending = promotePluginForCommand?.(id) ?? null;
     if (pending && !dispatcher.resolveCommand(id, ctx?.target)) {
       return pending.then(() => origDispatch(id, args, ctx));
@@ -20293,6 +19879,13 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
           void refreshAttachmentSources();
         }
         feedbackPluginEnabled = !manifest.disabled.includes('feedback');
+        if (manifest.feedbackDestination !== undefined) {
+          manifestFeedbackDestination = manifest.feedbackDestination;
+          if (settingsSnapshot.peek() === null) {
+            writeCachedFeedbackDestination(manifest.feedbackDestination);
+          }
+          feedbackSlotReserved.value = false;
+        }
         feedbackEnabled.value = computeFeedbackAllowed(settingsSnapshot.peek());
       });
       return rotatedLoaded;
@@ -20367,7 +19960,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
           wrapRegisterPlugin(mod['workbenchPlugin'] as unknown as WorkbenchPluginContribution);
         }
       } catch (regErr: unknown) {
-        pushError(`plugin ${entry.name}: ${regErr instanceof Error ? regErr.message : String(regErr)}`);
+        pushError(`plugin ${entry.name}: ${errStr(regErr)}`);
       }
     };
 
@@ -20420,7 +20013,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
           if (err !== null) {
             anyPluginFailed = true;
             if (!hasFp) failedPluginNames.value = [...fp, entry.name];
-            pushError(`plugin ${entry.name}: ${err instanceof Error ? err.message : String(err)}`);
+            pushError(`plugin ${entry.name}: ${errStr(err)}`);
             void iosWarmer?.reportNeedsRewarm('missing_asset');
           } else {
             if (hasFp) failedPluginNames.value = fp.filter((n) => n !== entry.name);
@@ -20495,14 +20088,6 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       if (cmdId.startsWith(VIEW_CMD_PREFIX)) { promotePluginForView?.(cmdId.slice(VIEW_CMD_PREFIX.length)); return null; }
       const name = findCmdOwner(cmdId);
       return name ? promotePluginByName(name) : null;
-    };
-
-    warmPluginForView = (rawView: string): void => {
-      if (isNavPrefetchAllowed() && rawView.trim()) promotePluginForView?.(rawView);
-    };
-
-    warmPluginForCommand = (commandId: string): void => {
-      if (isNavPrefetchAllowed()) void promotePluginForCommand?.(commandId);
     };
 
     const markAllSettled = (): void => {
@@ -20783,7 +20368,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       })
       .catch((e: unknown) => {
         if (ac.signal.aborted) return;
-        pushError(`plugins: ${e instanceof Error ? e.message : String(e)}`);
+        pushError(`plugins: ${errStr(e)}`);
         if (hasShellWarm && isStaticShell) void Promise.resolve(iosWarmInit).then(() => iosWarmer?.reportFailed('boot_error', loadedUiBuildId));
         else if (iosWarmInit || nativeBridge) void Promise.resolve(iosWarmInit).then(() => nativeBridge?.markReady());
       })
@@ -20822,6 +20407,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
         const isReconnect = legacySseOpenedOnce;
         legacySseOpenedOnce = true;
         sseLive = true;
+        if (!edgeAuthPaused) pfAuth();
         syncPhase.value = 'live';
         emitTransportStatus?.('live');
         state.retryNow();

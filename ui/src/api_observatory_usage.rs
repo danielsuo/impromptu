@@ -312,8 +312,9 @@ pub(crate) fn collect_usage_series_json(
         }
     }
     snapshot_vals.sort_by_key(|v| v.get("ts_ms").and_then(Value::as_i64).unwrap_or(0));
+    let count_agents = crate::services::resolve_virtual_pool_agents(cfg, &m.store, &agents, &models, default_model.as_deref(), now_ms)?;
     let quota_profiles = enrich_sorted_quota_profiles(
-        &profile_rows, &agents, &models, default_model.as_deref(), now_ms,
+        &profile_rows, &count_agents, &models, default_model.as_deref(), now_ms,
     );
     let trace_report = if p.slots_only {
         None

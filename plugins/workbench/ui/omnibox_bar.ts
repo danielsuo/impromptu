@@ -157,6 +157,14 @@ export type LazyOmniboxModule = Pick<
   | 'removeStagedDraftAttachment'
   | 'releaseDraftAttachmentPins'
   | 'prepareStagedAttachmentsForSend'
+  | 'listAttachmentSourceItemsHttp'
+  | 'attachSourceItemHttp'
+  | 'uploadSourceAttachmentHttp'
+  | 'uploadBlobHttp'
+  | 'fetchRecentAttachmentsHttp'
+  | 'checkBlobExistsHttp'
+  | 'verifyRecentAttachmentLazy'
+  | 'acquireAttachmentPreviewLazy'
 >;
 
 let loadedMod: LazyOmniboxModule | null = null;

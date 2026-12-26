@@ -2344,4 +2344,132 @@ describe('sync_web.sh determinism & mobile/src token/primitive purity', () => {
     assert.ok(compareSemver('0.0.1420', '0.0.4') > 0);
     assert.ok(compareSemver('0.0.1420', '0.0.9999') < 0);
   });
+
+  it('validates and forwards native host_constraints events to :root and imp.prefetch.v1', async () => {
+    const {
+      PREFETCH_HINT_SYMBOL,
+      PREFETCH_SCHEDULER_SYMBOL,
+      attachZoneAHostConstraints,
+    } = await import('../src/host_bridge.ts');
+    assert.deepEqual(
+      parseZoneANativeEvent({ type: 'host_constraints', lowData: true, lowPower: true }),
+      { type: 'host_constraints', lowData: true, lowPower: true },
+    );
+    assert.equal(parseZoneANativeEvent({ type: 'host_constraints', lowData: 'yes', lowPower: false }), null);
+    assert.equal(parseZoneANativeEvent({ type: 'host_constraints', lowData: true }), null);
+
+    const attrs = new Map<string, string>([['data-low-data', 'true']]);
+    const root = {
+      getAttribute: (k: string) => attrs.get(k) ?? null,
+      setAttribute: (k: string, v: string) => { attrs.set(k, v); },
+      removeAttribute: (k: string) => { attrs.delete(k); },
+    };
+    const received: Array<{ lowData?: boolean; lowPower?: boolean }> = [];
+    const scope: Record<symbol, unknown> = {
+      [PREFETCH_SCHEDULER_SYMBOL]: { setHostConstraintHint: (h: { lowData?: boolean; lowPower?: boolean }) => received.push(h) },
+    };
+    const target = new EventTarget();
+    const bridge = createZoneAHostBridge({
+      handler: { postMessage: async () => ({ ok: true, result: {} }) },
+      eventTarget: target,
+    });
+    const sub = attachZoneAHostConstraints({ bridge, root, globalScope: scope });
+    assert.deepEqual(sub.get(), { lowData: true, lowPower: false });
+    assert.deepEqual(scope[PREFETCH_HINT_SYMBOL], { lowData: true, lowPower: false });
+
+    target.dispatchEvent(new CustomEvent('imp:zone-a', {
+      detail: { type: 'host_constraints', lowData: false, lowPower: true },
+    }));
+    assert.equal(root.getAttribute('data-low-data'), null);
+    assert.equal(root.getAttribute('data-low-power'), 'true');
+    assert.deepEqual(received, [
+      { lowData: true, lowPower: false },
+      { lowData: false, lowPower: true },
+    ]);
+    sub.dispose();
+  });
+
+  it('bridges Zone A host_constraints into real @imp/core/prefetch and rejects malformed/token payloads', async () => {
+    const {
+      PREFETCH_HINT_SYMBOL,
+      PREFETCH_SCHEDULER_SYMBOL,
+      attachZoneAHostConstraints,
+    } = await import('../src/host_bridge.ts');
+    const { createPrefetchScheduler } = await import('@imp/core/prefetch');
+
+    const valid = parseZoneANativeEvent({ type: 'host_constraints', lowData: true, lowPower: false });
+    assert.deepEqual(valid, { type: 'host_constraints', lowData: true, lowPower: false });
+    assert.equal(Object.isFrozen(valid), true);
+    for (const bad of [
+      { type: 'host_constraints', lowData: 'true', lowPower: false },
+      { type: 'host_constraints', lowData: 1, lowPower: 0 },
+      { type: 'host_constraints', lowData: true },
+      { type: 'host_constraints', lowData: null, lowPower: false },
+      { type: 'host_constraints', lowData: true, lowPower: false, refresh_token: 'leak' },
+    ]) {
+      assert.equal(parseZoneANativeEvent(bad), null);
+    }
+
+    const evTarget = new EventTarget();
+    const bridge = createZoneAHostBridge({
+      handler: { postMessage: async () => ({ ok: true, result: {} }) },
+      eventTarget: evTarget,
+    });
+    const attrs = new Map<string, string>([['data-low-power', 'true']]);
+    const root = {
+      getAttribute: (k: string) => attrs.get(k) ?? null,
+      setAttribute: (k: string, v: string) => { attrs.set(k, v); },
+      removeAttribute: (k: string) => { attrs.delete(k); },
+    };
+    const pf = createPrefetchScheduler({ authState: 'authenticated', bootQuiescent: true });
+    const scope: Record<symbol, unknown> = { [PREFETCH_SCHEDULER_SYMBOL]: pf };
+    const changes: Array<{ lowData: boolean; lowPower: boolean }> = [];
+    const sub = attachZoneAHostConstraints({
+      bridge,
+      root,
+      globalScope: scope,
+      onChange: (h) => changes.push(h),
+    });
+    const ctrl = new ZoneAController({ bridge, autoOpenOnBoot: false });
+
+    const signals: AbortSignal[] = [];
+    const loader = (ctx: { signal: AbortSignal }) => new Promise<string>((_res, rej) => {
+      signals.push(ctx.signal);
+      if (ctx.signal.aborted) {
+        rej(ctx.signal.reason ?? new Error('aborted'));
+        return;
+      }
+      ctx.signal.addEventListener('abort', () => rej(ctx.signal.reason ?? new Error('aborted')), { once: true });
+    });
+
+    assert.deepEqual(sub.get(), { lowData: false, lowPower: true });
+    assert.deepEqual(scope[PREFETCH_HINT_SYMBOL], { lowData: false, lowPower: true });
+    assert.equal(pf.intent('/api/tasks', loader, { source: 'pointerdown' }), false);
+
+    evTarget.dispatchEvent(new CustomEvent('imp:zone-a', {
+      detail: { type: 'host_constraints', lowData: false, lowPower: false },
+    }));
+    assert.equal(root.getAttribute('data-low-power'), null);
+    assert.equal(pf.intent('/api/tasks', loader, { source: 'pointerdown' }), true);
+    assert.equal(signals.length, 1);
+
+    evTarget.dispatchEvent(new CustomEvent('imp:zone-a', {
+      detail: { type: 'host_constraints', lowData: true, lowPower: false },
+    }));
+    assert.equal(signals[0]!.aborted, true);
+    assert.equal(root.getAttribute('data-low-data'), 'true');
+    assert.deepEqual(changes, [
+      { lowData: false, lowPower: false },
+      { lowData: true, lowPower: false },
+    ]);
+
+    sub.dispose();
+    evTarget.dispatchEvent(new CustomEvent('imp:zone-a', {
+      detail: { type: 'host_constraints', lowData: false, lowPower: true },
+    }));
+    assert.equal(root.getAttribute('data-low-power'), null);
+    ctrl.dispose();
+    pf.dispose();
+    await new Promise((r) => setTimeout(r, 0));
+  });
 });

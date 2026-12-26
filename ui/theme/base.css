@@ -327,3 +327,87 @@
     }
   }
 }
+
+/* Adaptive backdrop-filter reduction on low-power, reduced-transparency, and
+   software-composited / slow-update hosts (specs/instant-local-ui.md M2.4).
+   Scoped to @layer widgets with higher specificity than frosted iOS chrome
+   rules (no !important); desktop, forced-colors, and wide bottombar stay intact. */
+@layer widgets {
+  @supports (backdrop-filter: none) or (-webkit-backdrop-filter: none) {
+    html[data-imp-host='ios']:is(
+      [data-low-power]:not([data-low-power='false']),
+      [data-compositor='software'],
+      [data-reduced-transparency]:not([data-reduced-transparency='false'])
+    ) :is(#pane-topbar, #pane-bottombar),
+    html:is(
+      [data-low-power]:not([data-low-power='false']),
+      [data-compositor='software'],
+      [data-reduced-transparency]:not([data-reduced-transparency='false'])
+    ) [data-imp-glass] {
+      -webkit-backdrop-filter: none;
+      backdrop-filter: none;
+    }
+
+    @media (prefers-reduced-transparency: reduce), (update: slow) {
+      html:root[data-imp-host='ios'] :is(#pane-topbar, #pane-bottombar),
+      html:root [data-imp-glass] {
+        -webkit-backdrop-filter: none;
+        backdrop-filter: none;
+      }
+    }
+  }
+
+  @media not (forced-colors: active) {
+    html[data-imp-host='ios']:is(
+      [data-low-power]:not([data-low-power='false']),
+      [data-compositor='software'],
+      [data-reduced-transparency]:not([data-reduced-transparency='false'])
+    ) #pane-topbar {
+      background: var(--imp-surface-1);
+      border-block-end-color: var(--imp-border-subtle);
+    }
+
+    html:is(
+      [data-low-power]:not([data-low-power='false']),
+      [data-compositor='software'],
+      [data-reduced-transparency]:not([data-reduced-transparency='false'])
+    ) [data-imp-glass] {
+      background: var(--imp-surface-1);
+    }
+
+    @supports not ((backdrop-filter: none) or (-webkit-backdrop-filter: none)) {
+      html:root [data-imp-glass] {
+        background: var(--imp-surface-1);
+      }
+    }
+
+    @media (width <= 768px) {
+      html[data-imp-host='ios']:is(
+        [data-low-power]:not([data-low-power='false']),
+        [data-compositor='software'],
+        [data-reduced-transparency]:not([data-reduced-transparency='false'])
+      ) #pane-bottombar {
+        background: var(--imp-surface-1);
+        border-block-start-color: var(--imp-border-subtle);
+      }
+    }
+
+    @media (prefers-reduced-transparency: reduce), (update: slow) {
+      html:root[data-imp-host='ios'] #pane-topbar {
+        background: var(--imp-surface-1);
+        border-block-end-color: var(--imp-border-subtle);
+      }
+
+      html:root [data-imp-glass] {
+        background: var(--imp-surface-1);
+      }
+
+      @media (width <= 768px) {
+        html:root[data-imp-host='ios'] #pane-bottombar {
+          background: var(--imp-surface-1);
+          border-block-start-color: var(--imp-border-subtle);
+        }
+      }
+    }
+  }
+}

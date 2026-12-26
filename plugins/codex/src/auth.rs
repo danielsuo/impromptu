@@ -7,13 +7,20 @@ use crate::config::{
 };
 use crate::usage::{
     codex_effective_bucket_keys, derive_openai_key_fp8, normalize_account_slug, CodexAuthKind,
+    CODEX_RUNTIME_ID,
 };
-use impromptu_agents::wire::{AgentEvent, CredentialBinding, SessionIsolation};
-use impromptu_agents::{select_effective_credential, ApiKeySource, EffectiveCredentialMode};
+use impromptu_agents::wire::{
+    AgentEvent, AgentSessionSpec, CredentialBinding, SessionIsolation,
+};
+use impromptu_agents::{
+    default_key_fp8_host_salt, resolve_loopback_mcp_bearer_mount, select_effective_credential,
+    ApiKeySource, EffectiveCredentialMode, SecretSlotGuard,
+};
 use impromptu_core::child::ScopedSecretEnv;
 use impromptu_core::redact::{redact_json, redact_secrets, register_secret_literal};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::fmt;
 
@@ -27,13 +34,37 @@ fn secret_slot(prefix: &str, value: &str) -> String {
     format!("{prefix}.{}", hex::encode(&digest[..4]))
 }
 
-pub(crate) fn default_process_host_salt() -> Vec<u8> {
-    let mut h = Sha256::new();
-    h.update(b"impromptu:codex_default_host_salt:v1:");
-    if let Ok(home) = std::env::var("HOME") {
-        h.update(home.as_bytes());
-    }
-    h.finalize().to_vec()
+/// Reads and validates a coordinator-minted `0600` loopback MCP bearer token for `spec` and
+/// attaches it exclusively to the bound mount's in-memory `thread/{start,resume,fork}`
+/// `config.mcp_servers.<name>.http_headers.Authorization` (dropping `bearer_token_env_var` on
+/// that mount so Codex treats it as explicit HTTP authorization without OAuth fallback).
+///
+/// Keeps the token out of `argv`, `~/.codex/config.toml`, and the shared `app-server` process
+/// environment so compatible sessions remain multiplexed on one pooled `codex app-server` and
+/// sibling `has_bearer_auth` mounts never receive the loopback token.
+pub(crate) fn attach_session_mcp_bearer(
+    spec: &AgentSessionSpec,
+    thread_params: &mut Value,
+) -> Result<Option<SecretSlotGuard>, String> {
+    let Some((_, bound_name, token)) =
+        resolve_loopback_mcp_bearer_mount(&spec.mcp_mounts, spec.bridges.as_ref())?
+    else {
+        return Ok(None);
+    };
+    let server = thread_params
+        .get_mut("config")
+        .and_then(|c| c.get_mut("mcp_servers"))
+        .and_then(|m| m.get_mut(&bound_name))
+        .and_then(Value::as_object_mut)
+        .ok_or_else(|| format!("missing encoded MCP mount '{bound_name}' in thread params"))?;
+    let guard =
+        SecretSlotGuard::register_mcp_bearer(CODEX_RUNTIME_ID, &spec.session_id, token.as_str());
+    server.remove("bearer_token_env_var");
+    server.insert(
+        "http_headers".into(),
+        json!({ "Authorization": format!("Bearer {}", token.as_str()) }),
+    );
+    Ok(Some(guard))
 }
 
 pub(crate) fn missing_api_key_error() -> String {
@@ -119,7 +150,7 @@ impl CodexCredentials {
         if trimmed.is_empty() {
             return;
         }
-        let salt = default_process_host_salt();
+        let salt = default_key_fp8_host_salt();
         let slot = secret_slot(SLOT_OPENAI_API_KEY_PREFIX, trimmed);
         if let (Ok(fp), Ok(scoped)) = (
             derive_openai_key_fp8(&salt, trimmed),

@@ -874,7 +874,9 @@ impl ActorBridge {
                 Output::default()
             }
             "tool.call" => {
-                if !is_inproc_child {
+                // Ignore background housekeeping calls (`turn == 0`, i.e. `inp.seq == 0`, e.g.
+                // `workspace_gc`) so they never overwrite an actor's interactive `active_tool`.
+                if !is_inproc_child || inp.seq == 0 {
                     return Output::default();
                 }
                 let tool_name = inp
@@ -1563,7 +1565,7 @@ impl Plugin for ActorBridge {
                     if ab_bg.cfg.spawn.config().parent_sink.is_none() {
                         ab_bg.cfg.spawn.set_parent_sink(Some(sink));
                     }
-                    ab_bg.spawn_control_loop(boot_seq, stop.clone());
+                    let boot_ready = ab_bg.spawn_control_loop(boot_seq, stop.clone());
                     ab_bg.spawn_inproc_heartbeat_loop(stop.clone());
                     if let Some(ref wd_cfg) = ab_bg.watchdog {
                         if wd_cfg.enabled {
@@ -1572,7 +1574,21 @@ impl Plugin for ActorBridge {
                     }
                     if let Some(ref td_cfg) = ab_bg.task_dispatch {
                         if td_cfg.enabled {
-                            ab_bg.spawn_task_dispatcher_loop(td_cfg.clone(), stop.clone());
+                            let ab_td = ab_bg.clone();
+                            let td_cfg = td_cfg.clone();
+                            let td_stop = stop.clone();
+                            tokio::spawn(async move {
+                                // Run the dispatcher's immediate boot DAG sweep only after
+                                // persisted-child reconciliation settles (or cancel cleanly).
+                                tokio::select! {
+                                    biased;
+                                    _ = td_stop.cancelled() => return,
+                                    _ = boot_ready => {}
+                                }
+                                if !td_stop.is_cancelled() {
+                                    ab_td.spawn_task_dispatcher_loop(td_cfg, td_stop);
+                                }
+                            });
                         }
                     }
                     stop.cancelled().await;

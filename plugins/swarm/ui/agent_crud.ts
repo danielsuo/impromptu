@@ -167,7 +167,11 @@ export type AgentsApiResult<T> =
 /** Transport interface for Agents CRUD, role-pool state, and plugin model-catalog queries. */
 export interface AgentsApiClient {
   peekModelCatalog?(): ModelCatalogSnapshot | null;
-  getModelCatalog(signal?: AbortSignal): Promise<AgentsApiResult<ModelCatalogSnapshot>>;
+  getModelCatalog(
+    signal?: AbortSignal,
+    fetch?: (path: string, init?: RequestInit) => Promise<Response>,
+    onPromote?: () => void,
+  ): Promise<AgentsApiResult<ModelCatalogSnapshot>>;
   getAgentTypes?(signal?: AbortSignal): Promise<AgentsApiResult<readonly RegisteredAgentType[]>>;
   createAgent(input: AgentCreateInput, signal?: AbortSignal): Promise<AgentsApiResult<AgentMutationPayload>>;
   updateAgent(id: string, patch: AgentUpdateInput, signal?: AbortSignal): Promise<AgentsApiResult<AgentMutationPayload>>;
@@ -176,7 +180,11 @@ export interface AgentsApiClient {
   stopAgent?(id: string, opts?: { readonly reason?: string }, signal?: AbortSignal): Promise<AgentsApiResult<AgentLifecyclePayload>>;
   resumeAgent?(id: string, signal?: AbortSignal): Promise<AgentsApiResult<AgentLifecyclePayload>>;
   peekRolePools?(): RolePoolsSnapshot | null;
-  getRolePools?(signal?: AbortSignal): Promise<AgentsApiResult<RolePoolsSnapshot>>;
+  getRolePools?(
+    signal?: AbortSignal,
+    fetch?: (path: string, init?: RequestInit) => Promise<Response>,
+    onPromote?: () => void,
+  ): Promise<AgentsApiResult<RolePoolsSnapshot>>;
   setRolePoolModel?(role: string, model: string, signal?: AbortSignal): Promise<AgentsApiResult<RolePoolMutationPayload>>;
 }
 
@@ -752,11 +760,17 @@ export function createHttpAgentsApi(opts: {
       ...(warning ? { warning } : {}),
     };
   };
-  const callSnap = <T>(snapName: string, path: string, signal: AbortSignal | undefined, map: (v: unknown) => T) =>
-    fetchSwarmSnap({ client: getCl(), url: withStore(path), snapName, storeId: getSid(), cache: cacheOf(), signal, map });
+  const callSnap = <T>(
+    snapName: string,
+    path: string,
+    signal: AbortSignal | undefined,
+    map: (v: unknown) => T,
+    fetch?: (path: string, init?: RequestInit) => Promise<Response>,
+    onPromote?: () => void,
+  ) => fetchSwarmSnap({ client: getCl(), url: withStore(path), snapName, storeId: getSid(), cache: cacheOf(), signal, fetch, onPromote, map });
   return {
     peekModelCatalog: () => peekSwarmSnap(cacheOf(), 'models_catalog', getSid(), parseCatalogResponse),
-    getModelCatalog: (signal) => callSnap('models_catalog', '/api/models/catalog', signal, parseCatalogResponse),
+    getModelCatalog: (signal, fetch, onPromote) => callSnap('models_catalog', '/api/models/catalog', signal, parseCatalogResponse, fetch, onPromote),
     getAgentTypes: (signal) => call('GET', withStore('/api/agents'), undefined, signal, parseAgentTypesResponse),
     createAgent: (input, signal) => call('POST', withStore('/api/agents'), input, signal, mapMutation),
     updateAgent: (id, patch, signal) => call('PATCH', withStore(`/api/agents/${encodeURIComponent(id)}`), patch, signal, mapMutation),
@@ -792,7 +806,7 @@ export function createHttpAgentsApi(opts: {
       (v) => parseAgentLifecycle(v, id, 'resume'),
     ),
     peekRolePools: () => peekSwarmSnap(cacheOf(), 'role_pools', getSid(), parseRolePools),
-    getRolePools: (signal) => callSnap('role_pools', '/api/roles/pools', signal, parseRolePools),
+    getRolePools: (signal, fetch, onPromote) => callSnap('role_pools', '/api/roles/pools', signal, parseRolePools, fetch, onPromote),
     setRolePoolModel: (role, model, signal) => call(
       'POST',
       withStore(`/api/roles/pools/${encodeURIComponent(role.trim())}/model`),

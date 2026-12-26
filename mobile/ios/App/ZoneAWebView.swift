@@ -181,19 +181,37 @@ final class ZoneASchemeHandler: NSObject, WKURLSchemeHandler {
     }
 }
 
-/// Observes `NWPathMonitor` connectivity/cost/Low Data Mode and queries available disk space
-/// (`volumeAvailableCapacityForImportantUsage`) for `WarmPolicy` and 0-RTT offline boot (§3.3).
+/// Observes `NWPathMonitor` connectivity/cost/Low Data Mode, `ProcessInfo` Low Power Mode
+/// (`.NSProcessInfoPowerStateDidChange`), and available disk space
+/// (`volumeAvailableCapacityForImportantUsage`) for `WarmPolicy`, `HostConstraints`, and 0-RTT offline boot.
 @MainActor
-final class NetworkEnvironmentMonitor {
+final class NetworkEnvironmentMonitor: NSObject {
     private let monitor = NWPathMonitor()
     private let queue = DispatchQueue(label: "is.suo.impromptu.network-monitor")
     private var isSatisfied = true
     private var isExpensive = false
     private var isConstrained = false
+    private var isLowPowerMode = ProcessInfo.processInfo.isLowPowerModeEnabled
     private var hasReceivedInitialPath = false
+    private var observingPowerState = false
     var onConnectivityChanged: ((Bool) -> Void)?
+    var onConstraintsChanged: ((HostConstraints) -> Void)?
+
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+    }
 
     func start() {
+        isLowPowerMode = ProcessInfo.processInfo.isLowPowerModeEnabled
+        if !observingPowerState {
+            observingPowerState = true
+            NotificationCenter.default.addObserver(
+                self,
+                selector: #selector(handlePowerStateDidChange(_:)),
+                name: .NSProcessInfoPowerStateDidChange,
+                object: nil
+            )
+        }
         monitor.pathUpdateHandler = { [weak self] path in
             let satisfied = path.status == .satisfied
             let expensive = path.isExpensive
@@ -202,10 +220,22 @@ final class NetworkEnvironmentMonitor {
                 guard let self else { return }
                 let previous = self.isSatisfied
                 let hadInitial = self.hasReceivedInitialPath
+                let previousConstraints = HostConstraints(
+                    lowData: self.isConstrained,
+                    lowPower: self.isLowPowerMode
+                )
                 self.isSatisfied = satisfied
                 self.isExpensive = expensive
                 self.isConstrained = constrained
+                self.isLowPowerMode = ProcessInfo.processInfo.isLowPowerModeEnabled
                 self.hasReceivedInitialPath = true
+                let nextConstraints = HostConstraints(
+                    lowData: constrained,
+                    lowPower: self.isLowPowerMode
+                )
+                if !hadInitial || previousConstraints != nextConstraints {
+                    self.onConstraintsChanged?(nextConstraints)
+                }
                 if hadInitial && previous != satisfied {
                     self.onConnectivityChanged?(satisfied)
                 }
@@ -215,19 +245,47 @@ final class NetworkEnvironmentMonitor {
     }
 
     func stop() {
+        if observingPowerState {
+            observingPowerState = false
+            NotificationCenter.default.removeObserver(
+                self,
+                name: .NSProcessInfoPowerStateDidChange,
+                object: nil
+            )
+        }
         monitor.cancel()
+    }
+
+    /// `.NSProcessInfoPowerStateDidChange` is delivered on an arbitrary queue; hop to `@MainActor`
+    /// and read the latest `isLowPowerModeEnabled` so rapid toggles cannot apply out of order.
+    @objc nonisolated private func handlePowerStateDidChange(_ notification: Notification) {
+        Task { @MainActor [weak self] in
+            guard let self, self.observingPowerState else { return }
+            let next = self.currentConstraints()
+            self.isLowPowerMode = next.lowPower
+            self.onConstraintsChanged?(next)
+        }
+    }
+
+    func currentConstraints() -> HostConstraints {
+        let constrained = hasReceivedInitialPath ? isConstrained : monitor.currentPath.isConstrained
+        return HostConstraints(
+            lowData: constrained,
+            lowPower: ProcessInfo.processInfo.isLowPowerModeEnabled
+        )
     }
 
     func snapshot() -> NetworkEnvironment {
         let path = monitor.currentPath
         let satisfied = hasReceivedInitialPath ? isSatisfied : (path.status == .satisfied)
         let expensive = hasReceivedInitialPath ? isExpensive : path.isExpensive
-        let constrained = hasReceivedInitialPath ? isConstrained : path.isConstrained
+        let constraints = currentConstraints()
         return NetworkEnvironment(
             isSatisfied: satisfied,
             isExpensive: expensive,
-            isConstrained: constrained,
-            availableStorageBytes: Self.queryAvailableStorageBytes()
+            isConstrained: constraints.lowData,
+            availableStorageBytes: Self.queryAvailableStorageBytes(),
+            isLowPowerMode: constraints.lowPower
         )
     }
 

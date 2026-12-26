@@ -1036,6 +1036,7 @@ class DoctorGatesTest(unittest.TestCase):
         "# Mobile\n\nOutputs: `mobile/dist/` and `mobile/www/`.\n",
     )
     _write(self.ws / "mobile/ios/README.md", "# Mobile iOS\n")
+    _write(self.ws / "push-relay/README.md", "# Push Relay\n")
     self._assert_pass(self._run_doctor())
 
     for bad in (
@@ -1045,6 +1046,7 @@ class DoctorGatesTest(unittest.TestCase):
         "ui/scratch.markdown",
         "mobile/NOTES.md",
         "mobile/ios/NOTES.md",
+        "push-relay/NOTES.md",
     ):
       p = self.ws / bad
       _write(p, "# Unsolicited\n")
@@ -2645,6 +2647,129 @@ class DoctorGatesTest(unittest.TestCase):
       _write(p, body)
       self._assert_fail(self._run_doctor(), "[mobile-boundary]")
       p.unlink()
+
+  def test_push_relay_boundary_and_standalone_workspace(self) -> None:
+    _write(
+        self.ws / "push-relay/Cargo.toml",
+        (
+            "[package]\n"
+            'name = "impromptu_push_relay"\n'
+            'version = "0.0.1"\n'
+            'edition = "2021"\n\n'
+            "[workspace]\n"
+            'resolver = "2"\n\n'
+            "[workspace.dependencies]\n"
+            'serde = "1"\n\n'
+            "[dependencies]\n"
+            "serde.workspace = true\n"
+        ),
+    )
+    _write(self.ws / "push-relay/src/lib.rs", "pub const OK: bool = true;\n")
+    _write(self.ws / "push-relay/README.md", "# Push Relay\n")
+    self._assert_pass(self._run_doctor())
+
+    for rel, body in (
+        (
+            "ui/core/leak.ts",
+            "import { x } from '../../push-relay/src/lib';\nexport { x };\n",
+        ),
+        (
+            "core/src/leak.rs",
+            (
+                "pub const X: &str ="
+                ' include_str!("../../push-relay/src/lib.rs");\n'
+            ),
+        ),
+        ("imp/src/leak.rs", "use impromptu_push_relay::OK;\n"),
+        (
+            "plugins/store/src/leak.rs",
+            "pub fn f() -> bool { impromptu_push_relay::OK }\n",
+        ),
+        (
+            "ui/BUILD",
+            'deps = ["//example/impromptu/push-relay:impromptu_push_relay"]\n',
+        ),
+        (
+            "ui/BUILD",
+            'deps = ["//example/impromptu/push-relay"]\n',
+        ),
+        (
+            "push-relay/src/leak.rs",
+            'pub const X: &str = include_str!("../../core/src/lib.rs");\n',
+        ),
+        (
+            "push-relay/src/leak.rs",
+            '#[path = "../../core/src/lib.rs"]\nmod core_leak;\n',
+        ),
+    ):
+      p = self.ws / rel
+      _write(p, body)
+      self._assert_fail(self._run_doctor(), "[push-relay-boundary]")
+      p.unlink()
+
+    root_cargo = self.ws / "Cargo.toml"
+    orig_root = root_cargo.read_text(encoding="utf-8")
+    _write(
+        root_cargo,
+        orig_root.replace('"core",', '"core",\n    "push-relay",', 1),
+    )
+    self._assert_fail(self._run_doctor(), "[push-relay-boundary]")
+    _write(root_cargo, orig_root)
+
+    store_cargo = self.ws / "plugins/store/Cargo.toml"
+    orig_store = store_cargo.read_text(encoding="utf-8")
+    _write(
+        store_cargo,
+        orig_store + '\nimpromptu_push_relay = { path = "../../push-relay" }\n',
+    )
+    self._assert_fail(self._run_doctor(), "[push-relay-boundary]")
+    _write(store_cargo, orig_store)
+
+    pr_build = self.ws / "push-relay/BUILD"
+    for bad_dep in (
+        "//example/impromptu/core:impromptu_core",
+        "//example/impromptu/imp",
+    ):
+      _write(pr_build, f'deps = ["{bad_dep}"]\n')
+      self._assert_fail(self._run_doctor(), "[push-relay-boundary]")
+      pr_build.unlink()
+
+    # push-relay must not depend back on workspace crates, use git/wildcard
+    # sources, use target-scoped path deps, or omit its standalone [workspace].
+    _write(
+        self.ws / "push-relay/Cargo.toml",
+        (
+            "[package]\n"
+            'name = "impromptu_push_relay"\n'
+            'version = "0.0.1"\n'
+            'edition = "2021"\n\n'
+            "[workspace]\n"
+            'resolver = "2"\n\n'
+            "[workspace.dependencies]\n"
+            'impromptu_core = { path = "../core" }\n'
+            'serde = "*"\n'
+            'tokio = { git = "https://example.com/tokio.git" }\n'
+            'rogue = "1"\n\n'
+            "[target.'cfg(unix)'.dependencies]\n"
+            'unix_core = { path = "../core" }\n'
+        ),
+    )
+    res_bad = self._run_doctor(extra_args=("--verbose",))
+    self._assert_fail(res_bad, "[push-relay-boundary]")
+    self._assert_fail(res_bad, "rogue")
+    self._assert_fail(res_bad, "`git` source")
+    self._assert_fail(res_bad, "unix_core")
+
+    _write(
+        self.ws / "push-relay/Cargo.toml",
+        (
+            "[package]\n"
+            'name = "impromptu_push_relay"\n'
+            'version = "0.0.1"\n'
+            'edition = "2021"\n'
+        ),
+    )
+    self._assert_fail(self._run_doctor(), "[push-relay-boundary]")
 
   def test_coordination_axiom_commit_before_ratchet(self) -> None:
     # Subtraction is always rewarded: 0 hooks or a strict subset of approved
@@ -4941,6 +5066,318 @@ class DoctorGatesTest(unittest.TestCase):
     self._assert_fail(res_prot, "imp/src/cli/setup_tailscale.rs:2:")
     _write(self.ws / "core/src/lib.rs", orig_core_lib)
     (self.ws / "imp/src/cli/setup_tailscale.rs").unlink()
+
+  def test_ui_shortcut_ownership_gate(self) -> None:
+    """Enforces single KeyEngine, Tier-2 doc/win keys, and [[ui.shortcuts]]."""
+    _write(
+        self.ws / "ui/core/key.ts",
+        "export function createKeyEngine(opts: unknown) { return opts; }\n",
+    )
+    _write(
+        self.ws / "plugins/workbench/ui/shell.ts",
+        "import { createKeyEngine } from '@imp/core/key';\n"
+        "export function boot(\n"
+        "  doc: Document, isImeComposing: (e: KeyboardEvent) => boolean,\n"
+        ") {\n"
+        "  const ke = createKeyEngine({});\n"
+        "  doc.addEventListener('keydown', (ev: KeyboardEvent) => {\n"
+        "    if (ev.key !== 'Escape' || isImeComposing(ev)) return;\n"
+        "    ev.preventDefault();\n"
+        "  });\n"
+        "  return ke;\n"
+        "}\n",
+    )
+    _write(
+        self.ws / "plugins/workbench/ui/settings.ts",
+        "declare function scEventToPortable(\n"
+        "  ev: KeyboardEvent,\n"
+        "): string | null;\n"
+        "export function rec(doc: Document) {\n"
+        "  doc.addEventListener('keydown', (ev: Event) => {\n"
+        "    const kev = ev as KeyboardEvent;\n"
+        "    if (kev.key === 'Tab') void kev.shiftKey;\n"
+        "  }, { capture: true });\n"
+        "  const onKey = (ev: KeyboardEvent): void => {\n"
+        "    if (ev.key === 'Backspace') return;\n"
+        "    void scEventToPortable(ev);\n"
+        "  };\n"
+        "  doc.addEventListener('keydown', onKey, { capture: true });\n"
+        "}\n",
+    )
+    _write(
+        self.ws / "plugins/demo/ui/clean.ts",
+        "// createKeyEngine({}) and doc.addEventListener('keydown', ...)\n"
+        'export const note = "createKeyEngine() '
+        "window.addEventListener('keydown', fn)\";\n"
+        "declare function isEsc(ev: KeyboardEvent): boolean;\n"
+        "declare function isPlainEscape(ev: KeyboardEvent): boolean;\n"
+        "export function wire(\n"
+        "  doc: Document, win: Window | null, ta: HTMLTextAreaElement,\n"
+        ") {\n"
+        "  const seen = new WeakSet<Event>();\n"
+        "  const ignoreKey = (ev: KeyboardEvent): boolean =>\n"
+        "    ev.defaultPrevented || ev.isComposing ||\n"
+        "    ev.keyCode === 229 || ev.ctrlKey;\n"
+        "  const onEsc = (ev: KeyboardEvent): void => {\n"
+        "    if (seen.has(ev) || ignoreKey(ev)) return;\n"
+        "    seen.add(ev);\n"
+        "    if (ev.key === 'Escape' || ev.key === 'Enter' || ev.key === ' ')"
+        " ev.preventDefault();\n"
+        "    if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp' ||"
+        " ev.key === 'Home' || ev.key === 'End') return;\n"
+        "    if (ev.key === 'PageUp' || ev.key === 'PageDown' ||"
+        " ev.key === 'Tab') return;\n"
+        "  };\n"
+        "  (win ?? doc).addEventListener(\n"
+        "    'keydown', onEsc as EventListener, { capture: true },\n"
+        "  );\n"
+        "  doc.addEventListener('keydown', (ev) => {"
+        " if (!isEsc(ev)) return; ev.preventDefault(); });\n"
+        "  doc.addEventListener('keydown', (ev) => {"
+        " if (!isPlainEscape(ev)) return; ev.preventDefault(); });\n"
+        "  doc.addEventListener('keydown', (ev) => {\n"
+        "    switch (ev.key) { case 'ArrowLeft': case 'ArrowRight':"
+        " ev.preventDefault(); break; default: break; }\n"
+        "  });\n"
+        "  doc.addEventListener('keydown', () => { /* idle tick */ },"
+        " { passive: true });\n"
+        "  ta.addEventListener('keydown', (ev) => {\n"
+        "    if ((ev.metaKey || ev.ctrlKey) && ev.key === 'Enter')"
+        " ev.preventDefault();\n"
+        "    if (ev.key === 'j') ev.preventDefault();\n"
+        "  });\n"
+        "}\n",
+    )
+    _write(
+        self.ws / "plugins/demo/ui/tests/demo_cdp.test.ts",
+        "import { createKeyEngine } from '@imp/core/key';\n"
+        "export const ke = createKeyEngine({});\n"
+        "document.addEventListener('keydown', (ev) => {"
+        " if (ev.key === 'j') ev.preventDefault(); });\n",
+    )
+    _write(
+        self.ws / "plugins/demo/plugin.toml",
+        'name = "demo"\nversion = "0.1.0"\n[ui]\n'
+        '[[ui.shortcuts]]\ncommand = "demo.next"\nchord = "j"\n'
+        'when = "view.id == \'demo\'"\ndoor = "read"\n'
+        '[[ui.shortcuts]]\ncommand = "demo.filter"\nchord = "g"\n'
+        'when = "view.id == \'demo\'"\npresets = ["minimal"]\n'
+        '[[ui.shortcuts]]\ncommand = "demo.filter"\nchord = ""\n'
+        'when = "view.id == \'demo\'"\n'
+        'presets = ["standard", "vim", "emacs"]\n'
+        '[[ui.shortcuts]]\ncommand = "demo.purge"\n'
+        'chord = "Mod+Shift+d"\ndoor = "one-way"\n',
+    )
+    _write(
+        self.ws / "plugins/other/plugin.toml",
+        'name = "other"\nversion = "0.1.0"\n[ui]\n'
+        '[[ui.shortcuts]]\ncommand = "other.next"\nchord = "j"\n'
+        'when = "view.id == \'other\'"\ndoor = "read"\n',
+    )
+
+    clean_res = self._run_doctor(extra_args=("--ui-only",))
+    self.assertNotIn(
+        "ui-shortcut-ownership",
+        f"{clean_res.stdout}\n{clean_res.stderr}",
+    )
+
+    bad_ts_cases = (
+        (
+            "plugins/demo/ui/bad_engine.ts",
+            (
+                "import { createKeyEngine } from '@imp/core/key';\n"
+                "export const e = createKeyEngine({});\n"
+            ),
+            "plugins/demo/ui/bad_engine.ts:2:",
+        ),
+        (
+            "plugins/demo/ui/bad_alias.ts",
+            (
+                "import { createKeyEngine as mk } from '@imp/core/key';\n"
+                "export const e = mk({});\n"
+            ),
+            "plugins/demo/ui/bad_alias.ts:1:",
+        ),
+        (
+            "plugins/demo/ui/bad_doc_key.ts",
+            (
+                "export const f = (doc: Document) =>\n"
+                "  doc.addEventListener('keydown', (ev) => {"
+                " if (ev.key === 'j') ev.preventDefault(); });\n"
+            ),
+            "plugins/demo/ui/bad_doc_key.ts:2:",
+        ),
+        (
+            "plugins/demo/ui/bad_win_map.ts",
+            (
+                "export function f(map: Record<string, () => void>) {\n"
+                "  const onKey = (ev: KeyboardEvent) => { map[ev.key]?.(); };\n"
+                "  window.addEventListener('keydown', onKey);\n"
+                "}\n"
+            ),
+            "plugins/demo/ui/bad_win_map.ts:3:",
+        ),
+        (
+            "plugins/demo/ui/bad_switch.ts",
+            (
+                "export function f(doc: Document) {\n"
+                "  doc.defaultView?.addEventListener('keydown', (ev) => {\n"
+                "    switch (ev.key) { case 'Escape': break;"
+                " case 'r': ev.preventDefault(); break; }\n"
+                "  });\n"
+                "}\n"
+            ),
+            "plugins/demo/ui/bad_switch.ts:2:",
+        ),
+        (
+            "plugins/demo/ui/bad_helper.ts",
+            (
+                "export function f(doc: Document) {\n"
+                "  const sneak = (e: KeyboardEvent) => {"
+                " if (e.key === '/') e.preventDefault(); };\n"
+                "  doc.addEventListener('keydown', (ev) => {"
+                " if (ev.key === 'Escape') return; sneak(ev); });\n"
+                "}\n"
+            ),
+            "plugins/demo/ui/bad_helper.ts:3:",
+        ),
+        (
+            "plugins/demo/ui/bad_opaque.ts",
+            (
+                "declare function ext(ev: KeyboardEvent): void;\n"
+                "export const f = (doc: Document) =>"
+                " doc.addEventListener('keydown', (ev) => ext(ev));\n"
+            ),
+            "plugins/demo/ui/bad_opaque.ts:2:",
+        ),
+        (
+            "plugins/demo/ui/bad_onkeydown.ts",
+            (
+                "export const f = () => { document.onkeydown = (ev) => {"
+                " if (ev.key === 'k') ev.preventDefault(); }; };\n"
+            ),
+            "plugins/demo/ui/bad_onkeydown.ts:1:",
+        ),
+        (
+            "plugins/demo/ui/bad_code.ts",
+            (
+                "export const f = (doc: Document) =>\n"
+                "  doc.addEventListener('keydown', (ev) => {"
+                " if (ev.code === 'KeyK') ev.preventDefault(); });\n"
+            ),
+            "plugins/demo/ui/bad_code.ts:2:",
+        ),
+        (
+            "plugins/demo/ui/bad_recorder_spoof.ts",
+            (
+                "declare function scEventToPortable(ev: KeyboardEvent):"
+                " string | null;\n"
+                "export const f = (doc: Document) =>"
+                " doc.addEventListener('keydown', (ev) => {"
+                " void scEventToPortable(ev); });\n"
+            ),
+            "plugins/demo/ui/bad_recorder_spoof.ts:2:",
+        ),
+    )
+    for rel, body, _ in bad_ts_cases:
+      _write(self.ws / rel, body)
+    bad_res = self._run_doctor(extra_args=("--ui-only", "-v"))
+    bad_out = f"{bad_res.stdout}\n{bad_res.stderr}"
+    self._assert_fail(bad_res, "[ui-shortcut-ownership]")
+    self.assertIn("[[ui.shortcuts]]", bad_out)
+    for _, _, loc in bad_ts_cases:
+      self.assertIn(loc, bad_out, f"missing {loc}:\n{bad_out}")
+    bad_sec = bad_out.split("[ui-shortcut-ownership]", 1)[1].split(
+        "\n  ✗ ", 1
+    )[0]
+    for clean_rel in (
+        "plugins/demo/ui/clean.ts:",
+        "plugins/demo/ui/tests/demo_cdp.test.ts:",
+        "plugins/workbench/ui/shell.ts:",
+        "plugins/workbench/ui/settings.ts:",
+        "ui/core/key.ts:",
+    ):
+      self.assertNotIn(clean_rel, bad_sec)
+    # Also fails under full --strict mode.
+    strict_res = self._run_doctor(extra_args=("--strict", "-v"))
+    self._assert_fail(strict_res, "[ui-shortcut-ownership]")
+    for rel, _, _ in bad_ts_cases:
+      (self.ws / rel).unlink()
+
+    # Negative [[ui.shortcuts]] manifest cases (namespace, sacred, bare
+    # one-way, collision, prefix shadow).
+    bad_manifests = (
+        (
+            '[[ui.shortcuts]]\ncommand = "demo.steal"\nchord = "Alt+x"\n',
+            "namespace",
+        ),
+        ('[[ui.shortcuts]]\ncommand = "bad.zoom"\nchord = "Mod+0"\n', "sacred"),
+        (
+            (
+                '[[ui.shortcuts]]\ncommand = "bad.del"\nchord = "d"\n'
+                'door = "one-way"\n'
+            ),
+            "one-way",
+        ),
+        (
+            (
+                '[[ui.shortcuts]]\ncommand = "bad.dup"\nchord = "j"\n'
+                'when = "view.id == \'demo\'"\n'
+            ),
+            "conflicts",
+        ),
+        (
+            (
+                '[[ui.shortcuts]]\ncommand = "bad.pfx"\nchord = "g x"\n'
+                'when = "view.id == \'demo\'"\n'
+            ),
+            "conflicts",
+        ),
+        (
+            (
+                '[[ui.shortcuts]]\ncommand = "bad.ctx"\nchord = "Alt+y"\n'
+                'when = "plugin.demo.open"\n'
+            ),
+            "namespace",
+        ),
+    )
+    for snippet, needle in bad_manifests:
+      _write(
+          self.ws / "plugins/bad/plugin.toml",
+          f'name = "bad"\nversion = "0.1.0"\n[ui]\n{snippet}',
+      )
+      mres = self._run_doctor(extra_args=("--ui-only", "-v"))
+      self._assert_fail(mres, "[ui-shortcut-ownership]")
+      mout = f"{mres.stdout}\n{mres.stderr}"
+      sec = mout.split("[ui-shortcut-ownership]", 1)[1].split("\n  ✗ ", 1)[0]
+      self.assertIn(needle, sec.lower(), f"expected {needle!r} in:\n{sec}")
+    (self.ws / "plugins/bad/plugin.toml").unlink()
+
+    # Hard-fails even under STRICT_ARCH=0 (AUDIT mode).
+    _write(
+        self.ws / "plugins/demo/ui/only_sc.ts",
+        "export const f = (doc: Document) => doc.addEventListener('keydown',"
+        " (ev) => { if (ev.key === 'j') ev.preventDefault(); });\n",
+    )
+    env = dict(os.environ)
+    env["PYTHON3_BIN"] = self.python_bin
+    env["PATH"] = f"{self.stub_bin}:{env.get('PATH', '')}"
+    env["STRICT_ARCH"] = "0"
+    audit_res = subprocess.run(
+        [
+            "bash",
+            str(self.vdir / "doctor.sh"),
+            "--root",
+            str(self.ws),
+            "--ui-only",
+            "--skip-build-fe",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    self._assert_fail(audit_res, "[ui-shortcut-ownership] 1 finding(s):")
 
 
 def _parse_shard_env(

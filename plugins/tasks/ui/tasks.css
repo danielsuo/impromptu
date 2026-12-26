@@ -1467,13 +1467,8 @@
   }
 
   .imp-tasks-kbd {
-    font-family: var(--imp-font-mono);
     font-size: var(--imp-fs-2xs);
     line-height: 1;
-    padding: 1px var(--imp-space-1);
-    border: var(--imp-border-width) solid var(--imp-border-subtle);
-    border-radius: var(--imp-radius-xs);
-    color: var(--imp-fg-subtle);
   }
 
   [data-nav-key][data-cursor='true'],

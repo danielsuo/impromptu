@@ -1,6 +1,11 @@
 //! Opt-in capacity, stall, closed-card retirement & idle page-out watchdog
 //! (`SwarmCapacityWatchdog` & `CapacityWatchdogConfig`).
 
+mod nudge;
+mod prune;
+
+pub(crate) use prune::prune_agent_skills_for_actor;
+
 use super::{ActorBridge, WakeStamp};
 use crate::actors::{
     actor_delete, actor_get, actor_patch_meta, agent_list, canonical_actor_id,
@@ -1280,9 +1285,9 @@ impl Default for CapacityWatchdogConfig {
             enabled: false,
             sweep_interval_secs: 30,
             agent_stale_secs: 90,
-            stall_checkpoint_secs: 300,
-            stall_escalate_secs: 600,
-            nudge_cooldown_secs: 180,
+            stall_checkpoint_secs: 900,
+            stall_escalate_secs: 1_800,
+            nudge_cooldown_secs: 900,
             ephemeral_idle_grace_secs: 120,
             page_out_idle_mins: DEFAULT_PAGE_OUT_IDLE_MINS,
             escalation_target: DEFAULT_ESCALATION_TARGET.into(),
@@ -1439,6 +1444,8 @@ pub struct CapacitySweepReport {
     pub paged_out_workers: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skipped_workers: Vec<WatchdogSkip>,
+    #[serde(default, skip_serializing_if = "prune::is_zero_usize")]
+    pub pruned_agent_skill_rows: usize,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -2121,21 +2128,15 @@ struct AgentDecision {
 #[derive(Debug, Clone, Default)]
 pub struct SwarmCapacityWatchdog {
     pub cfg: CapacityWatchdogConfig,
-    last_nudges: HashMap<String, (NudgeKind, i64)>,
-    hydrated_seq: u64,
+    nudges: nudge::NudgeCooldownTracker,
+    skills_pruner: prune::AgentSkillsPruner,
     idle_since: HashMap<String, i64>,
     page_idle_since: HashMap<String, i64>,
 }
 
 impl SwarmCapacityWatchdog {
     pub fn new(cfg: CapacityWatchdogConfig) -> Self {
-        Self {
-            cfg,
-            last_nudges: HashMap::new(),
-            hydrated_seq: 0,
-            idle_since: HashMap::new(),
-            page_idle_since: HashMap::new(),
-        }
+        Self { cfg, ..Default::default() }
     }
 
     /// Resets tracked idle-page-out timers for principals that were just paged out so a subsequent
@@ -2143,40 +2144,6 @@ impl SwarmCapacityWatchdog {
     fn record_paged_out(&mut self, principals: &[String]) {
         for p in principals {
             self.page_idle_since.remove(strip_agent_prefix(p));
-        }
-    }
-
-    fn hydrate_recent_nudges(&mut self, store: &Store, now_ms: i64) {
-        let cooldown_ms = (self.cfg.nudge_cooldown_secs.max(1) as i64).saturating_mul(1_000);
-        let cutoff = now_ms.saturating_sub(cooldown_ms);
-        self.last_nudges.retain(|_, (_, ts)| *ts >= cutoff);
-        while let Ok(batch) = store.events_since(self.hydrated_seq, Some(200)) {
-            let count = batch.len();
-            for ev in batch {
-                self.hydrated_seq = self.hydrated_seq.max(ev.seq);
-                let ev_ts = ev
-                    .payload
-                    .get("swept_at_ms")
-                    .and_then(Value::as_i64)
-                    .unwrap_or(ev.created_at);
-                if ev_ts < cutoff {
-                    continue;
-                }
-                let kind = match ev.kind.as_str() {
-                    "nudge.checkpoint" => NudgeKind::Checkpoint,
-                    "nudge.escalate" => NudgeKind::Escalate,
-                    _ => continue,
-                };
-                if let Some(nid) = ev.payload.get("node_id").and_then(Value::as_str) {
-                    let prev_ts = self.last_nudges.get(nid).map_or(i64::MIN, |(_, t)| *t);
-                    if ev_ts >= prev_ts {
-                        self.last_nudges.insert(nid.to_string(), (kind, ev_ts));
-                    }
-                }
-            }
-            if count < 200 {
-                break;
-            }
         }
     }
 
@@ -2345,10 +2312,8 @@ impl SwarmCapacityWatchdog {
         if age_secs < checkpoint_secs {
             return Ok(None);
         }
-        if let Some((_, last_ts)) = self.last_nudges.get(&node.id) {
-            if now_ms.saturating_sub(*last_ts) < cooldown_ms {
-                return Ok(None);
-            }
+        if self.nudges.task_in_cooldown(&node.id, now_ms, cooldown_ms) {
+            return Ok(None);
         }
         let Some(assignee) = resolve_active_stall_assignee(store, node, inactive_agents)? else {
             return Ok(None);
@@ -2358,6 +2323,11 @@ impl SwarmCapacityWatchdog {
         } else {
             NudgeKind::Checkpoint
         };
+        if desired_kind == NudgeKind::Checkpoint
+            && self.nudges.agent_checkpoint_in_cooldown(&assignee, now_ms, cooldown_ms)
+        {
+            return Ok(None);
+        }
         let raw_target = match desired_kind {
             NudgeKind::Checkpoint => format!("agent:{assignee}"),
             NudgeKind::Escalate => self.cfg.escalation_target.clone(),
@@ -2395,7 +2365,7 @@ impl SwarmCapacityWatchdog {
                 "text": message,
             })),
         )?;
-        self.last_nudges.insert(node.id.clone(), (desired_kind, now_ms));
+        self.nudges.record(&node.id, &assignee, desired_kind, now_ms);
         Ok(Some(NudgeAction {
             node_id: node.id.clone(),
             owner: assignee,
@@ -2414,7 +2384,8 @@ impl SwarmCapacityWatchdog {
     ) -> Result<CapacitySweepReport, String> {
         let agents = agent_list(store, None, None)?;
         let nodes = store.node_query(NodeQuery::default())?;
-        self.hydrate_recent_nudges(store, now_ms);
+        let cooldown_ms = (self.cfg.nudge_cooldown_secs.max(1) as i64).saturating_mul(1_000);
+        self.nudges.hydrate(store, now_ms, cooldown_ms);
 
         let mut nodes_by_id: HashMap<&str, &Node> = HashMap::new();
         let mut open_counts: HashMap<String, usize> = HashMap::new();
@@ -2473,12 +2444,28 @@ impl SwarmCapacityWatchdog {
         self.page_idle_since.retain(|principal, _| active_idle_pageable.contains(principal));
 
         let inactive_agents = collect_inactive_agents(&agents);
-        for node in &nodes {
+        let mut stall_candidates: Vec<&Node> = nodes
+            .iter()
+            .filter(|n| {
+                !n.deleted
+                    && !is_infra_node(n)
+                    && node_status_str(n).is_some_and(|s| s.eq_ignore_ascii_case("in_progress"))
+            })
+            .collect();
+        let active_in_progress: HashSet<&str> =
+            stall_candidates.iter().map(|n| n.id.as_str()).collect();
+        self.nudges.retain_tasks(now_ms, cooldown_ms, &active_in_progress);
+        stall_candidates.sort_by_key(|n| (self.nudges.last_task_ts(&n.id), n.id.as_str()));
+        for node in stall_candidates {
             if let Some(nudge) =
                 self.maybe_emit_stall_nudge(store, caller, node, &inactive_agents, now_ms)?
             {
                 report.nudges.push(nudge);
             }
+        }
+        match self.skills_pruner.sweep_tick(store, caller, &agents, now_ms) {
+            Ok(pruned) => report.pruned_agent_skill_rows = pruned,
+            Err(err) => eprintln!("[watchdog] agent_skills prune sweep failed: {err}"),
         }
         Ok(report)
     }

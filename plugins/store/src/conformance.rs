@@ -12,7 +12,8 @@ mod checks;
 
 use crate::backend::{
     compute_commit_request_hash, epoch_now_ms, is_valid_store_uid, sha256_hex_json, Caller,
-    CommitError, CommitMeta, CommitOp, CommitResult, Handle, IncomingSummarySpec,
+    CommitError, CommitMeta, CommitOp, CommitResult, EventFilter, EventQuery, Handle,
+    IncomingSummarySpec,
     IncomingTreeQuery, Node, NodeOrderBy, OpCompletion, OpDedupeLimits, OpReserveResult,
     OpStatusKind, OutEdgeTargetFilter, Precondition, StoreBackend, StoreEvent, StoreEventKind,
     StoreFileAction, StoreFileResult, StoreRead, StoreReadResult, StoreSyncMeta, TagExclusion,
@@ -447,6 +448,7 @@ const ALL_STORE_READS: &[&str] = &[
     "NodeTagEntries",
     "Edges",
     "EventsSince",
+    "EventsQuery",
     "HeadSeq",
     "AfterCursor",
     "SyncMeta",
@@ -511,6 +513,7 @@ fn tag_read(r: &StoreRead) -> &'static str {
         StoreRead::NodeTagEntries { .. } => "NodeTagEntries",
         StoreRead::Edges { .. } => "Edges",
         StoreRead::EventsSince { .. } => "EventsSince",
+        StoreRead::EventsQuery { .. } => "EventsQuery",
         StoreRead::HeadSeq => "HeadSeq",
         StoreRead::AfterCursor => "AfterCursor",
         StoreRead::SyncMeta => "SyncMeta",
@@ -1894,6 +1897,83 @@ fn check_edges_events_and_snapshot(
         &vec![1, 2],
         "EventsSince limit=2",
     )?;
+
+    // EventsQuery: any_of (kinds/targets > 16 to exercise bulk target binding, payload_kind,
+    // min_created_at), omit_payload_body, max_seq, descending, and validation bounds.
+    let mut bulk_targets: Vec<String> = (0..20).map(|i| format!("conf-missing-{i}")).collect();
+    bulk_targets.push("conf-a".into());
+    let eq_any_of = vec![
+        EventFilter {
+            kinds: vec![StoreEventKind::NodePut.as_str().into()],
+            targets: bulk_targets,
+            ..Default::default()
+        },
+        EventFilter {
+            kinds: vec![StoreEventKind::EdgeDeleted.as_str().into()],
+            payload_kind: Some(EDGE_REF.into()),
+            min_created_at: Some(de.events[0].created_at),
+            ..Default::default()
+        },
+    ];
+    let ev_q_asc = match r.read(StoreRead::EventsQuery {
+        query: EventQuery {
+            since_seq: 0,
+            max_seq: Some(de.events[0].seq),
+            any_of: eq_any_of.clone(),
+            omit_payload_body: true,
+            limit: Some(50),
+            ..Default::default()
+        },
+    })? {
+        StoreReadResult::Events(v) => v,
+        other => return Err(format!("expected Events for EventsQuery, got {other:?}")),
+    };
+    ensure(ev_q_asc.len() >= 2, "EventsQuery matches conf-a node.put + edge.deleted")?;
+    ensure(
+        ev_q_asc.iter().all(|e| e.payload.get("body").is_none()),
+        "EventsQuery omit_payload_body strips body",
+    )?;
+    ensure(
+        ev_q_asc.iter().all(|e| {
+            (e.kind == StoreEventKind::NodePut.as_str() && e.target == "conf-a")
+                || (e.kind == StoreEventKind::EdgeDeleted.as_str()
+                    && e.payload.get("kind").and_then(Value::as_str) == Some(EDGE_REF))
+        }),
+        "EventsQuery filters out non-matching kinds/targets/payload_kind",
+    )?;
+    eq(
+        &ev_q_asc.last().map(|e| e.seq),
+        &Some(de.events[0].seq),
+        "EventsQuery includes matching edge.deleted",
+    )?;
+    let ev_q_desc = match r.read(StoreRead::EventsQuery {
+        query: EventQuery {
+            since_seq: 0,
+            max_seq: Some(de.events[0].seq),
+            any_of: eq_any_of,
+            omit_payload_body: true,
+            descending: true,
+            limit: Some(2),
+            ..Default::default()
+        },
+    })? {
+        StoreReadResult::Events(v) => v,
+        other => return Err(format!("expected Events for EventsQuery desc, got {other:?}")),
+    };
+    let expected_desc: Vec<u64> = ev_q_asc.iter().rev().take(2).map(|e| e.seq).collect();
+    eq(
+        &ev_q_desc.iter().map(|e| e.seq).collect::<Vec<_>>(),
+        &expected_desc,
+        "EventsQuery descending limit=2",
+    )?;
+    let ev_q_bad = r.read(StoreRead::EventsQuery {
+        query: EventQuery {
+            any_of: vec![EventFilter::default(); crate::backend::MAX_EVENT_QUERY_CLAUSES + 1],
+            limit: Some(1),
+            ..Default::default()
+        },
+    });
+    ensure(ev_q_bad.is_err(), "EventsQuery rejects > MAX_EVENT_QUERY_CLAUSES")?;
 
     let snap = match r.read(StoreRead::Snapshot {
         reads: vec![

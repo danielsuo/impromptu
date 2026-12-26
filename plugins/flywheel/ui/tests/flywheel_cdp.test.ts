@@ -10,7 +10,7 @@
 //   0px overflow, WCAG AA contrast, and 0 console/page/CSP errors at 1440×900, 1024×768, and 375×812
 //   in both Light and Dark themes.
 import assert from 'node:assert/strict';
-import { type ChildProcess, spawn } from 'node:child_process';
+import { type ChildProcess, execFileSync, spawn } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -21,6 +21,13 @@ import { fileURLToPath } from 'node:url';
 const HERE = dirname(fileURLToPath(import.meta.url));
 const FW_UI = resolve(HERE, '..');
 const REPO_ROOT = resolve(FW_UI, '..', '..', '..');
+const FLYWHEEL_SHORTCUTS = JSON.parse(
+  execFileSync(
+    'python3',
+    ['-c', 'import json,sys,tomllib; print(json.dumps(tomllib.loads(open(sys.argv[1]).read()).get("ui",{}).get("shortcuts",[])))', resolve(REPO_ROOT, 'plugins/flywheel/plugin.toml')],
+    { encoding: 'utf8' },
+  ),
+) as Array<Record<string, unknown>>;
 const REQUIRE_CDP = process.env['IMP_REQUIRE_CDP'] === '1';
 const SHOT_DIR = process.env['IMP_FLYWHEEL_SCREENSHOT_DIR'] ?? '';
 
@@ -1284,6 +1291,7 @@ describe('plugins/flywheel/ui — M2.2–M2.3 4-band Desktop Control Plane & Doc
               focus: true,
               search: { enabled: true, label: 'Flywheel', placeholder: 'Search Flywheel\u2026', icon: 'pinwheel' },
             }],
+            shortcuts: FLYWHEEL_SHORTCUTS,
           }],
           disabled: [],
         });

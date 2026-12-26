@@ -680,6 +680,28 @@ fn value_has_visibility_marker(val: &Value, marker: &str) -> bool {
     })
 }
 
+fn retain_event_payload_body(req: StoreRead) -> StoreRead {
+    match req {
+        StoreRead::EventsQuery { mut query } => {
+            query.omit_payload_body = false;
+            StoreRead::EventsQuery { query }
+        }
+        StoreRead::Snapshot { reads } => StoreRead::Snapshot {
+            reads: reads
+                .into_iter()
+                .map(|sub| match sub {
+                    StoreRead::EventsQuery { mut query } => {
+                        query.omit_payload_body = false;
+                        StoreRead::EventsQuery { query }
+                    }
+                    other => other,
+                })
+                .collect(),
+        },
+        other => other,
+    }
+}
+
 fn payload_has_visibility_marker(payload: &Value, marker: &str) -> bool {
     value_has_visibility_marker(payload, marker)
         || payload
@@ -1156,9 +1178,16 @@ impl SessionReadPolicy {
                 Ok(StoreReadResult::Edges(out))
             }
             StoreReadResult::Events(events) => {
+                let project_query = match req {
+                    StoreRead::EventsQuery { query } if query.omit_payload_body => Some(query),
+                    _ => None,
+                };
                 let mut out = Vec::with_capacity(events.len());
-                for ev in events {
+                for mut ev in events {
                     if self.is_event_visible(backend, &ev, cache)? {
+                        if let Some(q) = project_query {
+                            q.project(&mut ev);
+                        }
                         out.push(ev);
                     }
                 }
@@ -1187,8 +1216,16 @@ impl SessionReadPolicy {
         req: StoreRead,
     ) -> Result<StoreReadResult, RpcError> {
         self.authorize_read_req(&req)?;
+        // Non-AllowAll sessions inspect inline `payload.body` visibility markers in
+        // `is_event_visible`, so retain `body` during the backend read and strip it
+        // inside `filter_read_result` only after visibility succeeds.
+        let backend_req = if matches!(self, Self::AllowAll) {
+            req.clone()
+        } else {
+            retain_event_payload_body(req.clone())
+        };
         let res = backend
-            .read(req.clone())
+            .read(backend_req)
             .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))?;
         let mut cache = HashMap::new();
         self.filter_read_result(backend, &req, res, &mut cache)
@@ -1952,7 +1989,7 @@ fn infer_ops_actor(ops: &[CommitOp]) -> Option<String> {
 #[cfg(test)]
 mod session_scoped_backend_tests {
     use super::{SessionReadPolicy, SessionScopedBackend};
-    use crate::backend::{StoreBackend, StoreFileAction};
+    use crate::backend::{StoreBackend, StoreFileAction, StoreRead, StoreReadResult};
     use crate::{MemoryBackend, Store};
     use std::collections::BTreeSet;
     use std::sync::Arc;
@@ -2086,6 +2123,52 @@ mod session_scoped_backend_tests {
         assert_eq!(visible_puts(&w1_pol), vec![("del-priv".into(), 1), ("del-priv".into(), 2)]);
         assert!(visible_puts(&w2_pol).is_empty());
         assert_eq!(visible_puts(&owner_pol), vec![("del-owner".into(), 1)]);
+
+        // `EventsQuery { omit_payload_body: true }` (direct and inside `Snapshot`) must still
+        // filter using inline `payload.body` visibility markers, then strip `body` on survivors.
+        let eq_req = StoreRead::EventsQuery {
+            query: crate::backend::EventQuery {
+                since_seq: 0,
+                any_of: vec![crate::backend::EventFilter {
+                    kinds: vec!["node.put".into()],
+                    ..Default::default()
+                }],
+                omit_payload_body: true,
+                limit: Some(20),
+                ..Default::default()
+            },
+        };
+        let query_puts = |pol: &SessionReadPolicy, in_snapshot: bool| -> Vec<(String, u64)> {
+            let req = if in_snapshot {
+                StoreRead::Snapshot { reads: vec![eq_req.clone()] }
+            } else {
+                eq_req.clone()
+            };
+            let res = pol.execute_read(store.backend().as_ref(), req).unwrap();
+            let evs = match res {
+                StoreReadResult::Events(v) => v,
+                StoreReadResult::Snapshot(mut s) => match s.results.pop().unwrap() {
+                    StoreReadResult::Events(v) => v,
+                    other => panic!("unexpected snapshot item: {other:?}"),
+                },
+                other => panic!("unexpected result: {other:?}"),
+            };
+            for ev in &evs {
+                assert!(ev.payload.get("body").is_none(), "body must be stripped: {ev:?}");
+            }
+            evs.into_iter()
+                .map(|e| (e.target, e.payload["version"].as_u64().unwrap()))
+                .collect()
+        };
+        for in_snap in [false, true] {
+            assert_eq!(
+                query_puts(&w1_pol, in_snap),
+                vec![("del-priv".into(), 1), ("del-priv".into(), 2)]
+            );
+            assert!(query_puts(&w2_pol, in_snap).is_empty());
+            assert_eq!(query_puts(&owner_pol, in_snap), vec![("del-owner".into(), 1)]);
+            assert_eq!(query_puts(&SessionReadPolicy::AllowAll, in_snap).len(), 3);
+        }
     }
 
     #[test]

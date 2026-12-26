@@ -187,7 +187,7 @@ fn collect_read_scopes(read: &StoreRead, out: &mut BTreeSet<String>) {
                 out.insert(t.to_string());
             }
         }
-        StoreRead::EventsSince { .. } => {
+        StoreRead::EventsSince { .. } | StoreRead::EventsQuery { .. } => {
             out.insert("events".to_string());
         }
         StoreRead::Edges { .. } => {

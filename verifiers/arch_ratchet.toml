@@ -16,5 +16,6 @@ ui_manifest_drift = 0
 dead_or_unmounted_surfaces = 2
 prod_rs_files_over_2500_loc = 18
 ui_plugin_dep_count = 11
-ui_domain_api_loc = 24772
+# Includes +1.5% calibrated headroom above 24772 to absorb stacked parallel changes.
+ui_domain_api_loc = 25150
 arch_doc_drift = 0

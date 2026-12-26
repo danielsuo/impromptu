@@ -5,7 +5,10 @@ use crate::driver::{
     CommitTxFailure, PgDriver, PgError, PgIsolation, PgRow, PgTx, PgValue, ReadTxFailure,
     StatementCacheStats,
 };
-use crate::listen::{ListenParams, ListenState, ListenStats, NotifyPayload};
+use crate::listen::{
+    current_or_new_listen_mux, ListenMux, ListenMuxKey, ListenParams, ListenState, ListenStats,
+    NotifyPayload,
+};
 use crate::orm::{
     apply_table_delete_tx, apply_table_patch_tx, apply_table_put_tx, check_table_version_tx,
     drop_table_tx, ensure_table_tx, load_table_spec_tx, reject_nul_json, reject_nul_text,
@@ -17,9 +20,10 @@ mod export;
 pub(crate) mod queries;
 
 use self::queries::{
-    advance_meta_u64_tx, bump_schema_version_tx, load_dedupe_tx, lock_dedupe_key,
-    parse_bounded_json, prune_op_dedupe_tx, query_dedupe_driver, read_head_seq_tx,
-    read_meta_u64_for_update, read_single_tx, read_sync_meta_tx, row_to_node,
+    advance_meta_u64_tx, bump_schema_version_tx, current_live_node_version_tx, load_dedupe_tx,
+    load_node_for_update_tx, lock_dedupe_key, parse_bounded_json, prune_op_dedupe_tx,
+    query_dedupe_driver, read_head_seq_tx, read_meta_u64_for_update, read_single_tx,
+    read_sync_meta_tx, require_table_spec_tx, row_to_node,
 };
 use crate::schema::{
     advisory_lock_key, qualify_table, run_migrations, validate_dynamic_table_name,
@@ -42,10 +46,11 @@ use impromptu_store::{
     validate_client_op_id, validate_commit_inputs, validate_edge_kind, validate_id,
     validate_multi_user_commit, validate_request_hash, validate_snapshot_reads,
     validate_store_relative_path, ClockFn, CommitError, CommitMeta, CommitOp, CommitResult, Edge,
-    Handle, Node, NodeTagEntry, OpCompletion, OpDedupeLimits, OpReserveResult, OpStatusKind,
-    OpStatusRecord, Precondition, Store, StoreBackend, StoreEvent, StoreEventKind, StoreFileAction,
-    StoreFileResult, StoreRead, StoreReadResult, StoreSnapshot, StoreSubscription, StoreSyncMeta,
-    TableRowResult, TableSchema, TableSpec, TagCount, DEFAULT_HUMAN_PRINCIPAL,
+    Handle, IncomingTreeQuery, IncomingTreeResult, Node, NodeTagEntry, OpCompletion,
+    OpDedupeLimits, OpReserveResult, OpStatusKind, OpStatusRecord, Precondition, Store,
+    StoreBackend, StoreEvent, StoreEventKind, StoreFileAction, StoreFileResult, StoreRead,
+    StoreReadResult, StoreSnapshot, StoreSubscription, StoreSyncMeta, TableRowResult, TableSchema,
+    TableSpec, TagCount, TaggedPageQuery, TaggedPageResult, DEFAULT_HUMAN_PRINCIPAL,
     MAX_STORE_FILE_ACTION_BYTES, OMITTED_ACTOR, OP_DEDUPE_PRUNE_BATCH, STORE_PRINCIPAL,
 };
 use serde_json::{json, Value};
@@ -136,6 +141,7 @@ struct SharedDriverRuntime {
     driver: Arc<dyn PgDriver>,
     rt: Mutex<Option<Runtime>>,
     rt_handle: RtHandle,
+    listen_mux: Arc<ListenMux>,
 }
 
 impl Drop for SharedDriverRuntime {
@@ -179,23 +185,12 @@ impl PostgresInner {
         F: Future<Output = T> + Send + 'static,
         T: Send + 'static,
     {
-        match RtHandle::try_current() {
-            Err(_) => self.rt_handle.block_on(fut),
-            Ok(cur) if cur.runtime_flavor() == RuntimeFlavor::MultiThread => {
-                tokio::task::block_in_place(|| self.rt_handle.block_on(fut))
-            }
-            Ok(_) => {
-                let (tx, rx) = std::sync::mpsc::sync_channel(1);
-                let handle = self.rt_handle.clone();
-                handle.spawn(async move {
-                    let _ = tx.send(fut.await);
-                });
-                match rx.recv() {
-                    Ok(val) => val,
-                    Err(e) => panic!("postgres_store runtime worker terminated mid-request: {e}"),
-                }
-            }
-        }
+        run_on_handle(&self.rt_handle, fut)
+    }
+
+    fn ensure_listen_started(&self) {
+        let host_lease = Arc::clone(&self._driver_lease) as Arc<dyn Send + Sync>;
+        self.listen.ensure_started(&self.rt_handle, &host_lease);
     }
 
     fn now_ms(&self) -> i64 {
@@ -209,9 +204,9 @@ impl PostgresInner {
 
 impl Drop for PostgresInner {
     fn drop(&mut self) {
-        // Cancel only this scope's `LISTEN/NOTIFY` task; the shared connection pool and runtime in
-        // `_driver_lease` close automatically once the last `PostgresInner` sharing them drops.
-        self.listen.shutdown.cancel();
+        // Detach only this scope from the `LISTEN/NOTIFY` mux; the shared listener stops when its
+        // last attached scope detaches, and `_driver_lease` closes when the last holder drops.
+        self.listen.cancel();
     }
 }
 
@@ -227,15 +222,25 @@ pub struct PostgresBackend {
 impl PostgresBackend {
     /// Opens a pooled PostgreSQL backend, running idempotent core DDL migrations automatically when
     /// `config.auto_migrate` is `true` (default).
-    #[cfg(feature = "postgres-client")]
     pub fn open(config: PostgresConfig) -> Result<Self, String> {
-        let driver = Arc::new(TokioPostgresDriver::new(config.clone())?);
-        Self::from_driver(driver, config)
+        Self::open_with_mux(config, current_or_new_listen_mux())
     }
 
-    /// Fail-closed stub when built without the `tokio-pg` live network driver feature.
+    #[cfg(feature = "postgres-client")]
+    pub(crate) fn open_with_mux(
+        config: PostgresConfig,
+        listen_mux: Arc<ListenMux>,
+    ) -> Result<Self, String> {
+        let driver = Arc::new(TokioPostgresDriver::new(config.clone())?);
+        Self::from_driver_with_mux(driver, config, listen_mux)
+    }
+
+    /// Fail-closed stub when built without the `postgres-client` live network driver feature.
     #[cfg(not(feature = "postgres-client"))]
-    pub fn open(config: PostgresConfig) -> Result<Self, String> {
+    pub(crate) fn open_with_mux(
+        config: PostgresConfig,
+        _listen_mux: Arc<ListenMux>,
+    ) -> Result<Self, String> {
         validate_pg_schema(&config.pg_schema)?;
         let _ = validate_scope(&config.scope)?;
         Err(format!(
@@ -258,6 +263,14 @@ impl PostgresBackend {
     /// Constructs a [`PostgresBackend`] over any injected [`PgDriver`] (used both in production via
     /// [`TokioPostgresDriver`] and in deterministic fault-injection / disconnect unit tests).
     pub fn from_driver(driver: Arc<dyn PgDriver>, config: PostgresConfig) -> Result<Self, String> {
+        Self::from_driver_with_mux(driver, config, current_or_new_listen_mux())
+    }
+
+    pub(crate) fn from_driver_with_mux(
+        driver: Arc<dyn PgDriver>,
+        config: PostgresConfig,
+        listen_mux: Arc<ListenMux>,
+    ) -> Result<Self, String> {
         let rt = RtBuilder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -269,6 +282,7 @@ impl PostgresBackend {
             driver,
             rt: Mutex::new(Some(rt)),
             rt_handle,
+            listen_mux,
         });
         Self::from_shared_lease(lease, config)
     }
@@ -279,6 +293,11 @@ impl PostgresBackend {
     ) -> Result<Self, String> {
         validate_pg_schema(&config.pg_schema)?;
         config.scope = validate_scope(&config.scope)?;
+        let mux_key = if config.listen_enabled {
+            Some(ListenMuxKey::from_config(&config)?)
+        } else {
+            None
+        };
         let driver = Arc::clone(&lease.driver);
         let rt_handle = lease.rt_handle.clone();
 
@@ -297,11 +316,13 @@ impl PostgresBackend {
             ListenParams {
                 pg_schema: config.pg_schema.clone(),
                 scope: config.scope.clone(),
-                channel: config.notify_channel.clone(),
                 listen_enabled: config.listen_enabled,
+                mux: Arc::clone(&lease.listen_mux),
+                mux_key,
                 reconnect_base: config.listen_reconnect_base,
                 reconnect_max: config.listen_reconnect_max,
                 catchup_poll: config.catchup_poll_interval,
+                backoff_poll: config.backoff_poll_interval(),
                 initial_seq,
             },
         ));
@@ -426,22 +447,15 @@ impl PostgresBackend {
         let filter = body_contains.clone();
         let drv = Arc::clone(&self.inner.driver);
         self.inner.block_on(async move {
-            let mut sql = format!(
-                "SELECT id, tags, owner, body, version, updated_at, deleted \
-                 FROM {nodes_tbl} WHERE scope = $1 AND NOT deleted AND body @> $2"
-            );
-            let mut params = vec![PgValue::text(scp), PgValue::jsonb(filter)];
-            if !req_tags.is_empty() {
-                params.push(PgValue::text_array(req_tags));
-                sql.push_str(&format!(" AND tags @> ${}", params.len()));
-            }
-            params.push(PgValue::int64(lim));
-            sql.push_str(&format!(
-                " ORDER BY updated_at DESC, id ASC LIMIT ${}",
-                params.len()
-            ));
-            let rows = drv.query(&sql, &params).await.map_err(String::from)?;
-            rows.iter().map(row_to_node).collect()
+            queries::read_nodes_jsonb_contains(
+                drv.as_ref(),
+                &nodes_tbl,
+                &scp,
+                filter,
+                req_tags,
+                lim,
+            )
+            .await
         })
     }
 }
@@ -464,7 +478,7 @@ where
             });
             match rx.recv() {
                 Ok(v) => v,
-                Err(e) => panic!("postgres_store init worker terminated: {e}"),
+                Err(e) => panic!("postgres_store runtime worker terminated mid-request: {e}"),
             }
         }
     }
@@ -562,7 +576,8 @@ impl StoreBackend for PostgresBackend {
         let notify_on_commit = !channel.is_empty();
         let pre = preconditions.to_vec();
         let ops_owned = ops.to_vec();
-        let fallback_caller = impromptu_store::backend::effective_fallback_caller(caller).to_string();
+        let fallback_caller =
+            impromptu_store::backend::effective_fallback_caller(caller).to_string();
         let now = self.inner.now_ms();
         let limits = self.inner.dedupe_limits();
 
@@ -941,6 +956,26 @@ impl StoreBackend for PostgresBackend {
         })
     }
 
+    fn query_tagged_page(&self, req: &TaggedPageQuery) -> Result<TaggedPageResult, String> {
+        let drv = Arc::clone(&self.inner.driver);
+        let sch = self.inner.cfg.pg_schema.clone();
+        let scp = self.inner.cfg.scope.clone();
+        let req = req.clone();
+        self.inner.block_on(async move {
+            queries::read_tagged_page(drv.as_ref(), &sch, &scp, &req).await
+        })
+    }
+
+    fn query_incoming_tree(&self, req: &IncomingTreeQuery) -> Result<IncomingTreeResult, String> {
+        let drv = Arc::clone(&self.inner.driver);
+        let sch = self.inner.cfg.pg_schema.clone();
+        let scp = self.inner.cfg.scope.clone();
+        let req = req.clone();
+        self.inner.block_on(async move {
+            queries::read_incoming_tree(drv.as_ref(), &sch, &scp, &req).await
+        })
+    }
+
     fn try_read_table_spec(
         &self,
         spec: &TableSpec,
@@ -962,67 +997,19 @@ impl StoreBackend for PostgresBackend {
         let scp = self.inner.cfg.scope.clone();
         let requested = spec.clone();
         self.inner.block_on(async move {
-            retry_read_tx("try_read_table", || {
-                let req = req.clone();
-                async {
-                    let mut tx = drv.begin_tx(PgIsolation::ReadCommitted).await?;
-                    // Load `store_tables` inside the read transaction (never from a stale local
-                    // cache) so columns added or tables dropped by distributed peer writers are
-                    // immediately visible without masking committed values as NULL/default.
-                    let Some((stored, _ver)) =
-                        load_table_spec_tx(tx.as_mut(), &sch, &scp, &requested.name).await?
-                    else {
-                        tx.commit().await?;
-                        return Ok(None);
-                    };
-                    let out = match req {
-                        StoreRead::TableGet { pk, .. } => {
-                            let row = table_get_projected_tx(
-                                tx.as_mut(),
-                                &sch,
-                                &scp,
-                                &requested,
-                                &stored,
-                                pk,
-                            )
-                            .await?;
-                            StoreReadResult::TableRow(row)
-                        }
-                        StoreRead::TableQuery { query, .. } => {
-                            let rows = table_query_projected_tx(
-                                tx.as_mut(),
-                                &sch,
-                                &scp,
-                                &requested,
-                                &stored,
-                                &query,
-                            )
-                            .await?;
-                            StoreReadResult::TableRows(rows)
-                        }
-                        _ => {
-                            return Err(ReadTxFailure::Fatal(
-                                "try_read_table only supports TableGet and TableQuery".into(),
-                            ));
-                        }
-                    };
-                    tx.commit().await?;
-                    Ok(Some(out))
-                }
-            })
-            .await
+            queries::try_read_table_spec_async(drv.as_ref(), &sch, &scp, &requested, req).await
         })
     }
 
     fn subscribe(&self, handles: &[Handle]) -> StoreSubscription {
         let sub = self.inner.listen.hub.subscribe(handles, false);
-        self.inner.listen.ensure_started(&self.inner.rt_handle);
+        self.inner.ensure_listen_started();
         sub
     }
 
     fn subscribe_all(&self) -> StoreSubscription {
         let sub = self.inner.listen.hub.subscribe(&[], true);
-        self.inner.listen.ensure_started(&self.inner.rt_handle);
+        self.inner.ensure_listen_started();
         sub
     }
 
@@ -1036,7 +1023,7 @@ impl StoreBackend for PostgresBackend {
             handles.is_none(),
             Some(filter.clone()),
         );
-        self.inner.listen.ensure_started(&self.inner.rt_handle);
+        self.inner.ensure_listen_started();
         sub
     }
 
@@ -1266,7 +1253,7 @@ impl StoreBackend for PostgresBackend {
     }
 
     fn cancel_reconnect(&self) {
-        self.inner.listen.shutdown.cancel();
+        self.inner.listen.cancel();
     }
 }
 
@@ -1725,8 +1712,8 @@ async fn apply_op_tx(
                     (nt, eo, act, p.deleted.then_some(p.version))
                 }
                 None => {
-                    let eo = resolve_put_node_owner(raw_owner, ctx.fallback_caller, None)
-                        .to_string();
+                    let eo =
+                        resolve_put_node_owner(raw_owner, ctx.fallback_caller, None).to_string();
                     let act = if raw_owner == OMITTED_ACTOR {
                         eo.clone()
                     } else {
@@ -2408,67 +2395,4 @@ async fn purge_node_tags_tx(
     tx.execute(&sql, &[PgValue::text(scope), PgValue::text(node_id)])
         .await?;
     Ok(())
-}
-
-async fn load_node_for_update_tx(
-    tx: &mut dyn PgTx,
-    pg_schema: &str,
-    scope: &str,
-    id: &str,
-) -> Result<Option<Node>, CommitTxFailure> {
-    let nodes_tbl = qualify_table(pg_schema, "nodes").map_err(CommitError::Validation)?;
-    let sql = format!(
-        "SELECT id, tags, owner, body, version, updated_at, deleted \
-         FROM {nodes_tbl} WHERE scope = $1 AND id = $2 FOR UPDATE"
-    );
-    let rows = tx
-        .query(&sql, &[PgValue::text(scope), PgValue::text(id)])
-        .await?;
-    rows.first()
-        .map(row_to_node)
-        .transpose()
-        .map_err(|e| CommitTxFailure::from(CommitError::Backend(e)))
-}
-
-async fn current_live_node_version_tx(
-    tx: &mut dyn PgTx,
-    pg_schema: &str,
-    scope: &str,
-    id: &str,
-) -> Result<u64, CommitTxFailure> {
-    let nodes_tbl = qualify_table(pg_schema, "nodes").map_err(CommitError::Validation)?;
-    let sql =
-        format!("SELECT version FROM {nodes_tbl} WHERE scope = $1 AND id = $2 AND NOT deleted");
-    let rows = tx
-        .query(&sql, &[PgValue::text(scope), PgValue::text(id)])
-        .await?;
-    match rows.first() {
-        Some(r) => r
-            .get_u64(0)
-            .map_err(|e| CommitTxFailure::from(CommitError::Backend(e))),
-        None => Ok(0),
-    }
-}
-
-async fn require_table_spec_tx(
-    tx: &mut dyn PgTx,
-    pg_schema: &str,
-    scope: &str,
-    table: &str,
-    cache: &mut HashMap<String, TableSpec>,
-) -> Result<TableSpec, CommitTxFailure> {
-    if let Some(spec) = cache.get(table) {
-        return Ok(spec.clone());
-    }
-    let loaded = load_table_spec_tx(tx, pg_schema, scope, table).await?;
-    match loaded {
-        Some((spec, _)) => {
-            cache.insert(table.to_string(), spec.clone());
-            Ok(spec)
-        }
-        None => Err(CommitError::Validation(format!(
-            "table '{table}' is not registered; call ensure_table first"
-        ))
-        .into()),
-    }
 }

@@ -1,3 +1,5 @@
+import type { CommandContext, CommandSpec } from '@imp/core/dispatch';
+import type { Capability, DoorClass } from '@imp/core/doors';
 import { MISSING_VALUE } from '@imp/core/format';
 import { signal, computed, effect } from '@imp/core/reactive';
 import type { ReadonlySignal } from '@imp/core/reactive';
@@ -5,10 +7,13 @@ import { requestPageSearch } from '@imp/components/omnibox_search';
 import type { ImpClient } from '@imp/core/host/client';
 import { createPlatformAdapter } from '@imp/core/host/platform';
 import type { PlatformAdapter } from '@imp/core/host/platform';
-import { getTopFocusLayer, hasOpenOverlay, isEditableElement, registerEscapePreemptor } from '@imp/core/focus';
+import { getTopFocusLayer, hasOpenOverlay, isEditableElement, isRovingTypeaheadActive, registerEscapePreemptor } from '@imp/core/focus';
+import type { KeyEngine } from '@imp/core/key';
 import { IDB_PREFIX, onCrossTabPurge } from '@imp/core/idb';
 import type { CachedPageRecord, IdbStorage, JsonObject, JsonValue, OutboxEntry, PurgeTarget } from '@imp/core/idb';
 import type { PluginSyncStatus } from '@imp/core/mount';
+import { createPrefetchScheduler } from '@imp/core/prefetch';
+import type { PrefetchClient, PrefetchIntentSource, PrefetchScheduler } from '@imp/core/prefetch';
 import { StateError } from '@imp/core/state';
 import type { CancelQueuedOptions, CancelQueuedResult, ConflictChoice, MutateInput, NodeQuerySpec, OutboxActionExecutor, TransportCommitResult } from '@imp/core/state';
 import type { ChromeSummarySnapshot, ScopedDeltaFilter, WidgetContext, WidgetManifest, WidgetRegistry } from '@imp/core/widgets';
@@ -39,11 +44,11 @@ export const FLYWHEEL_SNAP_KEYS: readonly [string, string, string, string, strin
   FLYWHEEL_RESOLVED_SNAP_KEY,
   FLYWHEEL_TRIAGE_SNAP_KEY,
 ]);
-export const FLYWHEEL_SNAP_SCHEMA_VERSION = 1;
-export const FLYWHEEL_MAX_SNAP_BYTES = 1024 * 1024;
+const FLYWHEEL_SNAP_SCHEMA_VERSION = 1;
+const FLYWHEEL_MAX_SNAP_BYTES = 1024 * 1024;
 export const FLYWHEEL_STALE_AFTER_MS = 5 * 60 * 1_000;
-export const FLYWHEEL_OFFLINE_ERROR_CODE = 'E_OFFLINE_ONE_WAY' as const;
-export const FLYWHEEL_NEEDS_CONNECTION_LABEL = 'Needs connection' as const;
+const FLYWHEEL_OFFLINE_ERROR_CODE = 'E_OFFLINE_ONE_WAY' as const;
+const FLYWHEEL_NEEDS_CONNECTION_LABEL = 'Needs connection' as const;
 
 
 export const FLYWHEEL_OFFLINE_QUEUEABLE_TRIAGE_ACTIONS: readonly FlywheelQueueableTriageAction[] =
@@ -162,7 +167,7 @@ function isRecord(raw: unknown): raw is Record<string, unknown> {
 }
 
 /** Resolves explicit connection state (`live` | `reconnecting` | `offline`) from sync + network. */
-export function resolveFlywheelConnectionState(
+function resolveFlywheelConnectionState(
   status: { readonly phase?: string } | undefined,
   networkOnline = true,
 ): FlywheelConnectionState {
@@ -187,7 +192,7 @@ export function resolveFlywheelConnectionState(
 }
 
 /** True iff `action` is a pure-Store `two-way` triage action eligible for offline queueing. */
-export function isFlywheelOfflineQueueableTriage(
+function isFlywheelOfflineQueueableTriage(
   action: string,
 ): action is FlywheelQueueableTriageAction {
   return action === 'defer' || action === 'reject' || action === 'reopen';
@@ -203,7 +208,7 @@ export function isFlywheelOnlineOnlyAction(spec: FlywheelActionGateSpec): boolea
 }
 
 /** Throws `StateError('E_OFFLINE_ONE_WAY')` when an `online_only`/`one-way` action runs offline. */
-export function assertFlywheelActionAllowed(
+function assertFlywheelActionAllowed(
   spec: FlywheelActionGateSpec,
   offline: boolean,
 ): void {
@@ -218,14 +223,14 @@ export function isFlywheelOfflineError(err: unknown): boolean {
 }
 
 /** Human-readable offline rejection notice preserving the `E_OFFLINE_ONE_WAY` code. */
-export function formatFlywheelOfflineError(detail?: string): string {
+function formatFlywheelOfflineError(detail?: string): string {
   return detail
     ? `${detail} — ${FLYWHEEL_NEEDS_CONNECTION_LABEL} (${FLYWHEEL_OFFLINE_ERROR_CODE})`
     : `${FLYWHEEL_NEEDS_CONNECTION_LABEL} (${FLYWHEEL_OFFLINE_ERROR_CODE})`;
 }
 
 /** Canonical causal-outbox coalesce key (`specs/flywheel.md`). */
-export function flywheelTriageCoalesceKey(bindingId: string): string {
+function flywheelTriageCoalesceKey(bindingId: string): string {
   return `${FLYWHEEL_TRIAGE_OUTBOX_KIND}:${bindingId.trim()}`;
 }
 
@@ -469,7 +474,7 @@ export function createFlywheelIdbSnapshotCache(
 }
 
 /** Deletes all bounded `snap:flywheel_*` snapshot entries from `cache`. */
-export async function purgeFlywheelSnapshots(
+async function purgeFlywheelSnapshots(
   cache: FlywheelOfflineCacheLike | null | undefined,
 ): Promise<void> {
   if (!cache || typeof cache.deletePage !== 'function') return;
@@ -485,7 +490,7 @@ export async function purgeFlywheelSnapshots(
  * `imp-ui-v2` database atomically; note `wipeState: true` calls `state.purgeAll()` (which also
  * clears `sessionStorage`), whereas host-managed sign-out uses `purgeInstance`.
  */
-export async function purgeFlywheelOfflineState(opts: {
+async function purgeFlywheelOfflineState(opts: {
   readonly cache?: FlywheelOfflineCacheLike | null;
   readonly state?: FlywheelOutboxState | null;
   readonly storage?: Pick<IdbStorage, 'purge'> | null;
@@ -522,7 +527,7 @@ export async function purgeFlywheelOfflineState(opts: {
 }
 
 /** Narrows an arbitrary widget/host `state` object to `FlywheelOutboxState` when supported. */
-export function asFlywheelOutboxState(raw: unknown): FlywheelOutboxState | null {
+function asFlywheelOutboxState(raw: unknown): FlywheelOutboxState | null {
   if (!isRecord(raw)) return null;
   if (typeof raw['enqueue'] !== 'function') return null;
   const sync = raw['sync'];
@@ -586,7 +591,7 @@ export async function enqueueFlywheelTriage(opts: {
 }
 
 /** Cancels a still-queued offline `flywheel.triage` outbox entry (`Undo`). */
-export async function undoQueuedFlywheelTriage(
+async function undoQueuedFlywheelTriage(
   state: FlywheelOutboxState | null | undefined,
   clientOpId: string,
 ): Promise<boolean> {
@@ -835,21 +840,21 @@ export const FLYWHEEL_NAV_SLOT_ID = 'flywheel' as const;
 export const FLYWHEEL_NAV_ORDER = 35;
 export const FLYWHEEL_DASHBOARD_WIDGET = 'flywheel.dashboard' as const;
 export const FLYWHEEL_TRIAGE_SYNC_EVENT = 'imp-triage-sync' as const;
-export const FLYWHEEL_DASHBOARD_PATH: string = ['', 'api', 'flywheel', 'dashboard'].join('/');
-export const FLYWHEEL_HEALTH_PATH: string = ['', 'api', 'flywheel', 'health'].join('/');
-export const FLYWHEEL_HEALTH_RUN_PATH: string = ['', 'api', 'flywheel', 'health', 'run'].join('/');
+const FLYWHEEL_DASHBOARD_PATH: string = ['', 'api', 'flywheel', 'dashboard'].join('/');
+const FLYWHEEL_HEALTH_PATH: string = ['', 'api', 'flywheel', 'health'].join('/');
+const FLYWHEEL_HEALTH_RUN_PATH: string = ['', 'api', 'flywheel', 'health', 'run'].join('/');
 export const FLYWHEEL_HEALTH_FINDINGS_PATH: string = ['', 'api', 'flywheel', 'health', 'findings'].join('/');
 export const FLYWHEEL_CONTROL_PATH: string = ['', 'api', 'flywheel', 'control'].join('/');
-export const FLYWHEEL_TRIAGE_PATH: string = ['', 'api', 'flywheel', 'triage'].join('/');
+const FLYWHEEL_TRIAGE_PATH: string = ['', 'api', 'flywheel', 'triage'].join('/');
 /** Base REST path for fetching task details and dependency edges for the Task drawer. */
-export const FLYWHEEL_TASKS_PATH: string = ['', 'api', 'tasks'].join('/');
+const FLYWHEEL_TASKS_PATH: string = ['', 'api', 'tasks'].join('/');
 /** Minimum viewport width in CSS px at which the detail drawer docks inline alongside the canvas. */
-export const FLYWHEEL_DOCKED_DRAWER_MIN_PX = 1_120;
+const FLYWHEEL_DOCKED_DRAWER_MIN_PX = 1_120;
 
 export const FLYWHEEL_SSE_DEBOUNCE_MS = 400;
 export const FLYWHEEL_SSE_MIN_INTERVAL_MS = 1_500;
-export const FLYWHEEL_HEALTH_SSE_MIN_INTERVAL_MS = 10_000;
-export const FLYWHEEL_WARMING_RETRY_MS = 500;
+const FLYWHEEL_HEALTH_SSE_MIN_INTERVAL_MS = 10_000;
+const FLYWHEEL_WARMING_RETRY_MS = 500;
 export const FLYWHEEL_LOADING_DELAY_MS = 120;
 
 /**
@@ -857,7 +862,7 @@ export const FLYWHEEL_LOADING_DELAY_MS = 120;
  * or train state. Routine `agent:*` / `human:*` heartbeats and chat/note commits never carry these
  * tags, keeping Flywheel refreshes at 0 during heartbeat traffic.
  */
-export const FLYWHEEL_BADGE_WATCH_TAGS: readonly string[] = Object.freeze([
+const FLYWHEEL_BADGE_WATCH_TAGS: readonly string[] = Object.freeze([
   'task',
   'flywheel',
   'flywheel_binding',
@@ -866,7 +871,7 @@ export const FLYWHEEL_BADGE_WATCH_TAGS: readonly string[] = Object.freeze([
 ]);
 
 /** Store state node IDs tracking dispatch pause/breaker and merge/promote train transitions. */
-export const FLYWHEEL_BADGE_DISPATCH_STATE_IDS: readonly string[] = Object.freeze([
+const FLYWHEEL_BADGE_DISPATCH_STATE_IDS: readonly string[] = Object.freeze([
   'state:agent:lead:swarm.task_dispatch.state',
   'state:agent:lead:swarm.task_dispatch.pause',
   'state:human:owner:swarm.task_dispatch.state',
@@ -882,7 +887,7 @@ export const FLYWHEEL_BADGE_DISPATCH_STATE_IDS: readonly string[] = Object.freez
 ]);
 
 /** Typed `subscribeScopedDelta` filter for Flywheel/task/triage/health/train/dispatch updates. */
-export const FLYWHEEL_SCOPED_DELTA_FILTER: ScopedDeltaFilter = Object.freeze({
+const FLYWHEEL_SCOPED_DELTA_FILTER: ScopedDeltaFilter = Object.freeze({
   prefixes: Object.freeze([
     ...FLYWHEEL_BADGE_DISPATCH_STATE_IDS,
     'task:', 'task-', 'flywheel:', 'flywheel_', 'triage:', 'proposal:', 'friction:',
@@ -1029,7 +1034,7 @@ export interface FlywheelWorkbenchHost {
 }
 
 /** Parses `/flywheel <arg>` into `{ window }` for `6h|24h|4d|7d`, else `{ scope }` (`specs/workbench.md` §7.3). */
-export function parseFlywheelSlashArgs(raw: string): Readonly<Record<string, string>> | null {
+function parseFlywheelSlashArgs(raw: string): Readonly<Record<string, string>> | null {
   const arg = raw.trim();
   if (!arg) return {};
   const lower = arg.toLowerCase();
@@ -1080,7 +1085,10 @@ export interface FlywheelWidgetHost {
   readonly navigate?: (params: Record<string, string>, opts?: { readonly replace?: boolean }) => void;
   readonly state?: unknown;
   readonly offlineCache?: FlywheelOfflineCacheLike | null;
+  readonly prefetch?: PrefetchScheduler;
   readonly storage?: IdbStorage | null;
+  readonly registerCommand?: (spec: CommandSpec, signal?: AbortSignal) => (() => void) | void;
+  readonly keyEngine?: Pick<KeyEngine, 'chordsFor' | 'formatChord'>;
   readonly registerActionExecutor?: (
     kind: string,
     fn: OutboxActionExecutor,
@@ -1224,11 +1232,11 @@ export function buildFlywheelDashboardUrl(
   return `${FLYWHEEL_DASHBOARD_PATH}?${qs.toString()}`;
 }
 
-export function buildFlywheelHealthUrl(detailFull = false): string {
+function buildFlywheelHealthUrl(detailFull = false): string {
   return detailFull ? `${FLYWHEEL_HEALTH_PATH}?detail=full` : FLYWHEEL_HEALTH_PATH;
 }
 
-export function buildFlywheelHealthSnapKey(detailFull = false): string {
+function buildFlywheelHealthSnapKey(detailFull = false): string {
   return detailFull ? FLYWHEEL_HEALTH_FULL_SNAP_KEY : FLYWHEEL_HEALTH_SNAP_KEY;
 }
 
@@ -1237,8 +1245,73 @@ export function buildFlywheelTriageUrl(bindingId: string): string {
 }
 
 /** Builds the encoded `/api/tasks/{id}` endpoint URL for lazy Task drawer hydration. */
-export function buildFlywheelTaskDetailUrl(taskId: string): string {
+function buildFlywheelTaskDetailUrl(taskId: string): string {
   return `${FLYWHEEL_TASKS_PATH}/${encodeURIComponent(taskId)}`;
+}
+
+const FW_PREFETCH_SYMBOL = Symbol.for('imp.prefetch.v1');
+const FW_PF_SKIP_SEL = [
+  '[data-suite-action="run"]',
+  '[data-inactive-action]',
+  '[data-triage-action="accept"]',
+  '[data-triage-action="defer"]',
+  '[data-triage-action="reject"]',
+  '[data-triage-action="reopen"]',
+  '[data-finding-action="accept"]',
+  '[data-finding-action="defer"]',
+  '[data-finding-action="reject"]',
+  '[data-finding-action="reopen"]',
+  '[data-finding-action^="unbound-"]',
+  '[data-finding-action="sync-dag"]',
+  '[data-finding-action="open-diff"]',
+  '[data-health-action="run-due"]',
+  '[data-health-action="run-all"]',
+  '[data-health-action="dismiss-error"]',
+].join(',');
+const FW_PF_SEL = [
+  '[data-suite-tab]',
+  '[data-health-filter]',
+  '[data-health-action="load-full"]',
+  '[data-triage-action="open-suite"]',
+  '[data-finding-action="inspect-triage"]',
+  '[data-finding-action="view-task"]',
+  '[data-finding-action="inspect-task-ref"]',
+  '[data-fw-nav]',
+].join(',');
+
+/** Resolved speculative prefetch target inside `<imp-flywheel-view>`. */
+export interface FlywheelPrefetchTarget {
+  readonly kind: 'health' | 'triage' | 'task';
+  readonly url: string;
+  readonly domain: 'flywheel' | 'tasks';
+}
+
+/** Resolves a hovered/focused Flywheel element to its speculative GET target, ignoring mutating buttons. */
+export function resolveFlywheelPrefetchTarget(
+  target: EventTarget | null,
+  root?: Pick<Node, 'contains'> | null,
+): FlywheelPrefetchTarget | null {
+  const node = target as { closest?: (s: string) => HTMLElement | null } | null;
+  if (!node || typeof node.closest !== 'function') return null;
+  if (node.closest(FW_PF_SKIP_SEL)) return null;
+  const el = node.closest(FW_PF_SEL);
+  if (!el || (root && !root.contains(el))) return null;
+  const ds = el.dataset;
+  const fa = ds['findingAction'];
+  if (fa === 'inspect-triage') return { kind: 'triage', url: `${FLYWHEEL_TRIAGE_PATH}?status=all`, domain: 'flywheel' };
+  if (fa === 'view-task' || fa === 'inspect-task-ref') {
+    const tid = ds['taskId']?.trim();
+    return tid ? { kind: 'task', url: buildFlywheelTaskDetailUrl(tid), domain: 'tasks' } : null;
+  }
+  if (ds['suiteTab'] !== undefined || ds['healthFilter'] !== undefined || ds['healthAction'] === 'load-full' || ds['triageAction'] === 'open-suite') {
+    return { kind: 'health', url: buildFlywheelHealthUrl(true), domain: 'flywheel' };
+  }
+  const dt = parseFlywheelDrawerTarget(ds['fwNav']);
+  if (!dt) return null;
+  if (dt.kind === 'suite') return { kind: 'health', url: buildFlywheelHealthUrl(true), domain: 'flywheel' };
+  if (dt.kind === 'triage') return { kind: 'triage', url: `${FLYWHEEL_TRIAGE_PATH}?status=all`, domain: 'flywheel' };
+  if (dt.kind === 'task') return { kind: 'task', url: buildFlywheelTaskDetailUrl(dt.id), domain: 'tasks' };
+  return null;
 }
 
 function isExternalTriageRecord(rec: Record<string, unknown>): boolean {
@@ -1541,6 +1614,7 @@ interface InFlightGet {
   readonly scopeKey: string;
   readonly ac: AbortController;
   readonly promise: Promise<ParsedGetResult>;
+  onPromote?: (() => void) | undefined;
   waiters: number;
 }
 
@@ -1912,6 +1986,8 @@ function singleFlightGet(
     readonly fallback?: EtagEntry<unknown> | null;
     readonly bypassInFlight?: boolean;
     readonly safeJson?: boolean;
+    readonly fetch?: (path: string, init?: RequestInit) => Promise<Response>;
+    readonly onPromote?: () => void;
   } = {},
 ): Promise<ParsedGetResult> {
   if (sig.aborted) return Promise.reject(makeAbortError());
@@ -1928,12 +2004,14 @@ function singleFlightGet(
     const ac = new AbortController();
     const sentEtag = opts.etag && opts.fallback ? opts.etag : null;
     const fallback = sentEtag ? (opts.fallback ?? null) : null;
+    const doFetch = opts.fetch;
     const promise = (async (): Promise<ParsedGetResult> => {
-      const resp = await client.fetch(url, {
+      const init: RequestInit = {
         signal: ac.signal,
-        cache: 'no-store',
+        cache: doFetch ? 'no-cache' : 'no-store',
         ...(sentEtag ? { headers: { 'If-None-Match': sentEtag } } : {}),
-      });
+      };
+      const resp = await (doFetch ? doFetch(url, init) : client.fetch(url, init));
       const etag = readEtag(resp);
       if (resp.status === 304) {
         return { status: 304, ok: false, etag: etag ?? sentEtag, sentEtag, body: null, fallback };
@@ -1945,7 +2023,7 @@ function singleFlightGet(
       const body = (await resp.json()) as unknown;
       return { status: resp.status, ok: true, etag, sentEtag, body, fallback: null };
     })();
-    const created: InFlightGet = { scopeKey, ac, promise, waiters: 0 };
+    const created: InFlightGet = { scopeKey, ac, promise, onPromote: doFetch ? opts.onPromote : undefined, waiters: 0 };
     map.set(flightKey, created);
     const drop = (): void => {
       if (map.get(flightKey) === created) map.delete(flightKey);
@@ -1957,6 +2035,7 @@ function singleFlightGet(
 
   const active = entry;
   active.waiters += 1;
+  if (!opts.fetch && active.onPromote) { const fn = active.onPromote; active.onPromote = undefined; fn(); }
   return new Promise<ParsedGetResult>((resolve, reject) => {
     let settled = false;
     const release = (): void => {
@@ -2053,7 +2132,7 @@ function sameBadge(a: FlywheelBadgeIndicator | null, b: FlywheelBadgeIndicator |
 }
 
 /** Builds a strict `needs_you` nav badge directly from `chrome_summary.extras.flywheel_needs_you`. */
-export function computeFlywheelChromeSummaryBadge(
+function computeFlywheelChromeSummaryBadge(
   needsYouCount: number,
 ): FlywheelBadgeIndicator | null {
   if (!Number.isSafeInteger(needsYouCount) || needsYouCount <= 0) return null;
@@ -2850,6 +2929,42 @@ export function registerWidgets(registry: WidgetRegistry, host?: FlywheelWidgetH
         );
       };
 
+      const pfGlobal = (globalThis as Record<symbol, unknown>)[FW_PREFETCH_SYMBOL];
+      const pfShared = host?.prefetch ?? (
+        pfGlobal && typeof pfGlobal === 'object' && typeof (pfGlobal as PrefetchScheduler).intent === 'function'
+          ? (pfGlobal as PrefetchScheduler) : null
+      );
+      const pfScopeOf = () => ({
+        instanceId: activeScope.instanceId,
+        principal: activeScope.principalHash || activeScope.viewer,
+        storeId: activeScope.storeId,
+      });
+      const pf = client ? (pfShared ?? createPrefetchScheduler({
+        client: client as PrefetchClient,
+        scope: pfScopeOf(),
+        authState: lastAuthRequired ? 'expired' : 'authenticated',
+      })) : null;
+      const pfOwned = new Set<string>();
+      const pfBySrc = new Map<'pointer' | 'focus', string>();
+      let pfPromoted = '';
+      const pfCancel = (): void => {
+        if (pf) for (const k of [...pfOwned]) pf.cancel(k);
+        pfOwned.clear(); pfBySrc.clear(); pfPromoted = '';
+      };
+      const pfCancelSrc = (src: 'pointer' | 'focus'): void => {
+        const k = pfBySrc.get(src);
+        if (!k) return;
+        pfBySrc.delete(src);
+        if (k !== pfPromoted && ![...pfBySrc.values()].includes(k) && pfOwned.delete(k)) pf?.cancel(k);
+      };
+      const pfConsume = (k: string): void => {
+        if (!pf || !k) return;
+        void pf.consume(k);
+        pfOwned.delete(k);
+        if (pfPromoted === k) pfPromoted = '';
+        for (const [s, v] of pfBySrc) if (v === k) pfBySrc.delete(s);
+      };
+
       const resetForScopeOrAuth = (opts: {
         readonly error: string | null;
         readonly loading: boolean;
@@ -2857,6 +2972,11 @@ export function registerWidgets(registry: WidgetRegistry, host?: FlywheelWidgetH
         readonly purgeOutbox?: boolean;
       }): void => {
         scopeEpoch += 1;
+        pfCancel();
+        if (pf && !pfShared) {
+          if (lastAuthRequired || opts.notifyOcAuth) pf.setAuthState('expired');
+          else if (!pf.setScope(pfScopeOf())) { pf.setAuthState('unverified'); pf.setAuthState('authenticated'); }
+        }
         dashReqSeq += 1;
         healthReqSeq += 1;
         resolvedReqSeq += 1;
@@ -3065,7 +3185,7 @@ export function registerWidgets(registry: WidgetRegistry, host?: FlywheelWidgetH
         if (ctx.signal.aborted || !client || lastAuthRequired) return;
         const cache = getCache();
         if (!cache) return;
-        if (wantFull) healthWantFull = true;
+        if (wantFull) { healthWantFull = true; pfConsume(buildFlywheelHealthUrl(true)); }
         if (
           reason === 'sse' &&
           (healthInFlight || Date.now() - lastHealthFetchMs < FLYWHEEL_HEALTH_SSE_MIN_INTERVAL_MS)
@@ -3377,6 +3497,7 @@ export function registerWidgets(registry: WidgetRegistry, host?: FlywheelWidgetH
 
       const loadTaskDetail = async (taskId: string, forceFresh = false): Promise<void> => {
         if (ctx.signal.aborted || !client || !taskId || lastAuthRequired) return;
+        pfConsume(buildFlywheelTaskDetailUrl(taskId));
         const prevAc = taskDetailAc, ac = (taskDetailAc = new AbortController()), seq = ++taskDetailReqSeq, ep = scopeEpoch;
         const cur = (): boolean => liveEpoch(ep) && !lastAuthRequired && seq === taskDetailReqSeq && activeDrawer?.kind === 'task' && activeDrawer.id === taskId;
         const setD = (d: FlywheelTaskDetail): void => scheduleState({ taskDetail: d });
@@ -3398,6 +3519,7 @@ export function registerWidgets(registry: WidgetRegistry, host?: FlywheelWidgetH
 
       const loadTriageDetail = async (bindingId: string, forceFresh = false): Promise<void> => {
         if (ctx.signal.aborted || !client || !bindingId || lastAuthRequired) return;
+        pfConsume(`${FLYWHEEL_TRIAGE_PATH}?status=all`);
         const prevAc = triageDetailAc, ac = (triageDetailAc = new AbortController()), seq = ++triageDetailReqSeq, ep = scopeEpoch, sc = activeScope;
         const cur = (): boolean => liveEpoch(ep) && !lastAuthRequired && seq === triageDetailReqSeq && activeDrawer?.kind === 'triage' && activeDrawer.id === bindingId;
         const find = (items: readonly Record<string, unknown>[] | null): Record<string, unknown> | null =>
@@ -4574,6 +4696,80 @@ export function registerWidgets(registry: WidgetRegistry, host?: FlywheelWidgetH
         },
       });
 
+      if (pf && client) {
+        const pfAllowed = (): boolean =>
+          !ctx.signal.aborted && viewActive && !lastAuthRequired && !isOfflineNow() && !doc.hidden && doc.visibilityState !== 'hidden';
+        const pfArm = (target: EventTarget | null, source: PrefetchIntentSource, src?: 'pointer' | 'focus'): void => {
+          const t = pfAllowed() ? resolveFlywheelPrefetchTarget(target, view) : null;
+          if (!t || (t.kind === 'health' && healthWantFull && readCachedHealth(true))
+            || (t.kind === 'task' && activeDrawer?.kind === 'task' && t.url === buildFlywheelTaskDetailUrl(activeDrawer.id))
+            || (t.kind === 'triage' && activeDrawer?.kind === 'triage')) {
+            if (src) pfCancelSrc(src);
+            return;
+          }
+          if (src) {
+            const prev = pfBySrc.get(src);
+            if (prev && prev !== t.url) pfCancelSrc(src);
+            else if (prev === t.url && pfOwned.has(t.url)) return;
+          } else {
+            pfPromoted = t.url;
+          }
+          const ep = scopeEpoch, sc = activeScope, hGen = healthMutationGen;
+          const ok = pf.intent(t.url, async (pCtx) => {
+            try {
+              if (!pfAllowed() || !scopeOk(ep, sc)) return;
+              const cur = t.kind === 'health' ? readCachedHealth(true) : null;
+              const resp = await singleFlightGet(client, sc.key, t.url, pCtx.signal, {
+                ...(t.kind === 'health' ? { etag: cur?.etag ?? null, fallback: cur } : { safeJson: true }),
+                fetch: async (p, i) => {
+                  const r = await pCtx.fetch(p, i);
+                  // @imp/core/prefetch aborts pCtx.signal before returning a 401 Response.
+                  if (r.status === 401 && scopeOk(ep, sc)) reset401({});
+                  return r;
+                },
+                onPromote: () => pfConsume(t.url),
+              });
+              if (pCtx.signal.aborted || !scopeOk(ep, sc)) return;
+              if (resp.status === 401) { reset401(resp.body); return; }
+              if (t.kind === 'health' && resp.ok && hGen >= healthMutationGen && isHealthPayload(resp.body)) {
+                const c = getCache();
+                if (c) c.healthFull = { etag: resp.etag, fetchedAtMs: Date.now(), data: resp.body };
+              } else if (t.kind === 'triage' && resp.ok && isRecord(resp.body)) {
+                persistTriageList(triageRows(resp.body).filter(isRecord), true, resp.etag, sc, () => scopeOk(ep, sc));
+              }
+            } finally {
+              pfOwned.delete(t.url);
+              if (pfPromoted === t.url) pfPromoted = '';
+            }
+          }, { source, domain: t.domain });
+          if (ok) { pfOwned.add(t.url); if (src) pfBySrc.set(src, t.url); }
+          else if (!src && pfPromoted === t.url) pfPromoted = '';
+        };
+        const pfLeave = (ev: Event, src: 'pointer' | 'focus'): void => {
+          const cur = resolveFlywheelPrefetchTarget(ev.target, view);
+          if (!cur) return;
+          const rel = (ev as { readonly relatedTarget?: EventTarget | null }).relatedTarget ?? null;
+          if (resolveFlywheelPrefetchTarget(rel, view)?.url !== cur.url) pfCancelSrc(src);
+        };
+        if (typeof view.addEventListener === 'function') {
+          const lo = { passive: true, signal: ctx.signal };
+          view.addEventListener('pointerover', (ev) => { if ((ev as Partial<PointerEvent>).pointerType !== 'touch') pfArm(ev.target, 'hover', 'pointer'); }, lo);
+          view.addEventListener('pointerout', (ev) => pfLeave(ev, 'pointer'), lo);
+          view.addEventListener('pointerleave', () => pfCancelSrc('pointer'), lo);
+          view.addEventListener('pointerdown', (ev) => {
+            const btn = (ev as Partial<PointerEvent>).button;
+            if (btn === undefined || btn === 0) pfArm(ev.target, 'pointerdown');
+          }, lo);
+          view.addEventListener('focusin', (ev) => pfArm(ev.target, 'keyboard', 'focus'), lo);
+          view.addEventListener('focusout', (ev) => pfLeave(ev, 'focus'), lo);
+          view.addEventListener('click', (ev) => {
+            const el = (ev.target as { closest?: (s: string) => HTMLElement | null } | null)?.closest?.('[data-suite-tab],[data-health-filter]');
+            if (el && view.contains(el)) pfConsume(buildFlywheelHealthUrl(true));
+          }, lo);
+        }
+        doc.addEventListener?.('visibilitychange', () => { if (doc.hidden || doc.visibilityState === 'hidden') pfCancel(); }, { signal: ctx.signal });
+      }
+
       // Seed callbacks and synchronous L1 peekPage state before connecting so frame 0 paints
       // cached content (or a quiet cold slot) with zero skeleton/loading/empty-card flash.
       const initUrl = buildFlywheelDashboardUrl(windowId, executor, source, localTzOffsetMin());
@@ -4654,6 +4850,7 @@ export function registerWidgets(registry: WidgetRegistry, host?: FlywheelWidgetH
         const scopeChanged = syncScopeIfChanged(ctx.state.sync?.peek(), currentViewer());
         if (typeof p['view'] === 'string' && p['view'] !== 'flywheel') {
           viewActive = false;
+          pfCancel();
           lastRedirectSig = '';
           if (scopeChanged) needsReloadOnActivate = true;
           view.closeFilters();
@@ -4798,41 +4995,79 @@ export function registerWidgets(registry: WidgetRegistry, host?: FlywheelWidgetH
           return;
         }
 
-        // Single-key shortcuts are suspended while any popover or modal drawer is open.
+        // Tier-2 row activation is suspended while any popover or modal drawer is open.
         if (top !== 'base' && top !== 'pane') return;
 
-        switch (ev.key) {
-          case 'j':
-            if (view.moveRowCursor(1)) ev.preventDefault();
-            break;
-          case 'k':
-            if (view.moveRowCursor(-1)) ev.preventDefault();
-            break;
-          case 'Enter': {
-            const onNavRow =
-              active === null ||
-              active === doc.body ||
-              active === doc.documentElement ||
-              active === view ||
-              (active instanceof HTMLElement &&
-                Boolean(active.dataset['fwNav']) &&
-                active.tagName !== 'BUTTON' &&
-                active.tagName !== 'A');
-            if (onNavRow && view.activateRowCursor()) ev.preventDefault();
-            break;
-          }
-          case 'r':
-            if (view.runFocusedOrRefresh()) ev.preventDefault();
-            break;
-          case '/':
-            ev.preventDefault();
-            openFlywheelSearch();
-            break;
-          default:
-            break;
+        if (ev.key === 'Enter') {
+          const onNavRow =
+            active === null ||
+            active === doc.body ||
+            active === doc.documentElement ||
+            active === view ||
+            (active instanceof HTMLElement &&
+              Boolean(active.dataset['fwNav']) &&
+              active.tagName !== 'BUTTON' &&
+              active.tagName !== 'A');
+          if (onNavRow && view.activateRowCursor()) ev.preventDefault();
         }
       };
       doc.addEventListener?.('keydown', onKeyDown);
+
+      // Remappable chords live in plugins/flywheel/plugin.toml [[ui.shortcuts]] over the shared Workbench KeyEngine.
+      const registerFwCmd =
+        typeof host?.registerCommand === 'function'
+          ? (spec: CommandSpec): void => { host.registerCommand!(spec, ctx.signal); }
+          : typeof ctx.registerCommand === 'function'
+            ? (spec: CommandSpec): void => { ctx.registerCommand(spec); }
+            : null;
+      if (registerFwCmd) {
+        const fwCmds: ReadonlyArray<readonly [string, string, string, DoorClass, Capability, () => boolean]> = [
+          ['flywheel.cursor.next', 'Flywheel: Next row', 'Move cursor to the next visible Flywheel row.', 'read', 'ui.navigate', () => view.moveRowCursor(1)],
+          ['flywheel.cursor.prev', 'Flywheel: Previous row', 'Move cursor to the previous visible Flywheel row.', 'read', 'ui.navigate', () => view.moveRowCursor(-1)],
+          ['flywheel.run_or_refresh', 'Flywheel: Run or refresh', 'Re-run the focused health suite or refresh Flywheel.', 'two-way', 'plugin.action:flywheel', () => view.runFocusedOrRefresh()],
+          ['flywheel.search', 'Flywheel: Search', 'Open page-scoped Flywheel search.', 'read', 'ui.navigate', () => { openFlywheelSearch(); return true; }],
+        ];
+        for (const [id, title, description, door, cap, fn] of fwCmds) {
+          registerFwCmd({
+            id,
+            title,
+            description,
+            category: 'Flywheel',
+            door,
+            capabilities: [cap],
+            run: (_args: Record<string, unknown>, cmdCtx?: CommandContext) => {
+              if (ctx.signal.aborted || !isViewActive() || confirmOpen) return { value: false };
+              if (cmdCtx?.source === 'keyboard') {
+                const top = getTopFocusLayer(doc);
+                if (top !== 'base' && top !== 'pane') return { value: false };
+                const t = cmdCtx.target ?? doc.activeElement;
+                if (
+                  isEditableElement(t) ||
+                  isEditableElement(doc.activeElement) ||
+                  isRovingTypeaheadActive(t) ||
+                  isOmniboxSearchOpen() ||
+                  hasOpenOverlay(doc) ||
+                  t?.closest?.('imp-omnibox, imp-composer, imp-filter-box, imp-select, [data-focus-capture]:not([data-focus-capture="false"])') ||
+                  doc.querySelector?.('imp-dialog[open], imp-confirm-gate[open], imp-popover[open]:not([data-hud]), imp-menu[open], imp-select[open], imp-sheet[open], imp-drawer[open]:not([pin="docked"]), dialog[open]')
+                ) {
+                  return { value: false };
+                }
+              }
+              return { value: fn() };
+            },
+          });
+        }
+      }
+      const syncShortcutHints = (): void => {
+        const btn = view.querySelector?.<HTMLButtonElement>('button[data-action="refresh"]');
+        if (!btn) return;
+        const ke = host?.keyEngine;
+        const chord = ke?.chordsFor('flywheel.run_or_refresh')[0] ?? '';
+        const next = chord && ke ? `Refresh Flywheel (${ke.formatChord(chord)})` : 'Refresh Flywheel';
+        if (btn.title !== next) btn.title = next;
+      };
+      syncShortcutHints();
+      doc.addEventListener?.('imp-workbench-keymap', syncShortcutHints);
 
       const onResize = (): void => {
         if (ctx.signal.aborted) return;
@@ -4891,6 +5126,8 @@ export function registerWidgets(registry: WidgetRegistry, host?: FlywheelWidgetH
         const storeEpoch = st?.storeEpoch ?? 0;
         if (authReq !== lastAuthRequired) {
           lastAuthRequired = authReq;
+          if (authReq) pfCancel();
+          if (pf && !pfShared) pf.setAuthState(authReq ? 'expired' : 'authenticated');
           lastConn = conn;
           lastOffline = off;
           seenStoreEpoch = storeEpoch;
@@ -5096,6 +5333,8 @@ export function registerWidgets(registry: WidgetRegistry, host?: FlywheelWidgetH
         'abort',
         () => {
           scopeEpoch += 1;
+          pfCancel();
+          if (!pfShared) pf?.dispose();
           dashInFlight = false;
           healthInFlight = false;
           hasData = false;
@@ -5116,6 +5355,7 @@ export function registerWidgets(registry: WidgetRegistry, host?: FlywheelWidgetH
           unsubPurge();
           doc.removeEventListener?.('keydown', onEscapeCapture, true);
           doc.removeEventListener?.('keydown', onKeyDown);
+          doc.removeEventListener?.('imp-workbench-keymap', syncShortcutHints);
           doc.removeEventListener?.('visibilitychange', onVisibilityChange);
           root.removeEventListener?.('imp-wb-view-lifecycle', onVisibilityChange);
           doc.removeEventListener?.(FLYWHEEL_TRIAGE_SYNC_EVENT, onTriageSync);

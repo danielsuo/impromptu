@@ -65,6 +65,8 @@ pub const FORK_WAKE_PREFIX: &str = "[prefix-fork]";
 pub const SIDE_QUESTION_BOUNDARY_TAG: &str = "[side-question-boundary]";
 pub const FORK_RECOVERY_SOURCE: &str = "fork_recovery";
 pub const FORK_FOLLOWUP_SOURCE: &str = "fork_followup";
+/// Sentinel `forked_from_turn_id` for a fresh Turn-1 fork (no `--fork` or fork turn/prefix env).
+pub const FRESH_FORK_TURN_ID: &str = "fresh";
 pub const FORK_PREFIX_SNAPSHOT_VERSION: u32 = 1;
 pub const MAX_FORK_PREFIX_SNAPSHOT_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_FORK_PRINCIPAL_LEN: usize = 64;
@@ -703,7 +705,8 @@ impl RoleForkCoordinator {
                 return Ok(WakeForkDecision::QueuedOnFork { fork_principal: fp.clone(), origin_thread });
             }
             let local_th = st.local_threads.get(trunk_bare);
-            if !(is_side_question || mid_turn_hint.unwrap_or(false) || local_th.is_some_and(|s| !s.is_empty()) || actor_meta_in_turn(&trunk)) {
+            let trunk_busy = mid_turn_hint.unwrap_or(false) || local_th.is_some_and(|s| !s.is_empty()) || actor_meta_in_turn(&trunk);
+            if !(is_side_question || trunk_busy) {
                 return skip(ForkSkipReason::TrunkIdle);
             }
             if meta_threads.contains(&origin_thread) || local_th.is_some_and(|s| s.contains(&origin_thread)) {
@@ -712,15 +715,18 @@ impl RoleForkCoordinator {
             if st.active.values().filter(|f| f.trunk_bare == trunk_bare).count() >= policy.max_forks {
                 return skip(ForkSkipReason::MaxForksReached);
             }
-            let Some(ckpt) = verified.filter(|c| {
-                st.local_sessions.get(trunk_bare).is_none_or(|ls| c.matches_local(ls))
-            }) else {
-                if let Some(raw_tid) = trimmed(trunk.meta.get(META_LAST_COMMITTED_TURN_ID).and_then(Value::as_str)) {
-                    eprintln!(
-                        "[role_fork] skipping fork for '{trunk_bare}': checkpoint '{raw_tid}' is unverified or stale for active session/tape"
-                    );
+            let ckpt = verified.filter(|c| st.local_sessions.get(trunk_bare).is_none_or(|ls| c.matches_local(ls)));
+            let (fork_turn_id, fork_tape_path) = match ckpt {
+                Some(c) => (c.turn_id, Some(c.tape_path)),
+                None => {
+                    // Fail closed on any set-but-unverified checkpoint and on idle/side-question wakes.
+                    if let Some(raw_tid) = trimmed(trunk.meta.get(META_LAST_COMMITTED_TURN_ID).and_then(Value::as_str)) {
+                        eprintln!("[role_fork] skipping fork for '{trunk_bare}': checkpoint '{raw_tid}' is unverified or stale for active session/tape");
+                        return skip(ForkSkipReason::NoCommittedTurn);
+                    }
+                    if !trunk_busy || is_side_question { return skip(ForkSkipReason::NoCommittedTurn); }
+                    (FRESH_FORK_TURN_ID.to_string(), None)
                 }
-                return skip(ForkSkipReason::NoCommittedTurn);
             };
             let Ok(custom_cmd) = resolve_fork_command(policy, &trunk, cfg.can_spawn(), has_imp) else {
                 return skip(ForkSkipReason::UnsupportedRuntime);
@@ -728,19 +734,19 @@ impl RoleForkCoordinator {
             st.counter = st.counter.wrapping_add(1);
             let fp = next_fork_principal(trunk_bare, st.counter);
             let (args, pending) = build_fork_spawn_args(
-                policy, &trunk, (&fp, &ckpt.turn_id, &ckpt.tape_path),
+                policy, &trunk, (&fp, &fork_turn_id, fork_tape_path.as_deref()),
                 custom_cmd.as_deref(), (&origin_thread, origin_node.as_deref(), is_side_question), ev, now_ms,
             );
             st.pending_launches.insert(fp.clone(), pending);
             st.active.insert(fp.clone(), ActiveFork {
                 trunk_bare: trunk_bare.to_string(),
                 origin_thread: origin_thread.clone(),
-                forked_from_turn_id: ckpt.turn_id.clone(),
+                forked_from_turn_id: fork_turn_id.clone(),
                 wake: ev.clone(),
                 queued_followups: Vec::new(),
                 spawning: true,
             });
-            (fp, ckpt.turn_id, args)
+            (fp, fork_turn_id, args)
         };
         let mut spawn_guard = PendingSpawnGuard {
             state: &self.state,
@@ -1264,7 +1270,7 @@ fn is_agent_p(p: &str) -> bool {
 fn is_feedback_node(n: &Node) -> bool {
     n.has_tag("feedback") || n.has_tag("source:human_feedback")
 }
-fn is_flywheel_source_reply_item(v: &Value, node: Option<&Node>) -> bool {
+pub(crate) fn is_flywheel_source_reply_item(v: &Value, node: Option<&Node>) -> bool {
     let is_reply_tag = |s: &str| s.trim().eq_ignore_ascii_case(TAG_FLYWHEEL_SOURCE_REPLY);
     node.is_some_and(|n| {
         n.tags.iter().any(|t| is_reply_tag(t))
@@ -1277,7 +1283,7 @@ fn is_flywheel_source_reply_item(v: &Value, node: Option<&Node>) -> bool {
             .filter_map(Value::as_str)
             .any(is_reply_tag)
 }
-fn is_non_human_author(raw: &str, allow_feedback_ingest: bool, bridged: bool) -> bool {
+pub(crate) fn is_non_human_author(raw: &str, allow_feedback_ingest: bool, bridged: bool) -> bool {
     let t = raw.trim();
     if is_agent_p(t) {
         return !(allow_feedback_ingest && t.eq_ignore_ascii_case(FEEDBACK_INGEST_PRINCIPAL));
@@ -1304,7 +1310,7 @@ fn is_internal_reason(r: &str) -> bool {
         | "watchdog" | "spare_quota" | "reconcile" | "error_relay" | "wake.retry_exhausted")
         || ["task.", "task_", "dispatch.", "review.", "review_", "goal.", "goal_", "worker.",
             "worker_", "agent.", "agent_", "edge.", "edge_", "spawn.", "supervisor.",
-            "supervisor:", "cron.", "cron:", "watchdog.", "wait.", "table.", "trace.", "node.",
+            "supervisor:", "cron.", "cron:", "watchdog.", "wait.", "wait_", "table.", "trace.", "node.",
             "tool_access.", "tool_access_"]
             .iter().any(|p| s.starts_with(p))
 }
@@ -1314,7 +1320,7 @@ fn is_audit_item(v: &Value) -> bool {
             matches!(r.trim().to_ascii_lowercase().as_str(), "audit" | "task_audit" | "goal_audit")
         })
 }
-fn node_bridged(n: &Node) -> bool {
+pub(crate) fn node_bridged(n: &Node) -> bool {
     trimmed(n.body.get("external_id").and_then(Value::as_str)).is_some()
         || n.body.get("external").and_then(Value::as_bool) == Some(true)
         || n.body.get("source").and_then(Value::as_str).is_some_and(is_ext_src)
@@ -1359,6 +1365,9 @@ pub fn is_human_or_external_wake_item(v: &Value, node: Option<&Node>, wake_actor
     {
         return false;
     }
+    let non_post = node.is_some_and(|n| ["task", "review", "goal", "actor", "agent", "state", "lock"].iter().any(|t| n.has_tag(t)));
+    let terminal_task = node.is_some_and(|n| n.has_tag("task") && (n.deleted || crate::actor_bridge::watchdog::is_terminal_node(n)));
+    if non_post && (!feedback_ctx || terminal_task) { return false; }
     let wa = trimmed(Some(wake_actor));
     let eff = if wa.as_deref().is_some_and(is_agent_p) {
         wa
@@ -1380,7 +1389,6 @@ pub fn is_human_or_external_wake_item(v: &Value, node: Option<&Node>, wake_actor
         return true;
     }
     let Some(n) = node else { return false };
-    let non_post = ["task", "review", "goal", "actor", "agent", "state", "lock"].iter().any(|t| n.has_tag(t));
     if non_post { return false; }
     if is_feedback_node(n)
         && (!is_agent_p(&n.owner)
@@ -1464,7 +1472,7 @@ pub fn format_fork_wake_prompt(
 }
 
 fn build_fork_spawn_args(
-    policy: &RoleForkPolicy, trunk: &Actor, (fork_principal, turn_id, tape_path): (&str, &str, &str),
+    policy: &RoleForkPolicy, trunk: &Actor, (fork_principal, turn_id, tape_path): (&str, &str, Option<&str>),
     custom_cmd: Option<&[String]>, (origin_thread, origin_node, read_only): (&str, Option<&str>, bool),
     wake: &StoreEvent, now_ms: i64,
 ) -> (AgentSpawnArgs, PendingForkLaunch) {
@@ -1476,7 +1484,6 @@ fn build_fork_spawn_args(
         None => base_prompt.clone(),
     };
     let spec_list = |k: &str| trunk.spec.get(k).and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok());
-    let fork_arg = format!("{tape_path}@{turn_id}");
     let mut tags = BTreeSet::from([TAG_EPHEMERAL.to_string(), fork_of_tag(trunk_bare)]);
     tags.extend(trunk.tags.iter().map(|t| t.trim().to_ascii_lowercase()).filter(|l| {
         !l.is_empty() && !is_standing_lifecycle_tag(l)
@@ -1505,24 +1512,28 @@ fn build_fork_spawn_args(
     }
     let mut env = policy.env.clone();
     env.remove(ENV_FORK_PREFIX_PATH);
+    env.remove(ENV_FORK_TURN_ID);
     env.remove(ENV_FORK_READ_ONLY);
     env.extend([
         (ENV_FORK_OF.into(), trunk_bare.into()), (ENV_FORK_PRINCIPAL.into(), fork_principal.into()),
-        (ENV_FORK_TURN_ID.into(), turn_id.into()), (ENV_FORK_ORIGIN_THREAD.into(), origin_thread.into()),
+        (ENV_FORK_ORIGIN_THREAD.into(), origin_thread.into()),
         (ENV_SWARM_AGENT.into(), fork_principal.into()), ("IMP_SESSION_ID".into(), fork_principal.into()),
     ]);
     if read_only {
         env.insert(ENV_FORK_READ_ONLY.into(), "1".into());
         env.insert("IMP_HEADLESS".into(), "1".into());
     }
-    if let Some(h) = derive_state_home_from_tape_path(Path::new(tape_path)) {
-        env.entry("XDG_STATE_HOME".into()).or_insert_with(|| h.to_string_lossy().into_owned());
-    }
-    if let Some(pp) = trimmed(trunk.meta.get(META_LAST_COMMITTED_PREFIX_PATH).and_then(Value::as_str)).filter(|p| Path::new(p).is_file()) {
-        env.insert(ENV_FORK_PREFIX_PATH.into(), pp);
-    }
     let mut tail_args = policy.args.clone();
-    tail_args.extend(["--fork".into(), fork_arg]);
+    if let Some(tape_path) = tape_path {
+        env.insert(ENV_FORK_TURN_ID.into(), turn_id.into());
+        if let Some(h) = derive_state_home_from_tape_path(Path::new(tape_path)) {
+            env.entry("XDG_STATE_HOME".into()).or_insert_with(|| h.to_string_lossy().into_owned());
+        }
+        if let Some(pp) = trimmed(trunk.meta.get(META_LAST_COMMITTED_PREFIX_PATH).and_then(Value::as_str)).filter(|p| Path::new(p).is_file()) {
+            env.insert(ENV_FORK_PREFIX_PATH.into(), pp);
+        }
+        tail_args.extend(["--fork".into(), format!("{tape_path}@{turn_id}")]);
+    }
     let (cmd, extra_args) = match custom_cmd {
         Some(base) => {
             let env_prompt = match &boundary {

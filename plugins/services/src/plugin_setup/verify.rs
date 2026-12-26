@@ -12,7 +12,10 @@
 //!   deadline, and inspects only the HTTP status code (never reading the response body).
 //! - Raw secrets are never logged or echoed in any response field or error message.
 
-use super::onboarding::{validate_setup_onboarding, MAX_PROBE_EXTRA_HEADERS};
+use super::onboarding::{
+    validate_setup_onboarding, verify_auth_binary_identity, AuthBinaryIdentityError,
+    MAX_PROBE_EXTRA_HEADERS,
+};
 use super::{
     evaluate_plugin_setup, evaluate_rpc_probe_value, find_plugin_entry, require_trusted_http,
     resolve_auth_decl, sync_plugin_setup_inbox, AuthProbeOutcome, BinaryProbeOutcome,
@@ -1050,23 +1053,52 @@ async fn run_auth_probe(
     } else {
         auth_clone.help.clone()
     };
+    let raw_prog = auth.probe_cmd.first().cloned();
+    let id_spec = ctx.spec.clone();
+    let id_bins = ctx.setup.requires_binaries.clone();
     let joined = tokio::time::timeout(
         rem,
-        tokio::task::spawn_blocking(move || probe.probe_auth(&plugin, &auth_clone)),
+        tokio::task::spawn_blocking(move || {
+            if auth_clone.probe_rpc.is_none() {
+                match verify_auth_binary_identity(
+                    raw_prog.as_deref(),
+                    &id_spec,
+                    &id_bins,
+                    probe.as_ref(),
+                ) {
+                    Ok(()) => {}
+                    Err(AuthBinaryIdentityError::Missing { prog, recovery, .. }) => {
+                        let detail = if std::path::Path::new(&prog).components().count() > 1 {
+                            format!("auth probe binary '{prog}' not found")
+                        } else {
+                            format!("auth probe binary '{prog}' not found on PATH")
+                        };
+                        return (
+                            AuthProbeOutcome::Unauthenticated { detail: Some(detail) },
+                            Some(recovery),
+                        );
+                    }
+                    Err(AuthBinaryIdentityError::Failed { message, recovery }) => {
+                        return (AuthProbeOutcome::Error(message), Some(recovery));
+                    }
+                }
+            }
+            (probe.probe_auth(&plugin, &auth_clone), None)
+        }),
     )
     .await;
-    if let Ok(Ok(ref outcome)) = joined {
+    if let Ok(Ok((ref outcome, _))) = joined {
         *ctx.cached_auth.lock().unwrap_or_else(|e| e.into_inner()) = Some(outcome.clone());
     }
     match joined {
-        Ok(Ok(AuthProbeOutcome::Authenticated { .. })) => meta.finish(
+        Ok(Ok((AuthProbeOutcome::Authenticated { .. }, _))) => meta.finish(
             SetupVerifyStatus::Verified,
             None,
             "Authenticated via provider sign-in check.",
             None,
             secrets,
         ),
-        Ok(Ok(AuthProbeOutcome::Unauthenticated { detail })) => {
+        Ok(Ok((AuthProbeOutcome::Unauthenticated { detail }, hint))) => {
             let msg = match detail.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 Some(d) => format!("Not signed in yet ({d})."),
                 None => "Not signed in yet.".to_string(),
@@ -1075,15 +1107,15 @@ async fn run_auth_probe(
                 SetupVerifyStatus::Unauthenticated,
                 None,
                 msg,
-                login_hint.as_deref(),
+                hint.as_deref().or(login_hint.as_deref()),
                 secrets,
             )
         }
-        Ok(Ok(AuthProbeOutcome::Error(err))) => meta.finish(
+        Ok(Ok((AuthProbeOutcome::Error(err), hint))) => meta.finish(
             SetupVerifyStatus::UpstreamError,
             None,
             format!("Auth check failed: {err}"),
-            login_hint.as_deref(),
+            hint.as_deref().or(login_hint.as_deref()),
             secrets,
         ),
         Ok(Err(_)) => meta.finish(

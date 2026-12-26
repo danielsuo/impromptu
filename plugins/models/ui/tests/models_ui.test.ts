@@ -1359,8 +1359,10 @@ describe('Edge case 10: omnibox ranking, search tokens, conditional plot, hash r
       const raw = readFileSync(join(UI_DIR, f), 'utf8');
       const code = raw.replace(/\/\/[^\n]*/g, '').replace(/\/\*[\s\S]*?\*\//g, '');
       assert.doesNotMatch(code, /from\s+['"][^'"]*plugins\//, `${f} has cross-plugin import`);
+      // Allow only scoped ImpClient/PrefetchContext `.fetch` members; bare/window/globalThis fetch stay banned.
+      const scrubbed = code.replace(/\b(?:opts\.client|pCtx)\.fetch\b/g, '');
       assert.doesNotMatch(
-        code,
+        scrubbed,
         /\b(fetch|EventSource|WebSocket|localStorage|sessionStorage|innerHTML|outerHTML|insertAdjacentHTML|eval|attachShadow)\b|document\.write|new\s+Function|__IMP|@ts-(ignore|expect-error|nocheck)|:\s*any\b|<any>|as\s+any\b/,
         `${f} uses forbidden API/type`,
       );

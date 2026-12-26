@@ -46,6 +46,7 @@ use crate::rpc::{
     METHOD_STORE_WATCH, RPC_VERSION,
 };
 use crate::scratch::{ScratchCommitRequest, ScratchCommitResponse};
+use crate::sqlite_util::{classify_sqlite_path, SqlitePathKind};
 use crate::store::{Store, StoreOpener, StoreTarget};
 use crate::adapter::{
     is_remote_store_target, parse_store_uri_scheme, redact_store_uri,
@@ -70,10 +71,13 @@ use impromptu_core::plugin::{
     METHOD_PLUGIN_SHUTDOWN,
 };
 use impromptu_core::child::ChildProcessGroup;
-use impromptu_core::rpc::{RpcError, RpcErrorCode, RpcPeer, RpcRegistry};
+use impromptu_core::rpc::{
+    MethodSpec, RpcError, RpcErrorCode, RpcPeer, RpcRegistry, RPC_METHODS_METHOD,
+};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use serde_json::Value;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -189,6 +193,12 @@ fn is_socket_connectable(sock: &Path) -> bool {
     }
 }
 
+struct OpenedSibling {
+    opened: StoreOpenResult,
+    hub: Arc<PublishHub>,
+    watch_cancel: CancellationToken,
+}
+
 enum DriverCmd {
     Open {
         params: StoreOpenParams,
@@ -199,8 +209,7 @@ enum DriverCmd {
     OpenSibling {
         store_id: String,
         filename: String,
-        hub: Arc<PublishHub>,
-        reply: std_mpsc::SyncSender<Result<Option<(StoreOpenResult, CancellationToken)>, String>>,
+        reply: std_mpsc::SyncSender<Result<Option<OpenedSibling>, String>>,
     },
     Close {
         store_id: String,
@@ -211,12 +220,14 @@ enum DriverCmd {
         reply: std_mpsc::SyncSender<Result<(), String>>,
     },
     Read {
-        params: StoreReadParams,
-        reply: std_mpsc::SyncSender<Result<StoreReadResult, String>>,
+        store_id: String,
+        params: Value,
+        reply: std_mpsc::SyncSender<Result<Value, String>>,
     },
     TryReadTable {
-        params: StoreTryReadTableParams,
-        reply: std_mpsc::SyncSender<Result<Option<StoreReadResult>, String>>,
+        store_id: String,
+        params: Value,
+        reply: std_mpsc::SyncSender<Result<Value, String>>,
     },
     Commit {
         params: StoreCommitParams,
@@ -300,6 +311,15 @@ impl DriverHandle {
         !self.shutting_down.load(Ordering::Acquire)
             && !self.stop.is_cancelled()
             && !self.reconnect_stop.is_cancelled()
+    }
+
+    fn close_store_best_effort(&self, store_id: String) {
+        if !self.shutting_down.load(Ordering::Acquire) {
+            let (reply, rx) = std_mpsc::sync_channel(1);
+            if self.tx.send(DriverCmd::Close { store_id, reply }).is_ok() {
+                let _ = rx.recv_timeout(Duration::from_secs(2));
+            }
+        }
     }
 
     fn shutdown(&self) {
@@ -592,39 +612,116 @@ fn open_pooled_unix_checked(
     })
 }
 
+fn is_read_only_sqlite_target(raw: &str) -> bool {
+    let t = raw.trim();
+    if t.is_empty() {
+        return false;
+    }
+    let path_str = match parse_store_uri_scheme(t) {
+        Some((scheme, rest)) if scheme.eq_ignore_ascii_case("sqlite") => rest,
+        Some(_) => return false,
+        None => t,
+    };
+    matches!(
+        classify_sqlite_path(Some(Path::new(path_str))),
+        SqlitePathKind::ReadOnlyUri { .. }
+    )
+}
+
+#[derive(Default)]
+struct SiblingCache {
+    live: HashMap<String, Arc<RpcStoreSession>>,
+    absent: VecDeque<String>,
+}
+
+impl SiblingCache {
+    fn is_absent(&self, name: &str) -> bool {
+        self.absent.iter().any(|s| s == name)
+    }
+
+    fn mark_absent(&mut self, name: String) {
+        if self.live.contains_key(&name) || self.is_absent(&name) {
+            return;
+        }
+        while self.absent.len() >= crate::backend::MAX_SIBLING_STORES {
+            self.absent.pop_front();
+        }
+        self.absent.push_back(name);
+    }
+
+    fn remove_absent(&mut self, name: &str) {
+        if let Some(pos) = self.absent.iter().position(|s| s == name) {
+            self.absent.remove(pos);
+        }
+    }
+}
+
+/// Read buffer size for RPC transport streams (reduces `read` syscalls on multi-MiB frames).
+const RPC_READ_BUF_BYTES: usize = 64 * 1024;
+
+#[derive(Default)]
+struct EnsuredTableCache {
+    generation: u64,
+    specs: HashMap<String, TableSpec>,
+}
+
+fn is_missing_table_err(err: &str) -> bool {
+    let lc = err.to_ascii_lowercase();
+    lc.contains("no such table")
+        || lc.contains("is not registered")
+        || lc.contains("table not found")
+        || (lc.contains("table") && lc.contains("does not exist") && !lc.contains("row '"))
+}
+
 struct RpcStoreSession {
     driver: Arc<DriverHandle>,
     store_id: String,
     backend_name: String,
     path: Option<PathBuf>,
+    read_only: bool,
     hub: Arc<PublishHub>,
     watch_cancel: CancellationToken,
-    siblings: Mutex<HashMap<String, Arc<RpcStoreSession>>>,
+    siblings: Mutex<SiblingCache>,
+    ensured_tables: Mutex<EnsuredTableCache>,
 }
 
 impl RpcStoreSession {
+    fn invalidate_ensured_table(&self, table: &str) {
+        let mut cache = self.ensured_tables.lock().unwrap_or_else(|e| e.into_inner());
+        cache.generation = cache.generation.wrapping_add(1);
+        cache.specs.remove(table);
+    }
+
+    fn invalidate_all_ensured_tables(&self) {
+        let mut cache = self.ensured_tables.lock().unwrap_or_else(|e| e.into_inner());
+        cache.generation = cache.generation.wrapping_add(1);
+        cache.specs.clear();
+    }
+
     fn is_reusable(&self) -> bool {
         self.driver.is_reusable() && !self.watch_cancel.is_cancelled()
+    }
+
+    fn should_cache_absent_sibling(&self) -> bool {
+        if !self.read_only {
+            return true;
+        }
+        match self.path.as_deref() {
+            None => true,
+            Some(p) => {
+                let raw = p.to_string_lossy();
+                parse_store_uri_scheme(&raw)
+                    .is_some_and(|(scheme, _)| !scheme.eq_ignore_ascii_case("sqlite"))
+            }
+        }
     }
 }
 
 impl Drop for RpcStoreSession {
     fn drop(&mut self) {
         self.watch_cancel.cancel();
-        if Arc::strong_count(&self.driver) > 1 && !self.driver.shutting_down.load(Ordering::Acquire)
-        {
-            let (reply, rx) = std_mpsc::sync_channel(1);
-            if self
-                .driver
-                .tx
-                .send(DriverCmd::Close {
-                    store_id: self.store_id.clone(),
-                    reply,
-                })
-                .is_ok()
-            {
-                let _ = rx.recv_timeout(Duration::from_secs(2));
-            }
+        if Arc::strong_count(&self.driver) > 1 {
+            self.driver.close_store_best_effort(self.store_id.clone());
         }
     }
 }
@@ -753,7 +850,11 @@ impl RpcStoreBackend {
                     .map_err(|e| format!("take store plugin pipes: {e}"))?;
                 let stdin = stdin.ok_or_else(|| "missing store plugin stdin".to_string())?;
                 let stdout = stdout.ok_or_else(|| "missing store plugin stdout".to_string())?;
-                let peer = RpcPeer::spawn(BufReader::new(stdout), stdin, RpcRegistry::new());
+                let peer = RpcPeer::spawn(
+                    BufReader::with_capacity(RPC_READ_BUF_BYTES, stdout),
+                    stdin,
+                    RpcRegistry::new(),
+                );
                 Ok((peer, Some(group)))
             },
             auth_fn,
@@ -814,7 +915,11 @@ impl RpcStoreBackend {
                 })?;
                 let (r, w) = tokio::io::split(stream);
                 Ok((
-                    RpcPeer::spawn(BufReader::new(r), w, RpcRegistry::new()),
+                    RpcPeer::spawn(
+                        BufReader::with_capacity(RPC_READ_BUF_BYTES, r),
+                        w,
+                        RpcRegistry::new(),
+                    ),
                     None,
                 ))
             })
@@ -877,10 +982,20 @@ impl RpcStoreBackend {
                 let shutdown = CancellationToken::new();
                 let reg = build_registry(shutdown.clone())?;
                 tokio::spawn(async move {
-                    let _ = RpcPeer::serve(BufReader::new(server_r), server_w, reg, Some(shutdown)).await;
+                    let _ = RpcPeer::serve(
+                        BufReader::with_capacity(RPC_READ_BUF_BYTES, server_r),
+                        server_w,
+                        reg,
+                        Some(shutdown),
+                    )
+                    .await;
                 });
                 Ok((
-                    RpcPeer::spawn(BufReader::new(client_r), client_w, RpcRegistry::new()),
+                    RpcPeer::spawn(
+                        BufReader::with_capacity(RPC_READ_BUF_BYTES, client_r),
+                        client_w,
+                        RpcRegistry::new(),
+                    ),
                     None,
                 ))
             },
@@ -967,7 +1082,11 @@ impl RpcStoreBackend {
                     }
                 });
                 Ok((
-                    RpcPeer::spawn(BufReader::new(client_r), client_w, RpcRegistry::new()),
+                    RpcPeer::spawn(
+                        BufReader::with_capacity(RPC_READ_BUF_BYTES, client_r),
+                        client_w,
+                        RpcRegistry::new(),
+                    ),
                     None,
                 ))
             },
@@ -1034,6 +1153,7 @@ impl RpcStoreBackend {
     ) -> Result<Arc<RpcStoreSession>, ConnectError> {
         let watch_filter =
             normalize_opt_watch_filter(watch_filter).map_err(ConnectError::other)?;
+        let requested_ro = params.read_only || is_read_only_sqlite_target(&params.target);
         let hub = Arc::new(PublishHub::default());
         let (reply, rx) = std_mpsc::sync_channel(1);
         driver
@@ -1048,14 +1168,18 @@ impl RpcStoreBackend {
         let (opened, watch_cancel) = rx
             .recv()
             .map_err(|_| ConnectError::disconnected("store rpc driver dropped open reply"))??;
+        let read_only =
+            requested_ro || opened.path.as_deref().is_some_and(is_read_only_sqlite_target);
         Ok(Arc::new(RpcStoreSession {
             driver,
             store_id: opened.store_id,
             backend_name: opened.backend,
             path: opened.path.map(PathBuf::from),
+            read_only,
             hub,
             watch_cancel,
-            siblings: Mutex::new(HashMap::new()),
+            siblings: Mutex::new(SiblingCache::default()),
+            ensured_tables: Mutex::new(EnsuredTableCache::default()),
         }))
     }
 
@@ -1831,11 +1955,31 @@ impl StoreBackend for RpcStoreBackend {
 
     fn ensure_table_spec(&self, spec: &TableSpec) -> Result<(), String> {
         spec.validate()?;
+        let seen_gen = {
+            let cache = self
+                .session
+                .ensured_tables
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if cache.specs.get(&spec.name) == Some(spec) {
+                return Ok(());
+            }
+            cache.generation
+        };
         let params = StoreEnsureTableParams {
             store_id: self.session.store_id.clone(),
             spec: spec.clone(),
         };
-        self.roundtrip(|reply| DriverCmd::EnsureTable { params, reply })
+        self.roundtrip(|reply| DriverCmd::EnsureTable { params, reply })?;
+        let mut cache = self
+            .session
+            .ensured_tables
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if cache.generation == seen_gen {
+            cache.specs.insert(spec.name.clone(), spec.clone());
+        }
+        Ok(())
     }
 
     fn isolate_edge_kind(&self, kind: &str) {
@@ -1866,7 +2010,13 @@ impl StoreBackend for RpcStoreBackend {
             .tx
             .send(DriverCmd::Commit { params, reply: tx })
             .map_err(|_| CommitError::Backend("store rpc driver closed".into()))?;
-        self.recv_reply(rx).map_err(CommitError::Backend)?
+        let res = self.recv_reply(rx).map_err(CommitError::Backend)?;
+        if let Err(ref err) = res {
+            if is_missing_table_err(&err.to_string()) {
+                self.session.invalidate_all_ensured_tables();
+            }
+        }
+        res
     }
 
     fn commit_with_meta(
@@ -1891,7 +2041,13 @@ impl StoreBackend for RpcStoreBackend {
             .tx
             .send(DriverCmd::Commit { params, reply: tx })
             .map_err(|_| CommitError::Backend("store rpc driver closed".into()))?;
-        self.recv_reply(rx).map_err(CommitError::Backend)?
+        let res = self.recv_reply(rx).map_err(CommitError::Backend)?;
+        if let Err(ref err) = res {
+            if is_missing_table_err(&err.to_string()) {
+                self.session.invalidate_all_ensured_tables();
+            }
+        }
+        res
     }
 
     fn commit_as_caller(
@@ -2031,11 +2187,23 @@ impl StoreBackend for RpcStoreBackend {
     }
 
     fn read(&self, req: StoreRead) -> Result<StoreReadResult, String> {
-        let params = StoreReadParams {
-            store_id: self.session.store_id.clone(),
+        let store_id = self.session.store_id.clone();
+        let params = serde_json::to_value(StoreReadParams {
+            store_id: store_id.clone(),
             req,
+        })
+        .map_err(|e| format!("encode {METHOD_STORE_READ} params: {e}"))?;
+        let raw = match self.roundtrip(|reply| DriverCmd::Read { store_id, params, reply }) {
+            Ok(v) => v,
+            Err(err) => {
+                if is_missing_table_err(&err) {
+                    self.session.invalidate_all_ensured_tables();
+                }
+                return Err(err);
+            }
         };
-        self.roundtrip(|reply| DriverCmd::Read { params, reply })
+        serde_json::from_value(raw)
+            .map_err(|e| format!("decode {METHOD_STORE_READ} result: {e}"))
     }
 
     fn active_nodes_page(
@@ -2082,12 +2250,29 @@ impl StoreBackend for RpcStoreBackend {
         req: StoreRead,
     ) -> Result<Option<StoreReadResult>, String> {
         spec.validate()?;
-        let params = StoreTryReadTableParams {
-            store_id: self.session.store_id.clone(),
+        let store_id = self.session.store_id.clone();
+        let params = serde_json::to_value(StoreTryReadTableParams {
+            store_id: store_id.clone(),
             spec: spec.clone(),
             req,
-        };
-        self.roundtrip(|reply| DriverCmd::TryReadTable { params, reply })
+        })
+        .map_err(|e| format!("encode {METHOD_STORE_TRY_READ_TABLE} params: {e}"))?;
+        let raw =
+            match self.roundtrip(|reply| DriverCmd::TryReadTable { store_id, params, reply }) {
+                Ok(v) => v,
+                Err(err) => {
+                    if is_missing_table_err(&err) {
+                        self.session.invalidate_ensured_table(&spec.name);
+                    }
+                    return Err(err);
+                }
+            };
+        let decoded: StoreTryReadTableResult = serde_json::from_value(raw)
+            .map_err(|e| format!("decode {METHOD_STORE_TRY_READ_TABLE} result: {e}"))?;
+        if decoded.result.is_none() {
+            self.session.invalidate_ensured_table(&spec.name);
+        }
+        Ok(decoded.result)
     }
 
     fn subscribe(&self, handles: &[Handle]) -> StoreSubscription {
@@ -2165,6 +2350,7 @@ impl StoreBackend for RpcStoreBackend {
             .and_then(|p| p.file_name())
             .and_then(|s| s.to_str());
         let clean = validate_sibling_filename(filename, primary_base)?;
+        let cache_absent = self.session.should_cache_absent_sibling();
         let wrap_sibling = move |session: Arc<RpcStoreSession>| -> Arc<dyn StoreBackend> {
             Arc::new(Self { session, lease })
         };
@@ -2174,62 +2360,88 @@ impl StoreBackend for RpcStoreBackend {
                 .siblings
                 .lock()
                 .map_err(|_| "rpc store siblings lock poisoned".to_string())?;
-            if let Some(cached) = guard.get(&clean) {
+            if let Some(cached) = guard.live.get(&clean) {
                 return Ok(Some(wrap_sibling(Arc::clone(cached))));
             }
-            if guard.len() >= crate::backend::MAX_SIBLING_STORES {
+            if cache_absent && guard.is_absent(&clean) {
+                return Ok(None);
+            }
+            if guard.live.len() >= crate::backend::MAX_SIBLING_STORES {
                 return Err(format!(
                     "sibling store limit ({}) exceeded; cannot open '{clean}'",
                     crate::backend::MAX_SIBLING_STORES
                 ));
             }
         }
-        let hub = Arc::new(PublishHub::default());
         let fname = clean.clone();
-        let hub_w = Arc::clone(&hub);
         let opened = self.roundtrip(|reply| DriverCmd::OpenSibling {
             store_id: self.session.store_id.clone(),
             filename: fname,
-            hub: hub_w,
             reply,
         })?;
-        let Some((res, watch_cancel)) = opened else {
+        let Some(OpenedSibling { opened: res, hub, watch_cancel }) = opened else {
+            if cache_absent {
+                if let Ok(mut guard) = self.session.siblings.lock() {
+                    guard.mark_absent(clean);
+                }
+            }
             return Ok(None);
         };
-        let sib = Arc::new(RpcStoreSession {
-            driver: Arc::clone(&self.session.driver),
-            store_id: res.store_id,
-            backend_name: res.backend,
-            path: res.path.map(PathBuf::from),
-            hub,
-            watch_cancel,
-            siblings: Mutex::new(HashMap::new()),
-        });
         let mut guard = self
             .session
             .siblings
             .lock()
             .map_err(|_| "rpc store siblings lock poisoned".to_string())?;
-        if let Some(existing) = guard.get(&clean) {
-            return Ok(Some(wrap_sibling(Arc::clone(existing))));
+        if let Some(existing) = guard.live.get(&clean) {
+            let existing = Arc::clone(existing);
+            drop(guard);
+            if existing.store_id != res.store_id {
+                watch_cancel.cancel();
+                self.session.driver.close_store_best_effort(res.store_id);
+            }
+            return Ok(Some(wrap_sibling(existing)));
         }
-        if guard.len() >= crate::backend::MAX_SIBLING_STORES {
+        if guard.live.len() >= crate::backend::MAX_SIBLING_STORES {
+            let still_live = guard.live.values().any(|s| s.store_id == res.store_id);
+            drop(guard);
+            if !still_live {
+                watch_cancel.cancel();
+                self.session.driver.close_store_best_effort(res.store_id);
+            }
             return Err(format!(
                 "sibling store limit ({}) exceeded; cannot open '{clean}'",
                 crate::backend::MAX_SIBLING_STORES
             ));
         }
-        let entry = guard.entry(clean).or_insert(sib);
+        let read_only = self.session.read_only
+            || res.path.as_deref().is_some_and(is_read_only_sqlite_target);
+        let sib = Arc::new(RpcStoreSession {
+            driver: Arc::clone(&self.session.driver),
+            store_id: res.store_id,
+            backend_name: res.backend,
+            path: res.path.map(PathBuf::from),
+            read_only,
+            hub,
+            watch_cancel,
+            siblings: Mutex::new(SiblingCache::default()),
+            ensured_tables: Mutex::new(EnsuredTableCache::default()),
+        });
+        guard.remove_absent(&clean);
+        let entry = guard.live.entry(clean).or_insert(sib);
         Ok(Some(wrap_sibling(Arc::clone(entry))))
     }
 
     fn drop_table(&self, table: &str) -> Result<bool, String> {
         let clean = crate::backend::validate_droppable_table(table)?;
+        self.session.invalidate_ensured_table(&clean);
         let params = StoreDropTableParams {
             store_id: self.session.store_id.clone(),
-            table: clean,
+            table: clean.clone(),
         };
-        self.roundtrip(|reply| DriverCmd::DropTable { params, reply })
+        let res = self.roundtrip(|reply| DriverCmd::DropTable { params, reply });
+        // Invalidate unconditionally: a timeout or disconnect can follow a server-side drop.
+        self.session.invalidate_ensured_table(&clean);
+        res
     }
 
     fn export(&self, req: StoreExportRequest) -> Result<StoreExportResult, String> {
@@ -2237,7 +2449,11 @@ impl StoreBackend for RpcStoreBackend {
             store_id: self.session.store_id.clone(),
             req,
         };
-        self.roundtrip(|reply| DriverCmd::Export { params, reply })
+        let res = self.roundtrip(|reply| DriverCmd::Export { params, reply });
+        if res.as_ref().is_err_and(|e| is_missing_table_err(e)) {
+            self.session.invalidate_all_ensured_tables();
+        }
+        res
     }
 }
 
@@ -2412,9 +2628,39 @@ where
 }
 
 async fn handshake_peer(peer: &RpcPeer, auth_token: Option<String>) -> Result<(), ConnectError> {
-    peer.discover_remote(DEFAULT_HANDSHAKE_TIMEOUT)
+    // Validate `rpc/methods` specs once at handshake without populating `peer.remote_specs`:
+    // `RpcPeer::discover_remote` caches the full inlined JSON Schemas (~194 KiB) and causes
+    // `RpcPeer` to deep-clone `MethodSpec` and run redundant client-side `validate_json_schema`
+    // on every RPC on the single-threaded `store-rpc-drive` loop. The server still enforces
+    // input/output schemas and this client strictly serializes/deserializes typed Rust DTOs.
+    let specs: Vec<MethodSpec> = peer
+        .call_typed(
+            RPC_METHODS_METHOD,
+            &Value::Null,
+            Some(DEFAULT_HANDSHAKE_TIMEOUT),
+            None,
+        )
         .await
         .map_err(|e| ConnectError::from_rpc(&e, format!("store plugin rpc/methods failed: {e}")))?;
+    for spec in &specs {
+        spec.validate().map_err(|e| {
+            let err = RpcError::new(RpcErrorCode::InvalidResult, e);
+            ConnectError::from_rpc(&err, format!("store plugin rpc/methods failed: {err}"))
+        })?;
+        if (spec.method == METHOD_PLUGIN_HELLO || spec.method.starts_with("store/"))
+            && spec.is_notify()
+        {
+            return Err(ConnectError::other(format!(
+                "store plugin method '{}' must not be notify-only",
+                spec.method
+            )));
+        }
+        if spec.method == METHOD_STORE_WATCH && spec.chunk_schema.is_none() {
+            return Err(ConnectError::other(format!(
+                "store plugin method '{METHOD_STORE_WATCH}' missing chunk_schema"
+            )));
+        }
+    }
     let hello: HelloReply = peer
         .call_typed(
             METHOD_PLUGIN_HELLO,
@@ -2747,6 +2993,46 @@ impl DriverConn {
     }
 }
 
+fn with_remote_store_id(mut params: Value, logical_id: &str, remote_id: &str) -> Value {
+    if remote_id != logical_id {
+        if let Some(obj) = params.as_object_mut() {
+            obj.insert("store_id".to_string(), Value::String(remote_id.to_string()));
+        }
+    }
+    params
+}
+
+/// Sends pre-encoded JSON params and returns the raw JSON result so callers serialize/deserialize
+/// large `StoreReadResult` payloads on their own thread instead of blocking `store-rpc-drive`.
+async fn call_store_value_with_reconnect(
+    conn: &DriverConn,
+    logical_store_id: &str,
+    method: &str,
+    params: Value,
+) -> Result<Value, RpcError> {
+    let (epoch, peer) = conn.snapshot_peer().await;
+    let remote_id = conn.resolve_remote_store_id(logical_store_id).await;
+    let retry_params = conn.reconnect.is_some().then(|| params.clone());
+    let first = with_remote_store_id(params, logical_store_id, &remote_id);
+    let res = peer.call(method, first, Some(DEFAULT_RPC_TIMEOUT), None).await;
+    match (res, retry_params) {
+        (Ok(v), _) => Ok(v),
+        (Err(e), Some(saved))
+            if peer.is_closed() || conn.snapshot_peer().await.1.is_closed() =>
+        {
+            if conn.reconnect_from(epoch).await.is_ok() {
+                let (_, new_peer) = conn.snapshot_peer().await;
+                let new_remote_id = conn.resolve_remote_store_id(logical_store_id).await;
+                let retry = with_remote_store_id(saved, logical_store_id, &new_remote_id);
+                new_peer.call(method, retry, Some(DEFAULT_RPC_TIMEOUT), None).await
+            } else {
+                Err(e)
+            }
+        }
+        (Err(e), _) => Err(e),
+    }
+}
+
 async fn call_store_with_reconnect<P, R>(
     conn: &DriverConn,
     logical_store_id: &str,
@@ -2884,71 +3170,111 @@ async fn driver_loop(
                             let _ = reply.send(res);
                         }
                     }
-                    DriverCmd::OpenSibling { store_id, filename, hub, reply } => {
+                    DriverCmd::OpenSibling { store_id, filename, reply } => {
                         let c = Arc::clone(&conn);
-                        let last_seq = Arc::new(AtomicU64::new(0));
-                        let (res_tx, res_rx) = tokio::sync::oneshot::channel();
-                        let hub_w = Arc::clone(&hub);
-                        let last_seq_w = Arc::clone(&last_seq);
-                        let primary_lid = store_id.clone();
-                        let fname = filename.clone();
                         tokio::spawn(async move {
                             let open_res: Result<StoreOpenSiblingResult, RpcError> =
                                 call_store_with_reconnect(
                                     &c,
-                                    &primary_lid,
+                                    &store_id,
                                     METHOD_STORE_OPEN_SIBLING,
                                     |rid| StoreOpenSiblingParams {
                                         store_id: rid.to_string(),
-                                        filename: fname.clone(),
+                                        filename: filename.clone(),
                                     },
                                 )
                                 .await;
-                            let out = match open_res {
+                            match open_res {
                                 Ok(StoreOpenSiblingResult { opened: Some(opened) }) => {
-                                    for k in &opened.isolated_edge_kinds {
-                                        hub_w.isolate_edge_kind(k);
+                                    let mut stores = c.stores.lock().await;
+                                    if c.stop.is_cancelled() || !stores.contains_key(&store_id) {
+                                        drop(stores);
+                                        let (_, peer) = c.snapshot_peer().await;
+                                        let _ = call_store::<_, StoreCloseResult>(
+                                            &peer,
+                                            METHOD_STORE_CLOSE,
+                                            &StoreCloseParams { store_id: opened.store_id },
+                                        )
+                                        .await;
+                                        let _ = reply.try_send(Err(format!(
+                                            "primary store '{store_id}' closed while opening sibling '{filename}'"
+                                        )));
+                                        return;
                                     }
-                                    last_seq_w.fetch_max(opened.head_seq, Ordering::AcqRel);
+                                    if let Some(existing) = stores.get(&opened.store_id) {
+                                        let hub = Arc::clone(&existing.hub);
+                                        let watch_cancel = existing.watch_cancel.clone();
+                                        drop(stores);
+                                        let _ = reply.try_send(Ok(Some(OpenedSibling {
+                                            opened,
+                                            hub,
+                                            watch_cancel,
+                                        })));
+                                        return;
+                                    }
+                                    let hub = Arc::new(PublishHub::default());
+                                    for k in &opened.isolated_edge_kinds {
+                                        hub.isolate_edge_kind(k);
+                                    }
+                                    let last_seq = Arc::new(AtomicU64::new(opened.head_seq));
                                     let cancel = CancellationToken::new();
                                     let (_, peer) = c.snapshot_peer().await;
-                                    spawn_watch_task(WatchTaskArgs {
-                                        peer,
-                                        remote_store_id: opened.store_id.clone(),
-                                        filter: None,
-                                        since_seq: Some(opened.head_seq),
-                                        poll_ms: None,
-                                        hub: hub_w,
-                                        last_seq: last_seq_w,
-                                        cancel: cancel.clone(),
-                                        reconnectable,
-                                    });
-                                    Ok(Some((opened, cancel)))
+                                    let sib_id = opened.store_id.clone();
+                                    let head_seq = opened.head_seq;
+                                    stores.insert(
+                                        sib_id.clone(),
+                                        TrackedStore {
+                                            params: StoreOpenParams::default(),
+                                            watch_filter: None,
+                                            sibling_of: Some((store_id, filename)),
+                                            remote_store_id: sib_id.clone(),
+                                            hub: Arc::clone(&hub),
+                                            last_seq: Arc::clone(&last_seq),
+                                            watch_cancel: cancel.clone(),
+                                            table_specs: Vec::new(),
+                                        },
+                                    );
+                                    if reply
+                                        .try_send(Ok(Some(OpenedSibling {
+                                            opened,
+                                            hub: Arc::clone(&hub),
+                                            watch_cancel: cancel.clone(),
+                                        })))
+                                        .is_ok()
+                                    {
+                                        spawn_watch_task(WatchTaskArgs {
+                                            peer,
+                                            remote_store_id: sib_id,
+                                            filter: None,
+                                            since_seq: Some(head_seq),
+                                            poll_ms: None,
+                                            hub,
+                                            last_seq,
+                                            cancel,
+                                            reconnectable,
+                                        });
+                                        drop(stores);
+                                    } else {
+                                        stores.remove(&sib_id);
+                                        cancel.cancel();
+                                        hub.close();
+                                        drop(stores);
+                                        let _ = call_store::<_, StoreCloseResult>(
+                                            &peer,
+                                            METHOD_STORE_CLOSE,
+                                            &StoreCloseParams { store_id: sib_id },
+                                        )
+                                        .await;
+                                    }
                                 }
-                                Ok(StoreOpenSiblingResult { opened: None }) => Ok(None),
-                                Err(e) => Err(e.message),
-                            };
-                            let _ = res_tx.send(out);
-                        });
-                        if let Ok(res) = res_rx.await {
-                            if let Ok(Some((ref opened, ref tok))) = res {
-                                let mut stores = conn.stores.lock().await;
-                                stores.insert(
-                                    opened.store_id.clone(),
-                                    TrackedStore {
-                                        params: StoreOpenParams::default(),
-                                        watch_filter: None,
-                                        sibling_of: Some((store_id, filename)),
-                                        remote_store_id: opened.store_id.clone(),
-                                        hub,
-                                        last_seq,
-                                        watch_cancel: tok.clone(),
-                                        table_specs: Vec::new(),
-                                    },
-                                );
+                                Ok(StoreOpenSiblingResult { opened: None }) => {
+                                    let _ = reply.try_send(Ok(None));
+                                }
+                                Err(e) => {
+                                    let _ = reply.try_send(Err(e.message));
+                                }
                             }
-                            let _ = reply.send(res);
-                        }
+                        });
                     }
                     DriverCmd::Close { store_id, reply } => {
                         let remote_id = {
@@ -2984,7 +3310,11 @@ async fn driver_loop(
                             if res.is_ok() {
                                 let mut stores = c.stores.lock().await;
                                 if let Some(tracked) = stores.get_mut(&logical_id) {
-                                    if !tracked.table_specs.iter().any(|s| s.name == spec.name) {
+                                    if let Some(existing) =
+                                        tracked.table_specs.iter_mut().find(|s| s.name == spec.name)
+                                    {
+                                        *existing = spec;
+                                    } else {
                                         tracked.table_specs.push(spec);
                                     }
                                 }
@@ -2992,19 +3322,16 @@ async fn driver_loop(
                             let _ = reply.send(res.map(|_| ()).map_err(|e| e.message));
                         });
                     }
-                    DriverCmd::Read { params, reply } => {
+                    DriverCmd::Read { store_id, params, reply } => {
                         let c = Arc::clone(&conn);
                         tokio::spawn(async move {
-                            let logical_id = params.store_id.clone();
-                            let req = params.req.clone();
-                            let res: Result<StoreReadResult, RpcError> =
-                                call_store_with_reconnect(&c, &logical_id, METHOD_STORE_READ, |rid| {
-                                    StoreReadParams {
-                                        store_id: rid.to_string(),
-                                        req: req.clone(),
-                                    }
-                                })
-                                .await;
+                            let res = call_store_value_with_reconnect(
+                                &c,
+                                &store_id,
+                                METHOD_STORE_READ,
+                                params,
+                            )
+                            .await;
                             let _ = reply.send(res.map_err(|e| e.message));
                         });
                     }
@@ -3075,22 +3402,17 @@ async fn driver_loop(
                             let _ = reply.send(out);
                         });
                     }
-                    DriverCmd::TryReadTable { params, reply } => {
+                    DriverCmd::TryReadTable { store_id, params, reply } => {
                         let c = Arc::clone(&conn);
                         tokio::spawn(async move {
-                            let logical_id = params.store_id.clone();
-                            let spec = params.spec.clone();
-                            let req = params.req.clone();
-                            let res: Result<StoreTryReadTableResult, RpcError> =
-                                call_store_with_reconnect(&c, &logical_id, METHOD_STORE_TRY_READ_TABLE, |rid| {
-                                    StoreTryReadTableParams {
-                                        store_id: rid.to_string(),
-                                        spec: spec.clone(),
-                                        req: req.clone(),
-                                    }
-                                })
-                                .await;
-                            let _ = reply.send(res.map(|r| r.result).map_err(|e| e.message));
+                            let res = call_store_value_with_reconnect(
+                                &c,
+                                &store_id,
+                                METHOD_STORE_TRY_READ_TABLE,
+                                params,
+                            )
+                            .await;
+                            let _ = reply.send(res.map_err(|e| e.message));
                         });
                     }
                     DriverCmd::Commit { params, reply } => {
@@ -3344,5 +3666,254 @@ async fn driver_loop(
         })
         .await;
         drop(g);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::memory::MemoryBackend;
+    use crate::rpc::store_methods;
+    use impromptu_core::rpc::RpcChunkSink;
+
+    #[tokio::test]
+    async fn driver_open_sibling_primary_close_and_dropped_reply_leave_no_orphan_or_watch() {
+        for drop_reply_only in [false, true] {
+            let entered = Arc::new(tokio::sync::Notify::new());
+            let release = Arc::new(tokio::sync::Notify::new());
+            let closed_ids = Arc::new(Mutex::new(Vec::<String>::new()));
+            let watch_ids = Arc::new(Mutex::new(Vec::<String>::new()));
+            let entered_srv = Arc::clone(&entered);
+            let release_srv = Arc::clone(&release);
+            let closed_srv = Arc::clone(&closed_ids);
+            let watch_srv = Arc::clone(&watch_ids);
+
+            let (client_io, server_io) = tokio::io::duplex(256 * 1024);
+            let (client_r, client_w) = tokio::io::split(client_io);
+            let (server_r, server_w) = tokio::io::split(server_io);
+            let srv_shutdown = CancellationToken::new();
+
+            let mut reg = RpcRegistry::new();
+            let stores = Arc::new(Mutex::new(HashMap::<String, Arc<MemoryBackend>>::new()));
+            let next_id = Arc::new(AtomicU64::new(1));
+
+            reg.register_rpc(METHOD_PLUGIN_HELLO, move |_p: HelloParams| async move {
+                Ok(HelloReply {
+                    rpc_version: RPC_VERSION,
+                    name: Some("test-store".into()),
+                    version: Some("0.1.0".into()),
+                    methods: store_methods(),
+                    ..Default::default()
+                })
+            })
+            .unwrap();
+            reg.register_notify(METHOD_PLUGIN_SHUTDOWN, |_v: serde_json::Value| async move {
+                Ok(())
+            })
+            .unwrap();
+
+            let stores_open = Arc::clone(&stores);
+            let next_open = Arc::clone(&next_id);
+            reg.register_rpc(METHOD_STORE_OPEN, move |_p: StoreOpenParams| {
+                let stores_open = Arc::clone(&stores_open);
+                let next_open = Arc::clone(&next_open);
+                async move {
+                    let id = format!("s-{}", next_open.fetch_add(1, Ordering::Relaxed));
+                    stores_open.lock().unwrap().insert(id.clone(), Arc::new(MemoryBackend::new()));
+                    Ok(StoreOpenResult {
+                        store_id: id,
+                        backend: "test".into(),
+                        path: None,
+                        head_seq: 0,
+                        isolated_edge_kinds: Vec::new(),
+                    })
+                }
+            })
+            .unwrap();
+
+            let stores_sib = Arc::clone(&stores);
+            reg.register_rpc(METHOD_STORE_OPEN_SIBLING, move |_p: StoreOpenSiblingParams| {
+                let stores_sib = Arc::clone(&stores_sib);
+                let entered = Arc::clone(&entered_srv);
+                let release = Arc::clone(&release_srv);
+                async move {
+                    entered.notify_one();
+                    release.notified().await;
+                    let sib_id = "sib-inflight".to_string();
+                    stores_sib
+                        .lock()
+                        .unwrap()
+                        .insert(sib_id.clone(), Arc::new(MemoryBackend::new()));
+                    Ok(StoreOpenSiblingResult {
+                        opened: Some(StoreOpenResult {
+                            store_id: sib_id,
+                            backend: "test".into(),
+                            path: None,
+                            head_seq: 0,
+                            isolated_edge_kinds: Vec::new(),
+                        }),
+                    })
+                }
+            })
+            .unwrap();
+
+            let stores_read = Arc::clone(&stores);
+            reg.register_rpc(METHOD_STORE_READ, move |p: StoreReadParams| {
+                let stores_read = Arc::clone(&stores_read);
+                async move {
+                    let be = stores_read
+                        .lock()
+                        .unwrap()
+                        .get(&p.store_id)
+                        .cloned()
+                        .ok_or_else(|| {
+                            RpcError::new(
+                                RpcErrorCode::NotFound,
+                                format!("unknown store_id '{}'", p.store_id),
+                            )
+                        })?;
+                    be.read(p.req)
+                        .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e))
+                }
+            })
+            .unwrap();
+
+            let stores_close = Arc::clone(&stores);
+            reg.register_rpc(METHOD_STORE_CLOSE, move |p: StoreCloseParams| {
+                let stores_close = Arc::clone(&stores_close);
+                let closed = Arc::clone(&closed_srv);
+                async move {
+                    closed.lock().unwrap().push(p.store_id.clone());
+                    let removed = stores_close.lock().unwrap().remove(&p.store_id).is_some();
+                    Ok(StoreCloseResult { closed: removed })
+                }
+            })
+            .unwrap();
+
+            reg.register_stream(
+                METHOD_STORE_WATCH,
+                move |p: StoreWatchParams,
+                      _sink: RpcChunkSink<StoreEvent>,
+                      cancel: CancellationToken| {
+                    let watch = Arc::clone(&watch_srv);
+                    async move {
+                        watch.lock().unwrap().push(p.store_id);
+                        cancel.cancelled().await;
+                        Ok(StoreWatchEnded { last_seq: 0, stopped: "cancelled".into() })
+                    }
+                },
+            )
+            .unwrap();
+
+            let sd_srv = srv_shutdown.clone();
+            let srv_task = tokio::spawn(async move {
+                let _ = RpcPeer::serve(BufReader::new(server_r), server_w, reg, Some(sd_srv)).await;
+            });
+
+            let peer = RpcPeer::spawn(BufReader::new(client_r), client_w, RpcRegistry::new());
+            handshake_peer(&peer, None).await.unwrap();
+
+            let (tx, rx) = mpsc::unbounded_channel();
+            let stop = CancellationToken::new();
+            let reconnect_stop = CancellationToken::new();
+            let reconnecting = Arc::new(AtomicUsize::new(0));
+            let drv_task = tokio::spawn(driver_loop(
+                peer,
+                None,
+                None,
+                Arc::new(|| None),
+                rx,
+                DriverLifecycle {
+                    stop: stop.clone(),
+                    reconnect_stop,
+                    reconnecting,
+                },
+            ));
+
+            // Open primary store on driver_loop.
+            let (open_tx, open_rx) = std_mpsc::sync_channel(1);
+            tx.send(DriverCmd::Open {
+                params: StoreOpenParams { target: "memory".into(), ..Default::default() },
+                watch_filter: None,
+                hub: Arc::new(PublishHub::default()),
+                reply: open_tx,
+            })
+            .unwrap();
+            let (primary, _primary_cancel) =
+                tokio::task::spawn_blocking(move || open_rx.recv().unwrap())
+                    .await
+                    .unwrap()
+                    .unwrap();
+
+            // Dispatch OpenSibling and wait until it reaches the server barrier.
+            let (sib_tx, sib_rx) = std_mpsc::sync_channel(1);
+            tx.send(DriverCmd::OpenSibling {
+                store_id: primary.store_id.clone(),
+                filename: "telemetry.db".into(),
+                reply: sib_tx,
+            })
+            .unwrap();
+            tokio::time::timeout(Duration::from_secs(2), entered.notified())
+                .await
+                .expect("server must receive store/open_sibling");
+
+            if drop_reply_only {
+                drop(sib_rx);
+                release.notify_waiters();
+            } else {
+                // Close primary while OpenSibling is in flight.
+                let (close_tx, close_rx) = std_mpsc::sync_channel(1);
+                tx.send(DriverCmd::Close {
+                    store_id: primary.store_id.clone(),
+                    reply: close_tx,
+                })
+                .unwrap();
+                tokio::time::timeout(
+                    Duration::from_secs(2),
+                    tokio::task::spawn_blocking(move || close_rx.recv().unwrap()),
+                )
+                .await
+                .expect("DriverCmd::Close must not be blocked by in-flight OpenSibling")
+                .unwrap()
+                .unwrap();
+
+                release.notify_waiters();
+                let res = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    tokio::task::spawn_blocking(move || sib_rx.recv().unwrap()),
+                )
+                .await
+                .expect("OpenSibling must reply once barrier releases")
+                .unwrap();
+                assert!(
+                    res.is_err(),
+                    "OpenSibling must return Err when primary was closed in flight"
+                );
+            }
+
+            // Wait for server-side store/close on the orphaned remote sibling store_id.
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                if closed_ids.lock().unwrap().iter().any(|id| id == "sib-inflight") {
+                    break;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "expected server store/close for sib-inflight (drop_reply_only={drop_reply_only}), closed={:?}",
+                    *closed_ids.lock().unwrap()
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(
+                !watch_ids.lock().unwrap().iter().any(|id| id == "sib-inflight"),
+                "no store/watch stream must be spawned for orphaned sibling (drop_reply_only={drop_reply_only})"
+            );
+
+            let _ = tx.send(DriverCmd::Shutdown);
+            stop.cancel();
+            let _ = tokio::time::timeout(Duration::from_secs(2), drv_task).await;
+            srv_shutdown.cancel();
+            let _ = tokio::time::timeout(Duration::from_secs(2), srv_task).await;
+        }
     }
 }

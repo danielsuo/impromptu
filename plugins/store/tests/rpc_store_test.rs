@@ -4499,6 +4499,13 @@ async fn r1_armed_store_read_scoping_isolates_cross_agent_private_nodes_tables_e
         },
         StoreRead::NodeTagEntries { id: None, tag: Some("note".into()), before_ts: None, before_id: None, limit: Some(10) },
         StoreRead::EventsSince { since_seq: 0, limit: Some(10) },
+        StoreRead::EventsQuery {
+            query: impromptu_store::EventQuery {
+                since_seq: 0,
+                limit: Some(10),
+                ..Default::default()
+            },
+        },
         StoreRead::TableQuery { table: "board_notes".into(), query: TableQuery::default() },
     ] {
         let err = unauth_peer
@@ -7420,4 +7427,916 @@ async fn m0_2_rpc_read_only_open_leaves_store_meta_untouched_and_writable_refres
         .await
         .expect("rpc server must exit cleanly on shutdown")
         .unwrap();
+}
+
+type GatedSiblingStores = Arc<Mutex<std::collections::HashMap<String, Arc<MemoryBackend>>>>;
+type OpenSiblingFuture = std::pin::Pin<
+    Box<
+        dyn std::future::Future<Output = Result<impromptu_store::rpc::StoreOpenSiblingResult, RpcError>>
+            + Send,
+    >,
+>;
+type OpenSiblingHook = Arc<
+    dyn Fn(impromptu_store::rpc::StoreOpenSiblingParams, GatedSiblingStores) -> OpenSiblingFuture
+        + Send
+        + Sync,
+>;
+
+fn build_gated_sibling_registry(
+    primary_path: Option<String>,
+    open_sibling_hook: OpenSiblingHook,
+    closed_ids: Arc<Mutex<Vec<String>>>,
+) -> Result<RpcRegistry, String> {
+    use impromptu_core::plugin::{
+        HelloParams, HelloReply, METHOD_PLUGIN_HELLO, METHOD_PLUGIN_SHUTDOWN,
+    };
+    use impromptu_store::rpc::{
+        store_methods, StoreCloseParams, StoreCloseResult, StoreOpenSiblingParams,
+        METHOD_STORE_CLOSE, METHOD_STORE_OPEN_SIBLING, RPC_VERSION,
+    };
+
+    let mut reg = RpcRegistry::new();
+    let stores: GatedSiblingStores = Arc::new(Mutex::new(std::collections::HashMap::new()));
+    let next_id = Arc::new(std::sync::atomic::AtomicU64::new(1));
+
+    reg.register_rpc(METHOD_PLUGIN_HELLO, move |_p: HelloParams| async move {
+        Ok(HelloReply {
+            rpc_version: RPC_VERSION,
+            name: Some("test-store".into()),
+            version: Some("0.1.0".into()),
+            methods: store_methods(),
+            ..Default::default()
+        })
+    })?;
+    reg.register_notify(METHOD_PLUGIN_SHUTDOWN, |_v: serde_json::Value| async move { Ok(()) })?;
+
+    let stores_open = Arc::clone(&stores);
+    let next_open = Arc::clone(&next_id);
+    reg.register_rpc(METHOD_STORE_OPEN, move |_p: StoreOpenParams| {
+        let stores_open = Arc::clone(&stores_open);
+        let next_open = Arc::clone(&next_open);
+        let primary_path = primary_path.clone();
+        async move {
+            let id = format!(
+                "s-{}",
+                next_open.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            );
+            stores_open
+                .lock()
+                .unwrap()
+                .insert(id.clone(), Arc::new(MemoryBackend::new()));
+            Ok(StoreOpenResult {
+                store_id: id,
+                backend: "test".into(),
+                path: primary_path,
+                head_seq: 0,
+                isolated_edge_kinds: Vec::new(),
+            })
+        }
+    })?;
+
+    let stores_sib = Arc::clone(&stores);
+    reg.register_rpc(METHOD_STORE_OPEN_SIBLING, move |p: StoreOpenSiblingParams| {
+        let hook = Arc::clone(&open_sibling_hook);
+        let stores_sib = Arc::clone(&stores_sib);
+        async move { hook(p, stores_sib).await }
+    })?;
+
+    let stores_read = Arc::clone(&stores);
+    reg.register_rpc(METHOD_STORE_READ, move |p: StoreReadParams| {
+        let stores_read = Arc::clone(&stores_read);
+        async move {
+            let be = stores_read
+                .lock()
+                .unwrap()
+                .get(&p.store_id)
+                .cloned()
+                .ok_or_else(|| {
+                    RpcError::new(
+                        RpcErrorCode::NotFound,
+                        format!("unknown store_id '{}'", p.store_id),
+                    )
+                })?;
+            be.read(p.req)
+                .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e))
+        }
+    })?;
+
+    let stores_commit = Arc::clone(&stores);
+    reg.register_rpc(METHOD_STORE_COMMIT, move |p: StoreCommitParams| {
+        let stores_commit = Arc::clone(&stores_commit);
+        async move {
+            let be = stores_commit
+                .lock()
+                .unwrap()
+                .get(&p.store_id)
+                .cloned()
+                .ok_or_else(|| {
+                    RpcError::new(
+                        RpcErrorCode::NotFound,
+                        format!("unknown store_id '{}'", p.store_id),
+                    )
+                })?;
+            be.commit(&p.preconditions, &p.ops)
+                .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e.to_string()))
+        }
+    })?;
+
+    let stores_close = Arc::clone(&stores);
+    reg.register_rpc(METHOD_STORE_CLOSE, move |p: StoreCloseParams| {
+        let stores_close = Arc::clone(&stores_close);
+        let closed_ids = Arc::clone(&closed_ids);
+        async move {
+            closed_ids.lock().unwrap().push(p.store_id.clone());
+            let removed = stores_close.lock().unwrap().remove(&p.store_id).is_some();
+            Ok(StoreCloseResult { closed: removed })
+        }
+    })?;
+
+    reg.register_stream(
+        METHOD_STORE_WATCH,
+        move |_p: StoreWatchParams,
+              _sink: impromptu_core::rpc::RpcChunkSink<StoreEvent>,
+              cancel: CancellationToken| async move {
+            cancel.cancelled().await;
+            Ok(StoreWatchEnded { last_seq: 0, stopped: "cancelled".into() })
+        },
+    )?;
+
+    Ok(reg)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rpc_open_sibling_does_not_block_driver_loop_and_registers_before_return() {
+    use impromptu_store::rpc::{StoreOpenSiblingParams, StoreOpenSiblingResult};
+
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let entered_srv = Arc::clone(&entered);
+    let release_srv = Arc::clone(&release);
+    let closed_ids = Arc::new(Mutex::new(Vec::new()));
+    let closed_srv = Arc::clone(&closed_ids);
+
+    let backend = Arc::new(
+        RpcStoreBackend::connect_in_process_registry(
+            move |_| {
+                build_gated_sibling_registry(
+                    None,
+                    Arc::new(move |_p: StoreOpenSiblingParams, stores| {
+                        let entered = Arc::clone(&entered_srv);
+                        let release = Arc::clone(&release_srv);
+                        Box::pin(async move {
+                            entered.notify_one();
+                            release.notified().await;
+                            let sib_id = "sib-1".to_string();
+                            stores
+                                .lock()
+                                .unwrap()
+                                .insert(sib_id.clone(), Arc::new(MemoryBackend::new()));
+                            Ok(StoreOpenSiblingResult {
+                                opened: Some(StoreOpenResult {
+                                    store_id: sib_id,
+                                    backend: "test".into(),
+                                    path: None,
+                                    head_seq: 0,
+                                    isolated_edge_kinds: Vec::new(),
+                                }),
+                            })
+                        })
+                    }),
+                    closed_srv,
+                )
+            },
+            StoreOpenParams { target: "memory".into(), ..Default::default() },
+        )
+        .unwrap(),
+    );
+
+    let b_sib = Arc::clone(&backend);
+    let sib_task = tokio::task::spawn_blocking(move || b_sib.open_sibling("telemetry.db"));
+
+    tokio::time::timeout(Duration::from_secs(2), entered.notified())
+        .await
+        .expect("server must receive store/open_sibling");
+
+    // While store/open_sibling is held behind the barrier, concurrent SyncMeta read and commit
+    // on the same RpcStoreBackend must complete promptly (no head-of-line blocking on driver loop).
+    let b_read = Arc::clone(&backend);
+    let meta = tokio::time::timeout(
+        Duration::from_secs(2),
+        tokio::task::spawn_blocking(move || {
+            let meta = b_read.read(StoreRead::SyncMeta)?;
+            b_read
+                .commit(&[], &[c_node("concurrent-1", "agent:a", json!({"ok": true}))])
+                .map_err(|e| e.to_string())?;
+            Ok::<_, String>(meta)
+        }),
+    )
+    .await
+    .expect("concurrent SyncMeta/commit must not block behind in-flight store/open_sibling")
+    .unwrap()
+    .unwrap();
+    assert!(matches!(meta, StoreReadResult::SyncMeta(_)));
+
+    release.notify_waiters();
+    let sib = tokio::time::timeout(Duration::from_secs(2), sib_task)
+        .await
+        .expect("open_sibling must complete once barrier is released")
+        .unwrap()
+        .unwrap()
+        .expect("expected Some(sibling)");
+
+    // Immediate read + commit on the returned sibling must succeed because TrackedStore was
+    // registered in conn.stores strictly before reply.send.
+    let sib_meta = sib.read(StoreRead::SyncMeta).unwrap();
+    assert!(matches!(sib_meta, StoreReadResult::SyncMeta(_)));
+    sib.commit(&[], &[c_node("sib-node-1", "agent:a", json!({}))])
+        .unwrap();
+    assert!(read_node(sib.as_ref(), "sib-node-1").is_some());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rpc_open_sibling_caches_remote_and_non_file_ok_none_bounded_without_caching_errors_or_ro_sqlite() {
+    use impromptu_store::backend::MAX_SIBLING_STORES;
+    use impromptu_store::rpc::{StoreOpenSiblingParams, StoreOpenSiblingResult};
+    use impromptu_store::{
+        build_store_registry_with_auth, open_sqlite_store, SharedStoreOpener, StoreServerAuth,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // 1. Remote-target (read_only = false and read_only = true) and non-file-backed (path = None)
+    //    sessions cache per-filename Ok(None), never cache Forbidden/transient errors, preserve
+    //    validate_sibling_filename first, bound the absent cache by MAX_SIBLING_STORES, and never
+    //    consume live MAX_SIBLING_STORES slots.
+    for (primary_path, read_only) in [
+        (Some("postgres://localhost:5432/impromptu".to_string()), false),
+        (Some("postgres://localhost:5432/impromptu".to_string()), true),
+        (None, false),
+    ] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let flaky_calls = Arc::new(AtomicUsize::new(0));
+        let live_id = Arc::new(AtomicUsize::new(1));
+        let calls_srv = Arc::clone(&calls);
+        let flaky_srv = Arc::clone(&flaky_calls);
+        let live_srv = Arc::clone(&live_id);
+        let closed_ids = Arc::new(Mutex::new(Vec::new()));
+        let closed_srv = Arc::clone(&closed_ids);
+        let p_path = primary_path.clone();
+
+        let backend = RpcStoreBackend::connect_in_process_registry(
+            move |_| {
+                build_gated_sibling_registry(
+                    p_path,
+                    Arc::new(move |p: StoreOpenSiblingParams, stores| {
+                        let calls = Arc::clone(&calls_srv);
+                        let flaky = Arc::clone(&flaky_srv);
+                        let live = Arc::clone(&live_srv);
+                        Box::pin(async move {
+                            calls.fetch_add(1, Ordering::SeqCst);
+                            if p.filename == "forbidden.db" {
+                                return Err(RpcError::new(
+                                    RpcErrorCode::Forbidden,
+                                    "permission denied: sibling not in allowlist",
+                                ));
+                            }
+                            if p.filename == "flaky.db"
+                                && flaky.fetch_add(1, Ordering::SeqCst) == 0
+                            {
+                                return Err(RpcError::new(
+                                    RpcErrorCode::InternalError,
+                                    "transient backend error",
+                                ));
+                            }
+                            if p.filename.starts_with("live_") {
+                                let id = format!(
+                                    "live-{}",
+                                    live.fetch_add(1, Ordering::SeqCst)
+                                );
+                                stores
+                                    .lock()
+                                    .unwrap()
+                                    .insert(id.clone(), Arc::new(MemoryBackend::new()));
+                                return Ok(StoreOpenSiblingResult {
+                                    opened: Some(StoreOpenResult {
+                                        store_id: id,
+                                        backend: "test".into(),
+                                        path: None,
+                                        head_seq: 0,
+                                        isolated_edge_kinds: Vec::new(),
+                                    }),
+                                });
+                            }
+                            Ok(StoreOpenSiblingResult { opened: None })
+                        })
+                    }),
+                    closed_srv,
+                )
+            },
+            StoreOpenParams {
+                target: primary_path.clone().unwrap_or_else(|| "memory".into()),
+                read_only,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // Client-side validation runs before any cache or RPC.
+        assert!(backend.open_sibling("../escape.db").is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        // Repeated Ok(None) for telemetry.db sends exactly 1 RPC.
+        for _ in 0..3 {
+            assert!(backend.open_sibling("telemetry.db").unwrap().is_none());
+        }
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "repeated Ok(None) must issue 0 extra RPCs for path={primary_path:?} read_only={read_only}"
+        );
+
+        // Disallowed sibling still hits server authorization and Forbidden is never cached.
+        for attempt in 1..=2 {
+            let err = backend.open_sibling("forbidden.db").err().expect("expected Forbidden");
+            assert!(err.contains("permission denied"), "unexpected err: {err}");
+            assert_eq!(calls.load(Ordering::SeqCst), 1 + attempt);
+        }
+
+        // Transient error is never cached; subsequent Ok(None) is cached.
+        assert!(backend.open_sibling("flaky.db").is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+        assert!(backend.open_sibling("flaky.db").unwrap().is_none());
+        assert_eq!(calls.load(Ordering::SeqCst), 5);
+        assert!(backend.open_sibling("flaky.db").unwrap().is_none());
+        assert_eq!(calls.load(Ordering::SeqCst), 5);
+
+        // Bounded absent cache: probing MAX_SIBLING_STORES + 4 names evicts oldest while keeping
+        // newest cached.
+        let before_probe = calls.load(Ordering::SeqCst);
+        let total_absent = MAX_SIBLING_STORES + 4;
+        for i in 0..total_absent {
+            assert!(backend.open_sibling(&format!("absent_{i:02}.db")).unwrap().is_none());
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), before_probe + total_absent);
+        // Newest entry is still cached (0 extra RPCs).
+        let newest = format!("absent_{:02}.db", total_absent - 1);
+        assert!(backend.open_sibling(&newest).unwrap().is_none());
+        assert_eq!(calls.load(Ordering::SeqCst), before_probe + total_absent);
+        // Oldest entry was evicted (1 extra RPC).
+        assert!(backend.open_sibling("absent_00.db").unwrap().is_none());
+        assert_eq!(calls.load(Ordering::SeqCst), before_probe + total_absent + 1);
+
+        // Absent cache must NOT consume MAX_SIBLING_STORES slots of live Some siblings.
+        for i in 0..MAX_SIBLING_STORES {
+            let sib = backend
+                .open_sibling(&format!("live_{i:02}.db"))
+                .unwrap()
+                .expect("live sibling slot must remain available");
+            assert!(matches!(sib.read(StoreRead::SyncMeta).unwrap(), StoreReadResult::SyncMeta(_)));
+        }
+        let overflow = backend
+            .open_sibling("live_overflow.db")
+            .err()
+            .expect("17th live sibling must hit MAX_SIBLING_STORES limit");
+        assert!(overflow.contains("sibling store limit"), "unexpected err: {overflow}");
+    }
+
+    // 2. read_only local file-backed SQLite (both explicit read_only=true and ?mode=ro URI)
+    //    must NEVER cache Ok(None): once a writer creates telemetry.db later, subsequent
+    //    open_sibling on the same read_only session MUST observe Ok(Some(...)).
+    for use_uri_mode_ro in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("primary.db");
+        drop(open_sqlite_store(&db_path).unwrap());
+
+        let shutdown = CancellationToken::new();
+        let secret = [0x6Cu8; 32];
+        let admin_tok: String = secret.iter().map(|b| format!("{b:02x}")).collect();
+        let opener = Arc::new(SharedStoreOpener::new(SqliteStoreOpener));
+        let reg = build_store_registry_with_auth(
+            "store",
+            Some("0.1.0"),
+            opener,
+            StoreServerAuth::with_secret(secret, Some("test-scope".into())),
+            shutdown.clone(),
+        )
+        .unwrap();
+
+        let open_params = if use_uri_mode_ro {
+            StoreOpenParams {
+                target: format!("file:{}?mode=ro", db_path.display()),
+                read_only: false,
+                ..Default::default()
+            }
+        } else {
+            StoreOpenParams {
+                target: db_path.to_string_lossy().into_owned(),
+                read_only: true,
+                ..Default::default()
+            }
+        };
+        let ro_backend = RpcStoreBackend::connect_in_process_registry_with_token(
+            move |_| Ok(reg),
+            Some(admin_tok),
+            open_params,
+        )
+        .unwrap();
+        let ro_store = Store::from_backend(Arc::new(ro_backend));
+
+        assert!(ro_store.open_sibling("telemetry.db").unwrap().is_none());
+        assert!(ro_store.open_sibling("telemetry.db").unwrap().is_none());
+        assert!(!dir.path().join("telemetry.db").exists());
+
+        // Writer creates telemetry.db after the read_only session saw Ok(None).
+        let writer_sib = open_sqlite_store(dir.path().join("telemetry.db")).unwrap();
+        writer_sib
+            .commit(&[], &[c_node("created-later", "agent:w", json!({"v": 1}))])
+            .unwrap();
+        drop(writer_sib);
+
+        let opened = ro_store
+            .open_sibling("telemetry.db")
+            .unwrap()
+            .expect("read_only SQLite session must observe newly created sibling file");
+        assert!(
+            opened.node_get("created-later").unwrap().is_some(),
+            "newly observed read_only sibling must read writer-committed node"
+        );
+        shutdown.cancel();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rpc_open_sibling_concurrent_same_filename_dedups_without_closing_winner() {
+    use impromptu_store::rpc::{StoreOpenSiblingParams, StoreOpenSiblingResult};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    for distinct_ids in [true, false] {
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let counter = Arc::new(AtomicUsize::new(0));
+        let closed_ids = Arc::new(Mutex::new(Vec::new()));
+        let barrier_srv = Arc::clone(&barrier);
+        let counter_srv = Arc::clone(&counter);
+        let closed_srv = Arc::clone(&closed_ids);
+
+        let backend = Arc::new(
+            RpcStoreBackend::connect_in_process_registry(
+                move |_| {
+                    build_gated_sibling_registry(
+                        None,
+                        Arc::new(move |_p: StoreOpenSiblingParams, stores| {
+                            let barrier = Arc::clone(&barrier_srv);
+                            let counter = Arc::clone(&counter_srv);
+                            Box::pin(async move {
+                                barrier.wait().await;
+                                let n = counter.fetch_add(1, Ordering::SeqCst) + 1;
+                                let sib_id = if distinct_ids {
+                                    format!("sib-{n}")
+                                } else {
+                                    "sib-shared".to_string()
+                                };
+                                stores
+                                    .lock()
+                                    .unwrap()
+                                    .entry(sib_id.clone())
+                                    .or_insert_with(|| Arc::new(MemoryBackend::new()));
+                                Ok(StoreOpenSiblingResult {
+                                    opened: Some(StoreOpenResult {
+                                        store_id: sib_id,
+                                        backend: "test".into(),
+                                        path: None,
+                                        head_seq: 0,
+                                        isolated_edge_kinds: Vec::new(),
+                                    }),
+                                })
+                            })
+                        }),
+                        closed_srv,
+                    )
+                },
+                StoreOpenParams { target: "memory".into(), ..Default::default() },
+            )
+            .unwrap(),
+        );
+
+        let b1 = Arc::clone(&backend);
+        let b2 = Arc::clone(&backend);
+        let t1 = tokio::task::spawn_blocking(move || b1.open_sibling("telemetry.db"));
+        let t2 = tokio::task::spawn_blocking(move || b2.open_sibling("telemetry.db"));
+
+        let s1 = tokio::time::timeout(Duration::from_secs(3), t1)
+            .await
+            .expect("concurrent open_sibling #1 timed out")
+            .unwrap()
+            .unwrap()
+            .expect("expected Some(sib1)");
+        let s2 = tokio::time::timeout(Duration::from_secs(3), t2)
+            .await
+            .expect("concurrent open_sibling #2 timed out")
+            .unwrap()
+            .unwrap()
+            .expect("expected Some(sib2)");
+
+        // Both handles must point at the same live winner session (commit on s1 visible via s2).
+        s1.commit(&[], &[c_node("shared-winner", "agent:a", json!({}))])
+            .unwrap();
+        assert!(
+            read_node(s2.as_ref(), "shared-winner").is_some(),
+            "concurrent open_sibling handles must share the same live winner session (distinct_ids={distinct_ids})"
+        );
+        assert!(matches!(s1.read(StoreRead::SyncMeta).unwrap(), StoreReadResult::SyncMeta(_)));
+        assert!(matches!(s2.read(StoreRead::SyncMeta).unwrap(), StoreReadResult::SyncMeta(_)));
+
+        let closed = closed_ids.lock().unwrap().clone();
+        if distinct_ids {
+            assert_eq!(
+                closed.len(),
+                1,
+                "losing duplicate sibling store_id must be closed without closing winner: {closed:?}"
+            );
+        } else {
+            assert!(
+                closed.is_empty(),
+                "same-id duplicate open_sibling must NOT close the winner store_id: {closed:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn rpc_handshake_rejects_notify_store_method_and_unary_watch() {
+    use impromptu_core::plugin::{HelloParams, HelloReply, METHOD_PLUGIN_HELLO};
+    use impromptu_store::rpc::{store_methods, RPC_VERSION};
+
+    let notify_err = RpcStoreBackend::connect_in_process_registry(
+        |_| {
+            let mut reg = RpcRegistry::new();
+            reg.register_rpc(METHOD_PLUGIN_HELLO, |_: HelloParams| async {
+                Ok(HelloReply {
+                    rpc_version: RPC_VERSION,
+                    methods: store_methods(),
+                    ..Default::default()
+                })
+            })?;
+            reg.register_notify(METHOD_STORE_READ, |_: serde_json::Value| async { Ok(()) })?;
+            Ok(reg)
+        },
+        StoreOpenParams::default(),
+    )
+    .err()
+    .expect("notify-only store/read must fail handshake");
+    assert!(notify_err.contains("must not be notify-only"), "{notify_err}");
+
+    let watch_err = RpcStoreBackend::connect_in_process_registry(
+        |_| {
+            let mut reg = RpcRegistry::new();
+            reg.register_rpc(METHOD_PLUGIN_HELLO, |_: HelloParams| async {
+                Ok(HelloReply {
+                    rpc_version: RPC_VERSION,
+                    methods: store_methods(),
+                    ..Default::default()
+                })
+            })?;
+            reg.register_rpc(METHOD_STORE_WATCH, |_: StoreWatchParams| async {
+                Ok(StoreWatchEnded { last_seq: 0, stopped: "done".into() })
+            })?;
+            Ok(reg)
+        },
+        StoreOpenParams::default(),
+    )
+    .err()
+    .expect("unary store/watch without chunk_schema must fail handshake");
+    assert!(watch_err.contains("missing chunk_schema"), "{watch_err}");
+}
+
+#[cfg(unix)]
+#[test]
+fn rpc_handshake_validates_specs_without_caching_remote_schemas_and_keeps_typed_decode() {
+    use impromptu_store::rpc::RPC_VERSION;
+    use std::io::{BufRead, BufReader as StdBufReader, Write};
+    use std::os::unix::net::UnixListener;
+
+    fn spawn_mock(sock: &Path, methods_json: serde_json::Value) -> std::thread::JoinHandle<()> {
+        let listener = UnixListener::bind(sock).unwrap();
+        std::thread::spawn(move || {
+            let Ok((stream, _)) = listener.accept() else { return };
+            let mut writer = stream.try_clone().unwrap();
+            let reader = StdBufReader::new(stream);
+            for line in reader.lines().map_while(Result::ok) {
+                let Ok(req) = serde_json::from_str::<serde_json::Value>(&line) else { continue };
+                let Some(id) = req.get("id").cloned() else { continue };
+                let method = req["method"].as_str().unwrap_or("");
+                let result = match method {
+                    "rpc/methods" => methods_json.clone(),
+                    "plugin/hello" => json!({
+                        "rpc_version": RPC_VERSION,
+                        "name": "mock-store",
+                        "methods": [],
+                    }),
+                    "store/open" => serde_json::to_value(StoreOpenResult {
+                        store_id: "s-1".into(),
+                        backend: "memory".into(),
+                        path: None,
+                        head_seq: 42,
+                        isolated_edge_kinds: Vec::new(),
+                    })
+                    .unwrap(),
+                    "store/watch" => continue,
+                    "store/read" => {
+                        if req["params"]["req"].get("Node").is_some() {
+                            json!({"not_a_valid_store_read_result": true})
+                        } else {
+                            serde_json::to_value(StoreReadResult::HeadSeq(42)).unwrap()
+                        }
+                    }
+                    _ => json!({"ok": true}),
+                };
+                let resp = json!({"jsonrpc": "2.0", "id": id, "result": result});
+                if writeln!(writer, "{resp}").is_err() {
+                    break;
+                }
+            }
+        })
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. Malformed MethodSpec in `rpc/methods` is still rejected at handshake.
+    let bad_sock = dir.path().join("bad.sock");
+    let bad_srv = spawn_mock(
+        &bad_sock,
+        json!([{"method": "bad method name", "input_schema": {}, "output_schema": {}}]),
+    );
+    let bad_err = RpcStoreBackend::connect_unix_with_token(&bad_sock, None, StoreOpenParams::default())
+        .err()
+        .expect("invalid MethodSpec must fail handshake");
+    assert!(bad_err.contains("rpc/methods failed"), "{bad_err}");
+    let _ = bad_srv.join();
+
+    // 2. Valid `rpc/methods` schema is NOT retained in `peer.remote_specs` for redundant
+    //    per-RPC client-side `validate_json_schema`, while typed serde decoding still rejects
+    //    malformed responses on the caller thread.
+    let ok_sock = dir.path().join("ok.sock");
+    let ok_srv = spawn_mock(
+        &ok_sock,
+        json!([{
+            "method": METHOD_STORE_READ,
+            "input_schema": {"type": "object"},
+            "output_schema": {"type": "string"},
+        }]),
+    );
+    let backend =
+        RpcStoreBackend::connect_unix_with_token(&ok_sock, None, StoreOpenParams::default())
+            .expect("handshake succeeds");
+    assert_eq!(backend.read(StoreRead::HeadSeq).unwrap(), StoreReadResult::HeadSeq(42));
+    let decode_err = backend.read(StoreRead::Node { id: "bad".into() }).unwrap_err();
+    assert!(decode_err.contains("decode store/read result"), "{decode_err}");
+    drop(backend);
+    let _ = ok_srv.join();
+}
+
+#[test]
+fn rpc_ensure_table_caches_exact_spec_and_invalidates_on_drop_or_missing() {
+    use impromptu_store::{ColSpec, ColType, SqlVal, TableSchema};
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingEnsureBackend {
+        inner: Arc<MemoryBackend>,
+        ensure_calls: Arc<AtomicUsize>,
+    }
+
+    impl StoreBackend for CountingEnsureBackend {
+        fn ensure_table(&self, schema: &TableSchema) -> Result<(), String> {
+            self.ensure_calls.fetch_add(1, Ordering::Relaxed);
+            self.inner.ensure_table(schema)
+        }
+        fn ensure_table_spec(&self, spec: &TableSpec) -> Result<(), String> {
+            self.ensure_calls.fetch_add(1, Ordering::Relaxed);
+            self.inner.ensure_table_spec(spec)
+        }
+        fn drop_table(&self, table: &str) -> Result<bool, String> {
+            self.inner.drop_table(table)
+        }
+        fn read(&self, req: StoreRead) -> Result<StoreReadResult, String> {
+            self.inner.read(req)
+        }
+        fn try_read_table_spec(
+            &self,
+            spec: &TableSpec,
+            req: StoreRead,
+        ) -> Result<Option<StoreReadResult>, String> {
+            self.inner.try_read_table_spec(spec, req)
+        }
+        fn commit(
+            &self,
+            pre: &[Precondition],
+            ops: &[CommitOp],
+        ) -> Result<CommitResult, CommitError> {
+            self.inner.commit(pre, ops)
+        }
+        fn subscribe(&self, handles: &[Handle]) -> StoreSubscription {
+            self.inner.subscribe(handles)
+        }
+        fn subscribe_all(&self) -> StoreSubscription {
+            self.inner.subscribe_all()
+        }
+    }
+
+    struct CountingOpener {
+        backend: Arc<CountingEnsureBackend>,
+    }
+
+    impl StoreServerOpener for CountingOpener {
+        fn open(&self, _params: &StoreOpenParams) -> Result<OpenedStore, RpcError> {
+            Ok(OpenedStore {
+                backend: Arc::clone(&self.backend) as Arc<dyn StoreBackend>,
+                backend_name: "memory".into(),
+                path: None,
+                shared_hooks: None,
+            })
+        }
+    }
+
+    let inner = Arc::new(MemoryBackend::new());
+    let ensure_calls = Arc::new(AtomicUsize::new(0));
+    let opener = Arc::new(CountingOpener {
+        backend: Arc::new(CountingEnsureBackend {
+            inner: Arc::clone(&inner),
+            ensure_calls: Arc::clone(&ensure_calls),
+        }),
+    });
+    let client = RpcStoreBackend::connect_in_process_registry(
+        move |sd| build_store_registry("store", Some("0.1.0"), opener, sd),
+        StoreOpenParams::default(),
+    )
+    .expect("connect");
+
+    let spec = TableSpec::from(&RpcItem::SCHEMA);
+    for _ in 0..10 {
+        client.ensure_table_spec(&spec).unwrap();
+    }
+    assert_eq!(ensure_calls.load(Ordering::Relaxed), 1);
+
+    // Evolved spec (new nullable column) bypasses the cached exact spec, then caches itself.
+    let mut evolved = spec.clone();
+    evolved.columns.push(ColSpec { name: "note".into(), ty: ColType::Text, nullable: true });
+    client.ensure_table_spec(&evolved).unwrap();
+    client.ensure_table_spec(&evolved).unwrap();
+    assert_eq!(ensure_calls.load(Ordering::Relaxed), 2);
+
+    // Local `drop_table` invalidates the cache.
+    assert!(client.drop_table("rpc_items").unwrap());
+    client.ensure_table_spec(&evolved).unwrap();
+    assert_eq!(ensure_calls.load(Ordering::Relaxed), 3);
+
+    // External drop observed via `try_read_table_spec` -> `Ok(None)` invalidates.
+    assert!(inner.drop_table("rpc_items").unwrap());
+    let absent = client
+        .try_read_table_spec(
+            &evolved,
+            StoreRead::TableQuery { table: "rpc_items".into(), query: TableQuery::default() },
+        )
+        .unwrap();
+    assert!(absent.is_none());
+    client.ensure_table_spec(&evolved).unwrap();
+    assert_eq!(ensure_calls.load(Ordering::Relaxed), 4);
+
+    // External drop observed via `read` error invalidates.
+    assert!(inner.drop_table("rpc_items").unwrap());
+    assert!(client
+        .read(StoreRead::TableQuery { table: "rpc_items".into(), query: TableQuery::default() })
+        .is_err());
+    client.ensure_table_spec(&evolved).unwrap();
+    assert_eq!(ensure_calls.load(Ordering::Relaxed), 5);
+
+    // External drop observed via `commit` error invalidates.
+    assert!(inner.drop_table("rpc_items").unwrap());
+    let put_op = CommitOp::TablePut {
+        table: "rpc_items".into(),
+        pk: SqlVal::Text("k1".into()),
+        values: BTreeMap::from([
+            ("id".into(), SqlVal::Text("k1".into())),
+            ("score".into(), SqlVal::Int(1)),
+            ("active".into(), SqlVal::Bool(true)),
+            ("payload".into(), SqlVal::Json(json!({}))),
+        ]),
+        actor: "lead".into(),
+        silent: false,
+    };
+    assert!(client.commit(&[], &[put_op]).is_err());
+    client.ensure_table_spec(&evolved).unwrap();
+    assert_eq!(ensure_calls.load(Ordering::Relaxed), 6);
+
+    // Failed `ensure_table_spec` (incompatible column type) is never cached.
+    let mut bad = evolved.clone();
+    bad.columns.iter_mut().find(|c| c.name == "score").unwrap().ty = ColType::Text;
+    assert!(client.ensure_table_spec(&bad).is_err());
+    assert!(client.ensure_table_spec(&bad).is_err());
+    assert_eq!(ensure_calls.load(Ordering::Relaxed), 8);
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_rpc_store_32_concurrent_clients_no_hol_deadlock_or_timeout() {
+    use impromptu_store::{resolve_shared_store_socket_path, SharedStoreServer};
+    use std::sync::Barrier;
+
+    const CLIENTS: usize = 32;
+    const OPS_PER_CLIENT: usize = 4;
+
+    let bin = store_bin_path();
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("store.db");
+    let sock = resolve_shared_store_socket_path(&db);
+    let _server = SharedStoreServer::spawn(Some(&bin), None, &sock).expect("spawn shared store");
+
+    let spec = TableSpec::from(&RpcItem::SCHEMA);
+    let seed = RpcStoreBackend::connect_unix(
+        &sock,
+        StoreOpenParams {
+            target: db.to_string_lossy().into_owned(),
+            poll_ms: Some(50),
+            ..Default::default()
+        },
+    )
+    .expect("seed connect");
+    seed.ensure_table_spec(&spec).unwrap();
+    let big_blob = "x".repeat(4096);
+    let seed_ops: Vec<CommitOp> = (0..64)
+        .map(|i| c_node(&format!("seed-{i:03}"), "lead", json!({"pad": big_blob})))
+        .collect();
+    seed.commit(&[], &seed_ops).expect("seed commit");
+
+    // 32 distinct Unix-socket clients (exceeding the 28+ live swarm client count).
+    let barrier = Arc::new(Barrier::new(CLIENTS));
+    let mut handles = Vec::with_capacity(CLIENTS);
+    for cid in 0..CLIENTS {
+        let sock_c = sock.clone();
+        let target = db.to_string_lossy().into_owned();
+        let spec_c = spec.clone();
+        let bar = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || -> Result<(), String> {
+            let client_res = RpcStoreBackend::connect_unix(
+                &sock_c,
+                StoreOpenParams { target, poll_ms: Some(50), ..Default::default() },
+            );
+            bar.wait();
+            let client = client_res?;
+            for step in 0..OPS_PER_CLIENT {
+                client.ensure_table_spec(&spec_c)?;
+                let nid = format!("c{cid:02}-n{step}");
+                client
+                    .commit(
+                        &[],
+                        &[
+                            c_node(&nid, "lead", json!({"cid": cid, "step": step})),
+                            c_event("load.tick", "lead", &nid, json!({"step": step})),
+                        ],
+                    )
+                    .map_err(|e| format!("commit {nid}: {e}"))?;
+                let got = client.read(StoreRead::Node { id: nid.clone() })?;
+                if !matches!(got, StoreReadResult::Node(Some(_))) {
+                    return Err(format!("missing node {nid}: {got:?}"));
+                }
+                let snap = client.read(StoreRead::Snapshot {
+                    reads: vec![
+                        StoreRead::Node { id: "seed-000".into() },
+                        StoreRead::Node { id: nid },
+                        StoreRead::HeadSeq,
+                    ],
+                })?;
+                if !matches!(snap, StoreReadResult::Snapshot(_)) {
+                    return Err(format!("unexpected snapshot: {snap:?}"));
+                }
+                let _ = client.try_read_table_spec(
+                    &spec_c,
+                    StoreRead::TableQuery {
+                        table: "rpc_items".into(),
+                        query: TableQuery::default(),
+                    },
+                )?;
+                if step == 0 {
+                    let evs = client.read(StoreRead::EventsSince { since_seq: 0, limit: Some(64) })?;
+                    if !matches!(evs, StoreReadResult::Events(_)) {
+                        return Err(format!("unexpected events: {evs:?}"));
+                    }
+                }
+            }
+            Ok(())
+        }));
+    }
+
+    for (cid, h) in handles.into_iter().enumerate() {
+        let res = h.join().expect("client thread panicked");
+        assert!(res.is_ok(), "client {cid} failed: {res:?}");
+    }
+    for cid in 0..CLIENTS {
+        for step in 0..OPS_PER_CLIENT {
+            let nid = format!("c{cid:02}-n{step}");
+            assert!(
+                matches!(seed.read(StoreRead::Node { id: nid.clone() }).unwrap(), StoreReadResult::Node(Some(_))),
+                "missing committed node {nid}"
+            );
+        }
+    }
 }

@@ -3,7 +3,7 @@
 //! sanitized `https://` challenge URL + one-time user-code extraction, per-plugin concurrency
 //! fencing, bounded session TTL, and clean cancel/shutdown PGID reaping.
 
-use super::onboarding::is_headless_host_env;
+use super::onboarding::{is_headless_host_env, verify_auth_binary_identity};
 use super::{
     evaluate_plugin_setup, find_plugin_entry, require_trusted_http, resolve_auth_decl,
     sync_plugin_setup_inbox, validate_setup_onboarding, PluginSetupReport, SetupApiEnv,
@@ -444,6 +444,29 @@ impl SetupAuthManager {
         let (effective_action, argv) =
             select_manifest_auth_command(&plugin, setup, &resolved_auth, body.action, headless)?;
         let (exe, args) = resolve_executable_argv(&plugin, &argv)?;
+        let raw_prog = match effective_action {
+            SetupAuthAction::Login => auth_decl.login_cmd.first(),
+            SetupAuthAction::DeviceLogin => auth_decl.device_login_cmd.first(),
+            SetupAuthAction::Logout => auth_decl.logout_cmd.first(),
+            SetupAuthAction::Cancel => None,
+        }
+        .cloned();
+        if raw_prog.is_some() {
+            let id_spec = spec.clone();
+            let id_bins = setup.requires_binaries.clone();
+            let id_probe = Arc::clone(&probe);
+            tokio::task::spawn_blocking(move || {
+                verify_auth_binary_identity(
+                    raw_prog.as_deref(),
+                    &id_spec,
+                    &id_bins,
+                    id_probe.as_ref(),
+                )
+            })
+            .await
+            .map_err(|_| SetupApiError::Internal("binary identity probe worker failed".into()))?
+            .map_err(|e| SetupApiError::BadRequest(redact_secrets(&e.into_action_error())))?;
+        }
 
         // Warm exact-literal redaction registry off the async executor so keychain I/O never stalls
         // Tokio worker threads.

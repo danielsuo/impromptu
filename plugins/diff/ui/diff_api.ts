@@ -1,10 +1,17 @@
 // plugins/diff/ui/diff_api.ts — `/api/diff/*` client with partitioned L1 + `peekPage` SWR,
-// abort-safe single-flight GET dedup, and bounded 2-way low-priority prefetch.
+// abort-safe single-flight GET dedup, and `@imp/core/prefetch`-governed intent/lookahead.
 
 import type { DiffViewBlameSpan, DiffViewSpan } from '@imp/components/diff_view';
 import type { ImpToast, WorkingToastScope } from '@imp/components/toast';
 import type { ImpClient, ImpHttpError } from '@imp/core/host/client';
 import { IDB_PREFIX, type JsonValue, type PurgeTarget, onCrossTabPurge } from '@imp/core/idb';
+import {
+  createPrefetchScheduler,
+  type PrefetchClient,
+  type PrefetchClientActivity,
+  type PrefetchContext,
+  type PrefetchScheduler,
+} from '@imp/core/prefetch';
 import { computeReviewedState, isSafeRaster, putLru, touchLru } from './diff_model.js';
 import {
   type BlobRef,
@@ -18,10 +25,7 @@ import {
   DIFF_MAX_L1_SNAPSHOTS,
   DIFF_MAX_L1_TOURS,
   DIFF_META_SNAP_KEY,
-  DIFF_PREFETCH_DWELL_MS,
   DIFF_PREFETCH_FRESH_MS,
-  DIFF_PREFETCH_MAX_CONCURRENCY,
-  DIFF_PREFETCH_MAX_QUEUE,
   type DiffBlobPair,
   type DiffDraft,
   type DiffListResp,
@@ -73,17 +77,18 @@ export interface DiffApiOptions {
   readonly hostSignal?: AbortSignal;
   readonly now?: () => number;
   readonly onPurge?: (reason: DiffPurgeReason) => void;
+  readonly prefetch?: PrefetchScheduler;
   readonly canPrefetch?: () => boolean;
   readonly maxL1Snapshots?: number;
   readonly maxL1Tours?: number;
   readonly maxL1Files?: number;
   readonly maxL1FileBytes?: number;
   readonly prefetchDwellMs?: number;
-  readonly prefetchConcurrency?: number;
   readonly prefetchFreshMs?: number;
 }
 
 const OFFLINE_CACHE_KEY = Symbol.for('imp.offlineCache.v1');
+const PREFETCH_KEY = Symbol.for('imp.prefetch.v1');
 const CACHE_PURGE_CHANNEL = `${IDB_PREFIX}:cache-purge`;
 const SNAP_SCOPE_KEY = 'snap';
 const SNAP_VERSION = 1;
@@ -92,7 +97,6 @@ const MAX_PERSIST_FILES = 16;
 const MAX_PERSIST_FILE_BYTES = 256 * 1024;
 const MAX_PERSIST_BUNDLE_BYTES = 768 * 1024;
 const PREFETCH_PATHS: ReadonlySet<string> = new Set(['/api/diff/snapshot', '/api/diff/tour', '/api/diff/file']);
-const DWELL_CHANNELS: readonly DiffDwellChannel[] = ['hover', 'focus', 'next'];
 const ENC = new TextEncoder();
 
 export const errMsg = (e: unknown): string => (e instanceof Error && e.message ? e.message : String(e));
@@ -205,12 +209,7 @@ interface InFlightGet {
   foreground: number;
 }
 
-interface PrefetchJob {
-  readonly key: string;
-  readonly channel: DiffDwellChannel | 'promote';
-  readonly target: DiffPrefetchTarget;
-}
-
+type PrefetchFetch = PrefetchContext['fetch'];
 type QueryParams = Record<string, string | number | boolean | undefined>;
 
 function decodeEntries<T>(raw: unknown, fbTs: number, guard: (v: unknown) => v is T): Map<string, CacheEntry<T>> {
@@ -313,8 +312,7 @@ export function createDiffApi(client: DiffHttpClient, getStoreId: () => string, 
   const maxTours = Math.max(0, opts.maxL1Tours ?? DIFF_MAX_L1_TOURS);
   const maxFiles = Math.max(0, opts.maxL1Files ?? DIFF_MAX_L1_FILES);
   const maxFileBytes = Math.max(0, opts.maxL1FileBytes ?? DIFF_MAX_L1_FILE_BYTES);
-  const dwellMs = Math.max(0, opts.prefetchDwellMs ?? DIFF_PREFETCH_DWELL_MS);
-  const maxConc = Math.max(1, Math.min(DIFF_PREFETCH_MAX_CONCURRENCY, opts.prefetchConcurrency ?? DIFF_PREFETCH_MAX_CONCURRENCY));
+  const dwellMs = opts.prefetchDwellMs !== undefined ? Math.max(0, opts.prefetchDwellMs) : undefined;
   const freshMs = Math.max(0, opts.prefetchFreshMs ?? DIFF_PREFETCH_FRESH_MS);
   const getOc = (): DiffOfflineCacheLike | null => resolveDiffOfflineCache(opts.offlineCache);
   const curSeq = (): number => opts.getSeq?.() ?? 0;
@@ -335,9 +333,25 @@ export function createDiffApi(client: DiffHttpClient, getStoreId: () => string, 
   const coldInFlight: { meta: Promise<void> | null; files: Promise<void> | null } = { meta: null, files: null };
   let lastMetaPayload: unknown = null, lastFilesPayload: unknown = null;
 
-  const dwellTimers = new Map<DiffDwellChannel, ReturnType<typeof setTimeout>>();
-  const pfQueue: PrefetchJob[] = [];
-  const pfActive = new Map<string, { ac: AbortController; promoted: boolean }>();
+  const sharedPf = opts.prefetch ?? ((globalThis as Record<symbol, unknown>)[PREFETCH_KEY] as PrefetchScheduler | undefined);
+  let fgReads = 0;
+  let pfActCb: ((s: PrefetchClientActivity) => void) | null = null;
+  const emitFg = (): void => { pfActCb?.({ reads: fgReads, mutations: 0, authRequired: false }); };
+  const rawPfClient = client as unknown as PrefetchClient;
+  const pf = sharedPf ?? createPrefetchScheduler({
+    client: typeof rawPfClient.onActivity === 'function'
+      ? rawPfClient
+      : {
+          baseUrl: client.baseUrl,
+          instanceId: rawPfClient.instanceId,
+          fetch: (p, i) => client.fetch(p, i),
+          onActivity: (cb) => { pfActCb = cb; return () => { if (pfActCb === cb) pfActCb = null; }; },
+        },
+    now,
+    scope: { instanceId: scope.instanceId, principal: scope.principalHash || scope.viewer, storeId: scope.storeId },
+  });
+  const pfKeys = new Map<string, DiffDwellChannel | 'promote'>();
+  const consumePf = (u: string): void => { void pf.consume(u); pfKeys.delete(u); };
 
   const url = (path: string, params: QueryParams = {}): string => {
     const qs = new URLSearchParams();
@@ -379,25 +393,32 @@ export function createDiffApi(client: DiffHttpClient, getStoreId: () => string, 
     objectUrls.clear();
   };
 
+  let nextGen = 0;
+  let pfCanceling = false;
   const cancelDwell = (ch?: DiffDwellChannel): void => {
-    for (const c of ch ? [ch] : DWELL_CHANNELS) {
-      const t = dwellTimers.get(c);
-      if (t !== undefined) { clearTimeout(t); dwellTimers.delete(c); }
-      for (let i = pfQueue.length - 1; i >= 0; i--) if (pfQueue[i]!.channel === c) pfQueue.splice(i, 1);
+    if (!ch || ch === 'next') nextGen++;
+    const keys: string[] = [];
+    for (const [k, c] of pfKeys) {
+      if (c === 'promote' || (ch && c !== ch)) continue;
+      keys.push(k);
     }
+    for (const k of keys) pfKeys.delete(k);
+    // Cancel newest/queued first and suppress re-entrant wake() starts during batch cancellation.
+    pfCanceling = true;
+    try { for (let i = keys.length - 1; i >= 0; i--) pf.cancel(keys[i]!); }
+    finally { pfCanceling = false; }
   };
 
   const cancelPrefetches = (keepKeys?: ReadonlySet<string>): void => {
-    for (const c of DWELL_CHANNELS) {
-      const t = dwellTimers.get(c);
-      if (t !== undefined) { clearTimeout(t); dwellTimers.delete(c); }
+    nextGen++;
+    const keys: string[] = [];
+    for (const k of pfKeys.keys()) {
+      if (!keepKeys?.has(k)) keys.push(k);
     }
-    for (let i = pfQueue.length - 1; i >= 0; i--) if (!keepKeys?.has(pfQueue[i]!.key)) pfQueue.splice(i, 1);
-    for (const [k, job] of [...pfActive]) {
-      if (keepKeys?.has(k)) continue;
-      pfActive.delete(k);
-      job.ac.abort();
-    }
+    for (const k of keys) pfKeys.delete(k);
+    pfCanceling = true;
+    try { for (let i = keys.length - 1; i >= 0; i--) pf.cancel(keys[i]!); }
+    finally { pfCanceling = false; }
   };
 
   const dropBundleL1 = (kind: 'meta' | 'files'): void => {
@@ -414,6 +435,11 @@ export function createDiffApi(client: DiffHttpClient, getStoreId: () => string, 
     coldChecked.meta = false; coldChecked.files = false;
     coldInFlight.meta = null; coldInFlight.files = null;
     cancelPrefetches();
+    if (!sharedPf) {
+      if (reason === 'auth') pf.setAuthState('expired');
+      else if (reason === 'scope') pf.setScope({ instanceId: scope.instanceId, principal: scope.principalHash || scope.viewer, storeId: scope.storeId });
+      else if (reason === 'purge') { pf.setAuthState('unverified'); pf.setAuthState('authenticated'); }
+    }
     const pending = [...inFlight.values()];
     inFlight.clear();
     for (const p of pending) p.ac.abort();
@@ -561,7 +587,9 @@ export function createDiffApi(client: DiffHttpClient, getStoreId: () => string, 
   const peekSnapshot = (ref: string, rev: string, base: string, sc?: string, consume = false): DiffCacheHit<ChangeSnapshot> | null => {
     syncScope();
     reconcileBundle('meta');
-    return toHit(touchLru(l1Snaps, snapKey(ref, rev, base, sc)), consume);
+    const hit = toHit(touchLru(l1Snaps, snapKey(ref, rev, base, sc)), consume);
+    if (hit && consume) consumePf(snapUrl(ref, rev, base, sc));
+    return hit;
   };
 
   const peekTour = (ref: string, sh: string, baseSh?: string | null, consume = false): DiffCacheHit<ChangeTour> | null => {
@@ -569,15 +597,19 @@ export function createDiffApi(client: DiffHttpClient, getStoreId: () => string, 
     if (!sh) return null;
     reconcileBundle('meta');
     const e = touchLru(l1Tours, tourKey(ref, sh, baseSh));
-    return e && e.data.snapshot_hash === sh ? toHit(e, consume) : null;
+    const hit = e && e.data.snapshot_hash === sh ? toHit(e, consume) : null;
+    if (hit && consume) consumePf(tourUrl(ref, sh, baseSh));
+    return hit;
   };
 
-  const peekFile = (ref: string, sh: string, path: string, ws: boolean): FileDiff | null => {
+  const peekFile = (ref: string, sh: string, path: string, ws: boolean, consume = true): FileDiff | null => {
     syncScope();
     if (!sh) return null;
     reconcileBundle('files');
     const e = touchLru(l1Files, fileKey(ref, sh, path, ws));
-    return e && e.data.snapshot_hash === sh ? e.data : null;
+    if (!e || e.data.snapshot_hash !== sh) return null;
+    if (consume) consumePf(fileUrl(ref, sh, path, ws));
+    return e.data;
   };
 
   const peekReview = (ref: string, sh?: string): DiffReviewResp | null => {
@@ -589,27 +621,34 @@ export function createDiffApi(client: DiffHttpClient, getStoreId: () => string, 
   const singleFlightGet = <T>(
     u: string,
     sig: AbortSignal,
-    cfg: { readonly etag?: string | null; readonly fallback?: T; readonly prefetch?: boolean } = {},
+    cfg: { readonly etag?: string | null; readonly fallback?: T; readonly prefetchFetch?: PrefetchFetch } = {},
   ): Promise<GetResult<T>> => {
     if (disposed || sig.aborted) return Promise.reject(abortErr());
-    if (cfg.prefetch && !isAllowedDiffPrefetchUrl(u)) return Promise.reject(new Error(`Prefetch blocked: ${u}`));
+    const isPf = Boolean(cfg.prefetchFetch);
+    if (isPf && !isAllowedDiffPrefetchUrl(u)) return Promise.reject(new Error(`Prefetch blocked: ${u}`));
+    if (!isPf && isAllowedDiffPrefetchUrl(u)) consumePf(u);
     const fk = flightKey(u);
     let entry = inFlight.get(fk);
     if (!entry) {
       const ac = new AbortController(), myEpoch = epoch;
       const headers: Record<string, string> = { accept: 'application/json' };
       if (cfg.etag && cfg.fallback !== undefined) headers['if-none-match'] = cfg.etag;
-      const init: RequestInit = { method: 'GET', headers, signal: ac.signal, ...(cfg.prefetch ? { priority: 'low' as const } : {}) };
+      const init: RequestInit = { method: 'GET', headers, signal: ac.signal, ...(isPf ? { priority: 'low' as const } : {}) };
       const slot: { cur: InFlightGet | null; settled: boolean } = { cur: null, settled: false };
       const dropSelf = (): void => { if (slot.cur && inFlight.get(fk) === slot.cur) inFlight.delete(fk); };
+      if (!isPf && pfActCb) { fgReads++; emitFg(); }
+      const trackedFg = !isPf && Boolean(pfActCb);
       const promise = (async (): Promise<GetResult<unknown>> => {
         try {
-          const r = await client.fetch(u, init);
-          if (ac.signal.aborted) throw abortErr();
-          if (r.status === 401) {
+          const r = await (cfg.prefetchFetch ? cfg.prefetchFetch(u, init) : client.fetch(u, init));
+          if (r.status === 401 && (!ac.signal.aborted || isPf)) {
             dropSelf();
             if (!disposed && myEpoch === epoch) wipe('auth', true, true);
             throw await readHttpError(r, `GET ${u}`);
+          }
+          if (ac.signal.aborted) throw abortErr();
+          if (!sharedPf && !isPf && !disposed && myEpoch === epoch && (r.ok || r.status === 304)) {
+            pf.setAuthState('authenticated');
           }
           const etag = r.headers?.get?.('etag') || null;
           if (r.status === 304 && cfg.fallback !== undefined) {
@@ -628,6 +667,7 @@ export function createDiffApi(client: DiffHttpClient, getStoreId: () => string, 
         } finally {
           slot.settled = true;
           dropSelf();
+          if (trackedFg) { fgReads = Math.max(0, fgReads - 1); emitFg(); }
         }
       })();
       entry = { ac, promise, waiters: 0, foreground: 0 };
@@ -636,7 +676,7 @@ export function createDiffApi(client: DiffHttpClient, getStoreId: () => string, 
     }
     const active = entry;
     active.waiters++;
-    if (!cfg.prefetch) active.foreground++;
+    if (!isPf) active.foreground++;
     return new Promise<GetResult<T>>((resolve, reject) => {
       let done = false;
       const cleanup = (): void => {
@@ -694,17 +734,17 @@ export function createDiffApi(client: DiffHttpClient, getStoreId: () => string, 
     });
   };
 
-  const getSnapshot = async (ref: string, rev: string, base: string, sc: string | undefined, sig: AbortSignal, prefetch = false): Promise<ChangeSnapshot> => {
+  const getSnapshot = async (ref: string, rev: string, base: string, sc: string | undefined, sig: AbortSignal, pfFetch?: PrefetchFetch): Promise<ChangeSnapshot> => {
     const cached = peekSnapshot(ref, rev, base, sc);
     const myEpoch = epoch, seq = curSeq();
     const res = await singleFlightGet<ChangeSnapshot>(snapUrl(ref, rev, base, sc), sig, {
       ...(cached ? { etag: cached.etag, fallback: cached.data } : {}),
-      prefetch,
+      ...(pfFetch ? { prefetchFetch: pfFetch } : {}),
     });
     if (!disposed && myEpoch === epoch && isSnap(res.data)) {
       const entry: CacheEntry<ChangeSnapshot> = {
         data: res.data, etag: res.etag, fetchedAtMs: now(), bytes: 0,
-        ...(prefetch && !res.hadForeground ? { prefetched: true, seq } : {}),
+        ...(pfFetch && !res.hadForeground ? { prefetched: true, seq } : {}),
       };
       putLru(l1Snaps, snapKey(ref, rev, base, sc), entry, maxSnaps);
       if (res.data.change_ref && res.data.change_ref !== ref) {
@@ -715,24 +755,24 @@ export function createDiffApi(client: DiffHttpClient, getStoreId: () => string, 
     return res.data;
   };
 
-  const getTour = async (ref: string, sh: string, baseSh: string | null | undefined, sig: AbortSignal, prefetch = false): Promise<ChangeTour> => {
+  const getTour = async (ref: string, sh: string, baseSh: string | null | undefined, sig: AbortSignal, pfFetch?: PrefetchFetch): Promise<ChangeTour> => {
     const cached = peekTour(ref, sh, baseSh);
     const myEpoch = epoch, seq = curSeq();
     const res = await singleFlightGet<ChangeTour>(tourUrl(ref, sh, baseSh), sig, {
       ...(cached ? { etag: cached.etag, fallback: cached.data } : {}),
-      prefetch,
+      ...(pfFetch ? { prefetchFetch: pfFetch } : {}),
     });
     if (!disposed && myEpoch === epoch && sh && isTour(res.data) && res.data.snapshot_hash === sh) {
       putLru(l1Tours, tourKey(ref, sh, baseSh), {
         data: res.data, etag: res.etag, fetchedAtMs: now(), bytes: 0,
-        ...(prefetch && !res.hadForeground ? { prefetched: true, seq } : {}),
+        ...(pfFetch && !res.hadForeground ? { prefetched: true, seq } : {}),
       }, maxTours);
       if (!res.notModified || !persisted.meta) persistBundle('meta');
     }
     return res.data;
   };
 
-  const getFile = async (ref: string, sh: string, path: string, ws: boolean, cursor: string | undefined, sig: AbortSignal, prefetch = false): Promise<FileDiff> => {
+  const getFile = async (ref: string, sh: string, path: string, ws: boolean, cursor: string | undefined, sig: AbortSignal, pfFetch?: PrefetchFetch): Promise<FileDiff> => {
     syncScope();
     const fk = fileKey(ref, sh, path, ws);
     const cached = !cursor && sh ? (reconcileBundle('files'), l1Files.get(fk)) : undefined;
@@ -740,7 +780,7 @@ export function createDiffApi(client: DiffHttpClient, getStoreId: () => string, 
     const myEpoch = epoch;
     const res = await singleFlightGet<FileDiff>(fileUrl(ref, sh, path, ws, cursor), sig, {
       ...(valid ? { etag: valid.etag, fallback: valid.data } : {}),
-      prefetch,
+      ...(pfFetch ? { prefetchFetch: pfFetch } : {}),
     });
     const fd = res.notModified ? res.data : normalizeFileDiffSpans(res.data);
     if (!disposed && myEpoch === epoch && !cursor && sh && isFileDiff(fd) && fd.snapshot_hash === sh) {
@@ -759,7 +799,7 @@ export function createDiffApi(client: DiffHttpClient, getStoreId: () => string, 
   const isTargetWarm = (t: DiffPrefetchTarget): boolean =>
     t.kind === 'snapshot' ? peekSnapshot(t.changeRef, t.rev ?? '', t.base ?? '', t.scope) !== null
     : t.kind === 'tour' ? peekTour(t.changeRef, t.snapHash, t.baseSnapHash) !== null
-    : peekFile(t.changeRef, t.snapHash, t.path, Boolean(t.ignoreWs)) !== null;
+    : peekFile(t.changeRef, t.snapHash, t.path, Boolean(t.ignoreWs), false) !== null;
 
   const canPf = (): boolean => !disposed && !opts.signal?.aborted && !opts.hostSignal?.aborted && (opts.canPrefetch ? opts.canPrefetch() : true);
   const tourTargetFor = (snap: ChangeSnapshot, fbRef: string): DiffPrefetchTarget => ({
@@ -767,89 +807,86 @@ export function createDiffApi(client: DiffHttpClient, getStoreId: () => string, 
     baseSnapHash: snap.interdiff?.from_snapshot_hash ?? null,
   });
 
-  const pumpPrefetch = (): void => {
-    if (!canPf()) { cancelPrefetches(); return; }
-    while (pfActive.size < maxConc && pfQueue.length > 0) {
-      const job = pfQueue.shift()!;
-      if (pfActive.has(job.key) || !isAllowedDiffPrefetchUrl(job.key) || inFlight.has(flightKey(job.key))) continue;
-      if (isTargetWarm(job.target)) {
-        if (job.target.kind === 'snapshot' && job.target.withTour) {
-          const hit = peekSnapshot(job.target.changeRef, job.target.rev ?? '', job.target.base ?? '', job.target.scope);
-          if (hit && job.target.withTour(hit.data)) enqueuePrefetch([tourTargetFor(hit.data, job.target.changeRef)], job.channel);
-        }
-        continue;
-      }
-      const ac = new AbortController(), myEpoch = epoch, t = job.target;
-      pfActive.set(job.key, { ac, promoted: job.channel === 'promote' });
-      const req: Promise<unknown> = t.kind === 'snapshot'
-        ? getSnapshot(t.changeRef, t.rev ?? '', t.base ?? '', t.scope, ac.signal, true).then((snap) => {
-            if (!ac.signal.aborted && myEpoch === epoch && t.withTour?.(snap)) {
-              enqueuePrefetch([tourTargetFor(snap, t.changeRef)], job.channel);
-            }
-          })
-        : t.kind === 'tour'
-          ? getTour(t.changeRef, t.snapHash, t.baseSnapHash, ac.signal, true)
-          : getFile(t.changeRef, t.snapHash, t.path, Boolean(t.ignoreWs), undefined, ac.signal, true);
-      void req.catch(() => {}).finally(() => {
-        if (pfActive.get(job.key)?.ac === ac) pfActive.delete(job.key);
-        if (myEpoch === epoch && pfQueue.length > 0) pumpPrefetch();
-      });
-    }
-  };
-
-  const enqueuePrefetch = (targets: readonly DiffPrefetchTarget[], channel: DiffDwellChannel | 'promote'): void => {
-    syncScope();
-    if (!targets.length || !canPf()) return;
-    const promote = channel === 'promote';
-    const front: PrefetchJob[] = [];
-    const pushJob = (t: DiffPrefetchTarget): void => {
+  const resolveColdTargets = (targets: readonly DiffPrefetchTarget[], promote = false): Array<{ key: string; target: DiffPrefetchTarget }> => {
+    const out: Array<{ key: string; target: DiffPrefetchTarget }> = [];
+    const seen = new Set<string>();
+    const add = (t: DiffPrefetchTarget): void => {
       const key = targetUrl(t);
-      if (!isAllowedDiffPrefetchUrl(key) || front.some((q) => q.key === key)) return;
-      const cur = pfActive.get(key);
-      if (cur) { if (promote) cur.promoted = true; return; }
-      if (inFlight.has(flightKey(key))) return;
+      if (!isAllowedDiffPrefetchUrl(key) || seen.has(key)) return;
+      if (inFlight.has(flightKey(key)) && !(promote && pfKeys.has(key))) return;
       if (isTargetWarm(t)) {
         if (t.kind === 'snapshot' && t.withTour) {
           const hit = peekSnapshot(t.changeRef, t.rev ?? '', t.base ?? '', t.scope);
-          if (hit && t.withTour(hit.data)) pushJob(tourTargetFor(hit.data, t.changeRef));
+          if (hit && t.withTour(hit.data)) add(tourTargetFor(hit.data, t.changeRef));
         }
         return;
       }
-      const qi = pfQueue.findIndex((q) => q.key === key);
-      if (qi >= 0) {
-        if (!promote) return;
-        pfQueue.splice(qi, 1);
-      }
-      (promote ? front : pfQueue).push({ key, channel, target: t });
+      seen.add(key);
+      out.push({ key, target: t });
     };
-    for (const t of targets) pushJob(t);
-    if (front.length) {
-      pfQueue.unshift(...front);
-      let need = Math.min(maxConc, front.length) - (maxConc - pfActive.size);
-      if (need > 0) {
-        for (const [k, job] of [...pfActive]) {
-          if (need <= 0) break;
-          if (job.promoted) continue;
-          pfActive.delete(k);
-          job.ac.abort();
-          need--;
-        }
+    for (const t of targets) add(t);
+    return out;
+  };
+
+  const runTarget = (t: DiffPrefetchTarget, ctx: PrefetchContext, channel: DiffDwellChannel | 'promote', myEpoch: number): Promise<unknown> | undefined => {
+    if (!canPf() || myEpoch !== epoch || ctx.signal.aborted || !isAllowedDiffPrefetchUrl(ctx.key)) return undefined;
+    if (isTargetWarm(t)) return undefined;
+    const req: Promise<unknown> = t.kind === 'snapshot'
+      ? getSnapshot(t.changeRef, t.rev ?? '', t.base ?? '', t.scope, ctx.signal, ctx.fetch).then((snap) => {
+          if (!ctx.signal.aborted && myEpoch === epoch && t.withTour?.(snap)) {
+            scheduleLookahead([tourTargetFor(snap, t.changeRef)], channel);
+          }
+        })
+      : t.kind === 'tour'
+        ? getTour(t.changeRef, t.snapHash, t.baseSnapHash, ctx.signal, ctx.fetch)
+        : getFile(t.changeRef, t.snapHash, t.path, Boolean(t.ignoreWs), undefined, ctx.signal, ctx.fetch);
+    return req.finally(() => { if (pfKeys.get(ctx.key) === channel) pfKeys.delete(ctx.key); });
+  };
+
+  const scheduleLookahead = (targets: readonly DiffPrefetchTarget[], channel: DiffDwellChannel | 'promote'): void => {
+    if (!targets.length || !canPf()) return;
+    const myEpoch = epoch;
+    for (const { key, target } of resolveColdTargets(targets)) {
+      if (pf.lookahead(key, (ctx) => (pfCanceling && !pfKeys.has(key) ? undefined : runTarget(target, ctx, channel, myEpoch)), { domain: 'diff' })) {
+        pfKeys.set(key, channel);
       }
     }
-    if (pfQueue.length > DIFF_PREFETCH_MAX_QUEUE) pfQueue.length = DIFF_PREFETCH_MAX_QUEUE;
-    pumpPrefetch();
+  };
+
+  const scheduleIntent = (targets: readonly DiffPrefetchTarget[], channel: 'hover' | 'focus' | 'promote'): void => {
+    syncScope();
+    if (!targets.length || !canPf()) return;
+    const promote = channel === 'promote';
+    const items = resolveColdTargets(targets, promote);
+    if (!items.length) return;
+    const [first, ...rest] = items;
+    const myEpoch = epoch;
+    const source = promote ? 'pointerdown' : channel === 'focus' ? 'keyboard' : 'hover';
+    const ok = pf.intent(first!.key, (ctx) => {
+      const p = runTarget(first!.target, ctx, channel, myEpoch);
+      if (rest.length && canPf() && myEpoch === epoch && !ctx.signal.aborted) {
+        scheduleLookahead(rest.map((x) => x.target), channel);
+      }
+      return p;
+    }, { source, ...(dwellMs !== undefined && !promote ? { dwellMs } : {}), domain: 'diff' });
+    if (ok) pfKeys.set(first!.key, channel);
   };
 
   const dwellPrefetch = (channel: DiffDwellChannel, getTargets: () => readonly DiffPrefetchTarget[]): void => {
     cancelDwell(channel);
+    syncScope();
     if (!canPf()) return;
-    const t = setTimeout(() => {
-      dwellTimers.delete(channel);
-      if (!canPf()) return;
-      enqueuePrefetch(getTargets(), channel);
-    }, dwellMs);
-    unref(t);
-    dwellTimers.set(channel, t);
+    if (channel === 'next') {
+      const cold = coldInFlight.files;
+      if (!cold) { scheduleLookahead(getTargets(), 'next'); return; }
+      // Let an in-flight cold IDB file bundle resolve and the active slice start its foreground GET first.
+      const g = ++nextGen, ep = epoch;
+      void cold.then(() => Promise.resolve()).then(() => {
+        if (!disposed && g === nextGen && ep === epoch && canPf()) scheduleLookahead(getTargets(), 'next');
+      });
+      return;
+    }
+    scheduleIntent(getTargets(), channel);
   };
 
   const fetchBlob = async (ref: string, signal: AbortSignal): Promise<string> => {
@@ -891,6 +928,7 @@ export function createDiffApi(client: DiffHttpClient, getStoreId: () => string, 
     opts.signal?.removeEventListener('abort', dispose);
     opts.hostSignal?.removeEventListener('abort', dispose);
     wipe('dispose', false, false);
+    if (!sharedPf) pf.dispose();
   };
   if (opts.signal?.aborted || opts.hostSignal?.aborted) dispose();
   else {
@@ -905,10 +943,13 @@ export function createDiffApi(client: DiffHttpClient, getStoreId: () => string, 
     wipe: (reason: DiffPurgeReason = 'purge', notifyOcAuth = false): void => wipe(reason, notifyOcAuth, true),
     dispose,
     revokeUrls,
-    cacheStats: () => ({
-      snapshots: l1Snaps.size, tours: l1Tours.size, files: l1Files.size, fileBytes,
-      reviews: l1Reviews.size, inFlight: inFlight.size, prefetchActive: pfActive.size, prefetchQueued: pfQueue.length,
-    }),
+    cacheStats: () => {
+      const ps = pf.stats();
+      return {
+        snapshots: l1Snaps.size, tours: l1Tours.size, files: l1Files.size, fileBytes,
+        reviews: l1Reviews.size, inFlight: inFlight.size, prefetchActive: ps.inFlight, prefetchQueued: ps.queued,
+      };
+    },
     hasColdFiles: (): boolean => {
       const oc = getOc();
       return !disposed && !coldChecked.files && Boolean(oc && ocMatches(oc, scope));
@@ -932,17 +973,17 @@ export function createDiffApi(client: DiffHttpClient, getStoreId: () => string, 
       return peekFile(ref, sh, path, ws);
     },
     dwellPrefetch,
-    promotePrefetch: (targets: readonly DiffPrefetchTarget[]): void => enqueuePrefetch(targets, 'promote'),
+    promotePrefetch: (targets: readonly DiffPrefetchTarget[]): void => scheduleIntent(targets, 'promote'),
     cancelDwell,
     cancelPrefetches,
     listChanges: (sc: string, limit: number, remote: boolean, signal: AbortSignal) =>
       getJson<DiffListResp>('/api/diff/changes', { scope: sc, limit, ...(remote ? { remote: true } : {}) }, signal),
     getSnapshot: (ref: string, rev: string, base: string, sc: string | undefined, signal: AbortSignal) =>
-      getSnapshot(ref, rev, base, sc, signal, false),
+      getSnapshot(ref, rev, base, sc, signal),
     captureSnapshot: (changeRef: string, label: string, signal: AbortSignal) =>
       post<unknown>('/api/diff/snapshot', { change_ref: changeRef, label }, signal),
     getFile: (ref: string, sh: string, path: string, ignoreWs: boolean, cursor: string | undefined, signal: AbortSignal) =>
-      getFile(ref, sh, path, ignoreWs, cursor, signal, false),
+      getFile(ref, sh, path, ignoreWs, cursor, signal),
     getContext: (changeRef: string, snapHash: string, path: string, side: DiffSide, start: number, end: number, signal: AbortSignal) =>
       getJson<ContextLines>('/api/diff/file', { change_ref: changeRef, snapshot_hash: snapHash, path, kind: 'context', side, start, end }, signal),
     async getBlame(changeRef: string, snapHash: string, path: string, start: number, end: number, signal: AbortSignal): Promise<readonly DiffViewBlameSpan[]> {
@@ -952,7 +993,7 @@ export function createDiffApi(client: DiffHttpClient, getStoreId: () => string, 
       return Array.isArray(raw) ? raw : (raw.spans ?? []);
     },
     getTour: (ref: string, sh: string, baseSh: string | null | undefined, signal: AbortSignal) =>
-      getTour(ref, sh, baseSh, signal, false),
+      getTour(ref, sh, baseSh, signal),
     async getReview(changeRef: string, snapHash: string | undefined, signal: AbortSignal): Promise<DiffReviewResp> {
       syncScope();
       const myEpoch = epoch;

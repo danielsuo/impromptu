@@ -77,10 +77,31 @@ interface DocTouchTracker {
   refs: number;
   target: EventTarget | null;
   moved: boolean;
+  pullUp: boolean;
+  flingUntil: number;
+  flingTarget: EventTarget | null;
   readonly ac: AbortController;
   clear: () => void;
 }
 const touchTrackers = new WeakMap<Document, DocTouchTracker>();
+
+const matchesElTarget = (el: HTMLElement, t: EventTarget | null): boolean =>
+  Boolean(t && (t === el || (typeof (t as Node).nodeType === 'number' && typeof el.contains === 'function' && el.contains(t as Node))));
+
+const clearDocFling = (el: HTMLElement): void => {
+  const tr = el.ownerDocument ? touchTrackers.get(el.ownerDocument) : undefined;
+  if (tr && matchesElTarget(el, tr.flingTarget)) {
+    tr.flingUntil = 0;
+    tr.flingTarget = null;
+  }
+};
+
+const hasDocTouch = (el: HTMLElement): boolean => {
+  const tr = el.ownerDocument ? touchTrackers.get(el.ownerDocument) : undefined;
+  if (!tr) return false;
+  if (matchesElTarget(el, tr.target)) return true;
+  return tr.flingUntil > 0 && Date.now() < tr.flingUntil && matchesElTarget(el, tr.flingTarget);
+};
 
 // Shared passive document touch tracker for anchored scrollers.
 function acquireTouchTracker(doc: Document | null | undefined, win: Window | null): { readonly isScrolling: (el: HTMLElement) => boolean; readonly release: () => void } | null {
@@ -90,43 +111,69 @@ function acquireTouchTracker(doc: Document | null | undefined, win: Window | nul
     const ac = new AbortController();
     let gestureAc: AbortController | null = null;
     let startY: number | null = null;
-    const clear = (): void => {
+    let minY: number | null = null;
+    let maxY: number | null = null;
+    const clear = (fling = false): void => {
+      const prevT = tr?.target ?? null;
+      const wasPullUp = Boolean(tr?.pullUp);
       startY = null;
-      if (tr) { tr.target = null; tr.moved = false; }
+      minY = null;
+      maxY = null;
+      if (tr) {
+        tr.target = null;
+        tr.moved = false;
+        tr.pullUp = false;
+        if (fling && wasPullUp && prevT) {
+          tr.flingUntil = Date.now() + FLING_MS;
+          tr.flingTarget = prevT;
+        } else if (!fling) {
+          tr.flingUntil = 0;
+          tr.flingTarget = null;
+        }
+      }
       if (gestureAc) { const g = gestureAc; gestureAc = null; g.abort(); }
     };
-    tr = { refs: 0, target: null, moved: false, ac, clear };
+    tr = { refs: 0, target: null, moved: false, pullUp: false, flingUntil: 0, flingTarget: null, ac, clear: () => clear(false) };
     const state = tr;
     doc.addEventListener('touchstart', (ev: TouchEvent) => {
-      clear();
+      clear(false);
       const t = ev.touches[0];
       if (ev.touches.length !== 1 || !t || ac.signal.aborted) return;
       startY = t.clientY;
+      minY = t.clientY;
+      maxY = t.clientY;
       state.target = ev.target;
       const gac = (gestureAc = new AbortController());
       const gopt = { passive: true, capture: true, signal: gac.signal } as const;
       doc.addEventListener('touchmove', (mv: TouchEvent) => {
-        if (state.moved || startY === null) return;
+        if (startY === null || minY === null || maxY === null) return;
         const mt = mv.touches[0];
-        if (mt && Math.abs(mt.clientY - startY) > TOUCH_SLOP_PX) state.moved = true;
+        if (!mt) return;
+        const y = mt.clientY;
+        if (!state.moved && Math.abs(y - startY) > TOUCH_SLOP_PX) state.moved = true;
+        if (y - minY > TOUCH_SLOP_PX) { state.pullUp = true; minY = y; maxY = Math.max(maxY, y); }
+        else if (maxY - y > TOUCH_SLOP_PX) { state.pullUp = false; maxY = y; minY = Math.min(minY, y); }
+        else { if (y < minY) minY = y; if (y > maxY) maxY = y; }
       }, gopt);
-      doc.addEventListener('touchend', clear, gopt);
-      doc.addEventListener('touchcancel', clear, gopt);
-      win?.addEventListener?.('blur', clear, { passive: true, signal: gac.signal });
-      doc.addEventListener('visibilitychange', () => { if (doc.hidden) clear(); }, { passive: true, signal: gac.signal });
+      doc.addEventListener('touchend', () => clear(true), gopt);
+      doc.addEventListener('touchcancel', () => clear(true), gopt);
+      win?.addEventListener?.('blur', () => clear(false), { passive: true, signal: gac.signal });
+      doc.addEventListener('visibilitychange', () => { if (doc.hidden) clear(false); }, { passive: true, signal: gac.signal });
     }, { passive: true, capture: true, signal: ac.signal });
-    ac.signal.addEventListener('abort', clear, { once: true });
+    doc.addEventListener('scrollend', (ev: Event) => {
+      if (!state.target && state.flingTarget && ev.target && matchesElTarget(ev.target as HTMLElement, state.flingTarget)) {
+        state.flingUntil = 0;
+        state.flingTarget = null;
+      }
+    }, { passive: true, capture: true, signal: ac.signal });
+    ac.signal.addEventListener('abort', () => clear(false), { once: true });
     touchTrackers.set(doc, tr);
   }
   const active = tr;
   active.refs++;
   let released = false;
   return {
-    isScrolling: (el) => {
-      if (!active.moved || !active.target) return false;
-      if (active.target === el) return true;
-      return typeof (active.target as Node).nodeType === 'number' && typeof el.contains === 'function' && el.contains(active.target as Node);
-    },
+    isScrolling: (el) => Boolean(active.moved && matchesElTarget(el, active.target)),
     release: () => {
       if (released) return;
       released = true;
@@ -495,7 +542,7 @@ export function attachKeyboardScrollAnchor(
     const s = sample();
     lastSeenCh = s.clientHeight;
     const next = anchor.step(s, (cand, cur, max) => keepFocusedEditableVisible(el, win, cand, cur, max));
-    if (s.pinned && s.clientHeight > 0 && s.clientHeight !== prevCh) {
+    if (s.pinned && !s.touchScrolling && !isScrollGestureActive(el) && !hasScrollIntent(el) && s.clientHeight > 0 && s.clientHeight !== prevCh) {
       opts.onPinnedResize?.();
       anchor.noteScroll(el.scrollTop, true);
       return false;
@@ -586,6 +633,7 @@ export interface BottomPinGuardOptions {
 export interface BottomPinGuard {
   setActive(active: boolean): void;
   hasIntent(): boolean;
+  isGesture(): boolean;
   markIntent(): void;
   isClamp(): boolean;
   drain(clearIntent?: boolean): void;
@@ -618,6 +666,10 @@ export function noteScrollBaseline(el: HTMLElement, top: number, ch: number, sh:
 export const hasScrollIntent = (el: HTMLElement | null | undefined): boolean =>
   Boolean(el && pinGuards.get(el)?.hasIntent());
 
+/** True while a touch/pointer hold or upward touch fling is active on `el` (even when unpinned). */
+export const isScrollGestureActive = (el: HTMLElement | null | undefined): boolean =>
+  Boolean(el && (pinGuards.get(el)?.isGesture() || hasDocTouch(el)));
+
 export const isPinLayoutClamp = (el: HTMLElement | null | undefined): boolean =>
   Boolean(el && pinGuards.get(el)?.isClamp());
 
@@ -629,11 +681,16 @@ export function attachBottomPinGuard(el: HTMLElement, opts: BottomPinGuardOption
   const ac = new AbortController();
   let actAc: AbortController | null = null;
   let holdAc: AbortController | null = null;
-  let active = false, dirty = 0, queued = false, held = false;
-  let touchMoved = false, touchY: number | null = null, until = 0, disposed = false;
+  let active = false, dirty = 0, queued = false, held = false, holdTouch = false;
+  let touchMoved = false, touchMinY: number | null = null, touchMaxY: number | null = null, until = 0, flingUntil = 0, disposed = false;
   let slots: Element[] = [];
-  const hasIntent = (): boolean => held || (until > 0 && Date.now() < until);
-  const markIntent = (ms = INTENT_MS): void => { until = Date.now() + ms; };
+  const hasIntent = (): boolean => held || (until > 0 && Date.now() < until) || hasDocTouch(el);
+  const isGesture = (): boolean => held || (flingUntil > 0 && Date.now() < flingUntil) || hasDocTouch(el);
+  const markIntent = (ms = INTENT_MS, isFling = false): void => {
+    const exp = Date.now() + ms;
+    if (exp > until) until = exp;
+    if (isFling && exp > flingUntil) flingUntil = exp;
+  };
   const isEl = (n: Node): boolean => n.nodeType === 1;
   const hasNode = (ns: NodeList | undefined, fn: (n: Node) => boolean): boolean => {
     for (let i = 0; i < (ns?.length ?? 0); i++) if (fn(ns![i]!)) return true;
@@ -683,24 +740,35 @@ export function attachBottomPinGuard(el: HTMLElement, opts: BottomPinGuardOption
     const top = sh?.querySelector?.(':scope > [data-slot="topbar"]');
     if (top) { slots.push(top); mo.observe(top, { childList: true, attributes: true, attributeFilter: LAYOUT_ATTRS }); }
   };
-  const endHold = (fling: boolean): void => {
-    held = false; touchY = null; touchMoved = false;
+  const endHold = (fling: boolean, reconcile = false): void => {
+    const wasHeld = held;
+    held = false; holdTouch = false; touchMinY = null; touchMaxY = null; touchMoved = false;
     if (holdAc) { const h = holdAc; holdAc = null; h.abort(); }
-    if (fling) markIntent(FLING_MS);
+    if (fling) markIntent(FLING_MS, true);
+    else if (wasHeld && reconcile && active && !disposed && !hasIntent() && !isInInactivePane(el)) opts.onLayout();
   };
   const armHold = (isTouch: boolean, y: number | null): void => {
     endHold(false);
-    held = true; touchY = y;
+    held = true; holdTouch = isTouch; touchMinY = y; touchMaxY = y;
+    const startTop = el.scrollTop;
     const h = (holdAc = new AbortController());
     const ho = { passive: true, capture: true, signal: h.signal } as const;
     const tgt = el.ownerDocument ?? el;
     if (isTouch) {
       tgt.addEventListener('touchmove', (ev) => {
         const t = (ev as TouchEvent).touches?.[0];
-        if (!touchMoved && t && touchY !== null && Math.abs(t.clientY - touchY) > TOUCH_SLOP_PX) touchMoved = true;
+        if (!t || touchMinY === null || touchMaxY === null) return;
+        const cy = t.clientY;
+        if (cy - touchMinY > TOUCH_SLOP_PX) { touchMoved = true; touchMinY = cy; touchMaxY = Math.max(touchMaxY, cy); }
+        else if (touchMaxY - cy > TOUCH_SLOP_PX) { touchMoved = false; touchMaxY = cy; touchMinY = Math.min(touchMinY, cy); }
+        else { if (cy < touchMinY) touchMinY = cy; if (cy > touchMaxY) touchMaxY = cy; }
       }, ho);
-      tgt.addEventListener('touchend', () => endHold(touchMoved), ho);
-      tgt.addEventListener('touchcancel', () => endHold(false), ho);
+      const finishTouch = (): void => {
+        const pulled = touchMoved || el.scrollTop < startTop - 0.5;
+        endHold(pulled, !pulled);
+      };
+      tgt.addEventListener('touchend', finishTouch, ho);
+      tgt.addEventListener('touchcancel', finishTouch, ho);
     } else {
       tgt.addEventListener('pointerup', () => endHold(true), ho);
       tgt.addEventListener('pointercancel', () => endHold(false), ho);
@@ -761,8 +829,12 @@ export function attachBottomPinGuard(el: HTMLElement, opts: BottomPinGuardOption
     const lo = { passive: true, signal: a.signal } as const;
     el.addEventListener('wheel', (ev) => { const w = ev as WheelEvent; if (w.deltaY < 0 && !w.ctrlKey) markIntent(); }, lo);
     el.addEventListener('touchstart', (ev) => { const t = (ev as TouchEvent).touches?.[0]; if (t) armHold(true, t.clientY); }, lo);
-    el.addEventListener('pointerdown', (ev) => { const p = ev as PointerEvent; if (p.target === el || p.button === 1) armHold(false, null); }, lo);
-    el.addEventListener('scrollend', () => { if (!held) until = 0; }, lo);
+    el.addEventListener('pointerdown', (ev) => {
+      const p = ev as PointerEvent;
+      if (p.pointerType === 'touch' || holdTouch) return;
+      if (p.target === el || p.button === 1) armHold(false, null);
+    }, lo);
+    el.addEventListener('scrollend', () => { if (!held) { until = 0; flingUntil = 0; clearDocFling(el); } }, lo);
     el.ownerDocument?.addEventListener?.('keydown', (ev) => {
       const k = ev as KeyboardEvent;
       if ((UP_KEYS.has(k.key) || (k.key === ' ' && k.shiftKey)) && !isEditableElement(k.target as Element | null)) markIntent();
@@ -771,7 +843,7 @@ export function attachBottomPinGuard(el: HTMLElement, opts: BottomPinGuardOption
 
   const dispose = (): void => {
     if (disposed) return;
-    disposed = true; active = false; dirty = 0; until = 0; slots = [];
+    disposed = true; active = false; dirty = 0; until = 0; flingUntil = 0; slots = [];
     actAc?.abort(); actAc = null;
     endHold(false);
     mo?.disconnect();
@@ -785,9 +857,10 @@ export function attachBottomPinGuard(el: HTMLElement, opts: BottomPinGuardOption
       if (disposed || next === active) return;
       active = next; dirty = 0;
       if (next) { bindIntent(); observe(); }
-      else { actAc?.abort(); actAc = null; until = 0; if (held) endHold(touchY === null || touchMoved); slots = []; mo?.disconnect(); }
+      else { actAc?.abort(); actAc = null; until = 0; if (held) endHold(!holdTouch || touchMoved, false); else flingUntil = 0; slots = []; mo?.disconnect(); }
     },
     hasIntent,
+    isGesture,
     markIntent: () => markIntent(),
     isClamp() {
       if (disposed || !active || hasIntent()) return false;
@@ -804,7 +877,7 @@ export function attachBottomPinGuard(el: HTMLElement, opts: BottomPinGuardOption
     drain(clearIntent = false) {
       dirty = 0;
       if (active) mo?.takeRecords();
-      if (clearIntent) until = 0;
+      if (clearIntent) { until = 0; flingUntil = 0; clearDocFling(el); }
     },
     isUserUp: (bp) => Boolean(opts.isUserUp?.(bp)),
     dispose,

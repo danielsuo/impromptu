@@ -972,4 +972,79 @@ describe('shared Workbench nav layout model, persistence & overflow (task-385)',
       if (prevHtmlBtn === undefined) delete g['HTMLButtonElement']; else g['HTMLButtonElement'] = prevHtmlBtn;
     }
   });
+
+  it('7. drag-off-bar removal geometry, hysteresis, perpendicular start & hold constants (task-480)', () => {
+    const distFn = wbApi['computeNavOffBarDistance'] as (input: {
+      readonly vertical: boolean;
+      readonly rtl: boolean;
+      readonly barRect: { readonly left: number; readonly right: number; readonly top: number; readonly bottom: number };
+      readonly clientX: number;
+      readonly clientY: number;
+    }) => number;
+    const zoneFn = wbApi['nextNavRemoveZone'] as (
+      prevInZone: boolean,
+      distancePx: number,
+      armThresholdPx?: number,
+      disarmThresholdPx?: number,
+    ) => boolean;
+    const startFn = wbApi['canStartNavDragOff'] as (input: {
+      readonly vertical: boolean;
+      readonly editing: boolean;
+      readonly pointerType: string;
+      readonly offX: number;
+      readonly offY: number;
+      readonly rtl?: boolean;
+    }) => boolean;
+    const armPx = wbApi['NAV_REMOVE_DISTANCE_PX'] as number;
+    const hystPx = wbApi['NAV_REMOVE_HYSTERESIS_PX'] as number;
+    const holdMs = wbApi['NAV_REMOVE_HOLD_MS'] as number;
+
+    assert.equal(typeof distFn, 'function', 'computeNavOffBarDistance exported');
+    assert.equal(typeof zoneFn, 'function', 'nextNavRemoveZone exported');
+    assert.equal(typeof startFn, 'function', 'canStartNavDragOff exported');
+    assert.equal(armPx, 56, 'arm distance threshold is 56px');
+    assert.ok(hystPx > 0 && hystPx < armPx, 'hysteresis disarm threshold is strictly inside arm threshold');
+    assert.equal(holdMs, 450, 'hold duration is 450ms');
+
+    // Vertical LTR rail (left edge 0..192): dragging right increases distance; dragging left/inside is 0.
+    const ltrRail = { left: 0, right: 192, top: 0, bottom: 900 };
+    assert.equal(distFn({ vertical: true, rtl: false, barRect: ltrRail, clientX: 100, clientY: 120 }), 0);
+    assert.equal(distFn({ vertical: true, rtl: false, barRect: ltrRail, clientX: 192, clientY: 120 }), 0);
+    assert.equal(distFn({ vertical: true, rtl: false, barRect: ltrRail, clientX: 248, clientY: 120 }), 56);
+    assert.equal(distFn({ vertical: true, rtl: false, barRect: ltrRail, clientX: -20, clientY: 120 }), 0);
+
+    // Vertical RTL rail (right edge 1248..1440): dragging left increases distance; dragging right/inside is 0.
+    const rtlRail = { left: 1248, right: 1440, top: 0, bottom: 900 };
+    assert.equal(distFn({ vertical: true, rtl: true, barRect: rtlRail, clientX: 1300, clientY: 120 }), 0);
+    assert.equal(distFn({ vertical: true, rtl: true, barRect: rtlRail, clientX: 1192, clientY: 120 }), 56);
+    assert.equal(distFn({ vertical: true, rtl: true, barRect: rtlRail, clientX: 1460, clientY: 120 }), 0);
+
+    // Horizontal mobile bottom bar (top=760..812): dragging upward increases distance; downward/inside is 0.
+    const mobBar = { left: 0, right: 375, top: 760, bottom: 812 };
+    assert.equal(distFn({ vertical: false, rtl: false, barRect: mobBar, clientX: 180, clientY: 780 }), 0);
+    assert.equal(distFn({ vertical: false, rtl: false, barRect: mobBar, clientX: 180, clientY: 704 }), 56);
+    assert.equal(distFn({ vertical: false, rtl: false, barRect: mobBar, clientX: 180, clientY: 830 }), 0);
+
+    // Hysteresis zone transitions: enter at >= 56px, stay until < hystPx, re-enter only at >= 56px.
+    assert.equal(zoneFn(false, 0), false);
+    assert.equal(zoneFn(false, armPx - 1), false);
+    assert.equal(zoneFn(false, armPx), true);
+    assert.equal(zoneFn(true, armPx - 1), true, 'stays armed/holding inside hysteresis band');
+    assert.equal(zoneFn(true, hystPx), true);
+    assert.equal(zoneFn(true, hystPx - 1), false, 'disarms once inside hysteresis threshold');
+    assert.equal(zoneFn(false, hystPx + 5), false, 'requires full armPx to re-enter after disarm');
+    assert.equal(zoneFn(true, Number.NaN), false);
+
+    // Perpendicular drag start: desktop rail allows straight-out drag in LTR (+X) and RTL (-X),
+    // mobile bottom bar allows straight-up (-Y) in edit mode, and rejects non-edit vertical mouse swipe.
+    assert.equal(startFn({ vertical: true, editing: false, pointerType: 'mouse', offX: 20, offY: 0, rtl: false }), true);
+    assert.equal(startFn({ vertical: true, editing: false, pointerType: 'mouse', offX: -20, offY: 0, rtl: true }), true);
+    assert.equal(startFn({ vertical: true, editing: false, pointerType: 'mouse', offX: -20, offY: 0, rtl: false }), false);
+    assert.equal(startFn({ vertical: true, editing: false, pointerType: 'mouse', offX: 20, offY: 0, rtl: true }), false);
+    assert.equal(startFn({ vertical: true, editing: false, pointerType: 'mouse', offX: 4, offY: 20, rtl: false }), true);
+    assert.equal(startFn({ vertical: false, editing: true, pointerType: 'mouse', offX: 0, offY: -20, rtl: false }), true);
+    assert.equal(startFn({ vertical: false, editing: true, pointerType: 'touch', offX: 0, offY: -20, rtl: false }), true);
+    assert.equal(startFn({ vertical: false, editing: false, pointerType: 'mouse', offX: 0, offY: -20, rtl: false }), false);
+    assert.equal(startFn({ vertical: false, editing: false, pointerType: 'mouse', offX: 20, offY: 2, rtl: false }), true);
+  });
 });

@@ -404,13 +404,24 @@ describe('desktop expanded collapsible navigation rail CDP (task-335)', { skip: 
     assert.equal(boot.reserveStart, '192px');
     assert.equal(boot.ovX, 0);
     const hasViews = boot.items.some((it) => it.id === 'views');
+    const mvpPlugins = (await (await fetch(`${baseUrl}/api/mvp/plugins`)).json()) as {
+      enabled?: Array<{ shortcuts?: Array<{ chord?: string; when?: string; presets?: string[]; platform?: string }> }>;
+    };
+    const activeMinimal = (mvpPlugins.enabled ?? []).flatMap((p) =>
+      (p.shortcuts ?? []).filter((s) => s.chord && (!s.presets || s.presets.includes('minimal')) && (!s.platform || s.platform === 'all' || s.platform === 'other')),
+    );
     assert.deepEqual(
-      boot.builtins,
+      [...new Set(activeMinimal.filter((s) => !s.when?.includes('view.id ==')).map((s) => s.chord!))].sort(),
       [
         ...(hasViews ? ['Mod+1', 'Mod+2', 'Mod+3', 'Mod+4', 'Mod+5', 'Mod+6', 'Mod+7', 'Mod+8', 'Mod+9'] : []),
         'Mod+Shift+f', 'Mod+Shift+p', 'Mod+p',
       ],
-      'default built-in keymap preserved',
+      'default global built-in keymap preserved',
+    );
+    assert.deepEqual(
+      boot.builtins,
+      [...new Set(activeMinimal.map((s) => s.chord!))].sort(),
+      'default built-in keymap matches declared plugin [[ui.shortcuts]]',
     );
     assert.equal(boot.items[0]!.id, 'chat');
     assert.equal(boot.items[1]!.id, 'drafts');

@@ -167,6 +167,15 @@ export interface ViewsApi {
   callWidgetAction(req: CallActionRequest, opts?: { readonly classId?: string; readonly tainted?: boolean; readonly confirmed?: boolean }): Promise<unknown>;
 }
 
+export function viewsClassDetailUrl(classId: string, storeId?: string): string {
+  const qs = new URLSearchParams();
+  const sid = storeId?.trim() ?? '';
+  if (sid && sid !== 'default') qs.set('store_id', sid);
+  qs.set('include_revisions', 'true');
+  const base = `/api/views/classes/${encodeURIComponent(classId)}`;
+  return `${base}?${qs.toString()}`;
+}
+
 export function createViewsApi(
   client: ViewsHttpClient,
   getStoreId: () => string,
@@ -303,7 +312,11 @@ export interface ViewsHub {
   getCachedRender(key: string): ViewRenderResp | undefined;
   fetchRender(req: ViewRenderReq, key: string, sig: AbortSignal, opts?: { readonly force?: boolean }): Promise<ViewRenderResp>;
   getCachedDetail(classId: string): ViewClassGetResp | undefined;
-  fetchDetail(classId: string, sig: AbortSignal, opts?: { readonly force?: boolean }): Promise<ViewClassGetResp>;
+  fetchDetail(
+    classId: string,
+    sig: AbortSignal,
+    opts?: { readonly force?: boolean; readonly fetch?: (path: string, init?: RequestInit) => Promise<Response> },
+  ): Promise<ViewClassGetResp>;
   persist(): void;
 }
 
@@ -694,11 +707,24 @@ function createHubEntry(doc: Document, state: UiState, host: ViewsWidgetHost | u
       return res;
     }));
   };
-  const fetchDetail = async (id: string, sig: AbortSignal, o?: { readonly force?: boolean }): Promise<ViewClassGetResp> => {
+  const fetchDetail = async (
+    id: string,
+    sig: AbortSignal,
+    o?: { readonly force?: boolean; readonly fetch?: (path: string, init?: RequestInit) => Promise<Response> },
+  ): Promise<ViewClassGetResp> => {
     const hit = details[id];
     if (isOffline()) { if (hit) return hit; throw offlineMiss(); }
     if (hit && !o?.force) return hit;
-    const ep = epoch, res = await api.getClass(id, { includeRevisions: true }, sig);
+    const ep = epoch;
+    let res: ViewClassGetResp;
+    if (o?.fetch) {
+      const r = await o.fetch(viewsClassDetailUrl(id, getStoreId()), { headers: { accept: 'application/json' }, signal: sig });
+      if (r.status === 401 && epoch === ep && !ac.signal.aborted) wipe(curScope().key, true, false, 'HTTP 401');
+      if (!r.ok) throw Object.assign(new Error(`HTTP ${r.status}`), { status: r.status });
+      res = (await r.json()) as ViewClassGetResp;
+    } else {
+      res = await api.getClass(id, { includeRevisions: true }, sig);
+    }
     if (epoch === ep && !ac.signal.aborted) {
       const n = { ...details }; delete n[id]; n[id] = res; details = trimRecordLru(n, MAX_CACHED_DETAILS); persist();
     }

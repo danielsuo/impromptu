@@ -8,6 +8,10 @@
 use crate::badge::has_terminal_done_resolution;
 use crate::blocker::{summarize_error_line, summarize_node_failure};
 use crate::config::TaskSlaConfig;
+use crate::dag::{
+    has_verified_submitted_change, is_prereq_satisfied, is_prereq_verified_submitted_raw,
+    requires_promoted_prereqs,
+};
 use crate::migrate::LEGACY_KIND_TAG;
 use crate::schema::{
     AssignedToEdge, BlocksEdge, DependsOnEdge, DerivedFromEdge, RelatesToEdge, ReviewByEdge,
@@ -1246,10 +1250,36 @@ pub fn classify_task_attention(inp: AttentionInput<'_>) -> Option<TaskAttention>
 }
 
 fn has_submitted_change_of(body: &Value) -> bool {
-    body.get("submitted_change")
-        .or_else(|| body.get("submitted_cl"))
-        .and_then(value_as_ref_str)
-        .is_some()
+    has_verified_submitted_change(body)
+}
+
+/// Returns `true` when `node` or any live ancestor (up to `MAX_TASK_DEPTH` hops) carries
+/// `requires:promoted`.
+pub(crate) fn node_requires_promoted_in_graph<'a>(
+    node: &Node,
+    graph: &TaskEdgeGraph,
+    lookup: impl Fn(&str) -> Option<&'a Node>,
+) -> bool {
+    if requires_promoted_prereqs(&node.tags) {
+        return true;
+    }
+    let mut cur = node.id.as_str();
+    let mut seen = BTreeSet::from([cur]);
+    for _ in 0..=MAX_TASK_DEPTH {
+        let Some(pid) = graph.parent_by_child.get(cur).map(String::as_str) else {
+            break;
+        };
+        if !seen.insert(pid) {
+            break;
+        }
+        if let Some(anc) = lookup(pid).filter(|n| !n.deleted && has_tag(&n.tags, TAG_TASK)) {
+            if requires_promoted_prereqs(&anc.tags) {
+                return true;
+            }
+        }
+        cur = pid;
+    }
+    false
 }
 
 fn retry_counters_of(body: &Value, max_consecutive_failures: u32) -> (u32, u32, u32, u32, u32) {
@@ -1894,12 +1924,21 @@ fn build_workstream(
 
     let mut memo = BTreeMap::new();
     let mut visiting = BTreeSet::new();
+    let lookup_node = |nid: &str| ctx.by_id.get(nid).copied().or_else(|| ctx.extra_nodes.get(nid));
     let mut candidates: BTreeSet<String> = member_open.clone();
+    let mut external_requires_promoted: BTreeSet<String> = BTreeSet::new();
     for tid in &member_open {
         if let Some(deps) = ctx.graph.depends_on.get(tid) {
+            let req_prom = ctx
+                .by_id
+                .get(tid)
+                .is_some_and(|tn| node_requires_promoted_in_graph(tn, ctx.graph, lookup_node));
             for d in deps {
                 if !member_set.contains(d) {
                     candidates.insert(d.clone());
+                    if req_prom {
+                        external_requires_promoted.insert(d.clone());
+                    }
                 }
             }
         }
@@ -1908,16 +1947,15 @@ fn build_workstream(
     let mut best: Option<(BlockerRank, CriticalBlockerView)> = None;
     for cid in candidates {
         let external = !member_set.contains(&cid);
-        let node_opt = ctx
-            .by_id
-            .get(&cid)
-            .copied()
-            .or_else(|| ctx.extra_nodes.get(&cid))
-            .filter(|n| !n.deleted && has_tag(&n.tags, TAG_TASK));
+        let node_opt = lookup_node(&cid).filter(|n| !n.deleted && has_tag(&n.tags, TAG_TASK));
         let (st_opt, title_c, prio_c, missing) = match node_opt {
             Some(n) => {
                 let st = status_of_node(n);
-                if st == TaskStatus::Done {
+                if st == TaskStatus::Done
+                    || (external
+                        && !external_requires_promoted.contains(&cid)
+                        && is_prereq_verified_submitted_raw(&n.tags, &n.body))
+                {
                     continue;
                 }
                 let p = n.body.get("priority").and_then(Value::as_u64).unwrap_or(2).min(4) as u8;
@@ -2251,11 +2289,30 @@ pub fn build_origin_entry(handle: &str, nodes: &BTreeMap<String, Node>, max_char
     }
 }
 
-/// Projects a resolved task edge endpoint (`depends_on`, `unblocks`, `relates_to`).
+/// Projects a resolved task edge endpoint (`depends_on`, `unblocks`, `relates_to`) using the
+/// default code-level unlock rule (`status:done` or verified-submitted `status:approved`).
 pub fn build_prereq_entry(dep_id: &str, nodes: &BTreeMap<String, Node>) -> Value {
+    build_prereq_entry_for(dep_id, nodes, false)
+}
+
+/// Projects a task prerequisite endpoint, gating `resolved` on full `status:done` when
+/// `requires_promoted` is `true`.
+pub fn build_prereq_entry_for(
+    dep_id: &str,
+    nodes: &BTreeMap<String, Node>,
+    requires_promoted: bool,
+) -> Value {
     match nodes.get(dep_id) {
         Some(node) if !node.deleted && has_tag(&node.tags, TAG_TASK) => {
             let st = status_of_node(node);
+            let resolved = is_prereq_satisfied(node, requires_promoted);
+            let state = if st == TaskStatus::Done {
+                "done"
+            } else if resolved {
+                "submitted"
+            } else {
+                "unresolved"
+            };
             let title = node.body.get("title").and_then(Value::as_str).unwrap_or(dep_id);
             json!({
                 "id": dep_id,
@@ -2263,7 +2320,8 @@ pub fn build_prereq_entry(dep_id: &str, nodes: &BTreeMap<String, Node>) -> Value
                 "deleted": false,
                 "title": title,
                 "status": st.as_str(),
-                "state": if st == TaskStatus::Done { "done" } else { "unresolved" },
+                "state": state,
+                "resolved": resolved,
             })
         }
         other => json!({
@@ -2273,6 +2331,7 @@ pub fn build_prereq_entry(dep_id: &str, nodes: &BTreeMap<String, Node>) -> Value
             "title": Value::Null,
             "status": Value::Null,
             "state": "missing",
+            "resolved": false,
         }),
     }
 }

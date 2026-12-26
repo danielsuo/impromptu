@@ -1287,6 +1287,7 @@ pub(crate) struct ShellRenderArgs<'a> {
     pub(crate) base_path: &'a str,
     pub(crate) requested_view: Option<&'a str>,
     pub(crate) configured_default_view: Option<&'a str>,
+    pub(crate) feedback_destination: bool,
 }
 
 pub(crate) struct StaticShellRenderArgs<'a> {
@@ -1307,6 +1308,7 @@ struct MvpPluginsPrecache<'a> {
     shell_url: String,
     ui_assets: Option<Vec<String>>,
     auth_required: bool,
+    feedback_destination: bool,
 }
 
 fn collect_ui_precache_urls(
@@ -1524,6 +1526,7 @@ pub(crate) fn render_shell_html(args: ShellRenderArgs<'_>) -> Result<String, Str
         base_path,
         requested_view,
         configured_default_view,
+        feedback_destination,
     } = args;
     if manifest.asset_url("ui/theme.css").is_none() {
         return Err("manifest missing ui/theme.css".into());
@@ -1626,6 +1629,7 @@ pub(crate) fn render_shell_html(args: ShellRenderArgs<'_>) -> Result<String, Str
         // `ui_assets` precache inventory is served on `GET /api/mvp/plugins` (`specs/offline.md`).
         ui_assets: None,
         auth_required,
+        feedback_destination,
     };
     let plugins_payload = serialize_mvp_plugins_json(
         enabled_plugins,
@@ -1924,6 +1928,7 @@ fn serialize_mvp_plugins_json(
         "asset_manifest_hash": precache.asset_manifest_hash,
         "shell_url": precache.shell_url,
         "auth_required": precache.auth_required,
+        "feedback_destination": precache.feedback_destination,
     });
     if let (Some(obj), Some(ui_assets)) = (root.as_object_mut(), precache.ui_assets.as_ref()) {
         obj.insert("ui_assets".into(), serde_json::json!(ui_assets));
@@ -1947,6 +1952,7 @@ struct CachedShellAssets {
     ui_esm: Arc<CachedUiEsmPack>,
     cacheable: bool,
     default_view: Option<String>,
+    feedback_destination: bool,
     dir_stamps: Vec<(PathBuf, Option<FileMetaStamp>)>,
     file_stamps: Vec<(PathBuf, Option<FileMetaStamp>)>,
 }
@@ -2267,6 +2273,8 @@ fn load_shell_assets_cached(
         &manifest,
     );
     let default_view = load_configured_default_view(fp_scope.config_path.as_deref());
+    let feedback_destination =
+        load_configured_feedback_destination(fp_scope.config_path.as_deref());
     let cacheable = !stamps.any_racy
         && stamps_still_fresh(&stamps.dirs)
         && stamps_still_fresh(&stamps.files);
@@ -2277,6 +2285,7 @@ fn load_shell_assets_cached(
         ui_esm,
         cacheable,
         default_view,
+        feedback_destination,
         dir_stamps: stamps.dirs,
         file_stamps: stamps.files,
     });
@@ -2677,6 +2686,29 @@ fn load_configured_default_view(cfg_path: Option<&Path>) -> Option<String> {
     crate::mvp_pages::is_valid_page_id(&raw).then_some(raw)
 }
 
+fn load_configured_feedback_destination(cfg_path: Option<&Path>) -> bool {
+    if let Ok((_, fb)) = crate::settings::load_ui_feedback_config(cfg_path) {
+        let has_channel = fb.channel.as_deref().is_some_and(|s| !s.trim().is_empty());
+        let has_script = fb.script.as_deref().is_some_and(|s| !s.trim().is_empty());
+        return has_channel || has_script;
+    }
+    let Some(resolved) = impromptu_core::config::resolve_config_path(cfg_path) else {
+        return false;
+    };
+    let Ok(cfg) = impromptu_core::config::load_config_json(&resolved) else {
+        return false;
+    };
+    let Some(fb) = cfg.get("ui").and_then(|u| u.get("feedback")) else {
+        return false;
+    };
+    let non_empty = |key: &str| {
+        fb.get(key)
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| !s.trim().is_empty())
+    };
+    non_empty("channel") || non_empty("script")
+}
+
 struct ShellEtagInputs<'a> {
     viewer_scope: &'a str,
     auth_required: bool,
@@ -2936,6 +2968,7 @@ pub(crate) async fn handle_shell(
         shell_url: crate::settings::prefix_base_path(&s.cfg.base_path, "/shell.html"),
         ui_assets: None,
         auth_required,
+        feedback_destination: shell_assets.feedback_destination,
     };
     let plugins_payload = serialize_mvp_plugins_json(
         bundles,
@@ -3029,6 +3062,7 @@ pub(crate) async fn handle_shell(
         base_path: &s.cfg.base_path,
         requested_view: requested_view.as_deref(),
         configured_default_view: shell_assets.default_view.as_deref(),
+        feedback_destination: shell_assets.feedback_destination,
     })
     .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))?;
     let csp_hdr = HeaderValue::from_str(&csp).map_err(|_| {
@@ -3724,6 +3758,8 @@ pub(crate) async fn handle_mvp_plugins(
             overlay.root.is_some(),
             &manifest,
         );
+        let feedback_destination =
+            load_configured_feedback_destination(cfg.config_path.as_deref());
         let precache = MvpPluginsPrecache {
             ui_version: &fp.ui_build_id,
             asset_manifest_hash: &manifest.asset_manifest_hash,
@@ -3736,6 +3772,7 @@ pub(crate) async fn handle_mvp_plugins(
                 &cfg.base_path,
             )),
             auth_required,
+            feedback_destination,
         };
         let raw = Bytes::from(
             serialize_mvp_plugins_json(
@@ -9294,6 +9331,7 @@ slash_arg_param = "q"
             shell_url: "/imp/shell.html".into(),
             ui_assets: None,
             auth_required: false,
+            feedback_destination: false,
         };
         let wire: serde_json::Value = serde_json::from_str(
             &serialize_mvp_plugins_json(&[frame_bundle], &[], &[], "alex", "/imp", &precache)
@@ -9945,6 +9983,7 @@ door = "two_way"
                 shell_url: "/imp/shell.html".into(),
                 ui_assets: None,
                 auth_required: true,
+                feedback_destination: true,
             },
         )
         .unwrap();

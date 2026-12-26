@@ -11,7 +11,7 @@ use crate::backend::{
     validate_boot_id, validate_client_op_id, validate_commit_inputs, validate_edge_kind,
     validate_id, validate_multi_user_commit, validate_noncore_table, validate_page_cursor,
     validate_request_hash, validate_sibling_filename, validate_snapshot_reads, ClockFn,
-    CommitError, CommitMeta, CommitOp, CommitResult, Edge, Handle, IncomingSummary,
+    CommitError, CommitMeta, CommitOp, CommitResult, Edge, EventQuery, Handle, IncomingSummary,
     IncomingTreeItem, IncomingTreeQuery, IncomingTreeResult, Node, NodeTagEntry, OpCompletion,
     OpDedupeLimits, OpReserveResult, OpStatusKind, OpStatusRecord, OutEdgeTargetFilter,
     Precondition, StoreBackend, StoreEvent, StoreEventKind, StoreFileAction, StoreFileResult,
@@ -762,6 +762,94 @@ pub(crate) fn query_events_since(
         "events_since",
         row_to_event,
     )
+}
+const INLINE_EVENT_TARGETS_LIMIT: usize = 16;
+pub(crate) fn query_events_filtered(
+    c: &Connection,
+    query: &EventQuery,
+) -> Result<Vec<StoreEvent>, String> {
+    query.validate()?;
+    if query.is_empty_range() {
+        return Ok(Vec::new());
+    }
+    let payload_expr = if query.omit_payload_body {
+        "CASE WHEN json_valid(payload) THEN json_remove(payload, '$.body') ELSE payload END"
+    } else {
+        "payload"
+    };
+    let mut args = vec![Sv::Integer(query.since_seq.min(i64::MAX as u64) as i64)];
+    let mut sql = format!(
+        "SELECT seq,kind,actor,target,{payload_expr},created_at,client_op_id \
+         FROM events WHERE seq > ?1"
+    );
+    if let Some(max_seq) = query.max_seq {
+        args.push(Sv::Integer(max_seq.min(i64::MAX as u64) as i64));
+        sql.push_str(&format!(" AND seq <= ?{}", args.len()));
+    }
+    // Place `kind`/`target` predicates before `created_at` so SQLite skips reading
+    // `payload` overflow pages on non-matching rows (`payload` precedes `created_at`).
+    if !query.any_of.is_empty() {
+        let mut clauses = Vec::with_capacity(query.any_of.len());
+        for clause in &query.any_of {
+            let mut parts = Vec::new();
+            if !clause.kinds.is_empty() {
+                let mut ph = Vec::with_capacity(clause.kinds.len());
+                for k in &clause.kinds {
+                    args.push(Sv::Text(k.clone()));
+                    ph.push(format!("?{}", args.len()));
+                }
+                parts.push(format!("kind IN ({})", ph.join(",")));
+            }
+            if !clause.targets.is_empty() {
+                if clause.targets.len() <= INLINE_EVENT_TARGETS_LIMIT {
+                    let mut ph = Vec::with_capacity(clause.targets.len());
+                    for t in &clause.targets {
+                        args.push(Sv::Text(t.clone()));
+                        ph.push(format!("?{}", args.len()));
+                    }
+                    parts.push(format!("target IN ({})", ph.join(",")));
+                } else {
+                    let encoded = serde_json::to_string(&clause.targets)
+                        .map_err(|e| format!("encode EventQuery targets: {e}"))?;
+                    args.push(Sv::Text(encoded));
+                    parts.push(format!(
+                        "target IN (SELECT value FROM json_each(?{}))",
+                        args.len()
+                    ));
+                }
+            }
+            if let Some(ref pk) = clause.payload_kind {
+                args.push(Sv::Text(pk.clone()));
+                parts.push(format!(
+                    "CASE WHEN json_valid(payload) AND json_type(payload, '$.kind') = 'text' \
+                     THEN json_extract(payload, '$.kind') END = ?{}",
+                    args.len()
+                ));
+            }
+            if let Some(min_ts) = clause.min_created_at {
+                args.push(Sv::Integer(min_ts));
+                parts.push(format!("created_at >= ?{}", args.len()));
+            }
+            if parts.is_empty() {
+                clauses.push("1=1".to_string());
+            } else {
+                clauses.push(format!("({})", parts.join(" AND ")));
+            }
+        }
+        sql.push_str(&format!(" AND ({})", clauses.join(" OR ")));
+    }
+    if let Some(min_ts) = query.min_created_at {
+        args.push(Sv::Integer(min_ts));
+        sql.push_str(&format!(" AND created_at >= ?{}", args.len()));
+    }
+    if let Some(max_ts) = query.max_created_at {
+        args.push(Sv::Integer(max_ts));
+        sql.push_str(&format!(" AND created_at <= ?{}", args.len()));
+    }
+    let dir = if query.descending { "DESC" } else { "ASC" };
+    args.push(Sv::Integer(query.clamped_limit() as i64));
+    sql.push_str(&format!(" ORDER BY seq {dir} LIMIT ?{}", args.len()));
+    query_rows(c, &sql, args, "events_query", row_to_event)
 }
 pub(crate) fn read_meta_u64_conn(c: &Connection, key: &'static str, default: u64) -> Result<u64, String> {
     let raw: Option<String> = c
@@ -2266,6 +2354,7 @@ impl SqliteBackend {
                 let lim = limit.unwrap_or(500).clamp(1, 5000);
                 query_events_since(c, since_seq, lim).map(R::Events)
             }
+            StoreRead::EventsQuery { query } => query_events_filtered(c, &query).map(R::Events),
             StoreRead::HeadSeq => query_head_seq(c).map(R::HeadSeq),
             StoreRead::AfterCursor => read_after_cursor_conn(c).map(R::AfterCursor),
             StoreRead::SyncMeta => read_sync_meta_conn(c).map(R::SyncMeta),

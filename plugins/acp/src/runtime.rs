@@ -10,6 +10,7 @@ use crate::config::{
     default_runtime_config_value, runtime_config_schema_from_manifest, AcpCredentialMode,
     AcpRuntimeConfig, ResolvedAcpLaunch, DEFAULT_PRESET,
 };
+use crate::presets::BuiltinPreset;
 use crate::protocol::{
     classify_acp_error, elicitation_decision_to_response, elicitation_request_to_interaction,
     mcp_mounts_to_acp_with_bearer, permission_request_to_interaction, select_permission_outcome,
@@ -38,14 +39,12 @@ use impromptu_agents::wire::{
     TurnFailureCode, TurnInput,
 };
 use impromptu_agents::{
-    read_loopback_mcp_bearer_token, usage_event_from_report, AgentEventSink, AgentRuntime,
-    ApiKeySource, ReportContext,
+    default_key_fp8_host_salt, resolve_loopback_mcp_bearer_mount, usage_event_from_report,
+    AgentEventSink, AgentRuntime, ApiKeySource, ReportContext, SecretSlotGuard,
 };
 use impromptu_core::child::{is_sensitive_env_var, ScopedSecretEnv};
 use impromptu_core::lock_or_recover;
-use impromptu_core::redact::{
-    redact_secrets, register_secret_literal, unregister_secret_literal, ZeroizingSecret,
-};
+use impromptu_core::redact::redact_secrets;
 use impromptu_core::rpc::RpcId;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -103,18 +102,6 @@ fn epoch_now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-fn default_host_salt() -> Vec<u8> {
-    let mut material = Vec::from(b"impromptu-acp-key-fp8-v1:".as_slice());
-    if let Ok(h) = std::env::var("HOSTNAME") {
-        material.extend_from_slice(h.as_bytes());
-    }
-    material.push(b':');
-    if let Ok(u) = std::env::var("USER") {
-        material.extend_from_slice(u.as_bytes());
-    }
-    material
-}
-
 fn default_env_lookup() -> EnvLookup {
     Arc::new(|key: &str| std::env::var(key).ok())
 }
@@ -153,6 +140,7 @@ struct SessionEntry {
     interaction_seq: Arc<AtomicU64>,
     usage_cursor: SessionUsageCursor,
     usage_snapshot: RuntimeUsageSnapshot,
+    mcp_bearer: Option<Arc<SecretSlotGuard>>,
     closed: bool,
 }
 
@@ -166,11 +154,12 @@ pub struct AcpRuntime {
     secret_policy: AcpChildSecretPolicy,
     next_seq: AtomicU64,
     sessions: Arc<Mutex<BTreeMap<String, SessionEntry>>>,
+    shutdown_gate: Mutex<()>,
 }
 
 impl AcpRuntime {
     pub fn new() -> Result<Self, String> {
-        Self::with_options(default_host_salt(), default_env_lookup())
+        Self::with_options(default_key_fp8_host_salt(), default_env_lookup())
     }
 
     pub fn with_host_salt(host_salt: Vec<u8>) -> Result<Self, String> {
@@ -196,6 +185,7 @@ impl AcpRuntime {
             secret_policy: AcpChildSecretPolicy::AmbientPassthrough,
             next_seq: AtomicU64::new(1),
             sessions: Arc::new(Mutex::new(BTreeMap::new())),
+            shutdown_gate: Mutex::new(()),
         })
     }
 
@@ -237,6 +227,38 @@ impl AcpRuntime {
 
     pub fn config(&self) -> AcpRuntimeConfig {
         lock_or_recover(&self.config).clone()
+    }
+
+    /// Returns a live descriptor reflecting the currently active hot-reloaded `[plugins.acp]`
+    /// preset, `provider_family`, and default model while keeping `default_config` sparse (`{}`).
+    pub fn current_descriptor(&self) -> AgentRuntimeDescriptor {
+        let cfg = self.config();
+        let mut desc = self.descriptor.clone();
+        let (label, provider, model) = match cfg.preset.as_deref() {
+            Some(name) => {
+                if let Some(builtin) = BuiltinPreset::parse(name) {
+                    let s = builtin.spec();
+                    (
+                        s.id.to_string(),
+                        s.provider_family.to_string(),
+                        s.default_model.map(str::to_string),
+                    )
+                } else if let Some(prof) = cfg.profiles.get(name) {
+                    (
+                        name.to_string(),
+                        prof.provider_family.clone(),
+                        prof.default_model.clone(),
+                    )
+                } else {
+                    (name.to_string(), "custom".to_string(), None)
+                }
+            }
+            None => ("custom".to_string(), "custom".to_string(), None),
+        };
+        desc.provider_family = cfg.provider_family.unwrap_or(provider);
+        desc.default_preset.display_name = Some(format!("ACP ({label})"));
+        desc.default_preset.model = model;
+        desc
     }
 
     pub fn apply_config(&self, cfg: AcpRuntimeConfig) -> Result<(), String> {
@@ -424,6 +446,7 @@ impl AcpRuntime {
 
     /// Terminates and reaps all supervised ACP child process groups immediately.
     pub fn shutdown_all(&self) {
+        let _shutdown = lock_or_recover(&self.shutdown_gate);
         let drained: Vec<SessionEntry> = {
             let mut guard = lock_or_recover(&self.sessions);
             std::mem::take(&mut *guard).into_values().collect()
@@ -434,7 +457,7 @@ impl AcpRuntime {
             if let Some(mut t) = entry.transport.take() {
                 t.shutdown();
             }
-            unregister_secret_literal(&mcp_bearer_slot_for_session(&entry.impromptu_session_id));
+            drop(entry.mcp_bearer.take());
         }
     }
 }
@@ -529,6 +552,7 @@ struct OpenedChild {
     transport: AcpChildTransport,
     init_resp: InitializeResponse,
     pending_system_prompt: Option<String>,
+    mcp_bearer: Option<SecretSlotGuard>,
 }
 
 fn open_acp_child_blocking(
@@ -577,22 +601,19 @@ fn open_acp_child_blocking(
 
     // 2. Convert attenuated MCP mounts per agent's `mcpCapabilities`, attaching the
     // coordinator-minted loopback bearer token (read from its `0600` file, never in `argv`).
-    let bearer_slot = mcp_bearer_slot_for_session(&spec.session_id);
-    let mcp_bearer = resolve_loopback_mcp_bearer(spec).inspect_err(|_| transport.shutdown())?;
-    if let Some((_, ref tok)) = mcp_bearer {
-        let _ = register_secret_literal(&bearer_slot, tok.as_str());
-    }
+    let mcp_bearer = resolve_loopback_mcp_bearer_mount(&spec.mcp_mounts, spec.bridges.as_ref())
+        .inspect_err(|_| transport.shutdown())?;
+    let mcp_bearer_guard = mcp_bearer.as_ref().map(|(_, _, tok)| {
+        SecretSlotGuard::register_mcp_bearer(PLUGIN_NAME, &spec.session_id, tok.as_str())
+    });
     let mcp_servers = mcp_mounts_to_acp_with_bearer(
         &spec.mcp_mounts,
         &init_resp.agent_capabilities.mcp_capabilities,
         mcp_bearer
             .as_ref()
-            .map(|(name, tok)| (name.as_str(), tok.as_str())),
+            .map(|(_, name, tok)| (name.as_str(), tok.as_str())),
     )
-    .inspect_err(|_| {
-        transport.shutdown();
-        unregister_secret_literal(&bearer_slot);
-    })?;
+    .inspect_err(|_| transport.shutdown())?;
     drop(mcp_bearer);
 
     // 3. Attach native `systemPrompt` append when supported, else stage for first prompt turn.
@@ -633,10 +654,7 @@ fn open_acp_child_blocking(
         native_system_prompt,
         hs_timeout,
     )
-    .inspect_err(|_| {
-        transport.shutdown();
-        unregister_secret_literal(&bearer_slot);
-    })?;
+    .inspect_err(|_| transport.shutdown())?;
 
     // 5. Apply optional session mode and config options (`model`, `effort`, explicit overrides).
     if let Err(err) = apply_initial_session_settings(
@@ -648,7 +666,6 @@ fn open_acp_child_blocking(
         hs_timeout,
     ) {
         transport.shutdown();
-        unregister_secret_literal(&bearer_slot);
         return Err(err);
     }
 
@@ -657,39 +674,8 @@ fn open_acp_child_blocking(
         transport,
         init_resp,
         pending_system_prompt,
+        mcp_bearer: mcp_bearer_guard,
     })
-}
-
-fn mcp_bearer_slot_for_session(session_id: &str) -> String {
-    format!("plugins.acp.session.{session_id}.mcp_bearer")
-}
-
-fn resolve_loopback_mcp_bearer(
-    spec: &AgentSessionSpec,
-) -> Result<Option<(String, ZeroizingSecret)>, String> {
-    let mut found: Option<(usize, String, ZeroizingSecret)> = None;
-    for (idx, mount) in spec.mcp_mounts.iter().enumerate() {
-        if let Some(token) = read_loopback_mcp_bearer_token(mount, spec.bridges.as_ref())? {
-            let name = mount.name.trim().to_string();
-            if found.is_some() {
-                return Err(format!(
-                    "duplicate MCP mount '{name}' matches loopback mcp_token_file"
-                ));
-            }
-            found = Some((idx, name, token));
-        }
-    }
-    if let Some((bound_idx, ref bound_name, _)) = found {
-        for (idx, mount) in spec.mcp_mounts.iter().enumerate() {
-            if idx != bound_idx && mount.name.trim().eq_ignore_ascii_case(bound_name) {
-                return Err(format!(
-                    "MCP mount '{}' collides with bearer-bound loopback mount '{bound_name}'",
-                    mount.name.trim()
-                ));
-            }
-        }
-    }
-    Ok(found.map(|(_, name, token)| (name, token)))
 }
 
 fn matching_api_key_auth_method<'a>(
@@ -1058,6 +1044,7 @@ struct TurnJob {
     interaction_seq: Arc<AtomicU64>,
     turn_idle: Arc<tokio::sync::Notify>,
     usage_cursor: SessionUsageCursor,
+    mcp_bearer: Option<Arc<SecretSlotGuard>>,
     bridge: SyncEventBridge,
     sessions: Arc<Mutex<BTreeMap<String, SessionEntry>>>,
 }
@@ -1456,11 +1443,10 @@ fn finish_turn(
     // Restore transport (if still healthy and session not closed) and update cached usage snapshot
     // BEFORE emitting `TurnCompleted` so callers starting the next turn immediately on completion
     // always observe the idle session transport ready.
-    let (should_drop_transport, idle_notify) = {
+    let (should_drop_transport, dropped_bearer) = {
         let mut guard = lock_or_recover(&job.sessions);
         if let Some(entry) = guard.get_mut(&job.rsid) {
             entry.active_turn_id = None;
-            let notify = Arc::clone(&entry.turn_idle);
             entry.usage_cursor = job.usage_cursor;
             if status == TurnCompletionStatus::Completed {
                 entry.turn_seq = job.turn_seq;
@@ -1481,11 +1467,11 @@ fn finish_turn(
                     },
                 );
             }
-            if !entry.closed && transport_alive {
+            if !entry.closed && transport_alive && disconnect_reason.is_none() {
                 entry.transport = Some(job.transport);
-                (None, Some(notify))
+                (None, None)
             } else {
-                (Some(job.transport), Some(notify))
+                (Some(job.transport), entry.mcp_bearer.take())
             }
         } else {
             (Some(job.transport), None)
@@ -1495,7 +1481,6 @@ fn finish_turn(
     if let Some(mut dead) = should_drop_transport {
         dead.shutdown();
     }
-    let _ = idle_notify;
     job.turn_idle.notify_waiters();
 
     let _ = job.bridge.emit_and_wait(
@@ -1512,8 +1497,10 @@ fn finish_turn(
     );
 
     if let Some(reason) = disconnect_reason {
-        job.bridge.notify_disconnected_and_wait(reason);
+        let clean = redact_secrets(&reason);
+        job.bridge.notify_disconnected_and_wait(clean);
     }
+    drop((dropped_bearer, job.mcp_bearer));
 }
 
 fn record_local_usage_snapshot(
@@ -1599,6 +1586,7 @@ impl AgentRuntime for AcpRuntime {
                     interaction_seq: Arc::new(AtomicU64::new(1)),
                     usage_cursor: SessionUsageCursor::default(),
                     usage_snapshot: RuntimeUsageSnapshot::default(),
+                    mcp_bearer: opened.mcp_bearer.map(Arc::new),
                     closed: false,
                 },
             );
@@ -1636,6 +1624,7 @@ impl AgentRuntime for AcpRuntime {
             if !transport.is_alive() {
                 let mut dead = transport;
                 dead.shutdown();
+                entry.mcp_bearer = None;
                 return Err(format!(
                     "ACP session '{runtime_session_id}' subprocess exited before turn start"
                 ));
@@ -1662,6 +1651,7 @@ impl AgentRuntime for AcpRuntime {
                 interaction_seq: Arc::clone(&entry.interaction_seq),
                 turn_idle: Arc::clone(&entry.turn_idle),
                 usage_cursor: entry.usage_cursor,
+                mcp_bearer: entry.mcp_bearer.clone(),
                 bridge,
                 sessions: Arc::clone(&self.sessions),
             }
@@ -1801,7 +1791,7 @@ impl AgentRuntime for AcpRuntime {
         if had_active_turn {
             let _ = tokio::time::timeout(drain_timeout, idle_wait).await;
         }
-        unregister_secret_literal(&mcp_bearer_slot_for_session(&entry.impromptu_session_id));
+        drop(entry.mcp_bearer.take());
         Ok(())
     }
 

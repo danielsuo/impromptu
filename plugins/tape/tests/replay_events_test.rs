@@ -189,7 +189,7 @@ async fn multi_step_turn_exceeding_24_steps_forwards_uncompacted_outputs() {
         last_req.content
     );
     assert!(
-        budget_line.starts_with("[turn step budget: step 26/100 (74 remaining; 25 steps without write progress)")
+        budget_line.starts_with("[turn step budget: step 26/200 (174 remaining; 25 steps without write progress)")
             && budget_line.ends_with(']')
             && !budget_line.contains('\n'),
         "expected single trailing ephemeral step-budget line at step 26, got {:?}",

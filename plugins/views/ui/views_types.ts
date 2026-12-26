@@ -1078,6 +1078,7 @@ export interface ViewsWidgetHost {
   readonly view?: ReadonlySignal<string>;
   readonly state?: UiState;
   readonly offlineCache?: ViewsOfflineCacheLike | null;
+  readonly prefetch?: import('@imp/core/prefetch').PrefetchScheduler;
   readonly subscribeScopedDelta?: import('@imp/core/widgets').SubscribeScopedDelta;
   readonly frameBridge?: FrameHostBridge;
   readonly subscribeStoreDelta?: ViewsSubscribeStoreDelta;

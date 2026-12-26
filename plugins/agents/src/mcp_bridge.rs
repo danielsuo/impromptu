@@ -5,6 +5,7 @@
 //! [`DoorClass`] + [`InboxBroker`] enforcement, durable `cron_trigger_*` persistence, and
 //! [`impromptu_core::redact`] scrubbing on every tool result and error.
 
+use crate::checkpoints::NODE_KIND_AGENT_CHECKPOINT;
 use crate::config::normalize_channel_slug;
 use crate::coordinator::{
     EDGE_ABOUT, EDGE_ASSIGNED_TO, EDGE_DEPENDS_ON, EDGE_DERIVED_FROM, EDGE_RELATES_TO,
@@ -28,7 +29,9 @@ use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::Router;
-use impromptu_core::redact::{ZeroizingSecret, REDACTED};
+use impromptu_core::redact::{
+    register_secret_literal, unregister_secret_literal, ZeroizingSecret, REDACTED,
+};
 use impromptu_core::rpc::validate_json_schema;
 use impromptu_core::{BoxFut, Context, Event, Func, Input};
 use impromptu_store::backend::validate_id;
@@ -108,6 +111,7 @@ pub const FORBIDDEN_MCP_TOOLS: &[&str] = &[
 const RESERVED_SYSTEM_NODE_KINDS: &[&str] = &[
     NODE_KIND_AGENT_SESSION,
     NODE_KIND_AGENT_TAPE,
+    NODE_KIND_AGENT_CHECKPOINT,
     INBOX_NODE_KIND,
     NODE_KIND_CRON_TRIGGER,
 ];
@@ -121,7 +125,6 @@ const ALLOWED_TASK_STATUSES: &[&str] = &[
     "blocked",
     "done",
     "archived",
-    "cancelled",
 ];
 
 fn is_banned_edge_alias(k: &str) -> bool {
@@ -369,6 +372,66 @@ pub fn read_loopback_mcp_bearer_token(
     };
     zero_bytes(&mut buf);
     res
+}
+
+static MCP_BEARER_SLOT_NONCE: AtomicU64 = AtomicU64::new(1);
+
+/// RAII guard unregistering a per-open, nonce-scoped loopback MCP bearer literal from
+/// `core::redact` on drop (close, shutdown, disconnect, or failed open).
+pub struct SecretSlotGuard(String);
+
+impl SecretSlotGuard {
+    /// Registers `secret` under `plugins.<runtime_id>.session.<session_id>.mcp_bearer.<nonce>` so
+    /// concurrent opens, failed opens, and post-crash resumes sharing a `session_id` never clobber
+    /// or leak one another's redaction literal.
+    pub fn register_mcp_bearer(runtime_id: &str, session_id: &str, secret: &str) -> Self {
+        let nonce = MCP_BEARER_SLOT_NONCE.fetch_add(1, Ordering::Relaxed);
+        let slot = format!(
+            "plugins.{}.session.{}.mcp_bearer.{nonce}",
+            runtime_id.trim(),
+            session_id.trim()
+        );
+        let _ = register_secret_literal(&slot, secret);
+        Self(slot)
+    }
+}
+
+impl Drop for SecretSlotGuard {
+    fn drop(&mut self) {
+        unregister_secret_literal(&self.0);
+    }
+}
+
+/// Resolves the unique MCP mount bound to `bridges.mcp_token_file`, returning
+/// `(mount_index, trimmed_name, token)` and failing closed on duplicate matches or
+/// case-insensitive mount-name collisions.
+pub fn resolve_loopback_mcp_bearer_mount(
+    mounts: &[McpMountSpec],
+    bridges: Option<&SessionBridgeRefs>,
+) -> Result<Option<(usize, String, ZeroizingSecret)>, String> {
+    let mut found: Option<(usize, String, ZeroizingSecret)> = None;
+    for (idx, mount) in mounts.iter().enumerate() {
+        if let Some(token) = read_loopback_mcp_bearer_token(mount, bridges)? {
+            let name = mount.name.trim().to_string();
+            if found.is_some() {
+                return Err(format!(
+                    "duplicate MCP mount '{name}' matches loopback mcp_token_file"
+                ));
+            }
+            found = Some((idx, name, token));
+        }
+    }
+    if let Some((bound_idx, ref bound_name, _)) = found {
+        for (idx, mount) in mounts.iter().enumerate() {
+            if idx != bound_idx && mount.name.trim().eq_ignore_ascii_case(bound_name) {
+                return Err(format!(
+                    "MCP mount '{}' collides with bearer-bound loopback mount '{bound_name}'",
+                    mount.name.trim()
+                ));
+            }
+        }
+    }
+    Ok(found)
 }
 
 fn zero_bytes(buf: &mut [u8]) {

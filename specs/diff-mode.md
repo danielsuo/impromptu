@@ -1037,20 +1037,34 @@ carrying `await_targets`. `plugins/swarm` maps them through typed `WaitTarget`
     `data-contrast="more"`, `--imp-text-scale`, `--imp-density`, and
     `prefers-reduced-motion: reduce` (`--imp-motion-scale: 0`, compositor-only,
     `<= 100 ms` response, `<= 16.7 ms` frame pacing).
--   **View-scoped keys (`WhenExpr`: `view.id == 'diff'`):** Suppressed when
-    `isEditableElement` or `hasOpenOverlay` is true; `BUILTIN_DEFAULT_CHORDS`
-    (`Mod+Shift+f`, `Mod+Shift+p`) stays untouched:
-    -   `j` / `k`: next / prev hunk; `Shift+j` / `Shift+k`: next / prev comment;
-        `u` / `Shift+u`: next / prev unresolved thread.
-    -   `[` / `]`: prev / next file (`Files`) or slice (`Tour`).
-    -   `m`: pivot `Tour` <-> `Files` on the active hunk/line.
-    -   `s`: unified / split (`>= 1024 px`); `w`: wrap; `e`: expand nearest
-        context gap; `b`: toggle blame gutter (when `caps.blame`).
-    -   `r`: toggle reviewed on active file/slice; `g`: focus path/symbol
-        filter.
-    -   `c`: comment on focused line/range/hunk/slice; `Shift+c`: toggle hunk in
-        `multi_hunk` selection.
-    -   `Mod+Enter`: submit composer; `Escape`: close composer/sheet/selection
+-   **View-scoped keys (`plugins/diff/plugin.toml` `[[ui.shortcuts]]`):**
+    Dispatched as `diff.*` `CommandSpec`s over the shared Workbench `KeyEngine`
+    (zero ad-hoc `keydown` shortcut map), editable live in Settings -> Keyboard
+    Shortcuts (`[ui.shortcuts.plugins.diff]`), and scoped to
+    `view.id == 'diff' && !focus.editable && !focus.capture && !overlay.open`
+    (also guarded against IME, `<imp-filter-box>`, and open overlays; global
+    Workbench/Views defaults stay untouched). Without an open snapshot, only
+    `diff.hunk.{next,prev}` step the change picker rows:
+    -   `j` / `k` (`diff.hunk.{next,prev}`): next / prev hunk (or picker row);
+        `Shift+j` / `Shift+k` (`diff.comment.{next,prev}`): next / prev
+        comment; `u` / `Shift+u` (`diff.unresolved.{next,prev}`): next / prev
+        unresolved thread.
+    -   `[` / `]` (`diff.unit.{prev,next}`): prev / next file (`Files`) or
+        slice (`Tour`).
+    -   `m` (`diff.pivot`): pivot `Tour` <-> `Files` on the active hunk/line.
+    -   `s` (`diff.mode.toggle`): unified / split (`>= 1024 px`); `w`
+        (`diff.wrap.toggle`): wrap; `e` (`diff.context.expand`): expand nearest
+        context gap; `b` (`diff.blame.toggle`): toggle blame gutter (when
+        `caps.blame`).
+    -   `r` (`diff.reviewed.toggle`): toggle reviewed on active file/slice; `g`
+        (`diff.filter.focus`, `minimal` preset; unbound `""` in
+        `standard`/`vim`/`emacs` to preserve `g`-prefix chords): focus
+        path/symbol filter.
+    -   `c` (`diff.comment.open`): comment on focused line/range/hunk/slice;
+        `Shift+c` (`diff.multihunk.toggle`): toggle hunk in `multi_hunk`
+        selection.
+    -   Tier-2 local (non-remappable): `Arrow*`/`Home`/`End` list/tree roving,
+        `Mod+Enter` submit composer, `Escape` close composer/sheet/selection
         and restore focus.
 -   **Accessibility & symmetry:** Explicit `+` / `-` / ` ` markers
     (`user-select: none` for clean copy), `<ins>` / `<del>` intra-line spans,

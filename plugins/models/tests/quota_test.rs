@@ -1696,3 +1696,144 @@ fn effective_headroom_fraction_tightest_profile_selection_and_solo_preset_quota_
     assert!((qg.warn_at_ratio - 0.75).abs() < 1e-9);
 }
 
+#[test]
+fn guardrail_axis_unavailable_pool_total_preserves_none_remaining_fraction() {
+    let now_ms = 1_800_000_000_000_i64;
+    // Share-based axis with unavailable pool_total and usage well above min_floor must NOT
+    // collapse its ceiling to min_floor (which would report 0.0 remaining / exhausted).
+    let unavail_axis = GuardrailAxis::from_series(
+        GuardrailAxisKind::Qps,
+        Some("req/s".into()),
+        CapabilityValue::reported(5.0, now_ms),
+        CapabilityValue::unavailable(UnavailableReason::StaleOrUnreachable),
+        CapabilityValue::unavailable(UnavailableReason::StaleOrUnreachable),
+        Some(0.25),
+        Some(1.0),
+    );
+    assert_eq!(unavail_axis.effective_ceiling(), None);
+    assert_eq!(unavail_axis.proximity(), None);
+
+    let profile = QuotaProfile {
+        bucket_key: "slot:shared-a".into(),
+        provider: "prov".into(),
+        surface: "prod".into(),
+        bucket_id: "shared-a".into(),
+        display_name: "Shared A".into(),
+        sharing_scope: SharingScope::SharedPool,
+        pool_kind: QuotaPoolKind::Slot,
+        stale_after_ms: DEFAULT_QUOTA_STALE_AFTER_MS,
+        updated_ms: now_ms,
+        constraints: vec![QuotaConstraint::SharedPoolGuardrail {
+            id: "shared_guardrail".into(),
+            window_ms: 300_000,
+            sample_ts_ms: Some(now_ms),
+            require_overload: true,
+            endpoint_overloaded: None,
+            overload_error_rate: None,
+            clamp_hours: None,
+            upstream_lag_ms: None,
+            volume_floor_met: None,
+            would_trigger: None,
+            completeness: GuardrailCompleteness::LocalOnly,
+            axes: vec![unavail_axis],
+        }],
+        ..Default::default()
+    }
+    .normalized()
+    .unwrap();
+    assert_eq!(profile.min_remaining_fraction_at(now_ms), None);
+    let snaps = impromptu_models::snapshots_from_profile(&profile);
+    assert_eq!(snaps.len(), 1);
+    assert_eq!(snaps[0].pool_total, None);
+    assert_eq!(snaps[0].remaining_fraction, None);
+    assert_eq!(snaps[0].limit_units, None);
+
+    // Lagging zero pool while actively sending traffic (mine > 0, share > 0) stays unknown
+    // rather than collapsing to min_floor; a truly idle zero pool (mine == 0) keeps min_floor.
+    let lagging_zero_pool = GuardrailAxis::from_series(
+        GuardrailAxisKind::InputTps,
+        Some("tok/s".into()),
+        CapabilityValue::unavailable(UnavailableReason::NoSamplesInEpoch),
+        CapabilityValue::reported(20_000.0, now_ms),
+        CapabilityValue::reported(0.0, now_ms),
+        Some(0.25),
+        Some(25_000.0),
+    );
+    assert_eq!(lagging_zero_pool.effective_ceiling(), None);
+    assert_eq!(lagging_zero_pool.proximity(), None);
+
+    let idle_zero_pool = GuardrailAxis::from_series(
+        GuardrailAxisKind::InputTps,
+        Some("tok/s".into()),
+        CapabilityValue::unavailable(UnavailableReason::NoSamplesInEpoch),
+        CapabilityValue::reported(0.0, now_ms),
+        CapabilityValue::reported(0.0, now_ms),
+        Some(0.25),
+        Some(25_000.0),
+    );
+    assert_eq!(idle_zero_pool.effective_ceiling(), Some(25_000.0));
+    assert_eq!(idle_zero_pool.proximity(), Some(0.0));
+
+    // Pure static floor (no share component) still applies when pool_total is unavailable.
+    let static_floor = GuardrailAxis::from_series(
+        GuardrailAxisKind::Qps,
+        Some("req/s".into()),
+        CapabilityValue::reported(1.0, now_ms),
+        CapabilityValue::unavailable(UnavailableReason::ProviderDoesNotReport),
+        CapabilityValue::unavailable(UnavailableReason::ProviderDoesNotReport),
+        None,
+        Some(2.0),
+    );
+    assert_eq!(static_floor.effective_ceiling(), Some(2.0));
+
+    // Known positive pool computes max(min_floor, limit_share * max(pool_total, mine)).
+    let known_pool = GuardrailAxis::from_series(
+        GuardrailAxisKind::Qps,
+        Some("req/s".into()),
+        CapabilityValue::reported(5.0, now_ms),
+        CapabilityValue::unavailable(UnavailableReason::NoSamplesInEpoch),
+        CapabilityValue::reported(100.0, now_ms),
+        Some(0.25),
+        Some(1.0),
+    );
+    assert_eq!(known_pool.effective_ceiling(), Some(25.0));
+    assert!((known_pool.proximity().unwrap() - 0.2).abs() < 1e-9);
+}
+
+#[test]
+fn load_declarative_virtual_models_validates_and_propagates_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("missing.toml");
+    assert!(impromptu_models::load_declarative_virtual_models(&missing).unwrap().is_empty());
+
+    let cfg = dir.path().join("config.toml");
+    std::fs::write(
+        &cfg,
+        r#"
+[models]
+default = "pool-worker"
+quota_dial = "custom"
+
+[[models.virtual]]
+id = "pool-worker"
+candidates = ["pool-a-high", "pool-b-high"]
+sticky = "branch_sticky"
+sharded = true
+shard_count = 2
+"#,
+    )
+    .unwrap();
+    let map = impromptu_models::load_declarative_virtual_models(&cfg).unwrap();
+    let vm = map.get("pool-worker").expect("pool-worker loaded");
+    assert_eq!(vm.candidates, vec!["pool-a-high", "pool-b-high"]);
+    assert!(vm.sharded);
+    assert_eq!(vm.shard_count, Some(2));
+
+    std::fs::write(&cfg, "[[models.virtual]]\nid = \"bad\"\ncandidates = []\n").unwrap();
+    let err = impromptu_models::load_declarative_virtual_models(&cfg).unwrap_err();
+    assert!(err.contains("at least one candidate"), "err={err}");
+
+    std::fs::write(&cfg, "[models\nbroken = true\n").unwrap();
+    assert!(impromptu_models::load_declarative_virtual_models(&cfg).is_err());
+}
+

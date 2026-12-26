@@ -283,7 +283,9 @@ impl GuardrailAxis {
     }
 
     /// Effective per-user ceiling `max(min_floor, limit_share * max(pool_total, mine))`, or `None`
-    /// when neither a share ceiling with a known positive pool nor a static floor applies.
+    /// when a share-based axis (`limit_share > 0`) has an unavailable or lagging-zero
+    /// (`pool_total == 0` while `mine > 0`) denominator, or when neither a share ceiling with a
+    /// known positive pool nor a static floor applies.
     pub fn effective_ceiling(&self) -> Option<f64> {
         let floor = self.min_floor.filter(|f| f.is_finite() && *f >= 0.0);
         let limit_share = self.limit_share.filter(|s| s.is_finite() && *s >= 0.0);
@@ -293,6 +295,10 @@ impl GuardrailAxis {
         match (floor, limit_share, eff_pool) {
             (Some(f), Some(s), Some(p)) if p > 0.0 => Some(f.max(s * p)),
             (None, Some(s), Some(p)) if p > 0.0 => Some(s * p),
+            // Never clamp an unknown or lagging-zero shared-pool denominator (while `mine > 0`)
+            // down to `min_floor`, which inflates usage or makes healthy pools look 0% remaining.
+            (_, Some(s), None) if s > 0.0 => None,
+            (_, Some(s), Some(p)) if p <= 0.0 && s > 0.0 && mine > 0.0 => None,
             (Some(f), _, _) if f > 0.0 => Some(f),
             (Some(0.0), Some(0.0), _) => Some(0.0),
             (None, Some(0.0), _) => Some(0.0),

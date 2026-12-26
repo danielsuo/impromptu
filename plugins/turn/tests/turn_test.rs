@@ -8,7 +8,8 @@ use impromptu_turn::{DoorClass, Message, ModelReply, Part, StatePatch, ToolCall}
 use impromptu_services::{ContextPolicyExt, ToolPolicy};
 use impromptu_turn::{
     run_single_turn_prompt, run_turn_loop, run_turn_loop_with, TurnConfig, Turn,
-    DEFAULT_MAX_MODEL_RETRIES, TURN_CONFIG_KEY, TURN_ERROR_EVENT, TURN_STATE_KEY,
+    DEFAULT_MAX_MODEL_RETRIES, DEFAULT_MAX_STEPS_PER_TURN, TURN_CONFIG_KEY, TURN_ERROR_EVENT,
+    TURN_STATE_KEY,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -2316,8 +2317,10 @@ async fn turn_step_budget_wire_notice_paces_drift_zero_edits_compaction_and_fina
     );
     assert!(
         seen[10].contains("[turn step budget: step 11/12 (1 remaining before hard abort)")
-            && seen[11].contains("[turn step budget: step 12/12 (0 remaining before hard abort)"),
-        "steps 11-12 missing final countdown notices: {:?} / {:?}",
+            && seen[10].contains("last step for tool calls")
+            && seen[11].contains("[turn step budget: step 12/12 (0 remaining before hard abort)")
+            && seen[11].contains("final model step; do not call tools"),
+        "steps 11-12 missing final countdown/wrap-up notices: {:?} / {:?}",
         seen[10],
         seen[11]
     );
@@ -2327,6 +2330,117 @@ async fn turn_step_budget_wire_notice_paces_drift_zero_edits_compaction_and_fina
         }),
         "step-budget and compaction notices must never mutate persisted TurnState.messages"
     );
+}
+
+#[tokio::test]
+async fn turn_default_step_cap_is_200_wraps_up_cleanly_and_honors_explicit_overrides() {
+    assert_eq!(DEFAULT_MAX_STEPS_PER_TURN, 200);
+    assert_eq!(TurnConfig::default().max_steps_per_turn, 200);
+    assert_eq!(TurnConfig::from_plugin_value(&Value::Null).unwrap().max_steps_per_turn, 200);
+    assert_eq!(TurnConfig::from_plugin_value(&json!({})).unwrap().max_steps_per_turn, 200);
+    for explicit in [0u32, 1, 50, 100, 300] {
+        let from_val =
+            TurnConfig::from_plugin_value(&json!({"max_steps_per_turn": explicit})).unwrap();
+        assert_eq!(from_val.max_steps_per_turn, explicit);
+        let overlaid = TurnConfig::default()
+            .effective_for_config_val(Some(&json!({"max_steps_per_turn": explicit})))
+            .unwrap();
+        assert_eq!(overlaid.max_steps_per_turn, explicit);
+    }
+
+    // Default TurnConfig progresses past step 101, keeps the 25-step read-drift nudge, emits the
+    // final-window checkpoint/wrap-up notices at 190/199/200, and completes cleanly on step 200
+    // when the model finishes with a text-only checkpoint reply.
+    let notices: Arc<Mutex<Vec<(usize, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let notices_c = Arc::clone(&notices);
+    let call_idx = Arc::new(AtomicUsize::new(0));
+    let call_idx_c = Arc::clone(&call_idx);
+    let model = Arc::new(MockModel::dynamic(move |msgs| {
+        let step = call_idx_c.fetch_add(1, Ordering::SeqCst) + 1;
+        if matches!(step, 25 | 26 | 101 | 189 | 190 | 199 | 200) {
+            let last = msgs
+                .iter()
+                .rfind(|m| m.role == "user")
+                .map(|m| m.content.clone())
+                .unwrap_or_default();
+            notices_c.lock().unwrap().push((step, last));
+        }
+        if step < 200 {
+            let tool = if step == 26 { "edit_file" } else { "read_file" };
+            reply_calls(vec![tc("c", tool, json!({"s": step}))])
+        } else {
+            reply_text("checkpoint-at-200")
+        }
+    }));
+    let mut ctx = Context::with_model(model).with(|c| {
+        Turn::default().register(c);
+        c.tool(Func::tool(spec_t("read_file"), |_| async { Ok(Output::text("ok")) }));
+        c.tool(Func::tool(spec_t("edit_file"), |_| async { Ok(Output::text("ok")) }));
+    });
+    let q = EventQueue::default();
+    q.push(ext("long task"));
+    q.push(Event::new("shutdown", json!(null)));
+    ctx.event_queue = Some(q);
+    let out = run_turn_loop(&mut ctx).await.unwrap();
+    assert_eq!(out.as_text(), Some("checkpoint-at-200"));
+    assert_eq!(call_idx.load(Ordering::SeqCst), 200);
+
+    let captured = std::mem::take(&mut *notices.lock().unwrap());
+    let at = |s: usize| captured.iter().find(|(k, _)| *k == s).unwrap().1.as_str();
+    assert!(!at(25).contains("[turn step budget:"), "step 25: {}", at(25));
+    assert!(
+        at(26).contains("[turn step budget: step 26/200 (174 remaining; 25 steps without write progress)"),
+        "step 26: {}",
+        at(26)
+    );
+    assert!(!at(101).contains("before hard abort"), "step 101: {}", at(101));
+    assert!(!at(189).contains("before hard abort"), "step 189: {}", at(189));
+    assert!(
+        at(190).contains("[turn step budget: step 190/200 (10 remaining before hard abort)")
+            && at(190).contains("checkpoint in-flight work"),
+        "step 190: {}",
+        at(190)
+    );
+    assert!(
+        at(199).contains("[turn step budget: step 199/200 (1 remaining before hard abort)")
+            && at(199).contains("last step for tool calls"),
+        "step 199: {}",
+        at(199)
+    );
+    assert!(
+        at(200).contains("[turn step budget: step 200/200 (0 remaining before hard abort)")
+            && at(200).contains("final model step; do not call tools"),
+        "step 200: {}",
+        at(200)
+    );
+
+    // Calling a tool on step 200 still runs that checkpoint tool call, then aborts at step 201
+    // with the exact downstream-parsed step-cap message.
+    let overflow_idx = Arc::new(AtomicUsize::new(0));
+    let oi = Arc::clone(&overflow_idx);
+    let tool_runs = Arc::new(AtomicUsize::new(0));
+    let tr = Arc::clone(&tool_runs);
+    let overflow_model = Arc::new(MockModel::dynamic(move |_| {
+        let step = oi.fetch_add(1, Ordering::SeqCst) + 1;
+        reply_calls(vec![tc("c", "edit_file", json!({"s": step}))])
+    }));
+    let mut ctx2 = Context::with_model(overflow_model).with(|c| {
+        Turn::default().register(c);
+        c.tool(Func::tool(spec_t("edit_file"), move |_| {
+            let tr = Arc::clone(&tr);
+            async move {
+                tr.fetch_add(1, Ordering::SeqCst);
+                Ok(Output::text("saved"))
+            }
+        }));
+    });
+    let q2 = EventQueue::default();
+    q2.push(ext("overflow"));
+    q2.push(Event::new("shutdown", json!(null)));
+    ctx2.event_queue = Some(q2);
+    let err = run_turn_loop(&mut ctx2).await.unwrap_err();
+    assert_eq!(err, "[turn step cap reached: step 201 exceeds max_steps_per_turn 200]");
+    assert_eq!(tool_runs.load(Ordering::SeqCst), 200);
 }
 
 #[tokio::test]

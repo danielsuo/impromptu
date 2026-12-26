@@ -416,7 +416,7 @@ pub(crate) fn is_tool_tier3_in_store(store: &Store, tool_name: &str) -> bool {
         })
 }
 
-fn active_grants_for_principal(
+pub(crate) fn active_grants_for_principal(
     store: &Store,
     principal: &str,
     now_ms: i64,
@@ -545,6 +545,15 @@ pub(crate) fn check_explicit_deny_tool_grant(
             ));
         }
     };
+    check_explicit_deny_in_grants(&rows, principal, q)
+}
+
+/// Evaluates explicit `Deny` [`ToolGrant`]s against preloaded active rows for `principal`.
+pub(crate) fn check_explicit_deny_in_grants(
+    rows: &[VersionedRow<ToolGrant>],
+    principal: &str,
+    q: &RuntimeGrantQuery<'_>,
+) -> Option<String> {
     for row in rows {
         if matches!(ToolGrantEffect::parse(&row.effect), Ok(ToolGrantEffect::Deny))
             && grant_matches_query(&row.scope, row.target.as_deref(), q, false)

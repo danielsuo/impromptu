@@ -26,6 +26,8 @@ pub mod channel_policy;
 #[cfg(feature = "store")]
 pub mod conversation;
 #[cfg(feature = "store")]
+pub mod dag_reconcile;
+#[cfg(feature = "store")]
 pub mod dedup;
 #[cfg(feature = "store")]
 pub mod edges;
@@ -255,6 +257,16 @@ pub use conversation::{
     MAX_SOURCE_VIEW_LEN, MESSAGE_TAG, THREAD_FORKED_EVENT, VIEW_TAG_PREFIX,
 };
 #[cfg(feature = "store")]
+pub use dag_reconcile::{
+    collect_residual_bottlenecks, compute_bottleneck_fingerprint, is_resource_exhaustion_error,
+    parse_mem_available_bytes, BottleneckKind, DagBottleneck, DagReconcileConfig,
+    DagReconcileSummary, DagReconcileReason, ResourceProbe, ResourceSnapshot,
+    SystemResourceProbe, DAG_RECONCILE_PREFIX, DAG_RECONCILE_SOURCE,
+    DEFAULT_DAG_RECONCILE_INTERVAL_SECS, DEFAULT_DAG_RECONCILE_WAKE_COOLDOWN_SECS,
+    DEFAULT_MIN_FREE_DISK_MIB, DEFAULT_MIN_FREE_MEM_MIB, EVENT_DAG_RECONCILE,
+    MAX_DAG_RECONCILE_INTERVAL_SECS, MAX_DAG_RECONCILE_WAKE_COOLDOWN_SECS, MAX_RESOURCE_FLOOR_MIB,
+};
+#[cfg(feature = "store")]
 pub use dedup::{
     find_similar_tags_and_nodes, merge_tags, node_merge, node_tag_jaccard, tag_similarity_score,
     MergeTagsReq, MergeTagsResult, NodeMergeReq, SimilarNode, SimilarTag, SimilarityReport,
@@ -268,12 +280,14 @@ pub use edges::{
     derived_work_for_message, derived_work_for_messages,
     is_actor_subject_edge_kind, is_authorized_supervisor_caller, is_dependency_edge_kind,
     is_node_ready, is_node_resolved_default, is_non_post_node, is_non_post_tag,
-    is_swarm_control_event, is_urgent_event, is_urgent_event_for, is_valid_channel_ident,
+    is_swarm_control_event, is_task_prereq_resolved, is_task_prereq_verified_submitted,
+    is_urgent_event, is_urgent_event_for, is_valid_channel_ident,
     is_valid_channel_name, is_valid_origin_message, is_valid_plugin_channel_name,
     is_valid_user_channel_name,
     list_registered_plugin_channels, list_registered_user_channels, node_readiness,
     origin_message_ids, origin_messages_for, parse_channel_name, parse_plugin_channel_node,
-    parse_user_channel_name, parse_user_channel_node, resolve_about_tag_plugin_channel,
+    parse_user_channel_name, parse_user_channel_node, requires_promoted_prereqs,
+    resolve_about_tag_plugin_channel,
     resolve_node_channel, resolve_node_plugin_channel, resolve_origin_message, steer_in_store,
     swarm_protected_writes_rules, swarm_watcher_hooks, watcher_cursor_get, watcher_cursor_set,
     with_swarm_watch_defaults, with_swarm_watcher_defaults, BlockingDep, BlockingDepState,
@@ -292,7 +306,7 @@ pub use edges::{
     EVENT_KIND_STEER, EVENT_TASK_UNBLOCKED,
     MAIN_CHANNEL, MAIN_CHANNEL_TAG, MAX_CHANNEL_DESCRIPTION_CHARS, NON_POST_NODE_TAGS, NOTE_TAG,
     PLUGIN_CHANNEL_PREFIX, STATUS_DONE, STATUS_TODO, SWARM_CONTROL_KINDS, SWARM_URGENT_FIELDS,
-    SWARM_URGENT_KINDS, TAG_PLUGIN_CHANNEL, TAG_TASK,
+    SWARM_URGENT_KINDS, TAG_PLUGIN_CHANNEL, TAG_REQUIRES_PROMOTED, TAG_TASK,
     TAG_USER_CHANNEL,
 };
 #[cfg(feature = "store")]
@@ -381,7 +395,8 @@ pub use role_fork::{
     RoleForkCoordinator, RoleForkPolicy, TurnCheckpoint, WakeForkDecision, ENV_FORK_OF,
     ENV_FORK_ORIGIN_THREAD, ENV_FORK_PREFIX_PATH, ENV_FORK_PRINCIPAL, ENV_FORK_READ_ONLY,
     ENV_FORK_TURN_ID, ENV_SWARM_AGENT, FORK_FOLLOWUP_SOURCE, FORK_PREFIX_SNAPSHOT_VERSION,
-    FORK_RECOVERY_SOURCE, FORK_WAKE_PREFIX, MAX_FORK_PREFIX_SNAPSHOT_BYTES, MAX_FORK_PRINCIPAL_LEN,
+    FORK_RECOVERY_SOURCE, FORK_WAKE_PREFIX, FRESH_FORK_TURN_ID, MAX_FORK_PREFIX_SNAPSHOT_BYTES,
+    MAX_FORK_PRINCIPAL_LEN,
     META_FORKED_FROM_TURN_ID, META_FORK_OF, META_FORK_ORIGIN_THREAD, META_FORK_READ_ONLY,
     META_LAST_COMMITTED_PREFIX_PATH, META_LAST_COMMITTED_SESSION_ID, META_LAST_COMMITTED_TAPE_PATH,
     META_LAST_COMMITTED_TURN_ID, META_LAST_TURN_STATUS, SIDE_QUESTION_BOUNDARY_TAG,

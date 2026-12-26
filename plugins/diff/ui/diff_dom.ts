@@ -25,8 +25,10 @@ import { defineTextarea } from '@imp/components/textarea';
 
 import type { DiffViewMode, DiffViewSelection, ImpDiffView } from '@imp/components/diff_view';
 import { isInHorizontalScroller } from '@imp/components/nav_stack';
+import type { CommandContext, CommandSpec } from '@imp/core/dispatch';
+import type { Capability, DoorClass } from '@imp/core/doors';
 import { type DrivableHandle, attachDrivable } from '@imp/core/drivable';
-import { hasOpenOverlay, isEditableElement } from '@imp/core/focus';
+import { hasOpenOverlay, isEditableElement, isRovingTypeaheadActive } from '@imp/core/focus';
 import { isSafeUrl } from '@imp/core/format';
 import { attachDrag, isInOsEdgeGuard } from '@imp/core/gesture';
 import { createPlatformAdapter } from '@imp/core/host/platform';
@@ -277,23 +279,26 @@ export function syncDelayedSkeleton(host: HTMLElement, lines: number, visible: b
   syncChildren(host, [mkSkeleton(host.ownerDocument, lines)]);
 }
 
-/** Moves keyboard focus across a vertical list of items (ArrowUp/Down, Home/End, optional j/k). */
-export function handleListNavKey(ev: KeyboardEvent, container: HTMLElement, selector: string, allowJk = false): boolean {
-  if (ev.defaultPrevented || ev.isComposing || ev.ctrlKey || ev.metaKey || ev.altKey) return false;
-  const k = ev.key;
-  const isDown = k === 'ArrowDown' || (allowJk && k === 'j');
-  const isUp = k === 'ArrowUp' || (allowJk && k === 'k');
-  if (!isDown && !isUp && k !== 'Home' && k !== 'End') return false;
+/** Moves keyboard focus across a vertical list of items (step `-1`/`1`, `home`, or `end`). */
+export function stepListNav(container: HTMLElement, selector: string, step: -1 | 1 | 'home' | 'end'): boolean {
   const items = Array.from(container.querySelectorAll<HTMLElement>(selector));
   if (!items.length) return false;
   const active = container.ownerDocument.activeElement;
   const idx = items.findIndex((it) => it === active || (typeof Node !== 'undefined' && active instanceof Node && it.contains(active)));
-  const next = k === 'Home' ? 0
-    : k === 'End' ? items.length - 1
-    : idx < 0 ? (isDown ? 0 : items.length - 1)
-    : Math.max(0, Math.min(items.length - 1, idx + (isDown ? 1 : -1)));
-  ev.preventDefault();
+  const next = step === 'home' ? 0
+    : step === 'end' ? items.length - 1
+    : idx < 0 ? (step > 0 ? 0 : items.length - 1)
+    : Math.max(0, Math.min(items.length - 1, idx + step));
   items[next]?.focus();
+  return true;
+}
+
+export function handleListNavKey(ev: KeyboardEvent, container: HTMLElement, selector: string): boolean {
+  if (ev.defaultPrevented || ev.isComposing || ev.ctrlKey || ev.metaKey || ev.altKey) return false;
+  const k = ev.key;
+  const step = k === 'ArrowDown' ? 1 : k === 'ArrowUp' ? -1 : k === 'Home' ? 'home' : k === 'End' ? 'end' : null;
+  if (step === null || !stepListNav(container, selector, step)) return false;
+  ev.preventDefault();
   return true;
 }
 
@@ -391,16 +396,22 @@ export interface DiffKeyHandlers {
   readonly isActive: () => boolean;
   readonly hasSnapshot: () => boolean;
   readonly onEscape: (opts?: { readonly nonEmptyEditable?: boolean; readonly fromShell?: boolean }) => boolean;
-  readonly onPickerKey?: (ev: KeyboardEvent) => void;
+  readonly onPickerStep?: (delta: -1 | 1) => boolean;
   readonly stepComment: (delta: -1 | 1, unresolvedOnly: boolean) => void;
   readonly expandContext: () => void;
   readonly toggleReviewed: () => void;
   readonly focusFilter: () => void;
   readonly toggleMultiHunk: () => void;
   readonly openComment: () => void;
+  readonly registerCommand?: (spec: CommandSpec, signal: AbortSignal) => void;
+  readonly page?: HTMLElement;
+  readonly forwardKeyDown?: (ev: KeyboardEvent) => boolean;
 }
 
-/** Binds view-scoped Diff Mode keyboard shortcuts (specs/diff-mode.md). */
+const DIFF_BLOCKED_TARGET_SEL = 'imp-omnibox, imp-composer, imp-filter-box, imp-select, [data-focus-capture]:not([data-focus-capture="false"])';
+const DIFF_OVERLAY_SEL = 'imp-dialog[open], imp-confirm-gate[open], imp-popover[open]:not([data-hud]), imp-menu[open], imp-select[open], imp-sheet[open], imp-drawer[open]:not([pin="docked"]), imp-omnibox[open], imp-omnibox[data-page-search], dialog[open]';
+
+/** Binds Tier-2 Escape unwind and registers Diff Mode `[[ui.shortcuts]]` commands (specs/diff-mode.md). */
 export function bindDiffKeys(doc: Document, signal: AbortSignal, cb: DiffCallbacks, h: DiffKeyHandlers): void {
   doc.addEventListener('imp-workbench-escape', (ev) => {
     if (!h.isActive() || ev.defaultPrevented || hasOpenOverlay(doc)) return;
@@ -408,42 +419,86 @@ export function bindDiffKeys(doc: Document, signal: AbortSignal, cb: DiffCallbac
     if (h.onEscape({ nonEmptyEditable: Boolean(d?.nonEmptyEditable), fromShell: true })) ev.preventDefault();
   }, { signal });
   doc.addEventListener('keydown', (ev) => {
-    if (!h.isActive() || ev.defaultPrevented || ev.isComposing || ev.keyCode === 229 || ev.ctrlKey || ev.metaKey || ev.altKey) return;
-    if (ev.key === 'Escape') {
-      if (!ev.shiftKey && !hasOpenOverlay(doc)) {
-        const ae = doc.activeElement;
-        const nonEmptyEditable = isEditableElement(ae) && !ae?.closest?.('imp-filter-box');
-        if (h.onEscape({ nonEmptyEditable, fromShell: false })) ev.preventDefault();
-      }
-      return;
-    }
-    if (isEditableElement(doc.activeElement) || hasOpenOverlay(doc)) return;
-    if (!h.hasSnapshot()) {
-      if (ev.key === 'j' || ev.key === 'k') h.onPickerKey?.(ev);
-      return;
-    }
-    const map: Record<string, () => void> = {
-      j: () => cb.onStepHunk(1),
-      k: () => cb.onStepHunk(-1),
-      J: () => h.stepComment(1, false),
-      K: () => h.stepComment(-1, false),
-      u: () => h.stepComment(1, true),
-      U: () => h.stepComment(-1, true),
-      '[': () => cb.onStepUnit(-1),
-      ']': () => cb.onStepUnit(1),
-      m: () => cb.onPivot(),
-      s: () => cb.onToggleMode(),
-      w: () => cb.onToggleWrap(),
-      e: h.expandContext,
-      b: () => cb.onToggleBlame(),
-      r: h.toggleReviewed,
-      g: h.focusFilter,
-      C: h.toggleMultiHunk,
-      c: h.openComment,
-    };
-    const fn = map[ev.key];
-    if (fn) { ev.preventDefault(); fn(); }
+    if (ev.key !== 'Escape' || ev.shiftKey || !h.isActive() || ev.defaultPrevented || ev.isComposing || ev.keyCode === 229 || ev.ctrlKey || ev.metaKey || ev.altKey || hasOpenOverlay(doc)) return;
+    const ae = doc.activeElement;
+    const nonEmptyEditable = isEditableElement(ae) && !ae?.closest?.('imp-filter-box');
+    if (h.onEscape({ nonEmptyEditable, fromShell: false })) ev.preventDefault();
   }, { signal });
+  // Inside Diff Mode, route standalone <imp-diff-view>'s built-in j/k/c/e keys straight to the
+  // shared Workbench KeyEngine so rebound/unbound diff.* shortcuts govern focused diff rows too.
+  if (h.page && h.forwardKeyDown) {
+    const fwd = h.forwardKeyDown;
+    h.page.addEventListener('keydown', (ev) => {
+      const k = ev.key;
+      if (
+        (k !== 'j' && k !== 'k' && k !== 'c' && k !== 'e')
+        || ev.defaultPrevented || ev.isComposing || ev.keyCode === 229
+        || ev.ctrlKey || ev.metaKey || ev.altKey || ev.shiftKey
+        || !h.isActive() || hasOpenOverlay(doc)
+      ) return;
+      const t = ev.target && (ev.target as Node).nodeType === 1 ? (ev.target as Element) : null;
+      if (
+        !t?.closest?.('imp-diff-view')
+        || t.closest('[data-part="annotation-body"]')
+        || t.closest(DIFF_BLOCKED_TARGET_SEL)
+        || isEditableElement(t)
+        || isRovingTypeaheadActive(t)
+      ) return;
+      ev.stopPropagation();
+      fwd(ev);
+    }, { capture: true, signal });
+  }
+  if (!h.registerCommand) return;
+  const cmds: ReadonlyArray<readonly [string, string, string, DoorClass, Capability, () => void, (-1 | 1)?]> = [
+    ['diff.hunk.next', 'Diff: Next hunk', 'Move to the next diff hunk or change picker row.', 'read', 'ui.navigate', () => cb.onStepHunk(1), 1],
+    ['diff.hunk.prev', 'Diff: Previous hunk', 'Move to the previous diff hunk or change picker row.', 'read', 'ui.navigate', () => cb.onStepHunk(-1), -1],
+    ['diff.comment.next', 'Diff: Next comment', 'Jump to the next review comment thread.', 'read', 'ui.navigate', () => h.stepComment(1, false)],
+    ['diff.comment.prev', 'Diff: Previous comment', 'Jump to the previous review comment thread.', 'read', 'ui.navigate', () => h.stepComment(-1, false)],
+    ['diff.unresolved.next', 'Diff: Next unresolved', 'Jump to the next unresolved review thread.', 'read', 'ui.navigate', () => h.stepComment(1, true)],
+    ['diff.unresolved.prev', 'Diff: Previous unresolved', 'Jump to the previous unresolved review thread.', 'read', 'ui.navigate', () => h.stepComment(-1, true)],
+    ['diff.unit.prev', 'Diff: Previous file or slice', 'Move to the previous file or tour slice.', 'read', 'ui.navigate', () => cb.onStepUnit(-1)],
+    ['diff.unit.next', 'Diff: Next file or slice', 'Move to the next file or tour slice.', 'read', 'ui.navigate', () => cb.onStepUnit(1)],
+    ['diff.pivot', 'Diff: Pivot Tour/Files', 'Switch between Tour and Files on the active hunk.', 'two-way', 'ui.navigate', () => cb.onPivot()],
+    ['diff.mode.toggle', 'Diff: Toggle split mode', 'Switch between unified and split diff layout.', 'two-way', 'ui.navigate', () => cb.onToggleMode()],
+    ['diff.wrap.toggle', 'Diff: Toggle line wrap', 'Toggle soft wrapping for diff lines.', 'two-way', 'ui.navigate', () => cb.onToggleWrap()],
+    ['diff.context.expand', 'Diff: Expand context', 'Expand the nearest hidden diff context gap.', 'read', 'state.read:diff', h.expandContext],
+    ['diff.blame.toggle', 'Diff: Toggle blame', 'Toggle the blame gutter when supported.', 'read', 'state.read:diff', () => cb.onToggleBlame()],
+    ['diff.reviewed.toggle', 'Diff: Toggle reviewed', 'Toggle reviewed state on the active file or slice.', 'two-way', 'state.write:diff', h.toggleReviewed],
+    ['diff.filter.focus', 'Diff: Focus filter', 'Focus the Diff file path filter.', 'read', 'ui.navigate', h.focusFilter],
+    ['diff.comment.open', 'Diff: Comment', 'Open a comment composer on the active selection, hunk, file, or slice.', 'two-way', 'state.write:diff', h.openComment],
+    ['diff.multihunk.toggle', 'Diff: Toggle multi-hunk', 'Add or remove the active hunk in the multi-hunk comment selection.', 'two-way', 'ui.navigate', h.toggleMultiHunk],
+  ];
+  for (const [id, title, description, door, cap, fn, pickerDelta] of cmds) {
+    h.registerCommand({
+      id,
+      title,
+      description,
+      category: 'Diff',
+      door,
+      capabilities: [cap],
+      run: (_args: Record<string, unknown>, cmdCtx?: CommandContext) => {
+        if (signal.aborted || !h.isActive()) return { value: false };
+        if (cmdCtx?.source === 'keyboard') {
+          const t = cmdCtx.target ?? doc.activeElement;
+          if (
+            isEditableElement(t)
+            || isEditableElement(doc.activeElement)
+            || isRovingTypeaheadActive(t)
+            || t?.closest?.(DIFF_BLOCKED_TARGET_SEL)
+            || hasOpenOverlay(doc)
+            || doc.querySelector?.(DIFF_OVERLAY_SEL)
+          ) {
+            return { value: false };
+          }
+        }
+        if (!h.hasSnapshot()) {
+          return { value: pickerDelta ? Boolean(h.onPickerStep?.(pickerDelta)) : false };
+        }
+        fn();
+        return { value: true };
+      },
+    }, signal);
+  }
 }
 
 export function bindStepperSwipe(
@@ -747,6 +802,7 @@ export function createDiffHostEnv(
   nativeExpensive = watchPrefetchHealth(doc, win, ctx.signal, () => { if (!canPrefetch()) onCancelPrefetch(); });
   const apiOpts: DiffApiOptions = {
     ...(host?.offlineCache !== undefined ? { offlineCache: host.offlineCache } : {}),
+    ...(host?.prefetch ? { prefetch: host.prefetch } : {}),
     ...(host?.signal ? { hostSignal: host.signal } : {}),
     signal: ctx.signal,
     getSyncStoreId: () => ctx.state.sync?.peek().storeId ?? '',

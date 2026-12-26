@@ -1563,3 +1563,77 @@ async fn baseline_advanced_reuses_complete_prefix_rebuilds_skipped_and_caps_retr
         );
     }
 }
+
+#[tokio::test]
+async fn shell_stack_defers_sibling_only_conflict_and_peels_real_head_conflict() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo_root = tmp.path().join("live");
+    let int_ws = tmp.path().join("int_ws");
+    fs::create_dir_all(&repo_root).unwrap();
+    fs::create_dir_all(&int_ws).unwrap();
+
+    let stack_script = tmp.path().join("stack.sh");
+    fs::write(
+        &stack_script,
+        concat!(
+            "#!/bin/sh\n",
+            "case \"$FLYWHEEL_TASK_ID\" in\n",
+            "  t-clean) printf '{\"rev_id\":\"rev-6001\",\"changed_files\":[\"plugins/a/src/lib.rs\"]}\\n' ;;\n",
+            "  t-sib) printf '{\"conflict\":true,\"sibling_only\":true,\"conflict_files\":[\"plugins/a/src/lib.rs\"],\"error\":\"stack conflict; clean on submitted base\"}\\n' ;;\n",
+            "  t-head) printf '{\"conflict\":true,\"conflict_files\":[\"plugins/b/src/lib.rs\"],\"error\":\"real textual conflict against HEAD\"}\\n' ;;\n",
+            "  *) exit 1 ;;\n",
+            "esac\n",
+        ),
+    )
+    .unwrap();
+    let submit_script = tmp.path().join("submit.sh");
+    fs::write(
+        &submit_script,
+        "#!/bin/sh\nprintf '{\"submitted_cl\":%s}\\n' \"$FLYWHEEL_PENDING_CL\"\n",
+    )
+    .unwrap();
+
+    let mut cfg = shell_train_cfg(&int_ws, &repo_root);
+    cfg.landing.integration_stack_cmd = Some(vec![
+        "/bin/sh".to_string(),
+        stack_script.display().to_string(),
+    ]);
+    cfg.landing.submit_cmd = Some(vec![
+        "/bin/sh".to_string(),
+        submit_script.display().to_string(),
+    ]);
+    cfg.landing.verify_timeout_secs = Some(10);
+    cfg.landing.submit_timeout_secs = 10;
+
+    let store = in_memory_store();
+    seed_approved_task(&store, "t-clean", "plugins/a/**", "6001");
+    seed_approved_task(&store, "t-sib", "plugins/a/**", "6002");
+    seed_approved_task(&store, "t-head", "plugins/b/**", "6003");
+
+    let train = new_test_train(store.clone(), cfg);
+    let rep = train.run_submit_once().await.unwrap();
+    assert_eq!(rep.submitted, vec![("t-clean".to_string(), 6001)]);
+    assert_eq!(rep.tempfails, vec!["t-sib".to_string()], "{rep:?}");
+    assert_eq!(rep.conflicts, vec!["t-head".to_string()], "{rep:?}");
+    assert!(rep.deferred.is_empty(), "unexpected deferred: {rep:?}");
+    assert!(rep.failed.is_empty(), "unexpected failures: {:?}", rep.failed);
+
+    let sib_node = store.node_get("t-sib").unwrap().unwrap();
+    assert!(
+        sib_node.tags.iter().any(|t| t == "status:approved"),
+        "sibling-only conflict must remain approved: {:?}",
+        sib_node.tags
+    );
+    let sib_err = sib_node.body["last_submit_error"].as_str().unwrap_or("");
+    assert!(
+        sib_err.contains("deferred sibling-only stack conflict")
+            && sib_err.contains("plugins/a/src/lib.rs"),
+        "unexpected deferred error: {sib_err}"
+    );
+    let head_node = store.node_get("t-head").unwrap().unwrap();
+    assert!(
+        !head_node.tags.iter().any(|t| t == "status:approved"),
+        "real HEAD conflict must peel out of approved: {:?}",
+        head_node.tags
+    );
+}

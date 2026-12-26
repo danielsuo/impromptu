@@ -608,6 +608,13 @@ ${swCss}
       });
       registerCmd('workbench.omnibox.focus', 'read', (args) => { chordLog.push({ cmd: 'workbench.omnibox.focus', args }); return { ok: true }; });
       registerCmd('workbench.feedback.open', 'read', (args) => { chordLog.push({ cmd: 'workbench.feedback.open', args }); return { ok: true }; });
+      // Mirror Workbench shell's document-level imp-frame-chord routing (swarm forwards Escape only; 0 double-fire).
+      document.addEventListener('imp-frame-chord', (ev) => {
+        if (ev.defaultPrevented) return;
+        const c = ev.detail?.chord;
+        if (c === 'Mod+Shift+p') void dispatcher.dispatch('workbench.omnibox.focus', {}, { source: 'keyboard' });
+        else if (c === 'Mod+Shift+f') void dispatcher.dispatch('workbench.feedback.open', {}, { source: 'keyboard' });
+      }, { signal: hAc.signal });
 
       const themeSig = reactive.signal(theme.resolveTheme());
       const registry = widgets.createWidgetRegistry({ state, theme: themeSig, dispatcher, allowFirstParty: true });

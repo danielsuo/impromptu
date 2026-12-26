@@ -4502,3 +4502,271 @@ async fn ui_starts_and_serves_immediately_on_legacy_unrolled_telemetry_db_then_c
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
+
+#[tokio::test]
+async fn virtual_pool_agents_attributed_in_quota_summary_and_usage_series() {
+    let dir = tempfile::tempdir().unwrap();
+    let main_db = dir.path().join("store.db");
+    let cfg_path = dir.path().join("config.toml");
+    std::fs::write(
+        &cfg_path,
+        r#"
+[models]
+default = "pool-worker"
+
+[[models.virtual]]
+id = "pool-worker"
+candidates = ["pool-a-high", "pool-b-high"]
+sticky = "branch_sticky"
+sharded = false
+
+[[models.virtual]]
+id = "pool-with-dead"
+candidates = ["pool-dead-high", "pool-b-high"]
+sticky = "branch_sticky"
+sharded = false
+"#,
+    )
+    .unwrap();
+
+    let main_store = impromptu_store::open_store_path(&main_db).unwrap();
+    let caller = human_caller();
+    let now_ms = epoch_now_ms();
+    ensure_model_tables(&main_store).unwrap();
+    ensure_usage_events_tables(&main_store).unwrap();
+
+    for sid in ["pool-a", "pool-b", "pool-dead"] {
+        put_profile(
+            &main_store,
+            &caller,
+            TestRollingProfile {
+                bucket_key: format!("slot:{sid}"),
+                provider: "prov".into(),
+                surface: "prod".into(),
+                bucket_id: sid.into(),
+                display_name: format!("Slot {sid}"),
+                pool_kind: QuotaPoolKind::Slot,
+                sharing_scope: SharingScope::SharedPool,
+                updated_ms: now_ms,
+                meta: Some(json!({ "slotId": sid })),
+                ..Default::default()
+            },
+        );
+    }
+    let models = vec![
+        model_from_json(&json!({
+            "id": "pool-a-high", "provider": "prov", "status": "live", "available": true,
+            "meta": { "slot_id": "pool-a", "effective_bucket_keys": ["slot:pool-a"] }
+        }))
+        .unwrap(),
+        model_from_json(&json!({
+            "id": "pool-b-high", "provider": "prov", "status": "live", "available": true,
+            "meta": { "slot_id": "pool-b", "effective_bucket_keys": ["slot:pool-b"] }
+        }))
+        .unwrap(),
+        model_from_json(&json!({
+            "id": "pool-dead-high", "provider": "prov", "status": "unavailable", "available": false,
+            "meta": { "slot_id": "pool-dead", "effective_bucket_keys": ["slot:pool-dead"] }
+        }))
+        .unwrap(),
+    ];
+    upsert_models_for_provider(&main_store, &caller, "prov", &models, now_ms).unwrap();
+
+    let put_actor = |id: &str, extra_tags: &[&str], spec: Value, meta: Value| {
+        let mut tags = vec!["actor".to_string(), "agent".to_string()];
+        tags.extend(extra_tags.iter().map(|t| (*t).to_string()));
+        main_store
+            .node_put(
+                &caller,
+                impromptu_store::NodePutReq {
+                    id: Some(format!("agent:{id}")),
+                    tags,
+                    body: serde_json::to_value(impromptu_swarm::ActorBody {
+                        endpoints: vec![format!("proc://{id}")],
+                        spec,
+                        meta,
+                        heartbeat_ms: Some(now_ms - 1_000),
+                    })
+                    .unwrap(),
+                    expected_version: None,
+                },
+            )
+            .unwrap();
+    };
+    // 1. Working pool-worker with recent same-store turn on pool-b-high -> slot:pool-b.
+    put_actor(
+        "pw-live-b",
+        &["role:worker", "ephemeral", "pool:worker", "model:pool-worker"],
+        json!({"model": "pool-worker"}),
+        json!({"active_turn": true}),
+    );
+    // 2. Idle pool-worker before first turn (only foreign transcript on pool-b) -> falls back to
+    //    ordered_candidates_for_scope first candidate (pool-a-high -> slot:pool-a).
+    put_actor(
+        "pw-fresh-a",
+        &["role:worker", "ephemeral", "pool:worker", "model:pool-worker"],
+        json!({"model": "pool-worker"}),
+        json!({"active_turn": false}),
+    );
+    // 3. Working agent configured as `default` (-> pool-worker) before first turn -> slot:pool-a.
+    put_actor(
+        "pw-default-a",
+        &["role:worker", "ephemeral", "pool:worker"],
+        json!({"model": "default"}),
+        json!({"active_turn": true}),
+    );
+    // 4. Idle agent on pool-with-dead skips unavailable pool-dead-high -> slot:pool-b.
+    put_actor(
+        "pw-skip-dead",
+        &["role:worker", "ephemeral", "pool:worker"],
+        json!({"model": "pool-with-dead"}),
+        json!({"active_turn": false}),
+    );
+    // 5. Retired pool-worker -> excluded.
+    put_actor(
+        "pw-retired",
+        &["role:worker", "ephemeral", "pool:worker", "retired", "offline", "model:pool-worker"],
+        json!({"model": "pool-worker"}),
+        json!({"retired": true}),
+    );
+
+    let mk_ev = |id: &str, agent: &str, model: &str, kind: SourceKind, src: &str, ts: i64| {
+        UsageEvent {
+            event_id: id.into(),
+            ts_ms: ts,
+            provenance: ObservationProvenance {
+                source_kind: kind,
+                source_id: src.into(),
+                precedence: kind.default_precedence(),
+                agent_id: agent.into(),
+                ..Default::default()
+            },
+            target: ModelTargetRef {
+                provider: "prov".into(),
+                endpoint: "prov:prod".into(),
+                bucket_key: format!("slot:{}", model.trim_end_matches("-high")),
+                model: model.into(),
+                ..Default::default()
+            },
+            tokens: Some(TokenUsage { input_uncached: Some(50), output_visible: Some(10), ..Default::default() }),
+            outcome: CallOutcome { http_attempts: 1, completed_turns: 1, ..Default::default() },
+            ..Default::default()
+        }
+    };
+    ingest_usage(
+        &main_store,
+        &caller,
+        &[
+            mk_ev("e1", "pw-live-b", "pool-a-high", SourceKind::LiveTurn, "impromptu", now_ms - 120_000),
+            mk_ev("e2", "pw-live-b", "pool-b-high", SourceKind::LiveTurn, "impromptu", now_ms - 30_000),
+            mk_ev("e3", "pw-fresh-a", "pool-b-high", SourceKind::HarnessTranscript, "external_cli", now_ms - 10_000),
+        ],
+    )
+    .unwrap();
+
+    let mut cfg = ServerConfig::new(&main_db).with_config_path(&cfg_path);
+    cfg.port = 0;
+    cfg.stale_after_secs = 120;
+    let srv = start_server(cfg).await.unwrap();
+    let u = Ui::from_parts(dir, main_db, main_store, srv);
+
+    let qsum = u.req("GET", "/api/quota/summary", None, 200).await;
+    let series = u.req("GET", "/api/usage/series?window=24h", None, 200).await;
+    let state = u.req("GET", "/api/state", None, 200).await;
+    for (label, payload) in [("quota/summary", &qsum), ("usage/series", &series), ("state", &state)] {
+        let find = |key: &str| {
+            payload["quota_profiles"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{label} missing quota_profiles"))
+                .iter()
+                .find(|p| p["bucket_key"] == key)
+                .unwrap_or_else(|| panic!("{label} missing {key}"))
+        };
+        let a = find("slot:pool-a");
+        assert_eq!((a["assigned_agents"].as_u64(), a["active_agents"].as_u64(), a["working_agents"].as_u64()), (Some(2), Some(2), Some(1)), "{label} slot:pool-a: {a}");
+        let b = find("slot:pool-b");
+        assert_eq!((b["assigned_agents"].as_u64(), b["active_agents"].as_u64(), b["working_agents"].as_u64()), (Some(2), Some(2), Some(1)), "{label} slot:pool-b: {b}");
+        let dead = find("slot:pool-dead");
+        assert_eq!((dead["assigned_agents"].as_u64(), dead["active_agents"].as_u64(), dead["working_agents"].as_u64()), (Some(0), Some(0), Some(0)), "{label} slot:pool-dead: {dead}");
+    }
+}
+
+#[tokio::test]
+async fn usage_summary_cursor_watermark_and_subsecond_seeded_query() {
+    use impromptu_store::CommitOp;
+    use impromptu_telemetry::{ensure_usage_cursor_table, UsageSourceCursor};
+    use std::time::{Duration, Instant};
+
+    let dir = tempfile::tempdir().unwrap();
+    let main_db = dir.path().join("store.db");
+    let main_store = impromptu_store::open_store_path(&main_db).unwrap();
+    let caller = human_caller();
+    let now_ms = epoch_now_ms();
+    ensure_usage_events_tables(&main_store).unwrap();
+    ensure_usage_cursor_table(&main_store).unwrap();
+
+    // Seed 600 cursors (> default 500-row TableQuery cap) with the newest cursor at the tail key,
+    // plus an even newer internal rollup-backfill cursor that must be ignored.
+    let tel = telemetry_store(&main_store).unwrap();
+    let mut ops = Vec::with_capacity(601);
+    for i in 0..600 {
+        let cur = UsageSourceCursor {
+            key: format!("cur-{i:04}"),
+            source_id: "managed_session".into(),
+            max_ts_ms: now_ms - 600_000 + i * 1_000,
+            ..Default::default()
+        };
+        ops.push(CommitOp::table_put(&caller.principal, &cur, true).unwrap());
+    }
+    ops.push(
+        CommitOp::table_put(
+            &caller.principal,
+            &UsageSourceCursor {
+                key: "__system:usage_rollup_backfill_v1".into(),
+                source_id: "__internal_rollup_backfill".into(),
+                max_ts_ms: now_ms + 999_999,
+                ..Default::default()
+            },
+            true,
+        )
+        .unwrap(),
+    );
+    tel.commit(&[], &ops).unwrap();
+
+    let events: Vec<UsageEvent> = (0..250)
+        .map(|i| UsageEvent {
+            event_id: format!("ev-{i:04}"),
+            ts_ms: now_ms - 60_000 - (i % 50) * 1_000,
+            provenance: ObservationProvenance {
+                source_kind: SourceKind::LiveTurn,
+                source_id: "impromptu".into(),
+                precedence: SourceKind::LiveTurn.default_precedence(),
+                agent_id: format!("worker-{}", i % 10),
+                ..Default::default()
+            },
+            target: ModelTargetRef {
+                provider: "prov".into(),
+                endpoint: "prov:prod".into(),
+                bucket_key: "prov:prod:shared".into(),
+                model: "pool-a-high".into(),
+                ..Default::default()
+            },
+            tokens: Some(TokenUsage { input_uncached: Some(100), output_visible: Some(25), ..Default::default() }),
+            outcome: CallOutcome { http_attempts: 1, completed_turns: 1, ..Default::default() },
+            ..Default::default()
+        })
+        .collect();
+    ingest_usage(&main_store, &caller, &events).unwrap();
+
+    let mut cfg = ServerConfig::new(&main_db);
+    cfg.port = 0;
+    let srv = start_server(cfg).await.unwrap();
+    let u = Ui::from_parts(dir, main_db, main_store, srv);
+
+    let t0 = Instant::now();
+    let res = u.req("GET", "/api/usage/summary?window=1h", None, 200).await;
+    let elapsed = t0.elapsed();
+    assert_eq!(res["usage_summary"]["requests"], json!(250));
+    assert_eq!(res["source_cursor_watermark"], json!(now_ms - 1_000));
+    assert!(elapsed < Duration::from_secs(2), "/api/usage/summary took {elapsed:?}");
+}

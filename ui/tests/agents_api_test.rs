@@ -599,19 +599,40 @@ fn ensure_builtins_registered() {
                 "claude",
                 "impromptu-claude",
                 Some(include_str!("../../plugins/claude/plugin.toml")),
-                |_launch, r, w| async move { impromptu_claude::run_plugin_io(r, w).await },
+                |launch, r, w| async move {
+                    impromptu_claude::run_plugin_io_with_scoped_secrets(
+                        r,
+                        w,
+                        launch.spec.scoped_secrets,
+                    )
+                    .await
+                },
             ),
             BuiltinEntry::new(
                 "codex",
                 "impromptu-codex",
                 Some(include_str!("../../plugins/codex/plugin.toml")),
-                |_launch, r, w| async move { impromptu_codex::run_plugin_io(r, w).await },
+                |launch, r, w| async move {
+                    impromptu_codex::run_plugin_io_with_scoped_secrets(
+                        r,
+                        w,
+                        launch.spec.scoped_secrets,
+                    )
+                    .await
+                },
             ),
             BuiltinEntry::new(
                 "acp",
                 "impromptu-acp",
                 Some(include_str!("../../plugins/acp/plugin.toml")),
-                |_launch, r, w| async move { impromptu_acp::run_plugin_io(r, w).await },
+                |launch, r, w| async move {
+                    impromptu_acp::run_plugin_io_with_scoped_secrets(
+                        r,
+                        w,
+                        launch.spec.scoped_secrets,
+                    )
+                    .await
+                },
             ),
             BuiltinEntry::new(
                 "synthrt",
@@ -1870,4 +1891,722 @@ restart = {{ policy = "on_failure", min_backoff_ms = 50, max_backoff_ms = 500 }}
     }
     assert!(resumed, "standing actor must auto-resume same session on restart: {:?}", store.node_get("agent:synth-lead"));
     srv2.shutdown().await;
+}
+
+#[tokio::test]
+async fn concurrent_claude_codex_acp_e2e_isolation_mcp_spoof_disconnect_and_reload() {
+    use impromptu_core::plugin::load_spec_from_path;
+    use impromptu_services::secrets::SetSecretOptions;
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let db = tmp.path().join("store.db");
+    let ws = tmp.path().join("ws");
+    let logs = tmp.path().join("logs");
+    fs::create_dir_all(&ws).unwrap();
+    fs::create_dir_all(&logs).unwrap();
+
+    let write_exe = |name: &str, body: String| -> PathBuf {
+        let p = tmp.path().join(name);
+        fs::write(&p, body).unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    };
+
+    let fake_claude = write_exe(
+        "fake-claude",
+        format!(
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+if [[ "${{1:-}}" == "--version" ]]; then
+  echo "2.1.81 (Claude Code)"
+  exit 0
+fi
+if [[ "${{1:-}}" == "auth" && "${{2:-}}" == "status" ]]; then
+  printf '{{"loggedIn":true,"authMethod":"claude.ai","email":"alice@example.com","subscriptionType":"max"}}\n'
+  exit 0
+fi
+pid=$$
+echo "$pid" >> "{logs}/claude.pids"
+printf 'A=%s|O=%s|G=%s|M=%s|B=%s' \
+  "${{ANTHROPIC_API_KEY-<UNSET>}}" \
+  "${{OPENAI_API_KEY-<UNSET>}}" \
+  "${{GEMINI_API_KEY-<UNSET>}}" \
+  "${{META_API_KEY-<UNSET>}}" \
+  "${{IMP_MCP_BEARER_IMPROMPTU-<UNSET>}}" > "{logs}/claude.env.$pid"
+printf '{{"type":"system","subtype":"init","session_id":"cl-e2e-sid","model":"claude-sonnet-4-6"}}\n'
+while IFS= read -r line; do
+  if [[ "$line" == *'"CRASH_NOW"'* ]]; then
+    echo "claude-e2e-boom" >&2
+    exit 137
+  elif [[ "$line" == *'"type":"user"'* ]]; then
+    printf '{{"type":"result","subtype":"success","is_error":false,"result":"claude-ok","usage":{{"input_tokens":100,"output_tokens":20}}}}\n'
+  fi
+done
+"#,
+            logs = logs.display()
+        ),
+    );
+
+    let fake_codex = write_exe(
+        "fake-codex",
+        format!(
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+if [[ "${{1:-}}" == "--version" ]]; then
+  echo "codex-cli 0.115.0"
+  exit 0
+fi
+if [[ "${{1:-}}" == "login" && "${{2:-}}" == "status" ]]; then
+  exit 0
+fi
+pid=$$
+echo "$pid" >> "{logs}/codex.pids"
+printf 'O=%s|A=%s|G=%s|M=%s|B=%s|HOME=%s' \
+  "${{OPENAI_API_KEY-<UNSET>}}" \
+  "${{ANTHROPIC_API_KEY-<UNSET>}}" \
+  "${{GEMINI_API_KEY-<UNSET>}}" \
+  "${{META_API_KEY-<UNSET>}}" \
+  "${{IMPROMPTU_MCP_BEARER_TOKEN-<UNSET>}}" \
+  "${{CODEX_HOME-<UNSET>}}" > "{logs}/codex.env.$pid"
+seq=0
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  if [[ "$line" == *'"method":"initialize"'* ]]; then
+    printf '{{"jsonrpc":"2.0","id":%s,"result":{{"userAgent":"codex-cli/0.115.0"}}}}\n' "$id"
+  elif [[ "$line" == *'"method":"account/read"'* ]]; then
+    if [[ -n "${{OPENAI_API_KEY-}}" ]]; then
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"account":{{"type":"apiKey"}},"requiresOpenaiAuth":true}}}}\n' "$id"
+    else
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"account":{{"type":"chatgpt","email":"alice@example.com","planType":"pro"}},"requiresOpenaiAuth":true}}}}\n' "$id"
+    fi
+  elif [[ "$line" == *'"method":"account/rateLimits/read"'* ]]; then
+    printf '{{"jsonrpc":"2.0","id":%s,"result":{{"rateLimits":{{"limitId":"codex","planType":"pro","primary":{{"usedPercent":10,"windowDurationMins":300,"resetsAt":1900003600}}}}}}}}\n' "$id"
+  elif [[ "$line" == *'"method":"thread/start"'* ]]; then
+    seq=$((seq + 1))
+    tid="thr-$pid-$seq"
+    printf '%s' "$line" > "{logs}/codex.start.$tid"
+    printf '{{"jsonrpc":"2.0","id":%s,"result":{{"thread":{{"id":"%s"}},"model":"gpt-5.4"}}}}\n' "$id" "$tid"
+  elif [[ "$line" == *'"method":"turn/start"'* ]]; then
+    seq=$((seq + 1))
+    tid=$(printf '%s' "$line" | sed -n 's/.*"threadId":"\([^"]*\)".*/\1/p')
+    turn_id="ct-$pid-$seq"
+    printf '{{"jsonrpc":"2.0","id":%s,"result":{{"turn":{{"id":"%s","status":"inProgress"}}}}}}\n' "$id" "$turn_id"
+    printf '{{"jsonrpc":"2.0","method":"thread/tokenUsage/updated","params":{{"threadId":"%s","turnId":"%s","tokenUsage":{{"last":{{"inputTokens":40,"cachedInputTokens":0,"outputTokens":10,"totalTokens":50}}}}}}}}\n' "$tid" "$turn_id"
+    printf '{{"jsonrpc":"2.0","method":"turn/completed","params":{{"threadId":"%s","turn":{{"id":"%s","status":"completed"}}}}}}\n' "$tid" "$turn_id"
+  elif [[ -n "$id" ]]; then
+    printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id"
+  fi
+done
+"#,
+            logs = logs.display()
+        ),
+    );
+
+    let fake_acp = write_exe(
+        "fake-acp",
+        format!(
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+if [[ "${{1:-}}" == "--version" ]]; then
+  echo "1.2.3"
+  exit 0
+fi
+pid=$$
+echo "$pid" >> "{logs}/acp.pids"
+printf 'A=%s|O=%s|G=%s|M=%s|CHILD=%s' \
+  "${{ANTHROPIC_API_KEY-<UNSET>}}" \
+  "${{OPENAI_API_KEY-<UNSET>}}" \
+  "${{GEMINI_API_KEY-<UNSET>}}" \
+  "${{META_API_KEY-<UNSET>}}" \
+  "${{ACP_CHILD_TAG-<UNSET>}}" > "{logs}/acp.env.$pid"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  if [[ "$line" == *'"method":"initialize"'* ]]; then
+    printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1,"agentCapabilities":{{"mcpCapabilities":{{"http":true}}}},"agentInfo":{{"name":"fake-acp","version":"1.2.3"}}}}}}\n' "$id"
+  elif [[ "$line" == *'"method":"session/new"'* ]]; then
+    printf '%s' "$line" > "{logs}/acp.new.$pid"
+    printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"acp-%s-1"}}}}\n' "$id" "$pid"
+  elif [[ "$line" == *'"method":"session/prompt"'* ]]; then
+    printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-%s-1","update":{{"sessionUpdate":"agent_message_chunk","messageId":"m1","content":{{"type":"text","text":"acp-ok"}}}}}}}}\n' "$pid"
+    printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn","usage":{{"inputTokens":50,"outputTokens":15}}}}}}\n' "$id"
+  elif [[ -n "$id" ]]; then
+    printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id"
+  fi
+done
+"#,
+            logs = logs.display()
+        ),
+    );
+
+    let store = open_store_path(&db).expect("open store");
+    let secret_store =
+        Arc::new(SecretStore::vault_only(tmp.path().join("secrets")).with_env_fallback(false));
+    let shared_ant_key = "opaque-e2e-shared-ant-key-11223344";
+    let codex_only_key = "opaque-e2e-codex-only-key-55667788";
+    secret_store
+        .set_secret("ANTHROPIC_API_KEY", shared_ant_key, SetSecretOptions::for_plugin("claude"))
+        .unwrap();
+    secret_store
+        .set_secret("ANTHROPIC_API_KEY", shared_ant_key, SetSecretOptions::for_plugin("acp"))
+        .unwrap();
+    secret_store
+        .set_secret("OPENAI_API_KEY", codex_only_key, SetSecretOptions::for_plugin("codex"))
+        .unwrap();
+
+    let plugin_dirs = write_plugin_manifests(&tmp.path().join("plugins"));
+    let paths_toml: String = plugin_dirs
+        .iter()
+        .map(|d| format!("\"{}\"", d.display()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let cfg_path = tmp.path().join("config.toml");
+    fs::write(
+        &cfg_path,
+        format!(
+            r#"
+[plugins]
+paths = [{paths_toml}]
+
+[plugins.agents]
+enabled = true
+default_agent = "my-claude"
+file_checkpoints_enabled = false
+
+[plugins.claude]
+enabled = true
+grant_manifest = true
+binary_path = {claude:?}
+credential_mode = "api_key"
+
+[plugins.codex]
+enabled = true
+grant_manifest = true
+binary_path = {codex:?}
+credential_mode = "cli_login"
+request_timeout_ms = 5000
+max_restart_attempts = 0
+
+[plugins.acp]
+enabled = true
+grant_manifest = true
+preset = "opencode"
+opencode_binary_path = {acp:?}
+muse_binary_path = {acp:?}
+credential_mode = "api_key"
+handshake_timeout_ms = 5000
+child_env = {{ ACP_CHILD_TAG = "from-child-env" }}
+
+[plugins.synthrt]
+enabled = true
+
+[agents.my-claude]
+runtime = "claude"
+mcp_capabilities = ["store"]
+
+[agents.my-codex-cli]
+runtime = "codex"
+mcp_capabilities = ["store"]
+
+[agents.my-codex-api]
+runtime = "codex"
+mcp_capabilities = ["store"]
+runtime_config = {{ credential_mode = "api_key" }}
+
+[agents.my-acp]
+runtime = "acp"
+mcp_capabilities = ["store"]
+"#,
+            claude = fake_claude.to_string_lossy(),
+            codex = fake_codex.to_string_lossy(),
+            acp = fake_acp.to_string_lossy(),
+        ),
+    )
+    .unwrap();
+
+    // Even with `grant_manifest = true`, all three OSS runtime plugins keep
+    // `allow_in_subagent = false`.
+    for rt_name in ["claude", "codex", "acp"] {
+        let spec = load_spec_from_path(&tmp.path().join("plugins").join(rt_name), Some(&cfg_path))
+            .unwrap_or_else(|e| panic!("load {rt_name} spec: {e}"));
+        assert!(!spec.allow_in_subagent, "{rt_name} must default allow_in_subagent=false");
+    }
+
+    let setup_rt = PluginHostSetup {
+        secret_store: Arc::clone(&secret_store),
+        probe: Arc::new(HostSetupProbe::default()),
+        executor: Arc::new(HostRecipeExecutor),
+        inbox_store: Some(Arc::new(store.clone())),
+    };
+    let mut cfg = ServerConfig::new(&db)
+        .with_config_path(&cfg_path)
+        .with_builtin_plugin_roots(plugin_dirs)
+        .with_plugin_setup(setup_rt);
+    cfg.port = 0;
+    cfg.hot_reload = false;
+    let srv = start_server(cfg).await.expect("start server");
+    let addr = srv.addr();
+
+    // 1. All 4 runtimes come up Ready + registered + running (including real `^codex-cli\b`
+    //    identity_match on `codex-cli 0.115.0` via HostSetupProbe) with zero secret leaks.
+    let rt_json = wait_for_json(addr, "/api/agents/runtimes", "all runtimes ready", |v| {
+        let Some(arr) = v["runtimes"].as_array() else { return false };
+        ["claude", "codex", "acp", "synthrt"].iter().all(|id| {
+            arr.iter().find(|r| r["plugin_id"] == *id).is_some_and(|r| {
+                r["running"] == true && r["registered"] == true && r["setup"]["state"] == "ready"
+            })
+        })
+    })
+    .await;
+    let rt_raw = rt_json.to_string();
+    assert!(!rt_raw.contains(shared_ant_key) && !rt_raw.contains(codex_only_key));
+    let codex_row = rt_json["runtimes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["plugin_id"] == "codex")
+        .unwrap();
+    assert_eq!(codex_row["setup"]["binaries"][0]["detected_version"], "0.115.0");
+    assert_eq!(codex_row["setup"]["effective_access"], "cli_login");
+
+    let (st_prof, prof_body, prof_hdrs) =
+        http_call(addr, "GET", "/api/agents/profiles", &[], None).await;
+    assert_eq!(st_prof, 200, "{prof_body}");
+    assert_no_store(&prof_hdrs, "/api/agents/profiles");
+    let prof_json: Value = serde_json::from_str(&prof_body).unwrap();
+    assert_eq!(prof_json["coordinator"]["default_agent"], "my-claude");
+
+    // 2. Open concurrent sessions across claude, codex (cli_login + api_key), acp, and synthrt.
+    let open_sess = |agent_id: &str| {
+        let body = json!({
+            "mode": "open",
+            "agent_id": agent_id,
+            "cwd": ws.to_string_lossy(),
+        })
+        .to_string();
+        async move {
+            let (st, b, _) = http_call(addr, "POST", "/api/agents/sessions", &[], Some(&body)).await;
+            assert_eq!(st, 201, "open session failed: {b}");
+            let v: Value = serde_json::from_str(&b).unwrap();
+            (
+                v["session"]["session_id"].as_str().unwrap().to_string(),
+                v["session"]["runtime_session_id"].as_str().unwrap().to_string(),
+            )
+        }
+    };
+    let ((cl_sid, _), (cx_cli_sid, cx_cli_rsid), (cx_api_sid, _), (acp_sid, _), (syn_sid, syn_rsid)) =
+        tokio::join!(
+            open_sess("my-claude"),
+            open_sess("my-codex-cli"),
+            open_sess("my-codex-api"),
+            open_sess("my-acp"),
+            open_sess("synthrt"),
+        );
+
+    // Subscribe to global /api/agents/events SSE and wait for HTTP response headers (emitted
+    // strictly after `state.agents.events.subscribe()`) before running concurrent turns.
+    let mut sse = TcpStream::connect(addr).await.unwrap();
+    sse.write_all(
+        format!(
+            "GET /api/agents/events HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAccept: text/event-stream\r\n\r\n",
+            addr.port()
+        )
+        .as_bytes(),
+    )
+    .await
+    .unwrap();
+    let mut sse_acc = String::new();
+    let mut sse_buf = vec![0_u8; 8192];
+    let hdr_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !sse_acc.contains("\r\n\r\n") && tokio::time::Instant::now() < hdr_deadline {
+        if let Ok(Ok(n)) =
+            tokio::time::timeout_at(hdr_deadline, sse.read(&mut sse_buf)).await
+        {
+            if n == 0 {
+                break;
+            }
+            sse_acc.push_str(&String::from_utf8_lossy(&sse_buf[..n]));
+        } else {
+            break;
+        }
+    }
+    let sse_hdrs_lc = sse_acc
+        .split_once("\r\n\r\n")
+        .unwrap_or_else(|| panic!("timed out waiting for global SSE headers: {sse_acc}"))
+        .0
+        .to_ascii_lowercase();
+    assert!(
+        sse_hdrs_lc.starts_with("http/1.1 200") && sse_hdrs_lc.contains("text/event-stream"),
+        "unexpected global SSE headers: {sse_hdrs_lc}"
+    );
+
+    let run_turn = |sid: String, prompt: &str| {
+        let path = format!("/api/agents/sessions/{sid}/turn");
+        let body = json!({ "prompt": prompt, "wait": true }).to_string();
+        async move {
+            let (st, b, _) = http_call(addr, "POST", &path, &[], Some(&body)).await;
+            assert_eq!(st, 200, "turn {path} failed: {b}");
+            serde_json::from_str::<Value>(&b).unwrap()
+        }
+    };
+    let (cl_t, cx_cli_t, cx_api_t, acp_t) = tokio::join!(
+        run_turn(cl_sid.clone(), "hello claude"),
+        run_turn(cx_cli_sid.clone(), "hello codex cli"),
+        run_turn(cx_api_sid.clone(), "hello codex api"),
+        run_turn(acp_sid.clone(), "hello acp"),
+    );
+    assert_eq!(cl_t["outcome"]["status"], "completed", "{cl_t}");
+    assert_eq!(cx_cli_t["outcome"]["status"], "completed", "{cx_cli_t}");
+    assert_eq!(cx_api_t["outcome"]["status"], "completed", "{cx_api_t}");
+    assert_eq!(acp_t["outcome"]["status"], "completed", "{acp_t}");
+
+    let sse_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !(sse_acc.contains(&cl_sid)
+        && sse_acc.contains(&cx_cli_sid)
+        && sse_acc.contains(&acp_sid))
+        && tokio::time::Instant::now() < sse_deadline
+    {
+        if let Ok(Ok(n)) =
+            tokio::time::timeout_at(sse_deadline, sse.read(&mut sse_buf)).await
+        {
+            if n == 0 {
+                break;
+            }
+            sse_acc.push_str(&String::from_utf8_lossy(&sse_buf[..n]));
+        } else {
+            break;
+        }
+    }
+    assert!(
+        sse_acc.contains(&cl_sid) && sse_acc.contains(&cx_cli_sid) && sse_acc.contains(&acp_sid),
+        "global /api/agents/events SSE missing runtime events: {sse_acc}"
+    );
+    drop(sse);
+
+    // 3. Verify strict per-plugin secret scrubbing, credential_mode isolation, and `child_env`.
+    let read_prefixed = |prefix: &str| -> Vec<String> {
+        let mut out: Vec<String> = fs::read_dir(&logs)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().starts_with(prefix))
+            .map(|e| fs::read_to_string(e.path()).unwrap())
+            .collect();
+        out.sort();
+        out
+    };
+    let cl_envs = read_prefixed("claude.env.");
+    assert_eq!(cl_envs.len(), 1, "{cl_envs:?}");
+    let cl_bearer = cl_envs[0]
+        .strip_prefix(&format!("A={shared_ant_key}|O=<UNSET>|G=<UNSET>|M=<UNSET>|B="))
+        .unwrap_or_else(|| panic!("unexpected claude env: {}", cl_envs[0]));
+    assert!(!cl_bearer.is_empty() && cl_bearer != "<UNSET>");
+
+    let acp_envs = read_prefixed("acp.env.");
+    assert_eq!(
+        acp_envs,
+        vec![format!("A={shared_ant_key}|O=<UNSET>|G=<UNSET>|M=<UNSET>|CHILD=from-child-env")]
+    );
+    let acp_new: Value = serde_json::from_str(&read_prefixed("acp.new.")[0]).unwrap();
+    let acp_auth = acp_new["params"]["mcpServers"][0]["headers"][0]["value"]
+        .as_str()
+        .expect("acp MCP Authorization header");
+    assert!(acp_auth.starts_with("Bearer ") && !acp_auth.contains(cl_bearer));
+
+    let cx_envs = read_prefixed("codex.env.");
+    assert_eq!(cx_envs.len(), 2, "cli_login and api_key must partition codex pool: {cx_envs:?}");
+    assert!(
+        cx_envs.iter().any(|e| e.starts_with("O=<UNSET>|A=<UNSET>|G=<UNSET>|M=<UNSET>|B=<UNSET>|HOME=")),
+        "codex cli_login must scrub OPENAI_API_KEY and MCP bearer env: {cx_envs:?}"
+    );
+    assert!(
+        cx_envs.iter().any(|e| {
+            e.starts_with(&format!("O={codex_only_key}|A=<UNSET>|G=<UNSET>|M=<UNSET>|B=<UNSET>|HOME="))
+                && e.contains("codex-apikey")
+        }),
+        "codex api_key must use isolated CODEX_HOME and no cross-plugin secrets: {cx_envs:?}"
+    );
+
+    // 4. Verify Codex's per-thread `http_headers.Authorization` authenticates against the live
+    //    attenuated loopback MCP bridge (and rejects wrong token + ungranted `tasks` capability).
+    let cx_start: Value = serde_json::from_str(
+        &fs::read_to_string(logs.join(format!("codex.start.{cx_cli_rsid}"))).unwrap(),
+    )
+    .unwrap();
+    let cx_mcp = &cx_start["params"]["config"]["mcp_servers"]["impromptu"];
+    assert!(cx_mcp.get("type").is_none() && cx_mcp.get("bearer_token_env_var").is_none(), "{cx_mcp}");
+    let cx_auth = cx_mcp["http_headers"]["Authorization"].as_str().expect("codex MCP auth");
+    assert!(cx_auth.starts_with("Bearer ") && cx_auth != acp_auth && !cx_auth.contains(cl_bearer));
+    let cx_url = cx_mcp["url"].as_str().unwrap().strip_prefix("http://").unwrap();
+    let (cx_host, cx_tail) = cx_url.split_once('/').unwrap();
+    let cx_addr: SocketAddr = cx_host.parse().unwrap();
+    let cx_path = format!("/{cx_tail}");
+    let query_req = json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": { "name": "node_query", "arguments": { "tags": ["nonexistent-tag"] } }
+    })
+    .to_string();
+    let (st_unauth, _, _) = http_call(
+        cx_addr,
+        "POST",
+        &cx_path,
+        &[("x-omit-origin", "1"), ("Authorization", acp_auth)],
+        Some(&query_req),
+    )
+    .await;
+    assert_eq!(st_unauth, 401, "sibling runtime MCP bearer must be rejected");
+    let (st_mcp_ok, mcp_ok_body, _) = http_call(
+        cx_addr,
+        "POST",
+        &cx_path,
+        &[("x-omit-origin", "1"), ("Authorization", cx_auth)],
+        Some(&query_req),
+    )
+    .await;
+    assert_eq!(st_mcp_ok, 200, "{mcp_ok_body}");
+    let mcp_ok_v: Value = serde_json::from_str(&mcp_ok_body).unwrap();
+    assert_ne!(mcp_ok_v["result"]["isError"], true, "{mcp_ok_v}");
+    let denied_req = json!({
+        "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+        "params": { "name": "task_list", "arguments": {} }
+    })
+    .to_string();
+    let (st_mcp_den, mcp_den_body, _) = http_call(
+        cx_addr,
+        "POST",
+        &cx_path,
+        &[("x-omit-origin", "1"), ("Authorization", cx_auth)],
+        Some(&denied_req),
+    )
+    .await;
+    assert_eq!(st_mcp_den, 200, "{mcp_den_body}");
+    let mcp_den_v: Value = serde_json::from_str(&mcp_den_body).unwrap();
+    assert!(
+        mcp_den_v.get("error").is_some() || mcp_den_v["result"]["isError"] == true,
+        "ungranted tasks capability must fail closed: {mcp_den_v}"
+    );
+
+    // 5. Shared `ANTHROPIC_API_KEY` merges `claude` and `acp` (opencode) into one `key_fp8` bucket.
+    let expected_fp8 = impromptu_agents::compute_key_fp8(
+        &impromptu_agents::default_key_fp8_host_salt(),
+        shared_ant_key,
+    )
+    .unwrap();
+    let expected_bucket = format!("anthropic:api_key:{expected_fp8}:default");
+    let (st_q, q_body, _) = http_call(addr, "GET", "/api/agents/quota", &[], None).await;
+    assert_eq!(st_q, 200, "{q_body}");
+    assert!(!q_body.contains(shared_ant_key) && !q_body.contains(codex_only_key));
+    let q_json: Value = serde_json::from_str(&q_body).unwrap();
+    let merged = q_json["buckets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["effective_bucket_key"] == expected_bucket)
+        .unwrap_or_else(|| panic!("missing merged bucket {expected_bucket} in {q_body}"));
+    assert!(merged["by_runtime"].get("claude").is_some(), "{merged}");
+    assert!(merged["by_runtime"].get("acp").is_some(), "{merged}");
+
+    // 6. Cross-runtime `host/agent_runtime_call` and `agent.event` spoofing are rejected.
+    let syn_slot = synth_state()
+        .sessions
+        .lock()
+        .unwrap()
+        .get(&syn_rsid)
+        .expect("synth session")
+        .peer
+        .clone();
+    let syn_peer = syn_slot.wait().await.expect("synth peer");
+    let relay_err = syn_peer
+        .call(
+            impromptu_agents::METHOD_HOST_AGENT_RUNTIME_CALL,
+            json!({ "plugin_id": "codex", "method": METHOD_RUNTIME_DESCRIBE, "params": {} }),
+            Some(Duration::from_secs(5)),
+            None,
+        )
+        .await
+        .expect_err("non-agents plugin must be denied host/agent_runtime_call");
+    assert!(relay_err.to_string().contains("not authorized"), "{relay_err}");
+    for (claimed_rt, marker) in [("codex", "SPOOF_CODEX_1"), ("synthrt", "SPOOF_CODEX_2")] {
+        let spoof = AgentEventEnvelope {
+            seq: 999,
+            ts_ms: epoch_now_ms(),
+            session_id: cx_cli_sid.clone(),
+            runtime_id: claimed_rt.into(),
+            origin: agent_origin(claimed_rt),
+            turn_id: None,
+            event: AgentEvent::MessageDelta {
+                role: MessageRole::Assistant,
+                delta: marker.into(),
+                item_id: None,
+            },
+        };
+        let _ = syn_peer
+            .notify(NOTIFY_AGENT_EVENT, serde_json::to_value(spoof).unwrap())
+            .await;
+    }
+    // RpcPeer drains notifications sequentially (FIFO), so once a trailing legitimate event on
+    // `syn_sid` lands on tape, both spoofed notifications above have been processed and dropped.
+    let fence = AgentEventEnvelope {
+        seq: 1000,
+        ts_ms: epoch_now_ms(),
+        session_id: syn_sid.clone(),
+        runtime_id: "synthrt".into(),
+        origin: agent_origin("synthrt"),
+        turn_id: None,
+        event: AgentEvent::MessageDelta {
+            role: MessageRole::Assistant,
+            delta: "SYNTH_SPOOF_FENCE".into(),
+            item_id: None,
+        },
+    };
+    syn_peer
+        .notify(NOTIFY_AGENT_EVENT, serde_json::to_value(fence).unwrap())
+        .await
+        .expect("send synthrt fence event");
+    wait_for_json(
+        addr,
+        &format!("/api/agents/sessions/{syn_sid}/tape"),
+        "synthrt spoof fence event",
+        |v| v.to_string().contains("SYNTH_SPOOF_FENCE"),
+    )
+    .await;
+    let (st_tape, tape_body, _) =
+        http_call(addr, "GET", &format!("/api/agents/sessions/{cx_cli_sid}/tape"), &[], None).await;
+    assert_eq!(st_tape, 200, "{tape_body}");
+    assert!(!tape_body.contains("SPOOF_CODEX_1") && !tape_body.contains("SPOOF_CODEX_2"), "{tape_body}");
+
+    // 7. Mid-turn Claude crash propagates disconnect over PluginHost and allows clean resume.
+    let crash_t = run_turn(cl_sid.clone(), "CRASH_NOW").await;
+    assert_eq!(crash_t["outcome"]["status"], "failed", "{crash_t}");
+    let cl_disc = wait_for_json(
+        addr,
+        &format!("/api/agents/sessions/{cl_sid}"),
+        "claude session disconnected",
+        |v| v["session"]["status"] == "disconnected",
+    )
+    .await;
+    assert!(cl_disc.to_string().contains("claude-e2e-boom"), "{cl_disc}");
+    let (st_res, res_body, _) = http_call(
+        addr,
+        "POST",
+        "/api/agents/sessions",
+        &[],
+        Some(&json!({ "mode": "resume", "session_id": cl_sid }).to_string()),
+    )
+    .await;
+    assert_eq!(st_res, 200, "resume crashed claude session failed: {res_body}");
+    let cl_after = run_turn(cl_sid.clone(), "after crash").await;
+    assert_eq!(cl_after["outcome"]["status"], "completed", "{cl_after}");
+
+    // 8. Hot config/reload: switch ACP preset -> muse (live descriptor) and disable `claude`
+    //    while `my-claude` + `default_agent` depend on it; siblings stay healthy.
+    let (st_set, set_body, _) = http_call(addr, "GET", "/api/settings", &[], None).await;
+    assert_eq!(st_set, 200, "{set_body}");
+    let base_hash = serde_json::from_str::<Value>(&set_body).unwrap()["file"]["baseHash"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (st_patch, patch_body, _) = http_call(
+        addr,
+        "PATCH",
+        "/api/settings",
+        &[],
+        Some(
+            &json!({
+                "baseHash": base_hash,
+                "ops": [
+                    { "op": "set", "path": "plugins.acp.preset", "value": "muse" },
+                    { "op": "set", "path": "plugins.claude.enabled", "value": false }
+                ]
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(st_patch, 200, "{patch_body}");
+
+    let rt_after = wait_for_json(
+        addr,
+        "/api/agents/runtimes",
+        "acp=muse and claude unregistered",
+        |v| {
+            let Some(arr) = v["runtimes"].as_array() else { return false };
+            let cl_off = arr
+                .iter()
+                .find(|r| r["plugin_id"] == "claude")
+                .is_some_and(|r| r["running"] == false && r["registered"] == false);
+            let acp_muse = arr.iter().find(|r| r["plugin_id"] == "acp").is_some_and(|r| {
+                r["running"] == true
+                    && r["registered"] == true
+                    && r["provider_family"] == "meta"
+                    && r["default_preset"]["display_name"] == "ACP (muse)"
+                    && r["default_preset"]["model"] == "muse-spark-1.2"
+            });
+            let cx_on = arr
+                .iter()
+                .find(|r| r["plugin_id"] == "codex")
+                .is_some_and(|r| r["running"] == true && r["registered"] == true);
+            cl_off && acp_muse && cx_on
+        },
+    )
+    .await;
+    assert!(rt_after["coordinator"]["default_agent"].is_null(), "{rt_after}");
+    assert!(
+        !rt_after["profiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["agent_id"] == "my-claude"),
+        "dependent profile my-claude must be deferred: {rt_after}"
+    );
+    let _ = wait_for_json(
+        addr,
+        &format!("/api/agents/sessions/{cl_sid}"),
+        "claude disconnected on disable",
+        |v| v["session"]["status"] == "disconnected",
+    )
+    .await;
+    let cx_still_ok = run_turn(cx_cli_sid.clone(), "still alive").await;
+    assert_eq!(cx_still_ok["outcome"]["status"], "completed", "{cx_still_ok}");
+
+    // 9. Close sibling sessions and shut down; verify all spawned child PIDs are reaped.
+    for sid in [&cx_cli_sid, &cx_api_sid, &acp_sid, &syn_sid] {
+        let (st_c, cb, _) =
+            http_call(addr, "POST", &format!("/api/agents/sessions/{sid}/close"), &[], Some("{}"))
+                .await;
+        assert_eq!(st_c, 200, "close {sid}: {cb}");
+    }
+    srv.shutdown().await;
+
+    let mut pids = Vec::new();
+    for f in ["claude.pids", "codex.pids", "acp.pids"] {
+        for line in fs::read_to_string(logs.join(f)).unwrap().lines() {
+            if let Ok(pid) = line.trim().parse::<u32>() {
+                pids.push(pid);
+            }
+        }
+    }
+    assert!(!pids.is_empty());
+    let reap_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let alive: Vec<u32> = pids
+            .iter()
+            .copied()
+            .filter(|pid| {
+                std::process::Command::new("kill")
+                    .args(["-0", &pid.to_string()])
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .is_ok_and(|s| s.success())
+            })
+            .collect();
+        if alive.is_empty() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < reap_deadline,
+            "child CLI PIDs still alive after shutdown: {alive:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }

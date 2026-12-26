@@ -247,6 +247,7 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
     private(set) var scriptBootGeneration: UInt64?
     private(set) var statusBarAppearance: StatusBarAppearance?
     private var latestInsets: SafeInsets
+    private var latestConstraints: HostConstraints
     private var scriptOfflineGuardEnabled = false
     private var loadedFromCachedShell = false
     private var hasCompletedOnlineLoad = false
@@ -265,6 +266,7 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
         serverURL: NormalizedServerURL,
         capabilities: [String],
         initialInsets: SafeInsets,
+        initialConstraints: HostConstraints = .none,
         owner: InstanceViewManager
     ) {
         self.pairingId = pairingId
@@ -280,6 +282,7 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
         self.eventChannel = "__imp_host_ev_\(UUID().uuidString.replacingOccurrences(of: "-", with: ""))"
         self.eventToken = UUID().uuidString.replacingOccurrences(of: "-", with: "")
         self.latestInsets = initialInsets
+        self.latestConstraints = initialConstraints
         self.owner = owner
 
         let launchSurface = UIColor(named: "LaunchBackground") ?? .systemBackground
@@ -413,7 +416,12 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
         scriptBootGeneration = nil
         completedOfflineOutcome = nil
         gate.activationGate.reset()
-        installBootstrapScript(initialInsets: insets, enableOfflineBootGuard: false, bootGeneration: nil)
+        installBootstrapScript(
+            initialInsets: insets,
+            enableOfflineBootGuard: false,
+            bootGeneration: nil,
+            initialConstraints: owner?.currentEnvironment().hostConstraints
+        )
         setLoadingMask(visible: false)
 
         var request = URLRequest(url: entryURL, cachePolicy: .useProtocolCachePolicy)
@@ -511,10 +519,12 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
             initialInsets: insets,
             enableOfflineBootGuard: false,
             bootGeneration: scriptBootGeneration,
-            rotateEventChannel: false
+            rotateEventChannel: false,
+            initialConstraints: owner?.currentEnvironment().hostConstraints
         )
         emitEvent(kind: "disarmOfflineGuard", payload: nil)
         emitEvent(kind: "insets", payload: insets.toJSONValue())
+        emitEvent(kind: "constraints", payload: latestConstraints.toJSONValue())
         for route in bufferedRoutes {
             emitEvent(kind: "deepLink", payload: route.toJSONValue())
         }
@@ -584,7 +594,8 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
         installBootstrapScript(
             initialInsets: insets,
             enableOfflineBootGuard: true,
-            bootGeneration: generation
+            bootGeneration: generation,
+            initialConstraints: owner?.currentEnvironment().hostConstraints
         )
         setLoadingMask(visible: true)
 
@@ -691,6 +702,19 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
         emitEvent(kind: "insets", payload: insets.toJSONValue())
     }
 
+    func updateConstraints(_ constraints: HostConstraints) {
+        if constraints != latestConstraints {
+            installBootstrapScript(
+                initialInsets: latestInsets,
+                enableOfflineBootGuard: scriptOfflineGuardEnabled,
+                bootGeneration: scriptBootGeneration,
+                rotateEventChannel: false,
+                initialConstraints: constraints
+            )
+        }
+        emitEvent(kind: "constraints", payload: constraints.toJSONValue())
+    }
+
     func applyStatusBarAppearance(_ appearance: StatusBarAppearance) {
         statusBarAppearance = appearance
         let surface = appearance.rgb?.uiColor ?? (UIColor(named: "LaunchBackground") ?? .systemBackground)
@@ -705,9 +729,13 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
         initialInsets: SafeInsets,
         enableOfflineBootGuard: Bool,
         bootGeneration: UInt64? = nil,
-        rotateEventChannel: Bool = true
+        rotateEventChannel: Bool = true,
+        initialConstraints: HostConstraints? = nil
     ) {
         latestInsets = initialInsets
+        if let initialConstraints {
+            latestConstraints = initialConstraints
+        }
         scriptOfflineGuardEnabled = enableOfflineBootGuard
         guard let ucc = webView?.configuration.userContentController else { return }
         if rotateEventChannel {
@@ -723,7 +751,8 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
             enableOfflineBootGuard: enableOfflineBootGuard,
             bootGeneration: bootGeneration,
             capabilities: gate.capabilities,
-            isDemoContext: false
+            isDemoContext: false,
+            initialConstraints: latestConstraints
         )
         let script = WKUserScript(
             source: source,
@@ -918,7 +947,16 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
         }
     }
 
+    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        if let constraints = owner?.currentEnvironment().hostConstraints {
+            updateConstraints(constraints)
+        }
+    }
+
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        if let constraints = owner?.currentEnvironment().hostConstraints {
+            updateConstraints(constraints)
+        }
         if isOfflineBootActive {
             let gen = bootGeneration
             Task { @MainActor [weak self] in
@@ -1290,6 +1328,12 @@ final class InstanceViewManager {
         slot.updateInsets(insets)
     }
 
+    func updateConstraints(_ constraints: HostConstraints) {
+        for slot in slots.values {
+            slot.updateConstraints(constraints)
+        }
+    }
+
     func deliverDeepLinkIfActive(pairingId: String, route: InstanceRoute) async -> Bool {
         let key = pairingId.lowercased()
         guard activePairingId == key, let slot = slots[key] else { return false }
@@ -1309,6 +1353,7 @@ final class InstanceViewManager {
     func handleResume(hiddenMs: Int64) async {
         guard let id = activePairingId, let slot = slots[id], !slot.isOptimisticBootActive else { return }
         let env = currentEnvironment()
+        slot.updateConstraints(env.hostConstraints)
         do {
             let outcome = try await coordinator.handleReconnectOrResume(pairingId: id, environment: env)
             switch outcome {
@@ -1440,6 +1485,7 @@ final class InstanceViewManager {
         let buffered = await coordinator.markOnlineLoadSucceeded(pairingId: slot.pairingId)
         guard slots[slot.pairingId] === slot, !slot.isBootCancelled else { return }
         slot.emitEvent(kind: "insets", payload: currentInsets().toJSONValue())
+        slot.updateConstraints(currentEnvironment().hostConstraints)
         for route in buffered {
             slot.emitEvent(kind: "deepLink", payload: route.toJSONValue())
         }
@@ -1685,6 +1731,7 @@ final class InstanceViewManager {
             serverURL: serverURL,
             capabilities: capabilities,
             initialInsets: currentInsets(),
+            initialConstraints: currentEnvironment().hostConstraints,
             owner: self
         )
         slot.containerView.translatesAutoresizingMaskIntoConstraints = false
@@ -1734,6 +1781,7 @@ final class InstanceViewManager {
         slot.containerView.isHidden = false
         hostContainer.bringSubviewToFront(slot.containerView)
         slot.updateInsets(currentInsets())
+        slot.updateConstraints(currentEnvironment().hostConstraints)
         delegate?.instanceViewManager(self, didUpdateStatusBar: slot.statusBarAppearance)
     }
 

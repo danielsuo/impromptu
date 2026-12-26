@@ -172,8 +172,6 @@ role = "primary"
 
 [backends.PostgresBackend.defaults]
 commit_as_caller = { kind = "delegate", reason = "In-process backend; StoreHooks stamps caller and enforces policy before delegating to commit." }
-query_tagged_page = { kind = "delegate", reason = "Uses default_query_tagged_page over indexed NodeTagEntries/Nodes/Edges reads." }
-query_incoming_tree = { kind = "delegate", reason = "Uses default_query_incoming_tree over indexed Edges/Nodes reads." }
 try_read_table = { kind = "delegate", reason = "Delegates directly to try_read_table_spec via TableSpec::from(schema)." }
 path = { kind = "na", reason = "Network/socket PostgreSQL backend has no local database file path." }
 after_cursor = { kind = "delegate", reason = "Delegates directly to read(StoreRead::AfterCursor) from store_meta." }

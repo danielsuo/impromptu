@@ -19,8 +19,10 @@ use impromptu_turn::{TurnState as State, ToolCall, ToolResult};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::path::Path;
 use std::sync::Arc;
 
 const PROBES: &[&str] = &["test", "[", "[[", "grep", "rg", "pgrep", "diff", "cmp"];
@@ -237,7 +239,9 @@ impl LoopBreaker {
                         EVENT_STEP_START => st.on_step_start()?,
                         EVENT_TOOL_CALL => {
                             if let Ok(tc) = inp.parse::<ToolCall>() {
-                                st.on_tool_call(&cfg, &tc);
+                                let ws_root = crate::ctx_trusted_path(&inp, "workspace_cwd")
+                                    .or_else(|| crate::ctx_trusted_path(&inp, "spawn_cwd"));
+                                st.on_tool_call_in(&cfg, &tc, ws_root.as_deref());
                             }
                         }
                         EVENT_TOOL_DONE => {
@@ -304,21 +308,31 @@ impl LoopBreakerState {
     }
 
     pub fn on_tool_call(&mut self, cfg: &LoopBreaker, tc: &ToolCall) {
+        self.on_tool_call_in(cfg, tc, None);
+    }
+
+    /// Records a pending tool call, normalizing/dropping extracted targets against an explicit
+    /// `workspace_root` (kept replay-safe: never reads ambient process cwd).
+    pub fn on_tool_call_in(
+        &mut self,
+        cfg: &LoopBreaker,
+        tc: &ToolCall,
+        workspace_root: Option<&Path>,
+    ) {
         if tc.id.is_empty() {
             return;
         }
-        let mut h = DefaultHasher::new();
-        tc.args.to_string().hash(&mut h);
+        let args_hash = hash_tool_args(cfg, tc);
         let cmd = tc.args["command"].as_str().unwrap_or("");
         let segs = split_shell_segments(cmd).0;
         let tok = segs.last().and_then(|s| strip_cmd_wrappers(s).first().copied());
         let probe = tc.name == cfg.shell_tool_name && tok.is_some_and(|t| PROBES.contains(&t));
         let (pkg_proxy, net_cli, inline_exec) = classify_evasion_call(cfg, tc, &segs);
-        let targets = extract_call_targets(cfg, tc, cmd, &segs);
+        let targets = extract_call_targets(cfg, tc, cmd, workspace_root);
         self.pending.insert(
             tc.id.clone(),
             PendingCallInfo {
-                args_hash: h.finish(),
+                args_hash,
                 probe,
                 proxy_or_evasion: pkg_proxy,
                 net_cli,
@@ -669,50 +683,696 @@ fn classify_evasion_call(cfg: &LoopBreaker, tc: &ToolCall, segs: &[&str]) -> (bo
     (pkg_proxy, net_cli, inline_exec)
 }
 
+const MAX_TARGETS_PER_CALL: usize = 4;
+const MAX_TARGET_LEN: usize = 160;
+const MAX_TARGET_RECURSION_DEPTH: usize = 1;
+
+fn hash_tool_args(cfg: &LoopBreaker, tc: &ToolCall) -> u64 {
+    let mut h = DefaultHasher::new();
+    if tc.name == cfg.shell_tool_name {
+        if let Some(obj) = tc.args.as_object() {
+            if obj.get("command").and_then(Value::as_str).is_some() {
+                let mut entries: Vec<(&str, &Value)> =
+                    obj.iter().map(|(k, v)| (k.as_str(), v)).collect();
+                entries.sort_unstable_by_key(|(k, _)| *k);
+                entries.len().hash(&mut h);
+                for (k, v) in entries {
+                    k.hash(&mut h);
+                    if k == "command" {
+                        if let Some(cmd) = v.as_str() {
+                            normalize_shell_command_for_hash(cmd).hash(&mut h);
+                            continue;
+                        }
+                    }
+                    v.to_string().hash(&mut h);
+                }
+                return h.finish();
+            }
+        }
+    }
+    tc.args.to_string().hash(&mut h);
+    h.finish()
+}
+
+fn has_matching_outer_parens(s: &str) -> bool {
+    let b = s.as_bytes();
+    let (mut depth, mut quote, mut i) = (0usize, 0u8, 0usize);
+    while i < b.len() {
+        let c = b[i];
+        if quote != b'\'' && c == b'\\' && i + 1 < b.len() {
+            i += 1 + s[i + 1..].chars().next().map_or(0, char::len_utf8);
+            continue;
+        }
+        if quote != 0 {
+            if c == quote {
+                quote = 0;
+            }
+        } else if matches!(c, b'\'' | b'"' | b'`') {
+            quote = c;
+        } else if c == b'(' {
+            depth += 1;
+        } else if c == b')' {
+            depth = match depth.checked_sub(1) {
+                Some(d) => d,
+                None => return false,
+            };
+            if depth == 0 {
+                return i + 1 == b.len();
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Normalizes trivial outer subshell `(...)` wrappers and unquoted horizontal whitespace so
+/// re-running the same failing shell command still increments the identical-failure streak, while
+/// keeping quoted text, newlines, and distinct commands separate.
+fn normalize_shell_command_for_hash(cmd: &str) -> String {
+    let mut s = cmd.trim();
+    for _ in 0..32 {
+        if s.starts_with('(')
+            && !s.starts_with("((")
+            && s.ends_with(')')
+            && has_matching_outer_parens(s)
+        {
+            s = s[1..s.len() - 1].trim();
+        } else {
+            break;
+        }
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    let mut quote = None;
+    let mut pending_space = false;
+    while let Some(ch) = chars.next() {
+        if quote != Some('\'') && ch == '\\' {
+            if pending_space && !out.is_empty() && !out.ends_with('\n') {
+                out.push(' ');
+            }
+            pending_space = false;
+            out.push(ch);
+            if let Some(next) = chars.next() {
+                out.push(next);
+            }
+            continue;
+        }
+        if let Some(q) = quote {
+            out.push(ch);
+            if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        if matches!(ch, ' ' | '\t' | '\r') {
+            pending_space = true;
+            continue;
+        }
+        if ch == '\n' {
+            pending_space = false;
+            if !out.is_empty() && !out.ends_with('\n') {
+                out.push('\n');
+            }
+            continue;
+        }
+        if pending_space && !out.is_empty() && !out.ends_with('\n') {
+            out.push(' ');
+        }
+        pending_space = false;
+        if matches!(ch, '\'' | '"' | '`') {
+            quote = Some(ch);
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn unquote_shell_word(w: &str) -> String {
+    let mut out = String::with_capacity(w.len());
+    let mut chars = w.chars();
+    let mut quote = None;
+    while let Some(ch) = chars.next() {
+        if quote != Some('\'') && ch == '\\' {
+            if let Some(next) = chars.next() {
+                out.push(next);
+            } else {
+                out.push(ch);
+            }
+            continue;
+        }
+        if matches!(ch, '\'' | '"') && (quote.is_none() || quote == Some(ch)) {
+            quote = if quote.is_some() { None } else { Some(ch) };
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn parse_heredoc_delim(cmd: &str, mut i: usize) -> (usize, Option<(bool, String)>) {
+    let b = cmd.as_bytes();
+    let strip_tabs = b.get(i) == Some(&b'-');
+    if strip_tabs {
+        i += 1;
+    }
+    while i < b.len() && matches!(b[i], b' ' | b'\t') {
+        i += 1;
+    }
+    let start = i;
+    while i < b.len()
+        && !b[i].is_ascii_whitespace()
+        && !matches!(b[i], b';' | b'|' | b'&' | b'(' | b')' | b'<' | b'>')
+    {
+        i += 1;
+    }
+    let delim = unquote_shell_word(&cmd[start..i]);
+    let entry = (!delim.is_empty()).then_some((strip_tabs, delim));
+    (i, entry)
+}
+
+fn skip_heredoc_bodies(cmd: &str, mut i: usize, pending: &mut Vec<(bool, String)>) -> usize {
+    for (strip_tabs, delim) in pending.drain(..) {
+        while i < cmd.len() {
+            let line_end = cmd[i..].find('\n').map_or(cmd.len(), |off| i + off);
+            let mut line = cmd[i..line_end].trim_end_matches('\r');
+            if strip_tabs {
+                line = line.trim_start_matches('\t');
+            }
+            i = (line_end + 1).min(cmd.len());
+            if line == delim {
+                break;
+            }
+        }
+    }
+    i
+}
+
+fn flush_word<'a>(cmd: &'a str, start: &mut Option<usize>, end: usize, seg: &mut Vec<&'a str>) {
+    if let Some(s) = start.take() {
+        if s < end {
+            seg.push(&cmd[s..end]);
+        }
+    }
+}
+
+fn flush_seg<'a>(seg: &mut Vec<&'a str>, out: &mut Vec<Vec<&'a str>>) {
+    if !seg.is_empty() {
+        out.push(std::mem::take(seg));
+    }
+}
+
+/// Splits a shell command into segments of raw words while respecting quotes, escapes, `\\\n`
+/// continuations, nested `$(...)` substitutions, `#` comments, subshell parens, and heredocs.
+/// Slices only on ASCII delimiter boundaries so UTF-8 tokens stay intact.
+fn split_shell_command_words(cmd: &str) -> Vec<Vec<&str>> {
+    let b = cmd.as_bytes();
+    let mut out = Vec::new();
+    let mut seg = Vec::new();
+    let mut word_start = None;
+    let mut quote = 0u8;
+    let mut subst_stack: Vec<u8> = Vec::new();
+    let mut pending_heredocs: Vec<(bool, String)> = Vec::new();
+    let mut i = 0usize;
+
+    while i < b.len() {
+        let c = b[i];
+        if quote != b'\'' && c == b'\\' && i + 1 < b.len() {
+            if quote == 0 && subst_stack.is_empty() && b[i + 1] == b'\n' {
+                flush_word(cmd, &mut word_start, i, &mut seg);
+                i += 2;
+                continue;
+            }
+            word_start.get_or_insert(i);
+            i += 1 + cmd[i + 1..].chars().next().map_or(0, char::len_utf8);
+            continue;
+        }
+        if quote != 0 || !subst_stack.is_empty() {
+            word_start.get_or_insert(i);
+            if quote == 0 {
+                if c == b'$' && b.get(i + 1) == Some(&b'(') {
+                    subst_stack.push(0);
+                    i += 2;
+                    continue;
+                } else if c == b'(' {
+                    subst_stack.push(0);
+                } else if c == b')' {
+                    quote = subst_stack.pop().unwrap_or(0);
+                } else if matches!(c, b'\'' | b'"' | b'`') {
+                    quote = c;
+                }
+            } else if quote == b'"' {
+                if c == b'$' && b.get(i + 1) == Some(&b'(') {
+                    subst_stack.push(b'"');
+                    quote = 0;
+                    i += 2;
+                    continue;
+                } else if c == b'"' {
+                    quote = 0;
+                }
+            } else if c == quote {
+                quote = 0;
+            }
+            i += 1;
+            continue;
+        }
+        if c == b'#' && word_start.is_none() {
+            while i < b.len() && b[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if c == b'<'
+            && b.get(i + 1) == Some(&b'<')
+            && b.get(i + 2) != Some(&b'<')
+            && (i == 0 || b[i - 1] != b'<')
+        {
+            flush_word(cmd, &mut word_start, i, &mut seg);
+            let (next_i, delim) = parse_heredoc_delim(cmd, i + 2);
+            if let Some(entry) = delim {
+                pending_heredocs.push(entry);
+            }
+            i = next_i;
+            continue;
+        }
+        if c == b'\n' {
+            flush_word(cmd, &mut word_start, i, &mut seg);
+            flush_seg(&mut seg, &mut out);
+            i = skip_heredoc_bodies(cmd, i + 1, &mut pending_heredocs);
+            continue;
+        }
+        let is_redirect_amp = c == b'&'
+            && (b.get(i + 1) == Some(&b'>') || (i > 0 && matches!(b[i - 1], b'>' | b'<')));
+        if matches!(c, b';' | b'|' | b'&') && !is_redirect_amp {
+            flush_word(cmd, &mut word_start, i, &mut seg);
+            flush_seg(&mut seg, &mut out);
+            i += 1 + usize::from(b.get(i + 1) == Some(&c));
+            continue;
+        }
+        if matches!(c, b'(' | b')') {
+            flush_word(cmd, &mut word_start, i, &mut seg);
+            flush_seg(&mut seg, &mut out);
+            i += 1;
+            continue;
+        }
+        if c.is_ascii_whitespace() {
+            flush_word(cmd, &mut word_start, i, &mut seg);
+            i += 1;
+            continue;
+        }
+        word_start.get_or_insert(i);
+        if c == b'$' && b.get(i + 1) == Some(&b'(') {
+            subst_stack.push(0);
+            i += 2;
+        } else {
+            if matches!(c, b'\'' | b'"' | b'`') {
+                quote = c;
+            }
+            i += 1;
+        }
+    }
+    flush_word(cmd, &mut word_start, b.len(), &mut seg);
+    flush_seg(&mut seg, &mut out);
+    out
+}
+
+fn is_env_assignment(tok: &str) -> bool {
+    let Some((lhs, _)) = tok.split_once('=') else {
+        return false;
+    };
+    let key = lhs.strip_suffix('+').unwrap_or(lhs);
+    let mut bytes = key.bytes();
+    bytes.next().is_some_and(|c| c.is_ascii_alphabetic() || c == b'_')
+        && bytes.all(|c| c.is_ascii_alphanumeric() || c == b'_')
+}
+
+fn is_wrapper_cmd(name: &str) -> bool {
+    matches!(
+        name,
+        "env" | "command" | "builtin" | "nohup" | "nice" | "time" | "timeout" | "exec" | "ionice"
+    )
+}
+
+fn is_cmd_subst(tok: &str) -> bool {
+    let t = tok.trim().trim_matches('"');
+    (t.starts_with("$(") && t.ends_with(')'))
+        || (t.len() >= 2 && t.starts_with('`') && t.ends_with('`'))
+}
+
+fn unwrap_cmd_subst(tok: &str) -> Option<&str> {
+    let t = tok.trim().trim_matches('"');
+    if let Some(inner) = t.strip_prefix("$(").and_then(|rest| rest.strip_suffix(')')) {
+        return Some(inner);
+    }
+    t.strip_prefix('`').and_then(|rest| rest.strip_suffix('`'))
+}
+
+fn is_sensitive_subst(tok: &str) -> bool {
+    tok.contains("://") || tok.contains(".env")
+}
+
+fn is_sensitive_target(tok: &str) -> bool {
+    let base = tok.rsplit('/').next().unwrap_or(tok);
+    tok.contains("://") || base == ".env" || base.starts_with(".env.") || base.ends_with(".env")
+}
+
+fn push_root(roots: &mut Vec<String>, raw: &str) {
+    let unquoted = unquote_shell_word(raw.trim());
+    let trimmed = unquoted.trim().trim_end_matches('/');
+    if !trimmed.starts_with('/') || trimmed.contains("$(") || trimmed.contains('`') {
+        return;
+    }
+    if !roots.iter().any(|r| r == trimmed) {
+        roots.push(trimmed.to_string());
+        roots.sort_by_key(|r| Reverse(r.len()));
+    }
+}
+
+fn strip_target_wrappers<'a, 'b>(toks: &'b [&'a str], roots: &mut Vec<String>) -> &'b [&'a str] {
+    let mut i = 0usize;
+    while let Some(&f) = toks.get(i) {
+        let b = base_cmd_name(f);
+        if matches!(f, "{" | "if" | "then" | "elif" | "else" | "do" | "while" | "until" | "!")
+            || is_env_assignment(f)
+        {
+            i += 1;
+        } else if is_wrapper_cmd(b) {
+            i += 1;
+            while i < toks.len() && toks[i].starts_with('-') {
+                let flag = toks[i];
+                if flag == "--" {
+                    i += 1;
+                    break;
+                }
+                if b == "env" {
+                    if let Some(dir) = flag.strip_prefix("--chdir=") {
+                        push_root(roots, dir);
+                        i += 1;
+                        continue;
+                    }
+                }
+                let takes_val = i + 1 < toks.len()
+                    && match b {
+                        "env" => matches!(flag, "-u" | "--unset" | "-C" | "--chdir"),
+                        "timeout" => matches!(flag, "-k" | "--kill-after" | "-s" | "--signal"),
+                        "nice" => flag == "-n",
+                        "ionice" => matches!(flag, "-c" | "-n"),
+                        "exec" => flag == "-a",
+                        _ => false,
+                    };
+                if takes_val && b == "env" && matches!(flag, "-C" | "--chdir") {
+                    push_root(roots, toks[i + 1]);
+                }
+                i += 1 + usize::from(takes_val);
+            }
+            if b == "timeout"
+                && toks.get(i).is_some_and(|x| x.as_bytes().first().is_some_and(u8::is_ascii_digit))
+            {
+                i += 1;
+            }
+        } else if is_cmd_subst(f)
+            && !is_sensitive_subst(f)
+            && (toks.len() - i > 2
+                || toks
+                    .get(i + 1)
+                    .is_some_and(|n| is_env_assignment(n) || is_wrapper_cmd(base_cmd_name(n))))
+        {
+            // Skip leading command-substitution preambles (e.g. `$(./scripts/env.sh) cargo test a`)
+            // while keeping single-argument invocations like `$(which cat) /etc/shadow` visible.
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    let mut end = toks.len();
+    while end > i && toks[end - 1] == "}" {
+        end -= 1;
+    }
+    &toks[i..end]
+}
+
+fn first_dir_arg<'a>(args: &[&'a str]) -> Option<&'a str> {
+    let mut saw_dd = false;
+    for &arg in args {
+        if !saw_dd && arg == "--" {
+            saw_dd = true;
+            continue;
+        }
+        if !saw_dd && arg.starts_with('-') {
+            continue;
+        }
+        return (arg != "-").then_some(arg);
+    }
+    None
+}
+
+fn strip_fd_redirect(tok: &str) -> &str {
+    let after_prefix = if let Some(rest) = tok.strip_prefix('&') {
+        if rest.starts_with('>') {
+            rest
+        } else {
+            return tok;
+        }
+    } else {
+        let digits = tok.bytes().take_while(u8::is_ascii_digit).count();
+        let rest = &tok[digits..];
+        if rest.starts_with('>') || rest.starts_with('<') {
+            rest
+        } else {
+            return tok;
+        }
+    };
+    after_prefix.trim_start_matches(['>', '<'])
+}
+
+fn is_shell_c_flag(flag: &str) -> bool {
+    flag.strip_prefix('-').is_some_and(|rest| {
+        !rest.is_empty() && rest.bytes().all(|c| c.is_ascii_alphabetic()) && rest.contains('c')
+    })
+}
+
+fn is_trivial_path(p: &str) -> bool {
+    p.is_empty()
+        || matches!(p, "." | ".." | "/dev/null" | "/dev/stdin" | "/dev/stdout" | "/dev/stderr")
+}
+
+fn normalize_target(raw: &str, roots: &[String]) -> Option<String> {
+    let t = raw.trim().trim_matches(['\'', '"', ',', ';', ')', '(', '`']);
+    if t.is_empty() || t.starts_with('-') {
+        return None;
+    }
+    let mut norm = t.strip_prefix("./").unwrap_or(t);
+    if !norm.contains("://") {
+        norm = norm.trim_end_matches('/');
+        if is_trivial_path(norm) {
+            return None;
+        }
+        for root in roots {
+            if norm == root.as_str() {
+                return None;
+            }
+            if let Some(rest) = norm.strip_prefix(root.as_str()).and_then(|r| r.strip_prefix('/')) {
+                norm = rest.strip_prefix("./").unwrap_or(rest).trim_end_matches('/');
+                break;
+            }
+        }
+        if is_trivial_path(norm) {
+            return None;
+        }
+    }
+    (norm.len() <= MAX_TARGET_LEN).then(|| norm.to_string())
+}
+
+fn push_normalized_target(out: &mut Vec<String>, raw: &str, roots: &[String]) {
+    if out.len() >= MAX_TARGETS_PER_CALL {
+        return;
+    }
+    if let Some(norm) = normalize_target(raw, roots) {
+        if !out.contains(&norm) {
+            out.push(norm);
+        }
+    }
+}
+
+fn collect_shell_targets(cmd: &str, roots: &mut Vec<String>, out: &mut Vec<String>, depth: usize) {
+    let raw_segs = split_shell_command_words(cmd);
+    let segs: Vec<&[&str]> = raw_segs
+        .iter()
+        .map(|s| strip_target_wrappers(s, roots))
+        .filter(|s| !s.is_empty() && !matches!(s[0], "fi" | "done" | "esac"))
+        .collect();
+    let last_idx = segs.len().saturating_sub(1);
+
+    for (idx, toks) in segs.into_iter().enumerate() {
+        let is_last = idx == last_idx;
+        let verb = base_cmd_name(toks[0]);
+        if matches!(
+            verb,
+            "export"
+                | "unset"
+                | "local"
+                | "declare"
+                | "typeset"
+                | "readonly"
+                | "set"
+                | "shopt"
+                | "umask"
+                | "ulimit"
+                | "alias"
+                | "unalias"
+                | "hash"
+                | "trap"
+                | "popd"
+        ) {
+            continue;
+        }
+        if matches!(verb, "cd" | "pushd") && !is_last {
+            if let Some(dir) = first_dir_arg(&toks[1..]) {
+                push_root(roots, dir);
+            }
+            continue;
+        }
+        if matches!(verb, "source" | "." | "for") && !is_last {
+            for &tok in &toks[1..] {
+                let unquoted = unquote_shell_word(tok);
+                if is_sensitive_target(unquoted.trim()) {
+                    push_normalized_target(out, &unquoted, roots);
+                }
+            }
+            continue;
+        }
+        if verb == "eval" {
+            if depth < MAX_TARGET_RECURSION_DEPTH {
+                let mut plain = Vec::new();
+                for &tok in &toks[1..] {
+                    if is_cmd_subst(tok) {
+                        if is_sensitive_subst(tok) {
+                            if let Some(inner) = unwrap_cmd_subst(tok) {
+                                collect_shell_targets(inner, roots, out, depth + 1);
+                            }
+                        }
+                    } else {
+                        plain.push(unquote_shell_word(tok));
+                    }
+                }
+                if !plain.is_empty() {
+                    collect_shell_targets(&plain.join(" "), roots, out, depth + 1);
+                }
+            }
+            continue;
+        }
+
+        // Skip the command verb itself (e.g. `./verify.sh`, `cargo`) so iterative edit/test
+        // cycles don't treat the test runner path as a contested resource target.
+        let args = &toks[1..];
+        let mut i = 0usize;
+        while let Some(&tok) = args.get(i) {
+            let unquoted_flag = tok.trim_matches(['\'', '"']);
+            if let Some(dir) = ["--root=", "--cwd=", "--workdir=", "--work-tree=", "--repository="]
+                .iter()
+                .find_map(|p| unquoted_flag.strip_prefix(p))
+            {
+                push_root(roots, dir);
+                i += 1;
+                continue;
+            }
+            let is_root_flag =
+                matches!(unquoted_flag, "--root" | "--cwd" | "--workdir" | "--work-tree" | "--repository")
+                    || (unquoted_flag == "-C" && matches!(verb, "git" | "make"))
+                    || (unquoted_flag == "-R" && matches!(verb, "jj" | "hg"));
+            if is_root_flag {
+                if let Some(&dir) = args.get(i + 1) {
+                    push_root(roots, dir);
+                }
+                i += 2;
+                continue;
+            }
+            if matches!(unquoted_flag, "--git-dir" | "--target-dir") {
+                i += 2;
+                continue;
+            }
+            if matches!(verb, "sh" | "bash" | "zsh" | "dash") && is_shell_c_flag(unquoted_flag) {
+                if depth < MAX_TARGET_RECURSION_DEPTH {
+                    if let Some(&script) = args.get(i + 1) {
+                        let inner = unquote_shell_word(script);
+                        collect_shell_targets(&inner, roots, out, depth + 1);
+                    }
+                }
+                i += 2;
+                continue;
+            }
+            if (matches!(verb, "python" | "python3") && unquoted_flag == "-c")
+                || (matches!(verb, "node" | "nodejs" | "perl" | "ruby") && unquoted_flag == "-e")
+            {
+                i += 2;
+                continue;
+            }
+            i += 1;
+
+            let stripped = strip_fd_redirect(tok);
+            if stripped.is_empty() {
+                continue;
+            }
+            if is_cmd_subst(stripped) {
+                if depth < MAX_TARGET_RECURSION_DEPTH && is_sensitive_subst(stripped) {
+                    if let Some(inner) = unwrap_cmd_subst(stripped) {
+                        collect_shell_targets(inner, roots, out, depth + 1);
+                    }
+                }
+                continue;
+            }
+            let unquoted = unquote_shell_word(stripped);
+            let cleaned = unquoted.trim().trim_matches([';', '|', '&', '<', '>', '`']);
+            if cleaned.is_empty() || cleaned.starts_with('-') {
+                continue;
+            }
+            let is_url = cleaned.contains("://");
+            if !is_url
+                && (cleaned.contains(['\n', '(', ')', '"', '\''])
+                    || (cleaned.contains('}') && !cleaned.contains("${")))
+            {
+                // Keep sensitive suffixes after a command-substitution prefix (e.g. `$(pwd)/.env`).
+                if let Some((_, suffix)) = cleaned.rsplit_once(")/") {
+                    if is_sensitive_target(suffix) && !suffix.contains(['\n', '(', ')', '"', '\''])
+                    {
+                        push_normalized_target(out, suffix, roots);
+                    }
+                }
+                continue;
+            }
+            if is_url
+                || cleaned.contains('/')
+                || cleaned.starts_with('.')
+                || cleaned.ends_with(".env")
+            {
+                push_normalized_target(out, cleaned, roots);
+            }
+        }
+    }
+}
+
 fn extract_call_targets(
     cfg: &LoopBreaker,
     tc: &ToolCall,
-    _cmd: &str,
-    segs: &[&str],
+    cmd: &str,
+    workspace_root: Option<&Path>,
 ) -> Vec<String> {
+    let mut roots = Vec::new();
+    if let Some(ws) = workspace_root.and_then(Path::to_str) {
+        push_root(&mut roots, ws);
+    }
+    if let Some(cwd) = tc.args.get("cwd").and_then(Value::as_str) {
+        push_root(&mut roots, cwd);
+    }
     let mut out = Vec::new();
-    let mut push_target = |raw: &str| {
-        let t = raw.trim().trim_matches(['\'', '"', ',', ';', ')', '(', '`']);
-        if t.is_empty() || t.len() > 160 || t.starts_with('-') {
-            return;
-        }
-        let norm = t.strip_prefix("./").unwrap_or(t).to_string();
-        if !out.contains(&norm) && out.len() < 4 {
-            out.push(norm);
-        }
-    };
     if let Some(obj) = tc.args.as_object() {
         for key in ["file_path", "path", "target", "url", "uri", "id", "node_id", "store"] {
             if let Some(v) = obj.get(key).and_then(Value::as_str) {
-                push_target(v);
+                push_normalized_target(&mut out, v, &roots);
             }
         }
     }
     if tc.name == cfg.shell_tool_name {
-        for seg in segs {
-            // Skip the command verb itself (e.g. `./verify.sh`, `cargo`) so iterative edit/test
-            // cycles don't treat the test runner path as a contested resource target.
-            let toks = strip_cmd_wrappers(seg);
-            for tok in toks.into_iter().skip(1) {
-                let cleaned =
-                    tok.trim_matches(['\'', '"', ';', '|', '&', '<', '>', '`', '(', ')']);
-                if cleaned.is_empty() || cleaned.starts_with('-') {
-                    continue;
-                }
-                if cleaned.contains('/')
-                    || cleaned.starts_with('.')
-                    || cleaned.contains("://")
-                    || cleaned.ends_with(".env")
-                {
-                    push_target(cleaned);
-                }
-            }
-        }
+        collect_shell_targets(cmd, &mut roots, &mut out, 0);
     }
     out
 }

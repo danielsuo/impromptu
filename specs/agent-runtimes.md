@@ -533,7 +533,12 @@ introducing a second configuration model:
    exact JSON Pointer path (e.g.
    `agents.claude-reviewer.runtime_config.permission_mode`) — never silent
    `unwrap_or_default()`. Secret keys declared in `[[setup.secrets]]` are
-   forbidden in both `[plugins.<runtime>]` and `runtime_config`.
+   forbidden in both `[plugins.<runtime>]` and `runtime_config`. Host-reserved
+   `PLUGIN_POLICY_KEYS` (including `enabled`, `grant_manifest`,
+   `allow_in_subagent`, and `env`) are stripped before applying `plugin/hello`
+   and `config/reload` payloads; accordingly `plugins/acp` exposes
+   top-level non-secret child overrides as `[plugins.acp].child_env` (while
+   nested `[plugins.acp.profiles.<name>].env` keeps `env`).
 3. **Uniform surface routing:** Workbench Chat/Omnibox (per-thread agent picker
    + bounded transcript handoff summary when switching runtimes mid-thread),
    CLI (`imp repl --agent <id>`, `imp run --agent <id> -p "..."`, defaulting to
@@ -723,6 +728,12 @@ exposes strictly the tools owned by `[agents.<id>].mcp_plugins` with
      credential_mode, api_key_fp8, account_slot, sandbox_mode, codex_home)`
      multiplexing threads so `cli_login` and `api_key` profiles (and rotated
      keys) never cross-contaminate `OPENAI_API_KEY` or quota buckets;
+     per-session `0600` loopback MCP bearer tokens (`mcp_token_file`) attach
+     exclusively to that thread's in-memory `thread/{start,resume,fork}`
+     `config.mcp_servers.<name>.http_headers.Authorization` (omitting `type` and
+     `bearer_token_env_var` on the bound mount, preserving pooling without
+     putting the token in `argv`, `~/.codex/config.toml`, or shared child env,
+     and unregistering its `core::redact` literal on session drop);
      `auth_mode = "overlay"` isolates `auth.json` + `auth.lock` per account
      while pinning `CODEX_SQLITE_HOME` to the shared root to prevent SQLite WAL
      divergence, `api_key` sessions run inside a separate `0700`
@@ -742,7 +753,17 @@ exposes strictly the tools owned by `[agents.<id>].mcp_plugins` with
    unexpected EOF, `plugins/agents` atomically cancels every pending `Inbox`
    interaction for that session (`reason = "agent_runtime_exited"`), flips
    state to `disconnected`, logs a literal-redacted stderr tail (`<= 32 KiB`)
-   to `TraceDb`, and resumes via `native_session_id` on the next turn.
+   to `TraceDb`, and resumes via `native_session_id` on the next turn. Over
+   `core::rpc` v1, runtime plugins forward `notify_disconnected` via
+   `impromptu_agents::disconnect_sentinel_event` (`envelope.turn_id = None`,
+   `TurnCompleted { turn_id: "disconnect", status: Failed, stop_reason:
+   "disconnected", error.code: Disconnected }`), which
+   `AgentEventRouter::dispatch` translates into token-guarded unbind +
+   `notify_disconnected` without changing the `AgentEvent` wire enum. Removing
+   or disabling a runtime during `agents/sync_runtimes` disconnects its live
+   sessions, unregisters the runtime, and defers dependent enabled
+   `[agents.<id>]` profiles / `default_agent` with warnings so sibling runtimes
+   stay healthy.
    `auth_required`, `billing_exhausted`, `quota_blocked`, and `one_way_denied`
    failures are never auto-retried; `auth_required` triggers a `[setup]`
    re-probe into `NeedsAuth` / `NeedsSecret` (`specs/plugin-setup.md` §4).
@@ -797,9 +818,9 @@ canonical buckets:
 
 | Credential Topology | Canonical `effective_bucket_key` | Cross-Runtime Accounting & Throttling |
 |---|---|---|
-| **Shared API key** (e.g. `imp` + `claude` sharing `ANTHROPIC_API_KEY`; `imp` + `codex` sharing `OPENAI_API_KEY`) | `<provider>:api_key:<key_fp8>:<scope>` (`key_fp8 = hex(hmac_sha256(host_salt, secret))[..8]`, zero plaintext) | Merged pool: tokens, `billed_usd`, RPM/TPM/spend headroom, and `429` `CatalogHealthEvent` cooldowns aggregate across native `imp` and external runtimes; `?view=quota` breaks down spend by `runtime`, `agent_id`, `role`, and `task_id` |
+| **Shared API key** (e.g. `imp` + `claude` sharing `ANTHROPIC_API_KEY`; `imp` + `codex` sharing `OPENAI_API_KEY`) | `<provider>:api_key:<key_fp8>:<scope>` (`key_fp8 = hex(hmac_sha256(host_salt, secret))[..8]` using shared `default_key_fp8_host_salt()` when no explicit salt is supplied, zero plaintext) | Merged pool: tokens, `billed_usd`, RPM/TPM/spend headroom, and `429` `CatalogHealthEvent` cooldowns aggregate across native `imp` and external runtimes; `?view=quota` breaks down spend by `runtime`, `agent_id`, `role`, and `task_id` |
 | **Shared cloud project or org pool** (e.g. `imp` + `claude` on same Vertex project/region; shared enterprise capacity pools) | `vertex:<project>:<region>:<model>`, `bedrock:<account>:<region>:<model>`, or `<provider>:<pool_id>` | Merged pool: shared `429`/dynamic-quota health, unified `QuotaGuard` blocking, and `SpareQuota` concurrency scaling so peer runtimes never stampede a shared pool |
-| **Separate OAuth subscription** (Claude Pro/Max/Team/Enterprise, ChatGPT Plus/Pro/Team/Enterprise, multi-account Codex `authOverlay`) | `claude:oauth:<account_id>:{window_5h,window_7d,model_<slug>}`, `codex:oauth:<account_id>:<limit_id>`, `acp:<preset>:oauth:<account_id>:<window>` | Strictly isolated: records `billed_usd = None` (except metered `extra_usage`/overage) and `shadow_usd = Some(rate_card_usd)`; exhausting a `5h` subscription window never cools down a sibling API key or second OAuth account |
+| **Separate OAuth subscription** (Claude Pro/Max/Team/Enterprise, ChatGPT Plus/Pro/Team/Enterprise, multi-account Codex `authOverlay`) | `claude:sub:<account_id>:{window_5h,window_7d,model_<slug>}`, `codex:sub:<account_id>:<window>`, `acp:sub:<preset>.<account_id>:<window>` | Strictly isolated: records `billed_usd = None` (except metered `extra_usage`/overage) and `shadow_usd = Some(rate_card_usd)`; exhausting a `5h` subscription window never cools down a sibling API key or second OAuth account |
 | **Multi-model subagent turns & cross-runtime drain** (e.g. Opus spawning Haiku subagents; swarm shifting across runtimes) | Multi-bucket `effective_bucket_keys` (e.g. `[window_5h, window_7d, model_opus_7d]`) | Per-model `UsageEvent` emission; `QuotaGuard` records `reset_at_ms` for opt-in auto-resume of `quota_paused` sessions; `SpareQuota` drains low-priority work into expiring windows or shifts new tasks to a healthy peer runtime |
 
 <!-- mdformat on -->
@@ -841,7 +862,7 @@ runtimes (`claude`, `codex`, `acp`) via a single shared selector in
 slots prefixed with `env:` (and standalone process env) classify as
 `environment`; explicit `SecretStore` slots (`plugin:*`, `global/*`) classify as
 `stored`. `credential_mode` defaults to `"auto"`, reloads live via
-`plugin/config_reload` (rejecting invalid enum values fail-closed), and may be
+`config/reload` (rejecting invalid enum values fail-closed), and may be
 overridden per agent in `[agents.<id>].runtime_config.credential_mode` so
 subscription and API-key profiles run concurrently with isolated child envs and
 distinct `effective_bucket_key`s:

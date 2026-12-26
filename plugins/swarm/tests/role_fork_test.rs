@@ -366,7 +366,8 @@ async fn standing_lead_prefix_fork_parallel_fifo_guards_crash_recovery_and_zero_
         WakeForkDecision::DeliverToTrunk { reason: ForkSkipReason::TrunkIdle }
     );
 
-    // 2. Cold trunk + non-fork role + same-thread conflict stay off forks.
+    // 2. Clean cold trunk busy on Turn 1 spawns a fresh-session fork (no `--fork` / fork turn env),
+    //    while a set-but-unverified checkpoint, non-fork role, and same-thread conflict stay off forks.
     seed_trunk(&store, "cold", "lead", None, None);
     set_trunk_busy(&store, "cold", "t0");
     let w_cold = emit_wake(
@@ -375,8 +376,55 @@ async fn standing_lead_prefix_fork_parallel_fifo_guards_crash_recovery_and_zero_
         "human:alice",
         json!({"from": "human:alice", "kind": "message", "node_id": "t1", "thread_id": "t1"}),
     );
+    let cold_dec = h
+        .bridge
+        .role_fork()
+        .route_wake(&store, &h.spawn, "agent:cold", &w_cold, None, store.now_ms())
+        .await
+        .unwrap();
+    let WakeForkDecision::Forked { fork_principal: f_cold, forked_from_turn_id: cold_tid, .. } =
+        cold_dec
+    else {
+        panic!("expected fresh Turn-1 fork for busy cold trunk, got {cold_dec:?}");
+    };
+    assert_eq!(cold_tid, impromptu_swarm::FRESH_FORK_TURN_ID);
+    wait_until("f_cold started", Duration::from_secs(5), || {
+        gate.join(format!("started-{f_cold}")).exists()
+    })
+    .await;
+    let cold_argv = std::fs::read_to_string(gate.join(format!("argv-{f_cold}"))).unwrap();
+    assert!(!cold_argv.lines().any(|l| l == "--fork"), "fresh fork must omit --fork: {cold_argv}");
+    let cold_env = std::fs::read_to_string(gate.join(format!("env-{f_cold}"))).unwrap();
+    assert!(!cold_env.lines().any(|l| l.starts_with("IMP_FORK_TURN_ID=")), "{cold_env}");
+    assert!(!cold_env.lines().any(|l| l.starts_with("IMP_FORK_PREFIX_PATH=")), "{cold_env}");
+    std::fs::write(gate.join(format!("release-{f_cold}")), "go").unwrap();
+    wait_until("f_cold drained", Duration::from_secs(5), || {
+        h.bridge.role_fork().active_fork_count("cold") == 0
+    })
+    .await;
+
+    seed_trunk(&store, "stale_ckpt", "lead", None, None);
+    actor_patch_meta(
+        &store,
+        &Caller::new("stale_ckpt"),
+        "stale_ckpt",
+        [(impromptu_swarm::META_LAST_COMMITTED_TURN_ID.into(), Some(json!("missing-turn")))],
+        None,
+    )
+    .unwrap();
+    set_trunk_busy(&store, "stale_ckpt", "t0");
+    let w_stale_ckpt = emit_wake(
+        &store,
+        "stale_ckpt",
+        "human:alice",
+        json!({"from": "human:alice", "kind": "message", "node_id": "t1", "thread_id": "t1"}),
+    );
     assert_eq!(
-        h.bridge.role_fork().route_wake(&store, &h.spawn, "agent:cold", &w_cold, None, store.now_ms()).await.unwrap(),
+        h.bridge
+            .role_fork()
+            .route_wake(&store, &h.spawn, "agent:stale_ckpt", &w_stale_ckpt, None, store.now_ms())
+            .await
+            .unwrap(),
         WakeForkDecision::DeliverToTrunk { reason: ForkSkipReason::NoCommittedTurn }
     );
 
@@ -1080,7 +1128,8 @@ async fn oop_tape_keep_alive_prefix_fork_and_session_rollover_e2e() {
 
     let trunk1 = tokio::spawn(async move { ctx1.run().await });
 
-    // 1. Mid-turn 1: legacy checkpoint was cleared; still no committed turn -> skip to trunk.
+    // 1. Mid-turn 1: legacy checkpoint was cleared; busy trunk spawns a fresh-session fork
+    //    (no `--fork`, no `IMP_FORK_TURN_ID`, no `IMP_FORK_PREFIX_PATH`) instead of deadlocking.
     let (idx1, rep1) = tokio::time::timeout(Duration::from_secs(5), rx1.recv())
         .await
         .unwrap()
@@ -1096,14 +1145,34 @@ async fn oop_tape_keep_alive_prefix_fork_and_session_rollover_e2e() {
         "human:alice",
         json!({"from": "human:alice", "kind": "message", "node_id": "t1", "thread_id": "t1"}),
     );
-    assert_eq!(
-        bridge1
-            .role_fork()
-            .route_wake(&store, &spawn1, "agent:lead", &w_cold, Some(true), store.now_ms())
-            .await
-            .unwrap(),
-        WakeForkDecision::DeliverToTrunk { reason: ForkSkipReason::NoCommittedTurn }
+    let dec_cold = bridge1
+        .role_fork()
+        .route_wake(&store, &spawn1, "agent:lead", &w_cold, Some(true), store.now_ms())
+        .await
+        .unwrap();
+    let WakeForkDecision::Forked { fork_principal: f_cold, forked_from_turn_id: ft_cold, .. } =
+        dec_cold
+    else {
+        panic!("expected fresh Turn-1 fork mid-turn 1, got {dec_cold:?}");
+    };
+    assert_eq!(ft_cold, impromptu_swarm::FRESH_FORK_TURN_ID);
+    wait_until("f_cold started", Duration::from_secs(5), || {
+        gate.join(format!("started-{f_cold}")).exists()
+    })
+    .await;
+    let cold_argv = std::fs::read_to_string(gate.join(format!("argv-{f_cold}"))).unwrap();
+    assert!(!cold_argv.lines().any(|l| l == "--fork"), "{cold_argv}");
+    let cold_env = std::fs::read_to_string(gate.join(format!("env-{f_cold}"))).unwrap();
+    assert!(!cold_env.lines().any(|l| l.starts_with(&format!("{ENV_FORK_TURN_ID}="))), "{cold_env}");
+    assert!(
+        !cold_env.lines().any(|l| l.starts_with(&format!("{ENV_FORK_PREFIX_PATH}="))),
+        "{cold_env}"
     );
+    std::fs::write(gate.join(format!("release-{f_cold}")), "go").unwrap();
+    wait_until("f_cold drained", Duration::from_secs(5), || {
+        bridge1.role_fork().active_fork_count("lead") == 0
+    })
+    .await;
 
     // 2. Complete turn 1 and hold mid-turn 2: fork uses real `TapeNode.id` (not `trace_id`).
     rep1.send("trunk-s1-a1".into()).unwrap();
@@ -1266,14 +1335,28 @@ async fn oop_tape_keep_alive_prefix_fork_and_session_rollover_e2e() {
         "human:alice",
         json!({"from": "human:alice", "kind": "message", "node_id": "t3", "thread_id": "t3"}),
     );
-    assert_eq!(
-        bridge2
-            .role_fork()
-            .route_wake(&store, &spawn2, "agent:lead", &w_rollover, Some(true), store.now_ms())
-            .await
-            .unwrap(),
-        WakeForkDecision::DeliverToTrunk { reason: ForkSkipReason::NoCommittedTurn }
-    );
+    let dec_roll = bridge2
+        .role_fork()
+        .route_wake(&store, &spawn2, "agent:lead", &w_rollover, Some(true), store.now_ms())
+        .await
+        .unwrap();
+    let WakeForkDecision::Forked { fork_principal: f_roll, forked_from_turn_id: ft_roll, .. } =
+        dec_roll
+    else {
+        panic!("expected fresh Turn-1 fork after session rollover, got {dec_roll:?}");
+    };
+    assert_eq!(ft_roll, impromptu_swarm::FRESH_FORK_TURN_ID);
+    wait_until("f_roll started", Duration::from_secs(5), || {
+        gate.join(format!("started-{f_roll}")).exists()
+    })
+    .await;
+    let roll_argv = std::fs::read_to_string(gate.join(format!("argv-{f_roll}"))).unwrap();
+    assert!(!roll_argv.lines().any(|l| l == "--fork"), "{roll_argv}");
+    std::fs::write(gate.join(format!("release-{f_roll}")), "go").unwrap();
+    wait_until("f_roll drained", Duration::from_secs(5), || {
+        bridge2.role_fork().active_fork_count("lead") == 0
+    })
+    .await;
 
     // Complete session 2 turn 1 -> forks cleanly from `imp-2231199-1:turn-1`.
     s2_rep1.send("trunk-s2-a1".into()).unwrap();
@@ -2198,10 +2281,44 @@ async fn automated_flywheel_and_agent_author_wakes_never_fork_while_real_human_w
             Some(&ext_agent),
             "store",
         ),
+        (
+            "wait_resolved with human actor",
+            json!({"actor": "human:owner", "reason": "wait_resolved", "node_id": "t1"}),
+            None,
+            "human:owner",
+        ),
     ] {
         assert!(
             !is_human_or_external_wake_item(&item, node, wake_actor),
             "case '{label}' must NOT be classified as human/external for prefix forking"
+        );
+    }
+
+    // Non-post task mentions (including closed `source:human_feedback` tasks) must never be
+    // elevated to human/external priority even when `actor` is `human:owner`.
+    for (tid, tags) in [
+        ("task-450-open", vec!["task".into(), "status:in_progress".into()]),
+        ("task-450-done-fb", vec!["task".into(), "source:human_feedback".into(), "status:done".into()]),
+    ] {
+        let status = if tid.contains("done") { "done" } else { "in_progress" };
+        let tnode = store
+            .node_put(
+                &Caller::raw("human:owner"),
+                NodePutReq {
+                    id: Some(tid.into()),
+                    tags,
+                    body: json!({"title": "t", "status": status, "required_approvals": 0}),
+                    expected_version: None,
+                },
+            )
+            .unwrap();
+        assert!(
+            !is_human_or_external_wake_item(
+                &json!({"actor": "human:owner", "reason": "mention", "node_id": tid}),
+                Some(&tnode),
+                "human:owner",
+            ),
+            "{tid} mention must not be classified as human/external"
         );
     }
 
@@ -3296,6 +3413,65 @@ async fn standing_restart_replays_aborted_and_prioritizes_human_post_over_stale_
             &prior_reply.id,
             &impromptu_store::Handle::Node(answered_msg.id.clone()),
             &impromptu_store::EdgeKind::new("replies_to").unwrap(),
+        )
+        .unwrap();
+
+    // Also enqueue a stale automated `[flywheel]` echo and a terminal-task `mention` wake with
+    // `actor=human:owner`; both must be auto-acked on boot replay without blocking human wakes.
+    let fw_echo = store
+        .node_put(
+            &Caller::raw("human:alice"),
+            NodePutReq {
+                id: Some("msg-fw-echo-boot".into()),
+                tags: vec!["message".into(), "channel:main".into(), "flywheel_source_reply".into()],
+                body: json!({
+                    "body": "[flywheel] task-450 landed",
+                    "author": "agent:flywheel",
+                    "channel": "main",
+                }),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    let _fw_echo_wake = store
+        .emit_event(
+            &Caller::raw("human:alice"),
+            EVENT_WAKE_DELIVER,
+            "agent:lead",
+            Some(json!({
+                "target": "agent:lead",
+                "reason": "human_post",
+                "urgent": false,
+                "node_id": fw_echo.id,
+                "actor": "human:alice",
+                "summary": "[flywheel] task-450 landed",
+            })),
+        )
+        .unwrap();
+    let done_task = store
+        .node_put(
+            &Caller::raw("human:alice"),
+            NodePutReq {
+                id: Some("task-450-boot".into()),
+                tags: vec!["task".into(), "status:done".into()],
+                body: json!({ "title": "Already closed", "status": "done" }),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    let _done_task_wake = store
+        .emit_event(
+            &Caller::raw("human:alice"),
+            EVENT_WAKE_DELIVER,
+            "agent:lead",
+            Some(json!({
+                "target": "agent:lead",
+                "reason": "mention",
+                "urgent": false,
+                "node_id": done_task.id,
+                "actor": "human:alice",
+                "summary": "mention on closed task-450",
+            })),
         )
         .unwrap();
 

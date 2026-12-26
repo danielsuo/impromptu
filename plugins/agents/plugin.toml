@@ -46,6 +46,9 @@ quota_auto_resume_max_jitter_ms = { type = "integer", minimum = 0, maximum = 300
 entry = "ui/dist/index.js"
 styles = ["ui/agents.css"]
 
+[ui.omnibox]
+enabled = true
+
 [[ui.blocks]]
 kind = "agents.runtimes"
 title = "Agent Runtimes"
@@ -116,4 +119,11 @@ description = "Open peer Agent Runtimes launcher, sessions, approvals, file chec
 door = "read"
 target = "?view=runtimes"
 aliases = ["runtimes", "/runtimes"]
+
+[[ui.shortcuts]]
+command = "agents.runtimes.open"
+chord = ""
+title = "Agent Runtimes"
+description = "Open peer Agent Runtimes sessions, approvals, and checkpoints."
+door = "read"
 

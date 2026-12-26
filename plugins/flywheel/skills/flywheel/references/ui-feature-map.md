@@ -115,8 +115,10 @@ kept synchronized with disk via `verifiers/doctor.sh` (`#10f`, `#11i`).
     unified omnibox `?` page-scoped search: shortcut chips, `#tag` filtering,
     apply/clear, split-scope chips, and a `0 px`-when-inactive
     `[data-part="active-filters"]` pill strip), secret-masked feedback capture,
-    and rolled-up TOML/provenance Settings (with lazy dual-track CLI-login +
-    API-key provider onboarding, `credential_mode`, and per-track verify).
+    and rolled-up TOML/provenance Settings (with unified plugin-grouped
+    Keyboard Shortcuts editor over the single `shell.ts` `KeyEngine` and
+    `plugins/*/plugin.toml` `[[ui.shortcuts]]`, plus lazy dual-track CLI-login
+    + API-key provider onboarding, `credential_mode`, and per-track verify).
 -   `plugins/diff/ui/` (`index.ts`, `diff_api.ts`, `diff_app.ts`,
     `diff_types.ts`, `diff_model.ts`, `diff_dom.ts`, `diff_render.ts`,
     `diff_media_render.ts`, `diff_panes_render.ts`, `diff_review_render.ts`,
@@ -236,9 +238,12 @@ kept synchronized with disk via `verifiers/doctor.sh` (`#10f`, `#11i`).
     `ui/src/api_presence.rs`, `ui/src/api_tags.rs`, `ui/src/api_ui_drive.rs` —
     UI HTTP endpoints.
 -   `ui/src/standalone_assets.rs`, `ui/src/hot_reload.rs`, `ui/src/plugins.rs`,
-    `ui/src/plugin_graph.rs`, `ui/src/shortcuts.rs`, `ui/src/upgrade.rs` —
-    Plugin/userland asset discovery, hot reload, plugin graph, shortcuts, and
-    upgrade endpoints.
+    `ui/src/plugin_graph.rs`, `ui/src/shortcuts.rs`, `ui/src/mvp_shortcuts.rs`,
+    `ui/src/upgrade.rs` — Plugin/userland asset discovery, hot reload, plugin
+    graph, plugin-owned `[[ui.shortcuts]]` discovery + sparse
+    `[ui.shortcuts.plugins.<plugin>]` validation (via
+    `plugins/services/src/shortcuts.rs`, G8, and `verifiers/doctor.sh`
+    `ui-shortcut-ownership`), and upgrade endpoints.
 
 ## 6. End-to-End Talking & Responding Contract
 

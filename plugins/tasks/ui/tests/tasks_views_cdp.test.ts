@@ -1,7 +1,7 @@
 // Headless Chrome CDP test for Tasks 2-tab Global | Explore, typed Needs You, merge-train batch pill,
 // Done 30m/24h rollup, workstream Typed-Edge mini-DAG, list-detail <imp-drawer>, and keyboard nav (task-183).
 import assert from 'node:assert/strict';
-import { type ChildProcess, spawn } from 'node:child_process';
+import { type ChildProcess, execFileSync, spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { dirname, extname, resolve } from 'node:path';
@@ -15,6 +15,13 @@ import {
 } from '../../../../ui/tests/interaction_roundtrip.ts';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', '..', '..');
+const TASKS_SHORTCUTS = JSON.parse(
+  execFileSync(
+    'python3',
+    ['-c', 'import json,sys,tomllib; print(json.dumps(tomllib.loads(open(sys.argv[1]).read()).get("ui",{}).get("shortcuts",[])))', resolve(REPO_ROOT, 'plugins/tasks/plugin.toml')],
+    { encoding: 'utf8' },
+  ),
+) as Array<Record<string, unknown>>;
 const REQUIRE_CDP = process.env['IMP_REQUIRE_CDP'] === '1';
 const CHROME = [process.env['IMP_CHROME_BIN'], process.env['CHROME_BIN'], '/usr/bin/google-chrome', '/usr/bin/chromium']
   .find((c): c is string => Boolean(c && existsSync(c))) ?? null;
@@ -100,6 +107,7 @@ window.ResizeObserver = class extends OrigRO {
   observe(t, o) { roActive.add(this); return super.observe(t, o); }
   disconnect() { roActive.delete(this); return super.disconnect(); }
 };
+import { createKeyEngine } from '/core/key.js';
 import * as reactive from '/core/reactive.js';
 import * as theme from '/theme/theme.js';
 import { registerPageSearchHost, findPageSearch } from '/components/omnibox_helpers.js';
@@ -167,6 +175,26 @@ shellEl.addEventListener('imp-workbench-view-actions', (ev) => {
 });
 
 let detailHandle = null;
+const hostCmds = new Map();
+const keyEngine = createKeyEngine({
+  preset: 'minimal',
+  target: document,
+  signal: ac.signal,
+  getDoor: (id) => hostCmds.get(id)?.door ?? 'read',
+  onDispatch: (req) => {
+    hostCmds.get(req.command)?.run(req.args ?? {}, { source: 'keyboard', target: req.target });
+  },
+});
+keyEngine.setContext('view.id', params.view || 'tasks');
+keyEngine.register(${JSON.stringify(TASKS_SHORTCUTS)}.filter((s) => s.chord).map((s) => ({
+  chord: s.chord, command: s.command, when: s.when, layer: 'plugin',
+})), { signal: ac.signal });
+const registerCommand = (spec, sig) => {
+  hostCmds.set(spec.id, spec);
+  const off = () => { if (hostCmds.get(spec.id) === spec) hostCmds.delete(spec.id); };
+  sig?.addEventListener('abort', off, { once: true });
+  return off;
+};
 const navigate = (next, opts) => {
   navs.push({ next: { ...next }, replace: Boolean(opts?.replace) });
   const merged = { ...params, ...next };
@@ -174,6 +202,7 @@ const navigate = (next, opts) => {
     if (v === '' || (k === 'status' && v === 'all')) delete merged[k];
   }
   params = merged;
+  keyEngine.setContext('view.id', params.view || 'tasks');
   syncDetail();
   for (const fn of [...subs]) fn(params);
 };
@@ -196,6 +225,8 @@ function syncDetail() {
 const board = tasksPlugin.mountTasksBoard(boardSlot, mkCtx('pane:tasks', ac.signal), {
   getViewerUserName: () => 'alice',
   navigate,
+  keyEngine,
+  registerCommand,
 });
 syncDetail();
 window.__t183 = {
@@ -1690,7 +1721,8 @@ describe('Tasks Global, Explore, list-detail drawer & keyboard CDP (task-183)', 
       bcPurgeAborted: boolean;
       bcPurgeLeaked: boolean;
     }>(`(async () => {
-      const [reactive, theme, tasksPlugin] = await Promise.all([
+      const [keyMod, reactive, theme, tasksPlugin] = await Promise.all([
+        import('/core/key.js'),
         import('/core/reactive.js'),
         import('/theme/theme.js'),
         import('/tasks/index.js'),
@@ -1849,7 +1881,25 @@ describe('Tasks Global, Explore, list-detail drawer & keyboard CDP (task-183)', 
         detailSlot.hidden = !hasTask;
         for (const fn of [...subs]) fn(params);
       };
-      const host = { client, offlineCache, state: { sync }, getViewerUserName: () => 'alice', navigate };
+      const hostCmds = new Map();
+      const keyEngine = keyMod.createKeyEngine({
+        preset: 'minimal',
+        target: document,
+        signal: ac.signal,
+        getDoor: (id) => hostCmds.get(id)?.door ?? 'read',
+        onDispatch: (req) => { hostCmds.get(req.command)?.run(req.args ?? {}, { source: 'keyboard', target: req.target }); },
+      });
+      keyEngine.setContext('view.id', 'tasks');
+      keyEngine.register(${JSON.stringify(TASKS_SHORTCUTS)}.filter((s) => s.chord).map((s) => ({
+        chord: s.chord, command: s.command, when: s.when, layer: 'plugin',
+      })), { signal: ac.signal });
+      const registerCommand = (spec, sig) => {
+        hostCmds.set(spec.id, spec);
+        const off = () => { if (hostCmds.get(spec.id) === spec) hostCmds.delete(spec.id); };
+        sig?.addEventListener('abort', off, { once: true });
+        return off;
+      };
+      const host = { client, offlineCache, state: { sync }, getViewerUserName: () => 'alice', navigate, keyEngine, registerCommand };
       const board = tasksPlugin.mountTasksBoard(boardSlot, mkCtx('pane:tasks'), host);
       const detail = tasksPlugin.mountTasksDetail(detailSlot, mkCtx('pane:task-detail'), host);
 
@@ -1857,9 +1907,8 @@ describe('Tasks Global, Explore, list-detail drawer & keyboard CDP (task-183)', 
       loafSince = performance.now();
       loafPo?.takeRecords(); loafs.length = 0;
 
-      // 1) P2 idle top-5 needs_you with maxInFlight <= 2 and priority: 'low'.
-      await waitUntil(() => detReqs.length >= 5 && curInFlight === 0, 'idle top-5 settled');
-      await sleep(120);
+      // 1) M2.2: no competing ad-hoc top-5 idle warmer inside Tasks (Workbench owns top-3 idleWarm).
+      await sleep(350);
       const idleIds = detReqs.map((r) => r.id);
       const idleMaxInFlight = maxInFlight;
       const idleAllLow = detReqs.every((r) => r.priority === 'low');
@@ -1892,11 +1941,7 @@ describe('Tasks Global, Explore, list-detail drawer & keyboard CDP (task-183)', 
       await waitUntil(() => curInFlight === 0, 'post-triage settle');
 
       // 3) Scroll into virtualized in_progress rows; 10+ row < 80ms pointer & j/k sweeps = 0 GETs.
-      // Wait for any re-warmed top-5 needs_you after mutation to finish so sweep counts stay clean.
-      await waitUntil(() => {
-        const nyAfter = detReqs.slice(beforeAction).filter((r) => r.id.startsWith('ny-'));
-        return nyAfter.length >= 5 && curInFlight === 0;
-      }, 'post-mutation idle settled');
+      await waitUntil(() => curInFlight === 0, 'post-mutation settled');
       scrollEl.scrollTop = 1400;
       await raf2();
       const ipCards = [...contentEl.querySelectorAll('.imp-tasks-card')].filter((c) => c.dataset.taskId?.startsWith('ip-'));
@@ -1927,9 +1972,17 @@ describe('Tasks Global, Explore, list-detail drawer & keyboard CDP (task-183)', 
 
       // 4) >= 80ms hover dwell -> 1 GET -> frame-0 full open (0 flash, 0 dup GET, CLS = 0).
       detailDelayMs = 15;
-      // Verify idle-prefetched ny-1 opens on frame 0 with 0 extra GET, then dock an in_progress baseline
+      // Warm ny-1 on intent and verify it opens on frame 0 with 0 extra GET, then dock an in_progress baseline
       // (synthetic .click() lacks hadRecentInput, so switching todo/triage -> in_progress controls shifts once on frame 0).
       const detEl = detailSlot.querySelector('.imp-tasks-detail');
+      const savedScroll = scrollEl.scrollTop;
+      scrollEl.scrollTop = 0;
+      await raf2();
+      boardSlot.querySelector('[data-task-id="ny-1"]').dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0, isPrimary: true, pointerType: 'mouse' }));
+      await waitUntil(() => detReqs.some((r) => r.id === 'ny-1') && curInFlight === 0, 'ny-1 warmed');
+      await sleep(20);
+      scrollEl.scrollTop = savedScroll;
+      await raf2();
       const ny1Before = detReqs.filter((r) => r.id === 'ny-1').length;
       navigate({ task: 'ny-1' });
       const idleOpenFrame0 = detEl.dataset.loadState === 'content' && !detEl.dataset.seeded && Boolean(detEl.querySelector('[data-msg-id="m-ny-1"]'));
@@ -2005,7 +2058,6 @@ describe('Tasks Global, Explore, list-detail drawer & keyboard CDP (task-183)', 
         [() => { saveData = true; }, () => { saveData = false; }],
         [() => { effectiveType = 'slow-2g'; }, () => { effectiveType = '4g'; }],
         [() => { effectiveType = '2g'; }, () => { effectiveType = '4g'; }],
-        [() => { effectiveType = '3g'; }, () => { effectiveType = '4g'; }],
         [() => { docHidden = true; }, () => { docHidden = false; }],
         [() => { shell.dataset.paneHidden = 'true'; }, () => { delete shell.dataset.paneHidden; }],
       ];
@@ -2045,8 +2097,10 @@ describe('Tasks Global, Explore, list-detail drawer & keyboard CDP (task-183)', 
       const a2 = startHeld(boardSlot.querySelector('[data-task-id="ny-7"]'));
       held.get(a1.id)?.(jsonRes({ error: 'expired' }, 401));
       await sleep(20);
-      const auth401Aborted = Boolean(a2.rec?.aborted);
-      const auth401Blocked = !tasksPlugin.canTasksPrefetch({ client, sync: sync.peek() });
+      const auth401Aborted = !a2.rec || Boolean(a2.rec.aborted);
+      const beforeAfter401 = detReqs.length;
+      boardSlot.querySelector('[data-task-id="ny-5"]')?.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0, isPrimary: true }));
+      const auth401Blocked = !('canTasksPrefetch' in tasksPlugin) && detReqs.length === beforeAfter401;
       held.get(a2.id)?.(); holdIds.delete(a1.id); holdIds.delete(a2.id);
       await sleep(20);
       const auth401Leaked = tasksPlugin.getTasksDetailLruKeys(client).includes(a2.id) || pages.has('tasks:detail:sec%3A' + a2.id);
@@ -2094,11 +2148,10 @@ describe('Tasks Global, Explore, list-detail drawer & keyboard CDP (task-183)', 
 
     console.log(`S7B_CDP_RECEIPTS ${JSON.stringify(res)}`);
     assert.equal(res.isVirtual, true);
-    assert.equal(res.idleIds.length, 5, `expected top-5 idle needs_you, got ${JSON.stringify(res.idleIds)}`);
-    assert.ok(res.idleIds.every((id) => id.startsWith('ny-')) && !res.idleIds.includes('ny-6') && !res.idleIds.includes('ny-7'));
-    assert.ok(res.idleMaxInFlight <= 2, `maxInFlight=${res.idleMaxInFlight}`);
+    assert.equal(res.idleIds.length, 0, `expected 0 ad-hoc Tasks idle warms, got ${JSON.stringify(res.idleIds)}`);
+    assert.ok(res.idleMaxInFlight <= 1, `maxInFlight=${res.idleMaxInFlight}`);
     assert.equal(res.idleAllLow, true);
-    assert.equal(res.idleCachedCount, 5);
+    assert.equal(res.idleCachedCount, 0);
     assert.equal(res.idleOpenFrame0, true);
     assert.equal(res.idleOpenExtraGets, 0);
     assert.equal(res.ptrSweepGets, 0, '12-row <80ms pointer sweep = 0 GETs');

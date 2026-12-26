@@ -410,3 +410,149 @@ description = "Open Diff Mode for a change reference or browse incoming, authore
 door = "read"
 target = "?view=diff"
 aliases = ["diff", "/diff"]
+
+[[ui.shortcuts]]
+command = "diff.hunk.next"
+chord = "j"
+when = "view.id == 'diff' && !focus.editable && !focus.capture && !overlay.open"
+title = "Diff: Next hunk"
+description = "Move to the next diff hunk or change picker row."
+door = "read"
+
+[[ui.shortcuts]]
+command = "diff.hunk.prev"
+chord = "k"
+when = "view.id == 'diff' && !focus.editable && !focus.capture && !overlay.open"
+title = "Diff: Previous hunk"
+description = "Move to the previous diff hunk or change picker row."
+door = "read"
+
+[[ui.shortcuts]]
+command = "diff.comment.next"
+chord = "Shift+j"
+when = "view.id == 'diff' && !focus.editable && !focus.capture && !overlay.open"
+title = "Diff: Next comment"
+description = "Jump to the next review comment thread."
+door = "read"
+
+[[ui.shortcuts]]
+command = "diff.comment.prev"
+chord = "Shift+k"
+when = "view.id == 'diff' && !focus.editable && !focus.capture && !overlay.open"
+title = "Diff: Previous comment"
+description = "Jump to the previous review comment thread."
+door = "read"
+
+[[ui.shortcuts]]
+command = "diff.unresolved.next"
+chord = "u"
+when = "view.id == 'diff' && !focus.editable && !focus.capture && !overlay.open"
+title = "Diff: Next unresolved"
+description = "Jump to the next unresolved review thread."
+door = "read"
+
+[[ui.shortcuts]]
+command = "diff.unresolved.prev"
+chord = "Shift+u"
+when = "view.id == 'diff' && !focus.editable && !focus.capture && !overlay.open"
+title = "Diff: Previous unresolved"
+description = "Jump to the previous unresolved review thread."
+door = "read"
+
+[[ui.shortcuts]]
+command = "diff.unit.prev"
+chord = "["
+when = "view.id == 'diff' && !focus.editable && !focus.capture && !overlay.open"
+title = "Diff: Previous file or slice"
+description = "Move to the previous file or tour slice."
+door = "read"
+
+[[ui.shortcuts]]
+command = "diff.unit.next"
+chord = "]"
+when = "view.id == 'diff' && !focus.editable && !focus.capture && !overlay.open"
+title = "Diff: Next file or slice"
+description = "Move to the next file or tour slice."
+door = "read"
+
+[[ui.shortcuts]]
+command = "diff.pivot"
+chord = "m"
+when = "view.id == 'diff' && !focus.editable && !focus.capture && !overlay.open"
+title = "Diff: Pivot Tour/Files"
+description = "Switch between Tour and Files on the active hunk."
+door = "two-way"
+
+[[ui.shortcuts]]
+command = "diff.mode.toggle"
+chord = "s"
+when = "view.id == 'diff' && !focus.editable && !focus.capture && !overlay.open"
+title = "Diff: Toggle split mode"
+description = "Switch between unified and split diff layout."
+door = "two-way"
+
+[[ui.shortcuts]]
+command = "diff.wrap.toggle"
+chord = "w"
+when = "view.id == 'diff' && !focus.editable && !focus.capture && !overlay.open"
+title = "Diff: Toggle line wrap"
+description = "Toggle soft wrapping for diff lines."
+door = "two-way"
+
+[[ui.shortcuts]]
+command = "diff.context.expand"
+chord = "e"
+when = "view.id == 'diff' && !focus.editable && !focus.capture && !overlay.open"
+title = "Diff: Expand context"
+description = "Expand the nearest hidden diff context gap."
+door = "read"
+
+[[ui.shortcuts]]
+command = "diff.blame.toggle"
+chord = "b"
+when = "view.id == 'diff' && !focus.editable && !focus.capture && !overlay.open"
+title = "Diff: Toggle blame"
+description = "Toggle the blame gutter when supported."
+door = "read"
+
+[[ui.shortcuts]]
+command = "diff.reviewed.toggle"
+chord = "r"
+when = "view.id == 'diff' && !focus.editable && !focus.capture && !overlay.open"
+title = "Diff: Toggle reviewed"
+description = "Toggle reviewed state on the active file or slice."
+door = "two-way"
+
+[[ui.shortcuts]]
+command = "diff.filter.focus"
+chord = "g"
+when = "view.id == 'diff' && !focus.editable && !focus.capture && !overlay.open"
+presets = ["minimal"]
+title = "Diff: Focus filter"
+description = "Focus the Diff file path filter."
+door = "read"
+
+[[ui.shortcuts]]
+command = "diff.filter.focus"
+chord = ""
+when = "view.id == 'diff' && !focus.editable && !focus.capture && !overlay.open"
+presets = ["standard", "vim", "emacs"]
+title = "Diff: Focus filter"
+description = "Focus the Diff file path filter (unbound to preserve g-prefix chords)."
+door = "read"
+
+[[ui.shortcuts]]
+command = "diff.comment.open"
+chord = "c"
+when = "view.id == 'diff' && !focus.editable && !focus.capture && !overlay.open"
+title = "Diff: Comment"
+description = "Open a comment composer on the active selection, hunk, file, or slice."
+door = "two-way"
+
+[[ui.shortcuts]]
+command = "diff.multihunk.toggle"
+chord = "Shift+c"
+when = "view.id == 'diff' && !focus.editable && !focus.capture && !overlay.open"
+title = "Diff: Toggle multi-hunk"
+description = "Add or remove the active hunk in the multi-hunk comment selection."
+door = "two-way"

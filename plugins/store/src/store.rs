@@ -5,7 +5,8 @@ use crate::backend::{
     normalize_tags, opt_trimmed, resolve_put_node_owner, stamp_ops_for_caller, validate_commit_inputs,
     validate_edge_kind, validate_id, validate_put_edge_kind,
     validate_snapshot_reads, Caller,
-    ClockFn, CommitError, CommitMeta, CommitOp, CommitResult, Edge, Handle, IncomingTreeQuery,
+    ClockFn, CommitError, CommitMeta, CommitOp, CommitResult, Edge, EventQuery, Handle,
+    IncomingTreeQuery,
     IncomingTreeResult, Node, NodePutReq, NodeQuery, NodeTagEntry, OpCompletion, OpReserveResult,
     OpStatusRecord, Precondition, StoreBackend, StoreEvent, StoreFileAction, StoreFileResult,
     StoreRead, StoreReadResult, StoreSnapshot, StoreSubscription, StoreSyncMeta, TagCount,
@@ -860,6 +861,7 @@ impl Store {
         self.edge_list_kind(s, d, k)
     }
     rd_fn!(Events, events_since(since_seq: u64, limit: Option<usize>) -> Vec<StoreEvent> => StoreRead::EventsSince { since_seq, limit });
+    rd_fn!(Events, events_query(query: EventQuery) -> Vec<StoreEvent> => StoreRead::EventsQuery { query });
     rd_fn!(HeadSeq, head_seq() -> u64 => StoreRead::HeadSeq);
     rd_fn!(SyncMeta, sync_meta() -> StoreSyncMeta => StoreRead::SyncMeta);
     rd_fn!(Snapshot, read_snapshot(reads: Vec<StoreRead>) -> StoreSnapshot => StoreRead::Snapshot { reads });
@@ -2222,7 +2224,7 @@ impl StoreBackend for NoopBackend {
             StoreRead::TagCounts { .. } => R::TagCounts(Vec::new()),
             StoreRead::NodeTagEntries { .. } => R::NodeTagEntries(Vec::new()),
             StoreRead::Edges { .. } => R::Edges(Vec::new()),
-            StoreRead::EventsSince { .. } => R::Events(Vec::new()),
+            StoreRead::EventsSince { .. } | StoreRead::EventsQuery { .. } => R::Events(Vec::new()),
             StoreRead::HeadSeq => R::HeadSeq(0),
             StoreRead::TableGet { .. } => R::TableRow(None),
             StoreRead::TableQuery { .. } => R::TableRows(Vec::new()),

@@ -127,7 +127,7 @@ Read-only audit of the repository at the time of authoring:
 | Area | Verified Baseline | Concrete Gap |
 |---|---|---|
 | `plugins/swarm/` (workflow & tasks) | `src/workflow.rs`: `task_create`, `task_update`, `task_review`, `TaskStatus` (`todo`, `in_progress`, `in_review`, `approved`, `blocked`, `done`), `TASK_SEQ_NODE_ID` (`swarm:task_seq`), `MAX_ACTIVE_FORM_CHARS` (160), `MAX_TASK_STEPS` (20), `MAX_TASK_STEP_CHARS` (200), `is_quiet_progress_only`, `FORCE_OVERRIDE_ROLES`. `src/goal_sync.rs`: `GoalSync`, `goal_upsert`, `goal_steps`, `goal_timeline`, legacy `GoalStatus` (`active`, `waiting_on_human`, `shipped`, `archived`), `GoalDirective`, `EDGE_KIND_STEP_OF` (`step_of`), `auto_goal_id` (`goal-auto-<seg>` / `goal-autoh-<32-hex>`), `body.origin_task_id`, `MAX_GOAL_TITLE_CHARS` (160), `MAX_GOAL_SUMMARY_CHARS` (1024). | Work graph is fused into the multi-agent runtime. `GoalSync` auto-creates 1:1 `goal-auto-*` wrappers for standalone tasks and never transitions them to `shipped` when `step_of` tasks finish, leaving orphaned active wrappers. Legacy `waiting_on_human` is goal-only and conflates wait state with status; tasks and other nodes lack a unified `waiting:<target>` tag. |
-| `plugins/swarm/` (DAG, review, dispatch) | `src/edges.rs`: `EDGE_KIND_DEPENDS_ON` (`depends_on`), `EDGE_KIND_BLOCKS` (`blocks`), `EDGE_KIND_SUBTASK_OF` (`subtask_of`), `EDGE_KIND_CHILD_OF` (`child_of`), `EDGE_KIND_STEP_OF` (`step_of`), `EDGE_KIND_DERIVED_FROM` (`derived_from`), `EDGE_KIND_RELATES_TO` (`relates_to`), `EDGE_KIND_SUPERSEDED_BY` (`superseded_by`), `EDGE_KIND_ASSIGNED_TO` (`assigned_to`), `EDGE_KIND_WORKING_ON` (`working_on`), `EDGE_KIND_REVIEW_BY` (`review_by`), `EDGE_KIND_APPROVES` (`approves`), `EDGE_KIND_REQUESTS_CHANGES` (`requests_changes`), `dependency_pair`, `detect_dependency_cycle`, `node_readiness`, `BlockingDepState::{Missing, Unresolved}`, `NON_POST_NODE_TAGS`. `src/task_dag.rs`: `TaskDag`, `EVENT_TASK_UNBLOCKED`, `NodeWatch`. `src/review_gate.rs`: `ReviewGate`, `ReviewMode`, `EVENT_TASK_APPROVED`, `EVENT_REVIEW_CHANGES_REQUESTED`. `src/task_dispatch.rs`: `TaskDispatcher`, `TaskDispatchConfig` (`max_consecutive_failures`, `max_canary_failures`, `max_global_canary_failures`, `timeout_secs`), `dispatch_attempts`, `TAG_PARKED`, `TAG_CIRCUIT_OPEN`, `TAG_MANUAL`, `RESOLUTION_ALREADY_SHIPPED`, `extract_task_file_scopes`. `src/actor_bridge/watchdog.rs`: `stall_checkpoint_secs` (300), `stall_escalate_secs` (600). `src/dedup.rs`: `node_merge`, `node_tag_jaccard`, `TAG_SUPERSEDED`. | Legacy `TaskDag` and `GoalSync` shims coexist during cutover with `plugins/tasks`'s fail-closed `task_dag`. `resolve_node_watch_enabled` and `FORCE_OVERRIDE_ROLES` still hardcode role names. Retry-cap, stall-escalation, and review-round projections are not yet surfaced as structured `attention_reason` and `In Review` fields on `/api/tasks*`. |
+| `plugins/swarm/` (DAG, review, dispatch) | `src/edges.rs`: `EDGE_KIND_DEPENDS_ON` (`depends_on`), `EDGE_KIND_BLOCKS` (`blocks`), `EDGE_KIND_SUBTASK_OF` (`subtask_of`), `EDGE_KIND_CHILD_OF` (`child_of`), `EDGE_KIND_STEP_OF` (`step_of`), `EDGE_KIND_DERIVED_FROM` (`derived_from`), `EDGE_KIND_RELATES_TO` (`relates_to`), `EDGE_KIND_SUPERSEDED_BY` (`superseded_by`), `EDGE_KIND_ASSIGNED_TO` (`assigned_to`), `EDGE_KIND_WORKING_ON` (`working_on`), `EDGE_KIND_REVIEW_BY` (`review_by`), `EDGE_KIND_APPROVES` (`approves`), `EDGE_KIND_REQUESTS_CHANGES` (`requests_changes`), `dependency_pair`, `detect_dependency_cycle`, `node_readiness`, `BlockingDepState::{Missing, Unresolved}`, `NON_POST_NODE_TAGS`. `src/task_dag.rs`: `TaskDag`, `EVENT_TASK_UNBLOCKED`, `NodeWatch`. `src/review_gate.rs`: `ReviewGate`, `ReviewMode`, `EVENT_TASK_APPROVED`, `EVENT_REVIEW_CHANGES_REQUESTED`. `src/task_dispatch.rs`: `TaskDispatcher`, `TaskDispatchConfig` (`max_consecutive_failures`, `max_canary_failures`, `max_global_canary_failures`, `timeout_secs`), `dispatch_attempts`, `TAG_PARKED`, `TAG_CIRCUIT_OPEN`, `TAG_MANUAL`, `RESOLUTION_ALREADY_SHIPPED`, `extract_task_file_scopes`. `src/actor_bridge/watchdog.rs`: `stall_checkpoint_secs` (900), `stall_escalate_secs` (1800). `src/dedup.rs`: `node_merge`, `node_tag_jaccard`, `TAG_SUPERSEDED`. | Legacy `TaskDag` and `GoalSync` shims coexist during cutover with `plugins/tasks`'s fail-closed `task_dag`. `resolve_node_watch_enabled` and `FORCE_OVERRIDE_ROLES` still hardcode role names. Retry-cap, stall-escalation, and review-round projections are not yet surfaced as structured `attention_reason` and `In Review` fields on `/api/tasks*`. |
 | `plugins/swarm/` (chat & wakes) | `Cargo.toml`: sits on `impromptu_core`, `impromptu_turn`, and optional `impromptu_store` (plus optional `impromptu_knowledge`; zero runtime dependency on `services`, `tasks`, `pulse`, or `feedback`). `plugin.toml`: declares `owns_tags = ["waiting:"]` and `lifecycle_emits = ["wait.opened", "wait.resolved"]`. `src/waiting.rs`: `WaitTarget`, `WaitTargetKind` (`Human \| Agent \| Role \| External`), `WaitTargetView` (`{ kind, id, wait_target, since_ms? }`), `WAIT_REASON_{CLOSED,CLEARED,REPLACED,REPLIED,REVIEW_REQUESTED,REVIEWED,CHANGES_REQUESTED}`, `set_waiting_on` (with optional `reason`), `validate_waiting_before_commit{,_async}`, `reconcile_waiting_after_commit`, `collect_waiting_for_pulse`. `src/conversation.rs`: `MESSAGE_TAG`, `BRANCH_TAG`, `EDGE_KIND_FORKED_FROM`, `EXCLUDED_CHAT_POST_TAGS`, `is_chat_message_node`, `walk_to_thread_root` (`MAX_THREAD_ROOT_HOPS = 32`). `src/actors.rs` & `src/actor_bridge/store_wiring.rs`: `set_working_on`. `src/tools.rs`: `store_reply` (with `waiting_on`), `set_waiting_on`, and optional non-tool `pulse.collect.waiting`. `src/wake_router.rs`: `WakeRouter` (`wait.opened` / `wait.resolved` wakes + `reconcile_waiting_after_commit`). `ui/`: `feed.ts`, `thread.ts`, `message_status.ts`, `agents_pet.ts`, `index.ts` (`swarm.omnibox.store` on `?`). | `append_audit_post_ops` tags `[task] ...` audit posts with `MESSAGE_TAG` and emits `message` events; `is_chat_message_node` accepts every `MESSAGE_TAG` node unconditionally, and `wake_router.rs` filters `[task] ` / `[goal] ` by string prefix. Backend `waiting:<target>` sole ownership and `EDGE_KIND_DERIVED_FROM` are landed; `Global` still needs typed `Needs You` classification on top of `WaitTarget` so autonomous agent handoffs never leak into human attention. |
 | `plugins/services/` (inbox & input) | `src/inbox.rs`: `INBOX_NODE_KIND` (`inbox`), `input_request`, `tool_access_request`, `review_request`, `digest`, `elevation_request`, `create_inbox_node_and_emit`, `resolve_review_inbox_node`, `acknowledge_digest_inbox_node`, `review.responded`, `task.reviewed`, `digest.acknowledged` (zero `"waiting:"` strings and zero `swarm` dependency). `src/input.rs` & `src/input_bridge.rs`: `get_input`, `store_get_input_handler`, `input.requested` / `input.responded`. `src/tool_access.rs` & `src/tool_access_aod.rs`: `tool_access.requested` / `tool_access.resolved`. `src/elevations.rs`: `elevation.{requested,approved,dropped,expired,consumed}` (carrying `inbox_node_id`, plus owner `handles` on pending `elevation.requested`). | Direct `waiting:*` helpers are removed from `src/inbox.rs`; `plugins/swarm` observes `services` lifecycle commit events and terminal inbox transitions to attach and clear durable `waiting:human:<id>` tags while standalone `services` works unchanged without `swarm`. |
 | `plugins/store/` | `src/orm.rs` & `src/store.rs` ([`store.md`](store.md)): domain-agnostic `NodeKind` & `EdgeKind` (`GRAPH_KIND_PATTERN`, `MAX_GRAPH_KIND_LEN = 64`), `TypedNode`, `VersionedNode<T>`, `TypedEdge`, `TypedEdgeRecord<E>`, `NodeSchema`, `EdgeSchema`, `ActorHandleKind::{Human, Agent, Role}`, O(1) `GraphSchemaRegistry` & `GraphSchemaProvider` (enforced inside `ProtectedWrites` at `store.commit.before` priority `-100`), `Store::{put_typed, put_typed_cas, get_typed, query_typed, link_typed, unlink_typed, edges_typed, edge_put_typed}`, and idempotent `backfill_typed_edges` (`EdgeBackfillRule`, `EdgeBackfillReport`). `src/backend.rs`: `Node`, `Edge`, `NodeQuery`, `Handle`, `normalize_tag` (`MAX_TAG_LEN = 128`), `Precondition::{NodeVersion, EdgeExists, TableVersion}`, `CommitOp` (incl. RFC 7396 `PatchNode`), `StoreEvent`, `StoreRead`. `src/tags.rs`: `query_tags`, `node_tag_entries`. `src/hooks.rs`: `EVENT_STORE_COMMIT_{BEFORE,AFTER,APPLY}`, `StoreAfterCommit`, `commit_gate`, `DEFAULT_MAX_COMMIT_DEPTH = 16`. `src/pubsub.rs`: `isolate_edge_kind`. `src/watcher.rs`: `TagPredicate`. | Already enforces typed node/edge schemas and indexes `waiting:<target>` tags with zero domain policy (stays 100% domain-free and untouched). `StoreRead::Nodes` clamps `limit` to `1..=500` with no cursor, whereas `StoreRead::NodeTagEntries` supports `(before_ts, before_id)` cursor pagination clamped to `1..=5000`. `plugins/tasks` should register its `TypedNode`/`TypedEdge` schemas via `GraphSchemaProvider` and consume typed edges in `Explore` and the detail drawer. |
@@ -503,8 +503,16 @@ existing plus staged batch edges, it vetoes:
     before commit.
 4.  **Premature start:** moving a leaf into `in_progress`, `in_review`, or
     `approved` while any own or ancestor `depends_on` prerequisite is missing or
-    not `done` (an `archived` prerequisite does not silently count as `done`;
-    callers explicitly unlink or replace it).
+    unsatisfied. A prerequisite is satisfied when it is `status:done`, or
+    (for code-level dependents) strictly `status:approved` with a non-empty
+    `submitted_change` (preferring canonical `submitted_change` over legacy
+    `submitted_cl`) and no `status:blocked` or `parked` hold. Dependents (or
+    descendants of a container) carrying the explicit `requires:promoted` tag
+    stay gated on full live-promoted `status:done`. Reverting a prerequisite
+    from `approved` + `submitted_change` (e.g. promotion rollback to
+    `status:blocked`, parking, or clearing `submitted_change`) immediately
+    re-blocks unstarted dependents, and an `archived` prerequisite does not
+    silently count as `done` (callers explicitly unlink or replace it).
 5.  **Spoofed container state:** non-`store` callers adding/removing
     `task:container`, or directly overwriting a container's `status` (except
     `archived`; setting or clearing a container's own `waiting:<target>` tags
@@ -532,6 +540,29 @@ node (`tags: ["state"]`, `{"epoch": <u64>}`) with `Precondition::NodeVersion`.
 `subtask_of`/`depends_on` edge mutations that omit the epoch bump, closing
 concurrent `A -> B` / `B -> A` races (with `MAX_DISTRIBUTED_BEFORE_RETRIES = 3`
 and bounded caller CAS retry).
+
+**Automatic DAG unlock & recovery reconciliation:** Projected prerequisite
+entries report `state` (`done | submitted | unresolved | missing`) plus boolean
+`resolved` (honoring `requires:promoted`). When `TaskDispatcher` is enabled,
+`plugins/swarm/src/dag_reconcile.rs` (`[swarm.task_dispatch.dag_reconcile]`,
+default `interval_secs = 300`, `wake_cooldown_secs = 3600`,
+`min_free_disk_mib = 256`, `min_free_mem_mib = 256`) runs an idempotent,
+zero-token sweep immediately on boot (after persisted-child and role-slot
+reconciliation), immediately when a pause (`policy:swarm.task_dispatch.pause`),
+circuit breaker, pool stop, quota cooldown/scale cap, or disk/memory resource
+block clears, and on the periodic cadence. It CAS-promotes satisfied
+`status:blocked` (`blocked_kind == "dependency"`) leaves back to `status:todo`
+(retaining open `waiting:*` tags), recovers orphaned `in_progress` and
+`in_review` work, and dispatches strictly under existing dependency,
+`file_scopes`, concurrency, pool, quota, and host disk/memory gates (skipping
+`manual`, user-stopped, `needs_decision`, and active human-wait holds). When
+idle claim capacity remains alongside residual non-automatic bottlenecks
+(blocked tasks with landed `submitted_change`, transient error/escalation holds,
+repeatedly conflict-peeled or oversized cards, or disjoint-scope serial
+`depends_on` chains), it emits one consolidated, fingerprint-deduplicated
+`task_dispatch.dag_reconcile` event to `escalation_target` (default `role:lead`)
+— immediate on boot/recovery, silent when clean, unchanged within cooldown, or
+saturated/gated.
 
 ### 3.5 Deterministic Container Rollup
 
@@ -1390,13 +1421,17 @@ Ordered top-to-bottom for fast scanning and action:
 
 #### Keyboard Navigation (`Tasks`-Scoped)
 
-Registered through `@imp/core`'s `KeyEngine` and `Dispatcher`
-(`ui/core/{key,dispatch}.ts`) strictly while `view === 'tasks'`, guarded against
-editable targets, IME composition (`isComposing` / `keyCode === 229`), modifier
-keys (`Ctrl`/`Meta`/`Alt`), and open modal overlays
-(`!focus.editable && !focus.capture && !overlay.open`), so typing in the
-omnibox, drawer reply, create modal, or filter box is never intercepted (and
-Workbench's global 2-chord default keymap stays untouched outside `Tasks`):
+Declared in `plugins/tasks/plugin.toml` `[[ui.shortcuts]]` and dispatched as
+`CommandSpec`s over the single shared Workbench `KeyEngine` and `Dispatcher`
+(`ui/core/{key,dispatch}.ts`; zero private `createKeyEngine`), editable live in
+Settings -> Keyboard Shortcuts (`[ui.shortcuts.plugins.tasks]`). Every default
+is scoped to `view.id == 'tasks' && !focus.editable && !focus.capture &&
+!overlay.open` and guarded against IME composition (`isComposing` /
+`keyCode === 229`), modifier keys (`Ctrl`/`Meta`/`Alt`), `<imp-filter-box>`,
+and open popovers/drawers/modals, so typing in the omnibox, drawer reply,
+create modal, or filter box is never intercepted (and global defaults stay
+untouched outside `Tasks`). Tier-2 `ArrowUp`/`ArrowDown`, `Enter`, and `Escape`
+stay local non-remappable accessibility mechanics:
 
 <!-- disableFinding(LINE_OVER_80) -->
 
@@ -1426,8 +1461,8 @@ Workbench's global 2-chord default keymap stays untouched outside `Tasks`):
 -   Below `768px`, opening a task pushes `pane-task-detail` via `nav-stack`
     (supporting hardware/edge-swipe `Back` to the exact scroll/filter spot),
     `Needs You` inline actions wrap cleanly to a single compact action row
-    without horizontal clipping, and keyboard shortcut `<kbd>` hints hide on
-    coarse pointers.
+    without horizontal clipping, and live `<imp-kbd>` shortcut hints (derived
+    from `keyEngine.chordsFor()`) hide on coarse pointers.
 
 ### 7.5 Filtering, Page-Scoped Search, Omnibox & HTTP API Schemas
 
@@ -1465,9 +1500,10 @@ Workbench's global 2-chord default keymap stays untouched outside `Tasks`):
     cleanly, and any explicit clear or sign-out wipes active state, URL params,
     and storage.
 -   **Global omnibox commands:** Register `workbench.view.tasks` (`/tasks`),
-    `tasks.global` (`1`, `?view=tasks&tab=global`), `tasks.explore` (`2`,
-    `?view=tasks&tab=explore`), `tasks.search` (`/`), `tasks.cursor.next` (`j`),
-    `tasks.cursor.prev` (`k`), `tasks.open` (`Enter`), `/task <title>`
+    `tasks.tab.global` (`1`), `tasks.tab.explore` (`2`), `tasks.tab.pipeline`
+    (`3`), `tasks.pipeline` (`?view=tasks&tab=pipeline`), `tasks.search` (`/`),
+    `tasks.cursor.next` (`j`), `tasks.cursor.prev` (`k`), `tasks.row.open`
+    (`Enter`), `/task <title>`
     (quick-create standalone leaf), and `tasks.omnibox` (`?` trigger,
     deduplicated from `swarm.omnibox.store`). Route legacy `tasks.attention`
     (`/attention`) -> `?view=tasks&tab=global`. `workbench.view.flywheel` /
@@ -1660,7 +1696,7 @@ hooks, `Func` naming, and passive events (`task.created`, `task.updated`,
 
 | Peer | Integration Seam | Behavior When Absent |
 |---|---|---|
-| `plugins/swarm` | Sole owner, reader, writer, and `store.commit.before` validator of `waiting:*` via typed `WaitTarget` (`owns_tags = ["waiting:"]` and `lifecycle_emits = ["wait.opened", "wait.resolved"]` in `plugins/swarm/plugin.toml`). Exposes `set_waiting_on` (plus optional `waiting_on` on `store_reply` and pre-extraction `task_create`, `task_update`, and `goal_upsert`) and an optional wait-query hook, pairs tag flips with `wait.opened` / `wait.resolved`, observes terminal close transitions and `services` request/resolve events to attach/clear waits, toggles review waits (`in_review` sets `waiting:agent:<reviewer>` / `waiting:role:reviewer`; `task_review` clears that reviewer's wait and sets `waiting:agent:<owner>` on `changes`), and registers the optional non-tool `pulse.collect.waiting` pull `Func`. `TaskDispatcher` dispatches **only** ready **leaf** tasks (0 `subtask_of` children) matching any configured `[swarm.dispatch]` selector (`channel`/`channels` and typed `namespace:value` tags such as `exec:swarm`), excluding PM-owned tasks, `status:needs_decision`, `manual`, `parked`, `circuit-open`, and `superseded` — keeping freeform tags inert for search and filtering (hold non-dispatched shared-Store tasks with `manual` or an explicit `[swarm.dispatch]` selector). `ReviewGate` skips containers (checking `subtask_of` edges directly) and keeps `approves`/`requests_changes`. `WakeRouter` consumes `task.unblocked`, `wait.opened` (excluding `external:*`), and `wait.resolved` (suppressing self-wakes). | Solo users and `cos` use `tasks` directly with zero actors, pools, review gates, or wait tags; projected `waiting_on` / `descendant_waiting` are empty, `waiting_on_me` contributes `0` waits, and `task_update(waiting_on=...)` / `task_list(waiting=...)` return an explicit unavailable error instead of touching raw `waiting:*` strings. |
+| `plugins/swarm` | Sole owner, reader, writer, and `store.commit.before` validator of `waiting:*` via typed `WaitTarget` (`owns_tags = ["waiting:"]` and `lifecycle_emits = ["wait.opened", "wait.resolved", "task_dispatch.dag_reconcile"]` in `plugins/swarm/plugin.toml`). Exposes `set_waiting_on` (plus optional `waiting_on` on `store_reply` and pre-extraction `task_create`, `task_update`, and `goal_upsert`) and an optional wait-query hook, pairs tag flips with `wait.opened` / `wait.resolved`, observes terminal close transitions and `services` request/resolve events to attach/clear waits, toggles review waits (`in_review` sets `waiting:agent:<reviewer>` / `waiting:role:reviewer`; `task_review` clears that reviewer's wait and sets `waiting:agent:<owner>` on `changes`), and registers the optional non-tool `pulse.collect.waiting` pull `Func`. `TaskDispatcher` dispatches **only** ready **leaf** tasks (0 `subtask_of` children) matching any configured `[swarm.dispatch]` selector (`channel`/`channels` and typed `namespace:value` tags such as `exec:swarm`), excluding PM-owned tasks, `status:needs_decision`, `manual`, `parked`, `circuit-open`, active human-wait (`waiting:human:*` / `waiting:role:{human,owner,admin}`), and `superseded` — keeping freeform tags inert for search and filtering (hold non-dispatched shared-Store tasks with `manual` or an explicit `[swarm.dispatch]` selector). `ReviewGate` skips containers (checking `subtask_of` edges directly) and keeps `approves`/`requests_changes`. `WakeRouter` consumes `task.unblocked`, `wait.opened` (excluding `external:*`), and `wait.resolved` (suppressing self-wakes). | Solo users and `cos` use `tasks` directly with zero actors, pools, review gates, or wait tags; projected `waiting_on` / `descendant_waiting` are empty, `waiting_on_me` contributes `0` waits, and `task_update(waiting_on=...)` / `task_list(waiting=...)` return an explicit unavailable error instead of touching raw `waiting:*` strings. |
 | `plugins/services` | Zero dependency on `swarm` and zero `"waiting:"` strings. Emits `input.requested` / `input.responded`, `tool_access.requested` / `tool_access.resolved`, `elevation.{requested,approved,dropped,expired,consumed}` (with `inbox_node_id`, plus owner `handles` on pending open), `review.{requested,responded}`, `digest.{created,acknowledged}`, and `task.reviewed`; `plugins/swarm` observes those commit events (plus terminal request transitions) to attach/clear `waiting:human:<id>` and emit paired `wait.opened` / `wait.resolved`, with redundant `src/inbox.rs` wait-tag helpers removed. | Tasks and `swarm` wait queries run normally with zero `get_input` or approval request nodes (and standalone `services` works without `swarm`). |
 | `plugins/flywheel` | Owns its standalone `Flywheel` view (`/?view=flywheel`, `flywheel.dashboard`, [`workbench.md`](workbench.md) §7 `[[ui.pages]]`) for `Project Health` suites/ratchets, triaging, and autofixing, plus backend `MergeTrain` / `PromoteTrain` execution surfaced into `Tasks -> Pipeline` via `ui/src/tasks_pipeline.rs` when enabled. On the `Store`, `LandingGate`, `WorkspaceCleaner`, and `ChannelPopulator` match `task` (and legacy `goal` during cutover); `LandingGate` skips container rollups **only** when the node has live `subtask_of` children **and** carries no `pending_change`/`pending_cl` of its own (closing child-attachment bypasses). `MergeTrainCoordinator` / `PromoteTrain` maintain decoupled `flywheel.merge_train.state` & `flywheel.promote_train.state` snapshots, increment `peel_count` alongside `conflict_files` on conflict peels, and emit `flywheel.batch.{assembled,peeled,verified,submitted,promoted}` + `task.promoted`; `ShiftLeftSubscriber` feeds recurring-defect triage bindings. `ChannelPopulator` writes execution threads to `activity_thread_id` (`imp::flywheel`). `CleanupReq` accepts `task_id`. | Standalone `Flywheel` view (`/?view=flywheel`, nav slot, pane, and `/flywheel`) omits cleanly with zero stubs; tasks close directly to `done` without landing/dev-gate checks or workspace cleanup; and `Tasks` (`Global \| Explore` + list-detail drawer) runs at full fidelity, rendering the single collapsed `Approved (N) · awaiting close` stage header and "Nothing needs you — N running" (or "… M approved"). |
 | Optional `pulse` consumer | Zero `"waiting:"` strings in any `pulse` consumer or `tasks` (the unmounted `plugins/pulse` crate is currently absent from the workspace). `plugins/tasks` registers `pulse.collect.tasks` (pull, `door = "read"`, returning stale active tasks — consulting `swarm`'s optional wait hook to skip normal external waits when loaded — and pending proposals with stable `dedup_key`s) and emits `pulse.signal` (`digest` for stalls/proposals). `plugins/swarm` registers `pulse.collect.waiting` (non-tool pull `Func`, `on = []`, `door = "read"`, returning open `waiting:human:<id>` waits — or an explicit non-external `config.target` — via `WaitTarget` with `urgent` for P0 human waits and `digest` otherwise, skipping `waiting:external:*` and terminal nodes). | `pulse.collect.*` stays idle with zero dangling contract edges and `pulse.signal` is a safe no-op; optional `task_freshness` emits bounded `trace.task_nudge` on `cron.tick`. |

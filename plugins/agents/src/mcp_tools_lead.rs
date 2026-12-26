@@ -1015,6 +1015,7 @@ pub(super) fn swarm_tool_specs() -> Vec<McpToolSpec> {
                     .map(|r| normalize_channel_slug(&r))
                     .transpose()?;
                 let mut by_id: BTreeMap<String, Node> = BTreeMap::new();
+                let mut edge_matched_node_ids: BTreeSet<String> = BTreeSet::new();
                 if let Some(ref tid) = thread_id {
                     let mut seen = BTreeSet::new();
                     let mut q = std::collections::VecDeque::new();
@@ -1051,6 +1052,16 @@ pub(super) fn swarm_tool_specs() -> Vec<McpToolSpec> {
                             }
                         }
                     }
+                    if let Some(ref nid) = node_id {
+                        let dst = format!("node:{nid}");
+                        for kind in [EDGE_ABOUT, EDGE_REPLIES_TO] {
+                            for e in ctx.store.edge_list_kind(None, Some(&dst), Some(kind))? {
+                                if by_id.contains_key(&e.src) {
+                                    edge_matched_node_ids.insert(e.src);
+                                }
+                            }
+                        }
+                    }
                 } else if let Some(ref nid) = node_id {
                     let dst = format!("node:{nid}");
                     for kind in [EDGE_ABOUT, EDGE_REPLIES_TO] {
@@ -1060,6 +1071,7 @@ pub(super) fn swarm_tool_specs() -> Vec<McpToolSpec> {
                             }
                             if !by_id.contains_key(&e.src) {
                                 if let Some(n) = ctx.store.node_get(&e.src)?.filter(is_chat_msg) {
+                                    edge_matched_node_ids.insert(n.id.clone());
                                     by_id.insert(n.id.clone(), n);
                                 }
                             }
@@ -1067,7 +1079,9 @@ pub(super) fn swarm_tool_specs() -> Vec<McpToolSpec> {
                     }
                     let mut tags = vec![NODE_KIND_MESSAGE.to_string()];
                     if let Some(ref ch) = channel {
-                        tags.push(format!("{CHANNEL_TAG_PREFIX}{ch}"));
+                        if ch != MAIN_CHANNEL {
+                            tags.push(format!("{CHANNEL_TAG_PREFIX}{ch}"));
+                        }
                     }
                     for n in ctx.store.node_query(NodeQuery {
                         tags,
@@ -1101,7 +1115,8 @@ pub(super) fn swarm_tool_specs() -> Vec<McpToolSpec> {
                     .into_values()
                     .filter(|n| {
                         node_id.as_deref().is_none_or(|nid| {
-                            n.body.get("node_id").and_then(Value::as_str) == Some(nid)
+                            edge_matched_node_ids.contains(&n.id)
+                                || n.body.get("node_id").and_then(Value::as_str) == Some(nid)
                         }) && channel.as_deref().is_none_or(|ch| {
                             node_channel(n).as_deref().unwrap_or(MAIN_CHANNEL) == ch
                         })

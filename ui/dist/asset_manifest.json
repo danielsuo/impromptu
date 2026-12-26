@@ -1,12 +1,12 @@
 {
-  "asset_manifest_hash": "82afb2ce74f96844",
+  "asset_manifest_hash": "a34cf1cd7afef57c",
   "assets": {
     "ui/boot.css": {
-      "bytes": 8717,
-      "gzip_bytes": 2559,
+      "bytes": 10767,
+      "gzip_bytes": 2823,
       "mime": "text/css; charset=utf-8",
-      "sha16": "dd1639a0beebf148",
-      "sha256": "dd1639a0beebf1488a01b45f88003883b3b780ed05b248dd8ef95badf3a94d4a"
+      "sha16": "7e817c11941419cc",
+      "sha256": "7e817c11941419ccc0d817680d1b53e924eeca68264d02cde7b7f5d8c601db4e"
     },
     "ui/boot.js": {
       "bytes": 3799,
@@ -233,11 +233,11 @@
       "sha256": "353c729a65c0dffbf4024a33cc3fcde160ab07f1f7d51cb13a0598746e38a38a"
     },
     "ui/components/feed.js": {
-      "bytes": 30642,
-      "gzip_bytes": 8961,
+      "bytes": 32346,
+      "gzip_bytes": 9415,
       "mime": "text/javascript; charset=utf-8",
-      "sha16": "9e9cdc90868e11be",
-      "sha256": "9e9cdc90868e11be8a5e6efcda216e4b24ab37bf6827d2e63384cc23184e93b8"
+      "sha16": "3b58f3969f66c52d",
+      "sha256": "3b58f3969f66c52d427ed69d61710295d86d64f6fcae938fa47ec1a1ab65f116"
     },
     "ui/components/field.css": {
       "bytes": 3909,
@@ -576,18 +576,18 @@
       "sha256": "88ed6a4d7937d163d47bfec6dbdb8fa92b09fe8b9a19f4ae4a4713870025ad8b"
     },
     "ui/components/scroll.js": {
-      "bytes": 26067,
-      "gzip_bytes": 7037,
+      "bytes": 26524,
+      "gzip_bytes": 7138,
       "mime": "text/javascript; charset=utf-8",
-      "sha16": "2b1123193af79ea2",
-      "sha256": "2b1123193af79ea23a588a138164a6d2ac5da151bc1e537792ecf6f923c2654e"
+      "sha16": "99ab2e4a85ae2684",
+      "sha256": "99ab2e4a85ae2684bb448d0f8e938e26446c08c27217ea5277025381caef4949"
     },
     "ui/components/scroll_helpers.js": {
-      "bytes": 34322,
-      "gzip_bytes": 11523,
+      "bytes": 35878,
+      "gzip_bytes": 11952,
       "mime": "text/javascript; charset=utf-8",
-      "sha16": "a70fdc8508a9b836",
-      "sha256": "a70fdc8508a9b8361a84acac24194cd468d9025303c2c331fd6f8906ac00c067"
+      "sha16": "4e98424bc232ac55",
+      "sha256": "4e98424bc232ac55bb0a3928f91f4ba55d216464c16dee5132b64965313a6f44"
     },
     "ui/components/section.css": {
       "bytes": 5551,
@@ -898,11 +898,11 @@
       "sha256": "40d6b62ba490b772923ec28fe526567180f73d235d50c79a43756d8a8d60fd46"
     },
     "ui/core/host/platform.js": {
-      "bytes": 7608,
-      "gzip_bytes": 3532,
+      "bytes": 7869,
+      "gzip_bytes": 3621,
       "mime": "text/javascript; charset=utf-8",
-      "sha16": "1555321310a4bfaa",
-      "sha256": "1555321310a4bfaa6d79c845801a28aa8ee518a6dc4702ffcaafc9a996266670"
+      "sha16": "0819e77686ed3d3d",
+      "sha256": "0819e77686ed3d3d7736eba6e756547a8c0b984e336dd5c093f1a6f00bb10b70"
     },
     "ui/core/host/sse_worker.js": {
       "bytes": 18415,
@@ -1080,11 +1080,11 @@
       "sha256": "fcab7bf6ebabf7aedbd23bc46f8b03b3b920fb1bab00cab665a5c6cb3b0144a1"
     },
     "ui/theme/base.css": {
-      "bytes": 9611,
-      "gzip_bytes": 2790,
+      "bytes": 12505,
+      "gzip_bytes": 3282,
       "mime": "text/css; charset=utf-8",
-      "sha16": "67d6744201a0b422",
-      "sha256": "67d6744201a0b4223f398d6298b8ad9c2771c5a4d7fc458202164e302b8f02cb"
+      "sha16": "9e07d8ba8e7e68e5",
+      "sha256": "9e07d8ba8e7e68e5b7c965f7b7d703c7b62015b7483ab510fe314240b771cc15"
     },
     "ui/theme/index.css": {
       "bytes": 406,
@@ -1182,5 +1182,5 @@
   },
   "schema_version": 1,
   "theme_bootstrap": "(()=>{try{const r=document.documentElement;let s=null;try{s=localStorage.getItem(\"imp:theme\");}catch{}\nconst t=s?s.trim():'',d=!t?{}:t==='light'||t==='dark'?{theme:'default',scheme:t}:JSON.parse(t);if(!d||typeof d!=='object')return;\nconst id=typeof d.theme==='string'?d.theme:d.id,domTh=r.getAttribute('data-theme');if(typeof id==='string'&&/^[a-z][a-z0-9-]{1,31}$/.test(id))r.setAttribute('data-theme',id);else if(!t&&!domTh)r.setAttribute('data-theme','terminal-one-dark');\nconst sc=d.scheme??d.colorScheme,domSc=r.getAttribute('data-scheme');if(sc==='light'||sc==='dark'){r.setAttribute('data-scheme',sc);r.style.colorScheme=sc;}else if(t){r.removeAttribute('data-scheme');r.style.colorScheme='light dark';}else if(domSc==='light'||domSc==='dark'){r.style.colorScheme=domSc;}else if(!domTh){r.setAttribute('data-scheme','dark');r.style.colorScheme='dark';}\nif(d.contrast==='more'||d.contrast==='normal')r.setAttribute('data-contrast',d.contrast);\nconst cl=(v,a,b)=>Math.round(Math.min(b,Math.max(a,v))*1e3)/1e3;\nif(typeof d.density==='number'&&Number.isFinite(d.density))r.style.setProperty('--imp-density',String(cl(d.density,0.8,1.25)));\nif(typeof d.textScale==='number'&&Number.isFinite(d.textScale))r.style.setProperty('--imp-text-scale',String(cl(d.textScale,0.85,2)));\nconst m=typeof d.motionScale==='number'&&Number.isFinite(d.motionScale)?cl(d.motionScale,0,10):d.reducedMotion===true?0:d.reducedMotion===false?1:null;\nif(m!==null){r.setAttribute('data-motion',m===0?'reduce':'full');r.style.setProperty('--imp-motion-scale',String(m));}\nconst b={more:['#ffffff','#050607'],default:['#fbfbfa','#101012'],'warm-paper':['#f7f3ed','#17130f'],terminal:['#f2f5f4','#0c1110'],'terminal-one-dark':['#f3f4f6','#282c34']},k=r.getAttribute('data-theme')||'terminal-one-dark',th=Object.hasOwn(b,k)?k:'default',rs=r.getAttribute('data-scheme'),dk=sc==='dark'||(sc!=='light'&&rs==='dark')||(sc!=='light'&&rs!=='light'&&typeof matchMedia==='function'&&matchMedia('(prefers-color-scheme:dark)').matches),hc=d.contrast==='more'||(d.contrast!=='normal'&&typeof matchMedia==='function'&&matchMedia('(prefers-contrast:more)').matches),hex=(hc?b.more:b[th])[dk?1:0],cs=sc==='light'||sc==='dark'?sc:rs==='light'||rs==='dark'?rs:'light dark';if(typeof document.querySelectorAll==='function'){const ms=document.querySelectorAll('meta[name=\"theme-color\"]');if(ms.length){ms[0].removeAttribute?.('media');ms[0].setAttribute('content',hex);for(let i=1;i<ms.length;i++)ms[i].remove?.();}}if(typeof document.querySelector==='function'){const cm=document.querySelector('meta[name=\"color-scheme\"]'),ml=document.querySelector('link[rel=\"manifest\"]');if(cm)cm.setAttribute('content',cs);if(ml)ml.setAttribute('href','/manifest.webmanifest?theme='+th+'&scheme='+(dk?'dark':'light')+'&contrast='+(hc?'more':'normal'));}if(t&&typeof document.cookie==='string')document.cookie='imp_theme='+th+'.'+(sc==='light'||sc==='dark'?sc:'system')+'.'+(d.contrast==='normal'||d.contrast==='more'?d.contrast:'system')+'.'+(dk?'d':'l')+';path=/;max-age=31536000;SameSite=Lax';\n}catch{}})();",
-  "ui_version": "82afb2ce74f96844"
+  "ui_version": "a34cf1cd7afef57c"
 }

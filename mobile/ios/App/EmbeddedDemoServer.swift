@@ -171,6 +171,7 @@ final class EmbeddedDemoController: NSObject, WKNavigationDelegate, WKUIDelegate
     private var currentLoadCommitted = false
     private var didAttemptRollbackForLoad = false
     private var latestInsets: SafeInsets = .zero
+    private var latestConstraints: HostConstraints = .none
     private var loadGeneration: UInt64 = 0
     private var sessionEpoch: UInt64 = 0
     private var lifecycleBusy = false
@@ -392,6 +393,16 @@ final class EmbeddedDemoController: NSObject, WKNavigationDelegate, WKUIDelegate
         applyInsetsIfLoaded()
     }
 
+    func updateConstraints(_ constraints: HostConstraints) {
+        if constraints != latestConstraints {
+            latestConstraints = constraints
+            if let session, let wv = webView {
+                configureImpHostBridge(for: session, in: wv, rotateEventChannel: false)
+            }
+        }
+        applyConstraintsIfLoaded()
+    }
+
     /// Delivers a validated `InstanceRoute` deep link into the running Demo Workbench without
     /// loading any external URL; queues until `didFinish` if initial navigation is still committing.
     func deliverDeepLink(_ route: InstanceRoute) {
@@ -521,11 +532,13 @@ final class EmbeddedDemoController: NSObject, WKNavigationDelegate, WKUIDelegate
     }
 
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        applyConstraintsIfLoaded()
         guard let current = currentNavigation, navigation == current else { return }
         currentLoadCommitted = true
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        applyConstraintsIfLoaded()
         guard let current = currentNavigation, navigation == current else { return }
         currentLoadCommitted = true
         applyInsetsIfLoaded()
@@ -855,7 +868,8 @@ final class EmbeddedDemoController: NSObject, WKNavigationDelegate, WKUIDelegate
             initialInsets: latestInsets,
             enableOfflineBootGuard: false,
             capabilities: demoCapabilities,
-            isDemoContext: true
+            isDemoContext: true,
+            initialConstraints: latestConstraints
         )
         let ucc = webView.configuration.userContentController
         ucc.removeAllUserScripts()
@@ -962,6 +976,34 @@ final class EmbeddedDemoController: NSObject, WKNavigationDelegate, WKUIDelegate
                 "bottom": latestInsets.bottom,
                 "left": latestInsets.left,
                 "keyboard": latestInsets.keyboard,
+            ],
+            in: nil,
+            in: .page,
+            completionHandler: nil
+        )
+    }
+
+    private func applyConstraintsIfLoaded() {
+        guard let wv = webView,
+              let currentURL = wv.url,
+              isSameDemoOrigin(currentURL) else { return }
+        if dispatchDemoEvent(kind: "constraints", payload: latestConstraints.toJSONValue()) {
+            return
+        }
+        let script = """
+        const root = document.documentElement;
+        if (root) {
+          if (lowPower) root.setAttribute('data-low-power', 'true');
+          else root.removeAttribute('data-low-power');
+          if (lowData) root.setAttribute('data-low-data', 'true');
+          else root.removeAttribute('data-low-data');
+        }
+        """
+        wv.callAsyncJavaScript(
+            script,
+            arguments: [
+                "lowData": latestConstraints.lowData,
+                "lowPower": latestConstraints.lowPower,
             ],
             in: nil,
             in: .page,

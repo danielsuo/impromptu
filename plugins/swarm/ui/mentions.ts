@@ -24,18 +24,22 @@ import {
 } from '@imp/components/message_helpers.js';
 import { formatRelativeTime } from '@imp/core/format.js';
 import { type ImpClient, getDefaultImpClient } from '@imp/core/host/client.js';
-import type { NodeRecord } from '@imp/core/state.js';
+import type { EdgeRecord, NodeRecord } from '@imp/core/state.js';
 import {
   SWARM_DETAIL_LRU_MAX,
   type ScopedLru,
   type SwarmCachePartition,
+  type SwarmOfflineCacheLike,
   createScopedLru,
+  formatSwarmPartitionKey,
   getSharedOfflineCache,
   normalizeChannelParam,
+  resolveSwarmPartition,
   wipeSwarmAuth,
 } from './channel_mute.js';
 import type { GraphMessage, ReplySummary } from './graph.js';
 import type { HistoryPageResult, HistoryScope } from './history_cache.js';
+import type { DerivedWorkRef } from './provenance.js';
 import {
   type ThreadReadCursor,
   type ThreadReadMessage,
@@ -1174,52 +1178,229 @@ export function lookupHydratedThreadChannel(bus: object, id: string): string | u
   return hydratedByBus.get(bus)?.channels.get(id);
 }
 
-/** Clears remotely hydrated thread nodes/channels and warm prefetched threads cached on `bus`. */
+/** Minimal synchronous L1 peek result from a host domain-revision read cache. */
+export interface SwarmReadCachePeek {
+  readonly data: unknown;
+  readonly etag?: string;
+  readonly fresh: boolean;
+  readonly domain?: string;
+  readonly domainRev?: number;
+  readonly storeUid?: string;
+}
+
+/** Structural host read-cache contract used for L1 thread peeks and domain-rev freshness checks. */
+export interface SwarmReadCacheLike {
+  peek?(url: string): SwarmReadCachePeek | null;
+  domainRev?(domain: string, storeId?: string): number | undefined;
+  stats?(storeId?: string): { readonly revConfirmed?: boolean; readonly sseConnected?: boolean };
+}
+
+/** Partition-fenced root-message snapshot shared from an already-loaded channel feed to a thread pane. */
+export interface FeedThreadSeed {
+  readonly node: NodeRecord;
+  readonly edges: readonly EdgeRecord[];
+  readonly channel: string;
+  readonly replyCount: number;
+  readonly hasReplySummaries: boolean;
+  readonly bodyTruncated: boolean;
+  readonly storeId: string;
+  readonly partKey: string;
+  readonly resyncGen: number;
+  readonly domain?: string;
+  readonly domainRev?: number;
+  readonly threadRev?: number;
+  readonly storeUid?: string;
+  readonly feedUrl?: string;
+  readonly derivedGoals?: readonly DerivedWorkRef[];
+}
+
+type FeedSeedSource = (id: string) => FeedThreadSeed | null;
+
+const readCacheByBus = new WeakMap<object, SwarmReadCacheLike>();
+const feedSeedSourcesByBus = new WeakMap<object, Set<FeedSeedSource>>();
+const feedSeedsByBus = new WeakMap<object, Map<string, FeedThreadSeed>>();
+
+/** Binds a host read cache onto `bus` for the lifetime of `sig`. */
+export function bindBusReadCache(bus: object, rc: SwarmReadCacheLike, sig: AbortSignal): void {
+  if (sig.aborted) return;
+  readCacheByBus.set(bus, rc);
+  sig.addEventListener('abort', () => {
+    if (readCacheByBus.get(bus) === rc) readCacheByBus.delete(bus);
+  }, { once: true });
+}
+
+/** Returns the host read cache currently bound to `bus`, if any. */
+export function getBusReadCache(bus: object): SwarmReadCacheLike | null {
+  return readCacheByBus.get(bus) ?? null;
+}
+
+/** Computes the `(instance, principal, store, viewer)` fence key for feed-root thread seeds. */
+export function resolveFeedSeedPartKey(
+  storeId: string,
+  viewer: string,
+  cache?: SwarmOfflineCacheLike | null,
+): string {
+  const c = cache === undefined ? getSharedOfflineCache() : cache;
+  return formatSwarmPartitionKey(resolveSwarmPartition(c, storeId.trim() || 'default'), viewer);
+}
+
+/** Registers a lazy feed-root seed resolver on `bus` (invoked only when opening a thread). */
+export function registerFeedSeedSource(bus: object, fn: FeedSeedSource, sig: AbortSignal): void {
+  if (sig.aborted) return;
+  let set = feedSeedSourcesByBus.get(bus);
+  if (!set) { set = new Set(); feedSeedSourcesByBus.set(bus, set); }
+  set.add(fn);
+  sig.addEventListener('abort', () => {
+    set.delete(fn);
+    if (set.size === 0 && feedSeedSourcesByBus.get(bus) === set) feedSeedSourcesByBus.delete(bus);
+  }, { once: true });
+}
+
+/** Snapshots a feed-root seed (or resolves `id` from a mounted feed) into `bus`'s bounded LRU. */
+export function recordFeedThreadSeed(bus: object, seedOrId: FeedThreadSeed | string): FeedThreadSeed | null {
+  let seed: FeedThreadSeed | null = null;
+  if (typeof seedOrId === 'string') {
+    const clean = seedOrId.trim();
+    const srcs = clean ? feedSeedSourcesByBus.get(bus) : undefined;
+    if (srcs) {
+      for (const fn of srcs) {
+        const hit = fn(clean);
+        if (hit && !hit.node.deleted) { seed = hit; break; }
+      }
+    }
+  } else if (!seedOrId.node.deleted) {
+    seed = seedOrId;
+  }
+  if (!seed) return null;
+  let map = feedSeedsByBus.get(bus);
+  if (!map) { map = new Map(); feedSeedsByBus.set(bus, map); }
+  const k = `${seed.partKey}\0${seed.node.id}`;
+  map.delete(k);
+  map.set(k, seed);
+  while (map.size > SWARM_DETAIL_LRU_MAX) map.delete(map.keys().next().value!);
+  return seed;
+}
+
+/** Looks up a partition-matching feed-root seed from mounted feeds or the bounded tap-time LRU. */
+export function lookupFeedThreadSeed(bus: object, id: string, partKey: string): FeedThreadSeed | null {
+  const clean = id.trim();
+  if (!clean) return null;
+  const srcs = feedSeedSourcesByBus.get(bus);
+  if (srcs) {
+    for (const fn of srcs) {
+      const hit = fn(clean);
+      if (hit && hit.partKey === partKey && !hit.node.deleted) return hit;
+    }
+  }
+  const cached = feedSeedsByBus.get(bus)?.get(`${partKey}\0${clean}`);
+  return cached && !cached.node.deleted ? cached : null;
+}
+
+const WORK_ORIGIN_KEYS = ['node_id', 'nodeId', 'task_id', 'taskId', 'goal_id', 'goalId', 'about'] as const;
+
+const storeUidTag = (u: string): string => u.replace(/[^A-Za-z0-9_-]/g, '').slice(0, 12) || '0';
+const storeUidMatches = (a: string, b: string): boolean =>
+  a === b
+  || (a.length === 12 && b.length > 12 && storeUidTag(b) === a)
+  || (b.length === 12 && a.length > 12 && storeUidTag(a) === b);
+
+// Mirrors ui/src/api_feed.rs resolve_thread_origin_messages so work-linked roots
+// still paint on frame 0 while quietly background-revalidating thread_origins.
+function mayHaveThreadOrigin(node: NodeRecord): boolean {
+  if (node.tags.includes('task') || node.tags.includes('goal')) return true;
+  const b = node.body;
+  for (const k of WORK_ORIGIN_KEYS) {
+    const raw = b[k];
+    if (typeof raw !== 'string') continue;
+    const t = raw.trim();
+    const id = (t.startsWith('node:') ? t.slice(5) : t).trim();
+    if (id && id !== node.id) return true;
+  }
+  return false;
+}
+
+/** True when a 0-reply, non-truncated feed seed is confirmed fresh against live SSE domain revisions. */
+export function isFeedThreadSeedFresh(
+  seed: FeedThreadSeed | null | undefined,
+  rc: SwarmReadCacheLike | null | undefined,
+  opts: {
+    readonly storeId: string;
+    readonly syncPhase: string;
+    readonly resyncGen: number;
+    readonly storeUid?: string;
+    readonly hasCommittedReplies?: boolean;
+    readonly bodyTruncated?: boolean;
+  },
+): boolean {
+  if (!seed || !rc || opts.syncPhase !== 'live') return false;
+  if (!seed.hasReplySummaries || seed.replyCount !== 0 || opts.hasCommittedReplies) return false;
+  if (seed.bodyTruncated || opts.bodyTruncated || seed.node.deleted || seed.node.tags.includes('branch')) return false;
+  if (mayHaveThreadOrigin(seed.node)) return false;
+  if (seed.resyncGen !== opts.resyncGen) return false;
+  if (seed.storeUid && opts.storeUid && !storeUidMatches(seed.storeUid, opts.storeUid)) return false;
+  if (!seed.domain || seed.domainRev === undefined || !Number.isSafeInteger(seed.domainRev) || seed.domainRev < 0) return false;
+  const sid = opts.storeId.trim() || 'default';
+  if (seed.storeId !== sid) return false;
+  const st = rc.stats?.(sid);
+  if (!st || st.revConfirmed !== true || st.sseConnected === false) return false;
+  if (rc.domainRev?.(seed.domain, sid) !== seed.domainRev) return false;
+  if (seed.feedUrl && rc.peek) {
+    const p = rc.peek(seed.feedUrl);
+    if (!p || p.fresh !== true || p.domain !== seed.domain || p.domainRev !== seed.domainRev) return false;
+    if ((seed.storeUid || p.storeUid) && (!seed.storeUid || !p.storeUid || !storeUidMatches(seed.storeUid, p.storeUid))) {
+      return false;
+    }
+  }
+  return rc.domainRev?.(`thread:${seed.node.id}`, sid) === seed.threadRev;
+}
+
+const inflightWarmByBus = new WeakMap<object, Map<string, { readonly p: Promise<HistoryPageResult>; readonly consume: () => void }>>();
+
+/** Registers an in-flight thread head prefetch so a mid-flight `swarm.thread` open joins it (0 dup GET). */
+export function trackInflightWarmThread(
+  bus: object,
+  partKey: string,
+  scopeKey: string,
+  p: Promise<HistoryPageResult>,
+  consume: () => void,
+): void {
+  let m = inflightWarmByBus.get(bus);
+  if (!m) { m = new Map(); inflightWarmByBus.set(bus, m); }
+  const k = `${partKey}\0${scopeKey}`;
+  const ent = { p, consume };
+  m.set(k, ent);
+  void p.then(() => undefined, () => undefined).finally(() => { if (m.get(k) === ent) m.delete(k); });
+}
+
+/** Joins and consumes a matching in-flight thread head prefetch on `bus`, if any. */
+export function joinInflightWarmThread(
+  bus: object | undefined,
+  scopeKey: string,
+  part: SwarmCachePartition,
+  viewer: string,
+): Promise<HistoryPageResult> | null {
+  if (!bus) return null;
+  const ent = inflightWarmByBus.get(bus)?.get(`${formatSwarmPartitionKey(part, viewer)}\0${scopeKey}`);
+  if (!ent) return null;
+  ent.consume();
+  return ent.p;
+}
+
+/** Clears remotely hydrated thread nodes/channels, feed-root seeds, and warm prefetched threads cached on `bus`. */
 export function clearHydratedThreads(bus: object): void {
   hydratedByBus.delete(bus);
+  feedSeedsByBus.delete(bus);
+  inflightWarmByBus.delete(bus);
   warmThreadsByBus.get(bus)?.lru.clear();
 }
 
-// Shared prefetch constants & pure thread-target ranking/resolution helpers.
+// Shared prefetch constants & pure thread-target resolution helper.
 
-export const SWARM_PREFETCH_DWELL_MS = 80;
-export const SWARM_PREFETCH_MAX_CONCURRENCY = 2;
-export const SWARM_PREFETCH_IDLE_TOP_N = 5;
+export const SWARM_PREFETCH_THREAD_LIMIT = 30;
 export const SWARM_PREFETCH_FRESH_MS = 15_000;
-export const SWARM_PREFETCH_NAV_YIELD_MS = 200;
 export type SwarmPrefetchDwellSource = 'pointer' | 'focus';
 
 const THREAD_TRIGGER_SEL = '.swarm-reply-bar,.swarm-reply-action,[data-action="open-replies"],[data-action="reply"],[data-action="open-thread"]';
-
-/** Ranks up to `limit` (default 5) unread thread root IDs in the active channel (mentions first, then newest). */
-export function pickTopUnreadThreads(
-  messages: readonly GraphMessage[],
-  counts: ReadonlyMap<string, number>,
-  activeThread = '',
-  limit = SWARM_PREFETCH_IDLE_TOP_N,
-): string[] {
-  const cap = Math.max(0, Math.trunc(limit));
-  if (cap === 0 || counts.size === 0 || messages.length === 0) return [];
-  const mentions = getUnreadMentions(counts);
-  const open = activeThread.trim();
-  const cands: GraphMessage[] = [];
-  for (const m of messages) {
-    if (m.pending || m.status === 'failed' || m.id === open) continue;
-    if ((counts.get(m.id) ?? 0) > 0) cands.push(m);
-  }
-  if (cands.length === 0) return [];
-  cands.sort((a, b) => {
-    const am = (mentions.get(a.id) ?? 0) > 0 ? 1 : 0;
-    const bm = (mentions.get(b.id) ?? 0) > 0 ? 1 : 0;
-    if (am !== bm) return bm - am;
-    const at = a.lastReplyAt ?? a.updatedAt ?? a.createdAt;
-    const bt = b.lastReplyAt ?? b.updatedAt ?? b.createdAt;
-    if (at !== bt) return bt - at;
-    if (a.seq !== b.seq) return b.seq - a.seq;
-    return a.id.localeCompare(b.id);
-  });
-  return cands.slice(0, cap).map((m) => m.id);
-}
 
 /** Resolves a Chat thread root ID from a hovered/pressed reply affordance or focused (`j`/`k`) thread row. */
 export function resolveThreadPrefetchTarget(

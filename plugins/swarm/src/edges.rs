@@ -209,6 +209,9 @@ pub const NOTE_TAG: &str = "note";
 pub const TAG_GOAL: &str = "goal";
 pub const STATUS_TODO: &str = "status:todo";
 pub const STATUS_DONE: &str = "status:done";
+/// Explicit namespaced tag gating a dependent task (and its `subtask_of` descendants) on full
+/// live-promoted `status:done` prerequisites instead of `status:approved` + `submitted_change`.
+pub const TAG_REQUIRES_PROMOTED: &str = "requires:promoted";
 
 pub const EDGE_KIND_ABOUT: &str = "about";
 pub const EDGE_KIND_CITES: &str = "cites";
@@ -632,6 +635,49 @@ pub fn is_node_resolved_default(node: &Node) -> bool {
         .is_some_and(is_terminal)
 }
 
+/// Returns `true` when `tags` carries [`TAG_REQUIRES_PROMOTED`].
+pub fn requires_promoted_prereqs(tags: &[String]) -> bool {
+    crate::store_util::has_tag(tags, TAG_REQUIRES_PROMOTED)
+}
+
+/// Returns `true` when `node` is a live `task` strictly in `status:approved` (no conflicting
+/// `status:blocked` or multi-status tag), unparked, and carrying a non-empty `submitted_change`
+/// (preferring canonical `submitted_change` over legacy `submitted_cl`).
+pub fn is_task_prereq_verified_submitted(node: &Node) -> bool {
+    if node.deleted || !crate::store_util::has_tag(&node.tags, TAG_TASK) {
+        return false;
+    }
+    if crate::store_util::has_tag(&node.tags, crate::task_dispatch::TAG_PARKED)
+        || node.body.get("parked").and_then(Value::as_bool) == Some(true)
+        || node
+            .body
+            .get("blocked_kind")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case("parked"))
+    {
+        return false;
+    }
+    let statuses = crate::store_util::statuses_of(&node.tags, &node.body);
+    statuses.len() == 1
+        && statuses.contains("approved")
+        && crate::checkpoint::extract_submitted_change_id(&node.body).is_some()
+}
+
+/// Returns `true` when `node` satisfies a task's `depends_on` / `blocks` prerequisite gate:
+/// live `task` nodes require `status:done`, or verified-submitted `status:approved` when
+/// `!requires_promoted`; non-task nodes fall back to [`is_node_resolved_default`].
+pub fn is_task_prereq_resolved(node: &Node, requires_promoted: bool) -> bool {
+    if node.deleted {
+        return false;
+    }
+    if crate::store_util::has_tag(&node.tags, TAG_TASK) {
+        return crate::store_util::status_of(&node.tags, &node.body)
+            .is_some_and(|s| s.eq_ignore_ascii_case("done"))
+            || (!requires_promoted && is_task_prereq_verified_submitted(node));
+    }
+    is_node_resolved_default(node)
+}
+
 pub fn dependency_edges_for(store: &Store, node_id: &str) -> Result<Vec<(String, String)>, String> {
     let id = validate_id("node id", node_id)?;
     let mut prereqs = Vec::new();
@@ -708,18 +754,19 @@ pub fn blocking_deps(store: &Store, node_id: &str) -> Result<Vec<BlockingDep>, S
 
 pub fn node_readiness(store: &Store, node_id: &str) -> Result<NodeReadiness, String> {
     let id = validate_id("node id", node_id)?.to_string();
-    let is_task = store
+    let Some(root) = store
         .node_get(&id)
         .map_err(|e| e.to_string())?
-        .is_some_and(|n| !n.deleted && n.has_tag(TAG_TASK));
-    if !is_task {
+        .filter(|n| !n.deleted && n.has_tag(TAG_TASK))
+    else {
         let blocking = blocking_deps(store, &id)?;
         return Ok(NodeReadiness {
             node_id: id,
             ready: blocking.is_empty(),
             blocking,
         });
-    }
+    };
+    let mut requires_promoted = requires_promoted_prereqs(&root.tags);
     // Own + ancestor (`subtask_of`, up to 16 hops) `depends_on` prerequisites plus `blocks`.
     let mut prereq_ids: Vec<String> = Vec::new();
     let mut seen_prereq: HashSet<String> = HashSet::new();
@@ -750,13 +797,24 @@ pub fn node_readiness(store: &Store, node_id: &str) -> Result<NodeReadiness, Str
         if !anc_seen.insert(next_anc.clone()) {
             break;
         }
+        if !requires_promoted {
+            if let Some(an) = store.node_get(&next_anc).map_err(|e| e.to_string())? {
+                if !an.deleted && an.has_tag(TAG_TASK) {
+                    requires_promoted = requires_promoted_prereqs(&an.tags);
+                }
+            }
+        }
         cur = next_anc;
     }
+    let is_resolved = |rn: &Node| {
+        is_node_resolved_default(rn)
+            || (!requires_promoted && is_task_prereq_verified_submitted(rn))
+    };
     let mut blocking: Vec<BlockingDep> = Vec::new();
     for rid in prereq_ids {
         match store.node_get(&rid).map_err(|e| e.to_string())? {
             Some(rn) if !rn.deleted => {
-                if !is_node_resolved_default(&rn) {
+                if !is_resolved(&rn) {
                     blocking.push(BlockingDep {
                         node_id: rid,
                         via_edge: EDGE_KIND_DEPENDS_ON.to_string(),
@@ -776,7 +834,7 @@ pub fn node_readiness(store: &Store, node_id: &str) -> Result<NodeReadiness, Str
         }
     }
     let mut seen_ids: HashSet<String> = blocking.iter().map(|b| b.node_id.clone()).collect();
-    for b in blocking_deps(store, &id)? {
+    for b in blocking_deps_with(store, &id, is_resolved)? {
         if b.via_edge == EDGE_KIND_BLOCKS && seen_ids.insert(b.node_id.clone()) {
             blocking.push(b);
         }

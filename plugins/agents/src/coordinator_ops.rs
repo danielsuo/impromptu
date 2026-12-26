@@ -243,12 +243,19 @@ impl AgentCoordinator {
             }
             removed
         };
+        let mut warnings = Vec::new();
         for (pid, rid) in stale {
             lock_or_recover(&self.inner.rpc_runtime_generations).remove(&pid);
             self.disconnect_runtime_sessions(&rid, "agent_runtime_removed");
-            let _ = self.inner.registry.unregister_runtime(&rid);
+            match self
+                .inner
+                .registry
+                .unregister_runtime_deferring_dependents(&rid)
+            {
+                Ok(ws) => warnings.extend(ws),
+                Err(e) => warnings.push(format!("unregister '{pid}': {e}")),
+            }
         }
-        let mut warnings = Vec::new();
         for pid in desired {
             if let Some(gens) = runtime_generations {
                 let next_gen = gens.get(&pid).map(String::as_str);

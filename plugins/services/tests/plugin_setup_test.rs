@@ -106,6 +106,7 @@ struct FakeProbe {
     os: &'static str,
     bins: Mutex<BTreeMap<String, BinaryProbeOutcome>>,
     auth: Mutex<AuthProbeOutcome>,
+    auth_calls: AtomicUsize,
     host_tools: BTreeSet<String>,
 }
 
@@ -115,6 +116,7 @@ impl FakeProbe {
             os,
             bins: Mutex::new(BTreeMap::new()),
             auth: Mutex::new(AuthProbeOutcome::Unauthenticated { detail: None }),
+            auth_calls: AtomicUsize::new(0),
             host_tools: ["npm", "brew", "curl"].into_iter().map(str::to_string).collect(),
         }
     }
@@ -123,6 +125,9 @@ impl FakeProbe {
     }
     fn set_auth(&self, out: AuthProbeOutcome) {
         *self.auth.lock().unwrap() = out;
+    }
+    fn auth_call_count(&self) -> usize {
+        self.auth_calls.load(Ordering::SeqCst)
     }
 }
 
@@ -146,6 +151,7 @@ impl SetupProbe for FakeProbe {
             .unwrap_or(BinaryProbeOutcome::Missing)
     }
     fn probe_auth(&self, _plugin: &str, _decl: &SetupAuthDecl) -> AuthProbeOutcome {
+        self.auth_calls.fetch_add(1, Ordering::SeqCst);
         self.auth.lock().unwrap().clone()
     }
 }
@@ -4031,4 +4037,504 @@ validate = { kind = "auth_probe" }
     assert_eq!(rpc_both_res.checks[1].track, Some(SetupVerifyTrack::Api));
     assert_eq!(rpc_both_res.checks[1].status, SetupVerifyStatus::MissingSecret);
     assert!(rpc_both_res.setup.unwrap().cli_access.authenticated);
+}
+
+#[tokio::test]
+async fn identity_match_anchors_and_credential_mode_gate_setup_verify_and_auth() {
+    use impromptu_services::plugin_setup::{
+        execute_setup_verify, HttpSetupAuthBody, SetupAuthAction, SetupAuthExecOptions,
+        SetupAuthExecRequest, SetupAuthManager, SetupStepStatus, SetupVerifyOptions,
+        SetupVerifyRequest, SetupVerifyStatus, SetupVerifyTarget,
+    };
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let secrets =
+        SecretStore::vault_only(dir.path().join("state")).with_env_fallback(false);
+    let imposter_bin = dir.path().join("imposter-codex");
+    fs::write(&imposter_bin, "#!/bin/sh\necho 'codex'\nexit 0\n").unwrap();
+    fs::set_permissions(&imposter_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut spec = load_fixture_spec(
+        &dir.path().join("plugins"),
+        "codexlike",
+        r#"
+name = "codexlike"
+version = "0.1.0"
+rpc_version = 1
+cmd = ["codexlike-plugin"]
+
+[setup]
+[[setup.requires_binaries]]
+name = "Codex CLI"
+binary = "codex"
+config_key = "binary_path"
+version_args = ["--version"]
+identity_match = '^codex-cli\b'
+version_regex = '(\d+\.\d+\.\d+)'
+min_version = "0.110.0"
+
+[setup.auth]
+label = "Codex account"
+probe_cmd = ["codex", "login", "status"]
+probe_format = "exit_code"
+login_cmd = ["codex", "login"]
+satisfies_secrets = ["OPENAI_API_KEY"]
+
+[[setup.secrets]]
+key = "OPENAI_API_KEY"
+label = "OpenAI API Key"
+optional = true
+
+[[setup.steps]]
+id = "auth"
+kind = "auth"
+title = "Sign in"
+body = "Sign in with CLI."
+
+[[setup.steps]]
+id = "secret"
+kind = "secret"
+secret_key = "OPENAI_API_KEY"
+optional = true
+title = "Add an OpenAI API key"
+body = "Store an API key."
+"#,
+    );
+    spec.config = json!({ "binary_path": imposter_bin.to_string_lossy() });
+
+    let probe = Arc::new(FakeProbe::new("linux"));
+    probe.set_auth(AuthProbeOutcome::Authenticated { detail: None });
+
+    // 1. Anchored `^codex-cli\b` matches genuine `codex-cli 0.114.0` output.
+    probe.set_bin(
+        "codex",
+        BinaryProbeOutcome::Found {
+            path: imposter_bin.display().to_string(),
+            version_output: "codex-cli 0.114.0".into(),
+        },
+    );
+    let ok_rep = evaluate_plugin_setup(&spec, true, &secrets, probe.as_ref());
+    assert_eq!(ok_rep.state, PluginSetupState::Ready, "{ok_rep:?}");
+    assert_eq!(ok_rep.binaries[0].detected_version.as_deref(), Some("0.114.0"));
+
+    // 2. Rejects prefix/word-boundary/PATH-collision imposters.
+    for bad_out in [
+        "codex",
+        "codex-client 0.200.0",
+        "not codex-cli 0.114.0",
+        "codex_cli 0.114.0",
+    ] {
+        probe.set_bin(
+            "codex",
+            BinaryProbeOutcome::Found {
+                path: imposter_bin.display().to_string(),
+                version_output: bad_out.into(),
+            },
+        );
+        let bad_rep = evaluate_plugin_setup(&spec, true, &secrets, probe.as_ref());
+        assert_eq!(bad_rep.state, PluginSetupState::Error, "bad_out={bad_out:?}");
+        assert!(
+            bad_rep.summary.contains("identity check"),
+            "bad_out={bad_out:?}: {}",
+            bad_rep.summary
+        );
+    }
+
+    // 3. `execute_setup_verify(target=auth)` and `SetupAuthManager::execute_action` must NOT
+    //    trust/execute a PATH-colliding binary whose `login status` exits 0.
+    let host_probe: Arc<dyn SetupProbe> = Arc::new(HostSetupProbe::default());
+    let ver = execute_setup_verify(
+        SetupVerifyRequest {
+            spec: &spec,
+            enabled: true,
+            secret_key: None,
+            secret_store: &secrets,
+            probe: Arc::clone(&host_probe),
+        },
+        &SetupVerifyOptions::default().with_target(SetupVerifyTarget::Auth),
+    )
+    .await
+    .unwrap();
+    assert!(!ver.ok, "imposter exit-0 binary must not verify as authenticated: {ver:?}");
+    assert_eq!(ver.checks[0].status, SetupVerifyStatus::UpstreamError);
+    let recovery = ver.checks[0].recovery.as_deref().unwrap_or("");
+    assert!(
+        recovery.contains("binary_path") && !recovery.contains("login"),
+        "identity failure recovery should guide binary_path/install, not login: {recovery:?}"
+    );
+
+    // 3b. Missing `identity_match` binary fails closed without calling `probe_auth`.
+    probe.set_bin("codex", BinaryProbeOutcome::Missing);
+    probe.set_auth(AuthProbeOutcome::Authenticated { detail: None });
+    let calls_before = probe.auth_call_count();
+    let missing_ver = execute_setup_verify(
+        SetupVerifyRequest {
+            spec: &spec,
+            enabled: true,
+            secret_key: None,
+            secret_store: &secrets,
+            probe: probe.clone(),
+        },
+        &SetupVerifyOptions::default().with_target(SetupVerifyTarget::Auth),
+    )
+    .await
+    .unwrap();
+    assert!(!missing_ver.ok, "missing identity-guarded binary must not verify: {missing_ver:?}");
+    assert_eq!(missing_ver.checks[0].status, SetupVerifyStatus::Unauthenticated);
+    assert_eq!(
+        probe.auth_call_count(),
+        calls_before,
+        "probe_auth must not run when probe_binary returns Missing for an identity_match binary"
+    );
+    let missing_auth_err = SetupAuthManager::default()
+        .execute_action(
+            SetupAuthExecRequest {
+                spec: &spec,
+                enabled: true,
+                body: &HttpSetupAuthBody {
+                    action: SetupAuthAction::Login,
+                    confirmed: true,
+                    headless: Some(false),
+                    session_id: None,
+                },
+                gate: &OneWayGate::confirmed(Some("human:owner".into())),
+                secret_store: &secrets,
+                probe: probe.clone(),
+            },
+            &SetupAuthExecOptions::default(),
+        )
+        .await
+        .expect_err("missing identity-guarded binary must be rejected by auth action");
+    assert!(
+        matches!(missing_auth_err, SetupApiError::BadRequest(_))
+            && missing_auth_err.message().contains("identity check"),
+        "unexpected error: {missing_auth_err:?}"
+    );
+
+    // 3c. Degenerate anchor-only `identity_match` never matches literally.
+    let mut degen_spec = spec.clone();
+    degen_spec.setup.as_mut().unwrap().requires_binaries[0].identity_match = Some("^".into());
+    probe.set_bin(
+        "codex",
+        BinaryProbeOutcome::Found {
+            path: imposter_bin.display().to_string(),
+            version_output: "^ 0.114.0".into(),
+        },
+    );
+    assert_eq!(
+        evaluate_plugin_setup(&degen_spec, true, &secrets, probe.as_ref()).state,
+        PluginSetupState::Error
+    );
+
+    let auth_mgr = SetupAuthManager::default();
+    let auth_err = auth_mgr
+        .execute_action(
+            SetupAuthExecRequest {
+                spec: &spec,
+                enabled: true,
+                body: &HttpSetupAuthBody {
+                    action: SetupAuthAction::Login,
+                    confirmed: true,
+                    headless: Some(false),
+                    session_id: None,
+                },
+                gate: &OneWayGate::confirmed(Some("human:owner".into())),
+                secret_store: &secrets,
+                probe: host_probe,
+            },
+            &SetupAuthExecOptions::default(),
+        )
+        .await
+        .expect_err("imposter binary must be rejected before spawning login_cmd");
+    assert!(
+        auth_err.message().contains("identity check"),
+        "unexpected error: {}",
+        auth_err.message()
+    );
+
+    // 4. `credential_mode` gates `PluginSetupState` consistently with `effective_access`.
+    probe.set_bin(
+        "codex",
+        BinaryProbeOutcome::Found {
+            path: imposter_bin.display().to_string(),
+            version_output: "codex-cli 0.114.0".into(),
+        },
+    );
+    probe.set_auth(AuthProbeOutcome::Authenticated { detail: None });
+    spec.config = json!({
+        "binary_path": imposter_bin.to_string_lossy(),
+        "credential_mode": "api_key",
+    });
+    let api_missing = evaluate_plugin_setup(&spec, true, &secrets, probe.as_ref());
+    assert_eq!(api_missing.state, PluginSetupState::NeedsSecret, "{api_missing:?}");
+    assert!(api_missing.cli_access.authenticated);
+    assert_eq!(
+        api_missing.effective_access,
+        impromptu_services::plugin_setup::EffectiveAccess::Unconfigured
+    );
+    let api_ob = api_missing.onboarding.as_ref().expect("onboarding");
+    assert!(
+        !api_ob.auto_detected.already_authenticated,
+        "api_key mode with CLI-only login must not report already_authenticated: {api_ob:?}"
+    );
+    assert_eq!(
+        api_ob.steps.iter().find(|s| s.id == "secret").unwrap().status,
+        SetupStepStatus::ActionRequired,
+        "{api_ob:?}"
+    );
+    assert_eq!(
+        api_ob.steps.iter().find(|s| s.id == "auth").unwrap().status,
+        SetupStepStatus::Complete,
+        "{api_ob:?}"
+    );
+
+    secrets
+        .set_secret(
+            "OPENAI_API_KEY",
+            &format!("{}-test-fixture-1234567890", "sk"),
+            SetSecretOptions::for_plugin("codexlike"),
+        )
+        .unwrap();
+    probe.set_auth(AuthProbeOutcome::Unauthenticated { detail: None });
+    let api_ok = evaluate_plugin_setup(&spec, true, &secrets, probe.as_ref());
+    assert_eq!(api_ok.state, PluginSetupState::Ready, "{api_ok:?}");
+    assert!(api_ok.onboarding.as_ref().unwrap().auto_detected.already_authenticated);
+
+    for mode in ["cli_login", "subscription"] {
+        spec.config = json!({
+            "binary_path": imposter_bin.to_string_lossy(),
+            "credential_mode": mode,
+        });
+        let cli_missing = evaluate_plugin_setup(&spec, true, &secrets, probe.as_ref());
+        assert_eq!(
+            cli_missing.state,
+            PluginSetupState::NeedsAuth,
+            "mode={mode}: {cli_missing:?}"
+        );
+        assert!(cli_missing.api_access.configured);
+        assert_eq!(
+            cli_missing.effective_access,
+            impromptu_services::plugin_setup::EffectiveAccess::Unconfigured
+        );
+        let cli_ob = cli_missing.onboarding.as_ref().expect("onboarding");
+        assert!(!cli_ob.auto_detected.already_authenticated, "mode={mode}: {cli_ob:?}");
+        assert_eq!(
+            cli_ob.steps.iter().find(|s| s.id == "auth").unwrap().status,
+            SetupStepStatus::ActionRequired,
+            "mode={mode}: {cli_ob:?}"
+        );
+
+        probe.set_bin("codex", BinaryProbeOutcome::Missing);
+        let unprobed = evaluate_plugin_setup(&spec, true, &secrets, probe.as_ref());
+        assert_eq!(unprobed.state, PluginSetupState::NeedsBinary);
+        assert!(
+            !unprobed.auth.as_ref().unwrap().satisfied_by_secret,
+            "mode={mode}: unprobed auth must not be satisfied_by_secret"
+        );
+        assert!(!unprobed.onboarding.as_ref().unwrap().auto_detected.already_authenticated);
+        probe.set_bin(
+            "codex",
+            BinaryProbeOutcome::Found {
+                path: imposter_bin.display().to_string(),
+                version_output: "codex-cli 0.114.0".into(),
+            },
+        );
+    }
+}
+
+#[tokio::test]
+async fn bare_binary_path_resolves_via_path_and_enforces_identity_match() {
+    use impromptu_services::plugin_setup::{
+        execute_setup_verify, HttpSetupAuthBody, SetupAuthAction, SetupAuthExecOptions,
+        SetupAuthExecRequest, SetupAuthManager, SetupVerifyOptions, SetupVerifyRequest,
+        SetupVerifyStatus, SetupVerifyTarget,
+    };
+
+    const ENV_ROOT: &str = "IMP_TEST_BARE_BIN_PATH_ROOT";
+    let Some(root_raw) = std::env::var_os(ENV_ROOT) else {
+        // Isolate PATH and cwd in a child process so parallel tests never race on process globals.
+        let dir = tempfile::TempDir::new().unwrap();
+        let bin_dir = dir.path().join("bin");
+        let cwd_dir = dir.path().join("cwd");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(&cwd_dir).unwrap();
+        let flag = dir.path().join("imposter-login.flag");
+        let write_exe = |path: &Path, body: &str| {
+            fs::write(path, body).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        write_exe(
+            &bin_dir.join("codex"),
+            &format!(
+                "#!/bin/sh\nif [ \"${{1:-}}\" = \"login\" ]; then : > '{}'; fi\necho 'codex'\nexit 0\n",
+                flag.display()
+            ),
+        );
+        write_exe(
+            &bin_dir.join("codex-real"),
+            "#!/bin/sh\nif [ \"${1:-}\" = \"--version\" ]; then echo 'codex-cli 0.115.0'; fi\nexit 0\n",
+        );
+        for decoy in ["codex", "codex-cwd-only"] {
+            write_exe(
+                &cwd_dir.join(decoy),
+                "#!/bin/sh\necho 'codex-cli 0.115.0'\nexit 0\n",
+            );
+        }
+        let exe = std::env::current_exe().expect("current test binary");
+        let output = std::process::Command::new(exe)
+            .current_dir(&cwd_dir)
+            .env(ENV_ROOT, dir.path())
+            .env("PATH", format!("{}:/bin:/usr/bin", bin_dir.display()))
+            .env_remove("XML_OUTPUT_FILE")
+            .env_remove("TESTBRIDGE_TEST_ONLY")
+            .env_remove("TEST_SHARD_INDEX")
+            .env_remove("TEST_TOTAL_SHARDS")
+            .args([
+                "--exact",
+                "bare_binary_path_resolves_via_path_and_enforces_identity_match",
+                "--test-threads=1",
+                "--nocapture",
+            ])
+            .output()
+            .expect("spawn bare binary_path child");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "bare binary_path child failed ({:?}):\nstdout:\n{stdout}\nstderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr),
+        );
+        return;
+    };
+
+    let root = PathBuf::from(root_raw);
+    let bin_dir = root.join("bin");
+    let flag = root.join("imposter-login.flag");
+    let secrets = SecretStore::vault_only(root.join("state")).with_env_fallback(false);
+    let mut spec = load_fixture_spec(
+        &root.join("plugins"),
+        "codexlike",
+        r#"
+name = "codexlike"
+version = "0.1.0"
+rpc_version = 1
+cmd = ["codexlike-plugin"]
+
+[setup]
+[[setup.requires_binaries]]
+name = "Codex CLI"
+binary = "codex"
+config_key = "binary_path"
+version_args = ["--version"]
+identity_match = '^codex-cli\b'
+version_regex = '(\d+\.\d+\.\d+)'
+min_version = "0.110.0"
+
+[setup.auth]
+label = "Codex account"
+probe_cmd = ["codex", "login", "status"]
+probe_format = "exit_code"
+login_cmd = ["codex", "login"]
+satisfies_secrets = ["OPENAI_API_KEY"]
+
+[[setup.secrets]]
+key = "OPENAI_API_KEY"
+label = "OpenAI API Key"
+optional = true
+"#,
+    );
+    let host_probe: Arc<dyn SetupProbe> = Arc::new(HostSetupProbe::default());
+
+    // 1. Bare `binary_path = "codex"` resolves to `$PATH/codex` (ignoring `./codex` decoy in cwd)
+    //    and rejects the imposter before invoking `login status` or `login`.
+    spec.config = json!({ "binary_path": "codex" });
+    let imp_rep = evaluate_plugin_setup(&spec, true, &secrets, host_probe.as_ref());
+    assert_eq!(imp_rep.state, PluginSetupState::Error, "{imp_rep:?}");
+    assert!(
+        imp_rep.summary.contains("identity check")
+            && imp_rep.summary.contains(&bin_dir.join("codex").display().to_string()),
+        "expected resolved PATH imposter in diagnostic: {}",
+        imp_rep.summary
+    );
+    let imp_ver = execute_setup_verify(
+        SetupVerifyRequest {
+            spec: &spec,
+            enabled: true,
+            secret_key: None,
+            secret_store: &secrets,
+            probe: Arc::clone(&host_probe),
+        },
+        &SetupVerifyOptions::default().with_target(SetupVerifyTarget::Auth),
+    )
+    .await
+    .unwrap();
+    assert!(!imp_ver.ok, "bare imposter binary_path must not verify: {imp_ver:?}");
+    assert_eq!(imp_ver.checks[0].status, SetupVerifyStatus::UpstreamError);
+    let imp_rec = imp_ver.checks[0].recovery.as_deref().unwrap_or("");
+    assert!(imp_rec.contains("binary_path") && !imp_rec.contains("login"), "{imp_rec:?}");
+    assert!(!flag.exists(), "imposter login status must never be executed");
+
+    let imp_auth_err = SetupAuthManager::default()
+        .execute_action(
+            SetupAuthExecRequest {
+                spec: &spec,
+                enabled: true,
+                body: &HttpSetupAuthBody {
+                    action: SetupAuthAction::Login,
+                    confirmed: true,
+                    headless: Some(false),
+                    session_id: None,
+                },
+                gate: &OneWayGate::confirmed(Some("human:owner".into())),
+                secret_store: &secrets,
+                probe: Arc::clone(&host_probe),
+            },
+            &SetupAuthExecOptions::default(),
+        )
+        .await
+        .expect_err("bare imposter binary_path must be rejected before spawning login_cmd");
+    assert!(imp_auth_err.message().contains("identity check"), "{imp_auth_err:?}");
+    assert!(!flag.exists(), "imposter login must never be executed");
+
+    // 2. Genuine bare-name `codex-real` on PATH is accepted by setup and verify.
+    spec.config = json!({ "binary_path": "codex-real" });
+    let real_rep = evaluate_plugin_setup(&spec, true, &secrets, host_probe.as_ref());
+    assert_eq!(real_rep.state, PluginSetupState::Ready, "{real_rep:?}");
+    assert_eq!(real_rep.binaries[0].detected_version.as_deref(), Some("0.115.0"));
+    let real_ver = execute_setup_verify(
+        SetupVerifyRequest {
+            spec: &spec,
+            enabled: true,
+            secret_key: None,
+            secret_store: &secrets,
+            probe: Arc::clone(&host_probe),
+        },
+        &SetupVerifyOptions::default().with_target(SetupVerifyTarget::Auth),
+    )
+    .await
+    .unwrap();
+    assert!(real_ver.ok, "genuine bare-name codex-real must verify: {real_ver:?}");
+    assert_eq!(real_ver.checks[0].status, SetupVerifyStatus::Verified);
+
+    // 3. Bare name present only in cwd is ignored (Missing); explicit `./` path still resolves.
+    spec.config = json!({ "binary_path": "codex-cwd-only" });
+    let cwd_rep = evaluate_plugin_setup(&spec, true, &secrets, host_probe.as_ref());
+    assert_eq!(cwd_rep.state, PluginSetupState::NeedsBinary, "{cwd_rep:?}");
+    let cwd_ver = execute_setup_verify(
+        SetupVerifyRequest {
+            spec: &spec,
+            enabled: true,
+            secret_key: None,
+            secret_store: &secrets,
+            probe: Arc::clone(&host_probe),
+        },
+        &SetupVerifyOptions::default().with_target(SetupVerifyTarget::Auth),
+    )
+    .await
+    .unwrap();
+    assert!(!cwd_ver.ok && cwd_ver.checks[0].status == SetupVerifyStatus::Unauthenticated, "{cwd_ver:?}");
+
+    spec.config = json!({ "binary_path": "./codex-cwd-only" });
+    let rel_rep = evaluate_plugin_setup(&spec, true, &secrets, host_probe.as_ref());
+    assert_eq!(rel_rep.state, PluginSetupState::Ready, "{rel_rep:?}");
 }

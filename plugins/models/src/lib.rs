@@ -49,7 +49,8 @@ pub use router::{
 };
 pub use virtual_model::{
     decode_scope_segment, encode_scope_segment, fork_branch_virtual_state,
-    load_branch_virtual_state, model_fork_event, parse_fork_slash_command,
+    load_branch_virtual_state, load_declarative_virtual_models, model_fork_event,
+    parse_fork_slash_command,
     parse_virtual_model_state_key, resolve_branch_lineage_from_state, save_branch_virtual_state,
     virtual_model_state_key, ActiveBranchRecord, BranchScope, BranchVirtualState,
     DeclarativeVirtualModel, ResolvedBranchLineage, RouteReason, StickyPolicy,

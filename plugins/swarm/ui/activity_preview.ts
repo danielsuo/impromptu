@@ -7,6 +7,7 @@ import {
   attachKeyboardScrollAnchor,
   hasUserScrollUp,
   isInInactivePane,
+  isScrollGestureActive,
   rebaseKeyboardScroll,
   syncKeyboardScroll,
 } from '@imp/components/scroll_helpers.js';
@@ -1259,13 +1260,14 @@ export function preserveFeedBottom(
   const bp = opts?.bottomPx ?? BOTTOM_THRESHOLD_PX;
   const rebase = Boolean(opts?.rebase);
   const canAct = opts?.visible !== false && Boolean(sc && !isInInactivePane(sc));
-  const wasPinned = canAct && feed.pinned.peek() && !hasUserScrollUp(sc, bp);
+  const blocked = canAct && (isScrollGestureActive(sc) || hasUserScrollUp(sc, bp));
+  const wasPinned = canAct && !blocked && feed.pinned.peek();
   let prevCh = 0;
   let wasAtBot = wasPinned;
   if (canAct && rebase && !wasPinned) {
     syncKeyboardScroll(sc);
     prevCh = sc!.clientHeight;
-    wasAtBot = prevCh > 0 && sc!.scrollHeight - prevCh - sc!.scrollTop <= bp;
+    wasAtBot = !blocked && prevCh > 0 && sc!.scrollHeight - prevCh - sc!.scrollTop <= bp;
   }
   const changed = mutate();
   if (!changed || !canAct) return changed;

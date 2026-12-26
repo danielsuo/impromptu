@@ -576,9 +576,18 @@ impl SpareQuotaProfileRow {
                         (None, Some(s)) => s == 0.0,
                         (None, None) => false,
                     };
+                // Mirror `GuardrailAxis::effective_ceiling`: never clamp a share-limited metric
+                // with an explicit null or lagging-zero `pool` denominator (while usage > 0)
+                // down to `minFloor`/`level`, which makes healthy pools look 0% remaining.
+                let has_positive_usage = usage.is_some_and(|u| u.is_finite() && u > 0.0)
+                    || share_usage.is_some_and(|su| su.is_finite() && su > 0.0);
+                let missing_pool_denom = share_limit.is_some_and(|s| s.is_finite() && s > 0.0)
+                    && has_positive_usage
+                    && m.get("pool")
+                        .is_some_and(|v| v.as_f64().is_none_or(|p| !p.is_finite() || p <= 0.0));
                 if blocked {
                     record(0.0, &label);
-                } else {
+                } else if !missing_pool_denom {
                     let ratio = match (usage, level, share_usage, share_limit) {
                         (Some(u), Some(l), _, _) if l > 0.0 => Some(u / l),
                         (_, _, Some(su), Some(sl)) if sl > 0.0 => Some(su / sl),

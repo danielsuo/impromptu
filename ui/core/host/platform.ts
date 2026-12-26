@@ -44,6 +44,12 @@ export interface DeepLinkRoute {
   readonly thread?: string;
 }
 
+/** Native Low Data Mode and Low Power Mode flags exposed via `constraints.v1`. */
+export interface HostConstraints {
+  readonly lowData: boolean;
+  readonly lowPower: boolean;
+}
+
 export interface WarmPolicy {
   readonly warmedUiVersion: string | null;
   readonly warmedSchemaVersion: number | null;
@@ -104,6 +110,10 @@ export interface PlatformAdapter {
     get(): SafeInsets;
     onChange(fn: (insets: SafeInsets) => void): () => void;
   };
+  readonly constraints: {
+    get(): HostConstraints;
+    onChange(fn: (constraints: HostConstraints) => void): () => void;
+  };
   readonly offline: {
     getWarmPolicy(): Promise<WarmPolicy>;
     reportWarm(info: WarmReport): Promise<void>;
@@ -150,6 +160,7 @@ const F = Object.freeze,
   offRef = (nv: Navigator | null): false => { if (nv?.onLine === !1) throw err('network_error', 'Offline', TypeError); return !1; },
   mkIns = (g: (k: string) => unknown, kb: unknown): SafeInsets => F({ top: pos(g('top')), right: pos(g('right')), bottom: pos(g('bottom')), left: pos(g('left')), keyboard: pos(kb) }),
   ZERO = mkIns(() => 0, 0),
+  NO_CON: HostConstraints = F({ lowData: !1, lowPower: !1 }),
   NO_SESS: SessionState = F({ authenticated: !1, expiresAtMs: N, deviceId: N }),
   NO_POL: WarmPolicy = F({ warmedUiVersion: N, warmedSchemaVersion: N, warmedAtMs: N, needsRewarm: !1, isExpensive: !1, isConstrained: !1, lowStorage: !1 }),
   roSet = (s: Set<string>): ReadonlySet<string> => {
@@ -162,6 +173,7 @@ const F = Object.freeze,
   },
   EMPTY = roSet(new Set()),
   nIns = (r: unknown): SafeInsets => isO(r) ? mkIns((k) => r[k], r.keyboard) : ZERO,
+  nCon = (r: unknown): HostConstraints => isO(r) && (r.lowData === !0 || r.lowPower === !0) ? F({ lowData: r.lowData === !0, lowPower: r.lowPower === !0 }) : NO_CON,
   fn = (o: unknown, k: string): Fn | null => isO(o) && isF(o[k]) ? (o[k] as Fn).bind(o) : N,
   sub = (o: unknown, k: string, cb: Fn): (() => void) => { let u = fn(o, k)?.(cb); return isF(u) ? () => { u(); } : noop; },
   on = (t: EventTarget | null | undefined, e: string, cb: () => void): (() => void) => t?.addEventListener ? (t.addEventListener(e, cb), () => t.removeEventListener(e, cb)) : noop,
@@ -236,6 +248,7 @@ export function createPlatformAdapter(o: PlatformAdapterOptions = {}): PlatformA
   let has = (c: string) => cs.has(c),
     ha = has('auth.session_v1') ? hr?.auth : N,
     hp = hr?.push, hs = hr?.share, hl = hr?.lifecycle, hi = hr?.insets, ho = hr?.offline,
+    hc = has('constraints.v1') ? hr?.constraints : N,
     hw = has('offline.shell_warm_v1') ? ho : N,
     getIns = (): SafeInsets => {
       let de = d?.documentElement, s = de && w?.getComputedStyle?.(de), px = (k: string) => parseFloat(s!.getPropertyValue('--imp-inset-' + k));
@@ -300,6 +313,10 @@ export function createPlatformAdapter(o: PlatformAdapterOptions = {}): PlatformA
         let cur = getIns(), chk = () => { let nx = getIns(); if (nx.keyboard !== cur.keyboard || IK.some((k) => nx[k] !== cur[k])) cb(cur = nx); };
         return both(on(w, 'resize', chk), on(w?.visualViewport, 'resize', chk));
       },
+    }),
+    constraints: F<PlatformAdapter['constraints']>({
+      get: () => hc ? nCon(fn(hc, 'get')?.()) : NO_CON,
+      onChange: (cb) => sub(hc, 'onChange', (x) => cb(nCon(x))),
     }),
     offline: F<PlatformAdapter['offline']>({
       async getWarmPolicy() {

@@ -1849,6 +1849,43 @@ fn read_mem_single(st: &MemoryState, req: StoreRead) -> Result<StoreReadResult, 
             let end = (start + lim).min(st.events.len());
             Ok(R::Events(st.events[start..end].to_vec()))
         }
+        StoreRead::EventsQuery { query } => {
+            query.validate()?;
+            if query.is_empty_range() {
+                return Ok(R::Events(Vec::new()));
+            }
+            let lim = query.clamped_limit();
+            let start = st.events.partition_point(|e| e.seq <= query.since_seq);
+            let end = match query.max_seq {
+                Some(hi) => st.events.partition_point(|e| e.seq <= hi),
+                None => st.events.len(),
+            };
+            let slice = &st.events[start..end.max(start)];
+            let mut out = Vec::new();
+            let push_match = |ev: &StoreEvent, out: &mut Vec<StoreEvent>| {
+                if query.matches(ev) {
+                    let mut item = ev.clone();
+                    query.project(&mut item);
+                    out.push(item);
+                }
+            };
+            if query.descending {
+                for ev in slice.iter().rev() {
+                    push_match(ev, &mut out);
+                    if out.len() >= lim {
+                        break;
+                    }
+                }
+            } else {
+                for ev in slice {
+                    push_match(ev, &mut out);
+                    if out.len() >= lim {
+                        break;
+                    }
+                }
+            }
+            Ok(R::Events(out))
+        }
         StoreRead::HeadSeq => Ok(R::HeadSeq(st.head_seq())),
         StoreRead::AfterCursor => Ok(R::AfterCursor(st.after_cursor)),
         StoreRead::SyncMeta => Ok(R::SyncMeta(st.sync_meta())),

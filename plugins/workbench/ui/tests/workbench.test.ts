@@ -1340,7 +1340,7 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
       assert.deepEqual(scopedKm.viewSlotChords, ['Mod+1', 'Mod+2', '', 'Mod+4', '', 'Mod+6', '', '', 'Alt+9', '']);
       assert.deepEqual(
         scopedKm.registrations.find((r) => r.chord === 'Mod+4' && r.command === null && r.layer === 'user'),
-        { chord: 'Mod+4', command: null, layer: 'user', when: "view.id == 'diff'" },
+        { chord: 'Mod+4', command: null, layer: 'user', when: `(${viewSlotWhen}) && (view.id == 'diff')` },
       );
       fired.length = 0;
       engine.setContext('view.id', 'chat');

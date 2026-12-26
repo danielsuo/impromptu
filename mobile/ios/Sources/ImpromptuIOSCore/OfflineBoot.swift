@@ -41,23 +41,52 @@ public struct WarmPolicy: Equatable, Sendable {
     }
 }
 
-/// Snapshot of `NWPathMonitor` and available disk capacity.
+/// Live native Low Data Mode (`NWPath.isConstrained`) and Low Power Mode
+/// (`ProcessInfo.isLowPowerModeEnabled`) hint forwarded to `@imp/core/prefetch`
+/// and `[data-low-power]` adaptive blur (`specs/instant-local-ui.md` M2.4).
+public struct HostConstraints: Equatable, Sendable {
+    public static let none = HostConstraints(lowData: false, lowPower: false)
+
+    public let lowData: Bool
+    public let lowPower: Bool
+
+    public init(lowData: Bool = false, lowPower: Bool = false) {
+        self.lowData = lowData
+        self.lowPower = lowPower
+    }
+
+    public func toJSONValue() -> JSONValue {
+        .object([
+            "lowData": .bool(lowData),
+            "lowPower": .bool(lowPower),
+        ])
+    }
+}
+
+/// Snapshot of `NWPathMonitor`, Low Power Mode, and available disk capacity.
 public struct NetworkEnvironment: Equatable, Sendable {
     public let isSatisfied: Bool
     public let isExpensive: Bool
     public let isConstrained: Bool
+    public let isLowPowerMode: Bool
     public let availableStorageBytes: Int64?
 
     public init(
         isSatisfied: Bool,
         isExpensive: Bool = false,
         isConstrained: Bool = false,
-        availableStorageBytes: Int64? = nil
+        availableStorageBytes: Int64? = nil,
+        isLowPowerMode: Bool = false
     ) {
         self.isSatisfied = isSatisfied
         self.isExpensive = isExpensive
         self.isConstrained = isConstrained
+        self.isLowPowerMode = isLowPowerMode
         self.availableStorageBytes = availableStorageBytes
+    }
+
+    public var hostConstraints: HostConstraints {
+        HostConstraints(lowData: isConstrained, lowPower: isLowPowerMode)
     }
 
     public var isLowStorage: Bool {

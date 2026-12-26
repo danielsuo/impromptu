@@ -453,14 +453,16 @@ fn build_refine_column_sql(
     qt: &str,
     spec: &TableSpec,
     col: &ColSpec,
-) -> Result<Vec<String>, String> {
+) -> Result<(Vec<String>, Vec<String>), String> {
     let cq = quote_col_ident("column", &col.name)?;
     let mut stmts = Vec::new();
+    let mut dropped_indexes = Vec::new();
     if col.ty == ColType::Json {
         for idx in &spec.indexes {
             if !idx.unique && idx.columns.len() == 1 && idx.columns[0] == col.name {
                 let idx_q = qualify_table(pg_schema, &idx.name)?;
                 stmts.push(format!("DROP INDEX IF EXISTS {idx_q}"));
+                dropped_indexes.push(idx.name.clone());
             }
         }
     }
@@ -487,7 +489,24 @@ fn build_refine_column_sql(
             pg_default_literal(col.ty)
         ));
     }
-    Ok(stmts)
+    Ok((stmts, dropped_indexes))
+}
+
+async fn ensure_missing_indexes_tx(
+    tx: &mut dyn PgTx,
+    spec: &TableSpec,
+    ddl: &[String],
+    physical_indexes: &BTreeSet<String>,
+) -> Result<(), ReadTxFailure> {
+    for (idx, idx_stmt) in spec.indexes.iter().zip(ddl.iter().skip(1)) {
+        if physical_indexes.contains(&idx.name) {
+            continue;
+        }
+        tx.batch_execute(idx_stmt).await.map_err(|e| {
+            ReadTxFailure::from(e).with_context(format!("ensure_table '{}' index DDL", spec.name))
+        })?;
+    }
+    Ok(())
 }
 
 fn adopt_known_refined_types(
@@ -593,9 +612,13 @@ pub(crate) async fn ensure_table_with_affinity_tx(
     let mut existing: Option<(TableSpec, u64)> = None;
     let mut peers: Vec<(String, TableSpec)> = Vec::new();
     let mut physical_cols: BTreeSet<String> = BTreeSet::new();
+    let mut physical_indexes: BTreeSet<String> = BTreeSet::new();
     for (row_scope, row_spec, row_ver) in all_specs {
         for c in &row_spec.columns {
             physical_cols.insert(c.name.clone());
+        }
+        for idx in &row_spec.indexes {
+            physical_indexes.insert(idx.name.clone());
         }
         if row_scope == scope {
             existing = Some((row_spec, row_ver));
@@ -637,12 +660,7 @@ pub(crate) async fn ensure_table_with_affinity_tx(
                         })?;
                     }
                 }
-                for idx_stmt in base_ddl.iter().skip(1) {
-                    tx.batch_execute(idx_stmt).await.map_err(|e| {
-                        ReadTxFailure::from(e)
-                            .with_context(format!("ensure_table '{}' index DDL", spec.name))
-                    })?;
-                }
+                ensure_missing_indexes_tx(tx, spec, &base_ddl, &physical_indexes).await?;
             }
             let spec_json = serde_json::to_value(spec).map_err(|e| e.to_string())?;
             let ins = format!(
@@ -705,13 +723,18 @@ pub(crate) async fn ensure_table_with_affinity_tx(
                 validate_peer_scope_compat(peer_scope, peer_spec, &merged)?;
             }
             for col in &refined_cols {
-                for stmt in build_refine_column_sql(pg_schema, &qt, &prev_spec, col)? {
+                let (stmts, dropped_indexes) =
+                    build_refine_column_sql(pg_schema, &qt, &prev_spec, col)?;
+                for stmt in stmts {
                     tx.batch_execute(&stmt).await.map_err(|e| {
                         ReadTxFailure::from(e).with_context(format!(
                             "ensure_table '{}' refine {}",
                             spec.name, col.name
                         ))
                     })?;
+                }
+                for dropped in dropped_indexes {
+                    physical_indexes.remove(&dropped);
                 }
             }
             for col_name in &added_cols {
@@ -743,12 +766,13 @@ pub(crate) async fn ensure_table_with_affinity_tx(
                 }
                 save_inferred_cols_tx(tx, pg_schema, scope, &spec.name, &inferred).await?;
             }
-            let merged_ddl = build_table_ddl(pg_schema, &merged)?;
-            for idx_stmt in merged_ddl.iter().skip(1) {
-                tx.batch_execute(idx_stmt).await.map_err(|e| {
-                    ReadTxFailure::from(e)
-                        .with_context(format!("ensure_table '{}' index DDL", spec.name))
-                })?;
+            if merged
+                .indexes
+                .iter()
+                .any(|idx| !physical_indexes.contains(&idx.name))
+            {
+                let merged_ddl = build_table_ddl(pg_schema, &merged)?;
+                ensure_missing_indexes_tx(tx, &merged, &merged_ddl, &physical_indexes).await?;
             }
             let schema_changed = merged != prev_spec;
             if schema_changed {
@@ -1537,22 +1561,34 @@ pub async fn table_query_projected_tx(
     if !query.order_by.is_empty() {
         let mut clauses = Vec::with_capacity(query.order_by.len() + 1);
         for o in &query.order_by {
-            let (ty, _) = requested.col_type(&o.column).ok_or_else(|| {
+            let (ty, req_nullable) = requested.col_type(&o.column).ok_or_else(|| {
                 format!(
                     "order_by references unknown column '{}' on '{}'",
                     o.column, requested.name
                 )
             })?;
             let expr = filter_col_expr(&o.column, ty, requested, stored, &inferred)?;
-            // Match SQLite/MemoryBackend NULL-first ordering on ASC and NULL-last on DESC.
-            let dir = if o.desc {
-                "DESC NULLS LAST"
-            } else {
-                "ASC NULLS FIRST"
+            let dir = match (
+                o.desc,
+                is_order_col_physically_nullable(&o.column, stored, req_nullable),
+            ) {
+                // Match SQLite/MemoryBackend NULL-first on ASC and NULL-last on DESC for nullable
+                // columns; omit NULLS override on physically NOT NULL columns so PostgreSQL uses
+                // default B-tree forward (`ASC`) and backward (`DESC`) index scans.
+                (true, true) => "DESC NULLS LAST",
+                (false, true) => "ASC NULLS FIRST",
+                (true, false) => "DESC",
+                (false, false) => "ASC",
             };
             clauses.push(format!("{expr} {dir}"));
         }
-        clauses.push(format!("{pk_q} ASC"));
+        if !query
+            .order_by
+            .iter()
+            .any(|o| o.column == requested.primary_key)
+        {
+            clauses.push(format!("{pk_q} ASC"));
+        }
         sql.push_str(&format!(" ORDER BY {}", clauses.join(", ")));
     } else {
         sql.push_str(&format!(" ORDER BY {pk_q} ASC"));
@@ -1567,6 +1603,23 @@ pub async fn table_query_projected_tx(
         .iter()
         .map(|r| decode_row_data(r, requested))
         .collect::<Result<Vec<_>, _>>()?)
+}
+
+fn is_order_col_physically_nullable(
+    col_name: &str,
+    stored: &TableSpec,
+    req_nullable: bool,
+) -> bool {
+    if col_name == stored.primary_key {
+        return false;
+    }
+    if let Some((_, stored_nullable)) = stored.col_type(col_name) {
+        return stored_nullable;
+    }
+    if matches!(col_name, "version" | "updated_at") {
+        return false;
+    }
+    req_nullable
 }
 
 fn filter_col_expr(
@@ -1606,3 +1659,7 @@ fn push_bin_filter(
     sql.push_str(&format!(" AND {col_expr} {op} ${}", params.len()));
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "../tests/orm_perf_test.rs"]
+mod orm_perf_test;

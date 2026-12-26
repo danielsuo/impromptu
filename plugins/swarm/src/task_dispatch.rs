@@ -25,9 +25,16 @@ use crate::checkpoint::{
     remove_checkpoint_if_trace, CheckpointExpectation, CheckpointLoad, PauseCheckpoint,
     MAX_CONSECUTIVE_CHECKPOINT_RESUMES,
 };
+use crate::dag_reconcile::{
+    classify_transient_veto, container_task_ids, has_incomplete_deps, is_deferred_rollback_event,
+    is_relevant_dispatch_event, run_unlock_pass, task_has_human_wait, tasks_paused_by_active_amend,
+    BeginReconcileInput, DagReconcileConfig, DagReconcileState, DagReconcileSummary,
+    DagReconcileReason, DagSweepSession, DispatchDeferral, FinishReconcileInput,
+    ResourceAdmission, ResourceProbe, SystemResourceProbe, UnlockPassInput,
+};
 use crate::edges::{
-    dependency_pair, is_node_resolved_default, EDGE_KIND_BLOCKS, EDGE_KIND_CLAIMS,
-    EDGE_KIND_DEPENDS_ON, EDGE_KIND_RELATES_TO, EDGE_KIND_STEP_OF, EDGE_KIND_SUBTASK_OF,
+    dependency_pair, EDGE_KIND_BLOCKS, EDGE_KIND_CLAIMS, EDGE_KIND_DEPENDS_ON,
+    EDGE_KIND_RELATES_TO, EDGE_KIND_STEP_OF, EDGE_KIND_SUBTASK_OF,
 };
 use crate::fast_track::{
     calibrate_fast_track_config, commit_fast_track_state_receipt, extract_change_value_token,
@@ -37,7 +44,6 @@ use crate::fast_track::{
     ReviewFastTrackConfig, BODY_FAST_TRACK_APPROVAL, BODY_FAST_TRACK_INVALIDATED,
     EVENT_REVIEW_FAST_TRACK_APPROVED, EVENT_REVIEW_FAST_TRACK_INVALIDATED,
 };
-use crate::host_placement::HOST_PLACEMENT_NAME;
 use crate::path_locks::{patterns_overlap, LockIndex, LockMode, STATE_LOCKS_INDEX};
 use crate::process::now_epoch_ms;
 use crate::review_gate::{
@@ -56,12 +62,12 @@ use crate::role_pool::{
     PoolSpawnRequest, ResolvedRolePool, RoleDispatchEntry, RoleLifecycle, RolePoolConfig,
     RoleRunReceipt, RoleSlotExit, RoleSlotState, RoleSlotTerminalEvent, RunOutcome,
     ScopeDispatchRecord, WorkspaceMode, EVENT_ROLE_ESCALATED, EVENT_ROLE_FAILED,
-    EVENT_ROLE_POOL_RESUMED, EVENT_ROLE_POOL_STOPPED, STATE_ROLE_POOL_STOPPED_NODE_ID,
+    STATE_ROLE_POOL_STOPPED_NODE_ID,
 };
 use crate::spare_quota::{
     classify_admission_class, classify_scope_node_admission, is_interactive_role_name,
     is_quota_scale_enabled_in_config_root, quota_scale_query_for_node, EffectiveQuotaCap,
-    QuotaAdmissionClass, QuotaScaleQuery, QuotaScaleState, EVENT_TRACE_QUOTA_SCALE_CHANGED,
+    QuotaAdmissionClass, QuotaScaleQuery, QuotaScaleState,
 };
 use crate::spawn::{
     AgentStopArgs, ChildSpec, SpawnHandle, SpawnWorkspace, INPROC_SCHEME,
@@ -69,7 +75,7 @@ use crate::spawn::{
 };
 use crate::tool_access_wait::{
     has_human_tool_access_resolved_in_events, task_has_pending_tool_access,
-    AWAITING_TOOL_ACCESS_SUMMARY, EVENT_TOOL_ACCESS_RESOLVED, NETWORK_ESCALATION_GUIDANCE,
+    AWAITING_TOOL_ACCESS_SUMMARY, NETWORK_ESCALATION_GUIDANCE,
 };
 use crate::store_util::{has_tag, sanitize_state_segment, status_of};
 use crate::edges::workflow::{append_audit_post_ops, current_task_channel};
@@ -81,7 +87,8 @@ use impromptu_store::{
     encode_scope_segment, format_state_node_id, next_node_id, normalize_tags, opt_trimmed_str,
     parse_actor_state_node_id, store_table, watcher::truncate_preview_chars, Caller, CommitError,
     CommitOp, Edge, Filter, Handle, Node, NodeQuery, OrderBy, Precondition, SqlVal, Store,
-    StoreEvent, StoreRecord, TableQuery, STORE_PRINCIPAL,
+    StoreEvent, StoreRead, StoreReadResult, StoreRecord, StoreSubscription, TableQuery,
+    MAX_SNAPSHOT_READS, STORE_PRINCIPAL,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -128,7 +135,7 @@ pub const TAG_LOCK: &str = "lock";
 const TAG_STATE: &str = "state";
 const STATE_QUOTA_MARK_PREFIX: &str = "quota.mark.";
 const STATE_QUOTA_CLEARED_PREFIX: &str = "quota.cleared.";
-const EVENT_QUOTA_CLEARED: &str = "quota.cleared";
+pub(crate) const EVENT_QUOTA_CLEARED: &str = "quota.cleared";
 pub const TAG_STATUS_TODO: &str = "status:todo";
 pub const TAG_STATUS_IN_PROGRESS: &str = "status:in_progress";
 pub const TAG_STATUS_IN_REVIEW: &str = "status:in_review";
@@ -146,7 +153,7 @@ pub const TAG_HOLD_PENDING: &str = "hold_pending";
 /// Canonical `body.diff_context.mode` value for in-place snapshot-amend fix tasks.
 pub const DIFF_MODE_AMEND: &str = "amend";
 const MAX_SNAPSHOT_HASH_LEN: usize = 256;
-const MAX_TASK_DEPTH: usize = 8;
+pub(crate) const MAX_TASK_DEPTH: usize = 8;
 /// `body.parked_stage` marker recorded when an operator intentionally stops a task worker.
 pub const PARKED_STAGE_STOPPED: &str = "stopped";
 /// `body.parked_stage` marker recorded when a task is parked during canary/promotion.
@@ -165,8 +172,10 @@ pub const TERMINAL_DONE_RESOLUTIONS: &[&str] = &[
 ];
 const TOOL_WORKSPACE_GC: &str = "workspace_gc";
 const MAX_WORKSPACE_GC_PER_SWEEP: usize = 8;
+const MAX_BG_WORKSPACE_GC_PER_SWEEP: usize = 2;
 const WORKSPACE_GC_COOLDOWN_MS: i64 = 600_000;
-const WORKSPACE_GC_SWEEP_INTERVAL_MS: i64 = 30_000;
+const WORKSPACE_GC_MAX_COOLDOWN_MS: i64 = 86_400_000;
+const WORKSPACE_GC_SWEEP_INTERVAL_MS: i64 = 120_000;
 const WORKSPACE_GC_CALL_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_WORKSPACE_ID_LEN: usize = 64;
 const MAX_WORKSPACE_COLLISION_RETRIES: u32 = 64;
@@ -340,6 +349,10 @@ pub struct TaskDispatchConfig {
     /// Optional explicit promotion/build revision tag used with `auto_clear_circuit_on_upgrade`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub promotion_rev: Option<String>,
+    /// Automatic boot, recovery, and periodic DAG unlock reconciler settings. Omitted when
+    /// default so older `deny_unknown_fields` rollback binaries keep parsing configs cleanly.
+    #[serde(default, skip_serializing_if = "DagReconcileConfig::is_default")]
+    pub dag_reconcile: DagReconcileConfig,
     /// Generic role pools loaded from `[swarm.pools.<role>]` (never serialized into
     /// `[swarm.task_dispatch]` so older `deny_unknown_fields` rollback binaries keep parsing).
     #[serde(skip)]
@@ -581,6 +594,7 @@ impl Default for TaskDispatchConfig {
             auto_promote_approved: true,
             auto_clear_circuit_on_upgrade: false,
             promotion_rev: None,
+            dag_reconcile: DagReconcileConfig::default(),
             pools: BTreeMap::new(),
             review_fast_track: ReviewFastTrackConfig::default(),
             quota_scale_disabled: false,
@@ -607,6 +621,7 @@ impl TaskDispatchConfig {
         if self.gate_cmd_timeout_secs == 0 {
             return Err("task_dispatch.gate_cmd_timeout_secs must be >= 1".into());
         }
+        self.dag_reconcile.validate()?;
         if self.worker_target_scheme.trim().is_empty() {
             return Err("task_dispatch.worker_target_scheme must be non-empty".into());
         }
@@ -1004,7 +1019,7 @@ pub fn validate_diff_amend_closeout(tags: &[String], body: &Value) -> Result<(),
     Ok(())
 }
 
-fn task_amend_reviewed_task_id(body: &Value) -> Option<&str> {
+pub(crate) fn task_amend_reviewed_task_id(body: &Value) -> Option<&str> {
     let raw = diff_context_str(body, "/diff_context/reviewed_task_id")?;
     let id = raw.strip_prefix("node:").unwrap_or(raw).trim();
     (!id.is_empty()).then_some(id)
@@ -1256,6 +1271,10 @@ pub struct TaskDispatchRecord {
     pub prior_workspace_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub gc_cleaned_workspaces: BTreeSet<String>,
+    /// Workspace IDs where `workspace_gc(force=false)` reported dirty/uncommitted state;
+    /// quarantined across ticks and restarts until reused via `record_workspace`.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub gc_dirty_workspaces: BTreeSet<String>,
     /// Pre-existing workspace IDs that collided during dispatch and were NOT created for this task;
     /// skipped on subsequent dispatches and excluded from `gc_stale_workspaces`.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
@@ -1362,6 +1381,7 @@ impl TaskDispatchRecord {
         if let Some(id) = opt_trimmed_str(ws_id) {
             self.last_workspace_id = Some(id.to_string());
             self.gc_cleaned_workspaces.remove(id);
+            self.gc_dirty_workspaces.remove(id);
             self.collided_workspace_ids.remove(id);
             if !self.prior_workspace_ids.iter().any(|existing| existing == id) {
                 self.prior_workspace_ids.push(id.to_string());
@@ -2248,6 +2268,8 @@ pub struct DispatchSweepReport {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deferred_pool_cap: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deferred_resource: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deferred_promotions: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skipped_already_shipped: Vec<String>,
@@ -2285,6 +2307,8 @@ pub struct DispatchSweepReport {
     pub global_circuit_open: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub global_circuit_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dag_reconcile: Option<DagReconcileSummary>,
 }
 
 fn is_safe_scope_segment(seg: &str) -> bool {
@@ -2382,7 +2406,7 @@ fn task_priority(body: &Value) -> i64 {
     body.get("priority").and_then(Value::as_i64).unwrap_or(2)
 }
 
-fn task_is_p0(node: &Node) -> bool {
+pub(crate) fn task_is_p0(node: &Node) -> bool {
     match node.body.get("priority").and_then(Value::as_i64) {
         Some(p) => p <= 0,
         None => has_tag(&node.tags, "priority:0"),
@@ -2552,7 +2576,7 @@ fn task_circuit_reset_at_ms(body: &Value) -> Option<i64> {
     body.get("circuit_reset_at_ms").and_then(Value::as_i64).filter(|&ts| ts > 0)
 }
 
-fn task_is_parked(node: &Node, ledger: &DispatchLedger) -> bool {
+pub(crate) fn task_is_parked(node: &Node, ledger: &DispatchLedger) -> bool {
     has_tag(&node.tags, TAG_PARKED)
         || has_tag(&node.tags, TAG_CIRCUIT_OPEN)
         || ledger.tasks.get(&node.id).is_some_and(|r| r.parked)
@@ -2581,35 +2605,11 @@ fn task_has_live_claim_worker(
     })
 }
 
-fn container_task_ids<'a>(edges: &'a [Edge], node_map: &HashMap<&str, &Node>) -> HashSet<&'a str> {
-    let mut parents = HashSet::new();
-    for e in edges {
-        let kind = e.kind.trim();
-        if kind != EDGE_KIND_SUBTASK_OF && kind != EDGE_KIND_STEP_OF {
-            continue;
-        }
-        let Some(dst_id) = e.dst.trim().strip_prefix("node:").map(str::trim) else {
-            continue;
-        };
-        if dst_id.is_empty() {
-            continue;
-        }
-        let src_id = e.src.trim();
-        if node_map
-            .get(src_id)
-            .is_some_and(|child| !child.deleted && !has_tag(&child.tags, "superseded"))
-        {
-            parents.insert(dst_id);
-        }
-    }
-    parents
-}
-
 fn is_needs_decision_status(node: &Node, status: &str) -> bool {
     status == TAG_NEEDS_DECISION || has_tag(&node.tags, TAG_STATUS_NEEDS_DECISION)
 }
 
-fn task_is_dispatch_eligible(
+pub(crate) fn task_is_dispatch_eligible(
     node: &Node,
     cfg: &TaskDispatchConfig,
     container_ids: &HashSet<&str>,
@@ -2624,95 +2624,6 @@ fn task_is_dispatch_eligible(
         return false;
     }
     cfg.dispatch.matches_node(node)
-}
-
-fn is_prereq_resolved_for_dispatch(node: &Node) -> bool {
-    if node.deleted {
-        return false;
-    }
-    if has_tag(&node.tags, TAG_TASK) {
-        return status_of(&node.tags, &node.body)
-            .is_some_and(|s| s.eq_ignore_ascii_case("done"));
-    }
-    is_node_resolved_default(node)
-}
-
-fn tasks_paused_by_active_amend(nodes: &[Node], edges: &[Edge]) -> HashSet<String> {
-    let mut paused = HashSet::new();
-    let mut active_amend_without_target: HashSet<&str> = HashSet::new();
-    for n in nodes.iter().filter(|n| !n.deleted && has_tag(&n.tags, TAG_TASK)) {
-        if !task_is_diff_amend_fix(&n.tags, &n.body) {
-            continue;
-        }
-        let st = status_of(&n.tags, &n.body).unwrap_or_else(|| "todo".into());
-        if matches!(st.as_str(), "done" | "archived" | "closed" | "cancelled" | "canceled") {
-            continue;
-        }
-        if let Some(rt) = task_amend_reviewed_task_id(&n.body) {
-            if rt != n.id {
-                paused.insert(rt.to_string());
-            }
-        } else {
-            active_amend_without_target.insert(n.id.as_str());
-        }
-    }
-    if !active_amend_without_target.is_empty() {
-        for e in edges {
-            if e.kind.trim() != EDGE_KIND_RELATES_TO {
-                continue;
-            }
-            let src = e.src.trim();
-            if !active_amend_without_target.contains(src) {
-                continue;
-            }
-            if let Some(dst) = e.dst.trim().strip_prefix("node:").map(str::trim) {
-                if !dst.is_empty() && dst != src {
-                    paused.insert(dst.to_string());
-                }
-            }
-        }
-    }
-    paused
-}
-
-fn has_incomplete_deps(task_id: &str, edges: &[Edge], node_map: &HashMap<&str, &Node>) -> bool {
-    let mut visited: HashSet<&str> = HashSet::new();
-    let mut frontier: Vec<(&str, usize)> = vec![(task_id, 0)];
-    while let Some((cur_id, depth)) = frontier.pop() {
-        if !visited.insert(cur_id) {
-            continue;
-        }
-        let direct_blocked = edges.iter().any(|e| {
-            let Some((dep, prereq)) = dependency_pair(&e.src, &e.dst, &e.kind) else {
-                return false;
-            };
-            if dep != cur_id {
-                return false;
-            }
-            match node_map.get(prereq.as_str()).copied() {
-                Some(node) => !is_prereq_resolved_for_dispatch(node),
-                None => true,
-            }
-        });
-        if direct_blocked {
-            return true;
-        }
-        if depth < MAX_TASK_DEPTH {
-            for e in edges {
-                let kind = e.kind.trim();
-                if (kind == EDGE_KIND_SUBTASK_OF || kind == EDGE_KIND_STEP_OF)
-                    && e.src.trim() == cur_id
-                {
-                    if let Some(parent) = e.dst.trim().strip_prefix("node:").map(str::trim) {
-                        if !parent.is_empty() && node_map.contains_key(parent) {
-                            frontier.push((parent, depth + 1));
-                        }
-                    }
-                }
-            }
-        }
-    }
-    false
 }
 
 fn is_active_lock_task(node: &Node) -> bool {
@@ -2782,7 +2693,7 @@ fn default_claim_pool<'a>(
         .find(|p| p.lifecycle.is_ephemeral() && p.binding == PoolBinding::TaskClaim)
 }
 
-fn select_claim_pool<'a>(
+pub(crate) fn select_claim_pool<'a>(
     task: &Node,
     pools: &'a BTreeMap<String, ResolvedRolePool>,
     default_role: &str,
@@ -2987,14 +2898,14 @@ pub(crate) fn split_state_node_key(id: &str) -> Option<&str> {
     Some(key)
 }
 
-fn is_quota_state_node(id: &str) -> bool {
+pub(crate) fn is_quota_state_node(id: &str) -> bool {
     QuotaScaleState::is_scale_node_id(id)
         || split_state_node_key(id).is_some_and(|k| {
             k.starts_with(STATE_QUOTA_MARK_PREFIX) || k.starts_with(STATE_QUOTA_CLEARED_PREFIX)
         })
 }
 
-fn pool_effective_quota_cap(
+pub(crate) fn pool_effective_quota_cap(
     scale: Option<&QuotaScaleState>,
     pool: &ResolvedRolePool,
     model: Option<&str>,
@@ -3129,34 +3040,6 @@ fn collect_forwarded_scope_tags(node: &Node) -> Vec<String> {
     tags
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum DispatchDeferral {
-    PoolCap,
-    Cooldown,
-}
-
-fn classify_transient_veto(err: &str) -> Option<DispatchDeferral> {
-    let low = err.to_ascii_lowercase();
-    if low.contains("pool cap exceeded")
-        || low.contains("model_pool_caps exceeded")
-        || low.contains("model_pool_caps global limit exceeded")
-        || (low.contains(HOST_PLACEMENT_NAME) && low.contains("at capacity"))
-        || (low.contains("max child agents (") && low.contains(") reached"))
-    {
-        return Some(DispatchDeferral::PoolCap);
-    }
-    if low.contains("http 429")
-        || low.contains("status 429")
-        || low.contains("rate_limit")
-        || low.contains("quota_cooldown")
-        || low.contains("quota cooldown")
-        || low.contains("resource_exhausted")
-    {
-        return Some(DispatchDeferral::Cooldown);
-    }
-    None
-}
-
 /// Pure, side-effect-free scheduling planner for one dispatcher tick.
 pub fn plan_dispatch_cycle(
     now_ms: i64,
@@ -3267,6 +3150,7 @@ pub fn plan_dispatch_cycle(
                 {
                     if eligible
                         && !task_is_parked(node, ledger)
+                        && !task_has_human_wait(node)
                         && !has_tag(&node.tags, crate::dedup::TAG_SUPERSEDED)
                         && retry_ready
                     {
@@ -3337,6 +3221,7 @@ pub fn plan_dispatch_cycle(
             "todo"
                 if eligible
                     && !task_is_parked(node, ledger)
+                    && !task_has_human_wait(node)
                     && !task_has_live_claim_worker(node, running_workers, ledger)
                     && !has_tag(&node.tags, crate::dedup::TAG_SUPERSEDED)
                     && retry_ready =>
@@ -3498,7 +3383,7 @@ pub fn plan_dispatch_cycle(
     plan
 }
 
-fn replace_status_tag(tags: &[String], next_status: &str) -> Vec<String> {
+pub(crate) fn replace_status_tag(tags: &[String], next_status: &str) -> Vec<String> {
     let mut out: Vec<String> = tags
         .iter()
         .filter(|t| !t.trim().to_ascii_lowercase().starts_with("status:"))
@@ -3666,104 +3551,6 @@ pub(crate) fn effective_external_pause_ids(
     Ok(ids)
 }
 
-fn is_relevant_dispatch_event(ev: &StoreEvent) -> bool {
-    let bare_target = ev.target.strip_prefix("node:").unwrap_or(&ev.target);
-    if ev.kind == EVENT_TASK_DISPATCH_PAUSE
-        || ev.kind == EVENT_TASK_DISPATCH_RESUME
-        || ev.kind == EVENT_TRACE_QUOTA_SCALE_CHANGED
-        || ev.kind == EVENT_ROLE_POOL_STOPPED
-        || ev.kind == EVENT_ROLE_POOL_RESUMED
-        || ev.kind == "config.updated"
-        || ev.target.ends_with(STATE_TASK_DISPATCH_PAUSE)
-        || QuotaScaleState::is_scale_node_id(bare_target)
-        || bare_target == STATE_ROLE_POOL_STOPPED_NODE_ID
-    {
-        return true;
-    }
-    if ev.target.starts_with("state:")
-        || ev.target.starts_with("node:state:")
-        || ev.target.ends_with(STATE_TASK_DISPATCH_STATE)
-        || matches!(
-            ev.target.strip_prefix("node:").unwrap_or(&ev.target),
-            "tasks:seq" | "tasks:dag_epoch"
-        )
-    {
-        return false;
-    }
-    // Routine actor heartbeats (`node.put` / tag updates on `agent:*` / `human:*` without
-    // `offline`) do not create tasks or release locks; only wake when an actor goes `offline`.
-    if matches!(ev.kind.as_str(), "node.put" | "node.tags_added" | "node.tags_removed")
-        && (ev.target.starts_with("agent:") || ev.target.starts_with("human:"))
-    {
-        return ev
-            .payload
-            .get("tags")
-            .and_then(Value::as_array)
-            .is_some_and(|tags| tags.iter().any(|t| t.as_str() == Some("offline")));
-    }
-    if ev.target.starts_with("role:") && !ev.kind.starts_with("role_pool.") {
-        return true;
-    }
-    matches!(
-        ev.kind.as_str(),
-        "node.put"
-            | "node.tags_added"
-            | "node.tags_removed"
-            | "node.deleted"
-            | "edge.put"
-            | "edge.deleted"
-            | "task.approved"
-            | "task.unblocked"
-            | EVENT_REVIEW_CHANGES_REQUESTED
-            | "agent.exit"
-            | "spawn.exited"
-            | EVENT_QUOTA_CLEARED
-            | EVENT_TOOL_ACCESS_RESOLVED
-    )
-}
-
-fn is_deferred_rollback_event(
-    ev: &StoreEvent,
-    self_principal: &str,
-    deferred_ids: &HashSet<String>,
-    deferred_workers: &HashSet<String>,
-) -> bool {
-    if deferred_ids.is_empty() && deferred_workers.is_empty() {
-        return false;
-    }
-    if !matches!(
-        ev.kind.as_str(),
-        "node.put"
-            | "node.tags_added"
-            | "node.tags_removed"
-            | "node.deleted"
-            | "edge.put"
-            | "edge.deleted"
-    ) {
-        return false;
-    }
-    let bare_target = ev.target.strip_prefix("node:").unwrap_or(&ev.target);
-    if deferred_workers.contains(bare_target)
-        && (ev.actor == self_principal
-            || ev.actor == STORE_PRINCIPAL
-            || ev.actor == bare_target
-            || ev.actor == crate::actors::strip_agent_prefix(bare_target))
-    {
-        return true;
-    }
-    if ev.actor != self_principal {
-        return false;
-    }
-    let matches_id = |raw: &str| {
-        let bare = raw.strip_prefix("node:").unwrap_or(raw);
-        deferred_ids.contains(bare)
-            || deferred_ids.iter().any(|tid| bare == lock_node_id_for_task(tid))
-    };
-    matches_id(&ev.target)
-        || ev.payload.get("dst").and_then(Value::as_str).is_some_and(matches_id)
-        || ev.payload.get("id").and_then(Value::as_str).is_some_and(matches_id)
-}
-
 type PoolModelEntry = (Option<String>, Option<String>, BTreeMap<String, String>);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -3776,6 +3563,7 @@ struct DispatchModelConfig {
     models_default_model: Option<String>,
     pool_models: BTreeMap<String, PoolModelEntry>,
     review_fast_track: ReviewFastTrackConfig,
+    dag_reconcile: DagReconcileConfig,
     quota_scale_disabled: bool,
     disabled_quota_overlays: BTreeSet<String>,
 }
@@ -3801,6 +3589,7 @@ impl DispatchModelConfig {
             models_default_model: cfg.models_default_model.clone(),
             pool_models,
             review_fast_track: cfg.review_fast_track.clone(),
+            dag_reconcile: cfg.dag_reconcile.clone(),
             quota_scale_disabled: cfg.quota_scale_disabled,
             disabled_quota_overlays: cfg.disabled_quota_overlays.clone(),
         }
@@ -3816,6 +3605,7 @@ impl DispatchModelConfig {
         cfg.swarm_model = self.swarm_model.clone();
         cfg.models_default_model = self.models_default_model.clone();
         cfg.review_fast_track = self.review_fast_track.clone();
+        cfg.dag_reconcile = self.dag_reconcile.clone();
         cfg.quota_scale_disabled = self.quota_scale_disabled;
         cfg.disabled_quota_overlays = self.disabled_quota_overlays.clone();
         if !removed_pools.is_empty() {
@@ -3863,11 +3653,13 @@ pub struct TaskDispatcher {
     config_path: Option<PathBuf>,
     model_reload: Arc<std::sync::Mutex<ModelReloadState>>,
     diff_provider: OptionalDiffProvider,
+    resource_probe: Arc<dyn ResourceProbe>,
+    dag_reconcile: Arc<std::sync::Mutex<DagReconcileState>>,
     fast_track_ineligible: FastTrackIneligibleCache,
     boot_token: String,
     effective_promotion_rev: Option<String>,
     ledger_lock: Arc<std::sync::Mutex<()>>,
-    gc_cooldown_until: Arc<std::sync::Mutex<HashMap<String, i64>>>,
+    gc_cooldown_until: Arc<std::sync::Mutex<HashMap<String, (i64, u32)>>>,
     last_gc_at_ms: Arc<std::sync::Mutex<Option<i64>>>,
     bg_gc_in_flight: Arc<std::sync::atomic::AtomicBool>,
     bg_wake: Arc<tokio::sync::Notify>,
@@ -3923,7 +3715,7 @@ struct TaskFailure<'a> {
     best_effort_node_update: bool,
 }
 
-fn preserve_node_owner(node: &Node, fallback: &Caller) -> String {
+pub(crate) fn preserve_node_owner(node: &Node, fallback: &Caller) -> String {
     let trimmed = node.owner.trim();
     if trimmed.is_empty() {
         fallback.principal.clone()
@@ -4263,37 +4055,119 @@ fn has_non_in_review_status_after_seq(
     })
 }
 
-/// Bounded per-sweep event lookup for `reconcile_role_slots`.
+/// Fetches `ids` in `MAX_SNAPSHOT_READS`-sized `StoreRead::Snapshot` batches.
+fn fetch_nodes_batched(
+    store: &Store,
+    ids: &[String],
+) -> Result<HashMap<String, Option<Node>>, String> {
+    let mut out = HashMap::with_capacity(ids.len());
+    for chunk in ids.chunks(MAX_SNAPSHOT_READS) {
+        let reads = chunk.iter().map(|id| StoreRead::Node { id: id.clone() }).collect();
+        let snap = store.read_snapshot(reads)?;
+        if snap.results.len() != chunk.len() {
+            return Err(format!(
+                "batched node lookup returned {} results for {} ids",
+                snap.results.len(),
+                chunk.len()
+            ));
+        }
+        for (id, item) in chunk.iter().zip(snap.results) {
+            let StoreReadResult::Node(node) = item else {
+                return Err(format!("unexpected non-node snapshot entry for '{id}'"));
+            };
+            out.insert(id.clone(), node);
+        }
+    }
+    Ok(out)
+}
+
+/// Best-effort variant of [`fetch_nodes_batched`] that falls back to per-id `node_get` only for
+/// chunks whose snapshot read fails, preserving per-id error reporting.
+fn fetch_nodes_batched_best_effort(
+    store: &Store,
+    ids: &[String],
+) -> HashMap<String, Result<Option<Node>, String>> {
+    let mut out = HashMap::with_capacity(ids.len());
+    for chunk in ids.chunks(MAX_SNAPSHOT_READS) {
+        match fetch_nodes_batched(store, chunk) {
+            Ok(map) => out.extend(map.into_iter().map(|(k, v)| (k, Ok(v)))),
+            Err(_) => {
+                for id in chunk {
+                    out.insert(id.clone(), store.node_get(id));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Waits until `sub` reports a notification past `cursor`, `fallback` elapses, or `sub` closes
+/// (clearing `sub` to `None` so subsequent iterations fall back to bounded polling instead of
+/// spinning on a closed channel).
+pub(crate) async fn wait_for_store_wake(
+    sub: &mut Option<StoreSubscription>,
+    cursor: u64,
+    fallback: Duration,
+) {
+    let deadline = tokio::time::Instant::now() + fallback;
+    loop {
+        let Some(rx) = sub.as_mut() else {
+            tokio::time::sleep_until(deadline).await;
+            return;
+        };
+        tokio::select! {
+            _ = tokio::time::sleep_until(deadline) => return,
+            note = rx.recv() => match note {
+                Some(n) if n.head_seq == 0 || n.head_seq > cursor => return,
+                Some(_) => {}
+                None => {
+                    *sub = None;
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// Bounded, lazy per-sweep event lookup for `reconcile_role_slots`.
 ///
 /// Reuses one shared `(min_seq, ...]` scan in the common case. When an old open slot pushes
 /// `min_seq` more than [`MAX_RECONCILE_EVENTS`] behind `head_seq`, lazily scans a cached tail
-/// window near `head_seq` (and a per-slot window starting at `slot.dispatch_seq` when a slot falls
-/// between the shared prefix and the tail) so newer tasks never lose recent verdicts or status
-/// transitions to oldest-slot truncation.
+/// window near `head_seq` (and a memoized per-slot window starting at `slot.dispatch_seq` when a
+/// slot falls between the shared prefix and the tail) so newer tasks never lose recent verdicts or
+/// status transitions to oldest-slot truncation.
 struct ReconcileEventCache<'a> {
     dispatcher: &'a TaskDispatcher,
     shared_since: Option<u64>,
-    shared: Vec<StoreEvent>,
-    shared_truncated: bool,
-    head_seq: u64,
+    shared: Option<(Vec<StoreEvent>, bool)>,
+    head_seq: Option<u64>,
     tail: Option<(u64, Vec<StoreEvent>, bool)>,
+    by_since: HashMap<u64, (Vec<StoreEvent>, bool)>,
 }
 
 impl<'a> ReconcileEventCache<'a> {
     fn new(dispatcher: &'a TaskDispatcher, min_seq: Option<u64>) -> Self {
-        let head_seq = dispatcher.store.head_seq().unwrap_or(0);
-        let (shared, shared_truncated) = match min_seq {
-            Some(seq) => dispatcher.read_events_since_bounded(seq),
-            None => (Vec::new(), false),
-        };
-        Self { dispatcher, shared_since: min_seq, shared, shared_truncated, head_seq, tail: None }
+        Self {
+            dispatcher,
+            shared_since: min_seq,
+            shared: None,
+            head_seq: None,
+            tail: None,
+            by_since: HashMap::new(),
+        }
+    }
+
+    fn ensure_head_seq(&mut self) -> u64 {
+        let store = &self.dispatcher.store;
+        *self.head_seq.get_or_insert_with(|| store.head_seq().unwrap_or(0))
     }
 
     fn ensure_tail(&mut self) -> (u64, &[StoreEvent], bool) {
         if self.tail.is_none() {
-            let latest_head = self.dispatcher.store.head_seq().unwrap_or(self.head_seq);
-            self.head_seq = self.head_seq.max(latest_head);
-            let tail_since = self.head_seq.saturating_sub((MAX_RECONCILE_EVENTS - 1) as u64);
+            let prev = self.head_seq.unwrap_or(0);
+            let latest_head = self.dispatcher.store.head_seq().unwrap_or(prev).max(prev);
+            self.head_seq = Some(latest_head);
+            let tail_since = latest_head.saturating_sub((MAX_RECONCILE_EVENTS - 1) as u64);
             let (evs, trunc) = self.dispatcher.read_events_since_bounded(tail_since);
             self.tail = Some((tail_since, evs, trunc));
         }
@@ -4301,34 +4175,57 @@ impl<'a> ReconcileEventCache<'a> {
         (since, evs.as_slice(), trunc)
     }
 
-    /// Evaluates `f(primary, extra_tail, still_truncated)` covering events after `since`.
+    /// Evaluates `f(primary, extra_tail, still_truncated)` covering events after `since`,
+    /// loading event windows lazily so steady-state sweeps perform zero `EventsSince` scans.
     fn with_events_since<R>(
         &mut self,
         since: u64,
         f: impl FnOnce(&[StoreEvent], &[StoreEvent], bool) -> R,
     ) -> R {
-        let covers_start = self.shared_since.is_some_and(|s| since >= s);
-        if covers_start && !self.shared_truncated {
-            return f(&self.shared, &[], false);
+        if self.shared_since.is_some_and(|s| since >= s) {
+            if let Some((ref evs, false)) = self.shared {
+                return f(evs, &[], false);
+            }
         }
-        let tail_since_hint = self.head_seq.saturating_sub((MAX_RECONCILE_EVENTS - 1) as u64);
+        let head = self.ensure_head_seq();
+        let tail_since_hint = head.saturating_sub((MAX_RECONCILE_EVENTS - 1) as u64);
+        if let Some(s) = self.shared_since {
+            if since >= s && s >= tail_since_hint && self.shared.is_none() {
+                self.shared = Some(self.dispatcher.read_events_since_bounded(s));
+                if let Some((ref evs, false)) = self.shared {
+                    return f(evs, &[], false);
+                }
+            }
+        }
         if since >= tail_since_hint {
             let (tail_since, tail_evs, tail_trunc) = self.ensure_tail();
             if since >= tail_since && !tail_trunc {
                 return f(tail_evs, &[], false);
             }
         }
-        if self.shared_since != Some(since) {
-            let (slot_evs, slot_trunc) = self.dispatcher.read_events_since_bounded(since);
-            if !slot_trunc {
-                return f(&slot_evs, &[], false);
+        if self.shared_since == Some(since) {
+            if self.shared.is_none() {
+                self.shared = Some(self.dispatcher.read_events_since_bounded(since));
             }
-            let (_, tail_evs, _) = self.ensure_tail();
-            return f(&slot_evs, tail_evs, true);
+            if let Some((ref evs, false)) = self.shared {
+                return f(evs, &[], false);
+            }
+            let _ = self.ensure_tail();
+            let shared_evs = self.shared.as_ref().map_or(&[][..], |(evs, _)| evs.as_slice());
+            let tail_evs = self.tail.as_ref().map_or(&[][..], |(_, evs, _)| evs.as_slice());
+            return f(shared_evs, tail_evs, true);
+        }
+        let dispatcher = self.dispatcher;
+        self.by_since
+            .entry(since)
+            .or_insert_with(|| dispatcher.read_events_since_bounded(since));
+        if let Some((evs, false)) = self.by_since.get(&since) {
+            return f(evs, &[], false);
         }
         let _ = self.ensure_tail();
+        let slot_evs = self.by_since.get(&since).map_or(&[][..], |(evs, _)| evs.as_slice());
         let tail_evs = self.tail.as_ref().map_or(&[][..], |(_, evs, _)| evs.as_slice());
-        f(&self.shared, tail_evs, true)
+        f(slot_evs, tail_evs, true)
     }
 
     fn find_verdict_in_window(
@@ -4505,6 +4402,7 @@ struct NonClaimDispatchCtx<'a> {
     pools: &'a BTreeMap<String, ResolvedRolePool>,
     nodes: &'a [Node],
     edges: &'a [Edge],
+    supervisor_restarted: bool,
     now_ms: i64,
 }
 
@@ -4570,6 +4468,8 @@ impl TaskDispatcher {
             config_path,
             model_reload,
             diff_provider: OptionalDiffProvider::default(),
+            resource_probe: Arc::new(SystemResourceProbe),
+            dag_reconcile: Arc::new(std::sync::Mutex::new(DagReconcileState::default())),
             fast_track_ineligible: Arc::new(std::sync::Mutex::new(HashMap::new())),
             boot_token,
             effective_promotion_rev,
@@ -4597,6 +4497,17 @@ impl TaskDispatcher {
     pub fn with_diff_provider(mut self, provider: Arc<dyn DiffStatProvider>) -> Self {
         self.diff_provider = OptionalDiffProvider(Some(provider));
         self
+    }
+
+    /// Overrides the host disk/memory [`ResourceProbe`] used by DAG reconciliation admission.
+    pub fn with_resource_probe(mut self, probe: Arc<dyn ResourceProbe>) -> Self {
+        self.resource_probe = probe;
+        self
+    }
+
+    /// Returns the most recent executed [`DagReconcileSummary`], if any.
+    pub fn last_dag_reconcile_summary(&self) -> Option<DagReconcileSummary> {
+        lock_or_recover(&self.dag_reconcile).last_summary()
     }
 
     /// Overrides the config file watched for live worker-model hot-reload on each dispatch sweep.
@@ -6273,8 +6184,22 @@ impl TaskDispatcher {
         spawn_bg_maintenance: bool,
         now_ms: i64,
     ) -> Result<DispatchSweepReport, String> {
+        let res = self.run_sweep_inner(spawn_bg_maintenance, now_ms).await;
+        if let Err(ref err) = res {
+            lock_or_recover(&self.dag_reconcile).note_sweep_error(err);
+        }
+        res
+    }
+
+    async fn run_sweep_inner(
+        &self,
+        spawn_bg_maintenance: bool,
+        now_ms: i64,
+    ) -> Result<DispatchSweepReport, String> {
         let caller = self.caller();
         let eff_cfg = self.effective_config();
+        let dispatch_disabled = self.cfg.enabled && !eff_cfg.enabled;
+        let spawn_state_dir = self.spawn.config().state_dir;
         let (
             mut nodes,
             mut edges,
@@ -6284,12 +6209,15 @@ impl TaskDispatcher {
             mut report,
             supervisor_restarted,
             cancelled_stops,
+            mut dag_session,
         ) = {
             let _lg = lock_or_recover(&self.ledger_lock);
             let (mut nodes, mut edges, mut lock_index, mut running_workers) =
                 self.snapshot_graph()?;
             let mut ledger = self.load_ledger()?;
             let mut saved_snapshot = Some(ledger.clone());
+            let pre_paused = ledger.is_externally_paused();
+            let pre_circuit_open = ledger.is_canary_circuit_open();
             self.apply_external_pause_override(&caller, &mut ledger, &mut saved_snapshot, now_ms)?;
             if self.apply_upgrade_circuit_auto_clear(
                 &caller,
@@ -6334,6 +6262,43 @@ impl TaskDispatcher {
             for tid in released_resume_locks {
                 self.release_task_lock(&caller, &tid);
             }
+            let mut dag_session =
+                lock_or_recover(&self.dag_reconcile).begin_sweep(BeginReconcileInput {
+                    cfg: &eff_cfg,
+                    pools: &resolved_pools,
+                    nodes: &nodes,
+                    edges: &edges,
+                    ledger: &ledger,
+                    pre_paused,
+                    pre_circuit_open,
+                    state_dir: spawn_state_dir.as_deref(),
+                    probe: &self.resource_probe,
+                    now_ms,
+                });
+            if let Some(trigger) = dag_session.trigger.filter(|_| !dispatch_disabled) {
+                let (changed, rel) = run_unlock_pass(
+                    UnlockPassInput {
+                        store: &self.store,
+                        caller: &caller,
+                        cfg: &eff_cfg,
+                        nodes: &nodes,
+                        edges: &edges,
+                        ledger: &ledger,
+                        running_workers: &running_workers,
+                        trigger,
+                        recover_workerless_in_progress: supervisor_restarted
+                            || trigger.is_boot_or_recovery(),
+                    },
+                    &mut dag_session,
+                );
+                for tid in rel {
+                    self.release_task_lock(&caller, &tid);
+                }
+                if changed {
+                    (nodes, edges, lock_index, running_workers) = self.snapshot_graph()?;
+                    self.augment_live_slot_pids(&ledger, &mut running_workers);
+                }
+            }
 
             let plan = plan_dispatch_cycle(
                 now_ms,
@@ -6370,6 +6335,7 @@ impl TaskDispatcher {
                 report,
                 supervisor_restarted,
                 cancelled_stops,
+                dag_session,
             )
         };
 
@@ -6451,6 +6417,7 @@ impl TaskDispatcher {
                         &stale.task_id,
                         &stale.worker_id,
                     )?;
+                    dag_session.record_recovered_ip(&stale.task_id);
                 } else {
                     let reason = ledger
                         .tasks
@@ -6538,12 +6505,38 @@ impl TaskDispatcher {
             || !plan.stale_failures.is_empty()
         {
             let _lg = lock_or_recover(&self.ledger_lock);
-            let fresh = self.snapshot_graph()?;
-            nodes = fresh.0;
-            edges = fresh.1;
-            let lock_index = fresh.2;
-            let mut running_workers = fresh.3;
+            let mut lock_index;
+            let mut running_workers;
+            (nodes, edges, lock_index, running_workers) = self.snapshot_graph()?;
             self.augment_live_slot_pids(&ledger, &mut running_workers);
+            let circuit_cleared =
+                dag_session.pre_circuit_open && !ledger.is_canary_circuit_open();
+            if eff_cfg.dag_reconcile.enabled && dag_session.trigger.is_none() && circuit_cleared {
+                dag_session.trigger = Some(DagReconcileReason::CircuitRecovery);
+            }
+            if let Some(trigger) = dag_session
+                .trigger
+                .filter(|_| !dispatch_disabled && (!report.promoted.is_empty() || circuit_cleared))
+            {
+                let (changed, _) = run_unlock_pass(
+                    UnlockPassInput {
+                        store: &self.store,
+                        caller: &caller,
+                        cfg: &eff_cfg,
+                        nodes: &nodes,
+                        edges: &edges,
+                        ledger: &ledger,
+                        running_workers: &running_workers,
+                        trigger,
+                        recover_workerless_in_progress: false,
+                    },
+                    &mut dag_session,
+                );
+                if changed {
+                    (nodes, edges, lock_index, running_workers) = self.snapshot_graph()?;
+                    self.augment_live_slot_pids(&ledger, &mut running_workers);
+                }
+            }
             plan = plan_dispatch_cycle(
                 now_ms,
                 &eff_cfg,
@@ -6567,7 +6560,6 @@ impl TaskDispatcher {
         let default_role = opt_trimmed_str(Some(&eff_cfg.default_worker_role))
             .unwrap_or("worker")
             .to_ascii_lowercase();
-        let spawn_state_dir = self.spawn.config().state_dir;
         let dispatch_quota_scale = QuotaScaleState::from_nodes_filtered(
             &nodes,
             !eff_cfg.quota_scale_disabled,
@@ -6595,6 +6587,10 @@ impl TaskDispatcher {
                 continue;
             };
             if pool_ctrl.blocks_pool(&claim_pool) {
+                continue;
+            }
+            if !dag_session.can_admit_workers() {
+                report.deferred_resource.push(item.task_id.clone());
                 continue;
             }
             let model = item
@@ -6756,6 +6752,10 @@ impl TaskDispatcher {
                             }
                             DispatchDeferral::Cooldown => {
                                 report.deferred_cooldown.push(task.id.clone());
+                            }
+                            DispatchDeferral::Resource => {
+                                dag_session.record_resource_error(&err_str);
+                                report.deferred_resource.push(task.id.clone());
                             }
                         }
                         continue;
@@ -7145,6 +7145,11 @@ impl TaskDispatcher {
                             Some(&task.id),
                         );
                     }
+                    if supervisor_restarted
+                        && status_of(&task.tags, &task.body).as_deref() == Some("in_progress")
+                    {
+                        dag_session.record_recovered_ip(&task.id);
+                    }
                     report.dispatched.push(item);
                 }
                 Err(spawn_err) => {
@@ -7165,6 +7170,10 @@ impl TaskDispatcher {
                             }
                             DispatchDeferral::Cooldown => {
                                 report.deferred_cooldown.push(task.id.clone());
+                            }
+                            DispatchDeferral::Resource => {
+                                dag_session.record_resource_error(&spawn_err);
+                                report.deferred_resource.push(task.id.clone());
                             }
                         }
                         continue;
@@ -7211,18 +7220,22 @@ impl TaskDispatcher {
             let _lg = lock_or_recover(&self.ledger_lock);
             self.save_ledger_if_dirty(&ledger, &mut saved_snapshot)?;
         }
-        self.dispatch_non_claim_pools(
-            NonClaimDispatchCtx {
-                caller: &caller,
-                cfg: &eff_cfg,
-                pools: &resolved_pools,
-                nodes: &nodes,
-                edges: &edges,
-                now_ms,
-            },
-            &mut report,
-        )
-        .await?;
+        if dag_session.can_admit_workers() {
+            self.dispatch_non_claim_pools(
+                NonClaimDispatchCtx {
+                    caller: &caller,
+                    cfg: &eff_cfg,
+                    pools: &resolved_pools,
+                    nodes: &nodes,
+                    edges: &edges,
+                    supervisor_restarted,
+                    now_ms,
+                },
+                &mut report,
+                &mut dag_session,
+            )
+            .await?;
+        }
         let pending_stage_cleanups = {
             let _lg = lock_or_recover(&self.ledger_lock);
             let mut end_ledger = self.load_ledger()?;
@@ -7250,6 +7263,41 @@ impl TaskDispatcher {
                 end_ledger.active_boot_token = Some(self.boot_token.clone());
             }
             self.save_ledger_if_dirty(&end_ledger, &mut end_snap)?;
+            if eff_cfg.dag_reconcile.enabled {
+                let need_fresh = dag_session.trigger.is_some()
+                    || (dag_session.pre_circuit_open && !end_ledger.is_canary_circuit_open())
+                    || !report.dispatched.is_empty()
+                    || !report.failed.is_empty()
+                    || !report.role_dispatched.is_empty()
+                    || !report.role_failed.is_empty()
+                    || !report.role_escalated.is_empty();
+                let mut end_running = HashSet::new();
+                if need_fresh {
+                    if let Ok((fnodes, fedges, _, mut frun)) = self.snapshot_graph() {
+                        self.augment_live_slot_pids(&end_ledger, &mut frun);
+                        nodes = fnodes;
+                        edges = fedges;
+                        end_running = frun;
+                    }
+                }
+                report.dag_reconcile = lock_or_recover(&self.dag_reconcile).finish_sweep(
+                    FinishReconcileInput {
+                        store: &self.store,
+                        spawn: &self.spawn,
+                        caller: &caller,
+                        cfg: &eff_cfg,
+                        pools: &resolved_pools,
+                        nodes: &nodes,
+                        edges: &edges,
+                        ledger: &end_ledger,
+                        running_workers: &end_running,
+                        report: &report,
+                        dispatch_disabled,
+                        now_ms,
+                    },
+                    dag_session,
+                );
+            }
             pending
         };
         Self::execute_stage_cleanups(
@@ -7281,9 +7329,10 @@ impl TaskDispatcher {
         }
         let tripped: HashSet<&str> = circuit_opened.iter().map(String::as_str).collect();
         let task_ids: Vec<String> = ledger.tasks.keys().cloned().collect();
+        let mut fetched_nodes = fetch_nodes_batched_best_effort(&self.store, &task_ids);
         let mut pending = Vec::new();
         for task_id in task_ids {
-            let node = match self.store.node_get(&task_id) {
+            let node = match fetched_nodes.remove(&task_id).unwrap_or(Ok(None)) {
                 Ok(n) => n.filter(|n| !n.deleted),
                 Err(err) => {
                     eprintln!(
@@ -7972,8 +8021,9 @@ impl TaskDispatcher {
             .filter(|(_, r)| !r.role_slots.is_empty())
             .map(|(id, _)| id.clone())
             .collect();
+        let mut task_nodes = fetch_nodes_batched(&self.store, &task_ids)?;
         for task_id in task_ids {
-            let node = self.store.node_get(&task_id)?.filter(|n| !n.deleted);
+            let node = task_nodes.remove(&task_id).flatten().filter(|n| !n.deleted);
             let cur_status = node
                 .as_ref()
                 .map(|n| status_of(&n.tags, &n.body).unwrap_or_else(|| "todo".into()));
@@ -8756,8 +8806,9 @@ impl TaskDispatcher {
 
         // Reconcile non-task (`PoolScope::Thread`) scopes with the same lifecycle rules.
         let scope_ids: Vec<String> = ledger.thread_scopes.keys().cloned().collect();
+        let mut scope_nodes = fetch_nodes_batched(&self.store, &scope_ids)?;
         for scope_id in scope_ids {
-            let node = self.store.node_get(&scope_id)?;
+            let node = scope_nodes.remove(&scope_id).flatten();
             let is_deleted = node.as_ref().is_some_and(|n| n.deleted);
             let cur_status = node
                 .as_ref()
@@ -9435,11 +9486,18 @@ impl TaskDispatcher {
         released_locks: &mut Vec<String>,
     ) {
         let mut principals_to_unstop: Vec<String> = Vec::new();
+        let parked_ids: Vec<String> = ledger
+            .tasks
+            .iter()
+            .filter(|(_, rec)| rec.has_park_or_failure_state())
+            .map(|(id, _)| id.clone())
+            .collect();
+        let mut parked_nodes = fetch_nodes_batched_best_effort(&self.store, &parked_ids);
         for (task_id, rec) in &mut ledger.tasks {
             if !rec.has_park_or_failure_state() {
                 continue;
             }
-            let node = match self.store.node_get(task_id) {
+            let node = match parked_nodes.remove(task_id).unwrap_or(Ok(None)) {
                 Ok(n) => n,
                 Err(err) => {
                     eprintln!(
@@ -10334,6 +10392,9 @@ impl TaskDispatcher {
                         DispatchDeferral::Cooldown => {
                             report.deferred_cooldown.push(req.scope_id.to_string());
                         }
+                        DispatchDeferral::Resource => {
+                            report.deferred_resource.push(req.scope_id.to_string());
+                        }
                     }
                     return Ok(false);
                 }
@@ -10427,8 +10488,17 @@ impl TaskDispatcher {
         &self,
         ctx: NonClaimDispatchCtx<'_>,
         report: &mut DispatchSweepReport,
+        dag_session: &mut DagSweepSession,
     ) -> Result<(), String> {
-        let NonClaimDispatchCtx { caller, cfg, pools, nodes, edges, now_ms } = ctx;
+        let NonClaimDispatchCtx {
+            caller,
+            cfg,
+            pools,
+            nodes,
+            edges,
+            supervisor_restarted,
+            now_ms,
+        } = ctx;
         if self.cfg.enabled && !cfg.enabled {
             return Ok(());
         }
@@ -10633,6 +10703,17 @@ impl TaskDispatcher {
                                 .await?
                             {
                                 active_count += 1;
+                                if orphan_rewake
+                                    || supervisor_restarted
+                                    || slot.is_some_and(|s| {
+                                        s.pending_resume
+                                            || s.last_outcome == Some(RunOutcome::Interrupted)
+                                    })
+                                {
+                                    dag_session.record_recovered_ir(&task.id);
+                                }
+                            } else if !report.deferred_resource.is_empty() {
+                                return Ok(());
                             }
                         }
                     }
@@ -10766,6 +10847,8 @@ impl TaskDispatcher {
                         {
                             active_count += 1;
                             running.insert(pm_bare);
+                        } else if !report.deferred_resource.is_empty() {
+                            return Ok(());
                         }
                     }
                 }
@@ -10858,6 +10941,8 @@ impl TaskDispatcher {
                             .await?
                         {
                             active_count += 1;
+                        } else if !report.deferred_resource.is_empty() {
+                            return Ok(());
                         }
                     }
                 }
@@ -10993,6 +11078,8 @@ impl TaskDispatcher {
                             .await?
                         {
                             active_count += 1;
+                        } else if !report.deferred_resource.is_empty() {
+                            return Ok(());
                         }
                     }
                 }
@@ -11182,6 +11269,28 @@ impl TaskDispatcher {
         Ok(())
     }
 
+    fn is_host_turn_active(&self) -> bool {
+        let self_p = self.spawn.config().self_principal;
+        let caller_p = self.caller().principal;
+        let self_bare = strip_agent_prefix(&self_p);
+        let caller_bare = strip_agent_prefix(&caller_p);
+        let check = |bare: &str| {
+            !bare.is_empty()
+                && actor_get(&self.store, bare)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|a| !a.offline && a.is_turn_active())
+        };
+        check(self_bare) || (caller_bare != self_bare && check(caller_bare))
+    }
+
+    async fn is_host_turn_active_async(&self) -> bool {
+        let dispatcher = self.clone();
+        tokio::task::spawn_blocking(move || dispatcher.is_host_turn_active())
+            .await
+            .unwrap_or(false)
+    }
+
     fn maybe_spawn_bg_workspace_gc(&self, now_ms: i64) {
         use std::sync::atomic::Ordering;
         if self.shutting_down.load(Ordering::Acquire) || self.bg_gc_in_flight.load(Ordering::Acquire)
@@ -11189,7 +11298,7 @@ impl TaskDispatcher {
             return;
         }
         {
-            let mut last = lock_or_recover(&self.last_gc_at_ms);
+            let last = lock_or_recover(&self.last_gc_at_ms);
             if last.is_some_and(|t| now_ms.saturating_sub(t) < WORKSPACE_GC_SWEEP_INTERVAL_MS) {
                 return;
             }
@@ -11200,7 +11309,6 @@ impl TaskDispatcher {
             {
                 return;
             }
-            *last = Some(now_ms);
         }
         struct BgGcGuard(Arc<std::sync::atomic::AtomicBool>);
         impl Drop for BgGcGuard {
@@ -11212,8 +11320,18 @@ impl TaskDispatcher {
         let guard = BgGcGuard(Arc::clone(&self.bg_gc_in_flight));
         tokio::spawn(async move {
             let _guard = guard;
+            // Defer background workspace GC while the host actor (e.g. `lead`) is mid-turn so
+            // housekeeping never shares or stalls its interactive path; leave `last_gc_at_ms`
+            // untouched so GC runs promptly once the host goes idle.
+            if dispatcher.is_host_turn_active_async().await {
+                return;
+            }
+            *lock_or_recover(&dispatcher.last_gc_at_ms) = Some(now_ms);
             let mut report = DispatchSweepReport::default();
-            if let Err(err) = dispatcher.gc_stale_workspaces(now_ms, &mut report).await {
+            if let Err(err) = dispatcher
+                .gc_stale_workspaces_inner(now_ms, MAX_BG_WORKSPACE_GC_PER_SWEEP, true, &mut report)
+                .await
+            {
                 eprintln!("[task_dispatch] background workspace GC sweep skipped: {err}");
             }
         });
@@ -11228,6 +11346,17 @@ impl TaskDispatcher {
         now_ms: i64,
         report: &mut DispatchSweepReport,
     ) -> Result<(), String> {
+        self.gc_stale_workspaces_inner(now_ms, MAX_WORKSPACE_GC_PER_SWEEP, false, report).await
+    }
+
+    async fn gc_stale_workspaces_inner(
+        &self,
+        now_ms: i64,
+        max_per_sweep: usize,
+        pause_when_host_busy: bool,
+        report: &mut DispatchSweepReport,
+    ) -> Result<(), String> {
+        use std::sync::atomic::Ordering;
         let Some(ws_ctx) = self.spawn.base_context().filter(|ctx| {
             ctx.funcs.iter().any(|f| f.is_tool() && f.name == TOOL_WORKSPACE_GC)
         }) else {
@@ -11244,16 +11373,47 @@ impl TaskDispatcher {
         let probe_legacy_names = self.cfg.dev_workspace.is_some();
         let spawn_state_dir = self.spawn.config().state_dir;
 
-        let candidates: Vec<(String, String)> = {
-            let _lg = lock_or_recover(&self.ledger_lock);
-            let ledger = self.load_ledger()?;
-            self.augment_live_slot_pids(&ledger, &mut running_workers);
+        let scan_self = self.clone();
+        let candidates: Vec<(String, String)> = tokio::task::spawn_blocking(move || {
+            let _lg = lock_or_recover(&scan_self.ledger_lock);
+            let ledger = scan_self.load_ledger()?;
+            scan_self.augment_live_slot_pids(&ledger, &mut running_workers);
             let is_worker_running = |w: &str| {
                 running_workers.contains(crate::actors::strip_agent_prefix(w.trim()))
             };
+            // Prefer newest-dispatched tasks so freshly landed/closed tasks are GC'd first instead
+            // of waiting behind historical backlog entries.
+            let mut ordered: Vec<(&String, &TaskDispatchRecord)> = ledger.tasks.iter().collect();
+            ordered.sort_by(|(id_a, a), (id_b, b)| {
+                b.last_dispatched_ms
+                    .unwrap_or(0)
+                    .cmp(&a.last_dispatched_ms.unwrap_or(0))
+                    .then_with(|| id_a.cmp(id_b))
+            });
             let mut out = Vec::new();
-            'tasks: for (task_id, rec) in &ledger.tasks {
-                let Some(task) = self.store.node_get(task_id)? else {
+            'tasks: for (task_id, rec) in ordered {
+                let is_ws_settled = |id: &str| {
+                    rec.gc_cleaned_workspaces.contains(id)
+                        || rec.gc_dirty_workspaces.contains(id)
+                        || rec.collided_workspace_ids.contains(id)
+                        || cooldowns.get(id).is_some_and(|&(until, _)| until > now_ms)
+                };
+                let has_known_settled =
+                    !rec.gc_cleaned_workspaces.is_empty() || !rec.gc_dirty_workspaces.is_empty();
+                let has_unsettled_ledger_ws = rec
+                    .last_workspace_id
+                    .as_deref()
+                    .is_some_and(|id| !id.is_empty() && !is_ws_settled(id))
+                    || rec.prior_workspace_ids.iter().any(|id| !id.is_empty() && !is_ws_settled(id))
+                    || (probe_legacy_names
+                        && (1..=rec.dispatch_attempts)
+                            .any(|k| !is_ws_settled(&workspace_name_for_task(task_id, k))));
+                let has_live_slot =
+                    rec.role_slots.values().any(|s| s.active || s.pending_resume);
+                if has_known_settled && !has_unsettled_ledger_ws && !has_live_slot {
+                    continue;
+                }
+                let Some(task) = scan_self.store.node_get(task_id)? else {
                     continue;
                 };
                 if task.deleted {
@@ -11292,7 +11452,7 @@ impl TaskDispatcher {
                         if is_worker_running(&slot.principal) {
                             continue;
                         }
-                        if let Some((_, ckpt)) = self.load_valid_slot_checkpoint(
+                        if let Some((_, ckpt)) = scan_self.load_valid_slot_checkpoint(
                             spawn_state_dir.as_deref(),
                             slot,
                             task_id,
@@ -11325,7 +11485,7 @@ impl TaskDispatcher {
                                 .insert(workspace_name_for_task(task_id, slot.attempt));
                         }
                         if slot.active || slot.resumable || slot.pending_resume {
-                            if let Some((_, ckpt)) = self.load_valid_slot_checkpoint(
+                            if let Some((_, ckpt)) = scan_self.load_valid_slot_checkpoint(
                                 spawn_state_dir.as_deref(),
                                 slot,
                                 task_id,
@@ -11379,12 +11539,7 @@ impl TaskDispatcher {
                 }
 
                 for (ws_id, attempt_opt) in ws_items {
-                    if rec.gc_cleaned_workspaces.contains(&ws_id)
-                        || rec.collided_workspace_ids.contains(&ws_id)
-                    {
-                        continue;
-                    }
-                    if cooldowns.get(&ws_id).is_some_and(|&until| until > now_ms) {
+                    if is_ws_settled(&ws_id) {
                         continue;
                     }
                     if attempt_opt.is_some_and(|k| {
@@ -11414,13 +11569,15 @@ impl TaskDispatcher {
                         }
                     }
                     out.push((task_id.clone(), ws_id));
-                    if out.len() >= MAX_WORKSPACE_GC_PER_SWEEP {
+                    if out.len() >= max_per_sweep {
                         break 'tasks;
                     }
                 }
             }
-            out
-        };
+            Ok::<_, String>(out)
+        })
+        .await
+        .map_err(|e| format!("workspace GC scan join error: {e}"))??;
 
         if candidates.is_empty() {
             return Ok(());
@@ -11428,8 +11585,14 @@ impl TaskDispatcher {
 
         let shutdown = self.spawn.config().shutdown;
         let mut cleaned: Vec<(String, String)> = Vec::new();
+        let mut newly_dirty: Vec<(String, String)> = Vec::new();
         let mut newly_cooled: Vec<String> = Vec::new();
         for (task_id, ws_id) in candidates {
+            if self.shutting_down.load(Ordering::Acquire)
+                || (pause_when_host_busy && self.is_host_turn_active_async().await)
+            {
+                break;
+            }
             let mut ctx = ws_ctx.clone();
             let queue = EventQueue::default();
             let call = ToolCall {
@@ -11467,7 +11630,7 @@ impl TaskDispatcher {
                             .and_then(Value::as_array)
                             .is_some_and(|a| a.iter().any(|v| v.as_str() == Some(ws_id.as_str())));
                         if skipped_dirty {
-                            newly_cooled.push(ws_id.clone());
+                            newly_dirty.push((task_id, ws_id.clone()));
                             report.gc_skipped_dirty.push(ws_id);
                         } else if removed {
                             cleaned.push((task_id, ws_id.clone()));
@@ -11487,7 +11650,7 @@ impl TaskDispatcher {
                     cleaned.push((task_id, ws_id));
                 }
                 Err(err) if is_workspace_dirty_err(&err) => {
-                    newly_cooled.push(ws_id.clone());
+                    newly_dirty.push((task_id, ws_id.clone()));
                     report.gc_skipped_dirty.push(ws_id);
                 }
                 Err(err) => {
@@ -11497,28 +11660,46 @@ impl TaskDispatcher {
             }
         }
 
-        if !newly_cooled.is_empty() {
+        if !newly_cooled.is_empty() || !cleaned.is_empty() || !newly_dirty.is_empty() {
             let mut map = lock_or_recover(&self.gc_cooldown_until);
-            let until = now_ms.saturating_add(WORKSPACE_GC_COOLDOWN_MS);
+            for (_, ws_id) in cleaned.iter().chain(newly_dirty.iter()) {
+                map.remove(ws_id);
+            }
             for ws_id in newly_cooled {
-                map.insert(ws_id, until);
+                let failures = map.get(&ws_id).map_or(1, |&(_, n)| n.saturating_add(1));
+                let shift = failures.saturating_sub(1).min(8);
+                let delay = WORKSPACE_GC_COOLDOWN_MS
+                    .saturating_mul(1_i64 << shift)
+                    .min(WORKSPACE_GC_MAX_COOLDOWN_MS);
+                map.insert(ws_id, (now_ms.saturating_add(delay), failures));
             }
         }
-        if !cleaned.is_empty() {
-            let _lg = lock_or_recover(&self.ledger_lock);
-            let mut ledger = self.load_ledger()?;
-            let mut snap = Some(ledger.clone());
-            for (task_id, ws_id) in cleaned {
-                if let Some(rec) = ledger.tasks.get_mut(&task_id) {
-                    rec.prior_workspace_ids.retain(|id| id != &ws_id);
-                    rec.gc_cleaned_workspaces.insert(ws_id.clone());
-                    if rec.last_workspace_id.as_deref() == Some(ws_id.as_str()) {
-                        rec.last_workspace_id = None;
-                        rec.last_workspace_path = None;
+        if !cleaned.is_empty() || !newly_dirty.is_empty() {
+            let save_self = self.clone();
+            tokio::task::spawn_blocking(move || {
+                let _lg = lock_or_recover(&save_self.ledger_lock);
+                let mut ledger = save_self.load_ledger()?;
+                let mut snap = Some(ledger.clone());
+                for (task_id, ws_id) in cleaned {
+                    if let Some(rec) = ledger.tasks.get_mut(&task_id) {
+                        rec.prior_workspace_ids.retain(|id| id != &ws_id);
+                        rec.gc_dirty_workspaces.remove(&ws_id);
+                        rec.gc_cleaned_workspaces.insert(ws_id.clone());
+                        if rec.last_workspace_id.as_deref() == Some(ws_id.as_str()) {
+                            rec.last_workspace_id = None;
+                            rec.last_workspace_path = None;
+                        }
                     }
                 }
-            }
-            self.save_ledger_if_dirty(&ledger, &mut snap)?;
+                for (task_id, ws_id) in newly_dirty {
+                    if let Some(rec) = ledger.tasks.get_mut(&task_id) {
+                        rec.gc_dirty_workspaces.insert(ws_id);
+                    }
+                }
+                save_self.save_ledger_if_dirty(&ledger, &mut snap)
+            })
+            .await
+            .map_err(|e| format!("workspace GC persist join error: {e}"))??;
         }
         Ok(())
     }
@@ -11545,21 +11726,35 @@ impl TaskDispatcher {
         let mut deferred_workers: HashSet<String> = HashSet::new();
         let mut deferred_seq: u64 = 0;
         let mut last_logged_circuit: Option<(bool, bool, Option<String>)> = None;
-        let mut last_logged_summary: Option<(usize, usize, usize, usize, usize, usize)> = None;
-        let reconcile_every = Duration::from_secs(self.cfg.poll_interval_secs.max(1));
-        let mut last_sweep = tokio::time::Instant::now() - reconcile_every;
+        let mut last_logged_summary: Option<(usize, usize, usize, usize, usize, usize, usize)> =
+            None;
+        let base_poll = self.cfg.poll_interval_secs.max(1);
+        let mut last_sweep = tokio::time::Instant::now() - Duration::from_secs(base_poll);
+        let mut last_probe_check = tokio::time::Instant::now();
         let mut bg_woken = false;
+        let mut sub = self.store.subscribe_all().ok();
+        let is_remote_rpc = self.store.backend().is_remote_rpc();
+        let min_interval = Duration::from_millis(100);
+        let rpc_idle_fallback = Duration::from_secs(1);
+        const DISPATCH_BATCH_LIMIT: usize = 128;
         loop {
             if stop.is_cancelled() {
                 break;
             }
+            if let Some(rx) = sub.as_mut() {
+                while rx.try_recv().is_some() {}
+            }
+            let poll_started = tokio::time::Instant::now();
             let st = self.store.clone();
             let since = cursor;
-            let batch = tokio::task::spawn_blocking(move || st.events_since(since, Some(128)).ok())
-                .await
-                .ok()
-                .flatten()
-                .unwrap_or_default();
+            let batch = tokio::task::spawn_blocking(move || {
+                st.events_since(since, Some(DISPATCH_BATCH_LIMIT)).ok()
+            })
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+            let full_batch = batch.len() >= DISPATCH_BATCH_LIMIT;
             let mut wake = bg_woken;
             bg_woken = false;
             for ev in batch {
@@ -11577,6 +11772,23 @@ impl TaskDispatcher {
                     continue;
                 }
                 if is_relevant_dispatch_event(&ev) {
+                    wake = true;
+                }
+            }
+            let rcfg = lock_or_recover(&self.model_reload).models.dag_reconcile.clone();
+            let reconcile_every = Duration::from_secs(if rcfg.enabled {
+                base_poll.min(rcfg.interval_secs.max(1))
+            } else {
+                base_poll
+            });
+            if !wake
+                && rcfg.enabled
+                && lock_or_recover(&self.dag_reconcile).is_probe_blocked()
+                && last_probe_check.elapsed() >= Duration::from_millis(250)
+            {
+                last_probe_check = tokio::time::Instant::now();
+                let snap = self.resource_probe.sample(self.spawn.config().state_dir.as_deref());
+                if ResourceAdmission::evaluate(&snap, &rcfg).allowed {
                     wake = true;
                 }
             }
@@ -11624,9 +11836,15 @@ impl TaskDispatcher {
                             rep.deferred_blocked.len(),
                             rep.deferred_cooldown.len(),
                             rep.deferred_pool_cap.len(),
+                            rep.deferred_resource.len(),
                         );
-                        let has_deferrals =
-                            summary.1 + summary.2 + summary.3 + summary.4 + summary.5 > 0;
+                        let has_deferrals = summary.1
+                            + summary.2
+                            + summary.3
+                            + summary.4
+                            + summary.5
+                            + summary.6
+                            > 0;
                         if !rep.dispatched.is_empty()
                             || (has_deferrals && last_logged_summary != Some(summary))
                         {
@@ -11647,7 +11865,7 @@ impl TaskDispatcher {
                                 format!(" quota_scale=[{}]", parts.join("; "))
                             };
                             eprintln!(
-                                "[task_dispatch] sweep: in_flight={}/{} dispatched={} deferred(lock={}, wip={}, blocked={}, cooldown={}, pool={}){scale_note}",
+                                "[task_dispatch] sweep: in_flight={}/{} dispatched={} deferred(lock={}, wip={}, blocked={}, cooldown={}, pool={}, resource={}){scale_note}",
                                 summary.0,
                                 self.cfg.max_concurrent_tasks,
                                 rep.dispatched.len(),
@@ -11656,6 +11874,7 @@ impl TaskDispatcher {
                                 summary.3,
                                 summary.4,
                                 summary.5,
+                                summary.6,
                             );
                         }
                         last_logged_summary = Some(summary);
@@ -11663,6 +11882,7 @@ impl TaskDispatcher {
                         deferred_workers.clear();
                         deferred_ids.extend(rep.deferred_pool_cap);
                         deferred_ids.extend(rep.deferred_cooldown);
+                        deferred_ids.extend(rep.deferred_resource);
                         if deferred_ids.is_empty() {
                             deferred_seq = 0;
                         } else {
@@ -11693,13 +11913,33 @@ impl TaskDispatcher {
                 }
                 last_sweep = tokio::time::Instant::now();
             }
+            if full_batch {
+                tokio::task::yield_now().await;
+                continue;
+            }
+            let base_fallback =
+                if is_remote_rpc && sub.is_some() { rpc_idle_fallback } else { min_interval };
+            let fallback = base_fallback.min(reconcile_every.saturating_sub(last_sweep.elapsed()));
             tokio::select! {
                 _ = stop.cancelled() => {
                     self.shutting_down.store(true, std::sync::atomic::Ordering::Release);
                     break;
                 }
                 _ = self.bg_wake.notified() => { bg_woken = true; }
-                _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+                _ = wait_for_store_wake(&mut sub, cursor, fallback) => {}
+            }
+            if !bg_woken {
+                let rem = min_interval.saturating_sub(poll_started.elapsed());
+                if !rem.is_zero() {
+                    tokio::select! {
+                        _ = stop.cancelled() => {
+                            self.shutting_down.store(true, std::sync::atomic::Ordering::Release);
+                            break;
+                        }
+                        _ = self.bg_wake.notified() => { bg_woken = true; }
+                        _ = tokio::time::sleep(rem) => {}
+                    }
+                }
             }
         }
         if stop.is_cancelled() {
@@ -13566,5 +13806,297 @@ mod step_budget_retry_tests {
             },
         );
         assert!(!non_budget.contains("Step-budget recovery:"), "{non_budget}");
+    }
+}
+
+#[cfg(test)]
+mod rpc_perf_tests {
+    use super::*;
+    use crate::spawn::{Spawn, SpawnConfig};
+    use impromptu_store::{
+        in_memory_store, CommitResult, NodePutReq, PublishHub, StoreBackend, TableSchema,
+        TableSpec,
+    };
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct ReadCounts {
+        events_since: AtomicUsize,
+        head_seq: AtomicUsize,
+        snapshots: AtomicUsize,
+        nodes: AtomicUsize,
+        head_offset: AtomicU64,
+        fail_snapshots: AtomicBool,
+        remote_rpc: AtomicBool,
+        fail_node_id: Mutex<Option<String>>,
+        seen_since: Mutex<Vec<u64>>,
+    }
+
+    struct CountingBackend {
+        inner: Arc<dyn StoreBackend>,
+        counts: Arc<ReadCounts>,
+    }
+
+    impl StoreBackend for CountingBackend {
+        fn is_remote_rpc(&self) -> bool {
+            self.counts.remote_rpc.load(Ordering::Relaxed)
+        }
+        fn read(&self, req: StoreRead) -> Result<StoreReadResult, String> {
+            match &req {
+                StoreRead::EventsSince { since_seq, .. } => {
+                    self.counts.events_since.fetch_add(1, Ordering::Relaxed);
+                    self.counts.seen_since.lock().unwrap().push(*since_seq);
+                }
+                StoreRead::HeadSeq => {
+                    self.counts.head_seq.fetch_add(1, Ordering::Relaxed);
+                    let res = self.inner.read(req)?;
+                    if let StoreReadResult::HeadSeq(h) = res {
+                        return Ok(StoreReadResult::HeadSeq(
+                            h + self.counts.head_offset.load(Ordering::Relaxed),
+                        ));
+                    }
+                    return Ok(res);
+                }
+                StoreRead::Snapshot { .. } => {
+                    self.counts.snapshots.fetch_add(1, Ordering::Relaxed);
+                    if self.counts.fail_snapshots.load(Ordering::Relaxed) {
+                        return Err("injected snapshot error".into());
+                    }
+                }
+                StoreRead::Node { id } => {
+                    self.counts.nodes.fetch_add(1, Ordering::Relaxed);
+                    if self.counts.fail_node_id.lock().unwrap().as_deref() == Some(id.as_str()) {
+                        return Err(format!("injected node error for {id}"));
+                    }
+                }
+                _ => {}
+            }
+            self.inner.read(req)
+        }
+        fn commit(
+            &self,
+            pre: &[Precondition],
+            ops: &[CommitOp],
+        ) -> Result<CommitResult, CommitError> {
+            self.inner.commit(pre, ops)
+        }
+        fn ensure_table(&self, schema: &TableSchema) -> Result<(), String> {
+            self.inner.ensure_table(schema)
+        }
+        fn ensure_table_spec(&self, spec: &TableSpec) -> Result<(), String> {
+            self.inner.ensure_table_spec(spec)
+        }
+        fn subscribe(&self, handles: &[Handle]) -> StoreSubscription {
+            self.inner.subscribe(handles)
+        }
+        fn subscribe_all(&self) -> StoreSubscription {
+            self.inner.subscribe_all()
+        }
+    }
+
+    fn counting_store() -> (Store, Arc<ReadCounts>) {
+        let base = in_memory_store();
+        let counts = Arc::new(ReadCounts::default());
+        let store = Store::from_backend(Arc::new(CountingBackend {
+            inner: Arc::clone(base.backend()),
+            counts: Arc::clone(&counts),
+        }));
+        (store, counts)
+    }
+
+    fn make_dispatcher(store: Store) -> TaskDispatcher {
+        let spawn = Spawn::new(SpawnConfig {
+            self_principal: "lead".into(),
+            is_lead: true,
+            persistent: false,
+            ..SpawnConfig::default()
+        });
+        TaskDispatcher::new(
+            store,
+            spawn.handle(),
+            TaskDispatchConfig {
+                enabled: false,
+                poll_interval_secs: 60,
+                ..TaskDispatchConfig::default()
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn reconcile_event_cache_is_lazy_and_memoizes_windows() {
+        let (store, counts) = counting_store();
+        let caller = Caller::new("lead");
+        for i in 0..5 {
+            store.emit_event(&caller, "test.ev", &format!("task-{i}"), None).unwrap();
+        }
+        let dispatcher = make_dispatcher(store);
+        counts.events_since.store(0, Ordering::Relaxed);
+        counts.head_seq.store(0, Ordering::Relaxed);
+        counts.seen_since.lock().unwrap().clear();
+
+        // Constructing the cache performs zero Store reads on steady-state sweeps.
+        let mut cache = ReconcileEventCache::new(&dispatcher, Some(0));
+        assert_eq!(counts.events_since.load(Ordering::Relaxed), 0);
+        assert_eq!(counts.head_seq.load(Ordering::Relaxed), 0);
+
+        // Recent `min_seq` loads `shared` once and reuses it for later cursors.
+        let len0 = cache.with_events_since(0, |p, t, trunc| {
+            assert!(!trunc && t.is_empty());
+            p.len()
+        });
+        assert_eq!(len0, 5);
+        assert_eq!(counts.events_since.load(Ordering::Relaxed), 1);
+        let len2 = cache.with_events_since(2, |p, _, trunc| {
+            assert!(!trunc);
+            p.len()
+        });
+        assert_eq!(len2, 5);
+        assert_eq!(counts.events_since.load(Ordering::Relaxed), 1);
+
+        // Stale `min_seq` (> MAX_RECONCILE_EVENTS behind head) is never eagerly scanned when
+        // querying a tail or middle slot, and repeated middle-slot lookups are memoized.
+        counts.head_offset.store(20_000, Ordering::Relaxed);
+        counts.events_since.store(0, Ordering::Relaxed);
+        counts.seen_since.lock().unwrap().clear();
+        let mut stale_cache = ReconcileEventCache::new(&dispatcher, Some(0));
+        stale_cache.with_events_since(20_000, |_, _, _| ());
+        stale_cache.with_events_since(20_001, |_, _, _| ());
+        assert_eq!(counts.events_since.load(Ordering::Relaxed), 1);
+        stale_cache.with_events_since(2, |p, _, _| assert_eq!(p.len(), 3));
+        stale_cache.with_events_since(2, |p, _, _| assert_eq!(p.len(), 3));
+        assert_eq!(counts.events_since.load(Ordering::Relaxed), 2);
+        let seen = counts.seen_since.lock().unwrap().clone();
+        assert!(!seen.contains(&0), "stale min_seq=0 must not be scanned: {seen:?}");
+    }
+
+    #[test]
+    fn fetch_nodes_batched_chunks_at_max_snapshot_reads_and_falls_back_on_error() {
+        let (store, counts) = counting_store();
+        let caller = Caller::new("human:owner");
+        let mut ids = Vec::new();
+        for i in 0..150 {
+            let id = format!("task-batch-{i:03}");
+            if i % 2 == 0 {
+                store
+                    .node_put(
+                        &caller,
+                        NodePutReq {
+                            id: Some(id.clone()),
+                            tags: vec!["task".into()],
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap();
+            }
+            ids.push(id);
+        }
+        counts.snapshots.store(0, Ordering::Relaxed);
+        counts.nodes.store(0, Ordering::Relaxed);
+
+        let fetched = fetch_nodes_batched(&store, &ids).unwrap();
+        assert_eq!(counts.snapshots.load(Ordering::Relaxed), 150usize.div_ceil(MAX_SNAPSHOT_READS));
+        assert_eq!(counts.nodes.load(Ordering::Relaxed), 0);
+        assert_eq!(fetched.len(), 150);
+        for (i, id) in ids.iter().enumerate() {
+            assert_eq!(fetched.get(id).unwrap().is_some(), i % 2 == 0, "{id}");
+        }
+
+        counts.fail_snapshots.store(true, Ordering::Relaxed);
+        *counts.fail_node_id.lock().unwrap() = Some("task-batch-002".into());
+        let subset = vec!["task-batch-000".into(), "task-batch-001".into(), "task-batch-002".into()];
+        let best = fetch_nodes_batched_best_effort(&store, &subset);
+        assert!(best.get("task-batch-000").unwrap().as_ref().unwrap().is_some());
+        assert!(best.get("task-batch-001").unwrap().as_ref().unwrap().is_none());
+        assert!(best.get("task-batch-002").unwrap().is_err());
+    }
+
+    #[tokio::test]
+    async fn wait_for_store_wake_wakes_on_advance_ignores_stale_and_clears_closed_sub() {
+        let hub = PublishHub::default();
+        let mut sub = Some(hub.subscribe(&[], true));
+
+        // Stale notification (head_seq <= cursor) must not wake before fallback.
+        let stale_ev = StoreEvent {
+            seq: 5,
+            kind: "test.stale".into(),
+            actor: "lead".into(),
+            target: "task-1".into(),
+            payload: Value::Null,
+            created_at: 0,
+            client_op_id: None,
+        };
+        hub.notify_events(5, &[stale_ev]);
+        let t0 = tokio::time::Instant::now();
+        wait_for_store_wake(&mut sub, 5, Duration::from_millis(60)).await;
+        assert!(t0.elapsed() >= Duration::from_millis(50));
+        assert!(sub.is_some());
+
+        // Advancing notification wakes immediately without waiting for the 5s fallback.
+        let t1 = tokio::time::Instant::now();
+        let ev = StoreEvent {
+            seq: 6,
+            kind: "test.wake".into(),
+            actor: "lead".into(),
+            target: "task-1".into(),
+            payload: Value::Null,
+            created_at: 0,
+            client_op_id: None,
+        };
+        hub.notify_events(6, &[ev]);
+        wait_for_store_wake(&mut sub, 5, Duration::from_secs(5)).await;
+        assert!(t1.elapsed() < Duration::from_secs(1));
+        assert!(sub.is_some());
+
+        // Closing the hub clears `sub` to `None` so callers never busy-spin.
+        hub.close();
+        let t2 = tokio::time::Instant::now();
+        wait_for_store_wake(&mut sub, 6, Duration::from_secs(5)).await;
+        assert!(t2.elapsed() < Duration::from_secs(1));
+        assert!(sub.is_none());
+
+        let t3 = tokio::time::Instant::now();
+        wait_for_store_wake(&mut sub, 6, Duration::from_millis(50)).await;
+        assert!(t3.elapsed() >= Duration::from_millis(40));
+    }
+
+    #[tokio::test]
+    async fn run_loop_remote_rpc_uses_subscription_instead_of_100ms_blind_poll() {
+        let (store, counts) = counting_store();
+        counts.remote_rpc.store(true, Ordering::Relaxed);
+        let dispatcher = make_dispatcher(store.clone());
+        counts.events_since.store(0, Ordering::Relaxed);
+
+        let stop = CancellationToken::new();
+        let stop_c = stop.clone();
+        let handle = tokio::spawn(async move { dispatcher.run_loop(stop_c).await });
+
+        let start_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while counts.events_since.load(Ordering::Relaxed) == 0
+            && tokio::time::Instant::now() < start_deadline
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(counts.events_since.load(Ordering::Relaxed), 1, "expected initial run_loop poll");
+
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        let idle_polls = counts.events_since.load(Ordering::Relaxed);
+        assert_eq!(idle_polls, 1, "idle remote-RPC run_loop must not blind-poll every 100ms");
+
+        store.emit_event(&Caller::new("lead"), "test.ping", "task-1", None).unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+        while counts.events_since.load(Ordering::Relaxed) <= idle_polls
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            counts.events_since.load(Ordering::Relaxed) > idle_polls,
+            "store notification must wake run_loop before the 1s idle fallback"
+        );
+
+        stop.cancel();
+        handle.await.unwrap();
     }
 }

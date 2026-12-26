@@ -2,6 +2,7 @@
 // (specs/mobile-native.md). Shared 1:1 with native iOS Zone A host.
 
 import { getWebStorage } from '@imp/core/idb';
+import type { HostConstraintHint, PrefetchScheduler } from '@imp/core/prefetch';
 import {
   APP_VERSION,
   type ServerProbeResult,
@@ -209,6 +210,17 @@ export interface ZoneARequestEnvelope<K extends ZoneAOp = ZoneAOp> {
   readonly args: ZoneAOpMap[K]['args'];
 }
 
+/** Shared cross-module symbol hosting the active `@imp/core/prefetch` scheduler. */
+export const PREFETCH_SCHEDULER_SYMBOL = Symbol.for('imp.prefetch.v1');
+/** Shared cross-module symbol caching the latest frozen native `{ lowData, lowPower }` hint. */
+export const PREFETCH_HINT_SYMBOL = Symbol.for('imp.prefetch.hint.v1');
+
+/** Normalized native Low Data Mode and Low Power Mode hint for Zone A. */
+export interface ZoneAHostConstraints extends HostConstraintHint {
+  readonly lowData: boolean;
+  readonly lowPower: boolean;
+}
+
 export type ZoneANativeEvent =
   | {
       readonly type: 'registry_updated';
@@ -224,7 +236,8 @@ export type ZoneANativeEvent =
   | { readonly type: 'pair_uri'; readonly uri: string }
   | { readonly type: 'deep_link'; readonly instanceId: string; readonly route: InstanceRoute }
   | { readonly type: 'demo_exited' }
-  | { readonly type: 'ui_bundle_updated'; readonly status: UiBundleStatus };
+  | { readonly type: 'ui_bundle_updated'; readonly status: UiBundleStatus }
+  | { readonly type: 'host_constraints'; readonly lowData: boolean; readonly lowPower: boolean };
 
 export type ZoneABridgeErrorCode =
   | PairErrorCode
@@ -857,6 +870,12 @@ export function parseZoneANativeEvent(raw: unknown): ZoneANativeEvent | null {
         status: parseUiBundleStatus(rec['status'], 'ui_bundle_updated.status'),
       });
     }
+    if (type === 'host_constraints') {
+      const lowData = rec['lowData'];
+      const lowPower = rec['lowPower'];
+      if (typeof lowData !== 'boolean' || typeof lowPower !== 'boolean') return null;
+      return Object.freeze({ type: 'host_constraints', lowData, lowPower });
+    }
     return null;
   } catch {
     return null;
@@ -1280,6 +1299,131 @@ export function createFallbackZoneABridge(opts: FallbackZoneABridgeOptions = {})
   }
 
   return buildFrozenBridge('fallback', dispatch, target);
+}
+
+/** Minimal `:root` element surface used to stamp Zone A constraint attributes. */
+export interface ZoneAConstraintRootLike {
+  getAttribute(name: string): string | null;
+  setAttribute(name: string, value: string): void;
+  removeAttribute(name: string): void;
+}
+
+/** Minimal prefetch scheduler surface receiving Zone A host constraint hints. */
+export type ZoneAPrefetchConstraintTarget = Pick<PrefetchScheduler, 'setHostConstraintHint'>;
+
+function setRootFlag(root: ZoneAConstraintRootLike, name: string, enabled: boolean): void {
+  if (enabled) {
+    if (root.getAttribute(name) !== 'true') root.setAttribute(name, 'true');
+  } else if (root.getAttribute(name) !== null) {
+    root.removeAttribute(name);
+  }
+}
+
+function defaultConstraintRoot(): ZoneAConstraintRootLike | null {
+  return typeof globalThis.document !== 'undefined' ? (globalThis.document?.documentElement ?? null) : null;
+}
+
+function readSharedPrefetchTarget(scope: Record<symbol, unknown>): ZoneAPrefetchConstraintTarget | null {
+  const cand = scope[PREFETCH_SCHEDULER_SYMBOL];
+  if (cand && typeof cand === 'object' && typeof (cand as { setHostConstraintHint?: unknown }).setHostConstraintHint === 'function') {
+    return cand as ZoneAPrefetchConstraintTarget;
+  }
+  return null;
+}
+
+/** Read initial native `data-low-data` / `data-low-power` flags stamped on `:root`. */
+export function readHostConstraintsFromRoot(root: ZoneAConstraintRootLike | null | undefined): ZoneAHostConstraints {
+  const isOn = (v: string | null | undefined): boolean => v !== null && v !== undefined && v !== 'false';
+  return Object.freeze({
+    lowData: root ? isOn(root.getAttribute('data-low-data')) : false,
+    lowPower: root ? isOn(root.getAttribute('data-low-power')) : false,
+  });
+}
+
+/** Apply `{ lowData, lowPower }` to `:root`, cache on `imp.prefetch.hint.v1`, and push to any active scheduler. */
+export function applyZoneAHostConstraints(
+  hint: HostConstraintHint,
+  opts: {
+    readonly root?: ZoneAConstraintRootLike | null;
+    readonly prefetch?: ZoneAPrefetchConstraintTarget | null;
+    readonly globalScope?: Record<symbol, unknown> | null;
+  } = {},
+): ZoneAHostConstraints {
+  const frozen: ZoneAHostConstraints = Object.freeze({
+    lowData: hint.lowData === true,
+    lowPower: hint.lowPower === true,
+  });
+  const root = opts.root === undefined ? defaultConstraintRoot() : opts.root;
+  if (root) {
+    setRootFlag(root, 'data-low-data', frozen.lowData);
+    setRootFlag(root, 'data-low-power', frozen.lowPower);
+  }
+  const scope = opts.globalScope === undefined
+    ? (globalThis as unknown as Record<symbol, unknown>)
+    : opts.globalScope;
+  if (scope) {
+    try { scope[PREFETCH_HINT_SYMBOL] = frozen; } catch { /* read-only scope */ }
+  }
+  const explicit = opts.prefetch ?? null;
+  const shared = scope ? readSharedPrefetchTarget(scope) : null;
+  if (explicit) explicit.setHostConstraintHint(frozen);
+  if (shared && shared !== explicit) shared.setHostConstraintHint(frozen);
+  return frozen;
+}
+
+/** Forward native Zone A `host_constraints` events (and initial `:root` state) into `@imp/core/prefetch`. */
+export function attachZoneAHostConstraints(opts: {
+  readonly bridge: Pick<ZoneAHostBridge, 'onEvent'>;
+  readonly root?: ZoneAConstraintRootLike | null;
+  readonly prefetch?: ZoneAPrefetchConstraintTarget | null;
+  readonly globalScope?: Record<symbol, unknown> | null;
+  readonly initial?: HostConstraintHint;
+  readonly onChange?: (hint: ZoneAHostConstraints) => void;
+  readonly signal?: AbortSignal;
+}): {
+  get(): ZoneAHostConstraints;
+  sync(): ZoneAHostConstraints;
+  dispose(): void;
+} {
+  const root = opts.root === undefined ? defaultConstraintRoot() : opts.root;
+  let current: ZoneAHostConstraints = opts.initial
+    ? Object.freeze({ lowData: opts.initial.lowData === true, lowPower: opts.initial.lowPower === true })
+    : readHostConstraintsFromRoot(root);
+  if (opts.signal?.aborted) {
+    return Object.freeze({ get: () => current, sync: () => current, dispose: () => {} });
+  }
+  let disposed = false;
+  const apply = (next: HostConstraintHint, notify: boolean): ZoneAHostConstraints => {
+    if (disposed) return current;
+    const prev = current;
+    current = applyZoneAHostConstraints(next, {
+      root,
+      ...(opts.prefetch !== undefined ? { prefetch: opts.prefetch } : {}),
+      ...(opts.globalScope !== undefined ? { globalScope: opts.globalScope } : {}),
+    });
+    if (notify && (prev.lowData !== current.lowData || prev.lowPower !== current.lowPower)) {
+      opts.onChange?.(current);
+    }
+    return current;
+  };
+  apply(current, false);
+  const unsub = opts.bridge.onEvent((ev) => {
+    if (ev.type === 'host_constraints') {
+      apply({ lowData: ev.lowData, lowPower: ev.lowPower }, true);
+    }
+  }, opts.signal);
+  const dispose = (): void => {
+    if (disposed) return;
+    disposed = true;
+    unsub();
+    opts.signal?.removeEventListener('abort', dispose);
+  };
+  opts.signal?.addEventListener('abort', dispose, { once: true });
+  return Object.freeze({
+    get: () => current,
+    sync: () => apply(current, false),
+    dispose,
+  });
 }
 
 /** Detect `window.webkit.messageHandlers.impZoneA` if running inside native WKWebView. */

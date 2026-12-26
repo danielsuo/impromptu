@@ -275,6 +275,21 @@ impl IntegrationWorkspaceOps for ShellIntegrationWorkspaceOps {
                                 .and_then(Value::as_str)
                                 .unwrap_or("merge conflict")
                                 .to_string();
+                            // A candidate that rebases cleanly onto the submitted base and only
+                            // collides with an unsubmitted sibling already in this batch stays
+                            // approved for the next batch instead of peeling prematurely.
+                            if val.get("sibling_only").and_then(Value::as_bool) == Some(true) {
+                                let files_note = if conflict_files.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!(" [{}]", conflict_files.join(", "))
+                                };
+                                return Ok(StackCandidateOutcome::TempFail {
+                                    error: format!(
+                                        "deferred sibling-only stack conflict (clean on submitted base){files_note}: {error}"
+                                    ),
+                                });
+                            }
                             return Ok(StackCandidateOutcome::Conflict {
                                 conflict_files,
                                 error,

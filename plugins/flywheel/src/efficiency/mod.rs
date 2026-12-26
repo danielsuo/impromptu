@@ -17,8 +17,8 @@ mod store_queries;
 
 use self::store_queries::{
     has_confirmed_headroom, load_models_and_headroom, load_reviews, load_task_lifecycles,
-    open_existing_telemetry_store, query_events_with_lookback, query_usage_rows_since,
-    resolve_sample_task_id, EfficiencyModelRow,
+    load_task_nodes, open_existing_telemetry_store, query_events_with_lookback,
+    query_usage_for_audit, resolve_sample_task_id, EfficiencyModelRow, UsageAuditData,
 };
 use crate::health::{
     HealthMetric, HealthReport, HealthSeverity, HealthStatus, HealthViolation, MetricDirection,
@@ -64,7 +64,7 @@ impl Default for EfficiencyAuditOptions {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 struct UsageSample {
     event_id: String,
     ts_ms: i64,
@@ -87,6 +87,10 @@ struct UsageSample {
     input_tool_use: Option<u64>,
     output_visible: Option<u64>,
     output_thought: Option<u64>,
+    /// Number of underlying model calls represented (`1` for raw rows, `http_attempts` for rollups).
+    call_count: usize,
+    /// Contiguous time-slice index so session-adjacency pairs never cross a sampling gap.
+    stratum: usize,
 }
 
 impl UsageSample {
@@ -202,7 +206,7 @@ impl TokenWindowAgg {
     fn from_samples(samples: &[&UsageSample]) -> Self {
         let mut agg = Self::default();
         for s in samples {
-            agg.calls_total += 1;
+            agg.calls_total = agg.calls_total.saturating_add(s.call_count);
             agg.http_attempts = agg.http_attempts.saturating_add(s.http_attempts);
             agg.completed_turns = agg.completed_turns.saturating_add(s.completed_turns);
             agg.errors_429 = agg.errors_429.saturating_add(s.errors_429);
@@ -215,13 +219,15 @@ impl TokenWindowAgg {
                 .output_thought
                 .saturating_add(s.output_thought.unwrap_or(0));
             if let Some((cr, unc, tot)) = s.cache_capable_split() {
-                agg.calls_with_cache_metric += 1;
+                agg.calls_with_cache_metric =
+                    agg.calls_with_cache_metric.saturating_add(s.call_count);
                 agg.cache_read = agg.cache_read.saturating_add(cr);
                 agg.cache_capable_uncached = agg.cache_capable_uncached.saturating_add(unc);
                 agg.uncached_input = agg.uncached_input.saturating_add(unc);
                 agg.total_input = agg.total_input.saturating_add(tot);
             } else {
-                agg.calls_missing_cache_metric += 1;
+                agg.calls_missing_cache_metric =
+                    agg.calls_missing_cache_metric.saturating_add(s.call_count);
                 if let Some(tot) = s.total_input_tokens() {
                     agg.total_input = agg.total_input.saturating_add(tot);
                     agg.uncached_input =
@@ -262,6 +268,14 @@ struct AuditWindow<'a> {
     opts: &'a EfficiencyAuditOptions,
 }
 
+struct UsageView<'a> {
+    cur_samples: &'a [&'a UsageSample],
+    cur_seq: &'a [UsageSample],
+    extra_cold_ttft: &'a [UsageSample],
+    cur_agg: &'a TokenWindowAgg,
+    prior_agg: &'a TokenWindowAgg,
+}
+
 // ── Public API ─────────────────────────────────────────────────────────────────────────────────
 
 /// Evaluates runtime efficiency across KV-cache/tokens, landing time, and provider/quota balance
@@ -279,30 +293,31 @@ pub fn evaluate_runtime_efficiency(
     let prior_start_ms = now_ms.saturating_sub(window_ms.saturating_mul(2));
 
     let tel_store = open_existing_telemetry_store(store)?;
-    let mut samples: Vec<UsageSample> = match tel_store.as_ref() {
-        Some(ts) => query_usage_rows_since(ts, prior_start_ms, now_ms)?,
-        None => Vec::new(),
+    let usage: UsageAuditData = match tel_store.as_ref() {
+        Some(ts) => query_usage_for_audit(ts, prior_start_ms, cur_start_ms, now_ms)?,
+        None => UsageAuditData::default(),
     };
-    samples.sort_by(|a, b| a.ts_ms.cmp(&b.ts_ms).then_with(|| a.event_id.cmp(&b.event_id)));
-
-    let cur_samples: Vec<&UsageSample> = samples
-        .iter()
-        .filter(|s| s.ts_ms >= cur_start_ms && s.ts_ms <= now_ms)
-        .collect();
-    let prior_samples: Vec<&UsageSample> = samples
-        .iter()
-        .filter(|s| s.ts_ms >= prior_start_ms && s.ts_ms < cur_start_ms)
-        .collect();
+    let cur_samples: Vec<&UsageSample> = usage.cur_agg_samples.iter().collect();
+    let prior_samples: Vec<&UsageSample> = usage.prior_agg_samples.iter().collect();
 
     let (models, headroom_by_bucket) =
         load_models_and_headroom(store, tel_store.as_ref(), cur_start_ms)?;
-    let event_scan = query_events_with_lookback(store, cur_start_ms, now_ms)?;
+    let task_nodes = load_task_nodes(store)?;
+    let task_ids: BTreeSet<&str> = task_nodes.iter().map(|n| n.id.as_str()).collect();
+    let event_scan = query_events_with_lookback(store, &task_ids, cur_start_ms, now_ms)?;
     let reviews = load_reviews(store)?;
-    let tasks = load_task_lifecycles(store, &event_scan, &reviews, now_ms)?;
+    let tasks = load_task_lifecycles(store, &task_nodes, &event_scan, &reviews, now_ms)?;
     let window_events = event_scan.events;
 
     let cur_agg = TokenWindowAgg::from_samples(&cur_samples);
     let prior_agg = TokenWindowAgg::from_samples(&prior_samples);
+    let usage_view = UsageView {
+        cur_samples: &cur_samples,
+        cur_seq: &usage.cur_seq_samples,
+        extra_cold_ttft: &usage.extra_cold_ttft,
+        cur_agg: &cur_agg,
+        prior_agg: &prior_agg,
+    };
 
     let mut violations: Vec<HealthViolation> = Vec::new();
     let win = AuditWindow {
@@ -311,15 +326,8 @@ pub fn evaluate_runtime_efficiency(
         opts,
     };
 
-    let kv_out = analyze_kv_cache_and_tokens(
-        &cur_samples,
-        &cur_agg,
-        &prior_agg,
-        &tasks,
-        &window_events,
-        &win,
-        &mut violations,
-    );
+    let kv_out =
+        analyze_kv_cache_and_tokens(&usage_view, &tasks, &window_events, &win, &mut violations);
     let land_out = analyze_landing_and_pipeline(
         store,
         &tasks,
@@ -329,8 +337,7 @@ pub fn evaluate_runtime_efficiency(
         &mut violations,
     )?;
     let prov_out = analyze_providers_and_quota(
-        &cur_samples,
-        &cur_agg,
+        &usage_view,
         &tasks,
         &models,
         &headroom_by_bucket,
@@ -338,7 +345,7 @@ pub fn evaluate_runtime_efficiency(
         &mut violations,
     );
 
-    let metrics = assemble_metrics(&kv_out, &land_out, &prov_out, cur_samples.len());
+    let metrics = assemble_metrics(&kv_out, &land_out, &prov_out, cur_agg.calls_total);
 
     violations.sort_by(|a, b| {
         a.severity
@@ -673,14 +680,15 @@ struct KvMetricsOut {
 }
 
 fn analyze_kv_cache_and_tokens(
-    cur_samples: &[&UsageSample],
-    cur_agg: &TokenWindowAgg,
-    prior_agg: &TokenWindowAgg,
+    usage: &UsageView<'_>,
     tasks: &[TaskLifecycle],
     window_events: &[StoreEvent],
     win: &AuditWindow<'_>,
     violations: &mut Vec<HealthViolation>,
 ) -> KvMetricsOut {
+    let cur_samples = usage.cur_samples;
+    let cur_agg = usage.cur_agg;
+    let prior_agg = usage.prior_agg;
     let cur_start_ms = win.cur_start_ms;
     let now_ms = win.now_ms;
     let opts = win.opts;
@@ -837,10 +845,10 @@ fn analyze_kv_cache_and_tokens(
         }
     }
 
-    let mut by_session: BTreeMap<(&str, &str), Vec<&UsageSample>> = BTreeMap::new();
-    for s in cur_samples {
+    let mut by_session: BTreeMap<(usize, &str, &str), Vec<&UsageSample>> = BTreeMap::new();
+    for s in usage.cur_seq {
         by_session
-            .entry((s.agent_id.as_str(), s.session_key.as_str()))
+            .entry((s.stratum, s.agent_id.as_str(), s.session_key.as_str()))
             .or_default()
             .push(s);
     }
@@ -853,7 +861,7 @@ fn analyze_kv_cache_and_tokens(
     let mut step_churn_count = 0usize;
     let mut step_churn_tokens = 0u64;
 
-    for ((agent, _session), seq) in &by_session {
+    for ((_stratum, agent, _session), seq) in &by_session {
         let comp_ts = compaction_times_by_agent.get(*agent);
         for w in seq.windows(2) {
             let (prev, cur) = (w[0], w[1]);
@@ -947,7 +955,7 @@ fn analyze_kv_cache_and_tokens(
         }
     }
 
-    if cur_agg.output_visible > 0 && cur_samples.len() >= opts.min_samples {
+    if cur_agg.output_visible > 0 && cur_agg.calls_total >= opts.min_samples {
         out.thought_to_output_ratio =
             Some(cur_agg.output_thought as f64 / cur_agg.output_visible as f64);
     }
@@ -985,7 +993,7 @@ fn analyze_kv_cache_and_tokens(
         if let Some(tid) = resolved_tid {
             if landed_ids.contains(tid) {
                 landed_direct_uncached = landed_direct_uncached.saturating_add(unc);
-                landed_matched_calls += 1;
+                landed_matched_calls = landed_matched_calls.saturating_add(s.call_count);
                 landed_tasks_with_usage.insert(tid);
             }
         }
@@ -1018,7 +1026,7 @@ fn analyze_kv_cache_and_tokens(
         .filter(|t| t.updated_ms >= cur_start_ms && t.updated_ms <= now_ms)
         .count();
     if cur_agg.uncached_input > 0
-        && cur_samples.len() >= opts.min_samples
+        && cur_agg.calls_total >= opts.min_samples
         && tasks_in_window >= opts.min_task_samples
     {
         let waste_pct = (wasted_uncached as f64 / cur_agg.uncached_input as f64) * 100.0;
@@ -1424,14 +1432,15 @@ fn bare_model_id<'a>(provider: &str, model: &'a str) -> &'a str {
 }
 
 fn analyze_providers_and_quota(
-    cur_samples: &[&UsageSample],
-    cur_agg: &TokenWindowAgg,
+    usage: &UsageView<'_>,
     tasks: &[TaskLifecycle],
     models: &[EfficiencyModelRow],
     headroom_by_bucket: &BTreeMap<String, BucketHeadroom>,
     win: &AuditWindow<'_>,
     violations: &mut Vec<HealthViolation>,
 ) -> ProviderMetricsOut {
+    let cur_samples = usage.cur_samples;
+    let cur_agg = usage.cur_agg;
     let cur_start_ms = win.cur_start_ms;
     let now_ms = win.now_ms;
     let opts = win.opts;
@@ -1440,7 +1449,7 @@ fn analyze_providers_and_quota(
     // 3a. Same-provider concentration vs confirmed idle sibling headroom.
     // Key by `(provider, bare_model)` so a model name served by multiple providers never sums
     // cross-provider input over one provider's denominator (or treats `<provider>:<model>` as idle).
-    if cur_samples.len() >= opts.min_samples && cur_agg.total_input > 0 {
+    if cur_agg.calls_total >= opts.min_samples && cur_agg.total_input > 0 {
         let mut by_model: BTreeMap<(String, String), (u64, usize)> = BTreeMap::new();
         let mut input_by_provider: BTreeMap<String, u64> = BTreeMap::new();
         for s in cur_samples {
@@ -1448,7 +1457,7 @@ fn analyze_providers_and_quota(
             let bare = bare_model_id(&s.provider, &s.model).to_string();
             let e = by_model.entry((s.provider.clone(), bare)).or_insert((0, 0));
             e.0 = e.0.saturating_add(inp);
-            e.1 += 1;
+            e.1 = e.1.saturating_add(s.call_count);
             let p_tot = input_by_provider.entry(s.provider.clone()).or_insert(0);
             *p_tot = p_tot.saturating_add(inp);
         }
@@ -1560,7 +1569,7 @@ fn analyze_providers_and_quota(
     let mut by_model_ttft: BTreeMap<&str, (Vec<f64>, Vec<f64>)> = BTreeMap::new();
     let mut all_warm_ttft: Vec<f64> = Vec::new();
     let mut all_cold_ttft: Vec<f64> = Vec::new();
-    for s in cur_samples {
+    for s in usage.cur_seq.iter().chain(usage.extra_cold_ttft.iter()) {
         let Some(ttft) = s.ttft_ms else { continue };
         let Some((cr, _unc, tot)) = s.cache_capable_split() else { continue };
         let frac = cr as f64 / tot as f64;
@@ -1613,12 +1622,20 @@ fn analyze_providers_and_quota(
         }
     }
 
-    // 3d. Failover / pool-hop cache-bust waste.
-    if cur_samples.len() >= opts.min_samples && cur_agg.uncached_input > 0 {
-        let mut by_session: BTreeMap<(&str, &str), Vec<&UsageSample>> = BTreeMap::new();
-        for s in cur_samples {
+    // 3d. Failover / pool-hop cache-bust waste (normalized to the sampled sequence slice's
+    // uncached input so stratified sampling never dilutes the ratio).
+    let seq_uncached_input: u64 = usage
+        .cur_seq
+        .iter()
+        .filter(|s| s.total_input_tokens().is_some())
+        .fold(0u64, |acc, s| {
+            acc.saturating_add(s.uncached_tokens().unwrap_or(0))
+        });
+    if usage.cur_seq.len() >= opts.min_samples && seq_uncached_input > 0 {
+        let mut by_session: BTreeMap<(usize, &str, &str), Vec<&UsageSample>> = BTreeMap::new();
+        for s in usage.cur_seq {
             by_session
-                .entry((s.agent_id.as_str(), s.session_key.as_str()))
+                .entry((s.stratum, s.agent_id.as_str(), s.session_key.as_str()))
                 .or_default()
                 .push(s);
         }
@@ -1645,7 +1662,7 @@ fn analyze_providers_and_quota(
                 }
             }
         }
-        let hop_pct = (hop_uncached_waste as f64 / cur_agg.uncached_input as f64) * 100.0;
+        let hop_pct = (hop_uncached_waste as f64 / seq_uncached_input as f64) * 100.0;
         out.failover_hop_waste_pct = Some(hop_pct);
         if hop_pct > 3.0 {
             violations.push(HealthViolation {

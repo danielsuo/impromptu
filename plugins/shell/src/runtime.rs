@@ -498,12 +498,13 @@ impl ShellRuntime {
                 let tc_val = payload.get("call").unwrap_or(payload);
                 let tc = serde_json::from_value::<ToolCall>(tc_val.clone())
                     .map_err(|e| bad(format!("invalid tool.call payload: {e}")))?;
+                let ws_cwd = trusted_workspace_cwd(trusted);
                 if let Some(ref policy) = self.safe_shell {
-                    crate::safe_shell_for_workspace(policy, trusted_workspace_cwd(trusted))
+                    crate::safe_shell_for_workspace(policy, ws_cwd)
                         .check_tool_call(&tc)
                         .map_err(|e| RpcError::new(RpcErrorCode::Forbidden, e))?;
                 }
-                Ok(self.record_tool_call(&tc))
+                Ok(self.record_tool_call(&tc, trusted))
             }
             EVENT_TOOL_DONE => {
                 if !self.loop_breaker_enabled {
@@ -528,22 +529,33 @@ impl ShellRuntime {
         }
     }
 
-    fn record_tool_call(&mut self, tc: &ToolCall) -> EventHandleResult {
+    fn record_tool_call(
+        &mut self,
+        tc: &ToolCall,
+        trusted: &BTreeMap<String, Value>,
+    ) -> EventHandleResult {
         if !self.loop_breaker_enabled {
             return EventHandleResult::default();
         }
-        self.lb_state.on_tool_call(&self.loop_breaker, tc);
+        let workspace_root = trusted_workspace_cwd(trusted)
+            .or_else(|| trusted_path(trusted, "spawn_cwd"))
+            .or_else(|| self.safe_shell.as_ref().and_then(SafeShell::check_root_cwd));
+        self.lb_state.on_tool_call_in(&self.loop_breaker, tc, workspace_root);
         self.lb_result(Vec::new())
     }
 }
 
-fn trusted_workspace_cwd(trusted: &BTreeMap<String, Value>) -> Option<&Path> {
+fn trusted_path<'a>(trusted: &'a BTreeMap<String, Value>, key: &str) -> Option<&'a Path> {
     trusted
-        .get("workspace_cwd")
+        .get(key)
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(Path::new)
+}
+
+fn trusted_workspace_cwd(trusted: &BTreeMap<String, Value>) -> Option<&Path> {
+    trusted_path(trusted, "workspace_cwd")
 }
 
 fn spawn_cfg_source(idx: usize, s: &SourceSpec, slot: &PluginPeerSlot) {
@@ -778,7 +790,7 @@ fn plugin_builder_with_opts(
                     }
                     let mut g = lock_or_recover(&rt_ev);
                     let r = g.as_mut().ok_or_else(before_hello)?;
-                    return Ok(r.record_tool_call(&tc));
+                    return Ok(r.record_tool_call(&tc, &trusted));
                 }
                 let mut g = lock_or_recover(&rt_ev);
                 let r = g.as_mut().ok_or_else(before_hello)?;

@@ -81,7 +81,7 @@ pub const META_FORK_CONSUMED_SEQS: &str = "fork_consumed_seqs";
 pub const META_LAST_TURN_DONE_MS: &str = "last_turn_done_ms";
 
 const MAX_ACTIVE_TOOL_CHARS: usize = 64;
-const MAX_FORK_CONSUMED_SEQS: usize = 64;
+const MAX_FORK_CONSUMED_SEQS: usize = 512;
 
 /// All ephemeral per-turn `meta` keys cleared on turn end, offline, retire, or restart.
 pub const ACTIVE_TURN_META_KEYS: &[&str] = &[
@@ -1078,26 +1078,63 @@ pub(crate) fn actor_fork_consumed_contains(actor: &Actor, seq: u64) -> bool {
             .is_some_and(|arr| arr.iter().filter_map(Value::as_u64).any(|s| s == seq))
 }
 
-fn merge_fork_consumed_seqs(existing: Option<&Actor>, add: impl IntoIterator<Item = u64>) -> Option<Vec<u64>> {
-    let mut seqs: Vec<u64> = existing
+fn merge_fork_consumed_seqs(
+    existing: Option<&Actor>,
+    consumed_floor: u64,
+    add: impl IntoIterator<Item = u64>,
+) -> Option<Vec<u64>> {
+    let orig: Vec<u64> = existing
         .and_then(|a| a.meta.get(META_FORK_CONSUMED_SEQS))
         .and_then(Value::as_array)
         .map(|arr| arr.iter().filter_map(Value::as_u64).filter(|&s| s > 0).collect())
         .unwrap_or_default();
-    let orig_len = seqs.len();
+    let mut seqs = orig.clone();
     for s in add {
         if s > 0 && !seqs.contains(&s) {
             seqs.push(s);
         }
     }
-    if seqs.len() == orig_len {
-        return None;
+    if seqs.len() > MAX_FORK_CONSUMED_SEQS {
+        // Prune entries already at or below the contiguous `consumed_wake_seq` floor before
+        // FIFO-evicting so stale entries never displace out-of-order consumed wakes above the
+        // floor (while retaining recent entries below the cap for `recovered_wake_seq` dedup).
+        seqs.retain(|&s| s > consumed_floor);
     }
     if seqs.len() > MAX_FORK_CONSUMED_SEQS {
         let drop_n = seqs.len() - MAX_FORK_CONSUMED_SEQS;
         seqs.drain(0..drop_n);
     }
-    Some(seqs)
+    (seqs != orig).then_some(seqs)
+}
+
+/// Monotonically advances `actor.meta.consumed_wake_seq` to at least `floor_seq` when the
+/// contiguous watcher cursor advances outside a trunk turn (e.g. via `ack_seq`), pruning
+/// `fork_consumed_seqs` entries `<= floor_seq` if the list exceeds `MAX_FORK_CONSUMED_SEQS`.
+pub(crate) fn advance_consumed_wake_seq(
+    store: &Store,
+    principal: &str,
+    floor_seq: u64,
+) -> Result<Option<Actor>, String> {
+    let clean = strip_agent_prefix(principal);
+    if floor_seq == 0 || clean.is_empty() {
+        return Ok(None);
+    }
+    let Some(actor) = actor_get(store, clean)? else {
+        return Ok(None);
+    };
+    let prev = actor.meta.get(META_CONSUMED_WAKE_SEQ).and_then(Value::as_u64).unwrap_or(0);
+    let next = prev.max(floor_seq);
+    let mut patch = Vec::new();
+    if next > prev {
+        patch.push((META_CONSUMED_WAKE_SEQ.into(), Some(json!(next))));
+    }
+    if let Some(pruned) = merge_fork_consumed_seqs(Some(&actor), next, std::iter::empty()) {
+        patch.push((META_FORK_CONSUMED_SEQS.into(), Some(json!(pruned))));
+    }
+    if patch.is_empty() {
+        return Ok(Some(actor));
+    }
+    actor_patch_meta(store, &Caller::new(clean), clean, patch, None)
 }
 
 /// Records the `wake.seq` and `source_seq` values handled by a completed prefix fork on its trunk
@@ -1125,7 +1162,8 @@ pub fn record_fork_consumed_wake(
             extra.push(s);
         }
     });
-    let Some(seqs) = merge_fork_consumed_seqs(Some(&actor), extra) else {
+    let floor = actor.meta.get(META_CONSUMED_WAKE_SEQ).and_then(Value::as_u64).unwrap_or(0);
+    let Some(seqs) = merge_fork_consumed_seqs(Some(&actor), floor, extra) else {
         return Ok(Some(actor));
     };
     actor_patch_meta(
@@ -1191,9 +1229,11 @@ pub(crate) fn record_turn_end_bounded(
     if next_consumed > 0 {
         patch.push((META_CONSUMED_WAKE_SEQ.into(), Some(json!(next_consumed))));
     }
-    if let Some(next_fork_seqs) =
-        merge_fork_consumed_seqs(existing.as_ref(), out_of_order_seqs.iter().copied())
-    {
+    if let Some(next_fork_seqs) = merge_fork_consumed_seqs(
+        existing.as_ref(),
+        next_consumed,
+        out_of_order_seqs.iter().copied(),
+    ) {
         patch.push((META_FORK_CONSUMED_SEQS.into(), Some(json!(next_fork_seqs))));
     }
     actor_patch_meta(store, &Caller::new(clean), clean, patch, None)

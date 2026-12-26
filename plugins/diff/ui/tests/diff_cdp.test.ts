@@ -12,7 +12,7 @@
 // - Keyboard shortcuts, ARIA, 4 themes + `data-contrast="more"`, 0px overflow & >= 44px touch targets at
 //   `375x812`, `443x862`, and `1440x900`.
 import assert from 'node:assert/strict';
-import { type ChildProcess, spawn } from 'node:child_process';
+import { type ChildProcess, execFileSync, spawn } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -22,6 +22,13 @@ import { fileURLToPath } from 'node:url';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(HERE, '..', '..', '..', '..');
+const DIFF_SHORTCUTS = JSON.parse(
+  execFileSync(
+    'python3',
+    ['-c', 'import json,sys,tomllib; print(json.dumps(tomllib.loads(open(sys.argv[1]).read()).get("ui",{}).get("shortcuts",[])))', resolve(REPO_ROOT, 'plugins/diff/plugin.toml')],
+    { encoding: 'utf8' },
+  ),
+) as Array<Record<string, unknown>>;
 const REQUIRE_CDP = process.env['IMP_REQUIRE_CDP'] === '1';
 const HASH = '0123456789abcdef';
 const ONE_PX_PNG = Buffer.from(
@@ -483,6 +490,7 @@ describe('plugins/diff/ui CDP', { skip: !CHROME && !REQUIRE_CDP }, () => {
               focus: true,
               search: { enabled: true, label: 'Diff', placeholder: 'Search diff\u2026', icon: 'code' },
             }],
+            shortcuts: DIFF_SHORTCUTS,
           }],
           disabled: [],
         });
@@ -977,7 +985,7 @@ describe('plugins/diff/ui CDP', { skip: !CHROME && !REQUIRE_CDP }, () => {
         document.dispatchEvent(new KeyboardEvent('keydown', { key: 'r', bubbles: true, cancelable: true }));
         document.dispatchEvent(new KeyboardEvent('keydown', { key: 'j', bubbles: true, cancelable: true }));
         document.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', bubbles: true, cancelable: true }));
-        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'J', bubbles: true, cancelable: true }));
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'J', shiftKey: true, bubbles: true, cancelable: true }));
         document.dispatchEvent(new KeyboardEvent('keydown', { key: 'u', bubbles: true, cancelable: true }));
       `);
       const end = Date.now() + 5000;
@@ -1043,7 +1051,7 @@ describe('plugins/diff/ui CDP', { skip: !CHROME && !REQUIRE_CDP }, () => {
       await evalJs(cdp, `
         document.activeElement?.blur?.();
         for (const k of [']', '[', 'K', 'U', 'c']) {
-          document.dispatchEvent(new KeyboardEvent('keydown', { key: k, bubbles: true, cancelable: true }));
+          document.dispatchEvent(new KeyboardEvent('keydown', { key: k, shiftKey: k === 'K' || k === 'U', bubbles: true, cancelable: true }));
         }
       `);
       await waitFor(cdp, `document.querySelector('[data-part="comment-composer"]')`, 'composer for escape');

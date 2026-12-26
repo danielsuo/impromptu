@@ -521,6 +521,70 @@ describe('plugins/diff/ui — manifest, budgets, purity, and domain model', () =
     assert.equal(wb3.defaultPrevented, false);
     ac.abort();
   });
+
+  it('routes all 17 Diff shortcuts through CommandSpec (0 ad-hoc doc keydown map, snapshot-gated picker j/k, Tier-2 list nav)', () => {
+    const et = new EventTarget();
+    const fakeDoc = Object.assign(et, { activeElement: null, querySelector: () => null }) as unknown as Document;
+    const ac = new AbortController();
+    const calls: string[] = [];
+    let hasSnap = false;
+    const cmds = new Map<string, { readonly id: string; readonly run: (a: Record<string, unknown>, c: { source: string; target: Element | null }) => unknown }>();
+    const cb = {
+      onStepHunk: (d: -1 | 1) => calls.push(`hunk:${d}`),
+      onStepUnit: (d: -1 | 1) => calls.push(`unit:${d}`),
+      onPivot: () => calls.push('pivot'),
+      onToggleMode: () => calls.push('mode'),
+      onToggleWrap: () => calls.push('wrap'),
+      onToggleBlame: () => calls.push('blame'),
+    } as unknown as Parameters<typeof dom.bindDiffKeys>[2];
+    dom.bindDiffKeys(fakeDoc, ac.signal, cb, {
+      isActive: () => true,
+      hasSnapshot: () => hasSnap,
+      onEscape: () => false,
+      onPickerStep: (d: -1 | 1) => { calls.push(`picker:${d}`); return true; },
+      stepComment: (d, u) => calls.push(`cmt:${d}:${u ? 'u' : 'a'}`),
+      expandContext: () => calls.push('expand'),
+      toggleReviewed: () => calls.push('reviewed'),
+      focusFilter: () => calls.push('filter'),
+      toggleMultiHunk: () => calls.push('multi'),
+      openComment: () => calls.push('comment'),
+      registerCommand: (spec) => { cmds.set(spec.id, spec as unknown as { readonly id: string; readonly run: (a: Record<string, unknown>, c: { source: string; target: Element | null }) => unknown }); },
+    });
+    assert.equal(cmds.size, 17, 'all 17 diff shortcut commands registered');
+
+    // Direct doc keydown never fires legacy hardcoded shortcut map (only Escape stays on doc).
+    hasSnap = true;
+    for (const key of ['j', 'k', 'J', 'K', 'u', 'U', '[', ']', 'm', 's', 'w', 'e', 'b', 'r', 'g', 'c', 'C']) {
+      const ev = Object.assign(new Event('keydown', { cancelable: true }), { key });
+      fakeDoc.dispatchEvent(ev);
+      assert.equal(ev.defaultPrevented, false, `doc keydown must not intercept ${key}`);
+    }
+    assert.deepEqual(calls, []);
+
+    // Without a snapshot, only diff.hunk.{next,prev} route to picker stepping; the other 15 no-op.
+    hasSnap = false;
+    for (const spec of cmds.values()) spec.run({}, { source: 'keyboard', target: null });
+    assert.deepEqual(calls, ['picker:1', 'picker:-1']);
+
+    // With a snapshot, all 17 dispatch; keyboard source blocks inside <imp-filter-box> while omnibox source runs.
+    calls.length = 0;
+    hasSnap = true;
+    const inFilter = { nodeType: 1, tagName: 'BUTTON', hasAttribute: () => false, getAttribute: () => null, closest: (s: string) => (s.includes('imp-filter-box') ? {} : null) } as unknown as Element;
+    cmds.get('diff.comment.open')!.run({}, { source: 'keyboard', target: inFilter });
+    assert.deepEqual(calls, [], 'keyboard shortcut ignored inside imp-filter-box');
+    cmds.get('diff.comment.open')!.run({}, { source: 'omnibox', target: inFilter });
+    assert.deepEqual(calls, ['comment'], 'omnibox invocation remains allowed');
+
+    // handleListNavKey handles Tier-2 ArrowDown/Home/End and ignores j/k.
+    const focused: number[] = [];
+    const items = [0, 1].map((i) => ({ focus: () => focused.push(i), contains: () => false }));
+    const list = { ownerDocument: { activeElement: items[0] }, querySelectorAll: () => items } as unknown as HTMLElement;
+    const mk = (key: string) => Object.assign(new Event('keydown', { cancelable: true }), { key }) as unknown as KeyboardEvent;
+    assert.equal(dom.handleListNavKey(mk('j'), list, '.df-picker-row'), false);
+    assert.equal(dom.handleListNavKey(mk('ArrowDown'), list, '.df-picker-row'), true);
+    assert.deepEqual(focused, [1]);
+    ac.abort();
+  });
 });
 
 interface MockReq {
@@ -786,38 +850,44 @@ describe('plugins/diff/ui — S7a peekPage SWR, single-flight GETs, and bounded 
       t.mock.timers.tick(200);
       assert.equal(mock.reqs.length, 0, 'rapid < 80ms hovers must fire 0 GETs');
 
-      // Dwelling 79 ms fires 0; at 80 ms fires at most 2 concurrent low-priority GETs out of 5.
+      // Dwelling 79 ms fires 0; at 80 ms @imp/core/prefetch governs HTTP/1.1 concurrency at 1 (4 queued).
       d.dwellPrefetch('hover', () => [0, 1, 2, 3, 4].map((i) => ({
         kind: 'file' as const, changeRef: 'git:HEAD', snapHash: 'sh-1', path: `s${i}.rs`,
       })));
       t.mock.timers.tick(79);
       assert.equal(mock.reqs.length, 0);
       t.mock.timers.tick(1);
-      assert.equal(mock.reqs.length, 2);
-      assert.equal(mock.getMaxActive(), 2);
+      assert.equal(mock.reqs.length, 1);
+      assert.equal(mock.getMaxActive(), 1);
       assert.equal(mock.reqs[0]!.priority, 'low');
-      assert.equal(mock.reqs[1]!.priority, 'low');
-      assert.equal(d.cacheStats().prefetchQueued, 3);
+      assert.equal(d.cacheStats().prefetchQueued, 4);
 
-      // Leaving cancels the 3 unstarted queued hover prefetches.
+      // Leaving cancels unpromoted in-flight + queued hover prefetches; pointerdown promotes at 0 ms
+      // and preempts an active background hover/lookahead slot to keep concurrency <= 1.
       d.cancelDwell('hover');
       assert.equal(d.cacheStats().prefetchQueued, 0);
+      assert.equal(mock.reqs[0]!.aborted, true, 'leaving cancels unpromoted hover prefetch');
 
-      // pointerdown promotes immediately at 0 ms, preempting 1 background dwell slot to keep concurrency <= 2.
+      d.dwellPrefetch('hover', () => [{ kind: 'file', changeRef: 'git:HEAD', snapHash: 'sh-1', path: 'bg.rs' }]);
+      t.mock.timers.tick(80);
+      const bgReq = mock.reqs.at(-1)!;
+      assert.match(bgReq.url, /path=bg\.rs/);
+      assert.equal(bgReq.aborted, false);
+      const countBeforeHot = mock.reqs.length;
       d.promotePrefetch([{ kind: 'file', changeRef: 'git:HEAD', snapHash: 'sh-1', path: 'hot.rs' }]);
-      assert.equal(mock.reqs[0]!.aborted, true, 'preempted oldest unpromoted prefetch');
-      assert.equal(mock.reqs.length, 3);
-      assert.match(mock.reqs[2]!.url, /path=hot\.rs/);
-      assert.equal(mock.getMaxActive(), 2, 'concurrency stays <= 2 during promotion');
+      assert.equal(bgReq.aborted, true, 'preempted unpromoted background prefetch');
+      assert.equal(mock.reqs.length, countBeforeHot + 1);
+      const hotReq = mock.reqs.at(-1)!;
+      assert.match(hotReq.url, /path=hot\.rs/);
+      assert.equal(mock.getMaxActive(), 1, 'HTTP/1.1 concurrency stays <= 1 during promotion');
 
-      // Click joins hot.rs single-flight (0 dup GETs), then cancelPrefetches aborts unrelated s1.rs only.
+      // Click joins hot.rs single-flight (0 dup GETs), then cancelPrefetches preserves the consumed GET.
       const fgAc = new AbortController();
       const hotP = d.getFile('git:HEAD', 'sh-1', 'hot.rs', false, undefined, fgAc.signal);
       d.cancelPrefetches();
-      assert.equal(mock.reqs.length, 3, 'click shares in-flight promoted GET');
-      assert.equal(mock.reqs[1]!.aborted, true, 'unrelated background prefetch cancelled on navigation');
-      assert.equal(mock.reqs[2]!.aborted, false, 'joined foreground GET survives cancelPrefetches');
-      mock.reqs[2]!.resolve(jsonRes(mkFileDiff('hot.rs', 'sh-1', 'hot-body'), 200, { etag: 'W/"hot-1"' }));
+      assert.equal(mock.reqs.length, countBeforeHot + 1, 'click shares in-flight promoted GET');
+      assert.equal(hotReq.aborted, false, 'joined foreground GET survives cancelPrefetches');
+      hotReq.resolve(jsonRes(mkFileDiff('hot.rs', 'sh-1', 'hot-body'), 200, { etag: 'W/"hot-1"' }));
       const hot = await hotP;
       assert.equal(hot.hunks[0]!.lines[0]!.text, 'hot-body');
 
@@ -844,7 +914,7 @@ describe('plugins/diff/ui — S7a peekPage SWR, single-flight GETs, and bounded 
       // Freshly prefetched snapshot marks freshPrefetch once within window, then clears on consume.
       d.promotePrefetch([{ kind: 'snapshot', changeRef: 'git:pf' }]);
       mock.reqs[5]!.resolve(jsonRes(mkSnap([mkFile({ path: 'a.rs' })], { change_ref: 'git:pf' })));
-      await flushTicks();
+      await flushTicks(20);
       nowMs += 500;
       assert.equal(d.peekSnapshot('git:pf', '', '', undefined, true)?.freshPrefetch, true);
       assert.equal(d.peekSnapshot('git:pf', '', '', undefined, true)?.freshPrefetch, false);
@@ -1102,23 +1172,22 @@ describe('plugins/diff/ui — S7a peekPage SWR, single-flight GETs, and bounded 
       await flushTicks(12);
       const s0Req = coldMock.reqs.find((r) => r.url.includes('path=s0.rs'));
       assert.ok(s0Req, 'expanded slice[0] file fetched');
-      assert.equal(coldMock.reqs.some((r) => r.url.includes('path=s1.rs')), false, 'slice[1] waits for 80ms dwell');
+      assert.equal(coldMock.reqs.some((r) => r.url.includes('path=s1.rs')), false, 'slice[1] lookahead yields while foreground s0.rs is in flight');
       s0Req.resolve(jsonRes(mkFileDiff('s0.rs', 'H1', 's0-h1', 'git:HEAD', 'h0')));
       await flushTicks(20);
       h1.flushRaf();
 
-      t.mock.timers.tick(80);
       const s1Reqs = coldMock.reqs.filter((r) => r.url.includes('path=s1.rs'));
-      assert.equal(s1Reqs.length, 1, 'slice[i+1] prefetched on dwell');
+      assert.equal(s1Reqs.length, 1, 'slice[i+1] prefetched via lookahead once s0.rs completes');
       assert.equal(s1Reqs[0]!.priority, 'low');
       assert.equal(coldMock.reqs.some((r) => r.url.includes('path=s2.rs')), false, 'slice[i+2] not prefetched yet');
 
-      // Keyboard focus dwell < 80ms on sl-2 cancels on focusout; pointerdown promotes at 0ms and joins click.
+      // Keyboard focus dwell < 120ms on sl-2 cancels on focusout; pointerdown promotes at 0ms and joins click.
       const sl2Btn = mkFakeTarget({ cls: 'df-slice-nav-btn', dataset: { sliceId: 'sl-2' } });
       h1.fireIntent('focusin', sl2Btn);
-      t.mock.timers.tick(60);
-      h1.fireIntent('focusout', sl2Btn);
       t.mock.timers.tick(100);
+      h1.fireIntent('focusout', sl2Btn);
+      t.mock.timers.tick(150);
       assert.equal(coldMock.reqs.some((r) => r.url.includes('path=s2.rs')), false, 'focus-move cancelled dwell');
 
       h1.fireIntent('pointerdown', sl2Btn, { button: 0 });

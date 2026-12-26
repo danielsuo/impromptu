@@ -807,3 +807,51 @@ description = "Open Tasks directly on the Pipeline stages, lanes, items, and tre
 door = "read"
 target = "?view=tasks&tab=pipeline"
 aliases = ["tasks pipeline", "/tasks pipeline"]
+
+[[ui.shortcuts]]
+command = "tasks.tab.global"
+chord = "1"
+when = "view.id == 'tasks' && !focus.editable && !focus.capture && !overlay.open"
+title = "Tasks: Global"
+description = "Switch to the Global Tasks tab."
+door = "read"
+
+[[ui.shortcuts]]
+command = "tasks.tab.explore"
+chord = "2"
+when = "view.id == 'tasks' && !focus.editable && !focus.capture && !overlay.open"
+title = "Tasks: Explore"
+description = "Switch to the Explore Tasks tab."
+door = "read"
+
+[[ui.shortcuts]]
+command = "tasks.tab.pipeline"
+chord = "3"
+when = "view.id == 'tasks' && !focus.editable && !focus.capture && !overlay.open"
+title = "Tasks: Pipeline"
+description = "Switch to the Pipeline Tasks tab."
+door = "read"
+
+[[ui.shortcuts]]
+command = "tasks.cursor.next"
+chord = "j"
+when = "view.id == 'tasks' && !focus.editable && !focus.capture && !overlay.open"
+title = "Tasks: Next row"
+description = "Move cursor to the next visible Tasks row."
+door = "read"
+
+[[ui.shortcuts]]
+command = "tasks.cursor.prev"
+chord = "k"
+when = "view.id == 'tasks' && !focus.editable && !focus.capture && !overlay.open"
+title = "Tasks: Previous row"
+description = "Move cursor to the previous visible Tasks row."
+door = "read"
+
+[[ui.shortcuts]]
+command = "tasks.search"
+chord = "/"
+when = "view.id == 'tasks' && !focus.editable && !focus.capture && !overlay.open"
+title = "Tasks: Search"
+description = "Open page-scoped Tasks search."
+door = "read"

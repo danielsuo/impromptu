@@ -10,5 +10,5 @@ const o=e({type:'object',additionalProperties:false,properties:e({session:n,runt
 const u=e({schemaVersion:1,kind:r,title:'Agent Runtimes',description:'Peer agent runtime & model picker, 1-click setup & write-only Secret Vault, inline approvals/questions/elicitations, file checkpoints & revert, and unified effective_bucket_key quota pills.',icon:'terminal',mode:'module',capabilities:s,paramsSchema:o});
 let i=null;
 function a(e,r={}){e.register(u,{trust:'first-party',allowFirstParty:true,replace:true,...(r.signal?{signal:r.signal}:{}),factory(n,t){if(t.signal.aborted||r.signal?.aborted)return;if(i){i.mountAgentsView(n,t,r);return}return import('./agents_panel.js').then(e=>{i=e;if(!t.signal.aborted&&!r.signal?.aborted)e.mountAgentsView(n,t,r)})}})}
-function f(e,t){a(e,t)}
+function f(t,e){a(t,e);if(typeof e?.registerCommand==='function'){e.registerCommand({id:'agents.runtimes.open',title:'Agent Runtimes',description:'Open peer Agent Runtimes sessions, approvals, and checkpoints.',category:'Agents',icon:'terminal',door:'read',capabilities:['ui.navigate'],run:()=>{e.navigate?.({view:'runtimes'});return{view:'runtimes'}}},e.signal)}}
 export{r as AGENTS_RUNTIMES_VIEW_ID,s as AGENTS_RUNTIMES_CAPABILITIES,o as AGENTS_RUNTIMES_PARAMS_SCHEMA,u as AGENTS_RUNTIMES_MANIFEST,a as registerAgentsWidgets,f as registerWidgets};

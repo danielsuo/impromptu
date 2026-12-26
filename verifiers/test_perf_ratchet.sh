@@ -262,6 +262,8 @@ import sys, tomllib
 d = tomllib.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
 assert d["schema_version"] == 1
 assert d["policy"]["deterministic_slack_pct"] == 0
+assert d["policy"]["byte_hysteresis_pct"] == 1.5
+assert d["policy"]["byte_hysteresis_min_bytes"] == 1024
 assert d["policy"]["timing_headroom_pct"] == 5
 assert d["policy"]["auto_tighten_min_improvement_pct"] == 10
 assert d["policy"]["new_plugin_allowance_gz_bytes"] == 35840
@@ -713,6 +715,120 @@ printf 'import { core } from "@imp/core/index.js";\nexport function boot() { ret
   > "${FIX}/plugins/workbench/ui/dist/boot.js"
 rm -f "${FIX}/ui/src/asset_pack.rs" "${FIX}/ui/components/dist/extra.js" \
   "${FIX}/ui/components/extra.css" "${FIX}/ui/components/btn.css" "${PACK_BASE}"
+cp "${BASE}" "${FIX}/verifiers/perf_ratchet.toml"
+
+# Calibrated byte hysteresis: warn in (cap, hard], fail closed above hard, strict 0 on
+# counts/hard-0/unlisted plugins/lazy chunks, clamped to [targets], monotonic-protected.
+HYST_BASE="${TMP_ROOT}/hyst_base.toml"
+HYST_LEGACY="${TMP_ROOT}/hyst_legacy.toml"
+DEMO_ORIG="${TMP_ROOT}/demo_orig.js"
+cp "${FIX}/plugins/demo/ui/dist/index.js" "${DEMO_ORIG}"
+"${PYTHON_BIN}" - "${FIX}/plugins/demo/ui/dist/index.js" <<'PY'
+import hashlib, sys
+from pathlib import Path
+blob = "".join(hashlib.sha256(f"hyst-{i}".encode()).hexdigest() for i in range(60))
+Path(sys.argv[1]).write_text(f'export const demo = "{blob}";\n', encoding="utf-8")
+PY
+TMPDIR="${SCRATCH_TMP}" bash "${RATCHET_SH}" --root "${FIX}" --print-baseline > "${HYST_BASE}"
+read -r H_WS H_DEMO H_PRE < <("${PYTHON_BIN}" - "${HYST_BASE}" <<'PY'
+import sys, tomllib
+from pathlib import Path
+d = tomllib.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+assert d["policy"]["byte_hysteresis_pct"] == 0
+assert d["policy"]["byte_hysteresis_min_bytes"] == 0
+print(d["metrics"]["workspace_js_gz_bytes"], d["plugin_entry_gz_bytes"]["demo"], d["metrics"]["cold_root_modulepreload_count"])
+PY
+)
+# Raising hysteresis above a locked-0 base requires [ratchet-waiver].
+cp "${HYST_BASE}" "${FIX}/verifiers/perf_ratchet.toml"
+set_toml_key "${FIX}/verifiers/perf_ratchet.toml" "policy" "byte_hysteresis_pct" "0.5"
+expect_fail_contains "raising policy.byte_hysteresis_pct without waiver fails" \
+  "raised \`policy.byte_hysteresis_pct\`" --root "${FIX}" --base "${HYST_BASE}"
+set_toml_key "${FIX}/verifiers/perf_ratchet.toml" "policy" "byte_hysteresis_pct" "__DELETE__"
+expect_fail_contains "removing policy.byte_hysteresis_pct without waiver fails" \
+  "removed ceiling \`policy.byte_hysteresis_pct\`" --root "${FIX}" --base "${HYST_BASE}"
+# Legacy base omitting optional keys accepts <= calibrated caps (1.5% / 1024B) and rejects above.
+cp "${HYST_BASE}" "${HYST_LEGACY}"
+set_toml_key "${HYST_LEGACY}" "policy" "byte_hysteresis_pct" "__DELETE__"
+set_toml_key "${HYST_LEGACY}" "policy" "byte_hysteresis_min_bytes" "__DELETE__"
+cp "${HYST_LEGACY}" "${FIX}/verifiers/perf_ratchet.toml"
+set_toml_key "${FIX}/verifiers/perf_ratchet.toml" "policy" "byte_hysteresis_pct" "1.5"
+set_toml_key "${FIX}/verifiers/perf_ratchet.toml" "policy" "byte_hysteresis_min_bytes" "1024"
+expect_pass "legacy base allows adding calibrated byte hysteresis (1.5% / 1024B)" \
+  --root "${FIX}" --base "${HYST_LEGACY}"
+set_toml_key "${FIX}/verifiers/perf_ratchet.toml" "policy" "byte_hysteresis_pct" "1.6"
+expect_fail_contains "legacy base rejects byte_hysteresis_pct above calibrated cap" \
+  "exceeds calibrated cap \`1.5\`" --root "${FIX}" --base "${HYST_LEGACY}"
+set_toml_key "${FIX}/verifiers/perf_ratchet.toml" "policy" "byte_hysteresis_pct" "1.5"
+set_toml_key "${FIX}/verifiers/perf_ratchet.toml" "policy" "byte_hysteresis_min_bytes" "1025"
+expect_fail_contains "legacy base rejects byte_hysteresis_min_bytes above calibrated cap" \
+  "exceeds calibrated cap \`1024\`" --root "${FIX}" --base "${HYST_LEGACY}"
+# Within (cap, hard] warns with [perf-byte-hysteresis] and exits 0 (min_bytes floor).
+set_toml_key "${HYST_BASE}" "policy" "byte_hysteresis_pct" "1.5"
+set_toml_key "${HYST_BASE}" "policy" "byte_hysteresis_min_bytes" "1024"
+cp "${HYST_BASE}" "${FIX}/verifiers/perf_ratchet.toml"
+set_toml_key "${FIX}/verifiers/perf_ratchet.toml" "metrics" "workspace_js_gz_bytes" "$((H_WS - 400))"
+set_toml_key "${FIX}/verifiers/perf_ratchet.toml" "plugin_entry_gz_bytes" "demo" "$((H_DEMO - 400))"
+run_ratchet --root "${FIX}" --base "${HYST_BASE}"
+if [[ "${LAST_RC}" -eq 0 && "${LAST_OUT}" == *"[perf-byte-hysteresis]"* && "${LAST_OUT}" == *"metrics.workspace_js_gz_bytes"* && "${LAST_OUT}" == *"plugin \`demo\`"* ]]; then
+  pass "byte drift within (cap, hard] passes with [perf-byte-hysteresis] warnings"
+else
+  fail "expected hysteresis warning pass (rc=${LAST_RC})" "${LAST_OUT}"
+fi
+# Exceeding hard ceiling (genuine bloat) still fails closed with perf-byte-ratchet.
+set_toml_key "${FIX}/verifiers/perf_ratchet.toml" "metrics" "workspace_js_gz_bytes" "$((H_WS - 1300))"
+expect_fail_contains "byte bloat above hard ceiling fails closed (workspace_js)" \
+  "exceeds hard ceiling" --root "${FIX}" --base "${HYST_BASE}"
+# Percentage branch (min_bytes=0, pct=20): ~+10% warns, ~+40% fails closed.
+cp "${HYST_BASE}" "${FIX}/verifiers/perf_ratchet.toml"
+set_toml_key "${FIX}/verifiers/perf_ratchet.toml" "policy" "byte_hysteresis_pct" "20"
+set_toml_key "${FIX}/verifiers/perf_ratchet.toml" "policy" "byte_hysteresis_min_bytes" "0"
+set_toml_key "${FIX}/verifiers/perf_ratchet.toml" "metrics" "workspace_js_gz_bytes" "$((H_WS * 90 / 100))"
+run_ratchet --root "${FIX}" --base "${FIX}/verifiers/perf_ratchet.toml"
+if [[ "${LAST_RC}" -eq 0 && "${LAST_OUT}" == *"[perf-byte-hysteresis]"* ]]; then
+  pass "percentage hysteresis warns and passes within pct ceiling"
+else
+  fail "expected percentage hysteresis pass (rc=${LAST_RC})" "${LAST_OUT}"
+fi
+set_toml_key "${FIX}/verifiers/perf_ratchet.toml" "metrics" "workspace_js_gz_bytes" "$((H_WS * 70 / 100))"
+expect_fail_contains "percentage hysteresis fails closed above pct ceiling" \
+  "exceeds hard ceiling" --root "${FIX}" --base "${FIX}/verifiers/perf_ratchet.toml"
+# Hard-0 ceiling stays 0 even with byte_hysteresis_min_bytes=1024.
+cp "${HYST_BASE}" "${FIX}/verifiers/perf_ratchet.toml"
+set_toml_key "${FIX}/verifiers/perf_ratchet.toml" "plugin_entry_gz_bytes" "demo" "0"
+expect_fail_contains "hard-0 byte ceiling gets zero hysteresis" \
+  "exceeds ceiling 0B gz" --root "${FIX}" --base "${HYST_BASE}"
+# Sub-target plugin hysteresis is clamped to targets.plugin_entry_gz_bytes.
+cp "${HYST_BASE}" "${FIX}/verifiers/perf_ratchet.toml"
+set_toml_key "${FIX}/verifiers/perf_ratchet.toml" "plugin_entry_gz_bytes" "demo" "$((H_DEMO - 400))"
+set_toml_key "${FIX}/verifiers/perf_ratchet.toml" "targets" "plugin_entry_gz_bytes" "$((H_DEMO - 200))"
+expect_fail_contains "sub-target plugin hysteresis clamps to targets.plugin_entry_gz_bytes" \
+  "exceeds hard ceiling $((H_DEMO - 200))B gz" --root "${FIX}" --base "${FIX}/verifiers/perf_ratchet.toml"
+# Unlisted new plugin gets strict 0 hysteresis above targets.plugin_entry_gz_bytes.
+cp "${HYST_BASE}" "${FIX}/verifiers/perf_ratchet.toml"
+set_toml_key "${FIX}/verifiers/perf_ratchet.toml" "plugin_entry_gz_bytes" "demo" "__DELETE__"
+set_toml_key "${FIX}/verifiers/perf_ratchet.toml" "targets" "plugin_entry_gz_bytes" "$((H_DEMO - 200))"
+expect_fail_contains "unlisted plugin gets zero hysteresis above target" \
+  "exceeds ceiling $((H_DEMO - 200))B gz" --root "${FIX}" --base "${FIX}/verifiers/perf_ratchet.toml"
+# Lazy chunk gets strict 0 hysteresis above targets.plugin_lazy_chunk_gz_bytes.
+cp "${FIX}/plugins/demo/ui/dist/index.js" "${FIX}/plugins/demo/ui/dist/lazy.js"
+cp "${HYST_BASE}" "${FIX}/verifiers/perf_ratchet.toml"
+set_toml_key "${FIX}/verifiers/perf_ratchet.toml" "metrics" "workspace_js_gz_bytes" "$((H_WS + H_DEMO + 512))"
+set_toml_key "${FIX}/verifiers/perf_ratchet.toml" "targets" "plugin_lazy_chunk_gz_bytes" "$((H_DEMO - 200))"
+expect_fail_contains "lazy chunk gets zero hysteresis above target" \
+  "lazy chunk is" --root "${FIX}" --base "${FIX}/verifiers/perf_ratchet.toml"
+rm -f "${FIX}/plugins/demo/ui/dist/lazy.js"
+# Deterministic modulepreload count keeps strict 0 hysteresis.
+if [[ "${H_PRE}" -ge 1 ]]; then
+  cp "${HYST_BASE}" "${FIX}/verifiers/perf_ratchet.toml"
+  set_toml_key "${FIX}/verifiers/perf_ratchet.toml" "metrics" "cold_root_modulepreload_count" "$((H_PRE - 1))"
+  expect_fail_contains "cold_root_modulepreload_count keeps strict 0 hysteresis" \
+    "exceeds ceiling $((H_PRE - 1))" --root "${FIX}" --base "${HYST_BASE}"
+else
+  fail "expected fixture cold_root_modulepreload_count >= 1" "got ${H_PRE}"
+fi
+cp "${DEMO_ORIG}" "${FIX}/plugins/demo/ui/dist/index.js"
+rm -f "${HYST_BASE}" "${HYST_LEGACY}" "${DEMO_ORIG}"
 cp "${BASE}" "${FIX}/verifiers/perf_ratchet.toml"
 
 # Final GREEN check + zero leftover temp files created by perf_ratchet.sh.

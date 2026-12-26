@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 
 pub const DEFAULT_MAX_MODEL_RETRIES: u32 = 2;
 /// Default hard ceiling on model steps within a single turn (`0` disables).
-pub const DEFAULT_MAX_STEPS_PER_TURN: u32 = 100;
+pub const DEFAULT_MAX_STEPS_PER_TURN: u32 = 200;
 /// Default hard ceiling on compaction rewrites within a single turn (`0` disables).
 pub const DEFAULT_MAX_COMPACTIONS_PER_TURN: u32 = 3;
 /// Default hard ceiling on consecutive identical tool-call batches within a single turn (`0` disables).

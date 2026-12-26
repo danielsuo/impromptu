@@ -9,13 +9,45 @@ import {
   type WarmPolicy,
   validateExternalUrl,
 } from '@imp/core/host/platform';
+import type {
+  HostConstraintHint,
+  IntentOptions,
+  PrefetchLoader,
+  PrefetchScheduler,
+} from '@imp/core/prefetch';
 import { type ReadonlySignal, signal } from '@imp/core/reactive';
-import { notifyOfflineCacheMemoryWarning } from './offline_cache';
+import {
+  BLOB_ID_RE,
+  type BlobThumbWidth,
+  MAX_MOBILE_CACHED_BLOBS_BYTES,
+  OFFLINE_CACHE_SYMBOL,
+  type OfflineCache,
+  type OfflineCacheOptions,
+  SAFE_INLINE_IMAGE_MIMES,
+  notifyOfflineCacheMemoryWarning,
+} from './offline_cache';
 
 export const SHELL_WARM_CAPABILITY = 'offline.shell_warm_v1';
 export const AUTH_SESSION_CAPABILITY = 'auth.session_v1';
 export const SWITCHER_CAPABILITY = 'switcher.v1';
+/** Native host capability enabling live Low Data and Low Power Mode constraint hints. */
+export const CONSTRAINTS_CAPABILITY = 'constraints.v1';
 const INSETS_CAPABILITY = 'insets.v1';
+
+/** Shared cross-module symbol hosting the Workbench `PrefetchScheduler` instance. */
+export const PREFETCH_SCHEDULER_SYMBOL = Symbol.for('imp.prefetch.v1');
+/** Shared cross-module symbol caching the latest frozen native `{ lowData, lowPower }` hint. */
+export const PREFETCH_HINT_SYMBOL = Symbol.for('imp.prefetch.hint.v1');
+
+/** Euclidean `touchmove` distance (px) above which a touch-promoted prefetch cancels immediately. */
+export const TOUCH_PREFETCH_SLOP_PX = 8;
+/** Mobile / `WKWebView` JS heap ceiling (35 MiB; specs/instant-local-ui.md INV-PERF-MEM-01). */
+export const MAX_MOBILE_JS_HEAP_BYTES = 35 * 1024 * 1024;
+/** Mobile / `WKWebView` thumbnail-only blob cache ceiling (32 MiB; specs/instant-local-ui.md INV-PERF-MEM-01). */
+export const MAX_MOBILE_THUMB_BLOB_CACHE_BYTES = MAX_MOBILE_CACHED_BLOBS_BYTES;
+/** Per-entry ceiling for cached mobile thumbnail blobs (1 MiB; rejects multi-MB payloads). */
+export const MAX_MOBILE_THUMB_BLOB_ENTRY_BYTES = 1 * 1024 * 1024;
+const MAX_MOBILE_THUMB_BLOB_ENTRIES = 1_024;
 
 const MAX_WARM_ASSETS = 512;
 export const MAX_WARM_ASSET_BYTES = 2 * 1024 * 1024;
@@ -47,6 +79,9 @@ const ICON_PATH_RE = /^\/(?:favicon\.svg|icon\.svg|favicon\.ico|icon-192\.png|ic
 const CODE_EXT_RE = /\.(?:js|mjs|css|json)$/i;
 const LAZY_UI_RE = /^components\/(?:canvas_annotator|diff_view)\.(?:css|js)$/;
 const PAGE_ID_RE = /^[a-z][a-z0-9_-]{0,31}$/;
+const MOBILE_THUMB_KEY_RE = /^thumb:(320|640):([0-9a-f]{64})$/;
+const SOFTWARE_RENDERER_RE =
+  /\b(?:swiftshader|llvmpipe|softpipe|microsoft basic render|mesa offscreen|apple software|software renderer|software webgl|software rasterizer)\b/i;
 const UTF8_DEC = new TextDecoder('utf-8');
 
 export type WarmAssetTier = 1 | 2 | 3;
@@ -115,6 +150,8 @@ export interface IosShellWarmerOptions<M extends WarmManifest = WarmManifest> {
   readonly pruneManifests?: (keepVersions: readonly string[]) => Promise<unknown>;
   readonly onUpdateReady?: (uiVersion: string) => void;
   readonly getTransferSize?: (url: string, decodedBytes: number, startedAt: number) => number;
+  readonly getHeapUsedBytes?: () => number | null;
+  readonly maxHeapBytes?: number;
   readonly now?: () => number;
   readonly setTimer?: (fn: () => void, ms: number) => TimerHandle;
   readonly clearTimer?: (handle: TimerHandle) => void;
@@ -543,6 +580,16 @@ export function createIosShellWarmer<M extends WarmManifest = WarmManifest>(
       if (policy.isConstrained && !manual) {
         setState({ phase: 'deferred', warmedUiVersion: priorWarmedVersion, reason: 'constrained' });
         return { status: 'deferred', reason: 'constrained' };
+      }
+
+      if (!manual) {
+        const heapUsed = (opts.getHeapUsedBytes ?? readJsHeapUsedBytes)();
+        const heapLimit = clampBudget(opts.maxHeapBytes, MAX_MOBILE_JS_HEAP_BYTES);
+        if (heapUsed !== null && heapUsed > heapLimit) {
+          notifyOfflineCacheMemoryWarning();
+          setState({ phase: 'deferred', warmedUiVersion: priorWarmedVersion, reason: 'heap_pressure' });
+          return { status: 'deferred', reason: 'heap_pressure' };
+        }
       }
 
       let manifest: M | null = !runOpts.forceFetch && seed && seed.ok !== false && seed.uiAssets?.length ? seed : null;
@@ -1113,10 +1160,1017 @@ export function classifyNativeLinkClick(
   return safe ? { action: 'open', url: safe } : { action: 'block' };
 }
 
+function clampBudget(raw: number | undefined, ceiling: number): number {
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) return ceiling;
+  return Math.min(ceiling, Math.max(0, Math.trunc(raw)));
+}
+
+function normalizeMimeType(raw: string | undefined): string {
+  if (typeof raw !== 'string') return '';
+  const semi = raw.indexOf(';');
+  return (semi >= 0 ? raw.slice(0, semi) : raw).trim().toLowerCase();
+}
+
+/** Minimal `:root` element surface for toggling adaptive blur and constraint attributes. */
+export interface RootAttributeTarget {
+  getAttribute(name: string): string | null;
+  setAttribute(name: string, value: string): void;
+  removeAttribute(name: string): void;
+}
+
+function setRootAttr(root: RootAttributeTarget, name: string, value: string | null): void {
+  if (value !== null) {
+    if (root.getAttribute(name) !== value) root.setAttribute(name, value);
+  } else if (root.getAttribute(name) !== null) {
+    root.removeAttribute(name);
+  }
+}
+
+function defaultRootElement(): RootAttributeTarget | null {
+  return typeof globalThis.document !== 'undefined' ? (globalThis.document?.documentElement ?? null) : null;
+}
+
+function defaultGlobalScope(): Record<symbol, unknown> {
+  return globalThis as unknown as Record<symbol, unknown>;
+}
+
+/** Frozen boolean snapshot of native Low Data Mode and Low Power Mode state. */
+export interface ResolvedHostConstraints {
+  readonly lowData: boolean;
+  readonly lowPower: boolean;
+}
+
+const NO_HOST_CONSTRAINTS: ResolvedHostConstraints = Object.freeze({ lowData: false, lowPower: false });
+
+/** Observable source of native host constraint snapshots (e.g. `platform.constraints`). */
+export interface NativeHostConstraintsSource {
+  get(): HostConstraintHint | null | undefined;
+  onChange(fn: (hint: HostConstraintHint) => void): () => void;
+}
+
+/** Minimal prefetch scheduler surface accepting host constraint hints and optional cancel. */
+export type PrefetchConstraintTarget =
+  Pick<PrefetchScheduler, 'setHostConstraintHint'> & Partial<Pick<PrefetchScheduler, 'cancel'>>;
+
+/** Minimal prefetch scheduler surface used for touch intent promotion and cancellation. */
+export type PrefetchTouchTarget = Pick<PrefetchScheduler, 'intent' | 'cancel'>;
+
+/** Strictly normalizes a native host constraint payload (rejects truthy non-booleans). */
+export function normalizeHostConstraints(raw: unknown): ResolvedHostConstraints {
+  if (!raw || typeof raw !== 'object') return NO_HOST_CONSTRAINTS;
+  const rec = raw as { readonly lowData?: unknown; readonly lowPower?: unknown };
+  const lowData = rec.lowData === true;
+  const lowPower = rec.lowPower === true;
+  if (!lowData && !lowPower) return NO_HOST_CONSTRAINTS;
+  return Object.freeze({ lowData, lowPower });
+}
+
+function asPrefetchConstraintTarget(cand: unknown): PrefetchConstraintTarget | null {
+  if (cand && typeof cand === 'object' && typeof (cand as { setHostConstraintHint?: unknown }).setHostConstraintHint === 'function') {
+    return cand as PrefetchConstraintTarget;
+  }
+  return null;
+}
+
+function asPrefetchTouchTarget(cand: unknown): PrefetchTouchTarget | null {
+  if (
+    cand
+    && typeof cand === 'object'
+    && typeof (cand as { intent?: unknown }).intent === 'function'
+    && typeof (cand as { cancel?: unknown }).cancel === 'function'
+  ) {
+    return cand as PrefetchTouchTarget;
+  }
+  return null;
+}
+
+/** Reads the latest frozen native `{ lowData, lowPower }` hint cached on `Symbol.for('imp.prefetch.hint.v1')`. */
+export function getHostConstraintHint(scope: Record<symbol, unknown> = defaultGlobalScope()): ResolvedHostConstraints {
+  return normalizeHostConstraints(scope[PREFETCH_HINT_SYMBOL]);
+}
+
+/** Flags controlling `:root` adaptive backdrop-filter reduction attributes. */
+export interface AdaptiveBlurState {
+  readonly lowPower?: boolean;
+  readonly lowData?: boolean;
+  readonly softwareCompositor?: boolean;
+  readonly reducedTransparency?: boolean;
+}
+
+/** Applies adaptive-blur and host-constraint `data-*` attributes to `:root` (omitted keys stay untouched). */
+export function applyAdaptiveBlurAttrs(
+  root: RootAttributeTarget | null | undefined,
+  state: AdaptiveBlurState,
+): void {
+  if (!root) return;
+  if (state.lowPower !== undefined) setRootAttr(root, 'data-low-power', state.lowPower ? 'true' : null);
+  if (state.lowData !== undefined) setRootAttr(root, 'data-low-data', state.lowData ? 'true' : null);
+  if (state.softwareCompositor !== undefined) {
+    setRootAttr(root, 'data-compositor', state.softwareCompositor ? 'software' : null);
+  }
+  if (state.reducedTransparency !== undefined) {
+    setRootAttr(root, 'data-reduced-transparency', state.reducedTransparency ? 'true' : null);
+  }
+}
+
+/** Returns `true` when a GPU renderer string identifies a known software rasterizer. */
+export function isSoftwareCompositorRenderer(renderer: string | null | undefined): boolean {
+  return typeof renderer === 'string' && renderer.length > 0 && SOFTWARE_RENDERER_RE.test(renderer);
+}
+
+/** Minimal `MediaQueryList` surface for observing `(update: slow)` without a full DOM. */
+export interface MediaQueryListLike {
+  readonly matches: boolean;
+  addEventListener?(type: 'change', listener: () => void): void;
+  removeEventListener?(type: 'change', listener: () => void): void;
+}
+
+/**
+ * Detects software-composited / slow-update rendering without eagerly creating a WebGL context
+ * (avoids burning mobile GPU/Jetsam memory during `WKWebView` boot).
+ */
+export function detectSoftwareCompositor(opts: {
+  readonly softwareCompositor?: boolean;
+  readonly renderer?: string | null;
+  readonly probeRenderer?: () => string | null | undefined;
+  readonly matchMedia?: ((query: string) => MediaQueryListLike) | null;
+} = {}): boolean {
+  if (typeof opts.softwareCompositor === 'boolean') return opts.softwareCompositor;
+  const mm = opts.matchMedia === undefined
+    ? (typeof globalThis.matchMedia === 'function' ? globalThis.matchMedia.bind(globalThis) : null)
+    : opts.matchMedia;
+  if (mm) {
+    try {
+      if (mm('(update: slow)').matches === true) return true;
+    } catch { /* ignore unsupported media query */ }
+  }
+  const renderer = opts.renderer !== undefined ? opts.renderer : opts.probeRenderer?.();
+  return isSoftwareCompositorRenderer(renderer);
+}
+
+/**
+ * Caches a frozen `{ lowData, lowPower }` hint on `Symbol.for('imp.prefetch.hint.v1')`,
+ * updates `:root` attributes, and pushes it to `opts.prefetch` and `Symbol.for('imp.prefetch.v1')`.
+ */
+export function publishHostConstraintHint(
+  hint: HostConstraintHint | null | undefined,
+  opts: {
+    readonly rootElement?: RootAttributeTarget | null;
+    readonly prefetch?: PrefetchConstraintTarget | null;
+    readonly globalScope?: Record<symbol, unknown> | null;
+  } = {},
+): ResolvedHostConstraints {
+  const frozen = normalizeHostConstraints(hint);
+  const root = opts.rootElement === undefined ? defaultRootElement() : opts.rootElement;
+  applyAdaptiveBlurAttrs(root, { lowData: frozen.lowData, lowPower: frozen.lowPower });
+  const scope = opts.globalScope === undefined ? defaultGlobalScope() : opts.globalScope;
+  if (scope) {
+    try { scope[PREFETCH_HINT_SYMBOL] = frozen; } catch { /* read-only scope */ }
+  }
+  const explicit = opts.prefetch ?? null;
+  const shared = scope ? asPrefetchConstraintTarget(scope[PREFETCH_SCHEDULER_SYMBOL]) : null;
+  if (explicit) {
+    try { explicit.setHostConstraintHint(frozen); } catch { /* ignore */ }
+  }
+  if (shared && shared !== explicit) {
+    try { shared.setHostConstraintHint(frozen); } catch { /* ignore */ }
+  }
+  return frozen;
+}
+
+function installPrefetchRegistrationHook(
+  scope: Record<symbol, unknown>,
+  onRegister: (target: PrefetchConstraintTarget) => void,
+): { ensure(): void; dispose(): void } {
+  let installedGet: (() => unknown) | null = null;
+  let restoreDesc: PropertyDescriptor | undefined;
+  let hadOwn = false;
+  let current: unknown;
+  let active = true;
+
+  const ensure = (): void => {
+    if (!active) return;
+    const desc = Object.getOwnPropertyDescriptor(scope, PREFETCH_SCHEDULER_SYMBOL);
+    if (desc && installedGet && desc.get === installedGet) return;
+    if (desc && !desc.configurable) return;
+    hadOwn = Boolean(desc);
+    restoreDesc = desc;
+    const prevGet = desc?.get;
+    const prevSet = desc?.set;
+    current = desc ? (prevGet ? prevGet.call(scope) : desc.value) : undefined;
+    const get = (): unknown => (prevGet ? prevGet.call(scope) : current);
+    const set = (next: unknown): void => {
+      if (prevSet) prevSet.call(scope, next);
+      else current = next;
+      const target = asPrefetchConstraintTarget(next);
+      if (active && target) onRegister(target);
+    };
+    try {
+      Object.defineProperty(scope, PREFETCH_SCHEDULER_SYMBOL, {
+        get,
+        set,
+        configurable: true,
+        enumerable: desc?.enumerable ?? true,
+      });
+      installedGet = get;
+    } catch {
+      installedGet = null;
+    }
+  };
+
+  const dispose = (): void => {
+    if (!active) return;
+    active = false;
+    if (!installedGet) return;
+    const desc = Object.getOwnPropertyDescriptor(scope, PREFETCH_SCHEDULER_SYMBOL);
+    if (!desc || desc.get !== installedGet) {
+      installedGet = null;
+      return;
+    }
+    try {
+      if (restoreDesc && (restoreDesc.get || restoreDesc.set)) {
+        Object.defineProperty(scope, PREFETCH_SCHEDULER_SYMBOL, restoreDesc);
+      } else if (current !== undefined || hadOwn) {
+        Object.defineProperty(scope, PREFETCH_SCHEDULER_SYMBOL, {
+          value: current,
+          writable: restoreDesc?.writable ?? true,
+          enumerable: restoreDesc?.enumerable ?? true,
+          configurable: true,
+        });
+      } else {
+        delete scope[PREFETCH_SCHEDULER_SYMBOL];
+      }
+    } catch { /* ignore */ }
+    installedGet = null;
+  };
+
+  ensure();
+  return { ensure, dispose };
+}
+
+/** Configuration options for `attachHostConstraintBridge`. */
+export interface HostConstraintBridgeOptions {
+  readonly source?: NativeHostConstraintsSource | null;
+  readonly initial?: HostConstraintHint;
+  readonly rootElement?: RootAttributeTarget | null;
+  readonly prefetch?: PrefetchConstraintTarget | null;
+  readonly globalScope?: Record<symbol, unknown> | null;
+  readonly onChange?: (hint: ResolvedHostConstraints) => void;
+  readonly signal?: AbortSignal;
+}
+
+/** Handle returned by `attachHostConstraintBridge` to read, re-sync, or dispose. */
+export interface HostConstraintBridge {
+  get(): ResolvedHostConstraints;
+  sync(): ResolvedHostConstraints;
+  dispose(): void;
+}
+
+/**
+ * Bridges live native `platform.constraints` (`lowData`, `lowPower`) into `:root` attributes,
+ * `Symbol.for('imp.prefetch.hint.v1')`, and any current or subsequently registered
+ * `@imp/core/prefetch` scheduler on `Symbol.for('imp.prefetch.v1')`.
+ */
+export function attachHostConstraintBridge(opts: HostConstraintBridgeOptions = {}): HostConstraintBridge {
+  const scope = opts.globalScope === undefined ? defaultGlobalScope() : opts.globalScope;
+  const root = opts.rootElement === undefined ? defaultRootElement() : opts.rootElement;
+  const source = opts.source ?? null;
+  const readSource = (): ResolvedHostConstraints => {
+    if (source) {
+      try { return normalizeHostConstraints(source.get()); } catch { return NO_HOST_CONSTRAINTS; }
+    }
+    if (opts.initial !== undefined) return normalizeHostConstraints(opts.initial);
+    return scope ? getHostConstraintHint(scope) : NO_HOST_CONSTRAINTS;
+  };
+  let current = readSource();
+  if (opts.signal?.aborted) {
+    return Object.freeze({ get: () => current, sync: () => current, dispose: () => {} });
+  }
+  let disposed = false;
+  let lastKey = '';
+  const hook = scope
+    ? installPrefetchRegistrationHook(scope, (target) => {
+        if (disposed) return;
+        try { target.setHostConstraintHint(current); } catch { /* ignore */ }
+      })
+    : null;
+
+  const apply = (raw: HostConstraintHint | null | undefined, notify: boolean): ResolvedHostConstraints => {
+    if (disposed) return current;
+    hook?.ensure();
+    current = publishHostConstraintHint(raw, {
+      rootElement: root,
+      prefetch: opts.prefetch ?? null,
+      globalScope: scope,
+    });
+    const key = `${current.lowData ? 1 : 0},${current.lowPower ? 1 : 0}`;
+    const changed = lastKey !== '' ? key !== lastKey : (current.lowData || current.lowPower);
+    lastKey = key;
+    if (notify && changed) opts.onChange?.(current);
+    return current;
+  };
+
+  apply(current, true);
+  const unsub = source ? source.onChange((next) => { apply(next, true); }) : null;
+  const dispose = (): void => {
+    if (disposed) return;
+    disposed = true;
+    try { unsub?.(); } catch { /* ignore */ }
+    hook?.dispose();
+    opts.signal?.removeEventListener('abort', dispose);
+  };
+  opts.signal?.addEventListener('abort', dispose, { once: true });
+  return Object.freeze({
+    get: () => current,
+    sync: () => apply(source ? readSource() : current, true),
+    dispose,
+  });
+}
+
+/** Minimal touch point coordinates used for Euclidean scroll-slop checks. */
+export interface TouchPointLike {
+  readonly identifier: number;
+  readonly clientX: number;
+  readonly clientY: number;
+}
+
+/** Minimal touch event shape accepted by `attachTouchPrefetchIntent`. */
+export interface TouchEventLike {
+  readonly target?: EventTarget | null;
+  readonly touches?: ArrayLike<TouchPointLike>;
+  readonly changedTouches?: ArrayLike<TouchPointLike>;
+}
+
+/** Touch lifecycle event names observed passively by `attachTouchPrefetchIntent`. */
+export type TouchEventName = 'touchstart' | 'touchmove' | 'touchend' | 'touchcancel';
+
+/** Minimal event target supporting passive touch listener registration. */
+export interface TouchEventTargetLike {
+  addEventListener(
+    type: TouchEventName,
+    listener: (event: TouchEventLike) => void,
+    options?: { readonly passive?: boolean },
+  ): void;
+  removeEventListener(
+    type: TouchEventName,
+    listener: (event: TouchEventLike) => void,
+    options?: { readonly passive?: boolean },
+  ): void;
+}
+
+/** Prefetch key, loader, and optional intent options resolved for a `touchstart`. */
+export interface TouchPrefetchCandidate {
+  readonly key: string;
+  readonly loader: PrefetchLoader;
+  readonly opts?: Omit<IntentOptions, 'source'> | undefined;
+}
+
+/** Reason a touch-promoted speculative prefetch was canceled. */
+export type TouchPrefetchCancelReason = 'slop' | 'touchcancel' | 'multitouch' | 'superseded' | 'dispose';
+
+/** Configuration options for `attachTouchPrefetchIntent`. */
+export interface TouchPrefetchIntentOptions {
+  readonly target: TouchEventTargetLike;
+  readonly scheduler?: PrefetchTouchTarget | null;
+  readonly getScheduler?: () => PrefetchTouchTarget | null | undefined;
+  readonly resolve?: (event: TouchEventLike) => TouchPrefetchCandidate | null | undefined;
+  /** Euclidean scroll-slop threshold in CSS px (strictly `>`; defaults to `TOUCH_PREFETCH_SLOP_PX = 8`). */
+  readonly slopPx?: number;
+  /**
+   * When `true` and `resolve` did not promote a specific key, cancels all unconsumed speculative
+   * prefetches once when a touch crosses `slopPx`, hits `touchcancel`, or becomes multi-touch.
+   */
+  readonly cancelAllOnSlop?: boolean;
+  readonly onCancel?: (info: {
+    readonly key: string | null;
+    readonly reason: TouchPrefetchCancelReason;
+    readonly distancePx: number;
+  }) => void;
+  readonly setTimer?: (fn: () => void, ms: number) => TimerHandle;
+  readonly clearTimer?: (handle: TimerHandle) => void;
+  readonly signal?: AbortSignal;
+}
+
+/** Handle returned by `attachTouchPrefetchIntent` to inspect or dispose listeners. */
+export interface TouchPrefetchIntentHandle {
+  readonly activeKey: string | null;
+  dispose(): void;
+}
+
+function findTouchById(list: ArrayLike<TouchPointLike> | undefined, id: number): TouchPointLike | null {
+  if (!list) return null;
+  for (let i = 0; i < list.length; i += 1) {
+    const pt = list[i];
+    if (pt && pt.identifier === id) return pt;
+  }
+  return null;
+}
+
+function defaultTouchTarget(): TouchEventTargetLike | null {
+  if (typeof globalThis.document === 'undefined' || !globalThis.document) return null;
+  const doc = globalThis.document as unknown as Partial<TouchEventTargetLike>;
+  return typeof doc.addEventListener === 'function' && typeof doc.removeEventListener === 'function'
+    ? (doc as TouchEventTargetLike)
+    : null;
+}
+
+/**
+ * Promotes speculative prefetch intent on passive single-touch `touchstart` (`source: 'pointerdown'`)
+ * and synchronously cancels on `touchmove` exceeding `slopPx` (default 8 px Euclidean), `touchcancel`,
+ * or multi-touch, keeping `<= slopPx` taps alive across `touchend` for the upcoming `click`/`consume`.
+ */
+export function attachTouchPrefetchIntent(opts: TouchPrefetchIntentOptions): TouchPrefetchIntentHandle {
+  if (opts.signal?.aborted) {
+    return Object.freeze({ activeKey: null, dispose: () => {} });
+  }
+  const slopPx = typeof opts.slopPx === 'number' && Number.isFinite(opts.slopPx) && opts.slopPx >= 0
+    ? opts.slopPx
+    : TOUCH_PREFETCH_SLOP_PX;
+  const cancelAllOnSlop = opts.cancelAllOnSlop === true;
+  const setTimer = opts.setTimer ?? ((fn, ms) => setTimeout(fn, ms));
+  const clearTimer = opts.clearTimer ?? ((h) => clearTimeout(h));
+  const listenerOpts = { passive: true } as const;
+
+  interface ActiveTouch {
+    readonly id: number;
+    readonly x0: number;
+    readonly y0: number;
+    readonly key: string | null;
+    readonly scheduler: PrefetchTouchTarget | null;
+    readonly pending: TouchPrefetchCandidate | null;
+    timer: TimerHandle | null;
+    promoted: boolean;
+  }
+
+  let disposed = false;
+  let active: ActiveTouch | null = null;
+
+  const getSched = (): PrefetchTouchTarget | null => opts.scheduler ?? opts.getScheduler?.() ?? null;
+
+  const promote = (sched: PrefetchTouchTarget, cand: TouchPrefetchCandidate): boolean => {
+    const rest = { ...cand.opts };
+    delete rest.dwellMs;
+    return sched.intent(cand.key, cand.loader, { ...rest, source: 'pointerdown' });
+  };
+
+  const cancelActive = (reason: TouchPrefetchCancelReason, distancePx: number): void => {
+    const cur = active;
+    if (!cur) return;
+    active = null;
+    if (cur.timer !== null) {
+      clearTimer(cur.timer);
+      cur.timer = null;
+      if (!cur.promoted) {
+        opts.onCancel?.({ key: cur.key, reason, distancePx });
+        return;
+      }
+    }
+    const sched = cur.scheduler ?? getSched();
+    if (cur.key !== null && cur.promoted) {
+      sched?.cancel(cur.key);
+      opts.onCancel?.({ key: cur.key, reason, distancePx });
+      return;
+    }
+    if (cancelAllOnSlop && reason !== 'superseded' && reason !== 'dispose') {
+      const didCancel = sched?.cancel() === true;
+      if (didCancel) opts.onCancel?.({ key: null, reason, distancePx });
+    }
+  };
+
+  const onTouchStart = (ev: TouchEventLike): void => {
+    if (disposed) return;
+    const touchCount = ev.touches ? ev.touches.length : (ev.changedTouches?.length ?? 0);
+    if (touchCount > 1) {
+      cancelActive('multitouch', 0);
+      return;
+    }
+    const pt = ev.changedTouches?.[0] ?? ev.touches?.[0];
+    if (!pt || !Number.isFinite(pt.clientX) || !Number.isFinite(pt.clientY)) {
+      cancelActive('superseded', 0);
+      return;
+    }
+    const sched = getSched();
+    const cand = opts.resolve ? (opts.resolve(ev) ?? null) : null;
+    let carriedPromoted = false;
+    if (active) {
+      if (!cand || active.key !== cand.key) {
+        cancelActive('superseded', 0);
+      } else {
+        carriedPromoted = active.promoted;
+        if (active.timer !== null) clearTimer(active.timer);
+        active = null;
+      }
+    }
+    if (cand && sched) {
+      const dwell = cand.opts?.dwellMs;
+      if (typeof dwell === 'number' && Number.isFinite(dwell) && dwell > 0) {
+        const entry: ActiveTouch = {
+          id: pt.identifier,
+          x0: pt.clientX,
+          y0: pt.clientY,
+          key: cand.key,
+          scheduler: sched,
+          pending: cand,
+          timer: null,
+          promoted: carriedPromoted,
+        };
+        active = entry;
+        let fired = false;
+        const handle = setTimer(() => {
+          fired = true;
+          entry.timer = null;
+          if (disposed || active !== entry) return;
+          entry.promoted = promote(sched, cand) || entry.promoted;
+          if (!entry.promoted && !cancelAllOnSlop) active = null;
+        }, dwell);
+        if (!fired) entry.timer = handle;
+        return;
+      }
+      if (promote(sched, cand)) {
+        active = {
+          id: pt.identifier,
+          x0: pt.clientX,
+          y0: pt.clientY,
+          key: cand.key,
+          scheduler: sched,
+          pending: null,
+          timer: null,
+          promoted: true,
+        };
+        return;
+      }
+    }
+    if (cancelAllOnSlop) {
+      active = {
+        id: pt.identifier,
+        x0: pt.clientX,
+        y0: pt.clientY,
+        key: null,
+        scheduler: sched,
+        pending: null,
+        timer: null,
+        promoted: false,
+      };
+    }
+  };
+
+  const onTouchMove = (ev: TouchEventLike): void => {
+    if (disposed || !active) return;
+    if (ev.touches && ev.touches.length > 1) {
+      cancelActive('multitouch', 0);
+      return;
+    }
+    const pt = findTouchById(ev.changedTouches, active.id) ?? findTouchById(ev.touches, active.id);
+    if (!pt || !Number.isFinite(pt.clientX) || !Number.isFinite(pt.clientY)) return;
+    const dist = Math.hypot(pt.clientX - active.x0, pt.clientY - active.y0);
+    if (dist > slopPx) cancelActive('slop', dist);
+  };
+
+  const onTouchCancel = (ev: TouchEventLike): void => {
+    if (disposed || !active) return;
+    if (ev.changedTouches && ev.changedTouches.length > 0 && !findTouchById(ev.changedTouches, active.id)) {
+      return;
+    }
+    cancelActive('touchcancel', 0);
+  };
+
+  const onTouchEnd = (ev: TouchEventLike): void => {
+    if (disposed || !active) return;
+    if (ev.changedTouches && ev.changedTouches.length > 0) {
+      const pt = findTouchById(ev.changedTouches, active.id);
+      if (!pt) return;
+      if (Number.isFinite(pt.clientX) && Number.isFinite(pt.clientY)) {
+        const dist = Math.hypot(pt.clientX - active.x0, pt.clientY - active.y0);
+        if (dist > slopPx) {
+          cancelActive('slop', dist);
+          return;
+        }
+      }
+    }
+    const cur = active;
+    active = null;
+    if (cur.timer !== null) {
+      clearTimer(cur.timer);
+      cur.timer = null;
+      if (cur.pending && cur.scheduler) promote(cur.scheduler, cur.pending);
+    }
+  };
+
+  opts.target.addEventListener('touchstart', onTouchStart, listenerOpts);
+  opts.target.addEventListener('touchmove', onTouchMove, listenerOpts);
+  opts.target.addEventListener('touchcancel', onTouchCancel, listenerOpts);
+  opts.target.addEventListener('touchend', onTouchEnd, listenerOpts);
+
+  const dispose = (): void => {
+    if (disposed) return;
+    disposed = true;
+    cancelActive('dispose', 0);
+    opts.target.removeEventListener('touchstart', onTouchStart, listenerOpts);
+    opts.target.removeEventListener('touchmove', onTouchMove, listenerOpts);
+    opts.target.removeEventListener('touchcancel', onTouchCancel, listenerOpts);
+    opts.target.removeEventListener('touchend', onTouchEnd, listenerOpts);
+    opts.signal?.removeEventListener('abort', dispose);
+  };
+
+  opts.signal?.addEventListener('abort', dispose, { once: true });
+  return Object.freeze({
+    get activeKey(): string | null {
+      return active?.key ?? null;
+    },
+    dispose,
+  });
+}
+
+/** Reads `performance.memory.usedJSHeapSize` when exposed (returns `null` on engines without it, e.g. WKWebView). */
+export function readJsHeapUsedBytes(
+  perf: { readonly memory?: { readonly usedJSHeapSize?: unknown } } | null | undefined =
+    typeof globalThis.performance !== 'undefined'
+      ? (globalThis.performance as unknown as { readonly memory?: { readonly usedJSHeapSize?: unknown } })
+      : null,
+): number | null {
+  const used = perf?.memory?.usedJSHeapSize;
+  return typeof used === 'number' && Number.isFinite(used) && used >= 0 ? used : null;
+}
+
+/** Returns `true` iff `id` is a canonical `thumb:320:<sha256>` or `thumb:640:<sha256>` storage key. */
+export function isMobileThumbBlobKey(id: string): boolean {
+  return typeof id === 'string' && MOBILE_THUMB_KEY_RE.test(id);
+}
+
+/** Classification of a candidate blob URL as thumbnail, original, or non-blob. */
+export type MobileBlobUrlClassification =
+  | { readonly kind: 'thumbnail'; readonly blobId: string; readonly width: BlobThumbWidth; readonly key: string }
+  | { readonly kind: 'original'; readonly blobId: string }
+  | { readonly kind: 'other' };
+
+/** Classifies a blob URL so passive mobile browsing caches only `w=320|640` thumbnails, never originals. */
+export function classifyMobileBlobUrl(
+  rawUrl: string,
+  origin = 'http://localhost',
+  basePath = '',
+): MobileBlobUrlClassification {
+  if (typeof rawUrl !== 'string' || !rawUrl || ENCODED_TRAVERSAL_RE.test(rawUrl)) return { kind: 'other' };
+  let u: URL;
+  try {
+    u = new URL(rawUrl, origin);
+  } catch {
+    return { kind: 'other' };
+  }
+  if (u.origin !== origin) return { kind: 'other' };
+  const rel = stripBase(u.pathname, normBase(basePath));
+  if (!rel || !rel.startsWith('/api/blobs/')) return { kind: 'other' };
+  const blobId = rel.slice('/api/blobs/'.length);
+  if (!BLOB_ID_RE.test(blobId)) return { kind: 'other' };
+  const w = u.searchParams.get('w');
+  if (w === '320' || w === '640') {
+    const width: BlobThumbWidth = w === '320' ? 320 : 640;
+    return { kind: 'thumbnail', blobId, width, key: `thumb:${width}:${blobId}` };
+  }
+  return { kind: 'original', blobId };
+}
+
+/**
+ * Clamps `OfflineCacheOptions` to the mobile / `WKWebView` `<= 32 MiB` thumbnail-only blob ceiling
+ * while preserving `maxBlobEntryBytes` so user-initiated `stageBlob` uploads stay unaffected.
+ */
+export function resolveMobileOfflineCacheOptions<T extends OfflineCacheOptions>(
+  opts: T,
+): T & {
+  readonly isMobile: true;
+  readonly thumbOnlyBlobs: true;
+  readonly maxBlobsBytes: number;
+  readonly maxThumbBlobsBytes: number;
+} {
+  const maxBlobsBytes = clampBudget(opts.maxBlobsBytes, MAX_MOBILE_THUMB_BLOB_CACHE_BYTES);
+  const maxThumbBlobsBytes = clampBudget(opts.maxThumbBlobsBytes, maxBlobsBytes);
+  return {
+    ...opts,
+    isMobile: true,
+    thumbOnlyBlobs: true,
+    maxBlobsBytes,
+    maxThumbBlobsBytes,
+  };
+}
+
+/** Metadata and payload stored for a cached mobile thumbnail blob. */
+export interface MobileThumbBlobEntry {
+  readonly key: string;
+  readonly mime: string;
+  readonly size: number;
+  readonly data: Blob | Uint8Array | ArrayBuffer | null;
+  readonly objectUrl: string | null;
+  readonly touchedAt: number;
+}
+
+/** Outcome of attempting to insert a blob into `MobileThumbBlobCache`. */
+export type MobileThumbBlobPutResult =
+  | { readonly ok: true; readonly evicted: number }
+  | { readonly ok: false; readonly reason: 'not_thumbnail' | 'unsafe_mime' | 'oversize' | 'heap_pressure' };
+
+/** Byte, entry, eviction, and rejection counters for `MobileThumbBlobCache`. */
+export interface MobileThumbBlobCacheStats {
+  readonly entries: number;
+  readonly bytes: number;
+  readonly maxBytes: number;
+  readonly maxEntryBytes: number;
+  readonly maxHeapBytes: number;
+  readonly evicted: number;
+  readonly evictedBytes: number;
+  readonly rejectedOriginals: number;
+  readonly rejectedOversize: number;
+  readonly rejectedMime: number;
+  readonly rejectedHeap: number;
+}
+
+/** Bounded LRU cache storing only safe-raster mobile thumbnail blobs (`<= 32 MiB`). */
+export interface MobileThumbBlobCache {
+  put(input: {
+    readonly key: string;
+    readonly mime: string;
+    readonly size?: number;
+    readonly data?: Blob | Uint8Array | ArrayBuffer | null;
+    readonly objectUrl?: string | null;
+  }): MobileThumbBlobPutResult;
+  get(key: string): MobileThumbBlobEntry | null;
+  has(key: string): boolean;
+  delete(key: string): boolean;
+  trimToBytes(targetBytes: number): number;
+  clear(): number;
+  stats(): MobileThumbBlobCacheStats;
+}
+
+/**
+ * Strict byte-accounted LRU thumbnail-only warm cache for mobile / `WKWebView`
+ * (`<= 32 MiB` total, `<= 1 MiB` per entry, safe inline raster MIMEs only, `<= 35 MiB` JS heap gate).
+ */
+export function createMobileThumbBlobCache(opts: {
+  readonly maxBytes?: number;
+  readonly maxEntryBytes?: number;
+  readonly maxEntries?: number;
+  readonly maxHeapBytes?: number;
+  readonly getHeapUsedBytes?: () => number | null;
+  readonly revokeObjectUrl?: (url: string) => void;
+  readonly onEvict?: (entry: MobileThumbBlobEntry) => void;
+  readonly now?: () => number;
+} = {}): MobileThumbBlobCache {
+  const maxBytes = clampBudget(opts.maxBytes, MAX_MOBILE_THUMB_BLOB_CACHE_BYTES);
+  const maxEntryBytes = clampBudget(opts.maxEntryBytes, MAX_MOBILE_THUMB_BLOB_ENTRY_BYTES);
+  const maxEntries = clampBudget(opts.maxEntries, MAX_MOBILE_THUMB_BLOB_ENTRIES);
+  const maxHeapBytes = clampBudget(opts.maxHeapBytes, MAX_MOBILE_JS_HEAP_BYTES);
+  const getHeap = opts.getHeapUsedBytes ?? readJsHeapUsedBytes;
+  const revoke = opts.revokeObjectUrl ?? ((u: string) => {
+    if (typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') URL.revokeObjectURL(u);
+  });
+  const now = opts.now ?? Date.now;
+
+  const map = new Map<string, MobileThumbBlobEntry>();
+  let bytes = 0;
+  let evicted = 0;
+  let evictedBytes = 0;
+  let rejectedOriginals = 0;
+  let rejectedOversize = 0;
+  let rejectedMime = 0;
+  let rejectedHeap = 0;
+
+  const dropEntry = (entry: MobileThumbBlobEntry, countEvict: boolean, keepUrl?: string | null): void => {
+    if (!map.delete(entry.key)) return;
+    bytes = Math.max(0, bytes - entry.size);
+    if (entry.objectUrl && entry.objectUrl !== keepUrl) {
+      try { revoke(entry.objectUrl); } catch { /* ignore */ }
+    }
+    if (countEvict) {
+      evicted += 1;
+      evictedBytes += entry.size;
+      try { opts.onEvict?.(entry); } catch { /* ignore */ }
+    }
+  };
+
+  const evictOldest = (): boolean => {
+    const first = map.values().next();
+    if (first.done) return false;
+    dropEntry(first.value, true);
+    return true;
+  };
+
+  const trimToBytes = (targetBytes: number): number => {
+    const target = Number.isFinite(targetBytes) ? Math.max(0, Math.trunc(targetBytes)) : 0;
+    let count = 0;
+    while (bytes > target && evictOldest()) count += 1;
+    return count;
+  };
+
+  const put: MobileThumbBlobCache['put'] = (input) => {
+    if (!isMobileThumbBlobKey(input.key)) {
+      rejectedOriginals += 1;
+      return { ok: false, reason: 'not_thumbnail' };
+    }
+    const mime = normalizeMimeType(input.mime);
+    if (!SAFE_INLINE_IMAGE_MIMES.has(mime)) {
+      rejectedMime += 1;
+      return { ok: false, reason: 'unsafe_mime' };
+    }
+    const data = input.data ?? null;
+    const actualSize = data === null
+      ? null
+      : (typeof Blob !== 'undefined' && data instanceof Blob ? data.size : (data as Uint8Array | ArrayBuffer).byteLength);
+    const declaredSize = input.size;
+    if (declaredSize !== undefined && (typeof declaredSize !== 'number' || !Number.isFinite(declaredSize) || declaredSize < 0)) {
+      rejectedOversize += 1;
+      return { ok: false, reason: 'oversize' };
+    }
+    const rawSize = actualSize !== null && declaredSize !== undefined
+      ? Math.max(actualSize, declaredSize)
+      : (actualSize ?? declaredSize);
+    if (rawSize === undefined || !Number.isFinite(rawSize) || rawSize < 0) {
+      rejectedOversize += 1;
+      return { ok: false, reason: 'oversize' };
+    }
+    const size = Math.trunc(rawSize);
+    if (maxEntries === 0 || size > maxEntryBytes || size > maxBytes) {
+      rejectedOversize += 1;
+      return { ok: false, reason: 'oversize' };
+    }
+
+    let evictedNow = 0;
+    const prev = map.get(input.key);
+    const heapDelta = Math.max(0, size - (prev?.size ?? 0));
+    let heap = getHeap();
+    if (heap !== null && (heap > maxHeapBytes || heap + heapDelta > maxHeapBytes)) {
+      // GC is asynchronous, so bound synchronous eviction to the current byte deficit.
+      const deficit = Math.max(0, heap + heapDelta - maxHeapBytes);
+      let evictedBytes = 0;
+      while (
+        map.size > 0
+        && evictedBytes < deficit
+        && heap !== null
+        && (heap > maxHeapBytes || heap + heapDelta > maxHeapBytes)
+      ) {
+        const beforeBytes = bytes;
+        if (!evictOldest()) break;
+        evictedBytes += Math.max(0, beforeBytes - bytes);
+        evictedNow += 1;
+        heap = getHeap();
+      }
+      const afterDelta = map.has(input.key) ? heapDelta : size;
+      if (heap !== null && (heap > maxHeapBytes || heap + afterDelta > maxHeapBytes)) {
+        rejectedHeap += 1;
+        return { ok: false, reason: 'heap_pressure' };
+      }
+    }
+
+    const stillPrev = map.get(input.key);
+    const objectUrl = input.objectUrl ?? null;
+    if (stillPrev) dropEntry(stillPrev, false, objectUrl);
+    while (map.size > 0 && (bytes + size > maxBytes || map.size >= maxEntries)) {
+      if (!evictOldest()) break;
+      evictedNow += 1;
+    }
+    const entry: MobileThumbBlobEntry = Object.freeze({
+      key: input.key,
+      mime,
+      size,
+      data,
+      objectUrl,
+      touchedAt: now(),
+    });
+    map.set(input.key, entry);
+    bytes += size;
+    return { ok: true, evicted: evictedNow };
+  };
+
+  const get = (key: string): MobileThumbBlobEntry | null => {
+    const cur = map.get(key);
+    if (!cur) return null;
+    map.delete(key);
+    const touched: MobileThumbBlobEntry = Object.freeze({ ...cur, touchedAt: now() });
+    map.set(key, touched);
+    return touched;
+  };
+
+  return Object.freeze<MobileThumbBlobCache>({
+    put,
+    get,
+    has: (key: string) => map.has(key),
+    delete: (key: string) => {
+      const cur = map.get(key);
+      if (!cur) return false;
+      dropEntry(cur, false);
+      return true;
+    },
+    trimToBytes,
+    clear: () => {
+      let count = 0;
+      while (evictOldest()) count += 1;
+      return count;
+    },
+    stats: () => Object.freeze({
+      entries: map.size,
+      bytes,
+      maxBytes,
+      maxEntryBytes,
+      maxHeapBytes,
+      evicted,
+      evictedBytes,
+      rejectedOriginals,
+      rejectedOversize,
+      rejectedMime,
+      rejectedHeap,
+    }),
+  });
+}
+
+/** Handle returned by `enforceMobileOfflineCacheBlobPolicy` to inspect or restore `putBlob`. */
+export interface MobileOfflineCacheBlobGuard {
+  rejectedOriginals(): number;
+  dispose(): void;
+}
+
+/**
+ * Guards a live `OfflineCache.putBlob` against passively caching unpinned/unstaged full-res
+ * original blobs, oversize (`> 1 MiB`) payloads, or non-raster MIMEs on mobile / `WKWebView`.
+ * Pinned and user-staged blobs pass straight through untouched.
+ */
+export function enforceMobileOfflineCacheBlobPolicy(
+  cache: Pick<OfflineCache, 'putBlob'> | null | undefined,
+): MobileOfflineCacheBlobGuard {
+  if (!cache || typeof cache !== 'object' || typeof cache.putBlob !== 'function') {
+    return Object.freeze({ rejectedOriginals: () => 0, dispose: () => {} });
+  }
+  const desc = Object.getOwnPropertyDescriptor(cache, 'putBlob');
+  if (desc ? (!desc.writable && !desc.set) : !Object.isExtensible(cache)) {
+    return Object.freeze({ rejectedOriginals: () => 0, dispose: () => {} });
+  }
+  const orig = cache.putBlob;
+  let rejected = 0;
+  const wrapped: OfflineCache['putBlob'] = (id, data, meta) => {
+    const isProtected = meta?.pinned === 1 || meta?.state === 'staged';
+    if (!isProtected) {
+      const mime = normalizeMimeType(meta?.mime || data.type);
+      if (
+        !isMobileThumbBlobKey(id)
+        || data.size > MAX_MOBILE_THUMB_BLOB_ENTRY_BYTES
+        || !SAFE_INLINE_IMAGE_MIMES.has(mime)
+      ) {
+        rejected += 1;
+        return Promise.resolve(false);
+      }
+    }
+    return orig.call(cache, id, data, meta);
+  };
+  const mutable = cache as { putBlob: OfflineCache['putBlob'] };
+  mutable.putBlob = wrapped;
+  let disposed = false;
+  return Object.freeze({
+    rejectedOriginals: () => rejected,
+    dispose: () => {
+      if (disposed) return;
+      disposed = true;
+      if (mutable.putBlob === wrapped) mutable.putBlob = orig;
+    },
+  });
+}
+
+/** Outcome of an on-demand `enforceMobileHeapBudget` check. */
+export interface MobileHeapBudgetResult {
+  readonly overBudget: boolean;
+  readonly usedBytes: number | null;
+  readonly maxBytes: number;
+  readonly trimmedBlobs: number;
+}
+
+/**
+ * Checks the `<= 35 MiB` mobile JS heap ceiling on demand (no polling timer); when exceeded,
+ * cancels active shell warming & speculative prefetch, trims the thumbnail cache, and revokes
+ * off-screen `blob:` URLs via `onMemoryWarning` / `notifyOfflineCacheMemoryWarning`.
+ */
+export function enforceMobileHeapBudget(opts: {
+  readonly getHeapUsedBytes?: () => number | null;
+  readonly maxHeapBytes?: number;
+  readonly warmer?: Pick<IosShellWarmer, 'cancel'> | null;
+  readonly prefetch?: Partial<Pick<PrefetchScheduler, 'cancel'>> | null;
+  readonly thumbCache?: Pick<MobileThumbBlobCache, 'stats' | 'trimToBytes'> | null;
+  readonly onMemoryWarning?: () => void;
+} = {}): MobileHeapBudgetResult {
+  const maxBytes = clampBudget(opts.maxHeapBytes, MAX_MOBILE_JS_HEAP_BYTES);
+  const usedBytes = (opts.getHeapUsedBytes ?? readJsHeapUsedBytes)();
+  if (usedBytes === null || usedBytes <= maxBytes) {
+    return Object.freeze({ overBudget: false, usedBytes, maxBytes, trimmedBlobs: 0 });
+  }
+  opts.warmer?.cancel();
+  try { opts.prefetch?.cancel?.(); } catch { /* ignore */ }
+  const trimmedBlobs = opts.thumbCache
+    ? opts.thumbCache.trimToBytes(Math.max(0, opts.thumbCache.stats().bytes - (usedBytes - maxBytes)))
+    : 0;
+  if (opts.onMemoryWarning) opts.onMemoryWarning();
+  else notifyOfflineCacheMemoryWarning();
+  return Object.freeze({ overBudget: true, usedBytes, maxBytes, trimmedBlobs });
+}
+
 export interface NativePlatformBridgeOptions {
   readonly platform: PlatformAdapter;
   readonly warmer: Pick<IosShellWarmer, 'pause' | 'resume' | 'cancel' | 'reportQueuedCount'>;
   readonly rootStyle?: { getPropertyValue(k: string): string; setProperty(k: string, v: string): void } | null;
+  readonly rootElement?: RootAttributeTarget | null;
   readonly onInsetsApplied?: (insets: SafeInsets) => void;
   readonly getQueuedCount: () => number;
   readonly isOnline: () => boolean;
@@ -1130,6 +2184,21 @@ export interface NativePlatformBridgeOptions {
   readonly onDeepLink: (patch: DeepLinkPatch) => void;
   /** Invoked on `platform.lifecycle.onMemoryWarning`; defaults to `notifyOfflineCacheMemoryWarning()`. */
   readonly onMemoryWarning?: () => void;
+  readonly constraintsSource?: NativeHostConstraintsSource | null;
+  readonly initialConstraints?: HostConstraintHint;
+  readonly onConstraintsChange?: (hint: ResolvedHostConstraints) => void;
+  readonly prefetch?: (PrefetchConstraintTarget & Partial<Pick<PrefetchScheduler, 'intent'>>) | null;
+  readonly globalScope?: Record<symbol, unknown> | null;
+  readonly hostWindow?: unknown;
+  readonly softwareCompositor?: boolean;
+  readonly matchMedia?: ((query: string) => MediaQueryListLike) | null;
+  readonly touchTarget?: TouchEventTargetLike | null;
+  readonly resolveTouchIntent?: (event: TouchEventLike) => TouchPrefetchCandidate | null | undefined;
+  readonly cancelPrefetchOnScrollSlop?: boolean;
+  readonly offlineCache?: Pick<OfflineCache, 'putBlob'> | null;
+  readonly thumbCache?: MobileThumbBlobCache | null;
+  readonly getHeapUsedBytes?: () => number | null;
+  readonly maxHeapBytes?: number;
   readonly now?: () => number;
   readonly setTimer?: (fn: () => void, ms: number) => TimerHandle;
   readonly clearTimer?: (handle: TimerHandle) => void;
@@ -1138,14 +2207,25 @@ export interface NativePlatformBridgeOptions {
 
 export interface NativePlatformBridge {
   markReady(): void;
+  getHostConstraints(): ResolvedHostConstraints;
+  syncHostConstraints(): ResolvedHostConstraints;
+  enforceHeapBudget(): MobileHeapBudgetResult;
   dispose(): void;
 }
 
-/** Wires native Zone B insets, pause/resume/network SSE lifecycle, and buffered deep links. */
+/** Wires native Zone B insets, constraints, touch-slop, heap/blob budgets, lifecycle, and buffered deep links. */
 export function attachNativePlatformBridge(opts: NativePlatformBridgeOptions): NativePlatformBridge {
   const { platform, warmer } = opts;
+  const maxHeapBytes = clampBudget(opts.maxHeapBytes, MAX_MOBILE_JS_HEAP_BYTES);
   if (platform.kind === 'web' || opts.signal?.aborted) {
-    return Object.freeze({ markReady: () => {}, dispose: () => {} });
+    const noopHeap = Object.freeze({ overBudget: false, usedBytes: null, maxBytes: maxHeapBytes, trimmedBlobs: 0 });
+    return Object.freeze({
+      markReady: () => {},
+      getHostConstraints: () => NO_HOST_CONSTRAINTS,
+      syncHostConstraints: () => NO_HOST_CONSTRAINTS,
+      enforceHeapBudget: () => noopHeap,
+      dispose: () => {},
+    });
   }
   const now = opts.now ?? Date.now;
   const setTimer = opts.setTimer ?? ((fn, ms) => setTimeout(fn, ms));
@@ -1182,6 +2262,114 @@ export function attachNativePlatformBridge(opts: NativePlatformBridgeOptions): N
     syncInsets(platform.insets.get());
     unsubs.push(platform.insets.onChange(syncInsets));
   }
+
+  const scope = opts.globalScope === undefined ? defaultGlobalScope() : opts.globalScope;
+  const rootElement = opts.rootElement === undefined ? defaultRootElement() : opts.rootElement;
+  const constraintsSource = opts.constraintsSource === undefined
+    ? (platform.capabilities.has(CONSTRAINTS_CAPABILITY) ? (platform.constraints ?? null) : null)
+    : opts.constraintsSource;
+  const shouldBridgeConstraints = constraintsSource !== null
+    || opts.prefetch !== undefined
+    || opts.initialConstraints !== undefined
+    || opts.globalScope !== undefined;
+  const constraintBridge = shouldBridgeConstraints
+    ? attachHostConstraintBridge({
+        source: constraintsSource,
+        ...(opts.initialConstraints !== undefined ? { initial: opts.initialConstraints } : {}),
+        rootElement,
+        prefetch: opts.prefetch ?? null,
+        globalScope: scope,
+        ...(opts.onConstraintsChange !== undefined ? { onChange: opts.onConstraintsChange } : {}),
+      })
+    : null;
+  if (constraintBridge) {
+    unsubs.push(() => constraintBridge.dispose());
+    const win = (opts.hostWindow === undefined
+      ? (typeof globalThis.window !== 'undefined' ? globalThis.window : null)
+      : opts.hostWindow) as {
+      addEventListener?: (type: string, fn: () => void, o?: { passive?: boolean }) => void;
+      removeEventListener?: (type: string, fn: () => void) => void;
+    } | null;
+    if (win && typeof win.addEventListener === 'function' && typeof win.removeEventListener === 'function') {
+      const onPageShow = (): void => {
+        if (!disposed) constraintBridge.sync();
+      };
+      win.addEventListener('pageshow', onPageShow, { passive: true });
+      unsubs.push(() => win.removeEventListener?.('pageshow', onPageShow));
+    }
+  }
+
+  if (rootElement) {
+    if (typeof opts.softwareCompositor === 'boolean') {
+      applyAdaptiveBlurAttrs(rootElement, { softwareCompositor: opts.softwareCompositor });
+    } else {
+      const mm = opts.matchMedia === undefined
+        ? (typeof globalThis.matchMedia === 'function' ? globalThis.matchMedia.bind(globalThis) : null)
+        : opts.matchMedia;
+      if (mm) {
+        try {
+          const slowMq = mm('(update: slow)');
+          const syncSlow = (): void => {
+            if (!disposed) applyAdaptiveBlurAttrs(rootElement, { softwareCompositor: slowMq.matches === true });
+          };
+          if (slowMq.matches === true) syncSlow();
+          if (typeof slowMq.addEventListener === 'function' && typeof slowMq.removeEventListener === 'function') {
+            slowMq.addEventListener('change', syncSlow);
+            unsubs.push(() => slowMq.removeEventListener?.('change', syncSlow));
+          }
+        } catch { /* ignore unsupported media query */ }
+      }
+    }
+  }
+
+  const cancelAllPrefetch = (): void => {
+    const explicit = opts.prefetch ?? null;
+    const shared = scope ? asPrefetchConstraintTarget(scope[PREFETCH_SCHEDULER_SYMBOL]) : null;
+    try { explicit?.cancel?.(); } catch { /* ignore */ }
+    if (shared && shared !== explicit) {
+      try { shared.cancel?.(); } catch { /* ignore */ }
+    }
+  };
+
+  const resolveTouchScheduler = (): PrefetchTouchTarget | null =>
+    asPrefetchTouchTarget(opts.prefetch) ?? (scope ? asPrefetchTouchTarget(scope[PREFETCH_SCHEDULER_SYMBOL]) : null);
+
+  const touchTarget = opts.touchTarget === undefined ? defaultTouchTarget() : opts.touchTarget;
+  if (touchTarget) {
+    const touchHandle = attachTouchPrefetchIntent({
+      target: touchTarget,
+      getScheduler: resolveTouchScheduler,
+      ...(opts.resolveTouchIntent !== undefined ? { resolve: opts.resolveTouchIntent } : {}),
+      cancelAllOnSlop: opts.cancelPrefetchOnScrollSlop ?? true,
+      setTimer,
+      clearTimer,
+    });
+    unsubs.push(() => touchHandle.dispose());
+  }
+
+  const liveOfflineCache = opts.offlineCache === undefined
+    ? (scope ? (scope[OFFLINE_CACHE_SYMBOL] as Pick<OfflineCache, 'putBlob'> | undefined) : undefined)
+    : opts.offlineCache;
+  if (liveOfflineCache) {
+    const blobGuard = enforceMobileOfflineCacheBlobPolicy(liveOfflineCache);
+    unsubs.push(() => blobGuard.dispose());
+  }
+
+  const checkHeapBudget = (): MobileHeapBudgetResult => {
+    if (disposed) {
+      return Object.freeze({ overBudget: false, usedBytes: null, maxBytes: maxHeapBytes, trimmedBlobs: 0 });
+    }
+    const res = enforceMobileHeapBudget({
+      ...(opts.getHeapUsedBytes !== undefined ? { getHeapUsedBytes: opts.getHeapUsedBytes } : {}),
+      maxHeapBytes,
+      warmer,
+      prefetch: { cancel: () => { cancelAllPrefetch(); return true; } },
+      thumbCache: opts.thumbCache ?? null,
+      ...(opts.onMemoryWarning !== undefined ? { onMemoryWarning: opts.onMemoryWarning } : {}),
+    });
+    return res;
+  };
+  checkHeapBudget();
 
   const runReconnect = (forceOnline: boolean): void => {
     if (disposed || paused) return;
@@ -1234,15 +2422,19 @@ export function attachNativePlatformBridge(opts: NativePlatformBridgeOptions): N
     if (disposed) return;
     paused = false;
     clearPauseTimer();
+    constraintBridge?.sync();
     warmer.resume();
+    checkHeapBudget();
     runReconnect(false);
   }));
 
   unsubs.push(platform.lifecycle.onNetworkChange((online) => {
     if (disposed) return;
+    constraintBridge?.sync();
     if (!online) {
       resumeGen += 1;
       warmer.cancel();
+      cancelAllPrefetch();
       opts.onNetworkState(false);
       return;
     }
@@ -1264,6 +2456,8 @@ export function attachNativePlatformBridge(opts: NativePlatformBridgeOptions): N
   unsubs.push(platform.lifecycle.onMemoryWarning(() => {
     if (disposed) return;
     warmer.cancel();
+    cancelAllPrefetch();
+    opts.thumbCache?.clear();
     if (opts.onMemoryWarning) {
       opts.onMemoryWarning();
     } else {
@@ -1295,5 +2489,11 @@ export function attachNativePlatformBridge(opts: NativePlatformBridgeOptions): N
   };
 
   opts.signal?.addEventListener('abort', dispose, { once: true });
-  return Object.freeze({ markReady, dispose });
+  return Object.freeze({
+    markReady,
+    getHostConstraints: () => constraintBridge?.get() ?? NO_HOST_CONSTRAINTS,
+    syncHostConstraints: () => constraintBridge?.sync() ?? NO_HOST_CONSTRAINTS,
+    enforceHeapBudget: checkHeapBudget,
+    dispose,
+  });
 }

@@ -1086,6 +1086,149 @@ impl From<CommitError> for String {
     }
 }
 
+/// Maximum number of disjunctive [`EventFilter`] clauses in an [`EventQuery`].
+pub const MAX_EVENT_QUERY_CLAUSES: usize = 16;
+/// Maximum number of `kind` values in a single [`EventFilter`].
+pub const MAX_EVENT_QUERY_KINDS: usize = 64;
+/// Maximum total `target` values across all [`EventFilter`] clauses in an [`EventQuery`].
+pub const MAX_EVENT_QUERY_TARGETS: usize = 4_096;
+
+/// Single conjunctive predicate inside [`EventQuery::any_of`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct EventFilter {
+    /// Match only events whose `kind` is in this list (empty = any kind).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kinds: Vec<String>,
+    /// Match only events whose `target` is in this list (empty = any target).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub targets: Vec<String>,
+    /// Match only events whose JSON object `payload.kind` equals this string.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload_kind: Option<String>,
+    /// Match only events with `created_at >= min_created_at`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_created_at: Option<i64>,
+}
+
+impl EventFilter {
+    /// Returns `true` when `ev` satisfies every non-empty constraint on this clause.
+    pub fn matches(&self, ev: &StoreEvent) -> bool {
+        if !self.kinds.is_empty() && !self.kinds.iter().any(|k| k == &ev.kind) {
+            return false;
+        }
+        if !self.targets.is_empty() && !self.targets.iter().any(|t| t == &ev.target) {
+            return false;
+        }
+        if let Some(ref pk) = self.payload_kind {
+            if ev.payload.get("kind").and_then(Value::as_str) != Some(pk.as_str()) {
+                return false;
+            }
+        }
+        if let Some(min_ts) = self.min_created_at {
+            if ev.created_at < min_ts {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Bounded, server-side filtered event-log read for [`StoreRead::EventsQuery`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct EventQuery {
+    /// Exclusive lower bound on `seq` (`seq > since_seq`).
+    #[serde(default)]
+    pub since_seq: u64,
+    /// Optional inclusive upper bound on `seq` (`seq <= max_seq`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_seq: Option<u64>,
+    /// Optional inclusive lower bound on `created_at`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_created_at: Option<i64>,
+    /// Optional inclusive upper bound on `created_at`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_created_at: Option<i64>,
+    /// Disjunction of [`EventFilter`] clauses (empty = match all events in range).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub any_of: Vec<EventFilter>,
+    /// Strip top-level `payload.body` from returned events (applied after read-policy visibility).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub omit_payload_body: bool,
+    /// Return matching events ordered by `seq DESC` instead of `seq ASC`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub descending: bool,
+    /// Maximum matching events to return (default `500`, clamped to `1..=5000`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+}
+
+impl EventQuery {
+    /// Validates clause and predicate-list cardinality bounds.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.any_of.len() > MAX_EVENT_QUERY_CLAUSES {
+            return Err(format!(
+                "EventQuery.any_of exceeds maximum of {MAX_EVENT_QUERY_CLAUSES} clauses (got {})",
+                self.any_of.len()
+            ));
+        }
+        let mut total_targets = 0usize;
+        for (idx, clause) in self.any_of.iter().enumerate() {
+            if clause.kinds.len() > MAX_EVENT_QUERY_KINDS {
+                return Err(format!(
+                    "EventQuery.any_of[{idx}].kinds exceeds maximum of {MAX_EVENT_QUERY_KINDS} (got {})",
+                    clause.kinds.len()
+                ));
+            }
+            total_targets = total_targets.saturating_add(clause.targets.len());
+            if total_targets > MAX_EVENT_QUERY_TARGETS {
+                return Err(format!(
+                    "EventQuery total targets exceeds maximum of {MAX_EVENT_QUERY_TARGETS}"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns the effective page limit (default `500`, clamped to `1..=5000`).
+    pub fn clamped_limit(&self) -> usize {
+        self.limit.unwrap_or(500).clamp(1, 5000)
+    }
+
+    /// Returns `true` when the `seq` or `created_at` bounds cannot match any event.
+    pub fn is_empty_range(&self) -> bool {
+        self.max_seq.is_some_and(|hi| hi <= self.since_seq)
+            || self
+                .min_created_at
+                .zip(self.max_created_at)
+                .is_some_and(|(lo, hi)| lo > hi)
+    }
+
+    /// Returns `true` when `ev` falls inside the query bounds and matches `any_of`.
+    pub fn matches(&self, ev: &StoreEvent) -> bool {
+        if ev.seq <= self.since_seq || self.max_seq.is_some_and(|hi| ev.seq > hi) {
+            return false;
+        }
+        if !self.any_of.is_empty() && !self.any_of.iter().any(|c| c.matches(ev)) {
+            return false;
+        }
+        if self.min_created_at.is_some_and(|lo| ev.created_at < lo)
+            || self.max_created_at.is_some_and(|hi| ev.created_at > hi)
+        {
+            return false;
+        }
+        true
+    }
+
+    /// Applies post-filter payload projection (strips top-level `payload.body` when requested).
+    pub fn project(&self, ev: &mut StoreEvent) {
+        if self.omit_payload_body {
+            if let Some(obj) = ev.payload.as_object_mut() {
+                obj.remove("body");
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub enum StoreRead {
     Node {
@@ -1130,6 +1273,9 @@ pub enum StoreRead {
     EventsSince {
         since_seq: u64,
         limit: Option<usize>,
+    },
+    EventsQuery {
+        query: EventQuery,
     },
     HeadSeq,
     AfterCursor,

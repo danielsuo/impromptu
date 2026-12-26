@@ -16,21 +16,32 @@ import type { FrameHostBridge } from '@imp/components/frame.js';
 import { attachMessageSelectScope } from '@imp/components/message_helpers.js';
 import { filterLiveOptimisticWakes } from './outbox.js';
 import { BOTTOM_THRESHOLD_PX } from '@imp/components/scroll.js';
+import { isScrollGestureActive } from '@imp/components/scroll_helpers.js';
 import { type ImpStateCard, defineStateCard } from '@imp/components/state_card.js';
 import { mergeChannelNodes } from './channels.js';
 import { createDelayedLoader, isSwarmAuthBlocked } from './channel_mute.js';
 import {
   DEFAULT_HISTORY_PAGE_SIZE,
+  type FeedThreadSeed,
   type HistoryScope,
+  type HydratedNodeBody,
   type SwarmHistoryApiClient,
+  type SwarmReadCacheLike,
+  applyHydratedNodeBody,
   bindHistoryScopeGuard,
   clearHydratedThreads,
   createHistoryPager,
   createHttpHistoryApi,
+  getBusReadCache,
+  historyScopeKey,
+  isFeedThreadSeedFresh,
+  isNodeBodyTruncated,
+  lookupFeedThreadSeed,
   lookupHydratedNode,
   mergeHistoryEdges,
   mergeHistoryNodes,
   recordHydratedThread,
+  resolveFeedSeedPartKey,
   resolveHistoryHasMore,
   resolveHistoryStoreId,
   scopedHistory,
@@ -118,7 +129,7 @@ import {
 } from './activity_preview.js';
 import { bindThreadProvenance } from './provenance.js';
 import { isSideQuestionNode, openSurfaceQueries, resolveBranchReturn } from './bus.js';
-import { bindLiveHistory } from './history_cache.js';
+import { bindLiveHistory, isAbortError } from './history_cache.js';
 import { createSwarmReactionsController, seedEmbeddedReactions } from './reactions.js';
 import { createThreadSearch, resolveFeedMessageTarget } from './search_tags.js';
 
@@ -208,6 +219,7 @@ export interface SwarmThreadMountOptions {
   readonly onRestoreDraft?: RestoreDraftHandler;
   readonly getViewerUserName?: () => string;
   readonly historyApi?: SwarmHistoryApiClient;
+  readonly readCache?: SwarmReadCacheLike;
   readonly fetchFn?: typeof fetch;
   readonly getStoreId?: () => string;
   readonly now?: () => number;
@@ -389,12 +401,14 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
     const getView = (): string => readRouteParam(paramsSig.peek(), bus.route.peek(), 'view', 'chat');
     const bumpActivity = (): void => { activityTick.value = activityTick.peek() + 1; };
     bindSwarmResumeSync(doc, ctx, bus, bumpActivity, getView);
+    const getReadCache = (): SwarmReadCacheLike | null => mountOpts.readCache ?? getBusReadCache(bus);
     const historyApi = mountOpts.historyApi
-      ?? (mountOpts.fetchFn ? createHttpHistoryApi({ fetchFn: mountOpts.fetchFn }) : undefined);
+      ?? (mountOpts.fetchFn ? createHttpHistoryApi({ fetchFn: mountOpts.fetchFn, getReadCache }) : undefined);
     const getStoreId = (): string => resolveHistoryStoreId(mountOpts.getStoreId, paramsSig.peek());
     const history = createHistoryPager({
       ...(mountOpts.client ? { client: mountOpts.client } : {}),
       ...(historyApi ? { api: historyApi } : {}),
+      getReadCache,
       isOnline: () => (ctx.state.sync?.peek().phase ?? 'live') === 'live' && !isSwarmAuthBlocked(ctx.state.sync?.peek()),
       isAuthBlocked: () => isSwarmAuthBlocked(ctx.state.sync?.peek()),
       getPartition: () => ({ storeId: getStoreId() || ctx.state.sync?.peek().storeId || 'default' }),
@@ -405,7 +419,7 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
       ...liveHist.rxHooks,
       signal: sig,
     });
-    liveHist.watchResync(() => { if (history.state.peek().fetched) void history.revalidate({ force: true }); });
+    liveHist.watchResync(() => { const s = history.state.peek(); if (s.fetched || s.error) void history.revalidate({ force: true }); });
     feed.onLoadOlder = () => loadOlderHistory(msgQuery.peek(), history, ctx.state.sync?.peek().phase);
     feed.onRefresh = async () => {
       bumpActivity();
@@ -521,13 +535,7 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
 
     let clearThreadFilter: () => boolean = () => false;
     const handleFrameChord = ({ chord, event }: FrameChordDetail): void => {
-      if (chord === 'Mod+Shift+p') {
-        void ctx.dispatch('workbench.omnibox.focus').then((r) => {
-          if (!r.ok && r.code === 'E_NOT_FOUND') void ctx.dispatch('omnibox.focus');
-        });
-      } else if (chord === 'Mod+Shift+f') {
-        void ctx.dispatch('workbench.feedback.open');
-      } else if (chord === 'Escape') {
+      if (chord === 'Escape') {
         if (overlays.close()) { event?.preventDefault(); return; }
         if (prov.close()) { event?.preventDefault(); return; }
         if (hasBlockingEsc()) return;
@@ -606,6 +614,7 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
 
     const rowStabilizer = createStreamRowStabilizer();
     let lastRenderedThreadId = '';
+    let lastRepliesHydrating = false;
 
     const threadIdSig = computed(() => readRouteParam(paramsSig.value, bus.route.value, 'thread', '').trim());
     const inChatSig = computed(() => readRouteParam(paramsSig.value, bus.route.value, 'view', 'chat') === 'chat');
@@ -652,51 +661,100 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
       return { kind: 'thread', threadRootId: tid, ...(sid ? { storeId: sid } : {}) };
     });
     effect(() => { history.setScope(historyScopeSig.value); }, { signal: sig, owner: ctx.owner });
+    const fullBodySig = signal<{ readonly key: string; readonly body: HydratedNodeBody } | null>(null);
+    let activeSeedKey = '';
+    let activeSeed: FeedThreadSeed | null = null;
+    let zeroReplyLatch: { readonly key: string; readonly resyncGen: number } | null = null;
+    let bodyAc: AbortController | null = null;
+    let bodyGen = 0;
+    let bodyInflightKey = '';
+    const failedBodyKeys = new Set<string>();
+    const cancelBodyFetch = (): void => {
+      bodyGen += 1;
+      bodyInflightKey = '';
+      if (bodyAc) { const prev = bodyAc; bodyAc = null; prev.abort(); }
+    };
+    sig.addEventListener('abort', cancelBodyFetch, { once: true });
     const scopeRev = bindHistoryScopeGuard({
       history, ctx,
       getStoreId: () => resolveHistoryStoreId(mountOpts.getStoreId, paramsSig.value),
       getViewer: () => selfIdSig.value,
       onWipe: () => {
         clearHydratedThreads(bus);
+        cancelBodyFetch();
+        failedBodyKeys.clear();
+        if (fullBodySig.peek() !== null) fullBodySig.value = null;
+        activeSeedKey = '';
+        activeSeed = null;
+        zeroReplyLatch = null;
         lastRowsRef = null;
         lastRenderedThreadId = '';
+        lastRepliesHydrating = false;
         feed.items = [];
         clearWaitHl();
         prov.clear();
         rowStabilizer.reset();
       },
     });
-    effect(() => {
-      const hs = scopedHistory(history.state.value, historyScopeSig.value);
-      const tid = threadIdSig.value;
-      if (tid && hs && hs.fetched && !hs.notFound && hs.nodes.length > 0) {
-        recordHydratedThread(bus, tid, hs.rootId ?? tid, hs.channel || MAIN_CHANNEL, hs.nodes);
-      }
-    }, { signal: sig, owner: ctx.owner });
 
     const historyDataSig = selectHistoryData(history.state, historyScopeSig);
+    const notFoundSig = computed(() => Boolean(scopedHistory(history.state.value, historyScopeSig.value)?.notFound));
 
     const threadProjection = computed(() => {
+      void scopeRev.value;
       const threadId = threadIdSig.value;
-      if (!threadId) return null;
+      const hScope = historyScopeSig.value;
+      if (!threadId || !hScope) {
+        activeSeedKey = '';
+        activeSeed = null;
+        return null;
+      }
       const mq = msgQuery.value;
       const hd = historyDataSig.value;
+      const notFound = notFoundSig.value;
       const selfId = selfIdSig.value;
-      const msgNodes = mergeHistoryNodes(hd.nodes, mq.items);
+      const fb = fullBodySig.value;
+      const syncSnap = ctx.state.sync?.peek();
+      const sid = hScope.storeId || syncSnap?.storeId || 'default';
+      const partKey = resolveFeedSeedPartKey(sid, selfId);
+      const seedKey = `${partKey}\0${historyScopeKey(hScope)}`;
+      if (isSwarmAuthBlocked(syncSnap)) {
+        activeSeedKey = '';
+        activeSeed = null;
+      } else if (notFound) {
+        activeSeedKey = seedKey;
+        activeSeed = null;
+      } else if (activeSeedKey !== seedKey) {
+        activeSeedKey = seedKey;
+        activeSeed = lookupFeedThreadSeed(bus, threadId, partKey);
+      }
+      const seed = activeSeed;
+      let baseNodes = mergeHistoryNodes(hd.nodes, mq.items);
+      let usedSeed = false;
+      if (seed && !baseNodes.some((n) => n.id === seed.node.id)) {
+        baseNodes = baseNodes.length === 0 ? [seed.node] : [seed.node, ...baseNodes];
+        usedSeed = true;
+      }
+      const msgNodes = fb && fb.key === seedKey
+        ? baseNodes.map((n) => (n.id === fb.body.id ? applyHydratedNodeBody(n, fb.body) : n))
+        : baseNodes;
       const knItems = resolveKn(msgNodes);
       const nodes: NodeRecord[] = knItems.length === 0 ? (msgNodes as NodeRecord[]) : [...msgNodes, ...knItems];
-      const edgeFocus = hd.rootId || threadId;
+      const seedRootId = seed?.node.id ?? '';
+      const edgeFocus = hd.rootId || seedRootId || threadId;
       const streamEdges = live ? bus.liveEdges.value : undefined;
       let liveEdges = collectGraphEdges(ctx.state, mq.items, [], edgeFocus, mountOpts.getEdges, streamEdges);
       if (edgeFocus !== threadId) {
         liveEdges = mergeHistoryEdges(liveEdges, collectGraphEdges(ctx.state, mq.items, [], threadId, mountOpts.getEdges, streamEdges));
       }
-      const edges = mergeHistoryEdges(liveEdges, hd.edges);
+      const pagedEdges = usedSeed && seed && seed.edges.length > 0 ? mergeHistoryEdges(hd.edges, seed.edges) : hd.edges;
+      const edges = mergeHistoryEdges(liveEdges, pagedEdges);
       const outbox = collectOutboxEntries(ctx.state, bus);
       const graph = projectStoreGraph(nodes, edges, { outbox, selfId });
       const target = graph.messagesById.get(threadId) ?? null;
-      const hydratedRoot = hd.rootId ? (graph.messagesById.get(hd.rootId) ?? null) : null;
-      const cid = target?.rootId || hd.rootId || threadId;
+      const hydratedRootId = hd.rootId || seedRootId;
+      const hydratedRoot = hydratedRootId ? (graph.messagesById.get(hydratedRootId) ?? null) : null;
+      const cid = target?.rootId || hydratedRootId || threadId;
       const cn = msgNodes.find((n) => n.id === cid) ?? (ctx.state.node?.(cid).value as NodeRecord | undefined) ?? lookupHydratedNode(bus, cid);
       const brNode = cn && !cn.deleted && cn.tags.includes('branch') ? cn : undefined;
       const rootMsg = brNode
@@ -711,13 +769,27 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
         rootNode,
         msgNodes,
         unresolvedReplyRoot,
-        hydratedChannel: hd.channel,
+        seed,
+        seedKey,
+        storeId: sid,
+        hydratedChannel: hd.channel || (seed?.channel ?? ''),
         completeness: mq.completeness,
         queryHasMore: mq.hasMore,
         queryNextCursor: mq.nextCursor,
         selfId,
       };
     });
+
+    effect(() => {
+      const hs = scopedHistory(history.state.value, historyScopeSig.value);
+      const tid = threadIdSig.value;
+      if (tid && hs && hs.fetched && !hs.notFound && hs.nodes.length > 0) {
+        recordHydratedThread(bus, tid, hs.rootId ?? tid, hs.channel || MAIN_CHANNEL, hs.nodes);
+      } else if (tid && !hs?.notFound) {
+        const s = threadProjection.value?.seed;
+        if (s && s.channel) recordHydratedThread(bus, tid, s.node.id, s.channel, [s.node]);
+      }
+    }, { signal: sig, owner: ctx.owner });
 
     const syncPhaseSig = computed(() => {
       const s = ctx.state.sync?.value;
@@ -730,6 +802,7 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
       const visible = visibleChannelsSig.value;
       const activeChannel = resolveActiveChannel(requestedChannelSig.value, visible);
       if (!proj) {
+        zeroReplyLatch = null;
         return {
           open: false,
           isSq: false,
@@ -742,8 +815,10 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
           rows: [] as readonly StreamRow[],
           replies: EMPTY_REPLIES,
           replyCount: 0,
+          displayReplyCount: 0,
           selfId: '',
           hydrating: false,
+          repliesHydrating: false,
           missing: false,
           offlineMissing: false,
           offlineOlder: false,
@@ -755,7 +830,10 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
           messagesById: EMPTY_MESSAGES,
         };
       }
-      const { threadId, graph, rootMsg, rootNode, unresolvedReplyRoot, hydratedChannel, completeness, queryHasMore, queryNextCursor, selfId } = proj;
+      const {
+        threadId, graph, rootMsg, rootNode, unresolvedReplyRoot, seed, seedKey, storeId,
+        hydratedChannel, completeness, queryHasMore, queryNextCursor, selfId,
+      } = proj;
       const hs = scopedHistory(history.state.value, historyScopeSig.value);
       const syncPhase = syncPhaseSig.value;
       const routedAbout = buildRoutedAboutIndex(taskQuery.value.items, registered, userChannels);
@@ -780,20 +858,62 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
         return p ? { ...m, author: p } : m;
       };
       const replies = isSq ? baseReplies.map(fold) : baseReplies;
+      const resyncGen = bus.liveResyncGen.value;
       const stalled = isOffline || syncPhase === 'error' || syncPhase === 'paused_auth';
-      const canAuto = shouldAutoFetchHistory(hs, queryHasMore, queryNextCursor, completeness === 'complete', stalled)
-        || shouldAutoReadCachedHistory(hs, isOffline, history.hasCache);
+      const netPaused = !stalled && syncPhase !== 'live' && Boolean(hs?.offlineUncached);
+      const canAuto = !netPaused && (
+        shouldAutoFetchHistory(hs, queryHasMore, queryNextCursor, completeness === 'complete', stalled)
+        || shouldAutoReadCachedHistory(hs, isOffline, history.hasCache)
+      );
       const short = replies.length < DEFAULT_HISTORY_PAGE_SIZE;
-      const wantBackfill = canAuto && (rootMsg === null || unresolvedReplyRoot || short);
+      const hasResolvedRoot = rootMsg !== null && !unresolvedReplyRoot;
+      const hasCommittedReplies = replies.some((r) => !r.pending);
+      const bodyTruncated = isNodeBodyTruncated(rootNode);
+      const knownZeroSeed = Boolean(
+        seed && !isBranch && hasResolvedRoot
+        && seed.hasReplySummaries && seed.replyCount === 0 && !hasCommittedReplies,
+      );
+      const freshZeroNow = knownZeroSeed && !bodyTruncated && isFeedThreadSeedFresh(seed, getReadCache(), {
+        storeId,
+        syncPhase,
+        resyncGen,
+        hasCommittedReplies,
+        bodyTruncated,
+      });
+      if (freshZeroNow) {
+        zeroReplyLatch = { key: seedKey, resyncGen };
+      } else if (
+        zeroReplyLatch
+        && (zeroReplyLatch.key !== seedKey || zeroReplyLatch.resyncGen !== resyncGen || syncPhase !== 'live')
+      ) {
+        zeroReplyLatch = null;
+      }
+      const skipZeroReply = Boolean(
+        !isBranch && hasResolvedRoot && zeroReplyLatch
+        && zeroReplyLatch.key === seedKey && zeroReplyLatch.resyncGen === resyncGen
+        && syncPhase === 'live',
+      );
+      const wantBackfill = canAuto && !skipZeroReply && (!hasResolvedRoot || short);
       const paging = wantBackfill || Boolean(hs?.loading);
-      const hydrating = (!stalled && short && !hs?.fetched && !hs?.nodes.length && paging)
-        || ((rootMsg === null || unresolvedReplyRoot) && ((completeness !== 'complete' && !stalled) || paging));
+      const hydrating = !hasResolvedRoot && (((completeness !== 'complete' || netPaused) && !stalled) || paging);
+      const repliesHydrating = hasResolvedRoot && !stalled && short && !hs?.fetched && !hs?.nodes.length && (paging || netPaused);
       const missing = rootMsg === null && !hydrating;
       const offlineMissing = missing && isOffline && !hs?.notFound;
-      const offlineOlder = isOffline && Boolean(hs?.offlineUncached) && !missing && !hydrating;
-      const hasMore = !missing && !offlineOlder && resolveHistoryHasMore(hs, queryHasMore, queryNextCursor);
-      const rows = rootMsg
-        ? rowStabilizer.stabilize(buildThreadRows(rootMsg, replies, undefined, expandedAudits.value), graph.knowledgeById)
+      const offlineOlder = isOffline && Boolean(hs?.offlineUncached) && !missing && !hydrating && !knownZeroSeed;
+      const hasMore = !missing && !offlineOlder && !repliesHydrating && !skipZeroReply
+        && !(isOffline && knownZeroSeed)
+        && resolveHistoryHasMore(hs, queryHasMore, queryNextCursor);
+      const displayReplyCount = repliesHydrating && seed && seed.replyCount > replies.length
+        ? seed.replyCount
+        : replies.length;
+      const rawRows = rootMsg ? buildThreadRows(rootMsg, replies, undefined, expandedAudits.value) : null;
+      const rows = rawRows
+        ? rowStabilizer.stabilize(
+          displayReplyCount !== replies.length
+            ? rawRows.map((r) => (r.kind === 'replies-divider' ? { ...r, count: displayReplyCount } : r))
+            : rawRows,
+          graph.knowledgeById,
+        )
         : ([] as readonly StreamRow[]);
       const streaming = replies.length > 0 && replies[replies.length - 1]!.status === 'streaming';
       return {
@@ -808,8 +928,10 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
         rows,
         replies,
         replyCount: replies.length,
+        displayReplyCount,
         selfId,
         hydrating,
+        repliesHydrating,
         missing,
         offlineMissing,
         offlineOlder,
@@ -870,13 +992,20 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
         syncHeaderUnread(0);
         return;
       }
+      if (vm.repliesHydrating) {
+        readStore.setPinnedOpen(pinOwner, '');
+        if (openVis) openRead.sync({ ...vm, hydrating: true }, override, true, false);
+        syncHeaderUnread(0, undefined, undefined, undefined, undefined, vm.rootId);
+        syncThreadCrumb(vm);
+        return;
+      }
       const sc = feed.scrollerElement;
       const visible = openVis && Boolean(sc && sc.clientHeight > 0 && sc.clientWidth > 0);
       if (visible && pendingInitialPosition) {
         suppressPinSync = true;
         try { positionOnOpen(pendingFirstUnreadKey); } finally { suppressPinSync = false; }
       }
-      const atBottom = visible && (feed.pinned.peek() || isScrollerAtBottom());
+      const atBottom = visible && (feed.pinned.peek() || (!isScrollGestureActive(sc) && isScrollerAtBottom()));
       readStore.setPinnedOpen(pinOwner, atBottom ? vm.rootId : '');
       if (openRead.sync(vm, override, openVis, atBottom) || atBottom) {
         if (atBottom && dividerCursor !== null) dividerWasRead = true;
@@ -927,7 +1056,68 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
       }
     };
 
-    prov.start(taskQuery, viewModel, threadProjection, historyDataSig, preserveBottomOnBarChange, () => drv.bumpEpoch());
+    effect(() => {
+      const proj = threadProjection.value;
+      const phase = syncPhaseSig.value;
+      const rn = proj?.rootNode;
+      const fetchBody = history.api.fetchNodeBody;
+      if (phase !== 'live') failedBodyKeys.clear();
+      if (!proj || !rn || !fetchBody || !isNodeBodyTruncated(rn) || phase !== 'live') {
+        cancelBodyFetch();
+        return;
+      }
+      const reqKey = `${proj.seedKey}\0${rn.id}\0${rn.version}`;
+      if (bodyInflightKey === reqKey) return;
+      const cur = fullBodySig.peek();
+      if (failedBodyKeys.has(reqKey) || (cur && cur.key === proj.seedKey && cur.body.id === rn.id && cur.body.version >= rn.version)) {
+        cancelBodyFetch();
+        return;
+      }
+      cancelBodyFetch();
+      const ac = new AbortController();
+      bodyAc = ac;
+      bodyInflightKey = reqKey;
+      const myGen = bodyGen;
+      const targetKey = proj.seedKey;
+      const targetId = rn.id;
+      const targetVer = rn.version;
+      const targetSid = proj.storeId !== 'default' ? proj.storeId : undefined;
+      const markFailed = (): void => {
+        if (failedBodyKeys.size >= 64) failedBodyKeys.clear();
+        failedBodyKeys.add(reqKey);
+      };
+      void Promise.resolve().then(() => {
+        if (sig.aborted || ac.signal.aborted || myGen !== bodyGen) return null;
+        return fetchBody({ id: targetId, ...(targetSid ? { storeId: targetSid } : {}), signal: ac.signal });
+      }).then((full) => {
+        if (sig.aborted || ac.signal.aborted || myGen !== bodyGen) return;
+        bodyAc = null;
+        bodyInflightKey = '';
+        if (full && full.id === targetId && full.version >= targetVer) {
+          fullBodySig.value = { key: targetKey, body: full };
+        } else {
+          markFailed();
+        }
+      }, (err: unknown) => {
+        if (sig.aborted || ac.signal.aborted || myGen !== bodyGen) return;
+        bodyAc = null;
+        bodyInflightKey = '';
+        if (!isAbortError(err)) markFailed();
+      });
+    }, { signal: sig, owner: ctx.owner });
+
+    const provHistorySig = computed(() => {
+      const hd = historyDataSig.value;
+      const s = threadProjection.value?.seed;
+      const dg = s?.derivedGoals;
+      if (!s || !dg?.length || hd.derivedGoals.has(s.node.id)) return hd;
+      const hs = scopedHistory(history.state.value, historyScopeSig.value);
+      if (hs?.fetched && !hs.notFound && !hs.error) return hd;
+      const derivedGoals = new Map(hd.derivedGoals);
+      derivedGoals.set(s.node.id, dg);
+      return { nodes: hd.nodes, derivedGoals, threadOrigins: hd.threadOrigins };
+    });
+    prov.start(taskQuery, viewModel, threadProjection, provHistorySig, preserveBottomOnBarChange, () => drv.bumpEpoch());
 
     effect(() => {
       void scopeRev.value;
@@ -971,6 +1161,7 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
         wrap.setAttribute('aria-hidden', 'true');
         lastOpenedThread = '';
         lastRenderedThreadId = '';
+        lastRepliesHydrating = false;
         feed.hasMore = false;
         let searchDirty = false;
         if (lastRowsRef !== null) { lastRowsRef = null; feed.items = []; searchDirty = true; }
@@ -1000,10 +1191,10 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
         && lastRowsRef !== null
         && lastRowsRef.length > 0;
       if (!vm.hydrating && !vm.missing) {
-        countEl.textContent = vm.replyCount > 0
-          ? (vm.replyCount === 1 ? '1 reply' : `${vm.replyCount} replies`)
+        countEl.textContent = vm.displayReplyCount > 0
+          ? (vm.displayReplyCount === 1 ? '1 reply' : `${vm.displayReplyCount} replies`)
           : '';
-        countEl.hidden = vm.replyCount === 0;
+        countEl.hidden = vm.displayReplyCount === 0;
       } else if (!retainThreadRows) {
         countEl.textContent = '';
         countEl.hidden = true;
@@ -1030,6 +1221,7 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
         setUnreadDivider(null);
         clearDivider('');
         lastRenderedThreadId = '';
+        lastRepliesHydrating = false;
         if (lastRowsRef !== null) { lastRowsRef = null; feed.items = []; searchDirty = true; }
         activityBar.clear();
         clearWaitHl();
@@ -1039,17 +1231,20 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
       } else if (!vm.hydrating) {
         const threadChanged = lastRenderedThreadId !== vm.requestedId;
         const rootChanged = dividerRootId !== vm.rootId;
+        const repliesSettled = !threadChanged && !rootChanged && lastRepliesHydrating && !vm.repliesHydrating;
         if (threadChanged || rootChanged) { clearDivider(vm.rootId); clearWaitHl(); }
         const override = bus.readOverride.peek();
         const liveCursor = readStore.cursorFor(vm.rootId, override, vm.rootChannel);
-        const wasPinnedVisible = !threadChanged && !rootChanged && isPaneVisible() && (feed.pinned.peek() || isScrollerAtBottom());
+        const wasPinnedVisible = !threadChanged && !rootChanged && !repliesSettled && isPaneVisible() && (feed.pinned.peek() || (!isScrollGestureActive(feed.scrollerElement) && isScrollerAtBottom()));
         if (!entryCursorCaptured) {
-          const entryCur = openRead.entryCursor(vm, override);
-          if (entryCur !== null) {
-            entryCursorCaptured = true;
-            if (countUnreadThreadReplies(vm.replies, entryCur, vm.selfId) > 0) {
-              dividerCursor = entryCur;
-              dividerWasRead = false;
+          if (!vm.repliesHydrating) {
+            const entryCur = openRead.entryCursor(vm, override);
+            if (entryCur !== null) {
+              entryCursorCaptured = true;
+              if (countUnreadThreadReplies(vm.replies, entryCur, vm.selfId) > 0) {
+                dividerCursor = entryCur;
+                dividerWasRead = false;
+              }
             }
           }
         } else if (!wasPinnedVisible && (dividerCursor === null || dividerWasRead) && liveCursor !== null) {
@@ -1059,6 +1254,7 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
           }
         }
         lastRenderedThreadId = vm.requestedId;
+        lastRepliesHydrating = vm.repliesHydrating;
         feed.streaming = vm.streaming;
         const rows = ts.filterRows(vm);
         const followSend = lastRowsRef !== rows ? isNewLocalSend(rows) : false;
@@ -1075,14 +1271,16 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
               const a = latestActivityByMessage.size > 0
                 && syncMountedFeedActivity(feed, latestActivityByMessage, latestActivityByMessage, agentLinks);
               return prov.resync() || a;
-            }, { visible: !threadChanged && !pendingInitialPosition && isPaneVisible() });
+            }, { visible: !threadChanged && !repliesSettled && !pendingInitialPosition && isPaneVisible() });
           }
           if (threadChanged) {
-            positionOnOpen(boundary?.firstUnreadKey ?? null);
+            if (!vm.repliesHydrating || !pendingScroll) positionOnOpen(boundary?.firstUnreadKey ?? null);
           } else if (followSend) {
             pendingInitialPosition = false;
             pendingFirstUnreadKey = null;
             feed.jumpToLatest();
+          } else if (repliesSettled && (boundary?.firstUnreadKey || pendingScroll || vm.replies.length > 0)) {
+            positionOnOpen(boundary?.firstUnreadKey ?? null);
           } else if (pendingInitialPosition && !pendingFirstUnreadKey && boundary) {
             pendingFirstUnreadKey = boundary.firstUnreadKey;
           }
@@ -1094,6 +1292,7 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
           expandedAudits.value = new Set();
         }
       } else {
+        if (!retainThreadRows) lastRepliesHydrating = false;
         syncThreadReadState();
       }
       loader.setState({
@@ -1131,7 +1330,7 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
         if (!vm.hydrating) syncHeaderUnread(0, undefined, undefined, undefined, undefined, vm.rootId);
         return;
       }
-      if (!vm.hydrating && !entryCursorCaptured) {
+      if (!vm.hydrating && !vm.repliesHydrating && !entryCursorCaptured) {
         const cur = openRead.entryCursor(vm, override);
         if (cur !== null) {
           entryCursorCaptured = true;

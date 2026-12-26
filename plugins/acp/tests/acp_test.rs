@@ -112,6 +112,10 @@ fn main() {
             "credential_mode_isolation_and_per_preset_cli_auth_probes",
             || Box::pin(credential_mode_isolation_and_per_preset_cli_auth_probes()),
         ),
+        (
+            "mcp_bearer_slot_isolation_and_concurrent_shutdown_reap",
+            || Box::pin(mcp_bearer_slot_isolation_and_concurrent_shutdown_reap()),
+        ),
     ];
 
     if list_only {
@@ -552,13 +556,13 @@ async fn manifest_contracts_setup_and_config_boundaries() {
         Some("invalid_binary_path")
     );
 
-    // Fail-closed config boundary checks: unknown keys, plaintext secrets in `env`, loader env
+    // Fail-closed config boundary checks: unknown keys, plaintext secrets in `child_env`, loader env
     // injection (`LD_PRELOAD`, `NODE_OPTIONS`), wildcards, non-hex `api_key_fp8`, missing command.
     for bad_cfg in [
         json!({ "unknown_knob": true }),
-        json!({ "env": { "GEMINI_API_KEY": "leaked" } }),
-        json!({ "env": { "CUSTOM_SECRET_TOKEN": "leaked" } }),
-        json!({ "env": { "LD_PRELOAD": "/tmp/evil.so" } }),
+        json!({ "child_env": { "GEMINI_API_KEY": "leaked" } }),
+        json!({ "child_env": { "CUSTOM_SECRET_TOKEN": "leaked" } }),
+        json!({ "child_env": { "LD_PRELOAD": "/tmp/evil.so" } }),
         json!({ "env_passthrough": ["NODE_OPTIONS"] }),
         json!({ "env_passthrough": ["GEMINI_*"] }),
         json!({ "api_key_fp8": "NOT_HEX!" }),
@@ -577,7 +581,7 @@ async fn manifest_contracts_setup_and_config_boundaries() {
         );
     }
 
-    // Deep per-session overlay (`overlay_value`) preserves `[plugins.acp]` `profiles`, `env`,
+    // Deep per-session overlay (`overlay_value`) preserves `[plugins.acp]` `profiles`, `child_env`,
     // `env_passthrough`, `config_options`, and `client_capabilities` while overriding specified
     // keys, and fails closed on non-object overlays or malformed nested maps.
     let fake_exe = fake_server_exe();
@@ -585,7 +589,7 @@ async fn manifest_contracts_setup_and_config_boundaries() {
         &json!({
             "preset": "gemini",
             "gemini_binary_path": fake_exe,
-            "env": { "BASE_A": "1", "SHARED": "base" },
+            "child_env": { "BASE_A": "1", "SHARED": "base" },
             "env_passthrough": ["LANG"],
             "config_options": { "mode": "safe", "theme": "minimal" },
             "client_capabilities": { "elicitation": true },
@@ -608,7 +612,7 @@ async fn manifest_contracts_setup_and_config_boundaries() {
         .overlay_value(
             &json!({
                 "preset": "alpha",
-                "env": { "SHARED": "session", "EXTRA": "2" },
+                "child_env": { "SHARED": "session", "EXTRA": "2" },
                 "env_passthrough": ["LC_ALL"],
                 "config_options": { "mode": "fast", "verbosity": "low", "env": "prod" },
                 "client_capabilities": {},
@@ -628,12 +632,12 @@ async fn manifest_contracts_setup_and_config_boundaries() {
         merged.gemini_binary_path.as_deref(),
         Some(fake_exe.as_str())
     );
-    assert_eq!(merged.env.get("BASE_A").map(String::as_str), Some("1"));
+    assert_eq!(merged.child_env.get("BASE_A").map(String::as_str), Some("1"));
     assert_eq!(
-        merged.env.get("SHARED").map(String::as_str),
+        merged.child_env.get("SHARED").map(String::as_str),
         Some("session")
     );
-    assert_eq!(merged.env.get("EXTRA").map(String::as_str), Some("2"));
+    assert_eq!(merged.child_env.get("EXTRA").map(String::as_str), Some("2"));
     assert_eq!(merged.env_passthrough, vec!["LANG", "LC_ALL"]);
     assert_eq!(merged.config_options.get("mode"), Some(&json!("fast")));
     assert_eq!(merged.config_options.get("theme"), Some(&json!("minimal")));
@@ -657,7 +661,7 @@ async fn manifest_contracts_setup_and_config_boundaries() {
         json!("gemini"),
         json!(42),
         json!(["gemini"]),
-        json!({ "env": "not-a-map" }),
+        json!({ "child_env": "not-a-map" }),
         json!({ "config_options": 1 }),
         json!({ "client_capabilities": null }),
         json!({ "profiles": [] }),
@@ -825,7 +829,7 @@ async fn all_four_wave1_presets_custom_profile_and_env_scrubbing() {
         let log_path = tmp.path().join(format!("{id}.jsonl"));
         let mut req = CreateSessionRequest::new(id, work_dir.to_string_lossy().into_owned());
         req.runtime_config_override = Some(json!({
-            "env": {
+            "child_env": {
                 ENV_MODE: "full",
                 ENV_LOG: log_path.to_string_lossy(),
             }
@@ -890,7 +894,7 @@ async fn all_four_wave1_presets_custom_profile_and_env_scrubbing() {
     let mut custom_req =
         CreateSessionRequest::new("my-acp", work_dir.to_string_lossy().into_owned());
     custom_req.runtime_config_override = Some(json!({
-        "env": {
+        "child_env": {
             ENV_MODE: "full",
             ENV_LOG: custom_log.to_string_lossy(),
             ENV_PIDS: pid_file.to_string_lossy(),
@@ -928,7 +932,7 @@ async fn all_four_wave1_presets_custom_profile_and_env_scrubbing() {
 
     // Plugin-level `[plugins.acp]` config applied via `runtime.apply_config_value(...)` layers
     // cleanly into in-process `AgentCoordinator` sessions without clobbering `profiles`,
-    // `*_binary_path`, `env`, `env_passthrough`, `config_options`, `client_capabilities`, or
+    // `*_binary_path`, `child_env`, `env_passthrough`, `config_options`, `client_capabilities`, or
     // timeouts — and forwards profile/preset `default_model` when `spec.model` is None!
     std::env::set_var("SUPER_SECRET_TOKEN", "synthetic-passthrough-check");
     let (layer_coord, layer_rt) = new_coordinator();
@@ -936,7 +940,7 @@ async fn all_four_wave1_presets_custom_profile_and_env_scrubbing() {
         .apply_config_value(
             &json!({
                 "muse_binary_path": fake_server_exe(),
-                "env": { "PLUGIN_BASE_ENV": "keep_me", "SHARED_ENV": "from_plugin" },
+                "child_env": { "PLUGIN_BASE_ENV": "keep_me", "SHARED_ENV": "from_plugin" },
                 "env_passthrough": ["SUPER_SECRET_TOKEN"],
                 "config_options": { "plugin_opt": "base_val", "shared_opt": "base" },
                 "client_capabilities": { "elicitation": true },
@@ -967,7 +971,7 @@ async fn all_four_wave1_presets_custom_profile_and_env_scrubbing() {
             model: None,
             runtime_config: json!({
                 "preset": "team-acp",
-                "env": { "SHARED_ENV": "from_agent", "AGENT_ONLY_ENV": "yes" },
+                "child_env": { "SHARED_ENV": "from_agent", "AGENT_ONLY_ENV": "yes" },
                 "env_passthrough": ["HOME"],
                 "config_options": { "shared_opt": "agent", "agent_opt": true },
             }),
@@ -995,7 +999,7 @@ async fn all_four_wave1_presets_custom_profile_and_env_scrubbing() {
     let mut team_req =
         CreateSessionRequest::new("team-worker", work_dir.to_string_lossy().into_owned());
     team_req.runtime_config_override = Some(json!({
-        "env": {
+        "child_env": {
             ENV_MODE: "full",
             ENV_LOG: team_log.to_string_lossy(),
             ENV_PIDS: team_pids.to_string_lossy(),
@@ -1088,7 +1092,7 @@ async fn all_four_wave1_presets_custom_profile_and_env_scrubbing() {
     let mut muse_req =
         CreateSessionRequest::new("muse-default", work_dir.to_string_lossy().into_owned());
     muse_req.runtime_config_override = Some(json!({
-        "env": {
+        "child_env": {
             ENV_MODE: "full",
             ENV_LOG: muse_log.to_string_lossy(),
             ENV_PIDS: muse_pids.to_string_lossy(),
@@ -1171,7 +1175,7 @@ async fn full_acp_v1_lifecycle_streaming_diffs_mcp_resume_and_fork() {
                 "args": ["--acp"],
                 "default_mode": "architect",
                 "config_options": { "sandbox": true },
-                "env": {
+                "child_env": {
                     ENV_MODE: "full",
                     ENV_CAPS: "http,fork,close,sysprompt,config_opts",
                     ENV_LOG: log_path.to_string_lossy(),
@@ -1355,7 +1359,7 @@ async fn full_acp_v1_lifecycle_streaming_diffs_mcp_resume_and_fork() {
     // Resume with `sessionCapabilities.resume` advertised prefers `session/resume` over `session/load`.
     let mut resume_req = ResumeSessionRequest::new(&sess.session_id);
     resume_req.runtime_config_override = Some(json!({
-        "env": {
+        "child_env": {
             ENV_MODE: "full",
             ENV_CAPS: "resume,close,http",
             ENV_LOG: log_path.to_string_lossy(),
@@ -1439,7 +1443,7 @@ async fn full_acp_v1_lifecycle_streaming_diffs_mcp_resume_and_fork() {
     let mut bad_http =
         CreateSessionRequest::new("gemini-dev", tmp.path().to_string_lossy().into_owned());
     bad_http.runtime_config_override = Some(json!({
-        "env": { ENV_MODE: "full", ENV_CAPS: "" }
+        "child_env": { ENV_MODE: "full", ENV_CAPS: "" }
     }));
     bad_http.mcp_mounts = vec![McpMountSpec {
         name: "http-only".into(),
@@ -1483,7 +1487,7 @@ async fn bidirectional_permissions_allow_always_deny_timeout_and_cancel() {
                 "args": ["--acp"],
                 "interaction_timeout_ms": 5000,
                 "client_capabilities": { "elicitation": true },
-                "env": {
+                "child_env": {
                     ENV_MODE: "full",
                     ENV_LOG: log_path.to_string_lossy(),
                 }
@@ -1618,7 +1622,7 @@ async fn bidirectional_permissions_allow_always_deny_timeout_and_cancel() {
         CreateSessionRequest::new("acp-perm", tmp.path().to_string_lossy().into_owned());
     timeout_req.runtime_config_override = Some(json!({
         "interaction_timeout_ms": 120,
-        "env": {
+        "child_env": {
             ENV_MODE: "full",
             ENV_LOG: log_path.to_string_lossy(),
         }
@@ -1692,7 +1696,7 @@ async fn malformed_frames_version_mismatch_crash_cancel_timeout_zero_zombies() {
         let mut req =
             CreateSessionRequest::new("acp-fault", tmp.path().to_string_lossy().into_owned());
         req.runtime_config_override = Some(json!({
-            "env": {
+            "child_env": {
                 ENV_MODE: mode,
                 ENV_PIDS: pid_file.to_string_lossy(),
             }
@@ -1747,7 +1751,7 @@ async fn malformed_frames_version_mismatch_crash_cancel_timeout_zero_zombies() {
         let mut req =
             CreateSessionRequest::new("acp-fault", tmp.path().to_string_lossy().into_owned());
         req.runtime_config_override = Some(json!({
-            "env": {
+            "child_env": {
                 ENV_MODE: "full",
                 ENV_PIDS: pid_file.to_string_lossy(),
             }
@@ -1782,7 +1786,7 @@ async fn malformed_frames_version_mismatch_crash_cancel_timeout_zero_zombies() {
     coop_req.runtime_config_override = Some(json!({
         "turn_timeout_ms": 10_000,
         "shutdown_grace_ms": 500,
-        "env": { ENV_MODE: "full", ENV_PIDS: coop_pids.to_string_lossy() }
+        "child_env": { ENV_MODE: "full", ENV_PIDS: coop_pids.to_string_lossy() }
     }));
     let coop_sess = coord.create_session(coop_req).await.unwrap();
     let ct = coord
@@ -1817,7 +1821,7 @@ async fn malformed_frames_version_mismatch_crash_cancel_timeout_zero_zombies() {
     hung_req.runtime_config_override = Some(json!({
         "turn_timeout_ms": 30_000,
         "shutdown_grace_ms": 120,
-        "env": { ENV_MODE: "full", ENV_PIDS: hung_pids.to_string_lossy() }
+        "child_env": { ENV_MODE: "full", ENV_PIDS: hung_pids.to_string_lossy() }
     }));
     let hung_sess = coord.create_session(hung_req).await.unwrap();
     let ht = coord
@@ -1842,7 +1846,7 @@ async fn malformed_frames_version_mismatch_crash_cancel_timeout_zero_zombies() {
         CreateSessionRequest::new("acp-fault", tmp.path().to_string_lossy().into_owned());
     err_req.runtime_config_override = Some(json!({
         "turn_timeout_ms": 5000,
-        "env": { ENV_MODE: "full" }
+        "child_env": { ENV_MODE: "full" }
     }));
     let esess = coord.create_session(err_req).await.unwrap();
     for (prompt, exp_code) in [
@@ -1890,7 +1894,7 @@ async fn usage_and_quota_reporting_api_key_merge_vs_isolated_subscriptions() {
                 "preset": "gemini",
                 "command": fake_server_exe(),
                 "args": ["--acp"],
-                "env": { ENV_MODE: "full", ENV_CAPS: "quota" }
+                "child_env": { ENV_MODE: "full", ENV_CAPS: "quota" }
             }),
             ..AgentProfileConfig::default()
         },
@@ -1907,7 +1911,7 @@ async fn usage_and_quota_reporting_api_key_merge_vs_isolated_subscriptions() {
                     "credential_mode": "subscription",
                     "subscription_plan": "pro",
                     "subscription_windows": ["window_5h", "window_7d"],
-                    "env": { ENV_MODE: "full", ENV_CAPS: "quota" }
+                    "child_env": { ENV_MODE: "full", ENV_CAPS: "quota" }
                 }),
                 ..AgentProfileConfig::default()
             },
@@ -2086,7 +2090,7 @@ async fn usage_and_quota_reporting_api_key_merge_vs_isolated_subscriptions() {
     let mut cum_req =
         CreateSessionRequest::new("gemini-api", tmp.path().to_string_lossy().into_owned());
     cum_req.runtime_config_override = Some(json!({
-        "env": { ENV_MODE: "full", ENV_CAPS: "" }
+        "child_env": { ENV_MODE: "full", ENV_CAPS: "" }
     }));
     let cum_sess = coord.create_session(cum_req).await.unwrap();
     for p in ["no_usage", "cumulative_1", "cumulative_2", "context_only"] {
@@ -2376,7 +2380,7 @@ async fn oop_core_rpc_v1_server_handshake_reload_streaming_and_eof_reap() {
         let peer = RpcPeer::spawn(tokio::io::BufReader::new(hr), hw, RpcRegistry::new());
         let bad_hello = json!({
             "rpc_version": CORE_PLUGIN_RPC_VERSION,
-            "config": { "env": { "GEMINI_API_KEY": "forbidden" } },
+            "config": { "child_env": { "GEMINI_API_KEY": "forbidden" } },
             "group_configs": {},
         });
         let err = rpc_call(&peer, METHOD_PLUGIN_HELLO, bad_hello)
@@ -2495,7 +2499,7 @@ async fn oop_core_rpc_v1_server_handshake_reload_streaming_and_eof_reap() {
     .is_err());
 
     // Valid hot reload configures profiles (`oop-fake` + `oop-other`), `gemini_binary_path`,
-    // plugin-level `env`, `config_options`, and `client_capabilities.elicitation = true`.
+    // plugin-level `child_env`, `config_options`, and `client_capabilities.elicitation = true`.
     let mut group_configs = BTreeMap::new();
     group_configs.insert(
         "acp".into(),
@@ -2504,7 +2508,7 @@ async fn oop_core_rpc_v1_server_handshake_reload_streaming_and_eof_reap() {
             config: json!({
                 "preset": "oop-fake",
                 "gemini_binary_path": fake_server_exe(),
-                "env": { "OOP_PLUGIN_ENV": "preserved", "OOP_SHARED": "plugin" },
+                "child_env": { "OOP_PLUGIN_ENV": "preserved", "OOP_SHARED": "plugin" },
                 "config_options": { "oop_base_opt": "kept" },
                 "client_capabilities": { "elicitation": true },
                 "profiles": {
@@ -2607,7 +2611,7 @@ async fn oop_core_rpc_v1_server_handshake_reload_streaming_and_eof_reap() {
         bridges: None,
         runtime_config: json!({
             "preset": "oop-fake",
-            "env": {
+            "child_env": {
                 ENV_MODE: "full",
                 ENV_PIDS: pids.to_string_lossy(),
                 ENV_CAPS: "config_opts",
@@ -2638,7 +2642,7 @@ async fn oop_core_rpc_v1_server_handshake_reload_streaming_and_eof_reap() {
 
     let pids1 = tmp.path().join("oop1.pids");
     let mut spec1 = make_spec("asess-oop-1", &pids1);
-    spec1.runtime_config["env"][ENV_LOG] = json!(oop_log1.to_string_lossy());
+    spec1.runtime_config["child_env"][ENV_LOG] = json!(oop_log1.to_string_lossy());
     let handle1: RuntimeSessionHandle = serde_json::from_value(
         rpc_call(
             &peer,
@@ -2858,9 +2862,9 @@ async fn oop_core_rpc_v1_server_handshake_reload_streaming_and_eof_reap() {
     let pids2 = tmp.path().join("oop2.pids");
     let pids3 = tmp.path().join("oop3.pids");
     let mut s2 = make_spec("asess-oop-2", &pids2);
-    s2.runtime_config["env"][ENV_CAPS] = json!("fixed_sid");
+    s2.runtime_config["child_env"][ENV_CAPS] = json!("fixed_sid");
     let mut s3 = make_spec("asess-oop-3", &pids3);
-    s3.runtime_config["env"][ENV_CAPS] = json!("fixed_sid");
+    s3.runtime_config["child_env"][ENV_CAPS] = json!("fixed_sid");
     let h2: RuntimeSessionHandle = serde_json::from_value(
         rpc_call(
             &peer,
@@ -2954,7 +2958,7 @@ async fn agy_loopback_mcp_bearer_header_and_api_key_authenticate_retry() {
             runtime_config: json!({
                 "preset": "agy",
                 "agy_binary_path": exe.to_string_lossy(),
-                "env": {
+                "child_env": {
                     ENV_MODE: "auth_required_then_api_key",
                     ENV_CAPS: "http",
                     ENV_LOG: log_path.to_string_lossy(),
@@ -3050,7 +3054,7 @@ async fn agy_loopback_mcp_bearer_header_and_api_key_authenticate_retry() {
             runtime_config: json!({
                 "preset": "agy",
                 "agy_binary_path": exe.to_string_lossy(),
-                "env": {
+                "child_env": {
                     ENV_MODE: "auth_required_then_api_key",
                     ENV_LOG: sub_log.to_string_lossy(),
                     ENV_PIDS: sub_pids.to_string_lossy(),
@@ -3157,7 +3161,7 @@ async fn agy_loopback_mcp_bearer_header_and_api_key_authenticate_retry() {
             runtime_config: json!({
                 "preset": "agy",
                 "agy_binary_path": exe.to_string_lossy(),
-                "env": {
+                "child_env": {
                     ENV_MODE: "auth_required_then_api_key",
                     ENV_LOG: d_log.to_string_lossy(),
                     ENV_PIDS: d_pids.to_string_lossy(),
@@ -3485,7 +3489,7 @@ exit 2
                     "command": exe,
                     "credential_mode": mode,
                     "env_passthrough": ["GEMINI_API_KEY"],
-                    "env": {
+                    "child_env": {
                         ENV_MODE: "auth_required_then_api_key",
                         ENV_LOG: log_p.to_string_lossy(),
                         ENV_PIDS: pid_p.to_string_lossy(),
@@ -3505,7 +3509,7 @@ exit 2
                 "command": exe,
                 "credential_mode": "api_key",
                 "api_key_fp8": "0123abcd",
-                "env": { ENV_MODE: "full" }
+                "child_env": { ENV_MODE: "full" }
             }),
             ..Default::default()
         },
@@ -3522,7 +3526,7 @@ exit 2
                 "command": exe,
                 "credential_mode": "cli_login",
                 "env_passthrough": ["GEMINI_API_KEY"],
-                "env": { ENV_MODE: "full", ENV_LOG: sub_log.to_string_lossy() }
+                "child_env": { ENV_MODE: "full", ENV_LOG: sub_log.to_string_lossy() }
             }),
             ..Default::default()
         },
@@ -3535,7 +3539,7 @@ exit 2
                 "preset": "gemini",
                 "command": exe,
                 "credential_mode": "api_key",
-                "env": { ENV_MODE: "auth_required_then_api_key", ENV_LOG: api_log.to_string_lossy() }
+                "child_env": { ENV_MODE: "auth_required_then_api_key", ENV_LOG: api_log.to_string_lossy() }
             }),
             ..Default::default()
         },
@@ -3644,7 +3648,7 @@ exit 2
             runtime_config: json!({
                 "preset": "gemini",
                 "command": exe,
-                "env": { ENV_MODE: "full", ENV_LOG: log_p.to_string_lossy() }
+                "child_env": { ENV_MODE: "full", ENV_LOG: log_p.to_string_lossy() }
             }),
             bridges: None,
         };
@@ -3725,7 +3729,295 @@ exit 2
     assert_eq!(preset_entry(&auth_v, "muse")["mode"], json!("cli_login"));
     assert_eq!(preset_entry(&auth_v, "gemini")["mode"], json!("none"));
     assert!(!auth_v.to_string().contains(sentinel_token));
+    let desc_after: AgentRuntimeDescriptor = serde_json::from_value(
+        rpc_call(&peer, METHOD_RUNTIME_DESCRIBE, json!({}))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(desc_after.provider_family, "meta");
+    assert_eq!(
+        desc_after.default_preset.display_name.as_deref(),
+        Some("ACP (muse)")
+    );
+    assert_eq!(
+        desc_after.default_preset.model.as_deref(),
+        Some("muse-spark-1.2")
+    );
+    assert_eq!(desc_after.default_config, json!({}));
+    // Direct RPC `config/reload` strips host `PLUGIN_POLICY_KEYS` cleanly.
+    let reload_policy: ConfigReloadResult = serde_json::from_value(
+        rpc_call(
+            &peer,
+            METHOD_CONFIG_RELOAD,
+            serde_json::to_value(ConfigReloadParams {
+                config: json!({
+                    "preset": "opencode",
+                    "enabled": true,
+                    "allow_in_subagent": false,
+                    "grant_manifest": true
+                }),
+                group_configs: BTreeMap::new(),
+            })
+            .unwrap(),
+        )
+        .await
+        .expect("config/reload must strip host PLUGIN_POLICY_KEYS"),
+    )
+    .unwrap();
+    assert!(reload_policy.ok);
     peer.close();
     drop(peer);
     srv.await.unwrap().unwrap();
+}
+
+async fn mcp_bearer_slot_isolation_and_concurrent_shutdown_reap() {
+    use impromptu_agents::wire::SessionBridgeRefs;
+    use impromptu_agents::{AgentEventSink, AgentRuntime};
+    use impromptu_core::redact::redact_secrets;
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let exe = fake_server_exe();
+    let write_tok = |name: &str, val: &str| -> PathBuf {
+        let p = tmp.path().join(name);
+        std::fs::write(&p, val).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(redact_secrets(val), val, "fixture token must not match regex: {name}");
+        p
+    };
+    let tok1 = "opaque-acp-bearer-one-1111111111";
+    let tok2 = "opaque-acp-bearer-two-2222222222";
+    let tok3 = "opaque-acp-bearer-three-3333333333";
+    let tok_fail = "opaque-acp-bearer-fail-4444444444";
+    let tok_sd = "opaque-acp-bearer-shutdown-5555555555";
+    let p1 = write_tok("t1", tok1);
+    let p2 = write_tok("t2", tok2);
+    let p3 = write_tok("t3", tok3);
+    let p_fail = write_tok("tf", tok_fail);
+    let p_sd = write_tok("tsd", tok_sd);
+
+    let make_spec = |sid: &str,
+                     open_mode: SessionOpenMode,
+                     bin: &str,
+                     mode: &str,
+                     tok_path: &Path,
+                     grace_ms: u64| AgentSessionSpec {
+        session_id: sid.into(),
+        agent_id: "agy".into(),
+        runtime_id: "acp".into(),
+        open_mode,
+        cwd: tmp.path().to_string_lossy().into_owned(),
+        model: None,
+        effort: None,
+        mcp_capabilities: Vec::new(),
+        mcp_mounts: vec![McpMountSpec {
+            name: "impromptu".into(),
+            transport: McpMountTransport::StreamableHttp {
+                url: "http://127.0.0.1:18787/mcp".into(),
+            },
+            capabilities: vec!["store".into()],
+            has_bearer_auth: true,
+        }],
+        subscribed_hooks: Vec::new(),
+        system_prompt_append: None,
+        isolation: Default::default(),
+        account_id: None,
+        task_id: None,
+        thread_id: None,
+        tool_policy: AgentToolPolicy::default(),
+        spawn_depth: 0,
+        max_stop_continuations: 1,
+        runtime_config: json!({
+            "preset": "agy",
+            "agy_binary_path": bin,
+            "shutdown_grace_ms": grace_ms,
+            "child_env": {
+                ENV_MODE: mode,
+                ENV_CAPS: "http,fixed_sid",
+            }
+        }),
+        bridges: Some(SessionBridgeRefs {
+            mcp_mount_name: Some("impromptu".into()),
+            mcp_token_file: Some(tok_path.to_string_lossy().into_owned()),
+            hook_script_path: None,
+        }),
+    };
+    let noop_sink = || {
+        AgentEventSink::new(
+            Arc::new(|_, _| Box::pin(async { Ok(()) })),
+            Arc::new(|_| Box::pin(async {})),
+        )
+    };
+
+    // 1. Per-open nonce-scoped bearer guards: crash-disconnect, in-flight/post-crash resume,
+    //    failed open, and concurrent siblings sharing `session_id` never leak or clobber.
+    let rt = AcpRuntime::with_options(TEST_HOST_SALT.to_vec(), Arc::new(|_| None)).unwrap();
+    let (disc_entered_tx, disc_entered_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_disc_tx, release_disc_rx) = tokio::sync::oneshot::channel::<()>();
+    let entered_slot = Arc::new(Mutex::new(Some(disc_entered_tx)));
+    let release_slot = Arc::new(Mutex::new(Some(release_disc_rx)));
+    let h1_sink = AgentEventSink::new(
+        Arc::new(|_, _| Box::pin(async { Ok(()) })),
+        Arc::new(move |_| {
+            let tx = entered_slot.lock().unwrap().take();
+            let rx = release_slot.lock().unwrap().take();
+            Box::pin(async move {
+                if let Some(tx) = tx {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = rx {
+                    let _ = rx.await;
+                }
+            })
+        }),
+    );
+
+    let h1 = rt
+        .open_session(
+            make_spec("asess-shared", SessionOpenMode::Create, &exe, "normal", &p1, 100),
+            h1_sink,
+        )
+        .await
+        .expect("open h1");
+    assert!(!redact_secrets(tok1).contains(tok1));
+
+    rt.start_turn(&h1.runtime_session_id, ti("crash_mid_turn"))
+        .await
+        .expect("start crash turn");
+    tokio::time::timeout(Duration::from_secs(5), disc_entered_rx)
+        .await
+        .expect("wait for h1 disconnect")
+        .unwrap();
+    assert!(
+        !redact_secrets(tok1).contains(tok1),
+        "tok1 must remain redacted during notify_disconnected_and_wait"
+    );
+
+    // While h1 is paused inside notify_disconnected_and_wait, resume h2, open sibling h3, and
+    // run a failing open — all sharing `session_id = "asess-shared"`.
+    let h2 = rt
+        .open_session(
+            make_spec(
+                "asess-shared",
+                SessionOpenMode::Resume {
+                    runtime_session_id: h1.runtime_session_id.clone(),
+                },
+                &exe,
+                "normal",
+                &p2,
+                100,
+            ),
+            noop_sink(),
+        )
+        .await
+        .expect("resume h2");
+    let h3 = rt
+        .open_session(
+            make_spec("asess-shared", SessionOpenMode::Create, &exe, "normal", &p3, 100),
+            noop_sink(),
+        )
+        .await
+        .expect("open h3");
+    assert!(
+        rt.open_session(
+            make_spec(
+                "asess-shared",
+                SessionOpenMode::Create,
+                &exe,
+                "auth_required_new",
+                &p_fail,
+                100,
+            ),
+            noop_sink(),
+        )
+        .await
+        .is_err(),
+        "auth_required_new must fail open"
+    );
+    assert_eq!(redact_secrets(tok_fail), tok_fail, "failed open must drop its own guard");
+    assert!(!redact_secrets(tok1).contains(tok1), "h2/h3/fail must not clobber tok1");
+    assert!(!redact_secrets(tok2).contains(tok2), "h3/fail must not clobber tok2");
+    assert!(!redact_secrets(tok3).contains(tok3), "failed open must not wipe tok3");
+
+    let _ = release_disc_tx.send(());
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while redact_secrets(tok1) != tok1 {
+        assert!(Instant::now() < deadline, "h1 crash-disconnect leaked tok1");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(!redact_secrets(tok2).contains(tok2), "h1 disconnect must not wipe tok2");
+    assert!(!redact_secrets(tok3).contains(tok3), "h1 disconnect must not wipe tok3");
+
+    rt.close_session(&h2.runtime_session_id).await.unwrap();
+    assert_eq!(redact_secrets(tok2), tok2, "closing resumed h2 must unregister tok2");
+    assert!(!redact_secrets(tok3).contains(tok3), "closing h2 must not wipe tok3");
+
+    rt.close_session(&h3.runtime_session_id).await.unwrap();
+    assert_eq!(
+        redact_secrets(tok3),
+        tok3,
+        "closing h3 must unregister tok3 even while dead h1 remains in sessions"
+    );
+    rt.shutdown_all();
+
+    // 2. Concurrent `shutdown_all` calls serialize until a SIGTERM-ignoring child is reaped.
+    let leader_pid_file = tmp.path().join("leader.pid");
+    let wrapper = tmp.path().join("ignore-term-acp");
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\ntrap '' TERM\necho $$ > '{}'\n'{}' \"$@\"\nsleep 30\n",
+            leader_pid_file.display(),
+            exe
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let sd_rt = Arc::new(
+        AcpRuntime::with_options(TEST_HOST_SALT.to_vec(), Arc::new(|_| None)).unwrap(),
+    );
+    let h_sd = sd_rt
+        .open_session(
+            make_spec(
+                "asess-sd",
+                SessionOpenMode::Create,
+                &wrapper.to_string_lossy(),
+                "normal",
+                &p_sd,
+                400,
+            ),
+            noop_sink(),
+        )
+        .await
+        .expect("open slow-shutdown session");
+    let leader_pid: i32 = std::fs::read_to_string(&leader_pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(is_pid_alive(leader_pid));
+
+    let rt1 = Arc::clone(&sd_rt);
+    let t1 = tokio::task::spawn_blocking(move || {
+        rt1.shutdown_all();
+        is_pid_alive(leader_pid)
+    });
+    let drain_deadline = Instant::now() + Duration::from_secs(2);
+    while sd_rt.usage_snapshot(&h_sd.runtime_session_id).await.is_ok() {
+        assert!(Instant::now() < drain_deadline, "t1 did not drain sessions");
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+
+    let rt2 = Arc::clone(&sd_rt);
+    let t2 = tokio::task::spawn_blocking(move || {
+        rt2.shutdown_all();
+        is_pid_alive(leader_pid)
+    });
+    let t2_alive = t2.await.unwrap();
+    let t1_alive = t1.await.unwrap();
+    assert!(!t1_alive, "first shutdown_all returned before pid {leader_pid} was reaped");
+    assert!(!t2_alive, "second concurrent shutdown_all returned before pid {leader_pid} was reaped");
+    assert_eq!(redact_secrets(tok_sd), tok_sd, "shutdown_all must drop bearer guard");
 }

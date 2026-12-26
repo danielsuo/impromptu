@@ -3704,6 +3704,7 @@ fn diff_mode_chat_wake_isolation_origin_and_wait_target_reconciliation() {
         assert!(is_excluded_chat_post_node(&n), "{id} must be excluded from chat posts");
         assert!(is_non_post_node(&n), "{id} must be a non-post node");
     }
+
     let conv = query_conversation(&st, ConversationQuery::default()).unwrap();
     assert!(conv.is_empty(), "Omni-Chat must exclude diff_comment/diff_review: {conv:?}");
 
@@ -4785,4 +4786,82 @@ fn delegated_agent_waiting_rpc_enforces_caller_boundary_and_parity() {
             && e.target == "msg-1"
             && e.payload["wait_target"] == "human:owner"
     }));
+}
+
+#[test]
+fn automated_flywheel_and_non_human_author_posts_do_not_emit_human_post_wakes() {
+    let st = in_memory_store();
+    configure_swarm_store(&st);
+    st.install_hook_plugin(&Swarm {
+        attention_cap: AttentionCap {
+            enabled: true,
+            window_ms: 0,
+            deliver_leading_edge: true,
+        },
+        ..Swarm::default()
+    })
+    .unwrap();
+    register_agent(&st, "lead", &["lead"]);
+    register_human(&st, "alice");
+
+    let before_fw = st.head_seq().unwrap();
+    for (id, tags, body) in [
+        (
+            "fw-tag-1",
+            vec!["message".into(), "channel:main".into(), "flywheel_source_reply".into()],
+            json!({ "body": "Progress update", "author": "human:alice" }),
+        ),
+        (
+            "fw-src-1",
+            vec!["message".into(), "channel:main".into()],
+            json!({ "body": "Landed", "source": "flywheel_source_reply" }),
+        ),
+        (
+            "fw-author-agent-1",
+            vec!["message".into(), "channel:main".into()],
+            json!({ "body": "Automated status", "author": "agent:flywheel" }),
+        ),
+        (
+            "fw-author-bare-1",
+            vec!["message".into(), "channel:main".into()],
+            json!({ "body": "Automated status", "author": "flywheel" }),
+        ),
+        (
+            "fw-prefix-1",
+            vec!["message".into(), "channel:main".into()],
+            json!({ "body": "[flywheel] promoted task-42" }),
+        ),
+    ] {
+        st.node_put(
+            &human("alice"),
+            NodePutReq { id: Some(id.into()), tags, body, expected_version: None },
+        )
+        .unwrap();
+    }
+    let fw_evs = st.events_since(before_fw, None).unwrap();
+    let fw_human_wakes: Vec<_> = wakes(&fw_evs)
+        .into_iter()
+        .filter(|(_, reason)| reason == "human_post")
+        .collect();
+    assert!(
+        fw_human_wakes.is_empty(),
+        "automated flywheel/non-human posts must not emit human_post wakes: {fw_human_wakes:?}"
+    );
+
+    let before_real = st.head_seq().unwrap();
+    st.node_put(
+        &human("alice"),
+        NodePutReq {
+            id: Some("real-human-1".into()),
+            tags: vec!["message".into(), "channel:main".into()],
+            body: json!({ "body": "Hello, status check please", "author": "human:alice" }),
+            expected_version: None,
+        },
+    )
+    .unwrap();
+    let real_evs = st.events_since(before_real, None).unwrap();
+    assert!(
+        wakes(&real_evs).iter().any(|(_, reason)| reason == "human_post"),
+        "real human post must still emit human_post wake: {real_evs:?}"
+    );
 }

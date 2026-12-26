@@ -2,8 +2,10 @@
 // Keeps `diff_app.js` and the lazy `<imp-diff-view>` component strictly out of eager boot.
 // Zero cross-plugin imports; zero `bottom-nav` chrome slots (specs/diff-mode.md).
 
+import type { CommandSpec } from '@imp/core/dispatch';
 import type { ImpClient } from '@imp/core/host/client';
 import type { JsonValue } from '@imp/core/idb';
+import type { KeyEngine } from '@imp/core/key';
 import type { ReadonlySignal } from '@imp/core/reactive';
 import type { InboundSyncEvent } from '@imp/core/state';
 import type { WidgetContext, WidgetManifest, WidgetRegistry } from '@imp/core/widgets';
@@ -60,6 +62,7 @@ export interface DiffWidgetHost {
   readonly signal?: AbortSignal;
   readonly view?: ReadonlySignal<string>;
   readonly offlineCache?: DiffOfflineCacheLike | null;
+  readonly prefetch?: import('@imp/core/prefetch').PrefetchScheduler;
   readonly subscribeStoreDelta?: DiffSubscribeStoreDelta;
   readonly getStoreId?: () => string;
   readonly getViewerUserName?: () => string;
@@ -70,6 +73,8 @@ export interface DiffWidgetHost {
   readonly setDraft?: (key: string, text: string) => void;
   readonly clearDraft?: (key: string) => void;
   readonly navigate?: (params: Record<string, unknown>, opts?: { readonly replace?: boolean }) => void;
+  readonly registerCommand?: (spec: CommandSpec, signal?: AbortSignal) => (() => void) | void;
+  readonly keyEngine?: Pick<KeyEngine, 'chordsFor' | 'formatChord'> & Partial<Pick<KeyEngine, 'handleKeyDown'>>;
   readonly diffViewCssUrl?: string;
 }
 

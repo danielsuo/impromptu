@@ -26,7 +26,10 @@ import type { CommandSpec, Dispatcher, JsonSchema } from '@imp/core/dispatch';
 import type { CapabilityManifest } from '@imp/core/doors';
 import { onCrossTabPurge } from '@imp/core/idb';
 import type { PurgeTarget } from '@imp/core/idb';
+import type { KeyEngine } from '@imp/core/key';
 import type { ChromeSummarySnapshot, QueryResult, ReadonlySignal, TableQuerySpec, UiState } from '@imp/core/mount';
+import { createPrefetchScheduler } from '@imp/core/prefetch';
+import type { PrefetchIntentSource, PrefetchScheduler } from '@imp/core/prefetch';
 import type { WidgetContext, WidgetRegistry } from '@imp/core/widgets';
 import type { ImpOmnibox } from '@imp/components/omnibox';
 import type { ToastOptions, WorkingToastScope } from '@imp/components/toast';
@@ -347,15 +350,15 @@ function capReported<T>(value: T, asOfMs: number): CapabilityValue<T> {
   return { origin: 'reported', value, asOfMs };
 }
 
-export function capValue<T>(cv: CapabilityValue<T>): T | null {
+function capValue<T>(cv: CapabilityValue<T>): T | null {
   return cv.origin === 'unavailable' ? null : cv.value;
 }
 
-export function capDerivation<T>(cv: CapabilityValue<T>): DerivationKind | null {
+function capDerivation<T>(cv: CapabilityValue<T>): DerivationKind | null {
   return cv.origin === 'derived' ? cv.formula : null;
 }
 
-export function formatUnavailableReason(reason: UnavailableReason): string {
+function formatUnavailableReason(reason: UnavailableReason): string {
   return UNAVAILABLE_REASON_LABELS[reason];
 }
 
@@ -643,14 +646,14 @@ function parseRecOr(
   return fallback;
 }
 
-export function unwrapPayloadRecord(
+function unwrapPayloadRecord(
   raw: Readonly<Record<string, unknown>>,
 ): Readonly<Record<string, unknown>> {
   const fields = isRecord(raw['fields']) ? raw['fields'] : raw;
   return parseRecOr(fields['payload'], fields);
 }
 
-export function parseQuotaProfileRow(
+function parseQuotaProfileRow(
   raw: Readonly<Record<string, unknown>>,
   defaultStaleAfterMs = 900_000,
 ): QuotaProfileRow | null {
@@ -718,7 +721,7 @@ export function parseQuotaProfileRow(
   };
 }
 
-export function parseQuotaSnapshotRow(
+function parseQuotaSnapshotRow(
   raw: Readonly<Record<string, unknown>>,
 ): QuotaSnapshotInput | null {
   const r = unwrapPayloadRecord(raw);
@@ -744,7 +747,7 @@ export function parseQuotaSnapshotRow(
 }
 
 /** Extract all bound quota bucket keys on a model row (`effective_bucket_keys[]` + primary `quota_bucket`). */
-export function extractModelBucketKeys(
+function extractModelBucketKeys(
   raw: Readonly<Record<string, unknown>>,
   meta?: Readonly<Record<string, unknown>>,
 ): readonly string[] {
@@ -883,18 +886,18 @@ function computeConstraintResetEpochBurn(
   return Number.isFinite(pctPerHr) && pctPerHr > 0 ? round2(pctPerHr) : null;
 }
 
-export function hasConstraintKind(
+function hasConstraintKind(
   constraints: readonly QuotaConstraint[],
   kind: QuotaConstraintKind,
 ): boolean {
   return constraints.some((c) => c.kind === kind);
 }
 
-export function isUnmeteredOnlyProfile(constraints: readonly QuotaConstraint[]): boolean {
+function isUnmeteredOnlyProfile(constraints: readonly QuotaConstraint[]): boolean {
   return constraints.length > 0 && constraints.every((c) => c.kind === 'unmetered');
 }
 
-export function findSharedGuardrailConstraint(
+function findSharedGuardrailConstraint(
   constraints: readonly QuotaConstraint[],
 ): SharedPoolGuardrailConstraint | null {
   for (const c of constraints) {
@@ -1655,7 +1658,7 @@ function projectUnmetered(c: UnmeteredConstraint): ProjectedConstraintRow {
   return makeRow(c, 'Unmetered', c.reason, 'unmetered', null, null);
 }
 
-export function projectProfileConstraints(
+function projectProfileConstraints(
   constraints: readonly QuotaConstraint[],
   snapshots: readonly QuotaSnapshotInput[],
   nowMs: number,
@@ -1694,7 +1697,7 @@ const CONSTRAINT_HEALTH_PRIORITY: Readonly<
 };
 
 /** Select the governing (tightest / worst-state) constraint row across a profile's compositional stack. */
-export function selectBindingConstraint(
+function selectBindingConstraint(
   rows: readonly ProjectedConstraintRow[],
 ): ProjectedConstraintRow | null {
   let best: ProjectedConstraintRow | null = null;
@@ -1724,7 +1727,7 @@ export function selectBindingConstraint(
 }
 
 /** Select the tightest non-unmetered rolling-budget or balance row for pool remaining/reset summary. */
-export function selectPrimaryBudgetRow(
+function selectPrimaryBudgetRow(
   rows: readonly ProjectedConstraintRow[],
 ): ProjectedConstraintRow | null {
   let best: ProjectedConstraintRow | null = null;
@@ -1754,17 +1757,17 @@ export const MODELS_OMNIBOX_PROVIDER_ID = 'models.omnibox.models' as const;
 export const UNTRACKED_429_HINT = '429 rate limits not tracked for this source';
 export const RESET_PASSED_LABEL = 'Reset passed · awaiting refresh';
 
-export const BURN_WINDOW_MS = 3_600_000;
+const BURN_WINDOW_MS = 3_600_000;
 const MIN_BURN_SPAN_MS = 600_000;
 const MIN_BURN_DROP_PCT = 1.0;
-export const WINDOW_5M_MS = 300_000;
-export const WINDOW_5M_SKEW_MS = 60_000;
-export const WINDOW_15M_MS = 900_000;
-export const WINDOW_24H_MS = 86_400_000;
-export const USAGE_5M_WARN_PCT = 75;
-export const USAGE_5M_DANGER_PCT = 90;
-export const DEFAULT_DIAL_WARN_PCT = 75;
-export const DEFAULT_DIAL_DANGER_PCT = 90;
+const WINDOW_5M_MS = 300_000;
+const WINDOW_5M_SKEW_MS = 60_000;
+const WINDOW_15M_MS = 900_000;
+const WINDOW_24H_MS = 86_400_000;
+const USAGE_5M_WARN_PCT = 75;
+const USAGE_5M_DANGER_PCT = 90;
+const DEFAULT_DIAL_WARN_PCT = 75;
+const DEFAULT_DIAL_DANGER_PCT = 90;
 /** Reserved `models.quota_dial` value forcing generic max cap-proximity across active metered pools. */
 export const QUOTA_DIAL_DEFAULT_MODE = 'default' as const;
 const PROTO_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
@@ -2258,13 +2261,13 @@ export interface QuotaSnapshot {
   readonly hysteresis: QuotaHysteresisMap;
 }
 
-export const UNAVAILABLE_STATUSES = new Set([
+const UNAVAILABLE_STATUSES = new Set([
   'exhausted', '429_exhausted', 'dead', 'error', 'unavailable',
   'no_access', 'non_agent', 'excluded', 'deprecated', 'unsupported',
 ]);
 export const ACTIVE_AGENT_STATUSES = new Set(['working', 'running', 'busy', 'streaming', 'thinking', 'active', 'in_progress']);
-export const DIM_KEYS: readonly GuardrailDimKey[] = ['qps', 'input_tps', 'output_tps'];
-export const DIM_LABELS: Readonly<Record<GuardrailDimKey, string>> = {
+const DIM_KEYS: readonly GuardrailDimKey[] = ['qps', 'input_tps', 'output_tps'];
+const DIM_LABELS: Readonly<Record<GuardrailDimKey, string>> = {
   qps: 'QPS',
   input_tps: 'in tok/s',
   output_tps: 'out tok/s',
@@ -2280,7 +2283,7 @@ export const HEALTH_RANK: Readonly<Record<QuotaHealth, number>> = {
   unmetered: 6,
   empty: 7,
 };
-export const WINDOW_MS: Readonly<Record<QuotaWindowId, number>> = {
+const WINDOW_MS: Readonly<Record<QuotaWindowId, number>> = {
   '5m': WINDOW_5M_MS,
   '1h': 3_600_000,
   '6h': 21_600_000,
@@ -2296,11 +2299,11 @@ function hasControlChar(s: string): boolean {
   return false;
 }
 
-export function isSafeRecordKey(key: string): boolean {
+function isSafeRecordKey(key: string): boolean {
   return key !== '__proto__' && key !== 'constructor' && key !== 'prototype';
 }
 
-export function providerBucketIdKey(provider: string, bucketId: string): string {
+function providerBucketIdKey(provider: string, bucketId: string): string {
   return `${provider.trim().toLowerCase()}\u0000${bucketId}`;
 }
 
@@ -2346,18 +2349,18 @@ export function strOf(v: unknown): string {
   return typeof v === 'string' ? v.trim() : '';
 }
 
-export function boolOf(v: unknown): boolean | undefined {
+function boolOf(v: unknown): boolean | undefined {
   if (typeof v === 'boolean') return v;
   if (v === 1) return true;
   if (v === 0) return false;
   return undefined;
 }
 
-export function finiteNum(v: unknown): number | null {
+function finiteNum(v: unknown): number | null {
   return typeof v === 'number' && Number.isFinite(v) ? v : null;
 }
 
-export function nonNegNum(v: unknown): number | null {
+function nonNegNum(v: unknown): number | null {
   const n = finiteNum(v);
   return n !== null && n >= 0 ? n : null;
 }
@@ -2376,12 +2379,12 @@ export function cleanPercent(v: unknown): number | null {
   return n <= 0 ? 0 : n >= 100 ? 100 : n;
 }
 
-export function cleanNonNegCount(v: unknown): number | null {
+function cleanNonNegCount(v: unknown): number | null {
   const n = nonNegNum(v);
   return n === null ? null : Math.trunc(n);
 }
 
-export function posTimestamp(v: unknown): number | null {
+function posTimestamp(v: unknown): number | null {
   const n = finiteNum(v);
   return n !== null && n > 0 ? Math.trunc(n) : null;
 }
@@ -2521,7 +2524,7 @@ function parseQuotaWindows(raw: unknown): Readonly<Partial<Record<QuotaWindowKey
   return count > 0 ? out : undefined;
 }
 
-export function parseGuardrail(raw: unknown): QuotaGuardrail | null {
+function parseGuardrail(raw: unknown): QuotaGuardrail | null {
   if (!isRecord(raw)) return null;
   const slotId = strOf(raw['slotId']);
   const dimsObj = raw['dims'];
@@ -2561,7 +2564,7 @@ export function parseGuardrail(raw: unknown): QuotaGuardrail | null {
   };
 }
 
-export function parseMetrics5m(raw: unknown): readonly QuotaMetric5m[] {
+function parseMetrics5m(raw: unknown): readonly QuotaMetric5m[] {
   if (!Array.isArray(raw)) return [];
   const out: QuotaMetric5m[] = [];
   const seen = new Set<string>();
@@ -2595,7 +2598,7 @@ export function parseMetrics5m(raw: unknown): readonly QuotaMetric5m[] {
   return out;
 }
 
-export function resolvePoolKind(
+function resolvePoolKind(
   bucketKey: string,
   meta: Readonly<Record<string, unknown>>,
   hasGuardrail: boolean,
@@ -2607,7 +2610,7 @@ export function resolvePoolKind(
   return hasGuardrail || bucketKey.startsWith('slot:') ? 'slot' : 'model';
 }
 
-export function resolveSharingScope(rawScope: string, poolKind: QuotaPoolKind): QuotaSharingScope {
+function resolveSharingScope(rawScope: string, poolKind: QuotaPoolKind): QuotaSharingScope {
   const s = rawScope.trim().toLowerCase();
   if (s.startsWith('isolated')) return 'isolated';
   if (s === 'shared_pool' || s.includes('pool') || s.includes('slot') || poolKind === 'slot') return 'shared_pool';
@@ -2616,7 +2619,7 @@ export function resolveSharingScope(rawScope: string, poolKind: QuotaPoolKind): 
 }
 
 /** Promotes a `SharedPoolGuardrailConstraint` (preserving local vs account vs pool) onto optional historical guardrail series. */
-export function mergeGuardrailFromConstraint(
+function mergeGuardrailFromConstraint(
   constraint: SharedPoolGuardrailConstraint | null,
   base: QuotaGuardrail | null,
   updatedMs: number,
@@ -2785,7 +2788,7 @@ export function normalizeScopeFilter(_raw: unknown): QuotaScopeFilter {
   return 'shared-slot';
 }
 
-export function formatShortDuration(ms: number | null | undefined): string {
+function formatShortDuration(ms: number | null | undefined): string {
   if (typeof ms !== 'number' || !Number.isFinite(ms) || ms < 0) return MISSING_VALUE;
   if (ms < 1000) return '<1s';
   const totalSec = Math.floor(ms / 1000);
@@ -2803,19 +2806,19 @@ export function formatShortDuration(ms: number | null | undefined): string {
   return remHr > 0 ? `${days}d ${remHr}h` : `${days}d`;
 }
 
-export function formatAgeText(ageMs: number | null, nowMs: number, updatedMs: number): string {
+function formatAgeText(ageMs: number | null, nowMs: number, updatedMs: number): string {
   if (ageMs === null || updatedMs <= 0) return 'Never sampled';
   if (ageMs < 45_000) return 'Just now';
   if (ageMs < WINDOW_24H_MS) return `${formatShortDuration(ageMs)} ago`;
   return formatRelativeTime(updatedMs, { now: nowMs, style: 'short', numeric: 'always' });
 }
 
-export function formatPct1(pct: number): string {
+function formatPct1(pct: number): string {
   return formatPercent(pct / 100, { decimals: pct > 0 && pct < 10 ? 1 : pct % 1 === 0 ? 0 : 1 });
 }
 
 /** Formats a non-negative percentage cleanly without trailing `.0` (`10%`, `2.5%`, `1.75%`, `120%`, `0%`). */
-export function formatCompactPct(pct: number): string {
+function formatCompactPct(pct: number): string {
   if (!Number.isFinite(pct) || pct < 0) return MISSING_VALUE;
   const r = Math.round(pct * 100) / 100;
   if (r === 0) return '0%';
@@ -2826,7 +2829,7 @@ export function formatCompactPct(pct: number): string {
 }
 
 /** Parses compact window strings (`'5m'`, `'300s'`, `'1m'`, `'20h'`, `'7d'`) to ms, or `null`. */
-export function parseWindowDurationMs(raw: string): number | null {
+function parseWindowDurationMs(raw: string): number | null {
   const s = raw.trim().toLowerCase();
   if (!s) return null;
   if (s === 'per_second') return 1_000;
@@ -2856,7 +2859,7 @@ const DIM_DISPLAY_LABELS: Readonly<Record<GuardrailDimKey, string>> = {
   output_tps: 'Output tok/s',
 };
 
-export function isFresh5mTimestamp(
+function isFresh5mTimestamp(
   tsMs: number | null,
   nowMs: number,
   collectorUpdatedMs: number | null = null,
@@ -3072,7 +3075,7 @@ function computeSnapshotDrop5m(
   return [round2(Math.max(0, (seg[0]![1] - seg[seg.length - 1]![1]) * 100)), seg[seg.length - 1]![0]];
 }
 
-export function isBetterMetric5m(candidate: ProjectedMetric5m, current: ProjectedMetric5m | null): boolean {
+function isBetterMetric5m(candidate: ProjectedMetric5m, current: ProjectedMetric5m | null): boolean {
   if (candidate.pctOfLevel === null) return false;
   if (current === null || current.pctOfLevel === null) return true;
   if (candidate.state === 'blocked' && current.state !== 'blocked') return true;
@@ -3081,7 +3084,7 @@ export function isBetterMetric5m(candidate: ProjectedMetric5m, current: Projecte
   return (candidate.shareUsage ?? -1) > (current.shareUsage ?? -1) + 1e-9;
 }
 
-export function projectBucketMetrics5m(args: {
+function projectBucketMetrics5m(args: {
   readonly constraints: readonly QuotaConstraint[];
   readonly isUnmetered: boolean;
   readonly window: string;
@@ -3254,7 +3257,7 @@ function isSafeQuotaTargetRoute(raw: string): boolean {
 }
 
 /** Builds a validated single-action in-app `?view=quota` route (never attaches `focus=`/`pool=` so dial clicks never auto-open a slide-over). */
-export function buildQuotaTarget(
+function buildQuotaTarget(
   pool: string | null,
   _poolKind?: QuotaPoolKind,
   rawRoute?: string | null,
@@ -3305,7 +3308,7 @@ function fmtCapPair(used: number, cap: number, rawUnit: string | null): string {
 }
 
 /** Parses and validates a vendor-neutral `QuotaProfileMeta.dial` plugin signal, or returns `null`. */
-export function parseQuotaDialSignal(raw: unknown): QuotaDialSignal | null {
+function parseQuotaDialSignal(raw: unknown): QuotaDialSignal | null {
   if (!isRecord(raw)) return null;
   const source = strOf(raw['source']);
   if (!source || source.toLowerCase() === QUOTA_DIAL_DEFAULT_MODE) return null;
@@ -3454,7 +3457,7 @@ export interface BucketCapProjection {
 }
 
 /** Projects a profile's compositional cap proximity (`used / cap`) across all active constraints. */
-export function projectBucketCapProximity(args: {
+function projectBucketCapProximity(args: {
   readonly constraintRows: readonly ProjectedConstraintRow[];
   readonly isUnmetered: boolean;
   readonly hasMeteredConstraint: boolean;
@@ -3579,7 +3582,7 @@ export function projectBucketCapProximity(args: {
   return best;
 }
 
-export function pillMarkers(
+function pillMarkers(
   health: QuotaHealth,
   severity: QuotaSeverity,
 ): { readonly marker: QuotaMarker; readonly glyph: QuotaChromeGlyph | undefined; readonly word: string } {
@@ -3601,7 +3604,7 @@ export function pillMarkers(
   return { marker, glyph, word };
 }
 
-export function makePillState(
+function makePillState(
   overrides: Partial<QuotaPillState> & Pick<QuotaPillState, 'headlineText' | 'subheadlineText' | 'ariaLabel' | 'tooltip'>,
 ): QuotaPillState {
   const base = buildQuotaTarget(null);
@@ -3640,7 +3643,7 @@ function comparePluginDialBuckets(a: ProjectedBucket, b: ProjectedBucket): numbe
   return (db.tsMs ?? 0) - (da.tsMs ?? 0) || a.bucketKey.localeCompare(b.bucketKey);
 }
 
-export function resolveAutoPluginDialSource(
+function resolveAutoPluginDialSource(
   candidates: readonly ProjectedBucket[],
   models: readonly ProjectedModel[],
   defaultModel: string | null,
@@ -3804,7 +3807,7 @@ export function compareBucketsByRisk(a: ProjectedBucket, b: ProjectedBucket): nu
   return a.displayName.localeCompare(b.displayName) || a.bucketKey.localeCompare(b.bucketKey);
 }
 
-export function resolveConfiguredPillOverride(
+function resolveConfiguredPillOverride(
   buckets: readonly ProjectedBucket[],
   allNonHidden: readonly ProjectedBucket[],
   isActive: (b: ProjectedBucket) => boolean,
@@ -3876,7 +3879,7 @@ function stripModelPrefix(raw: string): string {
  * retired/exited agents, and offline/stale ephemeral agents) so both primary and `slot:*` buckets
  * match the server-side observatory join.
  */
-export function indexAgentModelCounts(
+function indexAgentModelCounts(
   agents: readonly Readonly<Record<string, unknown>>[] | undefined,
   models: readonly Readonly<Record<string, unknown>>[] | undefined,
   nowMs: number,
@@ -4073,7 +4076,7 @@ function parseArrowTarget(text: string | null): string | null {
 }
 
 /** Extracts generic endpoint, routing-rewrite, and aggregate rate metadata from a `models` Store row. */
-export function parseModelEndpointMeta(
+function parseModelEndpointMeta(
   row: Readonly<Record<string, unknown>>,
   meta: Readonly<Record<string, unknown>>,
 ): ProjectedModelEndpoint {
@@ -4710,7 +4713,7 @@ function parseTelemetryWindow(raw: unknown, defaultHours: number): SlotWindowRic
 }
 
 /** Builds a normalized `SlotTelemetryDetail` from producer `guardrail_bounds` + `slot_telemetry` + optional `slotDetail`. */
-export function parseSlotTelemetryDetail(opts: {
+function parseSlotTelemetryDetail(opts: {
   readonly slotId: string;
   readonly slotLabel?: string | null;
   readonly slotTier?: string | null;
@@ -4949,7 +4952,7 @@ interface ModelSlotAgg {
 }
 
 /** True when a slot's user-scoped telemetry source is usable (not unavailable/errored). */
-export function isSlotUserTelemetryKnown(detail: SlotTelemetryDetail | null | undefined): boolean {
+function isSlotUserTelemetryKnown(detail: SlotTelemetryDetail | null | undefined): boolean {
   if (!detail) return true;
   return detail.userSourceAvailable && detail.sourceStatus !== 'unavailable' && detail.sourceStatus !== 'error';
 }
@@ -4964,7 +4967,7 @@ function isSlotPoolTelemetryKnown(detail: SlotTelemetryDetail | null | undefined
  * When `pool === null` (unobserved/missing denominator), never collapses to `minFloor` — returns `null`
  * unless the policy is an explicit `0%` block with no floor (`shareFraction === 0 && minFloor === 0`).
  */
-export function computeEffectiveCeiling(
+function computeEffectiveCeiling(
   shareFraction: number | null,
   minFloor: number | null,
   pool: number | null,
@@ -5015,7 +5018,7 @@ function buildShareMetric5m(
 }
 
 /** Evaluates maximum active ratio across policy metrics for a 5m point. */
-export function pointMaxRatio(pt: SlotSeries5mPoint, bounds: GuardrailPolicyBounds | null): number {
+function pointMaxRatio(pt: SlotSeries5mPoint, bounds: GuardrailPolicyBounds | null): number {
   if (!bounds) return 0;
   let best = 0;
   const check = (key: SlotMetricKey, mine: number | null, pool: number | null): void => {
@@ -5037,7 +5040,7 @@ export function pointMaxRatio(pt: SlotSeries5mPoint, bounds: GuardrailPolicyBoun
 }
 
 /** Collects per-slot metadata from `models` rows and synthesizes canonical `slot:<id>` profiles when absent from `quota_profiles`. */
-export function collectModelSlotsAndSynthesizeBuckets(
+function collectModelSlotsAndSynthesizeBuckets(
   rawBuckets: readonly Readonly<Record<string, unknown>>[],
   rawModels: readonly Readonly<Record<string, unknown>>[],
   nowMs: number,
@@ -5439,7 +5442,7 @@ function mergeSeries5mUncached(
 }
 
 /** Resolves `SlotTelemetryDetail` for a bucket from `meta.slotDetail` / `meta.guardrail_bounds` / `meta.slot_telemetry` + model fallback. */
-export function resolveBucketSlotDetail(
+function resolveBucketSlotDetail(
   metaRaw: Readonly<Record<string, unknown>>,
   guardrail: QuotaGuardrail | null,
   modelFallback: SlotTelemetryDetail | undefined,
@@ -7683,6 +7686,7 @@ export interface ModelsOmniboxOptions {
   readonly onRefresh?: () => void | Promise<void>;
   readonly isReadOnly?: () => boolean;
   readonly waitReady?: (signal: AbortSignal) => Promise<void>;
+  readonly chordsFor?: (commandId: string) => readonly string[];
 }
 
 function matchesStatusToken(b: ProjectedBucket, token: string): boolean {
@@ -8461,6 +8465,10 @@ export function createModelsOmniboxProvider(
       const isModelOnly = /^models?(?:\s|$)/.test(q);
       const navItems: OmniboxItem[] = [];
       if (!isModelOnly) {
+        const liveChords = (cmd: string): Partial<OmniboxItem> => {
+          const cs = opts?.chordsFor?.(cmd);
+          return cs?.length ? { chords: cs } : {};
+        };
         const cmds: OmniboxItem[] = [];
         const quotaItem: OmniboxItem = {
           id: 'models.cmd:quota',
@@ -8472,7 +8480,7 @@ export function createModelsOmniboxProvider(
           door: 'read',
           scoreBoost: 90,
           ...(opts?.onOpenQuota
-            ? { onSelect: () => opts.onOpenQuota!() }
+            ? { onSelect: () => opts.onOpenQuota!(), ...liveChords('models.quota.open') }
             : { commandId: 'models.quota.open' }),
         };
         const refreshItem: OmniboxItem = {
@@ -8485,7 +8493,7 @@ export function createModelsOmniboxProvider(
           door: 'two-way',
           scoreBoost: 70,
           ...(opts?.onRefresh
-            ? { onSelect: () => opts.onRefresh!() }
+            ? { onSelect: () => opts.onRefresh!(), ...liveChords('models.refresh') }
             : { commandId: 'models.refresh' }),
         };
         cmds.push(quotaItem);
@@ -8501,7 +8509,7 @@ export function createModelsOmniboxProvider(
             door: 'read',
             scoreBoost: 88,
             ...(opts?.onOpenQuota
-              ? { onSelect: () => opts.onOpenQuota!('shared-slot') }
+              ? { onSelect: () => opts.onOpenQuota!('shared-slot'), ...liveChords('models.guardrails.open') }
               : { commandId: 'models.guardrails.open' }),
           });
         }
@@ -8801,7 +8809,7 @@ export interface RenderSlotGuardrailsOptions {
   readonly onInspectPool: (bucketKey: string, focusModelId?: string | null, opener?: HTMLElement | null) => void;
 }
 
-export const SLOT_WIN_TABS = Object.freeze([
+const SLOT_WIN_TABS = Object.freeze([
   { id: '5m', label: '5m' },
   { id: '1h', label: '1h' },
   { id: '6h', label: '6h' },
@@ -8932,7 +8940,7 @@ function formatCompactRate(v: number | null): string {
   return formatSI(v);
 }
 
-export function renderCompactSlotCard(
+function renderCompactSlotCard(
   doc: Document,
   bucket: ProjectedBucket,
   evals: readonly SlotMetricEval[],
@@ -9078,7 +9086,7 @@ export function renderCompactSlotCard(
   return card;
 }
 
-export function renderTransitionsSection(
+function renderTransitionsSection(
   doc: Document,
   events: readonly GuardrailTransitionEvent[],
   opts: RenderSlotGuardrailsOptions,
@@ -9286,7 +9294,7 @@ function compactMetricLabel(label: string, pair: string | null | undefined): str
   return pair.endsWith(label.slice(sp)) ? label.slice(0, sp) : label;
 }
 
-export function popoverRowSubtitle(b: ProjectedBucket, pill: QuotaPillState): string {
+function popoverRowSubtitle(b: ProjectedBucket, pill: QuotaPillState): string {
   const d = pluginDial(b, pill);
   if (d) {
     if (d.state === 'stale') return d.summaryText.replace(`${MISSING_VALUE} · `, '');
@@ -9351,7 +9359,7 @@ export interface QuotaAuxViewSnapshot {
   readonly actionLabel: string;
 }
 
-export function pillHeaderBadge(p: QuotaPillState): readonly [string, QuotaTone] | null {
+function pillHeaderBadge(p: QuotaPillState): readonly [string, QuotaTone] | null {
   const pct = p.capProximityPct !== null && p.health !== 'blocked' ? formatCompactPct(p.capProximityPct) : null;
   if (p.severity === 'danger') {
     return [
@@ -9367,15 +9375,15 @@ export function pillHeaderBadge(p: QuotaPillState): readonly [string, QuotaTone]
   return p.totalBuckets > 0 ? [MISSING_VALUE, 'neutral'] : null;
 }
 
-export function bucketMeterPct(b: ProjectedBucket, p: QuotaPillState): number | null {
+function bucketMeterPct(b: ProjectedBucket, p: QuotaPillState): number | null {
   if (b.isUnmetered) return null;
   const pd = pluginDial(b, p);
   return pd ? pd.proximityPct : b.capProximityPct ?? (b.remainingPct !== null && !b.windowExpired ? Math.max(0, 100 - b.remainingPct) : null);
 }
 
-export const quotaTitle = (p: QuotaPillState): string => (p.windowLabel ? `Quota · ${p.windowLabel}` : 'Quota');
+const quotaTitle = (p: QuotaPillState): string => (p.windowLabel ? `Quota · ${p.windowLabel}` : 'Quota');
 
-export const quotaEmptyText = (p: QuotaPillState): string =>
+const quotaEmptyText = (p: QuotaPillState): string =>
   p.dialMode === 'plugin' && p.dialSource
     ? `No active pools reported for ${p.dialSource}.`
     : 'No model quota pools configured yet.';
@@ -9484,7 +9492,7 @@ const mkMeter = (
   return m;
 };
 
-export const quotaMkIcon = (doc: Document, name: string): HTMLElement => {
+const quotaMkIcon = (doc: Document, name: string): HTMLElement => {
   const ic = doc.createElement('imp-icon');
   ic.setAttribute('name', name);
   ic.setAttribute('size', 'sm');
@@ -9498,14 +9506,14 @@ const mkSec = (doc: Document, heading: string, attrs?: Readonly<Record<string, s
   return s;
 };
 
-export const QUOTA_MODEL_ARG_SCHEMA = Object.freeze({
+const QUOTA_MODEL_ARG_SCHEMA = Object.freeze({
   type: 'object' as const,
   additionalProperties: false,
   required: ['model'],
   properties: { model: { type: 'string' as const } },
 });
 
-export const quotaMkErr = (msg: string, code: string): Error => Object.assign(new Error(msg), { code });
+const quotaMkErr = (msg: string, code: string): Error => Object.assign(new Error(msg), { code });
 
 function buildMetrics5mList(doc: Document, bucket: ProjectedBucket): HTMLDivElement {
   const dimList = quotaDomEl(doc, 'div', 'dim-list');
@@ -10763,8 +10771,8 @@ const trimStr = strOf;
 
 export const MODELS_QUOTA_PILL_ID = 'models.quota_pill' as const;
 export const MODELS_QUOTA_VIEW_ID = 'models.quota' as const;
-export const MODELS_QUOTA_TICK_MS = 30_000;
-export const MODELS_QUOTA_EVENT_DEBOUNCE_MS = 150;
+const MODELS_QUOTA_TICK_MS = 30_000;
+const MODELS_QUOTA_EVENT_DEBOUNCE_MS = 150;
 const MODELS_QUOTA_EVENT_MAX_WAIT_MS = 1_000;
 const QUOTA_REACTIVE_MIN_INTERVAL_MS = 1_200;
 const MODELS_L1_FRESH_MS = 2_000;
@@ -10788,7 +10796,7 @@ const SHARED_CAPS = Object.freeze<readonly Capability[]>([
 ]);
 const STR_PROP = frz({ type: 'string' } as const);
 
-export const MODELS_QUOTA_PILL_CAPABILITIES: CapabilityManifest = frz({
+const MODELS_QUOTA_PILL_CAPABILITIES: CapabilityManifest = frz({
   capabilities: SHARED_CAPS,
   reads: READ_TABLES,
 });
@@ -11162,13 +11170,81 @@ function withStoreQuery(path: string, extra: Readonly<Record<string, string>>, s
   return qs ? `${path}?${qs}` : path;
 }
 
+type ModelsFetchFn = (path: string, init?: RequestInit) => Promise<Response>;
+interface ModelsPrefetchCall {
+  readonly signal: AbortSignal;
+  readonly request: ModelsFetchFn;
+  readonly onPromote: () => void;
+}
+const MODELS_PREFETCH_SYMBOL = Symbol.for('imp.prefetch.v1');
+const MODELS_PF_TAB_SEL = '[data-part="slot-window-tabs"] [role="tab"][data-tab-id],[data-part="drawer-window-tabs"] [role="tab"][data-tab-id]';
+const MODELS_PF_BUCKET_SEL = '[data-part="inspect-btn"][data-bucket-key],[data-part="slot-title-btn"]';
+
+/** Resolved speculative prefetch target inside `<imp-models-quota-view>`. */
+export interface ModelsPrefetchTarget {
+  readonly kind: 'window' | 'bucket';
+  readonly window: QuotaWindowId;
+  readonly bucketKey?: string;
+  readonly slotsOnly?: boolean;
+  readonly url: string;
+}
+
+/** Resolves a hovered/focused Models window tab or bucket/slot trigger to its speculative GET target. */
+export function resolveModelsPrefetchTarget(
+  target: EventTarget | null,
+  root: Pick<Node, 'contains'> | null | undefined,
+  opts: {
+    readonly window: QuotaWindowId;
+    readonly activeBucketKey?: string | null;
+    readonly detailOpen?: boolean;
+    readonly isSharedSlotKey?: (key: string) => boolean;
+    readonly storeId?: string;
+  },
+): ModelsPrefetchTarget | null {
+  const node = target as { closest?: (s: string) => HTMLElement | null } | null;
+  if (!node || typeof node.closest !== 'function') return null;
+  const tab = node.closest(MODELS_PF_TAB_SEL);
+  if (tab && (!root || root.contains(tab))) {
+    const raw = tab.dataset['tabId']?.trim();
+    if (!raw) return null;
+    const win = normalizeWindowId(raw);
+    if (win === opts.window) return null;
+    if (opts.detailOpen && opts.activeBucketKey && tab.closest('[data-part="drawer-window-tabs"]')) {
+      const bk = opts.activeBucketKey.trim();
+      const slotsOnly = Boolean(opts.isSharedSlotKey?.(bk));
+      return {
+        kind: 'bucket', window: win, bucketKey: bk, slotsOnly,
+        url: withStoreQuery('/api/usage/series', { window: win, bucket: bk, ...(slotsOnly ? { slots_only: '1' } : {}) }, opts.storeId),
+      };
+    }
+    return { kind: 'window', window: win, url: withStoreQuery('/api/quota/summary', { window: win }, opts.storeId) };
+  }
+  const btn = node.closest(MODELS_PF_BUCKET_SEL);
+  if (!btn || (root && !root.contains(btn))) return null;
+  const bk = (btn.dataset['bucketKey'] ?? btn.closest<HTMLElement>('[data-bucket-key]')?.dataset['bucketKey'] ?? '').trim();
+  if (!bk || (opts.detailOpen && bk === opts.activeBucketKey)) return null;
+  const slotsOnly = Boolean(opts.isSharedSlotKey?.(bk));
+  return {
+    kind: 'bucket', window: opts.window, bucketKey: bk, slotsOnly,
+    url: withStoreQuery('/api/usage/series', { window: opts.window, bucket: bk, ...(slotsOnly ? { slots_only: '1' } : {}) }, opts.storeId),
+  };
+}
+
 async function fetchJsonChecked(
   client: ImpClient,
   url: string,
   init: RequestInit,
   label: string,
+  doFetch?: ModelsFetchFn,
 ): Promise<Record<string, unknown>> {
-  const data: unknown = await client.json<unknown>(url, init);
+  let data: unknown;
+  if (doFetch) {
+    const res = await doFetch(url, init);
+    if (!res.ok) throw Object.assign(new Error(`${label} HTTP ${res.status}`), { status: res.status });
+    data = await res.json();
+  } else {
+    data = await client.json<unknown>(url, init);
+  }
   if (!isRecord(data)) throw new Error(`Invalid ${label} response payload`);
   return data;
 }
@@ -11177,6 +11253,7 @@ interface InFlightGetEntry {
   readonly scope: ModelsCacheScope;
   readonly ac: AbortController;
   readonly promise: Promise<Record<string, unknown>>;
+  onPromote?: (() => void) | undefined;
   waiters: number;
   detached: boolean;
 }
@@ -11442,6 +11519,8 @@ function singleFlightGet(
     readonly signal?: AbortSignal;
     readonly bypassInFlight?: boolean;
     readonly cache?: ModelsOfflineCacheLike | null;
+    readonly request?: ModelsFetchFn;
+    readonly onPromote?: () => void;
   },
 ): Promise<Record<string, unknown>> {
   const callerSig = opts?.signal;
@@ -11457,7 +11536,7 @@ function singleFlightGet(
   if (!entry || entry.detached || entry.ac.signal.aborted) {
     const ac = new AbortController();
     let created!: InFlightGetEntry;
-    const promise = fetchJsonChecked(client, url, { cache: 'no-cache', signal: ac.signal }, label).then(
+    const promise = fetchJsonChecked(client, url, { cache: 'no-cache', signal: ac.signal }, label, opts?.request).then(
       (data) => {
         if (st.inFlight.get(mapKey) === created) st.inFlight.delete(mapKey);
         syncPurgeSub(st);
@@ -11465,7 +11544,7 @@ function singleFlightGet(
       },
       (err: unknown) => {
         if (st.inFlight.get(mapKey) === created) st.inFlight.delete(mapKey);
-        if (!ac.signal.aborted && isAuthError(err)) {
+        if ((!ac.signal.aborted || (opts?.request && !created.detached)) && isAuthError(err)) {
           wipeClientAuth(client, scope, opts?.cache, err);
         }
         syncPurgeSub(st);
@@ -11473,13 +11552,14 @@ function singleFlightGet(
       },
     );
     promise.catch(() => undefined);
-    created = { scope, ac, promise, waiters: 0, detached: false };
+    created = { scope, ac, promise, onPromote: opts?.request ? opts.onPromote : undefined, waiters: 0, detached: false };
     entry = created;
     st.inFlight.set(mapKey, entry);
     syncPurgeSub(st);
   }
   const active = entry;
   active.waiters += 1;
+  if (!opts?.request && active.onPromote) { const fn = active.onPromote; active.onPromote = undefined; fn(); }
   return new Promise<Record<string, unknown>>((resolve, reject) => {
     let done = false;
     const onAbort = (): void => {
@@ -11598,10 +11678,12 @@ export interface RegisterModelsWidgetsOptions {
   readonly getPrincipalHash?: () => string;
   readonly getViewerUserName?: () => string;
   readonly offlineCache?: ModelsOfflineCacheLike | null;
+  readonly prefetch?: PrefetchScheduler;
   readonly sync?: ReadonlySignal<ModelsSyncLike>;
   readonly omnibox?: ImpOmnibox | null;
   readonly registerOmniboxProvider?: (provider: OmniboxProvider, signal: AbortSignal) => void;
   readonly registerOmnibox?: boolean;
+  readonly keyEngine?: Pick<KeyEngine, 'chordsFor'>;
   readonly getRouting?: () => JsonObject | undefined;
   readonly routingVersion?: ReadonlySignal<number>;
   readonly readOnly?: boolean;
@@ -11622,6 +11704,7 @@ export interface ModelsPluginWidgetHost {
   readonly client?: ImpClient;
   readonly state?: { readonly sync?: ReadonlySignal<ModelsSyncLike> };
   readonly offlineCache?: ModelsOfflineCacheLike | null;
+  readonly prefetch?: PrefetchScheduler;
   readonly quotaVersion?: ReadonlySignal<number>;
   readonly catalogVersion?: ReadonlySignal<number>;
   readonly getStoreId?: () => string;
@@ -11634,6 +11717,7 @@ export interface ModelsPluginWidgetHost {
   readonly getSetting?: (path: string) => unknown;
   readonly registerOmniboxProvider?: (provider: OmniboxProvider, signal: AbortSignal) => void;
   readonly omniboxConfig?: { readonly enabled?: boolean };
+  readonly keyEngine?: Pick<KeyEngine, 'chordsFor'>;
   readonly registerChromeWidget?: (spec: {
     readonly id: 'quota';
     readonly widgetId: string;
@@ -11793,7 +11877,7 @@ interface HttpQuotaFeedSource {
   handleAuthRequired(): void;
   syncScopeAndLoad(): void;
   waitReady(signal?: AbortSignal): Promise<void>;
-  ensureBucketHistory(bucketKey: string, window: QuotaWindowId, slotsOnly?: boolean): Promise<void>;
+  ensureBucketHistory(bucketKey: string, window: QuotaWindowId, slotsOnly?: boolean, pf?: ModelsPrefetchCall): Promise<void>;
   ensureSlotsHistory(window: QuotaWindowId, force?: boolean): Promise<void>;
   isActive(): boolean;
   retain(): () => void;
@@ -11813,7 +11897,8 @@ interface ActiveFeedLoad {
   readonly promise: Promise<void>;
 }
 
-function createHttpQuotaFeedSource(opts: {
+/** Creates the scoped HTTP-backed quota/catalog feed source shared by Models widgets. */
+export function createHttpQuotaFeedSource(opts: {
   readonly client: ImpClient;
   readonly getStoreId?: () => string;
   readonly getInstanceId?: () => string;
@@ -11855,7 +11940,12 @@ function createHttpQuotaFeedSource(opts: {
       readonly rollups: readonly Record<string, unknown>[];
     }
   >();
-  const historyInFlight = new Map<string, Promise<void>>();
+  interface HistoryFlight {
+    readonly promise: Promise<void>;
+    readonly sig: AbortSignal;
+    onPromote?: (() => void) | undefined;
+  }
+  const historyInFlight = new Map<string, HistoryFlight>();
   let seriesTail: Promise<void> | null = null;
   let slotsHistoryActive: { readonly key: string; readonly promise: Promise<void> } | null = null;
   let slotsHistoryPending: { readonly win: QuotaWindowId; readonly force: boolean } | null = null;
@@ -12557,7 +12647,7 @@ function createHttpQuotaFeedSource(opts: {
     return historyAc.signal;
   };
 
-  const ensureBucketHistory = (bucketKey: string, win: QuotaWindowId, slotsOnly = false): Promise<void> => {
+  const ensureBucketHistory = (bucketKey: string, win: QuotaWindowId, slotsOnly = false, pf?: ModelsPrefetchCall): Promise<void> => {
     const clean = bucketKey.trim();
     if (!clean || disposed || isOffline()) return Promise.resolve();
     syncScopeAndLoad();
@@ -12568,8 +12658,25 @@ function createHttpQuotaFeedSource(opts: {
     const cacheKey = `${scope.key}\0${curGen}\0${clean}\0${win}\0${qVer}\0${slotsOnly ? 1 : 0}`;
     if (historyByBucket.get(clean)?.key === cacheKey) return Promise.resolve();
     const existing = historyInFlight.get(cacheKey);
-    if (existing) return existing;
-    const hSig = nextHistorySig();
+    if (existing && (pf || !existing.sig.aborted)) {
+      if (!pf && existing.onPromote) {
+        const promote = existing.onPromote;
+        existing.onPromote = undefined;
+        promote();
+      }
+      return existing.promise;
+    }
+    const hSig = pf?.signal ?? nextHistorySig();
+    let entry: HistoryFlight | null = null;
+    let promoteFn = pf?.onPromote;
+    const runPromote = promoteFn
+      ? (): void => {
+          const fn = promoteFn;
+          promoteFn = undefined;
+          if (entry) entry.onPromote = undefined;
+          fn?.();
+        }
+      : undefined;
     const myEpoch = epoch;
     const url = withStoreQuery(
       '/api/usage/series',
@@ -12580,7 +12687,9 @@ function createHttpQuotaFeedSource(opts: {
       if (disposed || hSig.aborted || myEpoch !== epoch || isOffline() || isAuthReq()) {
         return Promise.resolve();
       }
-      return singleFlightGet(opts.client, scope, url, 'GET /api/usage/series', { signal: hSig, cache })
+      return singleFlightGet(opts.client, scope, url, 'GET /api/usage/series', {
+        signal: hSig, cache, ...(pf ? { request: pf.request, ...(runPromote ? { onPromote: runPromote } : {}) } : {}),
+      })
         .then((data) => {
           if (disposed || hSig.aborted || myEpoch !== epoch || isAuthReq()) return;
           if (getScopeGen(st, scope) !== curGen) return;
@@ -12592,9 +12701,10 @@ function createHttpQuotaFeedSource(opts: {
           // Non-fatal otherwise: drawer still renders without trend chart if history endpoint fails.
         });
     }).finally(() => {
-      if (historyInFlight.get(cacheKey) === job) historyInFlight.delete(cacheKey);
+      if (entry && historyInFlight.get(cacheKey) === entry) historyInFlight.delete(cacheKey);
     });
-    historyInFlight.set(cacheKey, job);
+    entry = { promise: job, sig: hSig, ...(promoteFn ? { onPromote: runPromote } : {}) };
+    historyInFlight.set(cacheKey, entry);
     return job;
   };
 
@@ -13950,6 +14060,7 @@ export function _registerWidgets(registry: WidgetRegistry, host: ModelsPluginWid
         }
       : {}),
     ...(host?.offlineCache !== undefined ? { offlineCache: host.offlineCache } : {}),
+    ...(host?.prefetch ? { prefetch: host.prefetch } : {}),
     ...(host?.quotaVersion ? { quotaVersion: host.quotaVersion } : {}),
     ...(host?.catalogVersion ? { catalogVersion: host.catalogVersion } : {}),
     ...(host?.getStoreId ? { getStoreId: host.getStoreId } : {}),
@@ -13960,6 +14071,7 @@ export function _registerWidgets(registry: WidgetRegistry, host: ModelsPluginWid
     ...(host?.readOnly !== undefined ? { readOnly: host.readOnly } : {}),
     ...(host?.registerOmniboxProvider ? { registerOmniboxProvider: host.registerOmniboxProvider } : {}),
     ...(host?.omniboxConfig?.enabled === true ? {} : { registerOmnibox: false }),
+    ...(host?.keyEngine ? { keyEngine: host.keyEngine } : {}),
     ...(getRouting ? { getRouting } : {}),
     ...(host?.routingVersion ? { routingVersion: host.routingVersion } : {}),
     ...(host?.navigate
@@ -14062,7 +14174,7 @@ function getQuotaAuxSnapSignal(doc: Document): Signal<QuotaSnapshot | null> {
 }
 
 /** Parses `/quota <arg>` into `{ tab }` (`specs/workbench.md` §7.3). */
-export function parseQuotaSlashArgs(raw: string): Readonly<Record<string, string>> {
+function parseQuotaSlashArgs(raw: string): Readonly<Record<string, string>> {
   const arg = raw.trim().toLowerCase();
   if (arg === 'models' || arg === 'all' || arg === 'slots' || arg === 'guardrails' || arg === 'guardrail') {
     return { tab: 'slots' };
@@ -14398,6 +14510,47 @@ export function registerWorkbenchPlugin(wb: ModelsWorkbenchHost): () => void {
         },
       },
       {
+        id: 'models.quota.open',
+        title: 'Open Quota',
+        description: 'Open the shared-slot Quota view.',
+        category: 'Models',
+        icon: 'gauge',
+        door: 'read',
+        capabilities: ['ui.navigate'],
+        expose: { omnibox: false, webmcp: 'direct' },
+        run: (args) => {
+          const scope = trimStr(args['scope']);
+          const q = trimStr(args['q']);
+          const focus = trimStr(args['focus']);
+          const { view: _v, ...extra } = buildQuotaNavDetail({
+            ...(scope ? { scope: normalizeScopeFilter(scope) } : {}),
+            ...(q ? { q } : {}),
+            ...(focus ? { focus } : {}),
+          }).params;
+          wb.navigateView('quota', extra);
+          return { view: 'quota' };
+        },
+      },
+      {
+        id: 'models.guardrails.open',
+        title: 'Open Slots',
+        description: 'Open shared-slot pools, guardrails, and telemetry.',
+        category: 'Models',
+        icon: 'gauge',
+        door: 'read',
+        capabilities: ['ui.navigate'],
+        expose: { omnibox: false, webmcp: 'direct' },
+        run: (args) => {
+          const focus = trimStr(args['focus']);
+          const { view: _v, ...extra } = buildQuotaNavDetail({
+            scope: 'shared-slot',
+            ...(focus ? { focus } : {}),
+          }).params;
+          wb.navigateView('quota', extra);
+          return { view: 'quota', tab: 'slots' };
+        },
+      },
+      {
         id: 'models.refresh',
         title: 'Refresh model quota',
         description: 'Refresh model catalog and live quota telemetry.',
@@ -14485,6 +14638,7 @@ export function _registerModelsWidgets(registry: WidgetRegistry, opts: RegisterM
     const prov = createModelsOmniboxProvider(() => feed.snapshot.value, {
       isReadOnly,
       ...(waitReady ? { waitReady } : {}),
+      ...(opts?.keyEngine ? { chordsFor: (id: string) => opts.keyEngine!.chordsFor(id) } : {}),
       onSelectModel: (id) => {
         if (!isReadOnly()) runDefaultModelChangeSafely(id, feed.snapshot.value.defaultModel, env);
       },
@@ -14670,14 +14824,61 @@ export function _registerModelsWidgets(registry: WidgetRegistry, opts: RegisterM
       root.replaceChildren(view);
 
       let activeBucketKey: string | null = initRoute.pool ?? null;
+      const pfGlobal = (globalThis as Record<symbol, unknown>)[MODELS_PREFETCH_SYMBOL];
+      const pfShared = opts?.prefetch ?? (
+        pfGlobal && typeof pfGlobal === 'object' && typeof (pfGlobal as PrefetchScheduler).intent === 'function'
+          ? (pfGlobal as PrefetchScheduler) : null
+      );
+      const pfSync = opts?.sync ?? ctx.state.sync;
+      const pfStoreId = (): string => opts?.getStoreId?.()?.trim() || pfSync?.peek().storeId?.trim() || 'default';
+      const pfScopeOf = () => ({
+        instanceId: opts?.getInstanceId?.() ?? opts?.client?.instanceId ?? '',
+        principal: opts?.getPrincipalHash?.() || opts?.getViewerUserName?.() || '',
+        storeId: pfStoreId(),
+      });
+      const pf = httpSource && opts?.client && typeof opts.client.fetch === 'function'
+        ? (pfShared ?? createPrefetchScheduler({
+            client: opts.client,
+            scope: pfScopeOf(),
+            authState: opts.isAuthRequired?.() || isSyncAuthRequired(pfSync?.peek()) ? 'expired' : 'authenticated',
+          }))
+        : null;
+      const pfOwned = new Set<string>();
+      const pfBySrc = new Map<'pointer' | 'focus', string>();
+      let pfPromoted = '';
+      const pfCancel = (): void => {
+        if (pf) for (const k of [...pfOwned]) pf.cancel(k);
+        pfOwned.clear(); pfBySrc.clear(); pfPromoted = '';
+      };
+      const pfCancelSrc = (src: 'pointer' | 'focus'): void => {
+        const k = pfBySrc.get(src);
+        if (!k) return;
+        pfBySrc.delete(src);
+        if (k !== pfPromoted && ![...pfBySrc.values()].includes(k) && pfOwned.delete(k)) pf?.cancel(k);
+      };
+      const pfConsume = (k: string): void => {
+        if (!pf || !k) return;
+        void pf.consume(k);
+        pfOwned.delete(k);
+        if (pfPromoted === k) pfPromoted = '';
+        for (const [s, v] of pfBySrc) if (v === k) pfBySrc.delete(s);
+      };
+      const pfConsumeBucket = (bk: string, win: QuotaWindowId, slotsOnly: boolean): void => {
+        pfConsume(withStoreQuery('/api/usage/series', { window: win, bucket: bk.trim(), ...(slotsOnly ? { slots_only: '1' } : {}) }, pfStoreId()));
+      };
       const applyParams = (params: JsonObject): void => {
         httpSource?.syncScopeAndLoad();
         const route = parseQuotaParams(params);
         const nextWindow = route.window ?? DEFAULT_QUOTA_WINDOW;
-        if (nextWindow !== feed.window.value) feed.window.value = nextWindow;
+        if (nextWindow !== feed.window.value) {
+          pfConsume(withStoreQuery('/api/quota/summary', { window: nextWindow }, pfStoreId()));
+          feed.window.value = nextWindow;
+        }
         if (route.pool) {
           activeBucketKey = route.pool;
-          void feed.ensureBucketHistory?.(route.pool, nextWindow, isSharedSlotKey(route.pool));
+          const so = isSharedSlotKey(route.pool);
+          pfConsumeBucket(route.pool, nextWindow, so);
+          void feed.ensureBucketHistory?.(route.pool, nextWindow, so);
         }
         view.applyRoute({
           scope: 'shared-slot',
@@ -14848,7 +15049,9 @@ export function _registerModelsWidgets(registry: WidgetRegistry, opts: RegisterM
           const d = (ev as CustomEvent<{ readonly bucketKey: string; readonly window: QuotaWindowId }>).detail;
           if (d?.bucketKey) {
             activeBucketKey = d.bucketKey;
-            void feed.ensureBucketHistory?.(d.bucketKey, d.window ?? feed.window.value, isSharedSlotKey(d.bucketKey));
+            const win = d.window ?? feed.window.value, so = isSharedSlotKey(d.bucketKey);
+            pfConsumeBucket(d.bucketKey, win, so);
+            void feed.ensureBucketHistory?.(d.bucketKey, win, so);
           }
         },
         { signal: ctx.signal },
@@ -14857,13 +15060,90 @@ export function _registerModelsWidgets(registry: WidgetRegistry, opts: RegisterM
         'imp-quota-window-change',
         (ev) => {
           const nextWin = normalizeWindowId((ev as CustomEvent<QuotaWindowChangeDetail>).detail.window);
+          pfConsume(withStoreQuery('/api/quota/summary', { window: nextWin }, pfStoreId()));
           feed.window.value = nextWin;
           if (view.dataset['detailOpen'] === 'true' && activeBucketKey) {
-            void feed.ensureBucketHistory?.(activeBucketKey, nextWin, isSharedSlotKey(activeBucketKey));
+            const so = isSharedSlotKey(activeBucketKey);
+            pfConsumeBucket(activeBucketKey, nextWin, so);
+            void feed.ensureBucketHistory?.(activeBucketKey, nextWin, so);
           }
         },
         { signal: ctx.signal },
       );
+      let stopPfSync: (() => void) | null = null;
+      if (pf && httpSource) {
+        const doc = root.ownerDocument;
+        const pfAllowed = (): boolean =>
+          !ctx.signal.aborted && !isViewHidden() && !feed.offline.peek() && !opts?.isAuthRequired?.()
+          && !isSyncAuthRequired(pfSync?.peek()) && !doc.hidden && doc.visibilityState !== 'hidden';
+        const pfResolve = (t: EventTarget | null) => resolveModelsPrefetchTarget(t, view, {
+          window: feed.window.peek(),
+          activeBucketKey,
+          detailOpen: view.dataset['detailOpen'] === 'true',
+          isSharedSlotKey,
+          storeId: pfStoreId(),
+        });
+        const pfArm = (target: EventTarget | null, source: PrefetchIntentSource, src?: 'pointer' | 'focus'): void => {
+          const t = pfAllowed() ? pfResolve(target) : null;
+          if (!t) { if (src) pfCancelSrc(src); return; }
+          if (src) {
+            const prev = pfBySrc.get(src);
+            if (prev && prev !== t.url) pfCancelSrc(src);
+            else if (prev === t.url && pfOwned.has(t.url)) return;
+          } else {
+            pfPromoted = t.url;
+          }
+          const ok = pf.intent(t.url, async (pCtx) => {
+            try {
+              if (!pfAllowed()) return;
+              if (t.kind === 'bucket' && t.bucketKey) {
+                await httpSource.ensureBucketHistory(t.bucketKey, t.window, Boolean(t.slotsOnly), {
+                  signal: pCtx.signal, request: pCtx.fetch, onPromote: () => pfConsume(t.url),
+                });
+              } else {
+                const res = await pCtx.fetch(t.url, { cache: 'no-cache', headers: { accept: 'application/json' } });
+                if (res.status === 401 && !ctx.signal.aborted) httpSource.handleAuthRequired();
+              }
+            } finally {
+              pfOwned.delete(t.url);
+              if (pfPromoted === t.url) pfPromoted = '';
+            }
+          }, { source, domain: 'quota' });
+          if (ok) { pfOwned.add(t.url); if (src) pfBySrc.set(src, t.url); }
+          else if (!src && pfPromoted === t.url) pfPromoted = '';
+        };
+        const pfLeave = (ev: Event, src: 'pointer' | 'focus'): void => {
+          const cur = pfResolve(ev.target);
+          if (!cur) return;
+          const rel = (ev as { readonly relatedTarget?: EventTarget | null }).relatedTarget ?? null;
+          if (pfResolve(rel)?.url !== cur.url) pfCancelSrc(src);
+        };
+        const lo = { passive: true, signal: ctx.signal };
+        view.addEventListener('pointerover', (ev) => { if ((ev as Partial<PointerEvent>).pointerType !== 'touch') pfArm(ev.target, 'hover', 'pointer'); }, lo);
+        view.addEventListener('pointerout', (ev) => pfLeave(ev, 'pointer'), lo);
+        view.addEventListener('pointerleave', () => pfCancelSrc('pointer'), lo);
+        view.addEventListener('pointerdown', (ev) => {
+          const btn = (ev as Partial<PointerEvent>).button;
+          if (btn === undefined || btn === 0) pfArm(ev.target, 'pointerdown');
+        }, lo);
+        view.addEventListener('focusin', (ev) => pfArm(ev.target, 'keyboard', 'focus'), lo);
+        view.addEventListener('focusout', (ev) => pfLeave(ev, 'focus'), lo);
+        doc.addEventListener?.('visibilitychange', () => { if (doc.hidden || doc.visibilityState === 'hidden') pfCancel(); }, { signal: ctx.signal });
+        if (pfSync) {
+          let lastSid = pfStoreId(), lastAuth = isSyncAuthRequired(pfSync.peek());
+          stopPfSync = effect(() => {
+            const s = pfSync.value, auth = isSyncAuthRequired(s), sid = pfStoreId();
+            untrack(() => {
+              if (auth !== lastAuth || sid !== lastSid || isModelsSyncOffline(s)) pfCancel();
+              if (!pfShared) {
+                if (sid !== lastSid) pf.setScope(pfScopeOf());
+                if (auth !== lastAuth) pf.setAuthState(auth ? 'expired' : 'authenticated');
+              }
+              lastSid = sid; lastAuth = auth;
+            });
+          });
+        }
+      }
       view.addEventListener(
         'imp-quota-navigate',
         (ev) => applyNavigationToState(ctx.state, (ev as CustomEvent<QuotaNavigateDetail>).detail, opts?.onNavigate),
@@ -14883,6 +15163,9 @@ export function _registerModelsWidgets(registry: WidgetRegistry, opts: RegisterM
         'abort',
         () => {
           stopSync();
+          stopPfSync?.();
+          pfCancel();
+          if (!pfShared) pf?.dispose();
           unsubParams();
           view.drawerElement?.close();
           root.replaceChildren();

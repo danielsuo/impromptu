@@ -35,19 +35,21 @@ use crate::auth::default_auth_mode_none;
 use impromptu_agents::wire::{
     agent_origin, AckResult, AgentEvent, AgentEventEnvelope, AgentSessionSpec, CancelReason,
     EmptyParams, InteractionDecision, RuntimeSessionCall, RuntimeSessionIdParams,
-    SessionCheckpoint, SteerInput, TurnCompletionStatus, TurnFailure, TurnFailureCode, TurnInput,
-    METHOD_RUNTIME_DESCRIBE, METHOD_RUNTIME_INTERACTION_REPLY, METHOD_RUNTIME_SESSION_CLOSE,
-    METHOD_RUNTIME_SESSION_OPEN, METHOD_RUNTIME_SESSION_REVERT, METHOD_RUNTIME_TURN_CANCEL,
-    METHOD_RUNTIME_TURN_START, METHOD_RUNTIME_TURN_STEER, METHOD_RUNTIME_USAGE_SNAPSHOT,
-    NOTIFY_AGENT_EVENT,
+    SessionCheckpoint, SteerInput, TurnInput, METHOD_RUNTIME_DESCRIBE,
+    METHOD_RUNTIME_INTERACTION_REPLY, METHOD_RUNTIME_SESSION_CLOSE, METHOD_RUNTIME_SESSION_OPEN,
+    METHOD_RUNTIME_SESSION_REVERT, METHOD_RUNTIME_TURN_CANCEL, METHOD_RUNTIME_TURN_START,
+    METHOD_RUNTIME_TURN_STEER, METHOD_RUNTIME_USAGE_SNAPSHOT, NOTIFY_AGENT_EVENT,
 };
-use impromptu_agents::{AgentCoordinator, AgentEventSink, AgentRuntime, ApiKeySource};
+use impromptu_agents::{
+    disconnect_sentinel_event, AgentCoordinator, AgentEventSink, AgentRuntime, ApiKeySource,
+};
 use impromptu_core::contracts::{
     ContextContractExt, EntityScope, PluginContractMeta, PluginGroupKind,
 };
 use impromptu_core::lock_or_recover;
 use impromptu_core::plugin::{
     ConfigReloadParams, ConfigReloadResult, GroupConfigEntry, HelloParams, PluginPeerSlot,
+    PLUGIN_POLICY_KEYS,
 };
 use impromptu_core::rpc::{RpcError, RpcErrorCode};
 use impromptu_core::{Context, Plugin};
@@ -161,7 +163,9 @@ fn apply_rpc_acp_config(
             Some(Value::Object(obj)) => {
                 saw_layer = true;
                 for (k, v) in obj {
-                    merged.insert(k.clone(), v.clone());
+                    if !PLUGIN_POLICY_KEYS.contains(&k.as_str()) {
+                        merged.insert(k.clone(), v.clone());
+                    }
                 }
             }
             Some(_) => {
@@ -234,15 +238,7 @@ fn peer_event_sink(
             origin: origin.clone(),
             turn_id: None,
             ts_ms: epoch_now_ms(),
-            event: AgentEvent::TurnCompleted {
-                turn_id: "disconnect".into(),
-                status: TurnCompletionStatus::Failed,
-                message: None,
-                stop_reason: Some("disconnected".into()),
-                error: Some(TurnFailure::new(TurnFailureCode::Disconnected, reason)),
-                usage: None,
-                checkpoint: None,
-            },
+            event: disconnect_sentinel_event(reason),
         };
         let fut: impromptu_core::BoxFut<()> = Box::pin(async move {
             if let Some(slot) = slot {
@@ -262,6 +258,7 @@ fn peer_event_sink(
 /// `[contracts] agent_runtime = 1` RPC & `agent.event` notification surface.
 pub fn plugin_builder_with(runtime: Arc<AcpRuntime>) -> PluginBuilder {
     let peer_slot: Arc<Mutex<Option<PluginPeerSlot>>> = Arc::new(Mutex::new(None));
+    let cleanup_armed = Arc::new(Mutex::new(false));
     let peer_hello = Arc::clone(&peer_slot);
     let peer_open = Arc::clone(&peer_slot);
 
@@ -285,6 +282,16 @@ pub fn plugin_builder_with(runtime: Arc<AcpRuntime>) -> PluginBuilder {
         .on_hello(move |p: HelloParams, _reply, peer| {
             apply_rpc_acp_config(&rt_hello, &p.config, &p.group_configs)?;
             *lock_or_recover(&peer_hello) = Some(peer.clone());
+            let mut armed = lock_or_recover(&cleanup_armed);
+            if !*armed {
+                *armed = true;
+                let stop = peer.stop.clone();
+                let rt_shutdown = Arc::clone(&rt_hello);
+                tokio::spawn(async move {
+                    stop.cancelled().await;
+                    let _ = tokio::task::spawn_blocking(move || rt_shutdown.shutdown_all()).await;
+                });
+            }
             Ok(())
         })
         .on_config_reload(move |p: ConfigReloadParams| {
@@ -305,7 +312,7 @@ pub fn plugin_builder_with(runtime: Arc<AcpRuntime>) -> PluginBuilder {
         })
         .rpc_method(METHOD_RUNTIME_DESCRIBE, move |_: EmptyParams| {
             let rt = Arc::clone(&rt_desc);
-            async move { Ok(rt.descriptor().clone()) }
+            async move { Ok(rt.current_descriptor()) }
         })
         .rpc_method(METHOD_AGENT_RUNTIME_AUTH_STATUS, {
             let rt = Arc::clone(&rt_setup);

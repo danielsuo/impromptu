@@ -3731,3 +3731,243 @@ done
         assert_eq!(line, "A=<UNSET>|O=<UNSET>|G=<UNSET>|M=<UNSET>");
     }
 }
+
+#[tokio::test]
+async fn rpc_disconnect_post_crash_resume_policy_keys_and_scan_usage_auto_precedence() {
+    use impromptu_core::child::ScopedSecretEnv;
+
+    let tmp = TempDir::new().unwrap();
+    let cwd = tmp.path().join("ws");
+    fs::create_dir_all(&cwd).unwrap();
+    let cli = write_mock_cli(
+        tmp.path(),
+        "mock-claude-disc",
+        r#"#!/bin/sh
+set -eu
+if [ "${1:-}" = "auth" ] && [ "${2:-}" = "status" ]; then
+  printf '{"loggedIn":true,"authMethod":"claude.ai","email":"alice@example.com","subscriptionType":"max"}\n'
+  exit 0
+fi
+printf '{"type":"system","subtype":"init","session_id":"disc-sid","model":"claude-sonnet-4-6"}\n'
+while IFS= read -r line; do
+  case "$line" in
+    *'"CRASH_NOW"'*)
+      echo "boom-oop" >&2
+      exit 137
+      ;;
+    *'"type":"user"'*)
+      printf '{"type":"result","subtype":"success","is_error":false,"result":"resumed-ok","usage":{"input_tokens":10,"output_tokens":5}}\n'
+      ;;
+  esac
+done
+"#,
+    );
+
+    let opts = hermetic_opts(tmp.path(), &cli, BTreeMap::new(), None);
+    let proj = opts.projects_dir.clone().unwrap().join("proj-a");
+    fs::create_dir_all(&proj).unwrap();
+    fs::write(
+        proj.join("s1.jsonl"),
+        format!(
+            "{}\n",
+            json!({
+                "type": "assistant",
+                "sessionId": "ext-1",
+                "timestamp": "2026-12-25T12:00:00.000Z",
+                "requestId": "req_auto_1",
+                "message": {
+                    "id": "msg_auto_1",
+                    "model": "claude-sonnet-4-6",
+                    "usage": { "input_tokens": 100, "output_tokens": 20 }
+                }
+            })
+        ),
+    )
+    .unwrap();
+
+    // Ambient `env:` API key alongside an active CLI login in `credential_mode = "auto"`:
+    // active CLI login MUST win for `agent_runtime/scan_usage` just like `open_session`.
+    let rt = Arc::new(
+        ClaudeRuntime::new(opts)
+            .unwrap()
+            .with_scoped_secrets(vec![ScopedSecretEnv::new(
+                "env:ANTHROPIC_API_KEY",
+                ANTHROPIC_API_KEY_ENV,
+                "opaque-ambient-env-key-999999",
+            )
+            .unwrap()]),
+    );
+    let (host_io, plugin_io) = tokio::io::duplex(64 * 1024);
+    let (pr, pw) = tokio::io::split(plugin_io);
+    let (hr, hw) = tokio::io::split(host_io);
+    let srv = tokio::spawn(plugin_builder_with(Arc::clone(&rt)).serve_io(pr, pw));
+    let (tx, mut rx) = mpsc::unbounded_channel::<AgentEventEnvelope>();
+    let mut reg = RpcRegistry::new();
+    reg.register_notify(NOTIFY_AGENT_EVENT, move |env: AgentEventEnvelope| {
+        let tx = tx.clone();
+        async move {
+            let _ = tx.send(env);
+            Ok(())
+        }
+    })
+    .unwrap();
+    let peer = RpcPeer::spawn(BufReader::new(hr), hw, reg);
+
+    let _: HelloReply = rpc_call(
+        &peer,
+        METHOD_PLUGIN_HELLO,
+        &HelloParams {
+            rpc_version: 1,
+            config: json!({
+                "binary_path": cli.to_string_lossy(),
+                "enabled": true,
+                "allow_in_subagent": false,
+                "grant_manifest": true
+            }),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("plugin/hello must strip host PLUGIN_POLICY_KEYS");
+
+    let scanned: TranscriptScanResult = rpc_call(
+        &peer,
+        METHOD_RUNTIME_SCAN_USAGE,
+        &ScanUsageParams::default(),
+    )
+    .await
+    .expect("scan_usage");
+    assert_eq!(scanned.events.len(), 1);
+    assert!(
+        scanned.events[0]
+            .target
+            .effective_bucket_key
+            .starts_with("claude:sub:"),
+        "active CLI login must beat ambient env key in auto scan_usage, got {}",
+        scanned.events[0].target.effective_bucket_key
+    );
+
+    // Crash mid-turn over RPC must emit the disconnect sentinel and allow subsequent Resume.
+    let handle: RuntimeSessionHandle = rpc_call(
+        &peer,
+        METHOD_RUNTIME_SESSION_OPEN,
+        &base_spec("s-oop-crash", &cwd),
+    )
+    .await
+    .expect("open");
+    let _: AckResult = rpc_call(
+        &peer,
+        METHOD_RUNTIME_TURN_START,
+        &RuntimeSessionCall {
+            runtime_session_id: handle.runtime_session_id.clone(),
+            payload: turn_text("t-crash", "CRASH_NOW"),
+        },
+    )
+    .await
+    .expect("start_turn");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    let mut saw_disconnect = false;
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout_at(deadline, rx.recv()).await {
+            Ok(Some(env)) => {
+                if matches!(
+                    &env.event,
+                    AgentEvent::TurnCompleted {
+                        turn_id,
+                        status: TurnCompletionStatus::Failed,
+                        stop_reason: Some(sr),
+                        error: Some(f),
+                        ..
+                    } if turn_id == "disconnect"
+                        && sr == "disconnected"
+                        && f.code == TurnFailureCode::Disconnected
+                        && f.message.contains("boom-oop")
+                ) {
+                    saw_disconnect = true;
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+    assert!(saw_disconnect, "expected OOP disconnect sentinel on child crash");
+
+    let mut resume_spec = base_spec("s-oop-crash", &cwd);
+    resume_spec.open_mode = SessionOpenMode::Resume {
+        runtime_session_id: handle.runtime_session_id.clone(),
+    };
+    let resumed: RuntimeSessionHandle = rpc_call(&peer, METHOD_RUNTIME_SESSION_OPEN, &resume_spec)
+        .await
+        .expect("resume after child crash must evict dead session entry");
+    let _: AckResult = rpc_call(
+        &peer,
+        METHOD_RUNTIME_SESSION_CLOSE,
+        &RuntimeSessionIdParams {
+            runtime_session_id: resumed.runtime_session_id,
+        },
+    )
+    .await
+    .unwrap();
+
+    peer.close();
+    drop(peer);
+    srv.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn concurrent_close_all_sessions_waits_for_pgid_reap_and_tempdir_cleanup() {
+    let tmp = TempDir::new().unwrap();
+    let cwd = tmp.path().join("ws");
+    fs::create_dir_all(&cwd).unwrap();
+    let cli = write_mock_cli(
+        tmp.path(),
+        "mock-claude-ignore-term",
+        r#"#!/bin/sh
+trap '' TERM
+printf '{"type":"system","subtype":"init","session_id":"slow-sid","model":"claude-sonnet-4-6"}\n'
+while IFS= read -r _line; do :; done
+sleep 30
+"#,
+    );
+    let rt = Arc::new(
+        ClaudeRuntime::new(hermetic_opts(tmp.path(), &cli, BTreeMap::new(), None)).unwrap(),
+    );
+    let (sink, _col) = EventCollector::pair();
+    let handle = rt
+        .open_session(base_spec("s-slow-close", &cwd), sink)
+        .await
+        .expect("open");
+    let pid = rt
+        .session_child_pid(&handle.runtime_session_id)
+        .expect("live pid");
+    let ephem = rt
+        .session_ephemeral_dir(&handle.runtime_session_id)
+        .expect("ephemeral dir");
+    assert!(impromptu_core::child::is_pid_alive(pid as i32));
+    assert!(ephem.exists());
+
+    let rt1 = Arc::clone(&rt);
+    let ephem1 = ephem.clone();
+    let t1 = tokio::spawn(async move {
+        rt1.close_all_sessions().await;
+        (impromptu_core::child::is_pid_alive(pid as i32), ephem1.exists())
+    });
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while rt.session_child_pid(&handle.runtime_session_id).is_some() {
+        assert!(tokio::time::Instant::now() < deadline, "t1 did not pop session");
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+
+    let rt2 = Arc::clone(&rt);
+    let ephem2 = ephem.clone();
+    let t2 = tokio::spawn(async move {
+        rt2.close_all_sessions().await;
+        (impromptu_core::child::is_pid_alive(pid as i32), ephem2.exists())
+    });
+
+    let (t2_alive, t2_ephem) = t2.await.unwrap();
+    let (t1_alive, t1_ephem) = t1.await.unwrap();
+    assert!(!t1_alive && !t1_ephem, "t1 returned early: alive={t1_alive} ephem={t1_ephem}");
+    assert!(!t2_alive && !t2_ephem, "t2 returned early: alive={t2_alive} ephem={t2_ephem}");
+}

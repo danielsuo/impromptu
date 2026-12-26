@@ -161,8 +161,10 @@ pub struct AcpRuntimeConfig {
     pub args: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub extra_args: Vec<String>,
+    /// Uses `child_env` rather than `env` so `[plugins.acp]` never collides with the
+    /// host-reserved `PLUGIN_POLICY_KEYS` entry `env` (stripped by the host before RPC delivery).
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub env: BTreeMap<String, String>,
+    pub child_env: BTreeMap<String, String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub env_passthrough: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -202,7 +204,7 @@ impl Default for AcpRuntimeConfig {
             command: None,
             args: None,
             extra_args: Vec::new(),
-            env: BTreeMap::new(),
+            child_env: BTreeMap::new(),
             env_passthrough: Vec::new(),
             default_mode: None,
             config_options: BTreeMap::new(),
@@ -388,7 +390,7 @@ impl AcpRuntimeConfig {
 
     /// Layers a per-agent / per-session `runtime_config` JSON object on top of this validated
     /// `[plugins.acp]` base config without clobbering plugin-level `profiles`, `*_binary_path`,
-    /// `env`, `env_passthrough`, `config_options`, `client_capabilities`, or timeouts.
+    /// `child_env`, `env_passthrough`, `config_options`, `client_capabilities`, or timeouts.
     ///
     /// Fails closed if `override_val` is not a JSON object or any merged field violates schema or
     /// secret/loader-env boundaries.
@@ -418,7 +420,7 @@ impl AcpRuntimeConfig {
 
         for (key, val) in ov_obj {
             match key.as_str() {
-                "env" | "config_options" | "client_capabilities" => {
+                "child_env" | "config_options" | "client_capabilities" => {
                     if let Value::Object(patch) = val {
                         let mut base_map = merged
                             .remove(key)
@@ -535,7 +537,7 @@ impl AcpRuntimeConfig {
             validate_argv(&format!("{base}.args"), args)?;
         }
         validate_argv(&format!("{base}.extra_args"), &self.extra_args)?;
-        validate_non_secret_env_map(&format!("{base}.env"), &self.env)?;
+        validate_non_secret_env_map(&format!("{base}.child_env"), &self.child_env)?;
         self.env_passthrough =
             validate_env_passthrough(&format!("{base}.env_passthrough"), &self.env_passthrough)?;
 
@@ -886,7 +888,7 @@ impl AcpRuntimeConfig {
         let mut args = self.args.clone().unwrap_or(base_args);
         args.extend(self.extra_args.iter().cloned());
 
-        for (k, v) in &self.env {
+        for (k, v) in &self.child_env {
             env.insert(k.clone(), v.clone());
         }
         for k in &self.env_passthrough {

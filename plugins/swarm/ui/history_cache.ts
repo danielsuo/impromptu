@@ -4,6 +4,7 @@ import type { ImpBadge } from '@imp/components/badge.js';
 import type { ImpButton } from '@imp/components/button.js';
 import type { ImpInput } from '@imp/components/input.js';
 import { type ImpClient, createImpClient, getDefaultImpClient } from '@imp/core/host/client.js';
+import { parseDomainRevEtag } from '@imp/core/idb.js';
 import type { JsonObject } from '@imp/core/mount.js';
 import { type ReadonlySignal, type Signal, batch, effect, signal, untrack } from '@imp/core/reactive.js';
 import type {
@@ -31,6 +32,7 @@ import {
   cacheMatchesStore,
   canShowWarmChannel,
   getSharedOfflineCache,
+  getSharedPrefetch,
   getSwarmWipeEpoch,
   mergeRevalidatedEdges,
   mergeRevalidatedNodes,
@@ -40,6 +42,7 @@ import {
   type SwarmProvenanceParsers,
   attachNodeWaiting,
   getProvenanceParsers,
+  readNodeWaiting,
   singleFlightGet,
   watchSwarmCacheScope,
 } from './channel_mute.js';
@@ -47,6 +50,12 @@ import { type FeedBottomHost, preserveFeedBottom } from './activity_preview.js';
 import type { WidgetContext } from '@imp/core/widgets.js';
 import type { GraphMessage, ReplySummary, ReplySummaryEntry } from './graph.js';
 import type { DerivedWorkRef, OriginMessageRef } from './provenance.js';
+import {
+  type FeedThreadSeed,
+  type SwarmReadCacheLike,
+  type SwarmReadCachePeek,
+  resolveFeedSeedPartKey,
+} from './mentions.js';
 
 export interface FeedCursor {
   readonly beforeTs: number;
@@ -65,6 +74,8 @@ export interface HistoryPageRequest {
   readonly cacheOnly?: boolean;
   readonly bypassCache?: boolean;
   readonly priority?: RequestPriority;
+  readonly fetch?: (path: string, init?: RequestInit) => Promise<Response>;
+  readonly onPromote?: (() => void) | undefined;
   readonly onRevalidated?: (page: HistoryPageResult) => void;
 }
 
@@ -91,18 +102,33 @@ export interface HistoryPageResult {
 export interface HistoryPeekHit {
   readonly page: HistoryPageResult;
   readonly stale: boolean;
+  readonly fresh?: boolean;
   readonly cacheKey: string;
   readonly payloadRef: object;
   readonly fetchedAt?: number;
 }
 
+/** Lossless body payload returned by `GET /api/nodes/{id}/body`. */
+export interface HydratedNodeBody {
+  readonly id: string;
+  readonly version: number;
+  readonly updatedAt: number;
+  readonly body: JsonObject;
+}
+
 export interface SwarmHistoryApiClient {
+  readonly client?: ImpClient;
   fetchPage(req: HistoryPageRequest): Promise<HistoryPageResult>;
   peekPage?(req: {
     readonly scope: HistoryScope;
     readonly cursor: FeedCursor | null;
     readonly limit: number;
   }): HistoryPeekHit | null;
+  fetchNodeBody?(req: {
+    readonly id: string;
+    readonly storeId?: string;
+    readonly signal: AbortSignal;
+  }): Promise<HydratedNodeBody | null>;
 }
 
 export { type SwarmOfflineCacheLike, getSharedOfflineCache };
@@ -385,6 +411,195 @@ function parseFeedCursor(raw: unknown): FeedCursor | null {
   return Object.freeze({ beforeTs: Math.trunc(ts), beforeId: id.trim() });
 }
 
+const truncatedNodes = new WeakSet<NodeRecord>();
+
+interface FeedPayloadRev {
+  readonly domain: string;
+  readonly domainRev: number;
+  readonly storeUid: string;
+  readonly feedUrl?: string;
+  readonly threadRevs?: ReadonlyMap<string, number>;
+}
+
+/** Domain-revision provenance captured for a node parsed from a channel `/api/feed` payload. */
+export interface FeedNodeRev {
+  readonly hasReplySummaries: boolean;
+  readonly domain?: string;
+  readonly domainRev?: number;
+  readonly threadRev?: number;
+  readonly storeUid?: string;
+  readonly feedUrl?: string;
+}
+
+const feedNodeSource = new WeakMap<NodeRecord, object>();
+const feedPayloadRev = new WeakMap<object, FeedPayloadRev>();
+
+/** Marks a parsed feed node whose inline `body` was truncated by `/api/feed` without altering enumerable keys. */
+export function markNodeBodyTruncated<T extends NodeRecord>(node: T): T {
+  truncatedNodes.add(node);
+  return node;
+}
+
+/** True when `node`'s inline body was truncated and should be hydrated via `/api/nodes/{id}/body`. */
+export function isNodeBodyTruncated(node: NodeRecord | null | undefined): boolean {
+  if (!node) return false;
+  return truncatedNodes.has(node) || (node as unknown as Record<string, unknown>)['body_truncated'] === true;
+}
+
+function hasBodyTimestamp(body: JsonObject): boolean {
+  return body['created_at'] !== undefined
+    || body['createdAt'] !== undefined
+    || body['created_ms'] !== undefined
+    || body['createdMs'] !== undefined;
+}
+
+/** Overlays a lossless `/api/nodes/{id}/body` response onto a truncated node, keeping timestamp & waiting metadata. */
+export function applyHydratedNodeBody(node: NodeRecord, full: HydratedNodeBody): NodeRecord {
+  if (!isNodeBodyTruncated(node) || full.id !== node.id || full.version < node.version) return node;
+  const prevTs = node.body['created_at'];
+  const body: JsonObject = !hasBodyTimestamp(full.body) && isFin(prevTs)
+    ? { ...full.body, created_at: prevTs }
+    : full.body;
+  const next: NodeRecord = {
+    id: node.id,
+    tags: node.tags,
+    owner: node.owner,
+    body,
+    version: full.version,
+    updated_at: full.version > node.version ? full.updatedAt : node.updated_at,
+  };
+  const waits = readNodeWaiting(node);
+  return waits !== undefined ? attachNodeWaiting(next, waits) : next;
+}
+
+function stampFeedPayload(
+  data: Record<string, unknown>,
+  etag: string,
+  rc: SwarmReadCacheLike | null | undefined,
+  storeId: string,
+  feedUrl: string,
+  rcHit?: SwarmReadCachePeek | null,
+): void {
+  const parsed = etag ? parseDomainRevEtag(etag) : null;
+  const fb = !parsed && !etag ? (rcHit !== undefined ? rcHit : (feedUrl ? rc?.peek?.(feedUrl) : null)) : null;
+  if (fb && rcHit === undefined && fb.fresh !== true) return;
+  const domain = parsed?.domain ?? fb?.domain;
+  const domainRev = parsed?.domainRev ?? fb?.domainRev;
+  if (!domain || domainRev === undefined || !Number.isSafeInteger(domainRev) || domainRev < 0) return;
+  const storeUid = parsed?.storeUid ?? fb?.storeUid ?? '';
+  const prev = rcHit ? feedPayloadRev.get(data) : undefined;
+  if (prev && prev.domain === domain && prev.domainRev === domainRev && prev.storeUid === storeUid && prev.feedUrl === (feedUrl || undefined)) {
+    return;
+  }
+  let threadRevs: Map<string, number> | undefined;
+  if (rc?.domainRev && Array.isArray(data['posts'])) {
+    for (const r of data['posts']) {
+      const id = isRec(r) && typeof r['id'] === 'string' ? r['id'] : '';
+      if (!id) continue;
+      const tr = rc.domainRev(`thread:${id}`, storeId);
+      if (tr !== undefined) (threadRevs ??= new Map()).set(id, tr);
+    }
+  }
+  feedPayloadRev.set(data, {
+    domain,
+    domainRev,
+    storeUid,
+    ...(feedUrl ? { feedUrl } : {}),
+    ...(threadRevs ? { threadRevs } : {}),
+  });
+}
+
+/** Reads channel-feed `reply_summaries` presence and stamped ETag domain revision for `node`. */
+export function readFeedNodeRev(node: NodeRecord): FeedNodeRev | null {
+  const src = feedNodeSource.get(node);
+  if (!src) return null;
+  const meta = feedPayloadRev.get(src);
+  if (!meta) return { hasReplySummaries: true };
+  const threadRev = meta.threadRevs?.get(node.id);
+  return {
+    hasReplySummaries: true,
+    domain: meta.domain,
+    domainRev: meta.domainRev,
+    storeUid: meta.storeUid,
+    ...(meta.feedUrl ? { feedUrl: meta.feedUrl } : {}),
+    ...(threadRev !== undefined ? { threadRev } : {}),
+  };
+}
+
+/** Advances feed-payload revision links onto retained identical nodes after channel revalidation. */
+export function refreshFeedNodeRevs(kept: readonly NodeRecord[], incoming: readonly NodeRecord[]): void {
+  if (kept.length === 0 || incoming.length === 0) return;
+  let byId: Map<string, object> | null = null;
+  for (const n of incoming) {
+    const src = feedNodeSource.get(n);
+    if (src && feedPayloadRev.has(src)) (byId ??= new Map()).set(n.id, src);
+  }
+  if (!byId) return;
+  for (const k of kept) {
+    const src = byId.get(k.id);
+    if (!src) continue;
+    const prev = feedNodeSource.get(k);
+    const prevMeta = prev ? feedPayloadRev.get(prev) : undefined;
+    const nextMeta = feedPayloadRev.get(src)!;
+    if (!prevMeta || prevMeta.domain !== nextMeta.domain || nextMeta.domainRev >= prevMeta.domainRev) {
+      feedNodeSource.set(k, src);
+    }
+  }
+}
+
+/** Builds a partition-fenced `FeedThreadSeed` from a mounted channel feed's in-memory state. */
+export function buildFeedThreadSeed(inp: {
+  readonly id: string;
+  readonly messagesById: ReadonlyMap<string, GraphMessage>;
+  readonly pagedNodes: readonly NodeRecord[];
+  readonly liveNodes: readonly NodeRecord[];
+  readonly pagedEdges: readonly EdgeRecord[];
+  readonly replySummaries: ReadonlyMap<string, ReplySummary>;
+  readonly derivedGoals?: ReadonlyMap<string, readonly DerivedWorkRef[]>;
+  readonly channel: string;
+  readonly storeId: string;
+  readonly viewer: string;
+  readonly resyncGen: number;
+  readonly blocked?: boolean;
+  readonly cache?: SwarmOfflineCacheLike | null;
+}): FeedThreadSeed | null {
+  if (inp.blocked) return null;
+  const clean = inp.id.trim();
+  if (!clean) return null;
+  const hit = inp.messagesById.get(clean);
+  const rootId = hit?.rootId || clean;
+  const rootMsg = rootId === clean ? hit : inp.messagesById.get(rootId);
+  if (!rootMsg || (rootMsg.rootId && rootMsg.rootId !== rootId)) return null;
+  const live = inp.liveNodes.find((n) => n.id === rootId);
+  if (live?.deleted) return null;
+  const paged = inp.pagedNodes.find((n) => n.id === rootId);
+  const node = live && (!paged || live.version >= paged.version) ? live : paged;
+  if (!node || node.deleted || node.tags.includes('branch')) return null;
+  const rev = paged && node.version === paged.version ? readFeedNodeRev(paged) : null;
+  const dst = `node:${rootId}`;
+  const edges = inp.pagedEdges.filter((e) => e.src === rootId || e.dst === dst);
+  const replyCount = Math.max(rootMsg.replyCount, inp.replySummaries.get(rootId)?.count ?? 0);
+  const dg = inp.derivedGoals?.get(rootId);
+  const sid = inp.storeId.trim() || 'default';
+  return Object.freeze({
+    node,
+    edges: edges.length > 0 ? edges : EMPTY_EDGES,
+    channel: paged ? inp.channel : '',
+    replyCount,
+    hasReplySummaries: Boolean(rev?.hasReplySummaries),
+    bodyTruncated: isNodeBodyTruncated(node),
+    storeId: sid,
+    partKey: resolveFeedSeedPartKey(sid, inp.viewer, inp.cache),
+    resyncGen: inp.resyncGen,
+    ...(rev?.domain ? { domain: rev.domain } : {}),
+    ...(rev?.domainRev !== undefined ? { domainRev: rev.domainRev } : {}),
+    ...(rev?.threadRev !== undefined ? { threadRev: rev.threadRev } : {}),
+    ...(rev?.storeUid ? { storeUid: rev.storeUid } : {}),
+    ...(rev?.feedUrl ? { feedUrl: rev.feedUrl } : {}),
+    ...(dg?.length ? { derivedGoals: dg } : {}),
+  });
+}
+
 export function parseFeedNode(raw: unknown): NodeRecord | null {
   if (!isRec(raw)) return null;
   const id = typeof raw['id'] === 'string' ? raw['id'] : '';
@@ -395,16 +610,13 @@ export function parseFeedNode(raw: unknown): NodeRecord | null {
   const owner = typeof raw['owner'] === 'string' ? raw['owner'] : '';
   const rawBody = isRec(raw['body']) ? (raw['body'] as JsonObject) : {};
   const createdAt = isFin(raw['created_at']) ? raw['created_at'] : null;
-  const hasBodyTs = rawBody['created_at'] !== undefined
-    || rawBody['createdAt'] !== undefined
-    || rawBody['created_ms'] !== undefined
-    || rawBody['createdMs'] !== undefined;
-  const body: JsonObject = createdAt !== null && !hasBodyTs
+  const body: JsonObject = createdAt !== null && !hasBodyTimestamp(rawBody)
     ? { ...rawBody, created_at: createdAt }
     : rawBody;
   const version = isFin(raw['version']) ? raw['version'] : 1;
   const updatedAt = isFin(raw['updated_at']) ? raw['updated_at'] : (createdAt ?? 0);
   const node: NodeRecord = { id, tags, owner, body, version, updated_at: updatedAt };
+  if (raw['body_truncated'] === true) markNodeBodyTruncated(node);
   return Array.isArray(raw['waiting_on']) ? attachNodeWaiting(node, raw['waiting_on']) : node;
 }
 
@@ -491,7 +703,8 @@ export function parseReplySummaries(raw: unknown): ReadonlyMap<string, ReplySumm
   return out.size > 0 ? out : EMPTY_REPLY_SUMMARIES;
 }
 
-function buildFeedPageUrl(
+/** Builds the `/api/feed` request URL for a channel or thread history page. */
+export function buildFeedPageUrl(
   scope: HistoryScope,
   cursor: FeedCursor | null,
   limit: number,
@@ -507,6 +720,45 @@ function buildFeedPageUrl(
     sp.set('before_id', cursor.beforeId);
   }
   return `/api/feed?${sp.toString()}`;
+}
+
+/** Builds the canonical prefetch key for a `/api/feed` page, omitting explicit `store_id=default`. */
+export function buildFeedPrefetchKey(
+  scope: HistoryScope,
+  cursor: FeedCursor | null,
+  limit: number,
+  fallbackStoreId?: string,
+): string {
+  const raw = scope.storeId?.trim() || fallbackStoreId?.trim() || '';
+  const sid = raw && raw !== 'default' ? raw : '';
+  return buildFeedPageUrl(
+    scope.kind === 'channel'
+      ? { kind: 'channel', channel: scope.channel, ...(sid ? { storeId: sid } : {}) }
+      : { kind: 'thread', threadRootId: scope.threadRootId, ...(sid ? { storeId: sid } : {}) },
+    cursor,
+    limit,
+  );
+}
+
+const cursorPromotes = new WeakMap<object, { ep: number; map: Map<string, () => void> }>();
+
+/** Records a foreground hit for an in-flight or completed cursor-page feed lookahead. */
+export function consumeFeedCursorPrefetch(
+  api: object,
+  scope: HistoryScope,
+  cursor: FeedCursor,
+  limit: number,
+  fallbackStoreId?: string,
+): void {
+  const pk = buildFeedPrefetchKey(scope, cursor, limit, fallbackStoreId);
+  const rec = cursorPromotes.get(api);
+  const fn = rec && rec.ep === getSwarmWipeEpoch() ? rec.map.get(pk) : undefined;
+  if (fn) {
+    rec!.map.delete(pk);
+    fn();
+  } else {
+    void getSharedPrefetch()?.consume(pk);
+  }
 }
 
 function feedCacheKeys(
@@ -561,6 +813,9 @@ function parseFeedPagePayload(scope: HistoryScope, data: Record<string, unknown>
     }
   }
   const replySummaries = parseReplySummaries(data['reply_summaries']);
+  if (scope.kind === 'channel' && isRec(data['reply_summaries'])) {
+    for (const n of items) feedNodeSource.set(n, data);
+  }
   const nextCursor = parseFeedCursor(data['next_cursor']);
   const hasMore = data['has_more'] === true && nextCursor !== null;
   const prov = getProvenanceParsers();
@@ -636,6 +891,7 @@ export function createHttpHistoryApi(opts: {
   readonly client?: ImpClient;
   readonly fetchFn?: typeof fetch;
   readonly cache?: SwarmOfflineCacheLike | null;
+  readonly getReadCache?: () => SwarmReadCacheLike | null;
   readonly isOnline?: () => boolean;
   readonly getPartition?: () => Partial<SwarmCachePartition> | undefined;
 } = {}): SwarmHistoryApiClient {
@@ -679,21 +935,96 @@ export function createHttpHistoryApi(opts: {
       ? { payload: hit.payload, stale: hit.stale === true, cacheKey, ...(hit.fetchedAt !== undefined ? { fetchedAt: hit.fetchedAt } : {}) }
       : null;
   };
-  return {
+  const scopedUrl = (scope: HistoryScope, cursor: FeedCursor | null, limit: number, sid: string): string => {
+    const urlScope = !scope.storeId?.trim() && sid !== 'default' ? { ...scope, storeId: sid } : scope;
+    return buildFeedPageUrl(urlScope, cursor, limit);
+  };
+  const resolveClient = (): ImpClient | null =>
+    client ?? (typeof globalThis.fetch === 'function' ? getDefaultImpClient() : null);
+  const api: SwarmHistoryApiClient = {
+    ...(client ? { client } : {}),
     peekPage(req): HistoryPeekHit | null {
       const sc = scopedCache(req.scope);
       const raw = peekRaw(sc.cache, req.scope, req.cursor, req.limit, sc.part.storeId);
-      if (!raw) return null;
-      const page = parseFeedPagePayload(req.scope, raw.payload, true);
-      if (isMismatchedChannelPage(req.scope, page)) return null;
+      const rc = sc.raw && !sc.cache ? null : opts.getReadCache?.();
+      const url = rc?.peek ? scopedUrl(req.scope, req.cursor, req.limit, sc.part.storeId) : '';
+      const rcHit = url ? rc!.peek!(url) : null;
+      const fromRc = (): HistoryPeekHit | null => {
+        if (!rcHit || !isRec(rcHit.data)) return null;
+        if (req.scope.kind === 'channel') {
+          stampFeedPayload(rcHit.data, rcHit.etag ?? '', rc, sc.part.storeId, url, rcHit);
+        }
+        const page = parseFeedPagePayload(req.scope, rcHit.data, true);
+        if (isMismatchedChannelPage(req.scope, page)) return null;
+        return {
+          page, stale: !rcHit.fresh, ...(rcHit.fresh ? { fresh: true } : {}),
+          cacheKey: `rc:${url}`, payloadRef: rcHit.data,
+        };
+      };
+      if (rcHit?.fresh) {
+        const hit = fromRc();
+        if (hit) return hit;
+      }
+      if (raw) {
+        const page = parseFeedPagePayload(req.scope, raw.payload, true);
+        if (isMismatchedChannelPage(req.scope, page)) return null;
+        return {
+          page, stale: raw.stale, cacheKey: raw.cacheKey, payloadRef: raw.payload,
+          ...(raw.fetchedAt !== undefined ? { fetchedAt: raw.fetchedAt } : {}),
+        };
+      }
+      return fromRc();
+    },
+    async fetchNodeBody(req): Promise<HydratedNodeBody | null> {
+      const id = req.id.trim();
+      if (!id) return null;
+      const activeClient = resolveClient();
+      if (!activeClient) return null;
+      const sc = scopedCache({ kind: 'thread', threadRootId: id, ...(req.storeId ? { storeId: req.storeId } : {}) });
+      const rawSid = req.storeId?.trim() || sc.part.storeId;
+      const sid = rawSid === 'default' ? '' : rawSid;
+      const qs = sid ? `?store_id=${encodeURIComponent(sid)}` : '';
+      const res = await singleFlightGet(activeClient, `/api/nodes/${encodeURIComponent(id)}/body${qs}`, {
+        partition: sc.part,
+        signal: req.signal,
+        cache: sc.raw,
+      });
+      const j = res.json;
+      if (!res.ok || !isRec(j) || j['id'] !== id || j['body_truncated'] === true || !isRec(j['body'])) return null;
       return {
-        page, stale: raw.stale, cacheKey: raw.cacheKey, payloadRef: raw.payload,
-        ...(raw.fetchedAt !== undefined ? { fetchedAt: raw.fetchedAt } : {}),
+        id,
+        version: isFin(j['version']) ? j['version'] : 1,
+        updatedAt: isFin(j['updated_at']) ? j['updated_at'] : 0,
+        body: j['body'] as JsonObject,
       };
     },
     async fetchPage(req: HistoryPageRequest): Promise<HistoryPageResult> {
       const sc = scopedCache(req.scope);
       const sid = sc.part.storeId;
+      let promoted = false;
+      const onPromote = req.fetch && req.onPromote
+        ? (): void => {
+            if (promoted) return;
+            promoted = true;
+            req.onPromote!();
+          }
+        : undefined;
+      if (req.cursor !== null && !req.signal.aborted) {
+        if (onPromote) {
+          const ep = getSwarmWipeEpoch();
+          let rec = cursorPromotes.get(api);
+          if (!rec || rec.ep !== ep) {
+            rec = { ep, map: new Map() };
+            cursorPromotes.set(api, rec);
+          }
+          const pk = buildFeedPrefetchKey(req.scope, req.cursor, req.limit, sid);
+          rec.map.delete(pk);
+          rec.map.set(pk, onPromote);
+          if (rec.map.size > 64) rec.map.delete(rec.map.keys().next().value!);
+        } else if (!req.fetch && !req.cacheOnly) {
+          consumeFeedCursorPrefetch(api, req.scope, req.cursor, req.limit, sid);
+        }
+      }
       const cache = req.bypassCache ? null : sc.cache;
       const ck = feedCacheKeys(req.scope, req.cursor, req.limit, undefined, cache, sid);
       const storePayload = async (data: Record<string, unknown>, parsed: HistoryPageResult): Promise<string> => {
@@ -723,13 +1054,10 @@ export function createHttpHistoryApi(opts: {
         fallback?: Record<string, unknown>,
         fallbackKey?: string,
       ): Promise<{ readonly page: HistoryPageResult; readonly notModified: boolean }> => {
-        const activeClient = client ?? (typeof globalThis.fetch === 'function' ? getDefaultImpClient() : null);
+        const activeClient = resolveClient();
         if (!activeClient) throw new Error('fetch unavailable');
         const part = sc.part;
-        const urlScope = !req.scope.storeId?.trim() && part.storeId !== 'default'
-          ? { ...req.scope, storeId: part.storeId }
-          : req.scope;
-        const url = buildFeedPageUrl(urlScope, req.cursor, req.limit);
+        const url = scopedUrl(req.scope, req.cursor, req.limit, part.storeId);
         const myEpoch = getSwarmWipeEpoch();
         let res;
         try {
@@ -740,6 +1068,7 @@ export function createHttpHistoryApi(opts: {
             cache: sc.raw,
             cacheKey: fallbackKey,
             ...(req.priority ? { priority: req.priority } : {}),
+            ...(req.fetch ? { fetch: req.fetch, ...(onPromote ? { onPromote } : {}) } : {}),
             ...(fallback !== undefined ? { fallbackJson: fallback } : {}),
           });
         } catch (err) {
@@ -752,10 +1081,18 @@ export function createHttpHistoryApi(opts: {
           return { page: { root: null, items: EMPTY_NODES, edges: EMPTY_EDGES, hasMore: false, nextCursor: null, notFound: true }, notModified: false };
         }
         if (!res.ok) throw new Error(`GET /api/feed failed (${res.status})`);
+        const rc = sc.raw && !sc.cache ? null : opts.getReadCache?.();
+        const fbHit = req.bypassCache ? null : undefined;
         if (res.notModified && isRec(res.json)) {
+          if (req.scope.kind === 'channel') {
+            stampFeedPayload(res.json, res.etag, rc, part.storeId, url, fbHit);
+          }
           return { page: await parseFeedPageAsync(req.scope, res.json), notModified: true };
         }
         if (!isRec(res.json)) throw new Error('Invalid /api/feed payload');
+        if (req.scope.kind === 'channel') {
+          stampFeedPayload(res.json, res.etag, rc, part.storeId, url, fbHit);
+        }
         const parsed = await parseFeedPageAsync(req.scope, res.json);
         if (!signal?.aborted && getSwarmWipeEpoch() === myEpoch) {
           const storedKey = await storePayload(res.json, parsed);
@@ -796,6 +1133,9 @@ export function createHttpHistoryApi(opts: {
             if (req.priority === 'low') return reval;
             void reval.catch(() => undefined);
           }
+          if (req.cacheOnly && !req.fetch && req.cursor !== null && !req.signal.aborted) {
+            consumeFeedCursorPrefetch(api, req.scope, req.cursor, req.limit, sid);
+          }
           return parsed;
         }
         if (req.cacheOnly || !isOnline()) throw offlineUncachedErr();
@@ -805,6 +1145,7 @@ export function createHttpHistoryApi(opts: {
       return (await fetchNetwork(req.signal)).page;
     },
   };
+  return api;
 }
 
 export const UNAVAILABLE_OFFLINE = 'Unavailable offline' as const;

@@ -10,15 +10,17 @@ use crate::badge::{
 };
 use crate::blocker::{
     collect_unresolved_dep_refs, resolve_blocker_for_node, resolve_blocker_for_view,
-    strip_raw_blocker_errors, BlockerWaitRef, TaskBlocker,
+    strip_raw_blocker_errors, BlockerDepRef, BlockerWaitRef, TaskBlocker,
 };
 use crate::config::{
     BadgePreset, BadgeScope, BadgeTone, TaskBadgeConfig, TaskDefaultTab, TasksConfig,
 };
+use crate::dag::{is_prereq_satisfied, is_prereq_verified_submitted_raw, requires_promoted_prereqs};
 use crate::engine::{node_to_task, now_unix_ms};
 use crate::projection::{
-    build_origin_entry, build_prereq_entry, completed_at_ms_of, count_done_windows,
-    deferred_until_ms_of, extract_task_areas, file_scopes_of, is_snoozed, project_workstreams,
+    build_origin_entry, build_prereq_entry_for, completed_at_ms_of, count_done_windows,
+    deferred_until_ms_of, extract_task_areas, file_scopes_of, is_snoozed,
+    node_requires_promoted_in_graph, project_workstreams,
     snippet_chars, stage_entered_ms_of, AttentionReason, MergeTrainSummary, NeedsYouCounts,
     StageCounts, StallActorState, StallKind, TaskAttention, TaskAutoHandling, TaskAutomationState,
     TaskChangeView, TaskEdgeGraph,
@@ -565,6 +567,18 @@ pub struct TaskNudgeBodyInput<'a> {
     pub requested_by: &'a str,
 }
 
+fn filter_unresolved_dep_refs<'a>(
+    dep_ids: &'a [String],
+    nodes: &'a BTreeMap<String, Node>,
+    requires_promoted: bool,
+) -> Vec<BlockerDepRef<'a>> {
+    let mut refs = collect_unresolved_dep_refs(dep_ids, nodes);
+    if !requires_promoted {
+        refs.retain(|r| !nodes.get(r.id).is_some_and(|n| is_prereq_satisfied(n, false)));
+    }
+    refs
+}
+
 /// Snapshots `task`'s prerequisites, resolves its authoritative blocker, and formats the
 /// structured `[unblock]` nudge message.
 pub fn build_task_unblock_nudge_body(
@@ -573,7 +587,26 @@ pub fn build_task_unblock_nudge_body(
 ) -> Result<String, String> {
     let edges = inp.graph.edges_for(&inp.task.id);
     let dep_nodes = snapshot_nodes_map(store, &edges.depends_on)?;
-    let dep_refs = collect_unresolved_dep_refs(&edges.depends_on, &dep_nodes);
+    let mut req_prom = requires_promoted_prereqs(&inp.task.tags);
+    if !req_prom {
+        let mut cur = inp.task.id.as_str();
+        let mut seen = BTreeSet::from([cur]);
+        for _ in 0..=crate::types::MAX_TASK_DEPTH {
+            let Some(pid) = inp.graph.parent_by_child.get(cur).map(String::as_str) else { break };
+            if !seen.insert(pid) {
+                break;
+            }
+            if store
+                .node_get(pid)?
+                .is_some_and(|n| !n.deleted && has_tag(&n.tags, TAG_TASK) && requires_promoted_prereqs(&n.tags))
+            {
+                req_prom = true;
+                break;
+            }
+            cur = pid;
+        }
+    }
+    let dep_refs = filter_unresolved_dep_refs(&edges.depends_on, &dep_nodes, req_prom);
     let unresolved_deps: Vec<String> = dep_refs.iter().map(|d| d.id.to_string()).collect();
     let blocker = resolve_blocker_for_node(inp.task, false, inp.wait_refs, &dep_refs, false);
     Ok(format_task_unblock_nudge(&TaskNudgeContext {
@@ -1154,6 +1187,21 @@ pub fn assemble_tasks_summary(inp: SummaryAssembleInput<'_>) -> TasksSummaryResp
         .filter(|n| !n.deleted && has_tag(&n.tags, TAG_TASK) && status_of_node(n) == TaskStatus::Done)
         .map(|n| n.id.as_str())
         .collect();
+    let submitted_ids: BTreeSet<&str> = inp
+        .tasks
+        .iter()
+        .filter(|n| {
+            !n.deleted
+                && has_tag(&n.tags, TAG_TASK)
+                && is_prereq_verified_submitted_raw(&n.tags, &n.body)
+        })
+        .map(|n| n.id.as_str())
+        .collect();
+    let tasks_by_id: BTreeMap<&str, &Node> = if submitted_ids.is_empty() {
+        BTreeMap::new()
+    } else {
+        inp.tasks.iter().map(|n| (n.id.as_str(), n)).collect()
+    };
     let mut stage_counts = StageCounts { done: done_total, ..StageCounts::default() };
     let mut todo_ready_count = 0usize;
     for n in inp.tasks {
@@ -1169,11 +1217,16 @@ pub fn assemble_tasks_summary(inp: SummaryAssembleInput<'_>) -> TasksSummaryResp
             TaskStatus::Approved => stage_counts.approved += 1,
             TaskStatus::Todo => {
                 stage_counts.todo += 1;
-                let ready = inp
-                    .graph
-                    .depends_on
-                    .get(&n.id)
-                    .is_none_or(|deps| deps.iter().all(|d| done_ids.contains(d.as_str())));
+                let req_prom = !submitted_ids.is_empty()
+                    && node_requires_promoted_in_graph(n, inp.graph, |id| {
+                        tasks_by_id.get(id).copied()
+                    });
+                let ready = inp.graph.depends_on.get(&n.id).is_none_or(|deps| {
+                    deps.iter().all(|d| {
+                        done_ids.contains(d.as_str())
+                            || (!req_prom && submitted_ids.contains(d.as_str()))
+                    })
+                });
                 if ready {
                     todo_ready_count += 1;
                 }
@@ -1794,8 +1847,15 @@ pub fn collect_list_node_ids(
 ) -> Vec<String> {
     let mut ids = Vec::new();
     for t in tasks {
-        if let Some(pid) = graph.parent_by_child.get(&t.id) {
+        let mut cur = t.id.as_str();
+        let mut seen = BTreeSet::from([cur]);
+        for _ in 0..=crate::types::MAX_TASK_DEPTH {
+            let Some(pid) = graph.parent_by_child.get(cur) else { break };
+            if !seen.insert(pid.as_str()) {
+                break;
+            }
             ids.push(pid.clone());
+            cur = pid.as_str();
         }
         if let Some(deps) = graph.depends_on.get(&t.id) {
             ids.extend(deps.iter().cloned());
@@ -1861,7 +1921,8 @@ pub fn build_enriched_task_json(inp: TaskEnrichInput<'_>) -> Result<Value, Strin
                 blocking_dep_ids.push((*bid).to_string());
             }
         }
-        let dep_refs = collect_unresolved_dep_refs(&blocking_dep_ids, inp.nodes_map);
+        let req_prom = node_requires_promoted_in_graph(node, inp.graph, |id| inp.nodes_map.get(id));
+        let dep_refs = filter_unresolved_dep_refs(&blocking_dep_ids, inp.nodes_map, req_prom);
         let blocker =
             resolve_blocker_for_view(&tv, inp.wait_refs, &dep_refs, inp.include_blocker_detail);
         let areas = extract_task_areas(&node.tags, &file_scopes_of(node));
@@ -1877,8 +1938,11 @@ pub fn build_enriched_task_json(inp: TaskEnrichInput<'_>) -> Result<Value, Strin
             .iter()
             .map(|h| build_origin_entry(h, inp.nodes_map, MAX_TASK_SNIPPET_CHARS))
             .collect();
-        let prerequisites: Vec<Value> =
-            edges.depends_on.iter().map(|d| build_prereq_entry(d, inp.nodes_map)).collect();
+        let prerequisites: Vec<Value> = edges
+            .depends_on
+            .iter()
+            .map(|d| build_prereq_entry_for(d, inp.nodes_map, req_prom))
+            .collect();
 
         obj.insert("parent_id".into(), json!(edges.parent_id));
         if let Some(pt) = parent_title {

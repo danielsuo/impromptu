@@ -1692,7 +1692,10 @@ fn m0_2_postgres_multi_user_rejects_omitted_bare_human_and_owner_zero_owner_rows
             }],
         )
         .unwrap_err();
-    assert!(matches!(err_omitted, CommitError::PermissionDenied(_)), "{err_omitted:?}");
+    assert!(
+        matches!(err_omitted, CommitError::PermissionDenied(_)),
+        "{err_omitted:?}"
+    );
 
     for bad in [OMITTED_ACTOR, "", "human", DEFAULT_HUMAN_PRINCIPAL] {
         let err = store
@@ -1759,14 +1762,26 @@ fn m0_2_postgres_multi_user_rejects_omitted_bare_human_and_owner_zero_owner_rows
             ],
         )
         .unwrap();
-    assert_eq!(store.node_get("pg-doc-1").unwrap().unwrap().owner, "human:alice");
-    assert_eq!(store.node_get("pg-doc-patch").unwrap().unwrap().owner, "human:bob");
+    assert_eq!(
+        store.node_get("pg-doc-1").unwrap().unwrap().owner,
+        "human:alice"
+    );
+    assert_eq!(
+        store.node_get("pg-doc-patch").unwrap().unwrap().owner,
+        "human:bob"
+    );
 
     for n in store.node_query(NodeQuery::default()).unwrap() {
-        assert_ne!(n.owner, DEFAULT_HUMAN_PRINCIPAL, "unexpected human:owner node: {n:?}");
+        assert_ne!(
+            n.owner, DEFAULT_HUMAN_PRINCIPAL,
+            "unexpected human:owner node: {n:?}"
+        );
     }
     for ev in store.events_since(0, None).unwrap() {
-        assert_ne!(ev.actor, DEFAULT_HUMAN_PRINCIPAL, "unexpected human:owner event: {ev:?}");
+        assert_ne!(
+            ev.actor, DEFAULT_HUMAN_PRINCIPAL,
+            "unexpected human:owner event: {ev:?}"
+        );
     }
 
     // 3. Fault-injection: canonical commit performs zero store:meta reads, while a store:meta
@@ -1851,7 +1866,10 @@ fn m0_2_postgres_multi_user_rejects_omitted_bare_human_and_owner_zero_owner_rows
             }],
         )
         .unwrap();
-    assert_eq!(single_store.node_get("pg-solo").unwrap().unwrap().owner, DEFAULT_HUMAN_PRINCIPAL);
+    assert_eq!(
+        single_store.node_get("pg-solo").unwrap().unwrap().owner,
+        DEFAULT_HUMAN_PRINCIPAL
+    );
     for (idx, empty_caller) in ["", OMITTED_ACTOR].into_iter().enumerate() {
         let id = format!("pg-solo-meta-{idx}");
         pg_single
@@ -1867,6 +1885,858 @@ fn m0_2_postgres_multi_user_rejects_omitted_bare_human_and_owner_zero_owner_rows
                 &CommitMeta::default(),
             )
             .unwrap();
-        assert_eq!(single_store.node_get(&id).unwrap().unwrap().owner, DEFAULT_HUMAN_PRINCIPAL);
+        assert_eq!(
+            single_store.node_get(&id).unwrap().unwrap().owner,
+            DEFAULT_HUMAN_PRINCIPAL
+        );
     }
+}
+
+fn seed_tagged_page_and_tree_fixture(
+    backend: &dyn StoreBackend,
+    clock: &std::sync::atomic::AtomicI64,
+) {
+    let put_n = |id: &str, tags: &[&str], owner: &str| CommitOp::PutNode {
+        id: Some(id.into()),
+        tags: tags.iter().map(|t| (*t).to_string()).collect(),
+        owner: owner.into(),
+        body: json!({"id": id}),
+    };
+    let put_e = |src: &str, dst: Handle, kind: &str| CommitOp::PutEdge {
+        actor: "human:alice".into(),
+        src: src.into(),
+        dst,
+        kind: Some(kind.into()),
+    };
+
+    // ts=100: same-timestamp binary COLLATE "C" ties + late-tagged sparse node + target nodes.
+    clock.store(100, Ordering::SeqCst);
+    backend
+        .commit(
+            &[],
+            &[
+                put_n("id-A", &["feed", "grp:main"], "human:alice"),
+                put_n("id-B", &["feed", "grp:main"], "human:bob"),
+                put_n("id-Z", &["feed", "grp:main"], "human:carol"),
+                put_n("id-_", &["feed", "grp:main"], "human:dave"),
+                put_n("id-a", &["feed", "grp:main"], "human:alice"),
+                put_n("id-b", &["feed", "grp:main"], "human:bob"),
+                put_n("sp-late", &["feed", "grp:main"], "human:alice"),
+                put_n("tgt-mark", &["marker"], "human:alice"),
+                put_n("tgt-mark-exempt", &["marker", "allow"], "human:alice"),
+                put_n("tgt-alt", &["alt-marker"], "human:alice"),
+                put_n("tgt-del", &["marker"], "human:alice"),
+                put_n("root-del", &["feed", "grp:main"], "human:alice"),
+            ],
+        )
+        .unwrap();
+
+    // ts=200: exclusion & out-edge filter cases (self-loop, deleted target, missing target,
+    // non-node handle, target_exclude_tags, multiple filters, conditional exclusion).
+    clock.store(200, Ordering::SeqCst);
+    backend
+        .commit(
+            &[],
+            &[
+                put_n("n-hide", &["feed", "grp:main", "hide"], "human:alice"),
+                put_n("n-cond", &["feed", "grp:main", "cond"], "human:alice"),
+                put_n(
+                    "n-cond-keep",
+                    &["feed", "grp:main", "cond", "exempt"],
+                    "human:alice",
+                ),
+                put_n("n-self", &["feed", "grp:main", "marker"], "human:alice"),
+                put_e("n-self", Handle::Node("n-self".into()), "replies_to"),
+                put_e("n-self", Handle::Node("n-self".into()), "refs"),
+                put_n("n-to-del", &["feed", "grp:main"], "human:alice"),
+                put_e("n-to-del", Handle::Node("tgt-del".into()), "replies_to"),
+                put_e("n-to-del", Handle::Node("tgt-del".into()), "refs"),
+                put_n("n-to-missing", &["feed", "grp:main"], "human:alice"),
+                put_e("n-to-missing", Handle::Node("ghost".into()), "replies_to"),
+                put_n("n-to-agent", &["feed", "grp:main"], "human:alice"),
+                put_e("n-to-agent", Handle::Agent("bot".into()), "replies_to"),
+                put_n("n-to-mark", &["feed", "grp:main"], "human:alice"),
+                put_e("n-to-mark", Handle::Node("tgt-mark".into()), "refs"),
+                put_n("n-to-exempt", &["feed", "grp:main"], "human:alice"),
+                put_e(
+                    "n-to-exempt",
+                    Handle::Node("tgt-mark-exempt".into()),
+                    "refs",
+                ),
+                put_n("n-to-alt", &["feed", "grp:main"], "human:alice"),
+                put_e("n-to-alt", Handle::Node("tgt-alt".into()), "links"),
+                put_n("n-reply-live", &["feed", "grp:main"], "human:alice"),
+                put_e("n-reply-live", Handle::Node("id-A".into()), "replies_to"),
+            ],
+        )
+        .unwrap();
+
+    // ts=300: incoming tree under `id-A` with COLLATE "C" ties, duplicate multi-kind edges,
+    // excluded/deleted intermediate parents, and diamond/cycle topology.
+    clock.store(300, Ordering::SeqCst);
+    backend
+        .commit(
+            &[],
+            &[
+                put_n("ch-A", &["item"], "agent:o1"),
+                put_n("ch-_", &["item"], "agent:o2"),
+                put_n("ch-a", &["item"], "agent:o1"),
+                put_n("ch-hide", &["item", "hide"], "agent:hidden"),
+                put_n("ch-del", &["item"], "agent:deleted"),
+                put_n("ch-cond", &["item", "cond"], "agent:cond"),
+                put_n("ch-cond-ok", &["item", "cond", "exempt"], "agent:o3"),
+                put_e("ch-A", Handle::Node("id-A".into()), "replies_to"),
+                put_e("ch-A", Handle::Node("id-A".into()), "alt_child"),
+                put_e("ch-_", Handle::Node("id-A".into()), "replies_to"),
+                put_e("ch-a", Handle::Node("id-A".into()), "replies_to"),
+                put_e("ch-hide", Handle::Node("id-A".into()), "replies_to"),
+                put_e("ch-del", Handle::Node("id-A".into()), "replies_to"),
+                put_e("ch-cond", Handle::Node("id-A".into()), "replies_to"),
+                put_e("ch-cond-ok", Handle::Node("id-A".into()), "replies_to"),
+                put_e("id-A", Handle::Node("id-A".into()), "replies_to"),
+                put_e("ch-A", Handle::Node("ch-A".into()), "replies_to"),
+            ],
+        )
+        .unwrap();
+
+    // ts=350: later duplicate edge of a second kind on `ch-a` (earliest ts=300 must win),
+    // plus an earlier-timestamp diamond edge to the SECOND parent `ch-_` (BFS visits `ch-A`
+    // before `ch-_`, so `ch-A`'s edge wins for `dia-shared`).
+    clock.store(350, Ordering::SeqCst);
+    backend
+        .commit(
+            &[],
+            &[
+                put_e("ch-a", Handle::Node("id-A".into()), "alt_child"),
+                put_n("dia-shared", &["item"], "agent:o4"),
+                put_e("dia-shared", Handle::Node("ch-_".into()), "replies_to"),
+                put_n("dia-only-b", &["item"], "agent:o5"),
+                put_n("dia-only-a", &["item"], "agent:o6"),
+                put_n("under-hide", &["item"], "agent:hidden2"),
+                put_n("under-del", &["item"], "agent:deleted2"),
+                put_e("under-hide", Handle::Node("ch-hide".into()), "replies_to"),
+                put_e("under-del", Handle::Node("ch-del".into()), "replies_to"),
+                put_n("under-root-del", &["item"], "agent:o7"),
+                put_e(
+                    "under-root-del",
+                    Handle::Node("root-del".into()),
+                    "replies_to",
+                ),
+            ],
+        )
+        .unwrap();
+
+    // ts=400: diamond edge from `dia-shared` to earlier parent `ch-A`, cycles back to `id-A`
+    // and `ch-A`, and depth-3 descendant.
+    clock.store(400, Ordering::SeqCst);
+    backend
+        .commit(
+            &[],
+            &[
+                put_e("dia-shared", Handle::Node("ch-A".into()), "replies_to"),
+                put_e("dia-only-a", Handle::Node("ch-A".into()), "replies_to"),
+                put_e("dia-only-b", Handle::Node("ch-_".into()), "replies_to"),
+                put_e("id-A", Handle::Node("dia-shared".into()), "replies_to"),
+                put_e("ch-A", Handle::Node("dia-shared".into()), "replies_to"),
+                put_n("deep-3", &["item"], "agent:o8"),
+                put_e("deep-3", Handle::Node("dia-shared".into()), "replies_to"),
+                put_e("dia-shared", Handle::Node("deep-3".into()), "replies_to"),
+            ],
+        )
+        .unwrap();
+
+    // ts=500: sparse tag added late to `sp-late` (must keep primary `feed` ts=100), plus deletes.
+    clock.store(500, Ordering::SeqCst);
+    backend
+        .commit(
+            &[],
+            &[
+                put_n("sp-new", &["feed", "grp:sparse"], "human:alice"),
+                CommitOp::AddTags {
+                    id: "sp-late".into(),
+                    tags: vec!["grp:sparse".into()],
+                    actor: "human:alice".into(),
+                },
+                CommitOp::DeleteNode {
+                    id: "tgt-del".into(),
+                    actor: "human:alice".into(),
+                },
+                CommitOp::DeleteNode {
+                    id: "ch-del".into(),
+                    actor: "human:alice".into(),
+                },
+                CommitOp::DeleteNode {
+                    id: "root-del".into(),
+                    actor: "human:alice".into(),
+                },
+            ],
+        )
+        .unwrap();
+
+    // ts=600: heavy same-level diamond under `id-B` (3 parents sharing 5 children + 1 unique child
+    // on the third parent) so 5 + 5 + 6 = 16 rows exceed `outer_lim = 2 * rem` (12 at max_nodes=9)
+    // and exercise bounded LATERAL cursor resumption without starving `max_nodes`.
+    clock.store(600, Ordering::SeqCst);
+    let mut d_ops = vec![
+        put_n("dp-1", &["item"], "agent:d1"),
+        put_n("dp-2", &["item"], "agent:d2"),
+        put_n("dp-3", &["item"], "agent:d3"),
+        put_e("dp-1", Handle::Node("id-B".into()), "replies_to"),
+        put_e("dp-2", Handle::Node("id-B".into()), "replies_to"),
+        put_e("dp-3", Handle::Node("id-B".into()), "replies_to"),
+    ];
+    for i in 0..5 {
+        let id = format!("ds-{i}");
+        d_ops.push(put_n(&id, &["item"], &format!("agent:s{i}")));
+        d_ops.push(put_e(&id, Handle::Node("dp-1".into()), "replies_to"));
+        d_ops.push(put_e(&id, Handle::Node("dp-2".into()), "replies_to"));
+        d_ops.push(put_e(&id, Handle::Node("dp-3".into()), "replies_to"));
+    }
+    d_ops.push(put_n("ds-tail", &["item"], "agent:tail"));
+    d_ops.push(put_e("ds-tail", Handle::Node("dp-3".into()), "replies_to"));
+    backend.commit(&[], &d_ops).unwrap();
+}
+
+fn assert_tagged_page_and_tree_parity(label: &str, mem: &dyn StoreBackend, pg: &dyn StoreBackend) {
+    use impromptu_store::{
+        IncomingSummarySpec, IncomingTreeQuery, OutEdgeTargetFilter, TagExclusion, TaggedPageQuery,
+    };
+
+    // Validation & empty-input parity.
+    for bad in [
+        TaggedPageQuery {
+            tag: "feed".into(),
+            before_id: Some("id-A".into()),
+            ..Default::default()
+        },
+        TaggedPageQuery {
+            tag: "   ".into(),
+            ..Default::default()
+        },
+        TaggedPageQuery {
+            tag: "feed".into(),
+            exclude_out_edge_kinds: vec!["BAD KIND".into()],
+            ..Default::default()
+        },
+    ] {
+        assert!(mem.query_tagged_page(&bad).is_err(), "{label}: mem {bad:?}");
+        assert!(pg.query_tagged_page(&bad).is_err(), "{label}: pg {bad:?}");
+    }
+    assert!(
+        pg.query_tagged_page(&TaggedPageQuery {
+            tag: "feed".into(),
+            before_ts: Some(200),
+            before_id: Some("bad\0id".into()),
+            ..Default::default()
+        })
+        .is_err(),
+        "{label}: NUL before_id must fail closed"
+    );
+    for bad_tree in [
+        IncomingTreeQuery {
+            root_id: "".into(),
+            ..Default::default()
+        },
+        IncomingTreeQuery {
+            root_id: "id-A".into(),
+            before_id: Some("ch-A".into()),
+            ..Default::default()
+        },
+        IncomingTreeQuery {
+            root_id: "id-A".into(),
+            edge_kinds: vec!["UPPER".into()],
+            ..Default::default()
+        },
+    ] {
+        assert!(
+            mem.query_incoming_tree(&bad_tree).is_err(),
+            "{label}: mem {bad_tree:?}"
+        );
+        assert!(
+            pg.query_incoming_tree(&bad_tree).is_err(),
+            "{label}: pg {bad_tree:?}"
+        );
+    }
+
+    let excl_with_unless = TagExclusion {
+        exclude_tags: vec!["hide".into()],
+        unless_tag: Some("exempt".into()),
+        conditional_exclude_tags: vec!["cond".into()],
+    };
+    let excl_no_unless = TagExclusion {
+        exclude_tags: vec!["hide".into()],
+        unless_tag: None,
+        conditional_exclude_tags: vec!["cond".into()],
+    };
+    let page_queries = vec![
+        // Missing tag.
+        TaggedPageQuery {
+            tag: "nonexistent".into(),
+            ..Default::default()
+        },
+        // Conflicting exclude_tags (primary tag and required tag).
+        TaggedPageQuery {
+            tag: "feed".into(),
+            exclusion: TagExclusion {
+                exclude_tags: vec!["feed".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        TaggedPageQuery {
+            tag: "feed".into(),
+            require_tags: vec!["grp:main".into()],
+            exclusion: TagExclusion {
+                exclude_tags: vec!["grp:main".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        // Whitespace-only before_id without before_ts is treated as None.
+        TaggedPageQuery {
+            tag: "feed".into(),
+            require_tags: vec!["grp:sparse".into(), "feed".into()],
+            before_id: Some("   ".into()),
+            ..Default::default()
+        },
+        // before_ts-only cursor (and whitespace before_id).
+        TaggedPageQuery {
+            tag: "feed".into(),
+            before_ts: Some(200),
+            before_id: Some("  ".into()),
+            ..Default::default()
+        },
+        // Full filter + multi out-edge target filters + no-op empty filters + summary.
+        TaggedPageQuery {
+            tag: "feed".into(),
+            require_tags: vec!["grp:main".into()],
+            exclusion: excl_with_unless.clone(),
+            exclude_out_edge_kinds: vec!["replies_to".into()],
+            exclude_out_edge_to_tagged: vec![
+                OutEdgeTargetFilter {
+                    kinds: Vec::new(),
+                    target_any_tags: vec!["marker".into()],
+                    target_exclude_tags: Vec::new(),
+                },
+                OutEdgeTargetFilter {
+                    kinds: vec!["refs".into()],
+                    target_any_tags: vec!["marker".into()],
+                    target_exclude_tags: vec!["allow".into()],
+                },
+                OutEdgeTargetFilter {
+                    kinds: vec!["links".into()],
+                    target_any_tags: vec!["alt-marker".into()],
+                    target_exclude_tags: Vec::new(),
+                },
+                OutEdgeTargetFilter {
+                    kinds: vec!["refs".into()],
+                    target_any_tags: Vec::new(),
+                    target_exclude_tags: Vec::new(),
+                },
+            ],
+            include_out_edges: true,
+            include_tag_entries: true,
+            incoming_summary: Some(IncomingSummarySpec {
+                edge_kinds: vec!["replies_to".into(), "alt_child".into()],
+                exclusion: excl_with_unless.clone(),
+                max_owners: 3,
+                max_descendants: Some(50),
+            }),
+            ..Default::default()
+        },
+        // Conditional exclusion with unless_tag = None, max_owners = 0, small max_descendants.
+        TaggedPageQuery {
+            tag: "feed".into(),
+            exclusion: excl_no_unless.clone(),
+            incoming_summary: Some(IncomingSummarySpec {
+                edge_kinds: vec!["replies_to".into()],
+                exclusion: excl_no_unless.clone(),
+                max_owners: 0,
+                max_descendants: Some(2),
+            }),
+            ..Default::default()
+        },
+        // Empty summary edge_kinds and max_owners > 16 clamp.
+        TaggedPageQuery {
+            tag: "feed".into(),
+            incoming_summary: Some(IncomingSummarySpec {
+                edge_kinds: vec!["replies_to".into(), "alt_child".into()],
+                exclusion: TagExclusion::default(),
+                max_owners: 32,
+                max_descendants: Some(1),
+            }),
+            ..Default::default()
+        },
+        TaggedPageQuery {
+            tag: "feed".into(),
+            incoming_summary: Some(IncomingSummarySpec::default()),
+            ..Default::default()
+        },
+    ];
+
+    for (qi, base) in page_queries.iter().enumerate() {
+        for lim in [Some(0), Some(1), Some(2), Some(3), Some(100)] {
+            let (mut bts, mut bid) = (base.before_ts, base.before_id.clone());
+            for step in 0..40 {
+                let mut q = base.clone();
+                q.limit = lim;
+                q.before_ts = bts;
+                q.before_id = bid.clone();
+                let want = mem.query_tagged_page(&q).unwrap();
+                let got = pg.query_tagged_page(&q).unwrap();
+                assert_eq!(
+                    got, want,
+                    "{label}: tagged_page q={qi} lim={lim:?} step={step}"
+                );
+                if want.exhausted {
+                    break;
+                }
+                bts = want.next_before_ts;
+                bid = want.next_before_id;
+            }
+        }
+    }
+
+    // Explicitly verify binary COLLATE "C" descending order at ts=100.
+    let ts100 = pg
+        .query_tagged_page(&TaggedPageQuery {
+            tag: "feed".into(),
+            before_ts: Some(101),
+            ..Default::default()
+        })
+        .unwrap();
+    let ts100_ids: Vec<&str> = ts100.items.iter().map(|i| i.node.id.as_str()).collect();
+    assert_eq!(
+        ts100_ids,
+        vec!["sp-late", "id-b", "id-a", "id-_", "id-Z", "id-B", "id-A"],
+        "{label}: COLLATE C DESC tie-break order"
+    );
+
+    // Incoming tree parity across roots, exclusions, edge_kinds, max_nodes, and pagination.
+    let tree_cases = vec![
+        ("id-A", vec![], TagExclusion::default(), true),
+        (
+            "id-A",
+            vec!["replies_to".into(), "alt_child".into()],
+            excl_with_unless,
+            true,
+        ),
+        ("id-A", vec!["replies_to".into()], excl_no_unless, false),
+        (
+            "id-B",
+            vec!["replies_to".into()],
+            TagExclusion::default(),
+            false,
+        ),
+        (
+            "root-del",
+            vec!["replies_to".into()],
+            TagExclusion::default(),
+            true,
+        ),
+        (
+            "missing-root",
+            vec!["replies_to".into()],
+            TagExclusion::default(),
+            true,
+        ),
+    ];
+    for (root, kinds, excl, inc_tags) in tree_cases {
+        for max_nodes in [
+            Some(0),
+            Some(1),
+            Some(2),
+            Some(3),
+            Some(5),
+            Some(7),
+            Some(8),
+            Some(9),
+            Some(100),
+        ] {
+            for lim in [Some(0), Some(1), Some(2), Some(50)] {
+                let (mut bts, mut bid) = (None, None);
+                for step in 0..30 {
+                    let q = IncomingTreeQuery {
+                        root_id: root.into(),
+                        edge_kinds: kinds.clone(),
+                        exclusion: excl.clone(),
+                        before_ts: bts,
+                        before_id: bid.clone(),
+                        limit: lim,
+                        max_nodes,
+                        include_tag_entries: inc_tags,
+                    };
+                    let want = mem.query_incoming_tree(&q).unwrap();
+                    let got = pg.query_incoming_tree(&q).unwrap();
+                    assert_eq!(
+                        got, want,
+                        "{label}: incoming_tree root={root} max={max_nodes:?} lim={lim:?} step={step}"
+                    );
+                    if !want.has_more {
+                        break;
+                    }
+                    bts = want.next_before_ts;
+                    bid = want.next_before_id;
+                }
+            }
+        }
+    }
+    // before_ts-only cursor on incoming tree + verify earliest kind & diamond parent.
+    let q_bts = IncomingTreeQuery {
+        root_id: "id-A".into(),
+        edge_kinds: vec!["replies_to".into(), "alt_child".into()],
+        before_ts: Some(400),
+        before_id: Some("  ".into()),
+        ..Default::default()
+    };
+    assert_eq!(
+        pg.query_incoming_tree(&q_bts).unwrap(),
+        mem.query_incoming_tree(&q_bts).unwrap(),
+        "{label}: incoming_tree before_ts-only"
+    );
+}
+
+#[test]
+fn native_tagged_page_and_incoming_tree_parity_and_query_budget() {
+    use impromptu_postgres_store::PostgresConfig;
+    use impromptu_store::{IncomingSummarySpec, IncomingTreeQuery, MemoryBackend, TaggedPageQuery};
+    use std::sync::atomic::AtomicI64;
+
+    let mem_clock = Arc::new(AtomicI64::new(100));
+    let mc = Arc::clone(&mem_clock);
+    let mem = MemoryBackend::new().with_clock(Arc::new(move || mc.load(Ordering::SeqCst)));
+    seed_tagged_page_and_tree_fixture(&mem, &mem_clock);
+
+    let driver = Arc::new(FakePgDriver::new());
+    let pg_clock = Arc::new(AtomicI64::new(100));
+    let pc = Arc::clone(&pg_clock);
+    let cfg = PostgresConfig::parse("postgres://imp@127.0.0.1:5432/app?scope=q_parity").unwrap();
+    let pg = PostgresBackend::from_driver(driver.clone(), cfg)
+        .unwrap()
+        .with_clock(Arc::new(move || pc.load(Ordering::SeqCst)));
+    seed_tagged_page_and_tree_fixture(&pg, &pg_clock);
+    assert_tagged_page_and_tree_parity("hermetic", &mem, &pg);
+
+    // Query-count budget: proves native batched SQL instead of default_query_* N+1 reads.
+    let budget = pg.with_scope("q_budget").unwrap();
+    let mut ops = Vec::new();
+    for i in 0..30 {
+        ops.push(CommitOp::PutNode {
+            id: Some(format!("r-{i:02}")),
+            tags: vec!["bulk".into()],
+            owner: "human:alice".into(),
+            body: json!({"i": i}),
+        });
+    }
+    ops.push(CommitOp::PutNode {
+        id: Some("hub".into()),
+        tags: vec!["tree".into()],
+        owner: "human:alice".into(),
+        body: json!({}),
+    });
+    for i in 0..25 {
+        let id = format!("leaf-{i:02}");
+        ops.push(CommitOp::PutNode {
+            id: Some(id.clone()),
+            tags: vec!["leaf".into()],
+            owner: "human:bob".into(),
+            body: json!({"i": i}),
+        });
+        ops.push(CommitOp::PutEdge {
+            actor: "human:bob".into(),
+            src: id,
+            dst: Handle::Node("hub".into()),
+            kind: Some("replies_to".into()),
+        });
+    }
+    budget.commit(&[], &ops).unwrap();
+
+    let q0 = driver.query_count.load(Ordering::SeqCst);
+    let p_plain = budget
+        .query_tagged_page(&TaggedPageQuery {
+            tag: "bulk".into(),
+            limit: Some(20),
+            ..Default::default()
+        })
+        .unwrap();
+    let q_plain = driver.query_count.load(Ordering::SeqCst) - q0;
+    assert_eq!(p_plain.items.len(), 20);
+    assert!(!p_plain.exhausted);
+    assert_eq!(
+        q_plain, 1,
+        "plain query_tagged_page must execute 1 native SQL query (got {q_plain})"
+    );
+
+    let q1 = driver.query_count.load(Ordering::SeqCst);
+    let p_full = budget
+        .query_tagged_page(&TaggedPageQuery {
+            tag: "bulk".into(),
+            limit: Some(20),
+            include_out_edges: true,
+            include_tag_entries: true,
+            incoming_summary: Some(IncomingSummarySpec {
+                edge_kinds: vec!["replies_to".into()],
+                max_owners: 4,
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+    let q_full = driver.query_count.load(Ordering::SeqCst) - q1;
+    assert_eq!(p_full.items.len(), 20);
+    assert!(
+        q_full <= 4,
+        "hydrated query_tagged_page (0 active roots) must use <= 4 SQL queries (got {q_full})"
+    );
+
+    let q2 = driver.query_count.load(Ordering::SeqCst);
+    let tree = budget
+        .query_incoming_tree(&IncomingTreeQuery {
+            root_id: "hub".into(),
+            edge_kinds: vec!["replies_to".into()],
+            limit: Some(10),
+            include_tag_entries: true,
+            ..Default::default()
+        })
+        .unwrap();
+    let q_tree = driver.query_count.load(Ordering::SeqCst) - q2;
+    assert_eq!(tree.items.len(), 10);
+    assert!(tree.has_more);
+    // depth-1 frontier + empty depth-2 frontier + batched node hydration + batched tag entries.
+    assert!(
+        q_tree <= 4,
+        "flat query_incoming_tree (25 leaves) must use <= 4 SQL queries (got {q_tree})"
+    );
+
+    if let Some((_, live_seed)) = open_live_store_if_configured("q_parity") {
+        for (mode, cap) in [("live_cached", 16), ("live_pooler", 0)] {
+            let lclock = Arc::new(AtomicI64::new(100));
+            let lc = Arc::clone(&lclock);
+            let lcfg = live_seed
+                .config()
+                .clone()
+                .with_scope(format!("qp_{mode}"))
+                .unwrap()
+                .with_statement_cache_capacity(cap)
+                .unwrap()
+                .with_listen_enabled(false);
+            let lpg = PostgresBackend::open(lcfg)
+                .unwrap()
+                .with_clock(Arc::new(move || lc.load(Ordering::SeqCst)));
+            seed_tagged_page_and_tree_fixture(&lpg, &lclock);
+            assert_tagged_page_and_tree_parity(mode, &mem, &lpg);
+        }
+    }
+}
+
+#[cfg(feature = "postgres-client")]
+#[test]
+fn live_postgres_tagged_page_and_incoming_tree_explain_and_pooler_if_configured() {
+    use async_trait::async_trait;
+    use impromptu_postgres_store::{
+        PgDriver, PgError, PgIsolation, PgListener, PgRow, PgTx, PgValue, TokioPostgresDriver,
+    };
+    use impromptu_store::{IncomingTreeQuery, TagExclusion, TaggedPageQuery};
+    use std::sync::Mutex;
+
+    type SqlLog = Arc<Mutex<Vec<(String, Vec<PgValue>)>>>;
+
+    struct RecordingDriver {
+        inner: Arc<TokioPostgresDriver>,
+        log: SqlLog,
+    }
+    struct RecordingTx {
+        inner: Box<dyn PgTx>,
+        log: SqlLog,
+    }
+
+    #[async_trait]
+    impl PgTx for RecordingTx {
+        async fn query(&mut self, sql: &str, params: &[PgValue]) -> Result<Vec<PgRow>, PgError> {
+            self.log
+                .lock()
+                .unwrap()
+                .push((sql.to_string(), params.to_vec()));
+            self.inner.query(sql, params).await
+        }
+        async fn execute(&mut self, sql: &str, params: &[PgValue]) -> Result<u64, PgError> {
+            self.inner.execute(sql, params).await
+        }
+        async fn batch_execute(&mut self, sql: &str) -> Result<(), PgError> {
+            self.inner.batch_execute(sql).await
+        }
+        async fn commit(self: Box<Self>) -> Result<(), PgError> {
+            self.inner.commit().await
+        }
+        async fn rollback(self: Box<Self>) -> Result<(), PgError> {
+            self.inner.rollback().await
+        }
+    }
+
+    #[async_trait]
+    impl PgDriver for RecordingDriver {
+        async fn query(&self, sql: &str, params: &[PgValue]) -> Result<Vec<PgRow>, PgError> {
+            self.log
+                .lock()
+                .unwrap()
+                .push((sql.to_string(), params.to_vec()));
+            self.inner.query(sql, params).await
+        }
+        async fn execute(&self, sql: &str, params: &[PgValue]) -> Result<u64, PgError> {
+            self.inner.execute(sql, params).await
+        }
+        async fn begin_tx(&self, isolation: PgIsolation) -> Result<Box<dyn PgTx>, PgError> {
+            let inner = self.inner.begin_tx(isolation).await?;
+            Ok(Box::new(RecordingTx {
+                inner,
+                log: Arc::clone(&self.log),
+            }))
+        }
+        async fn listen(&self, channel: &str) -> Result<Box<dyn PgListener>, PgError> {
+            self.inner.listen(channel).await
+        }
+        async fn close(&self) {
+            self.inner.close().await;
+        }
+    }
+
+    let Some((_, seed)) = open_live_store_if_configured("q_explain") else {
+        return;
+    };
+    let schema = seed.pg_schema().to_string();
+    let cfg = seed
+        .config()
+        .clone()
+        .with_scope("explain_scope")
+        .unwrap()
+        .with_statement_cache_capacity(0)
+        .unwrap()
+        .with_max_connections(1)
+        .unwrap()
+        .with_listen_enabled(false);
+    let raw = Arc::new(TokioPostgresDriver::new(cfg.clone()).unwrap());
+    let log: SqlLog = Arc::new(Mutex::new(Vec::new()));
+    let rec = Arc::new(RecordingDriver {
+        inner: Arc::clone(&raw),
+        log: Arc::clone(&log),
+    });
+    let backend = PostgresBackend::from_driver(rec, cfg).unwrap();
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let qs = format!("\"{schema}\"");
+    rt.block_on(async {
+        let mut tx = raw.begin_tx(PgIsolation::ReadCommitted).await.unwrap();
+        tx.batch_execute(&format!(
+            "INSERT INTO {qs}.\"nodes\" (scope, id, tags, owner, body, version, updated_at, deleted) \
+             SELECT 'explain_scope', 'n-' || g, ARRAY['message','channel:main'], 'human:a', '{{}}'::jsonb, 1, 1000 + (g / 3), false \
+             FROM generate_series(1, 5000) g; \
+             INSERT INTO {qs}.\"node_tag_index\" (scope, tag, node_id, source, created_at) \
+             SELECT 'explain_scope', 'message', 'n-' || g, '', 1000 + (g / 3) \
+             FROM generate_series(1, 5000) g; \
+             INSERT INTO {qs}.\"edges\" (scope, src, dst, kind, created_at) \
+             SELECT 'explain_scope', 'n-' || g, 'node:n-' || (1 + (g % 10)), 'replies_to', 2000 + (g / 2) \
+             FROM generate_series(11, 5000) g; \
+             ANALYZE {qs}.\"nodes\"; \
+             ANALYZE {qs}.\"node_tag_index\"; \
+             ANALYZE {qs}.\"edges\";"
+        ))
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    });
+
+    log.lock().unwrap().clear();
+    let p1 = backend
+        .query_tagged_page(&TaggedPageQuery {
+            tag: "message".into(),
+            exclusion: TagExclusion {
+                exclude_tags: vec!["hide".into()],
+                ..Default::default()
+            },
+            limit: Some(25),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(p1.items.len(), 25);
+    let p1_sql = std::mem::take(&mut *log.lock().unwrap());
+    assert_eq!(p1_sql.len(), 1, "expected 1 SQL query for p1: {p1_sql:?}");
+
+    let p2 = backend
+        .query_tagged_page(&TaggedPageQuery {
+            tag: "message".into(),
+            before_ts: p1.next_before_ts,
+            before_id: p1.next_before_id,
+            limit: Some(25),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(p2.items.len(), 25);
+    let p2_sql = std::mem::take(&mut *log.lock().unwrap());
+    assert_eq!(p2_sql.len(), 1, "expected 1 SQL query for p2: {p2_sql:?}");
+
+    let tr = backend
+        .query_incoming_tree(&IncomingTreeQuery {
+            root_id: "n-1".into(),
+            edge_kinds: vec!["replies_to".into()],
+            limit: Some(25),
+            max_nodes: Some(50),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(tr.items.len(), 25);
+    assert!(tr.has_more);
+    let tr_sql = std::mem::take(&mut *log.lock().unwrap());
+    assert!(
+        tr_sql.len() <= 3,
+        "expected <= 3 SQL queries for tree: {tr_sql:?}"
+    );
+
+    rt.block_on(async {
+        let prep = raw
+            .query("SELECT COUNT(*) FROM pg_prepared_statements", &[])
+            .await
+            .unwrap()[0]
+            .get_i64(0)
+            .unwrap();
+        assert_eq!(
+            prep, 0,
+            "pooler mode must register 0 named prepared statements"
+        );
+
+        for (label, (sql, params), expected_idx) in [
+            ("tagged_page_head", &p1_sql[0], "idx_node_tag_index_feed"),
+            ("tagged_page_cursor", &p2_sql[0], "idx_node_tag_index_feed"),
+            (
+                "incoming_tree_frontier",
+                &tr_sql[0],
+                "idx_edges_incoming_chrono",
+            ),
+        ] {
+            assert!(
+                !sql.contains("NULLS LAST") && !sql.contains("NULLS FIRST"),
+                "{label} must omit NULLS FIRST/LAST on NOT NULL columns: {sql}"
+            );
+            let rows = raw
+                .query(&format!("EXPLAIN (COSTS OFF) {sql}"), params)
+                .await
+                .unwrap();
+            let plan: String = rows
+                .iter()
+                .map(|r| r.get_text(0).unwrap())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                plan.contains(expected_idx),
+                "{label} EXPLAIN must use {expected_idx}:\n{plan}\nSQL: {sql}"
+            );
+            assert!(
+                !plan.contains("Seq Scan"),
+                "{label} EXPLAIN must not use Seq Scan:\n{plan}\nSQL: {sql}"
+            );
+        }
+    });
+    drop(backend);
 }

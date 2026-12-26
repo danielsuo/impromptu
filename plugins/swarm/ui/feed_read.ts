@@ -11,6 +11,7 @@ import {
   defineFilterBox,
 } from '@imp/components/filter_box.js';
 import { type PageSearchItem, registerPageSearch } from '@imp/components/omnibox_helpers.js';
+import { isScrollGestureActive } from '@imp/components/scroll_helpers.js';
 import type { CommandSpec } from '@imp/core/dispatch.js';
 import { type ReadonlySignal, batch, computed, effect, signal, untrack } from '@imp/core/reactive.js';
 import type { EdgeRecord, JsonObject, JsonValue, NodeRecord } from '@imp/core/state.js';
@@ -1287,7 +1288,7 @@ export function attachFeedChannelRead(opts: {
       const filterCleared = !chChanged && wasFilter && !inp.hasFilter;
       const sc = feed.scrollerElement;
       const pinnedClean = !chChanged && captured && !pendingUnread && !pendingPos && !wasFilter && !inp.hasFilter
-        && (wasEmpty ? surfVis() : (feedVis() && Boolean(sc && (feed.pinned.peek() || distBottom(sc) <= READ_BOTTOM_PX))));
+        && (wasEmpty ? surfVis() : (feedVis() && Boolean(sc && (feed.pinned.peek() || (!isScrollGestureActive(sc) && distBottom(sc) <= READ_BOTTOM_PX)))));
       if (chChanged) {
         visitCh = inp.channel;
         captured = false;

@@ -37,7 +37,9 @@ the official ACP v1 Registry
 - **Custom ACP profiles**: Define arbitrary `[plugins.acp.profiles.<name>]`
   entries (`command`, `args`, `env`, `env_passthrough`, `provider_family`,
   `default_model`, `default_mode`, `api_key_env`, `client_capabilities`) or pass
-  `command` / `args` overrides directly in `[agents.<id>].runtime_config`.
+  `command` / `args` / `child_env` overrides directly in
+  `[agents.<id>].runtime_config` (top-level `[plugins.acp].child_env` avoids
+  colliding with host-reserved `[plugins.acp].env`).
 
 ## Setup & Unified Usage/Quota
 
@@ -49,6 +51,6 @@ the official ACP v1 Registry
 - Maps disjoint ACP v1 `Usage` counts, `usage_update { used, size, cost }`,
   `token_usage`, `PromptResponse` usage/`_meta`, and `quota/{status,
   status_update}` pools into `impromptu_agents::usage_bridge` (shared API-key
-  HMAC `key_fp8` buckets vs isolated `acp.<preset>:sub:<account>:<window>`
+  HMAC `key_fp8` buckets vs isolated `acp:sub:<preset>.<account>:<window>`
   subscription buckets with `billed_usd = None` / `shadow_usd`, and shared
   enterprise pools).

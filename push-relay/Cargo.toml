@@ -1,0 +1,98 @@
+[package]
+name = "impromptu_push_relay"
+version = "0.0.1"
+edition = "2021"
+license = "MIT"
+description = "Stateless, zero-database E2EE push relay for APNs HTTP/2 and FCM HTTP v1."
+autobins = false
+autotests = false
+
+[lints]
+workspace = true
+
+# Intentionally a standalone Cargo workspace outside root Cargo.toml so
+# core/, imp/, plugins/, and ui/ never depend on push-relay/ (push-relay-boundary).
+[workspace]
+resolver = "2"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[workspace.dependencies]
+async-trait = "0.1"
+axum = "0.8"
+base64 = "0.23"
+bytes = "1"
+chacha20poly1305 = "0.10"
+clap = { version = "4", features = ["derive"] }
+hex = "0.4"
+hmac = "0.12"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http2", "server"] }
+hyper-util = { version = "0.1", features = ["http2", "server", "tokio"] }
+ipnet = "2"
+p256 = { version = "0.13", default-features = false, features = ["ecdsa", "pem", "pkcs8", "std"] }
+rand_core = { version = "0.6", features = ["getrandom", "std"] }
+reqwest = { version = "0.13", features = ["form", "http2"] }
+rsa = { version = "0.9", features = ["pem", "sha2"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = { version = "0.10", features = ["oid"] }
+subtle = "2"
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tower = { version = "0.5", features = ["util"] }
+url = "2"
+zeroize = { version = "1", features = ["derive"] }
+
+[lib]
+name = "impromptu_push_relay"
+path = "src/lib.rs"
+
+[[bin]]
+name = "imp-push-relay"
+path = "src/bin/imp_push_relay.rs"
+
+[[test]]
+name = "relay_test"
+path = "tests/relay_test.rs"
+
+[dependencies]
+async-trait.workspace = true
+axum.workspace = true
+base64.workspace = true
+chacha20poly1305.workspace = true
+clap.workspace = true
+hex.workspace = true
+hmac.workspace = true
+ipnet.workspace = true
+p256.workspace = true
+rand_core.workspace = true
+reqwest.workspace = true
+rsa.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+tokio.workspace = true
+url.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+bytes.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+tower.workspace = true
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package.num-bigint-dig]
+opt-level = 3

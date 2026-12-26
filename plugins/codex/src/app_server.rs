@@ -3,7 +3,7 @@
 //! non-blocking request-ID and `(thread_id, turn_id)` correlation, and [`AgentRuntime`] driver.
 
 use crate::auth::{
-    bucket_key_list, build_codex_auth_status, default_process_host_salt, missing_api_key_error,
+    attach_session_mcp_bearer, bucket_key_list, build_codex_auth_status, missing_api_key_error,
     missing_cli_login_error, CodexCliProbe, PoolKey, AUTH_PROBE_TIMEOUT_MS,
     DECLARED_CHILD_SECRET_ENVS,
 };
@@ -12,7 +12,7 @@ use crate::config::{
     build_app_server_args, cli_login_isolated_conflict_error, codex_config_schema,
     default_codex_preset, effective_auth_mode, prepare_api_key_codex_home_env,
     prepare_codex_home_env, CodexAuthMode, CodexCredentialMode, CodexHomeEnv, CodexReasoningEffort,
-    CodexRuntimeConfig, OPENAI_API_KEY_ENV,
+    CodexRuntimeConfig, MCP_BEARER_TOKEN_ENV, OPENAI_API_KEY_ENV,
 };
 use crate::protocol::{
     build_initialize_params, build_thread_fork_params, build_thread_resume_params,
@@ -44,7 +44,10 @@ use impromptu_agents::wire::{
     QuotaSnapshot, RuntimeSessionHandle, RuntimeUsageSnapshot, SessionCheckpoint, SessionIsolation,
     SessionOpenMode, SteerInput, TurnFailure, TurnInput, UsageContextTier,
 };
-use impromptu_agents::{AgentEventSink, AgentRuntime, ApiKeySource, EffectiveCredentialMode};
+use impromptu_agents::{
+    default_key_fp8_host_salt, AgentEventSink, AgentRuntime, ApiKeySource,
+    EffectiveCredentialMode, SecretSlotGuard,
+};
 use impromptu_core::child::{
     inject_scoped_std_child_env, scrub_std_child_env, ChildProcessGroup, ChildStdio,
 };
@@ -53,7 +56,7 @@ use impromptu_core::rpc::{RpcError, RpcErrorCode, RpcId};
 use impromptu_store::epoch_now_ms;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -272,7 +275,8 @@ impl AppServerConn {
             Ok(Ok(Ok(val))) => Ok(val),
             Ok(Ok(Err(rpc_err))) => Err(format!(
                 "codex app-server '{method}' error ({:?}): {}",
-                rpc_err.code, rpc_err.message
+                rpc_err.code,
+                impromptu_core::redact::redact_secrets(&rpc_err.message)
             )),
             Ok(Err(_)) => Err(format!(
                 "codex app-server '{method}' failed: server disconnected before replying"
@@ -429,7 +433,8 @@ impl AppServerConn {
                     }
                     _ => {
                         group.kill_group();
-                        reap_child_group(group);
+                        let reap = tokio::task::spawn_blocking(move || group.wait());
+                        let _ = tokio::time::timeout(Duration::from_secs(2), reap).await;
                         return;
                     }
                 }
@@ -519,13 +524,66 @@ struct LiveSession {
     completed_turns: u64,
     turn_history: Vec<String>,
     active_turn: Option<ActiveTurnState>,
+    _mcp_bearer: Option<SecretSlotGuard>,
+}
+
+enum RuntimeRoot {
+    External(PathBuf),
+    Ephemeral(Mutex<Option<tempfile::TempDir>>),
+}
+
+impl RuntimeRoot {
+    /// Runs `f` against the runtime root, lazily creating a private (`0700`) per-instance
+    /// `TempDir` for ephemeral runtimes while holding the slot lock so `shutdown()` cannot
+    /// race and leave a recreated directory behind.
+    fn with_dir<T>(
+        &self,
+        shutting_down: &AtomicBool,
+        f: impl FnOnce(&Path) -> Result<T, String>,
+    ) -> Result<T, String> {
+        match self {
+            Self::External(path) => f(path),
+            Self::Ephemeral(slot) => {
+                let mut guard = lock_or_recover(slot);
+                if shutting_down.load(Ordering::Acquire) {
+                    return Err("codex runtime is shutting down".into());
+                }
+                let dir = match guard.as_mut() {
+                    Some(dir) => dir,
+                    None => {
+                        let mut builder = tempfile::Builder::new();
+                        builder.prefix("impromptu-codex-");
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::PermissionsExt;
+                            builder.permissions(std::fs::Permissions::from_mode(0o700));
+                        }
+                        guard.insert(
+                            builder
+                                .tempdir()
+                                .map_err(|e| format!("create ephemeral codex runtime dir: {e}"))?,
+                        )
+                    }
+                };
+                f(dir.path())
+            }
+        }
+    }
+
+    fn cleanup_ephemeral(&self) {
+        if let Self::Ephemeral(slot) = self {
+            let dir = lock_or_recover(slot).take();
+            drop(dir);
+        }
+    }
 }
 
 struct RuntimeShared {
     default_cfg: Mutex<CodexRuntimeConfig>,
     credentials: Mutex<CodexCredentials>,
-    runtime_root: PathBuf,
+    runtime_root: RuntimeRoot,
     spawn_gate: AsyncMutex<()>,
+    shutdown_gate: AsyncMutex<()>,
     pool: Mutex<BTreeMap<PoolKey, Arc<AppServerConn>>>,
     backoff: Mutex<BTreeMap<PoolKey, BackoffState>>,
     sessions: Mutex<BTreeMap<String, LiveSession>>,
@@ -534,6 +592,15 @@ struct RuntimeShared {
     next_interaction_seq: AtomicU64,
     total_spawns: AtomicU64,
     shutting_down: AtomicBool,
+}
+
+impl Drop for RuntimeShared {
+    fn drop(&mut self) {
+        self.shutting_down.store(true, Ordering::Release);
+        lock_or_recover(&self.sessions).clear();
+        lock_or_recover(&self.pool).clear();
+        self.runtime_root.cleanup_ephemeral();
+    }
 }
 
 impl RuntimeShared {
@@ -556,7 +623,7 @@ impl RuntimeShared {
             .as_ref()
             .and_then(|r| r.plan_type.as_deref());
 
-        let host_salt = default_process_host_salt();
+        let host_salt = default_key_fp8_host_salt();
         let (cred_mode, api_key_fp8, api_key_scope) = match conn.key.credential_mode {
             EffectiveCredentialMode::ApiKey => (
                 CodexCredentialMode::ApiKey,
@@ -674,16 +741,25 @@ impl RuntimeShared {
                     .api_key_fp8
                     .as_deref()
                     .ok_or_else(missing_api_key_error)?;
-                prepare_api_key_codex_home_env(
-                    cfg,
-                    isolation,
-                    home_slot.unwrap_or("default"),
-                    fp,
-                    &self.runtime_root,
-                )?
+                self.runtime_root.with_dir(&self.shutting_down, |root| {
+                    prepare_api_key_codex_home_env(
+                        cfg,
+                        isolation,
+                        home_slot.unwrap_or("default"),
+                        fp,
+                        root,
+                    )
+                })?
+            }
+            EffectiveCredentialMode::CliLogin
+                if effective_auth_mode(cfg.auth_mode, isolation) == CodexAuthMode::Inherit =>
+            {
+                CodexHomeEnv::default()
             }
             EffectiveCredentialMode::CliLogin => {
-                prepare_codex_home_env(cfg, isolation, home_slot, &self.runtime_root)?
+                self.runtime_root.with_dir(&self.shutting_down, |root| {
+                    prepare_codex_home_env(cfg, isolation, home_slot, root)
+                })?
             }
         };
         match self.spawn_and_initialize(key.clone(), cfg, &home_env).await {
@@ -727,7 +803,8 @@ impl RuntimeShared {
         // Scrub all inherited sensitive env vars first, then inject only declared scoped secrets
         // permitted by `key.credential_mode` (never `OPENAI_API_KEY` on `cli_login` servers).
         scrub_std_child_env(&mut cmd, &[]);
-        cmd.env_remove(OPENAI_API_KEY_ENV);
+        cmd.env_remove(OPENAI_API_KEY_ENV)
+            .env_remove(MCP_BEARER_TOKEN_ENV);
         if !scoped_secrets.is_empty() {
             inject_scoped_std_child_env(&mut cmd, DECLARED_CHILD_SECRET_ENVS, &scoped_secrets)
                 .map_err(|e| creds.scrub_str(&e))?;
@@ -1496,6 +1573,8 @@ async fn handle_connection_closed(
         set.clear();
         ids
     };
+    // Scrub before removing sessions so per-session MCP bearer redaction guards remain active.
+    let clean_reason = shared.credentials().scrub_str(&reason);
     let mut sinks = Vec::with_capacity(attached.len());
     {
         let mut sessions = lock_or_recover(&shared.sessions);
@@ -1509,7 +1588,6 @@ async fn handle_connection_closed(
             }
         }
     }
-    let clean_reason = shared.credentials().scrub_str(&reason);
     for sink in sinks {
         sink.notify_disconnected(clean_reason.clone()).await;
     }
@@ -1534,12 +1612,16 @@ impl CodexRuntime {
     ) -> Result<Self, String> {
         let config = config.validated()?;
         let descriptor = build_descriptor(&config);
-        let root = runtime_root.unwrap_or_else(default_codex_runtime_root);
+        let root = match runtime_root {
+            Some(path) => RuntimeRoot::External(path),
+            None => RuntimeRoot::Ephemeral(Mutex::new(None)),
+        };
         let shared = Arc::new(RuntimeShared {
             default_cfg: Mutex::new(config),
             credentials: Mutex::new(credentials),
             runtime_root: root,
             spawn_gate: AsyncMutex::new(()),
+            shutdown_gate: AsyncMutex::new(()),
             pool: Mutex::new(BTreeMap::new()),
             backoff: Mutex::new(BTreeMap::new()),
             sessions: Mutex::new(BTreeMap::new()),
@@ -1734,6 +1816,7 @@ impl CodexRuntime {
     /// closed all pending sessions and server-initiated interactions.
     pub async fn shutdown(&self) {
         self.shared.shutting_down.store(true, Ordering::Release);
+        let _shutdown = self.shared.shutdown_gate.lock().await;
         let conns: Vec<Arc<AppServerConn>> = {
             let mut pool = lock_or_recover(&self.shared.pool);
             std::mem::take(&mut *pool).into_values().collect()
@@ -1753,11 +1836,8 @@ impl CodexRuntime {
             conn.graceful_shutdown().await;
         }
         lock_or_recover(&self.shared.sessions).clear();
+        self.shared.runtime_root.cleanup_ephemeral();
     }
-}
-
-fn default_codex_runtime_root() -> PathBuf {
-    std::env::temp_dir().join(format!("impromptu-codex-{}", std::process::id()))
 }
 
 pub fn codex_capabilities() -> AgentCapabilities {
@@ -1863,7 +1943,7 @@ impl AgentRuntime for CodexRuntime {
             developer_instructions: spec.system_prompt_append.as_deref(),
             mcp_mounts: &spec.mcp_mounts,
         };
-        let (method, params, fork_at_turn) = match &spec.open_mode {
+        let (method, mut params, fork_at_turn) = match &spec.open_mode {
             SessionOpenMode::Create => (
                 METHOD_CODEX_THREAD_START,
                 build_thread_start_params(&t_input)?,
@@ -1897,6 +1977,7 @@ impl AgentRuntime for CodexRuntime {
             }
         };
 
+        let mcp_bearer = attach_session_mcp_bearer(&spec, &mut params)?;
         let acct_ref = spec.account_id.as_deref();
         let conn = match cfg.credential_mode {
             CodexCredentialMode::ApiKey => {
@@ -2009,6 +2090,7 @@ impl AgentRuntime for CodexRuntime {
                     completed_turns: initial_turns,
                     turn_history: Vec::new(),
                     active_turn: None,
+                    _mcp_bearer: mcp_bearer,
                 },
             );
         }

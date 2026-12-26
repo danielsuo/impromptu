@@ -2956,7 +2956,7 @@ describe('Inline reply count & reply-to-thread omnibox focus (task-6342)', () =>
     assert.deepEqual(order, ['dispatch:workbench.navigate:msg-root', 'nav-done', 'settled']);
     ac.abort();
 
-    // Dead stacked reply-row chrome removed; workbench.omnibox.focus stays reserved for Mod+Shift+p frame chords.
+    // Dead stacked reply-row chrome removed; global frame chords bubble to Workbench's keymap (0 hardcoded dispatch).
     const feedCss = readFileSync(join(SWARM_UI_ROOT, 'feed.css'), 'utf8');
     const msgBodyTs = readFileSync(join(SWARM_UI_ROOT, 'message_body.ts'), 'utf8');
     assert.doesNotMatch(feedCss, /swarm-reply-(?:avatars|last)/);
@@ -2964,7 +2964,7 @@ describe('Inline reply count & reply-to-thread omnibox focus (task-6342)', () =>
     for (const f of ['feed.ts', 'thread.ts']) {
       const src = readFileSync(join(SWARM_UI_ROOT, f), 'utf8');
       const hits = [...src.matchAll(/workbench\.omnibox\.focus/g)];
-      assert.equal(hits.length, 1, `${f} must only dispatch workbench.omnibox.focus from the Mod+Shift+p frame chord`);
+      assert.equal(hits.length, 0, `${f} must delegate global frame chords to Workbench instead of hardcoding workbench.omnibox.focus`);
     }
   });
 
@@ -17319,9 +17319,9 @@ describe('Instant Loads S5e: inline raster thumbnails & bounded 2-way intent/P2 
       await flush();
       assert.equal(countsById.get('t1'), 1, 'fresh prefetched click-through skips duplicate GET');
 
-      // Keyboard j/k focus dwell (80 ms) + 0 ms pointerdown + mid-flight click-through dedup & unrelated abort.
+      // Keyboard j/k focus dwell (120 ms via @imp/core/prefetch) + 0 ms pointerdown preemption + mid-flight click-through dedup.
       feed.emit('focusin', { target: pills.get('t3')!.row });
-      t.mock.timers.tick(79);
+      t.mock.timers.tick(119);
       await flush();
       assert.equal(countsById.get('t3') ?? 0, 0);
       t.mock.timers.tick(1);
@@ -17330,66 +17330,50 @@ describe('Instant Loads S5e: inline raster thumbnails & bounded 2-way intent/P2 
       feed.emit('pointerdown', { target: pills.get('t2')!.btn, button: 0 });
       await flush();
       assert.equal(countsById.get('t2'), 1, '0 ms pointerdown fires immediately');
-      assert.equal(pf.activeCount, 2);
-      // Click through to t2: keeps t2 in-flight, aborts t3, coalesces threadHist.loadMore via singleFlightGet.
+      assert.equal(pf.scheduler.stats().inFlight, 1, 'HTTP/1.1 shared scheduler caps concurrency at 1');
+      assert.equal(reqs.find((r) => r.id === 't3')?.aborted, true, 'pointerdown preempts unpromoted keyboard prefetch');
+      // Click through to t2: consumes & keeps t2 in-flight, coalesces threadHist.loadMore via singleFlightGet.
       activeThreadSig.value = 't2';
       threadHist.setScope({ kind: 'thread', threadRootId: 't2' });
       const loadP = threadHist.loadMore();
       await flush();
-      assert.equal(reqs.find((r) => r.id === 't3')?.aborted, true);
       assert.equal(reqs.find((r) => r.id === 't2')?.aborted, false);
       assert.equal(countsById.get('t2'), 1, '0 duplicate GETs on mid-flight click-through');
       reqs.find((r) => r.id === 't2')!.resolve();
       assert.equal(await loadP, true);
       await flush();
       assert.equal(countsById.get('t2'), 1);
+      assert.ok(pf.scheduler.stats().hits >= 1, 'opening prefetched thread records consume() hit');
 
-      // P2 idle warms strictly top-5 unread (mention first, then newest; excludes open t2 & pending t-pend), yields to scroll, caps at 2.
+      // M2.2: legacy S5e ad-hoc top-5 unread idle warmer is deleted (Workbench owns top-3 idleWarm).
+      assert.equal('pickTopUnreadThreads' in pfMod, false);
+      assert.equal('createSwarmPrefetcher' in pfMod, false);
+      assert.equal('getSwarmPrefetchPool' in pfMod, false);
+      assert.equal('canSwarmPrefetch' in pfMod, false);
       const uMap = new Map<string, number>([
         ['t2', 4], ['t-pend', 2], ['t4', 1], ['t5', 1], ['t6', 1],
         ['t7', 1], ['t8', 1], ['t9', 1], ['t10', 1], ['t11', 1],
       ]);
       mentions.addUnreadMention(uMap, 't4', 1);
-      assert.deepEqual(pfMod.pickTopUnreadThreads(msgs, uMap, 't2'), ['t4', 't11', 't10', 't9', 't8']);
       const beforeIdle = reqs.length;
       unreadSig.value = uMap;
-      t.mock.timers.tick(149);
+      t.mock.timers.tick(3_000);
       await flush();
-      assert.equal(reqs.length, beforeIdle);
-      t.mock.timers.tick(50);
-      feed.emit('scroll');
-      t.mock.timers.tick(140);
-      await flush();
-      assert.equal(reqs.length, beforeIdle, 'active scroll defers P2 idle');
-      t.mock.timers.tick(10);
-      t.mock.timers.tick(100);
-      await flush();
-      assert.deepEqual(reqs.slice(beforeIdle).map((r) => r.id), ['t4', 't11']);
-      assert.equal(active, 2);
-      // Explicit pointerdown on t-zero reply action preempts one idle slot, keeping maxActive <= 2.
+      assert.equal(reqs.length, beforeIdle, 'Swarm does not run a competing ad-hoc top-5 unread idle warmer');
+      // Explicit pointerdown on t-zero reply action still warms immediately.
       feed.emit('pointerdown', { target: pills.get('t-zero')!.btn, button: 0 });
       await flush();
-      assert.equal(reqs.find((r) => r.id === 't11')?.aborted, true);
       assert.equal(countsById.get('t-zero'), 1);
-      assert.ok(maxActive <= 2, `maxActive=${maxActive}`);
-      for (const r of reqs.slice(beforeIdle)) r.resolve();
+      reqs.find((r) => r.id === 't-zero')!.resolve();
       await flush();
-      t.mock.timers.tick(150);
-      t.mock.timers.tick(100);
-      await flush();
-      for (const r of reqs.slice(beforeIdle)) r.resolve();
-      await flush();
-      t.mock.timers.tick(100);
-      await flush();
-      for (const r of reqs.slice(beforeIdle)) r.resolve();
-      await flush();
-      const idleIds = reqs.slice(beforeIdle).map((r) => r.id).filter((id) => id !== 't-zero');
-      assert.deepEqual(idleIds, ['t4', 't11', 't10', 't9', 't8']);
-      assert.ok(maxActive <= 2, `maxActive=${maxActive}`);
+      assert.ok(maxActive <= 1, `maxActive=${maxActive}`);
 
-      // imp-select (j/k) dwell triggers t12, and advancing storeEpoch (resync/reset) re-enables click-through revalidation.
+      // imp-select (j/k) 120 ms keyboard dwell triggers t12, and advancing storeEpoch re-enables click-through revalidation.
       feed.emit('imp-select', { detail: { keys: ['t12'] } });
-      t.mock.timers.tick(80);
+      t.mock.timers.tick(119);
+      await flush();
+      assert.equal(countsById.get('t12') ?? 0, 0);
+      t.mock.timers.tick(1);
       await flush();
       assert.equal(countsById.get('t12'), 1);
       reqs.find((r) => r.id === 't12')!.resolve();
@@ -17466,7 +17450,7 @@ describe('Instant Loads S5e: inline raster thumbnails & bounded 2-way intent/P2 
       assert.equal(countsById.get('/api/roles/pools') ?? 0, 0);
 
       agList.emit('focusin', { target: leadEl.el });
-      t.mock.timers.tick(80);
+      t.mock.timers.tick(120);
       await flush();
       const dupPool = agApi.getRolePools!(ac.signal);
       await flush();
@@ -17504,101 +17488,74 @@ describe('Instant Loads S5e: inline raster thumbnails & bounded 2-way intent/P2 
       import('@imp/core/reactive.js'),
     ]);
 
-    // Gate matrix.
-    const okBase = { doc: { hidden: false, visibilityState: 'visible' as const }, online: true, sync: { phase: 'live', authRequired: false }, connection: { saveData: false, effectiveType: '4g' } };
-    assert.equal(pfMod.canSwarmPrefetch(okBase), true);
-    assert.equal(pfMod.canSwarmPrefetch({ ...okBase, online: false }), false);
-    assert.equal(pfMod.canSwarmPrefetch({ ...okBase, paused: true }), false);
-    assert.equal(pfMod.canSwarmPrefetch({ ...okBase, authBlocked: true }), false);
-    assert.equal(pfMod.canSwarmPrefetch({ ...okBase, doc: { hidden: true, visibilityState: 'visible' } }), false);
-    assert.equal(pfMod.canSwarmPrefetch({ ...okBase, doc: { hidden: false, visibilityState: 'hidden' } }), false);
-    assert.equal(pfMod.canSwarmPrefetch({ ...okBase, sync: { phase: 'live', authRequired: true } }), false);
-    for (const phase of ['offline', 'reconnecting', 'hydrating', 'paused_auth', 'auth_required', 'error']) {
-      assert.equal(pfMod.canSwarmPrefetch({ ...okBase, sync: { phase } }), false, phase);
-    }
-    assert.equal(pfMod.canSwarmPrefetch({ ...okBase, connection: { saveData: true, effectiveType: '4g' } }), false);
-    for (const effectiveType of ['slow-2g', '2g', '3g', '2G']) {
-      assert.equal(pfMod.canSwarmPrefetch({ ...okBase, connection: { saveData: false, effectiveType } }), false, effectiveType);
-    }
-
     t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_700_000_000_000 });
     const ac = new AbortController();
+    const prevNavDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+    const conn = Object.assign(new EventTarget(), { saveData: false, effectiveType: '4g' });
+    const fakeNav = { onLine: true, connection: conn };
+    Object.defineProperty(globalThis, 'navigator', { value: fakeNav, configurable: true });
     try {
-      const { doc, win } = mkDoc(1440);
-      const conn = Object.assign(new MiniTarget(), { saveData: false, effectiveType: '4g' });
+      const { doc } = mkDoc(1440);
       const syncSig = signal({ storeId: 's1', phase: 'live', lastSeq: 1, authRequired: false });
       const partSig = signal({ instanceId: 'i1', principalHash: 'p1', dbName: 'imp-ui-v2:i1:p1:s1' });
-      let inputPending = false;
-      let busy = false;
+      let paused = false;
       const ran: string[] = [];
-      const pf = pfMod.createSwarmPrefetcher({
+      const pf = pfMod.bindSwarmPrefetchScope({
         doc: doc as unknown as Document,
         sync: syncSig,
+        getStoreId: () => syncSig.value.storeId,
         getPartition: () => partSig.value,
         getCache: () => null,
-        getConnection: () => conn,
-        isInputPending: () => inputPending,
-        isBusy: () => busy,
-        idleFallbackMs: 50,
+        isPaused: () => paused,
         signal: ac.signal,
       });
+      assert.equal(pf.canPrefetch(), true);
 
-      // Suppressed states issue 0 requests across dwell, prefetchNow, and scheduleIdle.
-      for (const apply of [
-        () => { conn.saveData = true; },
-        () => { conn.saveData = false; conn.effectiveType = 'slow-2g'; },
-        () => { conn.effectiveType = '2g'; },
-        () => { conn.effectiveType = '3g'; },
-        () => { conn.effectiveType = '4g'; doc.hidden = true; },
-        () => { doc.hidden = false; pf.setPaused(true); },
-        () => { pf.setPaused(false); syncSig.value = { ...syncSig.peek(), phase: 'offline' }; },
-        () => { syncSig.value = { ...syncSig.peek(), phase: 'paused_auth' }; },
-      ]) {
+      // Suppressed states issue 0 requests across hover, pointerdown, and lookahead (M2.1 gates slow-2g/2g/saveData/offline).
+      for (const [apply, restore] of [
+        [() => { fakeNav.onLine = false; }, () => { fakeNav.onLine = true; }],
+        [() => { conn.saveData = true; }, () => { conn.saveData = false; }],
+        [() => { conn.effectiveType = 'slow-2g'; }, () => { conn.effectiveType = '4g'; }],
+        [() => { conn.effectiveType = '2g'; }, () => { conn.effectiveType = '4g'; }],
+        [() => { conn.effectiveType = '2G'; }, () => { conn.effectiveType = '4g'; }],
+        [() => { doc.hidden = true; }, () => { doc.hidden = false; }],
+        [() => { doc.visibilityState = 'hidden'; }, () => { doc.visibilityState = 'visible'; }],
+        [() => { paused = true; }, () => { paused = false; }],
+        [() => { syncSig.value = { ...syncSig.peek(), phase: 'offline' }; }, () => { syncSig.value = { ...syncSig.peek(), phase: 'live' }; }],
+        [() => { syncSig.value = { ...syncSig.peek(), phase: 'reconnecting' }; }, () => { syncSig.value = { ...syncSig.peek(), phase: 'live' }; }],
+        [() => { syncSig.value = { ...syncSig.peek(), phase: 'hydrating' }; }, () => { syncSig.value = { ...syncSig.peek(), phase: 'live' }; }],
+        [() => { syncSig.value = { ...syncSig.peek(), phase: 'paused_auth' }; }, () => { syncSig.value = { ...syncSig.peek(), phase: 'live' }; }],
+        [() => { syncSig.value = { ...syncSig.peek(), authRequired: true }; }, () => { syncSig.value = { ...syncSig.peek(), authRequired: false }; }],
+      ] as const) {
         apply();
-        assert.equal(pf.prefetchNow({ key: 'x', run: () => { ran.push('x'); } }), false);
-        pf.dwell({ key: 'y', run: () => { ran.push('y'); } });
-        pf.scheduleIdle([{ key: 'z', run: () => { ran.push('z'); } }]);
+        assert.equal(pf.intent({ key: 'x', run: () => { ran.push('x'); } }, 'pointerdown'), false);
+        assert.equal(pf.intent({ key: 'y', run: () => { ran.push('y'); } }, 'hover'), false);
+        assert.equal(pf.lookahead({ key: 'z', run: () => { ran.push('z'); } }), false);
         t.mock.timers.tick(200);
         assert.equal(ran.length, 0);
+        restore();
       }
       syncSig.value = { storeId: 's1', phase: 'live', lastSeq: 1, authRequired: false };
 
-      // P2 idle yields to isBusy and isInputPending.
-      busy = true;
-      pf.scheduleIdle([{ key: 'idle-ok', run: () => { ran.push('idle-ok'); } }]);
-      t.mock.timers.tick(150);
-      assert.equal(ran.length, 0);
-      busy = false;
-      inputPending = true;
-      t.mock.timers.tick(50);
-      t.mock.timers.tick(50);
-      assert.equal(ran.length, 0);
-      inputPending = false;
-      t.mock.timers.tick(50);
-      await flush();
-      assert.deepEqual(ran, ['idle-ok']);
-
-      // Synchronous cancellation of dwell + idle + in-flight across every trigger.
+      // Synchronous cancellation of dwell + queued lookahead + in-flight across every trigger.
       const assertCancels = async (label: string, trigger: () => void | Promise<void>, restore?: () => void) => {
         ran.length = 0;
         let aborted = false;
-        pf.prefetchNow({
+        assert.equal(pf.intent({
           key: `in-${label}`,
-          run: (s) => new Promise<void>((_, rej) => {
-            s.addEventListener('abort', () => { aborted = true; rej(Object.assign(new Error('ab'), { name: 'AbortError' })); }, { once: true });
+          run: (c) => new Promise<void>((_, rej) => {
+            c.signal.addEventListener('abort', () => { aborted = true; rej(Object.assign(new Error('ab'), { name: 'AbortError' })); }, { once: true });
           }),
-        });
-        pf.dwell({ key: `dw-${label}`, run: () => { ran.push(`dw-${label}`); } });
-        pf.scheduleIdle([{ key: `id-${label}`, run: () => { ran.push(`id-${label}`); } }]);
-        assert.equal(pf.activeCount, 1, label);
-        assert.equal(pf.pendingDwellCount, 1, label);
-        assert.equal(pf.queuedCount, 1, label);
+        }, 'pointerdown'), true, `${label}: started`);
+        pf.intent({ key: `dw-${label}`, run: () => { ran.push(`dw-${label}`); } }, 'hover');
+        pf.lookahead({ key: `la-${label}`, run: () => { ran.push(`la-${label}`); } });
+        assert.equal(pf.scheduler.stats().inFlight, 1, label);
+        assert.equal(pf.scheduler.stats().queued, 1, label);
         const maybeP = trigger();
         if (maybeP) await maybeP;
         assert.equal(aborted, true, `${label}: aborted synchronously`);
-        assert.equal(pf.activeCount, 0, label);
-        assert.equal(pf.pendingDwellCount, 0, label);
-        assert.equal(pf.queuedCount, 0, label);
+        assert.equal(pf.scheduler.stats().inFlight, 0, label);
+        assert.equal(pf.scheduler.stats().queued, 0, label);
         t.mock.timers.tick(300);
         await flush();
         assert.deepEqual(ran, [], `${label}: 0 leaked timers`);
@@ -17606,10 +17563,8 @@ describe('Instant Loads S5e: inline raster thumbnails & bounded 2-way intent/P2 
       };
 
       await assertCancels('hidden', () => { doc.hidden = true; doc.emit('visibilitychange'); }, () => { doc.hidden = false; });
-      await assertCancels('saveData', () => { conn.saveData = true; conn.emit('change'); }, () => { conn.saveData = false; });
-      await assertCancels('2g', () => { conn.effectiveType = '2g'; conn.emit('change'); }, () => { conn.effectiveType = '4g'; });
-      await assertCancels('offline-ev', () => { win.emit('offline'); });
-      await assertCancels('pagehide', () => { win.emit('pagehide'); });
+      await assertCancels('saveData', () => { conn.saveData = true; conn.dispatchEvent(new Event('change')); }, () => { conn.saveData = false; });
+      await assertCancels('2g', () => { conn.effectiveType = '2g'; conn.dispatchEvent(new Event('change')); }, () => { conn.effectiveType = '4g'; });
       await assertCancels('store', () => { syncSig.value = { storeId: 's2', phase: 'live', lastSeq: 1, authRequired: false }; });
       await assertCancels('principal', () => { partSig.value = { instanceId: 'i1', principalHash: 'p2', dbName: 'imp-ui-v2:i1:p2:s2' }; });
       await assertCancels('instance', () => { partSig.value = { instanceId: 'i2', principalHash: 'p2', dbName: 'imp-ui-v2:i2:p2:s2' }; });
@@ -17618,11 +17573,11 @@ describe('Instant Loads S5e: inline raster thumbnails & bounded 2-way intent/P2 
       await assertCancels('http-401', async () => {
         const cl = createImpClient({ fetch: (async () => new Response('no', { status: 401 })) as typeof fetch });
         await swr.singleFlightGet(cl, '/api/agents', { partition: { instanceId: 'i2', principalHash: 'p2', storeId: 's2' } });
-      });
+      }, () => { pf.scheduler.setAuthState('authenticated'); });
 
       // Unrelated instance purge leaves active prefetch alone; matching purge cancels immediately.
       let keepAborted = false;
-      pf.prefetchNow({ key: 'keep', run: (s) => new Promise<void>((_, rej) => s.addEventListener('abort', () => { keepAborted = true; rej(Object.assign(new Error('ab'), { name: 'AbortError' })); }, { once: true })) });
+      pf.intent({ key: 'keep', run: (c) => new Promise<void>((_, rej) => c.signal.addEventListener('abort', () => { keepAborted = true; rej(Object.assign(new Error('ab'), { name: 'AbortError' })); }, { once: true })) }, 'pointerdown');
       await purgeInstance('other-inst', { indexedDB: null, clearLocal: false, clearSession: false });
       assert.equal(keepAborted, false);
       await purgeInstance('i2', { indexedDB: null, clearLocal: false, clearSession: false });
@@ -17631,6 +17586,8 @@ describe('Instant Loads S5e: inline raster thumbnails & bounded 2-way intent/P2 
       await assertCancels('unmount', () => { ac.abort(); });
     } finally {
       ac.abort();
+      if (prevNavDesc) Object.defineProperty(globalThis, 'navigator', prevNavDesc);
+      else delete (globalThis as Record<string, unknown>)['navigator'];
       t.mock.timers.reset();
     }
 
@@ -17638,16 +17595,16 @@ describe('Instant Loads S5e: inline raster thumbnails & bounded 2-way intent/P2 
     const bcAc = new AbortController();
     const { doc: bcDoc } = mkDoc(1440);
     const bcSync = signal({ storeId: 's1', phase: 'live', lastSeq: 1, authRequired: false });
-    const bcPf = pfMod.createSwarmPrefetcher({
+    const bcPf = pfMod.bindSwarmPrefetchScope({
       doc: bcDoc as unknown as Document,
       sync: bcSync,
+      getStoreId: () => bcSync.value.storeId,
       getPartition: () => ({ instanceId: 'bc-i1', principalHash: 'p1', dbName: 'imp-ui-v2:bc-i1:p1:s1' }),
       getCache: () => null,
-      getConnection: () => ({ saveData: false, effectiveType: '4g' }),
       signal: bcAc.signal,
     });
     let bcAborted = false;
-    bcPf.prefetchNow({ key: 'bc-1', run: (s) => new Promise<void>((_, rej) => s.addEventListener('abort', () => { bcAborted = true; rej(Object.assign(new Error('ab'), { name: 'AbortError' })); }, { once: true })) });
+    bcPf.intent({ key: 'bc-1', run: (c) => new Promise<void>((_, rej) => c.signal.addEventListener('abort', () => { bcAborted = true; rej(Object.assign(new Error('ab'), { name: 'AbortError' })); }, { once: true })) }, 'pointerdown');
     const sender = new BroadcastChannel(`${IDB_PREFIX}:cache-purge`);
     try {
       sender.postMessage({ instanceId: 'bc-other', dbName: 'imp-ui-v2:bc-other:p1:s1' });

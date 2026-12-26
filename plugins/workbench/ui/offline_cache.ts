@@ -98,6 +98,7 @@ export const ACTION_REPLY_SEND = 'reply.send';
 export const ACTION_FEEDBACK_SUBMIT = 'feedback.submit';
 export const READ_MARKERS_LOCAL_KEY = 'swarm.read.v1';
 export const OFFLINE_CACHE_SYMBOL = Symbol.for('imp.offlineCache.v1');
+export const PREFETCH_SYMBOL = Symbol.for('imp.prefetch.v1');
 const CLIENT_OP_ID_RE = /^(?!\.\.?$)[\w.:-]{1,128}$/;
 
 const PROTO_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
@@ -370,8 +371,6 @@ export const feedChannelScopeKey = (ch: string) => `feed:ch:${encodeURIComponent
 export const feedChannelPageKey = (ch: string, l: number, c?: PageCursor | null) => fmtPage(feedChannelScopeKey(ch), l, c);
 export const feedThreadScopeKey = (id: string) => `feed:th:${encodeURIComponent(id)}`;
 export const feedThreadPageKey = (id: string, l: number, c?: PageCursor | null) => fmtPage(feedThreadScopeKey(id), l, c);
-export const threadAliasKey = (id: string) => `alias:th:${encodeURIComponent(id)}`;
-export const threadLineageKey = (id: string) => `thread:lineage:${encodeURIComponent(id)}`;
 export const THREAD_BRANCHES_KEY = 'thread:branches';
 export const tasksListPageKey = (fk: string, l: number, c?: PageCursor | null) => fmtPage(`tasks:list:${encodeURIComponent(fk)}`, l, c);
 export const tasksDetailKey = (id: string) => `tasks:detail:${encodeURIComponent(id)}`;
@@ -2479,6 +2478,28 @@ const rCV = 'c' + 'hat', rPL = 'plugins', rL = (s = '') => s ? s.split(',') : []
 export const resolveBootViewName = (v?: string | null): string => {
   const n = (v ?? '').trim().toLowerCase();
   return !n || /^(feed|swarm|messages)$/.test(n) ? rCV : n === 'goals' ? 'tasks' : rDR[n] || /^(chat|tasks|inbox|diff|views|none)$/.test(n) ? n : 'none';
+};
+
+const rPR: Record<string, string> = {
+  ...rDR,
+  agents: 'roles/pools',
+  tasks: 'tasks?include_archived=false&include_proposals=true&limit=500&view=all',
+  inbox: 'inbox?limit=40',
+  quota: 'quota/summary?window=5m',
+  models: 'models/catalog?include_unavailable=true',
+  views: 'views/classes?include_trashed=true&limit=200',
+  diff: 'diff/changes?limit=50&scope=incoming',
+};
+const rWS = (rel: string, sid?: string): string => {
+  const s = rId(sid);
+  return `/api/${rel}${s === 'default' ? '' : `${rel.includes('?') ? '&' : '?'}store_id=${encodeURIComponent(s)}`}`;
+};
+export const resolveChannelHeadUrl = (ch: string, storeId?: string): string =>
+  rWS(`feed?channel=${encodeURIComponent(rId(ch, 'main'))}&limit=75`, storeId);
+export const resolveViewProjectionUrl = (v?: string | null, o?: { readonly channel?: string; readonly storeId?: string }): string => {
+  if (!v?.trim()) return '';
+  const n = resolveBootViewName(v);
+  return n === rCV ? resolveChannelHeadUrl(o?.channel ?? 'main', o?.storeId) : Object.hasOwn(rPR, n) ? rWS(rPR[n]!, o?.storeId) : '';
 };
 
 export function classifyReadRoute(rawUrl: string, o?: { readonly baseOrigin?: string; readonly basePath?: string; readonly defaultStoreId?: string }): RouteRevDescriptor | null {

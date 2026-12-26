@@ -1330,6 +1330,21 @@ two_way = "allow"
     )
     .await;
     assert_eq!(reserved_edge["result"]["isError"], true);
+    let ckpt_forge = mcp_call_raw(
+        &client,
+        &mcp,
+        "node_put",
+        json!({ "id": "ckpt-forged", "tags": ["agent_checkpoint"], "body": {} }),
+    )
+    .await;
+    assert_eq!(
+        ckpt_forge["result"]["isError"], true,
+        "agent_checkpoint must be reserved from generic node_put: {ckpt_forge}"
+    );
+    assert!(
+        ckpt_forge.to_string().contains("reserved system node kind"),
+        "expected reserved system node kind guard for agent_checkpoint: {ckpt_forge}"
+    );
 
     // 2. Knowledge create/update/get/search (including reserved system tag rejection).
     for (tool, payload) in [
@@ -1413,6 +1428,22 @@ two_way = "allow"
     )
     .await;
     assert_eq!(task_list["count"], 1);
+    for (tool, payload) in [
+        (
+            "task_create",
+            json!({ "title": "bad status", "status": "cancelled" }),
+        ),
+        (
+            "task_update",
+            json!({ "task_id": task_id, "status": "cancelled" }),
+        ),
+    ] {
+        let bad_status = mcp_call_raw(&client, &mcp, tool, payload).await;
+        assert_eq!(
+            bad_status["result"]["isError"], true,
+            "{tool} must reject non-canonical 'cancelled' task status: {bad_status}"
+        );
+    }
 
     // 4. Diff ingest/snapshot/list/review.
     let diff = mcp_call_ok(
@@ -1491,6 +1522,56 @@ two_way = "allow"
     let root_conv_raw = root_conv.to_string();
     assert!(root_conv_raw.contains("agy root kickoff"), "{root_conv_raw}");
     assert!(root_conv_raw.contains("claude follow-up"), "{root_conv_raw}");
+
+    // `store_conversation(node_id)` retains messages linked via `about`/`replies_to` edges even
+    // when `body.node_id` is omitted, plus untagged default-`main` messages with `body.node_id`.
+    let human_caller = Caller::human("owner").unwrap();
+    store
+        .node_put(
+            &human_caller,
+            impromptu_store::NodePutReq {
+                id: Some("msg-edge-only".into()),
+                tags: vec!["message".into(), "channel:main".into()],
+                body: json!({ "body": "linked by about edge only" }),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    store
+        .edge_put_kind(
+            &human_caller,
+            "msg-edge-only",
+            &impromptu_store::Handle::Node(task_id.clone()),
+            "about",
+        )
+        .unwrap();
+    store
+        .node_put(
+            &human_caller,
+            impromptu_store::NodePutReq {
+                id: Some("msg-untagged-main".into()),
+                tags: vec!["message".into()],
+                body: json!({ "body": "untagged main body link", "node_id": task_id }),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    let node_conv = mcp_call_ok(
+        &client,
+        &mcp,
+        "store_conversation",
+        json!({ "node_id": task_id, "channel": "main" }),
+    )
+    .await;
+    let node_conv_raw = node_conv.to_string();
+    assert!(
+        node_conv_raw.contains("msg-edge-only"),
+        "edge-linked message missing from store_conversation(node_id): {node_conv}"
+    );
+    assert!(
+        node_conv_raw.contains("msg-untagged-main"),
+        "untagged main message missing from store_conversation(node_id, channel=main): {node_conv}"
+    );
 
     let spawned = mcp_call_ok(
         &client,

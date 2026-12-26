@@ -5,11 +5,12 @@ import type { BadgeTone, ImpBadge } from '@imp/components/badge';
 import { getDefaultImpClient } from '@imp/core/host/client';
 import type { ImpClient } from '@imp/core/host/client';
 import { mintClientOpId } from '@imp/core/dispatch';
+import type { CommandContext, CommandSpec } from '@imp/core/dispatch';
 import { IDB_PREFIX, formatIdbName, onCrossTabPurge } from '@imp/core/idb';
 import type { PurgeTarget } from '@imp/core/idb';
 import { parseOptionalSourceView, isValidSourceView } from '@imp/components/omnibox_search';
-import { createQueue } from '@imp/core/queue';
-import type { IdleDeadlineLike, Queue } from '@imp/core/queue';
+import { createPrefetchScheduler } from '@imp/core/prefetch';
+import type { PrefetchClient, PrefetchContext, PrefetchIntentSource, PrefetchScheduler } from '@imp/core/prefetch';
 import { effect, untrack, signal, batch, computed, reconcileKeyed } from '@imp/core/reactive';
 import type { ReadonlySignal } from '@imp/core/reactive';
 import { mintUuidV7, putEdge } from '@imp/core/state';
@@ -35,13 +36,15 @@ import { defineStateCard } from '@imp/components/state_card';
 import type { ImpStateCard } from '@imp/components/state_card';
 import { createWorkingToasts, toast } from '@imp/components/toast';
 import type { ImpToast, ToastTone, ToastOptions } from '@imp/components/toast';
-import { createKeyEngine } from '@imp/core/key';
+import type { KeyEngine } from '@imp/core/key';
 import { createVirtualizer } from '@imp/core/virtual';
 import type { ScrollAlign, Virtualizer } from '@imp/core/virtual';
 import { confirmGate } from '@imp/components/confirm_gate';
 import type { ImpDialog } from '@imp/components/dialog';
 import { createFilterBoxDisclosure, defineFilterBox } from '@imp/components/filter_box';
 import type { FilterBoxDisclosureTarget, FilterBoxQueryDetail, FilterBoxToggleDetail, ImpFilterBox } from '@imp/components/filter_box';
+import { defineKbd } from '@imp/components/kbd';
+import type { ImpKbd } from '@imp/components/kbd';
 import type { OmniboxItem, OmniboxProvider } from '@imp/components/omnibox';
 
 // Offline page-cache keys, scoped frame-0 SWR, 8-item detail LRU, single-flight GETs & durable causal
@@ -7056,11 +7059,9 @@ export function buildTasksPipelineUrl(opts: {
 }
 export const TASKS_LOADING_DELAY_MS = 120;
 export const TASKS_DETAIL_LRU_MAX = 8;
-export const TASKS_PREFETCH_DWELL_MS = 80;
-export const TASKS_PREFETCH_MAX_CONCURRENCY = 2;
-export const TASKS_PREFETCH_IDLE_TOP_N = 5;
 export const TASKS_PREFETCH_FRESH_MS = 15_000;
-export const TASKS_PREFETCH_NAV_YIELD_MS = 200;
+export const TASKS_PREFETCH_THREAD_LIMIT = 30;
+const TASKS_PREFETCH_SYMBOL = Symbol.for('imp.prefetch.v1');
 const TASKS_PAGE_MIRROR_MAX = 8;
 const TASKS_BOARD_SEED_MAX = 64;
 const PANE_ATTRS = ['hidden', 'data-pane-hidden', 'data-pane-inactive'];
@@ -7185,6 +7186,8 @@ export interface TasksJsonGetOptions {
   readonly bypassEtag?: boolean;
   readonly priority?: RequestPriority;
   readonly prefetch?: boolean;
+  readonly fetch?: (path: string, init?: RequestInit) => Promise<Response>;
+  readonly onPromote?: () => void;
 }
 
 export interface TasksJsonGetResult {
@@ -7578,6 +7581,7 @@ interface TasksInFlightEntry {
   readonly startedMutGen: number;
   readonly ac: AbortController;
   readonly promise: Promise<TasksJsonGetResult>;
+  onPromote?: (() => void) | undefined;
   refs: number;
   fgRefs: number;
 }
@@ -7607,7 +7611,6 @@ let purgeBc: BroadcastChannel | null = null;
 
 const unref = (h: unknown): void => { (h as { unref?: () => void } | null)?.unref?.(); };
 const fin = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) ? v : null);
-const nn = (v: number | undefined, d: number): number => Math.max(0, Math.trunc(v ?? d));
 const isNewer = (v: number, g: number, cv: number, cg: number): boolean => v > cv || (v === cv && g > cg);
 const fireWipe = (fns: Set<TasksWipeListener>, r: TasksCacheWipeReason): void => {
   for (const f of [...fns]) { try { f(r); } catch { /* isolate listener */ } }
@@ -8622,20 +8625,23 @@ export function singleFlightTasksGet(
     if (sendEtag) headers['if-none-match'] = sendEtag;
     let created: TasksInFlightEntry | null = null;
     let finished = false;
+    const doFetch = opts.fetch;
     const fetchOnce = async (hdrs: Record<string, string>): Promise<Response> => {
       let r: Response;
+      const init: RequestInit = { headers: hdrs, signal: ac.signal, ...(priority ? { priority } : {}) };
       try {
-        r = await client.fetch(url, { headers: hdrs, signal: ac.signal, ...(priority ? { priority } : {}) });
+        r = await (doFetch ? doFetch(url, init) : client.fetch(url, init));
       } catch (err) {
         throw toTaskApiError(err);
       }
-      if (ac.signal.aborted) throw makeAbortError();
-      if (r.status === 401) {
+      // @imp/core/prefetch aborts ctx.signal via setAuth('expired') right before returning a 401 Response.
+      if (r.status === 401 && (!ac.signal.aborted || doFetch)) {
         if (store.epoch === startEpoch) {
           wipeClientStore(store, 'auth', { notify: true, clearActiveScope: true, ...(cacheRef !== undefined ? { cache: cacheRef } : {}) });
         }
         throw await readTaskError(r);
       }
+      if (ac.signal.aborted) throw makeAbortError();
       if ((r.ok || r.status === 304) && store.epoch === startEpoch && (created?.fgRefs ?? 0) > 0) {
         store.authBlocked = false;
       }
@@ -8665,7 +8671,8 @@ export function singleFlightTasksGet(
     promise.catch(() => undefined);
     created = {
       key: flightKey, partitionKey: scope.partitionKey, url, viewer: scope.viewer,
-      hasExplicitPrincipal: scope.hasExplicitPrincipal, startedMutGen, ac, promise, refs: 0, fgRefs: 0,
+      hasExplicitPrincipal: scope.hasExplicitPrincipal, startedMutGen, ac, promise,
+      onPromote: isPrefetch ? opts.onPromote : undefined, refs: 0, fgRefs: 0,
     };
     if (!finished) store.inFlight.set(flightKey, created);
     entry = created;
@@ -8673,7 +8680,10 @@ export function singleFlightTasksGet(
 
   const active = entry;
   active.refs += 1;
-  if (!isPrefetch) active.fgRefs += 1;
+  if (!isPrefetch) {
+    active.fgRefs += 1;
+    if (active.onPromote) { const fn = active.onPromote; active.onPromote = undefined; fn(); }
+  }
   return new Promise<TasksJsonGetResult>((resolve, reject) => {
     let settled = false;
     const onAbort = (): void => {
@@ -8750,6 +8760,8 @@ export interface RequestTaskDetailOptions {
   readonly bypassEtag?: boolean;
   readonly priority?: RequestPriority;
   readonly prefetch?: boolean;
+  readonly fetch?: (path: string, init?: RequestInit) => Promise<Response>;
+  readonly onPromote?: () => void;
 }
 
 /** Fetches a single task detail payload via single-flight GET (returning parsed, raw JSON, and ETag metadata). */
@@ -8786,47 +8798,30 @@ export async function requestTaskDetail(
 
 export type TasksPrefetchDwellSource = 'pointer' | 'focus';
 
-export interface TasksNetworkConnectionLike {
-  readonly saveData?: boolean;
-  readonly effectiveType?: string;
-  readonly type?: string;
-  readonly metered?: boolean;
-  readonly expensive?: boolean;
-  readonly isExpensive?: boolean;
-  readonly isConstrained?: boolean;
-  addEventListener?(type: string, fn: () => void, opts?: { readonly signal?: AbortSignal }): void;
-  removeEventListener?(type: string, fn: () => void): void;
+function getSharedTasksPrefetch(explicit?: PrefetchScheduler): PrefetchScheduler | null {
+  if (explicit) return explicit;
+  const v = (globalThis as Record<symbol, unknown>)[TASKS_PREFETCH_SYMBOL];
+  return v && typeof v === 'object' && typeof (v as PrefetchScheduler).intent === 'function'
+    ? (v as PrefetchScheduler)
+    : null;
 }
 
-export interface TasksNavigatorLike {
-  readonly onLine?: boolean;
-  readonly connection?: TasksNetworkConnectionLike | null;
+/** Canonical linked-thread head URL (`<= 30` replies) matching Swarm's `buildFeedPageUrl`. */
+export function buildTaskLinkedThreadUrl(threadId: string, storeId?: string): string {
+  const sp = new URLSearchParams();
+  const sid = (storeId ?? '').trim();
+  if (sid && sid !== 'default') sp.set('store_id', sid);
+  sp.set('thread_root_id', threadId.trim());
+  sp.set('limit', String(TASKS_PREFETCH_THREAD_LIMIT));
+  return `/api/feed?${sp.toString()}`;
 }
 
-export interface TasksPaneElementLike {
+interface TasksPaneElementLike {
   readonly isConnected?: boolean;
   readonly hidden?: boolean | string;
   readonly parentElement?: TasksPaneElementLike | null;
   hasAttribute?(name: string): boolean;
   getAttribute?(name: string): string | null;
-}
-
-export interface TasksPrefetchGateInput {
-  readonly client?: TasksFetchClient | null | undefined;
-  readonly doc?: {
-    readonly hidden?: boolean;
-    readonly visibilityState?: string;
-    readonly defaultView?: { readonly navigator?: TasksNavigatorLike } | null;
-  } | null | undefined;
-  readonly el?: TasksPaneElementLike | null | undefined;
-  readonly nav?: TasksNavigatorLike | null | undefined;
-  readonly connection?: TasksNetworkConnectionLike | null | undefined;
-  readonly sync?: Pick<TasksSyncSnapshot, 'phase' | 'authRequired'> | null | undefined;
-  readonly hidden?: boolean | undefined;
-  readonly online?: boolean | undefined;
-  readonly authBlocked?: boolean | undefined;
-  readonly disabled?: boolean | undefined;
-  readonly paused?: boolean | undefined;
 }
 
 function paneHidden(el: TasksPaneElementLike): boolean {
@@ -8840,26 +8835,11 @@ function paneHidden(el: TasksPaneElementLike): boolean {
 const docHidden = (d: { readonly hidden?: boolean; readonly visibilityState?: string } | null | undefined): boolean =>
   Boolean(d && (d.hidden === true || d.visibilityState === 'hidden'));
 
-/** Returns `true` strictly when online, live-synced, visible, unconstrained (no `saveData` / `<= 3g`), and authed. */
-export function canTasksPrefetch(i: TasksPrefetchGateInput = {}): boolean {
-  if (i.disabled || i.paused || i.authBlocked || i.online === false) return false;
-  if (i.client && getClientStore(i.client, false)?.authBlocked) return false;
-  const d = 'doc' in i ? i.doc : (typeof document !== 'undefined' ? document : null);
-  const n = ('nav' in i ? i.nav : (d?.defaultView?.navigator ?? globalThis.navigator)) as TasksNavigatorLike | null | undefined;
-  const s = i.sync, c = 'connection' in i ? i.connection : n?.connection;
-  if (n?.onLine === false || (i.hidden ?? docHidden(d)) || (i.el && paneHidden(i.el))) return false;
-  if (s && (isTasksSyncAuthRequired(s) || s.phase !== 'live')) return false;
-  return !c || !(
-    c.saveData === true || c.type === 'none'
-    || (typeof c.effectiveType === 'string' && /^(?:slow-2g|2g|3g)$/i.test(c.effectiveType.trim()))
-    || c.metered === true || c.expensive === true || c.isExpensive === true || c.isConstrained === true
-  );
-}
-
 export interface TasksDetailPrefetcherOptions {
   readonly client: TasksFetchClient;
   readonly signal: AbortSignal;
   readonly hostSignal?: AbortSignal;
+  readonly prefetch?: PrefetchScheduler;
   readonly doc?: Document | null;
   readonly el?: HTMLElement | null;
   readonly sync?: ReadonlySignal<TasksSyncSnapshot> | undefined;
@@ -8867,117 +8847,108 @@ export interface TasksDetailPrefetcherOptions {
   readonly getScope?: (cache: TasksOfflineCacheLike | null, storeId?: string) => TasksCacheScope;
   readonly getActiveTaskId?: () => string;
   readonly getRowMeta?: (taskId: string) => { readonly version: number; readonly patchedAtGen?: number } | null;
+  readonly getLinkedThreadId?: (taskId: string) => string | null;
   readonly canFetchTask?: (taskId: string) => boolean;
-  readonly isBusy?: () => boolean;
-  readonly isPrimaryLoading?: () => boolean;
   readonly isDisabled?: () => boolean;
-  readonly getNavigator?: () => TasksNavigatorLike | null | undefined;
-  readonly maxConcurrency?: number;
-  readonly dwellMs?: number;
   readonly freshMs?: number;
-  readonly navYieldMs?: number;
-  readonly idleFallbackMs?: number;
-  readonly idleTimeoutMs?: number;
   readonly now?: () => number;
 }
 
 export interface TasksDetailPrefetcher {
-  readonly activeCount: number;
-  readonly queuedCount: number;
-  readonly pendingDwellCount: number;
+  readonly scheduler: PrefetchScheduler;
   canPrefetch(): boolean;
   syncScope(): boolean;
   dwell(taskId: string, source?: TasksPrefetchDwellSource): void;
   cancelDwell(source?: TasksPrefetchDwellSource, taskId?: string): void;
   prefetchNow(taskId: string): boolean;
-  scheduleIdle(taskIds: readonly string[]): void;
-  deferIdle(ms?: number): void;
-  yieldToNavigation(opts?: { readonly keepKey?: string; readonly ms?: number }): void;
-  resume(): void;
-  cancelAll(clearCooldown?: boolean): void;
+  consume(taskId: string): void;
+  yieldToNavigation(opts?: { readonly keepKey?: string }): void;
+  cancelAll(): void;
   dispose(): void;
 }
 
-type IdleWin = {
-  readonly requestIdleCallback?: (cb: (d: IdleDeadlineLike) => void, o?: { readonly timeout: number }) => number;
-  readonly cancelIdleCallback?: (id: number) => void;
-  readonly requestAnimationFrame?: (cb: (ts: number) => void) => number;
-  readonly cancelAnimationFrame?: (id: number) => void;
-  readonly MutationObserver?: typeof MutationObserver;
-  readonly navigator?: TasksNavigatorLike;
-};
-
-interface ActivePf { readonly ac: AbortController; idle: boolean; done: boolean; }
-
-/** Creates a tenant-fenced, network-gated, bounded 2-way intent & P2 idle task-detail prefetcher. */
+/** Binds task-detail + linked-thread (`<= 30` replies) intent prefetch to the shared `@imp/core/prefetch` governor. */
 export function createTasksDetailPrefetcher(o: TasksDetailPrefetcherOptions): TasksDetailPrefetcher {
   const { client, el = null, sync } = o, st = getClientStore(client, true);
   const ac = new AbortController(), sig = ac.signal;
   const doc = o.doc !== undefined ? o.doc : (typeof document !== 'undefined' ? document : null);
-  const win = doc?.defaultView ?? null, w = win as unknown as IdleWin | null, iw = (w ?? globalThis) as unknown as IdleWin;
   const now = o.now ?? Date.now;
-  const maxC = Math.max(1, Math.min(TASKS_PREFETCH_MAX_CONCURRENCY, Math.trunc(o.maxConcurrency ?? TASKS_PREFETCH_MAX_CONCURRENCY)));
-  const dwellMs = nn(o.dwellMs, TASKS_PREFETCH_DWELL_MS), freshMs = nn(o.freshMs, TASKS_PREFETCH_FRESH_MS);
-  const yieldMs = nn(o.navYieldMs, TASKS_PREFETCH_NAV_YIELD_MS), idleFb = nn(o.idleFallbackMs, 250);
-  const idleTo = Math.max(idleFb, nn(o.idleTimeoutMs, 1_500));
-
-  const dw = new Map<TasksPrefetchDwellSource, { k: string; t: ReturnType<typeof setTimeout> }>();
-  const act = new Map<string, ActivePf>(), cd = new Map<string, number>();
-  let cdGen = st.mutationGen, iq: string[] = [], lq: string[] = [], p2: Queue | null = null;
-  let rafId: number | null = null, dt: ReturnType<typeof setTimeout> | null = null, yt: ReturnType<typeof setTimeout> | null = null;
-  let yUntil = 0, ep = 0, dead = false, wasAuth = false;
-  let scKey: string | null = null, curC: TasksOfflineCacheLike | null = null;
-  let conn: TasksNetworkConnectionLike | null = null, mo: MutationObserver | null = null, offSync: (() => void) | null = null;
-
-  const setT = (fn: () => void, ms: number) => { const t = setTimeout(fn, ms); unref(t); return t; };
-  const clrT = (t: ReturnType<typeof setTimeout> | null): null => { if (t !== null) clearTimeout(t); return null; };
+  const freshMs = Math.max(0, Math.trunc(o.freshMs ?? TASKS_PREFETCH_FRESH_MS));
   const cacheOf = () => (o.getCache ? o.getCache() : getTasksOfflineCache());
   const readEnv = () => untrack(() => {
     const cache = cacheOf(), storeId = sync?.peek().storeId;
     const scope = o.getScope ? o.getScope(cache, storeId) : resolveTasksCacheScope({ client, cache, ...(storeId !== undefined ? { storeId } : {}) });
     return { cache, storeId, scope };
   });
-  const navOf = () => (o.getNavigator ? o.getNavigator() : (w?.navigator ?? (globalThis.navigator as TasksNavigatorLike | undefined))) ?? null;
-  const onGate = () => { if (!allowed()) cancelAll(); };
-  const bindConn = (n: TasksNetworkConnectionLike | null) => {
-    if (dead || n === conn) return;
-    conn?.removeEventListener?.('change', onGate);
-    (conn = n)?.addEventListener?.('change', onGate, { signal: sig });
-  };
+  const toPfScope = (s: TasksCacheScope) => ({
+    instanceId: s.instanceId,
+    principal: s.principalHash || s.viewer,
+    storeId: s.storeId,
+  });
+  const shared = getSharedTasksPrefetch(o.prefetch);
+  const initEnv = readEnv();
+  const scheduler = shared ?? createPrefetchScheduler({
+    client: client as PrefetchClient,
+    scope: toPfScope(initEnv.scope),
+    minFreshMs: freshMs,
+    ...(o.now ? { now: o.now } : {}),
+  });
+
+  const owned = new Set<string>();
+  const bySrc = new Map<TasksPrefetchDwellSource, { readonly id: string; readonly key: string }>();
+  const linkedByTask = new Map<string, string>();
+  let promotedId = '', ep = 0, dead = false, wasAuth = false, ownedAuthExpired = false;
+  let scKey: string | null = null, curC: TasksOfflineCacheLike | null = null;
+  let mo: MutationObserver | null = null, offSync: (() => void) | null = null;
+
   const allowed = (): boolean => {
-    if (dead || sig.aborted || o.hostSignal?.aborted) return false;
-    const nav = navOf(), c = nav?.connection ?? null;
-    bindConn(c);
-    return canTasksPrefetch({ client, doc, el, nav, connection: c, sync: sync?.peek(), disabled: o.isDisabled?.() === true });
+    if (dead || sig.aborted || o.hostSignal?.aborted || o.isDisabled?.() === true || st.authBlocked) return false;
+    if (docHidden(doc) || (el && paneHidden(el))) return false;
+    const s = sync?.peek();
+    return !s || (!isTasksSyncAuthRequired(s) && s.phase === 'live');
+  };
+  const dropKey = (k: string): void => {
+    if (!owned.delete(k)) return;
+    scheduler.cancel(k);
+  };
+  const dropTask = (id: string, key?: string): void => {
+    if (key) dropKey(key);
+    const tk = linkedByTask.get(id);
+    if (tk) dropKey(tk);
   };
   const cancelDwell = (src?: TasksPrefetchDwellSource, id?: string): void => {
-    for (const [s, d] of [...dw]) {
-      if ((!src || s === src) && (!id || d.k === id)) { clearTimeout(d.t); dw.delete(s); }
+    for (const [s, d] of [...bySrc]) {
+      if ((src && s !== src) || (id && d.id !== id)) continue;
+      bySrc.delete(s);
+      if (d.id !== promotedId && ![...bySrc.values()].some((x) => x.id === d.id)) dropTask(d.id, d.key);
     }
-    if (id && iq.includes(id) && ![...dw.values()].some((d) => d.k === id)) iq = iq.filter((k) => k !== id);
   };
-  const stopIdle = () => {
-    dt = clrT(dt);
-    if (rafId !== null) { w?.cancelAnimationFrame?.(rafId); rafId = null; }
-    if (p2) { const q = p2; p2 = null; q.dispose(); }
+  const cancelAll = (): void => {
+    ep++;
+    const keys = [...owned].reverse();
+    owned.clear();
+    bySrc.clear();
+    promotedId = '';
+    for (const k of keys) scheduler.cancel(k);
   };
-  const drop = (k: string, e: ActivePf, abort: boolean) => {
-    if (e.done) return;
-    e.done = true;
-    if (act.get(k) === e) act.delete(k);
-    if (abort) e.ac.abort();
-  };
-  const cancelAll = (clrCd = false): void => {
-    ep++; cancelDwell(); stopIdle(); yt = clrT(yt); yUntil = 0; iq = []; lq = [];
-    if (clrCd) { cd.clear(); cdGen = st.mutationGen; }
-    for (const [k, e] of [...act]) drop(k, e, true);
+  const resetOwnedScheduler = (reason: 'auth' | 'scope', scope?: TasksCacheScope): void => {
+    if (shared || dead) return;
+    if (reason === 'auth') { ownedAuthExpired = true; scheduler.setAuthState('expired'); return; }
+    if (!scope || !scheduler.setScope(toPfScope(scope))) {
+      scheduler.setAuthState('unverified');
+      if (!st.authBlocked) { ownedAuthExpired = false; scheduler.setAuthState('authenticated'); }
+    }
   };
   const syncScope = (): boolean => {
     if (dead) return false;
     const { cache, scope } = readEnv(), pk = scKey, pc = curC, wiped = syncTasksCacheScope(client, scope);
     const chg = wiped || (pk !== null && pk !== scope.key) || (pc !== null && pc !== cache);
     scKey = scope.key; curC = cache;
-    if (chg && !wiped) cancelAll(true);
+    if (chg) {
+      linkedByTask.clear();
+      if (!wiped) cancelAll();
+      resetOwnedScheduler('scope', scope);
+    }
     return chg;
   };
   const guard = (chk = true): boolean => {
@@ -8985,46 +8956,51 @@ export function createTasksDetailPrefetcher(o: TasksDetailPrefetcherOptions): Ta
     if (!allowed()) { cancelAll(); return false; }
     return true;
   };
-  const skip = (id: string, env = readEnv()): boolean => {
-    if (!id || id === o.getActiveTaskId?.() || act.has(id)) return true;
-    if (cdGen !== st.mutationGen) { cd.clear(); cdGen = st.mutationGen; }
-    const exp = cd.get(id);
-    if (exp !== undefined) { if (now() < exp) return true; cd.delete(id); }
-    if ((o.canFetchTask && !o.canFetchTask(id)) || hasInFlightTaskDetail(client, env.scope, id, env.storeId)) return true;
-    return isLruFresh(st, env.scope, id, env.cache, undefined, now(), freshMs, o.getRowMeta?.(id));
+  const isDetailFresh = (id: string, env: ReturnType<typeof readEnv>): boolean =>
+    hasInFlightTaskDetail(client, env.scope, id, env.storeId)
+    || isLruFresh(st, env.scope, id, env.cache, undefined, now(), freshMs, o.getRowMeta?.(id));
+  const threadIdOf = (id: string, detail?: TaskDetailPayload): string => {
+    if (detail) return (detail.discussion_thread_id ?? detail.thread_id ?? resolveTaskDiscussionThreadId(detail.task) ?? '').trim();
+    const lru = st.detailLru.get(id);
+    if (lru && lru.scopeKey === scKey) {
+      const t = (lru.detail.discussion_thread_id ?? lru.detail.thread_id ?? resolveTaskDiscussionThreadId(lru.detail.task) ?? '').trim();
+      if (t) return t;
+    }
+    return (o.getLinkedThreadId?.(id) ?? '').trim();
   };
-  const armYield = () => {
-    const rem = yUntil - now();
-    if (dead || yt !== null || rem <= 0 || (!iq.length && !lq.length)) return;
-    yt = setT(() => { yt = null; if (guard(false)) { pump(false, false); armIdle(); } }, rem);
+  const consume = (raw: string): void => {
+    const id = raw.trim();
+    if (!id) return;
+    const env = readEnv();
+    const dk = taskDetailUrl(id, env.storeId);
+    void scheduler.consume(dk);
+    owned.delete(dk);
+    const tid = threadIdOf(id);
+    const tk = linkedByTask.get(id) ?? (tid ? buildTaskLinkedThreadUrl(tid, env.storeId ?? env.scope.storeId) : '');
+    if (tk) { void scheduler.consume(tk); owned.delete(tk); }
+    if (promotedId === id) promotedId = '';
+    for (const [s, d] of [...bySrc]) if (d.id === id) bySrc.delete(s);
   };
-  const idleArmed = () => Boolean(p2 || rafId !== null || dt !== null);
-  const runP2 = () => {
-    if (!lq.length || p2 || act.size >= maxC || !guard(false)) return;
-    if (now() < yUntil || o.isBusy?.()) { armIdle(); return; }
-    const q = createQueue({
-      idleFallbackMs: idleFb, idleTimeoutMs: idleTo, onError: () => {},
-      host: {
-        now, setTimeout: (cb, ms) => setT(cb, ms) as unknown as number, clearTimeout: (id) => clearTimeout(id),
-        requestIdleCallback: iw.requestIdleCallback?.bind(iw), cancelIdleCallback: iw.cancelIdleCallback?.bind(iw),
-        isHidden: () => docHidden(doc) || Boolean(el && paneHidden(el)), onVisibilityChange: () => () => {},
-      },
-    });
-    (p2 = q).schedule('P2', () => {
-      if (p2 === q) { p2 = null; q.dispose(); }
-      if (!guard()) return;
-      if (now() < yUntil || o.isBusy?.()) armIdle(); else pump(true, false);
-    }, { key: 'pf', droppable: true, signal: sig });
+  const warmThread = (id: string, tid: string, storeId: string | undefined, source?: PrefetchIntentSource): string => {
+    const tk = buildTaskLinkedThreadUrl(tid, storeId);
+    const myEp = ep;
+    const run = (pCtx: PrefetchContext) => {
+      if (ep !== myEp || !allowed()) { owned.delete(tk); return undefined; }
+      return pCtx.fetch(tk, { headers: { accept: 'application/json' } }).finally(() => { owned.delete(tk); });
+    };
+    const ok = source
+      ? scheduler.intent(tk, run, { source, domain: `thread:${tid}` })
+      : scheduler.lookahead(tk, run, { domain: `thread:${tid}` });
+    if (ok) {
+      owned.add(tk);
+      lruSet(linkedByTask, id, tk, 32);
+      return tk;
+    }
+    return '';
   };
-  const armIdle = () => {
-    if (!lq.length || idleArmed() || act.size >= maxC || !guard(false)) return;
-    if (now() < yUntil) { armYield(); return; }
-    if (o.isBusy?.()) { dt = setT(() => { dt = null; armIdle(); }, yieldMs || 50); return; }
-    if (typeof w?.requestAnimationFrame === 'function') rafId = w.requestAnimationFrame(() => { rafId = null; runP2(); });
-    else runP2();
-  };
-  const fetchOne = async (id: string, env: ReturnType<typeof readEnv>, cs: AbortSignal, myEp: number): Promise<boolean> => {
-    const { cache, storeId, scope } = env, sEp = st.epoch, sMg = st.mutationGen, sSeq: number | undefined = undefined;
+  const fetchOne = async (id: string, key: string, env: ReturnType<typeof readEnv>, pCtx: PrefetchContext, myEp: number): Promise<void> => {
+    const cs = pCtx.signal;
+    const { cache, storeId, scope } = env, sEp = st.epoch, sMg = st.mutationGen;
     const ck = tasksDetailCacheKey(id, scope.storeId), lru = st.detailLru.get(id);
     let hint: { etag: string; cachedRaw: JsonValue; cachedParsed?: TaskDetailPayload } | null = null, inOc = false;
     if (lru && lru.scopeKey === scope.key) {
@@ -9037,108 +9013,132 @@ export function createTasksDetailPrefetcher(o: TasksDetailPrefetcherOptions): Ta
       const u = oc && oc.stale !== true ? unwrapTasksCachedPayload(oc.payload, scope, false) : null;
       if (u?.etag) { hint = { etag: u.etag, cachedRaw: u.raw }; inOc = true; }
     }
-    const r = await requestTaskDetail(client, id, storeId, cs, { scope, cache, prefetch: true, priority: 'low', ...hint });
-    if (cs.aborted || ep !== myEp || st.epoch !== sEp || st.mutationGen !== sMg || !allowed()) return true;
+    const r = await requestTaskDetail(client, id, storeId, cs, {
+      scope, cache, prefetch: true, priority: 'low', fetch: pCtx.fetch,
+      onPromote: () => { void scheduler.consume(key); owned.delete(key); },
+      ...hint,
+    });
+    if (cs.aborted || ep !== myEp || st.epoch !== sEp || st.mutationGen !== sMg || !allowed()) return;
     const aft = readEnv();
-    if (aft.scope.key !== scope.key || aft.cache !== cache) return true;
+    if (aft.scope.key !== scope.key || aft.cache !== cache) return;
     const m = o.getRowMeta?.(id);
-    if (r.parsed.task.id !== id || (m && isNewer(m.version, m.patchedAtGen ?? 0, r.parsed.task.version, sMg))) return false;
-    const asOfSeq = r.serverSeq ?? sSeq ?? null;
+    if (r.parsed.task.id !== id || (m && isNewer(m.version, m.patchedAtGen ?? 0, r.parsed.task.version, sMg))) return;
+    const asOfSeq = r.serverSeq ?? null;
     const wg = putTaskDetailLru(client, scope, r.parsed, {
       raw: r.raw, etag: r.etag, patchedAtGen: sMg, expectedEpoch: sEp,
-      fetchedAtMs: now(), asOfSeq, syncSeq: sSeq ?? null, fetchedMutGen: sMg, prefetched: !r.hadForeground,
+      fetchedAtMs: now(), asOfSeq, syncSeq: null, fetchedMutGen: sMg, prefetched: !r.hadForeground,
     });
-    if (wg === null || !cache || r.hadForeground) return true;
-    const mark = () => markTaskDetailPersisted(client, scope, id, wg, cache, ck, sEp);
-    if (r.notModified && inOc) mark();
-    else void putTasksPage(client, cache, scope, {
-      key: ck, scopeKey: 'tasks:detail', kind: 'tasks', raw: r.raw, etag: r.etag,
-      expectedEpoch: sEp, mirror: false, ...(asOfSeq !== null ? { asOfSeq } : {}),
-    }).then((ok) => { if (ok && ep === myEp) mark(); });
-    return true;
+    if (wg !== null && cache && !r.hadForeground) {
+      const mark = () => markTaskDetailPersisted(client, scope, id, wg, cache, ck, sEp);
+      if (r.notModified && inOc) mark();
+      else void putTasksPage(client, cache, scope, {
+        key: ck, scopeKey: 'tasks:detail', kind: 'tasks', raw: r.raw, etag: r.etag,
+        expectedEpoch: sEp, mirror: false, ...(asOfSeq !== null ? { asOfSeq } : {}),
+      }).then((ok) => { if (ok && ep === myEp) mark(); });
+    }
+    const tid = threadIdOf(id, r.parsed);
+    if (tid && !r.hadForeground && id !== o.getActiveTaskId?.() && allowed()) {
+      warmThread(id, tid, storeId ?? scope.storeId);
+    }
   };
-  const launch = (id: string, idle: boolean, env: ReturnType<typeof readEnv>) => {
-    if (skip(id, env)) return;
-    const e: ActivePf = { ac: new AbortController(), idle, done: false };
-    const sEp = st.epoch, myEp = ep, sk = env.scope.key;
-    act.set(id, e);
-    const fail = () => {
-      if (freshMs > 0 && !e.ac.signal.aborted && ep === myEp && st.epoch === sEp && scKey === sk) lruSet(cd, id, now() + freshMs, 64);
-    };
-    fetchOne(id, env, e.ac.signal, myEp).then(
-      (ok) => { if (!ok) fail(); },
-      (err: unknown) => { if (!(err instanceof TaskApiError && err.aborted)) fail(); },
-    ).finally(() => {
-      if (e.done) return;
-      drop(id, e, false);
-      if (!dead) { if (iq.length) pump(false, false); else if (lq.length) armIdle(); }
-    });
-  };
-  const pump = (idle: boolean, force: boolean) => {
-    if (!guard()) return;
-    if (now() < yUntil) { armYield(); return; }
+  const submit = (raw: string, source: PrefetchIntentSource, src?: TasksPrefetchDwellSource): boolean => {
+    const id = raw.trim();
+    if (dead || !id) { if (src) cancelDwell(src); return false; }
+    syncScope();
+    if (!guard(false)) return false;
+    if (!shared && ownedAuthExpired && !st.authBlocked) {
+      ownedAuthExpired = false;
+      scheduler.setAuthState('authenticated');
+    }
+    if (id === o.getActiveTaskId?.() || (o.canFetchTask && !o.canFetchTask(id))) {
+      if (src) cancelDwell(src);
+      return false;
+    }
     const env = readEnv();
-    if (force || !o.isPrimaryLoading?.()) {
-      while (act.size < maxC && iq.length) {
-        launch(iq.shift()!, false, env);
-        if (force && o.isPrimaryLoading?.()) break;
+    const inFlight = hasInFlightTaskDetail(client, env.scope, id, env.storeId);
+    const fresh = isLruFresh(st, env.scope, id, env.cache, undefined, now(), freshMs, o.getRowMeta?.(id));
+    if (src) {
+      const cur = bySrc.get(src);
+      if (cur && cur.id !== id) cancelDwell(src);
+      else if (cur && cur.id === id && owned.has(cur.key)) return true;
+    } else {
+      promotedId = id;
+    }
+    if (inFlight && !fresh) {
+      const key = taskDetailUrl(id, env.storeId);
+      if (!src && owned.has(key)) scheduler.intent(key, () => undefined, { source, domain: 'tasks' });
+      else if (!src && promotedId === id) promotedId = '';
+      return false;
+    }
+    if (fresh) {
+      const tid = threadIdOf(id);
+      const tk = tid ? warmThread(id, tid, env.storeId ?? env.scope.storeId, source) : '';
+      if (tk && src) bySrc.set(src, { id, key: tk });
+      else if (!tk) { if (src) cancelDwell(src); else if (promotedId === id) promotedId = ''; }
+      return Boolean(tk);
+    }
+    const key = taskDetailUrl(id, env.storeId);
+    const myEp = ep;
+    const ok = scheduler.intent(key, (pCtx) => {
+      if (ep !== myEp || !guard()) { owned.delete(key); return undefined; }
+      const curEnv = readEnv();
+      if (id === o.getActiveTaskId?.() || (o.canFetchTask && !o.canFetchTask(id)) || isDetailFresh(id, curEnv)) {
+        owned.delete(key);
+        return undefined;
       }
+      return fetchOne(id, key, curEnv, pCtx, myEp).finally(() => {
+        owned.delete(key);
+        if (promotedId === id) promotedId = '';
+      });
+    }, { source, domain: 'tasks' });
+    if (ok) {
+      owned.add(key);
+      if (src) bySrc.set(src, { id, key });
+    } else if (!src && promotedId === id) {
+      promotedId = '';
     }
-    if (idle && !o.isBusy?.()) while (act.size < maxC && lq.length) launch(lq.shift()!, true, env);
-    if (act.size < maxC && lq.length) armIdle();
+    return ok;
   };
-  const push = (id: string, front: boolean): boolean => {
-    const ex = act.get(id);
-    if (ex) { if (front) ex.idle = false; return false; }
-    if (skip(id)) return false;
-    iq = iq.filter((k) => k !== id); lq = lq.filter((k) => k !== id);
-    if (front) iq.unshift(id); else iq.push(id);
-    if (iq.length > 8) { if (front) iq.pop(); else iq.shift(); }
-    if (front && act.size >= maxC) {
-      let v: [string, ActivePf] | undefined;
-      for (const p of act) if (p[1].idle) v = p;
-      v ??= act.entries().next().value;
-      if (v) drop(v[0], v[1], true);
-    }
-    pump(false, front);
-    return true;
+  const onGate = () => { if (!allowed()) cancelAll(); };
+  const onWipe: TasksWipeListener = (reason) => {
+    scKey = st.activeScope?.key ?? null;
+    curC = null;
+    linkedByTask.clear();
+    cancelAll();
+    if (reason === 'auth') resetOwnedScheduler('auth');
+    else resetOwnedScheduler('scope', st.activeScope ?? undefined);
   };
-  const deferIdle = (ms = yieldMs): void => {
-    if (dead || (!lq.length && !idleArmed())) return;
-    stopIdle();
-    if (lq.length && allowed()) dt = setT(() => { dt = null; armIdle(); }, nn(ms, yieldMs));
-  };
-  const onWipe: TasksWipeListener = () => { scKey = st.activeScope?.key ?? null; curC = null; cancelAll(true); };
   const dispose = (): void => {
     if (dead) return;
     dead = true;
     st.pfWipe.delete(onWipe);
     offSync?.(); mo?.disconnect();
-    conn?.removeEventListener?.('change', onGate);
-    offSync = mo = conn = null;
-    cancelAll(true);
+    offSync = mo = null;
+    cancelAll();
+    linkedByTask.clear();
+    if (!shared) scheduler.dispose();
     o.signal.removeEventListener('abort', dispose);
     o.hostSignal?.removeEventListener('abort', dispose);
     ac.abort();
     maybeReleasePurgeSubscription(st);
   };
 
-  if (o.signal.aborted || o.hostSignal?.aborted) { dead = true; ac.abort(); }
-  else {
-    const init = readEnv();
-    syncTasksCacheScope(client, init.scope);
-    scKey = init.scope.key; curC = init.cache;
+  if (o.signal.aborted || o.hostSignal?.aborted) {
+    dead = true;
+    if (!shared) scheduler.dispose();
+    ac.abort();
+  } else {
+    syncTasksCacheScope(client, initEnv.scope);
+    scKey = initEnv.scope.key; curC = initEnv.cache;
     st.pfWipe.add(onWipe);
     ensurePurgeSubscription(st);
     o.signal.addEventListener('abort', dispose, { once: true });
     o.hostSignal?.addEventListener('abort', dispose, { once: true });
     doc?.addEventListener?.('visibilitychange', onGate, { signal: sig });
-    win?.addEventListener?.('offline', () => cancelAll(), { signal: sig });
-    win?.addEventListener?.('pagehide', () => cancelAll(), { signal: sig });
-    bindConn(navOf()?.connection ?? null);
-    if (el && typeof iw.MutationObserver === 'function') {
+    const MO = doc?.defaultView?.MutationObserver ?? globalThis.MutationObserver;
+    if (el && typeof MO === 'function') {
       try {
-        mo = new iw.MutationObserver(onGate);
+        mo = new MO(onGate);
         for (let c: HTMLElement | null = el; c; c = c.parentElement) {
           mo.observe(c, { attributes: true, attributeFilter: PANE_ATTRS });
           if (c === doc?.body) break;
@@ -9152,10 +9152,14 @@ export function createTasksDetailPrefetcher(o: TasksDetailPrefetcherOptions): Ta
           if (auth) {
             wasAuth = true;
             if (!st.wipeListeners.size && !st.authBlocked) clearTasksMemoryCache(client, 'auth', cacheOf());
-            else { st.authBlocked = true; cancelAll(true); }
+            else { st.authBlocked = true; cancelAll(); resetOwnedScheduler('auth'); }
             return;
           }
-          if (wasAuth && ph === 'live') { wasAuth = false; st.authBlocked = false; }
+          if (wasAuth && ph === 'live') {
+            wasAuth = false;
+            st.authBlocked = false;
+            if (!shared && !dead) { ownedAuthExpired = false; scheduler.setAuthState('authenticated'); }
+          }
           syncScope();
           if (ph !== 'live') cancelAll();
         });
@@ -9164,70 +9168,18 @@ export function createTasksDetailPrefetcher(o: TasksDetailPrefetcherOptions): Ta
   }
 
   return {
-    get activeCount() { return act.size; },
-    get queuedCount() { return iq.length + lq.length; },
-    get pendingDwellCount() { return dw.size; },
+    scheduler,
     canPrefetch: allowed,
     syncScope,
-    dwell(raw, src = 'pointer') {
-      const id = raw.trim();
-      if (dead || !id) { cancelDwell(src); return; }
-      syncScope();
-      if (!guard(false)) return;
-      if (skip(id)) { cancelDwell(src); return; }
-      const cur = dw.get(src);
-      if (cur?.k === id) return;
-      if (cur) clearTimeout(cur.t);
-      const t = setT(() => {
-        if (dw.get(src)?.t === t) dw.delete(src);
-        if (guard()) push(id, false);
-      }, dwellMs);
-      dw.set(src, { k: id, t });
-    },
+    dwell(raw, src = 'pointer') { submit(raw, src === 'pointer' ? 'hover' : 'keyboard', src); },
     cancelDwell,
-    prefetchNow(raw) {
-      const id = raw.trim();
-      if (dead || !id) return false;
-      syncScope();
-      cancelDwell(undefined, id);
-      if (!guard(false)) return false;
-      yt = clrT(yt); yUntil = 0;
-      const ok = push(id, true);
-      if (lq.length || p2 || rafId !== null) deferIdle();
-      return ok;
-    },
-    scheduleIdle(ids) {
-      if (dead) return;
-      syncScope();
-      if (!guard(false)) return;
-      const env = readEnv(), aid = o.getActiveTaskId?.() ?? '', seen = new Set<string>(), next: string[] = [];
-      for (const raw of ids) {
-        if (seen.size >= TASKS_PREFETCH_IDLE_TOP_N) break;
-        const id = raw.trim();
-        if (!id || id === aid || seen.has(id) || (o.canFetchTask && !o.canFetchTask(id))) continue;
-        seen.add(id);
-        if (!iq.includes(id) && !skip(id, env)) next.push(id);
-      }
-      if (next.length === lq.length && next.every((id, i) => id === lq[i]) && (!next.length || idleArmed() || yt !== null || act.size >= maxC)) return;
-      stopIdle();
-      lq = next;
-      if (lq.length) armIdle();
-    },
-    deferIdle,
+    prefetchNow(raw) { return submit(raw, 'pointerdown'); },
+    consume,
     yieldToNavigation(yo) {
       if (dead) return;
       const keep = yo?.keepKey?.trim() || '';
-      cancelDwell(); stopIdle(); yt = clrT(yt); iq = [];
-      if (keep) lq = lq.filter((k) => k !== keep);
-      for (const [k, e] of [...act]) if (k === keep) e.idle = false; else drop(k, e, true);
-      const ms = nn(yo?.ms, yieldMs);
-      yUntil = ms > 0 ? now() + ms : 0;
-      if (yUntil) armYield();
-    },
-    resume() {
-      if (!guard(false)) return;
-      if (iq.length) pump(false, false);
-      if (lq.length) armIdle();
+      if (keep) consume(keep);
+      cancelAll();
     },
     cancelAll,
     dispose,
@@ -10296,6 +10248,8 @@ export interface TasksUiHost {
   readonly subscribeStoreDelta?: TasksSubscribeStoreDelta;
   readonly minRefreshIntervalMs?: number;
   readonly offlineCache?: TasksOfflineCacheLike | null;
+  readonly prefetch?: PrefetchScheduler;
+  readonly setIdleWarmHint?: (kind: 'unread_channel' | 'needs_you', value: string | null) => void;
   readonly cacheScope?: TasksCacheScopeInput;
   readonly getSetting?: (path: string) => unknown;
   readonly getViewerUserName?: () => string;
@@ -12531,6 +12485,10 @@ export function mountTasksDetail(
     const threadChannel = curDetail.thread_channel?.trim() || t.channel?.trim() || 'main';
     activeThreadId = threadId;
     activeThreadChannel = threadChannel;
+    if (threadId) {
+      const thPf = getSharedTasksPrefetch(host?.prefetch);
+      if (thPf) void thPf.consume(buildTaskLinkedThreadUrl(threadId, thPf.scope.storeId));
+    }
     if (threadKey === lastThreadKey) return;
     lastThreadKey = threadKey;
 
@@ -13813,6 +13771,8 @@ export function mountTasksDetail(
     reqMutGen = curMutGen;
     const callSig = AbortSignal.any([sig, myAc.signal]);
     const cacheKey = tasksDetailCacheKey(taskId, scope.storeId);
+    const detailPf = getSharedTasksPrefetch(host?.prefetch);
+    if (detailPf) void detailPf.consume(taskDetailUrl(taskId, scope.storeId));
     const startedEpoch = getTasksCacheEpoch(client);
     const startedMutGen = curMutGen;
     const startedDetailMutGen = detailMutGen;
@@ -14412,6 +14372,7 @@ export interface TasksBoardHost extends TasksUiHost {
   readonly summarySignal?: ReadonlySignal<TasksSummarySnapshot | null>;
   readonly getBadgeCount?: () => number;
   readonly forceInlineDetail?: boolean;
+  readonly keyEngine?: Pick<KeyEngine, 'chordsFor' | 'formatChord'>;
 }
 
 export interface TasksBoardHandle {
@@ -14668,6 +14629,7 @@ function sortedSetKey(s: ReadonlySet<string> | ReadonlyMap<string, unknown>): st
 function ensureBoardComponents(): void {
   ensureTasksComponents();
   defineFilterBox();
+  defineKbd();
 }
 
 export function mountTasksBoard(
@@ -15063,18 +15025,33 @@ export function mountTasksBoard(
     explore: doc.createElement('button'),
     pipeline: doc.createElement('button'),
   };
-  for (const [id, label, keyHint] of [['global', 'Global', '1'], ['explore', 'Explore', '2'], ['pipeline', 'Pipeline', '3']] as const) {
+  const soloTabKbds: Array<{ readonly btn: HTMLButtonElement; readonly label: string; readonly cmd: string; readonly kbd: ImpKbd }> = [];
+  for (const [id, label] of [['global', 'Global'], ['explore', 'Explore'], ['pipeline', 'Pipeline']] as const) {
     const btn = soloTabBtns[id];
     btn.type = 'button';
     btn.className = 'imp-tasks-solo-tab';
     btn.setAttribute('role', 'tab');
     btn.dataset['tabId'] = id;
     const lbl = mkEl('span', '', label);
-    const kbd = mkEl('kbd', 'imp-tasks-kbd', keyHint);
+    const kbd = doc.createElement('imp-kbd') as ImpKbd;
+    kbd.className = 'imp-tasks-kbd';
     btn.append(lbl, kbd);
+    soloTabKbds.push({ btn, label, cmd: `tasks.tab.${id}`, kbd });
     btn.addEventListener('click', () => setTab(id), { signal: sig });
     soloTabs.append(btn);
   }
+  const syncSoloTabKbds = (): void => {
+    const ke = host?.keyEngine;
+    for (const { btn, label, cmd, kbd } of soloTabKbds) {
+      const chord = ke?.chordsFor(cmd)[0] ?? '';
+      if (kbd.chord !== chord) kbd.chord = chord;
+      if (kbd.hidden !== !chord) kbd.hidden = !chord;
+      const next = chord && ke ? `${label} (${ke.formatChord(chord)})` : label;
+      if (btn.title !== next) btn.title = next;
+    }
+  };
+  syncSoloTabKbds();
+  doc.addEventListener('imp-workbench-keymap', syncSoloTabKbds, { signal: sig });
 
   const filterBox = doc.createElement('imp-filter-box') as ImpFilterBox;
   filterBox.id = `imp-tasks-filter-${++tasksFilterSeq}`;
@@ -15179,7 +15156,6 @@ export function mountTasksBoard(
       lastKnownScrollTop = scrollEl.scrollTop ?? 0;
     }
     prefetcher.cancelDwell('pointer');
-    prefetcher.deferIdle();
   }, { passive: true, signal: sig });
   const bannerBox = mkEl('div', 'imp-tasks-banner');
   const contentEl = mkEl('div', 'imp-tasks-content');
@@ -15222,7 +15198,7 @@ export function mountTasksBoard(
     },
     onReveal: () => {
       flushPendingDeepLink();
-      scheduleIdlePrefetch();
+      syncNeedsYouHint();
     },
   });
   const pinNavKey = (key: string | null): void => {
@@ -15234,15 +15210,11 @@ export function mountTasksBoard(
       virtHost.setPinned(null, null);
     }
   };
-  const isPrimaryBoardLoading = (): boolean => loading || reqAc !== null || reloadQ.isPending();
-  const isPrefetchBusy = (): boolean =>
-    isPrimaryBoardLoading()
-    || doneLoading
-    || inFlightBoardActions.size > 0
-    || inFlightTriageTokens.size > 0
-    || inFlightApprovalIds.size > 0;
+  const canPrefetchTask = (id: string): boolean =>
+    !pendingTaskPatches.has(id) && !hasUnackedTaskCreate(peekTasksOutbox(outboxState), id);
   const prefetcher = createTasksDetailPrefetcher({
     client, signal: sig, ...(host?.signal ? { hostSignal: host.signal } : {}),
+    ...(host?.prefetch ? { prefetch: host.prefetch } : {}),
     doc, el: shell, sync: syncSig, getCache,
     getScope: (cache, storeId) => getScope(storeId, cache),
     getActiveTaskId: () => route.task,
@@ -15250,20 +15222,22 @@ export function mountTasksBoard(
       const row = currentTaskIndex.get(id);
       return row ? { version: row.version, patchedAtGen: localTaskPatches.get(id)?.clientGen ?? 0 } : null;
     },
-    canFetchTask: (id) => !pendingTaskPatches.has(id) && !hasUnackedTaskCreate(peekTasksOutbox(outboxState), id),
-    isPrimaryLoading: isPrimaryBoardLoading,
-    isBusy: isPrefetchBusy,
+    getLinkedThreadId: (id) => {
+      const row = currentTaskIndex.get(id);
+      return row ? resolveTaskDiscussionThreadId(row) : null;
+    },
+    canFetchTask: canPrefetchTask,
     isDisabled: () => !inTasksSig.peek() || host?.getSetting?.('plugins.tasks.enabled') === false,
   });
   const yieldNav = (keep = route.task): void => prefetcher.yieldToNavigation(keep ? { keepKey: keep } : undefined);
-  function scheduleIdlePrefetch(): void {
-    if (sig.aborted || !boardInitialized || !hasLoadedData || !inTasksSig.peek() || latchedTab !== 'global') {
-      prefetcher.scheduleIdle([]);
-    } else if (isPrefetchBusy()) {
-      prefetcher.deferIdle();
-    } else {
-      prefetcher.scheduleIdle(visibleNeedsYouTaskIds);
+  function syncNeedsYouHint(): void {
+    if (!host?.setIdleWarmHint || sig.aborted) return;
+    if (!boardInitialized || !hasLoadedData || latchedTab !== 'global') {
+      host.setIdleWarmHint('needs_you', null);
+      return;
     }
+    const top = visibleNeedsYouTaskIds.find((id) => id && id !== route.task && canPrefetchTask(id));
+    host.setIdleWarmHint('needs_you', top ? taskDetailUrl(top, syncSig?.peek().storeId) : null);
   }
   const passiveLo = { passive: true, signal: sig };
   const pfIdOf = (t: EventTarget | null | undefined): string => resolveTaskPrefetchTarget(t ?? null, contentEl);
@@ -15927,7 +15901,6 @@ export function mountTasksBoard(
     if (opts.requireOnline && isOffline()) { warnOffline('complete this action', Boolean(opts.oneWay)); return; }
     const token = ++boardActionSeq, g = storeGen;
     inFlightBoardActions.set(itemKey, { action: actionId, token });
-    prefetcher.deferIdle();
     errorMsg = null;
     const opt = opts.onOptimistic ? opts.onOptimistic(token) : null;
     if (!opt) { renderBanner(); syncCardBusyByKey(itemKey); }
@@ -15966,7 +15939,7 @@ export function mountTasksBoard(
       else { syncCardBusyByKey(itemKey); renderBanner(); }
       settleMutErr(wt, info.status, info.safe, opts.errorTitle);
       if (info.status === 409) void reloadFresh();
-      else scheduleIdlePrefetch();
+      else syncNeedsYouHint();
     }
   }
 
@@ -17696,7 +17669,7 @@ export function mountTasksBoard(
           const sid = `g:ny:${r}`;
           for (const entry of items) {
             pushNav(entry.key, useVirt ? [[sid, entry.key]] : undefined);
-            if (entry.kind === 'task' && visibleNeedsYouTaskIds.length < TASKS_PREFETCH_IDLE_TOP_N * 4) {
+            if (entry.kind === 'task' && visibleNeedsYouTaskIds.length < 8) {
               visibleNeedsYouTaskIds.push(entry.task.id);
             }
           }
@@ -18862,7 +18835,7 @@ export function mountTasksBoard(
     renderBody(viewer);
     flushPendingDeepLink();
     syncInlineDrawer();
-    scheduleIdlePrefetch();
+    syncNeedsYouHint();
   }
 
   function applyColdSummaryTabIfNeeded(summary: TasksSummarySnapshot | null): boolean {
@@ -18991,7 +18964,7 @@ export function mountTasksBoard(
     lastBodyKey = ''; lastBannerKey = '';
     dataRev = null; lastProfileCacheKey = ''; cachedNeedsYou = null; cachedNeedsYouKey = '';
     visibleNeedsYouTaskIds = [];
-    prefetcher.cancelAll(true);
+    prefetcher.cancelAll();
     lastBodySummaryTuple = null; lastShortcuts = null;
     cardCache.clear(); approvalCardCache.clear(); shellCache.clear(); ageMap.clear();
     navEntries = []; navByKey = new Map();
@@ -19137,7 +19110,6 @@ export function mountTasksBoard(
     };
 
     if (!append && !offline) syncTracker.markFetchStarted();
-    prefetcher.deferIdle();
 
     let resolveReq = (): void => {};
     reqPromise = new Promise<void>((r) => { resolveReq = r; });
@@ -19397,7 +19369,7 @@ export function mountTasksBoard(
         const alive = !sig.aborted && !myAc.signal.aborted;
         if (!reloadQ.finish(alive, (bp) => load(false, { bypassEtag: bp }))) {
           if (!sig.aborted && (pendingDeepLinkFocus || pendingDeepLinkTask)) flushPendingDeepLink();
-          if (alive) { prefetcher.resume(); scheduleIdlePrefetch(); }
+          if (alive) syncNeedsYouHint();
         }
       }
       resolveReq();
@@ -19734,31 +19706,24 @@ export function mountTasksBoard(
     return false;
   }
 
-  const keyEngine = createKeyEngine({
-    preset: 'minimal',
-    target: null,
-    signal: sig,
-    getDoor: () => 'read',
-    onDispatch: ({ command }) => {
-      if (command === 'tasks.tab.global') setTab('global');
-      else if (command === 'tasks.tab.explore') setTab('explore');
-      else if (command === 'tasks.tab.pipeline') setTab('pipeline');
-      else if (command === 'tasks.cursor.next') moveCursor(1);
-      else if (command === 'tasks.cursor.prev') moveCursor(-1);
-      else if (command === 'tasks.search') openPageSearch();
-    },
-  });
-  const baseWhen = "view.id == 'tasks' && !focus.editable && !focus.capture && !overlay.open";
-  keyEngine.register([
-    { chord: '1', command: 'tasks.tab.global', when: baseWhen, layer: 'plugin' },
-    { chord: '2', command: 'tasks.tab.explore', when: baseWhen, layer: 'plugin' },
-    { chord: '3', command: 'tasks.tab.pipeline', when: baseWhen, layer: 'plugin' },
-    { chord: 'j', command: 'tasks.cursor.next', when: baseWhen, layer: 'plugin' },
-    { chord: 'k', command: 'tasks.cursor.prev', when: baseWhen, layer: 'plugin' },
-    { chord: '/', command: 'tasks.search', when: baseWhen, layer: 'plugin' },
-  ], { signal: sig });
+  const hasBlockingOverlay = (): boolean => Boolean(createDlg.open) || hasTasksBlockingOverlay(doc, shell);
+  const isBlockedKeyTarget = (rawTarget: Element | null, isPlainEsc = false): boolean => {
+    const impSel = rawTarget?.closest?.('imp-select') as (ImpSelect | null) | undefined;
+    return Boolean(
+      isEditableElement(rawTarget)
+      || isRovingTypeaheadActive(rawTarget)
+      || rawTarget?.closest?.('imp-omnibox, imp-composer, imp-filter-box, [data-focus-capture]:not([data-focus-capture="false"])')
+      || (impSel && (!isPlainEsc || impSel.open || impSel.hasAttribute('open'))),
+    );
+  };
 
-  if (typeof ctx.registerCommand === 'function') {
+  // Remappable chords live in plugins/tasks/plugin.toml [[ui.shortcuts]] over the shared Workbench KeyEngine.
+  const registerBoardCmd = typeof host?.registerCommand === 'function'
+    ? (spec: CommandSpec): void => { host.registerCommand!(spec, sig); }
+    : typeof ctx.registerCommand === 'function'
+      ? (spec: CommandSpec): void => { ctx.registerCommand(spec); }
+      : null;
+  if (registerBoardCmd) {
     const cmds = [
       ['tasks.tab.global', 'Tasks: Global', 'Switch to the Global Tasks tab.', () => setTab('global')],
       ['tasks.tab.explore', 'Tasks: Explore', 'Switch to the Explore Tasks tab.', () => setTab('explore')],
@@ -19772,42 +19737,36 @@ export function mountTasksBoard(
       }],
     ] as const;
     for (const [id, title, description, fn] of cmds) {
-      ctx.registerCommand({ id, title, description, door: 'read', capabilities: ['ui.navigate'], run: () => { fn(); return { value: true }; } });
+      registerBoardCmd({
+        id,
+        title,
+        description,
+        category: 'Tasks',
+        door: 'read',
+        capabilities: ['ui.navigate'],
+        run: (_args: Record<string, unknown>, cmdCtx?: CommandContext) => {
+          if (sig.aborted || !inTasksSig.peek()) return { value: false };
+          if (cmdCtx?.source === 'keyboard') {
+            const t = cmdCtx.target ?? doc.activeElement;
+            if (isBlockedKeyTarget(t) || isEditableElement(doc.activeElement) || hasBlockingOverlay()) return { value: false };
+          }
+          fn();
+          return { value: true };
+        },
+      });
     }
   }
-
-  const hasBlockingOverlay = (): boolean => Boolean(createDlg.open) || hasTasksBlockingOverlay(doc, shell);
 
   const handledKeyEvents = new WeakSet<Event>();
   const onBoardKeyDown = (ev: KeyboardEvent): void => {
     if (handledKeyEvents.has(ev)) return;
     handledKeyEvents.add(ev);
     if (sig.aborted || !inTasksSig.peek()) return;
-    prefetcher.deferIdle();
     if (ev.defaultPrevented || isImeComposing(ev)) return;
     if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
     const rawTarget = (ev.target instanceof Element ? ev.target : null) ?? doc.activeElement;
     const isPlainEsc = ev.key === 'Escape' && !ev.shiftKey;
-    const impSel = rawTarget?.closest?.('imp-select') as (ImpSelect | null) | undefined;
-    if (
-      isEditableElement(rawTarget)
-      || isRovingTypeaheadActive(rawTarget)
-      || rawTarget?.closest?.('imp-omnibox')
-      || rawTarget?.closest?.('imp-composer')
-      || rawTarget?.closest?.('imp-filter-box')
-      || rawTarget?.closest?.('[data-focus-capture]')
-      || (impSel && (!isPlainEsc || impSel.open || impSel.hasAttribute('open')))
-    ) {
-      return;
-    }
-    if (hasBlockingOverlay()) return;
-
-    if (ev.key === '1' || ev.key === '2' || ev.key === '3' || ev.key === 'j' || ev.key === 'k' || ev.key === '/') {
-      if (ev.shiftKey && ev.key !== '/') return;
-      keyEngine.setContext('view.id', 'tasks');
-      keyEngine.handleKeyDown(ev);
-      return;
-    }
+    if (isBlockedKeyTarget(rawTarget, isPlainEsc) || hasBlockingOverlay()) return;
     if ((ev.key === 'ArrowDown' || ev.key === 'ArrowUp') && rawTarget && scrollEl.contains(rawTarget)) {
       ev.preventDefault();
       moveCursor(ev.key === 'ArrowDown' ? 1 : -1);
@@ -19996,7 +19955,7 @@ export function mountTasksBoard(
     });
     if (!wasInTasks && virtHost.hasSections()) virtHost.sync(false);
     if (prevTask && !next.task) restoreAfterDrawerClose();
-    if (taskOnlyChange && next.task !== prevTask) scheduleIdlePrefetch();
+    if (taskOnlyChange && next.task !== prevTask) syncNeedsYouHint();
   });
 
   const stopEpoch = effect(() => {
@@ -20038,7 +19997,7 @@ export function mountTasksBoard(
       if (sig.aborted || reloadT.hidden()) return;
       if (virtHost.hasSections() && inTasksSig.peek()) virtHost.sync(false);
       if (reloadT.takeDirty()) reloadT.schedule(false);
-      else scheduleIdlePrefetch();
+      else syncNeedsYouHint();
     }, { signal: sig });
   }
   const stopSync = syncSig
@@ -20070,7 +20029,7 @@ export function mountTasksBoard(
         }
         if (decision.recoveredLive) invalidateTasksDetailFreshness(client);
         if (decision.action === 'none' || (hasDeltaFilter && !decision.recoveredLive)) {
-          if (becameLive && hasLoadedData && !isPrefetchBusy()) scheduleIdlePrefetch();
+          if (becameLive && hasLoadedData) syncNeedsYouHint();
           return;
         }
         if (decision.recoveredLive) olderOfflineUncached = false;

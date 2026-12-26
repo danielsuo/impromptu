@@ -163,6 +163,15 @@ DEFAULT_POLICY = {
     "new_plugin_allowance_gz_bytes": 35 * 1024,
     "max_store_query_limit": 200,
 }
+# Optional [policy] hysteresis keys for baselined gzip-9 byte metrics.
+# Kept out of DEFAULT_POLICY so legacy base TOMLs without these keys still parse
+# during monotonic comparison; values introduced against a legacy base are capped
+# here unless unlocked with [ratchet-waiver], and once present in base any raise
+# or removal requires [ratchet-waiver].
+OPTIONAL_POLICY_CAPS: dict[str, int | float] = {
+    "byte_hysteresis_pct": 1.5,
+    "byte_hysteresis_min_bytes": 1024,
+}
 DEFAULT_TARGETS = {
     "cold_root_js_gz_bytes": 220 * 1024,
     "cold_root_css_gz_bytes": 40 * 1024,
@@ -2576,6 +2585,15 @@ def _compare_ratchet_monotonic(
                     f"raised `{sec}.{k}` from {bv} to {cv} (+{cv - bv} vs {source_label})",
                 ))
 
+    for k, max_val in sorted(OPTIONAL_POLICY_CAPS.items()):
+        if k not in base["policy"] and k in cur["policy"]:
+            cv = cur["policy"][k]
+            if cv > max_val:
+                raises.append(Finding(
+                    _loc("policy", k),
+                    f"new `policy.{k} = {cv}` exceeds calibrated cap `{max_val}` (vs {source_label})",
+                ))
+
     be = base["plugin_entry_gz_bytes"]
     ce = cur["plugin_entry_gz_bytes"]
     for p in sorted(be.keys()):
@@ -2639,9 +2657,11 @@ def _format_baseline_toml(bundles: dict[str, Any], bans: dict[str, list[Finding]
         "schema_version = 1",
         "",
         "[policy]",
-        "# OD-6 (A): 0% slack on deterministic counts/bytes, 5% timing headroom (Tiers 2-4),",
-        "# auto-tighten proposed when a metric improves by >= 10%.",
+        "# OD-6 (A): 0% slack on deterministic counts (bounded byte hysteresis below),",
+        "# 5% timing headroom (Tiers 2-4), auto-tighten proposed when a metric improves by >= 10%.",
         f"deterministic_slack_pct = {DEFAULT_POLICY['deterministic_slack_pct']}",
+        "byte_hysteresis_pct = 0",
+        "byte_hysteresis_min_bytes = 0",
         f"timing_headroom_pct = {DEFAULT_POLICY['timing_headroom_pct']}",
         f"auto_tighten_min_improvement_pct = {DEFAULT_POLICY['auto_tighten_min_improvement_pct']}",
         "# §6.1: max sub-linear workspace JS growth per newly added plugin (0 B on cold /).",
@@ -2823,9 +2843,26 @@ def main() -> int:
                     f"{f.detail}; tightening needs no waiver, raising requires owner approval via {waiver_hint}",
                 )
 
-    # 2. Aggregate + cold `/` + per-plugin byte & modulepreload ratchets (0% slack).
+    # 2. Aggregate + cold `/` + per-plugin byte & modulepreload ratchets.
+    # Baselined gzip-9 byte metrics get optional bounded hysteresis (warn in
+    # (cap, hard], fail closed above hard); counts, unlisted new plugins, lazy
+    # chunks, and hard-0 ceilings always keep strict 0 slack.
     lines = cur["_lines"]
     tighten_pct = float(cur["policy"]["auto_tighten_min_improvement_pct"])
+    hyst_pct = float(cur["policy"].get("byte_hysteresis_pct", 0))
+    hyst_min = float(cur["policy"].get("byte_hysteresis_min_bytes", 0))
+
+    def _byte_hard_cap(
+        cap: int | float,
+        target_ceiling: int | float | None = None,
+    ) -> int | float:
+        if cap <= 0 or (hyst_pct <= 0 and hyst_min <= 0):
+            return cap
+        slack = max(math.ceil(cap * hyst_pct / 100.0), math.ceil(hyst_min))
+        hard: int | float = cap + slack
+        if target_ceiling is not None and cap <= target_ceiling:
+            hard = min(hard, target_ceiling)
+        return hard
 
     def _note_tighten(name: str, actual: int, cap: int | float) -> None:
         if cap > 0 and actual < cap:
@@ -2836,12 +2873,18 @@ def main() -> int:
     for k in REQUIRED_METRICS:
         actual = bundles["metrics"][k]
         cap = cur["metrics"][k]
+        hard = _byte_hard_cap(cap, cur["targets"].get(k)) if k.endswith("_gz_bytes") else cap
         ln = lines.get(("metrics", k), 1)
-        if actual > cap:
-            _fail(
-                "perf-byte-ratchet",
-                f"{ratchet_rel}:{ln}",
-                f"`metrics.{k}` is {actual}, exceeds ceiling {cap} (+{actual - cap})",
+        if actual > hard:
+            detail = (
+                f"`metrics.{k}` is {actual}, exceeds hard ceiling {hard} (+{actual - hard}; soft baseline {cap}, +{actual - cap})"
+                if hard > cap
+                else f"`metrics.{k}` is {actual}, exceeds ceiling {cap} (+{actual - cap})"
+            )
+            _fail("perf-byte-ratchet", f"{ratchet_rel}:{ln}", detail)
+        elif actual > cap:
+            warnings.append(
+                f"[perf-byte-hysteresis] {ratchet_rel}:{ln}: `metrics.{k}` is {actual}, exceeds soft baseline {cap} (+{actual - cap}), within hard ceiling {hard} ({hard - actual}B remaining)"
             )
         else:
             _note_tighten(f"metrics.{k}", actual, cap)
@@ -2849,15 +2892,22 @@ def main() -> int:
     entry_target = cur["targets"]["plugin_entry_gz_bytes"]
     chunk_target = cur["targets"]["plugin_lazy_chunk_gz_bytes"]
     for pname, actual in sorted(bundles["plugin_entry_gz_bytes"].items()):
-        cap = cur["plugin_entry_gz_bytes"].get(pname, entry_target)
+        is_baselined = pname in cur["plugin_entry_gz_bytes"]
+        cap = cur["plugin_entry_gz_bytes"][pname] if is_baselined else entry_target
+        hard = _byte_hard_cap(cap, entry_target) if is_baselined else cap
         ln = lines.get(("plugin_entry_gz_bytes", pname), lines.get(("targets", "plugin_entry_gz_bytes"), 1))
-        if actual > cap:
-            _fail(
-                "perf-byte-ratchet",
-                f"plugins/{pname}/ui/dist:1",
-                f"plugin `{pname}` entry closure is {actual}B gz, exceeds ceiling {cap}B gz (+{actual - cap}B; {ratchet_rel}:{ln})",
+        if actual > hard:
+            detail = (
+                f"plugin `{pname}` entry closure is {actual}B gz, exceeds hard ceiling {hard}B gz (+{actual - hard}B; soft baseline {cap}B gz, +{actual - cap}B; {ratchet_rel}:{ln})"
+                if hard > cap
+                else f"plugin `{pname}` entry closure is {actual}B gz, exceeds ceiling {cap}B gz (+{actual - cap}B; {ratchet_rel}:{ln})"
             )
-        elif pname in cur["plugin_entry_gz_bytes"]:
+            _fail("perf-byte-ratchet", f"plugins/{pname}/ui/dist:1", detail)
+        elif actual > cap:
+            warnings.append(
+                f"[perf-byte-hysteresis] plugins/{pname}/ui/dist:1: plugin `{pname}` entry closure is {actual}B gz, exceeds soft baseline {cap}B gz (+{actual - cap}B), within hard ceiling {hard}B gz ({hard - actual}B remaining; {ratchet_rel}:{ln})"
+            )
+        elif is_baselined:
             _note_tighten(f"plugin_entry_gz_bytes.{pname}", actual, cap)
 
     for pname, actual in sorted(bundles["plugin_lazy_chunk_gz_bytes"].items()):

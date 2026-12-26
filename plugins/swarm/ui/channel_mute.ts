@@ -293,6 +293,31 @@ export const SWARM_LOADING_DELAY_MS = LOADING_DELAY_MS;
 export const SWARM_DETAIL_LRU_MAX = 8;
 
 const OFFLINE_CACHE_KEY = Symbol.for('imp.offlineCache.v1');
+const PREFETCH_KEY = Symbol.for('imp.prefetch.v1');
+type IdleWarmHintFn = (kind: 'unread_channel' | 'needs_you', value: string | null) => void;
+const idleWarmHintByBus = new WeakMap<object, IdleWarmHintFn>();
+
+/** Reads the host-published `@imp/core/prefetch` scheduler via `Symbol.for('imp.prefetch.v1')`. */
+export function getSharedPrefetch(): import('@imp/core/prefetch.js').PrefetchScheduler | undefined {
+  const raw = (globalThis as Record<symbol, unknown>)[PREFETCH_KEY];
+  if (!raw || typeof raw !== 'object') return undefined;
+  const p = raw as Partial<import('@imp/core/prefetch.js').PrefetchScheduler>;
+  return typeof p.intent === 'function' && typeof p.cancel === 'function' && typeof p.consume === 'function'
+    ? (p as import('@imp/core/prefetch.js').PrefetchScheduler)
+    : undefined;
+}
+
+/** Registers the Workbench host's post-boot `idleWarm` hint callback on a Swarm bus. */
+export function setBusIdleWarmHint(bus: object, fn: IdleWarmHintFn, signal?: AbortSignal): void {
+  if (signal?.aborted) return;
+  idleWarmHintByBus.set(bus, fn);
+  signal?.addEventListener('abort', () => { if (idleWarmHintByBus.get(bus) === fn) idleWarmHintByBus.delete(bus); }, { once: true });
+}
+
+/** Publishes a top-3 `idleWarm` hint to the Workbench host if registered on `bus`. */
+export function emitBusIdleWarmHint(bus: object | undefined, kind: 'unread_channel' | 'needs_you', value: string | null): void {
+  if (bus) idleWarmHintByBus.get(bus)?.(kind, value);
+}
 const MAX_ETAG_ENTRIES = 64;
 const JSON_ACCEPT = 'application/json';
 
@@ -503,6 +528,7 @@ interface InflightGet {
   promise: Promise<SwarmGetResult>;
   refs: number;
   settled: boolean;
+  onPromote?: (() => void) | undefined;
 }
 
 const inflightByClient = new WeakMap<object, Map<string, InflightGet>>();
@@ -723,7 +749,7 @@ export function watchSwarmCacheScope(opts: {
     const auth = isSwarmAuthBlocked(s);
     const scopeChanged = prevKey !== null && (prevKey !== key || (prevCache !== null && cache !== prevCache));
     const seqReset = !scopeChanged && prevEpoch !== null && ep !== prevEpoch;
-    const becameLive = prevPhase !== '' && prevPhase !== 'live' && phase === 'live' && !auth;
+    const becameLive = prevPhase !== '' && (prevPhase !== 'live' || prevAuth) && phase === 'live' && !auth;
     const oldPart = prevPart;
     prevKey = key;
     prevPart = part;
@@ -847,6 +873,8 @@ export interface SwarmGetOptions {
   readonly cacheKey?: string | undefined;
   readonly fallbackJson?: unknown;
   readonly priority?: RequestPriority | undefined;
+  readonly fetch?: ((path: string, init?: RequestInit) => Promise<Response>) | undefined;
+  readonly onPromote?: (() => void) | undefined;
 }
 
 /** Coalesces concurrent identical GETs per `(client, partition, url)` with ref-counted per-caller abort. */
@@ -872,13 +900,14 @@ export function singleFlightGet(
     const myEpoch = wipeEpoch;
     const headers: Record<string, string> = { accept: JSON_ACCEPT };
     if (sentEtag) headers['if-none-match'] = sentEtag;
-    const fn = client.fetch.bind(client);
+    const fn = opts.fetch ?? client.fetch.bind(client);
     const created: InflightGet = {
       ac,
       part,
       url,
       refs: 0,
       settled: false,
+      onPromote: opts.fetch ? opts.onPromote : undefined,
       promise: null as unknown as Promise<SwarmGetResult>,
     };
     if (!bypass) bucket.set(key, created);
@@ -922,6 +951,11 @@ export function singleFlightGet(
 
   const shared = entry;
   shared.refs += 1;
+  if (!opts.fetch && shared.onPromote) {
+    const promote = shared.onPromote;
+    shared.onPromote = undefined;
+    promote();
+  }
   return new Promise<SwarmGetResult>((resolve, reject) => {
     let done = false;
     const release = (): void => {
@@ -958,6 +992,8 @@ export async function fetchSwarmSnap<T>(opts: {
   readonly fallbackOnError?: boolean;
   readonly awaitSave?: boolean;
   readonly getSeq?: (data: T) => number | undefined;
+  readonly fetch?: ((path: string, init?: RequestInit) => Promise<Response>) | undefined;
+  readonly onPromote?: (() => void) | undefined;
   readonly map: (raw: unknown) => T;
 }): Promise<{ readonly ok: true; readonly status: number; readonly data: T } | { readonly ok: false; readonly status: number; readonly error: string }> {
   const { client, url, snapName, storeId, signal: sig, map } = opts;
@@ -987,6 +1023,7 @@ export async function fetchSwarmSnap<T>(opts: {
       signal: sig,
       cache: opts.cache,
       cacheKey: key,
+      ...(opts.fetch ? { fetch: opts.fetch, priority: 'low' as const, ...(opts.onPromote ? { onPromote: opts.onPromote } : {}) } : {}),
       ...(peeked ? { fallbackJson: peeked.payload } : {}),
     });
     if (r.ok) {

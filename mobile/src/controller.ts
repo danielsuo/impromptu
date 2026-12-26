@@ -1718,6 +1718,10 @@ export class ZoneAController {
         this.#emit();
         return;
       }
+      case 'host_constraints': {
+        // Applied to :root and @imp/core/prefetch by attachZoneAHostConstraints.
+        return;
+      }
     }
   }
 
