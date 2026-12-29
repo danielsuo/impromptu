@@ -1,5 +1,5 @@
 {
-  "asset_manifest_hash": "af09a979502d50d9",
+  "asset_manifest_hash": "92603161ea1322ca",
   "assets": {
     "ui/boot.css": {
       "bytes": 11345,
@@ -156,25 +156,25 @@
       "sha256": "f1573c8b748875753c7613425c65f624072b738f3b9f4a086bfbea2e947cf8b9"
     },
     "ui/components/decision_card.css": {
-      "bytes": 27640,
-      "gzip_bytes": 3382,
+      "bytes": 39624,
+      "gzip_bytes": 4786,
       "mime": "text/css; charset=utf-8",
-      "sha16": "528f7ec200190a04",
-      "sha256": "528f7ec200190a04f5a68e4aac49a0b0737d29920511c074a2603e7b2a73343c"
+      "sha16": "6e6f9786a0166a11",
+      "sha256": "6e6f9786a0166a11ba8f21cfabc7df76f8a256875513966b54b5630e8f9f0472"
     },
     "ui/components/decision_card.js": {
-      "bytes": 25402,
-      "gzip_bytes": 8175,
+      "bytes": 26968,
+      "gzip_bytes": 8980,
       "mime": "text/javascript; charset=utf-8",
-      "sha16": "0e07fea7ac0b8bfb",
-      "sha256": "0e07fea7ac0b8bfb66594297aae122b5cd386012b0791383e1405d5da723e880"
+      "sha16": "9ae91befce356826",
+      "sha256": "9ae91befce3568265738ed9fc2d850a27a730771328274766c9c08d798710158"
     },
     "ui/components/decision_commit.js": {
-      "bytes": 20041,
-      "gzip_bytes": 6618,
+      "bytes": 20124,
+      "gzip_bytes": 6662,
       "mime": "text/javascript; charset=utf-8",
-      "sha16": "e639722382a44a13",
-      "sha256": "e639722382a44a1375540224fce1b6ed34aafc4a6ba59c03115e65a754c447c8"
+      "sha16": "844b51a6ab17286e",
+      "sha256": "844b51a6ab17286ee11836858a1e1ced6278afb06e6725193caa67efdf087a88"
     },
     "ui/components/dial_helpers.js": {
       "bytes": 1793,
@@ -1271,21 +1271,21 @@
   },
   "generated_docs": {
     "custom-elements.json": {
-      "bytes": 442127,
-      "gzip_bytes": 30213,
+      "bytes": 442311,
+      "gzip_bytes": 30227,
       "mime": "application/json",
-      "sha16": "a75746af6b8d6ba0",
-      "sha256": "a75746af6b8d6ba085164d8a06440f81f3194a0cbe0dce079768c85ca0b1f43d"
+      "sha16": "57abac542e04ea6c",
+      "sha256": "57abac542e04ea6ca9ea7f033a97dea94ae51a4a302678ee2cb0987f6c43e9a5"
     },
     "llms.txt": {
-      "bytes": 16201,
-      "gzip_bytes": 5442,
+      "bytes": 16226,
+      "gzip_bytes": 5450,
       "mime": "text/plain; charset=utf-8",
-      "sha16": "56662d358b7c312f",
-      "sha256": "56662d358b7c312fb97e6ddadfd98b5dfa8348213e04e0dee23cd6ebccc912d3"
+      "sha16": "0ac86b5af914d561",
+      "sha256": "0ac86b5af914d56188bca7e3578a9511c1c90c97acb68b5e789f2cbbcbf74d1a"
     }
   },
   "schema_version": 1,
   "theme_bootstrap": "(()=>{try{const r=document.documentElement;let s=null;try{s=localStorage.getItem(\"imp:theme\");}catch{}\nconst t=s?s.trim():'',d=!t?{}:t==='light'||t==='dark'?{theme:'default',scheme:t}:JSON.parse(t);if(!d||typeof d!=='object')return;\nconst id=typeof d.theme==='string'?d.theme:d.id,domTh=r.getAttribute('data-theme');if(typeof id==='string'&&/^[a-z][a-z0-9-]{1,31}$/.test(id))r.setAttribute('data-theme',id);else if(!t&&!domTh)r.setAttribute('data-theme','terminal-one-dark');\nconst sc=d.scheme??d.colorScheme,domSc=r.getAttribute('data-scheme');if(sc==='light'||sc==='dark'){r.setAttribute('data-scheme',sc);r.style.colorScheme=sc;}else if(t){r.removeAttribute('data-scheme');r.style.colorScheme='light dark';}else if(domSc==='light'||domSc==='dark'){r.style.colorScheme=domSc;}else if(!domTh){r.setAttribute('data-scheme','dark');r.style.colorScheme='dark';}\nif(d.contrast==='more'||d.contrast==='normal')r.setAttribute('data-contrast',d.contrast);\nconst cl=(v,a,b)=>Math.round(Math.min(b,Math.max(a,v))*1e3)/1e3;\nif(typeof d.density==='number'&&Number.isFinite(d.density))r.style.setProperty('--imp-density',String(cl(d.density,0.8,1.25)));\nif(typeof d.textScale==='number'&&Number.isFinite(d.textScale))r.style.setProperty('--imp-text-scale',String(cl(d.textScale,0.85,2)));\nconst m=typeof d.motionScale==='number'&&Number.isFinite(d.motionScale)?cl(d.motionScale,0,10):d.reducedMotion===true?0:d.reducedMotion===false?1:null;\nif(m!==null){r.setAttribute('data-motion',m===0?'reduce':'full');r.style.setProperty('--imp-motion-scale',String(m));}\nconst b={more:['#ffffff','#050607'],default:['#fbfbfa','#101012'],'warm-paper':['#f7f3ed','#17130f'],terminal:['#f2f5f4','#0c1110'],'terminal-one-dark':['#f3f4f6','#282c34']},k=r.getAttribute('data-theme')||'terminal-one-dark',th=Object.hasOwn(b,k)?k:'default',rs=r.getAttribute('data-scheme'),dk=sc==='dark'||(sc!=='light'&&rs==='dark')||(sc!=='light'&&rs!=='light'&&typeof matchMedia==='function'&&matchMedia('(prefers-color-scheme:dark)').matches),hc=d.contrast==='more'||(d.contrast!=='normal'&&typeof matchMedia==='function'&&matchMedia('(prefers-contrast:more)').matches),hex=(hc?b.more:b[th])[dk?1:0],cs=sc==='light'||sc==='dark'?sc:rs==='light'||rs==='dark'?rs:'light dark';if(typeof document.querySelectorAll==='function'){const ms=document.querySelectorAll('meta[name=\"theme-color\"]');if(ms.length){ms[0].removeAttribute?.('media');ms[0].setAttribute('content',hex);for(let i=1;i<ms.length;i++)ms[i].remove?.();}}if(typeof document.querySelector==='function'){const cm=document.querySelector('meta[name=\"color-scheme\"]'),ml=document.querySelector('link[rel=\"manifest\"]');if(cm)cm.setAttribute('content',cs);if(ml)ml.setAttribute('href','/manifest.webmanifest?theme='+th+'&scheme='+(dk?'dark':'light')+'&contrast='+(hc?'more':'normal'));}if(t&&typeof document.cookie==='string')document.cookie='imp_theme='+th+'.'+(sc==='light'||sc==='dark'?sc:'system')+'.'+(d.contrast==='normal'||d.contrast==='more'?d.contrast:'system')+'.'+(dk?'d':'l')+';path=/;max-age=31536000;SameSite=Lax';\n}catch{}})();",
-  "ui_version": "af09a979502d50d9"
+  "ui_version": "92603161ea1322ca"
 }

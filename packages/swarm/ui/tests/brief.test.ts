@@ -2460,6 +2460,11 @@ describe('packages/swarm/ui Brief (task-417)', () => {
       getAttribute(k: string): string | null { return this.attrs.get(k) ?? null; }
       hasAttribute(k: string): boolean { return this.attrs.has(k); }
       removeAttribute(k: string): void { this.attrs.delete(k); }
+      toggleAttribute(k: string, force?: boolean): boolean {
+        const on = force === undefined ? !this.attrs.has(k) : force;
+        if (on) this.attrs.set(k, ''); else this.attrs.delete(k);
+        return on;
+      }
       appendChild<T extends DomNode>(c: T): T { c.remove(); c.parentNode = this; this.childNodes.push(c); return c; }
       append(...cs: Array<DomNode | string>): void {
         for (const c of cs) {

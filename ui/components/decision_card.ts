@@ -1,6 +1,16 @@
 // <imp-decision-card> — Shared lazy Light-DOM decision/triage card primitive and pure DOM helpers.
 
 import { deriveDecisionDiscussionThreadId } from './decision_commit';
+import {
+  type DictationTargetRegistration,
+  OMNIBOX_SEND_ICON,
+  attachSendFocusGuard,
+  isImeComposing,
+  makeIcon,
+  registerDictationTarget,
+  settleComposerFocusAfterSend,
+  syncSendActionButton,
+} from './omnibox_helpers';
 
 export const IMP_DECISION_CARD_TAG = 'imp-decision-card' as const;
 
@@ -331,7 +341,7 @@ export interface RenderCanonicalDecisionOptions {
   readonly onChoose?: (option: CanonicalDecisionOption, note: string) => void | boolean | Promise<boolean>;
   readonly onAskQuestion?: (question: string) => void | boolean | Promise<boolean>;
   readonly onOtherDirection?: (text: string) => void | boolean | Promise<boolean>;
-  readonly onDiscuss?: () => void | boolean | Promise<boolean>;
+  readonly onDiscuss?: (message?: string) => void | boolean | Promise<boolean>;
   readonly onOpenThread?: ((threadId: string, channel?: string) => void) | undefined;
   readonly onPingLead?: () => void;
   readonly onSnooze?: (anchor: HTMLElement) => void;
@@ -382,7 +392,10 @@ const EVIDENCE_KIND_LABEL: Readonly<Record<DecisionEvidenceKind, string>> = Obje
   thread: 'Thread',
 });
 
-const NOTE_PLACEHOLDER = 'Write a custom reply or note\u2026';
+const DISCUSS_PLACEHOLDER = 'Something else or discuss\u2026';
+const RESOLVE_PLACEHOLDER = 'Custom reply to decide\u2026';
+const OTHER_PLACEHOLDER = 'Something else\u2026';
+const ASK_PLACEHOLDER = 'Ask a question\u2026';
 const HOUR_MS = 3_600_000;
 
 /** Returns the single shared Snooze preset menu (`1h` / `4h` / `Tomorrow 9 AM` / `1 week`). */
@@ -524,7 +537,7 @@ export function buildCanonicalDecisionAction(
     | { readonly kind: 'choose'; readonly option: CanonicalDecisionOption; readonly note?: string }
     | { readonly kind: 'ask_question'; readonly question: string }
     | { readonly kind: 'other_direction'; readonly text: string }
-    | { readonly kind: 'start_discussion'; readonly channel?: string; readonly clientOpId?: string },
+    | { readonly kind: 'start_discussion'; readonly channel?: string; readonly message?: string; readonly clientOpId?: string },
   expectedVersion?: number,
 ): DecisionActionSpec {
   const path = `/api/inbox/${encodeURIComponent(decision.decision_id)}/respond`;
@@ -563,14 +576,16 @@ export function buildCanonicalDecisionAction(
     };
   }
   if (intent.kind === 'start_discussion') {
-    const ch = dcStr(intent.channel), op = dcStr(intent.clientOpId);
+    const ch = dcStr(intent.channel);
+    const msg = dcStr(intent.message);
+    const op = dcStr(intent.clientOpId);
     return {
       id: 'start_discussion',
       label: 'Discuss',
       door: 'two_way',
       method: 'POST',
       path,
-      body: { action: 'start_discussion', ...(ch ? { channel: ch } : {}), ...(op ? { client_op_id: op } : {}), ...ver },
+      body: { action: 'start_discussion', ...(ch ? { channel: ch } : {}), ...(msg ? { message: msg } : {}), ...(op ? { client_op_id: op } : {}), ...ver },
       resolves: false,
     };
   }
@@ -650,8 +665,15 @@ function mkDcBtn(doc: Document, variant: string, action: string, label: string, 
   return b;
 }
 
-function mkLabeledPara(doc: Document, cls: string, part: string, key: string, text: string): HTMLElement {
-  const p = el(doc, 'p', cls, part);
+function mkLabeledPara(
+  doc: Document,
+  cls: string,
+  part: string,
+  key: string,
+  text: string,
+  tag: 'p' | 'span' = 'p',
+): HTMLElement {
+  const p = el(doc, tag, cls, part);
   const k = el(doc, 'span', 'imp-decision-card-key');
   k.textContent = key;
   p.append(k, doc.createTextNode(` ${text}`));
@@ -663,74 +685,174 @@ function bindEv(target: EventTarget, type: string, fn: (ev: Event) => void, sign
   target.addEventListener(type, fn, signal ? { signal } : undefined);
 }
 
+type ComposerMode = 'discuss' | 'other' | 'ask';
+
+function resolveComposerMode(
+  opts: RenderCanonicalDecisionOptions,
+  isOpen: boolean,
+  discTid: string,
+): ComposerMode | null {
+  if (!isOpen) return null;
+  if (!discTid && opts.onDiscuss) return 'discuss';
+  if (opts.onOtherDirection) return 'other';
+  if (opts.onAskQuestion) return 'ask';
+  return null;
+}
+
+function composerPlaceholder(mode: ComposerMode, discTid: string): string {
+  if (mode === 'discuss') return DISCUSS_PLACEHOLDER;
+  if (mode === 'ask') return ASK_PLACEHOLDER;
+  return discTid ? RESOLVE_PLACEHOLDER : OTHER_PLACEHOLDER;
+}
+
 interface CanonicalCardState {
+  doc: Document;
   decisionId: string;
   sig: string;
   opts: RenderCanonicalDecisionOptions;
+  isOpen: boolean;
+  discTid: string;
   draft: string;
   composing: boolean;
   detailsOpen: boolean;
-  otherOpen: boolean;
   otherErr: string;
-  otherId: string;
   input: HTMLInputElement | null;
-  otherBox: HTMLElement | null;
+  compRoot: HTMLElement | null;
+  compBar: HTMLElement | null;
+  compMeta: HTMLElement | null;
   otherErrEl: HTMLElement | null;
-  otherBtn: HTMLElement | null;
+  sendBtn: HTMLButtonElement | null;
+  compAc: AbortController | null;
+  dictReg: DictationTargetRegistration | null;
+  detached: boolean;
   busyBtns: HTMLElement[];
   snoozeBtn: HTMLElement | null;
   pending: boolean;
 }
 
-let dcOtherSeq = 0;
 const cardStates = new WeakMap<HTMLElement, CanonicalCardState>();
+
+function disposeCardComposer(st: CanonicalCardState): void {
+  st.dictReg?.dispose();
+  st.dictReg = null;
+  st.compAc?.abort();
+  st.compAc = null;
+}
+
+function syncCardMeta(st: CanonicalCardState): void {
+  const meta = st.compMeta;
+  if (!meta) return;
+  let allHidden = true;
+  for (const child of Array.from(meta.children)) {
+    if (!(child as HTMLElement).hidden) { allHidden = false; break; }
+  }
+  meta.hidden = allHidden;
+}
 
 function setCardErr(st: CanonicalCardState, msg: string): void {
   st.otherErr = msg;
   if (st.otherErrEl) { st.otherErrEl.textContent = msg; st.otherErrEl.hidden = !msg; }
   if (st.input) { if (msg) st.input.setAttribute('aria-invalid', 'true'); else st.input.removeAttribute('aria-invalid'); }
+  syncCardMeta(st);
 }
 
-function setCardOtherOpen(st: CanonicalCardState, open: boolean, focus?: 'input' | 'btn'): void {
-  st.otherOpen = open;
-  if (st.otherBox) st.otherBox.hidden = !open;
-  if (st.otherBtn) st.otherBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
-  if (!open) setCardErr(st, '');
-  if (focus === 'input') st.input?.focus?.({ preventScroll: true });
-  else if (focus === 'btn') st.otherBtn?.focus?.({ preventScroll: true });
+function syncCardDictation(st: CanonicalCardState): void {
+  const want = Boolean(
+    st.compRoot && st.sendBtn && st.input && st.compAc
+    && !st.compAc.signal.aborted && !st.opts.signal?.aborted
+    && !st.opts.busy && !st.detached,
+  );
+  if (!want) {
+    if (st.dictReg) { st.dictReg.dispose(); st.dictReg = null; }
+    return;
+  }
+  if (st.dictReg) return;
+  st.dictReg = registerDictationTarget(
+    st.doc,
+    {
+      root: st.compRoot!,
+      insertBefore: st.sendBtn!,
+      statusContainer: st.compMeta,
+      inputs: [st.input!],
+    },
+    st.compAc!.signal,
+  );
+}
+
+function stopCardDictationOnSend(st: CanonicalCardState): void {
+  if (!st.compRoot || typeof CustomEvent !== 'function') return;
+  st.compRoot.dispatchEvent(new CustomEvent('imp-before-submit', { bubbles: false }));
+}
+
+function syncCardSend(st: CanonicalCardState): void {
+  if (!st.sendBtn) return;
+  const dis = Boolean(st.opts.busy || st.pending);
+  const text = (st.input ? st.input.value : st.draft).trim();
+  const busy = String(st.pending);
+  st.sendBtn.setAttribute('aria-busy', busy);
+  st.sendBtn.dataset['busy'] = busy;
+  if (st.compBar) st.compBar.setAttribute('aria-busy', busy);
+  syncSendActionButton(st.sendBtn, dis || !text);
 }
 
 function syncCardBusy(st: CanonicalCardState): void {
   const dis = Boolean(st.opts.busy || st.pending);
   for (const b of st.busyBtns) setDisabled(b, dis);
+  if (st.input) setDisabled(st.input, dis);
+  syncCardSend(st);
+  syncCardDictation(st);
 }
 
 function runCardSubmit(
   st: CanonicalCardState,
   res: void | boolean | Promise<boolean>,
   clearOnOk: boolean,
+  keepFocus?: boolean,
 ): void {
   const finish = (ok: boolean): void => {
     if (clearOnOk && ok) {
       st.draft = '';
-      if (st.input) {
-        st.input.value = '';
-        st.input.placeholder = NOTE_PLACEHOLDER;
-      }
-      setCardOtherOpen(st, false);
+      if (st.input) st.input.value = '';
+      setCardErr(st, '');
       st.opts.onDraftChange?.('');
+    }
+    syncCardBusy(st);
+    if (clearOnOk && ok && keepFocus !== undefined) {
+      settleComposerFocusAfterSend(st.input, st.sendBtn, keepFocus);
     }
   };
   if (res && typeof (res as Promise<boolean>).then === 'function') {
     st.pending = true;
     syncCardBusy(st);
     void (res as Promise<boolean>).then(
-      (ok) => { st.pending = false; finish(ok === true); syncCardBusy(st); },
+      (ok) => { st.pending = false; finish(ok === true); },
       () => { st.pending = false; syncCardBusy(st); },
     );
   } else if (res === true) {
     finish(true);
   }
+}
+
+function submitCardText(st: CanonicalCardState, keepFocus: boolean): void {
+  if (st.pending || st.opts.busy || st.composing) return;
+  const mode = resolveComposerMode(st.opts, st.isOpen, st.discTid);
+  if (!mode) return;
+  let text = (st.input ? st.input.value : st.draft).trim();
+  if (!text) {
+    setCardErr(st, mode === 'ask' ? 'Enter a question before sending.' : 'Enter a response before sending.');
+    st.input?.focus?.({ preventScroll: true });
+    return;
+  }
+  stopCardDictationOnSend(st);
+  text = (st.input ? st.input.value : st.draft).trim();
+  if (!text) return;
+  setCardErr(st, '');
+  const res = mode === 'discuss'
+    ? st.opts.onDiscuss?.(text)
+    : mode === 'other'
+      ? st.opts.onOtherDirection?.(text)
+      : st.opts.onAskQuestion?.(text);
+  runCardSubmit(st, res, true, mode === 'discuss' ? false : keepFocus);
 }
 
 /**
@@ -744,7 +866,10 @@ export function syncCanonicalDecisionHost(
   opts: Omit<RenderCanonicalDecisionOptions, 'host'> = {},
 ): boolean {
   if (!isCanonicalDecision(raw)) {
+    const prev = cardStates.get(host);
+    if (prev) disposeCardComposer(prev);
     host.hidden = true;
+    delete host.dataset['dockSnooze'];
     cardStates.delete(host);
     if (host.firstChild) host.replaceChildren();
     return false;
@@ -754,11 +879,12 @@ export function syncCanonicalDecisionHost(
 }
 
 /**
- * Renders a full-context canonical `Decision` body (`headline`, `context`, `if_ignored`,
- * safe-URL `evidence[]` chips, collapsible `technical_details`, inline `Clarifying` Q&A thread,
- * untruncated typed `options[]` cards with primary highlight strictly on `recommended_option_id`,
- * and unified `Choose <Option>` / `Something else…` / `Ask a question` / `Discuss` / `Ping lead` / `Snooze`
- * controls). Preserves note draft, `<details>` open state, and focus across unchanged re-renders.
+ * Renders a compact canonical `Decision` body (`headline` + header-tucked `Snooze`/`Ping lead`,
+ * `context`, `if_ignored`, safe-URL `evidence[]` chips, collapsible `technical_details`, inline
+ * `Clarifying` Q&A thread, a hairline-divided stack of untruncated 1-click `options[]` rows with
+ * accent highlight strictly on `recommended_option_id`, and a single inline composer bar sharing
+ * the Omnibox dictation mic & send helpers). Preserves draft, `<details>` open state, and focus
+ * across unchanged re-renders.
  */
 export function renderCanonicalDecisionCard(
   doc: Document,
@@ -785,12 +911,13 @@ export function renderCanonicalDecisionCard(
           : {}),
         ...(openTh && !opts.onDiscuss
           ? {
-              onDiscuss: async (): Promise<boolean> => {
+              onDiscuss: async (message?: string): Promise<boolean> => {
                 const detTid = deriveDecisionDiscussionThreadId(decision.decision_id);
+                const msg = dcStr(message);
                 let resTid = detTid, resCh = baseCh;
                 const sp = buildCanonicalDecisionAction(
                   decision,
-                  { kind: 'start_discussion', ...(baseCh ? { channel: baseCh } : {}), clientOpId: `disc-${detTid}` },
+                  { kind: 'start_discussion', ...(baseCh ? { channel: baseCh } : {}), ...(msg ? { message: msg } : {}), clientOpId: `disc-${detTid}` },
                   expVer,
                 );
                 const ok = await onAct(sp, (json) => {
@@ -828,27 +955,37 @@ export function renderCanonicalDecisionCard(
   let st = cardStates.get(box);
   const sameId = st?.decisionId === decision.decision_id;
   if (!st || !sameId) {
+    if (st) disposeCardComposer(st);
     st = {
+      doc,
       decisionId: decision.decision_id,
       sig: '',
       opts,
+      isOpen,
+      discTid,
       draft: opts.draft ?? '',
       composing: false,
       detailsOpen: false,
-      otherOpen: Boolean(opts.draft?.trim()),
       otherErr: '',
-      otherId: `imp-dc-other-${++dcOtherSeq}`,
       input: null,
-      otherBox: null,
+      compRoot: null,
+      compBar: null,
+      compMeta: null,
       otherErrEl: null,
-      otherBtn: null,
+      sendBtn: null,
+      compAc: null,
+      dictReg: null,
+      detached: false,
       busyBtns: [],
       snoozeBtn: null,
       pending: false,
     };
     cardStates.set(box, st);
   } else {
+    st.doc = doc;
     st.opts = opts;
+    st.isOpen = isOpen;
+    st.discTid = discTid;
     if (st.input) st.draft = st.input.value;
     else if (opts.draft !== undefined) st.draft = opts.draft;
   }
@@ -891,6 +1028,8 @@ export function renderCanonicalDecisionCard(
   }
   st.sig = sig;
   const cur = st;
+  disposeCardComposer(cur);
+  cur.snoozeBtn = cur.compRoot = cur.compBar = cur.compMeta = cur.otherErrEl = cur.sendBtn = null;
   const wasFocused = Boolean(cur.input && doc.activeElement === cur.input);
   const nodes: HTMLElement[] = [];
   const busyBtns: HTMLElement[] = [];
@@ -903,16 +1042,53 @@ export function renderCanonicalDecisionCard(
     return bn;
   };
   const mkOpenThBtn = (variant: string): HTMLElement => {
-    const b = mkDcBtn(doc, variant, 'open-discussion-thread', 'Open thread \u2192');
+    const b = mkDcBtn(doc, variant, 'open-discussion-thread', 'Open thread \u2192', 'imp-decision-card-thread-btn');
     b.dataset['threadId'] = discTid;
     bindEv(b, 'imp-action', () => { cur.opts.onOpenThread?.(discTid, dcStr(cur.opts.channel) || undefined); }, opts.signal);
     return b;
   };
 
-  if (!opts.hideHeadline && decision.headline.trim()) {
+  const headlineText = decision.headline.trim();
+  const hasHead = !opts.hideHeadline && Boolean(headlineText);
+  const hasHeadActs = isOpen && Boolean(opts.onPingLead || opts.onSnooze);
+  const snzLbl = dcStr(opts.snoozeLabel) || 'Snooze';
+  const dockSnooze = !hasHead && isOpen && Boolean(opts.onSnooze) && !opts.onPingLead && snzLbl === 'Snooze';
+  if (dockSnooze) box.dataset['dockSnooze'] = 'true'; else delete box.dataset['dockSnooze'];
+
+  let headActs: HTMLElement | null = null;
+  if (hasHeadActs) {
+    headActs = el(doc, 'div', 'imp-decision-card-head-actions', 'decision-head-actions');
+    if (opts.onPingLead) {
+      const ping = mkDcBtn(doc, 'ghost', 'ping-lead', 'Ping lead', 'imp-decision-card-head-btn');
+      bindEv(ping, 'imp-action', () => { cur.opts.onPingLead?.(); }, opts.signal);
+      headActs.appendChild(ping);
+    }
+    if (opts.onSnooze) {
+      const snz = mkDcBtn(doc, 'ghost', 'snooze', snzLbl, 'imp-decision-card-head-btn');
+      if (opts.snoozeMenuId) {
+        snz.setAttribute('aria-haspopup', 'menu');
+        snz.setAttribute('aria-expanded', 'false');
+        snz.setAttribute('aria-controls', opts.snoozeMenuId);
+      }
+      snz.setAttribute('aria-label', `${snzLbl} ${headlineText || 'decision'}`);
+      bindEv(snz, 'imp-action', () => { cur.opts.onSnooze?.(snz); }, opts.signal);
+      cur.snoozeBtn = snz;
+      headActs.appendChild(snz);
+    }
+  }
+
+  if (hasHead) {
     const h = el(doc, 'h3', 'imp-decision-card-headline', 'decision-headline');
-    h.textContent = decision.headline.trim();
-    nodes.push(h);
+    h.textContent = headlineText;
+    if (headActs) {
+      const headRow = el(doc, 'div', 'imp-decision-card-head', 'decision-head');
+      headRow.append(h, headActs);
+      nodes.push(headRow);
+    } else {
+      nodes.push(h);
+    }
+  } else if (headActs) {
+    nodes.push(headActs);
   }
 
   if (!isOpen) {
@@ -927,11 +1103,13 @@ export function renderCanonicalDecisionCard(
     nodes.push(bn);
   } else {
     if (isDisc) {
-      nodes.push(mkBanner('decision-discussing-banner', 'info', 'Discussing', 'Discussion thread open. You can still decide below.'));
+      const bn = mkBanner('decision-discussing-banner', 'info', 'Discussing', 'Thread open');
+      if (opts.onOpenThread) bn.appendChild(mkOpenThBtn('ghost'));
+      nodes.push(bn);
     }
     if (stName === 'clarifying' && (!isDisc || qa.some((c) => !dcStr(c.answer)))) {
       const who = dcStr(opts.requestedBy) || 'lead';
-      nodes.push(mkBanner('decision-clarifying-banner', 'info', 'Clarifying', `Waiting for ${who}'s answer to your question. Options stay open below.`));
+      nodes.push(mkBanner('decision-clarifying-banner', 'info', 'Clarifying', `Waiting for ${who}'s answer.`));
     }
   }
 
@@ -1036,200 +1214,160 @@ export function renderCanonicalDecisionCard(
 
   const recId = (decision.recommended_option_id ?? '').trim();
   const rationale = (decision.recommendation_rationale ?? '').trim();
+  const canChoose = isOpen && Boolean(opts.onChoose);
   if (options.length) {
     const optList = el(doc, 'div', 'imp-decision-card-options', 'decision-options');
     for (const opt of options) {
       const isRec = Boolean(recId && opt.id === recId);
       const isOneWay = opt.door === 'one_way';
-      const card = el(doc, 'div', 'imp-decision-card-option', 'decision-option');
-      card.dataset['optionId'] = opt.id;
-      card.dataset['door'] = isOneWay ? 'one_way' : 'two_way';
-      if (isRec) card.dataset['recommended'] = 'true';
-      if (!isOpen && chosenId && opt.id === chosenId) card.dataset['chosen'] = 'true';
+      const row = canChoose
+        ? el<HTMLButtonElement>(doc, 'button', 'imp-decision-card-option', 'decision-option')
+        : el(doc, 'div', 'imp-decision-card-option', 'decision-option');
+      row.dataset['optionId'] = opt.id;
+      row.dataset['door'] = isOneWay ? 'one_way' : 'two_way';
+      if (isRec) row.dataset['recommended'] = 'true';
+      if (!isOpen && chosenId && opt.id === chosenId) row.dataset['chosen'] = 'true';
 
-      const head = el(doc, 'div', 'imp-decision-card-option-head');
+      const content = el(doc, 'span', 'imp-decision-card-option-content');
+      const head = el(doc, 'span', 'imp-decision-card-option-head');
       const lbl = el(doc, 'span', 'imp-decision-card-option-label', 'decision-option-label');
       lbl.textContent = opt.label;
-      const badges = el(doc, 'span', 'imp-decision-card-option-badges');
-      if (isRec) badges.appendChild(mkDcBadge(doc, 'ok', 'Recommended', 'decision-recommended-badge'));
-      badges.appendChild(mkDcBadge(doc, isOneWay ? 'danger' : 'neutral', isOneWay ? 'One-way' : 'Two-way', 'decision-door-badge'));
-      head.append(lbl, badges);
-      card.appendChild(head);
+      head.appendChild(lbl);
+      if (isRec || isOneWay) {
+        const badges = el(doc, 'span', 'imp-decision-card-option-badges');
+        if (isRec) badges.appendChild(mkDcBadge(doc, 'accent', 'Recommended', 'decision-recommended-badge'));
+        if (isOneWay) badges.appendChild(mkDcBadge(doc, 'danger', 'One-way', 'decision-door-badge'));
+        head.appendChild(badges);
+      }
+      content.appendChild(head);
 
       const sum = (opt.summary ?? '').trim();
       if (sum) {
-        const sp = el(doc, 'p', 'imp-decision-card-option-text', 'decision-option-summary');
+        const sp = el(doc, 'span', 'imp-decision-card-option-text', 'decision-option-summary');
         sp.textContent = sum;
-        card.appendChild(sp);
+        content.appendChild(sp);
       }
       if (isRec && rationale) {
-        card.appendChild(mkLabeledPara(doc, 'imp-decision-card-option-text', 'decision-rationale', 'Why recommended:', rationale));
+        content.appendChild(mkLabeledPara(doc, 'imp-decision-card-option-text', 'decision-rationale', 'Why:', rationale, 'span'));
       }
       const tr = (opt.tradeoff ?? '').trim();
       if (tr) {
-        card.appendChild(mkLabeledPara(doc, 'imp-decision-card-option-text', 'decision-option-tradeoff', 'Trade-off:', tr));
+        content.appendChild(mkLabeledPara(doc, 'imp-decision-card-option-text', 'decision-option-tradeoff', 'Trade-off:', tr, 'span'));
       }
       const nxt = (opt.what_happens_next ?? '').trim();
       if (nxt) {
-        card.appendChild(mkLabeledPara(doc, 'imp-decision-card-option-text', 'decision-option-next', 'Next:', nxt));
+        content.appendChild(mkLabeledPara(doc, 'imp-decision-card-option-text', 'decision-option-next', 'Next:', nxt, 'span'));
       }
+      row.appendChild(content);
 
-      if (isOpen && opts.onChoose) {
-        const variant = isOneWay ? 'danger' : isRec ? 'primary' : 'secondary';
-        const btn = mkDcBtn(doc, variant, 'choose-option', `Choose ${opt.label}`, 'imp-decision-card-option-btn');
-        btn.dataset['optionId'] = opt.id;
-        btn.dataset['door'] = isOneWay ? 'one_way' : 'two_way';
+      if (canChoose) {
+        const btn = row as HTMLButtonElement;
+        btn.type = 'button';
+        btn.dataset['action'] = 'choose-option';
         btn.dataset['primary'] = isRec ? 'true' : 'false';
-        bindEv(btn, 'imp-action', () => {
+        const chev = makeIcon(doc, 'chevron-right', 'sm');
+        chev.className = 'imp-decision-card-option-chevron';
+        chev.setAttribute('aria-hidden', 'true');
+        btn.appendChild(chev);
+        bindEv(btn, 'click', () => {
           if (cur.pending || cur.opts.busy || !cur.opts.onChoose) return;
+          stopCardDictationOnSend(cur);
           const note = (cur.input ? cur.input.value : cur.draft).trim();
           runCardSubmit(cur, cur.opts.onChoose(opt, note), true);
         }, opts.signal);
         busyBtns.push(btn);
-        card.appendChild(btn);
       }
-      optList.appendChild(card);
+      optList.appendChild(row);
     }
     nodes.push(optList);
   }
 
-  const hasText = isOpen && Boolean(opts.onOtherDirection || opts.onAskQuestion);
-  const hasDiscBtn = isOpen && Boolean((discTid && opts.onOpenThread) || (!discTid && opts.onDiscuss));
-  const hasBar = isOpen && Boolean(hasText || hasDiscBtn || opts.onPingLead || opts.onSnooze);
-  cur.snoozeBtn = cur.otherBtn = cur.otherBox = cur.otherErrEl = null;
-  if (hasBar) {
+  const compMode = resolveComposerMode(opts, isOpen, discTid);
+  if (compMode) {
+    const compAc = new AbortController();
+    if (opts.signal) {
+      if (opts.signal.aborted) compAc.abort();
+      else opts.signal.addEventListener('abort', () => compAc.abort(), { once: true, signal: compAc.signal });
+    }
     const comp = el(doc, 'div', 'imp-decision-card-composer', 'decision-composer');
-    const bar = el(doc, 'div', 'imp-decision-card-compose-actions', 'decision-compose-actions');
-    const submitText = (
-      cb: ((text: string) => void | boolean | Promise<boolean>) | undefined,
-      errMsg: string,
-    ): void => {
-      if (!cb || cur.pending || cur.opts.busy || cur.composing) return;
-      const text = (cur.input ? cur.input.value : cur.draft).trim();
-      if (!text) {
-        setCardOtherOpen(cur, true, 'input');
-        setCardErr(cur, errMsg);
-        return;
-      }
-      setCardErr(cur, '');
-      runCardSubmit(cur, cb(text), true);
-    };
-    if (opts.onOtherDirection) {
-      const other = mkDcBtn(doc, 'ghost', 'other-direction', 'Something else\u2026');
-      other.title = 'Write a custom decision instead of the listed options';
-      other.setAttribute('aria-expanded', cur.otherOpen ? 'true' : 'false');
-      other.setAttribute('aria-controls', cur.otherId);
-      bindEv(other, 'imp-action', () => {
-        if (cur.pending || cur.opts.busy) return;
-        setCardOtherOpen(cur, !cur.otherOpen, cur.otherOpen ? 'btn' : 'input');
+    comp.dataset['mode'] = compMode;
+    const bar = el(doc, 'div', 'imp-decision-card-composer-bar', 'decision-composer-bar');
+    const ph = composerPlaceholder(compMode, discTid);
+    let inp = cur.input;
+    if (!inp) {
+      inp = el<HTMLInputElement>(doc, 'input', 'imp-decision-card-input', 'decision-note-input');
+      inp.type = 'text';
+      inp.setAttribute('enterkeyhint', 'send');
+      bindEv(inp, 'input', () => {
+        cur.draft = inp!.value;
+        if (cur.otherErr && cur.draft.trim()) setCardErr(cur, '');
+        syncCardSend(cur);
+        cur.opts.onDraftChange?.(cur.draft);
       }, opts.signal);
-      cur.otherBtn = other;
-      busyBtns.push(other);
-      bar.appendChild(other);
-    } else if (opts.onAskQuestion) {
-      const ask = mkDcBtn(doc, 'ghost', 'ask-question', 'Ask a question');
-      ask.title = 'Ask a clarifying question without clearing options';
-      bindEv(ask, 'imp-action', () => submitText(cur.opts.onAskQuestion, 'Enter a question before sending.'), opts.signal);
-      busyBtns.push(ask);
-      bar.appendChild(ask);
-    }
-    if (discTid && opts.onOpenThread) {
-      bar.appendChild(mkOpenThBtn('secondary'));
-    } else if (!discTid && opts.onDiscuss) {
-      const disc = mkDcBtn(doc, 'ghost', 'discuss', 'Discuss');
-      disc.title = 'Start a new thread to discuss this decision';
-      bindEv(disc, 'imp-action', () => {
-        if (cur.pending || cur.opts.busy || !cur.opts.onDiscuss) return;
-        runCardSubmit(cur, cur.opts.onDiscuss(), false);
-      }, opts.signal);
-      busyBtns.push(disc);
-      bar.appendChild(disc);
-    }
-    if (opts.onPingLead) {
-      const ping = mkDcBtn(doc, 'ghost', 'ping-lead', 'Ping lead');
-      bindEv(ping, 'imp-action', () => { cur.opts.onPingLead?.(); }, opts.signal);
-      bar.appendChild(ping);
-    }
-    if (opts.onSnooze) {
-      const snzLbl = dcStr(opts.snoozeLabel) || 'Snooze';
-      const snz = mkDcBtn(doc, 'ghost', 'snooze', snzLbl);
-      if (opts.snoozeMenuId) {
-        snz.setAttribute('aria-haspopup', 'menu');
-        snz.setAttribute('aria-expanded', 'false');
-        snz.setAttribute('aria-controls', opts.snoozeMenuId);
-      }
-      snz.setAttribute('aria-label', `${snzLbl} ${decision.headline.trim() || 'decision'}`);
-      bindEv(snz, 'imp-action', () => { cur.opts.onSnooze?.(snz); }, opts.signal);
-      cur.snoozeBtn = snz;
-      bar.appendChild(snz);
-    }
-    comp.appendChild(bar);
-
-    if (hasText) {
-      const otherBox = el(doc, 'div', 'imp-decision-card-other', 'decision-other-composer');
-      otherBox.id = cur.otherId;
-      otherBox.hidden = !cur.otherOpen;
-      const row = el(doc, 'div', 'imp-decision-card-other-row');
-      let inp = cur.input;
-      if (!inp) {
-        inp = el<HTMLInputElement>(doc, 'input', 'imp-decision-card-input', 'decision-note-input');
-        inp.type = 'text';
-        inp.placeholder = NOTE_PLACEHOLDER;
-        inp.setAttribute('aria-label', 'Something else or optional note');
-        bindEv(inp, 'input', () => {
-          cur.draft = inp!.value;
-          if (cur.otherErr && cur.draft.trim()) setCardErr(cur, '');
-          cur.opts.onDraftChange?.(cur.draft);
-        }, opts.signal);
-        bindEv(inp, 'keydown', (ev) => {
-          const ke = ev as KeyboardEvent;
-          if (ke.key === 'Escape' && !ke.isComposing && !cur.composing) {
-            ke.preventDefault?.();
-            ke.stopPropagation?.();
-            setCardOtherOpen(cur, false, 'btn');
-          } else if (ke.key === 'Enter' && !ke.isComposing && !cur.composing && ke.keyCode !== 229) {
-            ke.preventDefault?.();
-            const isOther = Boolean(cur.opts.onOtherDirection);
-            submitText(isOther ? cur.opts.onOtherDirection : cur.opts.onAskQuestion, isOther ? 'Enter a response before sending.' : 'Enter a question before sending.');
-          }
-        }, opts.signal);
-        bindEv(inp, 'compositionstart', () => { cur.composing = true; }, opts.signal);
-        bindEv(inp, 'compositionend', () => { cur.composing = false; }, opts.signal);
-        cur.input = inp;
-      }
-      if (inp.value !== cur.draft) inp.value = cur.draft;
-      row.appendChild(inp);
-      if (opts.onOtherDirection) {
-        const send = mkDcBtn(doc, 'secondary', 'submit-other', 'Send');
-        bindEv(send, 'imp-action', () => submitText(cur.opts.onOtherDirection, 'Enter a response before sending.'), opts.signal);
-        busyBtns.push(send);
-        row.appendChild(send);
-        if (opts.onAskQuestion) {
-          const ask = mkDcBtn(doc, 'ghost', 'ask-question', 'Ask a question');
-          ask.title = 'Ask a clarifying question without clearing options';
-          bindEv(ask, 'imp-action', () => submitText(cur.opts.onAskQuestion, 'Enter a question before sending.'), opts.signal);
-          busyBtns.push(ask);
-          row.appendChild(ask);
+      bindEv(inp, 'keydown', (ev) => {
+        const ke = ev as KeyboardEvent;
+        if (ke.key === 'Escape' && !isImeComposing(ke, cur.composing)) {
+          ke.preventDefault?.();
+          ke.stopPropagation?.();
+          if (cur.dictReg?.cancelActive()) return;
+          setCardErr(cur, '');
+          inp!.blur?.();
+        } else if (ke.key === 'Enter' && !isImeComposing(ke, cur.composing)) {
+          ke.preventDefault?.();
+          submitCardText(cur, true);
         }
-      }
-      const errEl = el(doc, 'p', 'imp-decision-card-error', 'decision-other-error');
-      errEl.setAttribute('role', 'alert');
-      cur.otherBox = otherBox;
-      cur.otherErrEl = errEl;
-      setCardErr(cur, cur.otherErr);
-      otherBox.append(row, errEl);
-      comp.appendChild(otherBox);
-    } else {
-      cur.input = null;
+      }, opts.signal);
+      bindEv(inp, 'compositionstart', () => { cur.composing = true; }, opts.signal);
+      bindEv(inp, 'compositionend', () => { cur.composing = false; syncCardSend(cur); }, opts.signal);
+      cur.input = inp;
     }
+    inp.placeholder = ph;
+    inp.setAttribute('aria-label', ph.replace(/\u2026$/, ''));
+    if (inp.value !== cur.draft) inp.value = cur.draft;
+
+    const send = el<HTMLButtonElement>(doc, 'button', 'imp-decision-card-send', 'send');
+    send.type = 'button';
+    send.dataset['action'] = 'submit-other';
+    send.setAttribute('aria-label', 'Send');
+    send.title = compMode === 'discuss'
+      ? 'Send to start a discussion thread'
+      : compMode === 'ask'
+        ? 'Send question'
+        : 'Send custom decision';
+    const spin = el(doc, 'span', 'imp-decision-card-spinner');
+    spin.setAttribute('aria-hidden', 'true');
+    send.append(makeIcon(doc, OMNIBOX_SEND_ICON, 'md'), spin);
+    bar.append(inp, send);
+
+    const takeFocus = attachSendFocusGuard(send, () => cur.input, compAc.signal);
+    bindEv(send, 'click', (ev) => {
+      const keep = takeFocus() && (ev as MouseEvent).detail !== 0;
+      submitCardText(cur, keep);
+    }, compAc.signal);
+
+    const meta = el(doc, 'div', 'imp-decision-card-composer-meta', 'decision-composer-meta');
+    meta.hidden = true;
+    const errEl = el(doc, 'p', 'imp-decision-card-error', 'decision-other-error');
+    errEl.setAttribute('role', 'alert');
+    errEl.hidden = true;
+    meta.appendChild(errEl);
+
+    cur.compAc = compAc;
+    cur.compRoot = comp;
+    cur.compBar = bar;
+    cur.compMeta = meta;
+    cur.otherErrEl = errEl;
+    cur.sendBtn = send;
+    setCardErr(cur, cur.otherErr);
+    comp.append(bar, meta);
     nodes.push(comp);
   } else {
     cur.input = null;
   }
 
   cur.busyBtns = busyBtns;
-  syncCardBusy(cur);
   box.replaceChildren(...nodes);
+  syncCardBusy(cur);
   if (wasFocused && cur.input) cur.input.focus?.({ preventScroll: true });
   return box;
 }
@@ -1365,6 +1503,17 @@ export class ImpDecisionCard extends BaseEl {
     this.toggleAttribute('selected', Boolean(v));
   }
 
+  private _syncDetached(detached: boolean): void {
+    const hosts = this.querySelectorAll<HTMLElement>('[data-part="canonical-decision"]');
+    for (const h of Array.from(hosts)) {
+      const st = cardStates.get(h);
+      if (st && st.detached !== detached) {
+        st.detached = detached;
+        syncCardDictation(st);
+      }
+    }
+  }
+
   connectedCallback(): void {
     for (const k of ['kind', 'selected'] as const) {
       if (Object.prototype.hasOwnProperty.call(this, k)) {
@@ -1374,6 +1523,10 @@ export class ImpDecisionCard extends BaseEl {
         self[k] = val;
       }
     }
+    this._syncDetached(false);
+  }
+  disconnectedCallback(): void {
+    this._syncDetached(true);
   }
   connectedMoveCallback(): void { /* moveBefore() safe */ }
 }

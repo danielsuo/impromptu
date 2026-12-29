@@ -3708,19 +3708,21 @@ describe('Tasks Global, Explore, list-detail drawer & keyboard CDP (task-183)', 
         // 4. awaiting_decision: shared <imp-decision-card> inline with canonical verbs.
         await evalJs(`window.__t183.setParams({ task: 't-s4b-dec' })`);
         await waitFor(`Boolean(document.querySelector('#pane-task-detail imp-decision-card[data-part="work-decision-card"] [data-action="choose-option"][data-option-id="opt-30"]'))`, `${c.tag} dec`);
-        const dec = await evalJs<{ hasAsk: boolean; hasOther: boolean; hasSnooze: boolean; recCount: number; chooseLabels: string[] }>(`(() => {
+        const dec = await evalJs<{ composerMode: string; hasSend: boolean; hasLegacyBtns: boolean; hasSnooze: boolean; recCount: number; chooseLabels: string[] }>(`(() => {
           const card = document.querySelector('#pane-task-detail imp-decision-card[data-part="work-decision-card"]');
           return {
-            hasAsk: Boolean(card.querySelector('[data-action="ask-question"]')),
-            hasOther: Boolean(card.querySelector('[data-action="other-direction"]')),
+            composerMode: card.querySelector('[data-part="decision-composer"]')?.dataset.mode || '',
+            hasSend: Boolean(card.querySelector('[data-action="submit-other"]')),
+            hasLegacyBtns: Boolean(card.querySelector('[data-action="ask-question"], [data-action="other-direction"], [data-action="discuss"]')),
             hasSnooze: Boolean(card.querySelector('[data-action="snooze"]')),
             recCount: card.querySelectorAll('[data-part="decision-recommended-badge"]').length,
-            chooseLabels: [...card.querySelectorAll('[data-action="choose-option"]')].map((b) => (b.textContent || '').trim()),
+            chooseLabels: [...card.querySelectorAll('button[data-action="choose-option"] [data-part="decision-option-label"]')].map((b) => (b.textContent || '').trim()),
           };
         })()`);
-        assert.deepEqual(dec.chooseLabels, ['Choose 14 days', 'Choose 30 days']);
-        assert.equal(dec.hasAsk, true);
-        assert.equal(dec.hasOther, true);
+        assert.deepEqual(dec.chooseLabels, ['14 days', '30 days']);
+        assert.equal(dec.composerMode, 'other');
+        assert.equal(dec.hasSend, true);
+        assert.equal(dec.hasLegacyBtns, false);
         assert.equal(dec.hasSnooze, true);
         assert.equal(dec.recCount, 1);
         await auditDrawerLayout(`${c.tag}-dec`);

@@ -118,12 +118,13 @@ export function deriveDecisionDiscussionThreadId(decisionId: string): string {
   return `msg-discuss-${hx(h1)}${hx(h2)}`;
 }
 
-/** Formats the seeded Markdown root message for a decision discussion thread (mirrors Rust). */
+/** Formats the seeded Markdown root message for a decision discussion thread (mirrors Rust when `initialMessage` is omitted). */
 export function formatDecisionDiscussionSeed(
   headline: string,
   context: string,
   options: readonly Pick<CanonicalDecisionOption, 'id' | 'label' | 'summary' | 'tradeoff'>[],
   recommendedOptionId?: string,
+  initialMessage?: string,
 ): string {
   const parts = [`**Decision:** ${headline.trim()}`];
   const ctx = context.trim();
@@ -137,6 +138,8 @@ export function formatDecisionDiscussionSeed(
     }
     parts.push(lines.join('\n'));
   }
+  const msg = dcStr(initialMessage);
+  if (msg) parts.push(`**Reply:** ${msg}`);
   return parts.join('\n\n');
 }
 
@@ -474,11 +477,13 @@ export function buildCanonicalDecisionRespondCommit(
       if (isDcRec(o) && dcStr(o['label'])) return [{ id: dcStr(o['id']) || `opt_${i}`, label: dcStr(o['label']), summary: dcStr(o['summary']), tradeoff: dcStr(o['tradeoff']) }];
       return [];
     });
+    const initMsg = dcStr(payload['message']);
     const seed = formatDecisionDiscussionSeed(
       dcStr(pkt?.['headline']) || dcStr(b['title']) || dcStr(b['prompt']) || dcStr(b['question']) || node.id,
       dcStr(pkt?.['context']) || dcStr(b['context']) || dcStr(b['reason']) || dcStr(b['summary']),
       seedOpts,
       dcStr(pkt?.['recommended_option_id']),
+      initMsg,
     );
     nextBody['status'] = 'pending';
     nextBody['discussion_thread_id'] = tid;
@@ -496,7 +501,7 @@ export function buildCanonicalDecisionRespondCommit(
     dOps.push(
       { PutNode: { id: tid, tags: ch === 'main' ? ['message'] : ['message', `channel:${ch}`], owner: actor, body: { body: seed, text: seed, author: actor, channel: ch, created_at: ts, ...opField } } },
       { PutEdge: { src: tid, dst: `node:${node.id}`, kind: 'about' } },
-      { EmitEvent: { kind: 'decision.discussion_started', actor, target: node.id, payload: { ...evBase, discussion_thread_id: tid, channel: ch, ...opField } } },
+      { EmitEvent: { kind: 'decision.discussion_started', actor, target: node.id, payload: { ...evBase, discussion_thread_id: tid, channel: ch, ...(initMsg ? { message: initMsg } : {}), ...opField } } },
       { EmitEvent: { kind: 'message', actor, target: tid, payload: { message_id: tid, channel: ch, ...opField } } },
     );
     return {

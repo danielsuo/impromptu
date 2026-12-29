@@ -2867,9 +2867,9 @@ describe('Chief of Staff Brief real-server CDP (task-417)', { skip: SKIP }, () =
         posts.push({ path: u.pathname, body });
         if (u.pathname === '/api/inbox/inb-s3/respond') {
           ver++;
-          if (body['action'] === 'ask_question') {
+          if (body['action'] === 'start_discussion') {
             status = 'clarifying';
-            clarifications.push({ id: 'q-1', question: String(body['question'] ?? ''), asked_by: 'human:owner', asked_at_ms: Date.now() });
+            clarifications.push({ id: 'q-1', question: String(body['message'] ?? ''), asked_by: 'human:owner', asked_at_ms: Date.now() });
           } else if (body['action'] === 'decide') {
             status = 'answered';
           }
@@ -2901,7 +2901,7 @@ describe('Chief of Staff Brief real-server CDP (task-417)', { skip: SKIP }, () =
         const chips = [...c.querySelectorAll('[data-part="decision-evidence"] > *')];
         return {
           labels: [...c.querySelectorAll('[data-part="decision-option-label"]')].map((e) => e.textContent || ''),
-          btnLabels: [...c.querySelectorAll('[data-action="choose-option"]')].map((e) => (e.textContent || '').trim()),
+          btnLabels: [...c.querySelectorAll('button[data-action="choose-option"] [data-part="decision-option-label"]')].map((e) => (e.textContent || '').trim()),
           recIds: [...c.querySelectorAll('[data-part="decision-option"][data-recommended="true"]')].map((e) => e.dataset.optionId || ''),
           dismissCount: document.querySelectorAll('[data-action="dismiss"]').length,
           hasAcceptDefault: (c.textContent || '').includes('Accept default'),
@@ -2913,7 +2913,7 @@ describe('Chief of Staff Brief real-server CDP (task-417)', { skip: SKIP }, () =
         };
       `);
       assert.deepEqual(audit.labels, [longA, longB]);
-      assert.deepEqual(audit.btnLabels, [`Choose ${longA}`, `Choose ${longB}`]);
+      assert.deepEqual(audit.btnLabels, [longA, longB]);
       assert.deepEqual(audit.recIds, ['opt-b']);
       assert.equal(audit.dismissCount, 0);
       assert.equal(audit.hasAcceptDefault, false);
@@ -2933,21 +2933,21 @@ describe('Chief of Staff Brief real-server CDP (task-417)', { skip: SKIP }, () =
       await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape' });
       await waitFor(`!document.querySelector('[data-part="brief-snooze-menu"]')?.hasAttribute('open')`, 'canonical snooze menu closed');
 
-      // Expand Something else… -> Ask a question -> Clarifying inline Q&A keeping both options intact.
-      await clickSel('[data-item-id="decision:inbox:inb-s3"] [data-action="other-direction"]');
-      await waitFor(`document.querySelector('[data-item-id="decision:inbox:inb-s3"] [data-part="decision-other-composer"]')?.hidden === false`, 'inline composer expanded');
+      // Inline composer Send -> start_discussion with message -> navigate back -> Clarifying inline Q&A keeps both options intact.
       await ev(`
-        const inp = document.querySelector('[data-item-id="decision:inbox:inb-s3"] [data-part="canonical-decision"] input');
+        const inp = document.querySelector('[data-item-id="decision:inbox:inb-s3"] [data-part="decision-note-input"]');
         inp.value = 'Does unsnooze restore Inbox too?';
         inp.dispatchEvent(new Event('input', { bubbles: true }));
       `);
-      await clickSel('[data-item-id="decision:inbox:inb-s3"] [data-action="ask-question"]');
+      await clickSel('[data-item-id="decision:inbox:inb-s3"] [data-action="submit-other"]');
+      await waitFor(`new URLSearchParams(location.search).get('view') === 'chat' || Boolean(new URLSearchParams(location.search).get('thread'))`, 'inline composer opened discussion thread');
+      assert.equal(posts[0]?.path, '/api/inbox/inb-s3/respond');
+      assert.equal(posts[0]?.body['action'], 'start_discussion');
+      assert.equal(posts[0]?.body['message'], 'Does unsnooze restore Inbox too?');
+      assert.equal(posts[0]?.body['expected_version'], 1);
+      await cdp.send('Page.navigate', { url: `${srv.baseUrl}/?view=brief` });
       await waitFor(`Boolean(document.querySelector('[data-item-id="decision:inbox:inb-s3"] [data-part="decision-clarifying-banner"]'))`, 'clarifying banner visible');
       assert.equal(await ev<number>(`return document.querySelectorAll('[data-item-id="decision:inbox:inb-s3"] [data-part="decision-option"]').length;`), 2, 'options preserved while clarifying');
-      assert.deepEqual(posts[0], {
-        path: '/api/inbox/inb-s3/respond',
-        body: { action: 'ask_question', question: 'Does unsnooze restore Inbox too?', expected_version: 1 },
-      });
 
       // Ping lead on stale answered row -> POST /api/tasks/t-stale/nudge -> Pinged.
       await clickSel('[data-part="answered-strip"] [data-action="ping-lead"]');
@@ -3164,7 +3164,7 @@ describe('Chief of Staff Brief real-server CDP (task-417)', { skip: SKIP }, () =
       await ev(`document.querySelector('[data-part="brief-sources-popover"]')?.hide?.();`);
 
       // Answer canonical decision in Brief -> clears Brief AND atomically clears waiting:human:owner on linked Chat msg-101.
-      await clickSel('[data-widget="swarm.brief"] imp-button[data-action="choose-option"][data-option-id="morning"]');
+      await clickSel('[data-widget="swarm.brief"] button[data-action="choose-option"][data-option-id="morning"]');
       await waitFor(`document.querySelector('[data-part="waiting-section"]')?.title === 'Needs you (1)'`, 'Brief dropped answered decision');
       for (let i = 0; i < 60 && commits.length === 0; i++) await sleep(30);
       assert.equal((nodes.get('msg-101')!['tags'] as string[]).includes('waiting:human:owner'), false, 'linked Chat msg-101 wait cleared atomically');
@@ -3330,8 +3330,36 @@ describe('Chief of Staff Brief real-server CDP (task-417)', { skip: SKIP }, () =
       await cdp.send('Page.navigate', { url: `${decSrv.baseUrl}/?view=brief` });
       await waitFor(`document.querySelectorAll('[data-widget="swarm.brief"] imp-decision-card[data-canonical="true"]').length === 2`, 'both canonical & legacy 0-option decision cards mounted');
 
-      // 0px horizontal overflow across 390x844, 443x862, 851x785, 1440x900 (Light + Dark) + open screenshots.
-      for (const [w, h, mob] of [[390, 844, true], [443, 862, true], [851, 785, false], [1440, 900, false]] as const) {
+      const cardSel = '[data-widget="swarm.brief"] [data-item-id="decision:inbox:inb-dec-42"]';
+      await waitFor(`Boolean(document.querySelector('${cardSel} [data-part="mic"]'))`, 'shared speech2text mic attached to decision card composer');
+
+      // Shared mic + send icon parity with Omnibox; zero radio buttons or separate footer buttons.
+      const parity = await ev<{
+        omMic: string | null; omSend: string | null; dcMic: string | null; dcSend: string | null;
+        radios: number; legacyBtns: number; sendDisabled: boolean;
+      }>(`
+        const om = document.querySelector('imp-omnibox');
+        const c = document.querySelector('${cardSel}');
+        return {
+          omMic: om?.querySelector('[data-part="mic"] imp-icon')?.getAttribute('name') ?? null,
+          omSend: om?.querySelector('[data-part="send"] imp-icon')?.getAttribute('name') ?? null,
+          dcMic: c?.querySelector('[data-part="mic"] imp-icon')?.getAttribute('name') ?? null,
+          dcSend: c?.querySelector('[data-part="send"] imp-icon')?.getAttribute('name') ?? null,
+          radios: c.querySelectorAll('[role="radio"], [role="radiogroup"]').length,
+          legacyBtns: c.querySelectorAll('[data-action="other-direction"], [data-action="discuss"], [data-action="ask-question"], [data-part="decision-compose-actions"]').length,
+          sendDisabled: Boolean(c.querySelector('[data-part="send"]')?.disabled),
+        };
+      `);
+      assert.equal(parity.dcMic, parity.omMic);
+      assert.equal(parity.dcSend, parity.omSend);
+      assert.equal(parity.dcMic, 'mic');
+      assert.equal(parity.dcSend, 'arrow-up');
+      assert.equal(parity.radios, 0);
+      assert.equal(parity.legacyBtns, 0);
+      assert.equal(parity.sendDisabled, true);
+
+      // 0px horizontal overflow across 375x812, 390x844, 443x862, 851x785, 1440x900 (Light + Dark) + open screenshots.
+      for (const [w, h, mob] of [[375, 812, true], [390, 844, true], [443, 862, true], [851, 785, false], [1440, 900, false]] as const) {
         await setVp(w, h, mob);
         for (const scheme of ['light', 'dark'] as const) {
           await setScheme(scheme);
@@ -3342,51 +3370,88 @@ describe('Chief of Staff Brief real-server CDP (task-417)', { skip: SKIP }, () =
           assert.deepEqual(ov, { doc: 0, scr: 0 }, `brief decision ${w}x${h} ${scheme}: 0px overflow`);
           if (w === 1440 || w === 390) await maybeShot(`brief-open-${w}-${scheme}`);
         }
-      }
-
-      // Something else… expanded + inline blank validation screenshots (1440 & 390, Light & Dark).
-      const cardSel = '[data-widget="swarm.brief"] [data-item-id="decision:inbox:inb-dec-42"]';
-      await setVp(1440, 900, false);
-      await clickSel(`${cardSel} [data-action="other-direction"]`);
-      await waitFor(`document.querySelector('${cardSel} [data-part="decision-other-composer"]')?.hidden === false`, 'Something else… expanded');
-      await clickSel(`${cardSel} [data-action="submit-other"]`);
-      await waitFor(`document.querySelector('${cardSel} [data-part="decision-other-error"]')?.hidden === false`, 'blank inline error shown');
-      assert.equal(commits.length, 0, 'blank submit must not commit');
-      for (const [w, h, mob] of [[1440, 900, false], [390, 844, true]] as const) {
-        await setVp(w, h, mob);
-        await ev(`document.querySelector('${cardSel} [data-part="decision-other-composer"]')?.scrollIntoView({ block: 'nearest', behavior: 'instant' });`);
-        if (w === 390) {
-          const fit = await ev<{ textW: number; availW: number; sendTop: number; askTop: number }>(`
-            const inp = document.querySelector('${cardSel} [data-part="decision-note-input"]');
+        if (w === 375 || w === 390) {
+          const fit = await ev<{
+            cardH: number; textW: number; availW: number; sameRow: boolean;
+            small: Array<{ id: string; w: number; h: number }>;
+            overlaps: string[];
+          }>(`
+            const c = document.querySelector('${cardSel}');
+            const inp = c.querySelector('[data-part="decision-note-input"]');
             const cs = getComputedStyle(inp);
             const cv = document.createElement('canvas').getContext('2d');
             cv.font = cs.font;
             const availW = inp.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight);
-            const sendTop = document.querySelector('${cardSel} [data-action="submit-other"]').getBoundingClientRect().top;
-            const askTop = document.querySelector('${cardSel} [data-action="ask-question"]').getBoundingClientRect().top;
-            return { textW: Math.ceil(cv.measureText(inp.placeholder).width), availW: Math.floor(availW), sendTop: Math.round(sendTop), askTop: Math.round(askTop) };
+            const mic = c.querySelector('[data-part="mic"]').getBoundingClientRect();
+            const send = c.querySelector('[data-part="send"]').getBoundingClientRect();
+            const ir = inp.getBoundingClientRect();
+            const sameRow = Math.abs(ir.top - mic.top) <= 1 && Math.abs(mic.top - send.top) <= 1;
+            const ctrls = [...c.querySelectorAll('button, imp-button, input')]
+              .filter((el) => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; });
+            const small = [];
+            const overlaps = [];
+            const tag = (el) => el.dataset.action || el.dataset.part || el.className;
+            for (let i = 0; i < ctrls.length; i++) {
+              const a = ctrls[i].getBoundingClientRect();
+              if (a.width < 44 || a.height < 44) small.push({ id: tag(ctrls[i]), w: Math.round(a.width), h: Math.round(a.height) });
+              for (let j = i + 1; j < ctrls.length; j++) {
+                if (ctrls[i].contains(ctrls[j]) || ctrls[j].contains(ctrls[i])) continue;
+                const b = ctrls[j].getBoundingClientRect();
+                const ox = Math.min(a.right, b.right) - Math.max(a.left, b.left);
+                const oy = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top);
+                if (ox > 0.5 && oy > 0.5) overlaps.push(tag(ctrls[i]) + ' x ' + tag(ctrls[j]));
+              }
+            }
+            return {
+              cardH: Math.round(c.getBoundingClientRect().height * 10) / 10,
+              textW: Math.ceil(cv.measureText(inp.placeholder).width),
+              availW: Math.floor(availW),
+              sameRow, small, overlaps,
+            };
           `);
-          assert.ok(fit.textW <= fit.availW, `390px placeholder truncated: ${fit.textW}px > ${fit.availW}px`);
-          assert.equal(fit.sendTop, fit.askTop, '390px Send and Ask a question pair on the same row');
+          assert.ok(fit.textW <= fit.availW, `${w}px placeholder truncated: ${fit.textW}px > ${fit.availW}px`);
+          assert.equal(fit.sameRow, true, `${w}px input, mic, and send share one row`);
+          assert.deepEqual(fit.small, [], `${w}px all visible decision controls >= 44x44px`);
+          assert.deepEqual(fit.overlaps, [], `${w}px zero overlapping decision controls`);
+          if (w === 390) assert.ok(fit.cardH <= 320, `390px open card must stay compact (<= 320px), got ${fit.cardH}px`);
         }
+      }
+
+      // Blank Enter triggers inline validation; Escape clears error & blurs without committing.
+      await setVp(390, 844, true);
+      await ev(`document.querySelector('${cardSel} [data-part="decision-note-input"]')?.focus();`);
+      await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter' });
+      await waitFor(`document.querySelector('${cardSel} [data-part="decision-other-error"]')?.hidden === false`, 'blank inline error shown');
+      assert.equal(commits.length, 0, 'blank submit must not commit');
+      await setScheme('dark');
+      await maybeShot('brief-error-390-dark');
+      await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape' });
+      await waitFor(`document.querySelector('${cardSel} [data-part="decision-other-error"]')?.hidden === true && document.activeElement !== document.querySelector('${cardSel} [data-part="decision-note-input"]')`, 'Escape clears error and blurs composer');
+
+      // Typed draft arms data-ready Send button (capture 1440 & 390, Light & Dark), then Send spawns seeded Chat thread.
+      await ev(`
+        const inp = document.querySelector('${cardSel} [data-part="decision-note-input"]');
+        inp.focus();
+        inp.value = 'Can we do Tuesday 9 AM instead?';
+        inp.dispatchEvent(new Event('input', { bubbles: true }));
+      `);
+      await waitFor(`document.querySelector('${cardSel} [data-part="send"]')?.hasAttribute('data-ready') === true`, 'send button armed');
+      for (const [w, h, mob] of [[1440, 900, false], [390, 844, true]] as const) {
+        await setVp(w, h, mob);
         for (const scheme of ['light', 'dark'] as const) {
           await setScheme(scheme);
           await maybeShot(`brief-other-${w}-${scheme}`);
         }
       }
       await setVp(1440, 900, false);
-      await ev(`document.querySelector('${cardSel} [data-part="decision-note-input"]')?.focus();`);
-      await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape' });
-      await waitFor(`document.querySelector('${cardSel} [data-part="decision-other-composer"]')?.hidden === true`, 'Escape closes Something else…');
-
-      // Discuss -> spawns 1 seeded root message (about -> node:inb-dec-42, no decision_id/task_id/reply_to) & navigates to Chat thread.
-      await clickSel(`${cardSel} [data-action="discuss"]`);
-      await waitFor(`new URLSearchParams(location.search).get('thread') === ${JSON.stringify(tid)}`, 'Discuss navigated to new Chat thread');
+      await clickSel(`${cardSel} [data-action="submit-other"]`);
+      await waitFor(`new URLSearchParams(location.search).get('thread') === ${JSON.stringify(tid)}`, 'Send navigated to new Chat thread');
       assert.equal(commits.length, 1);
       const msg = nodes.get(tid)!;
       assert.ok(msg, 'deterministic root message created');
       const msgBody = msg['body'] as Record<string, unknown>;
       assert.ok(String(msgBody['body']).includes('**Decision:** Choose rollout window for v2 auth'));
+      assert.ok(String(msgBody['body']).includes('**Reply:** Can we do Tuesday 9 AM instead?'));
       for (const k of ['decision_id', 'discussion_for_decision_id', 'work_id', 'task_id', 'reply_to']) {
         assert.equal(k in msgBody, false, `seeded thread omits ${k}`);
       }
@@ -3396,26 +3461,39 @@ describe('Chief of Staff Brief real-server CDP (task-417)', { skip: SKIP }, () =
       await cdp.send('Page.navigate', { url: `${decSrv.baseUrl}/?view=brief` });
       await waitFor(`Boolean(document.querySelector('${cardSel} [data-part="decision-discussing-banner"]'))`, 'Discussing banner rendered');
       assert.equal(await ev<string>(`return (document.querySelector('${cardSel} [data-action="open-discussion-thread"]')?.textContent || '').trim();`), 'Open thread \u2192');
+      assert.equal(await ev<string>(`return document.querySelector('${cardSel} [data-part="decision-composer"]')?.dataset.mode || '';`), 'other');
       for (const [w, h, mob] of [[1440, 900, false], [390, 844, true]] as const) {
         await setVp(w, h, mob);
+        if (w === 390) {
+          const thRect = await ev<{ w: number; h: number }>(`
+            const r = document.querySelector('${cardSel} [data-action="open-discussion-thread"]').getBoundingClientRect();
+            return { w: Math.round(r.width), h: Math.round(r.height) };
+          `);
+          assert.ok(thRect.w >= 44 && thRect.h >= 44, `Open thread → hit target < 44px: ${JSON.stringify(thRect)}`);
+        }
         for (const scheme of ['light', 'dark'] as const) {
           await setScheme(scheme);
           await maybeShot(`brief-discussing-${w}-${scheme}`);
         }
       }
 
-      // Resolve after Discuss preserves discussion_thread_id.
+      // 1-click resolve after Discuss preserves discussion_thread_id.
       await setVp(1440, 900, false);
-      await clickSel(`${cardSel} imp-button[data-action="choose-option"][data-option-id="morning"]`);
+      await clickSel(`${cardSel} button[data-action="choose-option"][data-option-id="morning"]`);
       await waitFor(`!document.querySelector('${cardSel}')`, 'discussing decision resolved');
       for (let i = 0; i < 60 && commits.length < 2; i++) await sleep(30);
       assert.equal((nodes.get('inb-dec-42')!['body'] as Record<string, unknown>)['discussion_thread_id'], tid);
 
-      // Legacy 0-option card: no empty options box; Discuss under simulated 409 race idempotently opens the single thread!
+      // Legacy 0-option card: no empty options box; inline Send under simulated 409 race idempotently opens the single thread!
       const legSel = '[data-widget="swarm.brief"] [data-item-id="decision:inbox:inbox_decision_legacy_1"]';
       assert.equal(await ev<boolean>(`return Boolean(document.querySelector('${legSel} [data-part="decision-options"]'));`), false);
       simulateRaceOnLegacy = true;
-      await clickSel(`${legSel} [data-action="discuss"]`);
+      await ev(`
+        const inp = document.querySelector('${legSel} [data-part="decision-note-input"]');
+        inp.value = 'What about 90 days?';
+        inp.dispatchEvent(new Event('input', { bubbles: true }));
+      `);
+      await clickSel(`${legSel} [data-action="submit-other"]`);
       await waitFor(`new URLSearchParams(location.search).get('thread') === ${JSON.stringify(legTid)}`, '409 race idempotently navigated to legacy discussion thread');
       assert.equal([...nodes.values()].filter((n) => (n['tags'] as string[]).includes('message')).length, 2);
       assert.equal(errors.filter((e) => e.startsWith('http 409:') && e.endsWith('/api/v1/commit')).length, 1, 'expected simulated 409 race');

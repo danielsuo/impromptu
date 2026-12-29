@@ -949,8 +949,8 @@ describe('packages/cos/ui headless Chrome CDP', { skip: !CHROME && !REQUIRE_CDP 
       await waitFor(`document.querySelectorAll('imp-decision-card[data-canonical="true"]').length === 2`);
       const allDisabled = await evalJs<boolean>(`(() => {
         const c = document.querySelector('[data-attention-id="inb-dec-42"]');
-        const btns = [...c.querySelectorAll('[data-action="choose-option"], [data-action="other-direction"], [data-action="discuss"]')];
-        return btns.length === 5 && btns.every((b) => b.hasAttribute('disabled'));
+        const ctrls = [...c.querySelectorAll('[data-action="choose-option"], [data-part="decision-note-input"], [data-action="submit-other"]')];
+        return ctrls.length === 5 && ctrls.every((b) => b.hasAttribute('disabled') || b.disabled === true) && !c.querySelector('[data-part="mic"]');
       })()`);
       assert.equal(allDisabled, true, `viewerPrincipal=${JSON.stringify(badViewer)} must disable decision actions`);
     }
@@ -961,24 +961,26 @@ describe('packages/cos/ui headless Chrome CDP', { skip: !CHROME && !REQUIRE_CDP 
       document.head.appendChild(m);
       window.__mount({ viewerPrincipal: undefined, getViewerUserName: () => 'carol', onSnooze: () => {} });
     `);
-    await waitFor(`document.querySelector('[data-attention-id="inb-dec-42"] [data-action="discuss"]')?.hasAttribute('disabled') === false && (document.querySelector('.cos-group-label')?.textContent || '').includes('Needs attention (3)')`);
+    await waitFor(`document.querySelector('[data-attention-id="inb-dec-42"] [data-part="decision-note-input"]')?.hasAttribute('disabled') === false && (document.querySelector('.cos-group-label')?.textContent || '').includes('Needs attention (3)')`);
     await evalJs(`
       document.querySelector('meta[name="imp-viewer-principal"]')?.remove();
       window.__mount({ viewerPrincipal: undefined, getViewerUserName: () => 'carol', onSnooze: () => {} });
     `);
-    await waitFor(`document.querySelector('[data-attention-id="inb-dec-42"] [data-action="discuss"]')?.hasAttribute('disabled') === false && (document.querySelector('.cos-group-label')?.textContent || '').includes('Waiting on me (3)')`);
-    // Legacy 0-option card renders no empty options box, shows Something else… + Discuss, omits Ask a question.
+    await waitFor(`document.querySelector('[data-attention-id="inb-dec-42"] [data-part="decision-note-input"]')?.hasAttribute('disabled') === false && (document.querySelector('.cos-group-label')?.textContent || '').includes('Waiting on me (3)')`);
+    // Legacy 0-option card renders no empty options box, shows inline composer directly, omits separate buttons & mic (no speech2text provider).
     assert.deepEqual(
       await evalJs(`(() => {
         const c = document.querySelector('[data-attention-id="inbox_decision_legacy_1"]');
         return {
           hasOpts: Boolean(c.querySelector('[data-part="decision-options"]')),
-          hasOther: Boolean(c.querySelector('[data-action="other-direction"]')),
-          hasDiscuss: Boolean(c.querySelector('[data-action="discuss"]')),
-          hasAsk: Boolean(c.querySelector('[data-action="ask-question"]')),
+          mode: c.querySelector('[data-part="decision-composer"]')?.dataset.mode || '',
+          hasInput: Boolean(c.querySelector('[data-part="decision-note-input"]')),
+          hasSend: Boolean(c.querySelector('[data-action="submit-other"]')),
+          hasMic: Boolean(c.querySelector('[data-part="mic"]')),
+          hasLegacyBtns: Boolean(c.querySelector('[data-action="other-direction"], [data-action="discuss"], [data-action="ask-question"]')),
         };
       })()`),
-      { hasOpts: false, hasOther: true, hasDiscuss: true, hasAsk: false },
+      { hasOpts: false, mode: 'discuss', hasInput: true, hasSend: true, hasMic: false, hasLegacyBtns: false },
     );
 
     // 0px horizontal overflow across 390x844, 443x862, 851x785, 1440x900 (Light + Dark) + >= 44x44px coarse hit targets.
@@ -1006,15 +1008,17 @@ describe('packages/cos/ui headless Chrome CDP', { skip: !CHROME && !REQUIRE_CDP 
       if (w === 390) {
         const small = await evalJs<Array<{ action: string; w: number; h: number }>>(`(() => {
           const out = [];
-          for (const b of document.querySelectorAll('[data-attention-id="inb-dec-42"] imp-button')) {
+          for (const b of document.querySelectorAll('[data-attention-id="inb-dec-42"] :is(button, imp-button, input)')) {
             const inner = b.querySelector('button') || b;
             const r = inner.getBoundingClientRect();
             if (r.width === 0 && r.height === 0) continue;
-            if (r.width < 44 || r.height < 44) out.push({ action: b.dataset.action || '', w: Math.round(r.width), h: Math.round(r.height) });
+            if (r.width < 44 || r.height < 44) out.push({ action: b.dataset.action || b.dataset.part || '', w: Math.round(r.width), h: Math.round(r.height) });
           }
           return out;
         })()`);
-        assert.deepEqual(small, [], 'all visible mobile decision buttons meet >= 44x44px');
+        assert.deepEqual(small, [], 'all visible mobile decision controls meet >= 44x44px');
+        await evalJs(`for (const t of document.querySelectorAll('imp-toast')) t.remove(); new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));`);
+        await maybeShot('cos-decision-open-390-dark');
       }
     }
     await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: false });
@@ -1026,22 +1030,24 @@ describe('packages/cos/ui headless Chrome CDP', { skip: !CHROME && !REQUIRE_CDP 
     `);
     await maybeShot('cos-decision-open-1440-light');
 
-    // Something else…: expand -> blank validation -> Escape stops propagation & restores focus.
+    // Inline composer: blank Enter validation -> Escape stops propagation, clears error & blurs.
     await evalJs(`window.__escBubbled = 0; document.addEventListener('keydown', (e) => { if (e.key === 'Escape') window.__escBubbled += 1; });`);
-    await clickSelector('[data-attention-id="inb-dec-42"] [data-action="other-direction"]');
-    await waitFor(`document.querySelector('[data-attention-id="inb-dec-42"] [data-part="decision-other-composer"]')?.hidden === false`);
-    await clickSelector('[data-attention-id="inb-dec-42"] [data-action="submit-other"]');
+    await clickSelector('[data-attention-id="inb-dec-42"] [data-part="decision-note-input"]');
+    await pressKey(cdp, 'Enter');
     await waitFor(`document.querySelector('[data-attention-id="inb-dec-42"] [data-part="decision-other-error"]')?.hidden === false`);
     await pressKey(cdp, 'Escape');
-    await waitFor(`document.querySelector('[data-attention-id="inb-dec-42"] [data-part="decision-other-composer"]')?.hidden === true`);
+    await waitFor(`document.querySelector('[data-attention-id="inb-dec-42"] [data-part="decision-other-error"]')?.hidden === true && document.activeElement !== document.querySelector('[data-attention-id="inb-dec-42"] [data-part="decision-note-input"]')`);
     assert.equal(await evalJs<number>(`window.__escBubbled`), 0, 'Escape stopped inside inline composer');
 
-    // Discuss -> spawns strictly 1 deterministic seeded thread, navigates to chat, shows Discussing + Open thread →.
-    await clickSelector('[data-attention-id="inb-dec-42"] [data-action="discuss"]');
+    // Type + Send -> spawns strictly 1 deterministic seeded thread with user reply, navigates to chat, shows Discussing + Open thread →.
+    await clickSelector('[data-attention-id="inb-dec-42"] [data-part="decision-note-input"]');
+    await cdp.send('Input.insertText', { text: 'Can we check partner readiness?' });
+    await clickSelector('[data-attention-id="inb-dec-42"] [data-action="submit-other"]');
     await waitFor(`window.__navs.length === 1 && Boolean(document.querySelector('[data-attention-id="inb-dec-42"] [data-part="decision-discussing-banner"]'))`);
     const navs = await evalJs<Array<{ cmd: string; args: Record<string, unknown> }>>(`window.__navs`);
     assert.deepEqual(navs[0], { cmd: 'workbench.navigate', args: { view: 'chat', thread: 'msg-discuss-74824fa6f4f4e512', channel: 'ops' } });
     assert.equal(nodes.filter((n) => n.tags.includes('message')).length, 1);
+    assert.ok(String(nodes.find((n) => n.id === 'msg-discuss-74824fa6f4f4e512')!.body['body']).includes('**Reply:** Can we check partner readiness?'));
     assert.equal(nodes.find((n) => n.id === 'inb-dec-42')!.body['thread_id'], 'msg-origin-42');
 
     // Open thread → navigates to the same thread without spawning a second message.
@@ -1065,11 +1071,12 @@ describe('packages/cos/ui headless Chrome CDP', { skip: !CHROME && !REQUIRE_CDP 
     assert.ok(typeof resolvedDec.body['resolution_client_op_id'] === 'string' && String(resolvedDec.body['resolution_client_op_id']).length > 0);
     assert.equal(resolvedDec.body['discussion_thread_id'], 'msg-discuss-74824fa6f4f4e512');
 
-    // Legacy 0-option: Discuss -> then resolve via Something else… + Enter.
-    await clickSelector('[data-attention-id="inbox_decision_legacy_1"] [data-action="discuss"]');
-    await waitFor(`Boolean(document.querySelector('[data-attention-id="inbox_decision_legacy_1"] [data-part="decision-discussing-banner"]'))`);
-    await clickSelector('[data-attention-id="inbox_decision_legacy_1"] [data-action="other-direction"]');
-    await waitFor(`document.querySelector('[data-attention-id="inbox_decision_legacy_1"] [data-part="decision-other-composer"]')?.hidden === false`);
+    // Legacy 0-option: inline Send starts discussion -> then inline composer switches to custom-reply resolve + Enter.
+    await clickSelector('[data-attention-id="inbox_decision_legacy_1"] [data-part="decision-note-input"]');
+    await cdp.send('Input.insertText', { text: 'Need compliance floor first' });
+    await pressKey(cdp, 'Enter');
+    await waitFor(`Boolean(document.querySelector('[data-attention-id="inbox_decision_legacy_1"] [data-part="decision-discussing-banner"]')) && document.querySelector('[data-attention-id="inbox_decision_legacy_1"] [data-part="decision-composer"]')?.dataset.mode === 'other' && document.querySelector('[data-attention-id="inbox_decision_legacy_1"] [data-part="decision-note-input"]')?.hasAttribute('disabled') === false`);
+    await clickSelector('[data-attention-id="inbox_decision_legacy_1"] [data-part="decision-note-input"]');
     await cdp.send('Input.insertText', { text: 'Keep 90 days then archive' });
     await pressKey(cdp, 'Enter');
     await waitFor(`!document.querySelector('[data-attention-id="inbox_decision_legacy_1"]')`);

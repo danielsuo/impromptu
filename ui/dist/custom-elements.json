@@ -2723,6 +2723,14 @@
               "attribute": "selected"
             }
           ],
+          "events": [
+            {
+              "name": "imp-before-submit",
+              "type": {
+                "text": "CustomEvent"
+              }
+            }
+          ],
           "custom": {
             "stylesheet": "ui/components/decision_card.css",
             "cssLayer": "components",

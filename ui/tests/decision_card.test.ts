@@ -87,7 +87,11 @@ class FakeEl implements FakeNode {
   placeholder = '';
   open = false;
   disabled = false;
+  name = '';
+  size = '';
   focused = 0;
+  blurred = 0;
+  parentElement: FakeEl | null = null;
   ownerDoc: { activeElement: FakeEl | null } | null = null;
   dataset: Record<string, string> = {};
   childNodes: FakeNode[] = [];
@@ -97,16 +101,36 @@ class FakeEl implements FakeNode {
     this.tagName = tag.toUpperCase();
     this.ownerDoc = ownerDoc;
   }
+  get ownerDocument(): { activeElement: FakeEl | null } | null { return this.ownerDoc; }
   get firstChild(): FakeNode | null { return this.childNodes[0] ?? null; }
   get children(): FakeEl[] { return this.childNodes.filter((n): n is FakeEl => n instanceof FakeEl); }
   get textContent(): string { return this.childNodes.map((n) => n.textContent).join(''); }
   set textContent(v: string) { this.childNodes = v ? [new FakeText(v)] : []; }
   append(...nodes: Array<FakeNode | string>): void {
-    for (const n of nodes) this.childNodes.push(typeof n === 'string' ? new FakeText(n) : n);
+    for (const n of nodes) {
+      if (n instanceof FakeEl) n.parentElement = this;
+      this.childNodes.push(typeof n === 'string' ? new FakeText(n) : n);
+    }
   }
-  appendChild<T extends FakeNode>(node: T): T { this.childNodes.push(node); return node; }
+  appendChild<T extends FakeNode>(node: T): T {
+    if (node instanceof FakeEl) node.parentElement = this;
+    this.childNodes.push(node);
+    return node;
+  }
   replaceChildren(...nodes: Array<FakeNode | string>): void {
-    this.childNodes = nodes.map((n) => (typeof n === 'string' ? new FakeText(n) : n));
+    this.childNodes = nodes.map((n) => {
+      if (n instanceof FakeEl) n.parentElement = this;
+      return typeof n === 'string' ? new FakeText(n) : n;
+    });
+  }
+  contains(other: unknown): boolean {
+    let cur: FakeEl | null = other instanceof FakeEl ? other : null;
+    while (cur) { if (cur === this) return true; cur = cur.parentElement; }
+    return false;
+  }
+  querySelector(sel: string): FakeEl | null {
+    const up = sel.toUpperCase();
+    return this.findAll((e) => e.tagName === up)[0] ?? null;
   }
   addEventListener(type: string, fn: (ev: unknown) => void): void {
     const arr = this.listeners.get(type) ?? [];
@@ -116,10 +140,19 @@ class FakeEl implements FakeNode {
   dispatch(type: string, ev: unknown = {}): void {
     for (const fn of [...(this.listeners.get(type) ?? [])]) fn(ev);
   }
+  dispatchEvent(ev: { readonly type: string }): boolean {
+    this.dispatch(ev.type, ev);
+    return true;
+  }
   focus(): void {
     this.focused += 1;
     if (this.ownerDoc) this.ownerDoc.activeElement = this;
   }
+  blur(): void {
+    this.blurred += 1;
+    if (this.ownerDoc?.activeElement === this) this.ownerDoc.activeElement = null;
+  }
+  setSelectionRange(): void {}
   findAll(pred: (el: FakeEl) => boolean): FakeEl[] {
     const out: FakeEl[] = [];
     const walk = (n: FakeEl): void => {
@@ -136,11 +169,19 @@ class FakeEl implements FakeNode {
   setAttribute(k: string, v: string): void {
     this.attrs.set(k, v);
     if (k === 'title') this.title = v;
+    if (k === 'disabled') this.disabled = true;
   }
   getAttribute(k: string): string | null { return this.attrs.get(k) ?? null; }
+  hasAttribute(k: string): boolean { return this.attrs.has(k); }
   removeAttribute(k: string): void {
     this.attrs.delete(k);
     if (k === 'title') this.title = '';
+    if (k === 'disabled') this.disabled = false;
+  }
+  toggleAttribute(k: string, force?: boolean): boolean {
+    const on = force === undefined ? !this.attrs.has(k) : force;
+    if (on) this.setAttribute(k, ''); else this.removeAttribute(k);
+    return on;
   }
 }
 
@@ -592,53 +633,93 @@ describe('@imp/components/decision_card S3 canonical DecisionCard, Answered stri
     details.open = true;
     details.dispatch('toggle');
 
-    // Options: >40 chars untruncated, primary strictly on opt-b (recommended_option_id).
+    // Options: >40 chars untruncated, 1-click <button> rows (no radios/nested buttons), primary strictly on opt-b.
     const opts = host.findAll((e) => e.dataset['part'] === 'decision-option');
     assert.equal(opts.length, 2);
+    assert.equal(host.findAll((e) => e.getAttribute('role') === 'radio' || e.getAttribute('role') === 'radiogroup').length, 0);
+    assert.equal(opts[0]!.tagName, 'BUTTON');
+    assert.equal(opts[0]!.dataset['action'], 'choose-option');
     assert.equal(opts[0]!.dataset['recommended'], undefined);
     assert.equal(opts[0]!.dataset['door'], 'one_way');
+    assert.equal(opts[0]!.dataset['primary'], 'false');
     assert.equal(opts[0]!.findPart('decision-option-label')?.textContent, longOptA);
-    assert.equal(opts[0]!.findAction('choose-option')?.textContent, `Choose ${longOptA}`);
-    assert.equal(opts[0]!.findAction('choose-option')?.dataset['primary'], 'false');
+    assert.equal(opts[0]!.findPart('decision-door-badge')?.textContent, 'One-way');
+    assert.equal(opts[0]!.findAll((e) => e.tagName === 'IMP-BUTTON' || e.tagName === 'P' || e.tagName === 'DIV').length, 0);
+    assert.equal(opts[1]!.tagName, 'BUTTON');
+    assert.equal(opts[1]!.dataset['action'], 'choose-option');
     assert.equal(opts[1]!.dataset['recommended'], 'true');
     assert.equal(opts[1]!.dataset['door'], 'two_way');
+    assert.equal(opts[1]!.dataset['primary'], 'true');
     assert.equal(opts[1]!.findPart('decision-option-label')?.textContent, longOptB);
-    assert.equal(opts[1]!.findAction('choose-option')?.textContent, `Choose ${longOptB}`);
-    assert.equal(opts[1]!.findAction('choose-option')?.dataset['primary'], 'true');
+    assert.equal(opts[1]!.findPart('decision-recommended-badge')?.textContent, 'Recommended');
+    assert.equal(opts[1]!.findPart('decision-door-badge'), undefined, 'two-way omits noisy door badge');
+    assert.equal(opts[1]!.querySelector('imp-icon')?.name, 'chevron-right');
     assert.match(opts[1]!.textContent, /Eliminates split-brain snooze state/);
     assert.match(opts[1]!.textContent, /Retires per-viewer local overlay/);
     assert.match(opts[1]!.textContent, /share one snooze clock/);
 
-    // Empty Ask a question focuses input without posting.
+    // No separate footer buttons; Snooze is tucked in header; inline composer defaults to other_direction without onDiscuss.
+    assert.equal(host.findPart('decision-compose-actions'), undefined);
+    assert.equal(host.findAction('other-direction'), undefined);
+    assert.equal(host.findAction('discuss'), undefined);
+    assert.equal(host.findAction('ask-question'), undefined);
+    assert.ok(host.findPart('decision-head')?.findAction('snooze'));
+    assert.equal(host.dataset['dockSnooze'], undefined);
+
     const inp = host.findAll((e) => e.tagName === 'INPUT')[0]!;
-    assert.equal(inp.placeholder, 'Write a custom reply or note\u2026');
-    host.findAction('ask-question')!.dispatch('imp-action');
+    const sendBtn = host.findAction('submit-other')!;
+    assert.equal(host.findPart('decision-composer')?.dataset['mode'], 'other');
+    assert.equal(inp.placeholder, 'Something else\u2026');
+    assert.equal(sendBtn.dataset['part'], 'send');
+    assert.equal(sendBtn.querySelector('imp-icon')?.name, 'arrow-up');
+    assert.equal(sendBtn.disabled, true);
+    assert.equal(sendBtn.hasAttribute('data-ready'), false);
+
+    // Empty Enter focuses input with inline alert without posting.
+    inp.dispatch('keydown', { key: 'Enter', isComposing: false, preventDefault: () => {} });
     assert.equal(sent.length, 0);
     assert.equal(inp.focused, 1);
+    assert.equal(host.findPart('decision-other-error')?.hidden, false);
 
-    // Failed Ask a question retains draft; succeeding clears draft and posts resolves: false.
-    inp.value = 'Does this preserve existing task tags?';
-    inp.dispatch('input');
+    // ask_question action contract stays non-resolving; sole onAskQuestion caller renders ask-mode composer.
+    assert.deepEqual(
+      buildCanonicalDecisionAction(makeDecision(), { kind: 'ask_question', question: 'Does this preserve existing task tags?' }, 7),
+      {
+        id: 'ask_question',
+        label: 'Ask a question',
+        door: 'two_way',
+        method: 'POST',
+        path: '/api/inbox/inb-dec-42/respond',
+        body: { action: 'ask_question', question: 'Does this preserve existing task tags?', expected_version: 7 },
+        resolves: false,
+      },
+    );
+    const asked: string[] = [];
+    const askHost = renderCanonicalDecisionCard(doc, makeDecision(), {
+      onAskQuestion: async (q) => { asked.push(q); return nextResult; },
+    }) as unknown as FakeEl;
+    const askInp = askHost.findPart('decision-note-input')!;
+    assert.equal(askHost.findPart('decision-composer')?.dataset['mode'], 'ask');
+    assert.equal(askInp.placeholder, 'Ask a question\u2026');
+    askInp.dispatch('keydown', { key: 'Enter', isComposing: false, preventDefault: () => {} });
+    assert.match(askHost.findPart('decision-other-error')?.textContent ?? '', /Enter a question/);
+    askInp.value = 'Does this preserve existing task tags?';
+    askInp.dispatch('input');
+    assert.equal(askHost.findAction('submit-other')?.disabled, false);
+    assert.equal(askHost.findAction('submit-other')?.hasAttribute('data-ready'), true);
     nextResult = false;
-    host.findAction('ask-question')!.dispatch('imp-action');
+    askHost.findAction('submit-other')!.dispatch('click');
     await Promise.resolve();
     await Promise.resolve();
-    assert.equal(inp.value, 'Does this preserve existing task tags?');
-    assert.deepEqual(sent[0], {
-      id: 'ask_question',
-      label: 'Ask a question',
-      door: 'two_way',
-      method: 'POST',
-      path: '/api/inbox/inb-dec-42/respond',
-      body: { action: 'ask_question', question: 'Does this preserve existing task tags?', expected_version: 7 },
-      resolves: false,
-    });
-
+    assert.equal(askInp.value, 'Does this preserve existing task tags?', 'failed submit retains draft');
     nextResult = true;
-    host.findAction('ask-question')!.dispatch('imp-action');
+    askHost.findAction('submit-other')!.dispatch('click');
     await Promise.resolve();
     await Promise.resolve();
-    assert.equal(inp.value, '');
+    assert.equal(askInp.value, '');
+    assert.equal(askHost.findAction('submit-other')?.disabled, true);
+    assert.equal(askHost.findAction('submit-other')?.hasAttribute('data-ready'), false);
+    assert.equal(asked.length, 2);
 
     // Transition to clarifying -> banner + inline Q&A thread, options intact, <details> still open.
     render(makeDecision({
@@ -670,11 +751,11 @@ describe('@imp/components/decision_card S3 canonical DecisionCard, Answered stri
     assert.equal(host.findAll((e) => e.dataset['part'] === 'decision-option').length, 2, 'options stay intact while clarifying');
     assert.equal(host.findAll((e) => e.tagName === 'DETAILS')[0]!.open, true, 'details open state preserved');
 
-    // Choose <Option> with note & Other direction & Snooze.
+    // 1-click option row with note, one-way confirm payload, custom Other direction & header Snooze.
     const inp2 = host.findAll((e) => e.tagName === 'INPUT')[0]!;
     inp2.value = 'Ship after S2b';
     inp2.dispatch('input');
-    host.findAll((e) => e.dataset['action'] === 'choose-option')[1]!.dispatch('imp-action');
+    host.findAll((e) => e.dataset['action'] === 'choose-option')[1]!.dispatch('click');
     await Promise.resolve();
     await Promise.resolve();
     assert.deepEqual(sent.at(-1)?.body, {
@@ -683,13 +764,15 @@ describe('@imp/components/decision_card S3 canonical DecisionCard, Answered stri
       note: 'Ship after S2b',
       expected_version: 7,
     });
-    const oneWaySpec = buildCanonicalDecisionAction(makeDecision(), { kind: 'choose', option: makeDecision().options[0]! }, 7);
-    assert.equal(oneWaySpec.door, 'one_way');
-    assert.ok(oneWaySpec.confirm?.title.includes(longOptA));
+    host.findAll((e) => e.dataset['action'] === 'choose-option')[0]!.dispatch('click');
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(sent.at(-1)?.door, 'one_way');
+    assert.ok(sent.at(-1)?.confirm?.title.includes(longOptA));
 
     inp2.value = 'Defer until next milestone';
     inp2.dispatch('input');
-    host.findAction('submit-other')!.dispatch('imp-action');
+    host.findAction('submit-other')!.dispatch('click');
     await Promise.resolve();
     await Promise.resolve();
     assert.deepEqual(sent.at(-1)?.body, {
@@ -1402,13 +1485,31 @@ describe('@imp/components/decision_card S3 canonical DecisionCard, Answered stri
     assert.equal(noDisc.findAll((e) => e.tagName === 'IMG' || e.tagName === 'SCRIPT').length, 0);
     assert.equal(noDisc.findPart('decision-headline')?.textContent, 'Pick <img src=x onerror=alert(1)> mode');
 
-    // With onAction + onOpenThread: Something else… collapsed, IME/Escape/blank validation, Discuss double-click guard.
+    // With onAction + onOpenThread: collapsed inline composer (discuss mode), shared dictation target,
+    // IME/Escape/blank validation, imp-before-submit stop-on-send, and double-submit in-flight guard.
+    const { observeDictationTargets } = await import('../components/omnibox_helpers.ts');
+    const dictDoc = makeFakeDoc();
+    let dictActive = false;
+    let dictCancels = 0;
+    let dictMounts = 0;
+    let dictDestroys = 0;
+    let lastTarget: { root: unknown; insertBefore: unknown; statusContainer?: unknown; inputs: readonly unknown[] } | null = null;
+    const stopObs = observeDictationTargets(dictDoc, (t) => {
+      dictMounts += 1;
+      lastTarget = t;
+      return {
+        cancelActive: () => { if (!dictActive) return false; dictActive = false; dictCancels += 1; return true; },
+        destroy: () => { dictDestroys += 1; },
+      };
+    });
     const calls: DecisionActionSpec[] = [];
     const opened: Array<[string, string | undefined]> = [];
     let releaseDisc: ((ok: boolean) => void) | null = null;
-    const host = renderCanonicalDecisionCard(doc, base, {
+    const ac = new AbortController();
+    const host = renderCanonicalDecisionCard(dictDoc, base, {
       channel: 'ops',
       expectedVersion: 3,
+      signal: ac.signal,
       onAction: (sp, onDone) => {
         calls.push(sp);
         if (sp.id === 'start_discussion') {
@@ -1424,35 +1525,50 @@ describe('@imp/components/decision_card S3 canonical DecisionCard, Answered stri
       onOpenThread: (tid, ch) => opened.push([tid, ch]),
     }) as unknown as FakeEl;
 
-    const otherBtn = host.findAction('other-direction')!;
-    const otherBox = host.findPart('decision-other-composer')!;
+    const comp = host.findPart('decision-composer')!;
+    const meta = host.findPart('decision-composer-meta')!;
     const inp = host.findPart('decision-note-input')!;
+    const send = host.findAction('submit-other')!;
     const errEl = host.findPart('decision-other-error')!;
-    assert.equal(otherBtn.textContent, 'Something else\u2026');
-    assert.equal(otherBtn.getAttribute('aria-expanded'), 'false');
-    assert.equal(otherBox.hidden, true);
+    assert.equal(comp.dataset['mode'], 'discuss');
+    assert.equal(inp.placeholder, 'Something else or discuss\u2026');
+    assert.equal(meta.hidden, true);
+    assert.equal(errEl.hidden, true);
+    assert.equal(send.disabled, true);
+    assert.equal(dictMounts, 1);
+    assert.equal(lastTarget?.root, comp);
+    assert.equal(lastTarget?.insertBefore, send);
+    assert.equal(lastTarget?.statusContainer, meta);
+    assert.deepEqual(lastTarget?.inputs, [inp]);
 
-    otherBtn.dispatch('imp-action');
-    assert.equal(otherBtn.getAttribute('aria-expanded'), 'true');
-    assert.equal(otherBox.hidden, false);
-    assert.equal(inp.focused, 1);
+    let beforeSubmits = 0;
+    comp.addEventListener('imp-before-submit', () => { beforeSubmits += 1; });
 
-    // Blank/whitespace rejected inline with role="alert".
+    // Blank/whitespace keeps send disabled and rejects Enter inline with role="alert".
     inp.value = '   ';
     inp.dispatch('input');
-    host.findAction('submit-other')!.dispatch('imp-action');
+    assert.equal(send.disabled, true);
+    assert.equal(send.hasAttribute('data-ready'), false);
+    inp.dispatch('keydown', { key: 'Enter', isComposing: false, preventDefault: () => {} });
     assert.equal(calls.length, 0);
     assert.equal(errEl.hidden, false);
+    assert.equal(meta.hidden, false);
     assert.equal(errEl.getAttribute('role'), 'alert');
     assert.match(errEl.textContent, /Enter a response/);
 
-    // Typing clears error; IME Enter is ignored; Escape stops propagation & restores focus.
-    inp.value = 'Custom plan';
+    // Typing clears error & arms data-ready; IME Enter is ignored.
+    inp.value = 'Can we stage 10% first?';
     inp.dispatch('input');
     assert.equal(errEl.hidden, true);
+    assert.equal(meta.hidden, true);
+    assert.equal(send.disabled, false);
+    assert.equal(send.hasAttribute('data-ready'), true);
     inp.dispatch('keydown', { key: 'Enter', isComposing: true });
     inp.dispatch('keydown', { key: 'Enter', isComposing: false, keyCode: 229 });
     assert.equal(calls.length, 0);
+
+    // Escape stops propagation: cancels active dictation first, then clears error & blurs.
+    dictActive = true;
     let prevented = false, stopped = false;
     inp.dispatch('keydown', {
       key: 'Escape',
@@ -1462,40 +1578,93 @@ describe('@imp/components/decision_card S3 canonical DecisionCard, Answered stri
     });
     assert.equal(prevented, true);
     assert.equal(stopped, true);
-    assert.equal(otherBox.hidden, true);
-    assert.equal(otherBtn.focused, 1);
+    assert.equal(dictCancels, 1);
+    assert.equal(inp.blurred, 0);
+    inp.dispatch('keydown', { key: 'Escape', isComposing: false, preventDefault: () => {}, stopPropagation: () => {} });
+    assert.equal(inp.blurred, 1);
 
-    // Reopen and submit via Enter.
-    otherBtn.dispatch('imp-action');
+    // Submit via Enter stops dictation, fires start_discussion with message, and guards double-submit in flight.
     inp.dispatch('keydown', { key: 'Enter', isComposing: false, preventDefault: () => {} });
-    await Promise.resolve();
-    await Promise.resolve();
+    send.dispatch('click');
+    assert.equal(beforeSubmits, 1);
     assert.equal(calls.length, 1);
-    assert.deepEqual(calls[0]!.body, { action: 'decide', other_direction: 'Custom plan', expected_version: 3 });
-
-    // Double-click Discuss while in-flight fires strictly once and opens returned thread.
-    const discBtn = host.findAction('discuss')!;
-    discBtn.dispatch('imp-action');
-    discBtn.dispatch('imp-action');
-    assert.equal(calls.length, 2);
-    assert.equal(calls[1]!.id, 'start_discussion');
-    assert.equal(calls[1]!.resolves, false);
+    assert.equal(calls[0]!.id, 'start_discussion');
+    assert.equal(calls[0]!.resolves, false);
+    assert.equal(calls[0]!.body['message'], 'Can we stage 10% first?');
+    assert.equal(send.getAttribute('aria-busy'), 'true');
+    assert.equal(send.dataset['busy'], 'true');
+    assert.equal(send.disabled, true);
     releaseDisc!(true);
     await Promise.resolve();
     await Promise.resolve();
     await Promise.resolve();
     assert.deepEqual(opened, [['msg-discuss-74824fa6f4f4e512', 'ops']]);
+    assert.equal(inp.value, '');
+    assert.equal(send.getAttribute('aria-busy'), 'false');
+    assert.equal(send.dataset['busy'], 'false');
 
-    // Discussing state keeps options live + renders Discussing banner & Open thread →.
+    // Busy disposes dictation target & disables input/options/send; un-busy re-binds; abort/clear disposes.
+    renderCanonicalDecisionCard(dictDoc, base, {
+      host: host as unknown as HTMLElement, channel: 'ops', expectedVersion: 3, busy: true, signal: ac.signal,
+      onAction: () => true, onOpenThread: () => {},
+    });
+    assert.equal(dictDestroys, 1);
+    assert.equal(inp.disabled, true);
+    renderCanonicalDecisionCard(dictDoc, base, {
+      host: host as unknown as HTMLElement, channel: 'ops', expectedVersion: 3, busy: false, signal: ac.signal,
+      onAction: () => true, onOpenThread: () => {},
+    });
+    assert.equal(dictMounts, 2);
+    assert.equal(inp.disabled, false);
+    // 1-click option also emits imp-before-submit; abort disposes dictation target.
+    host.findAll((e) => e.dataset['action'] === 'choose-option')[0]!.dispatch('click');
+    assert.equal(beforeSubmits, 2);
+    ac.abort();
+    assert.equal(dictDestroys, 2);
+    stopObs();
+
+    // Seeded thread appends **Reply:** only when initialMessage is non-empty.
+    const plainSeed = formatDecisionDiscussionSeed('Pick mode', 'Ctx', [{ id: 'a', label: 'Auto' }], 'a');
+    assert.equal(formatDecisionDiscussionSeed('Pick mode', 'Ctx', [{ id: 'a', label: 'Auto' }], 'a', '   '), plainSeed);
+    assert.equal(
+      formatDecisionDiscussionSeed('Pick mode', 'Ctx', [{ id: 'a', label: 'Auto' }], 'a', 'Stage 10%'),
+      `${plainSeed}\n\n**Reply:** Stage 10%`,
+    );
+    const seededCommit = buildCanonicalDecisionRespondCommit(
+      {
+        id: 'inb-dec-42', owner: 'agent:lead', tags: ['inbox', 'status:pending', 'decision:v1'], version: 3,
+        body: { inbox_kind: 'decision_request', status: 'pending', decision_status: 'open', decision_packet: { headline: 'Pick mode', context: 'Ctx', options: [{ id: 'a', label: 'Auto' }] } },
+      },
+      { action: 'start_discussion', channel: 'ops', message: 'Stage 10%', expected_version: 3 },
+      'human:owner',
+      1_000,
+    );
+    assert.equal(seededCommit.ok && seededCommit.changed, true);
+    if (seededCommit.ok) {
+      const msgPut = seededCommit.ops.find((o) => (o['PutNode'] as { id?: string } | undefined)?.id === 'msg-discuss-74824fa6f4f4e512')!['PutNode'] as { body: Record<string, unknown> };
+      assert.match(String(msgPut.body['body']), /\*\*Reply:\*\* Stage 10%$/);
+      const discEv = seededCommit.ops.find((o) => (o['EmitEvent'] as { kind?: string } | undefined)?.kind === 'decision.discussion_started')!['EmitEvent'] as { payload: Record<string, unknown> };
+      assert.equal(discEv.payload['message'], 'Stage 10%');
+    }
+
+    // Discussing state keeps options live, puts Open thread → in banner, and switches composer to custom-reply resolve.
+    const discCalls: DecisionActionSpec[] = [];
     const discHost = renderCanonicalDecisionCard(
       doc,
       { ...base, decision_status: 'clarifying', discussion_thread_id: 'msg-discuss-74824fa6f4f4e512' },
-      { channel: 'ops', onAction: () => true, onOpenThread: (tid, ch) => opened.push([tid, ch]) },
+      { channel: 'ops', expectedVersion: 4, onAction: (sp) => { discCalls.push(sp); return true; }, onOpenThread: (tid, ch) => opened.push([tid, ch]) },
     ) as unknown as FakeEl;
-    assert.ok(discHost.findPart('decision-discussing-banner'));
-    assert.equal(discHost.findAction('discuss'), undefined);
-    assert.equal(discHost.findAction('open-discussion-thread')?.textContent, 'Open thread \u2192');
+    const discBanner = discHost.findPart('decision-discussing-banner')!;
+    assert.ok(discBanner);
+    assert.equal(discBanner.findAction('open-discussion-thread')?.textContent, 'Open thread \u2192');
     assert.equal(discHost.findAll((e) => e.dataset['action'] === 'choose-option').length, 2);
+    assert.equal(discHost.findPart('decision-composer')?.dataset['mode'], 'other');
+    const discInp = discHost.findPart('decision-note-input')!;
+    assert.equal(discInp.placeholder, 'Custom reply to decide\u2026');
+    discInp.value = 'Custom plan';
+    discInp.dispatch('input');
+    discHost.findAction('submit-other')!.dispatch('click');
+    assert.deepEqual(discCalls[0]?.body, { action: 'decide', other_direction: 'Custom plan', expected_version: 4 });
     discHost.findAction('open-discussion-thread')!.dispatch('imp-action');
     assert.equal(opened.length, 2);
 
@@ -1518,24 +1687,29 @@ describe('@imp/components/decision_card S3 canonical DecisionCard, Answered stri
       assert.equal(th.findAll((e) => e.tagName === 'B').length, 0);
     }
 
-    // Legacy 0-option decision: no empty options container, Something else… + Discuss, no Ask a question.
+    // Legacy 0-option decision: no empty options container, inline composer directly (discuss -> other once discussing).
     const legHost = renderCanonicalDecisionCard(
       doc,
       { ...base, options: [], recommended_option_id: undefined },
       { legacy: true, onAction: () => true, onOpenThread: () => {} },
     ) as unknown as FakeEl;
     assert.equal(legHost.findPart('decision-options'), undefined);
-    assert.ok(legHost.findAction('other-direction'));
-    assert.ok(legHost.findAction('discuss'));
+    assert.equal(legHost.findPart('decision-composer')?.dataset['mode'], 'discuss');
+    assert.ok(legHost.findPart('decision-note-input'));
+    assert.ok(legHost.findAction('submit-other'));
     assert.equal(legHost.findAction('ask-question'), undefined);
 
-    // Snooze menu ARIA is gated on snoozeMenuId; direct snooze honors snoozeLabel without menu ARIA.
+    // Snooze menu ARIA is gated on snoozeMenuId; direct snooze honors snoozeLabel; dockSnooze only on hideHeadline + plain Snooze.
     const directSnz = renderCanonicalDecisionCard(doc, base, { snoozeLabel: 'Snooze 3h', onSnooze: () => {} }) as unknown as FakeEl;
     assert.equal(directSnz.findAction('snooze')?.textContent, 'Snooze 3h');
     assert.equal(directSnz.findAction('snooze')?.getAttribute('aria-haspopup'), null);
     assert.equal(directSnz.findAction('snooze')?.getAttribute('aria-expanded'), null);
-    const menuSnz = renderCanonicalDecisionCard(doc, base, { snoozeMenuId: 'snz-1', onSnooze: () => {} }) as unknown as FakeEl;
+    assert.equal(directSnz.dataset['dockSnooze'], undefined);
+    const menuSnz = renderCanonicalDecisionCard(doc, base, { hideHeadline: true, snoozeMenuId: 'snz-1', onSnooze: () => {} }) as unknown as FakeEl;
     assert.equal(menuSnz.findAction('snooze')?.getAttribute('aria-haspopup'), 'menu');
     assert.equal(menuSnz.findAction('snooze')?.getAttribute('aria-controls'), 'snz-1');
+    assert.equal(menuSnz.dataset['dockSnooze'], 'true');
+    const pingSnz = renderCanonicalDecisionCard(doc, base, { hideHeadline: true, onPingLead: () => {}, onSnooze: () => {} }) as unknown as FakeEl;
+    assert.equal(pingSnz.dataset['dockSnooze'], undefined);
   });
 });
