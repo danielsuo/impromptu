@@ -11927,6 +11927,337 @@ async fn promote_train_mid_bisect_head_arrival_fast_forwards_or_resumes_binary_b
 }
 
 #[tokio::test]
+async fn promote_train_bisect_clamps_to_earliest_failed_rev_and_reserves_final_head_probe() {
+    let mut cfg = train_test_cfg();
+    cfg.promotion.binary_promote_cooldown_secs = 1_800;
+
+    // 1. Pre-bisect loop exhausts all MAX_HEAD_PROBES_PER_STEP (4) probes while newer broken/flaky
+    //    revisions land (`103 -> 104 -> 106 -> 108 -> 110`), leaving `103` cached in `failed_revs`
+    //    below unprobed `105, 107, 109`. During bisection, a green forward-fix `112` lands.
+    //    Bisect must clamp `hi` to `103` (never probing `105`/`107`/`109` or re-probing `103`),
+    //    then run the single reserved post-bisect HEAD probe to promote `112` directly instead of
+    //    promoting stale prefix `101` and locking `102..=112` behind the 1800s binary cooldown.
+    let store = store_with_flywheel(cfg.clone());
+    for cl in [101u64, 102, 103] {
+        put_flywheel_task(
+            &store,
+            &format!("t-{cl}"),
+            "imp::flywheel",
+            "approved",
+            &[],
+            json!({ "submitted_cl": cl, "file_scopes": [format!("m{cl}/**")] }),
+        );
+    }
+    let harness = RevisionStateHarness::new(102..=110);
+    let store_h = store.clone();
+    *harness.on_canary.lock().unwrap() = Some(Box::new(move |rev| {
+        let arrivals: &[u64] = match rev {
+            103 => &[104],
+            104 => &[105, 106],
+            106 => &[107, 108],
+            108 => &[109, 110],
+            102 => &[111, 112],
+            _ => &[],
+        };
+        for &cl in arrivals {
+            put_flywheel_task(
+                &store_h,
+                &format!("t-{cl}"),
+                "imp::flywheel",
+                "approved",
+                &[],
+                json!({ "submitted_cl": cl, "file_scopes": [format!("m{cl}/**")] }),
+            );
+        }
+    }));
+    let train = PromoteTrain::with_runners(
+        store.clone(),
+        Caller::new("human:owner"),
+        Arc::new(std::sync::RwLock::new(cfg.clone())),
+        harness.clone(),
+        harness.clone(),
+    );
+    let out = train.run_promote_once().await.unwrap();
+    assert_eq!(
+        out,
+        PromoteStepOutcome::Promoted {
+            target_rev: 112,
+            max_binary_cl: 112,
+            tier: BatchTier::Binary,
+            closed_tasks: (101..=112).map(|cl| format!("t-{cl}")).collect(),
+        }
+    );
+    assert_eq!(
+        harness.take_canary_revs(),
+        vec![103, 104, 106, 108, 110, 102, 101, 112]
+    );
+    assert_eq!(harness.take_promote_revs(), vec![112]);
+    let (st, _) = train.load_state().unwrap();
+    assert_eq!(st.last_promoted_rev, 112);
+    assert!(st.failed_revs.is_empty());
+    assert!(st.blocked_culprit_cl.is_none());
+    let traces = promote_train_trace_events(&store);
+    assert_eq!(traces.len(), 1);
+    assert_eq!(traces[0].payload["outcome"], json!("head_fast_forward"));
+    assert_eq!(
+        traces[0].payload["skipped_failed_revs"],
+        json!([102, 103, 104, 106, 108, 110])
+    );
+
+    // 2. Earlier failed external upstream revision `205` (not a queued task) is retained in
+    //    `batch_cls` across in-step HEAD advances so bisect clamps `hi` to `205` instead of
+    //    probing `206`/`207` or falsely blaming innocent `t-206`. When the reserved final HEAD
+    //    probe `212` also fails while `213` lands concurrently, it stops after exactly 1 extra
+    //    probe, promotes clean prefix `202`, and records `blocked_culprit_cl = 205`,
+    //    `blocked_batch_tip = 212`.
+    let store2 = store_with_flywheel(cfg.clone());
+    for cl in [201u64, 202] {
+        put_flywheel_task(
+            &store2,
+            &format!("t-{cl}"),
+            "imp::flywheel",
+            "approved",
+            &[],
+            json!({ "submitted_cl": cl, "file_scopes": [format!("m{cl}/**")] }),
+        );
+    }
+    let harness2 = RevisionStateHarness::new(205..=213);
+    *harness2.upstream_head.lock().unwrap() = Some(205);
+    let store2_h = store2.clone();
+    *harness2.on_canary.lock().unwrap() = Some(Box::new(move |rev| {
+        let arrivals: &[u64] = match rev {
+            205 => &[206, 207, 208],
+            208 => &[209],
+            209 => &[210],
+            210 => &[211],
+            202 => &[212],
+            212 => &[213],
+            _ => &[],
+        };
+        for &cl in arrivals {
+            put_flywheel_task(
+                &store2_h,
+                &format!("t-{cl}"),
+                "imp::flywheel",
+                "approved",
+                &[],
+                json!({ "submitted_cl": cl, "file_scopes": [format!("m{cl}/**")] }),
+            );
+        }
+    }));
+    let train2 = PromoteTrain::with_runners(
+        store2.clone(),
+        Caller::new("human:owner"),
+        Arc::new(std::sync::RwLock::new(cfg.clone())),
+        harness2.clone(),
+        harness2.clone(),
+    );
+    let out2 = train2.run_promote_once().await.unwrap();
+    assert!(
+        matches!(
+            &out2,
+            PromoteStepOutcome::Bisected {
+                promoted_rev: Some(202),
+                closed_tasks,
+                culprit_cl: 205,
+                culprit_tasks,
+                ..
+            } if closed_tasks == &vec!["t-201".to_string(), "t-202".to_string()]
+                && culprit_tasks.is_empty()
+        ),
+        "unexpected external-culprit bisect outcome: {out2:?}"
+    );
+    assert_eq!(
+        harness2.take_canary_revs(),
+        vec![205, 208, 209, 210, 211, 202, 212, 202]
+    );
+    assert_eq!(harness2.take_promote_revs(), vec![202]);
+    assert!(store2.node_get("t-206").unwrap().unwrap().has_tag("status:approved"));
+    let (st2, _) = train2.load_state().unwrap();
+    assert_eq!(st2.last_promoted_rev, 202);
+    assert_eq!(st2.blocked_culprit_cl, Some(205));
+    assert_eq!(st2.blocked_batch_tip, Some(212));
+
+    // 3. Earliest failed revision sits at `lo` (`301`) after exhausting all 4 pre-bisect HEAD
+    //    probes: `hi` clamps to `lo` so 0 midpoint probes run and 0 extra reserved HEAD probe
+    //    fires (even though `306` arrived during `305`), keeping the step strictly bounded at
+    //    `1 + MAX_HEAD_PROBES_PER_STEP` builds.
+    let store3 = store_with_flywheel(cfg.clone());
+    put_flywheel_task(
+        &store3,
+        "t-301",
+        "imp::flywheel",
+        "approved",
+        &[],
+        json!({ "submitted_cl": 301, "file_scopes": ["m301/**"] }),
+    );
+    let harness3 = RevisionStateHarness::new(301..=305);
+    let store3_h = store3.clone();
+    *harness3.on_canary.lock().unwrap() = Some(Box::new(move |rev| {
+        if (301..=305).contains(&rev) {
+            let next = rev + 1;
+            put_flywheel_task(
+                &store3_h,
+                &format!("t-{next}"),
+                "imp::flywheel",
+                "approved",
+                &[],
+                json!({ "submitted_cl": next, "file_scopes": [format!("m{next}/**")] }),
+            );
+        }
+    }));
+    let train3 = PromoteTrain::with_runners(
+        store3.clone(),
+        Caller::new("human:owner"),
+        Arc::new(std::sync::RwLock::new(cfg.clone())),
+        harness3.clone(),
+        harness3.clone(),
+    );
+    let out3 = train3.run_promote_once().await.unwrap();
+    assert!(
+        matches!(
+            &out3,
+            PromoteStepOutcome::Bisected {
+                promoted_rev: None,
+                culprit_cl: 301,
+                culprit_tasks,
+                ..
+            } if culprit_tasks == &vec!["t-301".to_string()]
+        ),
+        "unexpected lo-clamped bisect outcome: {out3:?}"
+    );
+    assert_eq!(harness3.take_canary_revs(), vec![301, 302, 303, 304, 305]);
+    assert!(harness3.take_promote_revs().is_empty());
+    let (st3, _) = train3.load_state().unwrap();
+    assert_eq!(st3.blocked_culprit_cl, Some(301));
+    assert_eq!(st3.blocked_batch_tip, Some(305));
+
+    // 4. Mid-bisect pause skips the reserved final HEAD probe (and does not promote `401` or `407`).
+    let store4 = store_with_flywheel(cfg.clone());
+    for cl in [401u64, 402] {
+        put_flywheel_task(
+            &store4,
+            &format!("t-{cl}"),
+            "imp::flywheel",
+            "approved",
+            &[],
+            json!({ "submitted_cl": cl, "file_scopes": [format!("m{cl}/**")] }),
+        );
+    }
+    let harness4 = RevisionStateHarness::new(402..=406);
+    let store4_h = store4.clone();
+    let cfg4_h = cfg.clone();
+    *harness4.on_canary.lock().unwrap() = Some(Box::new(move |rev| {
+        if (402..=405).contains(&rev) {
+            let next = rev + 1;
+            put_flywheel_task(
+                &store4_h,
+                &format!("t-{next}"),
+                "imp::flywheel",
+                "approved",
+                &[],
+                json!({ "submitted_cl": next, "file_scopes": [format!("m{next}/**")] }),
+            );
+        } else if rev == 401 {
+            put_flywheel_task(
+                &store4_h,
+                "t-407",
+                "imp::flywheel",
+                "approved",
+                &[],
+                json!({ "submitted_cl": 407, "file_scopes": ["fix/**"] }),
+            );
+            let mut req: impromptu_flywheel::control::ControlReq = serde_json::from_value(json!({
+                "action": "pause_train",
+                "lane": "promote",
+                "reason": "pause mid-bisect",
+                "client_op_id": "op-pause-mid-bisect-401",
+                "caller_principal": "human:owner",
+            }))
+            .unwrap();
+            req.http_envelope = true;
+            impromptu_flywheel::control::handle_control_rpc(
+                &store4_h,
+                &Caller::new("human:owner"),
+                true,
+                &cfg4_h,
+                &req,
+                &BTreeMap::new(),
+            )
+            .unwrap();
+        }
+    }));
+    let train4 = PromoteTrain::with_runners(
+        store4.clone(),
+        Caller::new("human:owner"),
+        Arc::new(std::sync::RwLock::new(cfg.clone())),
+        harness4.clone(),
+        harness4.clone(),
+    );
+    let out4 = train4.run_promote_once().await.unwrap();
+    assert_eq!(out4, PromoteStepOutcome::Idle);
+    assert_eq!(
+        harness4.take_canary_revs(),
+        vec![402, 403, 404, 405, 406, 401]
+    );
+    assert!(harness4.take_promote_revs().is_empty());
+    assert!(train4.is_promote_paused().unwrap());
+    assert_eq!(train4.load_state().unwrap().0.last_promoted_rev, 0);
+
+    // 5. Compound tail bisect behind `prior_blocked` (`culprit = 502`, `wait_tip = 504`):
+    //    `failed_revs` at/below `wait_tip` are ignored, while an earlier failed tail revision
+    //    `507` (above `wait_tip`) clamps `hi` inside `[505..=511]` so midpoint `508` is never
+    //    probed. Even when `506` is green, `507` is isolated and `506` promotes, clearing `502`.
+    let store5 = store_with_flywheel(cfg.clone());
+    for cl in [503u64, 504, 505, 506, 507, 508, 509, 510, 511] {
+        put_flywheel_task(
+            &store5,
+            &format!("t-{cl}"),
+            "imp::flywheel",
+            "approved",
+            &[],
+            json!({ "submitted_cl": cl, "file_scopes": [format!("m{cl}/**")] }),
+        );
+    }
+    let harness5 = RevisionStateHarness::new([502, 504, 505, 507, 508, 509, 510, 511]);
+    let train5 = PromoteTrain::with_runners(
+        store5.clone(),
+        Caller::new("human:owner"),
+        Arc::new(std::sync::RwLock::new(cfg)),
+        harness5.clone(),
+        harness5.clone(),
+    );
+    let (mut st5, ver5) = train5.load_state().unwrap();
+    st5.last_promoted_rev = 501;
+    st5.last_promoted_binary_rev = 501;
+    st5.blocked_culprit_cl = Some(502);
+    st5.blocked_batch_tip = Some(504);
+    st5.blocked_culprit_tier = Some(BatchTier::Binary);
+    st5.failed_revs.insert(502, "old bad 502".into());
+    st5.failed_revs.insert(504, "old bad 504".into());
+    st5.failed_revs.insert(507, "cached bad 507".into());
+    train5.save_state(&st5, ver5).unwrap();
+    let out5 = train5.run_promote_once().await.unwrap();
+    assert!(
+        matches!(
+            &out5,
+            PromoteStepOutcome::Bisected {
+                promoted_rev: Some(506),
+                culprit_cl: 507,
+                culprit_tasks,
+                ..
+            } if culprit_tasks == &vec!["t-507".to_string()]
+        ),
+        "unexpected compound-tail clamped bisect outcome: {out5:?}"
+    );
+    assert_eq!(harness5.take_canary_revs(), vec![511, 506, 506]);
+    let (st5_after, _) = train5.load_state().unwrap();
+    assert_eq!(st5_after.last_promoted_rev, 506);
+    assert_eq!(st5_after.blocked_culprit_cl, Some(507));
+    assert_eq!(st5_after.blocked_batch_tip, Some(511));
+}
+
+#[tokio::test]
 async fn promote_train_prevents_sequential_prefix_culprit_storm_and_fast_forwards_on_fix() {
     // Reproduces the exact production failure cascade: a breaking revision keeps all pre-fix
     // revisions failing while unrelated tasks `103, 104, 105, 106` land ahead of forward-fix `107`.

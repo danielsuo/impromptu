@@ -89,7 +89,9 @@ pub const MAX_TRACKED_FAILED_REVS: usize = 64;
 pub const MAX_CACHED_FAILURE_ERROR_BYTES: usize = 4096;
 /// Maximum exponential error backoff cap (ms) for [`MergeTrainCoordinator::run_submit_once`].
 pub const MAX_MERGE_TRAIN_BACKOFF_MS: u64 = 300_000;
-/// Maximum in-step newer-`HEAD` fast-forward probes per [`PromoteTrain::run_promote_once`] call.
+/// Maximum in-step newer-`HEAD` fast-forward probes per [`PromoteTrain::run_promote_once`] call
+/// (excluding one bounded post-bisect `HEAD` check when bisection executed at least one midpoint
+/// probe and earlier probes exhausted this budget).
 pub const MAX_HEAD_PROBES_PER_STEP: usize = 4;
 pub const PROMOTER_STAGE_DIR_NAME: &str = "promoter";
 pub const PROMOTER_BIN_DIR_NAME: &str = "bin";
@@ -837,6 +839,14 @@ fn binary_cooldown_until_ms(
     let cooldown_ms = i64::try_from(cooldown_secs.saturating_mul(1_000)).unwrap_or(i64::MAX);
     let until_ms = last_ms.saturating_add(cooldown_ms);
     (now_ms < until_ms).then_some(until_ms)
+}
+
+fn paused_promote_outcome(closed_tasks: Vec<String>) -> PromoteStepOutcome {
+    if closed_tasks.is_empty() {
+        PromoteStepOutcome::Idle
+    } else {
+        PromoteStepOutcome::AlreadyPromotedClosed { closed_tasks }
+    }
 }
 
 fn deferred_cooldown_outcome(
@@ -3201,6 +3211,7 @@ impl PromoteTrain {
         let mut head_probes_remaining = MAX_HEAD_PROBES_PER_STEP;
         let mut had_in_step_head_advance = false;
         let mut used_upstream_head = upstream_head.is_some();
+        let mut failed_step_revs: BTreeSet<u64> = BTreeSet::new();
 
         loop {
             match self
@@ -3252,6 +3263,7 @@ impl PromoteTrain {
                 }
                 Err(BatchPromoteErr::Fatal { error, rolled_back }) => {
                     record_failed_rev(&mut state, target_rev, &error);
+                    failed_step_revs.insert(target_rev);
                     state.last_error = Some(error.clone());
                     state.updated_at_ms = self.store.now_ms();
                     state_ver = self.save_state_in_place(&mut state, state_ver)?;
@@ -3307,10 +3319,24 @@ impl PromoteTrain {
                         && cfg.promotion.auto_bisect
                         && bisect_lo + 1 < batch_cls.len()
                     {
+                        // Retain earlier failed in-step revisions (including upstream `HEAD`
+                        // probes) strictly inside `BisectBatch` so bisection can clamp `hi` to the
+                        // earliest known failure without inflating `diff_range` `batch_cls` on
+                        // newer `HEAD` advances.
+                        let mut bisect_cls: BTreeSet<u64> = batch_cls.into_iter().collect();
+                        let bisect_floor = prior_blocked
+                            .map_or(state.last_promoted_rev, |p| {
+                                p.wait_tip.max(state.last_promoted_rev)
+                            });
+                        bisect_cls.extend(failed_step_revs.into_iter().filter(|&rev| {
+                            rev > bisect_floor
+                                && rev <= target_rev
+                                && state.failed_revs.contains_key(&rev)
+                        }));
                         let bisect_ctx = BisectBatch {
                             batch_id: promote_batch_id,
                             started_ms: promote_started_ms,
-                            batch_cls,
+                            batch_cls: bisect_cls.into_iter().collect(),
                             batch_tasks,
                             tier,
                             rolled_back,
@@ -4573,6 +4599,17 @@ impl PromoteTrain {
         let mut first_bad_idx: usize = hi;
         let mut culprit_tier = initial_tier;
         let mut culprit_error = orig_error;
+        // Clamp the initial upper bound to the earliest already-failed revision in `[lo, hi)` so
+        // bisection never spends builds probing revisions above a cached failure (including
+        // earlier failed upstream revisions retained across in-step `HEAD` advances).
+        if let Some((idx, cached_err)) = (lo..hi)
+            .find_map(|idx| state.failed_revs.get(&batch_cls[idx]).map(|e| (idx, e.clone())))
+        {
+            hi = idx;
+            first_bad_idx = idx;
+            culprit_error = cached_err;
+        }
+        let mut midpoint_probed = false;
 
         while lo < hi {
             if let Some(outcome) = self
@@ -4603,6 +4640,9 @@ impl PromoteTrain {
                 return Ok(outcome);
             }
 
+            if self.stop_token.is_cancelled() || self.is_promote_paused().unwrap_or(false) {
+                return Ok(paused_promote_outcome(closed_tasks));
+            }
             let mid = lo + (hi - lo) / 2;
             let mid_rev = batch_cls[mid];
             if let Some(cached_err) = state.failed_revs.get(&mid_rev).cloned() {
@@ -4612,12 +4652,17 @@ impl PromoteTrain {
                 continue;
             }
             let sub_cls = &batch_cls[..=mid];
-            let mid_tip = batch_tasks
+            // Guard against a retained upstream revision with no queued task at or below `mid_rev`
+            // (e.g. if `failed_revs` was cleared concurrently).
+            let Some(mid_tip) = batch_tasks
                 .iter()
                 .rev()
                 .find(|(cl, _)| *cl <= mid_rev)
                 .map(|(_, n)| n)
-                .expect("mid_tip exists");
+            else {
+                lo = mid + 1;
+                continue;
+            };
             let (tier, min_bin) = self
                 .classify_batch_with_floor(
                     state.last_promoted_rev,
@@ -4629,6 +4674,7 @@ impl PromoteTrain {
                 )
                 .await?;
             self.update_active_promote_target(mid_rev);
+            midpoint_probed = true;
             let probe = match tier {
                 BatchTier::DocsOnly => {
                     self.promote_runner
@@ -4670,8 +4716,13 @@ impl PromoteTrain {
             }
         }
 
-        // Check one final time in case a forward-fix landed during the last midpoint probe before
-        // we mark a culprit blocked or finalize a partial-prefix promote.
+        // Check one final time in case a forward-fix landed during the midpoint probes before we
+        // mark a culprit blocked or finalize a partial-prefix promote (which restarts the binary
+        // cooldown). Reserve at most one probe when bisection actually ran a midpoint probe even
+        // if pre-bisect advances already exhausted `MAX_HEAD_PROBES_PER_STEP`.
+        if midpoint_probed && head_probes_remaining == 0 {
+            head_probes_remaining = 1;
+        }
         if let Some(outcome) = self
             .probe_newer_head_during_bisect(
                 state,
@@ -4698,6 +4749,10 @@ impl PromoteTrain {
             .await?
         {
             return Ok(outcome);
+        }
+
+        if self.stop_token.is_cancelled() || self.is_promote_paused().unwrap_or(false) {
+            return Ok(paused_promote_outcome(closed_tasks));
         }
 
         if last_good_idx.is_none() {
@@ -4806,7 +4861,7 @@ impl PromoteTrain {
                     promoted_rev = Some(good_rev);
                 }
                 Err(BatchPromoteErr::Paused) => {
-                    return Ok(PromoteStepOutcome::Idle);
+                    return Ok(paused_promote_outcome(closed_tasks));
                 }
                 Err(BatchPromoteErr::TempFail(e)) => {
                     state.last_error = Some(e.clone());
@@ -4919,6 +4974,9 @@ impl PromoteTrain {
         cfg: &FlywheelConfig,
     ) -> Result<Option<PromoteStepOutcome>, String> {
         while *cursor.head_probes_remaining > 0 {
+            if self.stop_token.is_cancelled() || self.is_promote_paused().unwrap_or(false) {
+                return Ok(Some(paused_promote_outcome(cursor.closed_tasks.to_vec())));
+            }
             let Some((new_head, refreshed_tasks, is_ext)) = self
                 .discover_newer_head_rev(state, *cursor.batch_tip_rev, cfg)
                 .await?
@@ -4989,7 +5047,7 @@ impl PromoteTrain {
                         .map(Some);
                 }
                 Err(BatchPromoteErr::Paused) => {
-                    return Ok(Some(PromoteStepOutcome::Idle));
+                    return Ok(Some(paused_promote_outcome(cursor.closed_tasks.to_vec())));
                 }
                 Err(BatchPromoteErr::TempFail(e)) => {
                     state.last_error = Some(e.clone());
