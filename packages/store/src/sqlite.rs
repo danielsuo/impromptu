@@ -2429,6 +2429,50 @@ impl SqliteBackend {
             StoreRead::TableQuery { table, query } => {
                 let spec = self.table_spec_on_conn(c, &table)?;
                 match orm_table_query(c, &spec, &query) {
+                    Err(e) if e.contains("unknown column") => {
+                        match sqlite_introspect_table(c, &table)? {
+                            Some(fresh) => {
+                                let has_new = (fresh.versioned && !spec.versioned)
+                                    || fresh.columns.iter().any(|col| spec.find_col(&col.name).is_none());
+                                if !has_new {
+                                    return Err(e);
+                                }
+                                let merged = {
+                                    let mut g = rw_write(&self.tables);
+                                    let mut base = g
+                                        .get(&table)
+                                        .map_or_else(|| spec.clone(), |entry| entry.spec.clone());
+                                    let mut added = false;
+                                    for col in &fresh.columns {
+                                        if base.find_col(&col.name).is_none() {
+                                            base.columns.push(col.clone());
+                                            added = true;
+                                        }
+                                    }
+                                    let version_added = fresh.versioned && !base.versioned;
+                                    base.versioned |= fresh.versioned;
+                                    if added || version_added || !g.contains_key(&table) {
+                                        g.insert(
+                                            table.clone(),
+                                            EnsuredTableSpec {
+                                                spec: base.clone(),
+                                                fully_declared: false,
+                                            },
+                                        );
+                                    }
+                                    base
+                                };
+                                orm_table_query_with(c, &merged, &query, Some(&fresh))
+                                    .map(R::TableRows)
+                            }
+                            None => {
+                                rw_write(&self.tables).remove(&table);
+                                Err(format!(
+                                    "table '{table}' is not registered; call ensure_table first"
+                                ))
+                            }
+                        }
+                    }
                     Err(e) if e.contains("no such column") => {
                         match sqlite_introspect_table(c, &table)? {
                             Some(existing) => orm_table_query_with(c, &spec, &query, Some(&existing))

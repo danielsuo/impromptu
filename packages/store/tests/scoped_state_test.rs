@@ -9,16 +9,17 @@ use impromptu_store::{
     parse_scope_descriptor, parse_scope_policy_node_id, scope_descriptor_node_id, scope_id_tag,
     scope_policy_node_id, stamp_ops_for_caller, validate_scope_id, verify_scope_token,
     verify_scope_token_live, Caller, ClockFn, ColDef, ColSpec, ColType, CommitError, CommitMeta,
-    CommitOp, EventQuery, EventsPageQuery, Handle, MemoryBackend, Node, NodePutReq, NodeQuery,
-    Precondition, ReadAuthContext, ReadAuthorizer, ScopeDescriptor, ScopeError, ScopePolicyNodeRef,
-    ScopeTokenClaims, SqlVal, Store, StoreExportRequest, StoreFileAction, StoreRead, StoreReadFn,
-    StoreReadResult, TableQuery, TableSchema, TableSpec, WatchFilter, DEFAULT_SCOPE_ID,
+    CommitOp, CommitResult, EventQuery, EventsPageQuery, Filter, Handle, MemoryBackend, Node,
+    NodePutReq, NodeQuery, NoopBackend, OrderBy, Precondition, ReadAuthContext, ReadAuthorizer,
+    RowData, ScopeDescriptor, ScopeError, ScopePolicyNodeRef, ScopeTokenClaims, SqlVal, Store,
+    StoreBackend, StoreExportRequest, StoreFileAction, StoreRead, StoreReadFn, StoreReadResult,
+    StoreSubscription, TableQuery, TableSchema, TableSpec, WatchFilter, DEFAULT_SCOPE_ID,
     INITIAL_SCOPE_EPOCH, MAX_SCOPE_ID_LEN, OMITTED_ACTOR, SCOPE_ID_FIELD, SCOPE_TOKEN_PREFIX,
 };
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const BASE_NOW_MS: i64 = 1_700_000_000_000;
@@ -2346,4 +2347,999 @@ async fn scoped_oracle_parity_table_staging_deleted_policy_and_idle_expiry() {
         .await
         .expect("idle subscription must close on expiry");
     assert!(closed.is_none());
+}
+
+fn row_ids(rows: &[RowData]) -> Vec<String> {
+    rows.iter()
+        .map(|r| match r.columns.get("id") {
+            Some(SqlVal::Text(s)) => s.clone(),
+            other => panic!("expected text id, got {other:?}"),
+        })
+        .collect()
+}
+
+fn table_put_op(table: &str, id: &str, values: Vec<(&str, SqlVal)>) -> CommitOp {
+    let mut map = BTreeMap::from([("id".to_string(), SqlVal::Text(id.to_string()))]);
+    for (k, v) in values {
+        map.insert(k.to_string(), v);
+    }
+    CommitOp::TablePut {
+        table: table.to_string(),
+        pk: SqlVal::Text(id.to_string()),
+        values: map,
+        actor: OMITTED_ACTOR.into(),
+        silent: true,
+    }
+}
+
+fn mint_view(store: &Store, sec: &[u8; 32], read: &[&str], write: &[&str]) -> Store {
+    let tok = store
+        .mint_scope_token(sec, "agent:w1", scopes(read), scopes(write), BASE_NOW_MS + TTL_MS)
+        .unwrap();
+    store.clone().with_scope_token(sec, &tok).unwrap()
+}
+
+#[derive(Clone)]
+enum ProbeOverride {
+    Pass,
+    WrapBackendDisplay,
+    Err(String),
+    Result(StoreReadResult),
+}
+
+struct ProbeSpyBackend {
+    inner: Arc<dyn StoreBackend>,
+    probe_override: Mutex<ProbeOverride>,
+    table_reads: AtomicUsize,
+    try_reads: AtomicUsize,
+}
+
+impl ProbeSpyBackend {
+    fn new(inner: Arc<dyn StoreBackend>) -> Self {
+        Self {
+            inner,
+            probe_override: Mutex::new(ProbeOverride::Pass),
+            table_reads: AtomicUsize::new(0),
+            try_reads: AtomicUsize::new(0),
+        }
+    }
+
+    fn reset_counts(&self) {
+        self.table_reads.store(0, Ordering::SeqCst);
+        self.try_reads.store(0, Ordering::SeqCst);
+    }
+
+    fn set_override(&self, ov: ProbeOverride) {
+        *self.probe_override.lock().unwrap() = ov;
+        self.reset_counts();
+    }
+}
+
+impl StoreBackend for ProbeSpyBackend {
+    fn ensure_table(&self, schema: &TableSchema) -> Result<(), String> {
+        self.inner.ensure_table(schema)
+    }
+
+    fn ensure_table_spec(&self, spec: &TableSpec) -> Result<(), String> {
+        self.inner.ensure_table_spec(spec)
+    }
+
+    fn commit(&self, pre: &[Precondition], ops: &[CommitOp]) -> Result<CommitResult, CommitError> {
+        self.inner.commit(pre, ops)
+    }
+
+    fn commit_with_meta(
+        &self,
+        actor: &str,
+        pre: &[Precondition],
+        ops: &[CommitOp],
+        meta: &CommitMeta,
+    ) -> Result<CommitResult, CommitError> {
+        self.inner.commit_with_meta(actor, pre, ops, meta)
+    }
+
+    fn read(&self, req: StoreRead) -> Result<StoreReadResult, String> {
+        if matches!(req, StoreRead::TableGet { .. } | StoreRead::TableQuery { .. }) {
+            self.table_reads.fetch_add(1, Ordering::SeqCst);
+        }
+        if matches!(req, StoreRead::TableQuery { .. }) {
+            match self.probe_override.lock().unwrap().clone() {
+                ProbeOverride::Pass => {}
+                ProbeOverride::WrapBackendDisplay => {
+                    return self
+                        .inner
+                        .read(req)
+                        .map_err(|e| CommitError::Backend(e).to_string());
+                }
+                ProbeOverride::Err(e) => return Err(e),
+                ProbeOverride::Result(res) => return Ok(res),
+            }
+        }
+        self.inner.read(req)
+    }
+
+    fn try_read_table(
+        &self,
+        schema: &TableSchema,
+        req: StoreRead,
+    ) -> Result<Option<StoreReadResult>, String> {
+        self.try_reads.fetch_add(1, Ordering::SeqCst);
+        self.inner.try_read_table(schema, req)
+    }
+
+    fn try_read_table_spec(
+        &self,
+        spec: &TableSpec,
+        req: StoreRead,
+    ) -> Result<Option<StoreReadResult>, String> {
+        self.try_reads.fetch_add(1, Ordering::SeqCst);
+        self.inner.try_read_table_spec(spec, req)
+    }
+
+    fn subscribe(&self, handles: &[Handle]) -> StoreSubscription {
+        self.inner.subscribe(handles)
+    }
+
+    fn subscribe_all(&self) -> StoreSubscription {
+        self.inner.subscribe_all()
+    }
+
+    fn now_ms(&self) -> i64 {
+        self.inner.now_ms()
+    }
+}
+
+#[test]
+fn scoped_try_read_table_blocks_omitted_scope_id_bypass() {
+    const OMIT_COLS: &[ColDef] = &[
+        ColDef::new("id", ColType::Text),
+        ColDef::new("secret", ColType::Text),
+    ];
+    const OMIT_SCHEMA: TableSchema = TableSchema {
+        name: "secrets",
+        primary_key: "id",
+        columns: OMIT_COLS,
+        indexes: &[],
+        versioned: true,
+    };
+
+    for (name, store, _) in make_stores() {
+        let sec = secret_a();
+        let alice = Caller::human("alice").unwrap();
+        store.create_scope(&alice, "proj-a", "human:alice").unwrap();
+        store.create_scope(&alice, "proj-b", "human:alice").unwrap();
+
+        let full_spec = TableSpec::new(
+            "secrets",
+            "id",
+            vec![
+                ColSpec::new("id", ColType::Text),
+                ColSpec::nullable("scope_id", ColType::Text),
+                ColSpec::new("secret", ColType::Text),
+            ],
+        )
+        .with_versioned(true);
+        store.ensure_table_spec(&full_spec).unwrap();
+
+        let mut ops: Vec<CommitOp> = (0..10)
+            .map(|i| {
+                table_put_op(
+                    "secrets",
+                    &format!("0-b-{i:02}"),
+                    vec![
+                        ("scope_id", SqlVal::Text("proj-b".into())),
+                        ("secret", SqlVal::Text(format!("hidden-{i}"))),
+                    ],
+                )
+            })
+            .collect();
+        for (id, scope_val, secret) in [
+            ("r-a", SqlVal::Text("proj-a".into()), "sec-a"),
+            ("r-b", SqlVal::Text("proj-b".into()), "sec-b"),
+            ("r-bad", SqlVal::Text("BAD".into()), "sec-bad"),
+            ("r-def", SqlVal::Text("default".into()), "sec-def"),
+            ("r-empty", SqlVal::Text(String::new()), "sec-empty"),
+            ("r-null", SqlVal::Null, "sec-null"),
+            ("r-thread", SqlVal::Text("thread:t1".into()), "sec-thread"),
+        ] {
+            ops.push(table_put_op(
+                "secrets",
+                id,
+                vec![
+                    ("scope_id", scope_val),
+                    ("secret", SqlVal::Text(secret.into())),
+                ],
+            ));
+        }
+        store.commit_as(&alice, &[], &ops).unwrap();
+
+        let omit_spec = TableSpec::from(&OMIT_SCHEMA);
+        let all_ids = ["r-a", "r-b", "r-bad", "r-def", "r-empty", "r-null", "r-thread"];
+        for (read_scopes, expected) in [
+            (&["default"][..], &["r-def", "r-thread"][..]),
+            (&["default", "proj-a"][..], &["r-a", "r-def", "r-thread"][..]),
+        ] {
+            let view = mint_view(&store, &sec, read_scopes, &[]);
+            let hooked = view.as_hooked_backend();
+            let q_req = || StoreRead::TableQuery {
+                table: "secrets".into(),
+                query: TableQuery::new().limit(5),
+            };
+            for (label, res) in [
+                ("spec", view.try_read_table_spec(&omit_spec, q_req()).unwrap()),
+                ("schema", hooked.try_read_table(&OMIT_SCHEMA, q_req()).unwrap()),
+            ] {
+                let Some(StoreReadResult::TableRows(rows)) = res else {
+                    panic!("{name}/{label}/{read_scopes:?}: unexpected {res:?}");
+                };
+                assert_eq!(row_ids(&rows), expected, "{name}/{label}/{read_scopes:?}");
+                for row in &rows {
+                    assert!(
+                        !row.columns.contains_key(SCOPE_ID_FIELD),
+                        "{name}/{label}: scope_id must be stripped"
+                    );
+                    assert!(row.columns.contains_key("secret"));
+                }
+            }
+
+            for id in all_ids {
+                let g_req = || StoreRead::TableGet {
+                    table: "secrets".into(),
+                    pk: SqlVal::Text(id.into()),
+                };
+                for (label, res) in [
+                    ("spec", view.try_read_table_spec(&omit_spec, g_req()).unwrap()),
+                    ("schema", hooked.try_read_table(&OMIT_SCHEMA, g_req()).unwrap()),
+                ] {
+                    let Some(StoreReadResult::TableRow(row)) = res else {
+                        panic!("{name}/{label}/{id}: unexpected {res:?}");
+                    };
+                    if expected.contains(&id) {
+                        let row = row.unwrap_or_else(|| panic!("{name}/{label}: missing {id}"));
+                        assert!(!row.columns.contains_key(SCOPE_ID_FIELD));
+                        assert_eq!(row.columns.get("id"), Some(&SqlVal::Text(id.into())));
+                    } else {
+                        assert!(row.is_none(), "{name}/{label}: leaked {id} for {read_scopes:?}");
+                    }
+                }
+            }
+
+            // Filtering or ordering on omitted scope_id is rejected before augmentation.
+            for bad_q in [
+                TableQuery::new().filter(Filter::eq("scope_id", "default")),
+                TableQuery::new().order_by(OrderBy::asc("scope_id")),
+            ] {
+                let req = StoreRead::TableQuery {
+                    table: "secrets".into(),
+                    query: bad_q,
+                };
+                assert!(
+                    view.try_read_table_spec(&omit_spec, req.clone()).is_err(),
+                    "{name}: spec query on omitted scope_id must fail"
+                );
+                assert!(
+                    hooked.try_read_table(&OMIT_SCHEMA, req).is_err(),
+                    "{name}: schema query on omitted scope_id must fail"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn scoped_try_read_table_unscoped_absent_noop_and_validation() {
+    const PLAIN_COLS: &[ColDef] = &[
+        ColDef::new("id", ColType::Text),
+        ColDef::nullable("note", ColType::Text),
+    ];
+    const PLAIN_SCHEMA: TableSchema = TableSchema {
+        name: "plain",
+        primary_key: "id",
+        columns: PLAIN_COLS,
+        indexes: &[],
+        versioned: true,
+    };
+
+    for (name, raw_store, _) in make_stores() {
+        let spy = Arc::new(ProbeSpyBackend::new(Arc::clone(raw_store.backend())));
+        let store = Store::from_backend(Arc::clone(&spy) as Arc<dyn StoreBackend>);
+        let sec = secret_a();
+        let alice = Caller::human("alice").unwrap();
+        store.create_scope(&alice, "proj-a", "human:alice").unwrap();
+
+        let plain_spec = TableSpec::from(&PLAIN_SCHEMA);
+        store.ensure_table_spec(&plain_spec).unwrap();
+        store
+            .commit_as(
+                &alice,
+                &[],
+                &[
+                    table_put_op("plain", "p1", vec![("note", SqlVal::Null)]),
+                    table_put_op("plain", "p2", vec![("note", SqlVal::Text("not-an-int".into()))]),
+                ],
+            )
+            .unwrap();
+
+        let def_view = mint_view(&store, &sec, &["default"], &[]);
+        let def_hooked = def_view.as_hooked_backend();
+        let a_view = mint_view(&store, &sec, &["proj-a"], &[]);
+        let empty_view = mint_view(&store, &sec, &[], &["proj-a"]);
+
+        // Truly unscoped table remains readable for ["default"] via TableGet and TableQuery.
+        for (label, res) in [
+            (
+                "spec",
+                def_view
+                    .try_read_table_spec(
+                        &plain_spec,
+                        StoreRead::TableGet {
+                            table: "plain".into(),
+                            pk: SqlVal::Text("p1".into()),
+                        },
+                    )
+                    .unwrap(),
+            ),
+            (
+                "schema",
+                def_hooked
+                    .try_read_table(
+                        &PLAIN_SCHEMA,
+                        StoreRead::TableGet {
+                            table: "plain".into(),
+                            pk: SqlVal::Text("p1".into()),
+                        },
+                    )
+                    .unwrap(),
+            ),
+        ] {
+            let Some(StoreReadResult::TableRow(Some(row))) = res else {
+                panic!("{name}/{label}: expected p1, got {res:?}");
+            };
+            assert_eq!(row.columns.get("note"), Some(&SqlVal::Null));
+            assert!(!row.columns.contains_key(SCOPE_ID_FIELD));
+        }
+        for (label, res) in [
+            (
+                "spec",
+                def_view
+                    .try_read_table_spec(
+                        &plain_spec,
+                        StoreRead::TableQuery {
+                            table: "plain".into(),
+                            query: TableQuery::new(),
+                        },
+                    )
+                    .unwrap(),
+            ),
+            (
+                "schema",
+                def_hooked
+                    .try_read_table(
+                        &PLAIN_SCHEMA,
+                        StoreRead::TableQuery {
+                            table: "plain".into(),
+                            query: TableQuery::new(),
+                        },
+                    )
+                    .unwrap(),
+            ),
+        ] {
+            let Some(StoreReadResult::TableRows(rows)) = res else {
+                panic!("{name}/{label}: expected rows, got {res:?}");
+            };
+            assert_eq!(row_ids(&rows), ["p1", "p2"], "{name}/{label}");
+        }
+
+        // ["proj-a"] and empty read_scopes get empty with 0 backend table reads, even with
+        // mismatched column type/nullability on existing rows.
+        let mismatched_spec = TableSpec::new(
+            "plain",
+            "id",
+            vec![
+                ColSpec::new("id", ColType::Text),
+                ColSpec::new("note", ColType::Int),
+            ],
+        )
+        .with_versioned(true);
+        let mismatched_nontext_scope = TableSpec::new(
+            "plain",
+            "id",
+            vec![
+                ColSpec::new("id", ColType::Text),
+                ColSpec::new("note", ColType::Int),
+                ColSpec::new("scope_id", ColType::Int),
+            ],
+        )
+        .with_versioned(true);
+        let declared_scope_spec = TableSpec::new(
+            "plain",
+            "id",
+            vec![
+                ColSpec::new("id", ColType::Text),
+                ColSpec::nullable("note", ColType::Text),
+                ColSpec::new("scope_id", ColType::Text),
+            ],
+        )
+        .with_versioned(true);
+
+        for (label, view, spec) in [
+            ("proj-a/plain", &a_view, &plain_spec),
+            ("proj-a/mismatch", &a_view, &mismatched_spec),
+            ("empty/plain", &empty_view, &plain_spec),
+            ("empty/mismatch", &empty_view, &mismatched_spec),
+            ("empty/declared", &empty_view, &declared_scope_spec),
+            ("default/nontext-spec", &def_view, &mismatched_nontext_scope),
+        ] {
+            for pk in ["p1", "p2"] {
+                spy.reset_counts();
+                let got = view
+                    .try_read_table_spec(
+                        spec,
+                        StoreRead::TableGet {
+                            table: "plain".into(),
+                            pk: SqlVal::Text(pk.into()),
+                        },
+                    )
+                    .unwrap();
+                assert_eq!(got, Some(StoreReadResult::TableRow(None)), "{name}/{label}/{pk}");
+                assert_eq!(spy.table_reads.load(Ordering::SeqCst), 0, "{name}/{label}/{pk}");
+                assert_eq!(spy.try_reads.load(Ordering::SeqCst), 0, "{name}/{label}/{pk}");
+            }
+            spy.reset_counts();
+            let got = view
+                .try_read_table_spec(
+                    spec,
+                    StoreRead::TableQuery {
+                        table: "plain".into(),
+                        query: TableQuery::new(),
+                    },
+                )
+                .unwrap();
+            assert_eq!(got, Some(StoreReadResult::TableRows(Vec::new())), "{name}/{label}");
+            assert_eq!(spy.table_reads.load(Ordering::SeqCst), 0, "{name}/{label}");
+            assert_eq!(spy.try_reads.load(Ordering::SeqCst), 0, "{name}/{label}");
+        }
+
+        // Caller declaring scope_id: Text on a table lacking scope_id returns empty without
+        // calling try_read_table_spec.
+        for (label, view) in [("default", &def_view), ("proj-a", &a_view)] {
+            spy.reset_counts();
+            assert_eq!(
+                view.try_read_table_spec(
+                    &declared_scope_spec,
+                    StoreRead::TableGet {
+                        table: "plain".into(),
+                        pk: SqlVal::Text("p1".into()),
+                    },
+                )
+                .unwrap(),
+                Some(StoreReadResult::TableRow(None)),
+                "{name}/{label}"
+            );
+            assert_eq!(spy.try_reads.load(Ordering::SeqCst), 0, "{name}/{label}");
+            spy.reset_counts();
+            assert_eq!(
+                view.try_read_table_spec(
+                    &declared_scope_spec,
+                    StoreRead::TableQuery {
+                        table: "plain".into(),
+                        query: TableQuery::new(),
+                    },
+                )
+                .unwrap(),
+                Some(StoreReadResult::TableRows(Vec::new())),
+                "{name}/{label}"
+            );
+            assert_eq!(spy.try_reads.load(Ordering::SeqCst), 0, "{name}/{label}");
+        }
+
+        // Absent table returns Ok(None) on ["default"] and on ["proj-a"] with declared scope_id.
+        let absent_omit = TableSpec::new("missing_tbl", "id", vec![ColSpec::new("id", ColType::Text)]);
+        let absent_scoped = TableSpec::new(
+            "missing_tbl",
+            "id",
+            vec![
+                ColSpec::new("id", ColType::Text),
+                ColSpec::new("scope_id", ColType::Text),
+            ],
+        );
+        for (label, view, spec) in [
+            ("default/omit", &def_view, &absent_omit),
+            ("default/scoped", &def_view, &absent_scoped),
+            ("proj-a/scoped", &a_view, &absent_scoped),
+        ] {
+            for req in [
+                StoreRead::TableGet {
+                    table: "missing_tbl".into(),
+                    pk: SqlVal::Text("k1".into()),
+                },
+                StoreRead::TableQuery {
+                    table: "missing_tbl".into(),
+                    query: TableQuery::new(),
+                },
+            ] {
+                spy.reset_counts();
+                assert_eq!(view.try_read_table_spec(spec, req).unwrap(), None, "{name}/{label}");
+                assert_eq!(spy.try_reads.load(Ordering::SeqCst), 0, "{name}/{label}");
+            }
+        }
+
+        // Invalid spec, mismatched req table, non-table req, invalid pk, and invalid query
+        // fail before short-circuiting even for empty read_scopes and ["proj-a"].
+        let invalid_spec = TableSpec::new("plain", "missing_pk", vec![ColSpec::new("id", ColType::Text)]);
+        for (label, view) in [("default", &def_view), ("proj-a", &a_view), ("empty", &empty_view)] {
+            for (case, spec, req) in [
+                (
+                    "invalid_spec",
+                    &invalid_spec,
+                    StoreRead::TableQuery {
+                        table: "plain".into(),
+                        query: TableQuery::new(),
+                    },
+                ),
+                (
+                    "mismatch_table",
+                    &plain_spec,
+                    StoreRead::TableQuery {
+                        table: "other".into(),
+                        query: TableQuery::new(),
+                    },
+                ),
+                ("non_table", &plain_spec, StoreRead::HeadSeq),
+                (
+                    "invalid_pk_type",
+                    &plain_spec,
+                    StoreRead::TableGet {
+                        table: "plain".into(),
+                        pk: SqlVal::Int(7),
+                    },
+                ),
+                (
+                    "invalid_pk_empty",
+                    &plain_spec,
+                    StoreRead::TableGet {
+                        table: "plain".into(),
+                        pk: SqlVal::Text("   ".into()),
+                    },
+                ),
+                (
+                    "invalid_query_col",
+                    &plain_spec,
+                    StoreRead::TableQuery {
+                        table: "plain".into(),
+                        query: TableQuery::new().filter(Filter::eq("nope", "x")),
+                    },
+                ),
+            ] {
+                spy.reset_counts();
+                assert!(
+                    view.try_read_table_spec(spec, req).is_err(),
+                    "{name}/{label}/{case} must return Err"
+                );
+                assert_eq!(spy.table_reads.load(Ordering::SeqCst), 0, "{name}/{label}/{case}");
+                assert_eq!(spy.try_reads.load(Ordering::SeqCst), 0, "{name}/{label}/{case}");
+            }
+        }
+    }
+
+    // NoopBackend probe yields Ok(TableRows([])) and try_read_table_spec returns Ok(None).
+    let noop_store = Store::from_backend(Arc::new(
+        NoopBackend::new().with_clock(Arc::new(|| BASE_NOW_MS)),
+    ));
+    let sec = secret_a();
+    let noop_def = mint_view(&noop_store, &sec, &["default"], &[]);
+    let noop_a = mint_view(&noop_store, &sec, &["proj-a"], &[]);
+    let plain_spec = TableSpec::from(&PLAIN_SCHEMA);
+    let scoped_spec = TableSpec::new(
+        "plain",
+        "id",
+        vec![
+            ColSpec::new("id", ColType::Text),
+            ColSpec::new("scope_id", ColType::Text),
+        ],
+    );
+    for (view, spec) in [(&noop_def, &plain_spec), (&noop_a, &scoped_spec)] {
+        assert_eq!(
+            view.try_read_table_spec(
+                spec,
+                StoreRead::TableGet {
+                    table: "plain".into(),
+                    pk: SqlVal::Text("p1".into()),
+                },
+            )
+            .unwrap(),
+            None
+        );
+        assert_eq!(
+            view.try_read_table_spec(
+                spec,
+                StoreRead::TableQuery {
+                    table: "plain".into(),
+                    query: TableQuery::new(),
+                },
+            )
+            .unwrap(),
+            None
+        );
+    }
+}
+
+#[test]
+fn scoped_try_read_table_nontext_scope_id_and_probe_errors_fail_closed() {
+    for (name, store, _) in make_stores() {
+        let sec = secret_a();
+        let alice = Caller::human("alice").unwrap();
+        let view = mint_view(&store, &sec, &["true", "123", "default"], &[]);
+
+        for (tbl, ty, rows) in [
+            (
+                "int_scoped",
+                ColType::Int,
+                vec![("r1", SqlVal::Int(123)), ("r2", SqlVal::Int(1))],
+            ),
+            (
+                "json_scoped",
+                ColType::Json,
+                vec![
+                    ("r1", SqlVal::Json(json!(true))),
+                    ("r2", SqlVal::Json(json!(123))),
+                ],
+            ),
+        ] {
+            ensure_table(
+                &store,
+                tbl,
+                "id",
+                &[("id", ColType::Text), ("scope_id", ty), ("val", ColType::Text)],
+            );
+            let ops: Vec<CommitOp> = rows
+                .into_iter()
+                .map(|(id, sv)| {
+                    table_put_op(
+                        tbl,
+                        id,
+                        vec![("scope_id", sv), ("val", SqlVal::Text("secret".into()))],
+                    )
+                })
+                .collect();
+            store.commit_as(&alice, &[], &ops).unwrap();
+
+            let omit_spec = TableSpec::new(
+                tbl,
+                "id",
+                vec![ColSpec::new("id", ColType::Text), ColSpec::new("val", ColType::Text)],
+            )
+            .with_versioned(true);
+            let retyped_spec = TableSpec::new(
+                tbl,
+                "id",
+                vec![
+                    ColSpec::new("id", ColType::Text),
+                    ColSpec::new("scope_id", ColType::Text),
+                    ColSpec::new("val", ColType::Text),
+                ],
+            )
+            .with_versioned(true);
+            for (kind, spec) in [("omit", &omit_spec), ("retyped", &retyped_spec)] {
+                assert_eq!(
+                    view.try_read_table_spec(
+                        spec,
+                        StoreRead::TableGet {
+                            table: tbl.into(),
+                            pk: SqlVal::Text("r1".into()),
+                        },
+                    )
+                    .unwrap(),
+                    Some(StoreReadResult::TableRow(None)),
+                    "{name}/{tbl}/{kind}: TableGet"
+                );
+                assert_eq!(
+                    view.try_read_table_spec(
+                        spec,
+                        StoreRead::TableQuery {
+                            table: tbl.into(),
+                            query: TableQuery::new(),
+                        },
+                    )
+                    .unwrap(),
+                    Some(StoreReadResult::TableRows(Vec::new())),
+                    "{name}/{tbl}/{kind}: TableQuery"
+                );
+            }
+        }
+    }
+
+    // Probe error classification via wrapping StoreBackend.
+    let mem = Arc::new(MemoryBackend::new().with_clock(Arc::new(|| BASE_NOW_MS)));
+    let spy = Arc::new(ProbeSpyBackend::new(mem));
+    let store = Store::from_backend(Arc::clone(&spy) as Arc<dyn StoreBackend>);
+    let sec = secret_a();
+    let alice = Caller::human("alice").unwrap();
+    ensure_table(&store, "unscoped", "id", &[("id", ColType::Text), ("val", ColType::Text)]);
+    store
+        .commit_as(&alice, &[], &[table_put_op("unscoped", "u1", vec![("val", SqlVal::Text("ok".into()))])])
+        .unwrap();
+    let unscoped_spec = TableSpec::new(
+        "unscoped",
+        "id",
+        vec![ColSpec::new("id", ColType::Text), ColSpec::new("val", ColType::Text)],
+    )
+    .with_versioned(true);
+    let view = mint_view(&store, &sec, &["default"], &[]);
+
+    spy.set_override(ProbeOverride::WrapBackendDisplay);
+    let Some(StoreReadResult::TableRows(rows)) = view
+        .try_read_table_spec(
+            &unscoped_spec,
+            StoreRead::TableQuery {
+                table: "unscoped".into(),
+                query: TableQuery::new(),
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected TableRows for wrapped unknown-column probe");
+    };
+    assert_eq!(row_ids(&rows), ["u1"]);
+    assert_eq!(spy.table_reads.load(Ordering::SeqCst), 1);
+    assert_eq!(spy.try_reads.load(Ordering::SeqCst), 1);
+
+    for (tbl, ty) in [
+        ("t_int", ColType::Int),
+        ("t_real", ColType::Real),
+        ("t_bool", ColType::Bool),
+        ("t_blob", ColType::Blob),
+        ("t_json", ColType::Json),
+    ] {
+        ensure_table(&store, tbl, "id", &[("id", ColType::Text), ("scope_id", ty)]);
+        let spec = TableSpec::new(tbl, "id", vec![ColSpec::new("id", ColType::Text)])
+            .with_versioned(true);
+        spy.set_override(ProbeOverride::WrapBackendDisplay);
+        assert_eq!(
+            view.try_read_table_spec(
+                &spec,
+                StoreRead::TableQuery {
+                    table: tbl.into(),
+                    query: TableQuery::new(),
+                },
+            )
+            .unwrap(),
+            Some(StoreReadResult::TableRows(Vec::new())),
+            "{tbl}: wrapped non-Text probe"
+        );
+        assert_eq!(spy.try_reads.load(Ordering::SeqCst), 0, "{tbl}");
+
+        spy.set_override(ProbeOverride::WrapBackendDisplay);
+        assert_eq!(
+            view.try_read_table_spec(
+                &spec,
+                StoreRead::TableGet {
+                    table: tbl.into(),
+                    pk: SqlVal::Text("k".into()),
+                },
+            )
+            .unwrap(),
+            Some(StoreReadResult::TableRow(None)),
+            "{tbl}: wrapped non-Text TableGet probe"
+        );
+        assert_eq!(spy.try_reads.load(Ordering::SeqCst), 0, "{tbl}");
+    }
+
+    let unknown_msg = "filter references unknown column 'scope_id' on 'unscoped'";
+    let missing_msg = "table 'unscoped' is not registered; call ensure_table first";
+    let nontext_msg = "column 'scope_id' expects Int, got Text(\"\")";
+    for bad_err in [
+        format!("permission denied: {unknown_msg}"),
+        format!("permission denied: {missing_msg}"),
+        format!("PERMISSION DENIED: {nontext_msg}"),
+        format!("permission denied {missing_msg}"),
+        format!("E_PERMISSION_DENIED: {unknown_msg}"),
+        format!("e_permission_denied: {missing_msg}"),
+        format!("E_PERMISSION_DENIED: {nontext_msg}"),
+        format!("E_UNAUTHORIZED: {unknown_msg}"),
+        format!("e_unauthorized: {missing_msg}"),
+        format!("E_UNAUTHORIZED: {nontext_msg}"),
+        "filter references unknown column 'scope_id' on 'other_table'".to_string(),
+        "filter references unknown column 'other_col' on 'unscoped'".to_string(),
+        "column 'scope_id' expects Text, got Int(1)".to_string(),
+        "column 'other' expects Int, got Text(\"\")".to_string(),
+        format!("transient io error: {unknown_msg}"),
+        "disk I/O error: connection reset".to_string(),
+    ] {
+        spy.set_override(ProbeOverride::Err(bad_err.clone()));
+        let err = view
+            .try_read_table_spec(
+                &unscoped_spec,
+                StoreRead::TableQuery {
+                    table: "unscoped".into(),
+                    query: TableQuery::new(),
+                },
+            )
+            .expect_err(&format!("must fail closed on: {bad_err}"));
+        assert_eq!(err, bad_err);
+        assert_eq!(spy.try_reads.load(Ordering::SeqCst), 0, "{bad_err}");
+    }
+
+    for unexpected in [
+        StoreReadResult::TableRow(None),
+        StoreReadResult::TableRows(vec![RowData::default()]),
+        StoreReadResult::HeadSeq(0),
+        StoreReadResult::Nodes(Vec::new()),
+    ] {
+        spy.set_override(ProbeOverride::Result(unexpected.clone()));
+        assert!(
+            view.try_read_table_spec(
+                &unscoped_spec,
+                StoreRead::TableQuery {
+                    table: "unscoped".into(),
+                    query: TableQuery::new(),
+                },
+            )
+            .is_err(),
+            "must fail closed on unexpected variant: {unexpected:?}"
+        );
+        assert_eq!(spy.try_reads.load(Ordering::SeqCst), 0, "{unexpected:?}");
+    }
+}
+
+#[cfg(feature = "sqlite")]
+#[test]
+fn scoped_try_read_table_sqlite_refreshes_peer_added_scope_id_and_preserves_json() {
+    let dir = impromptu_store::EphemeralStoreDir::allocate().expect("ephemeral dir");
+    let clk: ClockFn = Arc::new(|| BASE_NOW_MS);
+    let be_a = Arc::new(
+        impromptu_store::SqliteBackend::open(dir.db_path())
+            .expect("open handle A")
+            .with_clock(Arc::clone(&clk)),
+    );
+    let be_b = Arc::new(
+        impromptu_store::SqliteBackend::open(dir.db_path())
+            .expect("open handle B")
+            .with_clock(clk),
+    );
+    let store_a = Store::from_backend(be_a);
+    let store_b = Store::from_backend(be_b);
+    let alice = Caller::human("alice").unwrap();
+    let sec = secret_a();
+
+    let v1_spec = TableSpec::new(
+        "items",
+        "id",
+        vec![
+            ColSpec::new("id", ColType::Text),
+            ColSpec::new("meta", ColType::Json),
+            ColSpec::new("secret", ColType::Text),
+        ],
+    )
+    .with_versioned(true);
+    store_a.ensure_table_spec(&v1_spec).unwrap();
+    store_a
+        .commit_as(
+            &alice,
+            &[],
+            &[table_put_op(
+                "items",
+                "r-legacy",
+                vec![
+                    ("meta", SqlVal::Json(json!({ "k": 0 }))),
+                    ("secret", SqlVal::Text("legacy".into())),
+                ],
+            )],
+        )
+        .unwrap();
+    assert_eq!(store_a.raw_table_query("items", TableQuery::new()).unwrap().len(), 1);
+
+    let v2_spec = TableSpec::new(
+        "items",
+        "id",
+        vec![
+            ColSpec::new("id", ColType::Text),
+            ColSpec::new("meta", ColType::Json),
+            ColSpec::new("secret", ColType::Text),
+            ColSpec::nullable("scope_id", ColType::Text),
+        ],
+    )
+    .with_versioned(true);
+    store_b.ensure_table_spec(&v2_spec).unwrap();
+    store_b
+        .commit_as(
+            &alice,
+            &[],
+            &[
+                table_put_op(
+                    "items",
+                    "r-b",
+                    vec![
+                        ("meta", SqlVal::Json(json!({ "k": 1 }))),
+                        ("secret", SqlVal::Text("hidden".into())),
+                        ("scope_id", SqlVal::Text("proj-b".into())),
+                    ],
+                ),
+                table_put_op(
+                    "items",
+                    "r-def",
+                    vec![
+                        ("meta", SqlVal::Json(json!({ "k": 2 }))),
+                        ("secret", SqlVal::Text("visible".into())),
+                        ("scope_id", SqlVal::Text("default".into())),
+                    ],
+                ),
+                table_put_op(
+                    "items",
+                    "r-null",
+                    vec![
+                        ("meta", SqlVal::Json(json!({ "k": 3 }))),
+                        ("secret", SqlVal::Text("null-scope".into())),
+                        ("scope_id", SqlVal::Null),
+                    ],
+                ),
+            ],
+        )
+        .unwrap();
+
+    let def_view_a = mint_view(&store_a, &sec, &["default"], &[]);
+    let Some(StoreReadResult::TableRows(rows)) = def_view_a
+        .try_read_table_spec(
+            &v1_spec,
+            StoreRead::TableQuery {
+                table: "items".into(),
+                query: TableQuery::new(),
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected TableRows");
+    };
+    assert_eq!(row_ids(&rows), ["r-def"]);
+    assert!(!rows[0].columns.contains_key(SCOPE_ID_FIELD));
+    assert_eq!(rows[0].columns.get("meta"), Some(&SqlVal::Json(json!({ "k": 2 }))));
+
+    for hidden in ["r-b", "r-null", "r-legacy"] {
+        assert_eq!(
+            def_view_a
+                .try_read_table_spec(
+                    &v1_spec,
+                    StoreRead::TableGet {
+                        table: "items".into(),
+                        pk: SqlVal::Text(hidden.into()),
+                    },
+                )
+                .unwrap(),
+            Some(StoreReadResult::TableRow(None)),
+            "must hide {hidden}"
+        );
+    }
+
+    // Handle A's cached TableSpec retains ColType::Json for `meta` on raw backend reads.
+    let cached_rows = store_a.raw_table_query("items", TableQuery::new()).unwrap();
+    let def_row = cached_rows
+        .iter()
+        .find(|r| r.columns.get("id") == Some(&SqlVal::Text("r-def".into())))
+        .expect("r-def in raw query");
+    assert_eq!(def_row.columns.get("meta"), Some(&SqlVal::Json(json!({ "k": 2 }))));
+    assert_eq!(def_row.columns.get("scope_id"), Some(&SqlVal::Text("default".into())));
+
+    // Peer drop on a cached unscoped table clears the stale entry and returns Ok(None).
+    let drop_spec = TableSpec::new("ephem", "id", vec![ColSpec::new("id", ColType::Text)]);
+    store_a.ensure_table_spec(&drop_spec).unwrap();
+    assert!(store_b.drop_table("ephem").unwrap());
+    let drop_err = store_a
+        .read(StoreRead::TableQuery {
+            table: "ephem".into(),
+            query: TableQuery::new().filter(Filter::eq("scope_id", "")),
+        })
+        .expect_err("dropped table must report not registered");
+    assert!(drop_err.contains("is not registered"), "got: {drop_err}");
+    assert_eq!(
+        def_view_a
+            .try_read_table_spec(
+                &drop_spec,
+                StoreRead::TableQuery {
+                    table: "ephem".into(),
+                    query: TableQuery::new(),
+                },
+            )
+            .unwrap(),
+        None
+    );
 }

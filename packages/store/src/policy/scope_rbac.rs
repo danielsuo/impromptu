@@ -24,7 +24,7 @@ use crate::backend::{
     RowData, SqlVal, StoreBackend, StoreEvent, StoreEventKind, StoreNotification, StoreRead,
     StoreReadResult, StoreSnapshot, StoreSubscription, TagCount, OMITTED_ACTOR,
 };
-use crate::orm::{ColType, Filter, TableQuery};
+use crate::orm::{ColSpec, ColType, Filter, TableQuery, TableSpec};
 use crate::pipeline::{ReadAuthContext, ReadAuthorizer, StoreReadFn};
 use crate::plugin_bridge::{row_to_json, RowFormat};
 use crate::pubsub::{collect_event_handles_isolated, WatchFilter};
@@ -3444,7 +3444,7 @@ fn push_scope_id_in_filter(query: &mut TableQuery, token: &ScopeToken) {
 /// Rewrites `query` for a table whose `scope_id` column type is known from its schema/spec,
 /// pushing down `FilterOp::In(read_scopes)` before applying the clamped backend limit.
 /// Returns `None` when no row can possibly be visible to `token`.
-pub(crate) fn prepare_scoped_table_query(
+fn prepare_scoped_table_query(
     token: &ScopeToken,
     query: &mut TableQuery,
     scope_col_ty: Option<ColType>,
@@ -3477,6 +3477,183 @@ pub(crate) fn prepare_scoped_table_query(
             query.limit = Some(want);
             Some(want)
         }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScopeCol {
+    Text,
+    Absent,
+    NonText,
+}
+
+fn is_auth_probe_err(err: &str) -> bool {
+    let low = err.to_ascii_lowercase();
+    low.contains("permission denied")
+        || low.contains("e_permission_denied")
+        || low.contains("e_unauthorized")
+}
+
+fn is_non_text_scope_col_err(err: &str) -> bool {
+    [
+        ColType::Int,
+        ColType::Real,
+        ColType::Bool,
+        ColType::Blob,
+        ColType::Json,
+    ]
+    .into_iter()
+    .any(|ty| {
+        SqlVal::Text(String::new())
+            .coerce_for_col(ty, false, SCOPE_ID_FIELD)
+            .err()
+            .is_some_and(|expected| err == expected)
+    })
+}
+
+fn probe_stored_scope_col(
+    backend: &dyn StoreBackend,
+    table: &str,
+) -> Result<Option<ScopeCol>, String> {
+    // Empty `In` runs first so SQL backends short-circuit to zero rows, while `Eq("")`
+    // forces `TableQuery::validate_against` to type-check `scope_id` against `ColType::Text`.
+    let query = TableQuery::new()
+        .filter(Filter::is_in(SCOPE_ID_FIELD, Vec::<SqlVal>::new()))
+        .filter(Filter::eq(SCOPE_ID_FIELD, SqlVal::Text(String::new())))
+        .limit(1);
+    match backend.read(StoreRead::TableQuery {
+        table: table.to_string(),
+        query,
+    }) {
+        Ok(StoreReadResult::TableRows(rows)) if rows.is_empty() => Ok(Some(ScopeCol::Text)),
+        Ok(StoreReadResult::TableRows(rows)) => Err(format!(
+            "unexpected non-empty TableQuery probe result ({} rows)",
+            rows.len()
+        )),
+        Ok(_) => Err("unexpected TableQuery probe result variant".into()),
+        Err(err) => {
+            if is_auth_probe_err(&err) {
+                return Err(err);
+            }
+            if super::engine::is_missing_table_str(&err) {
+                return Ok(None);
+            }
+            let unknown_col =
+                format!("filter references unknown column '{SCOPE_ID_FIELD}' on '{table}'");
+            if err == unknown_col {
+                return Ok(Some(ScopeCol::Absent));
+            }
+            if is_non_text_scope_col_err(&err) {
+                return Ok(Some(ScopeCol::NonText));
+            }
+            Err(err)
+        }
+    }
+}
+
+fn empty_table_read_result(is_query: bool) -> StoreReadResult {
+    if is_query {
+        StoreReadResult::TableRows(Vec::new())
+    } else {
+        StoreReadResult::TableRow(None)
+    }
+}
+
+fn strip_scope_id_col(res: &mut StoreReadResult) {
+    match res {
+        StoreReadResult::TableRow(Some(row)) => {
+            row.columns.remove(SCOPE_ID_FIELD);
+        }
+        StoreReadResult::TableRows(rows) => {
+            for row in rows {
+                row.columns.remove(SCOPE_ID_FIELD);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Executes a non-DDL `try_read_table_spec` under `token`, validating the caller's spec and
+/// request up front and probing the stored `scope_id` column so callers cannot bypass scope
+/// isolation by omitting or retyping `scope_id`.
+pub(crate) fn execute_scoped_try_read_table_spec(
+    backend: &dyn StoreBackend,
+    token: &ScopeToken,
+    spec: &TableSpec,
+    mut req: StoreRead,
+) -> Result<Option<StoreReadResult>, String> {
+    verify_scope_token_live(backend, token).map_err(|e| e.to_string())?;
+    spec.validate()?;
+    let is_query = match &req {
+        StoreRead::TableGet { table, pk } => {
+            if table != &spec.name {
+                return Err(format!(
+                    "table mismatch: expected '{}', got '{table}'",
+                    spec.name
+                ));
+            }
+            spec.validate_pk(pk.clone())?;
+            false
+        }
+        StoreRead::TableQuery { table, query } => {
+            if table != &spec.name {
+                return Err(format!(
+                    "table mismatch: expected '{}', got '{table}'",
+                    spec.name
+                ));
+            }
+            query.validate_against(spec)?;
+            true
+        }
+        _ => return Err("try_read_table only supports TableGet and TableQuery".into()),
+    };
+
+    if token.read_scopes().is_empty() {
+        return Ok(Some(empty_table_read_result(is_query)));
+    }
+    let spec_omits_scope = match spec.find_col(SCOPE_ID_FIELD).map(|c| c.ty) {
+        None if token.can_read(DEFAULT_SCOPE_ID) => true,
+        Some(ColType::Text) => false,
+        None | Some(_) => return Ok(Some(empty_table_read_result(is_query))),
+    };
+
+    let Some(stored_scope_col) = probe_stored_scope_col(backend, &spec.name)? else {
+        return Ok(None);
+    };
+    let (read_spec, scope_col_ty, strip_scope) = match (stored_scope_col, spec_omits_scope) {
+        (ScopeCol::Text, true) => {
+            let mut augmented = spec.clone();
+            augmented
+                .columns
+                .push(ColSpec::nullable(SCOPE_ID_FIELD, ColType::Text));
+            (Cow::Owned(augmented), Some(ColType::Text), true)
+        }
+        (ScopeCol::Text, false) => (Cow::Borrowed(spec), Some(ColType::Text), false),
+        (ScopeCol::Absent, true) => (Cow::Borrowed(spec), None, false),
+        (ScopeCol::Absent, false) | (ScopeCol::NonText, _) => {
+            return Ok(Some(empty_table_read_result(is_query)));
+        }
+    };
+
+    let limit = match &mut req {
+        StoreRead::TableQuery { query, .. } => {
+            let Some(want) = prepare_scoped_table_query(token, query, scope_col_ty) else {
+                return Ok(Some(StoreReadResult::TableRows(Vec::new())));
+            };
+            Some(want)
+        }
+        _ => None,
+    };
+    match backend.try_read_table_spec(read_spec.as_ref(), req)? {
+        None => Ok(None),
+        Some(res @ (StoreReadResult::TableRow(_) | StoreReadResult::TableRows(_))) => {
+            let mut filtered = filter_scoped_table_result(token, res, limit);
+            if strip_scope {
+                strip_scope_id_col(&mut filtered);
+            }
+            Ok(Some(filtered))
+        }
+        Some(_) => Err("unexpected try_read_table result variant".into()),
     }
 }
 
@@ -3566,7 +3743,7 @@ fn execute_scoped_table_query(
     ))
 }
 
-pub(crate) fn filter_scoped_table_result(
+fn filter_scoped_table_result(
     token: &ScopeToken,
     res: StoreReadResult,
     limit: Option<usize>,

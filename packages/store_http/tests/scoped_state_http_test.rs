@@ -6,10 +6,10 @@
 use impromptu_core::state::{sha256_hex_json, StoreSyncMeta};
 use impromptu_store::{
     compute_commit_request_hash, epoch_now_ms, mint_scope_token, stamp_ops_for_caller, Caller,
-    ClockFn, ColSpec, ColType, CommitOp, EventQuery, Handle, IncomingTreeQuery, MemoryBackend,
-    Node, Precondition, ReadAuthContext, ReadAuthorizer, ScopeTokenClaims, SqlVal, Store,
-    StoreBackend, StoreRead, StoreReadFn, StoreReadResult, StoreServerAuth, TableQuery, TableSpec,
-    TaggedPageQuery, OMITTED_ACTOR,
+    ClockFn, ColSpec, ColType, CommitOp, EventQuery, Filter, Handle, IncomingTreeQuery,
+    MemoryBackend, Node, OrderBy, Precondition, ReadAuthContext, ReadAuthorizer, ScopeTokenClaims,
+    SqlVal, Store, StoreBackend, StoreRead, StoreReadFn, StoreReadResult, StoreServerAuth,
+    TableQuery, TableSpec, TaggedPageQuery, OMITTED_ACTOR,
 };
 use impromptu_store_http::{
     format_weak_etag, parse_weak_etag, AuthScope, BearerToken, CommitRequest,
@@ -3504,5 +3504,381 @@ async fn scoped_forged_etag_304_and_try_read_table_enforce_target_auth() {
     }
 
     assert!(!authz.saw_synthetic_probe.load(Ordering::SeqCst));
+    fx.handle.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn scoped_try_read_table_http_blocks_omitted_and_retyped_scope_id() {
+    let fx = Fixture::start().await;
+    let alice = Caller::human("alice").unwrap();
+    fx.create_scope(ALICE_TOKEN, "proj-a").await;
+    fx.create_scope(ALICE_TOKEN, "proj-b").await;
+
+    let full_spec = TableSpec::new(
+        "secrets",
+        "id",
+        vec![
+            ColSpec::new("id", ColType::Text),
+            ColSpec::nullable("scope_id", ColType::Text),
+            ColSpec::new("secret", ColType::Text),
+        ],
+    )
+    .with_versioned(true);
+    let omit_spec = TableSpec::new(
+        "secrets",
+        "id",
+        vec![
+            ColSpec::new("id", ColType::Text),
+            ColSpec::new("secret", ColType::Text),
+        ],
+    )
+    .with_versioned(true);
+    let plain_spec = TableSpec::new(
+        "plain",
+        "id",
+        vec![
+            ColSpec::new("id", ColType::Text),
+            ColSpec::nullable("note", ColType::Text),
+        ],
+    )
+    .with_versioned(true);
+    let plain_declared_scope = TableSpec::new(
+        "plain",
+        "id",
+        vec![
+            ColSpec::new("id", ColType::Text),
+            ColSpec::nullable("note", ColType::Text),
+            ColSpec::new("scope_id", ColType::Text),
+        ],
+    )
+    .with_versioned(true);
+    fx.store.ensure_table_spec(&full_spec).unwrap();
+    fx.store.ensure_table_spec(&plain_spec).unwrap();
+
+    let mk_put = |table: &str, id: &str, extra: Vec<(&str, SqlVal)>| {
+        let mut values = BTreeMap::from([("id".to_string(), SqlVal::Text(id.to_string()))]);
+        for (k, v) in extra {
+            values.insert(k.to_string(), v);
+        }
+        CommitOp::TablePut {
+            table: table.to_string(),
+            pk: SqlVal::Text(id.to_string()),
+            values,
+            actor: OMITTED_ACTOR.into(),
+            silent: true,
+        }
+    };
+
+    let mut ops: Vec<CommitOp> = (0..10)
+        .map(|i| {
+            mk_put(
+                "secrets",
+                &format!("0-b-{i:02}"),
+                vec![
+                    ("scope_id", SqlVal::Text("proj-b".into())),
+                    ("secret", SqlVal::Text(format!("hidden-{i}"))),
+                ],
+            )
+        })
+        .collect();
+    for (id, sv, secret) in [
+        ("r-a", SqlVal::Text("proj-a".into()), "sec-a"),
+        ("r-b", SqlVal::Text("proj-b".into()), "sec-b"),
+        ("r-bad", SqlVal::Text("BAD".into()), "sec-bad"),
+        ("r-def", SqlVal::Text("default".into()), "sec-def"),
+        ("r-empty", SqlVal::Text(String::new()), "sec-empty"),
+        ("r-null", SqlVal::Null, "sec-null"),
+        ("r-thread", SqlVal::Text("thread:t1".into()), "sec-thread"),
+    ] {
+        ops.push(mk_put(
+            "secrets",
+            id,
+            vec![("scope_id", sv), ("secret", SqlVal::Text(secret.into()))],
+        ));
+    }
+    ops.push(mk_put("plain", "p1", vec![("note", SqlVal::Null)]));
+    ops.push(mk_put("plain", "p2", vec![("note", SqlVal::Text("hi".into()))]));
+    fx.store.commit_as(&alice, &[], &ops).unwrap();
+
+    let exp = BASE_NOW_MS + TTL_MS;
+    let tok_def = fx.mint_token(ALICE_TOKEN, "agent:w1", &["default"], &[], exp).await;
+    let tok_def_a = fx
+        .mint_token(ALICE_TOKEN, "agent:w1", &["default", "proj-a"], &[], exp)
+        .await;
+    let tok_a = fx.mint_token(ALICE_TOKEN, "agent:w1", &["proj-a"], &[], exp).await;
+    let tok_empty = fx.mint_token(ALICE_TOKEN, "agent:w1", &[], &["proj-a"], exp).await;
+
+    let post_try = |bearer: &str, spec: &TableSpec, read: StoreRead| {
+        let req = ReadRequest::TryReadTable {
+            spec: spec.clone(),
+            read,
+        };
+        let bearer = bearer.to_string();
+        let fx_ref = &fx;
+        async move { scoped_post_read(fx_ref, &bearer, &req, None).await }
+    };
+    let decode_opt = |bytes: &[u8]| -> Option<StoreReadResult> {
+        let v: Value = serde_json::from_slice(bytes).expect("json body");
+        serde_json::from_value(v["result"].clone()).expect("decode Option<StoreReadResult>")
+    };
+    let ids_of = |res: Option<StoreReadResult>| -> Vec<String> {
+        let Some(StoreReadResult::TableRows(rows)) = res else {
+            panic!("expected TableRows, got {res:?}");
+        };
+        rows.into_iter()
+            .map(|r| {
+                assert!(!r.columns.contains_key("scope_id"), "scope_id leaked in projection");
+                match r.columns.get("id") {
+                    Some(SqlVal::Text(s)) => s.clone(),
+                    other => panic!("expected text id, got {other:?}"),
+                }
+            })
+            .collect()
+    };
+
+    for (tok, expected) in [
+        (&tok_def.token, &["r-def", "r-thread"][..]),
+        (&tok_def_a.token, &["r-a", "r-def", "r-thread"][..]),
+    ] {
+        let (st, _, body) = post_try(
+            tok,
+            &omit_spec,
+            StoreRead::TableQuery {
+                table: "secrets".into(),
+                query: TableQuery::new().limit(5),
+            },
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(ids_of(decode_opt(&body)), expected);
+
+        for id in ["r-a", "r-b", "r-bad", "r-def", "r-empty", "r-null", "r-thread"] {
+            let (st, _, body) = post_try(
+                tok,
+                &omit_spec,
+                StoreRead::TableGet {
+                    table: "secrets".into(),
+                    pk: SqlVal::Text(id.into()),
+                },
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK);
+            let Some(StoreReadResult::TableRow(row)) = decode_opt(&body) else {
+                panic!("expected TableRow for {id}");
+            };
+            if expected.contains(&id) {
+                let row = row.unwrap_or_else(|| panic!("missing {id}"));
+                assert!(!row.columns.contains_key("scope_id"));
+            } else {
+                assert!(row.is_none(), "leaked {id}");
+            }
+        }
+
+        for bad_q in [
+            TableQuery::new().filter(Filter::eq("scope_id", "default")),
+            TableQuery::new().order_by(OrderBy::asc("scope_id")),
+        ] {
+            let (st, _, _) = post_try(
+                tok,
+                &omit_spec,
+                StoreRead::TableQuery {
+                    table: "secrets".into(),
+                    query: bad_q,
+                },
+            )
+            .await;
+            assert_eq!(st, StatusCode::BAD_REQUEST);
+        }
+    }
+
+    // Unscoped table, caller-declared scope_id on unscoped table, absent table, and invalid pk.
+    let (st, _, body) = post_try(
+        &tok_def.token,
+        &plain_spec,
+        StoreRead::TableGet {
+            table: "plain".into(),
+            pk: SqlVal::Text("p1".into()),
+        },
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(matches!(decode_opt(&body), Some(StoreReadResult::TableRow(Some(_)))));
+
+    let (st, _, body) = post_try(
+        &tok_def.token,
+        &plain_spec,
+        StoreRead::TableQuery {
+            table: "plain".into(),
+            query: TableQuery::new(),
+        },
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(ids_of(decode_opt(&body)), ["p1", "p2"]);
+
+    for tok in [&tok_a.token, &tok_empty.token] {
+        let (st, _, body) = post_try(
+            tok,
+            &plain_spec,
+            StoreRead::TableGet {
+                table: "plain".into(),
+                pk: SqlVal::Text("p1".into()),
+            },
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(decode_opt(&body), Some(StoreReadResult::TableRow(None)));
+
+        let (st, _, body) = post_try(
+            tok,
+            &plain_spec,
+            StoreRead::TableQuery {
+                table: "plain".into(),
+                query: TableQuery::new(),
+            },
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(decode_opt(&body), Some(StoreReadResult::TableRows(Vec::new())));
+
+        let (st, _, _) = post_try(
+            tok,
+            &plain_spec,
+            StoreRead::TableGet {
+                table: "plain".into(),
+                pk: SqlVal::Int(9),
+            },
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+    }
+
+    for tok in [&tok_def.token, &tok_a.token] {
+        let (st, _, body) = post_try(
+            tok,
+            &plain_declared_scope,
+            StoreRead::TableQuery {
+                table: "plain".into(),
+                query: TableQuery::new(),
+            },
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(decode_opt(&body), Some(StoreReadResult::TableRows(Vec::new())));
+    }
+
+    let absent_omit = TableSpec::new("missing_tbl", "id", vec![ColSpec::new("id", ColType::Text)]);
+    let absent_scoped = TableSpec::new(
+        "missing_tbl",
+        "id",
+        vec![
+            ColSpec::new("id", ColType::Text),
+            ColSpec::new("scope_id", ColType::Text),
+        ],
+    );
+    for (tok, spec) in [
+        (&tok_def.token, &absent_omit),
+        (&tok_a.token, &absent_scoped),
+    ] {
+        let (st, _, body) = post_try(
+            tok,
+            spec,
+            StoreRead::TableQuery {
+                table: "missing_tbl".into(),
+                query: TableQuery::new(),
+            },
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(decode_opt(&body), None);
+    }
+
+    // HttpStoreBackend parity for omitted scope_id, unscoped table, and absent table.
+    let base = fx.handle.base_url().to_string();
+    let cfg_def = HttpStoreClientConfig::new(&base, BearerToken::new(tok_def.token).unwrap());
+    let cfg_def_a = HttpStoreClientConfig::new(&base, BearerToken::new(tok_def_a.token).unwrap());
+    let cfg_a = HttpStoreClientConfig::new(&base, BearerToken::new(tok_a.token).unwrap());
+    tokio::task::spawn_blocking(move || {
+        let be_def = HttpStoreBackend::connect(cfg_def).expect("connect def");
+        let be_def_a = HttpStoreBackend::connect(cfg_def_a).expect("connect def+a");
+        let be_a = HttpStoreBackend::connect(cfg_a).expect("connect a");
+
+        for (be, expected) in [
+            (&be_def, &["r-def", "r-thread"][..]),
+            (&be_def_a, &["r-a", "r-def", "r-thread"][..]),
+        ] {
+            let res = be
+                .try_read_table_spec(
+                    &omit_spec,
+                    StoreRead::TableQuery {
+                        table: "secrets".into(),
+                        query: TableQuery::new().limit(5),
+                    },
+                )
+                .expect("try_read_table_spec");
+            assert_eq!(ids_of(res), expected);
+            assert_eq!(
+                be.try_read_table_spec(
+                    &omit_spec,
+                    StoreRead::TableGet {
+                        table: "secrets".into(),
+                        pk: SqlVal::Text("r-b".into()),
+                    },
+                )
+                .expect("get r-b"),
+                Some(StoreReadResult::TableRow(None))
+            );
+            assert!(be
+                .try_read_table_spec(
+                    &omit_spec,
+                    StoreRead::TableQuery {
+                        table: "secrets".into(),
+                        query: TableQuery::new().filter(Filter::eq("scope_id", "default")),
+                    },
+                )
+                .is_err());
+        }
+
+        assert_eq!(
+            ids_of(
+                be_def
+                    .try_read_table_spec(
+                        &plain_spec,
+                        StoreRead::TableQuery {
+                            table: "plain".into(),
+                            query: TableQuery::new(),
+                        },
+                    )
+                    .expect("plain query")
+            ),
+            ["p1", "p2"]
+        );
+        assert_eq!(
+            be_def
+                .try_read_table_spec(
+                    &absent_omit,
+                    StoreRead::TableQuery {
+                        table: "missing_tbl".into(),
+                        query: TableQuery::new(),
+                    },
+                )
+                .expect("absent def"),
+            None
+        );
+        assert_eq!(
+            be_a.try_read_table_spec(
+                &absent_scoped,
+                StoreRead::TableQuery {
+                    table: "missing_tbl".into(),
+                    query: TableQuery::new(),
+                },
+            )
+            .expect("absent a"),
+            None
+        );
+    })
+    .await
+    .expect("join");
+
     fx.handle.shutdown().await.expect("shutdown");
 }

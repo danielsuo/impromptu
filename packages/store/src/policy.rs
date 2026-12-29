@@ -47,10 +47,9 @@ pub use model::{
 };
 pub(crate) use scope_rbac::{
     closed_subscription, execute_scoped_active_nodes_page, execute_scoped_read,
-    filter_scoped_table_result, lookup_scoped_commit_dedupe, prepare_scoped_commit,
-    prepare_scoped_table_query, read_scope_descriptor_with, resolve_deleted_node_scope,
-    spawn_scoped_subscription, stamp_event_payload_scope, stamp_table_event_payload_scope,
-    verify_commit_result_in_scope,
+    execute_scoped_try_read_table_spec, lookup_scoped_commit_dedupe, prepare_scoped_commit,
+    read_scope_descriptor_with, resolve_deleted_node_scope, spawn_scoped_subscription,
+    stamp_event_payload_scope, stamp_table_event_payload_scope, verify_commit_result_in_scope,
 };
 pub use scope_rbac::{
     approval_vote_node_id, check_backend_targeted_read, compute_effective_eligible, edge_scope_id,

@@ -26,14 +26,14 @@ use crate::orm::{
 use crate::pipeline::{CommitNormalizer, CommitValidator};
 use crate::policy::{
     closed_subscription, execute_scoped_active_nodes_page, execute_scoped_read,
-    filter_scoped_table_result, lookup_scoped_commit_dedupe, mint_child_scope_token,
-    mint_scope_token, parse_scope_descriptor, prepare_scoped_commit, prepare_scoped_table_query,
+    execute_scoped_try_read_table_spec, lookup_scoped_commit_dedupe, mint_child_scope_token,
+    mint_scope_token, parse_scope_descriptor, prepare_scoped_commit,
     read_scope_descriptor_with, resolve_deleted_node_scope, scope_descriptor_node_id, scope_id_tag,
     scope_policy_node_id, spawn_scoped_subscription, validate_node_with_builtin_state,
     validate_scope_attenuation, validate_scope_id, verify_commit_result_in_scope,
     verify_scope_token, verify_scope_token_live, ProtectedWrites, ScopeDescriptor, ScopeError,
     ScopeReadAuthorizer, ScopeToken, ScopeTokenClaims, INITIAL_SCOPE_EPOCH,
-    PERMISSION_DENIED_PREFIX, PROTECTED_WRITES_PLUGIN, SCOPE_ID_FIELD,
+    PERMISSION_DENIED_PREFIX, PROTECTED_WRITES_PLUGIN,
 };
 use crate::pubsub::PublishHub;
 use crate::scratch::{ScratchCommitRequest, ScratchCommitResponse};
@@ -2113,30 +2113,13 @@ impl Store {
     fn try_read_table_scoped(
         &self,
         schema: &TableSchema,
-        mut req: StoreRead,
+        req: StoreRead,
     ) -> Result<Option<StoreReadResult>, String> {
         let Some(ref token) = self.scope_token else {
             return self.backend.try_read_table(schema, req);
         };
-        verify_scope_token_live(self.backend.as_ref(), token).map_err(|e| e.to_string())?;
-        let scope_col_ty = schema
-            .columns
-            .iter()
-            .find(|c| c.name == SCOPE_ID_FIELD)
-            .map(|c| c.ty);
-        let limit = match &mut req {
-            StoreRead::TableQuery { query, .. } => {
-                let Some(want) = prepare_scoped_table_query(token, query, scope_col_ty) else {
-                    return Ok(Some(StoreReadResult::TableRows(Vec::new())));
-                };
-                Some(want)
-            }
-            _ => None,
-        };
-        Ok(self
-            .backend
-            .try_read_table(schema, req)?
-            .map(|res| filter_scoped_table_result(token, res, limit)))
+        let spec = TableSpec::from(schema);
+        execute_scoped_try_read_table_spec(self.backend.as_ref(), token, &spec, req)
     }
 
     /// Non-DDL read against an owned [`TableSpec`] (returns `Ok(None)` if the table does not
@@ -2144,26 +2127,12 @@ impl Store {
     pub fn try_read_table_spec(
         &self,
         spec: &TableSpec,
-        mut req: StoreRead,
+        req: StoreRead,
     ) -> Result<Option<StoreReadResult>, String> {
         let Some(ref token) = self.scope_token else {
             return self.backend.try_read_table_spec(spec, req);
         };
-        verify_scope_token_live(self.backend.as_ref(), token).map_err(|e| e.to_string())?;
-        let scope_col_ty = spec.find_col(SCOPE_ID_FIELD).map(|c| c.ty);
-        let limit = match &mut req {
-            StoreRead::TableQuery { query, .. } => {
-                let Some(want) = prepare_scoped_table_query(token, query, scope_col_ty) else {
-                    return Ok(Some(StoreReadResult::TableRows(Vec::new())));
-                };
-                Some(want)
-            }
-            _ => None,
-        };
-        Ok(self
-            .backend
-            .try_read_table_spec(spec, req)?
-            .map(|res| filter_scoped_table_result(token, res, limit)))
+        execute_scoped_try_read_table_spec(self.backend.as_ref(), token, spec, req)
     }
 
     /// Non-DDL, zero-row-scan read of monotonic mutation revisions for up to
