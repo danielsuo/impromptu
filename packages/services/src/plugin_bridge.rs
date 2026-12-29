@@ -239,10 +239,11 @@ pub fn oop_layouts_table_decl() -> TableDecl {
 use impromptu_core::rpc::{RpcError, RpcErrorCode};
 use impromptu_core::state::{
     canonical_caller_principal, is_builtin_store_table, is_human_principal, is_remote_store_target,
-    is_store_principal, parse_plugin_col_type, validate_sql_ident, Caller, ColSpec, CommitError,
-    CommitOp, Handle, IndexSpec, OrderBy, Precondition, RowData, SqlVal, StoreBackend,
-    StoreBackendExt, StoreEvent, StoreNotification, StoreRecord, TableQuery, TableSchema,
-    TableSpec, VersionedRow,
+    is_store_principal, parse_plugin_col_type, validate_sql_ident, BridgeEnsureTableParams,
+    BridgeReadParams, Caller, ColSpec, CommitError, CommitOp, Handle, IndexSpec, OrderBy,
+    Precondition, RowData, SqlVal, StoreBackend, StoreBackendExt, StoreEvent, StoreNotification,
+    StoreRead, StoreReadResult, StoreRecord, TableQuery, TableSchema, TableSpec, VersionedRow,
+    BRIDGE_METHOD_STORE_ENSURE_TABLE, BRIDGE_METHOD_STORE_READ,
 };
 use impromptu_core::store_table;
 use serde_json::{json, Value};
@@ -653,6 +654,32 @@ pub fn publish_plugin_descriptors(
     Ok(())
 }
 
+fn normalized_table_file(file: Option<&str>) -> Option<&str> {
+    file.map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn check_same_table_file(
+    plugin: &str,
+    table: &str,
+    prev_f: Option<&str>,
+    new_f: Option<&str>,
+) -> Result<(), RpcError> {
+    if prev_f == new_f {
+        return Ok(());
+    }
+    Err(RpcError::new(
+        RpcErrorCode::Forbidden,
+        format!(
+            "plugin '{plugin}' table '{table}' is already bound to file {prev_f:?}, cannot rebind to {new_f:?}"
+        ),
+    ))
+}
+
+/// Cache key scoping an ensured plugin table to `(plugin, file_key, table_name)` with the exact
+/// last-ensured [`TableSpec`] stored as the map value so unchanged declarations stay zero-RPC
+/// while any other plugin or modified schema re-authorizes without unbounded growth.
+type EnsuredTableKey = (String, Option<String>, String);
+
 #[derive(Default)]
 pub struct StorePluginBridge {
     target: OnceLock<(Arc<dyn StoreBackend>, String)>,
@@ -660,7 +687,7 @@ pub struct StorePluginBridge {
     turn_resolver: OnceLock<Arc<dyn impromptu_core::state::TurnStoreResolver>>,
     schemas: Mutex<BTreeMap<(String, String), TableDecl>>,
     access: Mutex<BTreeMap<(String, String), TableAccessDecl>>,
-    ensured_tables: Mutex<BTreeSet<(Option<String>, String)>>,
+    ensured_tables: Mutex<BTreeMap<EnsuredTableKey, TableSpec>>,
 }
 
 impl StorePluginBridge {
@@ -680,7 +707,10 @@ impl StorePluginBridge {
     ) -> Result<(), String> {
         let _ = self.target.set((store.into(), actor.to_string()));
         for (plugin, decls) in tables {
-            self.ensure_tables(plugin, decls)?;
+            if let Err(err) = self.ensure_tables(plugin, decls) {
+                self.drop_all_unensured_schemas();
+                return Err(err);
+            }
         }
         if !widgets.is_empty() || !layouts.is_empty() {
             self.publish_descriptors("agent", widgets, layouts)?;
@@ -709,79 +739,189 @@ impl StorePluginBridge {
     ) {
         let _ = self.turn_resolver.set(resolver);
     }
-}
 
-impl PluginStoreBridge for StorePluginBridge {
-    fn ensure_tables(&self, plugin: &str, tables: &[TableDecl]) -> Result<(), String> {
-        if tables.len() > MAX_PLUGIN_TABLES {
-            return Err(format!("plugin '{plugin}' declares more than {MAX_PLUGIN_TABLES} tables"));
+    fn require_rpc_host(&self) -> Result<&Arc<dyn PluginBridgeRpcHost>, RpcError> {
+        self.rpc_host.get().ok_or_else(|| {
+            RpcError::new(
+                RpcErrorCode::InternalError,
+                "PluginBridgeRpcHost is not configured on StorePluginBridge",
+            )
+        })
+    }
+
+    fn drop_unensured_schemas(&self, plugin: &str, tables: &[TableDecl]) {
+        // Lock `schemas` before `ensured_tables` consistently to avoid lock-order inversion.
+        let mut schemas = lock_or_recover(&self.schemas);
+        let ensured = lock_or_recover(&self.ensured_tables);
+        for t in tables {
+            let file_key = normalized_table_file(t.file.as_deref()).map(str::to_string);
+            let cache_key = (plugin.to_string(), file_key.clone(), t.name.clone());
+            let schema_key = (plugin.to_string(), t.name.clone());
+            if !ensured.contains_key(&cache_key)
+                && schemas.get(&schema_key).is_some_and(|prev| {
+                    normalized_table_file(prev.file.as_deref()) == file_key.as_deref()
+                })
+            {
+                schemas.remove(&schema_key);
+            }
         }
+    }
+
+    fn drop_all_unensured_schemas(&self) {
+        let mut schemas = lock_or_recover(&self.schemas);
+        let ensured = lock_or_recover(&self.ensured_tables);
+        schemas.retain(|(plugin, name), decl| {
+            let file_key = normalized_table_file(decl.file.as_deref()).map(str::to_string);
+            ensured.contains_key(&(plugin.clone(), file_key, name.clone()))
+        });
+    }
+
+    fn ensure_tables_inner(
+        &self,
+        plugin: &str,
+        tables: &[TableDecl],
+        use_cache: bool,
+    ) -> Result<(), RpcError> {
+        if tables.len() > MAX_PLUGIN_TABLES {
+            return Err(RpcError::new(
+                RpcErrorCode::InvalidParams,
+                format!("plugin '{plugin}' declares more than {MAX_PLUGIN_TABLES} tables"),
+            ));
+        }
+        let mut batch_files: BTreeMap<&str, Option<&str>> = BTreeMap::new();
         for t in tables {
             let low = t.name.trim().to_ascii_lowercase();
             if is_reserved_core_table(&low) {
-                return Err(format!(
-                    "plugin '{plugin}' cannot declare reserved Store table '{}'",
-                    t.name
+                return Err(RpcError::new(
+                    RpcErrorCode::Forbidden,
+                    format!("plugin '{plugin}' cannot declare reserved Store table '{}'", t.name),
                 ));
+            }
+            let new_f = normalized_table_file(t.file.as_deref());
+            if let Some(&prev_f) = batch_files.get(t.name.as_str()) {
+                check_same_table_file(plugin, &t.name, prev_f, new_f)?;
+            } else {
+                batch_files.insert(t.name.as_str(), new_f);
             }
         }
         {
             let mut map = lock_or_recover(&self.schemas);
             for t in tables {
-                let key = (plugin.to_string(), t.name.clone());
-                if let Some(prev) = map.get(&key) {
-                    let prev_f = prev.file.as_deref().map(str::trim).filter(|s| !s.is_empty());
-                    let new_f = t.file.as_deref().map(str::trim).filter(|s| !s.is_empty());
-                    if prev_f != new_f {
-                        return Err(format!(
-                            "plugin '{plugin}' table '{}' is already bound to file {:?}, cannot rebind to {:?}",
-                            t.name, prev_f, new_f
-                        ));
-                    }
+                if let Some(prev) = map.get(&(plugin.to_string(), t.name.clone())) {
+                    check_same_table_file(
+                        plugin,
+                        &t.name,
+                        normalized_table_file(prev.file.as_deref()),
+                        normalized_table_file(t.file.as_deref()),
+                    )?;
                 }
             }
-            for t in tables {
-                map.entry((plugin.to_string(), t.name.clone())).or_insert_with(|| t.clone());
+            if self.target.get().is_none() {
+                for t in tables {
+                    map.entry((plugin.to_string(), t.name.clone())).or_insert_with(|| t.clone());
+                }
+                return Ok(());
             }
         }
-        let Some((store, _)) = self.target.get() else {
-            return Ok(());
+        let rpc_host = match self.require_rpc_host() {
+            Ok(host) => host,
+            Err(err) => {
+                self.drop_unensured_schemas(plugin, tables);
+                return Err(err);
+            }
         };
-        for t in tables {
-            let file_key = t.file.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
-            let cache_key = (file_key.clone(), t.name.clone());
-            if lock_or_recover(&self.ensured_tables).contains(&cache_key) {
-                continue;
-            }
-            let spec = table_decl_to_spec(t)?;
-            let already = {
-                let mut ensured = lock_or_recover(&self.ensured_tables);
-                !ensured.insert(cache_key.clone())
+        for (idx, t) in tables.iter().enumerate() {
+            let file_key = normalized_table_file(t.file.as_deref()).map(str::to_string);
+            let cache_key = (plugin.to_string(), file_key.clone(), t.name.clone());
+            let spec = match table_decl_to_spec(t) {
+                Ok(spec) => spec,
+                Err(msg) => {
+                    self.drop_unensured_schemas(plugin, &tables[idx..]);
+                    return Err(RpcError::new(RpcErrorCode::InvalidParams, msg));
+                }
             };
-            if already {
-                continue;
+            if use_cache {
+                let mut schemas = lock_or_recover(&self.schemas);
+                let ensured = lock_or_recover(&self.ensured_tables);
+                if ensured.get(&cache_key) == Some(&spec) {
+                    schemas
+                        .entry((plugin.to_string(), t.name.clone()))
+                        .or_insert_with(|| t.clone());
+                    continue;
+                }
             }
-            let target_sib = match file_key.as_deref() {
-                Some(f) => match store.open_sibling(f) {
-                    Ok(sib) => sib,
-                    Err(e) => {
-                        lock_or_recover(&self.ensured_tables).remove(&cache_key);
-                        return Err(e);
+            let params = match serde_json::to_value(BridgeEnsureTableParams {
+                store: None,
+                file: file_key.clone(),
+                spec: spec.clone(),
+            }) {
+                Ok(v) => v,
+                Err(e) => {
+                    self.drop_unensured_schemas(plugin, &tables[idx..]);
+                    return Err(RpcError::new(RpcErrorCode::InternalError, e.to_string()));
+                }
+            };
+            if let Err(err) = rpc_host.exec_bridge_rpc(
+                plugin,
+                None,
+                BRIDGE_METHOD_STORE_ENSURE_TABLE,
+                params,
+            ) {
+                {
+                    let mut schemas = lock_or_recover(&self.schemas);
+                    let mut ensured = lock_or_recover(&self.ensured_tables);
+                    let schema_key = (plugin.to_string(), t.name.clone());
+                    let same_file = schemas.get(&schema_key).is_some_and(|prev| {
+                        normalized_table_file(prev.file.as_deref()) == file_key.as_deref()
+                    });
+                    let was_ensured = ensured.contains_key(&cache_key);
+                    if err.code == RpcErrorCode::Forbidden.code() {
+                        ensured.remove(&cache_key);
+                        if same_file {
+                            schemas.remove(&schema_key);
+                        }
+                    } else {
+                        if ensured.get(&cache_key) == Some(&spec) {
+                            ensured.remove(&cache_key);
+                        }
+                        if !was_ensured && same_file {
+                            schemas.remove(&schema_key);
+                        }
                     }
-                },
-                None => None,
-            };
-            let target_store: &dyn StoreBackend = target_sib.as_deref().unwrap_or(store.as_ref());
-            if let Err(e) = target_store.ensure_table_spec(&spec) {
-                lock_or_recover(&self.ensured_tables).remove(&cache_key);
-                return Err(e);
+                }
+                self.drop_unensured_schemas(plugin, &tables[idx + 1..]);
+                return Err(err);
             }
+            let mut schemas = lock_or_recover(&self.schemas);
+            let mut ensured = lock_or_recover(&self.ensured_tables);
+            let schema_key = (plugin.to_string(), t.name.clone());
+            if let Some(prev) = schemas.get(&schema_key) {
+                if let Err(err) = check_same_table_file(
+                    plugin,
+                    &t.name,
+                    normalized_table_file(prev.file.as_deref()),
+                    normalized_table_file(t.file.as_deref()),
+                ) {
+                    drop(ensured);
+                    drop(schemas);
+                    self.drop_unensured_schemas(plugin, &tables[idx + 1..]);
+                    return Err(err);
+                }
+            }
+            schemas.entry(schema_key).or_insert_with(|| t.clone());
+            ensured.insert(cache_key, spec);
         }
         Ok(())
     }
+}
+
+impl PluginStoreBridge for StorePluginBridge {
+    fn ensure_tables(&self, plugin: &str, tables: &[TableDecl]) -> Result<(), String> {
+        self.ensure_tables_inner(plugin, tables, true).map_err(|e| e.message)
+    }
 
     fn call_rpc(&self, plugin: &str, method: &str, params: Value) -> Result<Value, RpcError> {
-        let Some((store, actor)) = self.target.get() else {
+        let Some((_, actor)) = self.target.get() else {
             return Err(RpcError::new(RpcErrorCode::InternalError, "Store is not configured"));
         };
         if method == impromptu_core::plugin::METHOD_STATE_GET {
@@ -797,46 +937,42 @@ impl PluginStoreBridge for StorePluginBridge {
                         "expected non-state 'node:<id>' key",
                     )
                 })?;
-            return match store.node_get(id) {
-                Ok(Some(n)) if !n.deleted => serde_json::to_value(n)
+            let rpc_host = self.require_rpc_host()?;
+            let req = serde_json::to_value(BridgeReadParams {
+                store: None,
+                file: None,
+                req: StoreRead::Node { id: id.to_string() },
+            })
+            .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e.to_string()))?;
+            let raw = rpc_host.exec_bridge_rpc(plugin, None, BRIDGE_METHOD_STORE_READ, req)?;
+            let res: StoreReadResult = serde_json::from_value(raw)
+                .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e.to_string()))?;
+            return match res {
+                StoreReadResult::Node(Some(n)) if !n.deleted => serde_json::to_value(n)
                     .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e.to_string())),
-                Ok(_) => Ok(Value::Null),
-                Err(e) => Err(RpcError::new(RpcErrorCode::InternalError, e)),
+                StoreReadResult::Node(_) => Ok(Value::Null),
+                _ => Err(RpcError::new(
+                    RpcErrorCode::InternalError,
+                    "unexpected StoreReadResult variant for state/get",
+                )),
             };
         }
         if method == METHOD_STORE_ENSURE_TABLES {
             let mut req: StoreEnsureTablesParams = serde_json::from_value(params)
                 .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e.to_string()))?;
-            let req_file = req
-                .file
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
+            let req_file = normalized_table_file(req.file.as_deref()).map(str::to_string);
             {
                 let schemas = lock_or_recover(&self.schemas);
                 for t in &mut req.tables {
-                    let t_file = t.file.as_deref().map(str::trim).filter(|s| !s.is_empty());
+                    let t_file = normalized_table_file(t.file.as_deref());
                     if let Some(decl) = schemas.get(&(plugin.to_string(), t.name.clone())) {
-                        let decl_file =
-                            decl.file.as_deref().map(str::trim).filter(|s| !s.is_empty());
-                        if let Some(rf) = req_file.as_deref() {
-                            if Some(rf) != decl_file {
+                        let decl_file = normalized_table_file(decl.file.as_deref());
+                        for f in [req_file.as_deref(), t_file].into_iter().flatten() {
+                            if Some(f) != decl_file {
                                 return Err(RpcError::new(
                                     RpcErrorCode::Forbidden,
                                     format!(
-                                        "plugin '{plugin}': table '{}' is bound to file {:?}, not '{rf}'",
-                                        t.name, decl_file
-                                    ),
-                                ));
-                            }
-                        }
-                        if let Some(tf) = t_file {
-                            if Some(tf) != decl_file {
-                                return Err(RpcError::new(
-                                    RpcErrorCode::Forbidden,
-                                    format!(
-                                        "plugin '{plugin}': table '{}' is bound to file {:?}, not '{tf}'",
+                                        "plugin '{plugin}': table '{}' is bound to file {:?}, not '{f}'",
                                         t.name, decl_file
                                     ),
                                 ));
@@ -854,16 +990,10 @@ impl PluginStoreBridge for StorePluginBridge {
                     }
                 }
             }
-            self.ensure_tables(plugin, &req.tables)
-                .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e))?;
+            self.ensure_tables_inner(plugin, &req.tables, false)?;
             return Ok(json!({ "ok": true }));
         }
-        let rpc_host = self.rpc_host.get().ok_or_else(|| {
-            RpcError::new(
-                RpcErrorCode::InternalError,
-                "PluginBridgeRpcHost is not configured on StorePluginBridge",
-            )
-        })?;
+        let rpc_host = self.require_rpc_host()?;
         if is_store_bridge_method(method) {
             return rpc_host.exec_bridge_rpc(
                 plugin,
@@ -2003,5 +2133,334 @@ mod tests {
             )
             .unwrap();
         assert_eq!(defaulted["events"][0]["actor"], json!("agent:plugin.gemini"));
+    }
+
+    type EnsureGate = Arc<(Mutex<usize>, std::sync::Condvar)>;
+
+    struct RecordingBridgeRpcHost {
+        inner: TestBridgeRpcHost,
+        bridge_calls: Mutex<Vec<(String, String, bool, Value)>>,
+        table_decls_seen: Mutex<Vec<(String, Option<String>)>>,
+        next_override: Mutex<Option<Result<Value, RpcError>>>,
+        ensure_gate: Mutex<Option<EnsureGate>>,
+        fail_ensure_table: Mutex<Option<(String, RpcError)>>,
+    }
+
+    impl RecordingBridgeRpcHost {
+        fn new(store: &Store) -> Self {
+            Self {
+                inner: TestBridgeRpcHost(store.clone()),
+                bridge_calls: Mutex::new(Vec::new()),
+                table_decls_seen: Mutex::new(Vec::new()),
+                next_override: Mutex::new(None),
+                ensure_gate: Mutex::new(None),
+                fail_ensure_table: Mutex::new(None),
+            }
+        }
+
+        fn ensure_call_count(&self) -> usize {
+            self.bridge_calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, m, _, _)| m == impromptu_core::state::BRIDGE_METHOD_STORE_ENSURE_TABLE)
+                .count()
+        }
+    }
+
+    impl PluginBridgeRpcHost for RecordingBridgeRpcHost {
+        fn exec_bridge_rpc(
+            &self,
+            plugin: &str,
+            resolver: Option<&dyn impromptu_core::state::TurnStoreResolver>,
+            method: &str,
+            params: Value,
+        ) -> Result<Value, RpcError> {
+            self.bridge_calls.lock().unwrap().push((
+                plugin.to_string(),
+                method.to_string(),
+                resolver.is_some(),
+                params.clone(),
+            ));
+            if let Some(res) = self.next_override.lock().unwrap().take() {
+                return res;
+            }
+            if method == impromptu_core::state::BRIDGE_METHOD_STORE_ENSURE_TABLE {
+                let gate = self.ensure_gate.lock().unwrap().clone();
+                if let Some(pair) = gate {
+                    let (lock, cvar) = &*pair;
+                    let mut count = lock.lock().unwrap();
+                    *count += 1;
+                    if *count >= 2 {
+                        cvar.notify_all();
+                    } else {
+                        let _ = cvar
+                            .wait_timeout_while(
+                                count,
+                                std::time::Duration::from_secs(2),
+                                |c| *c < 2,
+                            )
+                            .unwrap();
+                    }
+                }
+                let table_name = params.pointer("/spec/name").and_then(Value::as_str);
+                let injected = self
+                    .fail_ensure_table
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .filter(|(name, _)| Some(name.as_str()) == table_name)
+                    .map(|(_, err)| err.clone());
+                if let Some(err) = injected {
+                    return Err(err);
+                }
+            }
+            self.inner.exec_bridge_rpc(plugin, resolver, method, params)
+        }
+
+        fn extract_table_and_write(
+            &self,
+            method: &str,
+            params: &Value,
+        ) -> Result<(String, bool), RpcError> {
+            self.inner.extract_table_and_write(method, params)
+        }
+
+        fn exec_table_rpc(
+            &self,
+            actor: &str,
+            decl: Option<&TableDecl>,
+            access: Option<&TableAccessDecl>,
+            method: &str,
+            params: Value,
+        ) -> Result<Value, RpcError> {
+            let table = params.get("table").and_then(Value::as_str).unwrap_or_default().to_string();
+            self.table_decls_seen.lock().unwrap().push((table, decl.map(|d| d.name.clone())));
+            self.inner.exec_table_rpc(actor, decl, access, method, params)
+        }
+    }
+
+    #[test]
+    fn state_get_routes_through_bridge_rpc_and_fails_closed() {
+        use impromptu_core::plugin::METHOD_STATE_GET;
+        use impromptu_core::state::{
+            BridgeReadParams, Node, StoreRead, StoreReadResult, BRIDGE_METHOD_STORE_READ,
+        };
+
+        let store = impromptu_store::in_memory_store();
+        let host = Arc::new(RecordingBridgeRpcHost::new(&store));
+        let bridge = StorePluginBridge::with_rpc_host(host.clone());
+        let router = impromptu_store::StoreRouter::new(store.clone(), Caller::new("lead"));
+        bridge.attach_turn_store_resolver(Arc::new(router));
+        bridge.attach(&store, "lead", &[], &[], &[]).unwrap();
+
+        // Missing/empty/non-node/state:* keys fail with InvalidParams before calling rpc_host.
+        let bad_keys = [
+            "", "   ", "agent:lead", "node:", "node:   ", "node:state:x", "node: state:x",
+            "  node:  state:secret  ",
+        ];
+        let bad_params =
+            std::iter::once(json!({})).chain(bad_keys.into_iter().map(|k| json!({ "key": k })));
+        for params in bad_params {
+            let err = bridge.call_rpc("telemetry", METHOD_STATE_GET, params.clone()).unwrap_err();
+            assert_eq!(err.code, RpcErrorCode::InvalidParams.code(), "params={params}: {err:?}");
+        }
+        assert!(host.bridge_calls.lock().unwrap().is_empty());
+
+        // `Node(None)` and `Node(Some(deleted))` map to `Value::Null`; `exec_bridge_rpc`
+        // receives `resolver = None` and exact `BridgeReadParams`.
+        let set_next = |res: StoreReadResult| {
+            *host.next_override.lock().unwrap() = Some(Ok(serde_json::to_value(res).unwrap()));
+        };
+        set_next(StoreReadResult::Node(None));
+        let get = |k: &str| bridge.call_rpc("telemetry", METHOD_STATE_GET, json!({ "key": k }));
+        assert_eq!(get("node:hidden:1").unwrap(), Value::Null);
+        {
+            let calls = host.bridge_calls.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(
+                (calls[0].0.as_str(), calls[0].1.as_str(), calls[0].2),
+                ("telemetry", BRIDGE_METHOD_STORE_READ, false)
+            );
+            let parsed: BridgeReadParams = serde_json::from_value(calls[0].3.clone()).unwrap();
+            assert_eq!(
+                parsed,
+                BridgeReadParams {
+                    store: None,
+                    file: None,
+                    req: StoreRead::Node { id: "hidden:1".into() },
+                }
+            );
+        }
+
+        set_next(StoreReadResult::Node(Some(Node {
+            id: "gone:1".into(),
+            tags: vec![],
+            owner: "agent:lead".into(),
+            body: json!({ "old": true }),
+            version: 2,
+            updated_at: 10,
+            deleted: true,
+        })));
+        assert_eq!(get("node:gone:1").unwrap(), Value::Null);
+
+        // Unexpected StoreReadResult variant fails closed with InternalError.
+        set_next(StoreReadResult::HeadSeq(7));
+        assert_eq!(get("node:agent:lead").unwrap_err().code, RpcErrorCode::InternalError.code());
+
+        // Missing rpc_host fails closed with InternalError for state/get and ensure_tables.
+        let unhosted = StorePluginBridge::default();
+        unhosted.ensure_tables("p1", &[sample_decl("staged_items")]).unwrap();
+        assert!(unhosted
+            .attach(&store, "lead", &[("p1".into(), vec![sample_decl("staged_items")])], &[], &[])
+            .is_err());
+        assert!(unhosted.schemas.lock().unwrap().is_empty());
+        assert!(unhosted.ensured_tables.lock().unwrap().is_empty());
+        for (method, params) in [
+            (METHOD_STATE_GET, json!({ "key": "node:agent:lead" })),
+            (METHOD_STORE_ENSURE_TABLES, json!({ "tables": [sample_decl("t1")] })),
+            (METHOD_STORE_ENSURE_TABLES, json!({ "tables": [] })),
+        ] {
+            let err = unhosted.call_rpc("p1", method, params).unwrap_err();
+            assert_eq!(err.code, RpcErrorCode::InternalError.code(), "method={method}: {err:?}");
+        }
+    }
+
+    #[test]
+    fn ensure_tables_staging_rollback_cache_isolation_and_concurrency() {
+        let store = impromptu_store::in_memory_store();
+        let host = Arc::new(RecordingBridgeRpcHost::new(&store));
+        let bridge = Arc::new(StorePluginBridge::default());
+
+        // Pre-attach staging enforces MAX_PLUGIN_TABLES, reserved tables, and file rebinding.
+        let too_many: Vec<TableDecl> =
+            (0..=MAX_PLUGIN_TABLES).map(|i| sample_decl(&format!("t_{i}"))).collect();
+        assert!(bridge.ensure_tables("p1", &too_many).is_err());
+        assert!(bridge.ensure_tables("p1", &[sample_decl("nodes")]).is_err());
+        assert!(bridge.ensure_tables("p1", &[sample_decl("op_dedupe")]).is_err());
+
+        let evil_decl = TableDecl { file: Some("evil.db".into()), ..sample_decl("evil_items") };
+        let ok_decl = sample_decl("ok_items");
+        let rebind_decl = TableDecl { file: Some("telemetry.db".into()), ..ok_decl.clone() };
+        assert!(bridge.ensure_tables("p1", &[ok_decl.clone(), rebind_decl.clone()]).is_err());
+        assert!(bridge.schemas.lock().unwrap().is_empty());
+        bridge
+            .ensure_tables("p1", &[ok_decl.clone(), evil_decl.clone(), sample_decl("devices")])
+            .unwrap();
+        assert!(bridge.ensure_tables("p1", &[rebind_decl]).is_err());
+        assert_eq!(host.ensure_call_count(), 0);
+
+        // Partial-batch attach: ok_items succeeds, evil_items is denied, and both evil_items
+        // and the un-ensured trailing staged `devices` (plus another plugin's staged table)
+        // are dropped from schemas & cache.
+        bridge.ensure_tables("p2", &[sample_decl("sessions")]).unwrap();
+        bridge.attach_rpc_host(host.clone());
+        let router = impromptu_store::StoreRouter::new(store.clone(), Caller::new("lead"));
+        bridge.attach_turn_store_resolver(Arc::new(router));
+        let batch = vec![ok_decl.clone(), evil_decl.clone(), sample_decl("devices")];
+        let attach_err = bridge
+            .attach(&store, "lead", &[("p1".into(), batch)], &[], &[])
+            .unwrap_err();
+        assert!(!attach_err.is_empty());
+        {
+            let schemas = bridge.schemas.lock().unwrap();
+            assert!(schemas.contains_key(&("p1".into(), "ok_items".into())));
+            assert!(!schemas.contains_key(&("p1".into(), "evil_items".into())));
+            assert!(!schemas.contains_key(&("p1".into(), "devices".into())));
+            assert!(!schemas.contains_key(&("p2".into(), "sessions".into())));
+        }
+        assert_eq!(bridge.ensured_tables.lock().unwrap().len(), 1);
+        let evil_q = bridge
+            .call_rpc(
+                "p1",
+                METHOD_STORE_TABLE_QUERY,
+                json!({ "table": "evil_items", "file": "evil.db" }),
+            )
+            .unwrap_err();
+        assert_eq!(evil_q.code, RpcErrorCode::Forbidden.code());
+        assert_eq!(
+            host.table_decls_seen.lock().unwrap().last(),
+            Some(&("evil_items".into(), None))
+        );
+
+        // Unchanged repeat by same plugin makes 0 extra RPCs; different plugin, added column,
+        // added index, and call_rpc(METHOD_STORE_ENSURE_TABLES) each re-invoke exec_bridge_rpc.
+        let before = host.ensure_call_count();
+        bridge.ensure_tables("p1", std::slice::from_ref(&ok_decl)).unwrap();
+        assert_eq!(host.ensure_call_count(), before);
+
+        bridge.ensure_tables("p2", std::slice::from_ref(&ok_decl)).unwrap();
+        assert_eq!(host.ensure_call_count(), before + 1);
+
+        let mut with_col = ok_decl.clone();
+        with_col.columns.push(TableColDecl {
+            name: "note".into(),
+            ty: "text".into(),
+            nullable: true,
+        });
+        bridge.ensure_tables("p1", std::slice::from_ref(&with_col)).unwrap();
+        assert_eq!(host.ensure_call_count(), before + 2);
+
+        let mut with_idx = with_col.clone();
+        with_idx.indexes.push(TableIndexDecl {
+            name: "idx_ok_items_note".into(),
+            columns: vec!["note".into()],
+            unique: false,
+        });
+        bridge.ensure_tables("p1", std::slice::from_ref(&with_idx)).unwrap();
+        assert_eq!(host.ensure_call_count(), before + 3);
+        bridge.ensure_tables("p1", std::slice::from_ref(&with_idx)).unwrap();
+        assert_eq!(host.ensure_call_count(), before + 3);
+
+        let ok_res = bridge
+            .call_rpc("p1", METHOD_STORE_ENSURE_TABLES, json!({ "tables": [with_idx] }))
+            .unwrap();
+        assert_eq!(ok_res, json!({ "ok": true }));
+        assert_eq!(host.ensure_call_count(), before + 4);
+        assert!(host.bridge_calls.lock().unwrap().iter().all(|(_, _, has_res, _)| !has_res));
+
+        // Transient failure is not cached; retry succeeds. Also verify concurrent callers on a
+        // denied table both fail closed rather than observing an optimistic in-flight cache hit.
+        let flaky = sample_decl("flaky_items");
+        let gate = Arc::new((Mutex::new(0usize), std::sync::Condvar::new()));
+        *host.ensure_gate.lock().unwrap() = Some(Arc::clone(&gate));
+        *host.fail_ensure_table.lock().unwrap() = Some((
+            "flaky_items".into(),
+            RpcError::new(RpcErrorCode::Forbidden, "transient denial"),
+        ));
+        let (b1, b2) = (Arc::clone(&bridge), Arc::clone(&bridge));
+        let (f1, f2) = (flaky.clone(), flaky.clone());
+        let t1 = std::thread::spawn(move || b1.ensure_tables("p1", &[f1]));
+        let t2 = std::thread::spawn(move || b2.ensure_tables("p1", &[f2]));
+        assert!(t1.join().unwrap().is_err());
+        assert!(t2.join().unwrap().is_err());
+        assert_eq!(*gate.0.lock().unwrap(), 2);
+        assert!(!bridge.schemas.lock().unwrap().contains_key(&("p1".into(), "flaky_items".into())));
+
+        *host.ensure_gate.lock().unwrap() = None;
+        *host.fail_ensure_table.lock().unwrap() = None;
+        let pre_retry = host.ensure_call_count();
+        bridge.ensure_tables("p1", std::slice::from_ref(&flaky)).unwrap();
+        assert_eq!(host.ensure_call_count(), pre_retry + 1);
+        assert!(bridge.schemas.lock().unwrap().contains_key(&("p1".into(), "flaky_items".into())));
+
+        // A transient error on an already-ensured table keeps its file binding in schemas, while
+        // a Forbidden denial on call_rpc evicts both cache and schema so it cannot leak later.
+        for (code, msg, keep_schema) in [
+            (RpcErrorCode::InternalError, "temporary outage", true),
+            (RpcErrorCode::Forbidden, "revoked", false),
+        ] {
+            *host.fail_ensure_table.lock().unwrap() =
+                Some(("flaky_items".into(), RpcError::new(code, msg)));
+            let err = bridge
+                .call_rpc("p1", METHOD_STORE_ENSURE_TABLES, json!({ "tables": [flaky.clone()] }))
+                .unwrap_err();
+            assert_eq!(err.code, code.code());
+            assert_eq!(
+                bridge.schemas.lock().unwrap().contains_key(&("p1".into(), "flaky_items".into())),
+                keep_schema
+            );
+        }
+        assert!(bridge.ensure_tables("p1", &[flaky]).is_err());
     }
 }

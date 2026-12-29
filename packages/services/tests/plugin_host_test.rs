@@ -4040,3 +4040,383 @@ probe_cmd = ["{auth_path}"]
 
     host.shutdown().await;
 }
+
+fn bridge_test_table_decl(name: &str, file: Option<&str>) -> impromptu_core::plugin::TableDecl {
+    use impromptu_core::plugin::{TableColDecl, TableDecl};
+    TableDecl {
+        name: name.into(),
+        primary_key: "id".into(),
+        versioned: true,
+        columns: vec![TableColDecl {
+            name: "id".into(),
+            ty: "text".into(),
+            nullable: false,
+        }],
+        indexes: Vec::new(),
+        file: file.map(str::to_string),
+    }
+}
+
+fn bridge_test_store_members_decl() -> impromptu_core::plugin::TableDecl {
+    use impromptu_core::plugin::{TableColDecl, TableDecl};
+    TableDecl {
+        name: impromptu_core::state::STORE_MEMBERS_TABLE.into(),
+        primary_key: "principal".into(),
+        versioned: true,
+        columns: vec![
+            TableColDecl { name: "principal".into(), ty: "text".into(), nullable: false },
+            TableColDecl { name: "role".into(), ty: "text".into(), nullable: false },
+            TableColDecl { name: "status".into(), ty: "text".into(), nullable: false },
+        ],
+        indexes: Vec::new(),
+        file: None,
+    }
+}
+
+fn revoke_test_plugin_principal(store: &Store, principal: &str) {
+    use impromptu_core::state::{CommitOp, STORE_PRINCIPAL};
+    store
+        .commit_as(
+            &Caller::store(),
+            &[],
+            &[CommitOp::PutNode {
+                id: Some(principal.into()),
+                tags: vec!["actor".into(), "disabled".into()],
+                owner: STORE_PRINCIPAL.into(),
+                body: serde_json::json!({}),
+            }],
+        )
+        .unwrap();
+}
+
+#[test]
+fn store_plugin_bridge_state_get_enforces_session_read_policy() {
+    use impromptu_core::plugin::{PluginStoreBridge, METHOD_STATE_GET};
+    use impromptu_core::rpc::RpcErrorCode;
+    use impromptu_core::state::{
+        CommitMeta, CommitOp, PolicyRbacDoc, PolicyRole, RbacNodeRule, POLICY_RBAC,
+        STORE_PRINCIPAL,
+    };
+    use serde_json::{json, Value};
+
+    let store = impromptu_store::in_memory_store();
+    store
+        .backend()
+        .commit_with_meta(
+            "human:alice",
+            &[],
+            &[
+                CommitOp::PutNode {
+                    id: Some("agent:lead".into()),
+                    tags: vec!["actor".into(), "agent".into()],
+                    owner: "human:alice".into(),
+                    body: json!({ "model": "test-model", "spec": { "token_job": "job-1" } }),
+                },
+                CommitOp::PutNode {
+                    id: Some("note:deleted".into()),
+                    tags: vec!["note".into()],
+                    owner: "human:alice".into(),
+                    body: json!({ "text": "bye" }),
+                },
+                CommitOp::PutNode {
+                    id: Some("note:owner_only".into()),
+                    tags: vec!["note".into(), "visibility:owner_only".into()],
+                    owner: "human:alice".into(),
+                    body: json!({ "secret": "no" }),
+                },
+                CommitOp::PutNode {
+                    id: Some("classified:doc".into()),
+                    tags: vec!["note".into()],
+                    owner: "human:alice".into(),
+                    body: json!({ "secret": "rbac" }),
+                },
+                CommitOp::PutNode {
+                    id: Some("inbox:swarm:other".into()),
+                    tags: vec!["inbox".into()],
+                    owner: "agent:other".into(),
+                    body: json!({ "secret": "inbox" }),
+                },
+                CommitOp::PutNode {
+                    id: Some("state:x".into()),
+                    tags: vec!["state".into()],
+                    owner: "agent:lead".into(),
+                    body: json!({ "secret": "state" }),
+                },
+            ],
+            &CommitMeta::default(),
+        )
+        .unwrap();
+    store
+        .backend()
+        .commit_with_meta(
+            "human:alice",
+            &[],
+            &[CommitOp::DeleteNode {
+                id: "note:deleted".into(),
+                actor: "human:alice".into(),
+            }],
+            &CommitMeta::default(),
+        )
+        .unwrap();
+
+    let mut rbac = PolicyRbacDoc { enabled: true, ..Default::default() };
+    rbac.node_id_prefix_rules.insert(
+        "classified:".into(),
+        RbacNodeRule { min_read_role: Some(PolicyRole::Owner), ..Default::default() },
+    );
+    store
+        .commit_as(
+            &Caller::store(),
+            &[],
+            &[CommitOp::PutNode {
+                id: Some(POLICY_RBAC.into()),
+                tags: vec!["policy".into()],
+                owner: STORE_PRINCIPAL.into(),
+                body: serde_json::to_value(&rbac).unwrap(),
+            }],
+        )
+        .unwrap();
+
+    let bridge = StorePluginBridge::with_rpc_host(Arc::new(TestBridgeRpcHost(store.clone())));
+    bridge.attach(&store, "lead", &[], &[], &[]).unwrap();
+
+    let lead = bridge
+        .call_rpc("telemetry", METHOD_STATE_GET, json!({ "key": "node:agent:lead" }))
+        .unwrap();
+    assert_eq!(lead["id"], json!("agent:lead"));
+    assert_eq!(lead["body"]["model"], json!("test-model"));
+    assert_eq!(lead["body"]["spec"]["token_job"], json!("job-1"));
+
+    for absent in ["node:missing:1", "node:note:deleted"] {
+        let got = bridge
+            .call_rpc("telemetry", METHOD_STATE_GET, json!({ "key": absent }))
+            .unwrap();
+        assert_eq!(got, Value::Null, "key={absent}");
+    }
+
+    // SessionReadPolicy returns Forbidden (OPAQUE_PERMISSION_DENIED) for restricted inbox targets,
+    // visibility:owner_only, and declarative-RBAC-hidden single-node reads; propagate verbatim.
+    for denied in [
+        "node:note:owner_only",
+        "node:classified:doc",
+        "node:inbox:swarm:other",
+    ] {
+        let err = bridge
+            .call_rpc("telemetry", METHOD_STATE_GET, json!({ "key": denied }))
+            .unwrap_err();
+        assert_eq!(err.code, RpcErrorCode::Forbidden.code(), "key={denied}: {err:?}");
+    }
+
+    for invalid in ["", "plain", "node:", "node:state:x", "node: state:x"] {
+        let err = bridge
+            .call_rpc("telemetry", METHOD_STATE_GET, json!({ "key": invalid }))
+            .unwrap_err();
+        assert_eq!(err.code, RpcErrorCode::InvalidParams.code(), "key={invalid}: {err:?}");
+    }
+}
+
+#[test]
+fn store_plugin_bridge_ensure_tables_enforces_policy_tenancy_and_siblings() {
+    use impromptu_core::plugin::PluginStoreBridge;
+    use impromptu_core::rpc::RpcErrorCode;
+    use impromptu_core::state::{CommitMeta, CommitOp, SqlVal, STORE_MEMBERS_TABLE};
+    use impromptu_store::rpc::{METHOD_STORE_ENSURE_TABLES, METHOD_STORE_TABLE_QUERY};
+    use serde_json::json;
+    use std::collections::BTreeMap;
+
+    let restricted = [
+        "devices",
+        "pairings",
+        "device_auth",
+        "sessions",
+        "access_tokens",
+        "op_dedupe",
+    ];
+    let sm_decl = bridge_test_store_members_decl();
+
+    for multi_user in [false, true] {
+        let store = impromptu_store::in_memory_store();
+        if multi_user {
+            store.set_multi_user(true).unwrap();
+        }
+        let bridge = StorePluginBridge::with_rpc_host(Arc::new(TestBridgeRpcHost(store.clone())));
+        bridge.attach(&store, "lead", &[], &[], &[]).unwrap();
+
+        for tbl in restricted {
+            let decl = bridge_test_table_decl(tbl, None);
+            assert!(
+                bridge.ensure_tables("telemetry", std::slice::from_ref(&decl)).is_err(),
+                "multi_user={multi_user} tbl={tbl}"
+            );
+            let err = bridge
+                .call_rpc("telemetry", METHOD_STORE_ENSURE_TABLES, json!({ "tables": [decl] }))
+                .unwrap_err();
+            assert_eq!(
+                err.code,
+                RpcErrorCode::Forbidden.code(),
+                "multi_user={multi_user} tbl={tbl}: {err:?}"
+            );
+        }
+
+        // Disallowed sibling file is rejected in attach, ensure_tables, and call_rpc.
+        let evil = bridge_test_table_decl("evil_items", Some("evil.db"));
+        let attach_bridge =
+            StorePluginBridge::with_rpc_host(Arc::new(TestBridgeRpcHost(store.clone())));
+        assert!(attach_bridge
+            .attach(&store, "lead", &[("telemetry".into(), vec![evil.clone()])], &[], &[])
+            .is_err());
+        assert!(bridge.ensure_tables("telemetry", std::slice::from_ref(&evil)).is_err());
+        let evil_rpc = bridge
+            .call_rpc("telemetry", METHOD_STORE_ENSURE_TABLES, json!({ "tables": [evil] }))
+            .unwrap_err();
+        assert_eq!(evil_rpc.code, RpcErrorCode::Forbidden.code());
+
+        if multi_user {
+            assert!(bridge.ensure_tables("telemetry", std::slice::from_ref(&sm_decl)).is_err());
+            let err = bridge
+                .call_rpc(
+                    "telemetry",
+                    METHOD_STORE_ENSURE_TABLES,
+                    json!({ "tables": [sm_decl.clone()] }),
+                )
+                .unwrap_err();
+            assert_eq!(err.code, RpcErrorCode::Forbidden.code(), "{err:?}");
+
+            // In-process local backend (is_remote_rpc() == false) propagates MultiUser tenancy
+            // directly onto an opened telemetry.db sibling via exec_store_bridge_rpc.
+            let tel_decl = bridge_test_table_decl("usage_local", Some("telemetry.db"));
+            bridge.ensure_tables("telemetry", std::slice::from_ref(&tel_decl)).unwrap();
+            let sib = store.open_sibling("telemetry.db").unwrap().expect("memory sibling");
+            assert!(sib.is_multi_user().unwrap(), "expected MultiUser propagated to sibling");
+        } else {
+            // SingleUser parity allows store_members, then flipping to MultiUser fails closed
+            // immediately on call_rpc(METHOD_STORE_ENSURE_TABLES) (bypassing cache).
+            bridge.ensure_tables("telemetry", std::slice::from_ref(&sm_decl)).unwrap();
+            let tel_decl = bridge_test_table_decl("usage_flip", Some("telemetry.db"));
+            bridge.ensure_tables("alice--bot", std::slice::from_ref(&tel_decl)).unwrap();
+            bridge.ensure_tables("revokable", std::slice::from_ref(&tel_decl)).unwrap();
+
+            store.set_multi_user(true).unwrap();
+            let sm_err = bridge
+                .call_rpc(
+                    "telemetry",
+                    METHOD_STORE_ENSURE_TABLES,
+                    json!({ "tables": [sm_decl.clone()] }),
+                )
+                .unwrap_err();
+            assert_eq!(sm_err.code, RpcErrorCode::Forbidden.code(), "{sm_err:?}");
+
+            let owned_err = bridge
+                .call_rpc(
+                    "alice--bot",
+                    METHOD_STORE_ENSURE_TABLES,
+                    json!({ "tables": [tel_decl.clone()] }),
+                )
+                .unwrap_err();
+            assert_eq!(owned_err.code, RpcErrorCode::Forbidden.code(), "{owned_err:?}");
+            assert!(owned_err.message.contains("multi-user store"), "{owned_err:?}");
+
+            revoke_test_plugin_principal(&store, "agent:plugin.revokable");
+            let rev_err = bridge
+                .call_rpc(
+                    "revokable",
+                    METHOD_STORE_ENSURE_TABLES,
+                    json!({ "tables": [tel_decl] }),
+                )
+                .unwrap_err();
+            assert_eq!(rev_err.code, RpcErrorCode::Forbidden.code(), "{rev_err:?}");
+            assert!(rev_err.message.contains("disabled/revoked"), "{rev_err:?}");
+
+            // Evicted sibling schema must not leak into subsequent exec_table_rpc.
+            let leak_err = bridge
+                .call_rpc(
+                    "revokable",
+                    METHOD_STORE_TABLE_QUERY,
+                    json!({ "table": "usage_flip", "file": "telemetry.db" }),
+                )
+                .unwrap_err();
+            assert_eq!(leak_err.code, RpcErrorCode::Forbidden.code(), "{leak_err:?}");
+        }
+    }
+
+    // Populated store_members without store:meta also blocks store_members, revoked, and
+    // alice--bot on telemetry.db while allowing an un-owned team plugin.
+    let pop = impromptu_store::in_memory_store();
+    let sm_spec = impromptu_services::plugin_bridge::table_decl_to_spec(&sm_decl).unwrap();
+    pop.ensure_table_spec(&sm_spec).unwrap();
+    pop.backend()
+        .commit_with_meta(
+            "human:alice",
+            &[],
+            &[CommitOp::TablePut {
+                table: STORE_MEMBERS_TABLE.into(),
+                pk: SqlVal::Text("human:alice".into()),
+                values: BTreeMap::from([
+                    ("principal".into(), SqlVal::Text("human:alice".into())),
+                    ("role".into(), SqlVal::Text("owner".into())),
+                    ("status".into(), SqlVal::Text("active".into())),
+                ]),
+                actor: "human:alice".into(),
+                silent: false,
+            }],
+            &CommitMeta::default(),
+        )
+        .unwrap();
+    revoke_test_plugin_principal(&pop, "agent:plugin.revoked");
+    let pop_bridge = StorePluginBridge::with_rpc_host(Arc::new(TestBridgeRpcHost(pop.clone())));
+    pop_bridge.attach(&pop, "lead", &[], &[], &[]).unwrap();
+    let tel_decl = bridge_test_table_decl("usage_pop", Some("telemetry.db"));
+    assert!(pop_bridge.ensure_tables("revoked", std::slice::from_ref(&tel_decl)).is_err());
+    assert!(pop_bridge.ensure_tables("alice--bot", std::slice::from_ref(&tel_decl)).is_err());
+    pop_bridge.ensure_tables("telemetry", std::slice::from_ref(&tel_decl)).unwrap();
+    let pop_sm_err = pop_bridge
+        .call_rpc("telemetry", METHOD_STORE_ENSURE_TABLES, json!({ "tables": [sm_decl] }))
+        .unwrap_err();
+    assert_eq!(pop_sm_err.code, RpcErrorCode::Forbidden.code(), "{pop_sm_err:?}");
+
+    // Filesystem SQLite store: disallowed/denied sibling calls never create files on disk,
+    // and an allowed team plugin opens telemetry.db with MultiUser tenancy propagated.
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("store.db");
+    let sqlite_store = impromptu_store::open_store_path(&db_path).unwrap();
+    let alice = Caller::new("human:alice");
+    sqlite_store
+        .commit_as(
+            &alice,
+            &[],
+            &[
+                CommitOp::PutNode {
+                    id: Some("agent:plugin.revoked".into()),
+                    tags: vec!["actor".into(), "disabled".into()],
+                    owner: "human:alice".into(),
+                    body: json!({}),
+                },
+                CommitOp::PutNode {
+                    id: Some(impromptu_core::state::STORE_META_NODE_ID.into()),
+                    tags: vec!["kind:policy".into()],
+                    owner: "human:alice".into(),
+                    body: json!({ "profile": "shared" }),
+                },
+            ],
+        )
+        .unwrap();
+    assert!(sqlite_store.is_multi_user().unwrap());
+    let sq_bridge =
+        StorePluginBridge::with_rpc_host(Arc::new(TestBridgeRpcHost(sqlite_store.clone())));
+    sq_bridge.attach(&sqlite_store, "lead", &[], &[], &[]).unwrap();
+
+    let evil_decl = bridge_test_table_decl("evil_sq", Some("evil.db"));
+    assert!(sq_bridge.ensure_tables("telemetry", &[evil_decl]).is_err());
+    assert!(!dir.path().join("evil.db").exists());
+
+    let sq_tel_decl = bridge_test_table_decl("usage_sq", Some("telemetry.db"));
+    let tel_path = dir.path().join("telemetry.db");
+    assert!(sq_bridge.ensure_tables("revoked", std::slice::from_ref(&sq_tel_decl)).is_err());
+    assert!(sq_bridge.ensure_tables("alice--bot", std::slice::from_ref(&sq_tel_decl)).is_err());
+    assert!(!tel_path.exists(), "denied plugins must not create telemetry.db");
+
+    sq_bridge.ensure_tables("telemetry", std::slice::from_ref(&sq_tel_decl)).unwrap();
+    assert!(tel_path.exists(), "allowed team plugin should open telemetry.db");
+    let reopened_tel = impromptu_store::open_store_path(&tel_path).unwrap();
+    assert!(reopened_tel.is_multi_user().unwrap());
+}
