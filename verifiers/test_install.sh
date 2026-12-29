@@ -665,10 +665,12 @@ for py_cand in python3 /usr/bin/python3; do
   fi
 done
 if [[ -n "${YAML_PY}" ]]; then
-  "${YAML_PY}" - "${RELEASE_YML}" <<'PY'
-import pathlib, re, subprocess, sys, yaml
+  "${YAML_PY}" - "${RELEASE_YML}" "${INSTALL_SH}" "${TMP_ROOT}" <<'PY'
+import json, os, pathlib, re, subprocess, sys, tempfile, yaml
 
 path = pathlib.Path(sys.argv[1])
+install_sh = pathlib.Path(sys.argv[2])
+tmp_root = pathlib.Path(sys.argv[3])
 doc = yaml.safe_load(path.read_text(encoding="utf-8"))
 assert isinstance(doc, dict), "workflow must parse as mapping"
 
@@ -694,29 +696,123 @@ assert inputs["draft"]["type"] == "boolean" and inputs["prerelease"]["type"] == 
 
 assert doc.get("permissions") == {"contents": "read"}, f"top permissions: {doc.get('permissions')}"
 jobs = doc["jobs"]
+assert jobs["prepare"]["permissions"] == {"contents": "read"}
 assert jobs["verify"]["permissions"] == {"contents": "read"}
+assert jobs["verify"]["needs"] == ["prepare"]
+assert jobs["verify"]["env"]["CARGO_PROFILE_DEV_DEBUG"] == "0"
 assert jobs["build-server"]["permissions"] == {"contents": "read"}
+assert jobs["build-server"]["needs"] == ["prepare"], "build-server must run in parallel with verify"
 assert jobs["publish"]["permissions"] == {"contents": "write"}
 assert jobs["build-server"]["strategy"]["fail-fast"] is True
 assert jobs["build-server"]["timeout-minutes"] >= 90, (
-    "build-server timeout-minutes too low for cold macos-15-intel builds: "
+    "build-server timeout-minutes too low for cold macOS builds: "
     f"{jobs['build-server'].get('timeout-minutes')!r}"
 )
-assert set(jobs["publish"]["needs"]) == {"verify", "build-server", "cloud-canary-gate"}
+for watcher in ("watch-macos-1", "watch-macos-2", "check-server-builds"):
+    assert jobs[watcher]["permissions"] == {
+        "contents": "read",
+        "actions": "read",
+        "checks": "read",
+    }, f"{watcher} unexpected permissions: {jobs[watcher].get('permissions')!r}"
 
-targets = {m["target"] for m in jobs["build-server"]["strategy"]["matrix"]["include"]}
+fb_expected = {
+    "build-macos-arm64-fb1": ("macos-15", "aarch64-apple-darwin", "arm64", "release-aarch64-apple-darwin-fb1"),
+    "build-macos-arm64-fb2": ("xcode-27", "aarch64-apple-darwin", "arm64", "release-aarch64-apple-darwin-fb2"),
+    "build-macos-x64-fb1": ("macos-15-intel", "x86_64-apple-darwin", "x86_64", "release-x86_64-apple-darwin-fb1"),
+}
+for fb_id, (fb_os, fb_target, fb_arch, fb_art) in fb_expected.items():
+    fb = jobs[fb_id]
+    assert fb["permissions"] == {"contents": "read"}
+    assert fb["timeout-minutes"] >= 90
+    # Matrix job name must reference ${{ matrix.target }} so GitHub Actions does
+    # not append all matrix keys to the Jobs API display name.
+    assert "${{ matrix.target }}" in fb["name"], f"{fb_id} name missing matrix.target: {fb['name']!r}"
+    inc = fb["strategy"]["matrix"]["include"]
+    assert inc == [{
+        "os": fb_os,
+        "target": fb_target,
+        "expected_arch": fb_arch,
+        "artifact_name": fb_art,
+    }], f"{fb_id} unexpected matrix: {inc!r}"
+    assert fb["steps"] == jobs["build-server"]["steps"], f"{fb_id} must share build-server steps"
+
+assert set(jobs["check-server-builds"]["needs"]) == {
+    "prepare",
+    "build-server",
+    "build-macos-arm64-fb1",
+    "build-macos-arm64-fb2",
+    "build-macos-x64-fb1",
+}
+assert set(jobs["publish"]["needs"]) == {
+    "verify",
+    "build-server",
+    "check-server-builds",
+    "cloud-canary-gate",
+}
+pub_if = jobs["publish"]["if"]
+assert "always()" in pub_if and "!cancelled()" in pub_if
+assert "needs.verify.result == 'success'" in pub_if
+assert "needs.check-server-builds.result == 'success'" in pub_if
+s3_if = jobs["publish-cloud-s3"]["if"]
+assert "always()" in s3_if and "!cancelled()" in s3_if
+assert "needs.verify.result == 'success'" in s3_if and "needs.publish.result == 'success'" in s3_if
+
+pub_downloads = [
+    s["with"] for s in jobs["publish"]["steps"]
+    if s.get("uses", "").startswith("actions/download-artifact@")
+]
+assert len(pub_downloads) == 4 and all("pattern" not in w and "name" in w for w in pub_downloads), (
+    f"publish must download 4 exact selected artifacts (no wildcard merge): {pub_downloads!r}"
+)
+
+matrix_inc = jobs["build-server"]["strategy"]["matrix"]["include"]
+targets = {m["target"] for m in matrix_inc}
 assert targets == {
     "aarch64-apple-darwin",
     "x86_64-apple-darwin",
     "x86_64-unknown-linux-gnu",
     "aarch64-unknown-linux-gnu",
 }, f"unexpected targets: {targets}"
+os_by_target = {m["target"]: m["os"] for m in matrix_inc}
+assert os_by_target["aarch64-apple-darwin"] == "macos-26"
+assert os_by_target["x86_64-apple-darwin"] == "macos-26"
+
+all_artifacts = [m["artifact_name"] for m in matrix_inc] + [v[3] for v in fb_expected.values()]
+assert len(all_artifacts) == len(set(all_artifacts)), f"duplicate artifact names: {all_artifacts}"
+
+build_step = next(s for s in jobs["build-server"]["steps"] if s.get("name") == "Build standalone imp server binary")
+assert build_step["env"]["CARGO_PROFILE_RELEASE_OPT_LEVEL"] == "1"
+assert build_step["env"]["CARGO_PROFILE_RELEASE_LTO"] == "off"
+assert build_step["env"]["CARGO_PROFILE_RELEASE_CODEGEN_UNITS"] == "256"
+assert "profile.release.package.\"*\".opt-level=2" in build_step["run"]
+
+# verify must run build_frontend.sh --check exactly once (via pre_push_audit.sh --skip-tests).
+verify_runs = "\n".join(s.get("run", "") for s in jobs["verify"]["steps"])
+assert re.search(r"(?m)^\s*\./verifiers/doctor\.sh --strict --skip-build-fe\s*$", verify_runs)
+assert re.search(r"(?m)^\s*\./verifiers/pre_push_audit\.sh --skip-tests\s*$", verify_runs)
+assert not re.search(r"(?m)^\s*\./ui/scripts/build_frontend\.sh\b", verify_runs), (
+    "verify must not invoke build_frontend.sh a second time after pre_push_audit.sh --skip-tests"
+)
 
 sha_re = re.compile(r"^[^@]+@[0-9a-f]{40}$")
 for jname, job in jobs.items():
     for idx, step in enumerate(job.get("steps", [])):
         if "uses" in step:
-            assert sha_re.match(step["uses"]), f"{jname}[{idx}] action not SHA-pinned: {step['uses']}"
+            uses = step["uses"]
+            assert sha_re.match(uses), f"{jname}[{idx}] action not SHA-pinned: {uses}"
+            assert not uses.startswith("Swatinem/rust-cache@"), (
+                f"{jname}[{idx}] must not use Swatinem/rust-cache (tag-scoped/version-bump snowball)"
+            )
+            if uses.startswith("actions/cache/restore@"):
+                assert "restore-keys" not in step.get("with", {}), (
+                    f"{jname}[{idx}] must use exact cache key without restore-keys"
+                )
+            if uses.startswith("actions/cache/save@"):
+                cond = str(step.get("if", ""))
+                assert "github.ref == 'refs/heads/main'" in cond, (
+                    f"{jname}[{idx}] must save caches only on refs/heads/main, got {cond!r}"
+                )
+                assert "cache-hit != 'true'" in cond, f"{jname}[{idx}] missing cache-hit guard"
         if "run" in step:
             script = step["run"]
             assert "${{" not in script, f"{jname}[{idx}] inline expression in run block"
@@ -737,8 +833,300 @@ for jname, job in jobs.items():
                 assert re.search(r"(?m)^\s*export\s+TSC_BIN=", prefix), (
                     f"{jname}[{idx}] must export TSC_BIN before {gate}"
                 )
+
+def parse_kv(text):
+    out = {}
+    for line in text.splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            out[k] = v
+    return out
+
+# Execute prepare.lock deps_hash script: invariant to workspace version bumps,
+# sensitive to 3P version/checksum and member feature changes.
+lock_script = next(s["run"] for s in jobs["prepare"]["steps"] if s.get("id") == "lock")
+with tempfile.TemporaryDirectory(dir=tmp_root) as td:
+    tmp = pathlib.Path(td)
+
+    def run_lock(ws_ver, serde_ver="1.0.200", extra_feat=""):
+        ws = pathlib.Path(tempfile.mkdtemp(dir=tmp))
+        rt = pathlib.Path(tempfile.mkdtemp(dir=tmp))
+        gh_out = rt / "out"
+        gh_out.write_text("", encoding="utf-8")
+        (ws / "packages" / "a").mkdir(parents=True)
+        (ws / "packages" / "skip").mkdir(parents=True)
+        (ws / "Cargo.toml").write_text(
+            f'[workspace]\nresolver = "2"\nmembers = ["packages/*"]\nexclude = ["packages/skip"]\n'
+            f'[workspace.package]\nversion = "{ws_ver}"\nedition = "2021"\n'
+            f'[workspace.dependencies]\nserde = "1"\n'
+            f'pkg_a = {{ path = "packages/a", version = "{ws_ver}" }}\n',
+            encoding="utf-8",
+        )
+        (ws / "packages" / "a" / "Cargo.toml").write_text(
+            f'[package]\nname = "pkg_a"\nversion = "{ws_ver}"\n'
+            f'[dependencies]\nserde = {{ workspace = true, features = ["derive"{extra_feat}] }}\n',
+            encoding="utf-8",
+        )
+        (ws / "packages" / "skip" / "Cargo.toml").write_text(
+            f'[package]\nname = "skip"\nversion = "{ws_ver}"\n',
+            encoding="utf-8",
+        )
+        (ws / "Cargo.lock").write_text(
+            f'version = 4\n'
+            f'[[package]]\nname = "pkg_a"\nversion = "{ws_ver}"\ndependencies = ["serde"]\n'
+            f'[[package]]\nname = "serde"\nversion = "{serde_ver}"\n'
+            f'source = "registry+https://github.com/rust-lang/crates.io-index"\n'
+            f'checksum = "deadbeef"\n',
+            encoding="utf-8",
+        )
+        env = dict(os.environ, GITHUB_WORKSPACE=str(ws), RUNNER_TEMP=str(rt), GITHUB_OUTPUT=str(gh_out))
+        res = subprocess.run(["bash", "-c", lock_script], cwd=ws, env=env, text=True, capture_output=True)
+        assert res.returncode == 0, f"lock_script failed: {res.stderr}"
+        return parse_kv(gh_out.read_text(encoding="utf-8"))["deps_hash"]
+
+    h1 = run_lock("0.0.2547")
+    h2 = run_lock("0.0.2552")
+    assert re.fullmatch(r"[0-9a-f]{24}", h1) and h1 == h2, f"version bump changed deps_hash: {h1} vs {h2}"
+    assert run_lock("0.0.2552", serde_ver="1.0.201") != h1, "3P bump must change deps_hash"
+    assert run_lock("0.0.2552", extra_feat=', "rc"') != h1, "member feature change must change deps_hash"
+
+    # Verify the extracted Rosetta sysctl shim makes install.sh select x86_64-apple-darwin.
+    smoke_script = next(
+        s["run"] for s in jobs["build-server"]["steps"]
+        if s.get("name") == "Smoke-test install.sh & installed imp server"
+    )
+    shim_m = re.search(r"<<'SHIM'\n(.*?)\nSHIM", smoke_script, re.S)
+    assert shim_m is not None, "missing Rosetta sysctl shim in smoke-test step"
+    shim_dir = tmp / "rosetta_shim"
+    shim_dir.mkdir()
+    (shim_dir / "sysctl").write_text(shim_m.group(1) + "\n", encoding="utf-8")
+    (shim_dir / "sysctl").chmod(0o755)
+    (shim_dir / "uname").write_text(
+        '#!/bin/sh\ncase "$1" in -s) echo Darwin ;; -m) echo x86_64 ;; *) echo Darwin ;; esac\n',
+        encoding="utf-8",
+    )
+    (shim_dir / "uname").chmod(0o755)
+    dry_env = dict(
+        os.environ,
+        PATH=f"{shim_dir}:{os.environ['PATH']}",
+        HOME=str(tmp / "rh"),
+        IMP_SKIP_DEPS="1",
+        IMP_NO_MODIFY_PATH="1",
+        IMP_NO_SETUP="1",
+    )
+    dry = subprocess.run(
+        ["sh", str(install_sh), "--dry-run", "--version", "v0.9.0"],
+        env=dry_env,
+        text=True,
+        capture_output=True,
+    )
+    assert dry.returncode == 0, f"install.sh --dry-run with sysctl shim failed: {dry.stderr}"
+    assert "x86_64-apple-darwin" in dry.stdout and "aarch64-apple-darwin" not in dry.stdout, dry.stdout
+
+    # Execute watch-macos-{1,2} and check-server-builds scripts against a stubbed `gh`.
+    fbin = tmp / "gh_bin"
+    fbin.mkdir()
+    gh_stub = fbin / "gh"
+    gh_stub.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, os, pathlib, sys\n"
+        "state_path = pathlib.Path(os.environ['GH_STUB_STATE'])\n"
+        "state = json.loads(state_path.read_text(encoding='utf-8'))\n"
+        "ep = sys.argv[-1]\n"
+        "if '/jobs?' in ep:\n"
+        "    seq = state.get('jobs_seq')\n"
+        "    if seq:\n"
+        "        jobs = seq.pop(0) if len(seq) > 1 else seq[0]\n"
+        "        state_path.write_text(json.dumps(state), encoding='utf-8')\n"
+        "    else:\n"
+        "        jobs = state['jobs']\n"
+        "    print(json.dumps([{'total_count': len(jobs), 'jobs': jobs}]))\n"
+        "elif '/annotations?' in ep:\n"
+        "    jid = ep.split('/check-runs/')[1].split('/')[0]\n"
+        "    aseq = state.get('ann_seq', {}).get(jid)\n"
+        "    if aseq:\n"
+        "        anns = aseq.pop(0) if len(aseq) > 1 else aseq[0]\n"
+        "        state_path.write_text(json.dumps(state), encoding='utf-8')\n"
+        "    else:\n"
+        "        anns = state.get('annotations', {}).get(jid, [])\n"
+        "    print(json.dumps([anns]))\n"
+        "else:\n"
+        "    sys.exit(2)\n",
+        encoding="utf-8",
+    )
+    gh_stub.chmod(0o755)
+
+    unacq_msg = "The job was not acquired by Runner of type hosted even after multiple attempts"
+    cap_msg = "Due to capacity constraints, jobs targeting macOS arm64 runners may experience longer queue times."
+    n_lx = "Build & Smoke-Test imp (x86_64-unknown-linux-gnu)"
+    n_la = "Build & Smoke-Test imp (aarch64-unknown-linux-gnu)"
+    n_ma = "Build & Smoke-Test imp (aarch64-apple-darwin)"
+    n_ma1 = "Build & Smoke-Test imp (aarch64-apple-darwin, fallback 1)"
+    n_ma2 = "Build & Smoke-Test imp (aarch64-apple-darwin, fallback 2)"
+    n_mx = "Build & Smoke-Test imp (x86_64-apple-darwin)"
+    n_mx1 = "Build & Smoke-Test imp (x86_64-apple-darwin, fallback 1)"
+
+    def mk_job(jid, name, status="completed", concl="success", rid=100, rname="runner", steps=None):
+        if steps is None:
+            steps = [{"name": "Set up job", "status": "completed"}] if status == "completed" and concl == "success" else []
+        return {"id": jid, "name": name, "status": status, "conclusion": concl, "runner_id": rid, "runner_name": rname, "steps": steps}
+
+    def run_step(script, state, extra_env):
+        rt = pathlib.Path(tempfile.mkdtemp(dir=tmp))
+        sp = rt / "state.json"
+        sp.write_text(json.dumps(state), encoding="utf-8")
+        gh_out = rt / "out"
+        gh_out.write_text("", encoding="utf-8")
+        env = dict(
+            os.environ,
+            PATH=f"{fbin}:{os.environ['PATH']}",
+            GH_STUB_STATE=str(sp),
+            GH_REPO="danielsuo/impromptu",
+            RUN_ID="42",
+            RUN_ATTEMPT="1",
+            RUNNER_TEMP=str(rt),
+            GITHUB_OUTPUT=str(gh_out),
+        )
+        env.update(extra_env)
+        res = subprocess.run(["bash", "-c", script], cwd=rt, env=env, text=True, capture_output=True)
+        return res, parse_kv(gh_out.read_text(encoding="utf-8"))
+
+    watch_script = next(s["run"] for s in jobs["watch-macos-1"]["steps"] if s.get("id") == "watch")
+    w1_env = {
+        "WATCH_GROUPS_JSON": jobs["watch-macos-1"]["env"]["WATCH_GROUPS_JSON"],
+        "WATCH_TIMEOUT_SECS": "0.05",
+        "WATCH_POLL_SECS": "0.01",
+    }
+    # Both started Set up job -> no fallbacks.
+    res, kv = run_step(watch_script, {"jobs": [
+        mk_job(1, n_ma, "in_progress", None, 10, "r1", [{"name": "Set up job", "status": "in_progress"}]),
+        mk_job(2, n_mx, "in_progress", None, 11, "r2", [{"name": "Set up job", "status": "completed"}]),
+    ]}, w1_env)
+    assert res.returncode == 0 and kv == {"need_arm64_fb1": "false", "need_x64_fb1": "false"}, (res, kv)
+    # Transient runner_id assigned with 0 steps still counts as waiting; real failure does not trigger fallback.
+    res, kv = run_step(watch_script, {"jobs": [
+        mk_job(1, n_ma, "queued", None, 99, "r-ghost", []),
+        mk_job(2, n_mx, "completed", "failure", 11, "r2", [{"name": "Build", "status": "completed"}]),
+    ]}, w1_env)
+    assert res.returncode == 0 and kv == {"need_arm64_fb1": "true", "need_x64_fb1": "false"}, (res, kv)
+    # 0-step cancel with annotation triggers fallback; without annotation (manual cancel) does not.
+    res, kv = run_step(watch_script, {
+        "jobs": [
+            mk_job(1, n_ma, "completed", "cancelled", 0, "", []),
+            mk_job(2, n_mx, "completed", "cancelled", 0, "", []),
+        ],
+        "annotations": {"1": [{"message": unacq_msg}], "2": [{"message": cap_msg}]},
+    }, w1_env)
+    assert res.returncode == 0 and kv == {"need_arm64_fb1": "true", "need_x64_fb1": "false"}, (res, kv)
+    # Stage 2: primary stalled + fb1 started -> no fb2; both stalled -> fb2.
+    w2_env = dict(w1_env, WATCH_GROUPS_JSON=jobs["watch-macos-2"]["env"]["WATCH_GROUPS_JSON"])
+    res, kv = run_step(watch_script, {"jobs": [
+        mk_job(1, n_ma, "queued", None, None, "", []),
+        mk_job(2, n_ma1, "in_progress", None, 12, "r3", [{"name": "Set up job", "status": "in_progress"}]),
+    ]}, w2_env)
+    assert res.returncode == 0 and kv == {"need_arm64_fb2": "false"}, (res, kv)
+    res, kv = run_step(watch_script, {"jobs": [
+        mk_job(1, n_ma, "queued", None, None, "", []),
+        mk_job(2, n_ma1, "queued", None, 0, "", []),
+    ]}, w2_env)
+    assert res.returncode == 0 and kv == {"need_arm64_fb2": "true"}, (res, kv)
+
+    check_script = next(s["run"] for s in jobs["check-server-builds"]["steps"] if s.get("id") == "check")
+    def run_check(state, a1="skipped", a2="skipped", x1="skipped"):
+        return run_step(check_script, state, {
+            "FB_ARM64_1_RESULT": a1,
+            "FB_ARM64_2_RESULT": a2,
+            "FB_X64_1_RESULT": x1,
+            "ANNOTATION_RETRIES": "2",
+            "ANNOTATION_RETRY_SECS": "0",
+        })
+
+    base_linux = [mk_job(10, n_lx), mk_job(11, n_la)]
+    # Happy path: all 4 primaries succeed, fallbacks skipped.
+    res, kv = run_check({"jobs": base_linux + [mk_job(1, n_ma), mk_job(2, n_mx)]})
+    assert res.returncode == 0 and kv == {
+        "arm64_artifact": "release-aarch64-apple-darwin",
+        "x64_artifact": "release-x86_64-apple-darwin",
+    }, (res.stderr, kv)
+    # Primary + fb1 dropped unacquired (with delayed annotation & delayed jobs API completion) -> fb2 + x64 fb1.
+    final_jobs = base_linux + [
+        mk_job(1, n_ma, "completed", "cancelled", 0, "", []),
+        mk_job(3, n_ma1, "completed", "cancelled", None, "", []),
+        mk_job(4, n_ma2),
+        mk_job(2, n_mx, "completed", "cancelled", 0, "", []),
+        mk_job(5, n_mx1),
+    ]
+    res, kv = run_check({
+        "jobs_seq": [base_linux + [mk_job(1, n_ma, "in_progress", None, 0, "", [])], final_jobs],
+        "ann_seq": {"1": [[{"message": cap_msg}], [{"message": unacq_msg}]]},
+        "annotations": {"3": [{"message": unacq_msg}], "2": [{"message": unacq_msg}]},
+    }, a1="cancelled", a2="success", x1="success")
+    assert res.returncode == 0 and kv == {
+        "arm64_artifact": "release-aarch64-apple-darwin-fb2",
+        "x64_artifact": "release-x86_64-apple-darwin-fb1",
+    }, (res.stderr, kv)
+    # Primary wins when both primary and fallback succeed.
+    res, kv = run_check({"jobs": base_linux + [mk_job(1, n_ma), mk_job(3, n_ma1), mk_job(2, n_mx)]}, a1="success")
+    assert res.returncode == 0 and kv["arm64_artifact"] == "release-aarch64-apple-darwin", (res.stderr, kv)
+    # Fail closed: primary failed even though fb1 succeeded.
+    res, _ = run_check({"jobs": base_linux + [
+        mk_job(1, n_ma, "completed", "failure", 10, "r1", [{"name": "Build", "status": "completed"}]),
+        mk_job(3, n_ma1),
+        mk_job(2, n_mx),
+    ]}, a1="success")
+    assert res.returncode != 0, "must fail closed on real primary failure"
+    # Fail closed: fb1 failed even though primary succeeded.
+    res, _ = run_check({"jobs": base_linux + [
+        mk_job(1, n_ma),
+        mk_job(3, n_ma1, "completed", "failure", 12, "r3", [{"name": "Smoke", "status": "completed"}]),
+        mk_job(2, n_mx),
+    ]}, a1="failure")
+    assert res.returncode != 0, "must fail closed on real fallback failure"
+    # Fail closed: cancelled with steps (timeout) or missing unacquired annotation or Linux failure or all dropped.
+    res, _ = run_check({
+        "jobs": base_linux + [
+            mk_job(1, n_ma, "completed", "cancelled", 10, "r1", [{"name": "Build", "status": "completed"}]),
+            mk_job(3, n_ma1),
+            mk_job(2, n_mx),
+        ],
+        "annotations": {"1": [{"message": unacq_msg}]},
+    }, a1="success")
+    assert res.returncode != 0, "must fail closed on cancelled job with assigned runner/steps"
+    res, _ = run_check({
+        "jobs": base_linux + [
+            mk_job(1, n_ma, "completed", "cancelled", 0, "", []),
+            mk_job(3, n_ma1),
+            mk_job(2, n_mx),
+        ],
+        "annotations": {"1": [{"message": cap_msg}]},
+    }, a1="success")
+    assert res.returncode != 0, "must fail closed when unacquired annotation is missing"
+    res, _ = run_check({
+        "jobs": [mk_job(10, n_lx, "completed", "failure"), mk_job(11, n_la), mk_job(1, n_ma), mk_job(2, n_mx)],
+    })
+    assert res.returncode != 0, "must fail closed on Linux build failure"
+    res, _ = run_check({
+        "jobs": base_linux + [
+            mk_job(1, n_ma, "completed", "cancelled", 0, "", []),
+            mk_job(3, n_ma1, "completed", "cancelled", 0, "", []),
+            mk_job(4, n_ma2, "completed", "cancelled", 0, "", []),
+            mk_job(2, n_mx),
+        ],
+        "annotations": {"1": [{"message": unacq_msg}], "3": [{"message": unacq_msg}], "4": [{"message": unacq_msg}]},
+    }, a1="cancelled", a2="cancelled")
+    assert res.returncode != 0, "must fail closed when all arm64 candidates drop"
+    # Fail closed: fallback needs result disagrees with Jobs API.
+    res, _ = run_check({
+        "jobs": base_linux + [
+            mk_job(1, n_ma, "completed", "cancelled", 0, "", []),
+            mk_job(3, n_ma1),
+            mk_job(2, n_mx),
+        ],
+        "annotations": {"1": [{"message": unacq_msg}]},
+    }, a1="failure")
+    assert res.returncode != 0, "must fail closed on needs/API mismatch"
 PY
-  pass "release.yml YAML schema, vX.Y.Z tag + manual triggers, permissions, 4 targets, SHA pins, zero inline \${{}}, bash -n"
+  pass "release.yml schema, triggers, permissions, 4 targets, cache/profile, fallbacks, deps_hash, Rosetta shim, SHA pins, bash -n"
 else
   python3 - "${RELEASE_YML}" <<'PY'
 import pathlib, re, sys

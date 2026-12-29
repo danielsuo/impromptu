@@ -32,16 +32,17 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  verify:
-    name: Validate Inputs & Pre-Release Gate
+  prepare:
+    name: Validate Inputs & Lock Dependencies
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 10
     permissions:
       contents: read
     outputs:
       tag: ${{ steps.validate.outputs.tag }}
       draft: ${{ steps.validate.outputs.draft }}
       prerelease: ${{ steps.validate.outputs.prerelease }}
+      deps_hash: ${{ steps.lock.outputs.deps_hash }}
     steps:
       - name: Validate release inputs & check existing tag/release
         id: validate
@@ -140,46 +141,93 @@ jobs:
           print(f"Verified Cargo.toml [workspace.package].version == {actual} (matches {tag}).")
           PY
 
-      - name: Setup Node.js
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: '22'
-
       - name: Install stable Rust toolchain
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: stable
 
-      - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          key: release-verify
-
-      - name: Run doctor, OSS audit, installer tests & frontend dist freshness
-        run: |
-          set -euo pipefail
-          # Pin TSC_BIN before doctor.sh and pre_push_audit.sh so neither falls
-          # back to the unpinned global `tsc` shipped on ubuntu-24.04.
-          mkdir -p "${RUNNER_TEMP}/tsc"
-          npm --prefix "${RUNNER_TEMP}/tsc" install --no-save --no-audit --no-fund typescript@6.0.3
-          export TSC_BIN="${RUNNER_TEMP}/tsc/node_modules/.bin/tsc"
-          ./verifiers/doctor.sh --strict
-          ./verifiers/pre_push_audit.sh --skip-tests
-          sh -n ./install.sh
-          ./verifiers/test_install.sh
-          ./verifiers/verify_cloud_templates.sh --self-test
-          ./ui/scripts/build_frontend.sh --check
-          git diff --exit-code -- ui/ packages/
-
-      - name: Lock dependencies & verify standalone in-process server builtins
+      - name: Lock dependencies & compute version-normalized 3P cache key
+        id: lock
         run: |
           set -euo pipefail
           if [[ ! -f Cargo.lock ]]; then
             cargo generate-lockfile
           fi
-          mkdir -p "${RUNNER_TEMP}/xdg-state"
-          XDG_STATE_HOME="${RUNNER_TEMP}/xdg-state" \
-            cargo test --locked -p impromptu --features ui --test inproc_builtins_test
+          cd "${RUNNER_TEMP}"
+          DEPS_HASH="$(python3 - "${GITHUB_WORKSPACE}" <<'PY'
+          import glob, hashlib, json, pathlib, sys, tomllib
+
+          root = pathlib.Path(sys.argv[1]).resolve()
+          lock = tomllib.loads((root / "Cargo.lock").read_text(encoding="utf-8"))
+          root_toml = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8"))
+
+          def strip_path_versions(obj):
+            if isinstance(obj, dict):
+              if "path" in obj and "version" in obj:
+                obj = {k: v for k, v in obj.items() if k != "version"}
+              return {k: strip_path_versions(v) for k, v in obj.items()}
+            if isinstance(obj, list):
+              return [strip_path_versions(v) for v in obj]
+            return obj
+
+          # Hash only external (sourced) Cargo.lock entries so per-push
+          # [workspace.package].version bumps never invalidate the 3P cache key.
+          third_party = sorted(
+              (
+                  pkg["name"],
+                  pkg["version"],
+                  pkg["source"],
+                  pkg.get("checksum", ""),
+                  sorted(pkg.get("dependencies", [])),
+              )
+              for pkg in lock.get("package", [])
+              if pkg.get("source")
+          )
+
+          ws = root_toml.get("workspace", {})
+          excluded = {
+              pathlib.Path(p).resolve()
+              for pat in ws.get("exclude", [])
+              for p in glob.glob(str(root / pat))
+          }
+          member_dirs = sorted({
+              pathlib.Path(p).resolve()
+              for pat in ws.get("members", [])
+              for p in glob.glob(str(root / pat))
+              if pathlib.Path(p).resolve() not in excluded
+              and (pathlib.Path(p) / "Cargo.toml").is_file()
+          })
+          dep_keys = ("dependencies", "dev-dependencies", "build-dependencies", "target", "features")
+          members = {}
+          for mdir in member_dirs:
+            mdoc = tomllib.loads((mdir / "Cargo.toml").read_text(encoding="utf-8"))
+            entry = {k: strip_path_versions(mdoc[k]) for k in dep_keys if k in mdoc}
+            pkg_meta = mdoc.get("package", {})
+            for mk in ("edition", "rust-version", "resolver"):
+              if mk in pkg_meta:
+                entry[f"package.{mk}"] = pkg_meta[mk]
+            members[mdir.relative_to(root).as_posix()] = entry
+
+          ws_pkg = ws.get("package", {})
+          payload = {
+              "lock_version": lock.get("version"),
+              "third_party": third_party,
+              "resolver": ws.get("resolver"),
+              "workspace_package": {
+                  k: ws_pkg[k] for k in ("edition", "rust-version") if k in ws_pkg
+              },
+              "workspace_dependencies": strip_path_versions(ws.get("dependencies", {})),
+              "profile": root_toml.get("profile", {}),
+              "patch": strip_path_versions(root_toml.get("patch", {})),
+              "replace": strip_path_versions(root_toml.get("replace", {})),
+              "members": members,
+          }
+          raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+          print(hashlib.sha256(raw).hexdigest()[:24])
+          PY
+          )"
+          printf 'deps_hash=%s\n' "${DEPS_HASH}" >> "${GITHUB_OUTPUT}"
+          echo "Computed version-normalized 3P deps_hash=${DEPS_HASH}."
 
       - name: Upload shared Cargo.lock
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -189,30 +237,19 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  build-server:
-    name: Build & Smoke-Test imp (${{ matrix.target }})
-    needs: [verify]
-    runs-on: ${{ matrix.os }}
-    # Tag-push caches are scoped per tag ref, so macos-15-intel builds cold (~55-65m).
-    timeout-minutes: 90
+  verify:
+    name: Pre-Release Gate
+    needs: [prepare]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
     permissions:
       contents: read
-    strategy:
-      fail-fast: true
-      matrix:
-        include:
-          - os: ubuntu-24.04
-            target: x86_64-unknown-linux-gnu
-            expected_arch: x86_64
-          - os: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
-            expected_arch: aarch64
-          - os: macos-15
-            target: aarch64-apple-darwin
-            expected_arch: arm64
-          - os: macos-15-intel
-            target: x86_64-apple-darwin
-            expected_arch: x86_64
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    outputs:
+      tag: ${{ needs.prepare.outputs.tag }}
+      draft: ${{ needs.prepare.outputs.draft }}
+      prerelease: ${{ needs.prepare.outputs.prerelease }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -225,16 +262,124 @@ jobs:
           name: cargo-lock
           path: .
 
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+
       - name: Install stable Rust toolchain
+        id: rust
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+
+      - name: Restore 3P Cargo cache
+        id: cargo-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: &cargo_cache_paths |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: v1-release-verify-3p-dbg0-ubuntu-24.04-${{ steps.rust.outputs.cachekey }}-${{ needs.prepare.outputs.deps_hash }}
+
+      - name: Run doctor, OSS audit, installer tests & frontend dist freshness
+        run: |
+          set -euo pipefail
+          # Pin TSC_BIN before doctor.sh and pre_push_audit.sh so neither falls
+          # back to the unpinned global `tsc` shipped on ubuntu-24.04.
+          mkdir -p "${RUNNER_TEMP}/tsc"
+          npm --prefix "${RUNNER_TEMP}/tsc" install --no-save --no-audit --no-fund typescript@6.0.3
+          export TSC_BIN="${RUNNER_TEMP}/tsc/node_modules/.bin/tsc"
+          # Ensure pre_push_audit.sh --skip-tests cannot silently skip its
+          # build_frontend.sh --check --root pass, and skip the duplicate runs
+          # in doctor.sh and afterward so frontend typecheck/dist runs once.
+          test -x ./ui/scripts/build_frontend.sh
+          test -f ./tsconfig.json
+          sha256sum Cargo.lock > "${RUNNER_TEMP}/cargo-lock.sha256"
+          ./verifiers/doctor.sh --strict --skip-build-fe
+          ./verifiers/pre_push_audit.sh --skip-tests
+          sh -n ./install.sh
+          ./verifiers/test_install.sh
+          ./verifiers/verify_cloud_templates.sh --self-test
+          git diff --exit-code -- ui/ packages/
+          sha256sum -c "${RUNNER_TEMP}/cargo-lock.sha256"
+
+      - name: Verify standalone in-process server builtins
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/xdg-state"
+          XDG_STATE_HOME="${RUNNER_TEMP}/xdg-state" \
+            cargo test --locked -p impromptu --features ui --test inproc_builtins_test
+
+      # Tag-push caches are isolated to refs/tags/v* and can never be restored
+      # by future tags; save exact-key 3P-only caches solely on refs/heads/main.
+      - name: Prune workspace crates before saving 3P Cargo cache
+        if: github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          cargo clean --workspace
+
+      - name: Save 3P Cargo cache (default branch only)
+        if: github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: *cargo_cache_paths
+          key: v1-release-verify-3p-dbg0-ubuntu-24.04-${{ steps.rust.outputs.cachekey }}-${{ needs.prepare.outputs.deps_hash }}
+
+  build-server:
+    name: Build & Smoke-Test imp (${{ matrix.target }})
+    needs: [prepare]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            expected_arch: x86_64
+            artifact_name: release-x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            expected_arch: aarch64
+            artifact_name: release-aarch64-unknown-linux-gnu
+          - os: macos-26
+            target: aarch64-apple-darwin
+            expected_arch: arm64
+            artifact_name: release-aarch64-apple-darwin
+          - os: macos-26
+            target: x86_64-apple-darwin
+            expected_arch: x86_64
+            artifact_name: release-x86_64-apple-darwin
+    steps: &build_server_steps
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download shared Cargo.lock
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: cargo-lock
+          path: .
+
+      - name: Install stable Rust toolchain
+        id: rust
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: stable
           targets: ${{ matrix.target }}
 
-      - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Restore 3P Cargo cache
+        id: cargo-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          key: release-server-${{ matrix.target }}
+          path: *cargo_cache_paths
+          key: v1-release-3p-o1p2-${{ matrix.os }}-${{ matrix.target }}-${{ steps.rust.outputs.cachekey }}-${{ needs.prepare.outputs.deps_hash }}
 
       - name: Ensure native C/CMake build tools (Linux)
         if: runner.os == 'Linux'
@@ -248,6 +393,13 @@ jobs:
       - name: Build standalone imp server binary
         env:
           TARGET: ${{ matrix.target }}
+          # Keep 1P crates at opt-level=1 without thin-local LTO (cgu=256) to
+          # cut compile CPU and peak RSS on 7 GB M1 runners while keeping 3P
+          # crates (SQLite, TLS/crypto, JS, regex, tokio) at opt-level=2 and
+          # preserving release defaults (no debug_assertions, panic=unwind).
+          CARGO_PROFILE_RELEASE_OPT_LEVEL: '1'
+          CARGO_PROFILE_RELEASE_LTO: 'off'
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '256'
         run: |
           set -euo pipefail
           if [[ "${TARGET}" == *-apple-darwin ]]; then
@@ -256,11 +408,13 @@ jobs:
           # `imp` embeds ui/dist/ (impromptu_ui_assets), manifest.webmanifest,
           # built-in plugin manifests/UI packs, bundled SQLite (impromptu_store/sqlite),
           # rustls TLS, and all first-party OSS plugins in-process.
-          cargo build --release --locked --target "${TARGET}" -p impromptu --features ui --bin imp
+          cargo build --release --locked --target "${TARGET}" \
+            --config 'profile.release.package."*".opt-level=2' \
+            -p impromptu --features ui --bin imp
 
       - name: Stage server archive, verify linkage/codesign & checksum
         env:
-          RELEASE_TAG: ${{ needs.verify.outputs.tag }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
           TARGET: ${{ matrix.target }}
           EXPECTED_ARCH: ${{ matrix.expected_arch }}
           COMMIT_SHA: ${{ github.sha }}
@@ -369,8 +523,9 @@ jobs:
 
       - name: Smoke-test install.sh & installed imp server
         env:
-          RELEASE_TAG: ${{ needs.verify.outputs.tag }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
           TARGET: ${{ matrix.target }}
+          EXPECTED_ARCH: ${{ matrix.expected_arch }}
         run: |
           set -euo pipefail
           PKG_NAME="imp-${RELEASE_TAG}-${TARGET}"
@@ -390,8 +545,35 @@ jobs:
           cp "${OUT_DIR}/${PKG_NAME}.tar.gz.sha256" "${MOCK_REL}/download/${RELEASE_TAG}/SHA256SUMS"
           cp "${OUT_DIR}/${PKG_NAME}.tar.gz.sha256" "${MOCK_REL}/latest/download/SHA256SUMS"
 
+          INSTALL_PATH="${PATH}"
+          INSTALL_SH_CMD=(sh)
+          RUN_PREFIX=()
+          if [[ "${TARGET}" == "x86_64-apple-darwin" && "$(uname -m)" == "arm64" ]]; then
+            if ! arch -x86_64 /usr/bin/true >/dev/null 2>&1; then
+              echo "Rosetta 2 is required to smoke-test ${TARGET} on arm64 macOS" >&2
+              exit 1
+            fi
+            # install.sh intentionally upgrades Rosetta 2 hosts to native arm64;
+            # shim only sysctl.proc_translated during install.sh so it selects
+            # and verifies the cross-compiled x86_64-apple-darwin archive.
+            mkdir -p "${SMOKE_DIR}/shim"
+            cat > "${SMOKE_DIR}/shim/sysctl" <<'SHIM'
+          #!/bin/sh
+          if [ "$#" -eq 2 ] && [ "$1" = "-in" ] && [ "$2" = "sysctl.proc_translated" ]; then
+            printf '0\n'
+            exit 0
+          fi
+          exec /usr/sbin/sysctl "$@"
+          SHIM
+            chmod 0755 "${SMOKE_DIR}/shim/sysctl"
+            INSTALL_PATH="${SMOKE_DIR}/shim:${PATH}"
+            INSTALL_SH_CMD=(arch -x86_64 /bin/sh)
+            RUN_PREFIX=(arch -x86_64)
+          fi
+
           cd "${SMOKE_DIR}"
           cat "${INSTALL_SH}" | env -u GITHUB_TOKEN -u GH_TOKEN \
+            PATH="${INSTALL_PATH}" \
             HOME="${SMOKE_HOME}" \
             XDG_STATE_HOME="${SMOKE_STATE}" \
             XDG_CONFIG_HOME="${SMOKE_CFG}" \
@@ -399,19 +581,24 @@ jobs:
             IMP_VERSION="latest" \
             IMP_INSTALL_DIR="${SMOKE_BIN}" \
             IMP_NO_MODIFY_PATH=1 \
-            sh
+            "${INSTALL_SH_CMD[@]}"
 
           IMP_BIN="${SMOKE_BIN}/imp"
           if [[ "${TARGET}" == *-apple-darwin ]]; then
             codesign --verify --strict "${IMP_BIN}"
+            INSTALLED_ARCH="$(lipo -archs "${IMP_BIN}")"
+            if [[ "${INSTALLED_ARCH}" != "${EXPECTED_ARCH}" ]]; then
+              echo "Installed Mach-O arch '${INSTALLED_ARCH}' (expected '${EXPECTED_ARCH}')" >&2
+              exit 1
+            fi
           fi
 
           export HOME="${SMOKE_HOME}"
           export XDG_STATE_HOME="${SMOKE_STATE}"
           export XDG_CONFIG_HOME="${SMOKE_CFG}"
 
-          "${IMP_BIN}" --version
-          HELP_OUT="$("${IMP_BIN}" --help)"
+          ${RUN_PREFIX[@]+"${RUN_PREFIX[@]}"} "${IMP_BIN}" --version
+          HELP_OUT="$(${RUN_PREFIX[@]+"${RUN_PREFIX[@]}"} "${IMP_BIN}" --help)"
           SUBCMDS=(run emit serve repl store ui pkg)
           for subcmd in "${SUBCMDS[@]}"; do
             if ! printf '%s\n' "${HELP_OUT}" | grep -qE "^[[:space:]]+${subcmd}([[:space:]]|$)"; then
@@ -423,13 +610,13 @@ jobs:
             echo "imp --help still exposes removed subcommand: plugin" >&2
             exit 1
           fi
-          "${IMP_BIN}" pkg schema | python3 -c 'import json,sys; d=json.load(sys.stdin); assert isinstance(d, dict) and d'
-          "${IMP_BIN}" inspect plugins --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert isinstance(d, list) and len(d) > 0'
-          (cd "${GITHUB_WORKSPACE}" && "${IMP_BIN}" pkg compat --all --json) \
+          ${RUN_PREFIX[@]+"${RUN_PREFIX[@]}"} "${IMP_BIN}" pkg schema | python3 -c 'import json,sys; d=json.load(sys.stdin); assert isinstance(d, dict) and d'
+          ${RUN_PREFIX[@]+"${RUN_PREFIX[@]}"} "${IMP_BIN}" inspect plugins --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert isinstance(d, list) and len(d) > 0'
+          (cd "${GITHUB_WORKSPACE}" && ${RUN_PREFIX[@]+"${RUN_PREFIX[@]}"} "${IMP_BIN}" pkg compat --all --json) \
             | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d.get("ok") is True and d.get("schema_compatible") is True'
 
           PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')"
-          IMP_DIE_WITH_PARENT=1 "${IMP_BIN}" ui \
+          IMP_DIE_WITH_PARENT=1 ${RUN_PREFIX[@]+"${RUN_PREFIX[@]}"} "${IMP_BIN}" ui \
             --bind 127.0.0.1 \
             --port "${PORT}" \
             --store "${SMOKE_DIR}/store.db" \
@@ -438,7 +625,7 @@ jobs:
           trap 'kill "${SRV_PID}" 2>/dev/null || true; wait "${SRV_PID}" 2>/dev/null || true' EXIT
 
           READY=0
-          for _ in $(seq 1 60); do
+          for _ in $(seq 1 120); do
             if curl -fsS "http://127.0.0.1:${PORT}/readyz" >/dev/null 2>&1; then
               READY=1
               break
@@ -463,12 +650,431 @@ jobs:
       - name: Upload server archive artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: release-${{ matrix.target }}
+          name: ${{ matrix.artifact_name }}
           path: |
             ${{ runner.temp }}/release-artifacts/*.tar.gz
             ${{ runner.temp }}/release-artifacts/*.tar.gz.sha256
           if-no-files-found: error
           retention-days: 7
+
+      - name: Prune workspace crates before saving 3P Cargo cache
+        if: github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          cargo clean --workspace --release --target "${TARGET}"
+          cargo clean --workspace --release
+
+      - name: Save 3P Cargo cache (default branch only)
+        if: github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: *cargo_cache_paths
+          key: v1-release-3p-o1p2-${{ matrix.os }}-${{ matrix.target }}-${{ steps.rust.outputs.cachekey }}-${{ needs.prepare.outputs.deps_hash }}
+
+  # Standard GitHub-hosted macOS arm64 jobs can stall for 15m and cancel with
+  # runner_id=0 and zero steps (actions/runner-images#15291). Healthy jobs start
+  # `Set up job` within seconds, so stage fallback runners only when a macOS
+  # job has not started any step after 120s (or already dropped unacquired).
+  watch-macos-1:
+    name: Watch macOS Runner Acquisition (stage 1)
+    needs: [prepare]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+      checks: read
+    env:
+      WATCH_GROUPS_JSON: '{"need_arm64_fb1":["Build & Smoke-Test imp (aarch64-apple-darwin)"],"need_x64_fb1":["Build & Smoke-Test imp (x86_64-apple-darwin)"]}'
+    outputs:
+      need_arm64_fb1: ${{ steps.watch.outputs.need_arm64_fb1 }}
+      need_x64_fb1: ${{ steps.watch.outputs.need_x64_fb1 }}
+    steps: &watch_macos_steps
+      - name: Poll macOS job runner acquisition
+        id: watch
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          WATCH_TIMEOUT_SECS: '120'
+          WATCH_POLL_SECS: '10'
+        run: |
+          set -euo pipefail
+          cd "${RUNNER_TEMP}"
+          python3 - <<'PY'
+          import json, os, subprocess, sys, time
+
+          repo = os.environ["GH_REPO"]
+          run_id = os.environ["RUN_ID"]
+          attempt = os.environ["RUN_ATTEMPT"]
+          groups = json.loads(os.environ["WATCH_GROUPS_JSON"])
+          timeout_s = float(os.environ.get("WATCH_TIMEOUT_SECS", "120"))
+          poll_s = float(os.environ.get("WATCH_POLL_SECS", "10"))
+          out_path = os.environ["GITHUB_OUTPUT"]
+          needle = "not acquired by runner"
+
+          def gh_slurp(endpoint):
+            proc = subprocess.run(
+                ["gh", "api", "--paginate", "--slurp", endpoint],
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            if proc.returncode != 0:
+              raise RuntimeError(f"gh api {endpoint} failed (rc={proc.returncode}): {proc.stderr.strip()}")
+            return json.loads(proc.stdout)
+
+          def has_started_step(job):
+            return any(
+                s.get("status") in ("in_progress", "completed")
+                for s in (job.get("steps") or [])
+            )
+
+          def is_zero_step_unassigned(job):
+            return (
+                not job.get("runner_id")
+                and not (job.get("runner_name") or "").strip()
+                and not (job.get("steps") or [])
+            )
+
+          def has_unacquired_annotation(job_id):
+            pages = gh_slurp(f"repos/{repo}/check-runs/{job_id}/annotations?per_page=100")
+            return any(
+                needle in (ann.get("message") or "").lower()
+                for page in pages
+                for ann in page
+            )
+
+          def classify_group(by_name, names):
+            states = []
+            for name in names:
+              matches = by_name.get(name, [])
+              if not matches:
+                states.append("missing")
+                continue
+              if len(matches) > 1:
+                return "settled_no"
+              job = matches[0]
+              status = job.get("status")
+              concl = job.get("conclusion")
+              if status == "completed":
+                if concl == "success":
+                  return "settled_no"
+                if concl == "skipped":
+                  states.append("skipped")
+                  continue
+                if concl == "cancelled" and is_zero_step_unassigned(job):
+                  if has_unacquired_annotation(job["id"]):
+                    states.append("dropped")
+                  else:
+                    states.append("pending_cancel")
+                  continue
+                return "settled_no"
+              if has_started_step(job):
+                return "settled_no"
+              states.append("waiting")
+            if states and all(s == "dropped" for s in states):
+              return "settled_yes"
+            if "waiting" in states:
+              return "pending_wait"
+            if "pending_cancel" in states:
+              return "pending_cancel"
+            if "missing" in states:
+              return "pending_missing"
+            return "settled_no"
+
+          deadline = time.monotonic() + timeout_s
+          last_states = {k: "pending_missing" for k in groups}
+          while True:
+            try:
+              pages = gh_slurp(
+                  f"repos/{repo}/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100"
+              )
+              by_name = {}
+              for page in pages:
+                for job in page.get("jobs", []):
+                  by_name.setdefault(job.get("name"), []).append(job)
+              for key, names in groups.items():
+                if last_states[key].startswith("settled_"):
+                  continue
+                last_states[key] = classify_group(by_name, names)
+            except Exception as exc:  # noqa: BLE001
+              print(f"::warning::watcher poll error: {exc}", file=sys.stderr)
+            if all(st.startswith("settled_") for st in last_states.values()):
+              break
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+              break
+            time.sleep(min(poll_s, rem))
+
+          with open(out_path, "a", encoding="utf-8") as fh:
+            for key, st in last_states.items():
+              need = st in ("settled_yes", "pending_wait")
+              if st == "pending_missing":
+                print(f"::warning::{key}: watched job(s) never appeared before timeout; skipping fallback.")
+              print(f"{key}={'true' if need else 'false'} (state={st})")
+              fh.write(f"{key}={'true' if need else 'false'}\n")
+          PY
+
+  build-macos-arm64-fb1:
+    name: Build & Smoke-Test imp (${{ matrix.target }}, fallback 1)
+    needs: [prepare, watch-macos-1]
+    if: needs.watch-macos-1.outputs.need_arm64_fb1 == 'true'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - os: macos-15
+            target: aarch64-apple-darwin
+            expected_arch: arm64
+            artifact_name: release-aarch64-apple-darwin-fb1
+    steps: *build_server_steps
+
+  watch-macos-2:
+    name: Watch macOS Runner Acquisition (stage 2)
+    needs: [prepare, watch-macos-1]
+    if: needs.watch-macos-1.outputs.need_arm64_fb1 == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+      checks: read
+    env:
+      WATCH_GROUPS_JSON: '{"need_arm64_fb2":["Build & Smoke-Test imp (aarch64-apple-darwin)","Build & Smoke-Test imp (aarch64-apple-darwin, fallback 1)"]}'
+    outputs:
+      need_arm64_fb2: ${{ steps.watch.outputs.need_arm64_fb2 }}
+    steps: *watch_macos_steps
+
+  build-macos-arm64-fb2:
+    name: Build & Smoke-Test imp (${{ matrix.target }}, fallback 2)
+    needs: [prepare, watch-macos-2]
+    if: needs.watch-macos-2.outputs.need_arm64_fb2 == 'true'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - os: xcode-27
+            target: aarch64-apple-darwin
+            expected_arch: arm64
+            artifact_name: release-aarch64-apple-darwin-fb2
+    steps: *build_server_steps
+
+  build-macos-x64-fb1:
+    name: Build & Smoke-Test imp (${{ matrix.target }}, fallback 1)
+    needs: [prepare, watch-macos-1]
+    if: needs.watch-macos-1.outputs.need_x64_fb1 == 'true'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+            expected_arch: x86_64
+            artifact_name: release-x86_64-apple-darwin-fb1
+    steps: *build_server_steps
+
+  check-server-builds:
+    name: Verify Server Build Results
+    needs:
+      - prepare
+      - build-server
+      - build-macos-arm64-fb1
+      - build-macos-arm64-fb2
+      - build-macos-x64-fb1
+    if: always() && !cancelled() && needs.prepare.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+      checks: read
+    outputs:
+      arm64_artifact: ${{ steps.check.outputs.arm64_artifact }}
+      x64_artifact: ${{ steps.check.outputs.x64_artifact }}
+    steps:
+      - name: Verify all 4 targets & select macOS artifacts (fail-closed)
+        id: check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          FB_ARM64_1_RESULT: ${{ needs.build-macos-arm64-fb1.result }}
+          FB_ARM64_2_RESULT: ${{ needs.build-macos-arm64-fb2.result }}
+          FB_X64_1_RESULT: ${{ needs.build-macos-x64-fb1.result }}
+          ANNOTATION_RETRIES: '3'
+          ANNOTATION_RETRY_SECS: '3'
+        run: |
+          set -euo pipefail
+          cd "${RUNNER_TEMP}"
+          python3 - <<'PY'
+          import json, os, subprocess, time
+
+          repo = os.environ["GH_REPO"]
+          run_id = os.environ["RUN_ID"]
+          attempt = os.environ["RUN_ATTEMPT"]
+          out_path = os.environ["GITHUB_OUTPUT"]
+          ann_retries = max(1, int(os.environ.get("ANNOTATION_RETRIES", "3")))
+          ann_sleep = float(os.environ.get("ANNOTATION_RETRY_SECS", "3"))
+          needle = "not acquired by runner"
+
+          def gh_slurp(endpoint):
+            proc = subprocess.run(
+                ["gh", "api", "--paginate", "--slurp", endpoint],
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            if proc.returncode != 0:
+              raise SystemExit(
+                  f"::error::gh api {endpoint} failed (rc={proc.returncode}): {proc.stderr.strip()}"
+              )
+            return json.loads(proc.stdout)
+
+          def is_unacquired_drop(job):
+            if job.get("status") != "completed" or job.get("conclusion") != "cancelled":
+              return False
+            if job.get("runner_id") or (job.get("runner_name") or "").strip():
+              return False
+            if job.get("steps"):
+              return False
+            job_id = job["id"]
+            for idx in range(ann_retries):
+              pages = gh_slurp(f"repos/{repo}/check-runs/{job_id}/annotations?per_page=100")
+              if any(
+                  needle in (ann.get("message") or "").lower()
+                  for page in pages
+                  for ann in page
+              ):
+                return True
+              if idx + 1 < ann_retries and ann_sleep > 0:
+                time.sleep(ann_sleep)
+            return False
+
+          arm64_candidates = [
+              ("Build & Smoke-Test imp (aarch64-apple-darwin)", "release-aarch64-apple-darwin", None),
+              (
+                  "Build & Smoke-Test imp (aarch64-apple-darwin, fallback 1)",
+                  "release-aarch64-apple-darwin-fb1",
+                  os.environ["FB_ARM64_1_RESULT"],
+              ),
+              (
+                  "Build & Smoke-Test imp (aarch64-apple-darwin, fallback 2)",
+                  "release-aarch64-apple-darwin-fb2",
+                  os.environ["FB_ARM64_2_RESULT"],
+              ),
+          ]
+          x64_candidates = [
+              ("Build & Smoke-Test imp (x86_64-apple-darwin)", "release-x86_64-apple-darwin", None),
+              (
+                  "Build & Smoke-Test imp (x86_64-apple-darwin, fallback 1)",
+                  "release-x86_64-apple-darwin-fb1",
+                  os.environ["FB_X64_1_RESULT"],
+              ),
+          ]
+          linux_names = [
+              f"Build & Smoke-Test imp ({t})"
+              for t in ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu")
+          ]
+          active_names = linux_names + [
+              name
+              for name, _, needs_result in arm64_candidates + x64_candidates
+              if needs_result != "skipped"
+          ]
+
+          by_name = {}
+          for idx in range(ann_retries):
+            pages = gh_slurp(
+                f"repos/{repo}/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100"
+            )
+            by_name = {}
+            for page in pages:
+              for job in page.get("jobs", []):
+                by_name.setdefault(job.get("name"), []).append(job)
+            if all(
+                len(by_name.get(n, [])) == 1 and by_name[n][0].get("status") == "completed"
+                for n in active_names
+            ):
+              break
+            if idx + 1 < ann_retries and ann_sleep > 0:
+              time.sleep(ann_sleep)
+
+          def require_single(name):
+            matches = by_name.get(name, [])
+            if len(matches) != 1:
+              raise SystemExit(f"::error::Expected 1 job named {name!r}, found {len(matches)}.")
+            return matches[0]
+
+          for name in linux_names:
+            job = require_single(name)
+            if job.get("status") != "completed" or job.get("conclusion") != "success":
+              raise SystemExit(
+                  f"::error::Required job {name!r} (id={job.get('id')}) ended "
+                  f"{job.get('status')}/{job.get('conclusion')}."
+              )
+
+          def select_macos(target, candidates):
+            selected = None
+            for name, artifact, needs_result in candidates:
+              if needs_result == "skipped":
+                for stray in by_name.get(name, []):
+                  if stray.get("conclusion") != "skipped":
+                    raise SystemExit(
+                        f"::error::Fallback {name!r} reported skipped in needs but "
+                        f"{stray.get('status')}/{stray.get('conclusion')} in Jobs API."
+                    )
+                continue
+              job = require_single(name)
+              status = job.get("status")
+              concl = job.get("conclusion")
+              if status == "completed" and concl == "success":
+                if needs_result is not None and needs_result != "success":
+                  raise SystemExit(
+                      f"::error::Job {name!r} succeeded in Jobs API but needs result is {needs_result!r}."
+                  )
+                if selected is None:
+                  selected = artifact
+                continue
+              if is_unacquired_drop(job):
+                print(
+                    f"::notice::Ignoring 0-step runner-acquisition cancellation for "
+                    f"{name!r} (id={job.get('id')})."
+                )
+                continue
+              raise SystemExit(
+                  f"::error::Job {name!r} (id={job.get('id')}) ended {status}/{concl} "
+                  f"(runner_id={job.get('runner_id')!r}, steps={len(job.get('steps') or [])}); "
+                  "refusing to mask non-acquisition failure."
+              )
+            if selected is None:
+              raise SystemExit(
+                  f"::error::No runner completed a verified build for {target}."
+              )
+            return selected
+
+          arm64_artifact = select_macos("aarch64-apple-darwin", arm64_candidates)
+          x64_artifact = select_macos("x86_64-apple-darwin", x64_candidates)
+          with open(out_path, "a", encoding="utf-8") as fh:
+            fh.write(f"arm64_artifact={arm64_artifact}\n")
+            fh.write(f"x64_artifact={x64_artifact}\n")
+          print(f"Selected arm64_artifact={arm64_artifact}, x64_artifact={x64_artifact}.")
+          PY
 
   cloud-canary-gate:
     name: Pre-Release Live Cloud Canary (OIDC)
@@ -487,12 +1093,12 @@ jobs:
 
   publish:
     name: Assemble SHA256SUMS & Publish GitHub Release
-    needs: [verify, build-server, cloud-canary-gate]
+    needs: [verify, build-server, check-server-builds, cloud-canary-gate]
     if: >-
       always() &&
       !cancelled() &&
       needs.verify.result == 'success' &&
-      needs.build-server.result == 'success' &&
+      needs.check-server-builds.result == 'success' &&
       (needs.cloud-canary-gate.result == 'success' || needs.cloud-canary-gate.result == 'skipped')
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -508,11 +1114,28 @@ jobs:
             deploy/cloud
           sparse-checkout-cone-mode: false
 
-      - name: Download all server release artifacts
+      - name: Download x86_64-unknown-linux-gnu release artifact
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: release-*
-          merge-multiple: true
+          name: release-x86_64-unknown-linux-gnu
+          path: ${{ runner.temp }}/dist
+
+      - name: Download aarch64-unknown-linux-gnu release artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-aarch64-unknown-linux-gnu
+          path: ${{ runner.temp }}/dist
+
+      - name: Download selected aarch64-apple-darwin release artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.check-server-builds.outputs.arm64_artifact }}
+          path: ${{ runner.temp }}/dist
+
+      - name: Download selected x86_64-apple-darwin release artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.check-server-builds.outputs.x64_artifact }}
           path: ${{ runner.temp }}/dist
 
       - name: Verify all 4 targets & assemble consolidated SHA256SUMS
@@ -748,7 +1371,13 @@ jobs:
   publish-cloud-s3:
     name: Mirror Cloud Templates to S3 (OIDC)
     needs: [verify, publish]
-    if: needs.verify.outputs.draft == 'false' && vars.IMP_AWS_TEMPLATE_ROLE_ARN != ''
+    if: >-
+      always() &&
+      !cancelled() &&
+      needs.verify.result == 'success' &&
+      needs.publish.result == 'success' &&
+      needs.verify.outputs.draft == 'false' &&
+      vars.IMP_AWS_TEMPLATE_ROLE_ARN != ''
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
