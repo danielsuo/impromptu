@@ -400,12 +400,12 @@ export function normalizeDefaultTabSetting(raw: unknown): TaskDefaultTabSetting 
   return raw.trim().toLowerCase() === 'explore' ? 'explore' : 'pipeline';
 }
 
-/** Normalizes URL `tab` param: empty stays `''`, `pipeline`/`explore`/`health` preserved, legacy/unknown -> `pipeline`. */
+/** Normalizes URL `tab` param: empty stays `''`, `pipeline`/`explore` preserved, legacy/unknown -> `pipeline`. */
 export function normalizeTaskTabParam(raw: unknown): TaskTab | '' {
   if (typeof raw !== 'string') return '';
   const clean = raw.trim().toLowerCase();
   if (!clean) return '';
-  return clean === 'explore' || clean === 'health' ? clean : 'pipeline';
+  return clean === 'explore' ? 'explore' : 'pipeline';
 }
 
 export function normalizePipelineWindow(raw: unknown): TasksPipelineWindow {
@@ -521,12 +521,13 @@ export function serializeTaskFilterTokens(tokens: Partial<ParsedTaskFilterTokens
 export function parseTasksBoardParams(raw: Readonly<Record<string, unknown>>): TasksBoardRouteParams {
   const str = (k: string): string => (typeof raw[k] === 'string' ? raw[k].trim() : '');
   const rawTab = str('tab').toLowerCase();
+  const isLegacyHealth = rawTab === 'health';
   const tab = normalizeTaskTabParam(rawTab);
   const rawScope = str('scope');
   const rawStatus = str('status').toLowerCase();
   const needsTabRedirect = rawTab.length > 0 && rawTab !== tab;
   const rawSection = str('section').toLowerCase();
-  const section = rawSection === 'items' || rawSection === 'trends' || rawSection === 'sources' || rawSection === 'health' ? rawSection : '';
+  const section = !isLegacyHealth && (rawSection === 'items' || rawSection === 'trends') ? rawSection : '';
   const rawWin = str('window');
   const rawStage = str('stage');
   const rawStore = str('store').toLowerCase();
@@ -543,7 +544,7 @@ export function parseTasksBoardParams(raw: Readonly<Record<string, unknown>>): T
         : (parsedFilter.completed ? 'all' : '');
   return frz({
     tab,
-    focus: str('focus'),
+    focus: isLegacyHealth ? '' : str('focus'),
     scope: rawScope.toLowerCase() === 'all' ? '' : rawScope,
     status: rawStatus === 'all' ? '' : rawStatus,
     filter: serializeTaskFilterTokens(parsedFilter),
@@ -16121,7 +16122,6 @@ const TASKS_TAB_ITEMS = frz([
   frz({ id: 'pipeline', label: 'Pipeline' }),
   frz({ id: 'explore', label: 'Explore' }),
 ]);
-const TASKS_TAB_ITEMS_H = frz([...TASKS_TAB_ITEMS, frz({ id: 'health', label: 'Health' })]);
 
 function makeLazyMod<T>(load: () => Promise<T>): {
   get: () => T | null;
@@ -16169,13 +16169,9 @@ export interface TasksBoardHost extends TasksUiHost {
   readonly summarySignal?: ReadonlySignal<TasksSummarySnapshot | null>;
   readonly getBadgeCount?: () => number;
   readonly forceInlineDetail?: boolean;
-  readonly keyEngine?: Pick<KeyEngine, 'chordsFor' | 'formatChord'> & Partial<Pick<KeyEngine, 'attachContext'>>;
+  readonly keyEngine?: Pick<KeyEngine, 'chordsFor' | 'formatChord'>;
   readonly loadExploreModule?: () => Promise<LazyExploreMod>;
   readonly loadPipelineModule?: () => Promise<LazyPipelineMod>;
-  readonly widgets?: WidgetRegistry;
-  readonly pages?: ReadonlySignal<readonly { readonly id: string; readonly plugin?: string }[]>;
-  readonly disabledPlugins?: ReadonlySignal<readonly string[]>;
-  readonly ensurePlugin?: (name: string) => Promise<boolean> | undefined;
 }
 
 export interface TasksBoardHandle {
@@ -16214,7 +16210,6 @@ export function createTasksTopbarSync(opts: TasksTopbarSyncOptions): {
     readonly inTasks: boolean;
     readonly hideTrigger: boolean;
     readonly activeTab?: TaskTab;
-    readonly showHealth?: boolean;
   }) => boolean;
   readonly reset: () => void;
   readonly dismiss: (expectActive?: boolean) => void;
@@ -16228,7 +16223,7 @@ export function createTasksTopbarSync(opts: TasksTopbarSyncOptions): {
     isVisible: () => !bar.hidden,
   });
   const handleTabChange = (id: string): void => {
-    if (id === 'pipeline' || id === 'explore' || id === 'health') opts.onTabChange?.(id);
+    if (id === 'pipeline' || id === 'explore') opts.onTabChange?.(id);
   };
   const dispatch = (sigKey: string, detail: Record<string, unknown>): void => {
     if (sig.aborted || sigKey === lastSig) return;
@@ -16236,7 +16231,7 @@ export function createTasksTopbarSync(opts: TasksTopbarSyncOptions): {
     wrap.dispatchEvent(new CustomEvent('imp-workbench-view-actions', { bubbles: true, detail }));
   };
   return {
-    sync({ inTasks, hideTrigger, activeTab, showHealth }): boolean {
+    sync({ inTasks, hideTrigger, activeTab }): boolean {
       const inShell = Boolean(wrap.closest('[data-widget="workbench.shell"]'));
       wrap.dataset['inShell'] = inShell ? 'true' : 'false';
       addBtn.hidden = inShell;
@@ -16266,7 +16261,7 @@ export function createTasksTopbarSync(opts: TasksTopbarSyncOptions): {
         return showFilter;
       }
       const tabVal = opts.onTabChange ? (activeTab ?? 'pipeline') : '';
-      const sigKey = `T:${tabVal}:${showHealth ? 1 : 0}`;
+      const sigKey = `T:${tabVal}`;
       dispatch(sigKey, {
         view: 'tasks',
         signal: sig,
@@ -16283,7 +16278,7 @@ export function createTasksTopbarSync(opts: TasksTopbarSyncOptions): {
           },
         ],
         tabs: opts.onTabChange
-          ? { ariaLabel: 'Tasks views', value: tabVal, items: showHealth ? TASKS_TAB_ITEMS_H : TASKS_TAB_ITEMS, onChange: handleTabChange }
+          ? { ariaLabel: 'Tasks views', value: tabVal, items: TASKS_TAB_ITEMS, onChange: handleTabChange }
           : null,
       });
       return showFilter;
@@ -16521,27 +16516,18 @@ export function mountTasksBoard(
   const initExplicitSetting = getExplicitDefaultTabSetting();
   const initHasBoardFilter = hasActiveBoardFilter(route);
   let tabLatched = Boolean(route.tab || route.focus || initHasBoardFilter || initExplicitSetting !== null || initSummary !== null);
-  const readHealthOk = (tr: boolean): boolean => {
-    if (!host?.widgets?.mount) return false;
-    const d = host.disabledPlugins ? (tr ? host.disabledPlugins.value : host.disabledPlugins.peek()) : null;
-    if (d?.includes('flywheel')) return false;
-    return host.pages
-      ? (tr ? host.pages.value : host.pages.peek()).some((p) => p.id === 'flywheel')
-      : Boolean(host.widgets.has?.('flywheel.dashboard'));
-  };
   let latchedTab: TaskTab = resolveInitialTasksTab(route.tab, getEffectiveDefaultTab(initSummary), initSummary, route.focus);
   let lastExplicitParamTab: TaskTab | '' = route.tab;
-  let pendingInitPatch: Partial<Record<keyof TasksBoardRouteParams, string>> | null = null;
-  const fbTab = (s = getEffectiveSummary()): TaskTab => normalizeDefaultTabSetting(getEffectiveDefaultTab(s));
-  const clrH = { focus: '', executor: '', source: '', section: '' };
-  if (latchedTab === 'health' && !readHealthOk(false)) {
-    const fb = fbTab(initSummary);
-    latchedTab = fb;
-    lastExplicitParamTab = fb;
-    pendingInitPatch = { tab: fb, ...clrH };
-    route = { ...route, tab: fb, focus: '', section: '' };
-  } else if (route.needsTabRedirect) {
-    pendingInitPatch = { tab: route.tab || 'pipeline' };
+
+  // Restore saved per-tab filter on bare initial entry (explicit deep-link params always win).
+  const tabRedirectPatch = (raw: Readonly<Record<string, unknown>>, tab: TaskTab | ''): Record<string, string> => (
+    typeof raw['tab'] === 'string' && raw['tab'].trim().toLowerCase() === 'health'
+      ? { tab: tab || 'pipeline', focus: '', section: '', executor: '', source: '' }
+      : { tab: tab || 'pipeline' }
+  );
+  let pendingInitPatch: Record<string, string> | null = null;
+  if (route.needsTabRedirect) {
+    pendingInitPatch = tabRedirectPatch(initRawParams, route.tab);
   }
   if (!initHasBoardFilter && !route.tab && !route.focus && !route.task) {
     const saved = loadTabFilter(latchedTab);
@@ -16803,7 +16789,6 @@ export function mountTasksBoard(
     return s.startsWith('area:') || s === 'waiting:me' || s.startsWith('tag:') || s.startsWith('channel:');
   };
   const fetchModeKey = (tab: TaskTab, r: TasksBoardRouteParams): string => {
-    if (tab === 'health') return 'health';
     if (tab === 'pipeline') {
       const srvScope = isClientPipelineScope(r.scope) ? '' : r.scope;
       return `pipeline:${normalizePipelineWindow(r.window)}:${srvScope}:${r.store ?? ''}`;
@@ -16924,10 +16909,9 @@ export function mountTasksBoard(
   const soloTabBtns: Record<TaskTab, HTMLButtonElement> = {
     pipeline: doc.createElement('button'),
     explore: doc.createElement('button'),
-    health: doc.createElement('button'),
   };
   const soloTabKbds: Array<{ readonly btn: HTMLButtonElement; readonly label: string; readonly cmd: string; readonly kbd: ImpKbd }> = [];
-  for (const [id, label] of [['pipeline', 'Pipeline'], ['explore', 'Explore'], ['health', 'Health']] as const) {
+  for (const [id, label] of [['pipeline', 'Pipeline'], ['explore', 'Explore']] as const) {
     const btn = soloTabBtns[id];
     btn.type = 'button';
     btn.className = 'imp-tasks-solo-tab';
@@ -17033,9 +17017,7 @@ export function mountTasksBoard(
   const bannerBox = mkEl('div', 'imp-tasks-banner');
   const contentEl = mkEl('div', 'imp-tasks-content');
   scrollEl.append(bannerBox, contentEl);
-  const healthEl = mkEl('div', 'imp-tasks-health', undefined, 'health');
-  healthEl.hidden = true;
-  mainCol.append(filterBar, scrollEl, healthEl);
+  mainCol.append(filterBar, scrollEl);
 
   const headerHandlers = new WeakMap<HTMLElement, () => void>();
   const stickyBoard: StickySectionsHandle = attachStickySections(scrollEl, { signal: sig, observeResize: false });
@@ -17364,12 +17346,11 @@ export function mountTasksBoard(
     summaryInput.value = '';
     prioInput.value = '2';
     const sc = route.scope.trim();
-    const notH = latchedTab !== 'health';
     areaInput.value = sc.startsWith('area:')
       ? sc.slice(5)
-      : (latchedTab !== 'pipeline' && notH && sc && !sc.includes(':') ? sc : '');
+      : (latchedTab !== 'pipeline' && sc && !sc.includes(':') ? sc : '');
     const foc = route.focus;
-    const validParentFocus = notH && foc && !isBatchFocus(foc) && !isPipelineDrawerFocus(foc) && !foc.startsWith('thread:') && !foc.startsWith('chain:') && !foc.startsWith('standalone') ? foc : '';
+    const validParentFocus = foc && !isBatchFocus(foc) && !isPipelineDrawerFocus(foc) && !foc.startsWith('thread:') && !foc.startsWith('chain:') && !foc.startsWith('standalone') ? foc : '';
     parentInput.value = prefillParentId ?? validParentFocus;
     dependsInput.value = '';
     setCreateError('');
@@ -17386,7 +17367,7 @@ export function mountTasksBoard(
     }
   }
 
-  function navigatePatch(patch: Partial<Record<keyof TasksBoardRouteParams, string>>, replace = false): void {
+  function navigatePatch(patch: Partial<Record<keyof TasksBoardRouteParams, string>> & Record<string, string | undefined>, replace = false): void {
     navigateRoute({ view: 'tasks', ...patch }, replace);
   }
 
@@ -17531,7 +17512,6 @@ export function mountTasksBoard(
   }
 
   function setTab(tab: TaskTab): void {
-    if (tab === 'health' && !readHealthOk(false)) return;
     if (tab === latchedTab && route.tab === tab) {
       userPickedTab = true;
       tabLatched = true;
@@ -17544,11 +17524,8 @@ export function mountTasksBoard(
     const dropFocus = Boolean(route.focus) && (
       (tab === 'explore' && isPipelineDrawerFocus(route.focus))
       || (tab === 'pipeline' && !isPipelineDrawerFocus(route.focus))
-      || (latchedTab === 'health' && tab !== 'health')
-      || (tab === 'health' && latchedTab !== 'health')
     );
-    const dropHealth = latchedTab === 'health' && tab !== 'health';
-    const dropPipelineParams = (latchedTab === 'pipeline' && tab !== 'pipeline') || dropHealth;
+    const dropPipelineParams = latchedTab === 'pipeline' && tab !== 'pipeline';
     const dropExploreParams = latchedTab === 'explore' && tab !== 'explore';
     if (latchedTab === 'explore') {
       lastExploreLens = route.lens ?? '';
@@ -17567,7 +17544,6 @@ export function mountTasksBoard(
     if (dropPipelineParams) {
       if (route.stage) patch.stage = '';
       if (route.section) patch.section = '';
-      if (dropHealth) { patch.executor = ''; patch.source = ''; }
     }
     if (dropExploreParams) {
       if (route.lens) patch.lens = '';
@@ -19572,9 +19548,7 @@ export function mountTasksBoard(
       ...(serverCompletedWsCount !== undefined ? { completedWorkstreamCount: serverCompletedWsCount } : {}),
       stageCounts: s?.stageCounts ?? null,
     });
-    const hOk = readHealthOk(false);
-    if (soloTabBtns.health.hidden === hOk) soloTabBtns.health.hidden = !hOk;
-    for (const id of ['pipeline', 'explore', 'health'] as const) {
+    for (const id of ['pipeline', 'explore'] as const) {
       const want = latchedTab === id ? 'true' : 'false';
       if (soloTabBtns[id].getAttribute('aria-selected') !== want) {
         soloTabBtns[id].setAttribute('aria-selected', want);
@@ -20087,43 +20061,8 @@ export function mountTasksBoard(
     return pipelineLoadPromise;
   }
 
-  let healthCtrl: import('./tasks_model.js').TasksHealthController | null = null;
-  let healthLoading = false;
-  const syncHealth = (on: boolean): void => {
-    if (healthCtrl) { healthCtrl.sync(ctx.params.peek(), on); return; }
-    if (!on || healthLoading || !host?.widgets || !readHealthOk(false)) return;
-    healthLoading = true;
-    void sharedWorkMod.load().then((m) => {
-      healthLoading = false;
-      if (sig.aborted || healthCtrl || !host.widgets || !readHealthOk(false)) return;
-      healthCtrl = m.createTasksHealthController({
-        root: healthEl,
-        widgets: host.widgets,
-        ...(host.ensurePlugin ? { ensurePlugin: host.ensurePlugin } : {}),
-        signal: sig,
-        onState: (st) => { if (latchedTab === 'health') shell.dataset['loadState'] = st; },
-      });
-      healthCtrl.sync(ctx.params.peek(), inTasksSig.peek() && latchedTab === 'health');
-    }, () => { healthLoading = false; });
-  };
-
   function renderAll(renderOpts?: { readonly skipPipelineReload?: boolean }): void {
     const viewer = getViewer();
-    const isH = latchedTab === 'health';
-    if (scrollEl.hidden !== isH) scrollEl.hidden = isH;
-    if (healthEl.hidden === isH) healthEl.hidden = !isH;
-    if (isH) {
-      pipelineCtrl?.setActive(false);
-      const on = inTasksSig.peek();
-      if (!on) { syncHealth(false); return; }
-      if (shell.dataset['tab'] !== 'health') shell.dataset['tab'] = 'health';
-      syncExploreDetailEvent(null);
-      syncFilterUi(refreshCachedNeedsYou(viewer));
-      syncHealth(true);
-      syncInlineDrawer();
-      return;
-    }
-    syncHealth(false);
     if (latchedTab === 'pipeline') {
       const isInTasks = inTasksSig.peek();
       if (!isInTasks) {
@@ -20319,7 +20258,6 @@ export function mountTasksBoard(
     } else {
       syncTasksCacheScope(client, scope);
     }
-    if (latchedTab === 'health') return;
     if (latchedTab === 'pipeline' && !append) {
       cancelActiveLoad();
       if (!inTasksSig.peek()) { pipelineDirtyWhileInactive = true; return; }
@@ -21077,7 +21015,6 @@ export function mountTasksBoard(
       closeTaskDrawer();
       return true;
     }
-    if (latchedTab === 'health') return false;
     if (latchedTab === 'pipeline' && pipelineCtrl?.stepEscape()) return true;
     if (route.focus) {
       const cur = isBatchFocus(route.focus) ? undefined : tasks.find((t) => t.id === route.focus);
@@ -21118,7 +21055,6 @@ export function mountTasksBoard(
     const cmds = [
       ['tasks.tab.pipeline', 'Tasks: Pipeline', 'Switch to the Pipeline Tasks tab.', () => setTab('pipeline')],
       ['tasks.tab.explore', 'Tasks: Explore', 'Switch to the Explore Tasks tab.', () => setTab('explore')],
-      ['tasks.tab.health', 'Tasks: Health', 'Switch to the Health Tasks tab.', () => setTab('health')],
       ['tasks.search', 'Tasks: Search', 'Open page-scoped Tasks search.', () => openPageSearch()],
       ['tasks.cursor.next', 'Tasks: Next row', 'Move cursor to the next visible Tasks row.', () => moveCursor(1)],
       ['tasks.cursor.prev', 'Tasks: Previous row', 'Move cursor to the previous visible Tasks row.', () => moveCursor(-1)],
@@ -21137,7 +21073,6 @@ export function mountTasksBoard(
         capabilities: ['ui.navigate'],
         run: (_args: Record<string, unknown>, cmdCtx?: CommandContext) => {
           if (sig.aborted || !inTasksSig.peek()) return { value: false };
-          if (id === 'tasks.tab.health' && !readHealthOk(false)) return { value: false };
           if (cmdCtx?.source === 'keyboard') {
             const t = cmdCtx.target ?? doc.activeElement;
             if (isBlockedKeyTarget(t) || isEditableElement(doc.activeElement) || hasBlockingOverlay()) return { value: false };
@@ -21189,39 +21124,11 @@ export function mountTasksBoard(
     if (stepTransientEscape()) ev.preventDefault();
   }, { signal: sig });
 
-  let tasksKeyCtxAc: AbortController | null = null;
-  let tasksKeyCtxState = '';
-  const syncTasksKeyCtx = (on: boolean, health: boolean): void => {
-    const attach = host?.keyEngine?.attachContext;
-    if (!attach || !doc.body) return;
-    const next = on && !sig.aborted ? (health ? 'ah' : 'a') : '';
-    if (next === tasksKeyCtxState) return;
-    tasksKeyCtxAc?.abort();
-    tasksKeyCtxAc = null;
-    tasksKeyCtxState = next;
-    if (!next) return;
-    tasksKeyCtxAc = new AbortController();
-    attach(doc.body, { 'plugin.tasks.active': true, 'plugin.tasks.health': health }, { signal: tasksKeyCtxAc.signal });
-  };
-  sig.addEventListener('abort', () => syncTasksKeyCtx(false, false), { once: true });
-
   const stopTopbar = effect(() => {
-    const showHealth = readHealthOk(true);
-    const inTasks = inTasksSig.value;
-    syncTasksKeyCtx(inTasks, showHealth);
-    if (soloTabBtns.health.hidden === showHealth) soloTabBtns.health.hidden = !showHealth;
-    if (!showHealth && (healthCtrl || (boardInitialized && latchedTab === 'health'))) {
-      healthCtrl?.dispose();
-      healthCtrl = null;
-      if (boardInitialized && latchedTab === 'health' && inTasks) {
-        untrack(() => setTab(fbTab()));
-      }
-    }
     topbar.sync({
-      inTasks,
+      inTasks: inTasksSig.value,
       hideTrigger: hasTaskSig.value && isMobileSig.value,
       activeTab: activeTabSig.value,
-      showHealth,
     });
   });
 
@@ -21273,22 +21180,15 @@ export function mountTasksBoard(
       cancelSearchDebounce();
       prefetcher.cancelAll();
       pipelineCtrl?.setActive(false);
-      syncHealth(false);
       virtHost.setActive(false);
       cancelStickyMeasure();
       stickyBoard.setActive(false);
       if (shell.dataset['paneHidden'] !== 'true') shell.dataset['paneHidden'] = 'true';
-      syncTasksKeyCtx(false, false);
       if (wasInTasks) inTasksSig.value = false;
       if (scopeChanged) renderAll();
       return;
     }
     let next = parseTasksBoardParams(raw);
-    const dropDisHealth = next.tab === 'health' && !readHealthOk(false);
-    if (dropDisHealth) {
-      const fb = fbTab();
-      next = { ...next, tab: fb, focus: '', section: '', needsTabRedirect: true };
-    }
     const prevMode = fetchModeKey(latchedTab, route);
     const prevFocus = route.focus;
     const prevTask = route.task;
@@ -21316,9 +21216,9 @@ export function mountTasksBoard(
       }
     }
 
-    let replacePatch: Partial<Record<keyof TasksBoardRouteParams, string>> | null = null;
+    let replacePatch: Record<string, string> | null = null;
     if (next.needsTabRedirect) {
-      replacePatch = { tab: next.tab || 'pipeline', ...(dropDisHealth ? clrH : {}) };
+      replacePatch = tabRedirectPatch(raw, next.tab);
     }
     if (!wasInTasks && !next.filter) {
       const saved = loadTabFilter(latchedTab);
@@ -21356,7 +21256,7 @@ export function mountTasksBoard(
       }
     }
 
-    const tabHasData = latchedTab === 'health' ? true : latchedTab === 'pipeline' ? Boolean(pipelineCtrl?.getData()) : hasLoadedData;
+    const tabHasData = latchedTab === 'pipeline' ? Boolean(pipelineCtrl?.getData()) : hasLoadedData;
     const needLoad = scopeChanged
       || (latchedTab === 'pipeline' && pipelineDirtyWhileInactive)
       || prevMode !== fetchModeKey(latchedTab, route)
@@ -21386,7 +21286,6 @@ export function mountTasksBoard(
         const nextHasTask = Boolean(route.task);
         if (hasTaskSig.peek() !== nextHasTask) hasTaskSig.value = nextHasTask;
         if (latchedTab === 'pipeline') pipelineCtrl?.syncRoute(currentPipelineRoute());
-        else if (latchedTab === 'health') syncHealth(true);
         syncSelectionAndCursor();
         flushPendingDeepLink();
         syncInlineDrawer();
@@ -21439,7 +21338,6 @@ export function mountTasksBoard(
   let lastSyncPhase = initSyncSnap?.phase;
   const scheduleDeltaReload = (): void => {
     boardDeltaGen += 1;
-    if (latchedTab === 'health') return;
     if (latchedTab === 'pipeline' && !inTasksSig.peek()) {
       pipelineDirtyWhileInactive = true;
       return;
@@ -21537,7 +21435,6 @@ export function mountTasksBoard(
     disposed = true;
     unsubParams();
     stopTopbar();
-    syncTasksKeyCtx(false, false);
     stopDetailCount();
     stopEpoch();
     stopSummary?.();
@@ -21562,8 +21459,6 @@ export function mountTasksBoard(
     inlineDrawerHandle = null;
     pipelineCtrl?.dispose();
     pipelineCtrl = null;
-    healthCtrl?.dispose();
-    healthCtrl = null;
     boardToasts.clear();
     cancelActiveLoad();
     unregisterSeedProvider();
@@ -21573,7 +21468,7 @@ export function mountTasksBoard(
     shell.remove();
   };
 
-  registerPageSearch(scrollEl, {
+  registerPageSearch(shell, {
     id: 'tasks.board',
     label: 'Search Tasks',
     placeholder: 'Search tasks or #tag\u2026',
@@ -21663,7 +21558,7 @@ export function registerBoardWidgets(registry: WidgetRegistry, host?: TasksBoard
     replace: true,
     ...(host?.signal ? { signal: host.signal } : {}),
     factory(root: HTMLElement, ctx: WidgetContext): void {
-      mountTasksBoard(root, ctx, host?.widgets ? host : { ...host, widgets: registry });
+      mountTasksBoard(root, ctx, host);
     },
   });
   registry.register(TASKS_DETAIL_MANIFEST, {
@@ -21825,7 +21720,6 @@ export function parseTasksSlashArgs(raw: string): Record<string, string> {
   if (lower === 'global' || lower === 'pipeline') return { tab: 'pipeline' };
   if (lower === 'attention') return { tab: 'pipeline', filter: 'needs_you' };
   if (lower === 'explore') return { tab: 'explore' };
-  if (lower === 'health') return { tab: 'health' };
   if (lower.startsWith('pipeline ')) {
     const sub = arg.slice('pipeline '.length).trim();
     const subLc = sub.toLowerCase();

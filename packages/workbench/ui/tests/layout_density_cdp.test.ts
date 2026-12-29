@@ -251,14 +251,14 @@ const BRIEF_FIXTURE = {
 const VIEW_BASELINES: readonly ViewBaseline[] = [
   {
     name: 'flywheel',
-    path: '/?view=tasks&tab=health&window=6h',
-    scope: '#pane-tasks',
-    scroller: '#pane-tasks .fw-scroll',
-    ready: '#pane-tasks .fw-suite-row',
+    path: '/?view=flywheel&window=6h',
+    scope: '#flywheel',
+    scroller: '#flywheel .fw-scroll',
+    ready: '#flywheel .fw-suite-row',
     badgeSelector: 'imp-badge:not([size="lg"]), .fw-suite-badge, .fw-chip',
     rows: (vp) => [{
       label: 'suite',
-      selector: '#pane-tasks .fw-suite-row',
+      selector: '#flywheel .fw-suite-row',
       maxHeightPx: vp.mobile ? DENSITY_BUDGETS.mobileRowMaxPx : DENSITY_BUDGETS.desktopRowMaxPx,
       minAboveFold: vp.mobile ? 1 : 5,
     }],
@@ -481,7 +481,7 @@ describe('cross-view layout density CDP audit (task-367)', { skip: SKIP }, () =>
       const diag = await cdp.eval<string>(`(() => JSON.stringify({
         readyState: document.readyState,
         url: location.pathname + location.search,
-        text: (document.querySelector('#pane-tasks, main, #shell')?.textContent ?? '').replace(/\\s+/g, ' ').trim().slice(0, 180),
+        text: (document.querySelector('#flywheel, main, #shell')?.textContent ?? '').replace(/\\s+/g, ' ').trim().slice(0, 180),
       }))()`).catch(() => 'unavailable');
       const hits = [...mockedHits.entries()].map(([k, v]) => `${k}=${v}`).join(', ') || 'none';
       const errs = errors.slice(-5).join(' | ') || 'none';
@@ -814,29 +814,29 @@ describe('cross-view layout density CDP audit (task-367)', { skip: SKIP }, () =>
     const failures: string[] = [];
     for (const vp of DENSITY_VIEWPORTS) {
       await setVp(vp);
-      await cdp.send('Page.navigate', { url: `${baseUrl}/?view=tasks&tab=health&window=6h` });
-      await waitFor(`Boolean(document.querySelector('#pane-tasks .fw-suite-row'))`, `flywheel@${vp.name}`);
+      await cdp.send('Page.navigate', { url: `${baseUrl}/?view=flywheel&window=6h` });
+      await waitFor(`Boolean(document.querySelector('#flywheel .fw-suite-row'))`, `flywheel@${vp.name}`);
       await cdp.eval('new Promise((r) => setTimeout(r, 150))');
 
       if (vp.mobile) {
         const collapsedCount = await cdp.eval<number>(`
-          [...document.querySelectorAll('#pane-tasks .fw-suite-row')].filter((e) => e.getBoundingClientRect().height > 0).length
+          [...document.querySelectorAll('#flywheel .fw-suite-row')].filter((e) => e.getBoundingClientRect().height > 0).length
         `);
         assert.equal(collapsedCount, 1, `${vp.name}: passing suites must collapse by default on mobile`);
         await cdp.eval(`(async () => {
-          const btn = document.querySelector('#pane-tasks [data-health-action="toggle-passing"], #pane-tasks .fw-health-card .fw-fold-toggle');
+          const btn = document.querySelector('#flywheel [data-health-action="toggle-passing"], #flywheel .fw-health-card .fw-fold-toggle');
           if (btn && btn.getAttribute('aria-expanded') === 'false') btn.click();
           await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
         })()`);
         const expanded = await auditLayoutDensity(cdp, {
           name: `flywheel-expanded@${vp.name}`,
           mobile: true,
-          scopeSelector: '#pane-tasks',
-          scrollerSelector: '#pane-tasks .fw-scroll',
+          scopeSelector: '#flywheel',
+          scrollerSelector: '#flywheel .fw-scroll',
           chromeSelectors: [...SHELL_CHROME],
           badgeSelector: 'imp-badge:not([size="lg"]), .fw-suite-badge, .fw-chip',
-          hitOverlapSelectors: ['#pane-tasks .fw-health-head'],
-          rowGroups: [{ label: 'suite', selector: '#pane-tasks .fw-suite-row', maxHeightPx: DENSITY_BUDGETS.mobileRowMaxPx }],
+          hitOverlapSelectors: ['#flywheel .fw-health-head'],
+          rowGroups: [{ label: 'suite', selector: '#flywheel .fw-suite-row', maxHeightPx: DENSITY_BUDGETS.mobileRowMaxPx }],
           clsMode: 'none',
         });
         assert.equal(expanded.snapshot.rowGroups[0]?.totalVisible, 5, `${vp.name}: expected 5 expanded suites`);
@@ -847,7 +847,7 @@ describe('cross-view layout density CDP audit (task-367)', { skip: SKIP }, () =>
         await cdp.eval('new Promise((r) => requestAnimationFrame(r))');
         const fc = await auditForcedColorsPaddingBox(
           cdp,
-          '#pane-tasks',
+          '#flywheel',
           '.fw-health-controls > .fw-btn, .fw-suite-row > .fw-row-actions > .fw-btn',
         );
         await cdp.send('Emulation.setEmulatedMedia', { media: 'screen', features: [] });
@@ -858,9 +858,9 @@ describe('cross-view layout density CDP audit (task-367)', { skip: SKIP }, () =>
       }
 
       const fv = await auditFocusVisible(cdp, [
-        '#pane-tasks .fw-suite-title',
-        '#pane-tasks .fw-suite-row > .fw-row-actions > .fw-btn',
-        '#pane-tasks [data-health-action="run-due"]',
+        '#flywheel .fw-suite-title',
+        '#flywheel .fw-suite-row > .fw-row-actions > .fw-btn',
+        '#flywheel [data-health-action="run-due"]',
       ]);
       for (const s of fv) {
         if (!s.ok) failures.push(`flywheel-focus@${vp.name}: ${JSON.stringify(s)}`);
@@ -870,7 +870,7 @@ describe('cross-view layout density CDP audit (task-367)', { skip: SKIP }, () =>
         document.querySelector('imp-flywheel-view').openDrawer({ kind: 'suite', id: 'arch-semantic' }, null, { emit: false });
         await new Promise((r) => setTimeout(r, 300));
       })()`);
-      const hostSel = vp.mobile ? '#pane-tasks imp-sheet[open]' : '#pane-tasks imp-drawer[open]';
+      const hostSel = vp.mobile ? '#flywheel imp-sheet[open]' : '#flywheel imp-drawer[open]';
       await waitFor(`Boolean(document.querySelector(${JSON.stringify(`${hostSel} .fw-check-row`)}))`, `fw-drawer@${vp.name}`);
       await resetDensityCls(cdp);
       await cdp.eval('new Promise((r) => setTimeout(r, 120))');
@@ -930,8 +930,8 @@ describe('cross-view layout density CDP audit (task-367)', { skip: SKIP }, () =>
     const failures: string[] = [];
     for (const vp of [DENSITY_VIEWPORTS[1]!, DENSITY_VIEWPORTS[2]!]) {
       await setVp(vp);
-      await cdp.send('Page.navigate', { url: `${baseUrl}/?view=tasks&tab=health&window=6h` });
-      await waitFor(`Boolean(document.querySelector('#pane-tasks .fw-suite-row'))`, `scale@${vp.name}`);
+      await cdp.send('Page.navigate', { url: `${baseUrl}/?view=flywheel&window=6h` });
+      await waitFor(`Boolean(document.querySelector('#flywheel .fw-suite-row'))`, `scale@${vp.name}`);
       await cdp.eval('new Promise((r) => setTimeout(r, 150))');
       for (const c of cases) {
         await cdp.eval(`(async () => {
@@ -945,13 +945,13 @@ describe('cross-view layout density CDP audit (task-367)', { skip: SKIP }, () =>
         const rep = await auditLayoutDensity(cdp, {
           name: `scale@${vp.name}(d=${c.density},t=${c.textScale})`,
           mobile: vp.mobile,
-          scopeSelector: '#pane-tasks',
-          scrollerSelector: '#pane-tasks .fw-scroll',
+          scopeSelector: '#flywheel',
+          scrollerSelector: '#flywheel .fw-scroll',
           chromeSelectors: [...SHELL_CHROME],
           badgeSelector: 'imp-badge:not([size="lg"]), .fw-suite-badge, .fw-chip',
           rowGroups: [{
             label: 'suite',
-            selector: '#pane-tasks .fw-suite-row',
+            selector: '#flywheel .fw-suite-row',
             maxHeightPx: vp.mobile ? DENSITY_BUDGETS.mobileRowMaxPx : DENSITY_BUDGETS.desktopRowMaxPx,
           }],
           clsMode: 'none',

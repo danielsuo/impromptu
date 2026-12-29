@@ -1046,6 +1046,14 @@ impl HealthSuiteConfig {
             Some(&self.check_cmd),
         )?;
         if let Some(cmd) = crate::health::builtin_health_cmd_name(&self.check_cmd) {
+            if cmd == crate::ecosystem_audit::BUILTIN_ECOSYSTEM_AUDIT_CMD
+                && self.gate != HealthGateMode::Advisory
+            {
+                return Err(format!(
+                    "invalid flywheel.health.suites['{id}'].gate: {cmd} ingests untrusted external data and must use gate = 'advisory' (got '{}')",
+                    self.gate.as_str()
+                ));
+            }
             if self.gate == HealthGateMode::Blocking {
                 return Err(format!(
                     "invalid flywheel.health.suites['{id}'].gate: {cmd} is a background-only suite and cannot use gate = 'blocking' (use 'triage' or 'advisory')"
@@ -1254,6 +1262,11 @@ pub struct FlywheelConfig {
     pub media: crate::media_rpc::MediaConfig,
     pub health: HealthConfig,
     pub shift_left: ShiftLeftConfig,
+    #[serde(
+        default,
+        skip_serializing_if = "crate::ecosystem_audit::EcosystemAuditConfig::is_default"
+    )]
+    pub ecosystem_audit: crate::ecosystem_audit::EcosystemAuditConfig,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub executors: Vec<FlywheelExecutorConfig>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1284,6 +1297,7 @@ impl Default for FlywheelConfig {
             media: crate::media_rpc::MediaConfig::default(),
             health: HealthConfig::default(),
             shift_left: ShiftLeftConfig::default(),
+            ecosystem_audit: crate::ecosystem_audit::EcosystemAuditConfig::default(),
             executors: Vec::new(),
             sources: Vec::new(),
             instance_owner: None,
@@ -1548,6 +1562,8 @@ impl FlywheelConfig {
         let mut exec_idx: HashMap<String, usize> = HashMap::new();
         let mut src_acc: Vec<(String, MergedIdEntry)> = Vec::new();
         let mut src_idx: HashMap<String, usize> = HashMap::new();
+        let mut eco_src_acc: Vec<(String, MergedIdEntry)> = Vec::new();
+        let mut eco_src_idx: HashMap<String, usize> = HashMap::new();
         let mut sl_explicit: Option<bool> = None;
 
         for &(label, layer) in layers {
@@ -1571,10 +1587,33 @@ impl FlywheelConfig {
             if let Some(raw_srcs) = obj.get("sources") {
                 merge_id_keyed_array(&mut src_acc, &mut src_idx, "sources", label, raw_srcs)?;
             }
-            if obj.contains_key("executors") || obj.contains_key("sources") {
+            let has_eco_srcs = if let Some(raw_eco_srcs) = obj
+                .get("ecosystem_audit")
+                .and_then(Value::as_object)
+                .and_then(|eco| eco.get("sources"))
+            {
+                merge_id_keyed_array(
+                    &mut eco_src_acc,
+                    &mut eco_src_idx,
+                    "ecosystem_audit.sources",
+                    label,
+                    raw_eco_srcs,
+                )?;
+                true
+            } else {
+                false
+            };
+            if obj.contains_key("executors") || obj.contains_key("sources") || has_eco_srcs {
                 let mut rest = obj.clone();
                 rest.remove("executors");
                 rest.remove("sources");
+                if has_eco_srcs {
+                    if let Some(eco_obj) =
+                        rest.get_mut("ecosystem_audit").and_then(Value::as_object_mut)
+                    {
+                        eco_obj.remove("sources");
+                    }
+                }
                 merge_config_leaf_keys(&mut merged, &Value::Object(rest));
             } else {
                 merge_config_leaf_keys(&mut merged, layer);
@@ -1602,6 +1641,22 @@ impl FlywheelConfig {
                             .collect(),
                     ),
                 );
+            }
+            if !eco_src_acc.is_empty() {
+                let eco_entry = m
+                    .entry("ecosystem_audit".to_string())
+                    .or_insert_with(|| Value::Object(Map::new()));
+                if let Some(eco_obj) = eco_entry.as_object_mut() {
+                    eco_obj.insert(
+                        "sources".to_string(),
+                        Value::Array(
+                            eco_src_acc
+                                .iter()
+                                .map(|(_, s)| Value::Object(s.obj.clone()))
+                                .collect(),
+                        ),
+                    );
+                }
             }
         }
         let mut cfg: Self = serde_json::from_value(merged)
@@ -1821,9 +1876,29 @@ impl FlywheelConfig {
         self
     }
 
-    /// Returns `true` when `enabled`, `health.enabled`, and at least one enabled health suite is configured.
+    /// Returns configured `[flywheel.health.suites]`, appending the canonical advisory-only
+    /// `builtin:ecosystem_audit` suite when `ecosystem_audit.enabled` is `true` and no explicit
+    /// `builtin:ecosystem_audit` (or `id = "ecosystem-audit"`) suite is already configured.
+    pub fn effective_health_suites(&self) -> Vec<HealthSuiteConfig> {
+        let mut suites = self.health.suites.clone();
+        if self.ecosystem_audit.enabled
+            && !suites.iter().any(|s| {
+                s.id.trim()
+                    .eq_ignore_ascii_case(crate::ecosystem_audit::ECOSYSTEM_AUDIT_SUITE_ID)
+                    || crate::ecosystem_audit::is_builtin_ecosystem_audit_cmd(&s.check_cmd)
+            })
+        {
+            suites.push(crate::ecosystem_audit::ecosystem_audit_suite_config());
+        }
+        suites
+    }
+
+    /// Returns `true` when `enabled`, `health.enabled`, and at least one enabled health suite
+    /// (including auto-registered `ecosystem_audit`) is configured.
     pub fn has_health_suites_configured(&self) -> bool {
-        self.enabled && self.health.enabled && self.health.suites.iter().any(|s| s.enabled)
+        self.enabled
+            && self.health.enabled
+            && self.effective_health_suites().iter().any(|s| s.enabled)
     }
 
     /// Returns `true` iff `self.enabled` is `true` AND the task belongs strictly to the configured
@@ -2305,6 +2380,7 @@ impl FlywheelConfig {
         self.media.validate()?;
         self.health.validate()?;
         self.shift_left.validate()?;
+        self.ecosystem_audit.validate()?;
         Ok(())
     }
 }

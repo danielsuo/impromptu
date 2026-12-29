@@ -1075,6 +1075,7 @@ describe('Plugin-owned Workbench [[ui.pages]] live-server CDP suite (task-313)',
         ['brief', 'swarm.brief'],
         ['drafts', 'workbench.drafts'],
         ['tasks', 'tasks.board'],
+        ['flywheel', 'flywheel.dashboard'],
         ['agents', 'swarm.agents'],
         ...(hasViews ? [['views', 'views.catalog'] as const] : []),
         ['quota', 'models.quota'],
@@ -1276,7 +1277,7 @@ describe('Plugin-owned Workbench [[ui.pages]] live-server CDP suite (task-313)',
       );
 
       await submitOmniboxSlash('/flywheel');
-      await waitFor(`window.__impWorkbench.view.peek() === 'tasks' && window.__impWorkbench.params.peek().tab === 'health'`, '/flywheel redirects to tasks health');
+      assert.equal(await ev<string>('return window.__impWorkbench.view.peek();'), 'flywheel');
       await submitOmniboxSlash('/focus quota');
       assert.equal(await ev<string>('return window.__impWorkbench.view.peek();'), 'quota');
       await ev(`await window.__impWorkbench.dispatcher.dispatch('workbench.focus.set', { target: 'chat' });`);

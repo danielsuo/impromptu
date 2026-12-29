@@ -993,48 +993,43 @@ URL param names required):
 | Param | Values | Applies To | Semantics |
 |---|---|---|---|
 | `view` | `tasks` | All | Activates `Tasks`. |
-| `tab` | `pipeline` (default) \| `explore` \| `health` *(optional, when `plugins/flywheel` is enabled)* | All | Active tab; bare `/?view=tasks` opens `default_tab` (`pipeline`), `lane:*`/`batch:*`/`kpi:*` `focus` with `tab` omitted opens `pipeline`, and any other `focus` with `tab` omitted opens `explore`. `tab=health` opens the optional `Health` tab when `plugins/flywheel` is enabled; when absent/disabled it falls back via `replace` to `default_tab` (`pipeline` or `explore`), clearing `focus`, `executor`, `source`, and `section`. Legacy `tab=global`, `tab=attention`, `tab=auto`, and unknown values normalize to `tab=pipeline` via `replace`. |
+| `tab` | `pipeline` (default) \| `explore` | All | Active tab; bare `/?view=tasks` opens `default_tab` (`pipeline`), `lane:*`/`batch:*`/`kpi:*` `focus` with `tab` omitted opens `pipeline`, and any other `focus` with `tab` omitted opens `explore`. Legacy `tab=global`, `tab=attention`, `tab=auto`, `tab=health`, and unknown values normalize to `tab=pipeline` via `replace` (with `tab=health` also clearing stale `focus`, `section`, `executor`, and `source` while preserving `task`). |
 | `task` | `<task_id>` | All | Opens/closes the list-detail right drawer (`tasks.detail`) without losing `tab`, `window`, `stage`, scroll, or filters. |
 | `store_id` | `<store_id>` (non-default Store ID; omitted for `default`) | All (`params` only; not in `filter_params`) | Optional non-default Store context for multi-space `tasks.detail` deep links; preserved on legacy `tab` normalization and cleared (`store_id = ""`) whenever closing `task` (including via `unwindTasksPageDetail`). |
-| `focus` | `<task_id>`, `batch:<id>`, `lane:<id>`, `kpi:<id>`, or `Health` drawer/target ID (`suite:<id>`, `triage:<id>`, `binding:<id>`, `kpi:revision`, or validated finding/item ID) | All | In `Explore`, expands/focuses a workstream or task neighborhood (`Task Compass`, emitting `imp-workbench-detail` when drilled into `focus`); in `Pipeline`, opens the lane/KPI drawer (`lane:train` and `batch:<id>` alias to `Submit` batch history); in `Health`, forwarded to embedded `flywheel.dashboard` (`suite:*`, `triage:*`/`binding:*`, `kpi:revision`, or validated ID; `task:<id>` opens `tasks.detail` via `task=`), cleared when entering or leaving `health`. |
+| `focus` | `<task_id>`, `batch:<id>`, `lane:<id>`, or `kpi:<id>` | All | In `Explore`, expands/focuses a workstream or task neighborhood (`Task Compass`, emitting `imp-workbench-detail` when drilled into `focus`); in `Pipeline`, opens the lane/KPI drawer (`lane:train` and `batch:<id>` alias to `Submit` batch history). |
 | `lens` | `map` (default, omitted) \| `flow` \| `asks` | `explore` | Active `Explore` lens (`tasks_explore.ts` falls back to `map` for unimplemented/unknown values and clears `lens` when leaving `explore`). |
 | `horizon` | `now` (default, omitted) \| `24h` \| `7d` \| `all` | `explore` | Active `Explore` time horizon (`now` = active work, `24h`/`7d` = active + recently landed within window, `all` = all completed; legacy `filter=completed` maps to `horizon=all`; cleared when leaving `explore`). |
-| `scope` | `all` (default), `<area_or_plugin>` (e.g. `ui`, `swarm`, `store`, `flywheel`, `tasks`, `mobile`, `specs`), `area:<slug>`, or `channel:<name>` | All | Area / Plugin / channel facet slice across stages and workstreams (also forwarded to embedded `Health` as a fallback `source` facet when `source` is omitted). |
+| `scope` | `all` (default), `<area_or_plugin>` (e.g. `ui`, `swarm`, `store`, `flywheel`, `tasks`, `mobile`, `specs`), `area:<slug>`, or `channel:<name>` | All | Area / Plugin / channel facet slice across stages and workstreams. |
 | `filter` | Comma-separated canonical tokens: `needs_you`, `reason:decision\|review\|triage\|stalled`, `owner:<principal>` (or `owner:me`, `owner:unassigned`), `role:<name>`, `completed` (legacy alias for `horizon=all` in `Explore`), `batch:<id>`, `stage:queued\|in_progress\|in_review\|merge_train\|done` (plus legacy `waiting_on_me` -> `reason:decision,reason:review`) | `pipeline`, `explore` | Typed `Attention Reason`, `Owner / Role`, legacy completed-workstream alias, and stage/batch filter. |
 | `status` | `all` (default) \| `todo` \| `in_progress` \| `in_review` \| `approved` \| `blocked` \| `done` \| `archived` | `pipeline`, `explore` | Single lifecycle-status filter across `Pipeline` (`Needs You` & `Pipeline Items`) and `Explore`. |
 | `q` | Free-text + structured tokens (`reason:<r>`, `area:<a>`, `owner:<p>`, `role:<r>`, `batch:<n>`, `waiting:me\|@<agent>\|role:<r>\|external:<l>`) | All | Full-depth query synced via `replace: true`. |
-| `window` | `6h` \| `24h` (default) \| `4d` \| `7d` | `pipeline`, `health` | Pipeline throughput, cycle, pressure, and dwell window; also forwarded to embedded `Health` (`flywheel.dashboard`). |
+| `window` | `6h` \| `24h` (default) \| `4d` \| `7d` | `pipeline` | Pipeline throughput, cycle, pressure, and dwell window. |
 | `stage` | `queued` \| `in_flight` \| `approved` \| `promoting` \| `landed` | `pipeline` | Active stage-chevron filter (`working`/`in_review` -> `in_flight`, `submitted` -> `promoting`). |
-| `section` | `items` \| `trends` (`pipeline`); `sources` \| `health` (`health`) | `pipeline`, `health` | Optional band/section deep-link anchor (`section=sources` preserved on legacy `/?view=flywheel` redirects; cleared when leaving `pipeline` or `health`). |
-| `executor` | `<executor_id>` (`all` default, omitted) | `health` | Optional Flywheel executor facet (`params` & `filter_params`), forwarded to embedded `flywheel.dashboard` and cleared when leaving `health` (or on disabled-`flywheel` fallback). |
-| `source` | `<source_id>` (`all` default, omitted) | `health` | Optional Flywheel intake-source facet (`params` & `filter_params`), forwarded to embedded `flywheel.dashboard` and cleared when leaving `health` (or on disabled-`flywheel` fallback). |
+| `section` | `items` \| `trends` | `pipeline` | Optional band deep-link scroll anchor (cleared when leaving `pipeline`). |
 
 <!-- mdformat on -->
 
 <!-- enableFinding(LINE_OVER_80) -->
 
--   **Tab normalization & `Flywheel` `Health` routing:**
+-   **Tab normalization & standalone `Flywheel` routing:**
     -   Legacy `/?view=tasks&tab=global`, `/?view=tasks&tab=attention`,
         `/?view=tasks&tab=auto`, and any unknown `tab` value normalize to
         `/?view=tasks&tab=pipeline` via `replace` (no extra history entry, so
         browser `Back` never loops), preserving all valid `Tasks` query params
         (`task`, `store_id`, `focus`, `scope`, `status`, `filter`, `q`).
-    -   `/?view=tasks&tab=health` is active only when `plugins/flywheel` is
-        enabled; when `plugins/flywheel` is absent or disabled, it falls back
-        via `replace` to `default_tab` (`pipeline` or `explore`) and clears
-        `focus`, `executor`, `source`, and `section`. Keyboard shortcuts `1` and
-        `2` remain bound to `Pipeline` and `Explore` (`3` remains unbound).
+    -   Retired `/?view=tasks&tab=health` normalizes via `replace` to
+        `/?view=tasks&tab=pipeline` and clears stale `focus`, `section`,
+        `executor`, and `source` (preserving `task`, `store_id`, and `window` if
+        present) without loading `flywheel`. Keyboard shortcuts `1` and `2`
+        remain bound to `Pipeline` and `Explore` (`3` remains unbound).
     -   `/?view=flywheel` and `/flywheel` (`flywheel.open`, `nav = "none"` — no
-        primary-nav slot) remain owned by `plugins/flywheel` as a legacy route
-        shim: when `plugins/flywheel` and `Tasks` are enabled,
-        `resolveFlywheelPipelineRedirect` and `resolveFlywheelHealthRedirect`
-        redirect via `replace` to `/?view=tasks&tab=health` (preserving
-        validated `window`, `section=sources`, `executor`, `source`, `scope`,
-        and `focus` facets), or to `/?view=tasks&tab=pipeline` /
-        `/?view=tasks&task=<id>` for legacy pipeline and `task:` targets,
-        without mounting a second hidden dashboard instance (mounting directly
-        only if `Tasks` is absent from the shell). When `plugins/flywheel` is
-        absent or disabled, `flywheel` and the `Health` tab omit cleanly per
+        primary-nav slot; reachable via `/flywheel`, omnibox, Views catalog, and
+        direct deep links) remain owned by `packages/flywheel` and render
+        standalone `Flywheel` directly (without loading `tasks`), while
+        `resolveFlywheelPipelineRedirect` still forwards legacy pipeline and
+        `task:` targets via `replace` to `/?view=tasks&tab=pipeline` or
+        `/?view=tasks&task=<id>` when `Tasks` is enabled. When
+        `packages/flywheel` is absent or disabled, `flywheel` omits cleanly per
         [`workbench.md`](workbench.md) §7.3.
 -   `hasDetailRoute` (`shell.ts`) returns `true` when `view === 'tasks'` and
     `(task.length > 0 || focus.length > 0)`.
@@ -1048,13 +1043,12 @@ URL param names required):
     auto-focuses an editable input or opens the virtual keyboard on
     mobile/coarse-pointer viewports (`shouldSuppressAutoFocus`).
 
-## 7. Views (`Pipeline | Explore` + Optional `Health`), Interaction & HTTP API
+## 7. Two Views (`Pipeline | Explore`), Interaction Model & HTTP API
 
-`tasks.board` publishes its tab switcher (`Pipeline | Explore`, plus optional
-`Health` when `plugins/flywheel` is enabled) via `WORKBENCH_VIEW_ACTIONS_EVENT`
-(`TopbarViewTabs`), alongside compact upper-right `TopbarViewAction` buttons
-(cleared cleanly when leaving `Tasks`, with zero redundant full-width toolbar or
-duplicate `New task` button in the pane body):
+`tasks.board` publishes its two-tab switcher (`Pipeline | Explore`) via
+`WORKBENCH_VIEW_ACTIONS_EVENT` (`TopbarViewTabs`), alongside compact upper-right
+`TopbarViewAction` buttons (cleared cleanly when leaving `Tasks`, with zero
+redundant full-width toolbar or duplicate `New task` button in the pane body):
 
 -   **Topbar `search` button (`/`):** Bound via `bindPageSearchViewActions` to
     Workbench's lazily mounted page-scoped `<imp-omnibox mode="search">`
@@ -1071,7 +1065,7 @@ duplicate `New task` button in the pane body):
     `title` `"New task"`, `>= 44px` coarse touch target, `:focus-visible`)
     opening the task-creation modal.
 
-All tabs share semantic `--imp-*` tokens, `@imp/components` primitives
+Both tabs share semantic `--imp-*` tokens, `@imp/components` primitives
 (`<imp-drawer>`, `<imp-omnibox mode="search">`, `<imp-filter-box>`,
 `<imp-select>`, `<imp-badge>`, `<imp-chip>`, `<imp-state-card>` — zero raw
 `<select>`), `preserveDom` live SSE updates, single-key keyboard navigation
@@ -1079,11 +1073,10 @@ All tabs share semantic `--imp-*` tokens, `@imp/components` primitives
 `768x1024`, and `1440x900`.
 
 **Default tab & latch rule:** Explicit valid `param.tab` (`pipeline` |
-`explore`, or `health` when `plugins/flywheel` is enabled) always wins;
-`tab=health` when `plugins/flywheel` is absent or disabled falls back via
-`replace` to `default_tab` (`pipeline` or `explore`), clearing `focus`,
-`executor`, `source`, and `section`; legacy `tab=global`, `tab=attention`,
-`tab=auto`, and any unknown `param.tab` normalize to `pipeline` via `replace`.
+`explore`) always wins; legacy `tab=global`, `tab=attention`, `tab=auto`,
+`tab=health`, and any unknown `param.tab` normalize to `pipeline` via `replace`
+(with `tab=health` also clearing stale `focus`, `section`, `executor`, and
+`source` while preserving `task`).
 When `param.tab` is empty, `lane:*`, `batch:*`, or `kpi:*` `focus` opens
 `pipeline`, and any other `focus` opens `explore` (`Task Compass`) so focused
 workstream/neighborhood deep links land in context; otherwise open `default_tab`
@@ -1097,9 +1090,8 @@ workstream/neighborhood deep links land in context; otherwise open `default_tab`
 
 | Tab (Key) | URL | Question Answered | Primary Axis | Left Outside This Tab |
 |---|---|---|---|---|
-| `Pipeline` (`1`, default) | `/?view=tasks` or `&tab=pipeline` | *What needs me right now, and how are tasks flowing through stages and lanes?* | Pinned 4 typed `Needs You` buckets (`0px` when empty) + 5 interlocking RTL-aware stage chevrons, 1:1 lanes (`Breaker`, `Workers`, `Submit`, `Promote`, `Cycle`) + inline controls, `Pipeline Items`, and `6h\|24h\|4d\|7d` `Trends & Dwell` | Workstream/lens DAG (`Explore`, §7.2); `Project Health` suites and `Sources & Executors` (optional `Health`, §7.3). |
-| `Explore` (`2`) | `/?view=tasks&tab=explore` | *How does all the work relate?* | Live `Map \| Flow \| Asks` lenses + `Now \| 24h \| 7d \| All` horizon + `Task Compass` + unified `?` facet search | Pinned `Needs You` queue and execution funnel/lanes/trends (`Pipeline`, §7.1); `Project Health` and `Sources & Executors` (optional `Health`, §7.3). |
-| `Health` *(optional; no key — `3` unbound)* | `/?view=tasks&tab=health` *(legacy `/?view=flywheel` redirects here)* | *Is the project healthy, and how are intake sources and executors operating?* | Lazily mounts `plugins/flywheel`'s `flywheel.dashboard` via `WidgetRegistry`: `Project Health` suites (retired suites toggled via `?include_retired=1`), finding detail, linked open tasks, and `Sources & Executors` with circuit-breaker controls | Active task execution funnel/lanes (`Pipeline`, §7.1), workstream/lens DAG (`Explore`, §7.2), and decision queue (`Brief` / `Pipeline` `Needs You`). Hidden when `plugins/flywheel` is absent/disabled. |
+| `Pipeline` (`1`, default) | `/?view=tasks` or `&tab=pipeline` | *What needs me right now, and how are tasks flowing through stages and lanes?* | Pinned 4 typed `Needs You` buckets (`0px` when empty) + 5 interlocking RTL-aware stage chevrons, 1:1 lanes (`Breaker`, `Workers`, `Submit`, `Promote`, `Cycle`) + inline controls, `Pipeline Items`, and `6h\|24h\|4d\|7d` `Trends & Dwell` | Workstream/lens DAG (`Explore`, §7.2); `Project Health` suites and `Sources & Executors` (standalone `Flywheel`, §7.3). |
+| `Explore` (`2`) | `/?view=tasks&tab=explore` | *How does all the work relate?* | Live `Map \| Flow \| Asks` lenses + `Now \| 24h \| 7d \| All` horizon + `Task Compass` + unified `?` facet search | Pinned `Needs You` queue and execution funnel/lanes/trends (`Pipeline`, §7.1); `Project Health` and `Sources & Executors` (standalone `Flywheel`, §7.3). |
 
 <!-- mdformat on -->
 
@@ -1302,19 +1294,17 @@ horizon selector, and the single-task `Task Compass` hourglass
     dimming unmatched on-chain ancestors, and unwind via `Escape` without
     resetting `lens=` or `horizon=`.
 
-### 7.3 `Pipeline` Execution Surface & Optional `Flywheel` `Health` Boundary
+### 7.3 `Pipeline` Execution Surface & Boundary with Standalone `Flywheel`
 
 `Tasks` owns the default `Pipeline` tab (`/?view=tasks` or
 `/?view=tasks&tab=pipeline`, lazy-loaded via
 `plugins/tasks/ui/tasks_pipeline.ts`, `<= 80 KiB` gz, exposed via
 `tasks.pipeline`, `/tasks pipeline`, and the `>` omnibox) backed by
 `GET /api/tasks/pipeline` and `POST /api/tasks/pipeline/control`.
-`plugins/flywheel` stays a separate plugin (`nav = "none"`, no primary-nav slot)
-owning `Project Health` suites and `Sources & Executors`, surfaced inside
-`Tasks` as the optional `Health` tab (`/?view=tasks&tab=health`) by lazily
-mounting `flywheel.dashboard` through the shared `WidgetRegistry`
-(`createTasksHealthController` in `plugins/tasks/ui/tasks_model.ts`, zero
-cross-plugin TypeScript imports):
+`packages/flywheel` stays a separate standalone plugin (`nav = "none"`, no
+primary-nav slot) owning `Project Health` suites and `Sources & Executors` at
+`/?view=flywheel` (reachable via `/flywheel`, omnibox, Views catalog, and direct
+deep links, never embedded as a `Tasks` tab):
 
 <!-- disableFinding(LINE_OVER_80) -->
 
@@ -1322,8 +1312,8 @@ cross-plugin TypeScript imports):
 
 | Surface | Owning Plugin & Route | What It Answers & Owns | When `plugins/flywheel` Is Not Loaded |
 |---|---|---|---|
-| **`Tasks`** (`Pipeline \| Explore` + optional `Health` + list-detail drawer) | `plugins/tasks` — `/?view=tasks` (`tab=pipeline \| explore`, plus optional `health` when `plugins/flywheel` is enabled; `task=<id>`, `store_id=<id>`, `tasks.board` + `tasks.detail`, `/api/tasks`, `/api/tasks/summary`, `/api/tasks/pipeline{,/control}`, `/api/tasks/{id}`) | *What outcomes need me, how are tasks flowing, and how does work relate?* Owns `Pipeline` (pinned 4 typed `Needs You` buckets collapsing to `0px` when empty, 5 interlocking RTL-aware chevrons with problem-only `--imp-warn`/`--imp-danger` cues, 1:1 `Breaker`/`Workers`/`Submit`/`Promote`/`Cycle` lanes with always-visible inline actions, folded `Submit` batch history + `lane:train` alias, `Pipeline Items`, and `6h\|24h\|4d\|7d` `Trends & Dwell`), `Explore` (live `Map \| Flow \| Asks` lenses, `Now \| 24h \| 7d \| All` horizon, `Task Compass`, and unified `?` facet search, §7.2), the optional `Health` host slot (lazily mounting `flywheel.dashboard` via `WidgetRegistry`), list-detail right drawer, and `1`/`2`, `j`/`k`, `Enter`, `/`, `Escape` keyboard nav (`3` unbound). | **100% functional.** `Health` tab hides and `tab=health` falls back via `replace` to `default_tab` (clearing `focus`, `executor`, `source`, `section`); `merge_train` is `null`, `Pipeline` stays error-free with live task stages/items/dwell, `0px` empty `Needs You` strip, swarm `Breaker`/`Workers` telemetry and local dispatch/unpark controls, and calm unconfigured/disabled `Submit`/`Promote` lanes (honest "—", never fake `0`s; train POSTs return `409 train_unconfigured`). |
-| **`Flywheel`** (optional `Tasks -> Health`: `Project Health`, `Sources & Executors`) | `plugins/flywheel` — `flywheel.dashboard` embedded at `/?view=tasks&tab=health`; legacy `/?view=flywheel` & `/flywheel` (`nav = "none"`, redirecting via `replace` to `/?view=tasks&tab=health`, or `tab=pipeline` / `task=<id>` when `Tasks` is enabled; `/api/flywheel/*`, `/api/flywheel/health*`; [`flywheel.md`](flywheel.md), [`workbench.md`](workbench.md) §7 `[[ui.pages]]`) | *Is the project healthy, and how are intake sources and executors operating?* Owns `Project Health` (repo-generic health suites, monotonic ratchets, `?include_retired=1` retired-suite toggle, finding detail, on-demand runs, and linked open tasks opening `tasks.detail`), `Sources & Executors` (with circuit-breaker controls; `reset_breaker` confirmation-gated), and backend signal/triage/autofix automation (without a duplicate `Needs You` queue or `Auto-Fixing` list in the dashboard), plus backend `MergeTrain`/`PromoteTrain` execution surfaced into `Tasks -> Pipeline` via `ui/src/tasks_pipeline.rs` when enabled. | **Omitted cleanly.** Zero `Health` tab, zero nav slot, zero mounted dashboard pane, and zero `/?view=flywheel` or `/flywheel` route/command ([`workbench.md`](workbench.md) §7.3). |
+| **`Tasks`** (`Pipeline \| Explore` + list-detail drawer) | `plugins/tasks` — `/?view=tasks` (`tab=pipeline \| explore`, `task=<id>`, `store_id=<id>`, `tasks.board` + `tasks.detail`, `/api/tasks`, `/api/tasks/summary`, `/api/tasks/pipeline{,/control}`, `/api/tasks/{id}`) | *What outcomes need me, how are tasks flowing, and how does work relate?* Owns `Pipeline` (pinned 4 typed `Needs You` buckets collapsing to `0px` when empty, 5 interlocking RTL-aware chevrons with problem-only `--imp-warn`/`--imp-danger` cues, 1:1 `Breaker`/`Workers`/`Submit`/`Promote`/`Cycle` lanes with always-visible inline actions, folded `Submit` batch history + `lane:train` alias, `Pipeline Items`, and `6h\|24h\|4d\|7d` `Trends & Dwell`), `Explore` (live `Map \| Flow \| Asks` lenses, `Now \| 24h \| 7d \| All` horizon, `Task Compass`, and unified `?` facet search, §7.2), list-detail right drawer, and `1`/`2`, `j`/`k`, `Enter`, `/`, `Escape` keyboard nav (`3` unbound). | **100% functional.** `merge_train` is `null`, `Pipeline` stays error-free with live task stages/items/dwell, `0px` empty `Needs You` strip, swarm `Breaker`/`Workers` telemetry and local dispatch/unpark controls, and calm unconfigured/disabled `Submit`/`Promote` lanes (honest "—", never fake `0`s; train POSTs return `409 train_unconfigured`). |
+| **`Flywheel`** (standalone `Project Health`, `Sources & Executors`) | `plugins/flywheel` — standalone `/?view=flywheel` & `/flywheel` (`flywheel.dashboard`, `nav = "none"`, forwarding only legacy pipeline and `task:` targets via `replace` to `tab=pipeline` / `task=<id>` when `Tasks` is enabled; `/api/flywheel/*`, `/api/flywheel/health*`; [`flywheel.md`](flywheel.md), [`workbench.md`](workbench.md) §7 `[[ui.pages]]`) | *Is the project healthy, and how are intake sources and executors operating?* Owns `Project Health` (repo-generic health suites, monotonic ratchets, `?include_retired=1` retired-suite toggle, finding detail, on-demand runs, and linked open tasks navigating to `/?view=tasks&task=<id>`), `Sources & Executors` (with circuit-breaker controls; `reset_breaker` confirmation-gated), and backend signal/triage/autofix automation (without a duplicate `Needs You` queue or `Auto-Fixing` list in the dashboard), plus backend `MergeTrain`/`PromoteTrain` execution surfaced into `Tasks -> Pipeline` via `ui/src/tasks_pipeline.rs` when enabled. | **Omitted cleanly.** Zero nav slot, zero mounted dashboard pane, and zero `/?view=flywheel` or `/flywheel` route/command ([`workbench.md`](workbench.md) §7.3). |
 
 <!-- mdformat on -->
 
@@ -1357,13 +1347,12 @@ cross-plugin TypeScript imports):
 -   **Strict coupling boundary:** `plugins/tasks` carries zero crate dependency
     on `plugins/flywheel`, zero `plugins/tasks/ui -> plugins/flywheel/ui`
     import, and zero `flywheel_*` tag/state read. When both plugins are loaded,
-    cooperation is limited to §9.2's lazy `WidgetRegistry` mount of
-    `flywheel.dashboard` for the optional `Health` tab, optional peer
-    `triage_items` (`tasks.attention` seam) and `merge_train` batch summary
-    assembled in `ui/src`, capability-gated train projection and control relay
-    inside `ui/src/tasks_pipeline.rs`, and plain URL deep links / legacy
-    `/?view=flywheel` redirects into `/?view=tasks` (without changing either
-    plugin's separate ownership).
+    cooperation is limited to §9.2's optional peer `triage_items`
+    (`tasks.attention` seam) and `merge_train` batch summary assembled in
+    `ui/src`, capability-gated train projection and control relay inside
+    `ui/src/tasks_pipeline.rs`, and plain URL deep links (plus legacy
+    pipeline/`task:` redirects) between `/?view=flywheel` and `/?view=tasks`
+    (without changing either plugin's standalone ownership).
 
 ### 7.4 Interaction Model: List-Detail Right Drawer, Keyboard & Mobile
 
@@ -1517,9 +1506,8 @@ stay local non-remappable accessibility mechanics:
     Route `tasks.attention` (`/attention`) ->
     `?view=tasks&tab=pipeline&filter=needs_you` (removing `tasks.global` and
     `tasks.tab.global`). `flywheel.open` (`/flywheel`, `nav = "none"`) stays
-    owned by `plugins/flywheel` and targets legacy `/?view=flywheel`, which
-    redirects to `/?view=tasks&tab=health` when `Tasks` is enabled (omitted
-    cleanly when `plugins/flywheel` is not loaded).
+    owned by `packages/flywheel` and opens standalone `/?view=flywheel` directly
+    (omitted cleanly when `packages/flywheel` is not loaded).
 -   **HTTP API (`ui/src/api_tasks.rs`):** Thin, authenticated, multi-store-aware
     (`extract_store_id_param`), `client_op_id`-idempotent routes over
     `impromptu_tasks` and `impromptu_swarm::WaitTarget` (zero raw `"waiting:"`
@@ -1709,7 +1697,7 @@ hooks, `Func` naming, and passive events (`task.created`, `task.updated`,
 |---|---|---|
 | `plugins/swarm` | Sole owner, reader, writer, and `store.commit.before` validator of `waiting:*` via typed `WaitTarget` (`owns_tags = ["waiting:"]` and `lifecycle_emits = ["wait.opened", "wait.resolved", "task_dispatch.dag_reconcile"]` in `plugins/swarm/plugin.toml`). Exposes `set_waiting_on` (plus optional `waiting_on` on `store_reply` and pre-extraction `task_create`, `task_update`, and `goal_upsert`) and an optional wait-query hook, pairs tag flips with `wait.opened` / `wait.resolved`, observes terminal close transitions and `services` request/resolve events to attach/clear waits, toggles review waits (`in_review` sets `waiting:agent:<reviewer>` / `waiting:role:reviewer`; `task_review` clears that reviewer's wait and sets `waiting:agent:<owner>` on `changes`), and registers the optional non-tool `pulse.collect.waiting` pull `Func`. `TaskDispatcher` dispatches **only** ready **leaf** tasks (0 `subtask_of` children) matching any configured `[swarm.dispatch]` selector (`channel`/`channels` and typed `namespace:value` tags such as `exec:swarm`), excluding PM-owned tasks, `status:needs_decision`, `manual`, `parked`, `circuit-open`, active human-wait (`waiting:human:*` / `waiting:role:{human,owner,admin}`), and `superseded` — keeping freeform tags inert for search and filtering (hold non-dispatched shared-Store tasks with `manual` or an explicit `[swarm.dispatch]` selector). `ReviewGate` skips containers (checking `subtask_of` edges directly) and keeps `approves`/`requests_changes`. `WakeRouter` consumes `task.unblocked`, `wait.opened` (excluding `external:*`), and `wait.resolved` (suppressing self-wakes). | Solo users and `cos` use `tasks` directly with zero actors, pools, review gates, or wait tags; projected `waiting_on` / `descendant_waiting` are empty, `waiting_on_me` contributes `0` waits, and `task_update(waiting_on=...)` / `task_list(waiting=...)` return an explicit unavailable error instead of touching raw `waiting:*` strings. |
 | `plugins/services` | Zero dependency on `swarm` and zero `"waiting:"` strings. Emits `input.requested` / `input.responded`, `tool_access.requested` / `tool_access.resolved`, `elevation.{requested,approved,dropped,expired,consumed}` (with `inbox_node_id`, plus owner `handles` on pending open), `review.{requested,responded}`, `digest.{created,acknowledged}`, and `task.reviewed`; `plugins/swarm` observes those commit events (plus terminal request transitions) to attach/clear `waiting:human:<id>` and emit paired `wait.opened` / `wait.resolved`, with redundant `src/inbox.rs` wait-tag helpers removed. | Tasks and `swarm` wait queries run normally with zero `get_input` or approval request nodes (and standalone `services` works without `swarm`). |
-| `plugins/flywheel` | Owns `flywheel.dashboard` (`Project Health` suites/ratchets and `Sources & Executors`, lazily mounted inside the optional `Tasks -> Health` tab via `WidgetRegistry` with zero cross-plugin TypeScript imports) and the `nav = "none"` legacy `/?view=flywheel` route ([`workbench.md`](workbench.md) §7 `[[ui.pages]]`, redirecting to `/?view=tasks&tab=health`, or `tab=pipeline` / `task=<id>`, when `Tasks` is enabled), plus backend signal/triage/autofix automation and `MergeTrain` / `PromoteTrain` execution surfaced into `Tasks -> Pipeline` via `ui/src/tasks_pipeline.rs` when enabled. On the `Store`, `LandingGate`, `WorkspaceCleaner`, and `ChannelPopulator` match `task` (and legacy `goal` during cutover); `LandingGate` skips container rollups **only** when the node has live `subtask_of` children **and** carries no `pending_change`/`pending_cl` of its own (closing child-attachment bypasses). `MergeTrainCoordinator` / `PromoteTrain` maintain decoupled `flywheel.merge_train.state` & `flywheel.promote_train.state` snapshots, increment `peel_count` alongside `conflict_files` on conflict peels, and emit `flywheel.batch.{assembled,peeled,verified,submitted,promoted}` + `task.promoted`; `ShiftLeftSubscriber` feeds recurring-defect triage bindings. `ChannelPopulator` writes execution threads to `activity_thread_id` (`imp::flywheel`). `CleanupReq` accepts `task_id`. | The optional `Health` tab, legacy `/?view=flywheel` route, and `/flywheel` command omit cleanly with zero stubs (and `tab=health` falls back via `replace` to `default_tab`, clearing `focus`, `executor`, `source`, `section`); tasks close directly to `done` without landing/dev-gate checks or workspace cleanup; and `Tasks` (`Pipeline \| Explore` + list-detail drawer) runs at full fidelity with `merge_train: null`, empty peer `triage_items`, a `0px` empty `Needs You` strip, live task stages/items/dwell, swarm `Breaker`/`Workers` telemetry, and calm unconfigured `Submit`/`Promote` lanes (honest "—", never fake `0`s; train POSTs return `409 train_unconfigured`). |
+| `plugins/flywheel` | Owns its standalone `Flywheel` view (`/?view=flywheel`, `flywheel.dashboard`, `nav = "none"`, [`workbench.md`](workbench.md) §7 `[[ui.pages]]`, reachable via `/flywheel`, omnibox, Views catalog, and direct deep links; forwarding only legacy pipeline and `task:` targets to `tab=pipeline` / `task=<id>` when `Tasks` is enabled) for `Project Health` suites/ratchets and `Sources & Executors`, plus backend signal/triage/autofix automation and `MergeTrain` / `PromoteTrain` execution surfaced into `Tasks -> Pipeline` via `ui/src/tasks_pipeline.rs` when enabled. On the `Store`, `LandingGate`, `WorkspaceCleaner`, and `ChannelPopulator` match `task` (and legacy `goal` during cutover); `LandingGate` skips container rollups **only** when the node has live `subtask_of` children **and** carries no `pending_change`/`pending_cl` of its own (closing child-attachment bypasses). `MergeTrainCoordinator` / `PromoteTrain` maintain decoupled `flywheel.merge_train.state` & `flywheel.promote_train.state` snapshots, increment `peel_count` alongside `conflict_files` on conflict peels, and emit `flywheel.batch.{assembled,peeled,verified,submitted,promoted}` + `task.promoted`; `ShiftLeftSubscriber` feeds recurring-defect triage bindings. `ChannelPopulator` writes execution threads to `activity_thread_id` (`imp::flywheel`). `CleanupReq` accepts `task_id`. | Standalone `Flywheel` (`/?view=flywheel`, pane, and `/flywheel` command) omits cleanly with zero stubs; tasks close directly to `done` without landing/dev-gate checks or workspace cleanup; and `Tasks` (`Pipeline \| Explore` + list-detail drawer) runs at full fidelity with `merge_train: null`, empty peer `triage_items`, a `0px` empty `Needs You` strip, live task stages/items/dwell, swarm `Breaker`/`Workers` telemetry, and calm unconfigured `Submit`/`Promote` lanes (honest "—", never fake `0`s; train POSTs return `409 train_unconfigured`). |
 | Optional `pulse` consumer | Zero `"waiting:"` strings in any `pulse` consumer or `tasks` (the unmounted `plugins/pulse` crate is currently absent from the workspace). `plugins/tasks` registers `pulse.collect.tasks` (pull, `door = "read"`, returning stale active tasks — consulting `swarm`'s optional wait hook to skip normal external waits when loaded — and pending proposals with stable `dedup_key`s) and emits `pulse.signal` (`digest` for stalls/proposals). `plugins/swarm` registers `pulse.collect.waiting` (non-tool pull `Func`, `on = []`, `door = "read"`, returning open `waiting:human:<id>` waits — or an explicit non-external `config.target` — via `WaitTarget` with `urgent` for P0 human waits and `digest` otherwise, skipping `waiting:external:*` and terminal nodes). | `pulse.collect.*` stays idle with zero dangling contract edges and `pulse.signal` is a safe no-op; optional `task_freshness` emits bounded `trace.task_nudge` on `cron.tick`. |
 | `plugins/feedback` | Zero `"waiting:"` strings (matching `plugins/knowledge`). `feedback_promote` creates a leaf `task` with `derived_from -> node:<feedback_id>` (retaining `promotes`/`addresses` and `promoted_task_id` alias during cutover). Agents may attach `waiting:<target>` to feedback nodes via `swarm`'s `set_waiting_on`, and `swarm` auto-clears leftover `waiting:*` on terminal `closed`/`archived`/`cancelled` status. | Feedback promotion simply does not run. |
 | `cos` & custom `AgentTypeId`s | Zero hardcoded `"lead"`/`"worker"`/`"reviewer"` checks in `plugins/tasks` (aligning with `specs/agent-types.md`). `cos` keeps private tasks in its isolated `cos` Store and reads/coordinates shared tasks in `main` via `store`, overriding `[plugins.tasks.badge]` in its own stack layer. | Standard single-Store defaults apply. |
@@ -1718,21 +1706,18 @@ hooks, `Func` naming, and passive events (`task.created`, `task.updated`,
 
 <!-- enableFinding(LINE_OVER_80) -->
 
-**Decoupled UI & snapshot extension seams (optional `Health` widget, peer
-`triage_items` / `tasks.attention`, and `merge_train` summary):**
-`plugins/tasks` integrates with optional peers with zero
+**Decoupled UI & snapshot extension seams (peer `triage_items` /
+`tasks.attention` and `merge_train` summary; standalone `Flywheel` kept
+separate):** `plugins/tasks` integrates with optional peers with zero
 `plugins/tasks -> plugins/flywheel` crate dependency, zero cross-plugin
 `plugins/<a>/ui -> plugins/<b>/ui` imports, and zero hidden peer tag, body, or
 state-key reads inside `plugins/tasks`. When `plugins/flywheel` is enabled, it
-registers `flywheel.dashboard` (`slot: "view"`, owning `Project Health`
+retains its own standalone `Flywheel` page (`/?view=flywheel`,
+`flywheel.dashboard`, `slot: "view"`, `nav = "none"`, owning `Project Health`
 suites/ratchets and `Sources & Executors` via `/api/flywheel/*` and
-`/api/flywheel/health*`, with `nav = "none"` and legacy `/?view=flywheel`
-redirecting to `/?view=tasks&tab=health` when `Tasks` is enabled; its duplicate
-in-dashboard `Needs You` queue and `Auto-Fixing` list are removed), which
-`plugins/tasks/ui` lazily mounts inside the optional `Health` tab via
-`@imp/core`'s `WidgetRegistry` (`ui/core/widgets.ts`,
-`createTasksHealthController` in `plugins/tasks/ui/tasks_model.ts`). Alongside
-`Health`, `ui/src` optionally supplies: (1) peer `triage_items` on
+`/api/flywheel/health*`, with its duplicate in-dashboard `Needs You` queue and
+`Auto-Fixing` list removed, and never embedded as a `Tasks` tab). Alongside
+standalone `Flywheel`, `ui/src` optionally supplies: (1) peer `triage_items` on
 `GET /api/tasks` (folded into `needs_you_counts.triage` on
 `GET /api/tasks/summary`, gated on `flywheel_active && include_peers` in
 `ui/src/api_tasks_view.rs` via `read_pending_triage_items` — currently no
@@ -1746,9 +1731,8 @@ the optional `merge_train` batch summary field on `GET /api/tasks/summary` (plus
 capability-gated `Submit` / `Promote` lane telemetry on
 `GET /api/tasks/pipeline`) assembled in `ui/src` from cached train state without
 coupling `plugins/tasks` to `plugins/flywheel`.
-When `plugins/flywheel` is absent or disabled, the `Health` tab and legacy
-`/?view=flywheel` route omit completely (`tab=health` falls back via `replace`
-to `default_tab`, clearing `focus`, `executor`, `source`, and `section`), peer
+When `plugins/flywheel` is absent or disabled, standalone `/?view=flywheel` and
+`/flywheel` omit completely, peer
 `triage_items` stays empty, `merge_train` is `null`, and `Pipeline` (with `0px`
 empty `Needs You` strip and calm unconfigured `Submit`/`Promote` lanes),
 `Explore`, and the list-detail drawer operate unchanged.
@@ -1891,16 +1875,16 @@ filter) remains tracked separately before flipping this spec's overall status to
 | Fast `services` resolve/replay or `swarm` absent | If an input, tool-access, or elevation request resolves/cancels/expires immediately (or is already terminal on replay), `swarm`'s idempotent observer leaves `waiting:human:<id>` strictly cleared and emits `wait.resolved` only if open. Without `swarm`, `services` and `tasks` run with zero `"waiting:"` strings and `task_update(waiting_on=...)` fails explicitly instead of writing raw tags. |
 | Soft-deleted origin message or prerequisite | Deleted origin renders a calm `Origin message deleted` stub without breaking Task Detail. Missing/deleted/archived prerequisite stays surfaced in `task_readiness` and blocks start until explicitly unlinked. |
 | `goal-auto-*` with `>= 2` children | Promoted to a real container `task` (never collapsed onto one child), preserving its ID and all children. |
-| Badge flips `0 -> 1` or `1 -> 0` while viewing `Tasks` | Badge pill (and `Pipeline`'s pinned `Needs You` strip, omitting cleanly at `0px` when empty) updates immediately; active `Pipeline` / `Explore` / `Health` tab stays latched until the user switches or navigates fresh. |
+| Badge flips `0 -> 1` or `1 -> 0` while viewing `Tasks` | Badge pill (and `Pipeline`'s pinned `Needs You` strip, omitting cleanly at `0px` when empty) updates immediately; active `Pipeline` / `Explore` tab stays latched until the user switches or navigates fresh. |
 | Autonomous agent/reviewer/merge-train wait vs. `Needs You` noise rule | Tasks carrying only `waiting:agent:*` or `waiting:role:{worker,reviewer,merge-train}` (or sitting in `MergeTrain`/`PromoteTrain`) stay in their lifecycle stage with `attention_reason = null` and `0` badge impact; they promote to `Needs You -> Stalled / Failed` (`attention_reason = "stalled"`) only after crossing retry-cap, `peel_threshold`, or `[plugins.tasks.sla]` stage idle SLA. |
 | Task in both `Needs You` and a lifecycle stage (or matching `> 1` bucket) | Precedence `decision > review > triage > stalled` assigns at most one bucket; when unfiltered, rendered once in `Needs You` with its explicit `TaskStatus` badge while its stage header keeps the true total (`· K in Needs You`) matching `/api/tasks/summary`; filtering to a single `status` or `filter=stage:*` lists every matching task in its stage. |
 | `approved` leaf inside a partially done container or multi-task batch | Parent rolls up to `in_progress` (§3.5 rule 7), yet `Pipeline` counts the leaf in the `Approved` stage chevron and `Submit` lane batch history (`focus=batch:<id>` / `lane:train`, degrading cleanly to an unconfigured `Submit` lane when `flywheel` is absent) and `Explore`'s workstream progress bar keeps `approved` distinct. |
 | Inline `Defer` snooze vs. fresh escalation | Setting `deferred_until_ms > now_ms` suppresses the item from `Needs You` and `needs_you` badge until `now_ms >= deferred_until_ms` or a strictly newer `wait.opened`, `review.requested`, `circuit-open`, or conflict peel arrives. |
-| Legacy `tab=global` / `tab=attention` / `tab=auto`, unknown `tab`, `tab=health`, or `/?view=flywheel` link | In `Tasks`, legacy `tab=global`, `tab=attention`, `tab=auto`, and any unknown `tab` normalize via `replace` to `/?view=tasks&tab=pipeline` preserving `task`, `store_id`, `focus`, `scope`, `status`, `filter`, and `q` (no extra history entry, so `Back` never loops); `tab=pipeline` and `tab=explore` open directly, and `tab=health` opens the optional `Health` tab when `plugins/flywheel` is enabled (otherwise falling back via `replace` to `default_tab` and clearing `focus`, `executor`, `source`, and `section`). Legacy `/?view=flywheel` and `/flywheel` (`nav = "none"`) redirect via `replace` to `/?view=tasks&tab=health` (or `tab=pipeline` / `task=<id>` for legacy pipeline and `task:` targets) when `plugins/flywheel` and `Tasks` are enabled, and omit cleanly when `plugins/flywheel` is absent ([`workbench.md`](workbench.md) §7.3). |
+| Legacy `tab=global` / `tab=attention` / `tab=auto` / `tab=health`, unknown `tab`, or `/?view=flywheel` link | In `Tasks`, legacy `tab=global`, `tab=attention`, `tab=auto`, and any unknown `tab` normalize via `replace` to `/?view=tasks&tab=pipeline` preserving `task`, `store_id`, `focus`, `scope`, `status`, `filter`, and `q` (no extra history entry, so `Back` never loops); retired `tab=health` also normalizes via `replace` to `/?view=tasks&tab=pipeline`, clearing stale `focus`, `section`, `executor`, and `source` while preserving `task`, `store_id`, and `window` without loading `flywheel`; `tab=pipeline` and `tab=explore` open directly. `/?view=flywheel` and `/flywheel` (`nav = "none"`) open standalone `Flywheel` directly when `plugins/flywheel` is enabled (forwarding only legacy pipeline and `task:` targets via `replace` to `tab=pipeline` / `task=<id>` when `Tasks` is enabled), and omit cleanly when `plugins/flywheel` is absent ([`workbench.md`](workbench.md) §7.3). |
 | Remembered per-view filter matches `0` tasks on return | Restores the saved filter and active topbar `filter` indicator via `replace` and renders a calm filtered-empty `<imp-state-card>` with one-tap `Clear filter` (never looking like lost data); explicit clear or sign-out wipes the saved entry. |
 | `Explore` typed-edge aliases, missing `focus`, or cross-workstream blocker | Dual-reads `subtask_of`/`child_of` (and cutover `step_of`) plus `depends_on` and inverted `blocks` without duplicating tasks across workstreams; cross-workstream blockers appear in the critical-path badge and as clickable `↗` stub pills; missing/deleted `focus` shows a calm state with 1-tap return to root. |
 | Drawer open + keyboard `1`/`2`/`j`/`k`/`Enter`/`/`/`Escape` during text input | Opening/closing `tasks.detail` preserves exact `<imp-scroll>` offset, expanded batches/workstreams, and facets; single-key shortcuts (`1`/`2` for `Pipeline`/`Explore`, `j`/`k`, `/`, leaving `3` unbound) are suppressed whenever focus is editable, IME is composing, modifiers are held, or a modal/search overlay is open. |
-| `plugins/flywheel` absent, disabled, or out of scope | The optional `Health` tab, legacy `/?view=flywheel` route, and `/flywheel` command omit completely with zero nav icon, mounted dashboard pane, or `/api/flywheel/*` errors (and `tab=health` falls back via `replace` to `default_tab`, clearing `focus`, `executor`, `source`, and `section`); `Tasks` (`Pipeline \| Explore` + list-detail drawer) operates cleanly with `merge_train: null`, empty peer `triage_items` (and non-matching peer `triage_items` filtered out under `area:*`/`channel:*`/`tag:*`/`waiting:me` `scope` when enabled), a `0px` empty `Needs You` strip, and calm unconfigured `Submit`/`Promote` lanes in `Pipeline`. |
+| `plugins/flywheel` absent, disabled, or out of scope | Standalone `Flywheel` (`/?view=flywheel`) and `/flywheel` omit completely with zero nav icon, mounted dashboard pane, or `/api/flywheel/*` errors; `Tasks` (`Pipeline \| Explore` + list-detail drawer) operates cleanly with `merge_train: null`, empty peer `triage_items` (and non-matching peer `triage_items` filtered out under `area:*`/`channel:*`/`tag:*`/`waiting:me` `scope` when enabled), a `0px` empty `Needs You` strip, and calm unconfigured `Submit`/`Promote` lanes in `Pipeline`. |
 | Personal / `cos` task in shared `main` Store | Freeform `personal` / `cos` tags stay inert for search and filtering; exclude a shared-Store task from `TaskDispatcher` explicitly via `manual` (or another lifecycle hold) or a configured `[swarm.dispatch]` `channel`/`channels` or typed `namespace:value` tag selector. Visible in `Tasks` (`Pipeline \| Explore`), and `area:`/`channel:`/`tag:`-scoped views (e.g. `area:cos` or `channel:cos`) filter out non-matching `flywheel` peer `triage_items`. |
 
 <!-- mdformat on -->

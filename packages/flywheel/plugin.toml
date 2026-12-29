@@ -358,6 +358,24 @@ window_ms = { type = "integer", minimum = 60000, default = 1209600000, title = "
 cooldown_ms = { type = "integer", minimum = 0, default = 604800000, title = "Proposal cooldown (ms)", description = "Minimum interval (ms) between repeat proposals for the same fingerprint (default 7 days).", "x-reload" = "hot" }
 triage = { type = "string", enum = ["manual", "auto"], default = "manual", title = "Proposal triage mode", description = "Legacy proposal triage field retained for compatibility; effective triage is governed by the active kind = 'self' source.", "x-reload" = "hot" }
 
+[[config_schema."x-sections"]]
+type = "object"
+additionalProperties = false
+"x-section" = "plugins.flywheel.ecosystem_audit"
+"x-category" = "plugins"
+"x-title" = "Flywheel Ecosystem Audit"
+"x-description" = "Opt-in, advisory-only, watermarked sweep of peer OSS releases and new-project radar feeds (strictly untrusted_data provenance; never auto-spawns tasks)."
+"x-order" = 57
+
+[config_schema."x-sections".properties]
+enabled = { type = "boolean", default = false, title = "Enable ecosystem audit", description = "Automatically register and periodically schedule the advisory-only builtin:ecosystem_audit health suite (explicit `imp flywheel ecosystem-audit` still runs on demand).", "x-reload" = "hot" }
+interval_secs = { type = "integer", minimum = 300, maximum = 2592000, default = 86400, title = "Sweep interval (s)", description = "Minimum interval in seconds between scheduled ecosystem audit sweeps (default 24h).", "x-reload" = "hot" }
+max_items_per_sweep = { type = "integer", minimum = 1, maximum = 200, default = 25, title = "Max items per sweep", description = "Maximum new advisory findings emitted across all sources in a single sweep.", "x-reload" = "hot" }
+max_response_bytes = { type = "integer", minimum = 1024, maximum = 1048576, default = 1048576, title = "Max response bytes", description = "Strict per-response wire and decompressed byte cap (hard ceiling 1 MiB).", "x-reload" = "hot", "x-advanced" = true }
+timeout_secs = { type = "integer", minimum = 1, maximum = 120, default = 15, title = "Per-source timeout (s)", description = "End-to-end per-source fetch timeout in seconds covering DNS, redirects, and body streaming.", "x-reload" = "hot", "x-advanced" = true }
+include_default_sources = { type = "boolean", default = true, title = "Include default OSS watchlist", description = "Include the curated OSS peer-release and new-project radar feeds before applying user sources overrides/extensions by id.", "x-reload" = "hot" }
+sources = { type = "array", items = { type = "object" }, default = [], title = "Watchlist sources", description = "User-extensible [[flywheel.ecosystem_audit.sources]] entries (id, name, enabled, mode, format, url, include_prereleases, min_stars, max_age_days, keywords, tags, package_areas), merged by id.", "x-reload" = "hot", "x-advanced" = true }
+
 [[groups]]
 name = "flywheel"
 scope = "agent"
@@ -651,7 +669,7 @@ writes = ["flywheel", "tasks"]
 [[ui.pages]]
 id = "flywheel"
 title = "Flywheel"
-description = "Legacy route redirecting to Tasks Health (project health suites, sources, and executors)."
+description = "Open Flywheel project health suites, intake sources, and executors."
 icon = "pinwheel"
 aria_label = "Flywheel"
 nav = "none"
@@ -699,8 +717,8 @@ default_size_slot = "lg"
 
 [[ui.commands]]
 id = "flywheel.open"
-title = "Flywheel Health"
-description = "Inspect project health suites, intake sources, and executors in Tasks Health."
+title = "Flywheel"
+description = "Inspect project health suites, intake sources, and executors."
 door = "read"
 target = "?view=flywheel"
 aliases = ["flywheel", "/flywheel"]

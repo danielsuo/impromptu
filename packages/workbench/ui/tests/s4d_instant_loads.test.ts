@@ -2085,9 +2085,9 @@ describe('packages/workbench — S4d instant loads (task-345)', () => {
         `return (await (await fetch('/api/mvp/plugins')).json()).enabled.map((p) => p.name);`,
       );
       const deepLinkCases: Array<readonly [string, string, readonly string[], string]> = [
+        ['view=flywheel', 'flywheel', ['flywheel'], `Boolean(document.querySelector('#flywheel imp-flywheel-view'))`],
         ['view=models', 'quota', ['models'], `(document.querySelector('#pane-quota')?.childElementCount ?? 0) > 0`],
         ['view=tasks', 'tasks', ['tasks'], `Boolean(document.querySelector('#pane-tasks [data-task-id]'))`],
-        ['view=flywheel', 'tasks', ['flywheel', 'tasks'], `Boolean(document.querySelector('#pane-tasks .fw-wrap, imp-flywheel-view'))`],
         ['view=agents', 'agents', ['swarm'], `(document.querySelector('#pane-agents')?.childElementCount ?? 0) > 0`],
       ];
       if (enabledNames.includes('diff')) {

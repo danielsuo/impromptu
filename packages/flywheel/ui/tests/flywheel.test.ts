@@ -388,58 +388,13 @@ describe('packages/flywheel/ui — M2.2 4-band control plane, M2.1 inline action
     assert.equal('FLYWHEEL_MOBILE_NEEDS_YOU_CAP' in fwMod, false, 'FLYWHEEL_MOBILE_NEEDS_YOU_CAP must be deleted');
     assert.equal('formatMobileVerdictLabel' in fwMod, false, 'formatMobileVerdictLabel must be deleted');
     assert.equal('formatMobileCalmSummary' in fwMod, false, 'formatMobileCalmSummary must be deleted');
+    assert.equal('resolveFlywheelHealthRedirect' in fwMod, false, 'resolveFlywheelHealthRedirect must be deleted');
 
     const toml = readFileSync(resolve(FW_UI, '..', 'plugin.toml'), 'utf8');
     assert.match(toml, /\[\[ui\.pages\]\][\s\S]*?id = "flywheel"[\s\S]*?nav = "none"/);
     assert.doesNotMatch(toml, /nav = "primary"/);
+    assert.doesNotMatch(toml, /Tasks Health/);
     assert.match(toml, /id = "flywheel\.open"[\s\S]*?target = "\?view=flywheel"/);
-
-    // Legacy ?view=flywheel redirects cleanly to ?view=tasks&tab=health preserving valid focus/facets.
-    assert.deepEqual(fwMod.resolveFlywheelHealthRedirect({ view: 'flywheel' }), { view: 'tasks', tab: 'health' });
-    assert.deepEqual(
-      fwMod.resolveFlywheelHealthRedirect({
-        view: 'flywheel',
-        window: '4d',
-        section: 'sources',
-        executor: 'local',
-        source: 'feedback',
-        scope: 'core',
-        focus: 'suite:arch-oss',
-      }),
-      {
-        view: 'tasks',
-        tab: 'health',
-        window: '4d',
-        section: 'sources',
-        executor: 'local',
-        source: 'feedback',
-        scope: 'core',
-        focus: 'suite:arch-oss',
-      },
-    );
-    assert.deepEqual(
-      fwMod.resolveFlywheelHealthRedirect({ view: 'flywheel', focus: '../etc/passwd', scope: '../bad' }),
-      { view: 'tasks', tab: 'health' },
-    );
-    // Brief's unprefixed ?view=flywheel&tab=triage&focus=<binding_id> deep link preserves triage drawer focus.
-    assert.deepEqual(
-      fwMod.resolveFlywheelHealthRedirect({ view: 'flywheel', tab: 'triage', focus: 'flywheel_binding:abc-1' }),
-      { view: 'tasks', tab: 'health', focus: 'triage:flywheel_binding:abc-1' },
-    );
-    assert.deepEqual(
-      fwMod.resolveFlywheelHealthRedirect({ view: 'flywheel', section: 'triage', focus: 'bind-9' }),
-      { view: 'tasks', tab: 'health', focus: 'triage:bind-9' },
-    );
-    assert.deepEqual(
-      fwMod.resolveFlywheelHealthRedirect({ view: 'flywheel', tab: 'triage', focus: 'suite:arch-oss' }),
-      { view: 'tasks', tab: 'health', focus: 'suite:arch-oss' },
-    );
-    assert.deepEqual(
-      fwMod.resolveFlywheelHealthRedirect({ view: 'flywheel', tab: 'triage', focus: '../bad' }),
-      { view: 'tasks', tab: 'health' },
-    );
-    assert.equal(fwMod.resolveFlywheelHealthRedirect({ view: 'flywheel', embedded: true }), null);
-    assert.equal(fwMod.resolveFlywheelHealthRedirect({ view: 'tasks', tab: 'health' }), null);
 
     // Health URL builder & friendly Store label formatter (zero raw store.db paths).
     assert.equal(fwMod.buildFlywheelHealthUrl(false, false), '/api/flywheel/health');
@@ -4777,45 +4732,15 @@ describe('packages/flywheel/ui — M2.2 4-band control plane, M2.1 inline action
     m2.abort();
   });
 
-  it('S5b: toggles ?include_retired=1 on /api/flywheel/health, redirects legacy ?view=flywheel when Tasks page exists, and skips redirect when embedded or Tasks disabled', async () => {
+  it('S5b: mounts standalone ?view=flywheel directly when Tasks is enabled, preserves Brief triage/health deep links, and toggles ?include_retired=1', async () => {
     const urls: string[] = [];
     const navs: Array<{ next: Record<string, string>; replace?: boolean }> = [];
     const pages = reactiveMod.signal([{ id: 'tasks', plugin: 'tasks' }, { id: 'flywheel', plugin: 'flywheel' }]);
     const disabled = reactiveMod.signal<readonly string[]>([]);
+    let attached = 0;
 
-    // Legacy ?view=flywheel&focus=suite:arch-oss redirects to ?view=tasks&tab=health&focus=suite:arch-oss.
+    // Standalone ?view=flywheel stays mounted even when Tasks is enabled (no redirect to Tasks).
     const r1 = mountFakeController(
-      async (url) => {
-        urls.push(url);
-        return url.includes('/health') ? jsonResp({ enabled: true, now_ms: 1, suites: [] }) : jsonResp(mkDash());
-      },
-      { view: 'flywheel', focus: 'suite:arch-oss', window: '6h' },
-      (next, opts) => navs.push({ next, replace: opts?.replace }),
-      { pages, disabledPlugins: disabled } as never,
-    );
-    await r1.flush();
-    assert.deepEqual(navs[0], {
-      next: { view: 'tasks', tab: 'health', window: '6h', focus: 'suite:arch-oss' },
-      replace: true,
-    });
-    // Disabling Tasks live after the redirect shim mounted falls back to standalone Health and stays bound to ctx.params.
-    disabled.value = ['tasks'];
-    r1.emitParams({ view: 'flywheel', window: '24h' });
-    await r1.flush();
-    assert.ok(urls.some((u) => u.includes('/api/flywheel/dashboard?window=24h')), `expected fallback 24h load: ${urls.join(', ')}`);
-    r1.emitParams({ view: 'flywheel', window: '7d' });
-    await r1.flush();
-    assert.ok(urls.some((u) => u.includes('/api/flywheel/dashboard?window=7d')), `expected live ctx.params 7d reload: ${urls.join(', ')}`);
-    const closedBefore = r1.closed;
-    r1.emitParams({ view: 'chat' });
-    assert.ok(r1.closed > closedBefore, 'leaving standalone fallback must deactivate via ctx.params');
-    disabled.value = [];
-    r1.abort();
-
-    // Embedded Tasks -> Health stays mounted and fetches ?include_retired=1 only when toggled on.
-    urls.length = 0;
-    navs.length = 0;
-    const emb = mountFakeController(
       async (url) => {
         urls.push(url);
         if (url.includes('/health')) {
@@ -4833,28 +4758,71 @@ describe('packages/flywheel/ui — M2.2 4-band control plane, M2.1 inline action
               : [],
           });
         }
+        if (url.includes('/triage')) return jsonResp({ ok: true, items: [] });
         return jsonResp(mkDash());
       },
-      { view: 'tasks', tab: 'health', embedded: true },
+      { view: 'flywheel', window: '6h' },
       (next, opts) => navs.push({ next, replace: opts?.replace }),
-      { pages, disabledPlugins: disabled } as never,
+      {
+        pages,
+        disabledPlugins: disabled,
+        keyEngine: { chordsFor: () => [], formatChord: (c: string) => c, attachContext: () => { attached += 1; } },
+      } as never,
     );
-    await emb.flush();
-    assert.equal(navs.length, 0, 'embedded Health must not self-redirect');
+    await r1.flush();
+    assert.equal(navs.length, 0, 'standalone ?view=flywheel must not redirect to Tasks');
+    assert.equal(attached, 0, 'standalone Flywheel must not shadow document.body view.id');
+    assert.ok(urls.some((u) => u.includes('/api/flywheel/dashboard?window=6h')), `expected 6h load: ${urls.join(', ')}`);
     assert.ok(urls.includes('/api/flywheel/health'), `expected default health GET: ${urls.join(', ')}`);
     assert.equal(urls.some((u) => u.includes('include_retired=1')), false, 'retired suites hidden by default');
-    emb.cbs.onToggleIncludeRetired?.(true);
-    await emb.flush();
+
+    r1.cbs.onToggleIncludeRetired?.(true);
+    await r1.flush();
     assert.ok(urls.includes('/api/flywheel/health?include_retired=1'), `expected include_retired=1 GET: ${urls.join(', ')}`);
-    assert.equal(emb.patches.findLast((p) => p.health !== undefined)?.health?.suites[0]?.suite_id, 'old-suite');
-    // Opening a suite drawer while WorkDrawer (task=) is open clears task to prevent double-drawer overlap.
-    emb.emitParams({ view: 'tasks', tab: 'health', embedded: true, task: 'task-6714' });
+    assert.equal(r1.patches.findLast((p) => p.health !== undefined)?.health?.suites[0]?.suite_id, 'old-suite');
+
+    // Brief deep links (?view=flywheel&tab=health&focus=rt-eff and unprefixed tab=triage) stay standalone.
+    r1.emitParams({ view: 'flywheel', tab: 'health', focus: 'rt-eff', window: '7d' });
+    await r1.flush();
+    assert.equal(navs.length, 0, 'tab=health deep link stays on standalone Flywheel');
+    assert.ok(urls.some((u) => u.includes('/api/flywheel/dashboard?window=7d')), `expected live ctx.params 7d reload: ${urls.join(', ')}`);
+    assert.equal(r1.patches.findLast((p) => p.section !== undefined)?.section, 'health');
+    assert.equal(r1.patches.findLast((p) => p.focusTarget !== undefined)?.focusTarget, 'rt-eff');
+
+    r1.emitParams({ view: 'flywheel', tab: 'triage', focus: 'flywheel_binding:abc-1' });
+    await r1.flush();
+    assert.deepEqual(r1.patches.findLast((p) => p.drawerTarget !== undefined)?.drawerTarget, {
+      kind: 'triage',
+      id: 'flywheel_binding:abc-1',
+    });
+    r1.emitParams({ view: 'flywheel', section: 'triage', focus: 'bind-9' });
+    await r1.flush();
+    assert.deepEqual(r1.patches.findLast((p) => p.drawerTarget !== undefined)?.drawerTarget, {
+      kind: 'triage',
+      id: 'bind-9',
+    });
+    r1.emitParams({ view: 'flywheel', tab: 'triage', focus: 'suite:arch-oss' });
+    await r1.flush();
+    assert.deepEqual(r1.patches.findLast((p) => p.drawerTarget !== undefined)?.drawerTarget, {
+      kind: 'suite',
+      id: 'arch-oss',
+    });
+    r1.emitParams({ view: 'flywheel', tab: 'triage', focus: '../bad' });
+    await r1.flush();
+    assert.equal(r1.patches.findLast((p) => p.drawerTarget !== undefined)?.drawerTarget, null);
+
+    // Opening a suite drawer updates standalone ?view=flywheel params (no tab=health).
     navs.length = 0;
-    emb.cbs.onDrawerChange?.({ kind: 'suite', id: 'old-suite' });
+    r1.cbs.onDrawerChange?.({ kind: 'suite', id: 'old-suite' });
     assert.equal(navs.length, 1);
+    assert.equal(navs[0]!.next['view'], 'flywheel');
+    assert.equal(navs[0]!.next['tab'], undefined);
     assert.equal(navs[0]!.next['focus'], 'suite:old-suite');
-    assert.equal(navs[0]!.next['task'], '');
-    emb.abort();
+
+    const closedBefore = r1.closed;
+    r1.emitParams({ view: 'chat' });
+    assert.ok(r1.closed > closedBefore, 'leaving standalone Flywheel must deactivate via ctx.params');
+    r1.abort();
   });
 });
 

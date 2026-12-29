@@ -157,7 +157,6 @@ describe('K3 first-party plugin-owned [[ui.shortcuts]] (task-421)', () => {
       tasks: {
         'tasks.tab.pipeline': '1',
         'tasks.tab.explore': '2',
-        'tasks.tab.health': '3',
         'tasks.cursor.next': 'j',
         'tasks.cursor.prev': 'k',
         'tasks.search': 'Slash',
@@ -218,19 +217,7 @@ describe('K3 first-party plugin-owned [[ui.shortcuts]] (task-421)', () => {
         const canon = s.chord === '' ? '' : keyMod.canonicalizeChord(s.chord);
         assert.notEqual(canon, null, `${plugin}: valid chord ${s.chord}`);
         if (!s.presets || s.presets.includes('minimal')) got[s.command] = canon!;
-        if (s.command === 'tasks.tab.pipeline' || s.command === 'tasks.tab.explore') {
-          assert.equal(
-            s.when,
-            "(view.id == 'tasks' || plugin.tasks.active) && !focus.editable && !focus.capture && !overlay.open",
-            `${s.command} must stay active on Tasks (incl. embedded Health) with safety guard`,
-          );
-        } else if (s.command === 'tasks.tab.health') {
-          assert.equal(
-            s.when,
-            "(view.id == 'tasks' || plugin.tasks.active) && plugin.tasks.health && !focus.editable && !focus.capture && !overlay.open",
-            `${s.command} must require plugin.tasks.health + safety guard`,
-          );
-        } else if (plugin === 'tasks' || plugin === 'diff' || plugin === 'flywheel') {
+        if (plugin === 'tasks' || plugin === 'diff' || plugin === 'flywheel') {
           assert.equal(
             s.when,
             `view.id == '${plugin}' && !focus.editable && !focus.capture && !overlay.open`,
@@ -422,23 +409,17 @@ describe('K3 first-party plugin-owned [[ui.shortcuts]] (task-421)', () => {
       'swarm.chat.mark_read',
     ]);
 
-    // S6 (P2.4): while embedded Tasks -> Health shadows view.id='flywheel', 1/2/3 still switch
-    // Tasks tabs when plugin.tasks.active is set; 3 is gated on plugin.tasks.health and stays inert
-    // on editable/overlay contexts or once plugin.tasks.active clears.
+    // Tasks binds only 1 (Pipeline) and 2 (Explore); 3 is inert, and standalone Flywheel never fires 1/2/3.
     fired.length = 0;
-    engine.setContext('view.id', 'flywheel');
-    engine.setContext('plugin.tasks.active', true);
-    engine.setContext('plugin.tasks.health', true);
+    engine.setContext('view.id', 'tasks');
     assert.equal(engine.handleKeyDown(mkKey('1')), true);
     assert.equal(engine.handleKeyDown(mkKey('2')), true);
-    assert.equal(engine.handleKeyDown(mkKey('3')), true);
-    engine.setContext('plugin.tasks.health', false);
-    assert.equal(engine.handleKeyDown(mkKey('3')), false, '3 inert when Flywheel/Health disabled');
-    assert.equal(engine.handleKeyDown(mkKey('1')), true, '1 still works when Health disabled');
-    engine.setContext('plugin.tasks.active', false);
-    assert.equal(engine.handleKeyDown(mkKey('1')), false, '1 inert outside Tasks');
-    assert.equal(engine.handleKeyDown(mkKey('2')), false, '2 inert outside Tasks');
-    assert.deepEqual(fired, ['tasks.tab.pipeline', 'tasks.tab.explore', 'tasks.tab.health', 'tasks.tab.pipeline']);
+    assert.equal(engine.handleKeyDown(mkKey('3')), false, '3 is unbound on Tasks');
+    engine.setContext('view.id', 'flywheel');
+    assert.equal(engine.handleKeyDown(mkKey('1')), false, '1 inert on standalone Flywheel');
+    assert.equal(engine.handleKeyDown(mkKey('2')), false, '2 inert on standalone Flywheel');
+    assert.equal(engine.handleKeyDown(mkKey('3')), false, '3 inert on standalone Flywheel');
+    assert.deepEqual(fired, ['tasks.tab.pipeline', 'tasks.tab.explore']);
 
     // Disable/re-enable tasks leaves overrides inert while disabled and restores them on re-enable.
     apply(ov, ['tasks']);

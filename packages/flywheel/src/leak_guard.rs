@@ -123,7 +123,7 @@ fn host_boundary_after(bytes: &[u8], end: usize) -> bool {
     }
 }
 
-fn canonical_ip_addr(ip: IpAddr) -> IpAddr {
+pub(crate) fn canonical_ip_addr(ip: IpAddr) -> IpAddr {
     match ip {
         IpAddr::V6(v6) => {
             if let Some(v4) = v6.to_ipv4_mapped() {
@@ -141,7 +141,7 @@ fn canonical_ip_addr(ip: IpAddr) -> IpAddr {
     }
 }
 
-fn embedded_transition_ipv4(v6: Ipv6Addr) -> Option<Ipv4Addr> {
+pub(crate) fn embedded_transition_ipv4(v6: Ipv6Addr) -> Option<Ipv4Addr> {
     let segs = v6.segments();
     if segs[..6] == [0x0064, 0xff9b, 0, 0, 0, 0] {
         let hi = segs[6].to_be_bytes();
@@ -156,7 +156,7 @@ fn embedded_transition_ipv4(v6: Ipv6Addr) -> Option<Ipv4Addr> {
     None
 }
 
-fn is_private_or_loopback_ip(ip: IpAddr) -> bool {
+pub(crate) fn is_private_or_loopback_ip(ip: IpAddr) -> bool {
     match canonical_ip_addr(ip) {
         IpAddr::V4(v4) => {
             let [a, b, _, _] = v4.octets();

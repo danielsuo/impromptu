@@ -749,6 +749,7 @@ mod colocated {
         store: Option<PathBuf>,
         store_from_cli: bool,
         preset_store: Option<PathBuf>,
+        store_socket: Option<PathBuf>,
         config_path: Option<PathBuf>,
         bind: String,
         port: u16,
@@ -913,6 +914,7 @@ mod colocated {
             store: launch.store.as_deref(),
             store_from_cli: launch.store_from_cli,
             preset_store: launch.preset_store.as_deref(),
+            store_socket: launch.store_socket.as_deref(),
             config_path: launch.config_path.as_deref(),
             bind_host: &launch.bind,
             non_loopback,
@@ -1009,10 +1011,16 @@ mod colocated {
         let port = if args.port == 7700 { ui_cfg.port.unwrap_or(args.port) } else { args.port };
         let base_path = impromptu_ui::settings::normalize_base_path(&ui_cfg.base_path)?;
         let auth_token = impromptu_ui::resolve_ui_auth_token(args.auth_token.as_deref(), cfg_ref)?;
+        let store_socket = std::env::var(impromptu_core::state::STORE_SOCKET_ENV)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
         let launch = ColocatedUiLaunch {
             store: store.map(Path::to_path_buf),
             store_from_cli: store.is_some(),
             preset_store: preset_store_path(preset),
+            store_socket: store_socket.clone(),
             config_path,
             bind,
             port,
@@ -1031,9 +1039,6 @@ mod colocated {
         };
         let shutdown = CancellationToken::new();
         let mut handle = start_colocated_ui(&launch, shutdown.clone()).await?;
-        let store_socket = std::env::var_os("IMP_STORE_SOCKET")
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from);
         let _discovery_guard = impromptu::UiDiscoveryGuard::write(
             handle.primary_store_path.as_deref(),
             handle.addr,
@@ -1089,6 +1094,7 @@ mod colocated {
                 store: attached_store.map(Path::to_path_buf),
                 store_from_cli,
                 preset_store: preset_store_path(preset),
+                store_socket: opts.store_socket.map(Path::to_path_buf),
                 config_path,
                 bind: pc.bind.clone(),
                 port: opts.ui_port.unwrap_or(pc.port),
@@ -1111,6 +1117,7 @@ mod colocated {
                 store: attached_store.map(Path::to_path_buf),
                 store_from_cli,
                 preset_store: preset_store_path(preset),
+                store_socket: opts.store_socket.map(Path::to_path_buf),
                 config_path,
                 bind: ui_cfg.bind.unwrap_or_else(|| "127.0.0.1".to_string()),
                 port: opts.ui_port.or(ui_cfg.port).unwrap_or(7700),

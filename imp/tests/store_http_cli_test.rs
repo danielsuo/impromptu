@@ -1540,3 +1540,487 @@ async fn imp_store_http_postgres_17_e2e_and_rolling_restart_if_available() {
     drop(daemon);
     drop(cluster);
 }
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn colocated_store_http_over_unix_socket_e2e_postgres_sqlite_and_fail_closed() {
+    use impromptu::{
+        start_colocated_store_http, ColocatedProxyReq, ColocatedStoreHttpOpts,
+    };
+    use impromptu_core::rpc::{RpcError, RpcErrorCode};
+    use impromptu_store::{
+        run_unix_store_server_with_opts_and_init, socket_admin_token_path, OpenedStore,
+        StoreInitFn, StoreServerOpener, UnixStoreServerOpts, DEFAULT_HUMAN_PRINCIPAL,
+        DEFAULT_STORE_ALIAS, STORE_BACKEND_ENV_TARGET, STORE_SOCKET_BACKEND_ENV, STORE_SOCKET_ENV,
+    };
+    use std::net::{IpAddr, Ipv4Addr};
+    use std::sync::Mutex;
+
+    struct SharedMemOpener {
+        shared: OpenedStore,
+        backend_name: &'static str,
+        accepted_targets: Vec<String>,
+        seen_opens: Arc<Mutex<Vec<StoreOpenParams>>>,
+        open_count: Arc<Mutex<usize>>,
+    }
+
+    impl StoreServerOpener for SharedMemOpener {
+        fn open(&self, params: &StoreOpenParams) -> Result<OpenedStore, RpcError> {
+            self.seen_opens.lock().unwrap().push(params.clone());
+            *self.open_count.lock().unwrap() += 1;
+            let t = params.target.trim();
+            if !self.accepted_targets.is_empty()
+                && !self.accepted_targets.iter().any(|allowed| allowed == t)
+            {
+                return Err(RpcError::new(
+                    RpcErrorCode::InvalidParams,
+                    format!(
+                        "rejected target (secret=postgres://u:supersecret99@127.0.0.1:5432/db): {t}"
+                    ),
+                ));
+            }
+            Ok(OpenedStore {
+                backend: Arc::clone(&self.shared.backend),
+                backend_name: self.backend_name.to_string(),
+                path: None,
+                shared_hooks: self.shared.shared_hooks.clone(),
+            })
+        }
+    }
+
+    // Spawn a Unix-socket daemon mimicking `gimp store --backend postgres --listen pg.sock`
+    // with a `0600 pg.sock.token` sidecar and custom `mutable_tag_prefixes`.
+    let tmp = tempfile::tempdir().unwrap();
+    let auth_dir = tmp.path().join("auth");
+    let pg_sock = tmp.path().join("pg.sock");
+    let redacted_uri =
+        "postgres://impromptu:<redacted>@127.0.0.1:5432/impromptu?schema=impromptu";
+    let pg_shared = MemoryStoreServerOpener
+        .open(&StoreOpenParams { target: "memory://".into(), ..Default::default() })
+        .unwrap();
+    let pg_seen = Arc::new(Mutex::new(Vec::new()));
+    let pg_count = Arc::new(Mutex::new(0usize));
+    let pg_opener: Arc<dyn StoreServerOpener> = Arc::new(SharedMemOpener {
+        shared: pg_shared,
+        backend_name: "postgres",
+        accepted_targets: vec![
+            String::new(),
+            DEFAULT_STORE_ALIAS.to_string(),
+            redacted_uri.to_string(),
+        ],
+        seen_opens: Arc::clone(&pg_seen),
+        open_count: Arc::clone(&pg_count),
+    });
+    let pg_init: StoreInitFn = Arc::new(|store, _cfg| {
+        store.update_protected_writes(|pw| {
+            if !pw.mutable_tag_prefixes.iter().any(|p| p == "sock_tag:") {
+                pw.mutable_tag_prefixes.push("sock_tag:".into());
+            }
+        })?;
+        Ok(())
+    });
+    let pg_sock_srv = pg_sock.clone();
+    let pg_srv = tokio::spawn(async move {
+        run_unix_store_server_with_opts_and_init(
+            "postgres_store",
+            Some("0.1.0"),
+            pg_opener,
+            &pg_sock_srv,
+            UnixStoreServerOpts::default(),
+            Some(pg_init),
+        )
+        .await
+    });
+    let pg_tok = socket_admin_token_path(&pg_sock);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while (!pg_sock.exists() || !pg_tok.exists()) && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(pg_sock.exists() && pg_tok.exists());
+
+    // Live-swarm-like config: `[store] backend = "postgres"`, `[store.postgres]`, no IMP_POSTGRES_URL.
+    let pg_cfg = tmp.path().join("live_swarm.toml");
+    fs::write(
+        &pg_cfg,
+        "[store]\nbackend = \"postgres\"\n\n[store.postgres]\nschema = \"impromptu\"\nscope = \"default\"\n",
+    )
+    .unwrap();
+
+    // Test (a): postgres over unix socket with IMP_POSTGRES_URL unset (both redacted URI and
+    // omitted "default" target), serving /readyz, /api/hello, /api/v1/commit (as human:owner),
+    // and /api/v1/read with allow_remote + allow_unauthenticated.
+    let prev_pg_url = std::env::var_os("IMP_POSTGRES_URL");
+    let prev_db_url = std::env::var_os("IMP_DATABASE_URL");
+    let prev_sock = std::env::var_os(STORE_SOCKET_ENV);
+    let prev_sock_be = std::env::var_os(STORE_SOCKET_BACKEND_ENV);
+    let prev_target = std::env::var_os(STORE_BACKEND_ENV_TARGET);
+    std::env::remove_var("IMP_POSTGRES_URL");
+    std::env::remove_var("IMP_DATABASE_URL");
+    std::env::remove_var(STORE_SOCKET_ENV);
+    std::env::set_var(STORE_SOCKET_BACKEND_ENV, "postgres");
+    std::env::remove_var(STORE_BACKEND_ENV_TARGET);
+
+    let client = Client::new();
+    let redacted_path = PathBuf::from(redacted_uri);
+
+    for (case_label, explicit_store, use_env_sock) in [
+        ("redacted_uri_explicit_sock", Some(redacted_path.as_path()), false),
+        ("omitted_target_env_sock", None, true),
+    ] {
+        if use_env_sock {
+            std::env::set_var(STORE_SOCKET_ENV, &pg_sock);
+        } else {
+            std::env::remove_var(STORE_SOCKET_ENV);
+        }
+        let colocated = start_colocated_store_http(ColocatedStoreHttpOpts {
+            store: explicit_store,
+            store_from_cli: false,
+            preset_store: None,
+            store_socket: if use_env_sock { None } else { Some(&pg_sock) },
+            config_path: Some(&pg_cfg),
+            bind_host: "0.0.0.0",
+            non_loopback: true,
+            allow_remote: true,
+            allow_unauthenticated: true,
+            auth_token: None,
+            device_auth: false,
+            auth_dir: None,
+            default_auth_dir: &auth_dir,
+            ui_base_path: "",
+            public_url: None,
+            cors_origins: &[],
+            trusted_proxies: &[],
+        })
+        .await
+        .unwrap_or_else(|e| panic!("{case_label} failed: {e}"));
+
+        assert_eq!(colocated.default_store(), "default");
+        let store_url = colocated.stores()[0].url.clone();
+        let bearer = colocated
+            .policy()
+            .evaluate(&ColocatedProxyReq {
+                method: "GET",
+                path: "/stores/default/api/auth/status",
+                peer_ip: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+                hosts: &[Some("127.0.0.1:7700")],
+                ..Default::default()
+            })
+            .expect("proxy policy")
+            .inject_bearer()
+            .expect("auto bearer")
+            .to_string();
+
+        // /readyz & /api/hello
+        let readyz = client.get(format!("{store_url}/readyz")).send().await.unwrap();
+        assert_eq!(readyz.status(), StatusCode::OK, "{case_label} /readyz");
+        let hello: Value = client
+            .get(format!("{store_url}/api/hello"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(hello["service"], "impromptu", "{case_label} /api/hello: {hello}");
+        assert_eq!(hello["role"], "store", "{case_label} /api/hello: {hello}");
+        assert_eq!(hello["base_path"], "/stores/default", "{case_label} /api/hello: {hello}");
+
+        // /api/v1/commit as human:owner (never Admin) + /api/v1/read
+        let node_id = format!("sock-{case_label}");
+        let commit_resp = client
+            .post(format!("{store_url}/api/v1/commit"))
+            .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
+            .json(&json!({
+                "ops": [put_node(&node_id, &["message"], DEFAULT_HUMAN_PRINCIPAL, json!({"text": case_label}))]
+            }))
+            .send()
+            .await
+            .unwrap();
+        let commit_status = commit_resp.status();
+        let commit_body_text = commit_resp.text().await.unwrap();
+        assert_eq!(commit_status, StatusCode::OK, "{case_label} commit: {commit_body_text}");
+
+        let read_req = ReadRequest::Read {
+            read: StoreRead::Node { id: node_id.clone() },
+            opts: ReadProjectionOpts::default(),
+        };
+        let read_resp: Value = client
+            .post(format!("{store_url}/api/v1/read"))
+            .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
+            .json(&read_req)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            read_resp["result"]["Node"]["owner"], DEFAULT_HUMAN_PRINCIPAL,
+            "{case_label} read: {read_resp}"
+        );
+        assert_eq!(read_resp["result"]["Node"]["body"]["text"], case_label);
+
+        // Clean shutdown.
+        colocated.shutdown().await;
+    }
+
+    // Test (b): backend mismatch (postgres socket does NOT hijack sqlite --store) and
+    // secondary [[stores]] attachment bypasses the postgres socket.
+    let sec_db = tmp.path().join("secondary.db");
+    let multi_cfg = tmp.path().join("multi.toml");
+    fs::write(
+        &multi_cfg,
+        format!(
+            "[store]\nbackend = \"postgres\"\n\n[store.postgres]\nschema = \"impromptu\"\nscope = \"default\"\n\n[[stores]]\nalias = \"sec_sqlite\"\npath = \"{}\"\n",
+            sec_db.display()
+        ),
+    )
+    .unwrap();
+    let opens_before_multi = *pg_count.lock().unwrap();
+    let multi_colocated = start_colocated_store_http(ColocatedStoreHttpOpts {
+        store: None,
+        store_from_cli: false,
+        preset_store: None,
+        store_socket: Some(&pg_sock),
+        config_path: Some(&multi_cfg),
+        bind_host: "127.0.0.1",
+        non_loopback: false,
+        allow_remote: false,
+        allow_unauthenticated: false,
+        auth_token: None,
+        device_auth: false,
+        auth_dir: None,
+        default_auth_dir: &auth_dir,
+        ui_base_path: "",
+        public_url: None,
+        cors_origins: &[],
+        trusted_proxies: &[],
+    })
+    .await
+    .expect("primary postgres over socket + secondary sqlite direct");
+    assert_eq!(multi_colocated.stores().len(), 2);
+    assert_eq!(
+        *pg_count.lock().unwrap(),
+        opens_before_multi + 1,
+        "only primary postgres store should open over pg.sock, never secondary sqlite"
+    );
+    assert!(sec_db.exists(), "secondary sqlite store must open locally");
+    multi_colocated.shutdown().await;
+
+    // Explicit sqlite --store while IMP_STORE_SOCKET_BACKEND=postgres must NOT hit pg.sock.
+    let override_db = tmp.path().join("override_sqlite.db");
+    let opens_before_override = *pg_count.lock().unwrap();
+    let sqlite_override = start_colocated_store_http(ColocatedStoreHttpOpts {
+        store: Some(&override_db),
+        store_from_cli: true,
+        preset_store: None,
+        store_socket: Some(&pg_sock),
+        config_path: Some(&pg_cfg),
+        bind_host: "127.0.0.1",
+        non_loopback: false,
+        allow_remote: false,
+        allow_unauthenticated: false,
+        auth_token: None,
+        device_auth: false,
+        auth_dir: None,
+        default_auth_dir: &auth_dir,
+        ui_base_path: "",
+        public_url: None,
+        cors_origins: &[],
+        trusted_proxies: &[],
+    })
+    .await
+    .expect("sqlite --store must bypass postgres socket");
+    assert_eq!(
+        *pg_count.lock().unwrap(),
+        opens_before_override,
+        "postgres socket must not intercept sqlite --store"
+    );
+    assert!(override_db.exists());
+    sqlite_override.shutdown().await;
+
+    // Test (c): strict fail-closed on missing/dead socket, bad auth token, and server_mu mismatch.
+    let dead_sock = tmp.path().join("dead.sock");
+    let dead_err = match start_colocated_store_http(ColocatedStoreHttpOpts {
+        store: None,
+        store_from_cli: false,
+        preset_store: None,
+        store_socket: Some(&dead_sock),
+        config_path: Some(&pg_cfg),
+        bind_host: "127.0.0.1",
+        non_loopback: false,
+        allow_remote: false,
+        allow_unauthenticated: false,
+        auth_token: None,
+        device_auth: false,
+        auth_dir: None,
+        default_auth_dir: &auth_dir,
+        ui_base_path: "",
+        public_url: None,
+        cors_origins: &[],
+        trusted_proxies: &[],
+    })
+    .await
+    {
+        Ok(r) => {
+            r.shutdown().await;
+            panic!("dead socket must fail closed");
+        }
+        Err(e) => e,
+    };
+    assert!(dead_err.contains("dead.sock") || dead_err.contains("connect"), "{dead_err}");
+
+    // Bad IMP_STORE_AUTH_TOKEN fails closed without fallback.
+    std::env::set_var("IMP_STORE_AUTH_TOKEN", "human:owner.0000000000000000000000000000000000000000000000000000000000000000");
+    let bad_tok_err = match start_colocated_store_http(ColocatedStoreHttpOpts {
+        store: None,
+        store_from_cli: false,
+        preset_store: None,
+        store_socket: Some(&pg_sock),
+        config_path: Some(&pg_cfg),
+        bind_host: "127.0.0.1",
+        non_loopback: false,
+        allow_remote: false,
+        allow_unauthenticated: false,
+        auth_token: None,
+        device_auth: false,
+        auth_dir: None,
+        default_auth_dir: &auth_dir,
+        ui_base_path: "",
+        public_url: None,
+        cors_origins: &[],
+        trusted_proxies: &[],
+    })
+    .await
+    {
+        Ok(r) => {
+            r.shutdown().await;
+            panic!("bad auth token must fail closed");
+        }
+        Err(e) => e,
+    };
+    std::env::remove_var("IMP_STORE_AUTH_TOKEN");
+    assert!(
+        bad_tok_err.to_ascii_lowercase().contains("auth")
+            || bad_tok_err.to_ascii_lowercase().contains("permission")
+            || bad_tok_err.to_ascii_lowercase().contains("unauthenticated"),
+        "{bad_tok_err}"
+    );
+
+    // server_mu mismatch fails closed when config demands multi_user but remote store is single-user.
+    let mu_cfg = tmp.path().join("mu_pg.toml");
+    fs::write(
+        &mu_cfg,
+        "[store]\nbackend = \"postgres\"\n\n[store.postgres]\nschema = \"impromptu\"\nscope = \"default\"\n\n[plugins.rbac.tenancy]\nmode = \"multi_user\"\nowners = [\"human:alice\"]\n",
+    )
+    .unwrap();
+    let mu_err = match start_colocated_store_http(ColocatedStoreHttpOpts {
+        store: None,
+        store_from_cli: false,
+        preset_store: None,
+        store_socket: Some(&pg_sock),
+        config_path: Some(&mu_cfg),
+        bind_host: "127.0.0.1",
+        non_loopback: false,
+        allow_remote: false,
+        allow_unauthenticated: false,
+        auth_token: Some(ALICE_TOKEN),
+        device_auth: false,
+        auth_dir: None,
+        default_auth_dir: &auth_dir,
+        ui_base_path: "",
+        public_url: None,
+        cors_origins: &[],
+        trusted_proxies: &[],
+    })
+    .await
+    {
+        Ok(r) => {
+            r.shutdown().await;
+            panic!("server_mu mismatch must fail closed");
+        }
+        Err(e) => e,
+    };
+    assert!(mu_err.contains("multi_user"), "{mu_err}");
+
+    // Test (d): sqlite primary with unset IMP_STORE_SOCKET_BACKEND routes over the sqlite socket
+    // (and fails closed if dead rather than falling back to local SQLite).
+    std::env::remove_var(STORE_SOCKET_BACKEND_ENV);
+    std::env::remove_var(STORE_SOCKET_ENV);
+    let sqlite_sock = tmp.path().join("sqlite.sock");
+    let sqlite_db = tmp.path().join("primary_sqlite.db");
+    let sqlite_shared = MemoryStoreServerOpener
+        .open(&StoreOpenParams { target: "memory://".into(), ..Default::default() })
+        .unwrap();
+    let sqlite_seen = Arc::new(Mutex::new(Vec::new()));
+    let sqlite_count = Arc::new(Mutex::new(0usize));
+    let sqlite_opener: Arc<dyn StoreServerOpener> = Arc::new(SharedMemOpener {
+        shared: sqlite_shared,
+        backend_name: "sqlite",
+        accepted_targets: Vec::new(),
+        seen_opens: Arc::clone(&sqlite_seen),
+        open_count: Arc::clone(&sqlite_count),
+    });
+    let sqlite_sock_srv = sqlite_sock.clone();
+    let sqlite_srv = tokio::spawn(async move {
+        run_unix_store_server_with_opts_and_init(
+            "store",
+            Some("0.1.0"),
+            sqlite_opener,
+            &sqlite_sock_srv,
+            UnixStoreServerOpts::default(),
+            None,
+        )
+        .await
+    });
+    let sqlite_tok = socket_admin_token_path(&sqlite_sock);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while (!sqlite_sock.exists() || !sqlite_tok.exists()) && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(sqlite_sock.exists() && sqlite_tok.exists());
+
+    let sqlite_colocated = start_colocated_store_http(ColocatedStoreHttpOpts {
+        store: Some(&sqlite_db),
+        store_from_cli: true,
+        preset_store: None,
+        store_socket: Some(&sqlite_sock),
+        config_path: None,
+        bind_host: "127.0.0.1",
+        non_loopback: false,
+        allow_remote: false,
+        allow_unauthenticated: false,
+        auth_token: None,
+        device_auth: false,
+        auth_dir: None,
+        default_auth_dir: &auth_dir,
+        ui_base_path: "",
+        public_url: None,
+        cors_origins: &[],
+        trusted_proxies: &[],
+    })
+    .await
+    .expect("sqlite primary must open via sqlite.sock when IMP_STORE_SOCKET_BACKEND is unset");
+    assert_eq!(*sqlite_count.lock().unwrap(), 1);
+    assert!(
+        !sqlite_db.exists(),
+        "routing sqlite primary through sqlite.sock must not open local sqlite file directly"
+    );
+    sqlite_colocated.shutdown().await;
+
+    // Restore env before cleaning up background servers.
+    let restore = |k: &str, v: Option<std::ffi::OsString>| match v {
+        Some(val) => std::env::set_var(k, val),
+        None => std::env::remove_var(k),
+    };
+    restore("IMP_POSTGRES_URL", prev_pg_url);
+    restore("IMP_DATABASE_URL", prev_db_url);
+    restore(STORE_SOCKET_ENV, prev_sock);
+    restore(STORE_SOCKET_BACKEND_ENV, prev_sock_be);
+    restore(STORE_BACKEND_ENV_TARGET, prev_target);
+
+    sqlite_srv.abort();
+    let _ = sqlite_srv.await;
+    pg_srv.abort();
+    let _ = pg_srv.await;
+}

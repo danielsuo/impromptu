@@ -625,26 +625,26 @@ describe('Unified Escape & responsive list-detail panes CDP (task-334)', { skip:
     await pressEscape();
     await waitFor(`!window.__impWorkbench.constructions.isOpen()`, 'unfocused construct split dismissed from pane layer');
 
-    // --- Flywheel (legacy redirect -> Tasks Health), Settings & dynamic [[ui.pages]] filter-preserving Escape ---
+    // --- Flywheel, Settings & dynamic [[ui.pages]] filter-preserving Escape ---
     await ev(`window.__impWorkbench.setParams({ view: 'flywheel', focus: 's1', executor: 'local' }, { history: 'push' });`);
-    await waitFor(`window.__impWorkbench.params.peek().view === 'tasks' && window.__impWorkbench.params.peek().tab === 'health' && window.__impWorkbench.params.peek().focus === 's1' && Boolean(document.querySelector('#pane-tasks imp-flywheel-view'))`, 'flywheel redirected to tasks health focus');
+    await waitFor(`window.__impWorkbench.params.peek().view === 'flywheel' && window.__impWorkbench.params.peek().focus === 's1' && Boolean(document.querySelector('#flywheel imp-flywheel-view'))`, 'flywheel focus');
     await pressEscape();
     await waitFor(`!window.__impWorkbench.params.peek().focus`, 'flywheel Escape clears focus');
     assert.deepEqual(
-      await ev<{ view: string; tab: string; executor: string }>(`const p = window.__impWorkbench.params.peek(); return { view: p.view, tab: p.tab, executor: p.executor };`),
-      { view: 'tasks', tab: 'health', executor: 'local' },
-      'flywheel Escape stays on tasks health and keeps executor filter',
+      await ev<{ view: string; executor: string }>(`const p = window.__impWorkbench.params.peek(); return { view: p.view, executor: p.executor };`),
+      { view: 'flywheel', executor: 'local' },
+      'flywheel Escape stays on flywheel and keeps executor filter',
     );
     const fwHistBefore = await ev<number>('return history.length;');
     await pressEscape();
     await waitFor(`!window.__impWorkbench.params.peek().executor`, 'second Escape at flywheel root clears executor filter');
     assert.deepEqual(
-      await ev<{ view: string; tab: string; executor: string; histDelta: number }>(`const p = window.__impWorkbench.params.peek(); return { view: p.view, tab: p.tab, executor: p.executor, histDelta: history.length - ${fwHistBefore} };`),
-      { view: 'tasks', tab: 'health', executor: '', histDelta: 0 },
+      await ev<{ view: string; executor: string; histDelta: number }>(`const p = window.__impWorkbench.params.peek(); return { view: p.view, executor: p.executor, histDelta: history.length - ${fwHistBefore} };`),
+      { view: 'flywheel', executor: '', histDelta: 0 },
       'second Escape at flywheel root clears executor filter via replaceState',
     );
     await pressEscape();
-    assert.equal(await ev<string>('return window.__impWorkbench.params.peek().view;'), 'tasks', 'third Escape is a no-op');
+    assert.equal(await ev<string>('return window.__impWorkbench.params.peek().view;'), 'flywheel', 'third Escape is a no-op');
 
     await ev(`window.__impWorkbench.setParams({ view: 'settings', section: 'models', q: 'theme' }, { history: 'push' });`);
     await waitFor(`window.__impWorkbench.params.peek().view === 'settings' && window.__impWorkbench.params.peek().section === 'models'`, 'settings section');
@@ -1043,9 +1043,9 @@ describe('Unified Escape & responsive list-detail panes CDP (task-334)', { skip:
     await pressEscape();
     await waitFor(`!new URLSearchParams(location.search).get('q') && !new URLSearchParams(location.search).get('status')`, 'agents filters cleared');
 
-    // --- 4b. Flywheel (redirected to Tasks Health): focus unwind keeps executor/source/window -> Escape clears facets (replaceState) -> no-op ---
+    // --- 4b. Flywheel: focus unwind keeps executor/source/window -> Escape clears facets (replaceState) -> no-op ---
     await navigate('/?view=flywheel&window=4d&focus=s1&executor=local&source=ci');
-    await waitFor(`Boolean(document.querySelector('#pane-tasks imp-flywheel-view[data-imp-page-search]'))`, 'flywheel ready');
+    await waitFor(`Boolean(document.querySelector('#flywheel [data-imp-page-search]'))`, 'flywheel ready');
     await ev(`document.activeElement?.blur?.();`);
     await pressEscape();
     await waitFor(`!window.__impWorkbench.params.peek().focus`, 'flywheel focus unwound');
@@ -1058,8 +1058,8 @@ describe('Unified Escape & responsive list-detail panes CDP (task-334)', { skip:
     await pressEscape();
     await waitFor(`!window.__impWorkbench.params.peek().executor && !window.__impWorkbench.params.peek().source`, 'flywheel facets cleared');
     assert.deepEqual(
-      await ev<{ view: string; tab: string; win: string; d: number }>(`const p = window.__impWorkbench.params.peek(); return { view: p.view, tab: p.tab, win: p.window, d: history.length - ${fwHist} };`),
-      { view: 'tasks', tab: 'health', win: '4d', d: 0 },
+      await ev<{ view: string; win: string; d: number }>(`const p = window.__impWorkbench.params.peek(); return { view: p.view, win: p.window, d: history.length - ${fwHist} };`),
+      { view: 'flywheel', win: '4d', d: 0 },
       'flywheel filter clear preserves view & window via replaceState',
     );
     const fwNoop = await ev<boolean>(`const e = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }); document.dispatchEvent(e); return e.defaultPrevented;`);

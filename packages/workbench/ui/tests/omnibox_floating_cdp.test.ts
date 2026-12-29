@@ -671,7 +671,7 @@ describe('desktop floating omnibox CDP (task-323)', { skip: SKIP }, () => {
       { name: 'tasks-detail', path: null, sc: '#pane-tasks-detail .imp-tasks-detail', padEl: '#pane-tasks-detail .imp-tasks-detail', last: '#pane-tasks-detail .imp-tasks-detail-footer', ready: 'true', checkSep: null, docked: true },
       { name: 'agents-list', path: '/?view=agents', sc: '#agents imp-list.swarm-agents-list', padEl: '#agents imp-list.swarm-agents-list', last: '#agents .swarm-agent-row', ready: `Boolean(document.querySelector('#agents .swarm-agent-row'))`, checkSep: null, docked: false },
       { name: 'agents-detail', path: '/?view=agents&agent=agent-01', sc: '#agents imp-scroll.swarm-agent-detail', padEl: '#agents .swarm-agent-detail > imp-stack', last: '#agents .swarm-agent-detail > imp-stack > *:not([hidden])', ready: `Boolean(document.querySelector('#agents .swarm-agent-detail:not([hidden]) header:not([hidden])'))`, checkSep: null, docked: true },
-      { name: 'flywheel', path: '/?view=tasks&tab=health', sc: '#pane-tasks .fw-scroll', padEl: '#pane-tasks .fw-wrap', last: '#pane-tasks .fw-wrap > *:not([hidden])', ready: `Boolean(document.querySelector('#pane-tasks .fw-wrap'))`, checkSep: null, docked: false },
+      { name: 'flywheel', path: '/?view=flywheel', sc: '#flywheel .fw-scroll', padEl: '#flywheel .fw-wrap', last: '#flywheel .fw-wrap > *:not([hidden])', ready: `Boolean(document.querySelector('#flywheel .fw-wrap'))`, checkSep: null, docked: false },
       { name: 'quota', path: '/?view=quota', sc: '#quota imp-models-quota-view', padEl: '#quota imp-models-quota-view', last: '#quota imp-models-quota-view > *:not([hidden]):not(imp-models-quota-drawer)', ready: `Boolean(document.querySelector('#quota imp-models-quota-view'))`, checkSep: null, docked: false },
       { name: 'settings', path: '/?view=settings', sc: '#settings .imp-wb-settings', padEl: '#settings .imp-wb-settings-body', last: '#settings .imp-wb-settings-body > *:not([hidden])', ready: `Boolean(document.querySelector('#settings [data-disc-key="cat:appearance"]'))`, checkSep: null, docked: false },
     ] as const;
@@ -859,7 +859,7 @@ describe('desktop floating omnibox CDP (task-323)', { skip: SKIP }, () => {
     assert.deepEqual(errors, [], `unexpected runtime/HTTP errors: ${errors.join('; ')}`);
   });
 
-  it('S6: single Brief amber badge, drawer-docked omnibox with explicit target, Health 1/2/3 chords, and Explore/Compass layout (1440/851/443 dark+light)', async () => {
+  it('S6: single Brief amber badge, drawer-docked omnibox with explicit target, Tasks 1/2 chords (3 inert), and Explore/Compass layout (1440/851/443 dark+light)', async () => {
     errors.length = 0;
     // Seed a blocked owner-decision task (drives Brief amber badge + blocked_count without red Tasks pill),
     // an in_review task (with 0 live reviewer actors), and a drifted shared-thread Explore workstream.
@@ -905,7 +905,7 @@ describe('desktop floating omnibox CDP (task-323)', { skip: SKIP }, () => {
       const sh = document.getElementById('shell');
       const bb = document.getElementById('pane-bottombar');
       const vw = document.getElementById('views');
-      const det = document.querySelector('#pane-tasks-detail:not([hidden]) .imp-tasks-detail, #pane-brief-detail:not([hidden]), #pane-tasks imp-drawer[open]');
+      const det = document.querySelector('#pane-tasks-detail:not([hidden]) .imp-tasks-detail, #pane-brief-detail:not([hidden]), #flywheel imp-drawer[open]');
       const wrap = document.querySelector('.imp-wb-omnibox');
       const box = document.getElementById('workbench-omnibox');
       const tgt = box?.querySelector('[data-part="target"]');
@@ -1055,36 +1055,45 @@ describe('desktop floating omnibox CDP (task-323)', { skip: SKIP }, () => {
     await waitFrames(4);
     await shot('s6_pipeline_1440x900_dark.png');
 
-    // 5. Tasks -> Health: 1/2/3 chords switch tabs while focused inside Health, and inline <imp-drawer> docks omnibox.
-    await cdp.send('Page.navigate', { url: `${baseUrl}/?view=tasks&tab=health` });
-    await waitFor(`Boolean(document.querySelector('#pane-tasks .fw-wrap')?.textContent?.includes('No active health suites') && document.querySelector('#pane-tasks imp-drawer'))`, 'S6 Health settled');
-    await waitFrames(4);
-    const hasFwDrawer = await ev<boolean>(`
-      const d = document.querySelector('#pane-tasks imp-drawer');
-      if (!d || typeof d.show !== 'function') return false;
-      d.show();
-      return true;
-    `);
-    assert.equal(hasFwDrawer, true, 'Health view exposes upgraded <imp-drawer>');
-    await waitFrames(4);
-    const hd = await readDock();
-    assert.equal(hd.docked, true, 'Health inline imp-drawer docks omnibox');
-    assert.equal(hd.gridRow, '3', 'Health inline imp-drawer moves omnibox to grid-row 3');
-    assert.equal(hd.mainReserve, '0px', 'Health inline imp-drawer resets --_shell-main-reserve-bottom to 0px');
-    assert.equal(hd.targetHidden, false, 'Health inline imp-drawer shows explicit destination pill');
-    assert.equal(hd.dest, 'Message #main', 'Health inline imp-drawer names #main destination');
-    await shot('s6_health_drawer_1440x900_dark.png');
-    await ev(`document.querySelector('#pane-tasks imp-drawer')?.close('programmatic');`);
-    await waitFrames(4);
-    const hc = await readDock();
-    assert.equal(hc.docked, false, 'closing Health drawer restores floating omnibox');
-    assert.equal(hc.gridRow, '2', 'closing Health drawer returns omnibox to grid-row 2');
+    // 5. Tasks binds only 1/2 (3 inert); standalone Flywheel inline <imp-drawer> docks omnibox and ignores 1/2.
     const pressKey = async (k: string) => {
       await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: k, code: `Digit${k}`, text: k });
       await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: k, code: `Digit${k}` });
     };
+    await ev(`document.activeElement?.blur?.();`);
+    await pressKey('2');
+    await waitFor(`new URLSearchParams(location.search).get('tab') === 'explore'`, 'chord 2 -> Explore');
+    await pressKey('3');
+    await waitFrames(2);
+    assert.equal(await ev<string | null>(`return new URLSearchParams(location.search).get('tab');`), 'explore', 'chord 3 is inert on Tasks');
+    await pressKey('1');
+    await waitFor(`new URLSearchParams(location.search).get('tab') === 'pipeline'`, 'chord 1 -> Pipeline');
+
+    await cdp.send('Page.navigate', { url: `${baseUrl}/?view=flywheel` });
+    await waitFor(`Boolean(document.querySelector('#flywheel .fw-wrap')?.textContent?.includes('No active health suites') && document.querySelector('#flywheel imp-drawer'))`, 'S6 Flywheel settled');
+    await waitFrames(4);
+    const hasFwDrawer = await ev<boolean>(`
+      const d = document.querySelector('#flywheel imp-drawer');
+      if (!d || typeof d.show !== 'function') return false;
+      d.show();
+      return true;
+    `);
+    assert.equal(hasFwDrawer, true, 'Flywheel view exposes upgraded <imp-drawer>');
+    await waitFrames(4);
+    const hd = await readDock();
+    assert.equal(hd.docked, true, 'Flywheel inline imp-drawer docks omnibox');
+    assert.equal(hd.gridRow, '3', 'Flywheel inline imp-drawer moves omnibox to grid-row 3');
+    assert.equal(hd.mainReserve, '0px', 'Flywheel inline imp-drawer resets --_shell-main-reserve-bottom to 0px');
+    assert.equal(hd.targetHidden, false, 'Flywheel inline imp-drawer shows explicit destination pill');
+    assert.equal(hd.dest, 'Message #main', 'Flywheel inline imp-drawer names #main destination');
+    await shot('s6_health_drawer_1440x900_dark.png');
+    await ev(`document.querySelector('#flywheel imp-drawer')?.close('programmatic');`);
+    await waitFrames(4);
+    const hc = await readDock();
+    assert.equal(hc.docked, false, 'closing Flywheel drawer restores floating omnibox');
+    assert.equal(hc.gridRow, '2', 'closing Flywheel drawer returns omnibox to grid-row 2');
     const fwFocus = await ev<{ inWrap: boolean; fwWhen: boolean | null }>(`
-      const wrap = document.querySelector('#pane-tasks .fw-wrap');
+      const wrap = document.querySelector('#flywheel .fw-wrap');
       const btn = [...(wrap?.querySelectorAll('button:not([disabled]), [role="tab"], [tabindex="0"]') ?? [])]
         .find((el) => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0 && !el.closest('[hidden],[inert]'); });
       btn?.focus();
@@ -1095,14 +1104,12 @@ describe('desktop floating omnibox CDP (task-323)', { skip: SKIP }, () => {
         fwWhen: typeof ke?.evaluateWhen === 'function' ? Boolean(ke.evaluateWhen("view.id == 'flywheel'", ae)) : null,
       };
     `);
-    assert.equal(fwFocus.inWrap, true, 'focus must sit inside #pane-tasks .fw-wrap before pressing 1');
-    if (fwFocus.fwWhen !== null) assert.equal(fwFocus.fwWhen, true, 'Health subtree shadows view.id == flywheel');
+    assert.equal(fwFocus.inWrap, true, 'focus must sit inside #flywheel .fw-wrap before pressing 1/2');
+    if (fwFocus.fwWhen !== null) assert.equal(fwFocus.fwWhen, true, 'standalone Flywheel has native view.id == flywheel');
     await pressKey('1');
-    await waitFor(`new URLSearchParams(location.search).get('tab') === 'pipeline'`, 'chord 1 from Health -> Pipeline');
     await pressKey('2');
-    await waitFor(`new URLSearchParams(location.search).get('tab') === 'explore'`, 'chord 2 -> Explore');
-    await pressKey('3');
-    await waitFor(`new URLSearchParams(location.search).get('tab') === 'health'`, 'chord 3 -> Health');
+    await waitFrames(2);
+    assert.equal(await ev<string | null>(`return new URLSearchParams(location.search).get('view');`), 'flywheel', 'chords 1/2 do not hijack standalone Flywheel into Tasks');
 
     // 6. Brief view shows single amber badge (0 red Tasks pill) & Brief detail drawer docks omnibox with explicit destination.
     await cdp.send('Page.navigate', { url: `${baseUrl}/?view=brief` });

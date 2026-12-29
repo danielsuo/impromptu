@@ -1034,7 +1034,7 @@ export interface FlywheelWidgetHost {
   readonly prefetch?: PrefetchScheduler;
   readonly storage?: IdbStorage | null;
   readonly registerCommand?: (spec: CommandSpec, signal?: AbortSignal) => (() => void) | void;
-  readonly keyEngine?: Pick<KeyEngine, 'chordsFor' | 'formatChord'> & Partial<Pick<KeyEngine, 'attachContext'>>;
+  readonly keyEngine?: Pick<KeyEngine, 'chordsFor' | 'formatChord'>;
   readonly registerActionExecutor?: (
     kind: string,
     fn: OutboxActionExecutor,
@@ -1043,8 +1043,6 @@ export interface FlywheelWidgetHost {
   readonly platform?: PlatformAdapter;
   readonly getStoreId?: () => string;
   readonly getViewerUserName?: () => string | null | undefined;
-  readonly pages?: ReadonlySignal<readonly { readonly id: string; readonly plugin?: string }[]>;
-  readonly disabledPlugins?: ReadonlySignal<readonly string[]>;
   readonly loadingDelayMs?: number;
   readonly onController?: (controller: FlywheelActionController) => void;
 }
@@ -1147,48 +1145,6 @@ export function resolveFlywheelPipelineRedirect(
   } else if (rawFocus) {
     const parsed = parseFlywheelDrawerTarget(rawFocus);
     if (parsed?.kind === 'task') out['task'] = parsed.id;
-  }
-  return out;
-}
-
-/**
- * Maps legacy `/?view=flywheel` deep links to canonical `/?view=tasks&tab=health` route params,
- * preserving validated suite/triage/finding focus and filter facets (returns `null` when embedded
- * or on non-flywheel views; pipeline and `task:` targets are handled by
- * {@link resolveFlywheelPipelineRedirect}).
- */
-export function resolveFlywheelHealthRedirect(
-  params: Readonly<Record<string, unknown>>,
-  legacyDrawer?: string,
-): Record<string, string> | null {
-  if (params['embedded'] === true) return null;
-  if (trimStr(params['view']) !== 'flywheel') return null;
-  const out: Record<string, string> = { view: 'tasks', tab: 'health' };
-  const rawWin = trimStr(params['window']).toLowerCase();
-  if (rawWin === '6h' || rawWin === '24h' || rawWin === '4d' || rawWin === '7d') {
-    out['window'] = rawWin;
-  }
-  const sec = normalizeFlywheelSection(params['section'], params['tab']);
-  if (sec === 'sources') out['section'] = sec;
-  const ex = normalizeFlywheelFacet(params['executor']);
-  if (ex !== 'all') out['executor'] = ex;
-  const src = normalizeFlywheelFacet(params['source']);
-  if (src !== 'all') out['source'] = src;
-  const rawScope = trimStr(params['scope']);
-  if (rawScope && !rawScope.includes('..') && LEGACY_PIPELINE_ID_RE.test(rawScope)) {
-    out['scope'] = rawScope;
-  }
-  const rawFocus = trimStr(params['focus']) || trimStr(params['drawer']) || trimStr(legacyDrawer);
-  if (rawFocus) {
-    const isTriage = trimStr(params['tab']).toLowerCase() === 'triage'
-      || trimStr(params['section']).toLowerCase() === 'triage';
-    const parsed = parseFlywheelDrawerTarget(rawFocus)
-      ?? (isTriage ? parseFlywheelDrawerTarget(`triage:${rawFocus}`) : null);
-    if (parsed && parsed.kind !== 'task') {
-      out['focus'] = serializeFlywheelDrawerTarget(parsed);
-    } else if (!parsed && !rawFocus.includes('..') && LEGACY_PIPELINE_ID_RE.test(rawFocus)) {
-      out['focus'] = rawFocus;
-    }
   }
   return out;
 }
@@ -2376,68 +2332,10 @@ export function registerWidgets(registry: WidgetRegistry, host?: FlywheelWidgetH
     trust: 'first-party',
     replace: true,
     ...(host?.signal ? { signal: host.signal } : {}),
-    factory: function mountDashboard(root: HTMLElement, ctx: WidgetContext): void {
+    factory(root: HTMLElement, ctx: WidgetContext): void {
+      defineFlywheelView();
       const doc = root.ownerDocument;
       const win = doc.defaultView;
-      const hasTasksShellPage = (): boolean => {
-        if (host?.pages) {
-          const dis = host.disabledPlugins?.peek() ?? [];
-          return !dis.includes('tasks') && host.pages.peek().some((pg) => pg.id === 'tasks');
-        }
-        return Boolean(doc.querySelector?.('[data-wb-view="tasks"]:not([data-wb-disabled="true"])'));
-      };
-      const readLegacyDrawerParam = (p: Readonly<Record<string, unknown>>): string => {
-        const fromParam = trimStr(p['drawer']);
-        if (fromParam) return fromParam;
-        if (typeof p['view'] === 'string' && p['view'] !== 'flywheel') return '';
-        const search = win?.location?.search;
-        return typeof search === 'string' && search ? (new URLSearchParams(search).get('drawer') ?? '').trim() : '';
-      };
-      const clearLegacyDrawerUrl = (): void => {
-        const loc = win?.location;
-        if (!loc || typeof loc.search !== 'string' || !loc.search || typeof win?.history?.replaceState !== 'function') return;
-        const qs = new URLSearchParams(loc.search);
-        if (!qs.has('drawer')) return;
-        qs.delete('drawer');
-        const q = qs.toString();
-        win.history.replaceState(win.history.state ?? null, '', `${loc.pathname}${q ? `?${q}` : ''}${loc.hash ?? ''}`);
-      };
-      const initParams = ctx.params.peek();
-      const embedded = initParams['embedded'] === true;
-      // Legacy `/?view=flywheel` route shim: when Tasks is enabled in the shell, redirect
-      // straight to `/?view=tasks&tab=health` (or pipeline/task target) without mounting a
-      // second hidden `<imp-flywheel-view>`, duplicate keybindings, or SSE/IDB subscriptions.
-      if (!embedded && host?.navigate && hasTasksShellPage() && trimStr(initParams['view']) === 'flywheel') {
-        const nav = host.navigate;
-        let lastSig = '';
-        const forward = (p: Readonly<Record<string, unknown>>): boolean => {
-          if (ctx.signal.aborted || trimStr(p['view']) !== 'flywheel') { lastSig = ''; return false; }
-          if (!hasTasksShellPage()) return false;
-          const dr = readLegacyDrawerParam(p);
-          const target = resolveFlywheelPipelineRedirect(p, dr) ?? resolveFlywheelHealthRedirect(p, dr);
-          if (!target) return false;
-          const sig = Object.entries(target).map(([k, v]) => `${k}=${v}`).join('&');
-          if (sig === lastSig) return true;
-          lastSig = sig;
-          clearLegacyDrawerUrl();
-          nav(target, { replace: true });
-          return true;
-        };
-        if (forward(initParams)) {
-          root.replaceChildren();
-          const stop = ctx.params.subscribe((p) => {
-            if (trimStr(p['view']) === 'flywheel' && !hasTasksShellPage()) {
-              stop();
-              mountDashboard(root, ctx);
-              return;
-            }
-            forward(p);
-          });
-          ctx.signal.addEventListener('abort', stop, { once: true });
-          return;
-        }
-      }
-      defineFlywheelView();
       const client = host?.client;
       const loadingDelayMs =
         typeof host?.loadingDelayMs === 'number' &&
@@ -2483,31 +2381,44 @@ export function registerWidgets(registry: WidgetRegistry, host?: FlywheelWidgetH
       const bumpConflictTick = (): void => { conflictRevisionTick.value = conflictRevisionTick.peek() + 1; };
       const currentSeq = (): number => ctx.chromeSummary?.peek()?.seq ?? 0;
 
+      const initParams = ctx.params.peek();
       let lastParamSelfId = trimStr(initParams['selfId']);
       const currentViewer = (): string =>
         lastParamSelfId || trimStr(host?.getViewerUserName?.());
       let windowId: FlywheelWindowId = normalizeFlywheelWindow(initParams['window']);
       let executor = parseExecutor(initParams);
       let source = parseSource(initParams);
-      const isParamsActive = (p: Readonly<Record<string, unknown>>): boolean => {
-        const v = p['view'];
-        if (typeof v !== 'string') return true;
-        if (embedded) return v === 'tasks' && trimStr(p['tab']).toLowerCase() === 'health';
-        return v === 'flywheel';
+      let section: FlywheelSectionId = normalizeFlywheelSection(initParams['section'], initParams['tab']);
+      const readLegacyDrawerParam = (p: Readonly<Record<string, unknown>>): string => {
+        const fromParam = trimStr(p['drawer']);
+        if (fromParam) return fromParam;
+        if (typeof p['view'] === 'string' && p['view'] !== 'flywheel') return '';
+        const search = win?.location?.search;
+        return typeof search === 'string' && search ? (new URLSearchParams(search).get('drawer') ?? '').trim() : '';
       };
-      let section: FlywheelSectionId = normalizeFlywheelSection(initParams['section'], embedded ? undefined : initParams['tab']);
+      const clearLegacyDrawerUrl = (): void => {
+        const loc = win?.location;
+        if (!loc || typeof loc.search !== 'string' || !loc.search || typeof win?.history?.replaceState !== 'function') return;
+        const qs = new URLSearchParams(loc.search);
+        if (!qs.has('drawer')) return;
+        qs.delete('drawer');
+        const q = qs.toString();
+        win.history.replaceState(win.history.state ?? null, '', `${loc.pathname}${q ? `?${q}` : ''}${loc.hash ?? ''}`);
+      };
       const rawInitFocus = trimStr(initParams['focus']);
       const rawInitDrawer = readLegacyDrawerParam(initParams);
-      const initRedirect = embedded ? null : resolveFlywheelPipelineRedirect(initParams, rawInitDrawer);
-      const initHealthRedirect = !embedded && !initRedirect ? resolveFlywheelHealthRedirect(initParams, rawInitDrawer) : null;
-      const parseLocalDrawer = (raw: string): FlywheelDrawerTarget | null => {
-        const dt = parseFlywheelDrawerTarget(raw);
+      const initRedirect = resolveFlywheelPipelineRedirect(initParams, rawInitDrawer);
+      const parseLocalDrawer = (raw: string, p: Readonly<Record<string, unknown>>): FlywheelDrawerTarget | null => {
+        const isTriage = trimStr(p['tab']).toLowerCase() === 'triage'
+          || trimStr(p['section']).toLowerCase() === 'triage';
+        const dt = parseFlywheelDrawerTarget(raw)
+          ?? (isTriage && raw ? parseFlywheelDrawerTarget(`triage:${raw}`) : null);
         return dt?.kind === 'task' ? null : dt;
       };
       let activeDrawer: FlywheelDrawerTarget | null =
-        ((initRedirect && isTasksViewAvailable(doc)) || (initHealthRedirect && hasTasksShellPage())) && host?.navigate
+        initRedirect && isTasksViewAvailable(doc) && host?.navigate
           ? null
-          : parseLocalDrawer(rawInitFocus || rawInitDrawer);
+          : parseLocalDrawer(rawInitFocus || rawInitDrawer, initParams);
       let focusParam = activeDrawer ? '' : rawInitFocus;
       let lastRedirectSig = '';
       let activeTriageDetail: FlywheelTriageDetail | null = null;
@@ -2521,22 +2432,7 @@ export function registerWidgets(registry: WidgetRegistry, host?: FlywheelWidgetH
           : false;
       let drawerDocked = computeDrawerDocked();
       let mobileLayout = computeMobileLayout();
-      let viewActive = isParamsActive(initParams);
-      let embKeyCtxAc: AbortController | null = null;
-      const syncEmbKeyCtx = (on: boolean): void => {
-        const attach = embedded ? host?.keyEngine?.attachContext : undefined;
-        if (!attach || !doc.body) return;
-        if (on && !ctx.signal.aborted) {
-          if (embKeyCtxAc) return;
-          embKeyCtxAc = new AbortController();
-          attach(doc.body, { 'view.id': 'flywheel' }, { signal: embKeyCtxAc.signal });
-        } else if (embKeyCtxAc) {
-          embKeyCtxAc.abort();
-          embKeyCtxAc = null;
-        }
-      };
-      syncEmbKeyCtx(viewActive && !trimStr(initParams['task']));
-      ctx.signal.addEventListener('abort', () => syncEmbKeyCtx(false), { once: true });
+      let viewActive = typeof initParams['view'] !== 'string' || initParams['view'] === 'flywheel';
       let needsReloadOnActivate = false;
 
       let activeViewer = currentViewer();
@@ -3060,9 +2956,7 @@ export function registerWidgets(registry: WidgetRegistry, host?: FlywheelWidgetH
       const pushParams = (patch: Record<string, string>, replace = false): void => {
         clearLegacyDrawerUrl();
         if (!host?.navigate) return;
-        const next: Record<string, string> = embedded
-          ? { view: 'tasks', tab: 'health', window: windowId }
-          : { view: 'flywheel', window: windowId };
+        const next: Record<string, string> = { view: 'flywheel', window: windowId };
         if (executor !== 'all') next['executor'] = executor;
         if (source !== 'all') next['source'] = source;
         if (section) next['section'] = section;
@@ -3081,18 +2975,8 @@ export function registerWidgets(registry: WidgetRegistry, host?: FlywheelWidgetH
         legacyDrawer: string,
         syncNotice = false,
       ): boolean => {
-        if (embedded) return false;
         const target = resolveFlywheelPipelineRedirect(p, legacyDrawer);
         if (!target) {
-          const healthTarget = resolveFlywheelHealthRedirect(p, legacyDrawer);
-          if (healthTarget && hasTasksShellPage() && host?.navigate) {
-            const hSig = Object.entries(healthTarget).map(([k, v]) => `${k}=${v}`).join('&');
-            if (hSig === lastRedirectSig) return true;
-            lastRedirectSig = hSig;
-            clearLegacyDrawerUrl();
-            host.navigate(healthTarget, { replace: true });
-            return true;
-          }
           lastRedirectSig = '';
           return false;
         }
@@ -4658,26 +4542,17 @@ export function registerWidgets(registry: WidgetRegistry, host?: FlywheelWidgetH
           if (next?.kind === 'task') {
             const parsed = parseFlywheelDrawerTarget(`task:${next.id}`);
             if (!parsed) return;
-            if (isTasksViewAvailable(doc) && host?.navigate) {
-              if (embedded) {
-                activeDrawer = null;
-                view.closeDrawer({ emit: false, restoreFocus: false });
-                host.navigate({ view: 'tasks', tab: 'health', task: parsed.id, focus: '' });
-              } else {
-                host.navigate({ view: 'tasks', task: parsed.id });
-              }
-            }
+            if (isTasksViewAvailable(doc) && host?.navigate) host.navigate({ view: 'tasks', task: parsed.id });
             else setActErr(FLYWHEEL_TASK_MOVED_MSG);
             return;
           }
           if (sameFlywheelDrawerTarget(activeDrawer, next)) return;
           activeDrawer = next;
           if (next) focusParam = '';
-          const curP = ctx.params.peek();
+          const hadDrawerParam = Boolean(trimStr(ctx.params.peek()['drawer']));
           pushParams({
             focus: serializeFlywheelDrawerTarget(next),
-            ...(trimStr(curP['drawer']) ? { drawer: '' } : {}),
-            ...(embedded && next && trimStr(curP['task']) ? { task: '' } : {}),
+            ...(hadDrawerParam ? { drawer: '' } : {}),
           });
           hydrateDrawerTarget(next, { skipSuiteIfFull: true });
         },
@@ -4712,7 +4587,6 @@ export function registerWidgets(registry: WidgetRegistry, host?: FlywheelWidgetH
             setActErr(next['tab'] === 'pipeline' ? FLYWHEEL_PIPELINE_MOVED_MSG : FLYWHEEL_TASK_MOVED_MSG);
             return;
           }
-          if (embedded && next['view'] === 'tasks' && next['task']) activeDrawer = null;
           if (host?.navigate) host.navigate(next);
           else if (win) win.location.assign(url);
         },
@@ -4817,7 +4691,6 @@ export function registerWidgets(registry: WidgetRegistry, host?: FlywheelWidgetH
         section,
         drawerDocked,
         mobileLayout,
-        embedded,
         canQueueOfflineTriage,
         offline: lastOffline,
         connectionState: lastConn,
@@ -4870,9 +4743,8 @@ export function registerWidgets(registry: WidgetRegistry, host?: FlywheelWidgetH
       const unsubParams = ctx.params.subscribe((p) => {
         lastParamSelfId = trimStr(p['selfId']);
         const scopeChanged = syncScopeIfChanged(ctx.state.sync?.peek(), currentViewer());
-        if (!isParamsActive(p)) {
+        if (typeof p['view'] === 'string' && p['view'] !== 'flywheel') {
           viewActive = false;
-          syncEmbKeyCtx(false);
           pfCancel();
           lastRedirectSig = '';
           if (scopeChanged) needsReloadOnActivate = true;
@@ -4881,7 +4753,6 @@ export function registerWidgets(registry: WidgetRegistry, host?: FlywheelWidgetH
         }
         const wasInactive = !viewActive;
         viewActive = true;
-        syncEmbKeyCtx(!trimStr(p['task']));
         const rawFoc = trimStr(p['focus']);
         const rawDrw = readLegacyDrawerParam(p);
         if (handlePipelineRedirect(p, rawDrw)) {
@@ -4891,8 +4762,8 @@ export function registerWidgets(registry: WidgetRegistry, host?: FlywheelWidgetH
         const nw = normalizeFlywheelWindow(p['window']);
         const ne = parseExecutor(p);
         const ns = parseSource(p);
-        const nsec = normalizeFlywheelSection(p['section'], embedded ? undefined : p['tab']);
-        const ndrawer = parseLocalDrawer(rawFoc || rawDrw);
+        const nsec = normalizeFlywheelSection(p['section'], p['tab']);
+        const ndrawer = parseLocalDrawer(rawFoc || rawDrw, p);
         const nfoc = ndrawer ? '' : rawFoc;
         const drawerChanged = !sameFlywheelDrawerTarget(activeDrawer, ndrawer);
         if (drawerChanged) {
@@ -4935,7 +4806,8 @@ export function registerWidgets(registry: WidgetRegistry, host?: FlywheelWidgetH
 
       const isViewActive = (): boolean => {
         if (ctx.signal.aborted || !view.isConnected) return false;
-        if (!isParamsActive(ctx.params.peek())) return false;
+        const curView = ctx.params.peek()['view'];
+        if (typeof curView === 'string' && curView !== 'flywheel') return false;
         for (let el: HTMLElement | null = view; el; el = el.parentElement) {
           if (el.hidden || el.hasAttribute('hidden')) return false;
         }
@@ -5476,7 +5348,7 @@ export function registerWidgets(registry: WidgetRegistry, host?: FlywheelWidgetH
 
       const initForwarded = viewActive && handlePipelineRedirect(initParams, rawInitDrawer, true);
       if (!lastAuthRequired && client && !ctx.signal.aborted) {
-        if (initForwarded && (!viewActive || hasTasksShellPage())) {
+        if (initForwarded && !viewActive) {
           needsReloadOnActivate = true;
         } else {
           if (activeDrawer?.kind === 'suite') healthWantFull = true;

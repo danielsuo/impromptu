@@ -803,7 +803,7 @@ const HARNESS_HTML = `<!doctype html>
       initialPages: [
         { id: 'chat', plugin: 'swarm', title: 'Chat', icon: 'message-circle', nav: 'primary', navOrder: 10, defaultPriority: 10, layout: 'pane', widget: 'swarm.feed', params: ['channel', 'thread'] },
         ...(fullNav ? [{ id: 'brief', plugin: 'swarm', title: 'Brief', icon: 'inbox', nav: 'primary', navOrder: 15, defaultPriority: 15, layout: 'pane', widget: 'swarm.brief', params: ['item'] }] : []),
-        ...(withTasks ? [{ id: 'tasks', plugin: 'tasks', title: 'Tasks', icon: 'check-square', nav: 'primary', navOrder: 30, defaultPriority: 20, layout: 'split', widget: 'tasks.board', detailWidget: 'tasks.detail', detailParam: 'task', params: ['task', 'tab', 'scope', 'focus', 'status', 'filter', 'q', 'window', 'stage', 'section', 'lens', 'horizon', 'executor', 'source'] }] : []),
+        ...(withTasks ? [{ id: 'tasks', plugin: 'tasks', title: 'Tasks', icon: 'check-square', nav: 'primary', navOrder: 30, defaultPriority: 20, layout: 'split', widget: 'tasks.board', detailWidget: 'tasks.detail', detailParam: 'task', params: ['task', 'tab', 'scope', 'focus', 'status', 'filter', 'q', 'window', 'stage', 'section', 'lens', 'horizon', 'store_id'] }] : []),
         { id: 'agents', plugin: 'swarm', title: 'Agents', icon: 'bot', nav: 'primary', navOrder: 40, defaultPriority: 40, layout: 'pane', widget: 'swarm.agents', params: ['agent', 'human', 'focus', 'status', 'q'] },
         ...(fullNav ? [{ id: 'quota', plugin: 'models', title: 'Quota', icon: 'gauge', nav: 'primary', navOrder: 50, defaultPriority: 50, layout: 'pane', widget: 'models.quota', params: ['focus'] }] : []),
         ...(withDiff ? [{ id: 'diff', plugin: 'diff', title: 'Diff', icon: 'git-compare', nav: 'none', navOrder: 90, defaultPriority: 90, layout: 'pane', widget: 'diff.view', params: ['change', 'task'] }] : []),
@@ -1055,7 +1055,10 @@ async function openCdp(wsUrl: string): Promise<Cdp> {
       consoleErrors.push(JSON.stringify(msg.params['args'] ?? []));
     }
     if (msg.method === 'Log.entryAdded') {
-      consoleErrors.push(JSON.stringify(msg.params?.['entry'] ?? {}));
+      const entry = msg.params?.['entry'] as { level?: string } | undefined;
+      if (entry?.level !== 'verbose') {
+        consoleErrors.push(JSON.stringify(entry ?? {}));
+      }
     }
     if (msg.method === 'Runtime.exceptionThrown') {
       consoleErrors.push(JSON.stringify(msg.params['exceptionDetails'] ?? {}));
@@ -1302,9 +1305,9 @@ describe('packages/flywheel/ui — M2.2–M2.3 4-band Desktop Control Plane & Do
                 detailWidget: 'tasks.detail',
                 detailTitle: 'Task',
                 detailParam: 'task',
-                params: ['task', 'tab', 'scope', 'focus', 'status', 'filter', 'q', 'window', 'stage', 'section', 'lens', 'horizon', 'executor', 'source'],
+                params: ['task', 'tab', 'scope', 'focus', 'status', 'filter', 'q', 'window', 'stage', 'section', 'lens', 'horizon', 'store_id'],
                 paramDefaults: { status: 'all' },
-                filterParams: ['tab', 'scope', 'status', 'filter', 'q', 'window', 'stage', 'section', 'lens', 'horizon', 'executor', 'source'],
+                filterParams: ['tab', 'scope', 'status', 'filter', 'q', 'window', 'stage', 'section', 'lens', 'horizon'],
                 keepInactiveFilters: true,
                 unwindParams: ['task', 'focus'],
               }],
@@ -1320,7 +1323,7 @@ describe('packages/flywheel/ui — M2.2–M2.3 4-band Desktop Control Plane & Do
             pages: [{
               id: 'flywheel',
               title: 'Flywheel',
-              description: 'Legacy route redirecting to Tasks Health (project health suites, sources, and executors).',
+              description: 'Open Flywheel project health suites, intake sources, and executors.',
               icon: 'pinwheel',
               ariaLabel: 'Flywheel',
               nav: 'none',
@@ -3989,7 +3992,7 @@ describe('packages/flywheel/ui — M2.2–M2.3 4-band Desktop Control Plane & Do
         };
         const mo = new MutationObserver(scan);
         mo.observe(document.getElementById('app'), { childList: true, subtree: true, attributes: true, attributeFilter: ['data-load-state'] });
-        await window.__fwCdp.mounted.dispatcher.dispatch('workbench.navigate', { view: 'tasks', tab: 'health' });
+        await window.__fwCdp.mounted.dispatcher.dispatch('workbench.navigate', { view: 'flywheel' });
         const mountDl = Date.now() + 4000;
         while (!document.querySelector('imp-flywheel-view') && Date.now() < mountDl) {
           await new Promise((r) => requestAnimationFrame(r));
@@ -4004,9 +4007,9 @@ describe('packages/flywheel/ui — M2.2–M2.3 4-band Desktop Control Plane & Do
           frame0Skels: v?.querySelectorAll('imp-skeleton').length ?? 0,
           frame0Cards: v?.querySelectorAll('imp-state-card').length ?? 0,
         };
-        // Rapid tab toggle while revalidation is in flight must not emit duplicate GETs or flash.
+        // Rapid view toggle while revalidation is in flight must not emit duplicate GETs or flash.
         await window.__fwCdp.mounted.dispatcher.dispatch('workbench.navigate', { view: 'tasks', tab: 'explore' });
-        await window.__fwCdp.mounted.dispatcher.dispatch('workbench.navigate', { view: 'tasks', tab: 'health' });
+        await window.__fwCdp.mounted.dispatcher.dispatch('workbench.navigate', { view: 'flywheel' });
         const deadline = Date.now() + 4000;
         while (Date.now() < deadline && v?.querySelector('.fw-sync-chip')?.textContent !== 'Live') {
           await new Promise((r) => setTimeout(r, 20));
@@ -5915,7 +5918,7 @@ describe('packages/flywheel/ui — M2.2–M2.3 4-band Desktop Control Plane & Do
       await waitFor(cdp!, `Boolean(document.querySelector('imp-flywheel-view imp-drawer[open][pin="docked"]'))`);
       const desk = await evalJs<Record<string, unknown>>(cdp!, `
         await new Promise((r) => setTimeout(r, 350));
-        const pane = document.querySelector('#pane-tasks .imp-tasks-health') ?? document.querySelector('imp-flywheel-view');
+        const pane = document.querySelector('#flywheel') ?? document.querySelector('imp-flywheel-view');
         const v = document.querySelector('imp-flywheel-view');
         const dr = v.querySelector('imp-drawer[open][pin="docked"]');
         const sc = v.querySelector('.fw-scroll');
@@ -5938,15 +5941,18 @@ describe('packages/flywheel/ui — M2.2–M2.3 4-band Desktop Control Plane & Do
         v.closeDrawer({ emit: false, restoreFocus: false });
         await new Promise((r) => setTimeout(r, 500));
         const sr = sc.getBoundingClientRect();
+        const cpr = pane.getBoundingClientRect();
         const closedSnap = [Math.round(sr.top), Math.round(sr.bottom), Math.round(sr.left), Math.round(sr.right)];
-        return { openSnap, closedSnap };
+        const closedPane = [Math.round(cpr.top), Math.round(cpr.bottom), Math.round(cpr.left), Math.round(cpr.right)];
+        return { openSnap, closedSnap, closedPane };
       `);
       const os = desk['openSnap'] as { pane: number[]; dr: number[]; drCh: number; drSh: number; padB: number; lastBot: number; bbTop: number };
       assert.ok(os.dr[0]! >= os.pane[0]! - 1 && os.dr[1]! <= os.pane[1]! + 1 && os.dr[1]! <= 900, `docked drawer bounded to pane: ${JSON.stringify(os)}`);
       assert.ok(os.drSh > os.drCh, `docked drawer scrolls internally: ${JSON.stringify(os)}`);
       assert.ok(os.padB > 16, `docked drawer padding-block-end wins cascade: ${os.padB}`);
       assert.ok(os.lastBot <= os.bbTop + 1, `docked drawer last child clears bottombar: ${JSON.stringify(os)}`);
-      assert.deepEqual(desk['closedSnap'], os.pane, 'closed .fw-scroll remains full-bleed inside pane');
+      assert.ok((desk['closedPane'] as number[])[1]! >= os.pane[1]!, 'pane expands or stays level once docked drawer closes');
+      assert.deepEqual(desk['closedSnap'], desk['closedPane'], 'closed .fw-scroll remains full-bleed inside pane');
 
       // 7. Docked drawer wheel/touch + short .fw-drawer-prose vertical chaining, and tablet 1024x640 overlay drawer scroll.
       await cdp!.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 520, deviceScaleFactor: 1, mobile: false });
@@ -6424,7 +6430,7 @@ describe('packages/flywheel/ui — M2.2–M2.3 4-band Desktop Control Plane & Do
     }
   });
 
-  it('S5b: 5 primary nav items, legacy ?view=flywheel redirect, Tasks -> Health S5a enriched suites/retired/detail/linked_open_tasks -> WorkDrawer, Store labels & disabled hiding (1440x900, 851x785, 443x862 dark/light)', async () => {
+  it('S5b: 5 primary nav items, standalone ?view=flywheel (nav=none), enriched suites/retired/detail/linked_open_tasks -> Tasks WorkDrawer, 2-tab Tasks & stale tab=health cleanup (1440x900, 851x785, 443x862 dark/light)', async () => {
     resetNet();
     sim = createSim('needs_you');
     cdp!.consoleErrors.length = 0;
@@ -6481,15 +6487,15 @@ describe('packages/flywheel/ui — M2.2–M2.3 4-band Desktop Control Plane & Do
       `);
     };
     try {
-      // 1. Legacy ?view=flywheel&focus=suite:arch-oss redirects to ?view=tasks&tab=health&focus=suite:arch-oss
+      // 1. ?view=flywheel&focus=suite:arch-oss renders standalone #flywheel directly
       //    with strictly 1 <imp-flywheel-view>, 5 primary nav items, full detail, linked_open_tasks, & 0 store.db leaks.
       await cdp!.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
       await cdp!.send('Emulation.setTouchEmulationEnabled', { enabled: false });
       await cdp!.send('Page.navigate', { url: `${baseUrl}/s5b?view=flywheel&focus=suite:arch-oss` });
       await waitFor(cdp!, `(() => {
         const sp = new URL(location.href).searchParams;
-        return sp.get('view') === 'tasks' && sp.get('tab') === 'health' && sp.get('focus') === 'suite:arch-oss'
-          && Boolean(document.querySelector('#pane-tasks imp-flywheel-view .fw-linked-task-btn[data-task-id="task-6714"]'));
+        return sp.get('view') === 'flywheel' && !sp.get('tab') && sp.get('focus') === 'suite:arch-oss'
+          && Boolean(document.querySelector('#flywheel imp-flywheel-view .fw-linked-task-btn[data-task-id="task-6714"]'));
       })()`);
       await applyTheme('dark');
       await evalJs(cdp!, `
@@ -6498,7 +6504,7 @@ describe('packages/flywheel/ui — M2.2–M2.3 4-band Desktop Control Plane & Do
         await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
       `);
       const d1440 = await evalJs<Record<string, unknown>>(cdp!, `
-        const v = document.querySelector('#pane-tasks imp-flywheel-view');
+        const v = document.querySelector('#flywheel imp-flywheel-view');
         const slots = [...document.querySelectorAll('#imp-wb-nav button[data-slot-id]')].map((b) => b.dataset.slotId);
         const rt = v.querySelector('[data-health-action="toggle-retired"]');
         const dr = v.querySelector('imp-drawer[open]');
@@ -6506,6 +6512,7 @@ describe('packages/flywheel/ui — M2.2–M2.3 4-band Desktop Control Plane & Do
         return {
           slots,
           fwCount: document.querySelectorAll('imp-flywheel-view').length,
+          hasEmbeddedAttr: v.hasAttribute('data-embedded'),
           hasNeedsYou: Boolean(v.querySelector('[data-band="needs-you"], .fw-attention-row')),
           hasAutoFix: Boolean(v.querySelector('[data-band="auto-fixing"], .fw-autofix-row')),
           retiredBtnText: rt && !rt.hidden ? rt.textContent?.trim() : '',
@@ -6521,7 +6528,8 @@ describe('packages/flywheel/ui — M2.2–M2.3 4-band Desktop Control Plane & Do
       `);
       assert.deepEqual((d1440['slots'] as string[]).slice(0, 5), ['chat', 'brief', 'tasks', 'agents', 'quota']);
       assert.equal((d1440['slots'] as string[]).includes('flywheel'), false, 'zero Flywheel primary-nav item');
-      assert.equal(d1440['fwCount'], 1, 'redirect shim leaves strictly 1 <imp-flywheel-view>');
+      assert.equal(d1440['fwCount'], 1, 'standalone Flywheel mounts strictly 1 <imp-flywheel-view>');
+      assert.equal(d1440['hasEmbeddedAttr'], false, 'standalone Flywheel carries no data-embedded attribute');
       assert.equal(d1440['hasNeedsYou'], false);
       assert.equal(d1440['hasAutoFix'], false);
       assert.match(String(d1440['retiredBtnText']), /^Show retired \(\d+\)$/);
@@ -6536,29 +6544,35 @@ describe('packages/flywheel/ui — M2.2–M2.3 4-band Desktop Control Plane & Do
       assert.equal(d1440['overflow'], 0);
       await saveShot(cdp!, 's5b_1440x900_dark_health_drawer');
 
-      // 2. Clicking linked_open_tasks opens Tasks' canonical WorkDrawer and closes the suite drawer.
-      await evalJs(cdp!, `document.querySelector('#pane-tasks imp-flywheel-view .fw-linked-task-btn[data-task-id="task-6714"]').click();`);
+      // 2. Clicking linked_open_tasks navigates to /?view=tasks&task=<id> (no tab=health, strictly 2 Tasks tabs).
+      await evalJs(cdp!, `document.querySelector('#flywheel imp-flywheel-view .fw-linked-task-btn[data-task-id="task-6714"]').click();`);
       await waitFor(cdp!, `(() => {
         const sp = new URL(location.href).searchParams;
-        return sp.get('view') === 'tasks' && sp.get('tab') === 'health' && sp.get('task') === 'task-6714'
-          && !sp.get('focus')
-          && !document.querySelector('#pane-tasks imp-flywheel-view imp-drawer[open]')
+        return sp.get('view') === 'tasks' && sp.get('tab') !== 'health' && sp.get('task') === 'task-6714'
+          && !document.querySelector('#pane-tasks imp-flywheel-view')
           && (document.querySelector('#pane-tasks-detail')?.textContent ?? '').includes('Wire docked detail drawer');
       })()`);
       await evalJs(cdp!, `await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));`);
+      // Topbar hides view tabs at breadcrumb depth > 1 (task detail open); step 2c verifies depth-1 topbar tabs.
+      const tasksTabs = await evalJs<{ hasHealthTopTab: boolean; soloIds: string[] }>(cdp!, `
+        const top = [...document.querySelectorAll('#pane-topbar [role="tab"]')];
+        const solo = [...document.querySelectorAll('#pane-tasks .imp-tasks-solo-tab')].map((b) => b.dataset.tabId || '');
+        return { hasHealthTopTab: top.some((b) => b.dataset.tabId === 'health' || (b.textContent ?? '').trim() === 'Health'), soloIds: solo };
+      `);
+      assert.deepEqual(tasksTabs, { hasHealthTopTab: false, soloIds: ['pipeline', 'explore'] });
       await saveShot(cdp!, 's5b_1440x900_dark_workdrawer');
 
-      // 2b. Opening a suite drawer while WorkDrawer is open clears task= (no double-drawer overlap).
-      await evalJs(cdp!, `document.querySelector('#pane-tasks imp-flywheel-view [data-suite-id="arch-oss"] .fw-suite-title').click();`);
+      // 2b. Stale ?view=tasks&tab=health&task=task-6714 replace-normalizes to pipeline even with Flywheel enabled,
+      //     clearing focus/executor/source/section while preserving task=task-6714 and not prefilling New Task.
+      await evalJs(cdp!, `await window.__fwCdp.mounted.dispatcher.dispatch('workbench.navigate', { view: 'tasks', tab: 'health', window: '24h', focus: 'suite:arch-oss', executor: 'local', source: 'feedback', section: 'sources', task: 'task-6714' });`);
       await waitFor(cdp!, `(() => {
+        const sh = document.querySelector('#pane-tasks .imp-tasks-shell');
         const sp = new URL(location.href).searchParams;
-        return sp.get('view') === 'tasks' && sp.get('tab') === 'health'
-          && sp.get('focus') === 'suite:arch-oss' && !sp.get('task')
-          && Boolean(document.querySelector('#pane-tasks imp-flywheel-view imp-drawer[open]'));
+        return Boolean(sh) && sh.dataset.tab === 'pipeline' && sp.get('view') === 'tasks'
+          && sp.get('tab') === 'pipeline' && sp.get('task') === 'task-6714'
+          && !sp.get('focus') && !sp.get('executor') && !sp.get('source') && !sp.get('section')
+          && !document.querySelector('#pane-tasks [data-tab-id="health"]');
       })()`);
-      // 2c. Opening New Task on Tasks -> Health must not prefill suite:<id> as parent task (or scope as area).
-      await evalJs(cdp!, `await window.__fwCdp.mounted.dispatcher.dispatch('workbench.navigate', { view: 'tasks', tab: 'health', focus: 'suite:arch-oss', scope: 'core' });`);
-      await waitFor(cdp!, `new URL(location.href).searchParams.get('scope') === 'core'`);
       const createPrefill = await evalJs<{ parent: string; area: string }>(cdp!, `
         const btn = document.querySelector('#pane-tasks .imp-tasks-new-btn');
         btn.click();
@@ -6569,14 +6583,59 @@ describe('packages/flywheel/ui — M2.2–M2.3 4-band Desktop Control Plane & Do
         p?.closest('imp-dialog')?.close?.();
         return out;
       `);
-      assert.deepEqual(createPrefill, { parent: '', area: '' }, 'New Task on Health must not prefill suite focus or scope');
+      assert.deepEqual(createPrefill, { parent: '', area: '' }, 'New Task after stale tab=health must not prefill suite focus');
 
-      // 3. Close suite drawer, switch to light, toggle Show retired -> fetches ?include_retired=1.
-      await evalJs(cdp!, `await window.__fwCdp.mounted.dispatcher.dispatch('workbench.navigate', { view: 'tasks', tab: 'health', task: '', focus: '', scope: '' });`);
-      await waitFor(cdp!, `(() => { const sp = new URL(location.href).searchParams; return !sp.get('task') && !sp.get('focus') && !sp.get('scope'); })()`);
+      // 2c. Capture & verify 2-tab Tasks top bar (Pipeline | Explore) at 1440x900, 443x862, and 375x812 with Flywheel enabled.
+      await evalJs(cdp!, `await window.__fwCdp.mounted.dispatcher.dispatch('workbench.navigate', { view: 'tasks', tab: 'pipeline', task: '' });`);
+      await waitFor(cdp!, `!new URL(location.href).searchParams.get('task')`);
+      for (const [w, h, mobile, dpr] of [
+        [1440, 900, false, 1],
+        [443, 862, true, 2],
+        [375, 812, true, 2],
+      ] as const) {
+        await cdp!.send('Emulation.setDeviceMetricsOverride', { width: w, height: h, deviceScaleFactor: dpr, mobile });
+        await cdp!.send('Emulation.setTouchEmulationEnabled', { enabled: mobile });
+        for (const mode of ['dark', 'light'] as const) {
+          await applyTheme(mode);
+          const tb = await evalJs<{ labels: string[]; overflow: number; minH: number }>(cdp!, `
+            window.dispatchEvent(new Event('resize'));
+            await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+            const tabs = [...document.querySelectorAll('#pane-topbar [role="tab"]')].filter((b) => !b.hidden && b.getBoundingClientRect().width > 0);
+            const heights = tabs.map((b) => {
+              const r = b.getBoundingClientRect();
+              const af = getComputedStyle(b, '::after');
+              const ah = af.content !== 'none' ? parseFloat(af.height) || 0 : 0;
+              return Math.max(r.height, ah);
+            });
+            return {
+              labels: tabs.map((b) => (b.textContent ?? '').trim()),
+              overflow: Math.max(0, document.documentElement.scrollWidth - document.documentElement.clientWidth),
+              minH: heights.length ? Math.min(...heights) : 0,
+            };
+          `);
+          assert.deepEqual(tb.labels, ['Pipeline', 'Explore'], `Tasks ${w}x${h} ${mode} strictly 2 tabs`);
+          assert.equal(tb.overflow, 0, `Tasks ${w}x${h} ${mode} 0px overflow`);
+          if (mobile) assert.ok(tb.minH >= 44, `Tasks ${w}x${h} ${mode} coarse tab hit height ${tb.minH} >= 44`);
+          if (w !== 375) await saveShot(cdp!, `tasks_${w}x${h}_${mode}`);
+        }
+      }
+
+      // 3. Return to standalone ?view=flywheel (incl. Brief ?view=flywheel&tab=health&focus=rt-eff), toggle Show retired.
+      await cdp!.send('Emulation.setTouchEmulationEnabled', { enabled: false });
+      await cdp!.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+      await evalJs(cdp!, `await window.__fwCdp.mounted.dispatcher.dispatch('workbench.navigate', { view: 'flywheel', tab: 'health', focus: 'rt-eff' });`);
+      await waitFor(cdp!, `(() => { const sp = new URL(location.href).searchParams; return sp.get('view') === 'flywheel' && sp.get('focus') === 'rt-eff' && Boolean(document.querySelector('#flywheel:not([hidden]) imp-flywheel-view')); })()`);
+      await evalJs(cdp!, `await window.__fwCdp.mounted.dispatcher.dispatch('workbench.navigate', { view: 'flywheel', tab: '', focus: '', scope: '' });`);
+      await waitFor(cdp!, `(() => {
+        const sp = new URL(location.href).searchParams;
+        const dr = document.querySelector('#flywheel imp-flywheel-view imp-drawer');
+        return sp.get('view') === 'flywheel' && !sp.get('focus') && !sp.get('scope')
+          && (!dr || (!dr.hasAttribute('open') && dr.dataset.state === 'closed'));
+      })()`);
       await applyTheme('light');
-      await evalJs(cdp!, `document.querySelector('#pane-tasks imp-flywheel-view [data-health-action="toggle-retired"]').click();`);
-      await waitFor(cdp!, `document.querySelector('#pane-tasks imp-flywheel-view [data-health-action="toggle-retired"]')?.getAttribute('aria-pressed') === 'true' && document.querySelectorAll('#pane-tasks imp-flywheel-view .fw-inactive-row').length >= 1`);
+      await evalJs(cdp!, `document.querySelector('#flywheel imp-flywheel-view [data-health-action="toggle-retired"]').click();`);
+      await waitFor(cdp!, `document.querySelector('#flywheel imp-flywheel-view [data-health-action="toggle-retired"]')?.getAttribute('aria-pressed') === 'true' && document.querySelectorAll('#flywheel imp-flywheel-view .fw-inactive-row').length >= 1`);
+      await evalJs(cdp!, `await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));`);
       assert.ok(fwGets.some((g) => g.url.includes('/api/flywheel/health') && g.url.includes('include_retired=1')), 'toggling retired fetches ?include_retired=1');
       await saveShot(cdp!, 's5b_1440x900_light_retired');
 
@@ -6592,7 +6651,7 @@ describe('packages/flywheel/ui — M2.2–M2.3 4-band Desktop Control Plane & Do
           const ov = await evalJs<{ doc: number; sc: number; rawDb: boolean }>(cdp!, `
             window.dispatchEvent(new Event('resize'));
             await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
-            const v = document.querySelector('#pane-tasks imp-flywheel-view');
+            const v = document.querySelector('#flywheel imp-flywheel-view');
             const sc = v.querySelector('.fw-scroll');
             return {
               doc: Math.max(0, document.documentElement.scrollWidth - document.documentElement.clientWidth),
@@ -6607,114 +6666,31 @@ describe('packages/flywheel/ui — M2.2–M2.3 4-band Desktop Control Plane & Do
         }
       }
 
-      // 4b. Disabling flywheel while off-view (Settings) disposes Health without hijacking navigation back to Tasks
-      //     (both unfrozen mountTasksBoard where stopTopbar runs immediately, and live Workbench manifest refresh).
+      // 5. Cold stale ?view=tasks&tab=health (with Flywheel enabled and disabled) normalizes to Pipeline
+      //    and never loads or mounts flywheel.
       await cdp!.send('Emulation.setTouchEmulationEnabled', { enabled: false });
       await cdp!.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
-      const unfrozenOffView = await evalJs<{ navs: unknown[]; unmounted: number; tabHidden: boolean; loads: number }>(cdp!, `
-        const rx = await import('/core/reactive.js');
-        const tm = await import('/tasks/index.js');
-        const ac = new AbortController();
-        const box = document.createElement('div');
-        box.hidden = true;
-        document.body.append(box);
-        const dis = rx.signal([]);
-        const pages = rx.signal([{ id: 'tasks', plugin: 'tasks' }, { id: 'flywheel', plugin: 'flywheel' }]);
-        let cur = { view: 'tasks', tab: 'health' };
-        const subs = new Set();
-        const emit = (p) => { cur = p; for (const fn of [...subs]) fn(p); };
-        const navs = [];
-        let unmounted = 0;
-        let loads = 0;
-        let mountedResolve;
-        const mountedP = new Promise((r) => { mountedResolve = r; });
-        tm.mountTasksBoard(box, {
-          paneId: 'unfrozen-test',
-          signal: ac.signal,
-          params: { get value() { return cur; }, peek: () => cur, subscribe: (fn) => { subs.add(fn); return () => subs.delete(fn); } },
-          state: window.__fwCdp.mounted.state,
-          capabilities: { has: () => true, list: () => [] },
-          isTainted: () => false,
-        }, {
-          client: { fetch: async () => { loads += 1; return new Response(JSON.stringify({ ok: true, tasks: [], stages: [], items: [] }), { status: 200, headers: { 'content-type': 'application/json' } }); } },
-          pages,
-          disabledPlugins: dis,
-          widgets: {
-            has: (k) => k === 'flywheel.dashboard',
-            mount: async ({ root }) => {
-              const el = document.createElement('div');
-              el.dataset.fakeFw = '1';
-              root.append(el);
-              mountedResolve();
-              return { kind: 'flywheel.dashboard', setParams() {}, unmount() { unmounted += 1; root.replaceChildren(); } };
-            },
-          },
-          navigate: (next, opts) => navs.push({ next, opts }),
-        });
-        await mountedP;
-        emit({ view: 'settings' });
-        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
-        navs.length = 0;
-        loads = 0;
-        dis.value = Object.freeze(['flywheel']);
-        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
-        const out = {
-          navs: [...navs],
-          unmounted,
-          tabHidden: Boolean(box.querySelector('[data-tab-id="health"]')?.hidden),
-          loads,
-        };
-        ac.abort();
-        box.remove();
-        return out;
-      `);
-      assert.deepEqual(unfrozenOffView, { navs: [], unmounted: 1, tabHidden: true, loads: 0 }, 'unfrozen off-view flywheel disable must dispose Health with 0 nav/loads');
-
-      await evalJs(cdp!, `await window.__fwCdp.mounted.dispatcher.dispatch('workbench.navigate', { view: 'settings' });`);
-      await waitFor(cdp!, `window.__fwCdp.mounted.view.peek() === 'settings'`);
-      forceDisableFlywheel = true;
-      const offViewDis = await evalJs<{ view: string; histDelta: number; fwMounted: boolean; dis: string[] }>(cdp!, `
-        const h0 = history.length;
-        const m = window.__fwCdp.mounted;
-        await m.refreshPluginManifest();
-        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
-        return {
-          view: m.view.peek(),
-          histDelta: history.length - h0,
-          fwMounted: Boolean(document.querySelector('#pane-tasks imp-flywheel-view')),
-          dis: [...m.disabledPlugins.peek()],
-        };
-      `);
-      assert.deepEqual(offViewDis, { view: 'settings', histDelta: 0, fwMounted: false, dis: ['flywheel'] }, 'off-view flywheel disable must stay on settings and unmount Health');
-      // Re-entering ?view=tasks&tab=health while disabled redirects to default pipeline tab and clears stale Health params.
-      await evalJs(cdp!, `await window.__fwCdp.mounted.dispatcher.dispatch('workbench.navigate', { view: 'tasks', tab: 'health', focus: 'suite:arch-oss', executor: 'local', source: 'feedback', section: 'sources' });`);
-      await waitFor(cdp!, `(() => {
-        const sh = document.querySelector('#pane-tasks .imp-tasks-shell');
-        const sp = new URL(location.href).searchParams;
-        return Boolean(sh) && sh.dataset.tab === 'pipeline' && sp.get('tab') === 'pipeline'
-          && !sp.get('focus') && !sp.get('executor') && !sp.get('source') && !sp.get('section')
-          && Boolean(document.querySelector('#pane-tasks [data-tab-id="health"]')?.hidden);
-      })()`);
-
-      // 5. packages/flywheel disabled at boot: Health tab cleanly hidden & ?view=tasks&tab=health falls back to Pipeline.
-      forceDisableFlywheel = false;
-      await cdp!.send('Page.navigate', { url: `${baseUrl}/no-flywheel?view=tasks&tab=health&focus=suite:arch-oss&executor=local&source=feedback&section=sources` });
-      await waitFor(cdp!, `(() => {
-        const sh = document.querySelector('#pane-tasks .imp-tasks-shell');
-        const sp = new URL(location.href).searchParams;
-        return Boolean(sh) && sh.dataset.tab === 'pipeline' && sp.get('tab') === 'pipeline'
-          && !sp.get('focus') && !sp.get('executor') && !sp.get('source') && !sp.get('section');
-      })()`);
-      const disAudit = await evalJs<{ healthTabVisible: boolean; fwMounted: boolean; navHasFw: boolean }>(cdp!, `
-        const btns = [...document.querySelectorAll('#pane-topbar button, #pane-topbar [role="tab"], #pane-tasks [role="tab"]')];
-        const healthTabVisible = btns.some((b) => !b.hidden && b.getBoundingClientRect().width > 0 && (b.textContent ?? '').trim() === 'Health');
-        return {
-          healthTabVisible,
-          fwMounted: Boolean(document.querySelector('imp-flywheel-view')),
-          navHasFw: Boolean(document.querySelector('#imp-wb-nav button[data-slot-id="flywheel"]')),
-        };
-      `);
-      assert.deepEqual(disAudit, { healthTabVisible: false, fwMounted: false, navHasFw: false });
+      for (const routePath of ['/s5b', '/no-flywheel'] as const) {
+        await cdp!.send('Page.navigate', { url: `${baseUrl}${routePath}?view=tasks&tab=health&window=24h&focus=suite:arch-oss&executor=local&source=feedback&section=sources` });
+        await waitFor(cdp!, `(() => {
+          const sh = document.querySelector('#pane-tasks .imp-tasks-shell');
+          const sp = new URL(location.href).searchParams;
+          return Boolean(sh) && sh.dataset.tab === 'pipeline' && sp.get('tab') === 'pipeline'
+            && !sp.get('focus') && !sp.get('executor') && !sp.get('source') && !sp.get('section');
+        })()`);
+        const audit = await evalJs<{ healthTabPresent: boolean; fwMounted: boolean; fwLoaded: boolean; navHasFw: boolean }>(cdp!, `
+          const btns = [...document.querySelectorAll('#pane-topbar button, #pane-topbar [role="tab"], #pane-tasks [role="tab"]')];
+          const healthTabPresent = btns.some((b) => (b.textContent ?? '').trim() === 'Health' || b.dataset.tabId === 'health');
+          const fwLoaded = performance.getEntriesByType('resource').some((e) => e.name.includes('/plugin-assets/flywheel/'));
+          return {
+            healthTabPresent,
+            fwMounted: Boolean(document.querySelector('imp-flywheel-view')),
+            fwLoaded,
+            navHasFw: Boolean(document.querySelector('#imp-wb-nav button[data-slot-id="flywheel"]')),
+          };
+        `);
+        assert.deepEqual(audit, { healthTabPresent: false, fwMounted: false, fwLoaded: false, navHasFw: false }, `${routePath} stale tab=health`);
+      }
       assert.deepEqual(cdp!.consoleErrors, []);
     } finally {
       healthTransform = null;

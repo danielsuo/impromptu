@@ -737,9 +737,9 @@ widget = "tasks.board"
 detail_widget = "tasks.detail"
 detail_title = "Task"
 detail_param = "task"
-params = ["task", "tab", "scope", "focus", "status", "filter", "q", "window", "stage", "section", "lens", "horizon", "store_id", "executor", "source"]
+params = ["task", "tab", "scope", "focus", "status", "filter", "q", "window", "stage", "section", "lens", "horizon", "store_id"]
 param_defaults = { status = "all" }
-filter_params = ["tab", "scope", "status", "filter", "q", "window", "stage", "section", "lens", "horizon", "executor", "source"]
+filter_params = ["tab", "scope", "status", "filter", "q", "window", "stage", "section", "lens", "horizon"]
 keep_inactive_filters = true
 unwind_params = ["task", "focus"]
 slash = "tasks"
@@ -814,7 +814,7 @@ aliases = ["tasks pipeline", "/tasks pipeline", "tasks global"]
 [[ui.shortcuts]]
 command = "tasks.tab.pipeline"
 chord = "1"
-when = "(view.id == 'tasks' || plugin.tasks.active) && !focus.editable && !focus.capture && !overlay.open"
+when = "view.id == 'tasks' && !focus.editable && !focus.capture && !overlay.open"
 title = "Tasks: Pipeline"
 description = "Switch to the Pipeline Tasks tab."
 door = "read"
@@ -822,17 +822,9 @@ door = "read"
 [[ui.shortcuts]]
 command = "tasks.tab.explore"
 chord = "2"
-when = "(view.id == 'tasks' || plugin.tasks.active) && !focus.editable && !focus.capture && !overlay.open"
+when = "view.id == 'tasks' && !focus.editable && !focus.capture && !overlay.open"
 title = "Tasks: Explore"
 description = "Switch to the Explore Tasks tab."
-door = "read"
-
-[[ui.shortcuts]]
-command = "tasks.tab.health"
-chord = "3"
-when = "(view.id == 'tasks' || plugin.tasks.active) && plugin.tasks.health && !focus.editable && !focus.capture && !overlay.open"
-title = "Tasks: Health"
-description = "Switch to the Health Tasks tab."
 door = "read"
 
 [[ui.shortcuts]]

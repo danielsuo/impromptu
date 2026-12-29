@@ -14,6 +14,7 @@ pub mod control;
 pub mod coordination_health;
 pub mod cycle_time_health;
 pub mod diff_stat;
+pub mod ecosystem_audit;
 pub mod efficiency;
 pub mod executor;
 mod fs_io;
@@ -109,6 +110,8 @@ pub fn register_flywheel_graph_schemas(
         triage::FLYWHEEL_BINDING_TAG,
         shift_left::SHIFT_LEFT_STATE_TAG,
         health::FLYWHEEL_HEALTH_SNAPSHOT_TAG,
+        ecosystem_audit::FLYWHEEL_ECOSYSTEM_WATERMARK_TAG,
+        ecosystem_audit::FLYWHEEL_ECOSYSTEM_FINDING_TAG,
         media_rpc::KIND_MEDIA_CURSOR,
         media_rpc::KIND_MEDIA_ITEM,
         media_rpc::KIND_MEDIA_CLUSTER,
@@ -164,6 +167,19 @@ pub fn register_flywheel_schemas_into(
     Ok(())
 }
 
+pub use ecosystem_audit::{
+    default_ecosystem_sources, ecosystem_audit_suite_config, ecosystem_finding_node_id,
+    ecosystem_watermark_node_id, is_builtin_ecosystem_audit_cmd, is_ecosystem_interval_due,
+    load_ecosystem_findings, load_ecosystem_watermark, run_ecosystem_audit,
+    run_ecosystem_audit_with_fetcher, EcosystemAuditConfig, EcosystemAuditOptions, EcosystemError,
+    EcosystemFeedFetcher, EcosystemFeedFormat, EcosystemFetchPolicy, EcosystemFetchRequest,
+    EcosystemFetchResponse, EcosystemFinding, EcosystemFindingStatus, EcosystemSourceConfig,
+    EcosystemSourceDiagnostic, EcosystemSweepMode, EcosystemSweepReport, EcosystemWatermark,
+    SafeEcosystemHttp, BUILTIN_ECOSYSTEM_AUDIT_CMD, ECOSYSTEM_AUDIT_KIND, ECOSYSTEM_AUDIT_SUITE_ID,
+    FLYWHEEL_ECOSYSTEM_FINDING_PREFIX, FLYWHEEL_ECOSYSTEM_FINDING_TAG,
+    FLYWHEEL_ECOSYSTEM_WATERMARK_PREFIX, FLYWHEEL_ECOSYSTEM_WATERMARK_TAG,
+    RULE_ECOSYSTEM_NEW_PROJECT, RULE_ECOSYSTEM_NEW_RELEASE, RULE_ECOSYSTEM_SOURCE_ERROR,
+};
 pub use efficiency::{
     evaluate_runtime_efficiency, is_builtin_runtime_efficiency_cmd, render_efficiency_text,
     EfficiencyAuditOptions, BUILTIN_RUNTIME_EFFICIENCY_CMD, DEFAULT_EFFICIENCY_WINDOW_HOURS,
@@ -328,7 +344,7 @@ pub const FLYWHEEL_BIN_NAME: &str = "impromptu-flywheel";
 pub const METHOD_FLYWHEEL_CLEANUP: &str = "flywheel/cleanup";
 
 const STORE_BRIDGE_TIMEOUT: Duration = Duration::from_secs(30);
-const BRIDGE_CALLER_PRINCIPAL: &str = "agent:plugin.flywheel";
+pub(crate) const BRIDGE_CALLER_PRINCIPAL: &str = "agent:plugin.flywheel";
 
 fn resolve_shared_store_socket_path(db_path: &Path) -> PathBuf {
     resolve_shared_store_socket_path_with(
@@ -3010,7 +3026,10 @@ fn build_plugin_from_slot(mut slot: StoreSlot) -> PluginBuilder {
                 }
                 if let Some(ref suite_id) = follow_up.recheck_suite_id {
                     let has_suite = cfg.health.enabled
-                        && cfg.health.suites.iter().any(|s| s.enabled && s.id == *suite_id);
+                        && cfg
+                            .effective_health_suites()
+                            .iter()
+                            .any(|s| s.enabled && s.id == *suite_id);
                     if has_suite {
                         let recheck_caller = if is_privileged_caller(&caller) {
                             caller.clone()

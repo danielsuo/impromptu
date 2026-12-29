@@ -399,7 +399,7 @@ Resources:
                     IMP_FREE_TIER_EXPIRES_MONTHS=12
                     IMP_RELEASE_TAG=v0.0.1
                     IMP_RELEASE_BASE_URL=https://github.com/danielsuo/impromptu/releases
-                    IMP_CLOUD_BUNDLE_SHA256=465a8f2c3898bb5dc63e2dd6cdd5d586e619e546f960a83d6c0f17e1deefdeba
+                    IMP_CLOUD_BUNDLE_SHA256=3f70f840a60375c843199aa4ed388b52d0aa302629653bbfda2aadc707751be7
                     IMP_TS_HOSTNAME=${TailscaleHostname}
                     IMP_TAILSCALE_OWNER_LOGIN=
                     IMP_DB_HOST=${DbHost}

@@ -567,6 +567,7 @@ fn core_and_all_20_builtin_plugin_schema_defaults_match_rust_defaults() {
             "media",
             "health",
             "shift_left",
+            "ecosystem_audit",
         ],
     );
     check_struct_defaults(&mut errs, &catalog, "plugins.flywheel.workspace", &fw_def.workspace, &[]);
@@ -588,6 +589,19 @@ fn core_and_all_20_builtin_plugin_schema_defaults_match_rust_defaults() {
         "plugins.flywheel.shift_left",
         &fw_def.shift_left,
         &[],
+    );
+    check_struct_defaults(
+        &mut errs,
+        &catalog,
+        "plugins.flywheel.ecosystem_audit",
+        &fw_def.ecosystem_audit,
+        &["sources"],
+    );
+    check_default(
+        &mut errs,
+        &catalog,
+        "plugins.flywheel.ecosystem_audit.sources",
+        json!([]),
     );
     check_struct_defaults(
         &mut errs,

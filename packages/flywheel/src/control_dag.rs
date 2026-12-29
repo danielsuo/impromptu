@@ -739,7 +739,12 @@ pub(super) fn exec_archive_retired_suite(
         ));
     }
 
-    if ctx.config.health.suites.iter().any(|s| s.id == suite_id) {
+    if ctx
+        .config
+        .effective_health_suites()
+        .iter()
+        .any(|s| s.id == suite_id)
+    {
         return Err(ControlError::conflict(
             "suite_configured",
             format!(

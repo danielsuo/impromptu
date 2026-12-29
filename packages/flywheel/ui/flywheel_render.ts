@@ -3495,7 +3495,6 @@ export interface FlywheelViewStatePatch {
   readonly drawerTarget?: FlywheelDrawerTarget | null;
   readonly drawerDocked?: boolean;
   readonly mobileLayout?: boolean;
-  readonly embedded?: boolean;
   readonly health?: FlywheelHealthData | null;
   readonly healthUnavailable?: boolean;
   readonly healthError?: string | null;
@@ -4192,7 +4191,6 @@ export class ImpFlywheelView extends HTMLElement {
   private _s = false;
   private _bd: FlywheelSectionId = '';
   private _bQ = '';
-  private _emb = false;
   private _hRet = false;
   private _hRetLoad = false;
   private _p: string | null = null;
@@ -4494,12 +4492,7 @@ export class ImpFlywheelView extends HTMLElement {
     const clean = taskId.trim();
     if (!clean || clean.includes('..') || !FOCUS_ID_RE.test(clean)) return;
     if (isTasksViewAvailable(this.ownerDocument) && this._a.onNavigate) {
-      if (this._emb) {
-        this._cQ(false, false);
-        this._a.onNavigate(`/?view=tasks&tab=health&task=${encodeURIComponent(clean)}&focus=`);
-      } else {
-        this._a.onNavigate(`/?view=tasks&task=${encodeURIComponent(clean)}`);
-      }
+      this._a.onNavigate(`/?view=tasks&task=${encodeURIComponent(clean)}`);
       return;
     }
     this._as = FLYWHEEL_TASK_MOVED_MSG;
@@ -4738,7 +4731,6 @@ export class ImpFlywheelView extends HTMLElement {
       this._bd = p.section;
       if (p.section === 'sources') this._s = true;
     }
-    this._emb = set(p.embedded, this._emb);
     this._hRet = set(p.healthIncludeRetired, this._hRet);
     this._hRetLoad = set(p.healthRetiredLoading, this._hRetLoad);
     this._t = set(p.health, this._t);
@@ -5798,7 +5790,6 @@ export class ImpFlywheelView extends HTMLElement {
     const notLive = isOffline || isReconnecting || this._am;
     this._bY!.dataset['tone'] = notLive && head.tone === 'ok' ? 'neutral' : head.tone;
     setData(this, 'verdict', head.state);
-    setData(this, 'embedded', this._emb ? 'true' : null);
     setText(this._aF!, mobile ? head.mobileLabel : head.headline);
     this._aF!.title = head.headline;
 
@@ -5960,8 +5951,7 @@ export class ImpFlywheelView extends HTMLElement {
 
   private _cO(d: FlywheelDashboardData | null): void {
     const target = d ? this._e : null;
-    const sec = !this._emb && d ? this._bd : '';
-    if (this._emb && !target && this._bQ === '') return;
+    const sec = d ? this._bd : '';
     let keys: string[] = [];
     let segments: Array<{ readonly label: string; readonly title?: string; readonly patch?: Record<string, string> }> = [];
     if (target) {
@@ -5992,13 +5982,12 @@ export class ImpFlywheelView extends HTMLElement {
     const sig = `${keys.join('\0')}\x01${model ?? '*'}\x01${segments.map((s) => `${s.label}\x02${s.title ?? ''}`).join('\0')}`;
     if (sig === this._bQ) return;
     this._bQ = sig;
-    const crumbView = this._emb ? 'tasks' : 'flywheel';
     this.dispatchEvent(
       new CustomEvent('imp-workbench-detail', {
         bubbles: true,
         detail: keys.length > 0
-          ? { view: crumbView, keys, ...(model !== undefined ? { model } : {}), segments }
-          : { view: crumbView, segments: [] },
+          ? { view: 'flywheel', keys, ...(model !== undefined ? { model } : {}), segments }
+          : { view: 'flywheel', segments: [] },
       }),
     );
   }

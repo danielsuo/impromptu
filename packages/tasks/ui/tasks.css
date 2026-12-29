@@ -28,16 +28,6 @@
     overflow: clip;
   }
 
-  .imp-tasks-health {
-    flex: 1 1 auto;
-    display: flex;
-    flex-direction: column;
-    inline-size: 100%;
-    min-inline-size: 0;
-    min-block-size: 0;
-    overflow: clip;
-  }
-
   html[data-imp-host='ios'] [data-slot='main'] .imp-tasks-shell {
     padding-block-start: 0;
   }

@@ -2820,11 +2820,7 @@ describe('Views M2a real-server CDP suite (packages/views/ui)', { skip: SKIP }, 
           await assertNoOverflow(`host ${targetCid} ${w}x${h}`);
           await trustedClick('[data-action="surface-open-view"]');
         }
-        if (targetCid === 'flywheel.flywheel') {
-          await waitFor(`(() => { const p = new URLSearchParams(location.search); return p.get('view') === 'tasks' && p.get('tab') === 'health'; })()`, `opened tasks health at ${w}x${h}`);
-        } else {
-          await waitFor(`new URLSearchParams(location.search).get('view') === '${targetView}'`, `opened ${targetView} at ${w}x${h}`);
-        }
+        await waitFor(`new URLSearchParams(location.search).get('view') === '${targetView}'`, `opened ${targetView} at ${w}x${h}`);
       }
 
       assert.deepEqual(pageErrors.slice(pBefore), [], 'zero task-357 page errors');

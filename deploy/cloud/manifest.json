@@ -25,12 +25,12 @@
       "x86_64-unknown-linux-gnu"
     ],
     "cloud_bundle_asset": "cloud-init.bundle.json",
-    "cloud_init_bundle_sha256": "465a8f2c3898bb5dc63e2dd6cdd5d586e619e546f960a83d6c0f17e1deefdeba",
+    "cloud_init_bundle_sha256": "3f70f840a60375c843199aa4ed388b52d0aa302629653bbfda2aadc707751be7",
     "cloud_init_stage0_sha256": "ede89c4efbe368f3c177186146bc6f902ac004eac7f7afcc5f46adfd18526513",
     "cloudformation_asset": "cloudformation.yaml",
-    "cloudformation_sha256": "aef803c1cf73f71590486fa2c8efdc0b96734017176cd6d660d3aacf44b402ca",
+    "cloudformation_sha256": "f8ebf5f1800058c1654455f91091fce8be7c26ec3338397130034870ce1a5399",
     "azuredeploy_asset": "azuredeploy.json",
-    "azuredeploy_sha256": "31d26fc15bba8b6ed8dead4865a265d17d01bc23170e14c797746606e6d91dff",
+    "azuredeploy_sha256": "bebadba5ea6a80441b4bfa38d474c2f2432b5d1b858c04bee50349e7d68c053d",
     "manifest_asset": "manifest.json"
   },
   "eligibility_disclaimer": "Free for 1 always-on instance per eligible account; verify active free-tier eligibility in your cloud billing console.",

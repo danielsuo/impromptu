@@ -519,7 +519,7 @@ pub fn select_ui_unit_tests(
     selected.into_iter().collect()
 }
 
-fn strip_ansi_and_controls(input: &str) -> String {
+pub(crate) fn strip_ansi_and_controls(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut chars = input.chars().peekable();
     while let Some(c) = chars.next() {

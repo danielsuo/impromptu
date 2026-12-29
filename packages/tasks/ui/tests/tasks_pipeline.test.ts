@@ -196,11 +196,31 @@ describe('tasks pipeline routing, omnibox, and pure projection', () => {
     assert.equal(resolveInitialTasksTab('', 'explore', null, 'kpi:cycle'), 'pipeline');
     assert.equal(resolveInitialTasksTab('', 'pipeline', null, 'task-1'), 'explore');
     assert.equal(resolveInitialTasksTab('global', 'explore', null), 'pipeline');
+    assert.equal(resolveInitialTasksTab('health', 'explore', null, 'suite:arch-oss'), 'pipeline');
     assert.equal(parseTasksBoardParams({ tab: 'global', task: 't1', status: 'in_progress', q: 'alpha' }).needsTabRedirect, true);
     assert.equal(parseTasksBoardParams({ tab: 'global', task: 't1', status: 'in_progress', q: 'alpha' }).tab, 'pipeline');
     assert.equal(parseTasksBoardParams({ tab: 'global', task: 't1', status: 'in_progress', q: 'alpha' }).task, 't1');
     assert.equal(parseTasksBoardParams({ tab: 'global', task: 't1', status: 'in_progress', q: 'alpha' }).status, 'in_progress');
     assert.equal(parseTasksBoardParams({ tab: 'global', task: 't1', status: 'in_progress', q: 'alpha' }).q, 'alpha');
+    const staleHealth = parseTasksBoardParams({
+      tab: 'health',
+      window: '24h',
+      focus: 'suite:arch-oss',
+      section: 'sources',
+      executor: 'local',
+      source: 'feedback',
+      task: 'task-1',
+    });
+    assert.equal(staleHealth.tab, 'pipeline');
+    assert.equal(staleHealth.needsTabRedirect, true);
+    assert.equal(staleHealth.focus, '');
+    assert.equal(staleHealth.section, undefined);
+    assert.equal(staleHealth.task, 'task-1');
+    assert.equal(staleHealth.window, '24h');
+    assert.equal('executor' in staleHealth, false);
+    assert.equal('source' in staleHealth, false);
+    assert.equal(parseTasksBoardParams({ tab: 'pipeline', section: 'sources' }).section, undefined);
+    assert.equal(parseTasksBoardParams({ tab: 'pipeline', section: 'health' }).section, undefined);
     const parsed = parseTasksBoardParams({ tab: 'pipeline', window: '4d', stage: 'approved', task: 'task-9' });
     assert.equal(parsed.tab, 'pipeline');
     assert.equal(parsed.window, '4d');
@@ -211,6 +231,7 @@ describe('tasks pipeline routing, omnibox, and pure projection', () => {
     assert.deepEqual(parseTasksSlashArgs('pipeline'), { tab: 'pipeline' });
     assert.deepEqual(parseTasksSlashArgs('pipeline 7d'), { tab: 'pipeline', window: '7d' });
     assert.deepEqual(parseTasksSlashArgs('pipeline lane:train'), { tab: 'pipeline', focus: 'lane:train' });
+    assert.deepEqual(parseTasksSlashArgs('health'), { focus: 'health' });
     assert.deepEqual(unwindTasksPageDetail({ tab: 'pipeline', focus: 'lane:submit', task: 'task-9' }, { state: {} }), { task: '' });
     assert.deepEqual(unwindTasksPageDetail({ tab: 'pipeline', focus: 'lane:train' }, { state: {} }), { focus: '' });
 
@@ -543,9 +564,11 @@ describe('tasks pipeline routing, omnibox, and pure projection', () => {
     assert.match(toml, /aliases = \[.*"tasks global"\]/);
     assert.doesNotMatch(toml, /id = "tasks\.global"/);
     assert.doesNotMatch(toml, /command = "tasks\.tab\.global"/);
+    assert.doesNotMatch(toml, /command = "tasks\.tab\.health"/);
+    assert.doesNotMatch(toml, /plugin\.tasks\.(?:active|health)/);
     assert.match(toml, /target = "\?view=tasks&tab=pipeline&filter=needs_you"/);
-    assert.match(toml, /params = \[.*"window", "stage", "section", "lens", "horizon", "store_id", "executor", "source"\]/);
-    assert.match(toml, /filter_params = \[.*"window", "stage", "section", "lens", "horizon", "executor", "source"\]/);
+    assert.match(toml, /params = \[.*"window", "stage", "section", "lens", "horizon", "store_id"\]/);
+    assert.match(toml, /filter_params = \[.*"window", "stage", "section", "lens", "horizon"\]/);
     assert.doesNotMatch(toml, /filter_params = \[.*"store_id"/);
     const cmds: Array<{ id: string; run: (args: Record<string, unknown>) => unknown }> = [];
     const navs: Array<Record<string, unknown>> = [];

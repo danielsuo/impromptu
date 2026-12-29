@@ -81,6 +81,46 @@ pub enum FlywheelSubcommand {
     CycleTimeHealth(FlywheelCycleTimeHealthArgs),
     /// Run the read-only HTTP + headless CDP UI First-Element & View-Transition Latency probe.
     UiLatencyHealth(FlywheelUiLatencyHealthArgs),
+    /// Run the advisory, watermarked ecosystem release & new-project idea-sweep audit on demand.
+    EcosystemAudit(FlywheelEcosystemAuditArgs),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum EcosystemAuditModeArg {
+    All,
+    Releases,
+    NewProjects,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct FlywheelEcosystemAuditArgs {
+    /// Optional `config.toml` path (loads `[plugins.flywheel.ecosystem_audit]` / `[flywheel.ecosystem_audit]`).
+    #[arg(long)]
+    pub config: Option<PathBuf>,
+    /// Optional Store path or URI for persisting watermarks and advisory findings.
+    #[arg(long)]
+    pub store: Option<String>,
+    /// Filter to a single sweep mode (`all`, `releases`, or `new-projects`).
+    #[arg(long, value_enum, default_value_t = EcosystemAuditModeArg::All)]
+    pub mode: EcosystemAuditModeArg,
+    /// Filter to a single watchlist source ID.
+    #[arg(long)]
+    pub source: Option<String>,
+    /// Override `max_items_per_sweep` (`1..=200`).
+    #[arg(long)]
+    pub max_items: Option<usize>,
+    /// Preview findings with strictly zero Store writes (implied when `--store` is omitted).
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Bypass active per-source `Retry-After` backoff windows.
+    #[arg(long)]
+    pub force: bool,
+    /// Print the resolved effective watchlist without performing any network requests.
+    #[arg(long)]
+    pub list_sources: bool,
+    /// Emit machine-readable JSON output.
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Debug, Clone, Args)]
@@ -1056,6 +1096,96 @@ pub async fn run_cli_from_args_with_host(
                 println!("{}", serde_json::to_string(&report).map_err(|e| e.to_string())?);
             } else {
                 print!("{}", crate::health::budgets::format_health_report_text(&report));
+            }
+            Ok(())
+        }
+        FlywheelSubcommand::EcosystemAudit(a) => {
+            let json = a.json || json_default;
+            let eco_cfg = match a.config.as_deref() {
+                Some(path) => {
+                    crate::config::FlywheelConfig::from_config_path_with_stack(path, None)?
+                        .ecosystem_audit
+                }
+                None => crate::ecosystem_audit::EcosystemAuditConfig::default(),
+            };
+            eco_cfg.validate()?;
+            if a.list_sources {
+                let sources = eco_cfg.effective_sources();
+                if json {
+                    println!("{}", serde_json::to_string(&sources).map_err(|e| e.to_string())?);
+                } else {
+                    for s in &sources {
+                        let state = if s.enabled { "enabled" } else { "disabled" };
+                        println!(
+                            "{}\t{}\t{}\t{}\t{}",
+                            s.id,
+                            state,
+                            s.mode.as_str(),
+                            s.format.as_str(),
+                            s.url
+                        );
+                    }
+                }
+                return Ok(());
+            }
+            let source_filter = match a.source.as_deref() {
+                Some(raw) => Some(
+                    crate::config::sanitize_slug("ecosystem-audit --source", raw)?.to_string(),
+                ),
+                None => None,
+            };
+            let mode_filter = match a.mode {
+                EcosystemAuditModeArg::All => None,
+                EcosystemAuditModeArg::Releases => {
+                    Some(crate::ecosystem_audit::EcosystemSweepMode::Releases)
+                }
+                EcosystemAuditModeArg::NewProjects => {
+                    Some(crate::ecosystem_audit::EcosystemSweepMode::NewProjects)
+                }
+            };
+            let store_backend = match a.store.as_deref() {
+                Some(raw_target) => {
+                    let host = store_host.ok_or_else(|| {
+                        format!(
+                            "{}ecosystem-audit --store requires a host-injected PluginStoreHost (invoke via `imp flywheel ecosystem-audit`)",
+                            impromptu_core::state::PERMISSION_DENIED_PREFIX
+                        )
+                    })?;
+                    let target = impromptu_core::state::StoreTarget::parse(raw_target)?;
+                    let cfg_path = a.config.clone();
+                    let opened = tokio::task::spawn_blocking(move || {
+                        host.open_from_config(&target, cfg_path.as_deref())
+                    })
+                    .await
+                    .map_err(|e| format!("ecosystem-audit store open task failed: {e}"))??;
+                    Some(opened)
+                }
+                None => None,
+            };
+            let opts = crate::ecosystem_audit::EcosystemAuditOptions {
+                suite_id: crate::ecosystem_audit::ECOSYSTEM_AUDIT_SUITE_ID.to_string(),
+                mode_filter,
+                source_filter,
+                max_items_override: a.max_items,
+                dry_run: a.dry_run || store_backend.is_none(),
+                force: a.force,
+                now_ms: chrono::Utc::now().timestamp_millis(),
+            };
+            let caller = impromptu_core::state::Caller::raw(crate::BRIDGE_CALLER_PRINCIPAL);
+            let report = crate::ecosystem_audit::run_ecosystem_audit(
+                store_backend.as_deref(),
+                &caller,
+                &eco_cfg,
+                &opts,
+            )
+            .await?;
+            if json {
+                println!("{}", serde_json::to_string(&report).map_err(|e| e.to_string())?);
+            } else {
+                print!(
+                    "{}",
+                    crate::health::budgets::format_health_report_text(&report.health_report)
+                );
             }
             Ok(())
         }

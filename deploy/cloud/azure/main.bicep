@@ -82,7 +82,7 @@ param adminPublicKey string = ''
 
 var releaseTag = 'v0.0.1'
 var releaseBaseUrl = 'https://github.com/danielsuo/impromptu/releases'
-var cloudBundleSha256 = '465a8f2c3898bb5dc63e2dd6cdd5d586e619e546f960a83d6c0f17e1deefdeba'
+var cloudBundleSha256 = '3f70f840a60375c843199aa4ed388b52d0aa302629653bbfda2aadc707751be7'
 var cloudInitStage0Template = loadTextContent('../cloud-init-stage0.yaml.tmpl')
 
 var adminUsername = 'impadmin'

@@ -2094,17 +2094,26 @@ describe('EX2 S2b — Scoped detail Neighborhood cache, code-unlocked hold, #mai
     assert.equal(clean(null), null);
   });
 
-  it('S6: Explore ignores drifted shared-thread body/text and strips [task] audit titles; tasks.board syncs & aborts plugin.tasks.* key context', async () => {
+  it('S6: Explore ignores drifted shared-thread body/text and strips [task] audit titles; tasks.board omits Health tab & normalizes stale tab=health', async () => {
     const attached: Array<{ ctx: Record<string, unknown>; aborted: () => boolean }> = [];
+    const navs: Array<{ args: Record<string, unknown>; replace?: boolean }> = [];
+    const cmds: string[] = [];
+    const viewActions: Array<Record<string, unknown>> = [];
+    let widgetMounts = 0;
+    let ensuredPlugins = 0;
+    const wbShell = fakeDoc.createElement('div');
+    wbShell.dataset['widget'] = 'workbench.shell';
+    wbShell.addEventListener('imp-workbench-view-actions', (ev) => {
+      viewActions.push((ev as unknown as { detail: Record<string, unknown> }).detail);
+    });
     const el = fakeDoc.createElement('div');
-    fakeDoc.body.append(el);
+    wbShell.append(el);
+    fakeDoc.body.append(wbShell);
     const ac = new AbortController();
     const sync = reactive.signal({
       phase: 'live' as const, lastSeq: 1, pendingCount: 0, conflictCount: 0, unknownCount: 0, uiUpdateAvailable: null, storeId: 'default',
     });
     const paramsSig = mkParamsHandle({ view: 'tasks', tab: 'explore', lens: 'map', horizon: 'now' });
-    const disabledPlugins = reactive.signal<readonly string[]>([]);
-    const pages = reactive.signal<ReadonlyArray<{ id: string }>>([{ id: 'tasks' }, { id: 'flywheel' }]);
     const rawTasks = [
       {
         id: 't-low', title: 'Old done note', status: 'done', priority: 0, version: 1,
@@ -2141,13 +2150,20 @@ describe('EX2 S2b — Scoped detail Neighborhood cache, code-unlocked hold, #mai
     };
     const handle = tasksMod.mountTasksBoard(
       el as unknown as HTMLElement,
-      { paneId: 'tasks', params: paramsSig, state: { sync }, signal: ac.signal, dispatch: async () => undefined } as unknown as import('@imp/core/widgets').WidgetContext,
+      {
+        paneId: 'tasks',
+        params: paramsSig,
+        state: { sync },
+        signal: ac.signal,
+        dispatch: async () => undefined,
+        registerCommand: (spec: { id: string }) => { cmds.push(spec.id); },
+      } as unknown as import('@imp/core/widgets').WidgetContext,
       {
         client,
         loadExploreModule: async () => exploreMod,
-        disabledPlugins,
-        pages: pages as never,
-        widgets: { mount: () => ({ dispose: () => undefined }), has: () => true } as never,
+        navigate: (args: Record<string, unknown>, opts?: { replace?: boolean }) => {
+          navs.push({ args, replace: opts?.replace });
+        },
         keyEngine: {
           chordsFor: () => [],
           formatChord: (c: string) => c,
@@ -2155,23 +2171,88 @@ describe('EX2 S2b — Scoped detail Neighborhood cache, code-unlocked hold, #mai
             attached.push({ ctx, aborted: () => Boolean(opts?.signal?.aborted) });
           },
         } as never,
+        ...({
+          disabledPlugins: reactive.signal<readonly string[]>([]),
+          pages: reactive.signal([{ id: 'tasks' }, { id: 'flywheel' }]),
+          widgets: { mount: () => { widgetMounts += 1; return { unmount: () => undefined }; }, has: () => true },
+          ensurePlugin: () => { ensuredPlugins += 1; return Promise.resolve(true); },
+        } as Record<string, unknown>),
       },
     );
     await new Promise((r) => setTimeout(r, 40));
-    assert.ok(attached.length >= 1, 'attachContext invoked while on Tasks');
-    assert.equal(attached.at(-1)!.ctx['plugin.tasks.active'], true);
-    assert.equal(attached.at(-1)!.aborted(), false);
-    assert.equal(attached.at(-1)!.ctx['plugin.tasks.health'], true, 'health context active when flywheel enabled');
-    disabledPlugins.value = ['flywheel'];
-    await new Promise((r) => setTimeout(r, 10));
-    assert.equal(attached.at(-2)!.aborted(), true, 'previous key context aborted on health toggle');
-    assert.equal(attached.at(-1)!.ctx['plugin.tasks.health'], false, 'health context cleared when flywheel disabled');
-    paramsSig.value = { view: 'chat' };
-    await new Promise((r) => setTimeout(r, 10));
-    assert.ok(attached.every((a) => a.aborted()), 'all plugin.tasks.* contexts aborted when leaving Tasks');
+    assert.equal(attached.length, 0, 'tasks.board must not attach plugin.tasks.* key contexts');
+    assert.equal(cmds.includes('tasks.tab.pipeline'), true);
+    assert.equal(cmds.includes('tasks.tab.explore'), true);
+    assert.equal(cmds.includes('tasks.tab.health'), false, 'tasks.tab.health command removed');
+    const lastTabs = viewActions.at(-1)?.['tabs'] as { items?: Array<{ id: string; label: string }> } | undefined;
+    assert.deepEqual(lastTabs?.items, [
+      { id: 'pipeline', label: 'Pipeline' },
+      { id: 'explore', label: 'Explore' },
+    ]);
+    assert.equal(el.querySelector('[data-tab-id="health"]'), null, 'no Health solo tab');
+    assert.equal(el.querySelector('.imp-tasks-health'), null, 'no embedded Health container');
+
+    // Warm stale ?view=tasks&tab=health normalizes via replace to pipeline, clears stale params, preserves task.
+    paramsSig.value = {
+      view: 'tasks',
+      tab: 'health',
+      window: '24h',
+      focus: 'suite:arch-oss',
+      section: 'sources',
+      executor: 'local',
+      source: 'feedback',
+      task: 'task-1',
+    };
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(handle.getActiveTab(), 'pipeline');
+    assert.deepEqual(navs.at(-1), {
+      args: { view: 'tasks', tab: 'pipeline', focus: '', section: '', executor: '', source: '' },
+      replace: true,
+    });
+    assert.equal(widgetMounts, 0, 'never mounts flywheel.dashboard inside Tasks');
+    assert.equal(ensuredPlugins, 0, 'never triggers flywheel plugin load from Tasks');
     handle.dispose();
     ac.abort();
-    el.remove();
+    wbShell.remove();
+
+    // Cold stale ?view=tasks&tab=health&task=task-1 also replace-normalizes without clearing task.
+    const coldAc = new AbortController();
+    const coldEl = fakeDoc.createElement('div');
+    fakeDoc.body.append(coldEl);
+    const coldNavs: Array<{ args: Record<string, unknown>; replace?: boolean }> = [];
+    const coldHandle = tasksMod.mountTasksBoard(
+      coldEl as unknown as HTMLElement,
+      {
+        paneId: 'tasks',
+        params: mkParamsHandle({
+          view: 'tasks',
+          tab: 'health',
+          window: '24h',
+          focus: 'suite:arch-oss',
+          section: 'sources',
+          executor: 'local',
+          source: 'feedback',
+          task: 'task-1',
+        }),
+        state: { sync },
+        signal: coldAc.signal,
+        dispatch: async () => undefined,
+      } as unknown as import('@imp/core/widgets').WidgetContext,
+      {
+        client,
+        navigate: (args: Record<string, unknown>, opts?: { replace?: boolean }) => {
+          coldNavs.push({ args, replace: opts?.replace });
+        },
+      },
+    );
+    assert.equal(coldHandle.getActiveTab(), 'pipeline');
+    assert.deepEqual(coldNavs, [{
+      args: { view: 'tasks', tab: 'pipeline', focus: '', section: '', executor: '', source: '' },
+      replace: true,
+    }]);
+    coldHandle.dispose();
+    coldAc.abort();
+    coldEl.remove();
   });
 
   it('EC6: Explore Map rollup line 1 omits duplicate blocked count while line 2 reports it (with tooltip title)', async () => {

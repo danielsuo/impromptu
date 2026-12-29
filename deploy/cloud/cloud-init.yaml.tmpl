@@ -710,8 +710,10 @@ write_files:
       os.chmod(tmp, 0o644)
       os.replace(tmp, env_p)
       PY
+      set -a
       # shellcheck source=/dev/null
-      set -a; . "${ENV_FILE}"; set +a
+      . "${ENV_FILE}"
+      set +a
 
       # 3. Remove Azure discarded placeholder SSH key and disable sshd when unused.
       if [[ "${IMP_CLOUD_PROVIDER}" == "azure" && "${IMP_ADMIN_SSH_KEY_PROVIDED}" != "true" ]]; then

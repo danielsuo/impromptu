@@ -640,20 +640,20 @@ describe('omnibox # view-scoped tag trigger (real-server CDP, task-317)', { skip
     `);
     assert.equal(extOk, true, 'custom triggers: ["#"] OmniboxProvider must combine and execute');
 
-    // 9. Flywheel (redirected to Tasks Health) & Quota: view-relevant declared tags + apply/clear.
+    // 9. Flywheel & Quota: view-relevant declared tags + apply/clear.
     await ev(`await window.__impWorkbench.dispatcher.dispatch('workbench.navigate', { view: 'flywheel' });`);
-    await waitFor(`document.querySelector('#pane-tasks imp-flywheel-view[data-imp-page-search]')`, 'flywheel loaded');
+    await waitFor(`document.querySelector('#flywheel [data-imp-page-search]')`, 'flywheel loaded');
     await replaceOmniInput('#');
     const fwSnap = await readPopup();
-    assert.equal(fwSnap.tagView, 'tasks');
+    assert.equal(fwSnap.tagView, 'flywheel');
     for (const want of ['#triage', '#source', '#executor', '#suite', '#command']) {
       assert.ok(fwSnap.options.some((o) => o.label === want), `Flywheel # missing ${want}`);
     }
     const fwFilterTag = fwSnap.options.find((o) => o.tag.startsWith('executor:') || o.tag.startsWith('source:'))?.label ?? '#executor:impromptu';
     await replaceOmniInput(fwFilterTag);
     await pressKey('Enter', 'Enter', 13);
-    await waitFor(`document.querySelector('[data-part="active-filters"]:not([hidden]) [data-scope-id="tasks"]')`, 'flywheel active-filter pill');
-    await ev('document.querySelector(\'[data-action="clear-active-filter"][data-scope-id="tasks"]\')?.click();');
+    await waitFor(`document.querySelector('[data-part="active-filters"]:not([hidden]) [data-scope-id="flywheel"]')`, 'flywheel active-filter pill');
+    await ev('document.querySelector(\'[data-action="clear-active-filter"][data-scope-id="flywheel"]\')?.click();');
     await waitFor(`!document.querySelector('[data-part="active-filters"]:not([hidden])')`, 'flywheel filter cleared');
 
     await ev(`await window.__impWorkbench.dispatcher.dispatch('workbench.navigate', { view: 'quota' });`);

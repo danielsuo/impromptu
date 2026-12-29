@@ -508,6 +508,8 @@ pub(crate) fn builtin_health_cmd_name(check_cmd: &[String]) -> Option<&'static s
         Some(crate::ui_latency_health::BUILTIN_UI_LATENCY_HEALTH_CMD)
     } else if crate::efficiency::is_builtin_runtime_efficiency_cmd(check_cmd) {
         Some(crate::efficiency::BUILTIN_RUNTIME_EFFICIENCY_CMD)
+    } else if crate::ecosystem_audit::is_builtin_ecosystem_audit_cmd(check_cmd) {
+        Some(crate::ecosystem_audit::BUILTIN_ECOSYSTEM_AUDIT_CMD)
     } else {
         None
     }
@@ -535,6 +537,10 @@ pub(crate) fn validate_builtin_health_args(
         }
         crate::efficiency::BUILTIN_RUNTIME_EFFICIENCY_CMD => {
             crate::efficiency::EfficiencyAuditOptions::parse_builtin_args(suite_id, args)
+                .map(|_| ())
+        }
+        crate::ecosystem_audit::BUILTIN_ECOSYSTEM_AUDIT_CMD => {
+            crate::ecosystem_audit::EcosystemAuditOptions::parse_builtin_args(suite_id, args)
                 .map(|_| ())
         }
         _ => Err(format!("unknown builtin health command '{cmd}'")),
@@ -695,6 +701,82 @@ async fn execute_builtin_perf_suite(
         },
         Err(error) => SuiteExecOutcome::Err {
             error,
+            duration_ms: duration_ms(),
+        },
+    }
+}
+
+/// Executes the in-process advisory-only `builtin:ecosystem_audit` suite. Never evaluates monotonic
+/// ratchets or emits `Error` violations so external feed warnings stay strictly advisory.
+async fn execute_builtin_ecosystem_audit_suite(
+    suite: &HealthSuiteConfig,
+    store: &dyn StoreBackend,
+    caller: &Caller,
+    config: &crate::ecosystem_audit::EcosystemAuditConfig,
+    force: bool,
+    now_ms: i64,
+    fetcher_override: Option<&dyn crate::ecosystem_audit::EcosystemFeedFetcher>,
+) -> SuiteExecOutcome {
+    let started = std::time::Instant::now();
+    let duration_ms = || started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+    let suite_timeout = Duration::from_secs(
+        suite
+            .timeout_secs
+            .unwrap_or(DEFAULT_HEALTH_CHECK_TIMEOUT_SECS)
+            .max(1),
+    );
+    let expected_report_id = suite
+        .report_suite_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&suite.id);
+    let mut opts = match crate::ecosystem_audit::EcosystemAuditOptions::parse_builtin_args(
+        expected_report_id,
+        &suite.check_cmd[1..],
+    ) {
+        Ok(o) => o,
+        Err(error) => {
+            return SuiteExecOutcome::Err {
+                error,
+                duration_ms: duration_ms(),
+            };
+        }
+    };
+    opts.now_ms = now_ms;
+    opts.force = force;
+    let default_fetcher = crate::ecosystem_audit::SafeEcosystemHttp::default();
+    let fetcher: &dyn crate::ecosystem_audit::EcosystemFeedFetcher =
+        fetcher_override.unwrap_or(&default_fetcher);
+    match tokio::time::timeout(
+        suite_timeout,
+        crate::ecosystem_audit::run_ecosystem_audit_with_fetcher(
+            Some(store),
+            caller,
+            config,
+            &opts,
+            fetcher,
+        ),
+    )
+    .await
+    {
+        Ok(Ok(sweep)) => SuiteExecOutcome::Ok {
+            report: sweep.health_report,
+            ratchet_failures: Vec::new(),
+            metric_ratchet_failures: Vec::new(),
+            explicit_baseline_capped: BTreeSet::new(),
+            duration_ms: duration_ms(),
+        },
+        Ok(Err(error)) => SuiteExecOutcome::Err {
+            error,
+            duration_ms: duration_ms(),
+        },
+        Err(_) => SuiteExecOutcome::Err {
+            error: format!(
+                "health suite '{}' timed out after {}s",
+                suite.id,
+                suite_timeout.as_secs()
+            ),
             duration_ms: duration_ms(),
         },
     }
@@ -2024,6 +2106,30 @@ pub(super) async fn run_health_suites_with_trigger(
     now_ms: i64,
     trigger_override: Option<HealthRunTrigger>,
 ) -> Result<HealthRunReport, String> {
+    run_health_suites_inner(store, caller, config, req, now_ms, trigger_override, None).await
+}
+
+#[cfg(test)]
+pub(crate) async fn run_health_suites_with_ecosystem_fetcher(
+    store: std::sync::Arc<dyn StoreBackend>,
+    caller: &Caller,
+    config: &FlywheelConfig,
+    req: &HealthRunReq,
+    now_ms: i64,
+    ecosystem_fetcher: Option<&dyn crate::ecosystem_audit::EcosystemFeedFetcher>,
+) -> Result<HealthRunReport, String> {
+    run_health_suites_inner(store, caller, config, req, now_ms, None, ecosystem_fetcher).await
+}
+
+async fn run_health_suites_inner(
+    store: std::sync::Arc<dyn StoreBackend>,
+    caller: &Caller,
+    config: &FlywheelConfig,
+    req: &HealthRunReq,
+    now_ms: i64,
+    trigger_override: Option<HealthRunTrigger>,
+    ecosystem_fetcher: Option<&dyn crate::ecosystem_audit::EcosystemFeedFetcher>,
+) -> Result<HealthRunReport, String> {
     let store_arc = store;
     let store: &dyn StoreBackend = store_arc.as_ref();
     let mut out = HealthRunReport::default();
@@ -2054,7 +2160,8 @@ pub(super) async fn run_health_suites_with_trigger(
     let mut cached_due_ctx: Option<policy::HealthStoreContext> = None;
     let mut post_fix_runs_this_pass = 0usize;
 
-    for suite in &config.health.suites {
+    let effective_suites = config.effective_health_suites();
+    for suite in &effective_suites {
         if let Some(target) = filter_suite {
             if suite.id != target {
                 continue;
@@ -2077,7 +2184,17 @@ pub(super) async fn run_health_suites_with_trigger(
                 let bindings = load_all_bindings(store).unwrap_or_default();
                 policy::load_health_store_context(store, rev, bindings, config)
             });
-            match due_suite_trigger(suite, prev_snap.as_ref(), req, due_ctx, emit_triage, now_ms) {
+            let due = due_suite_trigger(suite, prev_snap.as_ref(), req, due_ctx, emit_triage, now_ms)
+                .or_else(|| {
+                    crate::ecosystem_audit::is_ecosystem_interval_due(
+                        suite,
+                        prev_snap.as_ref().map(|p| p.last_run_at_ms),
+                        config.ecosystem_audit.interval_secs,
+                        now_ms,
+                    )
+                    .then_some(HealthRunTrigger::Schedule)
+                });
+            match due {
                 Some(HealthRunTrigger::PostFixRecheck) => {
                     if post_fix_runs_this_pass >= MAX_CONCURRENT_POST_FIX_RECHECKS {
                         continue;
@@ -2116,6 +2233,17 @@ pub(super) async fn run_health_suites_with_trigger(
                     default_cwd.as_deref(),
                     config.promotion.main_url.as_deref(),
                     now_ms,
+                ))
+                .await
+            } else if crate::ecosystem_audit::is_builtin_ecosystem_audit_cmd(&suite.check_cmd) {
+                Box::pin(execute_builtin_ecosystem_audit_suite(
+                    suite,
+                    store,
+                    caller,
+                    &config.ecosystem_audit,
+                    req.force,
+                    now_ms,
+                    ecosystem_fetcher,
                 ))
                 .await
             } else {
@@ -2808,8 +2936,9 @@ pub fn query_health_status(
     let current_promoted_rev = read_latest_promoted_rev(store);
     let ctx = policy::load_health_store_context(store, current_promoted_rev, all_bindings, config);
 
+    let effective_suites = config.effective_health_suites();
     let mut suites = Vec::new();
-    for cfg_suite in &config.health.suites {
+    for cfg_suite in &effective_suites {
         let snap = snapshots.remove(&cfg_suite.id);
         let open_triage = open_triage_by_suite
             .get(&cfg_suite.id)

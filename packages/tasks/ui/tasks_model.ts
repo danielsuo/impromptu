@@ -16,9 +16,6 @@ import type { IconName } from '@imp/components/icon';
 import { isSafeUrl } from '@imp/core/format';
 import type { ImpClient } from '@imp/core/host/client';
 import type { ScrollAlign } from '@imp/core/virtual';
-import type { JsonObject } from '@imp/core/state';
-import type { MountedWidget, WidgetRegistry } from '@imp/core/widgets';
-import { defineStateCard } from '@imp/components/state_card';
 import {
   type TaskMarkdownOptions,
   appendTaskInlineMarkdown,
@@ -77,7 +74,7 @@ export interface WorkHoldCounts {
 
 export type TaskResolutionBadgeKind = 'superseded' | 'already_shipped' | 'duplicate';
 
-export type TaskTab = 'pipeline' | 'explore' | 'health';
+export type TaskTab = 'pipeline' | 'explore';
 
 export type TaskDefaultTabSetting = 'pipeline' | 'explore';
 
@@ -805,8 +802,6 @@ export interface TasksBoardRouteParams {
   readonly section?: string;
   readonly lens?: TasksExploreLens;
   readonly horizon?: TasksExploreHorizon;
-  readonly executor?: string;
-  readonly source?: string;
   readonly needsTabRedirect?: boolean;
 }
 
@@ -2037,134 +2032,6 @@ export function renderWorkActivityTrail(
     histDetails.append(aRow);
   }
   return histDetails;
-}
-
-const HEALTH_WIDGET_KIND = 'flywheel.dashboard';
-const HEALTH_PARAM_KEYS = ['window', 'scope', 'executor', 'source', 'section', 'focus', 'task', 'selfId'] as const;
-
-export interface TasksHealthController {
-  readonly sync: (raw: Readonly<Record<string, unknown>>, active: boolean) => void;
-  readonly dispose: () => void;
-}
-
-function buildHealthWidgetParams(raw: Readonly<Record<string, unknown>>, active: boolean): JsonObject {
-  const out: Record<string, string | boolean> = {
-    view: active ? 'tasks' : '',
-    tab: active ? 'health' : '',
-    embedded: true,
-  };
-  if (active) {
-    for (const k of HEALTH_PARAM_KEYS) {
-      const v = raw[k];
-      if (typeof v === 'string' && v.length > 0) out[k] = v;
-    }
-  }
-  return out;
-}
-
-/** Lazily mounts the optional `flywheel.dashboard` widget inside `Tasks -> Health` via `WidgetRegistry`. */
-export function createTasksHealthController(opts: {
-  readonly root: HTMLElement;
-  readonly widgets: WidgetRegistry;
-  readonly ensurePlugin?: (name: string) => Promise<boolean> | undefined;
-  readonly signal: AbortSignal;
-  readonly onState?: (state: 'quiet' | 'content' | 'error') => void;
-}): TasksHealthController {
-  const { root, widgets, ensurePlugin, signal, onState } = opts;
-  const mac = new AbortController();
-  let mw: MountedWidget | null = null;
-  let loading = false;
-  let failed = false;
-  let disposed = false;
-  let latestRaw: Readonly<Record<string, unknown>> = {};
-  let latestActive = false;
-
-  const showError = (msg: string): void => {
-    if (disposed || mac.signal.aborted) return;
-    failed = true;
-    defineStateCard();
-    const doc = root.ownerDocument;
-    const sc = doc.createElement('imp-state-card');
-    sc.setAttribute('kind', 'error');
-    sc.title = 'Health unavailable';
-    sc.setAttribute('title', 'Health unavailable');
-    sc.setAttribute('description', msg);
-    const retry = doc.createElement('button');
-    retry.type = 'button';
-    retry.slot = 'actions';
-    retry.className = 'imp-tasks-btn';
-    retry.dataset['action'] = 'retry-health';
-    retry.textContent = 'Retry';
-    retry.addEventListener('click', () => {
-      if (disposed) return;
-      failed = false;
-      root.replaceChildren();
-      void startMount();
-    }, { signal: mac.signal });
-    sc.append(retry);
-    root.replaceChildren(sc);
-    onState?.('error');
-  };
-
-  const startMount = async (): Promise<void> => {
-    if (disposed || loading || mw || !latestActive || signal.aborted) return;
-    loading = true;
-    onState?.('quiet');
-    try {
-      if (!widgets.has(HEALTH_WIDGET_KIND)) {
-        const ok = await ensurePlugin?.('flywheel');
-        if (disposed || mac.signal.aborted) return;
-        if (ok === false || !widgets.has(HEALTH_WIDGET_KIND)) {
-          showError('Enable the Flywheel plugin or retry loading Project Health.');
-          return;
-        }
-      }
-      const mounted = await widgets.mount({
-        kind: HEALTH_WIDGET_KIND,
-        paneId: 'tasks:health',
-        root,
-        signal: mac.signal,
-        params: buildHealthWidgetParams(latestRaw, latestActive),
-      });
-      if (disposed || mac.signal.aborted) {
-        mounted.unmount();
-        return;
-      }
-      mw = mounted;
-      mounted.setParams(buildHealthWidgetParams(latestRaw, latestActive));
-      onState?.('content');
-    } catch (err: unknown) {
-      showError(err instanceof Error && err.message ? err.message : 'Unable to load Project Health.');
-    } finally {
-      loading = false;
-    }
-  };
-
-  const dispose = (): void => {
-    if (disposed) return;
-    disposed = true;
-    signal.removeEventListener('abort', dispose);
-    mac.abort();
-    mw?.unmount();
-    mw = null;
-    root.replaceChildren();
-  };
-  if (signal.aborted) dispose();
-  else signal.addEventListener('abort', dispose, { once: true });
-
-  return {
-    sync(raw, active): void {
-      if (disposed) return;
-      latestRaw = raw;
-      latestActive = active;
-      if (mw) {
-        mw.setParams(buildHealthWidgetParams(raw, active));
-        return;
-      }
-      if (active && !failed) void startMount();
-    },
-    dispose,
-  };
 }
 
 export * from './index.js';
