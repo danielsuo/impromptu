@@ -5794,19 +5794,27 @@ async fn merge_train_shell_ops_probes_only_failing_gate_preserving_label_and_sco
     fs::create_dir_all(&live_ws).unwrap();
 
     let v0_log = tmp.path().join("v0.log");
+    let v0_ready = tmp.path().join("v0.ready");
     let v1_log = tmp.path().join("v1.log");
     let v0_script = tmp.path().join("v0.sh");
     let v1_script = tmp.path().join("v1.sh");
+    // Synchronize the initial stacked pass so `v1.sh`'s fatal exit cannot cancel `v0.sh` before
+    // `v0.log` is written; signal `v0.ready` only after the append succeeds and closes its fd.
     fs::write(
         &v0_script,
-        format!("#!/bin/sh\nprintf '%s\\n' \"$FLYWHEEL_BATCH_TASKS\" >> \"{}\"\n", v0_log.display()),
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$FLYWHEEL_BATCH_TASKS\" >> \"{}\" && : > \"{}\"\n",
+            v0_log.display(),
+            v0_ready.display()
+        ),
     )
     .unwrap();
     fs::write(
         &v1_script,
         format!(
-            "#!/bin/sh\nprintf '%s|%s|%s\\n' \"$FLYWHEEL_BATCH_TASKS\" \"$FLYWHEEL_PRESUBMIT_SCOPE\" \"$FLYWHEEL_TOUCHED_FILES\" >> \"{}\"\necho 'gate1 red' >&2\nexit 1\n",
-            v1_log.display()
+            "#!/bin/sh\nif [ -n \"$FLYWHEEL_BATCH_TASKS\" ]; then\n  i=0\n  while [ ! -f \"{ready}\" ]; do\n    if [ \"$i\" -ge 250 ]; then\n      echo 'timed out waiting for v0.ready' >&2\n      exit 1\n    fi\n    i=$((i + 1))\n    sleep 0.02\n  done\nfi\nprintf '%s|%s|%s\\n' \"$FLYWHEEL_BATCH_TASKS\" \"$FLYWHEEL_PRESUBMIT_SCOPE\" \"$FLYWHEEL_TOUCHED_FILES\" >> \"{log}\"\necho 'gate1 red' >&2\nexit 1\n",
+            ready = v0_ready.display(),
+            log = v1_log.display()
         ),
     )
     .unwrap();
