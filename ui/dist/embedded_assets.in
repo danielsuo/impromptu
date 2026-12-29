@@ -24,6 +24,7 @@
     EmbeddedUiAsset { path: "ui/components/confirm_gate.js", bytes: include_bytes!("../components/dist/confirm_gate.js") },
     EmbeddedUiAsset { path: "ui/components/decision_card.css", bytes: include_bytes!("../components/decision_card.css") },
     EmbeddedUiAsset { path: "ui/components/decision_card.js", bytes: include_bytes!("../components/dist/decision_card.js") },
+    EmbeddedUiAsset { path: "ui/components/decision_commit.js", bytes: include_bytes!("../components/dist/decision_commit.js") },
     EmbeddedUiAsset { path: "ui/components/dial_helpers.js", bytes: include_bytes!("../components/dist/dial_helpers.js") },
     EmbeddedUiAsset { path: "ui/components/dialog.css", bytes: include_bytes!("../components/dialog.css") },
     EmbeddedUiAsset { path: "ui/components/dialog.js", bytes: include_bytes!("../components/dist/dialog.js") },

@@ -33,7 +33,7 @@ const MIME: Record<string, string> = {
 };
 
 const COMP_CSS = [
-  'badge', 'button', 'callout', 'chip', 'confirm_gate', 'dialog',
+  'badge', 'button', 'callout', 'chip', 'confirm_gate', 'decision_card', 'dialog',
   'icon', 'scroll', 'section', 'state_card', 'textarea', 'toast',
 ];
 
@@ -68,15 +68,20 @@ function buildHtml(): string {
     window.__errors = [];
     window.addEventListener('error', (e) => window.__errors.push(String(e.message || e)));
     window.addEventListener('unhandledrejection', (e) => window.__errors.push(String(e.reason || e)));
+    window.__navs = [];
     window.__mount = (opts = {}) => {
       if (window.__handle) window.__handle.dispose();
       const ac = new AbortController();
-      window.__handle = mountCosCockpit(document.getElementById('app'), { signal: ac.signal }, {
-        viewerPrincipal: 'human:carol',
-        now: () => ${NOW},
-        confirmGuardMs: 0,
-        ...opts,
-      });
+      window.__handle = mountCosCockpit(
+        document.getElementById('app'),
+        { signal: ac.signal, dispatch: (cmd, args) => { window.__navs.push({ cmd, args }); } },
+        {
+          viewerPrincipal: 'human:carol',
+          now: () => ${NOW},
+          confirmGuardMs: 0,
+          ...opts,
+        },
+      );
       return window.__handle;
     };
     window.__mount();
@@ -488,8 +493,9 @@ describe('packages/cos/ui headless Chrome CDP', { skip: !CHROME && !REQUIRE_CDP 
           }
           if (url === '/api/v1/read') {
             const id = (body['read'] as { Node: { id: string } }).Node.id;
+            const found = policies.get(id) ?? nodes.find((n) => n.id === id) ?? null;
             res.writeHead(200);
-            res.end(JSON.stringify({ head_seq: seq, result: { Node: policies.get(id) ?? null } }));
+            res.end(JSON.stringify({ head_seq: seq, result: { Node: found } }));
             return;
           }
           if (url === '/api/v1/commit') {
@@ -499,6 +505,37 @@ describe('packages/cos/ui headless Chrome CDP', { skip: !CHROME && !REQUIRE_CDP 
               const tags = pn?.tags ?? pn?.node?.tags ?? [];
               return tags.includes('agent_command');
             });
+            if (!cmdOp) {
+              const pres = Array.isArray(body['preconditions']) ? (body['preconditions'] as Array<Record<string, unknown>>) : [];
+              if (failNextConflict) {
+                failNextConflict = false;
+                res.writeHead(409);
+                res.end(JSON.stringify({ error: 'stale version' }));
+                return;
+              }
+              for (const p of pres) {
+                const nv = p['NodeVersion'] as { id: string; expected: number } | undefined;
+                if (!nv) continue;
+                const curVer = nodes.find((n) => n.id === nv.id)?.version ?? 0;
+                if (curVer !== nv.expected) {
+                  res.writeHead(409);
+                  res.end(JSON.stringify({ error: `version conflict on ${nv.id}: expected ${nv.expected}, got ${curVer}` }));
+                  return;
+                }
+              }
+              for (const o of ops) {
+                const put = o['PutNode'] as { id: string; tags: string[]; owner: string; body: Record<string, unknown> } | undefined;
+                if (put) {
+                  const idx = nodes.findIndex((n) => n.id === put.id);
+                  const next: MockNode = { id: put.id, tags: put.tags, owner: put.owner, version: idx >= 0 ? nodes[idx]!.version + 1 : 1, updated_at: NOW + seq, body: put.body };
+                  if (idx >= 0) nodes[idx] = next; else nodes.push(next);
+                }
+              }
+              seq += 1;
+              res.writeHead(200);
+              res.end(JSON.stringify({ ok: true, head_seq: seq }));
+              return;
+            }
             const pn = (cmdOp?.['PutNode'] ?? {}) as {
               body?: Record<string, unknown>;
               tags?: string[];
@@ -815,6 +852,287 @@ describe('packages/cos/ui headless Chrome CDP', { skip: !CHROME && !REQUIRE_CDP 
       await evalJs<string | null>(`document.querySelector('[data-part="header-listening-pill"]')?.getAttribute('data-listening-state') ?? null`),
       'idle',
     );
+    assert.deepEqual(await evalJs<string[]>(`window.__errors`), []);
+  });
+
+  it('task-7502: renders <imp-decision-card> for canonical & legacy 0-option decisions (keeping cos.draft on cos.control), Something else…, Discuss -> thread, 409 & resolved states', async () => {
+    resetMock();
+    nodes = [
+      {
+        id: 'inb-dec-42',
+        tags: ['inbox', 'status:pending', 'attention:decision', 'decision:v1', 'waiting:human:carol', 'scope_id:proj-alpha', 'channel:ops'],
+        owner: 'agent:lead',
+        version: 2,
+        updated_at: NOW - 1_000,
+        body: {
+          scope_id: 'proj-alpha',
+          inbox_kind: 'decision_request',
+          attention_reason: 'decision',
+          status: 'pending',
+          decision_status: 'open',
+          requested_by: 'agent:lead',
+          approver_principal: 'human:carol',
+          channel: 'ops',
+          thread_id: 'msg-origin-42',
+          decision_packet: {
+            headline: 'Choose rollout window for v2 auth',
+            context: 'Canary passed a 48h soak with zero regressions across 3 regions.',
+            options: [
+              { id: 'morning', label: 'Tomorrow 9 AM', summary: 'Lowest traffic window with full on-call.', tradeoff: 'Short notice for partner teams.', door: 'two_way' },
+              { id: 'monday', label: 'Monday 10 AM', summary: 'Gives partners 2 extra days to verify.', door: 'two_way' },
+              { id: 'hold', label: 'Hold for next release', summary: 'Wait for batch audit report.', door: 'two_way' },
+            ],
+            recommended_option_id: 'morning',
+          },
+        },
+      },
+      {
+        id: 'inbox_decision_legacy_1',
+        tags: ['inbox', 'status:pending', 'attention:decision', 'scope_id:proj-alpha'],
+        owner: 'agent:lead',
+        version: 1,
+        updated_at: NOW - 2_000,
+        body: {
+          scope_id: 'proj-alpha',
+          inbox_kind: 'decision_request',
+          attention_reason: 'decision',
+          status: 'pending',
+          approver_principal: 'human:carol',
+          title: 'Preferred archive retention window?',
+          context: 'Legacy prompt with no preset options.',
+          options: [],
+        },
+      },
+      {
+        id: 'inb-draft-guard',
+        tags: ['inbox', 'status:pending', 'attention:decision', 'scope_id:proj-alpha'],
+        owner: 'agent:cos',
+        version: 1,
+        updated_at: NOW - 3_000,
+        body: {
+          scope_id: 'proj-alpha',
+          inbox_kind: 'decision_request',
+          attention_reason: 'decision',
+          status: 'pending',
+          approver_principal: 'human:carol',
+          draft_id: 'cos:draft:proj-alpha:d-1',
+          title: 'Approve outbound draft reply',
+        },
+      },
+    ];
+    policies.clear();
+    await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+    await evalJs(`
+      document.documentElement.dataset.theme = 'default';
+      document.documentElement.dataset.scheme = 'light';
+      document.documentElement.style.colorScheme = 'light';
+      document.documentElement.dir = 'ltr';
+      window.__navs = [];
+      window.__errors = [];
+      window.__mount({ onSnooze: () => {} });
+    `);
+    await waitFor(`document.querySelectorAll('imp-decision-card[data-canonical="true"]').length === 2`);
+
+    // cos.draft-linked row stays a plain .cos-row, never an <imp-decision-card>.
+    assert.equal(await evalJs<string | null>(`document.querySelector('[data-attention-id="inb-draft-guard"]')?.tagName ?? null`), 'DIV');
+    // Direct Snooze 3h has no misleading menu ARIA attrs in CoS Cockpit.
+    assert.deepEqual(
+      await evalJs(`(() => {
+        const s = document.querySelector('[data-attention-id="inb-dec-42"] [data-action="snooze"]');
+        return { text: s?.textContent?.trim(), hasPopup: s?.getAttribute('aria-haspopup'), expanded: s?.getAttribute('aria-expanded') };
+      })()`),
+      { text: 'Snooze 3h', hasPopup: null, expanded: null },
+    );
+    // P1.1: explicit '' and 'agent:bot' disable decision buttons & block mutations; undefined resolves meta / getViewerUserName.
+    for (const badViewer of ['', 'agent:bot']) {
+      await evalJs(`window.__mount({ viewerPrincipal: ${JSON.stringify(badViewer)}, onSnooze: () => {} });`);
+      await waitFor(`document.querySelectorAll('imp-decision-card[data-canonical="true"]').length === 2`);
+      const allDisabled = await evalJs<boolean>(`(() => {
+        const c = document.querySelector('[data-attention-id="inb-dec-42"]');
+        const btns = [...c.querySelectorAll('[data-action="choose-option"], [data-action="other-direction"], [data-action="discuss"]')];
+        return btns.length === 5 && btns.every((b) => b.hasAttribute('disabled'));
+      })()`);
+      assert.equal(allDisabled, true, `viewerPrincipal=${JSON.stringify(badViewer)} must disable decision actions`);
+    }
+    await evalJs(`
+      const m = document.createElement('meta');
+      m.name = 'imp-viewer-principal';
+      m.content = 'human:alice';
+      document.head.appendChild(m);
+      window.__mount({ viewerPrincipal: undefined, getViewerUserName: () => 'carol', onSnooze: () => {} });
+    `);
+    await waitFor(`document.querySelector('[data-attention-id="inb-dec-42"] [data-action="discuss"]')?.hasAttribute('disabled') === false && (document.querySelector('.cos-group-label')?.textContent || '').includes('Needs attention (3)')`);
+    await evalJs(`
+      document.querySelector('meta[name="imp-viewer-principal"]')?.remove();
+      window.__mount({ viewerPrincipal: undefined, getViewerUserName: () => 'carol', onSnooze: () => {} });
+    `);
+    await waitFor(`document.querySelector('[data-attention-id="inb-dec-42"] [data-action="discuss"]')?.hasAttribute('disabled') === false && (document.querySelector('.cos-group-label')?.textContent || '').includes('Waiting on me (3)')`);
+    // Legacy 0-option card renders no empty options box, shows Something else… + Discuss, omits Ask a question.
+    assert.deepEqual(
+      await evalJs(`(() => {
+        const c = document.querySelector('[data-attention-id="inbox_decision_legacy_1"]');
+        return {
+          hasOpts: Boolean(c.querySelector('[data-part="decision-options"]')),
+          hasOther: Boolean(c.querySelector('[data-action="other-direction"]')),
+          hasDiscuss: Boolean(c.querySelector('[data-action="discuss"]')),
+          hasAsk: Boolean(c.querySelector('[data-action="ask-question"]')),
+        };
+      })()`),
+      { hasOpts: false, hasOther: true, hasDiscuss: true, hasAsk: false },
+    );
+
+    // 0px horizontal overflow across 390x844, 443x862, 851x785, 1440x900 (Light + Dark) + >= 44x44px coarse hit targets.
+    for (const [w, h, mobile] of [[390, 844, true], [443, 862, true], [851, 785, false], [1440, 900, false]] as const) {
+      await cdp.send('Emulation.setDeviceMetricsOverride', { width: w, height: h, deviceScaleFactor: 1, mobile });
+      await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: mobile });
+      for (const scheme of ['light', 'dark'] as const) {
+        await evalJs(`
+          document.documentElement.dataset.scheme = ${JSON.stringify(scheme)};
+          document.documentElement.style.colorScheme = ${JSON.stringify(scheme)};
+          new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        `);
+        const ov = await evalJs<{ doc: number; cardBleed: boolean }>(`(() => {
+          const card = document.querySelector('[data-attention-id="inb-dec-42"]');
+          const sec = card?.closest('imp-section');
+          const cr = card?.getBoundingClientRect();
+          const sr = sec?.getBoundingClientRect();
+          return {
+            doc: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+            cardBleed: Boolean(cr && sr && (cr.left < sr.left - 0.5 || cr.right > sr.right + 0.5)),
+          };
+        })()`);
+        assert.deepEqual(ov, { doc: 0, cardBleed: false }, `cos decision card ${w}x${h} ${scheme}: 0px overflow & contained in section`);
+      }
+      if (w === 390) {
+        const small = await evalJs<Array<{ action: string; w: number; h: number }>>(`(() => {
+          const out = [];
+          for (const b of document.querySelectorAll('[data-attention-id="inb-dec-42"] imp-button')) {
+            const inner = b.querySelector('button') || b;
+            const r = inner.getBoundingClientRect();
+            if (r.width === 0 && r.height === 0) continue;
+            if (r.width < 44 || r.height < 44) out.push({ action: b.dataset.action || '', w: Math.round(r.width), h: Math.round(r.height) });
+          }
+          return out;
+        })()`);
+        assert.deepEqual(small, [], 'all visible mobile decision buttons meet >= 44x44px');
+      }
+    }
+    await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: false });
+    await evalJs(`
+      for (const t of document.querySelectorAll('imp-toast')) t.remove();
+      document.documentElement.dataset.scheme = 'light';
+      document.documentElement.style.colorScheme = 'light';
+      new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    `);
+    await maybeShot('cos-decision-open-1440-light');
+
+    // Something else…: expand -> blank validation -> Escape stops propagation & restores focus.
+    await evalJs(`window.__escBubbled = 0; document.addEventListener('keydown', (e) => { if (e.key === 'Escape') window.__escBubbled += 1; });`);
+    await clickSelector('[data-attention-id="inb-dec-42"] [data-action="other-direction"]');
+    await waitFor(`document.querySelector('[data-attention-id="inb-dec-42"] [data-part="decision-other-composer"]')?.hidden === false`);
+    await clickSelector('[data-attention-id="inb-dec-42"] [data-action="submit-other"]');
+    await waitFor(`document.querySelector('[data-attention-id="inb-dec-42"] [data-part="decision-other-error"]')?.hidden === false`);
+    await pressKey(cdp, 'Escape');
+    await waitFor(`document.querySelector('[data-attention-id="inb-dec-42"] [data-part="decision-other-composer"]')?.hidden === true`);
+    assert.equal(await evalJs<number>(`window.__escBubbled`), 0, 'Escape stopped inside inline composer');
+
+    // Discuss -> spawns strictly 1 deterministic seeded thread, navigates to chat, shows Discussing + Open thread →.
+    await clickSelector('[data-attention-id="inb-dec-42"] [data-action="discuss"]');
+    await waitFor(`window.__navs.length === 1 && Boolean(document.querySelector('[data-attention-id="inb-dec-42"] [data-part="decision-discussing-banner"]'))`);
+    const navs = await evalJs<Array<{ cmd: string; args: Record<string, unknown> }>>(`window.__navs`);
+    assert.deepEqual(navs[0], { cmd: 'workbench.navigate', args: { view: 'chat', thread: 'msg-discuss-74824fa6f4f4e512', channel: 'ops' } });
+    assert.equal(nodes.filter((n) => n.tags.includes('message')).length, 1);
+    assert.equal(nodes.find((n) => n.id === 'inb-dec-42')!.body['thread_id'], 'msg-origin-42');
+
+    // Open thread → navigates to the same thread without spawning a second message.
+    await clickSelector('[data-attention-id="inb-dec-42"] [data-action="open-discussion-thread"]');
+    await waitFor(`window.__navs.length === 2`);
+    assert.equal(nodes.filter((n) => n.tags.includes('message')).length, 1);
+
+    // 409 conflict surfaces action-error without dropping the card; retry resolves and preserves discussion_thread_id.
+    failNextConflict = true;
+    await clickSelector('[data-attention-id="inb-dec-42"] [data-action="choose-option"][data-option-id="morning"]');
+    await waitFor(`(document.querySelector('[data-part="action-error"]')?.textContent || '').includes('Conflict')`);
+    assert.equal(await evalJs<boolean>(`Boolean(document.querySelector('[data-attention-id="inb-dec-42"]'))`), true);
+    await clickSelector('[data-attention-id="inb-dec-42"] [data-action="choose-option"][data-option-id="morning"]');
+    await waitFor(`!document.querySelector('[data-attention-id="inb-dec-42"]')`);
+    for (let i = 0; i < 60 && nodes.find((n) => n.id === 'inb-dec-42')!.body['decision_status'] !== 'answered'; i++) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    const resolvedDec = nodes.find((n) => n.id === 'inb-dec-42')!;
+    assert.equal(resolvedDec.body['decision_status'], 'answered');
+    assert.equal(resolvedDec.body['answered_by'], 'human:carol', 'resolved via getViewerUserName -> human:carol, never human:owner');
+    assert.ok(typeof resolvedDec.body['resolution_client_op_id'] === 'string' && String(resolvedDec.body['resolution_client_op_id']).length > 0);
+    assert.equal(resolvedDec.body['discussion_thread_id'], 'msg-discuss-74824fa6f4f4e512');
+
+    // Legacy 0-option: Discuss -> then resolve via Something else… + Enter.
+    await clickSelector('[data-attention-id="inbox_decision_legacy_1"] [data-action="discuss"]');
+    await waitFor(`Boolean(document.querySelector('[data-attention-id="inbox_decision_legacy_1"] [data-part="decision-discussing-banner"]'))`);
+    await clickSelector('[data-attention-id="inbox_decision_legacy_1"] [data-action="other-direction"]');
+    await waitFor(`document.querySelector('[data-attention-id="inbox_decision_legacy_1"] [data-part="decision-other-composer"]')?.hidden === false`);
+    await cdp.send('Input.insertText', { text: 'Keep 90 days then archive' });
+    await pressKey(cdp, 'Enter');
+    await waitFor(`!document.querySelector('[data-attention-id="inbox_decision_legacy_1"]')`);
+    for (let i = 0; i < 60 && nodes.find((n) => n.id === 'inbox_decision_legacy_1')!.body['status'] !== 'responded'; i++) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    const resolvedLeg = nodes.find((n) => n.id === 'inbox_decision_legacy_1')!;
+    assert.equal(resolvedLeg.body['status'], 'responded');
+    assert.equal(resolvedLeg.body['discussion_thread_id'], 'msg-discuss-4b8cf1e4032545b0');
+
+    // Standalone resolved/answered <imp-decision-card> states (chosen option + custom text, XSS-safe, Light & Dark).
+    await evalJs(`(async () => {
+      const { renderCanonicalDecisionCard } = await import('/ui/components/decision_card.js');
+      if (window.__handle) { window.__handle.dispose(); window.__handle = null; }
+      for (const t of document.querySelectorAll('imp-toast')) t.remove();
+      const app = document.getElementById('app');
+      app.replaceChildren();
+      const wrap = document.createElement('div');
+      wrap.style.cssText = 'display:flex;flex-direction:column;gap:var(--imp-space-3);padding:var(--imp-space-4);max-inline-size:44rem;margin-inline:auto;background:var(--imp-surface-1);min-block-size:100%;box-sizing:border-box;';
+      document.body.style.background = 'var(--imp-surface-1)';
+      for (const dec of [
+        {
+          decision_id: 'inb-res-1', decision_status: 'resolved',
+          headline: 'Choose rollout window for v2 auth',
+          context: 'Canary passed a 48h soak with zero regressions across 3 regions.',
+          evidence: [], options: [
+            { id: 'morning', label: 'Tomorrow 9 AM', summary: 'Lowest traffic window with full on-call.', door: 'two_way' },
+            { id: 'monday', label: 'Monday 10 AM', summary: 'Gives partners 2 extra days to verify.', door: 'two_way' },
+          ],
+          recommended_option_id: 'morning', chosen_option_id: 'morning', chosen_option_label: 'Tomorrow 9 AM',
+          discussion_thread_id: 'msg-discuss-74824fa6f4f4e512', clarifications: [],
+        },
+        {
+          decision_id: 'inb-res-2', decision_status: 'answered',
+          headline: 'Preferred archive retention window?',
+          context: 'Legacy prompt with no preset options.',
+          evidence: [], options: [],
+          answer_text: 'Keep 90 days then archive',
+          discussion_thread_id: 'msg-discuss-4b8cf1e4032545b0', clarifications: [],
+        },
+      ]) {
+        const card = document.createElement('imp-decision-card');
+        card.setAttribute('kind', 'decision');
+        const body = document.createElement('div');
+        body.className = 'imp-decision-card-body';
+        card.appendChild(body);
+        renderCanonicalDecisionCard(document, dec, { host: body, onOpenThread: () => {} });
+        wrap.appendChild(card);
+      }
+      app.appendChild(wrap);
+    })()`);
+    for (const [w, h, mobile] of [[1440, 900, false], [390, 844, true]] as const) {
+      await cdp.send('Emulation.setDeviceMetricsOverride', { width: w, height: h, deviceScaleFactor: 1, mobile });
+      for (const scheme of ['light', 'dark'] as const) {
+        await evalJs(`
+          document.documentElement.dataset.scheme = ${JSON.stringify(scheme)};
+          document.documentElement.style.colorScheme = ${JSON.stringify(scheme)};
+          new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        `);
+        assert.equal(await evalJs<number>(`document.documentElement.scrollWidth - document.documentElement.clientWidth`), 0);
+        await maybeShot(`decision-resolved-${w}-${scheme}`);
+      }
+    }
     assert.deepEqual(await evalJs<string[]>(`window.__errors`), []);
   });
 });

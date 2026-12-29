@@ -5,7 +5,7 @@ import type { ImpClient } from '@imp/core/host/client.js';
 import type { QueryResult } from '@imp/core/mount.js';
 import { type ReadonlySignal, effect, signal, untrack } from '@imp/core/reactive.js';
 import type { NodeRecord } from '@imp/core/state.js';
-import type { CanonicalDecisionData, CanonicalDecisionOption } from '@imp/components/decision_card.js';
+import { projectCanonicalDecisionNode, projectLegacyDecisionNode } from '@imp/components/decision_commit.js';
 import type { BriefAction, BriefDecideItem, BriefDecideKind, BriefLinks, BriefReplyTarget, BriefSnapshot } from './brief.js';
 import { STATE_BADGE_TONE, getAgentsPetMoodSignal } from './agents_pet.js';
 import { type AnyUiState, acquireSwarmBus } from './bus.js';
@@ -466,54 +466,6 @@ export function collectActiveSnoozes(
   return { ids: [...set].sort(), nextExpiryMs };
 }
 
-function parseCanonicalDecision(n: StoreRawNode): CanonicalDecisionData | undefined {
-  const b = n.body, pkt = dsIsRec(b['decision_packet']) ? b['decision_packet'] : null;
-  if (!pkt) return undefined;
-  const headline = dsStrOf(pkt['headline'], dsStrOf(pkt['question'], dsStrOf(b['title'], dsStrOf(b['prompt'])))).trim();
-  if (!headline) return undefined;
-  const ds = dsStrOf(b['decision_status'], 'open').trim().toLowerCase() === 'clarifying' ? 'clarifying' : 'open';
-  const rawOpts = Array.isArray(pkt['options']) ? pkt['options'] : [];
-  const options: CanonicalDecisionOption[] = [];
-  for (let i = 0; i < rawOpts.length; i++) {
-    const o = rawOpts[i];
-    if (typeof o === 'string' && o.trim()) { options.push({ id: `opt-${i}`, label: o.trim(), door: 'two_way' }); continue; }
-    if (!dsIsRec(o)) continue;
-    const label = dsStrOf(o['label']).trim(), id = dsStrOf(o['id'], `opt-${i}`).trim();
-    if (!label || !id) continue;
-    const sum = dsStrOf(o['summary']).trim(), tr = dsStrOf(o['tradeoff']).trim(), nx = dsStrOf(o['what_happens_next']).trim();
-    options.push({
-      id,
-      label,
-      ...(sum ? { summary: sum } : {}),
-      ...(tr ? { tradeoff: tr } : {}),
-      ...(nx ? { what_happens_next: nx } : {}),
-      door: o['door'] === 'one_way' ? 'one_way' : 'two_way',
-    });
-  }
-  const ev = Array.isArray(pkt['evidence']) ? pkt['evidence'].filter(dsIsRec) as unknown as CanonicalDecisionData['evidence'] : [];
-  const clRaw = Array.isArray(b['clarifications']) ? b['clarifications'] : (Array.isArray(pkt['clarifications']) ? pkt['clarifications'] : []);
-  const clarifications = clRaw.filter(dsIsRec) as unknown as CanonicalDecisionData['clarifications'];
-  const ifIgn = dsStrOf(pkt['if_ignored']).trim();
-  const tech = dsStrOf(pkt['technical_details']).trim();
-  const recId = dsStrOf(pkt['recommended_option_id']).trim();
-  const recRat = dsStrOf(pkt['recommendation_rationale']).trim();
-  const snz = inboxSnoozeUntil(n);
-  return {
-    decision_id: n.id,
-    decision_status: ds,
-    headline,
-    context: dsStrOf(pkt['context'], dsStrOf(pkt['why_blocked'], dsStrOf(b['context']))).trim(),
-    ...(ifIgn ? { if_ignored: ifIgn } : {}),
-    evidence: ev,
-    ...(tech ? { technical_details: tech } : {}),
-    options,
-    ...(recId ? { recommended_option_id: recId } : {}),
-    ...(recRat ? { recommendation_rationale: recRat } : {}),
-    clarifications,
-    ...(snz > 0 ? { snoozed_until_ms: snz } : {}),
-  };
-}
-
 const briefChOf = (n: StoreRawNode): string => {
   const b = dsStrOf(n.body['channel']).trim();
   if (b) return b;
@@ -678,7 +630,10 @@ export function buildBriefPayload(
       }
     }
     if (isHidden(itemId, n.id, rev)) continue;
-    const dec = parseCanonicalDecision(n);
+    const snz = inboxSnoozeUntil(n);
+    const canonDec = projectCanonicalDecisionNode(n, snz);
+    const legacyDec = !canonDec && kind === 'decision' && ik === 'decision_request' ? projectLegacyDecisionNode(n, snz) : undefined;
+    const dec = canonDec ?? legacyDec;
     const ch = briefChOf(n);
     const route = safeRoute(
       dsStrOf(b['route']).trim(),
@@ -697,7 +652,11 @@ export function buildBriefPayload(
       ...(bindingId ? { binding_id: bindingId } : {}),
       ...(ch ? { channel: ch } : {}),
     };
-    const inbDetail: Record<string, unknown> = { id: n.id, version: n.version, ...(reqBy ? { requester: reqBy } : {}) };
+    const inbDetail: Record<string, unknown> = {
+      id: n.id, version: n.version,
+      ...(reqBy ? { requester: reqBy } : {}),
+      ...(legacyDec ? { legacy_decision: true } : {}),
+    };
     for (const k of ['tool', 'action', 'target', 'command', 'reason', 'prompt', 'question', 'inbox_kind']) {
       if (b[k] !== undefined && b[k] !== null && b[k] !== '') inbDetail[k] = b[k];
     }

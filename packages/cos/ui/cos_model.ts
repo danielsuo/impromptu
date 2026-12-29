@@ -2,6 +2,13 @@
 // Zero cross-package imports; mirrors `packages/cos/src/{control,projection,reactions}.rs`.
 
 import type { BadgeTone } from '@imp/components/badge';
+import {
+  type CanonicalDecisionData,
+  isCanonicalDecisionStoreNode,
+  isCosDraftLinkedDecision,
+  projectCanonicalDecisionNode,
+  projectLegacyDecisionNode,
+} from '@imp/components/decision_card';
 import { type ListeningPillModel, resolveListeningPill } from '@imp/components/listening_pill';
 import {
   MISSING_VALUE,
@@ -84,7 +91,7 @@ const RUN_STATUSES = new Set<string>([
   'done',
 ]);
 
-const CLOSED_INBOX = new Set<string>(['resolved', 'denied', 'dismissed', 'expired']);
+const CLOSED_INBOX = new Set<string>(['resolved', 'responded', 'cancelled', 'denied', 'dismissed', 'expired']);
 const SHA256_RE = /^[0-9a-fA-F]{64}$/;
 const MAX_SCOPE_ENVELOPE_LEN = 112;
 const MAX_SCOPE_ENVELOPE_SEGMENTS = 16;
@@ -212,6 +219,10 @@ export interface CosAttentionItem {
   readonly approverPrincipal: string | null;
   readonly forViewer: boolean;
   readonly updatedAt: number;
+  readonly decision?: CanonicalDecisionData;
+  readonly legacyDecision?: boolean;
+  readonly channel?: string;
+  readonly requestedBy?: string;
 }
 
 export interface CosProposalItem {
@@ -722,6 +733,18 @@ export function collectObservedScopes(snap: Omit<CosRawSnapshot, 'policies'>): r
   return Array.from(scopes).sort();
 }
 
+function projectCosDecision(
+  node: CosRawNode,
+): { readonly decision: CanonicalDecisionData; readonly legacy: boolean } | null {
+  if (isCosDraftLinkedDecision(node)) return null;
+  if (isCanonicalDecisionStoreNode(node)) {
+    const decision = projectCanonicalDecisionNode(node);
+    return decision ? { decision, legacy: false } : null;
+  }
+  const legacy = projectLegacyDecisionNode(node);
+  return legacy ? { decision: legacy, legacy: true } : null;
+}
+
 /** Projects a raw direct-Store snapshot into the 5 executive CoS Cockpit bands. */
 export function projectCockpit(snap: CosRawSnapshot, opts: CosProjectOptions): CosCockpitView {
   const nowMs = opts.nowMs;
@@ -772,18 +795,25 @@ export function projectCockpit(snap: CosRawSnapshot, opts: CosProjectOptions): C
       viewer && approverPrincipal
         ? approverPrincipal.toLowerCase() === viewer
         : reason === 'decision' || reason === 'review';
+    const projDec = draftId ? null : projectCosDecision(node);
+    const chTag = node.tags.find((t) => t.startsWith('channel:') && t.length > 8)?.slice(8);
+    const channel = optStr(node.body['channel']) ?? chTag ?? undefined;
+    const requestedBy = optStr(node.body['requested_by']) ?? optStr(node.body['principal']) ?? undefined;
     const item: CosAttentionItem = {
       id: node.id,
       version: node.version,
       scopeId,
       reason,
-      title,
+      title: projDec?.decision.headline ?? title,
       subtitle,
       draftId,
       loopRunId,
       approverPrincipal,
       forViewer,
       updatedAt: node.updated_at,
+      ...(projDec ? { decision: projDec.decision, legacyDecision: projDec.legacy } : {}),
+      ...(channel ? { channel } : {}),
+      ...(requestedBy ? { requestedBy } : {}),
     };
     if (forViewer) waitingOnMe.push(item);
     else needsAttention.push(item);

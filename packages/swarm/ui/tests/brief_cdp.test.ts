@@ -2933,7 +2933,9 @@ describe('Chief of Staff Brief real-server CDP (task-417)', { skip: SKIP }, () =
       await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape' });
       await waitFor(`!document.querySelector('[data-part="brief-snooze-menu"]')?.hasAttribute('open')`, 'canonical snooze menu closed');
 
-      // Ask a question -> Clarifying inline Q&A keeping both options intact.
+      // Expand Something else… -> Ask a question -> Clarifying inline Q&A keeping both options intact.
+      await clickSel('[data-item-id="decision:inbox:inb-s3"] [data-action="other-direction"]');
+      await waitFor(`document.querySelector('[data-item-id="decision:inbox:inb-s3"] [data-part="decision-other-composer"]')?.hidden === false`, 'inline composer expanded');
       await ev(`
         const inp = document.querySelector('[data-item-id="decision:inbox:inb-s3"] [data-part="canonical-decision"] input');
         inp.value = 'Does unsnooze restore Inbox too?';
@@ -3188,6 +3190,239 @@ describe('Chief of Staff Brief real-server CDP (task-417)', { skip: SKIP }, () =
         await cdp.send('Page.removeScriptToEvaluateOnNewDocument', { identifier: added['identifier'] }).catch(() => {});
       }
       await fwOffSrv.stop();
+      await setVp(1440, 900, false).catch(() => {});
+    }
+  });
+
+  it('task-7502: direct-store Brief <imp-decision-card> supports Something else…, Discuss -> new Chat thread (idempotent + 409 race), resolve-after-Discuss, and legacy 0-option fallback', async () => {
+    errors.length = 0;
+    const shotDir = process.env['BRIEF_CDP_SHOT_DIR']?.trim() || '';
+    const maybeShot = async (name: string): Promise<void> => {
+      if (!shotDir) return;
+      mkdirSync(shotDir, { recursive: true });
+      const res = await cdp.send('Page.captureScreenshot', { format: 'png' });
+      writeFileSync(join(shotDir, `${name}.png`), Buffer.from(String(res['data']), 'base64'));
+    };
+    const now = Date.now();
+    const tid = 'msg-discuss-74824fa6f4f4e512';
+    const legTid = 'msg-discuss-4b8cf1e4032545b0';
+    const nodes = new Map<string, Record<string, unknown>>([
+      ['task-42', {
+        id: 'task-42', owner: 'human:owner',
+        tags: ['task', 'status:in_progress', 'channel:main'],
+        body: { title: 'Roll out v2 auth', status: 'in_progress', priority: 1, created_by: 'human:owner', origin_message_id: 'msg-origin-42', thread_id: 'msg-origin-42', channel: 'main', updated_at_ms: now - 10 * 60_000 },
+        version: 2, updated_at: now - 10 * 60_000,
+      }],
+      ['task-leg-1', {
+        id: 'task-leg-1', owner: 'human:owner',
+        tags: ['task', 'status:in_progress', 'channel:main'],
+        body: { title: 'Set archive retention policy', status: 'in_progress', priority: 2, created_by: 'human:owner', origin_message_id: 'msg-origin-leg', thread_id: 'msg-origin-leg', channel: 'main', updated_at_ms: now - 20 * 60_000 },
+        version: 1, updated_at: now - 20 * 60_000,
+      }],
+      ['inb-dec-42', {
+        id: 'inb-dec-42', owner: 'agent:lead',
+        tags: ['inbox', 'status:pending', 'decision:v1', 'waiting:human:owner', 'channel:main'],
+        body: {
+          inbox_kind: 'decision_request', status: 'pending', decision_status: 'open',
+          requested_by: 'agent:lead', task_id: 'task-42', thread_id: 'msg-origin-42', channel: 'main', priority: 1,
+          created_at: now - 10 * 60_000,
+          decision_packet: {
+            headline: 'Choose rollout window for v2 auth',
+            context: 'Canary passed a 48h soak with zero regressions across 3 regions.',
+            options: [
+              { id: 'morning', label: 'Tomorrow 9 AM', summary: 'Lowest traffic window with full on-call.', tradeoff: 'Short notice for partner teams.', door: 'two_way' },
+              { id: 'monday', label: 'Monday 10 AM', summary: 'Gives partners 2 extra days to verify.', door: 'two_way' },
+              { id: 'hold', label: 'Hold for next release', summary: 'Wait for batch audit report.', door: 'two_way' },
+            ],
+            recommended_option_id: 'morning',
+          },
+        },
+        version: 2, updated_at: now - 10 * 60_000,
+      }],
+      ['inbox_decision_legacy_1', {
+        id: 'inbox_decision_legacy_1', owner: 'agent:lead',
+        tags: ['inbox', 'status:pending', 'waiting:human:owner', 'channel:main'],
+        body: {
+          inbox_kind: 'decision_request', status: 'pending',
+          requested_by: 'agent:lead', task_id: 'task-leg-1', channel: 'main', priority: 2,
+          created_at: now - 20 * 60_000,
+          title: 'Preferred archive retention window?',
+          context: 'No preset options yet — pick a custom window or open a thread.',
+          options: [],
+        },
+        version: 1, updated_at: now - 20 * 60_000,
+      }],
+    ]);
+    let seq = 20;
+    let simulateRaceOnLegacy = false;
+    const commits: Array<Record<string, unknown>> = [];
+    const applyOps = (ops: Array<Record<string, unknown>>): void => {
+      for (const op of ops) {
+        const put = op['PutNode'] as { id: string; tags?: string[]; body?: Record<string, unknown>; owner?: string } | undefined;
+        if (put) {
+          const cur = nodes.get(put.id);
+          nodes.set(put.id, { ...cur, id: put.id, owner: put.owner ?? cur?.['owner'], tags: put.tags ?? cur?.['tags'] ?? [], body: put.body ?? cur?.['body'] ?? {}, version: Number(cur?.['version'] ?? 0) + 1, updated_at: now + seq });
+        }
+      }
+    };
+    const decSrv = await startServer('[plugins.flywheel]\nenabled = false');
+    intercept = (rid, req) => {
+      if (!req.url.startsWith(decSrv.baseUrl) || req.method !== 'POST') return false;
+      const u = new URL(req.url);
+      let body: Record<string, unknown> = {};
+      try { body = JSON.parse(req.postData || '{}') as Record<string, unknown>; } catch { return false; }
+      const hdrs = [{ name: 'x-imp-store-seq', value: String(seq) }];
+      if (u.pathname.endsWith('/api/v1/query')) {
+        const q = (body['query'] ?? {}) as Record<string, unknown>;
+        const tag = String(q['tag'] ?? '');
+        if (tag === 'task' || tag === 'inbox' || tag === 'triage:pending' || tag === 'message') {
+          const reqTags = Array.isArray(q['require_tags']) ? q['require_tags'] as string[] : [];
+          const items = [...nodes.values()]
+            .filter((n) => { const ts = n['tags'] as string[]; return ts.includes(tag) && reqTags.every((rt) => ts.includes(rt)); })
+            .map((node) => ({ node, out_edges: [] }));
+          fulfill(rid, 200, { result: { items, exhausted: true } }, hdrs);
+          return true;
+        }
+      }
+      if (u.pathname.endsWith('/api/v1/read')) {
+        const rd = (body['read'] ?? {}) as Record<string, unknown>;
+        const nid = (rd['Node'] as { id?: string } | undefined)?.id;
+        if (nid && nodes.has(nid)) { fulfill(rid, 200, { result: { Node: nodes.get(nid) } }, hdrs); return true; }
+        if (rd['Snapshot']) {
+          const reads = (rd['Snapshot'] as { reads: Array<Record<string, unknown>> }).reads;
+          if (reads.some((r) => nodes.has(String((r['Node'] as { id?: string } | undefined)?.id ?? '')))) {
+            const results = reads.map((r) => r['Node'] ? { Node: nodes.get((r['Node'] as { id: string }).id) ?? null } : { Edges: [] });
+            fulfill(rid, 200, { result: { Snapshot: { results } } }, hdrs);
+            return true;
+          }
+        }
+      }
+      if (u.pathname.endsWith('/api/v1/commit')) {
+        const ops = (body['ops'] ?? []) as Array<Record<string, unknown>>;
+        const touches = JSON.stringify(ops);
+        if (touches.includes('inb-dec-42') || touches.includes('inbox_decision_legacy_1')) {
+          if (simulateRaceOnLegacy && touches.includes(legTid)) {
+            // Simulate a concurrent winner committing the deterministic thread first -> 409 triggers re-read idempotency.
+            simulateRaceOnLegacy = false;
+            applyOps(ops);
+            seq += 1;
+            fulfill(rid, 409, { ok: false, code: 'E_CONFLICT', error: 'version conflict' }, [{ name: 'x-imp-store-seq', value: String(seq) }]);
+            return true;
+          }
+          commits.push(body);
+          applyOps(ops);
+          seq += 1;
+          fulfill(rid, 200, { ok: true, head_seq: seq }, [{ name: 'x-imp-store-seq', value: String(seq) }]);
+          return true;
+        }
+      }
+      return false;
+    };
+    const setScheme = async (scheme: 'light' | 'dark'): Promise<void> => {
+      await ev(`
+        document.documentElement.dataset.scheme = ${JSON.stringify(scheme)};
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      `);
+    };
+    try {
+      await setVp(1440, 900, false);
+      await cdp.send('Storage.clearDataForOrigin', { origin: decSrv.baseUrl, storageTypes: 'all' }).catch(() => {});
+      await cdp.send('Page.navigate', { url: `${decSrv.baseUrl}/?view=brief` });
+      await waitFor(`document.querySelectorAll('[data-widget="swarm.brief"] imp-decision-card[data-canonical="true"]').length === 2`, 'both canonical & legacy 0-option decision cards mounted');
+
+      // 0px horizontal overflow across 390x844, 443x862, 851x785, 1440x900 (Light + Dark) + open screenshots.
+      for (const [w, h, mob] of [[390, 844, true], [443, 862, true], [851, 785, false], [1440, 900, false]] as const) {
+        await setVp(w, h, mob);
+        for (const scheme of ['light', 'dark'] as const) {
+          await setScheme(scheme);
+          const ov = await ev<{ doc: number; scr: number }>(`
+            const scr = document.querySelector('[data-widget="swarm.brief"] [data-part="scroll"]');
+            return { doc: document.documentElement.scrollWidth - document.documentElement.clientWidth, scr: scr.scrollWidth - scr.clientWidth };
+          `);
+          assert.deepEqual(ov, { doc: 0, scr: 0 }, `brief decision ${w}x${h} ${scheme}: 0px overflow`);
+          if (w === 1440 || w === 390) await maybeShot(`brief-open-${w}-${scheme}`);
+        }
+      }
+
+      // Something else… expanded + inline blank validation screenshots (1440 & 390, Light & Dark).
+      const cardSel = '[data-widget="swarm.brief"] [data-item-id="decision:inbox:inb-dec-42"]';
+      await setVp(1440, 900, false);
+      await clickSel(`${cardSel} [data-action="other-direction"]`);
+      await waitFor(`document.querySelector('${cardSel} [data-part="decision-other-composer"]')?.hidden === false`, 'Something else… expanded');
+      await clickSel(`${cardSel} [data-action="submit-other"]`);
+      await waitFor(`document.querySelector('${cardSel} [data-part="decision-other-error"]')?.hidden === false`, 'blank inline error shown');
+      assert.equal(commits.length, 0, 'blank submit must not commit');
+      for (const [w, h, mob] of [[1440, 900, false], [390, 844, true]] as const) {
+        await setVp(w, h, mob);
+        await ev(`document.querySelector('${cardSel} [data-part="decision-other-composer"]')?.scrollIntoView({ block: 'nearest', behavior: 'instant' });`);
+        if (w === 390) {
+          const fit = await ev<{ textW: number; availW: number; sendTop: number; askTop: number }>(`
+            const inp = document.querySelector('${cardSel} [data-part="decision-note-input"]');
+            const cs = getComputedStyle(inp);
+            const cv = document.createElement('canvas').getContext('2d');
+            cv.font = cs.font;
+            const availW = inp.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight);
+            const sendTop = document.querySelector('${cardSel} [data-action="submit-other"]').getBoundingClientRect().top;
+            const askTop = document.querySelector('${cardSel} [data-action="ask-question"]').getBoundingClientRect().top;
+            return { textW: Math.ceil(cv.measureText(inp.placeholder).width), availW: Math.floor(availW), sendTop: Math.round(sendTop), askTop: Math.round(askTop) };
+          `);
+          assert.ok(fit.textW <= fit.availW, `390px placeholder truncated: ${fit.textW}px > ${fit.availW}px`);
+          assert.equal(fit.sendTop, fit.askTop, '390px Send and Ask a question pair on the same row');
+        }
+        for (const scheme of ['light', 'dark'] as const) {
+          await setScheme(scheme);
+          await maybeShot(`brief-other-${w}-${scheme}`);
+        }
+      }
+      await setVp(1440, 900, false);
+      await ev(`document.querySelector('${cardSel} [data-part="decision-note-input"]')?.focus();`);
+      await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape' });
+      await waitFor(`document.querySelector('${cardSel} [data-part="decision-other-composer"]')?.hidden === true`, 'Escape closes Something else…');
+
+      // Discuss -> spawns 1 seeded root message (about -> node:inb-dec-42, no decision_id/task_id/reply_to) & navigates to Chat thread.
+      await clickSel(`${cardSel} [data-action="discuss"]`);
+      await waitFor(`new URLSearchParams(location.search).get('thread') === ${JSON.stringify(tid)}`, 'Discuss navigated to new Chat thread');
+      assert.equal(commits.length, 1);
+      const msg = nodes.get(tid)!;
+      assert.ok(msg, 'deterministic root message created');
+      const msgBody = msg['body'] as Record<string, unknown>;
+      assert.ok(String(msgBody['body']).includes('**Decision:** Choose rollout window for v2 auth'));
+      for (const k of ['decision_id', 'discussion_for_decision_id', 'work_id', 'task_id', 'reply_to']) {
+        assert.equal(k in msgBody, false, `seeded thread omits ${k}`);
+      }
+      assert.equal((nodes.get('inb-dec-42')!['body'] as Record<string, unknown>)['thread_id'], 'msg-origin-42');
+
+      // Return to Brief -> Discussing banner + Open thread → + options still live; capture screenshots.
+      await cdp.send('Page.navigate', { url: `${decSrv.baseUrl}/?view=brief` });
+      await waitFor(`Boolean(document.querySelector('${cardSel} [data-part="decision-discussing-banner"]'))`, 'Discussing banner rendered');
+      assert.equal(await ev<string>(`return (document.querySelector('${cardSel} [data-action="open-discussion-thread"]')?.textContent || '').trim();`), 'Open thread \u2192');
+      for (const [w, h, mob] of [[1440, 900, false], [390, 844, true]] as const) {
+        await setVp(w, h, mob);
+        for (const scheme of ['light', 'dark'] as const) {
+          await setScheme(scheme);
+          await maybeShot(`brief-discussing-${w}-${scheme}`);
+        }
+      }
+
+      // Resolve after Discuss preserves discussion_thread_id.
+      await setVp(1440, 900, false);
+      await clickSel(`${cardSel} imp-button[data-action="choose-option"][data-option-id="morning"]`);
+      await waitFor(`!document.querySelector('${cardSel}')`, 'discussing decision resolved');
+      for (let i = 0; i < 60 && commits.length < 2; i++) await sleep(30);
+      assert.equal((nodes.get('inb-dec-42')!['body'] as Record<string, unknown>)['discussion_thread_id'], tid);
+
+      // Legacy 0-option card: no empty options box; Discuss under simulated 409 race idempotently opens the single thread!
+      const legSel = '[data-widget="swarm.brief"] [data-item-id="decision:inbox:inbox_decision_legacy_1"]';
+      assert.equal(await ev<boolean>(`return Boolean(document.querySelector('${legSel} [data-part="decision-options"]'));`), false);
+      simulateRaceOnLegacy = true;
+      await clickSel(`${legSel} [data-action="discuss"]`);
+      await waitFor(`new URLSearchParams(location.search).get('thread') === ${JSON.stringify(legTid)}`, '409 race idempotently navigated to legacy discussion thread');
+      assert.equal([...nodes.values()].filter((n) => (n['tags'] as string[]).includes('message')).length, 2);
+      assert.equal(errors.filter((e) => e.startsWith('http 409:') && e.endsWith('/api/v1/commit')).length, 1, 'expected simulated 409 race');
+      assert.deepEqual(errors.filter((e) => !(e.startsWith('http 409:') && e.endsWith('/api/v1/commit'))), []);
+    } finally {
+      intercept = null;
+      await decSrv.stop();
       await setVp(1440, 900, false).catch(() => {});
     }
   });

@@ -9,14 +9,14 @@ import type { WidgetContext, WidgetFactory } from '@imp/core/widgets.js';
 import { type BadgeTone, type ImpBadge, defineBadge } from '@imp/components/badge.js';
 import { type ImpButton, defineButton } from '@imp/components/button.js';
 import {
-  armDecisionMenuButton as armMenuBtn, buildDecisionSnoozePresets as buildSnoozePresets,
-  createDecisionSnoozeMenu, defineDecisionCard, isCanonicalDecision, isDuplicateDecisionText,
-  normalizeDecisionText, renderDecisionPacket, syncCanonicalDecisionHost, toggleDecisionSnoozeMenu,
+  type DecisionMenuLike, armDecisionMenuButton as armMenuBtn,
+  createDecisionSnoozeMenu as mkSnoozeMenu,
+  defineDecisionCard, isCanonicalDecision, isDuplicateDecisionText, normalizeDecisionText,
+  renderDecisionPacket, syncCanonicalDecisionHost, toggleDecisionSnoozeMenu,
 } from '@imp/components/decision_card.js';
 import { type IconName, type ImpIcon, defineIcon } from '@imp/components/icon.js';
 import { type ImpMarkdown, defineMarkdown } from '@imp/components/markdown.js';
 import '@imp/components/menu.js';
-import type { ImpMenu } from '@imp/components/menu.js';
 import { parseOptionalSourceView } from '@imp/components/omnibox_helpers.js';
 import { attachStickySections, defineSection } from '@imp/components/section.js';
 import { type ImpStateCard, defineStateCard } from '@imp/components/state_card.js';
@@ -42,22 +42,6 @@ const KIND_META: Readonly<Record<BriefDecideKind, { readonly label: string; read
   review: { label: 'Review', tone: 'info', icon: 'eye' },
   triage: { label: 'Triage', tone: 'neutral', icon: 'inbox' },
 });
-
-const isWaitingKind = (k: BriefDecideKind): boolean => k === 'approval' || k === 'decision' || k === 'review';
-
-function partitionBriefDecide(items: readonly BriefDecideItem[]): {
-  readonly waiting: readonly BriefDecideItem[];
-  readonly attention: readonly BriefDecideItem[];
-} {
-  const waiting: BriefDecideItem[] = [], attention: BriefDecideItem[] = [];
-  for (const it of items) (isWaitingKind(it.kind) ? waiting : attention).push(it);
-  return { waiting, attention };
-}
-
-function orderBriefDecide(items: readonly BriefDecideItem[]): readonly BriefDecideItem[] {
-  const { waiting, attention } = partitionBriefDecide(items);
-  return [...waiting, ...attention];
-}
 
 const BRIEF_CSS = `@layer widgets{
 .sb-root{display:flex;flex-direction:column;block-size:100%;inline-size:100%;min-inline-size:0;min-block-size:0;background:var(--imp-surface-2);color:var(--imp-fg);box-sizing:border-box;overflow:hidden;font-variant-numeric:tabular-nums lining-nums}
@@ -158,7 +142,6 @@ export function parseBriefRoute(route: string, plugins?: BriefPlugins): BriefRou
   return { view, params, label };
 }
 
-export { buildSnoozePresets };
 
 const normAtts = (raw: unknown): JsonObject[] => !isArr(raw) ? [] : raw.flatMap((x) => {
   if (!isRec(x) || !isStr(x['blobId']) || !x['blobId'].trim()) return [];
@@ -226,9 +209,7 @@ function mkBtn(
   return { btn, lbl, ic };
 }
 
-const mkSnoozeMenu = (doc: Document, part: string, sig: AbortSignal, aria?: string): ImpMenu =>
-  createDecisionSnoozeMenu<ImpMenu>(doc, part, sig, aria);
-const toggleSnoozeMenu = (menu: ImpMenu, anchor: HTMLElement, ctl: BriefController, item: BriefDecideItem): void =>
+const toggleSnoozeMenu = (menu: DecisionMenuLike, anchor: HTMLElement, ctl: BriefController, item: BriefDecideItem): void =>
   toggleDecisionSnoozeMenu(menu, anchor, ctl.now(), (u, l) => { void ctl.snooze(item, u, l); });
 
 const navBrief = (ctx: WidgetContext, args: Readonly<Record<string, unknown>>): void => {
@@ -242,7 +223,7 @@ export interface BriefLocalActionDone { readonly untilMs: number; readonly rev: 
 
 export function briefActionResolves(a: BriefAction): boolean {
   return typeof a.resolves === 'boolean' ? a.resolves
-    : a.id !== 'nudge' && a.id !== 'ask_question' && a.id !== 'run' && (a.id !== 'kick_train' || (isRec(a.body) && isNum(a.body['override_culprit_rev'])));
+    : a.id !== 'nudge' && a.id !== 'ask_question' && a.id !== 'start_discussion' && a.id !== 'run' && (a.id !== 'kick_train' || (isRec(a.body) && isNum(a.body['override_culprit_rev'])));
 }
 
 const mkSt = (state: BriefActionUiState['state'], label: string, disabled = false, busy = false, note = ''): BriefActionUiState =>
@@ -539,18 +520,20 @@ let ctlAcq: CtlAcq | null = null;
 const setBriefCtlAcquirer = (fn: CtlAcq): void => { ctlAcq = fn; };
 
 const syncCanon = (
-  doc: Document, host: HTMLElement, d: BriefDecideItem, ctl: BriefController, menu: ImpMenu,
+  doc: Document, host: HTMLElement, d: BriefDecideItem, ctl: BriefController, menu: DecisionMenuLike,
   sig: AbortSignal, nowMs: number, requestedBy: string, beforeSnooze?: () => void,
+  ctx?: WidgetContext,
 ): boolean => syncCanonicalDecisionHost(doc, host, d.decision, {
   hideHeadline: true, requestedBy, snoozeMenuId: menu.id, signal: sig,
-  actions: d.actions, detail: d.detail,
+  actions: d.actions, detail: d.detail, channel: d.links.channel,
   formatTime: (ms) => relTime(ms, nowMs),
-  onAction: (sp) => ctl.runAction(d, sp),
+  onAction: (sp, cb) => ctl.runAction(d, sp, cb),
+  onOpenThread: ctx && ((thread, channel) => navBrief(ctx, { view: 'chat', thread, ...(channel ? { channel } : {}) })),
   onSnooze: (an) => { beforeSnooze?.(); toggleSnoozeMenu(menu, an, ctl, d); },
 });
 
 export const _b = [
-  KIND_META, isWaitingKind, partitionBriefDecide, orderBriefDecide, resolveBriefCard,
+  KIND_META, resolveBriefCard,
   ensureBriefCss, isRec, isStr, isNum, isArr, safeApi, normAtts, mkEl, onAct, setText, relTime,
   mkBadge, mkBtn, mkSnoozeMenu, armMenuBtn, toggleSnoozeMenu, navBrief, resolveBriefActionUiState,
   applyBriefActionBtnState, invokeBriefAction, syncKeyed, cleanCardText, isOptAct,
@@ -778,7 +761,7 @@ function mountDetail(root: HTMLElement, ctx: WidgetContext, ctl: BriefController
     const btns: HTMLElement[] = [], nextRefs: Array<readonly [ImpButton, HTMLSpanElement, BriefAction]> = [];
     const hasOptActs = it.actions.some(isOptAct);
     for (const a of it.actions) {
-      if (a.id === 'snooze' || a.id === 'dismiss' || (a.id === 'reply' && (it.reply_target || canon)) || (canon && (isOptAct(a) || a.id === 'ask_question'))) continue;
+      if (a.id === 'snooze' || a.id === 'dismiss' || (a.id === 'reply' && (it.reply_target || canon)) || (canon && (isOptAct(a) || a.id === 'ask_question' || a.id === 'start_discussion'))) continue;
       const { btn: b, lbl } = mkBtn(doc, a.door === 'one_way' ? 'danger' : a.primary ? 'primary' : 'secondary', 'detail-action', { label: a.label });
       b.dataset['actionId'] = a.id; b.dataset['door'] = a.door;
       onAct(b, () => {
@@ -898,7 +881,7 @@ function mountDetail(root: HTMLElement, ctx: WidgetContext, ctl: BriefController
         pend = { it: d, a: rca };
         if (chOpenId === d.id) chForm.hidden = false;
       } else { pend = null; chForm.hidden = true; chOpenId = ''; }
-      const canon = syncCanon(doc, cDec, d, ctl, menu, sig, nowMs, rc.requestedBy);
+      const canon = syncCanon(doc, cDec, d, ctl, menu, sig, nowMs, rc.requestedBy, undefined, ctx);
       repItem = !canon && d.reply_target ? d : null;
       repForm.hidden = canon || !d.reply_target;
 

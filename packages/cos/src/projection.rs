@@ -31,6 +31,8 @@ const DEFAULT_LIMIT_PER_KIND: usize = 100;
 const STATUS_PENDING: &str = "pending";
 const STATUS_OPEN: &str = "open";
 const STATUS_RESOLVED: &str = "resolved";
+const STATUS_RESPONDED: &str = "responded";
+const STATUS_CANCELLED: &str = "cancelled";
 const STATUS_DENIED: &str = "denied";
 const STATUS_DISMISSED: &str = "dismissed";
 const STATUS_EXPIRED: &str = "expired";
@@ -420,7 +422,12 @@ pub fn project_cockpit(
         let status = primary_status(&node, STATUS_PENDING);
         if matches!(
             status.as_str(),
-            STATUS_RESOLVED | STATUS_DENIED | STATUS_DISMISSED | STATUS_EXPIRED
+            STATUS_RESOLVED
+                | STATUS_RESPONDED
+                | STATUS_CANCELLED
+                | STATUS_DENIED
+                | STATUS_DISMISSED
+                | STATUS_EXPIRED
         ) {
             continue;
         }

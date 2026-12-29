@@ -1,6 +1,6 @@
 // <imp-decision-card> — Shared lazy Light-DOM decision/triage card primitive and pure DOM helpers.
 
-import { type DispatchProtocolVerbRequest, type ProtocolVerbBuilt, registerProtocolVerbBuilder } from '../core/commands';
+import { deriveDecisionDiscussionThreadId } from './decision_commit';
 
 export const IMP_DECISION_CARD_TAG = 'imp-decision-card' as const;
 
@@ -287,6 +287,11 @@ export interface CanonicalDecisionData {
   readonly recommendation_rationale?: string;
   readonly clarifications: readonly CanonicalDecisionClarification[];
   readonly snoozed_until_ms?: number;
+  readonly discussion_thread_id?: string;
+  readonly chosen_option_id?: string;
+  readonly chosen_option_label?: string;
+  readonly answer_text?: string;
+  readonly close_reason?: string;
 }
 
 export interface DecisionSnoozePreset {
@@ -310,19 +315,24 @@ export interface RenderCanonicalDecisionOptions {
   readonly host?: HTMLElement;
   readonly hideHeadline?: boolean;
   readonly busy?: boolean;
+  readonly legacy?: boolean;
+  readonly channel?: string | undefined;
   readonly requestedBy?: string;
   readonly draft?: string;
   readonly expectedVersion?: number | undefined;
   readonly actions?: readonly { readonly id: string; readonly body?: Readonly<Record<string, unknown>> }[];
   readonly detail?: Readonly<Record<string, unknown>>;
   readonly snoozeMenuId?: string;
+  readonly snoozeLabel?: string;
   readonly signal?: AbortSignal;
   readonly formatTime?: (ms: number) => string;
   readonly onDraftChange?: (value: string) => void;
-  readonly onAction?: (spec: DecisionActionSpec) => void | boolean | Promise<boolean>;
+  readonly onAction?: (spec: DecisionActionSpec, onDone?: (json: unknown) => void) => void | boolean | Promise<boolean>;
   readonly onChoose?: (option: CanonicalDecisionOption, note: string) => void | boolean | Promise<boolean>;
   readonly onAskQuestion?: (question: string) => void | boolean | Promise<boolean>;
   readonly onOtherDirection?: (text: string) => void | boolean | Promise<boolean>;
+  readonly onDiscuss?: () => void | boolean | Promise<boolean>;
+  readonly onOpenThread?: ((threadId: string, channel?: string) => void) | undefined;
   readonly onPingLead?: () => void;
   readonly onSnooze?: (anchor: HTMLElement) => void;
 }
@@ -372,9 +382,7 @@ const EVIDENCE_KIND_LABEL: Readonly<Record<DecisionEvidenceKind, string>> = Obje
   thread: 'Thread',
 });
 
-const NOTE_PLACEHOLDER = 'Add a note...';
-const ASK_PLACEHOLDER = 'Ask a question (keeps options open)...';
-const OTHER_PLACEHOLDER = 'Describe another direction...';
+const NOTE_PLACEHOLDER = 'Write a custom reply or note\u2026';
 const HOUR_MS = 3_600_000;
 
 /** Returns the single shared Snooze preset menu (`1h` / `4h` / `Tomorrow 9 AM` / `1 week`). */
@@ -509,13 +517,14 @@ export function readDecisionExpectedVersion(
   return undefined;
 }
 
-/** Builds a `POST /api/inbox/{id}/respond` action spec for `decide`, `ask_question`, or `other_direction`. */
+/** Builds a `POST /api/inbox/{id}/respond` action spec for `decide`, `ask_question`, `other_direction`, or `start_discussion`. */
 export function buildCanonicalDecisionAction(
   decision: CanonicalDecisionData,
   intent:
     | { readonly kind: 'choose'; readonly option: CanonicalDecisionOption; readonly note?: string }
     | { readonly kind: 'ask_question'; readonly question: string }
-    | { readonly kind: 'other_direction'; readonly text: string },
+    | { readonly kind: 'other_direction'; readonly text: string }
+    | { readonly kind: 'start_discussion'; readonly channel?: string; readonly clientOpId?: string },
   expectedVersion?: number,
 ): DecisionActionSpec {
   const path = `/api/inbox/${encodeURIComponent(decision.decision_id)}/respond`;
@@ -553,9 +562,21 @@ export function buildCanonicalDecisionAction(
       resolves: false,
     };
   }
+  if (intent.kind === 'start_discussion') {
+    const ch = dcStr(intent.channel), op = dcStr(intent.clientOpId);
+    return {
+      id: 'start_discussion',
+      label: 'Discuss',
+      door: 'two_way',
+      method: 'POST',
+      path,
+      body: { action: 'start_discussion', ...(ch ? { channel: ch } : {}), ...(op ? { client_op_id: op } : {}), ...ver },
+      resolves: false,
+    };
+  }
   return {
     id: 'other_direction',
-    label: 'Other direction',
+    label: 'Something else\u2026',
     door: 'two_way',
     method: 'POST',
     path,
@@ -563,594 +584,9 @@ export function buildCanonicalDecisionAction(
   };
 }
 
-/** Input Store node snapshot accepted by `buildCanonicalDecisionRespondCommit`. */
-export interface CanonicalDecisionStoreNode {
-  readonly id: string;
-  readonly owner: string;
-  readonly tags: readonly string[];
-  readonly body: Readonly<Record<string, unknown>>;
-  readonly version: number;
-  readonly deleted?: boolean;
-  readonly outEdges?: readonly { readonly kind: string; readonly dst: string }[];
-}
-
-export const PROTECTED_ROOT_APPROVALS_NODE_ID = 'policy:flywheel.protected_root_approvals' as const;
-
-export interface PolicyGrantSpec {
-  readonly task_id: string;
-  readonly origin_message_id: string;
-  readonly roots: readonly ('core' | 'imp')[];
-  readonly reason?: string;
-  readonly option_id?: string;
-  readonly wait_target?: string;
-}
-
-export interface CanonicalDecisionRespondOptions {
-  /** Snapshot of `policy:flywheel.protected_root_approvals` (`null` when absent). */
-  readonly policyNode?: CanonicalDecisionStoreNode | null;
-  /** Optional explicit typed grant (must match `body.metadata.policy_grant` if both exist). */
-  readonly policyGrant?: PolicyGrantSpec;
-  /** Optional linked Chat `message` snapshot; skipped when co-committing `policy_grant`. */
-  readonly linkedMessage?: CanonicalDecisionStoreNode | null;
-}
-
-/** Result of building an atomic direct-store `decision:v1` respond commit. */
-export type CanonicalDecisionRespondCommitResult =
-  | {
-      readonly ok: true;
-      readonly changed: boolean;
-      readonly nodeId: string;
-      readonly version: number;
-      readonly decisionStatus: 'clarifying' | 'answered' | 'cancelled';
-      readonly inboxStatus: 'pending' | 'responded' | 'cancelled';
-      readonly preconditions: readonly Readonly<Record<string, unknown>>[];
-      readonly ops: readonly Readonly<Record<string, unknown>>[];
-      readonly responseBody: Readonly<Record<string, unknown>>;
-    }
-  | {
-      readonly ok: false;
-      readonly status: 400 | 404 | 409;
-      readonly code: string;
-      readonly error: string;
-    };
-
-const isDcRec = (v: unknown): v is Record<string, unknown> =>
-  typeof v === 'object' && v !== null && !Array.isArray(v);
 const dcStr = (v: unknown): string => (typeof v === 'string' ? v.trim() : '');
-const dcCanonActor = (raw: string, fallback = 'human:owner'): string => {
-  const t = raw.trim();
-  if (!t) return fallback;
-  return t.includes(':') ? t : `human:${t}`;
-};
-const dcNormTag = (t: string): string => t.trim().toLowerCase();
 
-/**
- * Parses a canonical decision respond route (`/api/inbox/{id}/respond`) using segment
- * matching so callers avoid introducing new retired-v1 `/api/*` TS string literals.
- */
-export function parseCanonicalDecisionRespondPath(rawPath: string): string | null {
-  const q = rawPath.indexOf('?');
-  const path = (q >= 0 ? rawPath.slice(0, q) : rawPath).replace(/\/+$/, '');
-  const segs = path.split('/').filter(Boolean);
-  if (segs.length !== 4 || segs[0] !== 'api' || segs[1] !== 'inbox' || segs[3] !== 'respond') return null;
-  try {
-    const id = decodeURIComponent(segs[2] ?? '').trim();
-    return id || null;
-  } catch {
-    return null;
-  }
-}
-
-/** Returns `true` when `node` carries a canonical `decision:v1` packet (`inbox` + `decision_request` + `decision_packet`). */
-export function isCanonicalDecisionStoreNode(node: CanonicalDecisionStoreNode | null | undefined): boolean {
-  if (!node || node.deleted === true) return false;
-  const tags = node.tags.map(dcNormTag);
-  if (!tags.includes('inbox') || tags.some((t) => t === 'task' || t === 'goal' || t === 'knowledge')) return false;
-  const b = node.body;
-  if (dcStr(b['inbox_kind']).toLowerCase() !== 'decision_request') return false;
-  if (!isDcRec(b['decision_packet'])) return false;
-  const trig = isDcRec(b['metadata']) ? dcStr(b['metadata']['trigger']) : '';
-  return trig !== 'host_session_open' && trig !== 'safety_decision_require_confirmation';
-}
-
-function hasQuorumOrCommandPolicyBody(body: Readonly<Record<string, unknown>>): boolean {
-  if (dcStr(body['command_id'])) return true;
-  if (body['approval_policy'] !== undefined && body['approval_policy'] !== null) return true;
-  const rule = dcStr(body['rule']).toLowerCase();
-  if (rule && rule !== 'first') return true;
-  const q = body['quorum_count'] ?? body['required_approvals'];
-  if (typeof q === 'number' && Number.isFinite(q) && q > 1) return true;
-  const cands = body['candidate_approvers'] ?? body['approvers'];
-  if (Array.isArray(cands) && cands.length > 0) return true;
-  return Boolean(dcStr(body['proposed_by']) || dcStr(body['proposed_controller']));
-}
-
-/** Returns `true` when `node` is an `inbox` node linked to a `cos.draft` (must use `cos.control`). */
-export function isCosDraftLinkedDecision(node: CanonicalDecisionStoreNode): boolean {
-  const isDraftRef = (raw: unknown): boolean => dcStr(raw).replace(/^node:/, '').startsWith('cos:draft:');
-  if (node.outEdges?.some((e) => e.kind === 'inbox_for' && isDraftRef(e.dst))) return true;
-  const b = node.body, meta = isDcRec(b['metadata']) ? b['metadata'] : null;
-  return isDraftRef(b['target_ref'])
-    || isDraftRef(b['draft_id'])
-    || isDraftRef(meta?.['draft_id'])
-    || dcStr(meta?.['subject_kind']).toLowerCase() === 'cos.draft';
-}
-
-/** Returns `true` when a node's paired `dismissed_at_ms` / `dismissed_rev` fence is still active. */
-export function isCanonicalNoticeDismissed(body: Readonly<Record<string, unknown>>, version: number): boolean {
-  const at = body['dismissed_at_ms'], rev = body['dismissed_rev'];
-  if (typeof at !== 'number' || !Number.isSafeInteger(at) || at <= 0) return false;
-  if (typeof rev !== 'number' || !Number.isSafeInteger(rev) || rev < 1) return false;
-  if (version > rev) return false;
-  const stage = body['stage_entered_ms'];
-  return !(typeof stage === 'number' && Number.isFinite(stage) && stage > at);
-}
-
-/** Returns active canonical `snoozed_until_ms` (`> nowMs`) or `null`. */
-export function canonicalSnoozeUntilMs(body: Readonly<Record<string, unknown>>, nowMs: number): number | null {
-  const pkt = isDcRec(body['decision_packet']) ? body['decision_packet'] : null;
-  const a = typeof body['snoozed_until_ms'] === 'number' && Number.isFinite(body['snoozed_until_ms']) ? body['snoozed_until_ms'] : 0;
-  const b = pkt && typeof pkt['snoozed_until_ms'] === 'number' && Number.isFinite(pkt['snoozed_until_ms']) ? pkt['snoozed_until_ms'] : 0;
-  const m = Math.max(a, b);
-  return m > nowMs ? m : null;
-}
-
-function appendLinkedMessageWaitCleanup(
-  node: CanonicalDecisionStoreNode,
-  msg: CanonicalDecisionStoreNode | null | undefined,
-  actor: string,
-  reason: string,
-  pre: Record<string, unknown>[],
-  ops: Record<string, unknown>[],
-): void {
-  if (!msg || msg.deleted === true || msg.id === node.id) return;
-  if (dcStr(msg.body['decision_id']) !== node.id) return;
-  const meta = isDcRec(node.body['metadata']) ? node.body['metadata'] : null;
-  const linked = dcStr(meta?.['message_id']) === msg.id
-    || Boolean(node.outEdges?.some((e) => e.kind === 'inbox_for' && e.dst.trim().replace(/^node:/, '') === msg.id));
-  if (!linked) return;
-  const isHumanWait = (t: string): boolean =>
-    t.startsWith('waiting:human:') || t === 'waiting:role:human' || t === 'waiting:role:owner';
-  const rmWaits = msg.tags.map(dcNormTag).filter(isHumanWait);
-  const rmAttn = msg.tags.map(dcNormTag).filter((t) => t.startsWith('attention:') && t !== 'attention:stalled');
-  const rmTags = [...new Set([...rmWaits, ...rmAttn])];
-  if (!rmTags.length) return;
-  pre.push({ NodeVersion: { id: msg.id, expected: msg.version } });
-  ops.push({ RemoveTags: { id: msg.id, tags: rmTags } });
-  for (const tag of rmWaits) {
-    const target = tag.slice('waiting:'.length);
-    const targetKind = target.split(':')[0] ?? 'human';
-    ops.push({ DeleteEdge: { src: msg.id, dst: target, kind: 'awaits' } });
-    ops.push({
-      EmitEvent: {
-        kind: 'wait.resolved',
-        actor,
-        target: msg.id,
-        payload: { node_id: msg.id, tag, wait_target: target, target_kind: targetKind, resolved_by: actor, reason },
-      },
-    });
-  }
-}
-
-function parsePolicyGrant(raw: unknown): PolicyGrantSpec | string {
-  if (!isDcRec(raw)) return 'policy_grant must be an object';
-  const taskId = dcStr(raw['task_id']), originId = dcStr(raw['origin_message_id']);
-  if (!taskId || !originId) return 'policy_grant requires task_id and origin_message_id';
-  const rawRoots = raw['roots'];
-  if (!Array.isArray(rawRoots) || !rawRoots.length) return 'policy_grant requires non-empty roots';
-  const roots: ('core' | 'imp')[] = [];
-  for (const r of rawRoots) {
-    if (r !== 'core' && r !== 'imp') return `invalid protected root '${String(r)}'`;
-    if (roots.includes(r)) return `duplicate protected root '${r}'`;
-    roots.push(r);
-  }
-  const reason = raw['reason'] == null ? undefined : dcStr(raw['reason']);
-  if (reason && new TextEncoder().encode(reason).byteLength > 512) return 'policy_grant reason exceeds 512 bytes';
-  const optionId = raw['option_id'] == null ? undefined : dcStr(raw['option_id']);
-  const waitTarget = raw['wait_target'] == null ? undefined : dcStr(raw['wait_target']);
-  return {
-    task_id: taskId,
-    origin_message_id: originId,
-    roots,
-    ...(reason ? { reason } : {}),
-    ...(optionId ? { option_id: optionId } : {}),
-    ...(waitTarget ? { wait_target: waitTarget } : {}),
-  };
-}
-
-function canonicalDecisionTags(
-  existingTags: readonly string[],
-  inboxStatus: 'pending' | 'responded' | 'cancelled',
-  attentionReason: string,
-): string[] {
-  const out: string[] = [];
-  const seen = new Set<string>();
-  const add = (raw: string): void => {
-    const t = dcNormTag(raw);
-    if (!t || seen.has(t)) return;
-    seen.add(t);
-    out.push(t);
-  };
-  for (const raw of existingTags) {
-    const t = dcNormTag(raw);
-    if (!t || t.startsWith('status:') || t.startsWith('attention:')) continue;
-    add(t);
-  }
-  add('inbox');
-  add('decision:v1');
-  add(`status:${inboxStatus}`);
-  if (inboxStatus === 'pending') add(`attention:${attentionReason || 'decision'}`);
-  return out;
-}
-
-/**
- * Builds an atomic direct-store commit (`NodeVersion` + `PutNode` + `EmitEvent`s) matching
- * `packages/services/src/decision.rs` (`apply_decision_mutation`) and `inbox_guard.rs`.
- */
-export function buildCanonicalDecisionRespondCommit(
-  node: CanonicalDecisionStoreNode | null | undefined,
-  payload: Readonly<Record<string, unknown>>,
-  actorRaw: string,
-  nowMs: number,
-  opts?: CanonicalDecisionRespondOptions,
-): CanonicalDecisionRespondCommitResult {
-  const fail = (status: 400 | 404 | 409, code: string, error: string): CanonicalDecisionRespondCommitResult =>
-    ({ ok: false, status, code, error });
-  if (!node || node.deleted === true) {
-    return fail(404, 'E_NOT_FOUND', 'Decision inbox item not found');
-  }
-  if (node.body['body_truncated'] === true) {
-    return fail(409, 'E_BODY_TRUNCATED', `Refusing to update '${node.id}': inbox body was truncated`);
-  }
-  const expVer = payload['expected_version'];
-  if (typeof expVer === 'number' && Number.isFinite(expVer) && Math.trunc(expVer) !== node.version) {
-    return fail(409, 'E_CAS_CONFLICT', `Version mismatch on '${node.id}': expected ${Math.trunc(expVer)}, got ${node.version}`);
-  }
-  if (isCosDraftLinkedDecision(node)) {
-    return fail(400, 'E_COS_DRAFT_BYPASS', `Decision '${node.id}' targets a cos.draft and must route through cos.control`);
-  }
-  if (hasQuorumOrCommandPolicyBody(node.body)) {
-    return fail(400, 'E_VALIDATION', `Decision '${node.id}' uses a quorum/command approval policy and cannot be answered via decision:v1`);
-  }
-  if (!isCanonicalDecisionStoreNode(node)) {
-    return fail(400, 'E_VALIDATION', `Inbox item '${node.id}' is not a canonical decision:v1 node`);
-  }
-  if (!Number.isFinite(nowMs) || nowMs <= 0) {
-    return fail(400, 'E_VALIDATION', 'Decision timestamp must be positive');
-  }
-  const ts = Math.trunc(nowMs);
-  const actor = dcCanonActor(actorRaw);
-  const b = node.body;
-  const pkt = b['decision_packet'] as Record<string, unknown>;
-  const prevDecisionStatus = dcStr(b['decision_status']).toLowerCase();
-  const prevInboxStatus = dcStr(b['status']).toLowerCase() || 'pending';
-  if (prevInboxStatus !== 'pending' || (prevDecisionStatus !== 'open' && prevDecisionStatus !== 'clarifying')) {
-    return fail(409, 'E_INVALID_STATE', `Decision '${node.id}' is already '${prevDecisionStatus || prevInboxStatus}'`);
-  }
-
-  const action = dcStr(payload['action']).toLowerCase() || 'decide';
-  const attentionReason = dcStr(b['attention_reason']).toLowerCase() || 'decision';
-  const reqByRaw = dcStr(b['requested_by']) || dcStr(b['principal']) || dcStr(node.owner);
-  const handles: string[] = [`node:${node.id}`];
-  if (reqByRaw) {
-    const reqCanon = reqByRaw.includes(':') ? reqByRaw : `agent:${reqByRaw}`;
-    if (!handles.includes(reqCanon)) handles.push(reqCanon);
-  }
-  const owner = dcStr(node.owner) || actor;
-  const nextBody: Record<string, unknown> = { ...b, inbox_kind: 'decision_request', attention_reason: attentionReason };
-  if (!dcStr(nextBody['blocked_kind'])) nextBody['blocked_kind'] = 'decision_request';
-  const preconditions = [{ NodeVersion: { id: node.id, expected: node.version } }] as const;
-
-  if (action === 'ask_question') {
-    const question = dcStr(payload['question']);
-    if (!question) return fail(400, 'E_VALIDATION', 'Clarifying question must not be empty');
-    const qMsgId = dcStr(payload['question_message_id'] ?? payload['message_id']);
-    const prevCl = Array.isArray(b['clarifications']) ? b['clarifications'].filter(isDcRec) : [];
-    if (qMsgId && prevCl.some((c) => dcStr(c['question_message_id']) === qMsgId)) {
-      return {
-        ok: true,
-        changed: false,
-        nodeId: node.id,
-        version: node.version,
-        decisionStatus: 'clarifying',
-        inboxStatus: 'pending',
-        preconditions: [],
-        ops: [],
-        responseBody: { ok: true, id: node.id, status: 'pending', decision_status: 'clarifying', version: node.version, changed: false },
-      };
-    }
-    const entry: Record<string, unknown> = {
-      question,
-      asked_by: actor,
-      asked_at_ms: ts,
-      ...(qMsgId ? { question_message_id: qMsgId } : {}),
-    };
-    nextBody['status'] = 'pending';
-    nextBody['decision_status'] = 'clarifying';
-    nextBody['clarifications'] = [...prevCl, entry];
-    const nextTags = canonicalDecisionTags(node.tags, 'pending', attentionReason);
-    const evPayload: Record<string, unknown> = {
-      node_id: node.id,
-      request_id: node.id,
-      status: 'pending',
-      prev_decision_status: prevDecisionStatus,
-      decision_status: 'clarifying',
-      actor,
-      at_ms: ts,
-      handles,
-      clarification: entry,
-    };
-    return {
-      ok: true,
-      changed: true,
-      nodeId: node.id,
-      version: node.version + 1,
-      decisionStatus: 'clarifying',
-      inboxStatus: 'pending',
-      preconditions,
-      ops: [
-        { PutNode: { id: node.id, tags: nextTags, owner, body: nextBody } },
-        { EmitEvent: { kind: 'decision.clarifying', actor, target: node.id, payload: evPayload } },
-      ],
-      responseBody: { ok: true, id: node.id, status: 'pending', decision_status: 'clarifying', version: node.version + 1, changed: true },
-    };
-  }
-
-  if (action === 'cancel') {
-    const reason = dcStr(payload['reason']);
-    nextBody['status'] = 'cancelled';
-    nextBody['decision_status'] = 'cancelled';
-    nextBody['closed_at_ms'] = ts;
-    nextBody['closed_by'] = actor;
-    if (reason) nextBody['close_reason'] = reason;
-    delete nextBody['chosen_option_id'];
-    const nextTags = canonicalDecisionTags(node.tags, 'cancelled', attentionReason);
-    const cPre: Record<string, unknown>[] = [...preconditions];
-    const cOps: Record<string, unknown>[] = [
-      { PutNode: { id: node.id, tags: nextTags, owner, body: nextBody } },
-      {
-        EmitEvent: {
-          kind: 'decision.closed',
-          actor,
-          target: node.id,
-          payload: {
-            node_id: node.id,
-            request_id: node.id,
-            status: 'cancelled',
-            prev_decision_status: prevDecisionStatus,
-            decision_status: 'cancelled',
-            actor,
-            at_ms: ts,
-            handles,
-            ...(reason ? { close_reason: reason } : {}),
-          },
-        },
-      },
-    ];
-    appendLinkedMessageWaitCleanup(node, opts?.linkedMessage, actor, reason || 'decision cancelled', cPre, cOps);
-    return {
-      ok: true,
-      changed: true,
-      nodeId: node.id,
-      version: node.version + 1,
-      decisionStatus: 'cancelled',
-      inboxStatus: 'cancelled',
-      preconditions: cPre,
-      ops: cOps,
-      responseBody: { ok: true, id: node.id, status: 'cancelled', decision_status: 'cancelled', version: node.version + 1, changed: true },
-    };
-  }
-
-  if (action !== 'decide') {
-    return fail(400, 'E_VALIDATION', `Unsupported decision respond action '${action}'`);
-  }
-
-  const rawOptId = payload['option_id'];
-  const rawOther = payload['other_direction'];
-  let chosenOptionId: string | null = null;
-  let chosenOption: Record<string, unknown> | null = null;
-  let answerText: string | null = null;
-  let legacyAnswer = '';
-  let responseVal: Record<string, unknown>;
-  if (rawOptId !== undefined && rawOptId !== null && String(rawOptId).trim() !== '') {
-    const oid = dcStr(rawOptId);
-    const rawOpts = Array.isArray(pkt['options']) ? pkt['options'] : [];
-    const matched = rawOpts.find((o) => isDcRec(o) && dcStr(o['id']) === oid) as Record<string, unknown> | undefined;
-    if (!matched) {
-      return fail(400, 'E_VALIDATION', `Decision option_id '${oid}' does not match any option in decision_packet`);
-    }
-    const label = dcStr(matched['label']) || oid;
-    const note = dcStr(payload['note']);
-    chosenOptionId = oid;
-    chosenOption = matched;
-    answerText = note || null;
-    legacyAnswer = label;
-    responseVal = {
-      option_id: oid,
-      label,
-      value: oid,
-      text: label,
-      ...(note ? { note } : {}),
-    };
-  } else if (rawOther !== undefined && rawOther !== null) {
-    const text = dcStr(rawOther);
-    if (!text) return fail(400, 'E_VALIDATION', 'other_direction must not be empty');
-    chosenOptionId = null;
-    answerText = text;
-    legacyAnswer = text;
-    responseVal = { other_direction: text, text, value: text };
-  } else {
-    return fail(400, 'E_VALIDATION', "Decision response requires 'option_id' or 'other_direction'");
-  }
-
-  nextBody['status'] = 'responded';
-  nextBody['decision_status'] = 'answered';
-  if (chosenOptionId !== null) nextBody['chosen_option_id'] = chosenOptionId;
-  else delete nextBody['chosen_option_id'];
-  if (answerText !== null) nextBody['answer_text'] = answerText;
-  else delete nextBody['answer_text'];
-  nextBody['answered_at_ms'] = ts;
-  nextBody['answered_by'] = actor;
-  nextBody['answer'] = legacyAnswer;
-  nextBody['response'] = responseVal;
-  nextBody['resolved_by'] = actor;
-  nextBody['resolved_at'] = ts;
-
-  const nextTags = canonicalDecisionTags(node.tags, 'responded', attentionReason);
-  const answeredPayload: Record<string, unknown> = {
-    node_id: node.id,
-    request_id: node.id,
-    status: 'responded',
-    prev_decision_status: prevDecisionStatus,
-    decision_status: 'answered',
-    actor,
-    at_ms: ts,
-    handles,
-    ...(chosenOptionId !== null ? { chosen_option_id: chosenOptionId } : {}),
-    ...(answerText !== null ? { answer_text: answerText } : {}),
-  };
-  const resolvedPayload: Record<string, unknown> = {
-    node_id: node.id,
-    request_id: node.id,
-    status: 'responded',
-    decision_status: 'answered',
-    cancelled: false,
-    answer: legacyAnswer,
-    response: responseVal,
-    chosen_option_id: chosenOptionId,
-    answer_text: answerText,
-    resolved_by: actor,
-    resolved_at: ts,
-    handles,
-  };
-  const outPre: Record<string, unknown>[] = [...preconditions];
-  const outOps: Record<string, unknown>[] = [
-    { PutNode: { id: node.id, tags: nextTags, owner, body: nextBody } },
-    { EmitEvent: { kind: 'decision.answered', actor, target: node.id, payload: answeredPayload } },
-    { EmitEvent: { kind: 'decision.resolved', actor, target: node.id, payload: resolvedPayload } },
-  ];
-  const meta = isDcRec(b['metadata']) ? b['metadata'] : null;
-  const embGrant = meta?.['policy_grant'] ?? chosenOption?.['policy_grant'];
-  const rawGrant = embGrant ?? opts?.policyGrant;
-  let hasPolicyGrant = false;
-  if (rawGrant != null && chosenOptionId !== null) {
-    const parsed = parsePolicyGrant(rawGrant);
-    if (typeof parsed === 'string') return fail(400, 'E_VALIDATION', parsed);
-    if (embGrant != null && opts?.policyGrant != null) {
-      const exp = parsePolicyGrant(opts.policyGrant);
-      if (typeof exp === 'string') return fail(400, 'E_VALIDATION', exp);
-      if (JSON.stringify(exp) !== JSON.stringify(parsed)) {
-        return fail(400, 'E_VALIDATION', 'explicit policy_grant does not match decision metadata.policy_grant');
-      }
-    }
-    const applies = parsed.option_id
-      ? parsed.option_id === chosenOptionId
-      : (chosenOption?.['door'] === 'one_way' || chosenOption?.['policy_grant'] != null || opts?.policyGrant != null);
-    if (applies) {
-      if (chosenOption?.['door'] !== 'one_way') {
-        return fail(400, 'E_VALIDATION', `policy_grant option '${chosenOptionId}' must carry door = 'one_way'`);
-      }
-      if (!actor.startsWith('human:')) {
-        return fail(400, 'E_VALIDATION', 'policy_grant requires a direct human:* caller');
-      }
-      if (node.id === parsed.task_id || node.id === parsed.origin_message_id || node.id === PROTECTED_ROOT_APPROVALS_NODE_ID) {
-        return fail(400, 'E_VALIDATION', 'policy_grant cannot share node id with task_id or origin_message_id');
-      }
-      if (opts && 'policyNode' in opts) {
-        const pn = opts.policyNode && !opts.policyNode.deleted ? opts.policyNode : null;
-        const prevGrants = pn && Array.isArray(pn.body['grants']) ? pn.body['grants'].filter(isDcRec) : [];
-        const grant: Record<string, unknown> = {
-          task_id: parsed.task_id,
-          origin_message_id: parsed.origin_message_id,
-          roots: [...parsed.roots],
-          granted_by: actor,
-          ...(parsed.reason ? { reason: parsed.reason } : {}),
-          granted_at_ms: ts,
-        };
-        const nextGrants = [...prevGrants.filter((g) => dcStr(g['task_id']) !== parsed.task_id), grant];
-        if (nextGrants.length > 256) return fail(400, 'E_VALIDATION', 'protected_root_approvals exceeds 256 grants');
-        outPre.push({ NodeVersion: { id: PROTECTED_ROOT_APPROVALS_NODE_ID, expected: pn ? pn.version : 0 } });
-        outOps.unshift({
-          PutNode: {
-            id: PROTECTED_ROOT_APPROVALS_NODE_ID,
-            tags: ['kind:policy'],
-            owner: pn ? (dcStr(pn.owner) || actor) : actor,
-            body: { schema_version: 1, grants: nextGrants },
-          },
-        });
-        hasPolicyGrant = true;
-      } else {
-        return fail(400, 'E_POLICY_NODE_REQUIRED', `policy_grant requires reading '${PROTECTED_ROOT_APPROVALS_NODE_ID}' for step-1 CAS co-commit`);
-      }
-    }
-  }
-  // Step 1 of policy_grant must never mutate task_id, origin_message_id, or msg_owner.
-  if (!hasPolicyGrant) {
-    appendLinkedMessageWaitCleanup(node, opts?.linkedMessage, actor, 'decision answered', outPre, outOps);
-  }
-  return {
-    ok: true,
-    changed: true,
-    nodeId: node.id,
-    version: node.version + 1,
-    decisionStatus: 'answered',
-    inboxStatus: 'responded',
-    preconditions: outPre,
-    ops: outOps,
-    responseBody: {
-      ok: true,
-      id: node.id,
-      status: 'responded',
-      decision_status: 'answered',
-      version: node.version + 1,
-      answer: legacyAnswer,
-      response: responseVal,
-      changed: true,
-    },
-  };
-}
-
-/** Registers `decision.{resolve,clarify,cancel}` builders on `@imp/core/commands` (keeping `ui/core` free of `ui/components` imports). */
-export function registerDecisionProtocolVerbs(): () => void {
-  const mk = (action: 'decide' | 'ask_question' | 'cancel') =>
-    async (req: DispatchProtocolVerbRequest): Promise<ProtocolVerbBuilt> => {
-      const nd = req.node as CanonicalDecisionStoreNode | null | undefined;
-      const payload: Record<string, unknown> = { ...(req.params ?? {}), action, expected_version: req.expected_rev };
-      if (action === 'decide' && req.door !== 'one_way' && nd && isDcRec(nd.body)) {
-        const oid = dcStr(payload['option_id']);
-        const pkt = isDcRec(nd.body['decision_packet']) ? nd.body['decision_packet'] : null;
-        const opts = pkt && Array.isArray(pkt['options']) ? pkt['options'] : [];
-        const matched = oid ? opts.find((o) => isDcRec(o) && dcStr(o['id']) === oid) as Record<string, unknown> | undefined : undefined;
-        if (matched && (matched['door'] === 'one_way' || matched['door'] === 'one-way')) {
-          return { ok: false, status: 400, code: 'E_DOOR_MISMATCH', error: `Decision option '${oid}' requires door = 'one_way'` };
-        }
-      }
-      const explicitActor = dcStr(req.actor ?? req.approvedBy);
-      const ts = req.nowMs ?? Date.now();
-      let r = buildCanonicalDecisionRespondCommit(nd, payload, explicitActor || 'human:owner', ts);
-      if (action === 'decide' && !r.ok && r.code === 'E_POLICY_NODE_REQUIRED') {
-        if (!explicitActor.startsWith('human:')) {
-          return { ok: false, status: 403, code: 'E_FORBIDDEN', error: 'policy_grant requires an explicit human:* actor' };
-        }
-        const pn = req.readNode ? await req.readNode(PROTECTED_ROOT_APPROVALS_NODE_ID) : undefined;
-        if (pn !== undefined) {
-          r = buildCanonicalDecisionRespondCommit(nd, payload, explicitActor, ts, {
-            policyNode: pn as CanonicalDecisionStoreNode | null,
-          });
-        }
-      }
-      return r.ok
-        ? { ok: true, changed: r.changed, ops: r.ops as unknown as Extract<ProtocolVerbBuilt, { ok: true }>['ops'], preconditions: r.preconditions as unknown as NonNullable<Extract<ProtocolVerbBuilt, { ok: true }>['preconditions']> }
-        : { ok: false, status: r.status, code: r.code, error: r.error };
-    };
-  const offs = [
-    registerProtocolVerbBuilder('decision.resolve', mk('decide')),
-    registerProtocolVerbBuilder('decision.clarify', mk('ask_question')),
-    registerProtocolVerbBuilder('decision.cancel', mk('cancel')),
-  ];
-  return () => { for (const off of offs) off(); };
-}
-registerDecisionProtocolVerbs();
+export * from './decision_commit';
 
 /** Builds a non-resolving `Ping lead` POST spec for an `AnsweredDecisionData` row. */
 export function buildAnsweredPingAction(item: AnsweredDecisionData): DecisionActionSpec {
@@ -1234,13 +670,35 @@ interface CanonicalCardState {
   draft: string;
   composing: boolean;
   detailsOpen: boolean;
+  otherOpen: boolean;
+  otherErr: string;
+  otherId: string;
   input: HTMLInputElement | null;
+  otherBox: HTMLElement | null;
+  otherErrEl: HTMLElement | null;
+  otherBtn: HTMLElement | null;
   busyBtns: HTMLElement[];
   snoozeBtn: HTMLElement | null;
   pending: boolean;
 }
 
+let dcOtherSeq = 0;
 const cardStates = new WeakMap<HTMLElement, CanonicalCardState>();
+
+function setCardErr(st: CanonicalCardState, msg: string): void {
+  st.otherErr = msg;
+  if (st.otherErrEl) { st.otherErrEl.textContent = msg; st.otherErrEl.hidden = !msg; }
+  if (st.input) { if (msg) st.input.setAttribute('aria-invalid', 'true'); else st.input.removeAttribute('aria-invalid'); }
+}
+
+function setCardOtherOpen(st: CanonicalCardState, open: boolean, focus?: 'input' | 'btn'): void {
+  st.otherOpen = open;
+  if (st.otherBox) st.otherBox.hidden = !open;
+  if (st.otherBtn) st.otherBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
+  if (!open) setCardErr(st, '');
+  if (focus === 'input') st.input?.focus?.({ preventScroll: true });
+  else if (focus === 'btn') st.otherBtn?.focus?.({ preventScroll: true });
+}
 
 function syncCardBusy(st: CanonicalCardState): void {
   const dis = Boolean(st.opts.busy || st.pending);
@@ -1259,6 +717,7 @@ function runCardSubmit(
         st.input.value = '';
         st.input.placeholder = NOTE_PLACEHOLDER;
       }
+      setCardOtherOpen(st, false);
       st.opts.onDraftChange?.('');
     }
   };
@@ -1298,7 +757,7 @@ export function syncCanonicalDecisionHost(
  * Renders a full-context canonical `Decision` body (`headline`, `context`, `if_ignored`,
  * safe-URL `evidence[]` chips, collapsible `technical_details`, inline `Clarifying` Q&A thread,
  * untruncated typed `options[]` cards with primary highlight strictly on `recommended_option_id`,
- * and unified `Choose <Option>` / `Ask a question` / `Other direction` / `Ping lead` / `Snooze`
+ * and unified `Choose <Option>` / `Something else…` / `Ask a question` / `Discuss` / `Ping lead` / `Snooze`
  * controls). Preserves note draft, `<details>` open state, and focus across unchanged re-renders.
  */
 export function renderCanonicalDecisionCard(
@@ -1308,23 +767,62 @@ export function renderCanonicalDecisionCard(
 ): HTMLElement {
   const onAct = opts.onAction;
   const expVer = opts.expectedVersion ?? (opts.actions ? readDecisionExpectedVersion(opts.actions, opts.detail) : undefined);
+  const inbDet = opts.detail?.['inbox'];
+  const isLegacy = opts.legacy ?? (typeof inbDet === 'object' && inbDet !== null && (inbDet as Record<string, unknown>)['legacy_decision'] === true);
+  const baseCh = dcStr(opts.channel);
+  const openTh = opts.onOpenThread;
+  const abortSig = opts.signal;
   const effOpts: RenderCanonicalDecisionOptions = onAct
     ? {
         ...opts,
         onChoose: opts.onChoose ?? ((option, note) =>
           onAct(buildCanonicalDecisionAction(decision, { kind: 'choose', option, note }, expVer))),
-        onAskQuestion: opts.onAskQuestion ?? ((question) =>
-          onAct(buildCanonicalDecisionAction(decision, { kind: 'ask_question', question }, expVer))),
-        onOtherDirection: opts.onOtherDirection ?? ((text) =>
-          onAct(buildCanonicalDecisionAction(decision, { kind: 'other_direction', text }, expVer))),
+        ...(!isLegacy && !opts.onAskQuestion
+          ? { onAskQuestion: (question: string) => onAct(buildCanonicalDecisionAction(decision, { kind: 'ask_question', question }, expVer)) }
+          : {}),
+        ...((!isLegacy || decision.options.length === 0) && !opts.onOtherDirection
+          ? { onOtherDirection: (text: string) => onAct(buildCanonicalDecisionAction(decision, { kind: 'other_direction', text }, expVer)) }
+          : {}),
+        ...(openTh && !opts.onDiscuss
+          ? {
+              onDiscuss: async (): Promise<boolean> => {
+                const detTid = deriveDecisionDiscussionThreadId(decision.decision_id);
+                let resTid = detTid, resCh = baseCh;
+                const sp = buildCanonicalDecisionAction(
+                  decision,
+                  { kind: 'start_discussion', ...(baseCh ? { channel: baseCh } : {}), clientOpId: `disc-${detTid}` },
+                  expVer,
+                );
+                const ok = await onAct(sp, (json) => {
+                  if (typeof json !== 'object' || json === null) return;
+                  const r = json as Record<string, unknown>;
+                  const t = dcStr(r['discussion_thread_id']) || dcStr(r['thread_id']);
+                  const c = dcStr(r['channel']);
+                  if (t) resTid = t;
+                  if (c) resCh = c;
+                });
+                if (ok !== false && !abortSig?.aborted) openTh(resTid, resCh || undefined);
+                return ok !== false;
+              },
+            }
+          : {}),
       }
     : opts;
   opts = effOpts;
   const box = opts.host ?? el(doc, 'div', 'imp-decision-card-body');
   if (!box.className) box.className = 'imp-decision-card-body';
+  const stName = decision.decision_status;
+  const isOpen = stName === 'open' || stName === 'clarifying';
+  const discTid = dcStr(decision.discussion_thread_id);
+  const isDisc = isOpen && Boolean(discTid);
+  const chosenId = dcStr(decision.chosen_option_id);
+  const chosenLbl = dcStr(decision.chosen_option_label);
+  const ansText = dcStr(decision.answer_text);
+  const closeReason = dcStr(decision.close_reason);
   box.dataset['part'] = 'canonical-decision';
   box.dataset['decisionId'] = decision.decision_id;
-  box.dataset['decisionStatus'] = decision.decision_status;
+  box.dataset['decisionStatus'] = stName;
+  if (isDisc) box.dataset['discussing'] = 'true'; else delete box.dataset['discussing'];
   box.hidden = false;
 
   let st = cardStates.get(box);
@@ -1337,7 +835,13 @@ export function renderCanonicalDecisionCard(
       draft: opts.draft ?? '',
       composing: false,
       detailsOpen: false,
+      otherOpen: Boolean(opts.draft?.trim()),
+      otherErr: '',
+      otherId: `imp-dc-other-${++dcOtherSeq}`,
       input: null,
+      otherBox: null,
+      otherErrEl: null,
+      otherBtn: null,
       busyBtns: [],
       snoozeBtn: null,
       pending: false,
@@ -1354,7 +858,12 @@ export function renderCanonicalDecisionCard(
   const qa = Array.isArray(decision.clarifications) ? decision.clarifications : [];
   const sig = JSON.stringify([
     decision.decision_id,
-    decision.decision_status,
+    stName,
+    discTid,
+    chosenId,
+    chosenLbl,
+    ansText,
+    closeReason,
     decision.headline,
     decision.context,
     decision.if_ignored ?? '',
@@ -1369,9 +878,12 @@ export function renderCanonicalDecisionCard(
     Boolean(opts.onChoose),
     Boolean(opts.onAskQuestion),
     Boolean(opts.onOtherDirection),
+    Boolean(opts.onDiscuss),
+    Boolean(opts.onOpenThread),
     Boolean(opts.onPingLead),
     Boolean(opts.onSnooze),
     opts.snoozeMenuId ?? '',
+    opts.snoozeLabel ?? '',
   ]);
   if (st.sig === sig && box.firstChild) {
     syncCardBusy(st);
@@ -1382,6 +894,20 @@ export function renderCanonicalDecisionCard(
   const wasFocused = Boolean(cur.input && doc.activeElement === cur.input);
   const nodes: HTMLElement[] = [];
   const busyBtns: HTMLElement[] = [];
+  const mkBanner = (part: string, tone: string, badge: string, text: string): HTMLElement => {
+    const bn = el(doc, 'div', 'imp-decision-card-clarifying', part);
+    if (tone !== 'info') bn.dataset['tone'] = tone;
+    const msg = el(doc, 'span', 'imp-decision-card-clarifying-text');
+    msg.textContent = text;
+    bn.append(mkDcBadge(doc, tone, badge), msg);
+    return bn;
+  };
+  const mkOpenThBtn = (variant: string): HTMLElement => {
+    const b = mkDcBtn(doc, variant, 'open-discussion-thread', 'Open thread \u2192');
+    b.dataset['threadId'] = discTid;
+    bindEv(b, 'imp-action', () => { cur.opts.onOpenThread?.(discTid, dcStr(cur.opts.channel) || undefined); }, opts.signal);
+    return b;
+  };
 
   if (!opts.hideHeadline && decision.headline.trim()) {
     const h = el(doc, 'h3', 'imp-decision-card-headline', 'decision-headline');
@@ -1389,14 +915,24 @@ export function renderCanonicalDecisionCard(
     nodes.push(h);
   }
 
-  if (decision.decision_status === 'clarifying') {
-    const banner = el(doc, 'div', 'imp-decision-card-clarifying', 'decision-clarifying-banner');
-    banner.appendChild(mkDcBadge(doc, 'info', 'Clarifying'));
-    const who = (opts.requestedBy ?? '').trim() || 'lead';
-    const msg = el(doc, 'span', 'imp-decision-card-clarifying-text');
-    msg.textContent = `Waiting for ${who}'s answer to your question. Options stay open below.`;
-    banner.appendChild(msg);
-    nodes.push(banner);
+  if (!isOpen) {
+    const isAns = stName === 'answered' || stName === 'resolved';
+    const badge = stName === 'resolved' ? 'Resolved' : stName === 'answered' ? 'Answered' : stName === 'superseded' ? 'Superseded' : 'Cancelled';
+    const optLbl = chosenLbl || (chosenId ? options.find((o) => o.id === chosenId)?.label ?? chosenId : '');
+    const body = isAns
+      ? (optLbl ? (ansText && !isDuplicateDecisionText(ansText, optLbl, true) ? `${optLbl} \u2014 \u201c${ansText}\u201d` : optLbl) : (ansText ? `\u201c${ansText}\u201d` : 'Decision recorded.'))
+      : (closeReason || 'Closed without action.');
+    const bn = mkBanner('decision-resolved-banner', isAns ? 'ok' : 'neutral', badge, body);
+    if (discTid && opts.onOpenThread) bn.appendChild(mkOpenThBtn('ghost'));
+    nodes.push(bn);
+  } else {
+    if (isDisc) {
+      nodes.push(mkBanner('decision-discussing-banner', 'info', 'Discussing', 'Discussion thread open. You can still decide below.'));
+    }
+    if (stName === 'clarifying' && (!isDisc || qa.some((c) => !dcStr(c.answer)))) {
+      const who = dcStr(opts.requestedBy) || 'lead';
+      nodes.push(mkBanner('decision-clarifying-banner', 'info', 'Clarifying', `Waiting for ${who}'s answer to your question. Options stay open below.`));
+    }
   }
 
   const ctxText = decision.context.trim();
@@ -1509,6 +1045,7 @@ export function renderCanonicalDecisionCard(
       card.dataset['optionId'] = opt.id;
       card.dataset['door'] = isOneWay ? 'one_way' : 'two_way';
       if (isRec) card.dataset['recommended'] = 'true';
+      if (!isOpen && chosenId && opt.id === chosenId) card.dataset['chosen'] = 'true';
 
       const head = el(doc, 'div', 'imp-decision-card-option-head');
       const lbl = el(doc, 'span', 'imp-decision-card-option-label', 'decision-option-label');
@@ -1537,7 +1074,7 @@ export function renderCanonicalDecisionCard(
         card.appendChild(mkLabeledPara(doc, 'imp-decision-card-option-text', 'decision-option-next', 'Next:', nxt));
       }
 
-      if (opts.onChoose) {
+      if (isOpen && opts.onChoose) {
         const variant = isOneWay ? 'danger' : isRec ? 'primary' : 'secondary';
         const btn = mkDcBtn(doc, variant, 'choose-option', `Choose ${opt.label}`, 'imp-decision-card-option-btn');
         btn.dataset['optionId'] = opt.id;
@@ -1556,79 +1093,134 @@ export function renderCanonicalDecisionCard(
     nodes.push(optList);
   }
 
-  const hasInput = Boolean(opts.onChoose || opts.onAskQuestion || opts.onOtherDirection);
-  const hasBar = Boolean(opts.onAskQuestion || opts.onOtherDirection || opts.onPingLead || opts.onSnooze);
-  cur.snoozeBtn = null;
-  if (hasInput || hasBar) {
+  const hasText = isOpen && Boolean(opts.onOtherDirection || opts.onAskQuestion);
+  const hasDiscBtn = isOpen && Boolean((discTid && opts.onOpenThread) || (!discTid && opts.onDiscuss));
+  const hasBar = isOpen && Boolean(hasText || hasDiscBtn || opts.onPingLead || opts.onSnooze);
+  cur.snoozeBtn = cur.otherBtn = cur.otherBox = cur.otherErrEl = null;
+  if (hasBar) {
     const comp = el(doc, 'div', 'imp-decision-card-composer', 'decision-composer');
-    if (hasInput) {
+    const bar = el(doc, 'div', 'imp-decision-card-compose-actions', 'decision-compose-actions');
+    const submitText = (
+      cb: ((text: string) => void | boolean | Promise<boolean>) | undefined,
+      errMsg: string,
+    ): void => {
+      if (!cb || cur.pending || cur.opts.busy || cur.composing) return;
+      const text = (cur.input ? cur.input.value : cur.draft).trim();
+      if (!text) {
+        setCardOtherOpen(cur, true, 'input');
+        setCardErr(cur, errMsg);
+        return;
+      }
+      setCardErr(cur, '');
+      runCardSubmit(cur, cb(text), true);
+    };
+    if (opts.onOtherDirection) {
+      const other = mkDcBtn(doc, 'ghost', 'other-direction', 'Something else\u2026');
+      other.title = 'Write a custom decision instead of the listed options';
+      other.setAttribute('aria-expanded', cur.otherOpen ? 'true' : 'false');
+      other.setAttribute('aria-controls', cur.otherId);
+      bindEv(other, 'imp-action', () => {
+        if (cur.pending || cur.opts.busy) return;
+        setCardOtherOpen(cur, !cur.otherOpen, cur.otherOpen ? 'btn' : 'input');
+      }, opts.signal);
+      cur.otherBtn = other;
+      busyBtns.push(other);
+      bar.appendChild(other);
+    } else if (opts.onAskQuestion) {
+      const ask = mkDcBtn(doc, 'ghost', 'ask-question', 'Ask a question');
+      ask.title = 'Ask a clarifying question without clearing options';
+      bindEv(ask, 'imp-action', () => submitText(cur.opts.onAskQuestion, 'Enter a question before sending.'), opts.signal);
+      busyBtns.push(ask);
+      bar.appendChild(ask);
+    }
+    if (discTid && opts.onOpenThread) {
+      bar.appendChild(mkOpenThBtn('secondary'));
+    } else if (!discTid && opts.onDiscuss) {
+      const disc = mkDcBtn(doc, 'ghost', 'discuss', 'Discuss');
+      disc.title = 'Start a new thread to discuss this decision';
+      bindEv(disc, 'imp-action', () => {
+        if (cur.pending || cur.opts.busy || !cur.opts.onDiscuss) return;
+        runCardSubmit(cur, cur.opts.onDiscuss(), false);
+      }, opts.signal);
+      busyBtns.push(disc);
+      bar.appendChild(disc);
+    }
+    if (opts.onPingLead) {
+      const ping = mkDcBtn(doc, 'ghost', 'ping-lead', 'Ping lead');
+      bindEv(ping, 'imp-action', () => { cur.opts.onPingLead?.(); }, opts.signal);
+      bar.appendChild(ping);
+    }
+    if (opts.onSnooze) {
+      const snzLbl = dcStr(opts.snoozeLabel) || 'Snooze';
+      const snz = mkDcBtn(doc, 'ghost', 'snooze', snzLbl);
+      if (opts.snoozeMenuId) {
+        snz.setAttribute('aria-haspopup', 'menu');
+        snz.setAttribute('aria-expanded', 'false');
+        snz.setAttribute('aria-controls', opts.snoozeMenuId);
+      }
+      snz.setAttribute('aria-label', `${snzLbl} ${decision.headline.trim() || 'decision'}`);
+      bindEv(snz, 'imp-action', () => { cur.opts.onSnooze?.(snz); }, opts.signal);
+      cur.snoozeBtn = snz;
+      bar.appendChild(snz);
+    }
+    comp.appendChild(bar);
+
+    if (hasText) {
+      const otherBox = el(doc, 'div', 'imp-decision-card-other', 'decision-other-composer');
+      otherBox.id = cur.otherId;
+      otherBox.hidden = !cur.otherOpen;
+      const row = el(doc, 'div', 'imp-decision-card-other-row');
       let inp = cur.input;
       if (!inp) {
         inp = el<HTMLInputElement>(doc, 'input', 'imp-decision-card-input', 'decision-note-input');
         inp.type = 'text';
         inp.placeholder = NOTE_PLACEHOLDER;
-        inp.setAttribute('aria-label', 'Add a note, question, or other direction');
+        inp.setAttribute('aria-label', 'Something else or optional note');
         bindEv(inp, 'input', () => {
           cur.draft = inp!.value;
+          if (cur.otherErr && cur.draft.trim()) setCardErr(cur, '');
           cur.opts.onDraftChange?.(cur.draft);
+        }, opts.signal);
+        bindEv(inp, 'keydown', (ev) => {
+          const ke = ev as KeyboardEvent;
+          if (ke.key === 'Escape' && !ke.isComposing && !cur.composing) {
+            ke.preventDefault?.();
+            ke.stopPropagation?.();
+            setCardOtherOpen(cur, false, 'btn');
+          } else if (ke.key === 'Enter' && !ke.isComposing && !cur.composing && ke.keyCode !== 229) {
+            ke.preventDefault?.();
+            const isOther = Boolean(cur.opts.onOtherDirection);
+            submitText(isOther ? cur.opts.onOtherDirection : cur.opts.onAskQuestion, isOther ? 'Enter a response before sending.' : 'Enter a question before sending.');
+          }
         }, opts.signal);
         bindEv(inp, 'compositionstart', () => { cur.composing = true; }, opts.signal);
         bindEv(inp, 'compositionend', () => { cur.composing = false; }, opts.signal);
         cur.input = inp;
       }
       if (inp.value !== cur.draft) inp.value = cur.draft;
-      comp.appendChild(inp);
+      row.appendChild(inp);
+      if (opts.onOtherDirection) {
+        const send = mkDcBtn(doc, 'secondary', 'submit-other', 'Send');
+        bindEv(send, 'imp-action', () => submitText(cur.opts.onOtherDirection, 'Enter a response before sending.'), opts.signal);
+        busyBtns.push(send);
+        row.appendChild(send);
+        if (opts.onAskQuestion) {
+          const ask = mkDcBtn(doc, 'ghost', 'ask-question', 'Ask a question');
+          ask.title = 'Ask a clarifying question without clearing options';
+          bindEv(ask, 'imp-action', () => submitText(cur.opts.onAskQuestion, 'Enter a question before sending.'), opts.signal);
+          busyBtns.push(ask);
+          row.appendChild(ask);
+        }
+      }
+      const errEl = el(doc, 'p', 'imp-decision-card-error', 'decision-other-error');
+      errEl.setAttribute('role', 'alert');
+      cur.otherBox = otherBox;
+      cur.otherErrEl = errEl;
+      setCardErr(cur, cur.otherErr);
+      otherBox.append(row, errEl);
+      comp.appendChild(otherBox);
     } else {
       cur.input = null;
-    }
-
-    if (hasBar) {
-      const bar = el(doc, 'div', 'imp-decision-card-compose-actions', 'decision-compose-actions');
-      const submitText = (
-        placeholder: string,
-        cb: ((text: string) => void | boolean | Promise<boolean>) | undefined,
-      ): void => {
-        if (!cb || cur.pending || cur.opts.busy || cur.composing) return;
-        const text = (cur.input ? cur.input.value : cur.draft).trim();
-        if (!text) {
-          if (cur.input) {
-            cur.input.placeholder = placeholder;
-            cur.input.focus?.({ preventScroll: true });
-          }
-          return;
-        }
-        runCardSubmit(cur, cb(text), true);
-      };
-      if (opts.onAskQuestion) {
-        const ask = mkDcBtn(doc, 'secondary', 'ask-question', 'Ask a question');
-        ask.title = 'Ask a clarifying question without clearing options';
-        bindEv(ask, 'imp-action', () => submitText(ASK_PLACEHOLDER, cur.opts.onAskQuestion), opts.signal);
-        busyBtns.push(ask);
-        bar.appendChild(ask);
-      }
-      if (opts.onOtherDirection) {
-        const other = mkDcBtn(doc, 'ghost', 'other-direction', 'Other direction');
-        other.title = 'Send a freeform decision instead of the listed options';
-        bindEv(other, 'imp-action', () => submitText(OTHER_PLACEHOLDER, cur.opts.onOtherDirection), opts.signal);
-        busyBtns.push(other);
-        bar.appendChild(other);
-      }
-      if (opts.onPingLead) {
-        const ping = mkDcBtn(doc, 'ghost', 'ping-lead', 'Ping lead');
-        bindEv(ping, 'imp-action', () => { cur.opts.onPingLead?.(); }, opts.signal);
-        bar.appendChild(ping);
-      }
-      if (opts.onSnooze) {
-        const snz = mkDcBtn(doc, 'ghost', 'snooze', 'Snooze');
-        snz.setAttribute('aria-haspopup', 'menu');
-        snz.setAttribute('aria-expanded', 'false');
-        snz.setAttribute('aria-label', `Snooze ${decision.headline.trim() || 'decision'}`);
-        if (opts.snoozeMenuId) snz.setAttribute('aria-controls', opts.snoozeMenuId);
-        bindEv(snz, 'imp-action', () => { cur.opts.onSnooze?.(snz); }, opts.signal);
-        cur.snoozeBtn = snz;
-        bar.appendChild(snz);
-      }
-      comp.appendChild(bar);
     }
     nodes.push(comp);
   } else {

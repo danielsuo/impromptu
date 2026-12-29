@@ -39,9 +39,13 @@ const {
   buildCanonicalDecisionRespondCommit,
   buildDecisionSnoozePresets,
   defineDecisionCard,
+  deriveDecisionDiscussionThreadId,
+  formatDecisionDiscussionSeed,
   isDuplicateDecisionText,
   normalizeDecisionText,
   parseCanonicalDecisionRespondPath,
+  projectCanonicalDecisionNode,
+  projectLegacyDecisionNode,
   renderAnsweredDecisionStrip,
   renderCanonicalDecisionCard,
   renderDecisionPacket,
@@ -351,10 +355,19 @@ describe('@imp/components/decision_card asset laziness, budgets & CSS contract',
     assert.ok(jsGz <= 12 * 1024, `decision_card.js gz ${jsGz} > 12 KiB`);
     assert.ok(cssGz <= 12 * 1024, `decision_card.css gz ${cssGz} > 12 KiB`);
 
+    const commitSrc = readFileSync(join(UI_DIR, 'components', 'decision_commit.ts'), 'utf8');
+    const commitDistJs = join(UI_DIR, 'components', 'dist', 'decision_commit.js');
+    assert.equal(existsSync(commitDistJs), true, 'decision_commit.js compiled');
+    assert.equal(existsSync(join(UI_DIR, 'components', 'decision_commit.css')), false, '0 paired CSS for decision_commit');
+    const commitGz = gzipSync(readFileSync(commitDistJs), { level: 9 }).byteLength;
+    assert.ok(commitGz > 0 && commitGz <= 12 * 1024, `decision_commit.js gz ${commitGz} > 12 KiB`);
+
     // Pure zero-I/O check (flywheel_render.ts purity compatibility).
-    assert.doesNotMatch(tsSrc, /\b(?:fetch|EventSource|WebSocket|localStorage|sessionStorage)\b/);
-    assert.doesNotMatch(tsSrc, /innerHTML|outerHTML|insertAdjacentHTML/);
-    assert.doesNotMatch(tsSrc, /:\s*any\b|@ts-/);
+    for (const src of [tsSrc, commitSrc]) {
+      assert.doesNotMatch(src, /\b(?:fetch|EventSource|WebSocket|localStorage|sessionStorage)\b/);
+      assert.doesNotMatch(src, /innerHTML|outerHTML|insertAdjacentHTML/);
+      assert.doesNotMatch(src, /:\s*any\b|@ts-/);
+    }
 
     // CSS contract: @layer components + @scope (imp-decision-card), logical properties, forced-colors,
     // no !important, no raw colors, and no mobile @media display:none hiding context lines.
@@ -598,7 +611,7 @@ describe('@imp/components/decision_card S3 canonical DecisionCard, Answered stri
 
     // Empty Ask a question focuses input without posting.
     const inp = host.findAll((e) => e.tagName === 'INPUT')[0]!;
-    assert.equal(inp.placeholder, 'Add a note...');
+    assert.equal(inp.placeholder, 'Write a custom reply or note\u2026');
     host.findAction('ask-question')!.dispatch('imp-action');
     assert.equal(sent.length, 0);
     assert.equal(inp.focused, 1);
@@ -676,7 +689,7 @@ describe('@imp/components/decision_card S3 canonical DecisionCard, Answered stri
 
     inp2.value = 'Defer until next milestone';
     inp2.dispatch('input');
-    host.findAction('other-direction')!.dispatch('imp-action');
+    host.findAction('submit-other')!.dispatch('imp-action');
     await Promise.resolve();
     await Promise.resolve();
     assert.deepEqual(sent.at(-1)?.body, {
@@ -1160,5 +1173,369 @@ describe('@imp/components/decision_card S3 canonical DecisionCard, Answered stri
     const pgPol = pgCommits[0]!.ops[0] as { PutNode: { id: string; body: { grants: Array<Record<string, unknown>> } } };
     assert.equal(pgPol.PutNode.id, 'policy:flywheel.protected_root_approvals');
     assert.equal(pgPol.PutNode.body.grants[0]!['granted_by'], 'human:alice');
+  });
+
+  it('task-7502: matches Rust golden discussion IDs/seed, builds atomic start_discussion, guards idempotency/CAS/legacy/cos.draft', () => {
+    // Bit-for-bit parity with packages/services/src/decision.rs::discussion_thread_id_and_seed_match_ts_golden_vectors.
+    assert.equal(deriveDecisionDiscussionThreadId('inb-dec-42'), 'msg-discuss-74824fa6f4f4e512');
+    assert.equal(deriveDecisionDiscussionThreadId('  inb-dec-42 '), 'msg-discuss-74824fa6f4f4e512');
+    assert.equal(deriveDecisionDiscussionThreadId('inbox:a'), 'msg-discuss-7c7e6cf6e068f75a');
+    assert.equal(deriveDecisionDiscussionThreadId('inbox_a'), 'msg-discuss-717298773368a5f3');
+    assert.equal(deriveDecisionDiscussionThreadId('inbox_decision_legacy_1'), 'msg-discuss-4b8cf1e4032545b0');
+
+    const seed = formatDecisionDiscussionSeed(
+      'Allow startup-order fix in protected wiring file?',
+      'Diagnostics caught a startup race.',
+      [{
+        id: 'opt-a',
+        label: 'Fix startup order only (keep 5s timeout)',
+        summary: 'Minimal scoped fix.',
+        tradeoff: 'Timeout test may still flake under load.',
+        door: 'two_way',
+      }],
+      'opt-a',
+    );
+    assert.ok(seed.startsWith('**Decision:** Allow startup-order fix in protected wiring file?'));
+    assert.ok(seed.includes('- **Fix startup order only (keep 5s timeout)** *(Recommended)* \u2014 Minimal scoped fix. (Trade-off: Timeout test may still flake under load.)'));
+    assert.equal(formatDecisionDiscussionSeed('Open question', 'No fixed options.', [], '').includes('**Options:**'), false);
+
+    const openNode = {
+      id: 'inb-dec-42',
+      owner: 'agent:lead',
+      tags: ['inbox', 'status:pending', 'decision:v1', 'waiting:human:owner'],
+      version: 3,
+      body: {
+        inbox_kind: 'decision_request',
+        status: 'pending',
+        decision_status: 'open',
+        thread_id: 'msg-origin-77',
+        task_id: 'task-77',
+        channel: 'ops',
+        decision_packet: {
+          headline: 'Pick rollout window',
+          context: 'Canary passed 48h.',
+          options: [
+            { id: 'morning', label: 'Tomorrow 9 AM', summary: 'Low traffic.', door: 'two_way' },
+            { id: 'monday', label: 'Monday 10 AM', door: 'two_way' },
+          ],
+          recommended_option_id: 'morning',
+        },
+      },
+    };
+    const tid = 'msg-discuss-74824fa6f4f4e512';
+    const disc = buildCanonicalDecisionRespondCommit(
+      openNode,
+      { action: 'start_discussion', expected_version: 3, client_op_id: `disc-${tid}` },
+      'human:alice',
+      9_000,
+    );
+    assert.equal(disc.ok, true);
+    if (!disc.ok) return;
+    assert.equal(disc.changed, true);
+    assert.equal(disc.discussionThreadId, tid);
+    assert.equal(disc.channel, 'ops');
+    assert.deepEqual(disc.preconditions, [
+      { NodeVersion: { id: 'inb-dec-42', expected: 3 } },
+      { NodeVersion: { id: tid, expected: 0 } },
+    ]);
+    const puts = disc.ops.filter((o) => 'PutNode' in o).map((o) => (o as { PutNode: { id: string; tags: string[]; body: Record<string, unknown> } }).PutNode);
+    const decPut = puts.find((p) => p.id === 'inb-dec-42')!;
+    const msgPut = puts.find((p) => p.id === tid)!;
+    assert.equal(decPut.body['decision_status'], 'clarifying');
+    assert.equal(decPut.body['discussion_thread_id'], tid);
+    assert.equal(decPut.body['thread_id'], 'msg-origin-77', 'origin thread_id preserved');
+    assert.equal(decPut.tags.includes('waiting:human:owner'), true);
+    for (const forbidden of ['decision_id', 'discussion_for_decision_id', 'work_id', 'task_id', 'reply_to']) {
+      assert.equal(forbidden in msgPut.body, false, `root message must omit ${forbidden}`);
+    }
+    assert.equal(msgPut.body['channel'], 'ops');
+    assert.ok(String(msgPut.body['body']).includes('**Decision:** Pick rollout window'));
+    const edges = disc.ops.filter((o) => 'PutEdge' in o).map((o) => (o as { PutEdge: { src: string; dst: string; kind: string } }).PutEdge);
+    assert.deepEqual(edges, [{ src: tid, dst: 'node:inb-dec-42', kind: 'about' }]);
+    const evKinds = disc.ops.filter((o) => 'EmitEvent' in o).map((o) => (o as { EmitEvent: { kind: string } }).EmitEvent.kind);
+    assert.ok(evKinds.includes('decision.clarifying'));
+    assert.ok(evKinds.includes('decision.discussion_started'));
+    assert.ok(evKinds.includes('message'));
+
+    // Idempotent repeat (even with stale expected_version) returns existing thread with 0 ops.
+    const discNode = { ...openNode, version: 4, tags: decPut.tags, body: decPut.body };
+    const repeat = buildCanonicalDecisionRespondCommit(
+      discNode,
+      { action: 'start_discussion', expected_version: 3 },
+      'human:alice',
+      9_500,
+    );
+    assert.equal(repeat.ok, true);
+    if (repeat.ok) {
+      assert.equal(repeat.changed, false);
+      assert.equal(repeat.discussionThreadId, tid);
+      assert.equal(repeat.ops.length, 0);
+    }
+
+    // Resolve after Discuss preserves discussion_thread_id; stale CAS fails 409; client_op_id replays cleanly.
+    const stale = buildCanonicalDecisionRespondCommit(discNode, { action: 'decide', option_id: 'morning', expected_version: 3 }, 'human:alice', 10_000);
+    assert.equal(stale.ok, false);
+    if (!stale.ok) assert.equal(stale.status, 409);
+
+    const resolved = buildCanonicalDecisionRespondCommit(
+      discNode,
+      { action: 'decide', other_direction: 'Ship Wednesday noon', expected_version: 4, client_op_id: 'op-wed-1' },
+      'human:alice',
+      10_000,
+    );
+    assert.equal(resolved.ok, true);
+    if (!resolved.ok) return;
+    const resPut = (resolved.ops.find((o) => 'PutNode' in o) as { PutNode: { tags: string[]; body: Record<string, unknown> } }).PutNode;
+    assert.equal(resPut.body['discussion_thread_id'], tid);
+    assert.equal(resPut.body['decision_status'], 'answered');
+    const ansNode = { ...discNode, version: 5, tags: resPut.tags, body: resPut.body };
+    const sameReplay = buildCanonicalDecisionRespondCommit(
+      ansNode,
+      { action: 'decide', other_direction: 'Ship Wednesday noon', expected_version: 4, client_op_id: 'op-wed-1' },
+      'human:alice',
+      10_500,
+    );
+    assert.equal(sameReplay.ok, true);
+    if (sameReplay.ok) assert.equal(sameReplay.changed, false);
+    const diffReplay = buildCanonicalDecisionRespondCommit(
+      ansNode,
+      { action: 'decide', option_id: 'monday', expected_version: 5, client_op_id: 'op-mon-2' },
+      'human:alice',
+      10_500,
+    );
+    assert.equal(diffReplay.ok, false);
+    if (!diffReplay.ok) assert.equal(diffReplay.status, 409);
+
+    // Legacy zero-option decision_request: fails closed without allowLegacy, works with allowLegacy.
+    const legNode = {
+      id: 'inbox_decision_legacy_1',
+      owner: 'agent:lead',
+      tags: ['inbox', 'status:pending'],
+      version: 1,
+      body: { inbox_kind: 'decision_request', status: 'pending', title: 'Release window', context: 'No fixed options yet.', options: [] },
+    };
+    assert.equal(buildCanonicalDecisionRespondCommit(legNode, { action: 'start_discussion' }, 'human:alice', 11_000).ok, false);
+    const legDisc = buildCanonicalDecisionRespondCommit(legNode, { action: 'start_discussion' }, 'human:alice', 11_000, { allowLegacy: true });
+    assert.equal(legDisc.ok, true);
+    if (legDisc.ok) {
+      assert.equal(legDisc.discussionThreadId, 'msg-discuss-4b8cf1e4032545b0');
+      const lp = legDisc.ops.find((o) => 'PutNode' in o) as { PutNode: { tags: string[]; body: Record<string, unknown> } };
+      assert.equal('decision_packet' in lp.PutNode.body, false);
+      assert.equal('decision_status' in lp.PutNode.body, false);
+      assert.equal(lp.PutNode.tags.includes('decision:v1'), false);
+    }
+    const legAns = buildCanonicalDecisionRespondCommit(legNode, { action: 'decide', other_direction: 'Friday 2 PM' }, 'human:alice', 11_500, { allowLegacy: true });
+    assert.equal(legAns.ok, true);
+    assert.equal(projectLegacyDecisionNode(legNode)?.options.length, 0);
+    assert.equal(projectCanonicalDecisionNode(discNode)?.discussion_thread_id, tid);
+
+    // cos.draft-linked decisions fail closed (must use cos.control).
+    for (const draftNode of [
+      { ...openNode, body: { ...openNode.body, target_ref: 'node:cos:draft:default:d1' } },
+      { ...openNode, body: { ...openNode.body, draft_id: 'cos:draft:default:d1' } },
+      { ...openNode, body: { ...openNode.body, metadata: { subject_kind: 'cos.draft' } } },
+      { ...openNode, outEdges: [{ kind: 'inbox_for', dst: 'node:cos:draft:default:d1' }] },
+    ]) {
+      const r = buildCanonicalDecisionRespondCommit(draftNode, { action: 'start_discussion' }, 'human:alice', 12_000, { allowLegacy: true });
+      assert.equal(r.ok, false);
+      if (!r.ok) assert.equal(r.code, 'E_COS_DRAFT_BYPASS');
+    }
+    assert.equal(projectLegacyDecisionNode({ ...legNode, body: { ...legNode.body, draft_id: 'cos:draft:s:1' } }), undefined);
+    assert.equal(projectLegacyDecisionNode({ ...legNode, body: { ...legNode.body, command_id: 'cmd-1' } }), undefined);
+    assert.equal(projectLegacyDecisionNode({ ...legNode, body: { ...legNode.body, metadata: { trigger: 'host_session_open' } } }), undefined);
+    assert.equal(projectCanonicalDecisionNode({ ...openNode, body: { ...openNode.body, draft_id: 'cos:draft:s:1' } }), undefined);
+
+    // R2 parity: imp::<plugin> channel + empty body.channel fallthrough, superseded replay 409, legacy choices seed.
+    const pluginCh = buildCanonicalDecisionRespondCommit(
+      { ...openNode, tags: [...openNode.tags, 'channel:imp::flywheel'], body: { ...openNode.body, channel: '   ' } },
+      { action: 'start_discussion' },
+      'human:alice',
+      12_500,
+    );
+    assert.equal(pluginCh.ok, true);
+    if (pluginCh.ok) assert.equal(pluginCh.channel, 'imp::flywheel');
+    assert.equal(buildCanonicalDecisionRespondCommit(openNode, { action: 'start_discussion', channel: 'imp::' }, 'human:alice', 12_500).ok, false);
+    assert.equal(buildCanonicalDecisionRespondCommit(openNode, { action: 'start_discussion', channel: 'other:ns' }, 'human:alice', 12_500).ok, false);
+    const supReplay = buildCanonicalDecisionRespondCommit(
+      { ...ansNode, body: { ...ansNode.body, decision_status: 'superseded' } },
+      { action: 'decide', other_direction: 'Ship Wednesday noon', client_op_id: 'op-wed-1' },
+      'human:alice',
+      12_600,
+    );
+    assert.equal(supReplay.ok, false);
+    if (!supReplay.ok) assert.equal(supReplay.status, 409);
+    const legChoices = buildCanonicalDecisionRespondCommit(
+      { ...legNode, body: { inbox_kind: 'decision_request', status: 'pending', title: 'Pick tier', choices: ['Fast', 'Safe'] } },
+      { action: 'start_discussion' },
+      'human:alice',
+      12_700,
+      { allowLegacy: true },
+    );
+    assert.equal(legChoices.ok, true);
+    if (legChoices.ok) {
+      const mp = legChoices.ops.filter((o) => 'PutNode' in o).map((o) => (o as { PutNode: { id: string; body: Record<string, unknown> } }).PutNode).find((p) => p.id !== legNode.id)!;
+      assert.ok(String(mp.body['body']).includes('- **Fast**'));
+      assert.ok(String(mp.body['body']).includes('- **Safe**'));
+    }
+  });
+
+  it('task-7502: renders Something else… composer (IME/Escape/validation), gated Discuss -> Open thread →, terminal & legacy 0-option XSS-safe states', async () => {
+    const doc = makeFakeDoc();
+    const base: CanonicalDecisionData = {
+      decision_id: 'inb-dec-42',
+      decision_status: 'open',
+      headline: 'Pick <img src=x onerror=alert(1)> mode',
+      context: 'Choose safely.',
+      evidence: [],
+      options: [
+        { id: 'a', label: 'Safe <script>x</script> default', door: 'two_way' },
+        { id: 'b', label: 'Manual check', door: 'two_way' },
+      ],
+      recommended_option_id: 'a',
+      clarifications: [],
+    };
+
+    // Without onDiscuss/onOpenThread (e.g. Tasks caller), no dead Discuss button renders.
+    const noDisc = renderCanonicalDecisionCard(doc, base, { onAction: () => true }) as unknown as FakeEl;
+    assert.equal(noDisc.findAction('discuss'), undefined);
+    assert.equal(noDisc.findAction('open-discussion-thread'), undefined);
+    assert.equal(noDisc.findAll((e) => e.tagName === 'IMG' || e.tagName === 'SCRIPT').length, 0);
+    assert.equal(noDisc.findPart('decision-headline')?.textContent, 'Pick <img src=x onerror=alert(1)> mode');
+
+    // With onAction + onOpenThread: Something else… collapsed, IME/Escape/blank validation, Discuss double-click guard.
+    const calls: DecisionActionSpec[] = [];
+    const opened: Array<[string, string | undefined]> = [];
+    let releaseDisc: ((ok: boolean) => void) | null = null;
+    const host = renderCanonicalDecisionCard(doc, base, {
+      channel: 'ops',
+      expectedVersion: 3,
+      onAction: (sp, onDone) => {
+        calls.push(sp);
+        if (sp.id === 'start_discussion') {
+          return new Promise<boolean>((res) => {
+            releaseDisc = (ok) => {
+              if (ok) onDone?.({ discussion_thread_id: 'msg-discuss-74824fa6f4f4e512', channel: 'ops' });
+              res(ok);
+            };
+          });
+        }
+        return true;
+      },
+      onOpenThread: (tid, ch) => opened.push([tid, ch]),
+    }) as unknown as FakeEl;
+
+    const otherBtn = host.findAction('other-direction')!;
+    const otherBox = host.findPart('decision-other-composer')!;
+    const inp = host.findPart('decision-note-input')!;
+    const errEl = host.findPart('decision-other-error')!;
+    assert.equal(otherBtn.textContent, 'Something else\u2026');
+    assert.equal(otherBtn.getAttribute('aria-expanded'), 'false');
+    assert.equal(otherBox.hidden, true);
+
+    otherBtn.dispatch('imp-action');
+    assert.equal(otherBtn.getAttribute('aria-expanded'), 'true');
+    assert.equal(otherBox.hidden, false);
+    assert.equal(inp.focused, 1);
+
+    // Blank/whitespace rejected inline with role="alert".
+    inp.value = '   ';
+    inp.dispatch('input');
+    host.findAction('submit-other')!.dispatch('imp-action');
+    assert.equal(calls.length, 0);
+    assert.equal(errEl.hidden, false);
+    assert.equal(errEl.getAttribute('role'), 'alert');
+    assert.match(errEl.textContent, /Enter a response/);
+
+    // Typing clears error; IME Enter is ignored; Escape stops propagation & restores focus.
+    inp.value = 'Custom plan';
+    inp.dispatch('input');
+    assert.equal(errEl.hidden, true);
+    inp.dispatch('keydown', { key: 'Enter', isComposing: true });
+    inp.dispatch('keydown', { key: 'Enter', isComposing: false, keyCode: 229 });
+    assert.equal(calls.length, 0);
+    let prevented = false, stopped = false;
+    inp.dispatch('keydown', {
+      key: 'Escape',
+      isComposing: false,
+      preventDefault: () => { prevented = true; },
+      stopPropagation: () => { stopped = true; },
+    });
+    assert.equal(prevented, true);
+    assert.equal(stopped, true);
+    assert.equal(otherBox.hidden, true);
+    assert.equal(otherBtn.focused, 1);
+
+    // Reopen and submit via Enter.
+    otherBtn.dispatch('imp-action');
+    inp.dispatch('keydown', { key: 'Enter', isComposing: false, preventDefault: () => {} });
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(calls.length, 1);
+    assert.deepEqual(calls[0]!.body, { action: 'decide', other_direction: 'Custom plan', expected_version: 3 });
+
+    // Double-click Discuss while in-flight fires strictly once and opens returned thread.
+    const discBtn = host.findAction('discuss')!;
+    discBtn.dispatch('imp-action');
+    discBtn.dispatch('imp-action');
+    assert.equal(calls.length, 2);
+    assert.equal(calls[1]!.id, 'start_discussion');
+    assert.equal(calls[1]!.resolves, false);
+    releaseDisc!(true);
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.deepEqual(opened, [['msg-discuss-74824fa6f4f4e512', 'ops']]);
+
+    // Discussing state keeps options live + renders Discussing banner & Open thread →.
+    const discHost = renderCanonicalDecisionCard(
+      doc,
+      { ...base, decision_status: 'clarifying', discussion_thread_id: 'msg-discuss-74824fa6f4f4e512' },
+      { channel: 'ops', onAction: () => true, onOpenThread: (tid, ch) => opened.push([tid, ch]) },
+    ) as unknown as FakeEl;
+    assert.ok(discHost.findPart('decision-discussing-banner'));
+    assert.equal(discHost.findAction('discuss'), undefined);
+    assert.equal(discHost.findAction('open-discussion-thread')?.textContent, 'Open thread \u2192');
+    assert.equal(discHost.findAll((e) => e.dataset['action'] === 'choose-option').length, 2);
+    discHost.findAction('open-discussion-thread')!.dispatch('imp-action');
+    assert.equal(opened.length, 2);
+
+    // Terminal states show badge + chosen/quoted text, hide composer, retain Open thread →.
+    for (const [st, extra, expectRe] of [
+      ['answered', { chosen_option_id: 'b' }, /Answered.*Manual check/],
+      ['resolved', { answer_text: 'Use <b>staged</b> rollout' }, /Resolved.*\u201cUse <b>staged<\/b> rollout\u201d/],
+      ['cancelled', { close_reason: 'No longer needed' }, /Cancelled.*No longer needed/],
+      ['superseded', {}, /Superseded.*Closed without action/],
+    ] as const) {
+      const th = renderCanonicalDecisionCard(
+        doc,
+        { ...base, decision_status: st, discussion_thread_id: 'msg-discuss-74824fa6f4f4e512', ...extra },
+        { onAction: () => true, onOpenThread: () => {} },
+      ) as unknown as FakeEl;
+      assert.match(th.findPart('decision-resolved-banner')?.textContent ?? '', expectRe);
+      assert.equal(th.findPart('decision-composer'), undefined);
+      assert.equal(th.findAll((e) => e.dataset['action'] === 'choose-option').length, 0);
+      assert.ok(th.findAction('open-discussion-thread'));
+      assert.equal(th.findAll((e) => e.tagName === 'B').length, 0);
+    }
+
+    // Legacy 0-option decision: no empty options container, Something else… + Discuss, no Ask a question.
+    const legHost = renderCanonicalDecisionCard(
+      doc,
+      { ...base, options: [], recommended_option_id: undefined },
+      { legacy: true, onAction: () => true, onOpenThread: () => {} },
+    ) as unknown as FakeEl;
+    assert.equal(legHost.findPart('decision-options'), undefined);
+    assert.ok(legHost.findAction('other-direction'));
+    assert.ok(legHost.findAction('discuss'));
+    assert.equal(legHost.findAction('ask-question'), undefined);
+
+    // Snooze menu ARIA is gated on snoozeMenuId; direct snooze honors snoozeLabel without menu ARIA.
+    const directSnz = renderCanonicalDecisionCard(doc, base, { snoozeLabel: 'Snooze 3h', onSnooze: () => {} }) as unknown as FakeEl;
+    assert.equal(directSnz.findAction('snooze')?.textContent, 'Snooze 3h');
+    assert.equal(directSnz.findAction('snooze')?.getAttribute('aria-haspopup'), null);
+    assert.equal(directSnz.findAction('snooze')?.getAttribute('aria-expanded'), null);
+    const menuSnz = renderCanonicalDecisionCard(doc, base, { snoozeMenuId: 'snz-1', onSnooze: () => {} }) as unknown as FakeEl;
+    assert.equal(menuSnz.findAction('snooze')?.getAttribute('aria-haspopup'), 'menu');
+    assert.equal(menuSnz.findAction('snooze')?.getAttribute('aria-controls'), 'snz-1');
   });
 });

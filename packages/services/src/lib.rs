@@ -79,17 +79,20 @@ pub use rbac::{
 };
 
 pub use decision::{
-    answer_decision_question, apply_decision_mutation, ask_decision_question,
-    build_policy_grant_decision_commit, canonical_decision_tags, create_decision_node,
-    decide_decision_node, decide_decision_with_policy_grant, decision_policy_grant,
-    decision_snoozed_until_ms, decision_status_of_node, is_canonical_decision_node,
-    resolve_decision_node, resolve_policy_grant_decision, snooze_decision_node,
-    validate_decision_snooze_until, Decision, DecisionChoice, DecisionClarification,
-    DecisionCreateReq, DecisionDoor, DecisionEvidence, DecisionEvidenceKind, DecisionMutation,
-    DecisionMutationOpts, DecisionOption, DecisionPacket, DecisionStatus, DECISION_ANSWERED_EVENT,
+    answer_decision_question, apply_decision_mutation, apply_decision_mutation_with_op_id,
+    ask_decision_question, build_policy_grant_decision_commit, canonical_decision_tags,
+    create_decision_node, decide_decision_node, decide_decision_with_policy_grant,
+    decision_policy_grant, decision_snoozed_until_ms, decision_status_of_node,
+    derive_decision_discussion_thread_id, format_decision_discussion_seed,
+    is_canonical_decision_node, resolve_decision_node, resolve_policy_grant_decision,
+    snooze_decision_node, start_decision_discussion, validate_decision_snooze_until, Decision,
+    DecisionChoice, DecisionClarification, DecisionCreateReq, DecisionDiscussionOutcome,
+    DecisionDoor, DecisionEvidence, DecisionEvidenceKind, DecisionMutation, DecisionMutationOpts,
+    DecisionOption, DecisionPacket, DecisionStatus, StartDiscussionReq, DECISION_ANSWERED_EVENT,
     DECISION_APPLIED_EVENT, DECISION_CLARIFICATIONS_FIELD, DECISION_CLARIFYING_EVENT,
-    DECISION_CLOSED_EVENT, DECISION_NODE_TAG, DECISION_PACKET_FIELD, DECISION_REOPENED_EVENT,
-    DECISION_STATUS_FIELD, MAX_DECISION_SNOOZE_HORIZON_MS,
+    DECISION_CLOSED_EVENT, DECISION_DISCUSSION_STARTED_EVENT, DECISION_DISCUSSION_THREAD_FIELD,
+    DECISION_NODE_TAG, DECISION_PACKET_FIELD, DECISION_REOPENED_EVENT,
+    DECISION_RESOLUTION_OP_ID_FIELD, DECISION_STATUS_FIELD, MAX_DECISION_SNOOZE_HORIZON_MS,
 };
 pub use inbox::{
     acknowledge_digest_inbox_node, canonical_inbox_tags, create_decision_inbox_node,

@@ -84,6 +84,7 @@ pub const EXTRA_UI_JS: &[&str] = &[
     "ui/components/checkbox.js",
     "ui/components/composer.js",
     "ui/components/decision_card.js",
+    "ui/components/decision_commit.js",
     "ui/components/error_boundary.js",
     "ui/components/field.js",
     "ui/components/form.js",

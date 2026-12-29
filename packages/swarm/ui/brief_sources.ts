@@ -710,22 +710,55 @@ export async function commitInboxDecisionRespond(
   if (!inboxId) return jsonResp(400, { ok: false, code: 'E_VALIDATION', error: 'Invalid decision inbox path' });
   const rd = await io.readNode(inboxId, io.signal);
   if (!rd.resp.ok) return jsonResp(rd.resp.status, rd.data);
-  const linkedMessage = await readLinkedDecisionMessage(io, rd.node);
-  const baseOpts = linkedMessage ? { linkedMessage } : undefined;
-  let built = dcMod.buildCanonicalDecisionRespondCommit(rd.node, body, io.principal, io.tsMs, baseOpts);
+  const action = strOf(body['action'], 'decide').trim().toLowerCase();
+  const opId = strOf(body['client_op_id']).trim() || io.clientOpId;
+  const effBody = action === 'decide' && opId && !strOf(body['client_op_id']).trim()
+    ? { ...body, client_op_id: opId }
+    : body;
+  const linkedMessage = action === 'start_discussion' ? null : await readLinkedDecisionMessage(io, rd.node);
+  const baseOpts = { allowLegacy: true, ...(linkedMessage ? { linkedMessage } : {}) };
+  const withExistingChannel = async (
+    resBody: Readonly<Record<string, unknown>>,
+    tid: string | undefined,
+    deduped = false,
+  ): Promise<Response> => {
+    let ch = strOf(resBody['channel']).trim();
+    if (tid) {
+      const trd = await io.readNode(tid, io.signal);
+      const saved = trd.resp.ok && trd.node ? strOf(trd.node.body['channel']).trim() : '';
+      if (saved) ch = saved;
+    }
+    return jsonResp(200, { ...resBody, ...(ch ? { channel: ch } : {}), ...(deduped ? { deduped: true } : {}) });
+  };
+  let built = dcMod.buildCanonicalDecisionRespondCommit(rd.node, effBody, io.principal, io.tsMs, baseOpts);
   if (!built.ok && built.code === 'E_POLICY_NODE_REQUIRED') {
     const prd = await io.readNode(dcMod.PROTECTED_ROOT_APPROVALS_NODE_ID, io.signal);
     if (!prd.resp.ok) return jsonResp(prd.resp.status, prd.data);
-    built = dcMod.buildCanonicalDecisionRespondCommit(rd.node, body, io.principal, io.tsMs, { ...baseOpts, policyNode: prd.node });
+    built = dcMod.buildCanonicalDecisionRespondCommit(rd.node, effBody, io.principal, io.tsMs, { ...baseOpts, policyNode: prd.node });
   }
   if (!built.ok) return jsonResp(built.status, { ok: false, code: built.code, error: built.error });
-  if (!built.changed) return jsonResp(200, built.responseBody);
+  if (!built.changed) {
+    return action === 'start_discussion'
+      ? withExistingChannel(built.responseBody, built.discussionThreadId)
+      : jsonResp(200, built.responseBody);
+  }
   const { resp, data } = await io.commit({
     preconditions: built.preconditions,
     ops: built.ops,
-    client_op_id: io.clientOpId,
+    client_op_id: opId,
   }, io.signal);
-  if (!resp.ok) return jsonResp(resp.status, data);
+  if (!resp.ok) {
+    if (resp.status === 409 && (action === 'start_discussion' || (action === 'decide' && Boolean(opId)))) {
+      const fresh = await io.readNode(inboxId, io.signal);
+      if (fresh.resp.ok && fresh.node) {
+        const retry = dcMod.buildCanonicalDecisionRespondCommit(fresh.node, effBody, io.principal, io.tsMs, baseOpts);
+        if (retry.ok && !retry.changed) {
+          return withExistingChannel(retry.responseBody, retry.discussionThreadId, true);
+        }
+      }
+    }
+    return jsonResp(resp.status, data);
+  }
   const headSeq = numOf(data['head_seq'], 0);
   return jsonResp(200, { ...built.responseBody, seq: headSeq, head_seq: headSeq, deduped: data['deduped'] === true });
 }

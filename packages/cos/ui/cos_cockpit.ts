@@ -16,6 +16,11 @@ import type { ButtonVariant, ImpButton } from '@imp/components/button';
 import type { CalloutTone, ImpCallout } from '@imp/components/callout';
 import type { ImpChip } from '@imp/components/chip';
 import { type ConfirmGateOptions, confirmGate } from '@imp/components/confirm_gate';
+import {
+  type DecisionActionSpec,
+  defineDecisionCard,
+  renderCanonicalDecisionCard,
+} from '@imp/components/decision_card';
 import { createListeningPill, syncListeningPill } from '@imp/components/listening_pill';
 import { type ImpSection, attachStickySections } from '@imp/components/section';
 import type { ImpStateCard, StateCardKind } from '@imp/components/state_card';
@@ -23,9 +28,10 @@ import type { ImpTextarea } from '@imp/components/textarea';
 import { type ToastOptions, createWorkingToasts } from '@imp/components/toast';
 import { mintClientOpId } from '@imp/core/dispatch';
 import { announce } from '@imp/core/focus';
-import { MISSING_VALUE, escapeApprovalText, formatCount, formatDuration } from '@imp/core/format';
+import { MISSING_VALUE, escapeApprovalText, formatCount, formatDuration, formatRelativeTime } from '@imp/core/format';
+import type { JsonObject } from '@imp/core/idb';
 import type { WidgetContext } from '@imp/core/widgets';
-import { CosApiError, type CosApiOptions, fetchCosSnapshot, sendCosControl } from './cos_api.js';
+import { CosApiError, type CosApiOptions, fetchCosSnapshot, sendCosControl, sendCosDecisionRespond } from './cos_api.js';
 import {
   type CosAttentionItem,
   type CosCockpitView,
@@ -60,6 +66,7 @@ import {
 export interface CosWidgetHost extends CosApiOptions {
   readonly signal?: AbortSignal;
   readonly viewerPrincipal?: string;
+  readonly getViewerUserName?: () => string | null | undefined;
   readonly initialScope?: string | null;
   readonly initialSnapshot?: CosRawSnapshot;
   readonly offline?: boolean;
@@ -69,6 +76,7 @@ export interface CosWidgetHost extends CosApiOptions {
   readonly onScopeChange?: (scopeId: string | null) => void;
   readonly onPromoteCommitment?: (item: CosCommitmentItem) => void | Promise<void>;
   readonly onSnooze?: (nodeId: string, untilMs: number) => void | Promise<void>;
+  readonly onOpenThread?: (threadId: string, channel?: string) => void;
 }
 
 export interface CosCockpitHandle {
@@ -245,9 +253,10 @@ function mkEmptyLine(doc: Document, text: string): HTMLParagraphElement {
 /** Mounts the interactive 5-band CoS Cockpit into `root`. */
 export function mountCosCockpit(
   root: HTMLElement,
-  ctx: Pick<WidgetContext, 'signal'>,
+  ctx: Pick<WidgetContext, 'signal'> & Partial<Pick<WidgetContext, 'dispatch'>>,
   host: CosWidgetHost = {},
 ): CosCockpitHandle {
+  defineDecisionCard();
   const doc = root.ownerDocument;
   const win = doc.defaultView;
   const ac = new AbortController();
@@ -257,7 +266,16 @@ export function mountCosCockpit(
 
   const now = host.now ?? Date.now;
   const toasts = createWorkingToasts(doc, ac.signal, host.notify);
-  const viewer = (host.viewerPrincipal ?? '').trim();
+  const viewer = (() => {
+    if (host.viewerPrincipal !== undefined) return host.viewerPrincipal.trim();
+    const raw = (
+      doc.querySelector?.('meta[name="imp-viewer-principal"]')?.getAttribute('content')?.trim()
+      || host.getViewerUserName?.()?.trim()
+      || ''
+    );
+    if (!raw) return '';
+    return raw.includes(':') ? raw : `human:${raw}`;
+  })();
 
   let snapshot: CosRawSnapshot | null = host.initialSnapshot ?? null;
   let loading = snapshot === null;
@@ -705,7 +723,130 @@ export function mountCosCockpit(
     banners.replaceChildren(...nodes);
   }
 
+  const decisionCards = new Map<string, { readonly card: HTMLElement; readonly body: HTMLElement }>();
+  const canOpenThread = Boolean(host.onOpenThread || ctx.dispatch);
+  const openDecisionThread = (threadId: string, channel?: string): void => {
+    const ch = (channel ?? '').trim();
+    if (host.onOpenThread) {
+      host.onOpenThread(threadId, ch || undefined);
+    } else if (ctx.dispatch) {
+      const args: JsonObject = { view: 'chat', thread: threadId, ...(ch ? { channel: ch } : {}) };
+      void Promise.resolve(ctx.dispatch('workbench.navigate', args)).catch(() => {});
+    }
+  };
+
+  async function runDecisionAction(
+    item: CosAttentionItem,
+    spec: DecisionActionSpec,
+    onDone?: (json: unknown) => void,
+  ): Promise<boolean> {
+    const key = `decision:${item.id}`;
+    if (ac.signal.aborted || mutationsBlocked() || inFlight.has(key)) return false;
+    if (spec.door === 'one_way') {
+      const ok = await (host.confirm ?? confirmGate)({
+        title: spec.confirm?.title || `${spec.label}?`,
+        description: spec.confirm?.message || item.title,
+        confirmLabel: spec.confirm?.confirm_label || spec.label,
+        tone: 'danger',
+        reversibility: 'one-way',
+        signal: ac.signal,
+        ...(host.confirmGuardMs !== undefined ? { guardMs: host.confirmGuardMs } : {}),
+        ...(doc.body ? { host: doc.body } : {}),
+      });
+      if (!ok || ac.signal.aborted || mutationsBlocked() || inFlight.has(key)) return false;
+    }
+    inFlight.add(key);
+    actionError = null;
+    const isDisc = spec.id === 'start_discussion';
+    const isOther = spec.id === 'other_direction';
+    const optHide = spec.resolves !== false && spec.door === 'two_way' && !isDisc && spec.id !== 'ask_question';
+    if (optHide) {
+      snoozedIds.add(item.id);
+      render();
+    }
+    const working = toasts.open(isDisc ? 'Starting thread…' : isOther ? 'Sending decision…' : `${spec.label}…`);
+    const bodyOp = typeof spec.body['client_op_id'] === 'string' ? spec.body['client_op_id'].trim() : '';
+    const opId = bodyOp || mintClientOpId(now());
+    try {
+      const resp = await sendCosDecisionRespond(host, item.id, spec.body, viewer, opId, ac.signal);
+      if (ac.signal.aborted) return false;
+      toasts.settle(working, {
+        title: isDisc ? 'Discussion thread opened' : isOther ? 'Decision sent' : `${spec.label} done`,
+        tone: 'ok',
+      });
+      onDone?.({ discussion_thread_id: resp.discussionThreadId, channel: resp.channel });
+      inFlight.delete(key);
+      await refresh();
+      if (optHide) {
+        snoozedIds.delete(item.id);
+        if (!ac.signal.aborted) render();
+      }
+      return true;
+    } catch (err) {
+      inFlight.delete(key);
+      if (optHide) snoozedIds.delete(item.id);
+      if (ac.signal.aborted) return false;
+      const isConflict = err instanceof CosApiError && err.status === 409;
+      const msg = err instanceof Error && err.message ? err.message : 'Decision action failed.';
+      if (err instanceof CosApiError && err.offline) offline = true;
+      actionError = isConflict ? `Conflict — refreshed: ${msg}` : msg;
+      toasts.settle(working, {
+        title: isConflict ? 'Decision conflict' : 'Decision failed',
+        description: msg,
+        tone: isConflict ? 'warn' : 'danger',
+      });
+      if (isConflict) void refresh();
+      render();
+      return false;
+    } finally {
+      inFlight.delete(key);
+    }
+  }
+
   function renderAttentionRow(item: CosAttentionItem, showScope: boolean): HTMLElement {
+    if (item.decision && !item.draftId) {
+      const dec = item.decision;
+      let entry = decisionCards.get(item.id);
+      if (!entry) {
+        const card = doc.createElement('imp-decision-card');
+        card.setAttribute('kind', 'decision');
+        card.dataset['attentionId'] = item.id;
+        card.dataset['canonical'] = 'true';
+        const body = mkEl(doc, 'div', 'imp-decision-card-body');
+        card.appendChild(body);
+        entry = { card, body };
+        decisionCards.set(item.id, entry);
+      }
+      const onSnooze = host.onSnooze;
+      const nowMs = now();
+      renderCanonicalDecisionCard(doc, dec, {
+        host: entry.body,
+        busy: mutationsBlocked() || inFlight.has(`decision:${item.id}`),
+        expectedVersion: item.version,
+        signal: ac.signal,
+        ...(item.requestedBy ? { requestedBy: item.requestedBy } : {}),
+        formatTime: (ms) => formatRelativeTime(ms, { now: nowMs }),
+        ...(item.legacyDecision ? { legacy: true } : {}),
+        channel: item.channel,
+        onAction: (spec, onDone) => runDecisionAction(item, spec, onDone),
+        ...(canOpenThread ? { onOpenThread: openDecisionThread } : {}),
+        ...(onSnooze
+          ? {
+              snoozeLabel: 'Snooze 3h',
+              onSnooze: () => {
+                snoozedIds.add(item.id);
+                render();
+                void Promise.resolve(onSnooze(item.id, now() + SNOOZE_3H_MS)).catch((err: unknown) => {
+                  snoozedIds.delete(item.id);
+                  actionError = err instanceof Error ? err.message : 'Snooze failed.';
+                  render();
+                });
+              },
+            }
+          : {}),
+      });
+      return entry.card;
+    }
     const row = mkEl(doc, 'div', 'cos-row');
     row.dataset['attentionId'] = item.id;
     const main = mkEl(doc, 'div', 'cos-row-main');
@@ -789,6 +930,12 @@ export function mountCosCockpit(
     }
     if (out.length === 0) {
       out.push(mkEmptyLine(doc, 'Nothing needs your attention right now.'));
+    }
+    const liveDecIds = new Set<string>();
+    for (const it of view.waitingOnMe) if (it.decision && !it.draftId) liveDecIds.add(it.id);
+    for (const it of view.needsAttention) if (it.decision && !it.draftId) liveDecIds.add(it.id);
+    for (const id of decisionCards.keys()) {
+      if (!liveDecIds.has(id) && !inFlight.has(`decision:${id}`)) decisionCards.delete(id);
     }
     bandAttention.body.replaceChildren(...out);
   }

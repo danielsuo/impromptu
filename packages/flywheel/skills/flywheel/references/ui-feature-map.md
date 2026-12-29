@@ -96,6 +96,7 @@ kept synchronized with disk via `verifiers/doctor.sh` (`#10f`, `#11i`).
     `ui/components/message_helpers.ts`, `ui/components/composer.ts`
     (`<imp-composer>`), `ui/components/frame.ts` (`<imp-frame>`),
     `ui/components/frame_helpers.ts`, `ui/components/frame_commit.ts`,
+    `ui/components/decision_commit.ts`,
     `ui/components/canvas_annotator.ts` (`<imp-canvas-annotator>`).
 -   **CEM, `/llms.txt` & Component Gallery**: `ui/scripts/gen_cem.ts`
     (`ui/dist/custom-elements.json` CEM `2.1.0` & `ui/dist/llms.txt`, hooked

@@ -31,10 +31,10 @@ use crate::rbac::{
 };
 use impromptu_core::state::{
     apply_json_merge_patch, canonical_caller_principal, cas_conflict, is_human_principal,
-    is_store_principal, normalize_tag, normalize_tags, validate_id, validate_non_empty,
-    ApprovalPolicy, Caller, CommitError, CommitOp, CommitProvenance, CommitValidateContext, Edge,
-    Handle, Node, PolicyRole, Precondition, StoreBackend, StoreBackendExt, DEFAULT_HUMAN_PRINCIPAL,
-    PERMISSION_DENIED_PREFIX,
+    is_store_principal, normalize_tag, normalize_tags, validate_client_op_id, validate_id,
+    validate_non_empty, ApprovalPolicy, Caller, CommitError, CommitMeta, CommitOp,
+    CommitProvenance, CommitValidateContext, Edge, Handle, Node, PolicyRole, Precondition,
+    StoreBackend, StoreBackendExt, DEFAULT_HUMAN_PRINCIPAL, PERMISSION_DENIED_PREFIX,
 };
 use impromptu_core::StateFn;
 use schemars::JsonSchema;
@@ -54,9 +54,16 @@ pub const DECISION_PACKET_FIELD: &str = "decision_packet";
 pub const DECISION_STATUS_FIELD: &str = "decision_status";
 /// Body field storing inline [`DecisionClarification`] Q&A entries.
 pub const DECISION_CLARIFICATIONS_FIELD: &str = "clarifications";
+/// Body field storing the write-once deterministic root `message` ID for a linked discussion thread.
+pub const DECISION_DISCUSSION_THREAD_FIELD: &str = "discussion_thread_id";
+/// Body field storing the optional idempotency key that committed an `answered` resolution.
+pub const DECISION_RESOLUTION_OP_ID_FIELD: &str = "resolution_client_op_id";
 
-/// Event emitted when a human asks a clarifying question (`open | clarifying -> clarifying`).
+/// Event emitted when a human asks a clarifying question or starts a discussion thread
+/// (`open | clarifying -> clarifying`).
 pub const DECISION_CLARIFYING_EVENT: &str = "decision.clarifying";
+/// Event emitted when a human spawns a linked discussion thread for a decision.
+pub const DECISION_DISCUSSION_STARTED_EVENT: &str = "decision.discussion_started";
 /// Event emitted when a clarifying question is answered (`clarifying -> open`).
 pub const DECISION_REOPENED_EVENT: &str = "decision.reopened";
 /// Event emitted when a human commits a decision (`open | clarifying -> answered`).
@@ -67,6 +74,10 @@ pub const DECISION_ANSWERED_EVENT: &str = "decision.answered";
 pub const DECISION_APPLIED_EVENT: &str = "decision.applied";
 /// Event emitted when a decision closes without action (`-> superseded | cancelled`).
 pub const DECISION_CLOSED_EVENT: &str = "decision.closed";
+
+const EDGE_KIND_ABOUT: &str = "about";
+const MESSAGE_NODE_KIND: &str = "message";
+const DEFAULT_DISCUSSION_CHANNEL: &str = "main";
 
 /// Maximum canonical `snoozed_until_ms` horizon ahead of `now_ms` (365 days, matching
 /// `packages/swarm::MAX_BRIEF_SNOOZE_HORIZON_MS`).
@@ -121,6 +132,8 @@ const DECISION_TOUCH_FIELDS: &[&str] = &[
     DECISION_PACKET_FIELD,
     DECISION_STATUS_FIELD,
     DECISION_CLARIFICATIONS_FIELD,
+    DECISION_DISCUSSION_THREAD_FIELD,
+    DECISION_RESOLUTION_OP_ID_FIELD,
     "snoozed_until_ms",
     "chosen_option_id",
     "answer_text",
@@ -141,6 +154,7 @@ const ANSWER_IMMUTABLE_FIELDS: &[&str] = &[
     "answer_text",
     "answered_at_ms",
     "answered_by",
+    DECISION_RESOLUTION_OP_ID_FIELD,
     "approval",
     "response",
     "answer",
@@ -634,6 +648,8 @@ pub struct Decision {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discussion_thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subject_ref: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub clarifications: Vec<DecisionClarification>,
@@ -645,6 +661,8 @@ pub struct Decision {
     pub answered_at_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answered_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolution_client_op_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolved_at_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -680,6 +698,9 @@ pub enum DecisionChoice {
 pub enum DecisionMutation {
     /// `Open | Clarifying -> Clarifying`: appends a Q&A question, preserving options and waits.
     AskQuestion { question: String, message_id: Option<String> },
+    /// `Open | Clarifying -> Clarifying`: links a write-once deterministic discussion thread
+    /// (idempotent no-op when `discussion_thread_id` is already set), preserving options and waits.
+    StartDiscussion { channel: Option<String> },
     /// `Clarifying -> Open`: attaches an answer to the latest unanswered Q&A entry.
     AnswerQuestion { answer: String, message_id: Option<String> },
     /// `Open | Clarifying -> Answered`: records the human's choice and removes from `Needs You`.
@@ -690,6 +711,22 @@ pub enum DecisionMutation {
     Supersede { reason: Option<String>, replacement_id: Option<String> },
     /// `Open | Clarifying | Answered -> Cancelled`: closes without action.
     Cancel { reason: Option<String> },
+}
+
+/// Optional parameters for [`start_decision_discussion`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StartDiscussionReq<'a> {
+    pub channel: Option<&'a str>,
+    pub client_op_id: Option<&'a str>,
+}
+
+/// Result of atomically starting (or idempotently reusing) a decision discussion thread.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DecisionDiscussionOutcome {
+    pub node: Node,
+    pub thread_id: String,
+    pub channel: String,
+    pub created: bool,
 }
 
 /// Request payload for opening a canonical [`Decision`] [`InboxNode`].
@@ -736,6 +773,139 @@ fn parse_decision_status_body(body: &Value) -> Result<Option<DecisionStatus>, St
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(s)) => DecisionStatus::parse(s).map(Some),
         Some(_) => Err("decision_status must be a string".into()),
+    }
+}
+
+fn parse_discussion_thread_id(body: &Value) -> Result<Option<String>, String> {
+    match body.get(DECISION_DISCUSSION_THREAD_FIELD) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => {
+            let clean = validate_id(DECISION_DISCUSSION_THREAD_FIELD, s)?;
+            if clean != s {
+                return Err(format!(
+                    "{DECISION_DISCUSSION_THREAD_FIELD} must not have leading or trailing whitespace"
+                ));
+            }
+            Ok(Some(clean.to_string()))
+        }
+        Some(_) => Err(format!("{DECISION_DISCUSSION_THREAD_FIELD} must be a string or null")),
+    }
+}
+
+/// Derives the deterministic root `message` node ID for a decision's linked discussion thread.
+/// Mirrors `deriveDecisionDiscussionThreadId` in `ui/components/decision_commit.ts` bit-for-bit.
+pub fn derive_decision_discussion_thread_id(decision_id: &str) -> String {
+    let mut h1: u32 = 0x811c_9dc5;
+    let mut h2: u32 = 0x9e37_79b9;
+    for &b in decision_id.trim().as_bytes() {
+        h1 = (h1 ^ u32::from(b)).wrapping_mul(0x0100_0193);
+        h2 = (h2 ^ u32::from(b)).wrapping_mul(0x85eb_ca6b);
+    }
+    format!("msg-discuss-{h1:08x}{h2:08x}")
+}
+
+/// Formats the seeded Markdown body for a decision's linked discussion thread root message.
+/// Mirrors `formatDecisionDiscussionSeed` in `ui/components/decision_commit.ts`.
+pub fn format_decision_discussion_seed(packet: &DecisionPacket) -> String {
+    let mut parts = vec![format!("**Decision:** {}", packet.headline.trim())];
+    let ctx = packet.context.trim();
+    if !ctx.is_empty() {
+        parts.push(ctx.to_string());
+    }
+    if !packet.options.is_empty() {
+        let rec = packet.recommended_option_id.as_deref().map(str::trim).unwrap_or("");
+        let mut lines = Vec::with_capacity(packet.options.len() + 1);
+        lines.push("**Options:**".to_string());
+        for opt in &packet.options {
+            let mut line = format!("- **{}**", opt.label.trim());
+            if !rec.is_empty() && opt.id == rec {
+                line.push_str(" *(Recommended)*");
+            }
+            if let Some(sum) = opt.summary.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                line.push_str(" \u{2014} ");
+                line.push_str(sum);
+            }
+            if let Some(tr) = opt.tradeoff.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                line.push_str(" (Trade-off: ");
+                line.push_str(tr);
+                line.push(')');
+            }
+            lines.push(line);
+        }
+        parts.push(lines.join("\n"));
+    }
+    parts.join("\n\n")
+}
+
+fn parse_channel_slug(raw: &str) -> Result<String, String> {
+    let t = raw.trim();
+    let stripped = t.strip_prefix("channel:").or_else(|| t.strip_prefix('#')).unwrap_or(t).trim();
+    if stripped.is_empty() {
+        return Ok(DEFAULT_DISCUSSION_CHANNEL.to_string());
+    }
+    let lc = stripped.to_ascii_lowercase();
+    let tag = normalize_tag(&format!("channel:{lc}"))?;
+    let slug = tag.strip_prefix("channel:").unwrap_or(DEFAULT_DISCUSSION_CHANNEL);
+    let ident = slug.strip_prefix("imp::").unwrap_or(slug);
+    if ident.is_empty() || slug.len() > 64 || ident.contains(':') || ident.contains('/') {
+        return Err(format!("invalid discussion channel '{raw}'"));
+    }
+    Ok(slug.to_string())
+}
+
+fn normalize_discussion_channel(raw: Option<&str>, node: &Node) -> Result<String, String> {
+    if let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) {
+        return parse_channel_slug(s);
+    }
+    if let Some(ch) = node.body.get("channel").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(slug) = parse_channel_slug(ch) {
+            return Ok(slug);
+        }
+    }
+    for tag in &node.tags {
+        if let Some(rest) = norm_tag(tag).strip_prefix("channel:").map(str::trim).filter(|s| !s.is_empty()) {
+            if let Ok(slug) = parse_channel_slug(rest) {
+                return Ok(slug);
+            }
+        }
+    }
+    Ok(DEFAULT_DISCUSSION_CHANNEL.to_string())
+}
+
+fn is_cos_draft_linked_body(body: &Value) -> bool {
+    let is_draft = |v: Option<&Value>| {
+        v.and_then(Value::as_str)
+            .map(|s| s.trim().strip_prefix("node:").unwrap_or(s.trim()).starts_with("cos:draft:"))
+            .unwrap_or(false)
+    };
+    is_draft(body.get("target_ref"))
+        || is_draft(body.get("draft_id"))
+        || is_draft(body.pointer("/metadata/draft_id"))
+        || body
+            .pointer("/metadata/subject_kind")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case("cos.draft"))
+}
+
+fn is_cos_draft_linked_node(store: &dyn StoreBackend, node: &Node) -> Result<bool, String> {
+    if is_cos_draft_linked_body(&node.body) {
+        return Ok(true);
+    }
+    Ok(store.edge_list_kind(Some(&node.id), None, Some("inbox_for"))?.iter().any(|e| {
+        let dst = e.dst.as_str().trim();
+        dst.strip_prefix("node:").unwrap_or(dst).starts_with("cos:draft:")
+    }))
+}
+
+fn choice_matches_decision(dec: &Decision, choice: &DecisionChoice) -> bool {
+    match choice {
+        DecisionChoice::Option { option_id, note } => {
+            dec.chosen_option_id.as_deref() == Some(option_id.trim())
+                && dec.answer_text == trim_opt(note.as_deref())
+        }
+        DecisionChoice::OtherDirection { text } => {
+            dec.chosen_option_id.is_none() && dec.answer_text == trim_opt(Some(text.as_str()))
+        }
     }
 }
 
@@ -826,6 +996,12 @@ fn transition_err(id: &str, from: DecisionStatus, to: DecisionStatus) -> String 
 }
 
 impl Decision {
+    /// Returns `true` when this decision is still awaiting a human choice and has a linked
+    /// discussion thread (`open | clarifying` with `discussion_thread_id` set).
+    pub fn is_discussing(&self) -> bool {
+        self.status.is_open_or_clarifying() && self.discussion_thread_id.is_some()
+    }
+
     /// Strictly decodes a canonical [`Decision`] from a Store [`Node`].
     pub fn from_node(node: &Node) -> Result<Self, String> {
         let inbox = InboxNode::from_node_compat(node)?;
@@ -865,6 +1041,8 @@ impl Decision {
         let p = &inbox.payload;
         let clarifications = parse_clarifications(p.get(DECISION_CLARIFICATIONS_FIELD))
             .map_err(|e| format!("decision node '{}': {e}", node.id))?;
+        let discussion_thread_id = parse_discussion_thread_id(&node.body)
+            .map_err(|e| format!("decision node '{}': {e}", node.id))?;
         let requested_by = opt_str(p, "requested_by")
             .or_else(|| opt_str(p, "principal"))
             .unwrap_or_else(|| node.owner.clone());
@@ -876,12 +1054,14 @@ impl Decision {
             requested_by,
             created_at_ms,
             thread_id: opt_str(p, "thread_id"),
+            discussion_thread_id,
             subject_ref: opt_str(p, "target_ref"),
             clarifications,
             chosen_option_id: opt_str(p, "chosen_option_id"),
             answer_text: opt_str(p, "answer_text"),
             answered_at_ms: opt_pos_i64(p, "answered_at_ms"),
             answered_by: opt_str(p, "answered_by"),
+            resolution_client_op_id: opt_str(p, DECISION_RESOLUTION_OP_ID_FIELD),
             resolved_at_ms: opt_pos_i64(p, "decision_resolved_at_ms"),
             resolved_by: opt_str(p, "decision_resolved_by"),
             resolution_note: opt_str(p, "resolution_note"),
@@ -950,12 +1130,14 @@ impl Decision {
                 .unwrap_or_else(|| node.owner.clone()),
             created_at_ms: opt_pos_i64(p, "created_at").unwrap_or(node.updated_at),
             thread_id: opt_str(p, "thread_id"),
+            discussion_thread_id: opt_str(p, DECISION_DISCUSSION_THREAD_FIELD),
             subject_ref: opt_str(p, "target_ref"),
             clarifications: parse_clarifications(p.get(DECISION_CLARIFICATIONS_FIELD))?,
             chosen_option_id: opt_str(p, "chosen_option_id"),
             answer_text,
             answered_at_ms: opt_pos_i64(p, "answered_at_ms").or(resolved_at_ms),
             answered_by: opt_str(p, "answered_by").or_else(|| resolved_by.clone()),
+            resolution_client_op_id: opt_str(p, DECISION_RESOLUTION_OP_ID_FIELD),
             resolved_at_ms,
             resolved_by,
             resolution_note: opt_str(p, "resolution_note"),
@@ -1004,6 +1186,17 @@ impl Decision {
                     answered_at_ms: None,
                     answer_message_id: None,
                 });
+                self.status = DecisionStatus::Clarifying;
+                Ok(true)
+            }
+            DecisionMutation::StartDiscussion { .. } => {
+                if self.discussion_thread_id.is_some() {
+                    return Ok(false);
+                }
+                if !self.status.can_transition_to(DecisionStatus::Clarifying) {
+                    return Err(transition_err(&self.id, self.status, DecisionStatus::Clarifying));
+                }
+                self.discussion_thread_id = Some(derive_decision_discussion_thread_id(&self.id));
                 self.status = DecisionStatus::Clarifying;
                 Ok(true)
             }
@@ -1249,10 +1442,16 @@ fn sync_decision_fields_into_payload(
             serde_json::to_value(&dec.clarifications).map_err(|e| e.to_string())?,
         );
     }
+    write_opt_str(payload, DECISION_DISCUSSION_THREAD_FIELD, dec.discussion_thread_id.as_deref());
     write_opt_str(payload, "chosen_option_id", dec.chosen_option_id.as_deref());
     write_opt_str(payload, "answer_text", dec.answer_text.as_deref());
     write_opt_i64(payload, "answered_at_ms", dec.answered_at_ms);
     write_opt_str(payload, "answered_by", dec.answered_by.as_deref());
+    write_opt_str(
+        payload,
+        DECISION_RESOLUTION_OP_ID_FIELD,
+        dec.resolution_client_op_id.as_deref(),
+    );
     write_opt_i64(payload, "decision_resolved_at_ms", dec.resolved_at_ms);
     write_opt_str(payload, "decision_resolved_by", dec.resolved_by.as_deref());
     write_opt_str(payload, "resolution_note", dec.resolution_note.as_deref());
@@ -1272,6 +1471,82 @@ struct PlannedDecisionMutation {
     ops: Vec<CommitOp>,
 }
 
+struct DiscussionThreadSpec<'a> {
+    decision_id: &'a str,
+    thread_id: &'a str,
+    channel: &'a str,
+    packet: &'a DecisionPacket,
+    actor: &'a str,
+    caller_principal: &'a str,
+    now_ms: i64,
+    handles: &'a [String],
+    client_op_id: Option<&'a str>,
+}
+
+/// Builds the root `message` node, `about` edge (strictly to `node:<decision_id>`), and
+/// `decision.discussion_started` + `message` events for a newly spawned discussion thread.
+/// Intentionally omits `decision_id`, `reply_to`, `thread_id`, `work_id`, and `task_id` from the
+/// root message body so `waiting_sync` never treats the seed or replies as an auto-resolution and
+/// thread walkers treat it as a standalone root.
+fn build_discussion_thread_ops(spec: DiscussionThreadSpec<'_>) -> Vec<CommitOp> {
+    let seed = format_decision_discussion_seed(spec.packet);
+    let mut tags = vec![MESSAGE_NODE_KIND.to_string()];
+    if spec.channel != DEFAULT_DISCUSSION_CHANNEL {
+        tags.push(format!("channel:{}", spec.channel));
+    }
+    let mut msg_body = json!({
+        "body": seed,
+        "text": seed,
+        "author": spec.actor,
+        "channel": spec.channel,
+        "created_at": spec.now_ms,
+    });
+    let mut started_payload = json!({
+        "node_id": spec.decision_id,
+        "request_id": spec.decision_id,
+        "discussion_thread_id": spec.thread_id,
+        "channel": spec.channel,
+        "actor": spec.actor,
+        "at_ms": spec.now_ms,
+        "handles": spec.handles,
+    });
+    let mut msg_ev_payload = json!({
+        "message_id": spec.thread_id,
+        "channel": spec.channel,
+    });
+    if let Some(op_id) = spec.client_op_id {
+        msg_body["client_op_id"] = json!(op_id);
+        started_payload["client_op_id"] = json!(op_id);
+        msg_ev_payload["client_op_id"] = json!(op_id);
+    }
+    vec![
+        CommitOp::PutNode {
+            id: Some(spec.thread_id.to_string()),
+            tags,
+            owner: spec.actor.to_string(),
+            body: msg_body,
+        },
+        CommitOp::PutEdge {
+            actor: spec.caller_principal.to_string(),
+            src: spec.thread_id.to_string(),
+            dst: Handle::Node(spec.decision_id.to_string()),
+            kind: Some(EDGE_KIND_ABOUT.into()),
+        },
+        CommitOp::EmitEvent {
+            kind: DECISION_DISCUSSION_STARTED_EVENT.into(),
+            actor: spec.caller_principal.to_string(),
+            target: spec.decision_id.to_string(),
+            payload: started_payload,
+        },
+        CommitOp::EmitEvent {
+            kind: MESSAGE_NODE_KIND.into(),
+            actor: spec.caller_principal.to_string(),
+            target: spec.thread_id.to_string(),
+            payload: msg_ev_payload,
+        },
+    ]
+}
+
 fn plan_decision_mutation(
     store: &dyn StoreBackend,
     caller: &Caller,
@@ -1279,23 +1554,32 @@ fn plan_decision_mutation(
     mutation: DecisionMutation,
     opts: DecisionMutationOpts<'_>,
 ) -> Result<PlannedDecisionMutation, String> {
+    plan_decision_mutation_with_op_id(store, caller, node_id, mutation, opts, None)
+}
+
+fn plan_decision_mutation_with_op_id(
+    store: &dyn StoreBackend,
+    caller: &Caller,
+    node_id: &str,
+    mutation: DecisionMutation,
+    opts: DecisionMutationOpts<'_>,
+    client_op_id: Option<&str>,
+) -> Result<PlannedDecisionMutation, String> {
+    let clean_op_id = client_op_id.map(|raw| validate_client_op_id(raw.trim())).transpose()?;
     let node = store
         .node_get(node_id)?
         .filter(|n| !n.deleted)
         .ok_or_else(|| format!("decision inbox item '{node_id}' not found"))?;
-    if let Some(expected) = opts.expected_version {
-        if node.version != expected {
-            return Err(cas_conflict(
-                "node",
-                node_id,
-                expected,
-                node.version,
-            ));
-        }
-    }
     if has_quorum_or_command_policy(&node.body)? {
         return Err(format!(
             "decision '{node_id}' uses a quorum/command approval policy and cannot carry decision_packet"
+        ));
+    }
+    if matches!(mutation, DecisionMutation::StartDiscussion { .. })
+        && is_cos_draft_linked_node(store, &node)?
+    {
+        return Err(format!(
+            "decision '{node_id}' targets a cos.draft and must route through cos.control"
         ));
     }
     let mut inbox = InboxNode::from_node_compat(&node)?;
@@ -1304,7 +1588,9 @@ fn plan_decision_mutation(
 
     let mut overridden_target = None;
     match &mutation {
-        DecisionMutation::AskQuestion { .. } | DecisionMutation::Decide { .. } => {
+        DecisionMutation::AskQuestion { .. }
+        | DecisionMutation::StartDiscussion { .. }
+        | DecisionMutation::Decide { .. } => {
             if !caller.is_human() {
                 return Err(format!(
                     "{PERMISSION_DENIED_PREFIX}only human callers may decide or ask clarifying questions"
@@ -1330,18 +1616,57 @@ fn plan_decision_mutation(
     }
 
     let now_ms = store.now_ms();
+    let noop = |node: Node, decision: Decision, actor: String| PlannedDecisionMutation {
+        node,
+        decision,
+        actor,
+        now_ms,
+        preconditions: Vec::new(),
+        ops: Vec::new(),
+    };
+
+    // Idempotent replay before CAS so retries/double-clicks carrying a stale expected_version
+    // return the already-committed discussion thread or matching resolution cleanly.
+    if matches!(mutation, DecisionMutation::StartDiscussion { .. })
+        && dec.discussion_thread_id.is_some()
+    {
+        return Ok(noop(node, dec, actor));
+    }
+    if let (DecisionMutation::Decide { choice }, Some(op_id)) = (&mutation, clean_op_id.as_deref())
+    {
+        if matches!(dec.status, DecisionStatus::Answered | DecisionStatus::Resolved)
+            && dec.resolution_client_op_id.as_deref() == Some(op_id)
+        {
+            if choice_matches_decision(&dec, choice) {
+                return Ok(noop(node, dec, actor));
+            }
+            return Err(format!(
+                "client_op_id '{op_id}' was already used for a different resolution on decision '{node_id}'"
+            ));
+        }
+    }
+
+    if let Some(expected) = opts.expected_version {
+        if node.version != expected {
+            return Err(cas_conflict("node", node_id, expected, node.version));
+        }
+    }
+
+    let disc_req_channel = match &mutation {
+        DecisionMutation::StartDiscussion { channel } => {
+            Some(normalize_discussion_channel(channel.as_deref(), &node)?)
+        }
+        _ => None,
+    };
+    let is_decide_mut = matches!(mutation, DecisionMutation::Decide { .. });
     let prev_status = dec.status;
     let prev_inbox_status = inbox.status;
     let changed = dec.apply_transition(mutation, &actor, now_ms)?;
     if !changed {
-        return Ok(PlannedDecisionMutation {
-            node,
-            decision: dec,
-            actor,
-            now_ms,
-            preconditions: Vec::new(),
-            ops: Vec::new(),
-        });
+        return Ok(noop(node, dec, actor));
+    }
+    if is_decide_mut {
+        dec.resolution_client_op_id = clean_op_id.clone();
     }
 
     let next_inbox_status = dec.status.target_inbox_status(prev_inbox_status);
@@ -1437,13 +1762,19 @@ fn plan_decision_mutation(
     if let Some(ref ot) = overridden_target {
         ev_payload["overridden_target"] = json!(ot);
     }
-    if matches!(dec.status, DecisionStatus::Clarifying | DecisionStatus::Open) {
+    if let Some(ref tid) = dec.discussion_thread_id {
+        ev_payload[DECISION_DISCUSSION_THREAD_FIELD] = json!(tid);
+    }
+    if let Some(ref ch) = disc_req_channel {
+        ev_payload["discussion_started"] = json!(true);
+        ev_payload["channel"] = json!(ch);
+    } else if matches!(dec.status, DecisionStatus::Clarifying | DecisionStatus::Open) {
         if let Some(last) = dec.clarifications.last() {
             ev_payload["clarification"] = serde_json::to_value(last).map_err(|e| e.to_string())?;
         }
     }
 
-    let pre = vec![Precondition::NodeVersion { id: node.id.clone(), expected: node.version }];
+    let mut pre = vec![Precondition::NodeVersion { id: node.id.clone(), expected: node.version }];
     let mut ops = vec![
         CommitOp::PutNode {
             id: Some(node.id.clone()),
@@ -1458,6 +1789,20 @@ fn plan_decision_mutation(
             payload: ev_payload,
         },
     ];
+    if let (Some(ref ch), Some(ref tid)) = (&disc_req_channel, &dec.discussion_thread_id) {
+        pre.push(Precondition::NodeVersion { id: tid.clone(), expected: 0 });
+        ops.extend(build_discussion_thread_ops(DiscussionThreadSpec {
+            decision_id: &node.id,
+            thread_id: tid,
+            channel: ch,
+            packet: &dec.packet,
+            actor: &actor,
+            caller_principal: &caller.principal,
+            now_ms,
+            handles: &handles,
+            client_op_id: clean_op_id.as_deref(),
+        }));
+    }
     if dec.status == DecisionStatus::Superseded {
         if let Some(ref rep) = dec.replacement_id {
             let bare = rep.trim().strip_prefix("node:").unwrap_or(rep.trim()).trim();
@@ -1495,16 +1840,304 @@ pub fn apply_decision_mutation(
     mutation: DecisionMutation,
     opts: DecisionMutationOpts<'_>,
 ) -> Result<Node, String> {
-    let plan = plan_decision_mutation(store, caller, node_id, mutation, opts)?;
+    apply_decision_mutation_with_op_id(store, caller, node_id, mutation, opts, None)
+}
+
+fn commit_decision_plan(
+    store: &dyn StoreBackend,
+    caller: &Caller,
+    pre: &[Precondition],
+    ops: &[CommitOp],
+    client_op_id: Option<&str>,
+) -> Result<bool, CommitError> {
+    match client_op_id {
+        Some(op_id) => {
+            let actor =
+                canonical_caller_principal(&caller.principal).map_err(CommitError::Validation)?;
+            store
+                .commit_with_meta(&actor, pre, ops, &CommitMeta::with_client_op_id(op_id))
+                .map(|r| r.deduped)
+        }
+        None => store.commit_as(caller, pre, ops).map(|r| r.deduped),
+    }
+}
+
+/// Like [`apply_decision_mutation`], passing an optional `client_op_id` for idempotent replay on
+/// `StartDiscussion` and `Decide` retries (including concurrent CAS/idempotency races).
+pub fn apply_decision_mutation_with_op_id(
+    store: &dyn StoreBackend,
+    caller: &Caller,
+    node_id: &str,
+    mutation: DecisionMutation,
+    opts: DecisionMutationOpts<'_>,
+    client_op_id: Option<&str>,
+) -> Result<Node, String> {
+    let clean_op_id = client_op_id.map(|raw| validate_client_op_id(raw.trim())).transpose()?;
+    let replay_check = mutation.clone();
+    let plan = plan_decision_mutation_with_op_id(
+        store,
+        caller,
+        node_id,
+        mutation,
+        opts,
+        clean_op_id.as_deref(),
+    )?;
     if plan.ops.is_empty() {
         return Ok(plan.node);
     }
-    store
-        .commit_as(caller, &plan.preconditions, &plan.ops)
-        .map_err(|e| e.to_string())?;
+    if let Err(err) =
+        commit_decision_plan(store, caller, &plan.preconditions, &plan.ops, clean_op_id.as_deref())
+    {
+        if matches!(err, CommitError::PreconditionFailed(_) | CommitError::IdempotencyConflict(_)) {
+            if let Some(fresh) = store.node_get(&plan.node.id)?.filter(|n| !n.deleted) {
+                if let Ok(fresh_dec) = Decision::from_node(&fresh) {
+                    match (&replay_check, clean_op_id.as_deref()) {
+                        (DecisionMutation::StartDiscussion { .. }, _)
+                            if fresh_dec.discussion_thread_id.is_some() =>
+                        {
+                            return Ok(fresh);
+                        }
+                        (DecisionMutation::Decide { choice }, Some(op_id))
+                            if matches!(
+                                fresh_dec.status,
+                                DecisionStatus::Answered | DecisionStatus::Resolved
+                            ) && fresh_dec.resolution_client_op_id.as_deref() == Some(op_id)
+                                && choice_matches_decision(&fresh_dec, choice) =>
+                        {
+                            return Ok(fresh);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        return Err(err.to_string());
+    }
     store
         .node_get(&plan.node.id)?
         .ok_or_else(|| format!("node '{}' missing after commit", plan.node.id))
+}
+
+fn read_existing_discussion_channel(
+    store: &dyn StoreBackend,
+    thread_id: &str,
+    fallback: &str,
+) -> String {
+    store
+        .node_get(thread_id)
+        .ok()
+        .flatten()
+        .and_then(|n| n.body.get("channel").and_then(Value::as_str).map(str::to_string))
+        .and_then(|raw| parse_channel_slug(&raw).ok())
+        .unwrap_or_else(|| fallback.to_string())
+}
+
+/// Atomically spawns (or idempotently returns) a linked root discussion thread for a canonical
+/// `decision:v1` or legacy pre-packet `decision_request` [`InboxNode`].
+///
+/// Canonical decisions transition `open | clarifying -> clarifying` with options and waits intact;
+/// legacy `decision_request` rows record `discussion_thread_id` without attaching
+/// `decision_packet` or `decision_status`. Concurrent/duplicate calls return the single existing
+/// `discussion_thread_id` with `created: false`.
+pub fn start_decision_discussion(
+    store: &dyn StoreBackend,
+    caller: &Caller,
+    node_id: &str,
+    req: StartDiscussionReq<'_>,
+    opts: DecisionMutationOpts<'_>,
+) -> Result<DecisionDiscussionOutcome, String> {
+    let clean_op_id = req.client_op_id.map(|raw| validate_client_op_id(raw.trim())).transpose()?;
+    let node = store
+        .node_get(node_id)?
+        .filter(|n| !n.deleted)
+        .ok_or_else(|| format!("decision inbox item '{node_id}' not found"))?;
+    if is_cos_draft_linked_node(store, &node)? {
+        return Err(format!(
+            "decision '{node_id}' targets a cos.draft and must route through cos.control"
+        ));
+    }
+    if is_computer_approval_inbox_body(&node.body) {
+        return Err(format!(
+            "inbox item '{node_id}' is a computer approval and cannot start a decision discussion"
+        ));
+    }
+    if has_quorum_or_command_policy(&node.body)? {
+        return Err(format!(
+            "decision '{node_id}' uses a quorum/command approval policy and cannot start a decision discussion"
+        ));
+    }
+    let channel = normalize_discussion_channel(req.channel, &node)?;
+    if is_canonical_decision_node(&node) {
+        let had_thread = parse_discussion_thread_id(&node.body)?.is_some();
+        let plan = plan_decision_mutation_with_op_id(
+            store,
+            caller,
+            node_id,
+            DecisionMutation::StartDiscussion { channel: Some(channel.clone()) },
+            opts,
+            clean_op_id.as_deref(),
+        )?;
+        if plan.ops.is_empty() {
+            let tid = plan
+                .decision
+                .discussion_thread_id
+                .ok_or_else(|| format!("decision '{node_id}' missing discussion_thread_id"))?;
+            let eff_ch = read_existing_discussion_channel(store, &tid, &channel);
+            return Ok(DecisionDiscussionOutcome {
+                node: plan.node,
+                thread_id: tid,
+                channel: eff_ch,
+                created: false,
+            });
+        }
+        let tid = plan
+            .decision
+            .discussion_thread_id
+            .clone()
+            .ok_or_else(|| format!("decision '{node_id}' missing discussion_thread_id"))?;
+        let deduped = match commit_decision_plan(
+            store,
+            caller,
+            &plan.preconditions,
+            &plan.ops,
+            clean_op_id.as_deref(),
+        ) {
+            Ok(d) => d,
+            Err(err) => {
+                if matches!(
+                    err,
+                    CommitError::PreconditionFailed(_) | CommitError::IdempotencyConflict(_)
+                ) {
+                    if let Some(fresh) = store.node_get(&plan.node.id)?.filter(|n| !n.deleted) {
+                        if let Some(existing) = parse_discussion_thread_id(&fresh.body)? {
+                            let eff_ch =
+                                read_existing_discussion_channel(store, &existing, &channel);
+                            return Ok(DecisionDiscussionOutcome {
+                                node: fresh,
+                                thread_id: existing,
+                                channel: eff_ch,
+                                created: false,
+                            });
+                        }
+                    }
+                }
+                return Err(err.to_string());
+            }
+        };
+        let updated = store
+            .node_get(&plan.node.id)?
+            .ok_or_else(|| format!("node '{}' missing after commit", plan.node.id))?;
+        return Ok(DecisionDiscussionOutcome {
+            node: updated,
+            thread_id: tid,
+            channel,
+            created: !had_thread && !deduped,
+        });
+    }
+
+    // Legacy pre-packet `decision_request` inbox node.
+    if !InboxNode::is_inbox_or_digest_node(&node) || !node.has_tag(INBOX_NODE_KIND) {
+        return Err(format!("node '{node_id}' is not a decision inbox item"));
+    }
+    let mut inbox = InboxNode::from_node_compat(&node)?;
+    if inbox.inbox_kind != InboxItemKind::DecisionRequest {
+        return Err(format!(
+            "inbox item '{node_id}' has kind '{}', expected '{INBOX_KIND_DECISION_REQUEST}'",
+            inbox.inbox_kind.as_str()
+        ));
+    }
+    if !caller.is_human() {
+        return Err(format!(
+            "{PERMISSION_DENIED_PREFIX}only human callers may start a decision discussion"
+        ));
+    }
+    let overridden_target = check_inbox_target_responder(store, &node, caller, opts.scope)?;
+    if let Some(existing) = parse_discussion_thread_id(&node.body)? {
+        let eff_ch = read_existing_discussion_channel(store, &existing, &channel);
+        return Ok(DecisionDiscussionOutcome {
+            node,
+            thread_id: existing,
+            channel: eff_ch,
+            created: false,
+        });
+    }
+    if let Some(expected) = opts.expected_version {
+        if node.version != expected {
+            return Err(cas_conflict("node", node_id, expected, node.version));
+        }
+    }
+    if !inbox.status.is_pending() {
+        return Err(format!(
+            "decision '{node_id}' is already '{}' and cannot start a discussion",
+            inbox.status.as_str()
+        ));
+    }
+    let dec = Decision::from_inbox_node_compat(&node)?;
+    let actor = canonical_caller_principal(&caller.principal)?;
+    let now_ms = store.now_ms();
+    if now_ms <= 0 {
+        return Err(format!("decision timestamp must be positive, got {now_ms}"));
+    }
+    let thread_id = derive_decision_discussion_thread_id(&node.id);
+    inbox.payload.insert(DECISION_DISCUSSION_THREAD_FIELD.into(), json!(thread_id));
+    if let Some(ref ot) = overridden_target {
+        inbox.payload.insert("overridden_target".into(), json!(ot));
+    }
+    let next_tags = canonical_inbox_tags(&node.tags, inbox.status, inbox.attention_reason)?;
+    let new_body = impromptu_core::state::TypedNode::to_body(&inbox)?;
+    let mut handles = vec![format!("node:{}", node.id)];
+    if let Ok(req_canon) = canonical_caller_principal(&dec.requested_by) {
+        if !handles.contains(&req_canon) {
+            handles.push(req_canon);
+        }
+    }
+    let pre = [
+        Precondition::NodeVersion { id: node.id.clone(), expected: node.version },
+        Precondition::NodeVersion { id: thread_id.clone(), expected: 0 },
+    ];
+    let mut ops = vec![CommitOp::PutNode {
+        id: Some(node.id.clone()),
+        tags: next_tags,
+        owner: node.owner.clone(),
+        body: new_body,
+    }];
+    ops.extend(build_discussion_thread_ops(DiscussionThreadSpec {
+        decision_id: &node.id,
+        thread_id: &thread_id,
+        channel: &channel,
+        packet: &dec.packet,
+        actor: &actor,
+        caller_principal: &caller.principal,
+        now_ms,
+        handles: &handles,
+        client_op_id: clean_op_id.as_deref(),
+    }));
+    let deduped = match commit_decision_plan(store, caller, &pre, &ops, clean_op_id.as_deref()) {
+        Ok(d) => d,
+        Err(err) => {
+            if matches!(
+                err,
+                CommitError::PreconditionFailed(_) | CommitError::IdempotencyConflict(_)
+            ) {
+                if let Some(fresh) = store.node_get(&node.id)?.filter(|n| !n.deleted) {
+                    if let Some(existing) = parse_discussion_thread_id(&fresh.body)? {
+                        let eff_ch = read_existing_discussion_channel(store, &existing, &channel);
+                        return Ok(DecisionDiscussionOutcome {
+                            node: fresh,
+                            thread_id: existing,
+                            channel: eff_ch,
+                            created: false,
+                        });
+                    }
+                }
+            }
+            return Err(err.to_string());
+        }
+    };
+    let updated = store
+        .node_get(&node.id)?
+        .ok_or_else(|| format!("node '{}' missing after commit", node.id))?;
+    Ok(DecisionDiscussionOutcome { node: updated, thread_id, channel, created: !deduped })
 }
 
 fn build_answered_envelope(dec: &Decision) -> (String, Value) {
@@ -1989,6 +2622,17 @@ fn validate_answered_fields(
             )));
         }
     }
+    match non_null(body, DECISION_RESOLUTION_OP_ID_FIELD) {
+        None => {}
+        Some(Value::String(s)) => {
+            validate_client_op_id(s).map_err(CommitError::Validation)?;
+        }
+        Some(_) => {
+            return Err(CommitError::Validation(format!(
+                "{DECISION_RESOLUTION_OP_ID_FIELD} must be a string"
+            )));
+        }
+    }
     Ok(())
 }
 
@@ -2215,6 +2859,12 @@ pub(crate) async fn validate_decision_commit_ops(
                     None if inbox_tagged => {
                         if let Some((packet, st, _)) = decode_staged_packet(tags, body)? {
                             validate_new_decision_state(ctx, is_store, &packet, st, body)?;
+                        } else if !is_store
+                            && non_null(body, DECISION_DISCUSSION_THREAD_FIELD).is_some()
+                        {
+                            return Err(CommitError::Validation(format!(
+                                "new inbox item cannot pre-fill '{DECISION_DISCUSSION_THREAD_FIELD}'"
+                            )));
                         }
                     }
                     _ => {}
@@ -2258,6 +2908,16 @@ pub(crate) async fn validate_decision_commit_ops(
                 let nid = id.trim();
                 if !nid.is_empty() && !nid.starts_with("state:") {
                     ids.insert(nid.to_string());
+                }
+            }
+            CommitOp::EmitEvent { kind, .. }
+                if !is_store
+                    && kind.trim().eq_ignore_ascii_case(DECISION_DISCUSSION_STARTED_EVENT) =>
+            {
+                if is_untrusted_ctx(ctx) || !is_human_principal(caller) {
+                    return Err(CommitError::PermissionDenied(format!(
+                        "{PERMISSION_DENIED_PREFIX}only human callers may emit '{DECISION_DISCUSSION_STARTED_EVENT}'"
+                    )));
                 }
             }
             _ if !is_store => {
@@ -2375,6 +3035,30 @@ pub(crate) async fn validate_decision_commit_ops(
         let Some(prev) = prev else {
             if let Some((packet, st, _)) = decode_staged_packet(next_tags, next_body)? {
                 validate_new_decision_state(ctx, is_store, &packet, st, next_body)?;
+                if let Some(tid) =
+                    parse_discussion_thread_id(next_body).map_err(CommitError::Validation)?
+                {
+                    let expected = derive_decision_discussion_thread_id(nid);
+                    if tid != expected {
+                        return Err(CommitError::Validation(format!(
+                            "decision '{nid}' {DECISION_DISCUSSION_THREAD_FIELD} must be '{expected}', got '{tid}'"
+                        )));
+                    }
+                }
+            } else if let Some(tid) =
+                parse_discussion_thread_id(next_body).map_err(CommitError::Validation)?
+            {
+                if !is_store {
+                    return Err(CommitError::Validation(format!(
+                        "new inbox item '{nid}' cannot pre-fill '{DECISION_DISCUSSION_THREAD_FIELD}'"
+                    )));
+                }
+                let expected = derive_decision_discussion_thread_id(nid);
+                if tid != expected {
+                    return Err(CommitError::Validation(format!(
+                        "decision '{nid}' {DECISION_DISCUSSION_THREAD_FIELD} must be '{expected}', got '{tid}'"
+                    )));
+                }
             }
             continue;
         };
@@ -2386,7 +3070,13 @@ pub(crate) async fn validate_decision_commit_ops(
         }
         let next_decoded = decode_staged_packet(next_tags, next_body)?;
         match (prev_has_packet, next_decoded) {
-            (false, None) => continue,
+            (false, None) => {
+                validate_legacy_discussion_thread_update(
+                    ctx, tenancy, state, ops, prev, next_body, is_store,
+                )
+                .await?;
+                continue;
+            }
             (false, Some(_)) => {
                 return Err(CommitError::Validation(format!(
                     "cannot attach decision_packet to existing legacy inbox item '{nid}'"
@@ -2416,6 +3106,7 @@ pub(crate) async fn validate_decision_commit_ops(
                     next_st,
                     next_inbox_st,
                     next_body,
+                    ops,
                     is_store,
                 })
                 .await?;
@@ -2441,6 +3132,7 @@ fn validate_new_decision_state(
     let _ = decision_policy_grant(body).map_err(CommitError::Validation)?;
     let _ = parse_clarifications(body.get(DECISION_CLARIFICATIONS_FIELD))
         .map_err(CommitError::Validation)?;
+    let _ = parse_discussion_thread_id(body).map_err(CommitError::Validation)?;
     if status == DecisionStatus::Open {
         for field in ANSWER_IMMUTABLE_FIELDS {
             if non_null(body, field).is_some() {
@@ -2448,6 +3140,11 @@ fn validate_new_decision_state(
                     "new 'open' canonical decision cannot pre-fill '{field}'"
                 )));
             }
+        }
+        if non_null(body, DECISION_DISCUSSION_THREAD_FIELD).is_some() {
+            return Err(CommitError::Validation(format!(
+                "new 'open' canonical decision cannot pre-fill '{DECISION_DISCUSSION_THREAD_FIELD}'"
+            )));
         }
         return Ok(());
     }
@@ -2469,6 +3166,96 @@ fn validate_new_decision_state(
     )))
 }
 
+async fn validate_new_discussion_thread_id(
+    nid: &str,
+    tid: &str,
+    state: &Option<StateFn>,
+    ops: &[CommitOp],
+) -> Result<(), CommitError> {
+    let expected = derive_decision_discussion_thread_id(nid);
+    if tid != expected {
+        return Err(CommitError::Validation(format!(
+            "decision '{nid}' {DECISION_DISCUSSION_THREAD_FIELD} must be '{expected}', got '{tid}'"
+        )));
+    }
+    if state.is_some() && read_state_node(state, tid).await?.is_some() {
+        return Err(CommitError::PreconditionFailed(format!(
+            "discussion thread node '{tid}' already exists for decision '{nid}'"
+        )));
+    }
+    let mut staged_msg = false;
+    for op in ops {
+        match op {
+            CommitOp::PutNode { id: Some(id), tags, .. } if id.trim() == tid => {
+                staged_msg = tags.iter().any(|t| norm_tag(t) == "message");
+            }
+            CommitOp::DeleteNode { id, .. } if id.trim() == tid => {
+                staged_msg = false;
+            }
+            _ => {}
+        }
+    }
+    if !staged_msg {
+        return Err(CommitError::Validation(format!(
+            "starting a discussion on decision '{nid}' must co-commit message node '{tid}'"
+        )));
+    }
+    Ok(())
+}
+
+async fn validate_legacy_discussion_thread_update(
+    ctx: &CommitValidateContext,
+    tenancy: Option<&TenancyMode>,
+    state: &Option<StateFn>,
+    ops: &[CommitOp],
+    prev: &Node,
+    next_body: &Value,
+    is_store: bool,
+) -> Result<(), CommitError> {
+    let nid = &prev.id;
+    let prev_disc = parse_discussion_thread_id(&prev.body).map_err(CommitError::Validation)?;
+    let next_disc = parse_discussion_thread_id(next_body).map_err(CommitError::Validation)?;
+    if prev_disc == next_disc {
+        return Ok(());
+    }
+    if !is_store && is_untrusted_ctx(ctx) {
+        return Err(CommitError::PermissionDenied(format!(
+            "{PERMISSION_DENIED_PREFIX}untrusted_data provenance cannot mutate decision '{nid}'"
+        )));
+    }
+    if prev_disc.is_some() {
+        return Err(CommitError::Validation(format!(
+            "cannot alter or clear immutable {DECISION_DISCUSSION_THREAD_FIELD} on decision '{nid}'"
+        )));
+    }
+    let Some(tid) = next_disc.as_deref() else {
+        return Ok(());
+    };
+    let prev_inbox = InboxNode::from_node_compat(prev).map_err(CommitError::Validation)?;
+    if prev_inbox.inbox_kind != InboxItemKind::DecisionRequest
+        || is_computer_approval_inbox_body(&prev.body)
+        || is_cos_draft_linked_body(&prev.body)
+        || has_quorum_or_command_policy(&prev.body).map_err(CommitError::Validation)?
+    {
+        return Err(CommitError::Validation(format!(
+            "inbox item '{nid}' cannot link '{DECISION_DISCUSSION_THREAD_FIELD}'"
+        )));
+    }
+    if !prev_inbox.status.is_pending() {
+        return Err(CommitError::Validation(format!(
+            "decision '{nid}' is already '{}' and cannot start a discussion",
+            prev_inbox.status.as_str()
+        )));
+    }
+    if !is_store {
+        let caller = ctx.caller.principal.trim();
+        let auth = resolve_inbox_human_authority(ctx, tenancy, state).await?;
+        let ot = next_body.get("overridden_target").and_then(Value::as_str);
+        check_decision_human_target_state(prev, caller, auth, ot, state).await?;
+    }
+    validate_new_discussion_thread_id(nid, tid, state, ops).await
+}
+
 struct DecisionUpdateCheck<'a> {
     ctx: &'a CommitValidateContext,
     tenancy: Option<&'a TenancyMode>,
@@ -2481,6 +3268,7 @@ struct DecisionUpdateCheck<'a> {
     next_st: DecisionStatus,
     next_inbox_st: InboxItemStatus,
     next_body: &'a Value,
+    ops: &'a [CommitOp],
     is_store: bool,
 }
 
@@ -2525,13 +3313,21 @@ async fn validate_decision_update(chk: DecisionUpdateCheck<'_>) -> Result<(), Co
     let next_qa = parse_clarifications(chk.next_body.get(DECISION_CLARIFICATIONS_FIELD))
         .map_err(CommitError::Validation)?;
     let qa_changed = prev_qa != next_qa;
+    let prev_disc = parse_discussion_thread_id(&chk.prev.body).map_err(CommitError::Validation)?;
+    let next_disc = parse_discussion_thread_id(chk.next_body).map_err(CommitError::Validation)?;
+    let disc_changed = prev_disc != next_disc;
     let answer_changed = ANSWER_IMMUTABLE_FIELDS
         .iter()
         .any(|k| non_null(&chk.prev.body, k) != non_null(chk.next_body, k));
     let status_changed = chk.prev_st != chk.next_st;
     let inbox_status_changed = chk.prev_inbox_st != chk.next_inbox_st;
 
-    if !status_changed && !inbox_status_changed && !qa_changed && !answer_changed && !snooze_changed
+    if !status_changed
+        && !inbox_status_changed
+        && !qa_changed
+        && !disc_changed
+        && !answer_changed
+        && !snooze_changed
     {
         return Ok(());
     }
@@ -2539,6 +3335,24 @@ async fn validate_decision_update(chk: DecisionUpdateCheck<'_>) -> Result<(), Co
         return Err(CommitError::PermissionDenied(format!(
             "{PERMISSION_DENIED_PREFIX}untrusted_data provenance cannot mutate decision '{nid}'"
         )));
+    }
+    if prev_disc.is_some() && disc_changed {
+        return Err(CommitError::Validation(format!(
+            "cannot alter or clear immutable {DECISION_DISCUSSION_THREAD_FIELD} on decision '{nid}'"
+        )));
+    }
+    let is_start_discussion = prev_disc.is_none() && next_disc.is_some();
+    if is_start_discussion {
+        if !chk.prev_st.is_open_or_clarifying() || chk.next_st != DecisionStatus::Clarifying {
+            return Err(CommitError::Validation(format!(
+                "starting a discussion on decision '{nid}' requires open/clarifying -> clarifying"
+            )));
+        }
+        if is_cos_draft_linked_body(&chk.prev.body) {
+            return Err(CommitError::Validation(format!(
+                "decision '{nid}' targets a cos.draft and must route through cos.control"
+            )));
+        }
     }
     if status_changed && !chk.prev_st.can_transition_to(chk.next_st) {
         return Err(CommitError::Validation(transition_err(nid, chk.prev_st, chk.next_st)));
@@ -2551,17 +3365,23 @@ async fn validate_decision_update(chk: DecisionUpdateCheck<'_>) -> Result<(), Co
     let is_decide = status_changed && chk.next_st == DecisionStatus::Answered;
     let caller = chk.ctx.caller.principal.trim();
 
-    if !chk.is_store && (snooze_changed || is_ask || is_human_principal(caller)) {
+    if !chk.is_store
+        && (snooze_changed || is_ask || is_start_discussion || is_human_principal(caller))
+    {
         let auth = resolve_inbox_human_authority(chk.ctx, chk.tenancy, chk.state).await?;
         let ot = chk.next_body.get("overridden_target").and_then(Value::as_str);
         check_decision_human_target_state(chk.prev, caller, auth, ot, chk.state).await?;
     }
 
+    if let Some(tid) = next_disc.as_deref().filter(|_| is_start_discussion) {
+        validate_new_discussion_thread_id(nid, tid, chk.state, chk.ops).await?;
+    }
+
     if is_ask {
         validate_clarifications_monotonic(&prev_qa, &next_qa, true, false)?;
-        if next_qa.len() <= prev_qa.len() {
+        if (qa_changed || !is_start_discussion) && next_qa.len() <= prev_qa.len() {
             return Err(CommitError::Validation(format!(
-                "transitioning decision '{nid}' to 'clarifying' requires appending a question"
+                "transitioning decision '{nid}' to 'clarifying' requires appending a question or starting a discussion thread"
             )));
         }
     } else if is_reopen {
@@ -3782,5 +4602,774 @@ mod tests {
                 assert!(matches!(rev_err, CommitError::PermissionDenied(_)), "{rev_err:?}");
             }
         }
+    }
+
+    #[test]
+    fn discussion_thread_id_and_seed_match_ts_golden_vectors() {
+        assert_eq!(
+            derive_decision_discussion_thread_id("inb-dec-42"),
+            "msg-discuss-74824fa6f4f4e512"
+        );
+        assert_eq!(
+            derive_decision_discussion_thread_id("  inb-dec-42 "),
+            "msg-discuss-74824fa6f4f4e512"
+        );
+        assert_eq!(
+            derive_decision_discussion_thread_id("inbox:a"),
+            "msg-discuss-7c7e6cf6e068f75a"
+        );
+        assert_eq!(
+            derive_decision_discussion_thread_id("inbox_a"),
+            "msg-discuss-717298773368a5f3"
+        );
+        assert_eq!(
+            derive_decision_discussion_thread_id("inbox_decision_legacy_1"),
+            "msg-discuss-4b8cf1e4032545b0"
+        );
+        assert_eq!(find_raw_machine_id("msg-discuss-74824fa6f4f4e512"), None);
+
+        let seed = format_decision_discussion_seed(&sample_packet());
+        assert!(seed.starts_with("**Decision:** Allow startup-order fix in protected wiring file?"));
+        assert!(seed.contains("Diagnostics caught a startup race"));
+        assert!(seed.contains(
+            "- **Fix startup order only (keep 5s timeout)** *(Recommended)* \u{2014} Minimal scoped fix. (Trade-off: Timeout test may still flake under load.)"
+        ));
+
+        let mut empty_opts = sample_packet();
+        empty_opts.options.clear();
+        empty_opts.recommended_option_id = None;
+        let empty_seed = format_decision_discussion_seed(&empty_opts);
+        assert!(!empty_seed.contains("**Options:**"), "{empty_seed}");
+    }
+
+    #[test]
+    fn discussion_lifecycle_idempotency_immutability_and_ts_ops_parity() {
+        let tenancy = TenancyMode::MultiUser {
+            owners: BTreeSet::from(["human:alice".into()]),
+            members: BTreeMap::from([
+                ("human:bob".into(), crate::rbac::PrincipalRole::Member),
+                ("human:carol".into(), crate::rbac::PrincipalRole::Member),
+            ]),
+        };
+        for full in [false, true] {
+            let label = if full { "InboxResponseValidator" } else { "decision_only" };
+            let store = impromptu_store::in_memory_store();
+            store.register_graph_schemas(crate::inbox::register_inbox_graph_schemas).unwrap();
+            if full {
+                store
+                    .register_commit_validator(Arc::new(InboxResponseValidator::new(Some(
+                        tenancy.clone(),
+                    ))))
+                    .unwrap();
+            } else {
+                store
+                    .register_commit_validator(Arc::new(TestDecisionOnlyValidator {
+                        tenancy: Some(tenancy.clone()),
+                    }))
+                    .unwrap();
+            }
+            let lead = Caller::new("agent:lead");
+            let bob = Caller::new("human:bob");
+            let carol = Caller::new("human:carol");
+            let scope = InboxResponderScope { tenancy: Some(&tenancy), ..Default::default() };
+
+            // Pre-filled discussion_thread_id on a new open decision is rejected.
+            let prefill_id = "inbox_decision_prefill";
+            let prefill_err = store
+                .commit_as(
+                    &lead,
+                    &[],
+                    &[CommitOp::PutNode {
+                        id: Some(prefill_id.into()),
+                        tags: vec![
+                            "inbox".into(),
+                            "status:pending".into(),
+                            "attention:decision".into(),
+                            DECISION_NODE_TAG.into(),
+                        ],
+                        owner: lead.principal.clone(),
+                        body: json!({
+                            "inbox_kind": "decision_request",
+                            "status": "pending",
+                            "attention_reason": "decision",
+                            "decision_status": "open",
+                            "decision_packet": sample_packet(),
+                            "discussion_thread_id": derive_decision_discussion_thread_id(prefill_id),
+                        }),
+                    }],
+                )
+                .expect_err(&format!("[{label}] pre-filled discussion_thread_id must fail"));
+            assert!(prefill_err.to_string().contains("pre-fill"), "{prefill_err:?}");
+
+            // Create canonical decision targeted at bob with an existing origin thread_id.
+            store
+                .commit_as(
+                    &lead,
+                    &[],
+                    &[CommitOp::PutNode {
+                        id: Some("task-77".into()),
+                        tags: vec!["task".into()],
+                        owner: lead.principal.clone(),
+                        body: json!({ "title": "Task 77", "status": "todo" }),
+                    }],
+                )
+                .unwrap();
+            let (id, _) = create_decision_node(
+                &store,
+                DecisionCreateReq {
+                    decision_kind: DecisionPromptKind::Choice,
+                    packet: sample_packet(),
+                    requested_by: "agent:lead".into(),
+                    target_handles: vec!["human:bob".into()],
+                    subject: Some(Handle::Node("task-77".into())),
+                    thread_id: Some("msg-origin-77".into()),
+                    metadata: None,
+                },
+            )
+            .unwrap();
+            let expected_tid = derive_decision_discussion_thread_id(&id);
+
+            // Agent cannot start discussion, raw-patch discussion_thread_id, or spoof the event.
+            let agent_err = start_decision_discussion(
+                &store,
+                &lead,
+                &id,
+                StartDiscussionReq::default(),
+                DecisionMutationOpts { expected_version: Some(1), scope },
+            )
+            .expect_err(&format!("[{label}] agent must not start discussion"));
+            assert!(agent_err.contains("permission denied"), "{agent_err}");
+            let spoof_ev = store
+                .commit_as(
+                    &lead,
+                    &[],
+                    &[CommitOp::EmitEvent {
+                        kind: DECISION_DISCUSSION_STARTED_EVENT.into(),
+                        actor: lead.principal.clone(),
+                        target: id.clone(),
+                        payload: json!({ "node_id": id, "discussion_thread_id": expected_tid }),
+                    }],
+                )
+                .expect_err(&format!("[{label}] agent must not spoof discussion_started"));
+            assert!(matches!(spoof_ev, CommitError::PermissionDenied(_)), "{spoof_ev:?}");
+
+            // Non-target human carol and untrusted_data provenance are rejected.
+            let carol_err = store
+                .commit_as(
+                    &carol,
+                    &[],
+                    &[CommitOp::PatchNode {
+                        id: id.clone(),
+                        patch: json!({
+                            "decision_status": "clarifying",
+                            "discussion_thread_id": expected_tid,
+                        }),
+                        actor: carol.principal.clone(),
+                    }],
+                )
+                .expect_err(&format!("[{label}] non-target human must be denied"));
+            assert!(matches!(carol_err, CommitError::PermissionDenied(_)), "{carol_err:?}");
+            let untrusted_err = store
+                .commit_with_meta(
+                    &bob,
+                    &[],
+                    &[CommitOp::PatchNode {
+                        id: id.clone(),
+                        patch: json!({
+                            "decision_status": "clarifying",
+                            "discussion_thread_id": expected_tid,
+                        }),
+                        actor: bob.principal.clone(),
+                    }],
+                    CommitMeta {
+                        provenance: Some(CommitProvenance::UntrustedData),
+                        ..Default::default()
+                    },
+                )
+                .expect_err(&format!("[{label}] untrusted provenance must be denied"));
+            assert!(matches!(untrusted_err, CommitError::PermissionDenied(_)), "{untrusted_err:?}");
+
+            // Arbitrary/mismatched discussion_thread_id is rejected.
+            let bad_tid = store
+                .commit_as(
+                    &bob,
+                    &[],
+                    &[CommitOp::PatchNode {
+                        id: id.clone(),
+                        patch: json!({
+                            "decision_status": "clarifying",
+                            "discussion_thread_id": "msg-arbitrary-other",
+                        }),
+                        actor: bob.principal.clone(),
+                    }],
+                )
+                .expect_err(&format!("[{label}] mismatched discussion_thread_id must fail"));
+            assert!(bad_tid.to_string().contains(&expected_tid), "{bad_tid:?}");
+
+            // Dangling discussion_thread_id without co-committed message PutNode is rejected.
+            let dangling = store
+                .commit_as(
+                    &bob,
+                    &[],
+                    &[CommitOp::PatchNode {
+                        id: id.clone(),
+                        patch: json!({
+                            "decision_status": "clarifying",
+                            "discussion_thread_id": expected_tid,
+                        }),
+                        actor: bob.principal.clone(),
+                    }],
+                )
+                .expect_err(&format!("[{label}] dangling discussion_thread_id must fail"));
+            assert!(dangling.to_string().contains("co-commit message node"), "{dangling:?}");
+
+            // Spawn discussion thread in channel "design" with client_op_id.
+            let out = start_decision_discussion(
+                &store,
+                &bob,
+                &id,
+                StartDiscussionReq {
+                    channel: Some("#design"),
+                    client_op_id: Some("op-disc-1"),
+                },
+                DecisionMutationOpts { expected_version: Some(1), scope },
+            )
+            .unwrap_or_else(|e| panic!("[{label}] start_decision_discussion failed: {e}"));
+            assert!(out.created);
+            assert_eq!(out.thread_id, expected_tid);
+            assert_eq!(out.channel, "design");
+            let dec = Decision::from_node(&out.node).unwrap();
+            assert_eq!(dec.status, DecisionStatus::Clarifying);
+            assert!(dec.is_discussing());
+            assert_eq!(dec.thread_id.as_deref(), Some("msg-origin-77"));
+            assert_eq!(dec.discussion_thread_id.as_deref(), Some(expected_tid.as_str()));
+            assert_eq!(dec.packet.options.len(), 3);
+            assert!(out.node.has_tag("status:pending"));
+
+            // Root message node has zero auto-resolve / duplicate link fields and `about` edge
+            // points strictly at `node:<decision_id>` (never `task-77`).
+            let msg = store.node_get(&expected_tid).unwrap().expect("root message exists");
+            assert!(msg.has_tag("message"));
+            assert!(msg.has_tag("channel:design"));
+            assert_eq!(msg.body["author"], "human:bob");
+            assert_eq!(msg.body["channel"], "design");
+            assert_eq!(msg.body["client_op_id"], "op-disc-1");
+            for forbidden in [
+                "decision_id",
+                "reply_to",
+                "thread_id",
+                "work_id",
+                "task_id",
+                "discussion_for_decision_id",
+            ] {
+                assert!(msg.body.get(forbidden).is_none(), "[{label}] unexpected {forbidden}");
+            }
+            let about = store.edge_list_kind(Some(&expected_tid), None, Some("about")).unwrap();
+            assert_eq!(about.len(), 1);
+            assert_eq!(about[0].dst.as_str(), format!("node:{id}"));
+
+            let evs = store.events_since(0, Some(100)).unwrap();
+            assert_eq!(
+                evs.iter().filter(|e| e.kind == DECISION_DISCUSSION_STARTED_EVENT && e.target == id).count(),
+                1
+            );
+            assert!(evs.iter().any(|e| {
+                e.kind == DECISION_CLARIFYING_EVENT
+                    && e.target == id
+                    && e.payload["discussion_thread_id"] == expected_tid
+                    && e.payload["discussion_started"] == true
+            }));
+            assert!(evs.iter().any(|e| e.kind == "message" && e.target == expected_tid));
+
+            // Idempotent retry with same client_op_id, different client_op_id, and stale version 1.
+            for op in [Some("op-disc-1"), Some("op-disc-2"), None] {
+                let dup = start_decision_discussion(
+                    &store,
+                    &bob,
+                    &id,
+                    StartDiscussionReq { channel: Some("main"), client_op_id: op },
+                    DecisionMutationOpts { expected_version: Some(1), scope },
+                )
+                .unwrap();
+                assert!(!dup.created);
+                assert_eq!(dup.thread_id, expected_tid);
+                assert_eq!(dup.channel, "design");
+                assert_eq!(dup.node.version, out.node.version);
+            }
+            let evs_after = store.events_since(0, Some(100)).unwrap();
+            assert_eq!(
+                evs_after
+                    .iter()
+                    .filter(|e| e.kind == DECISION_DISCUSSION_STARTED_EVENT && e.target == id)
+                    .count(),
+                1
+            );
+
+            // Helper: clearing or overwriting discussion_thread_id is rejected in every state.
+            let assert_immutable = |nid: &str, stage: &str| {
+                for val in [Value::Null, json!("msg-other")] {
+                    let err = store
+                        .commit_as(
+                            &bob,
+                            &[],
+                            &[CommitOp::PatchNode {
+                                id: nid.to_string(),
+                                patch: json!({ "discussion_thread_id": val }),
+                                actor: bob.principal.clone(),
+                            }],
+                        )
+                        .expect_err(&format!("[{label}] must stay immutable in {stage}"));
+                    assert!(
+                        err.to_string().contains("immutable")
+                            || err.to_string().contains("permission denied"),
+                        "[{label}] {stage}: {err:?}"
+                    );
+                }
+            };
+            assert_immutable(&id, "clarifying");
+
+            // Blank custom "Something else..." is rejected.
+            assert!(apply_decision_mutation_with_op_id(
+                &store,
+                &bob,
+                &id,
+                DecisionMutation::Decide {
+                    choice: DecisionChoice::OtherDirection { text: "   \t ".into() },
+                },
+                DecisionMutationOpts { expected_version: Some(out.node.version), scope },
+                Some("op-blank"),
+            )
+            .is_err());
+
+            // Resolve after Discuss with custom text + client_op_id; keeps discussion_thread_id.
+            let custom = DecisionChoice::OtherDirection {
+                text: "Ship startup fix behind a flag first".into(),
+            };
+            let ans = apply_decision_mutation_with_op_id(
+                &store,
+                &bob,
+                &id,
+                DecisionMutation::Decide { choice: custom.clone() },
+                DecisionMutationOpts { expected_version: Some(out.node.version), scope },
+                Some("op-res-1"),
+            )
+            .unwrap();
+            let ans_dec = Decision::from_node(&ans).unwrap();
+            assert_eq!(ans_dec.status, DecisionStatus::Answered);
+            assert!(!ans_dec.is_discussing());
+            assert_eq!(ans_dec.discussion_thread_id.as_deref(), Some(expected_tid.as_str()));
+            assert_eq!(ans_dec.resolution_client_op_id.as_deref(), Some("op-res-1"));
+            assert_eq!(ans_dec.chosen_option_id, None);
+            assert_eq!(
+                ans_dec.answer_text.as_deref(),
+                Some("Ship startup fix behind a flag first")
+            );
+            assert_immutable(&id, "answered");
+
+            // Same client_op_id + same choice (even stale expected_version) replays idempotently.
+            let replay = apply_decision_mutation_with_op_id(
+                &store,
+                &bob,
+                &id,
+                DecisionMutation::Decide { choice: custom },
+                DecisionMutationOpts { expected_version: Some(out.node.version), scope },
+                Some("op-res-1"),
+            )
+            .unwrap();
+            assert_eq!(replay.version, ans.version);
+
+            // Same client_op_id + different choice fails closed; different client_op_id conflicts.
+            let mismatch = apply_decision_mutation_with_op_id(
+                &store,
+                &bob,
+                &id,
+                DecisionMutation::Decide {
+                    choice: DecisionChoice::Option { option_id: "b".into(), note: None },
+                },
+                DecisionMutationOpts { expected_version: Some(out.node.version), scope },
+                Some("op-res-1"),
+            )
+            .expect_err("reused client_op_id with different choice must fail");
+            assert!(mismatch.contains("different resolution"), "{mismatch}");
+            assert!(apply_decision_mutation_with_op_id(
+                &store,
+                &bob,
+                &id,
+                DecisionMutation::Decide {
+                    choice: DecisionChoice::Option { option_id: "b".into(), note: None },
+                },
+                DecisionMutationOpts { expected_version: Some(ans.version), scope },
+                Some("op-res-2"),
+            )
+            .is_err());
+
+            // Advance answered -> resolved; discussion_thread_id stays intact & immutable,
+            // and start_decision_discussion still returns the existing thread.
+            let res = resolve_decision_node(&store, &lead, &id, Some("Applied"), Default::default())
+                .unwrap();
+            assert_eq!(
+                Decision::from_node(&res).unwrap().discussion_thread_id.as_deref(),
+                Some(expected_tid.as_str())
+            );
+            assert_immutable(&id, "resolved");
+            let post_res = start_decision_discussion(
+                &store,
+                &bob,
+                &id,
+                StartDiscussionReq::default(),
+                DecisionMutationOpts { expected_version: Some(1), scope },
+            )
+            .unwrap();
+            assert!(!post_res.created);
+            assert_eq!(post_res.thread_id, expected_tid);
+
+            // Exact TS buildCanonicalDecisionRespondCommit JSON ops shape (omitted PutEdge.actor)
+            // is accepted by both validators, and discussion_thread_id stays immutable across
+            // cancelled and superseded.
+            for (suffix, close_mut) in [
+                ("cancelled", DecisionMutation::Cancel { reason: Some("no longer needed".into()) }),
+                (
+                    "superseded",
+                    DecisionMutation::Supersede {
+                        reason: Some("replaced".into()),
+                        replacement_id: None,
+                    },
+                ),
+            ] {
+                let (cid, _) = create_decision_node(
+                    &store,
+                    DecisionCreateReq {
+                        decision_kind: DecisionPromptKind::Choice,
+                        packet: sample_packet(),
+                        requested_by: "agent:lead".into(),
+                        target_handles: vec!["human:bob".into()],
+                        subject: None,
+                        thread_id: None,
+                        metadata: None,
+                    },
+                )
+                .unwrap();
+                let cur = store.node_get(&cid).unwrap().unwrap();
+                let ctid = derive_decision_discussion_thread_id(&cid);
+                let mut next_body = cur.body.clone();
+                next_body["decision_status"] = json!("clarifying");
+                next_body["discussion_thread_id"] = json!(ctid);
+                let seed = format_decision_discussion_seed(&sample_packet());
+                let ts_pre: Vec<Precondition> = serde_json::from_value(json!([
+                    { "NodeVersion": { "id": cid, "expected": cur.version } },
+                    { "NodeVersion": { "id": ctid, "expected": 0 } },
+                ]))
+                .unwrap();
+                let ts_ops: Vec<CommitOp> = serde_json::from_value(json!([
+                    { "PutNode": { "id": cid, "tags": cur.tags, "owner": cur.owner, "body": next_body } },
+                    { "EmitEvent": {
+                        "kind": "decision.clarifying",
+                        "actor": "human:bob",
+                        "target": cid,
+                        "payload": {
+                            "node_id": cid, "request_id": cid, "status": "pending",
+                            "prev_decision_status": "open", "decision_status": "clarifying",
+                            "actor": "human:bob", "at_ms": 5000,
+                            "handles": [format!("node:{cid}"), "agent:lead"],
+                            "discussion_thread_id": ctid, "discussion_started": true, "channel": "main",
+                        },
+                    } },
+                    { "PutNode": {
+                        "id": ctid,
+                        "tags": ["message"],
+                        "owner": "human:bob",
+                        "body": { "body": seed, "text": seed, "author": "human:bob", "channel": "main", "created_at": 5000 },
+                    } },
+                    { "PutEdge": { "src": ctid, "dst": format!("node:{cid}"), "kind": "about" } },
+                    { "EmitEvent": {
+                        "kind": "decision.discussion_started",
+                        "actor": "human:bob",
+                        "target": cid,
+                        "payload": {
+                            "node_id": cid, "request_id": cid, "discussion_thread_id": ctid,
+                            "channel": "main", "actor": "human:bob", "at_ms": 5000,
+                            "handles": [format!("node:{cid}"), "agent:lead"],
+                        },
+                    } },
+                    { "EmitEvent": {
+                        "kind": "message",
+                        "actor": "human:bob",
+                        "target": ctid,
+                        "payload": { "message_id": ctid, "channel": "main" },
+                    } },
+                ]))
+                .unwrap();
+                store
+                    .commit_as(&bob, &ts_pre, &ts_ops)
+                    .unwrap_or_else(|e| panic!("[{label}] TS ops shape rejected: {e:?}"));
+                let closed = apply_decision_mutation(
+                    &store,
+                    &bob,
+                    &cid,
+                    close_mut,
+                    DecisionMutationOpts { expected_version: None, scope },
+                )
+                .unwrap();
+                assert_eq!(
+                    Decision::from_node(&closed).unwrap().discussion_thread_id.as_deref(),
+                    Some(ctid.as_str())
+                );
+                assert_immutable(&cid, suffix);
+            }
+
+            // Pre-existing node at deterministic thread_id is never overwritten (even without pre).
+            let (col_id, _) = create_decision_node(
+                &store,
+                DecisionCreateReq {
+                    decision_kind: DecisionPromptKind::Choice,
+                    packet: sample_packet(),
+                    requested_by: "agent:lead".into(),
+                    target_handles: vec!["human:bob".into()],
+                    subject: None,
+                    thread_id: None,
+                    metadata: None,
+                },
+            )
+            .unwrap();
+            let col_tid = derive_decision_discussion_thread_id(&col_id);
+            store
+                .commit_as(
+                    &bob,
+                    &[],
+                    &[CommitOp::PutNode {
+                        id: Some(col_tid.clone()),
+                        tags: vec!["message".into()],
+                        owner: bob.principal.clone(),
+                        body: json!({ "body": "pre-existing sentinel", "author": "human:bob" }),
+                    }],
+                )
+                .unwrap();
+            assert!(start_decision_discussion(
+                &store,
+                &bob,
+                &col_id,
+                StartDiscussionReq::default(),
+                DecisionMutationOpts { expected_version: None, scope },
+            )
+            .is_err());
+            let raw_col = store
+                .commit_as(
+                    &bob,
+                    &[],
+                    &[
+                        CommitOp::PatchNode {
+                            id: col_id.clone(),
+                            patch: json!({
+                                "decision_status": "clarifying",
+                                "discussion_thread_id": col_tid,
+                            }),
+                            actor: bob.principal.clone(),
+                        },
+                        CommitOp::PutNode {
+                            id: Some(col_tid.clone()),
+                            tags: vec!["message".into()],
+                            owner: bob.principal.clone(),
+                            body: json!({ "body": "clobber", "author": "human:bob" }),
+                        },
+                    ],
+                )
+                .expect_err(&format!("[{label}] raw collision overwrite must fail"));
+            assert!(matches!(raw_col, CommitError::PreconditionFailed(_)), "{raw_col:?}");
+            assert_eq!(
+                store.node_get(&col_tid).unwrap().unwrap().body["body"],
+                "pre-existing sentinel"
+            );
+        }
+    }
+
+    #[test]
+    fn discussion_legacy_zero_option_guards_and_concurrent_race() {
+        let store = Arc::new(validated_store());
+        let owner = Caller::new("human:owner");
+
+        // Legacy zero-option decision_request (no decision_packet) supports Discuss + freeform
+        // resolution without attaching decision_packet/decision_status/decision:v1.
+        let (leg_id, _) = crate::inbox::create_decision_inbox_node(
+            store.as_ref(),
+            crate::inbox::DecisionInboxReq {
+                decision_kind: DecisionPromptKind::Question,
+                question: "Which release window works best?".into(),
+                title: Some("Release window".into()),
+                context: Some("No fixed options yet.".into()),
+                options: vec![],
+                requested_by: "agent:lead".into(),
+                target_handles: vec![],
+                subject: None,
+                metadata: None,
+            },
+        )
+        .unwrap();
+        let leg_out = start_decision_discussion(
+            store.as_ref(),
+            &owner,
+            &leg_id,
+            StartDiscussionReq { channel: None, client_op_id: Some("op-leg-1") },
+            DecisionMutationOpts { expected_version: Some(1), ..Default::default() },
+        )
+        .unwrap();
+        assert!(leg_out.created);
+        assert_eq!(leg_out.channel, "main");
+        assert!(!leg_out.node.has_tag(DECISION_NODE_TAG));
+        assert!(leg_out.node.body.get(DECISION_PACKET_FIELD).is_none());
+        assert!(leg_out.node.body.get(DECISION_STATUS_FIELD).is_none());
+        assert_eq!(leg_out.node.body[DECISION_DISCUSSION_THREAD_FIELD], leg_out.thread_id);
+        let leg_dup = start_decision_discussion(
+            store.as_ref(),
+            &owner,
+            &leg_id,
+            StartDiscussionReq { channel: None, client_op_id: Some("op-leg-1") },
+            DecisionMutationOpts { expected_version: Some(1), ..Default::default() },
+        )
+        .unwrap();
+        assert!(!leg_dup.created);
+        assert_eq!(leg_dup.thread_id, leg_out.thread_id);
+        let leg_res = crate::inbox::resolve_decision_inbox_node(
+            store.as_ref(),
+            &owner,
+            &leg_id,
+            Some("Thursday 10am"),
+            false,
+        )
+        .unwrap();
+        assert_eq!(leg_res.body[DECISION_DISCUSSION_THREAD_FIELD], leg_out.thread_id);
+        assert_eq!(leg_res.body["answer"], "Thursday 10am");
+
+        // Already-answered decision without prior discussion cannot open a new thread.
+        let (done_id, _) = create_decision_node(
+            store.as_ref(),
+            DecisionCreateReq {
+                decision_kind: DecisionPromptKind::Choice,
+                packet: sample_packet(),
+                requested_by: "agent:lead".into(),
+                target_handles: vec![],
+                subject: None,
+                thread_id: None,
+                metadata: None,
+            },
+        )
+        .unwrap();
+        decide_decision_node(
+            store.as_ref(),
+            &owner,
+            &done_id,
+            DecisionChoice::Option { option_id: "b".into(), note: None },
+            Default::default(),
+        )
+        .unwrap();
+        assert!(start_decision_discussion(
+            store.as_ref(),
+            &owner,
+            &done_id,
+            StartDiscussionReq::default(),
+            Default::default(),
+        )
+        .is_err());
+
+        // cos.draft-linked decision is rejected (must route through cos.control).
+        store
+            .commit_as(
+                &owner,
+                &[],
+                &[CommitOp::PutNode {
+                    id: Some("cos:draft:default:d1".into()),
+                    tags: vec!["cos.draft".into()],
+                    owner: owner.principal.clone(),
+                    body: json!({ "title": "Draft 1", "status": "pending" }),
+                }],
+            )
+            .unwrap();
+        let (draft_id, _) = create_decision_node(
+            store.as_ref(),
+            DecisionCreateReq {
+                decision_kind: DecisionPromptKind::Choice,
+                packet: sample_packet(),
+                requested_by: "agent:lead".into(),
+                target_handles: vec![],
+                subject: Some(Handle::Node("cos:draft:default:d1".into())),
+                thread_id: None,
+                metadata: None,
+            },
+        )
+        .unwrap();
+        let draft_err = start_decision_discussion(
+            store.as_ref(),
+            &owner,
+            &draft_id,
+            StartDiscussionReq::default(),
+            Default::default(),
+        )
+        .expect_err("cos.draft must be rejected");
+        assert!(draft_err.contains("cos.control"), "{draft_err}");
+        let draft_mut_err = apply_decision_mutation_with_op_id(
+            store.as_ref(),
+            &owner,
+            &draft_id,
+            DecisionMutation::StartDiscussion { channel: None },
+            Default::default(),
+            Some("op-draft-disc"),
+        )
+        .expect_err("apply_decision_mutation_with_op_id must reject cos.draft StartDiscussion");
+        assert!(draft_mut_err.contains("cos.control"), "{draft_mut_err}");
+
+        // Plugin-namespaced imp::<plugin> channels are accepted; empty body.channel falls through to channel:* tag.
+        assert_eq!(parse_channel_slug("imp::flywheel").unwrap(), "imp::flywheel");
+        assert!(parse_channel_slug("imp::").is_err());
+        assert!(parse_channel_slug("other:ns").is_err());
+        let mut ch_node = store.node_get(&draft_id).unwrap().unwrap();
+        ch_node.body["channel"] = json!("   ");
+        ch_node.tags.push("channel:imp::flywheel".into());
+        assert_eq!(normalize_discussion_channel(None, &ch_node).unwrap(), "imp::flywheel");
+
+        // Concurrent 4-thread race on start_decision_discussion creates exactly 1 thread.
+        let (race_id, _) = create_decision_node(
+            store.as_ref(),
+            DecisionCreateReq {
+                decision_kind: DecisionPromptKind::Choice,
+                packet: sample_packet(),
+                requested_by: "agent:lead".into(),
+                target_handles: vec![],
+                subject: None,
+                thread_id: None,
+                metadata: None,
+            },
+        )
+        .unwrap();
+        let barrier = Arc::new(std::sync::Barrier::new(4));
+        let mut joins = Vec::new();
+        for i in 0..4 {
+            let st = Arc::clone(&store);
+            let br = Arc::clone(&barrier);
+            let rid = race_id.clone();
+            joins.push(std::thread::spawn(move || {
+                let c = Caller::new("human:owner");
+                let op = format!("op-race-{i}");
+                br.wait();
+                start_decision_discussion(
+                    st.as_ref(),
+                    &c,
+                    &rid,
+                    StartDiscussionReq { channel: Some("main"), client_op_id: Some(&op) },
+                    DecisionMutationOpts { expected_version: Some(1), ..Default::default() },
+                )
+                .unwrap()
+            }));
+        }
+        let results: Vec<_> = joins.into_iter().map(|j| j.join().unwrap()).collect();
+        let expected_race_tid = derive_decision_discussion_thread_id(&race_id);
+        assert!(results.iter().all(|r| r.thread_id == expected_race_tid));
+        assert_eq!(results.iter().filter(|r| r.created).count(), 1);
+        let race_evs = store.events_since(0, Some(200)).unwrap();
+        assert_eq!(
+            race_evs
+                .iter()
+                .filter(|e| e.kind == DECISION_DISCUSSION_STARTED_EVENT && e.target == race_id)
+                .count(),
+            1
+        );
     }
 }

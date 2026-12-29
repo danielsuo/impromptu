@@ -11,7 +11,8 @@ import type { ImpButton } from '@imp/components/button.js';
 import { type ConfirmGateOptions, confirmGate } from '@imp/components/confirm_gate.js';
 import {
   type AnsweredDecisionData, type CanonicalDecisionData, type ImpDecisionCard,
-  normalizeDecisionText, renderAnsweredDecisionStrip, resolveDecisionActionIcon as actionIcon, setDecisionLine,
+  buildDecisionSnoozePresets as buildSnoozePresets, normalizeDecisionText,
+  renderAnsweredDecisionStrip, resolveDecisionActionIcon as actionIcon, setDecisionLine,
 } from '@imp/components/decision_card.js';
 import type { ImpIcon } from '@imp/components/icon.js';
 import type { MenuItem } from '@imp/components/menu.js';
@@ -26,7 +27,7 @@ import { type SwipeAction, type SwipeTone, attachRowSwipe } from '@imp/component
 import { type ToastOptions, createWorkingToasts } from '@imp/components/toast.js';
 import {
   type BriefLocalActionDone, _b, briefActionResolves, buildBriefReplyRequest,
-  buildSnoozePresets, parseBriefRoute, withStoreId,
+  parseBriefRoute, withStoreId,
 } from './brief_detail.js';
 import {
   BRIEF_ACTIVE_LABEL, BRIEF_EMPTY_TITLE, BRIEF_SEARCH_TAGS, BRIEF_WAITING_LABEL,
@@ -44,7 +45,7 @@ import {
 import { BRIEF_DECIDE_EVENT, isBriefDecideItemId } from './mention_mask.js';
 
 const [
-  KIND_META, isWaitingKind, partitionBriefDecide, orderBriefDecide, resolveBriefCard,
+  KIND_META, resolveBriefCard,
   ensureBriefCss, isRec, isStr, isNum, isArr, safeApi, normAtts, mkEl, onAct, setText, relTime,
   mkBadge, mkBtn, mkSnoozeMenu, armMenuBtn, toggleSnoozeMenu, navBrief, resolveBriefActionUiState,
   applyBriefActionBtnState, invokeBriefAction, syncKeyed, cleanCardText, isOptAct,
@@ -57,6 +58,17 @@ export {
   isBriefDelta, parseBriefResponse, parseBriefRoute, pickNextDecideId,
   resolveBriefMountRefresh, withStoreId,
 };
+const isWaitingKind = (k: BriefDecideKind): boolean => k === 'approval' || k === 'decision' || k === 'review';
+const partitionBriefDecide = (items: readonly BriefDecideItem[]) => {
+  const waiting: BriefDecideItem[] = [], attention: BriefDecideItem[] = [];
+  for (const it of items) (isWaitingKind(it.kind) ? waiting : attention).push(it);
+  return { waiting, attention };
+};
+const orderBriefDecide = (items: readonly BriefDecideItem[]): readonly BriefDecideItem[] => {
+  const { waiting, attention } = partitionBriefDecide(items);
+  return [...waiting, ...attention];
+};
+
 export const BRIEF_SNAP_NAME = 'swarm_brief' as const;
 export const BRIEF_API_PATH = '/api/brief' as const;
 export const BRIEF_ACTIONS_PATH = '/api/brief/actions' as const;
@@ -184,7 +196,7 @@ export interface BriefController {
   getActionState(item: BriefDecideItem, action: BriefAction, nowMs?: number): BriefActionUiState;
   hydrateFromCache(): boolean;
   refresh(opts?: { readonly invalidate?: boolean }): Promise<BriefSnapshot | null>;
-  runAction(item: BriefDecideItem, action: BriefAction): Promise<boolean>;
+  runAction(item: BriefDecideItem, action: BriefAction, onDone?: (json: unknown) => void): Promise<boolean>;
   snooze(item: BriefDecideItem, untilMs: number, label: string): Promise<boolean>;
   replyToItem(itemId: string, body: string, opts?: { readonly mentions?: readonly string[]; readonly attachments?: unknown; readonly sourceView?: string; readonly clientOpId?: string }): Promise<{ readonly clientOpId: string; readonly status: string }>;
 }
@@ -192,6 +204,8 @@ export interface BriefController {
 const ACT_META: Readonly<Record<string, readonly [string, string]>> = {
   nudge: ['Pinging lead\u2026', 'Pinged lead'],
   ask_question: ['Asking\u2026', 'Question sent'],
+  start_discussion: ['Starting thread\u2026', 'Discussion thread opened'],
+  other_direction: ['Sending decision\u2026', 'Decision sent'],
   kick_train: ['Checking\u2026', 'Check queued'],
   run: ['Re-running\u2026', 'Re-run started'],
   resume_train: ['Resuming\u2026', 'Lane resumed'],
@@ -339,7 +353,7 @@ export function createBriefController(opts: BriefControllerOptions): BriefContro
     }
   };
 
-  const send = async (method: string, path: string, body: Readonly<Record<string, unknown>> | undefined, opId = mintClientOpId(now())) => {
+  const send = async (method: string, path: string, body: Readonly<Record<string, unknown>> | undefined, opId = (isRec(body) && isStr(body['client_op_id']) && body['client_op_id'].trim()) || mintClientOpId(now())) => {
     if (!client || !safeApi(path)) return { ok: false, status: client ? 400 : 0, error: client ? 'Invalid action endpoint.' : 'HTTP transport unavailable.', json: null as unknown };
     const sid = getStoreId(), myEp = ep;
     try {
@@ -392,7 +406,7 @@ export function createBriefController(opts: BriefControllerOptions): BriefContro
   const mutate = async (
     item: BriefDecideItem, lbl: string, done: string, method: string, path: string,
     body?: Readonly<Record<string, unknown>>, undo?: () => Promise<void>,
-    mo?: { readonly resolves?: boolean; readonly actionId?: string; readonly busyLabel?: string },
+    mo?: { readonly resolves?: boolean; readonly actionId?: string; readonly busyLabel?: string; readonly onDone?: (json: unknown) => void },
   ): Promise<boolean> => {
     const resolves = mo?.resolves !== false, actId = mo?.actionId ?? '', fk = actId ? actKey(item.id, actId) : '';
     if (sig.aborted || busy.has(item.id) || (fk && inFlight.has(fk)) || offWarn(lbl)) return false;
@@ -424,6 +438,7 @@ export function createBriefController(opts: BriefControllerOptions): BriefContro
         }
         bumpAct();
       }
+      mo?.onDone?.(r.json);
       toasts.settle(t, { title, ...(!resolves ? { description: 'Stays open until resolved.' } : {}), tone: 'ok', ...(undo ? { undo } : {}) });
       if (await refresh({ invalidate: true }) && myEp === ep && resolves) setHid(item.id, null);
       return true;
@@ -440,7 +455,7 @@ export function createBriefController(opts: BriefControllerOptions): BriefContro
     mutate(it, 'Snoozing', `Snoozed (${lbl})`, 'POST', BRIEF_ACTIONS_PATH, { action: 'snooze', item_id: it.id, until_ms: untilMs },
       mkUndo('snooze', BRIEF_ACTIONS_PATH, { action: 'unsnooze', item_id: it.id }, it.id));
 
-  const runAction = async (it: BriefDecideItem, a: BriefAction): Promise<boolean> => {
+  const runAction = async (it: BriefDecideItem, a: BriefAction, onDone?: (json: unknown) => void): Promise<boolean> => {
     const m = a.method.toUpperCase();
     if (sig.aborted || busy.has(it.id) || a.id === 'dismiss' || a.door === 'read' || m === 'GET' || a.requires_input) return false;
     if (offWarn(a.label, a.door === 'one_way')) return false;
@@ -459,9 +474,9 @@ export function createBriefController(opts: BriefControllerOptions): BriefContro
     const rem = a.id === 'clear_wait' && isArr(a.body?.['remove']) ? a.body['remove'] : null;
     const am = ACT_META[a.id];
     return mutate(
-      it, a.label, !resolves && am ? am[1] : `${a.label} done`, m, a.path, a.body,
+      it, a.label, (!resolves || a.id === 'other_direction') && am ? am[1] : `${a.label} done`, m, a.path, a.body,
       rem ? mkUndo(a.label.toLowerCase(), a.path, { add: rem }, it.id) : undefined,
-      { resolves, actionId: a.id, busyLabel: am ? am[0] : `${a.label}\u2026` },
+      { resolves, actionId: a.id, busyLabel: am ? am[0] : `${a.label}\u2026`, ...(onDone ? { onDone } : {}) },
     );
   };
 
@@ -922,7 +937,7 @@ export function createSwarmBriefFactory(opts: SwarmBriefMountOptions = {}): Widg
         setText(e.hMeta, hm); e.hMeta.title = hm;
         setText(e.age, ageStr);
         setText(e.title, rc.title); e.title.title = rc.title;
-        const canon = syncCanon(doc, e.cDec, d, ctl, menu, sig, nowMs, rc.requestedBy, () => { if (optMenu.open) optMenu.hide(); });
+        const canon = syncCanon(doc, e.cDec, d, ctl, menu, sig, nowMs, rc.requestedBy, () => { if (optMenu.open) optMenu.hide(); }, ctx);
         if (canon) {
           e.wrap.dataset['canonical'] = 'true';
           e.fields.hidden = e.acts.hidden = true;

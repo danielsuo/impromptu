@@ -512,3 +512,103 @@ export async function sendCosCommitmentUpdate(
   if (!vr.ok) throw new CosApiError(vr.message, vr.status, false);
   return { ok: true, clientOpId: vr.clientOpId, ...(vr.commandId ? { commandId: vr.commandId } : {}), headSeq };
 }
+
+export interface CosDecisionRespondResp {
+  readonly ok: true;
+  readonly changed: boolean;
+  readonly headSeq: number;
+  readonly discussionThreadId?: string;
+  readonly channel?: string;
+}
+
+/**
+ * Commits a non-draft canonical `decision:v1` or legacy `decision_request` response
+ * (`decide`, `ask_question`, `start_discussion`) directly via `/api/v1/{read,commit}`.
+ * `cos.draft`-linked inbox nodes fail closed (`E_COS_DRAFT_BYPASS`) and must use `cos.control`.
+ */
+export async function sendCosDecisionRespond(
+  opts: CosApiOptions,
+  decisionId: string,
+  payload: Readonly<Record<string, unknown>>,
+  actor: string,
+  clientOpId: string,
+  signal: AbortSignal,
+): Promise<CosDecisionRespondResp> {
+  const dc = await import('@imp/components/decision_card');
+  const fx = resolveFetch(opts);
+  const base = normPrefix(opts.storeBaseUrl);
+  const nowMs = opts.now ? opts.now() : Date.now();
+  const readNode = async (id: string): Promise<CosRawNode | null> => {
+    const { data } = await postJson(fx, `${base}/api/v1/read`, { op: 'read', read: { Node: { id } } }, signal);
+    const res = isRecord(data['result']) ? data['result'] : {};
+    return isRecord(res['Node']) ? parseRawNode(res['Node']) : null;
+  };
+  const resolveExistingCh = async (tid: string | undefined, fallback: string | undefined): Promise<string | undefined> => {
+    if (!tid) return fallback;
+    const tn = await readNode(tid).catch(() => null);
+    const saved = typeof tn?.body['channel'] === 'string' ? tn.body['channel'].trim() : '';
+    return saved || fallback;
+  };
+  const explicitActor = actor.trim();
+  const node = await readNode(decisionId);
+  const action = typeof payload['action'] === 'string' ? payload['action'].trim().toLowerCase() : 'decide';
+  const payloadOp = typeof payload['client_op_id'] === 'string' ? payload['client_op_id'].trim() : '';
+  const opId = payloadOp || clientOpId.trim();
+  const effPayload = action === 'decide' && opId && !payloadOp ? { ...payload, client_op_id: opId } : payload;
+  const meta = node && isRecord(node.body['metadata']) ? node.body['metadata'] : null;
+  const linkedMid = action !== 'start_discussion' && typeof meta?.['message_id'] === 'string'
+    ? meta['message_id'].trim().replace(/^node:/, '')
+    : '';
+  const linkedMessage = linkedMid && linkedMid !== node?.id ? await readNode(linkedMid).catch(() => null) : null;
+  const baseOpts = { allowLegacy: true, ...(linkedMessage ? { linkedMessage } : {}) };
+  let built = dc.buildCanonicalDecisionRespondCommit(node, effPayload, explicitActor, nowMs, baseOpts);
+  if (!built.ok && built.code === 'E_POLICY_NODE_REQUIRED') {
+    if (!explicitActor.startsWith('human:')) {
+      throw new CosApiError('policy_grant requires an explicit human:* actor', 403, false);
+    }
+    const policyNode = await readNode(dc.PROTECTED_ROOT_APPROVALS_NODE_ID);
+    built = dc.buildCanonicalDecisionRespondCommit(node, effPayload, explicitActor, nowMs, { ...baseOpts, policyNode });
+  }
+  if (!built.ok) throw new CosApiError(built.error, built.status, false);
+  if (!built.changed) {
+    const ch = action === 'start_discussion' ? await resolveExistingCh(built.discussionThreadId, built.channel) : built.channel;
+    return {
+      ok: true,
+      changed: false,
+      headSeq: 0,
+      ...(built.discussionThreadId ? { discussionThreadId: built.discussionThreadId } : {}),
+      ...(ch ? { channel: ch } : {}),
+    };
+  }
+  try {
+    const { resp, data } = await postJson(
+      fx,
+      `${base}/api/v1/commit`,
+      { preconditions: built.preconditions, ops: built.ops, client_op_id: opId || clientOpId },
+      signal,
+    );
+    return {
+      ok: true,
+      changed: data['deduped'] !== true,
+      headSeq: readSeq(resp, data) ?? 0,
+      ...(built.discussionThreadId ? { discussionThreadId: built.discussionThreadId } : {}),
+      ...(built.channel ? { channel: built.channel } : {}),
+    };
+  } catch (err) {
+    if (err instanceof CosApiError && err.status === 409 && (action === 'start_discussion' || (action === 'decide' && Boolean(opId)))) {
+      const fresh = await readNode(decisionId);
+      const retry = dc.buildCanonicalDecisionRespondCommit(fresh, effPayload, explicitActor, nowMs, baseOpts);
+      if (retry.ok && !retry.changed) {
+        const ch = await resolveExistingCh(retry.discussionThreadId, retry.channel);
+        return {
+          ok: true,
+          changed: false,
+          headSeq: 0,
+          ...(retry.discussionThreadId ? { discussionThreadId: retry.discussionThreadId } : {}),
+          ...(ch ? { channel: ch } : {}),
+        };
+      }
+    }
+    throw err;
+  }
+}

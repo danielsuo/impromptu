@@ -210,6 +210,16 @@
     background-color: transparent;
   }
 
+  .cos-root imp-decision-card {
+    inline-size: auto;
+    margin-block: var(--imp-space-2);
+    margin-inline: var(--imp-space-3);
+  }
+
+  .cos-root imp-decision-card + imp-decision-card {
+    margin-block-start: 0;
+  }
+
   .cos-row,
   .cos-scope-policy {
     display: flex;

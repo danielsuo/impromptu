@@ -1,0 +1,832 @@
+// Pure, DOM-free direct-Store commit builder & discussion-thread contract for `<imp-decision-card>`.
+// Mirrors `packages/services/src/decision.rs` (zero I/O, zero DOM, re-exported by `decision_card.ts`).
+
+import { type DispatchProtocolVerbRequest, type ProtocolVerbBuilt, registerProtocolVerbBuilder } from '../core/commands';
+import type { CanonicalDecisionData, CanonicalDecisionOption } from './decision_card';
+
+/** Input Store node snapshot accepted by `buildCanonicalDecisionRespondCommit`. */
+export interface CanonicalDecisionStoreNode {
+  readonly id: string;
+  readonly owner: string;
+  readonly tags: readonly string[];
+  readonly body: Readonly<Record<string, unknown>>;
+  readonly version: number;
+  readonly deleted?: boolean;
+  readonly outEdges?: readonly { readonly kind: string; readonly dst: string }[];
+}
+
+export const PROTECTED_ROOT_APPROVALS_NODE_ID = 'policy:flywheel.protected_root_approvals' as const;
+
+export interface PolicyGrantSpec {
+  readonly task_id: string;
+  readonly origin_message_id: string;
+  readonly roots: readonly ('core' | 'imp')[];
+  readonly reason?: string;
+  readonly option_id?: string;
+  readonly wait_target?: string;
+}
+
+export interface CanonicalDecisionRespondOptions {
+  /** Snapshot of `policy:flywheel.protected_root_approvals` (`null` when absent). */
+  readonly policyNode?: CanonicalDecisionStoreNode | null;
+  /** Optional explicit typed grant (must match `body.metadata.policy_grant` if both exist). */
+  readonly policyGrant?: PolicyGrantSpec;
+  /** Optional linked Chat `message` snapshot; skipped when co-committing `policy_grant`. */
+  readonly linkedMessage?: CanonicalDecisionStoreNode | null;
+  /** When true, also accepts legacy pre-packet `decision_request` nodes for `start_discussion` and `decide`. */
+  readonly allowLegacy?: boolean;
+}
+
+/** Result of building an atomic direct-store `decision:v1` respond commit. */
+export type CanonicalDecisionRespondCommitResult =
+  | {
+      readonly ok: true;
+      readonly changed: boolean;
+      readonly nodeId: string;
+      readonly version: number;
+      readonly decisionStatus: 'clarifying' | 'answered' | 'cancelled';
+      readonly inboxStatus: 'pending' | 'responded' | 'cancelled';
+      readonly discussionThreadId?: string;
+      readonly channel?: string;
+      readonly preconditions: readonly Readonly<Record<string, unknown>>[];
+      readonly ops: readonly Readonly<Record<string, unknown>>[];
+      readonly responseBody: Readonly<Record<string, unknown>>;
+    }
+  | {
+      readonly ok: false;
+      readonly status: 400 | 404 | 409;
+      readonly code: string;
+      readonly error: string;
+    };
+
+const isDcRec = (v: unknown): v is Record<string, unknown> =>
+  typeof v === 'object' && v !== null && !Array.isArray(v);
+const dcStr = (v: unknown): string => (typeof v === 'string' ? v.trim() : '');
+const dcCanonActor = (raw: string, fallback = 'human:owner'): string => {
+  const t = raw.trim();
+  if (!t) return fallback;
+  return t.includes(':') ? t : `human:${t}`;
+};
+const dcNormTag = (t: string): string => t.trim().toLowerCase();
+
+/**
+ * Parses a canonical decision respond route (`/api/inbox/{id}/respond`) using segment
+ * matching so callers avoid introducing new retired-v1 `/api/*` TS string literals.
+ */
+export function parseCanonicalDecisionRespondPath(rawPath: string): string | null {
+  const q = rawPath.indexOf('?');
+  const path = (q >= 0 ? rawPath.slice(0, q) : rawPath).replace(/\/+$/, '');
+  const segs = path.split('/').filter(Boolean);
+  if (segs.length !== 4 || segs[0] !== 'api' || segs[1] !== 'inbox' || segs[3] !== 'respond') return null;
+  try {
+    const id = decodeURIComponent(segs[2] ?? '').trim();
+    return id || null;
+  } catch {
+    return null;
+  }
+}
+
+function isDecisionReqNode(node: CanonicalDecisionStoreNode | null | undefined): node is CanonicalDecisionStoreNode {
+  if (!node || node.deleted === true) return false;
+  const tags = node.tags.map(dcNormTag);
+  if (!tags.includes('inbox') || tags.some((t) => t === 'task' || t === 'goal' || t === 'knowledge')) return false;
+  const b = node.body;
+  if (dcStr(b['inbox_kind']).toLowerCase() !== 'decision_request') return false;
+  const trig = isDcRec(b['metadata']) ? dcStr(b['metadata']['trigger']) : '';
+  return trig !== 'host_session_open' && trig !== 'safety_decision_require_confirmation';
+}
+
+/** Returns `true` when `node` carries a canonical `decision:v1` packet (`inbox` + `decision_request` + `decision_packet`). */
+export function isCanonicalDecisionStoreNode(node: CanonicalDecisionStoreNode | null | undefined): boolean {
+  return isDecisionReqNode(node) && isDcRec(node.body['decision_packet']);
+}
+
+/** Returns `true` for a legacy pre-packet `decision_request` inbox node eligible for `Discuss` / `decide`. */
+export function isLegacyDecisionStoreNode(node: CanonicalDecisionStoreNode | null | undefined): boolean {
+  return isDecisionReqNode(node) && !isDcRec(node.body['decision_packet'])
+    && !isCosDraftLinkedDecision(node) && !hasQuorumOrCommandPolicyBody(node.body);
+}
+
+/** Derives the deterministic discussion root `message` ID (mirrors `derive_decision_discussion_thread_id`). */
+export function deriveDecisionDiscussionThreadId(decisionId: string): string {
+  let h1 = 0x811c9dc5, h2 = 0x9e3779b9;
+  for (const b of new TextEncoder().encode(decisionId.trim())) {
+    h1 = Math.imul(h1 ^ b, 0x01000193) >>> 0;
+    h2 = Math.imul(h2 ^ b, 0x85ebca6b) >>> 0;
+  }
+  const hx = (n: number): string => n.toString(16).padStart(8, '0');
+  return `msg-discuss-${hx(h1)}${hx(h2)}`;
+}
+
+/** Formats the seeded Markdown root message for a decision discussion thread (mirrors Rust). */
+export function formatDecisionDiscussionSeed(
+  headline: string,
+  context: string,
+  options: readonly Pick<CanonicalDecisionOption, 'id' | 'label' | 'summary' | 'tradeoff'>[],
+  recommendedOptionId?: string,
+): string {
+  const parts = [`**Decision:** ${headline.trim()}`];
+  const ctx = context.trim();
+  if (ctx) parts.push(ctx);
+  if (options.length) {
+    const rec = dcStr(recommendedOptionId);
+    const lines = ['**Options:**'];
+    for (const o of options) {
+      const s = dcStr(o.summary), t = dcStr(o.tradeoff);
+      lines.push(`- **${o.label.trim()}**${rec && o.id === rec ? ' *(Recommended)*' : ''}${s ? ` \u2014 ${s}` : ''}${t ? ` (Trade-off: ${t})` : ''}`);
+    }
+    parts.push(lines.join('\n'));
+  }
+  return parts.join('\n\n');
+}
+
+const dcParseCh = (raw: string): string | null => {
+  const s = raw.trim().replace(/^(?:channel:|#)/, '').trim().toLowerCase().replace(/\s+/g, '-').replace(/^-+|-+$/g, '');
+  if (!s) return 'main';
+  return s.length <= 64 && /^(?:imp::)?[a-z0-9._-]+$/.test(s) ? s : null;
+};
+
+const dcNormCh = (raw: string, node: CanonicalDecisionStoreNode): string | null => {
+  if (raw) return dcParseCh(raw);
+  const bc = dcStr(node.body['channel']);
+  if (bc) { const p = dcParseCh(bc); if (p) return p; }
+  for (const t of node.tags) {
+    const nt = dcNormTag(t);
+    if (nt.startsWith('channel:')) { const p = dcParseCh(nt.slice(8)); if (p) return p; }
+  }
+  return 'main';
+};
+
+function hasQuorumOrCommandPolicyBody(body: Readonly<Record<string, unknown>>): boolean {
+  if (dcStr(body['command_id'])) return true;
+  if (body['approval_policy'] !== undefined && body['approval_policy'] !== null) return true;
+  const rule = dcStr(body['rule']).toLowerCase();
+  if (rule && rule !== 'first') return true;
+  const q = body['quorum_count'] ?? body['required_approvals'];
+  if (typeof q === 'number' && Number.isFinite(q) && q > 1) return true;
+  const cands = body['candidate_approvers'] ?? body['approvers'];
+  if (Array.isArray(cands) && cands.length > 0) return true;
+  return Boolean(dcStr(body['proposed_by']) || dcStr(body['proposed_controller']));
+}
+
+/** Returns `true` when `node` is an `inbox` node linked to a `cos.draft` (must use `cos.control`). */
+export function isCosDraftLinkedDecision(node: CanonicalDecisionStoreNode): boolean {
+  const isDraftRef = (raw: unknown): boolean => dcStr(raw).replace(/^node:/, '').startsWith('cos:draft:');
+  if (node.outEdges?.some((e) => e.kind === 'inbox_for' && isDraftRef(e.dst))) return true;
+  const b = node.body, meta = isDcRec(b['metadata']) ? b['metadata'] : null;
+  return isDraftRef(b['target_ref'])
+    || isDraftRef(b['draft_id'])
+    || isDraftRef(meta?.['draft_id'])
+    || dcStr(meta?.['subject_kind']).toLowerCase() === 'cos.draft';
+}
+
+/** Projects a canonical `decision_packet` Store node into `CanonicalDecisionData` (shared by Brief & CoS). */
+export function projectCanonicalDecisionNode(
+  node: CanonicalDecisionStoreNode,
+  snoozedUntilMs = 0,
+): CanonicalDecisionData | undefined {
+  if (isCosDraftLinkedDecision(node)) return undefined;
+  const b = node.body, pkt = isDcRec(b['decision_packet']) ? b['decision_packet'] : null;
+  if (!pkt) return undefined;
+  const headline = dcStr(pkt['headline']) || dcStr(pkt['question']) || dcStr(b['title']) || dcStr(b['prompt']);
+  if (!headline) return undefined;
+  const ds = dcStr(b['decision_status']).toLowerCase() === 'clarifying' ? 'clarifying' : 'open';
+  const rawOpts = Array.isArray(pkt['options']) ? pkt['options'] : [];
+  const options: CanonicalDecisionOption[] = [];
+  for (let i = 0; i < rawOpts.length; i += 1) {
+    const o = rawOpts[i];
+    if (typeof o === 'string' && o.trim()) { options.push({ id: `opt-${i}`, label: o.trim(), door: 'two_way' }); continue; }
+    if (!isDcRec(o)) continue;
+    const label = dcStr(o['label']), id = dcStr(o['id']) || `opt-${i}`;
+    if (!label || !id) continue;
+    const sum = dcStr(o['summary']), tr = dcStr(o['tradeoff']), nx = dcStr(o['what_happens_next']);
+    options.push({
+      id,
+      label,
+      ...(sum ? { summary: sum } : {}),
+      ...(tr ? { tradeoff: tr } : {}),
+      ...(nx ? { what_happens_next: nx } : {}),
+      door: o['door'] === 'one_way' ? 'one_way' : 'two_way',
+    });
+  }
+  const ev = Array.isArray(pkt['evidence']) ? pkt['evidence'].filter(isDcRec) as unknown as CanonicalDecisionData['evidence'] : [];
+  const clRaw = Array.isArray(b['clarifications']) ? b['clarifications'] : (Array.isArray(pkt['clarifications']) ? pkt['clarifications'] : []);
+  const clarifications = clRaw.filter(isDcRec) as unknown as CanonicalDecisionData['clarifications'];
+  const ifIgn = dcStr(pkt['if_ignored']);
+  const tech = dcStr(pkt['technical_details']);
+  const recId = dcStr(pkt['recommended_option_id']);
+  const recRat = dcStr(pkt['recommendation_rationale']);
+  const discTid = dcStr(b['discussion_thread_id']);
+  return {
+    decision_id: node.id,
+    decision_status: ds,
+    headline,
+    context: dcStr(pkt['context']) || dcStr(pkt['why_blocked']) || dcStr(b['context']),
+    ...(ifIgn ? { if_ignored: ifIgn } : {}),
+    evidence: ev,
+    ...(tech ? { technical_details: tech } : {}),
+    options,
+    ...(recId ? { recommended_option_id: recId } : {}),
+    ...(recRat ? { recommendation_rationale: recRat } : {}),
+    clarifications,
+    ...(snoozedUntilMs > 0 ? { snoozed_until_ms: snoozedUntilMs } : {}),
+    ...(discTid ? { discussion_thread_id: discTid } : {}),
+  };
+}
+
+/** Projects a non-draft, non-quorum legacy `decision_request` (including 0-option) into `CanonicalDecisionData`. */
+export function projectLegacyDecisionNode(
+  node: CanonicalDecisionStoreNode,
+  snoozedUntilMs = 0,
+): CanonicalDecisionData | undefined {
+  if (!isLegacyDecisionStoreNode(node) || isCosDraftLinkedDecision(node)) return undefined;
+  const b = node.body;
+  const headline = dcStr(b['title']) || dcStr(b['prompt']) || dcStr(b['question']) || dcStr(node.id);
+  if (!headline) return undefined;
+  const rawOpts = Array.isArray(b['options']) ? b['options'] : (Array.isArray(b['choices']) ? b['choices'] : []);
+  const options: CanonicalDecisionOption[] = rawOpts
+    .filter((o): o is string => typeof o === 'string')
+    .map((o) => o.trim())
+    .filter(Boolean)
+    .map((label) => ({ id: label, label, door: 'two_way' as const }));
+  const discTid = dcStr(b['discussion_thread_id']);
+  return {
+    decision_id: node.id,
+    decision_status: 'open',
+    headline,
+    context: dcStr(b['context']) || dcStr(b['reason']) || dcStr(b['summary']),
+    evidence: [],
+    options,
+    clarifications: [],
+    ...(snoozedUntilMs > 0 ? { snoozed_until_ms: snoozedUntilMs } : {}),
+    ...(discTid ? { discussion_thread_id: discTid } : {}),
+  };
+}
+
+/** Returns `true` when a node's paired `dismissed_at_ms` / `dismissed_rev` fence is still active. */
+export function isCanonicalNoticeDismissed(body: Readonly<Record<string, unknown>>, version: number): boolean {
+  const at = body['dismissed_at_ms'], rev = body['dismissed_rev'];
+  if (typeof at !== 'number' || !Number.isSafeInteger(at) || at <= 0) return false;
+  if (typeof rev !== 'number' || !Number.isSafeInteger(rev) || rev < 1) return false;
+  if (version > rev) return false;
+  const stage = body['stage_entered_ms'];
+  return !(typeof stage === 'number' && Number.isFinite(stage) && stage > at);
+}
+
+/** Returns active canonical `snoozed_until_ms` (`> nowMs`) or `null`. */
+export function canonicalSnoozeUntilMs(body: Readonly<Record<string, unknown>>, nowMs: number): number | null {
+  const pkt = isDcRec(body['decision_packet']) ? body['decision_packet'] : null;
+  const a = typeof body['snoozed_until_ms'] === 'number' && Number.isFinite(body['snoozed_until_ms']) ? body['snoozed_until_ms'] : 0;
+  const b = pkt && typeof pkt['snoozed_until_ms'] === 'number' && Number.isFinite(pkt['snoozed_until_ms']) ? pkt['snoozed_until_ms'] : 0;
+  const m = Math.max(a, b);
+  return m > nowMs ? m : null;
+}
+
+function appendLinkedMessageWaitCleanup(
+  node: CanonicalDecisionStoreNode,
+  msg: CanonicalDecisionStoreNode | null | undefined,
+  actor: string,
+  reason: string,
+  pre: Record<string, unknown>[],
+  ops: Record<string, unknown>[],
+): void {
+  if (!msg || msg.deleted === true || msg.id === node.id) return;
+  if (dcStr(msg.body['decision_id']) !== node.id) return;
+  const meta = isDcRec(node.body['metadata']) ? node.body['metadata'] : null;
+  const linked = dcStr(meta?.['message_id']) === msg.id
+    || Boolean(node.outEdges?.some((e) => e.kind === 'inbox_for' && e.dst.trim().replace(/^node:/, '') === msg.id));
+  if (!linked) return;
+  const isHumanWait = (t: string): boolean =>
+    t.startsWith('waiting:human:') || t === 'waiting:role:human' || t === 'waiting:role:owner';
+  const rmWaits = msg.tags.map(dcNormTag).filter(isHumanWait);
+  const rmAttn = msg.tags.map(dcNormTag).filter((t) => t.startsWith('attention:') && t !== 'attention:stalled');
+  const rmTags = [...new Set([...rmWaits, ...rmAttn])];
+  if (!rmTags.length) return;
+  pre.push({ NodeVersion: { id: msg.id, expected: msg.version } });
+  ops.push({ RemoveTags: { id: msg.id, tags: rmTags } });
+  for (const tag of rmWaits) {
+    const target = tag.slice('waiting:'.length);
+    const targetKind = target.split(':')[0] ?? 'human';
+    ops.push({ DeleteEdge: { src: msg.id, dst: target, kind: 'awaits' } });
+    ops.push({
+      EmitEvent: {
+        kind: 'wait.resolved',
+        actor,
+        target: msg.id,
+        payload: { node_id: msg.id, tag, wait_target: target, target_kind: targetKind, resolved_by: actor, reason },
+      },
+    });
+  }
+}
+
+function parsePolicyGrant(raw: unknown): PolicyGrantSpec | string {
+  if (!isDcRec(raw)) return 'policy_grant must be an object';
+  const taskId = dcStr(raw['task_id']), originId = dcStr(raw['origin_message_id']);
+  if (!taskId || !originId) return 'policy_grant requires task_id and origin_message_id';
+  const rawRoots = raw['roots'];
+  if (!Array.isArray(rawRoots) || !rawRoots.length) return 'policy_grant requires non-empty roots';
+  const roots: ('core' | 'imp')[] = [];
+  for (const r of rawRoots) {
+    if (r !== 'core' && r !== 'imp') return `invalid protected root '${String(r)}'`;
+    if (roots.includes(r)) return `duplicate protected root '${r}'`;
+    roots.push(r);
+  }
+  const reason = raw['reason'] == null ? undefined : dcStr(raw['reason']);
+  if (reason && new TextEncoder().encode(reason).byteLength > 512) return 'policy_grant reason exceeds 512 bytes';
+  const optionId = raw['option_id'] == null ? undefined : dcStr(raw['option_id']);
+  const waitTarget = raw['wait_target'] == null ? undefined : dcStr(raw['wait_target']);
+  return {
+    task_id: taskId,
+    origin_message_id: originId,
+    roots,
+    ...(reason ? { reason } : {}),
+    ...(optionId ? { option_id: optionId } : {}),
+    ...(waitTarget ? { wait_target: waitTarget } : {}),
+  };
+}
+
+function canonicalDecisionTags(
+  existingTags: readonly string[],
+  inboxStatus: 'pending' | 'responded' | 'cancelled',
+  attentionReason: string,
+  withMarker = true,
+): string[] {
+  const seen = new Set<string>();
+  const add = (raw: string): void => { const t = dcNormTag(raw); if (t) seen.add(t); };
+  for (const raw of existingTags) {
+    const t = dcNormTag(raw);
+    if (t && !t.startsWith('status:') && !t.startsWith('attention:')) seen.add(t);
+  }
+  add('inbox');
+  if (withMarker) add('decision:v1');
+  add(`status:${inboxStatus}`);
+  if (inboxStatus === 'pending') add(`attention:${attentionReason || 'decision'}`);
+  return [...seen];
+}
+
+/**
+ * Builds an atomic direct-store commit (`NodeVersion` + `PutNode` + `EmitEvent`s) matching
+ * `packages/services/src/decision.rs` (`apply_decision_mutation`) and `inbox_guard.rs`.
+ */
+export function buildCanonicalDecisionRespondCommit(
+  node: CanonicalDecisionStoreNode | null | undefined,
+  payload: Readonly<Record<string, unknown>>,
+  actorRaw: string,
+  nowMs: number,
+  opts?: CanonicalDecisionRespondOptions,
+): CanonicalDecisionRespondCommitResult {
+  const fail = (status: 400 | 404 | 409, code: string, error: string): CanonicalDecisionRespondCommitResult =>
+    ({ ok: false, status, code, error });
+  if (!node || node.deleted === true) {
+    return fail(404, 'E_NOT_FOUND', 'Decision inbox item not found');
+  }
+  if (node.body['body_truncated'] === true) {
+    return fail(409, 'E_BODY_TRUNCATED', `Refusing to update '${node.id}': inbox body was truncated`);
+  }
+  if (isCosDraftLinkedDecision(node)) {
+    return fail(400, 'E_COS_DRAFT_BYPASS', `Decision '${node.id}' targets a cos.draft and must route through cos.control`);
+  }
+  if (hasQuorumOrCommandPolicyBody(node.body)) {
+    return fail(400, 'E_VALIDATION', `Decision '${node.id}' uses a quorum/command approval policy and cannot be answered via decision:v1`);
+  }
+  const isCanon = isCanonicalDecisionStoreNode(node);
+  const isLegacy = !isCanon && opts?.allowLegacy === true && isDecisionReqNode(node);
+  if (!isCanon && !isLegacy) {
+    return fail(400, 'E_VALIDATION', `Inbox item '${node.id}' is not a canonical decision:v1 node`);
+  }
+  if (!Number.isFinite(nowMs) || nowMs <= 0) {
+    return fail(400, 'E_VALIDATION', 'Decision timestamp must be positive');
+  }
+  const opId = dcStr(payload['client_op_id']);
+  if (opId && (opId === '.' || opId === '..' || !/^[A-Za-z0-9._:-]{1,128}$/.test(opId))) {
+    return fail(400, 'E_VALIDATION', 'Invalid client_op_id');
+  }
+  const ts = Math.trunc(nowMs);
+  const actor = dcCanonActor(actorRaw);
+  const b = node.body;
+  const pkt = isCanon ? (b['decision_packet'] as Record<string, unknown>) : null;
+  const prevDecisionStatus = dcStr(b['decision_status']).toLowerCase();
+  const prevInboxStatus = dcStr(b['status']).toLowerCase() || 'pending';
+  const action = dcStr(payload['action']).toLowerCase() || 'decide';
+  const existingDisc = dcStr(b['discussion_thread_id']);
+  const noopRes = (
+    decisionStatus: 'clarifying' | 'answered' | 'cancelled',
+    inboxStatus: 'pending' | 'responded' | 'cancelled',
+    extra: Record<string, unknown> = {},
+    disc?: { readonly discussionThreadId: string; readonly channel: string },
+  ): CanonicalDecisionRespondCommitResult => ({
+    ok: true, changed: false, nodeId: node.id, version: node.version, decisionStatus, inboxStatus,
+    ...(disc ?? {}), preconditions: [], ops: [],
+    responseBody: { ok: true, id: node.id, status: prevInboxStatus, ...(isCanon ? { decision_status: prevDecisionStatus || decisionStatus } : {}), version: node.version, changed: false, ...extra },
+  });
+  if (action === 'start_discussion' && existingDisc) {
+    const ch = dcNormCh(dcStr(payload['channel']), node) ?? 'main';
+    const ib = prevInboxStatus === 'responded' || prevInboxStatus === 'cancelled' ? prevInboxStatus : 'pending';
+    const ds = ib === 'responded' ? 'answered' : ib === 'cancelled' ? 'cancelled' : 'clarifying';
+    return noopRes(ds, ib, { discussion_thread_id: existingDisc, thread_id: existingDisc, channel: ch }, { discussionThreadId: existingDisc, channel: ch });
+  }
+  if (
+    action === 'decide' && opId && prevInboxStatus === 'responded'
+    && (!isCanon || prevDecisionStatus === 'answered' || prevDecisionStatus === 'resolved')
+    && dcStr(b['resolution_client_op_id']) === opId
+  ) {
+    const reqOpt = dcStr(payload['option_id']), reqOther = dcStr(payload['other_direction']), reqNote = dcStr(payload['note']);
+    const same = reqOpt
+      ? (isCanon ? dcStr(b['chosen_option_id']) === reqOpt && dcStr(b['answer_text']) === reqNote : dcStr(b['answer']) === reqOpt)
+      : (!dcStr(b['chosen_option_id']) && dcStr(isCanon ? b['answer_text'] : b['answer']) === reqOther);
+    if (!same) return fail(409, 'E_IDEMPOTENCY_CONFLICT', `client_op_id '${opId}' was already used for a different resolution on '${node.id}'`);
+    return noopRes('answered', 'responded', { answer: b['answer'], response: b['response'], ...(existingDisc ? { discussion_thread_id: existingDisc } : {}) });
+  }
+  const expVer = payload['expected_version'];
+  if (typeof expVer === 'number' && Number.isFinite(expVer) && Math.trunc(expVer) !== node.version) {
+    return fail(409, 'E_CAS_CONFLICT', `Version mismatch on '${node.id}': expected ${Math.trunc(expVer)}, got ${node.version}`);
+  }
+  if (prevInboxStatus !== 'pending' || (isCanon && prevDecisionStatus !== 'open' && prevDecisionStatus !== 'clarifying')) {
+    return fail(409, 'E_INVALID_STATE', `Decision '${node.id}' is already '${prevDecisionStatus || prevInboxStatus}'`);
+  }
+  if (isLegacy && action !== 'start_discussion' && action !== 'decide') {
+    return fail(400, 'E_VALIDATION', `Unsupported legacy decision action '${action}'`);
+  }
+
+  const attentionReason = dcStr(b['attention_reason']).toLowerCase() || 'decision';
+  const reqByRaw = dcStr(b['requested_by']) || dcStr(b['principal']) || dcStr(node.owner);
+  const handles: string[] = [`node:${node.id}`];
+  if (reqByRaw) {
+    const reqCanon = reqByRaw.includes(':') ? reqByRaw : `agent:${reqByRaw}`;
+    if (!handles.includes(reqCanon)) handles.push(reqCanon);
+  }
+  const owner = dcStr(node.owner) || actor;
+  const nextBody: Record<string, unknown> = { ...b, inbox_kind: 'decision_request', attention_reason: attentionReason };
+  if (!dcStr(nextBody['blocked_kind'])) nextBody['blocked_kind'] = 'decision_request';
+  const preconditions = [{ NodeVersion: { id: node.id, expected: node.version } }] as const;
+  const evBase = { node_id: node.id, request_id: node.id, actor, at_ms: ts, handles };
+  const opField = opId ? { client_op_id: opId } : {};
+
+  if (action === 'start_discussion') {
+    const ch = dcNormCh(dcStr(payload['channel']), node);
+    if (!ch) return fail(400, 'E_VALIDATION', `Invalid discussion channel '${dcStr(payload['channel'])}'`);
+    const tid = deriveDecisionDiscussionThreadId(node.id);
+    const rawOpts: unknown[] = pkt
+      ? (Array.isArray(pkt['options']) ? pkt['options'] : [])
+      : (Array.isArray(b['options']) ? b['options'] : (Array.isArray(b['choices']) ? b['choices'] : []));
+    const seedOpts = rawOpts.flatMap((o, i) => {
+      if (typeof o === 'string' && o.trim()) return [{ id: `opt_${i}`, label: o.trim() }];
+      if (isDcRec(o) && dcStr(o['label'])) return [{ id: dcStr(o['id']) || `opt_${i}`, label: dcStr(o['label']), summary: dcStr(o['summary']), tradeoff: dcStr(o['tradeoff']) }];
+      return [];
+    });
+    const seed = formatDecisionDiscussionSeed(
+      dcStr(pkt?.['headline']) || dcStr(b['title']) || dcStr(b['prompt']) || dcStr(b['question']) || node.id,
+      dcStr(pkt?.['context']) || dcStr(b['context']) || dcStr(b['reason']) || dcStr(b['summary']),
+      seedOpts,
+      dcStr(pkt?.['recommended_option_id']),
+    );
+    nextBody['status'] = 'pending';
+    nextBody['discussion_thread_id'] = tid;
+    if (isCanon) nextBody['decision_status'] = 'clarifying';
+    const nextTags = canonicalDecisionTags(node.tags, 'pending', attentionReason, isCanon);
+    const dOps: Record<string, unknown>[] = [{ PutNode: { id: node.id, tags: nextTags, owner, body: nextBody } }];
+    if (isCanon) {
+      dOps.push({
+        EmitEvent: {
+          kind: 'decision.clarifying', actor, target: node.id,
+          payload: { ...evBase, status: 'pending', prev_decision_status: prevDecisionStatus, decision_status: 'clarifying', discussion_thread_id: tid, discussion_started: true, channel: ch },
+        },
+      });
+    }
+    dOps.push(
+      { PutNode: { id: tid, tags: ch === 'main' ? ['message'] : ['message', `channel:${ch}`], owner: actor, body: { body: seed, text: seed, author: actor, channel: ch, created_at: ts, ...opField } } },
+      { PutEdge: { src: tid, dst: `node:${node.id}`, kind: 'about' } },
+      { EmitEvent: { kind: 'decision.discussion_started', actor, target: node.id, payload: { ...evBase, discussion_thread_id: tid, channel: ch, ...opField } } },
+      { EmitEvent: { kind: 'message', actor, target: tid, payload: { message_id: tid, channel: ch, ...opField } } },
+    );
+    return {
+      ok: true, changed: true, nodeId: node.id, version: node.version + 1,
+      decisionStatus: 'clarifying', inboxStatus: 'pending', discussionThreadId: tid, channel: ch,
+      preconditions: [...preconditions, { NodeVersion: { id: tid, expected: 0 } }],
+      ops: dOps,
+      responseBody: { ok: true, id: node.id, status: 'pending', ...(isCanon ? { decision_status: 'clarifying' } : {}), version: node.version + 1, discussion_thread_id: tid, thread_id: tid, channel: ch, changed: true },
+    };
+  }
+
+  if (action === 'ask_question') {
+    const question = dcStr(payload['question']);
+    if (!question) return fail(400, 'E_VALIDATION', 'Clarifying question must not be empty');
+    const qMsgId = dcStr(payload['question_message_id'] ?? payload['message_id']);
+    const prevCl = Array.isArray(b['clarifications']) ? b['clarifications'].filter(isDcRec) : [];
+    if (qMsgId && prevCl.some((c) => dcStr(c['question_message_id']) === qMsgId)) {
+      return noopRes('clarifying', 'pending', { status: 'pending', decision_status: 'clarifying' });
+    }
+    const entry: Record<string, unknown> = {
+      question,
+      asked_by: actor,
+      asked_at_ms: ts,
+      ...(qMsgId ? { question_message_id: qMsgId } : {}),
+    };
+    nextBody['status'] = 'pending';
+    nextBody['decision_status'] = 'clarifying';
+    nextBody['clarifications'] = [...prevCl, entry];
+    const nextTags = canonicalDecisionTags(node.tags, 'pending', attentionReason);
+    const evPayload: Record<string, unknown> = {
+      ...evBase,
+      status: 'pending',
+      prev_decision_status: prevDecisionStatus,
+      decision_status: 'clarifying',
+      ...(existingDisc ? { discussion_thread_id: existingDisc } : {}),
+      clarification: entry,
+    };
+    return {
+      ok: true,
+      changed: true,
+      nodeId: node.id,
+      version: node.version + 1,
+      decisionStatus: 'clarifying',
+      inboxStatus: 'pending',
+      preconditions,
+      ops: [
+        { PutNode: { id: node.id, tags: nextTags, owner, body: nextBody } },
+        { EmitEvent: { kind: 'decision.clarifying', actor, target: node.id, payload: evPayload } },
+      ],
+      responseBody: { ok: true, id: node.id, status: 'pending', decision_status: 'clarifying', version: node.version + 1, changed: true },
+    };
+  }
+
+  if (action === 'cancel') {
+    const reason = dcStr(payload['reason']);
+    nextBody['status'] = 'cancelled';
+    nextBody['decision_status'] = 'cancelled';
+    nextBody['closed_at_ms'] = ts;
+    nextBody['closed_by'] = actor;
+    if (reason) nextBody['close_reason'] = reason;
+    delete nextBody['chosen_option_id'];
+    const nextTags = canonicalDecisionTags(node.tags, 'cancelled', attentionReason);
+    const cPre: Record<string, unknown>[] = [...preconditions];
+    const cOps: Record<string, unknown>[] = [
+      { PutNode: { id: node.id, tags: nextTags, owner, body: nextBody } },
+      {
+        EmitEvent: {
+          kind: 'decision.closed',
+          actor,
+          target: node.id,
+          payload: {
+            ...evBase,
+            status: 'cancelled',
+            prev_decision_status: prevDecisionStatus,
+            decision_status: 'cancelled',
+            ...(reason ? { close_reason: reason } : {}),
+            ...(existingDisc ? { discussion_thread_id: existingDisc } : {}),
+          },
+        },
+      },
+    ];
+    appendLinkedMessageWaitCleanup(node, opts?.linkedMessage, actor, reason || 'decision cancelled', cPre, cOps);
+    return {
+      ok: true,
+      changed: true,
+      nodeId: node.id,
+      version: node.version + 1,
+      decisionStatus: 'cancelled',
+      inboxStatus: 'cancelled',
+      preconditions: cPre,
+      ops: cOps,
+      responseBody: { ok: true, id: node.id, status: 'cancelled', decision_status: 'cancelled', version: node.version + 1, changed: true },
+    };
+  }
+
+  if (action !== 'decide') {
+    return fail(400, 'E_VALIDATION', `Unsupported decision respond action '${action}'`);
+  }
+
+  const rawOptId = payload['option_id'];
+  const rawOther = payload['other_direction'];
+  let chosenOptionId: string | null = null;
+  let chosenOption: Record<string, unknown> | null = null;
+  let answerText: string | null = null;
+  let legacyAnswer = '';
+  let responseVal: Record<string, unknown>;
+  if (isLegacy) {
+    const allowed = (Array.isArray(b['options']) ? b['options'] : Array.isArray(b['choices']) ? b['choices'] : [])
+      .filter((x): x is string => typeof x === 'string').map((x) => x.trim()).filter(Boolean);
+    const ans = dcStr(rawOptId) || dcStr(rawOther);
+    if (!ans) return fail(400, 'E_VALIDATION', 'other_direction must not be empty');
+    if (allowed.length && !allowed.includes(ans)) {
+      return fail(400, 'E_VALIDATION', `Decision answer '${ans}' is not one of allowed options`);
+    }
+    legacyAnswer = ans;
+    responseVal = { text: ans, value: ans };
+    nextBody['status'] = 'responded';
+    nextBody['answer'] = ans;
+    nextBody['response'] = responseVal;
+    nextBody['resolved_by'] = actor;
+    nextBody['resolved_at'] = ts;
+    if (opId) nextBody['resolution_client_op_id'] = opId;
+    const nextTags = canonicalDecisionTags(node.tags, 'responded', attentionReason, false);
+    const lPre: Record<string, unknown>[] = [...preconditions];
+    const lOps: Record<string, unknown>[] = [
+      { PutNode: { id: node.id, tags: nextTags, owner, body: nextBody } },
+      { EmitEvent: { kind: 'decision.resolved', actor, target: node.id, payload: { node_id: node.id, request_id: node.id, status: 'responded', cancelled: false, answer: ans, response: responseVal, resolved_by: actor, resolved_at: ts, handles } } },
+    ];
+    appendLinkedMessageWaitCleanup(node, opts?.linkedMessage, actor, 'decision answered', lPre, lOps);
+    return {
+      ok: true, changed: true, nodeId: node.id, version: node.version + 1, decisionStatus: 'answered', inboxStatus: 'responded',
+      preconditions: lPre, ops: lOps,
+      responseBody: { ok: true, id: node.id, status: 'responded', version: node.version + 1, answer: ans, response: responseVal, ...(existingDisc ? { discussion_thread_id: existingDisc } : {}), changed: true },
+    };
+  }
+  if (rawOptId !== undefined && rawOptId !== null && String(rawOptId).trim() !== '') {
+    const oid = dcStr(rawOptId);
+    const rawOpts = Array.isArray(pkt!['options']) ? pkt!['options'] : [];
+    const matched = rawOpts.find((o) => isDcRec(o) && dcStr(o['id']) === oid) as Record<string, unknown> | undefined;
+    if (!matched) {
+      return fail(400, 'E_VALIDATION', `Decision option_id '${oid}' does not match any option in decision_packet`);
+    }
+    const label = dcStr(matched['label']) || oid;
+    const note = dcStr(payload['note']);
+    chosenOptionId = oid;
+    chosenOption = matched;
+    answerText = note || null;
+    legacyAnswer = label;
+    responseVal = {
+      option_id: oid,
+      label,
+      value: oid,
+      text: label,
+      ...(note ? { note } : {}),
+    };
+  } else if (rawOther !== undefined && rawOther !== null) {
+    const text = dcStr(rawOther);
+    if (!text) return fail(400, 'E_VALIDATION', 'other_direction must not be empty');
+    chosenOptionId = null;
+    answerText = text;
+    legacyAnswer = text;
+    responseVal = { other_direction: text, text, value: text };
+  } else {
+    return fail(400, 'E_VALIDATION', "Decision response requires 'option_id' or 'other_direction'");
+  }
+
+  nextBody['status'] = 'responded';
+  nextBody['decision_status'] = 'answered';
+  if (chosenOptionId !== null) nextBody['chosen_option_id'] = chosenOptionId;
+  else delete nextBody['chosen_option_id'];
+  if (answerText !== null) nextBody['answer_text'] = answerText;
+  else delete nextBody['answer_text'];
+  if (opId) nextBody['resolution_client_op_id'] = opId;
+  nextBody['answered_at_ms'] = ts;
+  nextBody['answered_by'] = actor;
+  nextBody['answer'] = legacyAnswer;
+  nextBody['response'] = responseVal;
+  nextBody['resolved_by'] = actor;
+  nextBody['resolved_at'] = ts;
+
+  const nextTags = canonicalDecisionTags(node.tags, 'responded', attentionReason);
+  const answeredPayload: Record<string, unknown> = {
+    ...evBase,
+    status: 'responded',
+    prev_decision_status: prevDecisionStatus,
+    decision_status: 'answered',
+    ...(chosenOptionId !== null ? { chosen_option_id: chosenOptionId } : {}),
+    ...(answerText !== null ? { answer_text: answerText } : {}),
+    ...(existingDisc ? { discussion_thread_id: existingDisc } : {}),
+  };
+  const resolvedPayload: Record<string, unknown> = {
+    node_id: node.id,
+    request_id: node.id,
+    status: 'responded',
+    decision_status: 'answered',
+    cancelled: false,
+    answer: legacyAnswer,
+    response: responseVal,
+    chosen_option_id: chosenOptionId,
+    answer_text: answerText,
+    resolved_by: actor,
+    resolved_at: ts,
+    handles,
+  };
+  const outPre: Record<string, unknown>[] = [...preconditions];
+  const outOps: Record<string, unknown>[] = [
+    { PutNode: { id: node.id, tags: nextTags, owner, body: nextBody } },
+    { EmitEvent: { kind: 'decision.answered', actor, target: node.id, payload: answeredPayload } },
+    { EmitEvent: { kind: 'decision.resolved', actor, target: node.id, payload: resolvedPayload } },
+  ];
+  const meta = isDcRec(b['metadata']) ? b['metadata'] : null;
+  const embGrant = meta?.['policy_grant'] ?? chosenOption?.['policy_grant'];
+  const rawGrant = embGrant ?? opts?.policyGrant;
+  let hasPolicyGrant = false;
+  if (rawGrant != null && chosenOptionId !== null) {
+    const parsed = parsePolicyGrant(rawGrant);
+    if (typeof parsed === 'string') return fail(400, 'E_VALIDATION', parsed);
+    if (embGrant != null && opts?.policyGrant != null) {
+      const exp = parsePolicyGrant(opts.policyGrant);
+      if (typeof exp === 'string') return fail(400, 'E_VALIDATION', exp);
+      if (JSON.stringify(exp) !== JSON.stringify(parsed)) {
+        return fail(400, 'E_VALIDATION', 'explicit policy_grant does not match decision metadata.policy_grant');
+      }
+    }
+    const applies = parsed.option_id
+      ? parsed.option_id === chosenOptionId
+      : (chosenOption?.['door'] === 'one_way' || chosenOption?.['policy_grant'] != null || opts?.policyGrant != null);
+    if (applies) {
+      if (chosenOption?.['door'] !== 'one_way') {
+        return fail(400, 'E_VALIDATION', `policy_grant option '${chosenOptionId}' must carry door = 'one_way'`);
+      }
+      if (!actor.startsWith('human:')) {
+        return fail(400, 'E_VALIDATION', 'policy_grant requires a direct human:* caller');
+      }
+      if (node.id === parsed.task_id || node.id === parsed.origin_message_id || node.id === PROTECTED_ROOT_APPROVALS_NODE_ID) {
+        return fail(400, 'E_VALIDATION', 'policy_grant cannot share node id with task_id or origin_message_id');
+      }
+      if (opts && 'policyNode' in opts) {
+        const pn = opts.policyNode && !opts.policyNode.deleted ? opts.policyNode : null;
+        const prevGrants = pn && Array.isArray(pn.body['grants']) ? pn.body['grants'].filter(isDcRec) : [];
+        const grant: Record<string, unknown> = {
+          task_id: parsed.task_id,
+          origin_message_id: parsed.origin_message_id,
+          roots: [...parsed.roots],
+          granted_by: actor,
+          ...(parsed.reason ? { reason: parsed.reason } : {}),
+          granted_at_ms: ts,
+        };
+        const nextGrants = [...prevGrants.filter((g) => dcStr(g['task_id']) !== parsed.task_id), grant];
+        if (nextGrants.length > 256) return fail(400, 'E_VALIDATION', 'protected_root_approvals exceeds 256 grants');
+        outPre.push({ NodeVersion: { id: PROTECTED_ROOT_APPROVALS_NODE_ID, expected: pn ? pn.version : 0 } });
+        outOps.unshift({
+          PutNode: {
+            id: PROTECTED_ROOT_APPROVALS_NODE_ID,
+            tags: ['kind:policy'],
+            owner: pn ? (dcStr(pn.owner) || actor) : actor,
+            body: { schema_version: 1, grants: nextGrants },
+          },
+        });
+        hasPolicyGrant = true;
+      } else {
+        return fail(400, 'E_POLICY_NODE_REQUIRED', `policy_grant requires reading '${PROTECTED_ROOT_APPROVALS_NODE_ID}' for step-1 CAS co-commit`);
+      }
+    }
+  }
+  // Step 1 of policy_grant must never mutate task_id, origin_message_id, or msg_owner.
+  if (!hasPolicyGrant) {
+    appendLinkedMessageWaitCleanup(node, opts?.linkedMessage, actor, 'decision answered', outPre, outOps);
+  }
+  return {
+    ok: true,
+    changed: true,
+    nodeId: node.id,
+    version: node.version + 1,
+    decisionStatus: 'answered',
+    inboxStatus: 'responded',
+    preconditions: outPre,
+    ops: outOps,
+    responseBody: {
+      ok: true,
+      id: node.id,
+      status: 'responded',
+      decision_status: 'answered',
+      version: node.version + 1,
+      answer: legacyAnswer,
+      response: responseVal,
+      ...(existingDisc ? { discussion_thread_id: existingDisc } : {}),
+      changed: true,
+    },
+  };
+}
+
+/** Registers `decision.{resolve,clarify,cancel}` builders on `@imp/core/commands` (keeping `ui/core` free of `ui/components` imports). */
+export function registerDecisionProtocolVerbs(): () => void {
+  const mk = (action: 'decide' | 'ask_question' | 'cancel') =>
+    async (req: DispatchProtocolVerbRequest): Promise<ProtocolVerbBuilt> => {
+      const nd = req.node as CanonicalDecisionStoreNode | null | undefined;
+      const payload: Record<string, unknown> = { ...(req.params ?? {}), action, expected_version: req.expected_rev };
+      if (action === 'decide' && req.door !== 'one_way' && nd && isDcRec(nd.body)) {
+        const oid = dcStr(payload['option_id']);
+        const pkt = isDcRec(nd.body['decision_packet']) ? nd.body['decision_packet'] : null;
+        const opts = pkt && Array.isArray(pkt['options']) ? pkt['options'] : [];
+        const matched = oid ? opts.find((o) => isDcRec(o) && dcStr(o['id']) === oid) as Record<string, unknown> | undefined : undefined;
+        if (matched && (matched['door'] === 'one_way' || matched['door'] === 'one-way')) {
+          return { ok: false, status: 400, code: 'E_DOOR_MISMATCH', error: `Decision option '${oid}' requires door = 'one_way'` };
+        }
+      }
+      const explicitActor = dcStr(req.actor ?? req.approvedBy);
+      const ts = req.nowMs ?? Date.now();
+      let r = buildCanonicalDecisionRespondCommit(nd, payload, explicitActor || 'human:owner', ts);
+      if (action === 'decide' && !r.ok && r.code === 'E_POLICY_NODE_REQUIRED') {
+        if (!explicitActor.startsWith('human:')) {
+          return { ok: false, status: 403, code: 'E_FORBIDDEN', error: 'policy_grant requires an explicit human:* actor' };
+        }
+        const pn = req.readNode ? await req.readNode(PROTECTED_ROOT_APPROVALS_NODE_ID) : undefined;
+        if (pn !== undefined) {
+          r = buildCanonicalDecisionRespondCommit(nd, payload, explicitActor, ts, {
+            policyNode: pn as CanonicalDecisionStoreNode | null,
+          });
+        }
+      }
+      return r.ok
+        ? { ok: true, changed: r.changed, ops: r.ops as unknown as Extract<ProtocolVerbBuilt, { ok: true }>['ops'], preconditions: r.preconditions as unknown as NonNullable<Extract<ProtocolVerbBuilt, { ok: true }>['preconditions']> }
+        : { ok: false, status: r.status, code: r.code, error: r.error };
+    };
+  const offs = [
+    registerProtocolVerbBuilder('decision.resolve', mk('decide')),
+    registerProtocolVerbBuilder('decision.clarify', mk('ask_question')),
+    registerProtocolVerbBuilder('decision.cancel', mk('cancel')),
+  ];
+  return () => { for (const off of offs) off(); };
+}
+registerDecisionProtocolVerbs();

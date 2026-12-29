@@ -791,4 +791,115 @@ describe('projectCockpit & cos/control contracts', () => {
     const pv = model.projectCockpit(resolvedSnap, { nowMs: NOW, viewerPrincipal: 'human:carol' });
     assert.equal(pv.waitingOnMe.length, 0);
   });
+
+  it('task-7502: sendCosDecisionRespond guards policy_grant human:* (403), forwards client_op_id, and clears linkedMessage waits', async () => {
+    const grant = { task_id: 'task-9', origin_message_id: 'msg-orig', roots: ['core'], reason: 'owner approved' };
+    const pgNode: CosRawNode = {
+      id: 'inb-pg-1',
+      owner: 'agent:lead',
+      tags: ['inbox', 'status:pending', 'decision:v1'],
+      version: 2,
+      updated_at: NOW,
+      body: {
+        inbox_kind: 'decision_request',
+        status: 'pending',
+        decision_status: 'open',
+        metadata: { policy_grant: grant, message_id: 'msg-orig' },
+        decision_packet: {
+          headline: 'Allow protected edit?',
+          context: 'Scoped fix.',
+          options: [
+            { id: 'approve', label: 'Approve edit', door: 'one_way' },
+            { id: 'reject', label: 'Reject edit', door: 'two_way' },
+          ],
+        },
+      },
+    };
+    const linkedMsg: CosRawNode = {
+      id: 'msg-orig',
+      owner: 'agent:lead',
+      tags: ['message', 'waiting:human:alice', 'attention:human:alice'],
+      version: 4,
+      updated_at: NOW,
+      body: { body: 'Allow protected edit?', decision_id: 'inb-pg-1' },
+    };
+    for (const [badActor, expectedStatus] of [['', 403], ['   ', 403], ['alice', 403], ['agent:bot', 400]] as const) {
+      const reads: string[] = [];
+      await assert.rejects(
+        () => api.sendCosDecisionRespond(
+          {
+            now: () => NOW,
+            fetch: async (url, init) => {
+              const b = JSON.parse(String(init?.body ?? '{}')) as { read?: { Node?: { id: string } } };
+              if (String(url).endsWith('/api/v1/read')) {
+                const id = b.read?.Node?.id ?? '';
+                reads.push(id);
+                return new Response(JSON.stringify({ result: { Node: id === 'inb-pg-1' ? pgNode : id === 'msg-orig' ? linkedMsg : null } }), { status: 200 });
+              }
+              throw new Error('must not commit');
+            },
+          },
+          'inb-pg-1',
+          { action: 'decide', option_id: 'approve', expected_version: 2 },
+          badActor,
+          'op-pg-bad',
+          new AbortController().signal,
+        ),
+        (err: unknown) => err instanceof api.CosApiError && err.status === expectedStatus,
+      );
+      assert.equal(reads.includes('policy:flywheel.protected_root_approvals'), false, `actor '${badActor}' must not read policy node`);
+    }
+
+    // Explicit human:alice commits policy_grant and stamps resolution_client_op_id (leaving origin_message_id untouched); reject clears linkedMessage waits.
+    let committed: { preconditions: unknown[]; ops: Array<Record<string, unknown>>; client_op_id: string } | null = null;
+    const ok = await api.sendCosDecisionRespond(
+      {
+        now: () => NOW,
+        fetch: async (url, init) => {
+          const b = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+          if (String(url).endsWith('/api/v1/read')) {
+            const id = ((b['read'] as { Node: { id: string } }).Node).id;
+            return new Response(JSON.stringify({ result: { Node: id === 'inb-pg-1' ? pgNode : id === 'msg-orig' ? linkedMsg : null } }), { status: 200 });
+          }
+          committed = b as typeof committed;
+          return new Response(JSON.stringify({ ok: true, head_seq: 140 }), { status: 200 });
+        },
+      },
+      'inb-pg-1',
+      { action: 'decide', option_id: 'approve', expected_version: 2 },
+      'human:alice',
+      'op-pg-ok',
+      new AbortController().signal,
+    );
+    assert.equal(ok.headSeq, 140);
+    assert.equal(committed!.client_op_id, 'op-pg-ok');
+    const decPut = committed!.ops
+      .map((o) => o['PutNode'] as { id: string; body: Record<string, unknown> } | undefined)
+      .find((p) => p?.id === 'inb-pg-1')!;
+    assert.equal(decPut.body['answered_by'], 'human:alice');
+    assert.equal(decPut.body['resolution_client_op_id'], 'op-pg-ok');
+    // policy_grant step 1 deliberately leaves origin_message_id untouched; a normal decision (reject) clears linkedMessage waits.
+    assert.equal(committed!.ops.some((o) => (o['RemoveTags'] as { id?: string } | undefined)?.id === 'msg-orig'), false);
+    await api.sendCosDecisionRespond(
+      {
+        now: () => NOW,
+        fetch: async (url, init) => {
+          const b = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+          if (String(url).endsWith('/api/v1/read')) {
+            const id = ((b['read'] as { Node: { id: string } }).Node).id;
+            return new Response(JSON.stringify({ result: { Node: id === 'inb-pg-1' ? pgNode : id === 'msg-orig' ? linkedMsg : null } }), { status: 200 });
+          }
+          committed = b as typeof committed;
+          return new Response(JSON.stringify({ ok: true, head_seq: 141 }), { status: 200 });
+        },
+      },
+      'inb-pg-1',
+      { action: 'decide', option_id: 'reject', expected_version: 2 },
+      'human:alice',
+      'op-rej-ok',
+      new AbortController().signal,
+    );
+    assert.ok(committed!.ops.some((o) => (o['RemoveTags'] as { id?: string } | undefined)?.id === 'msg-orig'));
+    assert.ok(committed!.ops.some((o) => (o['DeleteEdge'] as { src?: string; kind?: string } | undefined)?.src === 'msg-orig' && (o['DeleteEdge'] as { kind?: string }).kind === 'awaits'));
+  });
 });
