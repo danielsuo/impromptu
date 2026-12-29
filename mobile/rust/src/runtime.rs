@@ -10,7 +10,14 @@ use crate::seed::{
     build_strict_demo_schema_registry, hydrate_demo_runtime_state, remove_sqlite_sidecars,
     DEMO_HUMAN_HANDLE,
 };
-use impromptu_core::plugin::{register_builtin_plugins, BuiltinEntry};
+use impromptu_core::config::load_config_json;
+use impromptu_core::pkg::is_proto_segment;
+use impromptu_core::pkg::runtime::reject_legacy_plugin_config_keys;
+use impromptu_core::plugin::{
+    is_plugin_name_enabled_in_config, is_spec_enabled_in_config, plugin_spec_from_manifest_toml,
+    register_builtin_plugins, BuiltinEntry, PluginPolicyConfig, RESERVED_PLUGINS_TABLE_KEYS,
+};
+use impromptu_core::redact::redact_secrets;
 #[cfg(not(split_store_sqlite))]
 use impromptu_store::rpc_server as store_sqlite_rpc;
 #[cfg(split_store_sqlite)]
@@ -676,6 +683,110 @@ enabled = true
     Ok((auth_dir, cfg_path))
 }
 
+/// Resolves embedded first-party demo UI packs against `demo-config/config.toml`
+/// and each pack's embedded `plugin.toml` manifest (`default_enabled`), failing
+/// closed on malformed config or manifests.
+fn resolve_demo_plugin_packs(
+    packs: Vec<EmbeddedPluginAssetPack>,
+    cfg_path: &Path,
+) -> Result<(Vec<EmbeddedPluginAssetPack>, Vec<String>), String> {
+    let val = load_config_json(cfg_path).map_err(|e| redact_secrets(&e))?;
+    let root = val.as_object().ok_or_else(|| {
+        format!(
+            "plugin config {} must contain a top-level table",
+            cfg_path.display()
+        )
+    })?;
+    reject_legacy_plugin_config_keys(root, Some(cfg_path)).map_err(|e| redact_secrets(&e))?;
+    if let Some(plugins_val) = root.get("plugins").filter(|v| !v.is_null()) {
+        let plugins_obj = plugins_val.as_object().ok_or_else(|| {
+            format!(
+                "invalid [plugins] in {}: expected table",
+                cfg_path.display()
+            )
+        })?;
+        if let Some(dis_val) = plugins_obj.get("disabled").filter(|v| !v.is_null()) {
+            let arr = dis_val.as_array().ok_or_else(|| {
+                format!(
+                    "invalid [plugins].disabled in {}: expected array",
+                    cfg_path.display()
+                )
+            })?;
+            for item in arr {
+                let s = item.as_str().ok_or_else(|| {
+                    format!(
+                        "invalid [plugins].disabled entry in {}: expected string",
+                        cfg_path.display()
+                    )
+                })?;
+                if is_proto_segment(s) {
+                    return Err("forbidden plugin name in [plugins].disabled".into());
+                }
+            }
+        }
+        for (name, entry) in plugins_obj {
+            if RESERVED_PLUGINS_TABLE_KEYS.contains(&name.as_str()) {
+                continue;
+            }
+            if let Some(tbl) = entry.as_object() {
+                if tbl
+                    .get("enabled")
+                    .is_some_and(|v| !v.is_null() && !v.is_boolean())
+                {
+                    return Err(format!(
+                        "invalid [plugins.{name}].enabled in {}: expected boolean",
+                        cfg_path.display()
+                    ));
+                }
+            }
+        }
+    }
+
+    let policy = PluginPolicyConfig {
+        grant_manifest: true,
+        ..Default::default()
+    };
+    let mut enabled_packs = Vec::with_capacity(packs.len());
+    let mut disabled_plugins = Vec::new();
+    for pack in packs {
+        let raw_toml = pack
+            .assets
+            .iter()
+            .find(|(k, _)| *k == "plugin.toml")
+            .map(|(_, b)| {
+                std::str::from_utf8(b).map_err(|_| {
+                    format!(
+                        "embedded plugin '{}' plugin.toml is invalid UTF-8",
+                        pack.plugin
+                    )
+                })
+            })
+            .transpose()?;
+        let enabled = match raw_toml {
+            Some(raw) => {
+                let spec =
+                    plugin_spec_from_manifest_toml(pack.plugin, raw, PathBuf::new(), &policy)
+                        .map_err(|e| redact_secrets(&e))?;
+                is_spec_enabled_in_config(&spec, Some(root), None, None)
+            }
+            None => is_plugin_name_enabled_in_config(
+                Some(root),
+                "agent",
+                pack.plugin,
+                true,
+                None,
+                None,
+            ),
+        };
+        if enabled {
+            enabled_packs.push(pack);
+        } else {
+            disabled_plugins.push(pack.plugin.to_string());
+        }
+    }
+    Ok((enabled_packs, disabled_plugins))
+}
+
 #[derive(Clone)]
 struct DemoGateState {
     auth_token: Arc<String>,
@@ -919,8 +1030,10 @@ impl EmbeddedDemoServer {
                 | DemoStoreAction::ResetFromBundle
         );
         hydrate_demo_runtime_state(&prepared.store_path, is_fresh_copy)?;
-        let (auth_dir, _cfg_path) =
+        let (auth_dir, cfg_path) =
             ensure_isolated_demo_config(&cfg.app_support_dir, is_fresh_copy)?;
+        let (plugin_packs, disabled_plugins) =
+            resolve_demo_plugin_packs(first_party_embedded_plugin_assets(), &cfg_path)?;
         let ui_root = cfg
             .ui_assets_root
             .as_ref()
@@ -962,11 +1075,14 @@ impl EmbeddedDemoServer {
             has_shell_boot,
             "",
         ));
+        let enabled_plugins: Vec<&str> = plugin_packs.iter().map(|p| p.plugin).collect();
         let mut builder = StaticUiHost::builder(ui_cfg)
             .embedded_asset("index.html", shell.clone())
             .embedded_asset("shell.html", shell)
             .embedded_asset("sw.js", Bytes::from_static(impromptu_ui_assets::SW_JS))
-            .embedded_plugin_packs(first_party_embedded_plugin_assets());
+            .embedded_plugin_packs(plugin_packs)
+            .enabled_plugins(enabled_plugins)
+            .disabled_plugins(disabled_plugins);
         for idx in 0..impromptu_ui_assets::asset_count() {
             if let Some((path, bytes)) = impromptu_ui_assets::asset_at(idx) {
                 builder = builder

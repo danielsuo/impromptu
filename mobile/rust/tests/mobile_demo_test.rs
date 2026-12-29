@@ -1,21 +1,25 @@
 use ed25519_dalek::SigningKey;
+use impromptu_core::config::load_config_json;
+use impromptu_core::plugin::{
+    is_spec_enabled_in_config, plugin_spec_from_manifest_toml, PluginPolicyConfig,
+};
 use impromptu_mobile::ffi::{
     imp_mobile_demo_reset, imp_mobile_demo_start, imp_mobile_demo_status, imp_mobile_demo_stop,
     imp_mobile_string_free,
 };
 use impromptu_mobile::{
-    derive_ed25519_public_key_hex, is_allowed_ui_bundle_path, seed_demo_store,
-    sign_ui_bundle_manifest, verify_manifest_signature, verify_seeded_demo_store,
+    derive_ed25519_public_key_hex, first_party_embedded_plugin_assets, is_allowed_ui_bundle_path,
+    seed_demo_store, sign_ui_bundle_manifest, verify_manifest_signature, verify_seeded_demo_store,
     verify_ui_bundle_dir, DemoSeedCounts, DemoStoreAction, DemoStoreManager, EmbeddedDemoConfig,
     EmbeddedDemoServer, UiBundleCache, UiBundleFileEntry, UiBundleManifest, UiBundlePluginEntry,
     UiBundleSource, UI_BUNDLE_MANIFEST_FILE, UI_BUNDLE_SCHEMA_VERSION,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{CStr, CString};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 fn task_nodes_read_req() -> impromptu_store_http::ReadRequest {
     impromptu_store_http::ReadRequest::Read {
@@ -36,6 +40,68 @@ fn loopback_client() -> reqwest::Client {
         .no_proxy()
         .build()
         .expect("loopback reqwest client")
+}
+
+/// Computes expected `(enabled, disabled)` embedded demo plugin names from each
+/// pack's canonical `plugin.toml` manifest, optionally overlaid with `cfg_path`.
+fn expected_demo_plugin_sets(cfg_path: Option<&Path>) -> (BTreeSet<String>, BTreeSet<String>) {
+    let cfg_val = cfg_path.map(|p| load_config_json(p).expect("load demo config.toml"));
+    let root = cfg_val
+        .as_ref()
+        .map(|v| v.as_object().expect("demo config root table"));
+    let policy = PluginPolicyConfig {
+        grant_manifest: true,
+        ..Default::default()
+    };
+    let mut enabled = BTreeSet::new();
+    let mut disabled = BTreeSet::new();
+    for pack in first_party_embedded_plugin_assets() {
+        let (_, raw_bytes) = pack
+            .assets
+            .iter()
+            .find(|(k, _)| *k == "plugin.toml")
+            .unwrap_or_else(|| panic!("embedded pack '{}' missing plugin.toml", pack.plugin));
+        let raw = std::str::from_utf8(raw_bytes).expect("plugin.toml utf-8");
+        let spec = plugin_spec_from_manifest_toml(pack.plugin, raw, PathBuf::new(), &policy)
+            .unwrap_or_else(|e| panic!("parse '{}' plugin.toml: {e}", pack.plugin));
+        if is_spec_enabled_in_config(&spec, root, None, None) {
+            enabled.insert(pack.plugin.to_string());
+        } else {
+            disabled.insert(pack.plugin.to_string());
+        }
+    }
+    (enabled, disabled)
+}
+
+async fn fetch_mvp_plugin_sets(
+    client: &reqwest::Client,
+    base_url: &str,
+    cookie: &str,
+) -> (Value, BTreeSet<String>, BTreeSet<String>) {
+    let mvp: Value = client
+        .get(format!("{base_url}/api/mvp/plugins"))
+        .header("Cookie", cookie)
+        .send()
+        .await
+        .expect("get mvp plugins")
+        .error_for_status()
+        .expect("mvp plugins 200")
+        .json()
+        .await
+        .expect("mvp plugins json");
+    let enabled = mvp["enabled"]
+        .as_array()
+        .expect("enabled plugins array")
+        .iter()
+        .filter_map(|p| p["name"].as_str().map(str::to_string))
+        .collect();
+    let disabled = mvp["disabled"]
+        .as_array()
+        .expect("disabled plugins array")
+        .iter()
+        .filter_map(|v| v.as_str().map(str::to_string))
+        .collect();
+    (mvp, enabled, disabled)
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -296,27 +362,31 @@ async fn embedded_demo_server_serves_real_ui_persists_mutations_and_resets_clean
     assert_eq!(cfg_json["default_store"], json!("default"));
     assert_eq!(cfg_json["stores"][0]["proxied"], json!(true));
 
-    let mvp_plugins: Value = client
-        .get(format!("{}/api/mvp/plugins", s.base_url))
-        .header("Cookie", &cookie)
-        .send()
-        .await
-        .expect("get mvp plugins")
-        .error_for_status()
-        .expect("mvp plugins 200")
-        .json()
-        .await
-        .expect("mvp plugins json");
-    let enabled_ids: Vec<&str> = mvp_plugins["enabled"]
-        .as_array()
-        .expect("enabled plugins array")
-        .iter()
-        .filter_map(|p| p["name"].as_str())
-        .collect();
-    for expected in ["agents", "diff", "flywheel", "models", "swarm", "tasks", "views", "workbench"] {
+    let (default_enabled, default_disabled) = expected_demo_plugin_sets(None);
+    assert!(
+        !default_enabled.contains("flywheel") && default_disabled.contains("flywheel"),
+        "packages/flywheel/plugin.toml must remain default_enabled = false without config override"
+    );
+    let demo_cfg_path = support.join("demo-config").join("config.toml");
+    let (expected_enabled, expected_disabled) = expected_demo_plugin_sets(Some(&demo_cfg_path));
+    let (_mvp_plugins, enabled_ids, disabled_ids) =
+        fetch_mvp_plugin_sets(&client, &s.base_url, &cookie).await;
+    assert_eq!(
+        enabled_ids, expected_enabled,
+        "demo /api/mvp/plugins enabled set must match embedded manifests + demo-config/config.toml"
+    );
+    assert_eq!(
+        disabled_ids, expected_disabled,
+        "demo /api/mvp/plugins disabled set must match embedded manifests + demo-config/config.toml"
+    );
+    assert_eq!(
+        enabled_ids.len() + disabled_ids.len(),
+        first_party_embedded_plugin_assets().len()
+    );
+    for explicit in ["agents", "diff", "flywheel", "views"] {
         assert!(
-            enabled_ids.contains(&expected),
-            "expected plugin '{expected}' enabled in demo, got {enabled_ids:?}"
+            enabled_ids.contains(explicit),
+            "expected explicitly configured demo plugin '{explicit}' enabled, got {enabled_ids:?}"
         );
     }
 
@@ -1349,22 +1419,30 @@ async fn demo_config_refreshes_on_upgrade_and_reset_preserves_reopen_and_dedupes
     let client = loopback_client();
     let cookie = format!("{}={}", srv.session().cookie_name, srv.session().auth_token);
     let base = srv.session().base_url.clone();
-    let mvp: Value = client
-        .get(format!("{base}/api/mvp/plugins"))
-        .header("Cookie", &cookie)
-        .send()
-        .await
-        .expect("mvp after upgrade")
-        .error_for_status()
-        .expect("mvp 200")
-        .json()
-        .await
-        .expect("mvp json");
-    assert!(mvp["enabled"]
+    let (mvp, up_enabled, up_disabled) = fetch_mvp_plugin_sets(&client, &base, &cookie).await;
+    assert_eq!(
+        (up_enabled.clone(), up_disabled.clone()),
+        expected_demo_plugin_sets(Some(&cfg_path))
+    );
+    assert!(up_enabled.contains("flywheel") && !up_disabled.contains("flywheel"));
+    let fw_entry_url = mvp["enabled"]
         .as_array()
-        .unwrap()
+        .expect("enabled array")
         .iter()
-        .any(|p| p["name"] == "flywheel"));
+        .find(|p| p["name"] == "flywheel")
+        .and_then(|p| p["entryUrl"].as_str())
+        .expect("flywheel entryUrl")
+        .to_string();
+    assert_eq!(
+        client
+            .get(format!("{base}{fw_entry_url}"))
+            .header("Cookie", &cookie)
+            .send()
+            .await
+            .expect("fetch enabled flywheel entry")
+            .status(),
+        reqwest::StatusCode::OK
+    );
 
     let count_quota_snaps = || -> i64 {
         let conn = rusqlite::Connection::open(support.join("demo").join("telemetry.db"))
@@ -1378,14 +1456,23 @@ async fn demo_config_refreshes_on_upgrade_and_reset_preserves_reopen_and_dedupes
         "expected 4 snapshots x 2 demo quota pools"
     );
 
-    // User Settings edit persists across ordinary reopen (`ReusedExisting`) without stacking quota rows.
-    let mut edited = fs::read_to_string(&cfg_path).expect("read upgraded config");
+    // User Settings edit persists across ordinary reopen (`ReusedExisting`) without stacking quota
+    // rows: omitting `[plugins.flywheel].enabled` falls back to its manifest `default_enabled = false`,
+    // and setting `[plugins.diff].enabled = false` disables a default-on pack.
+    let before_edit = fs::read_to_string(&cfg_path).expect("read upgraded config");
+    let without_fw_opt_in = before_edit.replace("[plugins.flywheel]\nenabled = true\n", "[plugins.flywheel]\n");
+    assert_ne!(without_fw_opt_in, before_edit, "expected [plugins.flywheel] enabled = true");
+    let mut edited = without_fw_opt_in.replace(
+        "[plugins.diff]\nenabled = true\n",
+        "[plugins.diff]\nenabled = false\n",
+    );
+    assert_ne!(edited, without_fw_opt_in, "expected [plugins.diff] enabled = true");
     edited.push_str("\n# user-demo-setting-marker\n");
     fs::write(&cfg_path, &edited).expect("write user setting edit");
     srv.shutdown().await;
 
     let mut reopened = Box::pin(EmbeddedDemoServer::start(EmbeddedDemoConfig {
-        bundled_db_path: bundled,
+        bundled_db_path: bundled.clone(),
         app_support_dir: support.clone(),
         app_version: "0.0.1630".into(),
         ui_assets_root: None,
@@ -1409,8 +1496,37 @@ async fn demo_config_refreshes_on_upgrade_and_reset_preserves_reopen_and_dedupes
         snaps_initial,
         "ordinary reopen must not append duplicate quota_snapshots"
     );
+    let reopened_base = reopened.session().base_url.clone();
+    let reopened_cookie = format!(
+        "{}={}",
+        reopened.session().cookie_name,
+        reopened.session().auth_token
+    );
+    let (_reopened_mvp, re_enabled, re_disabled) =
+        fetch_mvp_plugin_sets(&client, &reopened_base, &reopened_cookie).await;
+    assert_eq!(
+        (re_enabled.clone(), re_disabled.clone()),
+        expected_demo_plugin_sets(Some(&cfg_path))
+    );
+    for off in ["flywheel", "diff"] {
+        assert!(
+            !re_enabled.contains(off) && re_disabled.contains(off),
+            "expected '{off}' disabled on reopen, enabled={re_enabled:?} disabled={re_disabled:?}"
+        );
+    }
+    assert_eq!(
+        client
+            .get(format!("{reopened_base}{fw_entry_url}"))
+            .header("Cookie", &reopened_cookie)
+            .send()
+            .await
+            .expect("fetch disabled flywheel entry")
+            .status(),
+        reqwest::StatusCode::FORBIDDEN
+    );
 
-    // Explicit `Reset Demo Store` (`ResetFromBundle`) restores clean default config.toml + 8 quota rows.
+    // Explicit `Reset Demo Store` (`ResetFromBundle`) restores clean default config.toml,
+    // re-enables explicitly configured demo plugins, and keeps 8 quota rows.
     let reset_info = Box::pin(reopened.reset()).await.expect("reset demo");
     assert_eq!(reset_info.store_action, DemoStoreAction::ResetFromBundle);
     let reset_cfg = fs::read_to_string(&cfg_path).expect("read reset config");
@@ -1419,6 +1535,40 @@ async fn demo_config_refreshes_on_upgrade_and_reset_preserves_reopen_and_dedupes
             && reset_cfg.contains("id = \"coordination-axioms\""),
         "ResetFromBundle must restore default demo config.toml: {reset_cfg}"
     );
+    let reset_cookie = format!("{}={}", reset_info.cookie_name, reset_info.auth_token);
+    let (_reset_mvp, rst_enabled, rst_disabled) =
+        fetch_mvp_plugin_sets(&client, &reset_info.base_url, &reset_cookie).await;
+    assert!(rst_enabled.contains("flywheel") && rst_enabled.contains("diff"));
+    assert!(!rst_disabled.contains("flywheel") && !rst_disabled.contains("diff"));
     assert_eq!(count_quota_snaps(), 8);
     reopened.shutdown().await;
+
+    // Malformed demo config.toml fails closed on boot instead of silently falling back.
+    for (bad_toml, expected_substr) in [
+        ("[plugins.flywheel]\nenabled = \"yes\"\n", "expected boolean"),
+        ("[plugins\n", ""),
+    ] {
+        fs::write(&cfg_path, bad_toml).expect("write malformed config.toml");
+        let err = match Box::pin(EmbeddedDemoServer::start(EmbeddedDemoConfig {
+            bundled_db_path: bundled.clone(),
+            app_support_dir: support.clone(),
+            app_version: "0.0.1630".into(),
+            ui_assets_root: None,
+            port: 0,
+            auth_token: None,
+        }))
+        .await
+        {
+            Ok(unexpected) => {
+                unexpected.shutdown().await;
+                panic!("expected malformed demo config {bad_toml:?} to fail closed");
+            }
+            Err(err) => err,
+        };
+        assert!(
+            err.contains(expected_substr),
+            "unexpected error for {bad_toml:?}: {err}"
+        );
+    }
+    assert_eq!(count_quota_snaps(), 8);
 }
